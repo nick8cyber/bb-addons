@@ -776,7 +776,7 @@ export function classifyFailure(err, authHint = null) {
 
   // 2. transient (stream caps + driver/page faults, PLUG-286)
   if (
-    /generation still running after (?:540|900|\d+)s cap|stream_timeout|argon_stream_timeout|web_gemini_stream_timeout|hung page|stalled generation/i.test(
+    /generation still running after (?:540|900|\d+)s cap|generation did not complete within (?:540|900|\d+)s cap|stream_timeout|argon_stream_timeout|web_gemini_stream_timeout|hung page|stalled generation/i.test(
       message
     ) ||
     (err && (err.code === "WEB_GEMINI_STREAM_TIMEOUT" || err.code === "ARGON_STREAM_TIMEOUT" || err.name === "TimeoutError")) ||
@@ -907,7 +907,13 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
 
 let driver = null;
 function getDriver() {
-  if (!driver) driver = require("./src/gemini-driver.js");
+  if (!driver) {
+    // Test hook: a fixture driver module (e.g. tests/test-driver.js) can be
+    // injected instead of the real CDP driver so failure/rotation paths run
+    // without a browser. Unset in production launches.
+    const override = process.env.WEB_GEMINI_DRIVER_MODULE || process.env.ARGON_DRIVER_MODULE;
+    driver = override ? require(override) : require("./src/gemini-driver.js");
+  }
   return driver;
 }
 
