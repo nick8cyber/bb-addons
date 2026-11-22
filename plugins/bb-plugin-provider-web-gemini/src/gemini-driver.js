@@ -948,12 +948,12 @@ function checkTurnStatus(doc, idx, promptPrefix) {
     if (target.getAttribute('aria-busy') === 'true' || target.querySelector(busySelector) !== null) {
       isBusyOrThinking = true;
     }
-  }
-  if (!isBusyOrThinking) {
-    const globalBusy = doc.querySelector(
-      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-    );
-    if (globalBusy) isBusyOrThinking = true;
+    if (!isBusyOrThinking) {
+      const globalBusy = doc.querySelector(
+        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+      );
+      if (globalBusy) isBusyOrThinking = true;
+    }
   }
 
   let currentText = null;
@@ -1409,6 +1409,8 @@ async function sendPrompt({
 
     lastText = '';
     let lastSrc = null;
+    let probeFailedAt = null;
+    let lastTargetFound = false;
     let stableStartTime = null;
     const STABLE_DURATION_MS = Number(process.env.WEB_GEMINI_STABLE_DURATION_MS || process.env.ARGON_STABLE_DURATION_MS) || 500;
     const STABLE_FALLBACK_MS = Number(process.env.WEB_GEMINI_STABLE_NO_ACTIONS_MS || process.env.ARGON_STABLE_NO_ACTIONS_MS) || 5000;
@@ -1417,6 +1419,21 @@ async function sendPrompt({
     const SESSION_CAP_MS = Number.isFinite(rawSessionCap) && rawSessionCap > 0 ? rawSessionCap : 4 * 3600_000;
     const rawStallMs = stallMs != null ? Number(stallMs) : Number(process.env.WEB_GEMINI_STALL_MS || process.env.ARGON_STALL_MS);
     const STALL_MS = Number.isFinite(rawStallMs) && rawStallMs > 0 ? rawStallMs : 120_000;
+    // PLUG-381: a model-response that vanished mid-turn (Gemini drops the
+    // node during web-search) leaves raw status text that is NOT an
+    // answer — but a missing node is not an early verdict either. While
+    // the response element is gone the driver takes no early exit at
+    // all: the remount is awaited inside the loop and the only refusals
+    // are the stall detector (STALL_MS → WEB_GEMINI_STALLED) and the
+    // SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
+    // page chrome proved unsafe — a stale hidden error banner anywhere
+    // in the document counted as a terminal state and killed healthy
+    // turns that were still thinking with the node unmounted. Mutation
+    // note: even a VISIBLE terminal banner of the current turn gets no
+    // early exit — document-wide chrome cannot be attributed to this
+    // turn reliably, and a false kill is worse than a slow cap. If a
+    // signal that is both visible and provably scoped to this turn ever
+    // exists, an early exit may be re-armed here.
     const streamStartTime = Date.now();
     let lastProgressTime = streamStartTime;
     let lastDomSignature = null;
@@ -1464,6 +1481,14 @@ async function sendPrompt({
         }
       );
 
+      if (status !== null) {
+        probeFailedAt = null;
+        lastTargetFound = Boolean(status.targetFound);
+      } else {
+        probeFailedAt = Date.now();
+        lastTargetFound = false;
+      }
+
       const stopButton = await safeQuery(
         page,
         'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
@@ -1480,7 +1505,7 @@ async function sendPrompt({
         const lostWithoutContent = !isGenerating && !(lastText && lastText.length);
         if ((isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS) {
           await stopGeneration(page);
-          const e = new Error(`generation stalled — no progress for ${Math.round(STALL_MS / 1000)}s`);
+          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
           e.code = 'WEB_GEMINI_STALLED';
           throw e;
         }
@@ -1557,11 +1582,24 @@ async function sendPrompt({
     }
 
     // Hit the cap mid-generation → the answer is truncated, not complete.
-    if (Date.now() - streamStartTime >= SESSION_CAP_MS && (await safeQuery(page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-    ))) {
-      await stopGeneration(page);
-      const e = new Error(`generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`);
+    // PLUG-381: the session cap is a failure whether or not a stop button
+    // survives — it only decides if the tab still needs a stop click. A
+    // web-search phase with no response element must not fall through as
+    // an answer.
+    if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+      const stillRunning = await safeQuery(page,
+        'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
+      );
+      if (stillRunning) await stopGeneration(page);
+      const probeNote = probeFailedAt !== null
+        ? ' (last status probe failed — page may be navigating or the context was destroyed)'
+        : '';
+      const reasonText = stillRunning
+        ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
+        : lastTargetFound
+        ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
+        : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
+      const e = new Error(reasonText + probeNote);
       e.code = 'WEB_GEMINI_STREAM_TIMEOUT';
       throw e;
     }
