@@ -247,6 +247,15 @@ export function checkedAnswer(context, response) {
   if (isFileEnvelope(source) || isFileEnvelope(page) || response?.files?.length || response?.hasGeneratedFile) {
     return { denied: "file output requires a write-enabled preset and a dedicated worktree; full grants read-only access" };
   }
+  // PLUG-381: текст ответа не из message-content (textSource 'raw') — это
+  // сырой chrome-текст страницы («Searching the web» и т.п. статусы),
+  // захваченный с исчезнувшего mid-generation узла, а не ответ модели.
+  // Файловый канал проверен выше; короткий служебный текст без файлов
+  // отбраковываем, чтобы ход не завершился ложным успехом.
+  if (response?.textSource === "raw" && page.trim().length <= 140 &&
+      !response?.files?.length && !response?.fileResponse) {
+    return { denied: "response element was lost mid-generation; captured page status text is not an answer" };
+  }
   if (!source.trim() || tools.parseToolCalls(source).length || tools.parseToolCalls(page).length ||
       /<tool\b/i.test(source) || /<tool\b/i.test(page)) return { repair: "empty or unfinished tool response" };
   if (context.settings.maskResponse(source) !== source || context.settings.maskResponse(page) !== page) {
