@@ -6435,7 +6435,7 @@ test("32. browser-groups: no flock on linux fails closed — no in-process degra
   holder.kill("SIGKILL");
 });
 
-test("33. PLUG-381: lost mid-generation model-response never passes — the unconditional cap refuses; stale hidden error + live thinking cannot kill the turn", async () => {
+test("35. PLUG-381: lost mid-generation model-response never passes — the unconditional cap refuses; stale hidden error + live thinking cannot kill the turn", async () => {
   const mkPage = (evaluate, waitAdvanceMs = 0, clock = null) => ({
     url: () => "https://gemini.google.com/app",
     goto: async () => {},
@@ -6590,7 +6590,8 @@ test("33. PLUG-381: lost mid-generation model-response never passes — the unco
   const mkQuery = () => mkEl("q", "user-query", { text: PROMPT });
 
   /* --- A. PLUG-377 replay: raw "Searching the web" → response node gone →
-          the session cap refuses with STREAM_TIMEOUT — the raw
+          the stall detector refuses with WEB_GEMINI_STALLED long before
+          the session cap — raw page chrome is not content and the raw
           status text must never surface as the answer --- */
   const realDateNow = Date.now;
   const clockA = { now: 1_000_000 };
@@ -6627,17 +6628,16 @@ test("33. PLUG-381: lost mid-generation model-response never passes — the unco
   const startA = clockA.now;
   try {
     await assert.rejects(
-      runWith(pageA, { WEB_GEMINI_SESSION_CAP_MS: "10000" }),
+      runWith(pageA, { WEB_GEMINI_STALL_MS: "5000", WEB_GEMINI_SESSION_CAP_MS: "60000" }),
       (err) => {
-        assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT", `expected WEB_GEMINI_STREAM_TIMEOUT, got ${err.code} ${err.message}`);
-        assert.match(err.message, /did not complete/, "cap refusal text must mark the turn incomplete");
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
         assert.match(err.message, /response element lost/, "last poll had no response node — taxonomy must say so");
         return true;
       }
     );
     assert.ok(
-      clockA.now - startA >= 10_000,
-      `lost target must run to the session cap, no early exit (took ${clockA.now - startA}ms fake)`
+      clockA.now - startA >= 5_000 && clockA.now - startA < 60_000,
+      `lost target with only raw chrome must stall, not run to the cap (took ${clockA.now - startA}ms fake)`
     );
   } finally {
     Date.now = realDateNow;
@@ -6957,9 +6957,65 @@ test("33. PLUG-381: lost mid-generation model-response never passes — the unco
   } finally {
     Date.now = realDateNow;
   }
+
+  /* --- H. Node absent + a page-level aria-busy OUTSIDE the turn target
+          (web-search indicator living in the conversation chrome): the
+          global busy signal cannot keep a lost turn alive — with no
+          captured mc content the refusal lands at the stall detector,
+          never as an answer and never at the wall-clock cap --- */
+  const clockH = { now: 8_000_000 };
+  Date.now = () => clockH.now;
+  let pollH = 0;
+  const docHFound = mkDoc([
+    mkEl("m", "main", {
+      children: [
+        mkEl("w", "chat-window", {
+          children: [mkQuery(), mkEl("r", "model-response", { text: "Searching the web" })],
+        }),
+        mkEl("b", "div", { attrs: { "aria-busy": "true" } }),
+      ],
+    }),
+  ]);
+  const docHLost = mkDoc([
+    mkEl("m", "main", {
+      children: [
+        mkEl("w", "chat-window", { children: [mkQuery()] }),
+        mkEl("b", "div", { attrs: { "aria-busy": "true" } }),
+      ],
+    }),
+  ]);
+  const probeH = realStatusProbe();
+  const pageH = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollH++;
+      return probeH(arg, poll < 3 ? docHFound : docHLost);
+    }
+    return null;
+  }, 1000, clockH);
+
+  const startH = clockH.now;
+  try {
+    await assert.rejects(
+      runWith(pageH, { WEB_GEMINI_STALL_MS: "5000", WEB_GEMINI_SESSION_CAP_MS: "60000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+        assert.match(err.message, /response element lost/, "lost node + global busy must still name the lost element");
+        return true;
+      }
+    );
+    assert.ok(
+      clockH.now - startH < 60_000,
+      `global busy with no target must not block until the cap (took ${clockH.now - startH}ms fake)`
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
 });
 
-test("34. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn and rotates to the next account on !convId && !streamedAny", async () => {
+test("36. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn and rotates to the next account on !convId && !streamedAny", async () => {
   const mkRpc = (serverProc) => {
     const lines = [];
     serverProc.stdout.on("data", (data) => {
@@ -7075,5 +7131,20 @@ test("34. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     } finally {
       serverProc.stdin.end();
     }
+  }
+
+  /* --- Verify-stage guard: a final answer whose text came from raw page
+          chrome (textSource 'raw', no message-content, no files) is
+          rejected — defense in depth under the driver-side refusal --- */
+  {
+    const { checkedAnswer } = await import("../src/inner-context.mjs");
+    const context = { settings: { maskResponse: (value) => value }, verdict: null };
+    const chrome = checkedAnswer(context, { text: "Searching the web", textSource: "raw" });
+    assert.ok(chrome.denied, `raw chrome text must be denied at verify, got ${JSON.stringify(chrome)}`);
+    assert.match(chrome.denied, /lost mid-generation/i);
+    const real = checkedAnswer(context, { text: "A complete grounded answer.", textSource: "mc" });
+    assert.equal(real.text, "A complete grounded answer.", "mc-sourced answer must pass verify");
+    const noSrc = checkedAnswer(context, { text: "A complete grounded answer." });
+    assert.equal(noSrc.text, "A complete grounded answer.", "drivers without textSource keep the old verify path");
   }
 });

@@ -1198,6 +1198,7 @@ async function sendPrompt({
     await throwIfCancelled();
 
     let lastText = '';
+    let lastSrc = null;
     let rawText = null;
     let fileResponse;
     let downloadedPath = null;
@@ -1228,6 +1229,7 @@ async function sendPrompt({
       onSubmitted?.();
       const turnRes = await driverHooks.runTurn(page);
       lastText = turnRes.text || '';
+      lastSrc = turnRes.textSource ?? null;
       rawText = turnRes.rawText ?? null;
       returnedConvId = turnRes.convId || convId;
       downloadedPath = turnRes.downloaded || null;
@@ -1408,7 +1410,7 @@ async function sendPrompt({
     onSubmitted?.();
 
     lastText = '';
-    let lastSrc = null;
+    lastSrc = null;
     let probeFailedAt = null;
     let lastTargetFound = false;
     let stableStartTime = null;
@@ -1500,9 +1502,12 @@ async function sendPrompt({
 
       if (!status || !status.targetFound) {
         stableStartTime = null;
-        // Цель потеряна и захваченного текста нет — ждать до потолка сессии
-        // бессмысленно: fail fast, как при застрявшей генерации.
-        const lostWithoutContent = !isGenerating && !(lastText && lastText.length);
+        // Цель потеряна и захваченного mc-контента нет — ждать до потолка
+        // сессии бессмысленно: fail fast, как при застрявшей генерации.
+        // Содержимым считается только текст message-content: сырой
+        // chrome-текст страницы («Searching the web» и т.п.) ответом не
+        // является (PLUG-381).
+        const lostWithoutContent = !isGenerating && !(lastSrc === 'mc' && lastText && lastText.length);
         if ((isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS) {
           await stopGeneration(page);
           const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
@@ -1622,6 +1627,7 @@ async function sendPrompt({
           onChunk(finalText.slice(lastText.length));
         }
         lastText = finalText;
+        lastSrc = 'mc';
       }
     } catch {}
 
@@ -1696,6 +1702,7 @@ async function sendPrompt({
     resObj = new String(lastText);
     resObj.text = lastText;
     if (typeof rawText === 'string') resObj.rawText = rawText;
+    resObj.textSource = lastSrc;
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.thinking = null;
     resObj.meta = {};
