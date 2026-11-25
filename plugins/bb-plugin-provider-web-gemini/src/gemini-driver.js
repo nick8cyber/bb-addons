@@ -1079,6 +1079,81 @@ function findTurnTarget(doc, idx, promptPrefix) {
   return target;
 }
 
+const STOP_BUTTON_SELECTOR = [
+  'button[aria-label*="Stop" i]',
+  'button[aria-label*="Остановить" i]',
+  'button[aria-label*="Прекратить" i]',
+  'button[data-test-id="stop-button"]',
+  'button[data-test-id*="stop" i]',
+  '.stop-button',
+].join(', ');
+
+const BUSY_INDICATOR_SELECTOR = [
+  '[aria-busy="true"]',
+  'mat-spinner',
+  'mat-progress-bar',
+  '[role="progressbar"]',
+  '.spinner',
+  '.loading-spinner',
+  '.mat-mdc-progress-spinner',
+  '.mat-mdc-progress-bar',
+  '[data-test-id*="spinner" i]',
+  '[data-test-id*="loader" i]',
+  '[data-test-id*="loading" i]',
+  '.shimmer',
+  '[class*="shimmer" i]',
+  'sparkle-animation',
+  '[class*="sparkle-anim" i]',
+  '.animated-sparkle',
+  '.loading-dots',
+  '[class*="loading-dot" i]',
+  'thinking-indicator',
+  '.thinking-indicator',
+  '[data-test-id*="thinking-indicator" i]',
+  '[class*="thinking-spinner" i]',
+  '[class*="thinking-process-spinner" i]',
+].join(', ');
+
+const ACTION_BUTTONS_SELECTOR = [
+  'response-feedback',
+  '.response-feedback',
+  '.actions-container',
+  '.luminous-actions-container',
+  'message-actions',
+  '[data-test-id="response-actions"]',
+  '[data-test-id="message-actions"]',
+  'button[aria-label*="Copy" i]',
+  'button[aria-label*="Копировать" i]',
+  'button[data-test-id="copy-button"]',
+  'button[data-test-id*="copy" i]',
+  'button[aria-label*="Good response" i]',
+  'button[aria-label*="Хороший ответ" i]',
+  'button[aria-label*="Thumbs up" i]',
+  'button[aria-label*="Нравится" i]',
+  'button[data-test-id*="thumb" i]',
+  'button[data-test-id*="like" i]',
+  'button[aria-label*="Bad response" i]',
+  'button[aria-label*="Плохой ответ" i]',
+  'button[aria-label*="Share" i]',
+  'button[aria-label*="Поделиться" i]',
+].join(', ');
+
+function candidateId(c) {
+  if (!c) return '';
+  if (c.kind === 'link' && c.href) return `link:${c.href}`;
+  return `${c.kind || 'click'}:${c.name || ''}:${c.href || ''}:${Boolean(c.canClick)}`;
+}
+
+function candidateSignature(c) {
+  if (!c) return '';
+  return `${c.kind}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`;
+}
+
+function candidatesSignature(cands) {
+  if (!Array.isArray(cands) || !cands.length) return '';
+  return cands.map(candidateSignature).sort().join('|');
+}
+
 function checkTurnStatus(doc, idx, promptPrefix) {
   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const isInsideThoughts = (el) => {
@@ -1670,6 +1745,7 @@ async function sendPrompt({
     let generatedFiles = [];
     let hasGeneratedFile = false;
     let skippedDownloads = [];
+    const downloadedCandidateIds = new Set();
 
     // PLUG-291: пользовательские файлы прикладываются веб-вложениями до
     // вставки текста/хода — в т.ч. на хуковом пути runTurn (тесты).
@@ -2077,12 +2153,16 @@ async function sendPrompt({
       // resulting in WEB_GEMINI_STALLED with 'response element lost'.
       const hasCapturedMcText = () =>
         Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0);
+      const hasCollectedFiles = () =>
+        Boolean(generatedFiles && generatedFiles.length > 0);
+      const hasCapturedContent = () =>
+        Boolean(hasCapturedMcText() || hasCollectedFiles());
 
       const answered = () =>
         Boolean(
           status && status.targetFound
             ? status.hasFinishedContent
-            : hasCapturedMcText()
+            : hasCapturedContent()
         );
       const highStalled = () => {
         if (hasStopButton) {
@@ -2104,14 +2184,14 @@ async function sendPrompt({
           if (highWindowStart === null) highWindowStart = Date.now();
           prevTargetHadFinishedContent = false;
         }
-        // Цель потеряна и захваченного mc-контента нет — ждать до потолка
+        // Цель потеряна и захваченного контента нет — ждать до потолка
         // сессии бессмысленно: fail fast, как при застрявшей генерации.
-        // Содержимым считается только текст message-content (PLUG-381):
-        // сырой chrome-текст страницы («Searching the web» и т.п.) ответом
-        // не является, его потеря stall не вооружает.
-        const lostWithoutContent = !isGenerating && !hasCapturedMcText();
+        // Содержимым считается текст message-content (PLUG-381) или уже
+        // успешно собранные файлы (PLUG-381 r35.2). Несобранные карточки
+        // контентом не считаются.
+        const lostWithoutContent = !isGenerating && !hasCapturedContent();
         // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
-        // нет mc-контента); thinking: "high" использует окно PLUG-411/PLUG-413.
+        // нет контента); thinking: "high" использует окно PLUG-411/PLUG-413.
         const stalled = isHighThinking
           ? highStalled()
           : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
@@ -2207,15 +2287,7 @@ async function sendPrompt({
             let probeIsBusy = false;
             try {
               const probeRes = await safeEval(page,
-                ({ idx, promptPrefix, fnSrc }) => {
-                  const stopBtnSelector = [
-                    'button[aria-label*="Stop" i]',
-                    'button[aria-label*="Остановить" i]',
-                    'button[aria-label*="Прекратить" i]',
-                    'button[data-test-id="stop-button"]',
-                    'button[data-test-id*="stop" i]',
-                    '.stop-button',
-                  ].join(', ');
+                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
                   const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
                   const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
 
@@ -2249,10 +2321,19 @@ async function sendPrompt({
                   const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
                   if (!fn) return { alive: false, hasStop, isBusy };
                   const target = fn(document, idx, promptPrefix);
+                  if (target) {
+                    if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                      isBusy = true;
+                    }
+                    const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                    if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                      isBusy = true;
+                    }
+                  }
                   const alive = Boolean(target && (target.tagName || '').toLowerCase() !== 'pending-response');
                   return { alive, hasStop, isBusy };
                 },
-                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), stopBtnSelector: STOP_BUTTON_SELECTOR, busySelector: BUSY_INDICATOR_SELECTOR }
               ).catch((err) => {
                 if (isContextDestroyed(err)) {
                   targetProbeErr = err;
@@ -2293,8 +2374,8 @@ async function sendPrompt({
             if (!targetAlive) {
               lastTargetFound = false;
               prevTargetHadFinishedContent = false;
-              // §2.3 п. 2: Captured mc-text before loss allows completion only if stop button is absent
-              if (hasCapturedMcText() && !probeHasStop && !probeIsBusy) {
+              // §2.3 п. 2: Captured content before loss allows completion only if thinking: high and stop/busy absent
+              if (isHighThinking && (hasCapturedMcText() || hasCollectedFiles()) && !probeHasStop && !probeIsBusy) {
                 completedSuccessfully = true;
                 break;
               }
@@ -2364,24 +2445,26 @@ async function sendPrompt({
                 promptPrefix,
                 throwIfCancelled,
                 detectOnly: requireFullDelivery,
+                alreadyDownloadedCount: generatedFiles.length,
+                downloadedCandidateIds,
               }).catch((err) => {
                 console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
-                return { files: [], skipped: [] };
+                return { files: [], skipped: [], candidates: [] };
               });
               collFiles = coll.files || [];
               collSkipped = coll.skipped || [];
               collHasFile = Boolean(coll.hasGeneratedFile);
               if (Array.isArray(coll.candidates)) {
-                scannedCandsSig = coll.candidates.map((c) => `${c.kind}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`).sort().join('|');
+                scannedCandsSig = candidatesSignature(coll.candidates);
               } else if (collHasFile) {
                 scannedCandsSig = `hasFile:${collFiles.length}`;
               }
 
-              // Accumulate successful downloads at turn level (§4.5 & blocker 2)
+              // Accumulate successful downloads at turn level (§4.5 & blocker 3)
               const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
               for (const f of collFiles) {
                 if (generatedFiles.length >= maxDownloadCount) break;
-                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || ex.name === f.name);
+                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || (ex.candidateId && f.candidateId && ex.candidateId === f.candidateId));
                 if (!already) {
                   generatedFiles.push(f);
                 }
@@ -2419,22 +2502,9 @@ async function sendPrompt({
             } catch {}
 
             // 5. Verify post-scan / final target survival inside the loop
-            // When relying on uncollected content / detected file / image, the target node
-            // must still be alive and must not be a pending-response indicator, must have finished
-            // content, and must not have an active stop button or busy indicator.
-            let postCheck = null;
-            let postProbeErr = null;
-            try {
-              postCheck = await safeEval(page,
-                ({ idx, promptPrefix, fnSrc, detectOnly }) => {
-                  const stopBtnSelector = [
-                    'button[aria-label*="Stop" i]',
-                    'button[aria-label*="Остановить" i]',
-                    'button[aria-label*="Прекратить" i]',
-                    'button[data-test-id="stop-button"]',
-                    'button[data-test-id*="stop" i]',
-                    '.stop-button',
-                  ].join(', ');
+            const runPostCheckProbe = async () => {
+              return safeEval(page,
+                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly }) => {
                   const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
                   const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
 
@@ -2482,6 +2552,15 @@ async function sendPrompt({
                     };
                   }
                   const target = fn(document, idx, promptPrefix);
+                  if (target) {
+                    if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                      isBusy = true;
+                    }
+                    const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                    if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                      isBusy = true;
+                    }
+                  }
                   if (!target || (target.tagName || '').toLowerCase() === 'pending-response') {
                     return {
                       alive: false,
@@ -2496,56 +2575,6 @@ async function sendPrompt({
                     };
                   }
 
-                  if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
-                    isBusy = true;
-                  }
-                  const busySelector = [
-                    '[aria-busy="true"]',
-                    'mat-spinner',
-                    'mat-progress-bar',
-                    '[role="progressbar"]',
-                    '.spinner',
-                    '.loading-spinner',
-                    '.mat-mdc-progress-spinner',
-                    '.mat-mdc-progress-bar',
-                    '[data-test-id*="spinner" i]',
-                    '[data-test-id*="loader" i]',
-                    '[data-test-id*="loading" i]',
-                    '.shimmer',
-                    '[class*="shimmer" i]',
-                    'sparkle-animation',
-                    '[class*="sparkle-anim" i]',
-                    '.animated-sparkle',
-                    '.loading-dots',
-                    '[class*="loading-dot" i]',
-                    'thinking-indicator',
-                    '.thinking-indicator',
-                    '[data-test-id*="thinking-indicator" i]',
-                    '[class*="thinking-spinner" i]',
-                    '[class*="thinking-process-spinner" i]',
-                  ].join(', ');
-                  const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
-                  if (innerBusyList.some((el) => !isInsideThoughts(el))) {
-                    isBusy = true;
-                  }
-
-                  const actionSelector = [
-                    'button[aria-label*="Copy" i]',
-                    'button[aria-label*="Копировать" i]',
-                    'button[data-test-id*="copy" i]',
-                    'response-feedback',
-                    '.response-feedback',
-                    'button[aria-label*="Good response" i]',
-                    'button[aria-label*="Хороший ответ" i]',
-                    'button[aria-label*="Thumbs up" i]',
-                    'button[aria-label*="Нравится" i]',
-                    'button[data-test-id*="thumb" i]',
-                    'button[data-test-id*="like" i]',
-                    'button[aria-label*="Bad response" i]',
-                    'button[aria-label*="Плохой ответ" i]',
-                    'button[aria-label*="Share" i]',
-                    'button[aria-label*="Поделиться" i]',
-                  ].join(', ');
                   const hasActionButtons = Boolean(target.querySelector && target.querySelector(actionSelector) !== null);
 
                   const mc = target.querySelector ? target.querySelector("message-content") : null;
@@ -2596,6 +2625,7 @@ async function sendPrompt({
                       fileCands.push({ kind: 'click', name: label.slice(0, 120), canClick: hasDl });
                     }
                   }
+
                   const hasFinishedContent = hasText || hasImg || hasFile;
                   const candsSig = fileCands.map((c) => `${c.kind}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`).sort().join('|');
 
@@ -2611,8 +2641,22 @@ async function sendPrompt({
                     mcText,
                   };
                 },
-                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), detectOnly: Boolean(requireFullDelivery) }
-              ).catch((err) => {
+                {
+                  idx: initialCount,
+                  promptPrefix,
+                  fnSrc: findTurnTarget.toString(),
+                  stopBtnSelector: STOP_BUTTON_SELECTOR,
+                  busySelector: BUSY_INDICATOR_SELECTOR,
+                  actionSelector: ACTION_BUTTONS_SELECTOR,
+                  detectOnly: Boolean(requireFullDelivery),
+                }
+              );
+            };
+
+            let postCheck = null;
+            let postProbeErr = null;
+            try {
+              postCheck = await runPostCheckProbe().catch((err) => {
                 postProbeErr = err;
                 return null;
               });
@@ -2638,31 +2682,19 @@ async function sendPrompt({
             const postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
             const targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
             const hasCapturedText = hasCapturedMcText();
-            const hasCollectedFiles = generatedFiles && generatedFiles.length > 0;
+            const hasCollectedFilesNow = hasCollectedFiles();
 
             if (!postTargetAlive || !targetHasContent) {
-              // Target disappeared, became pending, or finished content disappeared from DOM!
-              // Clear uncollected file flags (§2.3 п. 2–3 & §6 п. 24)
               hasGeneratedFile = false;
               collHasFile = false;
 
-              if (hasCollectedFiles && !postHasStop && !postIsBusy) {
-                // Confirmed downloaded files are delivered (§4.5 & blocker 4)
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy) {
                 lastTargetFound = postTargetAlive;
                 probeFailedAt = null;
                 completedSuccessfully = true;
                 break;
               }
 
-              if (hasCapturedText && !postHasStop && !postIsBusy) {
-                // §2.3 п. 2: Captured mc-text before loss allows completion
-                lastTargetFound = postTargetAlive;
-                probeFailedAt = null;
-                completedSuccessfully = true;
-                break;
-              }
-
-              // Finished content lost and nothing captured -> return to lost-target polling
               lastTargetFound = false;
               prevTargetHadFinishedContent = false;
               stableStartTime = null;
@@ -2691,9 +2723,11 @@ async function sendPrompt({
                 promptPrefix,
                 throwIfCancelled,
                 detectOnly: requireFullDelivery,
+                alreadyDownloadedCount: generatedFiles.length,
+                downloadedCandidateIds,
               }).catch((err) => {
                 console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
-                return { files: [], skipped: [] };
+                return { files: [], skipped: [], candidates: [] };
               });
               collFiles = rescan.files || [];
               collSkipped = rescan.skipped || [];
@@ -2703,7 +2737,7 @@ async function sendPrompt({
               const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
               for (const f of collFiles) {
                 if (generatedFiles.length >= maxDownloadCount) break;
-                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || ex.name === f.name);
+                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || (ex.candidateId && f.candidateId && ex.candidateId === f.candidateId));
                 if (!already) {
                   generatedFiles.push(f);
                 }
@@ -2713,6 +2747,160 @@ async function sendPrompt({
                 if (!already) {
                   skippedDownloads.push(s);
                 }
+              }
+
+              // Blocker 1: Re-probe page status after rescan/downloading
+              let recheck = null;
+              try {
+                recheck = await safeEval(page,
+                  ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector }) => {
+                    const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
+                    const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
+
+                    const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
+                    const isInsideThoughts = (el) => {
+                      if (!el) return false;
+                      if (el.closest) {
+                        try {
+                          if (el.closest('model-thoughts')) return true;
+                        } catch {}
+                      }
+                      for (let p = el; p; p = parentOf(p)) {
+                        if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
+                      }
+                      return false;
+                    };
+
+                    let isBusy = false;
+                    if (document.querySelectorAll) {
+                      const globalBusyList = Array.from(document.querySelectorAll(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      ));
+                      if (globalBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
+                    } else if (!isBusy && document.querySelector) {
+                      const el = document.querySelector(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      );
+                      if (el && !isInsideThoughts(el)) isBusy = true;
+                    }
+
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) {
+                      return {
+                        alive: false,
+                        hasStop,
+                        isBusy,
+                        hasFinishedContent: false,
+                        hasActionButtons: false,
+                        hasFile: false,
+                        fileCands: [],
+                        candsSig: '',
+                        mcText: null,
+                      };
+                    }
+                    const target = fn(document, idx, promptPrefix);
+                    if (target) {
+                      if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                        isBusy = true;
+                      }
+                      const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                      if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
+                    }
+                    if (!target || (target.tagName || '').toLowerCase() === 'pending-response') {
+                      return {
+                        alive: false,
+                        hasStop,
+                        isBusy,
+                        hasFinishedContent: false,
+                        hasActionButtons: false,
+                        hasFile: false,
+                        fileCands: [],
+                        candsSig: '',
+                        mcText: null,
+                      };
+                    }
+
+                    const hasActionButtons = Boolean(target.querySelector && target.querySelector(actionSelector) !== null);
+
+                    const mc = target.querySelector ? target.querySelector("message-content") : null;
+                    const mcText = mc ? (mc.innerText || '') : null;
+                    const hasText = mc ? ((mcText || '').trim().length > 0) : false;
+                    const hasImg = target.querySelector ? (target.querySelector(
+                      'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
+                    ) !== null) : false;
+
+                    const hasRecheckContent = hasText || hasImg;
+
+                    return {
+                      alive: true,
+                      hasStop,
+                      isBusy,
+                      hasFinishedContent: hasRecheckContent,
+                      hasActionButtons,
+                      hasFile: false,
+                      fileCands: [],
+                      candsSig: '',
+                      mcText,
+                    };
+                  },
+                  {
+                    idx: initialCount,
+                    promptPrefix,
+                    fnSrc: findTurnTarget.toString(),
+                    stopBtnSelector: STOP_BUTTON_SELECTOR,
+                    busySelector: BUSY_INDICATOR_SELECTOR,
+                    actionSelector: ACTION_BUTTONS_SELECTOR,
+                  }
+                ).catch((err) => {
+                  if (isContextDestroyed(err)) return null;
+                  throw err;
+                });
+              } catch (err) {
+                if (isContextDestroyed(err)) recheck = null;
+                else throw err;
+              }
+
+              if (recheck && typeof recheck === 'object') {
+                postCheck = recheck;
+                const reHasStop = Boolean(postCheck.hasStop);
+                const reIsBusy = Boolean(postCheck.isBusy);
+                if (reHasStop || reIsBusy) {
+                  stableStartTime = null;
+                  continue;
+                }
+                const reTargetAlive = Boolean(postCheck.alive);
+                const reTargetHasContent = Boolean(postCheck.hasFinishedContent || collHasFile);
+                if (!reTargetAlive || !reTargetHasContent) {
+                  hasGeneratedFile = false;
+                  collHasFile = false;
+                  if (isHighThinking && (hasCollectedFiles() || hasCapturedMcText()) && !reHasStop && !reIsBusy) {
+                    lastTargetFound = reTargetAlive;
+                    probeFailedAt = null;
+                    completedSuccessfully = true;
+                    break;
+                  }
+                  lastTargetFound = false;
+                  prevTargetHadFinishedContent = false;
+                  stableStartTime = null;
+                  lastProgressTime = Date.now();
+                  if (highWindowStart === null) highWindowStart = Date.now();
+                  continue;
+                }
+                if (postCheck.mcText !== null && postCheck.mcText !== undefined && postCheck.mcText.trim().length > 0) {
+                  if (applyFinalMcText(postCheck.mcText)) {
+                    hadProgress = true;
+                    lastProgressTime = Date.now();
+                    stableStartTime = null;
+                    continue;
+                  }
+                }
+              } else {
+                stableStartTime = null;
+                continue;
               }
             }
 
@@ -3918,12 +4106,24 @@ async function collectGeneratedFiles(page, opts = {}) {
   const dir = opts.dir;
   const files = [];
   const skipped = [];
-  if ((!dir && !opts.detectOnly) || !page) return { files, skipped };
-  const maxCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+  let cands = null;
+  const packResult = (extra = {}) => {
+    const res = { files, skipped, ...extra };
+    Object.defineProperty(res, 'candidates', {
+      value: cands || [],
+      enumerable: Boolean(opts.returnCandidates),
+      configurable: true,
+      writable: true,
+    });
+    return res;
+  };
+  if ((!dir && !opts.detectOnly) || !page) return packResult();
+  const totalMaxCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+  const maxCount = Math.max(0, totalMaxCount - (opts.alreadyDownloadedCount || 0));
+  const downloadedCandidateIds = opts.downloadedCandidateIds || new Set();
   const maxBytes = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_BYTES', 'ARGON_MAX_DOWNLOAD_BYTES'], 50 * 1024 * 1024);
   const nonce = `n${Date.now().toString(36)}`;
 
-  let cands = null;
   let scanMeta = {};
   try {
     const scan = await safeEval(
@@ -3978,7 +4178,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     cands = Array.isArray(scan) ? scan : (scan && scan.candidates) || null;
     scanMeta = (scan && !Array.isArray(scan) && scan.meta) || {};
   } catch {
-    return { files, skipped };
+    return packResult();
   }
 
   if (!Array.isArray(cands) || !cands.length) {
@@ -3992,14 +4192,14 @@ async function collectGeneratedFiles(page, opts = {}) {
         });
       }
     }
-    return { files, skipped };
+    return packResult();
   }
-  if (opts.detectOnly) return { files, skipped, hasGeneratedFile: true };
+  if (opts.detectOnly) return packResult({ hasGeneratedFile: true });
 
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
-    return { files, skipped };
+    return packResult();
   }
   const sessTag = sanitizeDownloadName(opts.sessionId || 'dl');
   const ts = Date.now();
@@ -4024,7 +4224,7 @@ async function collectGeneratedFiles(page, opts = {}) {
   const CLICK_WAIT_MS = typeof opts.clickWaitMs === 'number' ? opts.clickWaitMs : 10000;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  const saveBufferToFile = (nameHint, mime, body) => {
+  const saveBufferToFile = (nameHint, mime, body, candId) => {
     if (body.length > maxBytes) {
       skipNote(nameHint || 'file', `too large (${body.length} bytes > ${maxBytes})`);
       return;
@@ -4039,7 +4239,9 @@ async function collectGeneratedFiles(page, opts = {}) {
       name,
       mimeType: String(mime || '').split(';')[0].trim() || mimeFromName(name),
       sizeBytes: body.length,
+      candidateId: candId,
     });
+    if (candId) downloadedCandidateIds.add(candId);
   };
 
   const nameForFetched = (headers, url, fallback) =>
@@ -4188,6 +4390,7 @@ async function collectGeneratedFiles(page, opts = {}) {
   const tryDownloadByClick = async (c, fallbackName) => {
     const el = await safeQuery(page, `[data-argon-dl="${c.tag}"]`);
     const candName = fallbackName || c.name || 'download';
+    const candId = candidateId(c);
     if (!el) {
       skipNote(candName, 'element gone');
       return;
@@ -4609,7 +4812,8 @@ async function collectGeneratedFiles(page, opts = {}) {
             return;
           }
           fs.renameSync(`${dest}.part`, dest);
-          files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size });
+          files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size, candidateId: candId });
+          if (candId) downloadedCandidateIds.add(candId);
         }
       } else if (winner.kind === 'page') {
         const p = winner.page;
@@ -4646,7 +4850,8 @@ async function collectGeneratedFiles(page, opts = {}) {
               saveBufferToFile(
                 candNameOrFetched,
                 headers['content-type'],
-                body
+                body,
+                candId
               );
             }
           } else if (winner.url) {
@@ -4699,7 +4904,7 @@ async function collectGeneratedFiles(page, opts = {}) {
             skipNote(candName, `too large (${data.tooLarge} bytes > ${maxBytes})`);
           } else if (data && data.b64) {
             const body = Buffer.from(data.b64, 'base64');
-            saveBufferToFile(candName, data.mime || entry.type, body);
+            saveBufferToFile(candName, data.mime || entry.type, body, candId);
           } else {
             skipNote(candName, 'blob fetch failed');
           }
@@ -4718,6 +4923,10 @@ async function collectGeneratedFiles(page, opts = {}) {
   };
 
   for (const c of cands) {
+    const candId = candidateId(c);
+    if (downloadedCandidateIds.has(candId)) {
+      continue;
+    }
     if (files.length >= maxCount) {
       skipNote(c.name || c.href || 'file', `count limit (${maxCount})`);
       continue;
@@ -4726,7 +4935,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       try {
         await opts.throwIfCancelled();
       } catch {
-        return { files, skipped };
+        return packResult({ hasGeneratedFile: files.length > 0 });
       }
     }
     if (tries >= attemptBudget) {
@@ -4787,7 +4996,9 @@ async function collectGeneratedFiles(page, opts = {}) {
                   name,
                   mimeType: String(headers['content-type'] || '').split(';')[0].trim() || mimeFromName(name),
                   sizeBytes: body.length,
+                  candidateId: candId,
                 });
+                if (candId) downloadedCandidateIds.add(candId);
               }
             }
           }
@@ -4803,7 +5014,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       await tryDownloadByClick(c);
     }
   }
-  return { files, skipped };
+  return packResult({ hasGeneratedFile: files.length > 0 });
 }
 
 async function downloadGeneratedMedia(page, targetPath) {
