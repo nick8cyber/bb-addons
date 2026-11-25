@@ -1142,15 +1142,14 @@ function candidateId(c) {
   if (!c) return '';
   if (c.cardId) return `${c.kind || 'click'}:card:${c.cardId}`;
   if (c.kind === 'link' && c.href) return `link:${c.href}`;
-  if (c.nodeIndex !== undefined && c.nodeIndex !== null) {
-    return `${c.kind || 'click'}:node:${c.nodeIndex}:${c.name || ''}`;
-  }
-  return `${c.kind || 'click'}:${c.name || ''}:${c.href || ''}:${Boolean(c.canClick)}`;
+  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}`;
+  return `${c.kind || 'click'}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidateSignature(c) {
   if (!c) return '';
-  return `${c.kind}:${c.cardId || (c.nodeIndex !== undefined ? c.nodeIndex : '')}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`;
+  const idPart = c.cardId ? `card:${c.cardId}` : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+  return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidatesSignature(cands) {
@@ -2025,6 +2024,10 @@ async function sendPrompt({
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
     let completedSuccessfully = false;
+    let lastConfirmedStopButton = null;
+    const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+    const attemptBudget = Math.max(8, maxDownloadCount * 2);
+    const attemptsState = { tries: 0 };
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -2145,7 +2148,13 @@ async function sendPrompt({
         throw err;
       });
 
-      const hasStopButton = Boolean(status?.hasStopButton || stopButton);
+      const stopProbeSucceeded = status !== null || !stopQueryFailed;
+      if (stopProbeSucceeded) {
+        lastConfirmedStopButton = Boolean(status?.hasStopButton || stopButton);
+      }
+      const hasStopButton = stopProbeSucceeded
+        ? Boolean(lastConfirmedStopButton)
+        : Boolean(lastConfirmedStopButton);
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
@@ -2173,7 +2182,7 @@ async function sendPrompt({
             : hasCapturedContent()
         );
       const highStalled = () => {
-        if (hasStopButton) {
+        if (!stopProbeSucceeded || hasStopButton) {
           highWindowStart = null;
           return false;
         }
@@ -2197,7 +2206,7 @@ async function sendPrompt({
         // Содержимым считается текст message-content (PLUG-381) или уже
         // успешно собранные файлы (PLUG-381 r35.2). Несобранные карточки
         // контентом не считаются.
-        const lostWithoutContent = !isGenerating && !hasCapturedContent();
+        const lostWithoutContent = stopProbeSucceeded && !isGenerating && !hasCapturedContent();
         // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
         // нет контента); thinking: "high" использует окно PLUG-411/PLUG-413.
         const stalled = isHighThinking
@@ -2443,6 +2452,12 @@ async function sendPrompt({
               }
             } catch {}
 
+            // Check budget before collecting files (Blocker 5)
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
             // 3. Collect files if requested
             let collFiles = [];
             let collSkipped = [];
@@ -2458,6 +2473,9 @@ async function sendPrompt({
                 detectOnly: requireFullDelivery,
                 alreadyDownloadedCount: generatedFiles.length,
                 downloadedCandidateIds,
+                attemptBudget,
+                attemptsState,
+                deadline: streamStartTime + SESSION_CAP_MS,
               }).catch((err) => {
                 console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
                 return { files: [], skipped: [], candidates: [] };
@@ -2515,7 +2533,7 @@ async function sendPrompt({
             // 5. Verify post-scan / final target survival inside the loop
             const runPostCheckProbe = async () => {
               return safeEval(page,
-                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly }) => {
+                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly, fileScanSrc }) => {
                   const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
                   const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
 
@@ -2594,86 +2612,23 @@ async function sendPrompt({
                     'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
                   ) !== null) : false;
 
-                  let hasFile = false;
-                  const fileCands = [];
-                  if (target.querySelectorAll) {
-                    const okHost = (u) => {
-                      try {
-                        const base = (typeof location !== 'undefined' && location.href) ? location.href : 'http://localhost';
-                        const h = new URL(u, base).hostname.toLowerCase();
-                        return (
-                          h === 'google.com' ||
-                          h.endsWith('.google.com') ||
-                          h === 'googleusercontent.com' ||
-                          h.endsWith('.googleusercontent.com') ||
-                          h === 'googleapis.com' ||
-                          h.endsWith('.googleapis.com')
-                        );
-                      } catch { return false; }
-                    };
-                    const FILE_EXT_RE = /\.(pdf|pptx?|xlsx?|docx?|csv|tsv|md|txt|zip|json|png|jpe?g|gif|svg|webp|mp3|wav|mp4|html?|ics|epub)(?:$|[?#])/i;
-                    const seen = new Set();
-                    const seenNodes = new Set();
-                    let candSeq = 0;
-                    for (const a of target.querySelectorAll('a[href]')) {
-                      if (seenNodes.has(a)) continue;
-                      const href = (a.getAttribute ? a.getAttribute('href') : '') || (a.href || '');
-                      if (!href || seen.has(href) || !okHost(href)) continue;
-                      const hasDl = a.hasAttribute ? a.hasAttribute('download') : Boolean(a.getAttribute && a.getAttribute('download') !== null);
-                      if (detectOnly) {
-                        const isFileCard = Boolean(a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
-                        if (!hasDl && !isFileCard) continue;
-                      } else {
-                        const label = ((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '');
-                        const dlText = /download|скачать|export|экспорт/i.test(label);
-                        if (!hasDl && !dlText && !FILE_EXT_RE.test(href)) continue;
-                      }
-                      seen.add(href);
-                      seenNodes.add(a);
-                      hasFile = true;
-                      const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
-                      const cardId = card
-                        ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
-                        : null;
-                      const candName = (a.getAttribute && a.getAttribute('download')) || ((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '');
-                      fileCands.push({
-                        kind: 'link',
-                        href,
-                        name: candName.slice(0, 120),
-                        canClick: hasDl,
-                        cardId: cardId || null,
-                        nodeIndex: candSeq++,
-                      });
-                    }
-                    for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
-                      if (seenNodes.has(b)) continue;
-                      const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
-                      if (detectOnly) {
-                        const isFileCard = Boolean(b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
-                        if (!hasDl && !isFileCard) continue;
-                      } else {
-                        const label = ((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '');
-                        if (!hasDl && !/download|скачать|export|экспорт/i.test(label)) continue;
-                      }
-                      seenNodes.add(b);
-                      hasFile = true;
-                      const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
-                      const cardId = card
-                        ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
-                        : null;
-                      const label = ((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '');
-                      fileCands.push({
-                        kind: 'click',
-                        name: label.slice(0, 120),
-                        canClick: hasDl,
-                        cardId: cardId || null,
-                        nodeIndex: candSeq++,
-                      });
-                    }
+                  if (!window.__webGeminiFindGeneratedFileCandidates && !window.__argonFindGeneratedFileCandidates && fileScanSrc) {
+                    window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
                   }
+                  const scanFn = window.__webGeminiFindGeneratedFileCandidates || window.__argonFindGeneratedFileCandidates;
+                  let fileCands = [];
+                  if (scanFn && target) {
+                    fileCands = scanFn(target, { detectOnly, tagAttr: false });
+                  }
+                  const hasFile = Array.isArray(fileCands) && fileCands.length > 0;
+                  const candSig = (c) => {
+                    if (!c) return '';
+                    const idPart = c.cardId ? `card:${c.cardId}` : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+                    return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+                  };
+                  const candsSig = Array.isArray(fileCands) ? fileCands.map(candSig).sort().join('|') : '';
 
                   const hasFinishedContent = hasText || hasImg || hasFile;
-                  const candsSig = fileCands.map((c) => `${c.kind}:${c.cardId || (c.nodeIndex !== undefined ? c.nodeIndex : '')}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`).sort().join('|');
 
                   return {
                     alive: true,
@@ -2695,6 +2650,7 @@ async function sendPrompt({
                   busySelector: BUSY_INDICATOR_SELECTOR,
                   actionSelector: ACTION_BUTTONS_SELECTOR,
                   detectOnly: Boolean(requireFullDelivery),
+                  fileScanSrc: findGeneratedFileCandidates.toString(),
                 }
               );
             };
@@ -2763,10 +2719,11 @@ async function sendPrompt({
 
             // Check if actual file candidates changed since previous scan (blocker 2, 3)
             let postCandsSig = isObj ? postCheck.candsSig : scannedCandsSig;
+            let rescanIters = 0;
             while ((downloadsDir || requireFullDelivery) && isObj && postCheck.alive && !postHasStop && !postIsBusy && postCandsSig !== scannedCandsSig) {
               if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
+              if (++rescanIters > 5) break;
 
-              const currentSig = postCandsSig;
               const rescan = await collectGeneratedFiles(page, {
                 dir: downloadsDir,
                 sessionId: sessionId || returnedConvId || 'dl',
@@ -2776,6 +2733,9 @@ async function sendPrompt({
                 detectOnly: requireFullDelivery,
                 alreadyDownloadedCount: generatedFiles.length,
                 downloadedCandidateIds,
+                attemptBudget,
+                attemptsState,
+                deadline: streamStartTime + SESSION_CAP_MS,
               }).catch((err) => {
                 console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
                 return { files: [], skipped: [], candidates: [], hasGeneratedFile: false };
@@ -2783,7 +2743,7 @@ async function sendPrompt({
               collFiles = rescan.files || [];
               collSkipped = rescan.skipped || [];
               collHasFile = Boolean(rescan.hasGeneratedFile || postCheck.hasFile);
-              scannedCandsSig = currentSig;
+              scannedCandsSig = candidatesSignature(rescan.candidates || []);
 
               const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
               for (const f of collFiles) {
@@ -3883,62 +3843,83 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     const href = a.href || a.getAttribute('href') || '';
     if (!href || seen.has(href)) continue;
     if (!okHost(href)) continue;
-    const hasDl = a.hasAttribute('download');
+    const hasDl = a.hasAttribute ? a.hasAttribute('download') : Boolean(a.getAttribute && a.getAttribute('download') !== null);
     if (detectOnly) {
-      const isFileCard = Boolean(a.closest?.('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
+      const isFileCard = Boolean(a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
       if (!hasDl && !isFileCard) continue;
     } else {
-      const label = ((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || '')).trim();
+      const label = (((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '')).trim();
       const dlText = /download|скачать|export|экспорт/i.test(label);
       if (!hasDl && !dlText && !FILE_EXT_RE.test(href)) continue;
     }
     seen.add(href);
     seenNodes.add(a);
-    const tag = `${tagAttr}-${seq++}`;
-    if (a.setAttribute) a.setAttribute('data-argon-dl', tag);
-    const label = ((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || '')).trim();
+    const tag = tagAttr ? `${tagAttr}-${seq++}` : '';
+    if (tag && a.setAttribute) a.setAttribute('data-argon-dl', tag);
+    const label = (((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '')).trim();
     const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
     const cardId = card
       ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
       : null;
+    let nodeUid = null;
+    if (a.getAttribute && typeof a.getAttribute === 'function') nodeUid = a.getAttribute('data-argon-uid');
+    if (!nodeUid && card && card.getAttribute && typeof card.getAttribute === 'function') nodeUid = card.getAttribute('data-argon-uid');
+    if (!nodeUid) {
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
+      g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
+      nodeUid = `n${g.__argonNodeUidSeq}`;
+      if (a.setAttribute && typeof a.setAttribute === 'function') a.setAttribute('data-argon-uid', nodeUid);
+      if (card && card.setAttribute && typeof card.setAttribute === 'function') card.setAttribute('data-argon-uid', nodeUid);
+    }
+    const candName = (((a.getAttribute && a.getAttribute('download')) || label || '')).trim();
     out.push({
       kind: 'link',
       tag,
       href,
-      name: (a.getAttribute('download') || label || '').slice(0, 120),
+      name: candName.slice(0, 120),
       canClick: hasDl,
       cardId: cardId || null,
-      nodeIndex: seq - 1,
+      nodeUid,
     });
   }
   for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
     // Дедуп по DOM-узлу: кнопка внутри уже размеченного якоря — один файл.
     // Префикс tagAttr — чужие разметки прошлых сканов не считаем своими.
     if (seenNodes.has(b)) continue;
-    if (b.closest && b.closest(`[data-argon-dl^="${tagAttr}-"]`)) continue;
-    const hasDl = b.hasAttribute('download');
+    if (tagAttr && b.closest && b.closest(`[data-argon-dl^="${tagAttr}-"]`)) continue;
+    const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
     if (detectOnly) {
-      const isFileCard = Boolean(b.closest?.('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
+      const isFileCard = Boolean(b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
       if (!hasDl && !isFileCard) continue;
     } else {
-      const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
+      const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
       if (!/download|скачать|export|экспорт/i.test(label)) continue;
     }
     seenNodes.add(b);
-    const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
-    const tag = `${tagAttr}-${seq++}`;
-    if (b.setAttribute) b.setAttribute('data-argon-dl', tag);
+    const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
+    const tag = tagAttr ? `${tagAttr}-${seq++}` : '';
+    if (tag && b.setAttribute) b.setAttribute('data-argon-dl', tag);
     const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
     const cardId = card
       ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
       : null;
+    let nodeUid = null;
+    if (b.getAttribute && typeof b.getAttribute === 'function') nodeUid = b.getAttribute('data-argon-uid');
+    if (!nodeUid && card && card.getAttribute && typeof card.getAttribute === 'function') nodeUid = card.getAttribute('data-argon-uid');
+    if (!nodeUid) {
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
+      g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
+      nodeUid = `n${g.__argonNodeUidSeq}`;
+      if (b.setAttribute && typeof b.setAttribute === 'function') b.setAttribute('data-argon-uid', nodeUid);
+      if (card && card.setAttribute && typeof card.setAttribute === 'function') card.setAttribute('data-argon-uid', nodeUid);
+    }
     out.push({
       kind: 'click',
       tag,
       name: label.slice(0, 120),
       canClick: hasDl,
       cardId: cardId || null,
-      nodeIndex: seq - 1,
+      nodeUid,
     });
   }
   return out;
@@ -4210,13 +4191,18 @@ async function collectGeneratedFiles(page, opts = {}) {
 
   // Потолок попыток: длинный хвост неудачных кандидатов по ~15–25с
   // таймаутов не должен растягивать ход на минуты (ревью PLUG-291).
-  const attemptBudget = Math.max(8, maxCount * 2);
-  let tries = 0;
+  const attemptBudget = typeof opts.attemptBudget === 'number' ? opts.attemptBudget : Math.max(8, maxCount * 2);
+  const attemptsState = opts.attemptsState || { tries: 0 };
+  const deadline = typeof opts.deadline === 'number' ? opts.deadline : (Date.now() + 900000);
 
   const CLICK_WAIT_MS = typeof opts.clickWaitMs === 'number' ? opts.clickWaitMs : 10000;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const saveBufferToFile = (nameHint, mime, body, candId) => {
+    if (Date.now() >= deadline) {
+      skipNote(nameHint || 'file', 'session cap exceeded');
+      return;
+    }
     if (body.length > maxBytes) {
       skipNote(nameHint || 'file', `too large (${body.length} bytes > ${maxBytes})`);
       return;
@@ -4327,8 +4313,13 @@ async function collectGeneratedFiles(page, opts = {}) {
   // request-контекст браузера. Хост проверяется и до запроса, и после —
   // req.get идёт по редиректам, финальный URL может уйти с белого списка
   // или на Drive-гейт (ревью PLUG-376).
-  const fetchUrlToFile = async (url, fallbackName) => {
+  const fetchUrlToFile = async (url, fallbackName, candId) => {
     const name = fallbackName || nameFromUrl(url) || 'file';
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      skipNote(name, 'session cap exceeded');
+      return;
+    }
     const cls0 = classifyDlUrl(url);
     if (cls0 === 'drive') {
       skipNote(name, 'requires Google Drive integration');
@@ -4345,7 +4336,11 @@ async function collectGeneratedFiles(page, opts = {}) {
       return;
     }
     try {
-      const resp = await req.get(url, { timeout: 15000 });
+      const resp = await req.get(url, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
+      if (Date.now() >= deadline) {
+        skipNote(name, 'session cap exceeded');
+        return;
+      }
       if (!resp.ok()) {
         skipNote(name, `http ${resp.status()}`);
         return;
@@ -4367,21 +4362,30 @@ async function collectGeneratedFiles(page, opts = {}) {
         return;
       }
       const body = await resp.body();
+      if (Date.now() >= deadline) {
+        skipNote(name, 'session cap exceeded');
+        return;
+      }
       const ct = String(headers['content-type'] || '').toLowerCase();
       const fetchedName = nameForFetched(headers, finalUrl, fallbackName);
       if (isBinaryMimeOrExt(ct, fetchedName) && (isJsonEnvelope(body) || isTelemetryOrRpcName(fetchedName))) {
         skipNote(fallbackName || fetchedName, 'telemetry/rpc');
         return;
       }
-      saveBufferToFile(fetchedName, headers['content-type'], body);
+      saveBufferToFile(fetchedName, headers['content-type'], body, candId);
     } catch (e) {
       skipNote(name, String((e && e.message) || e));
     }
   };
 
   const tryDownloadByClick = async (c, fallbackName) => {
-    const el = await safeQuery(page, `[data-argon-dl="${c.tag}"]`);
+    const remainingMs = deadline - Date.now();
     const candName = fallbackName || c.name || 'download';
+    if (remainingMs <= 0) {
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    const el = await safeQuery(page, `[data-argon-dl="${c.tag}"]`);
     const candId = candidateId(c);
     if (!el) {
       skipNote(candName, 'element gone');
@@ -4544,13 +4548,13 @@ async function collectGeneratedFiles(page, opts = {}) {
 
     // Дедлайн гонки — после успешного клика: бюджет на скролл и ретраи
     // клика из него не вычитается (ревью PLUG-376).
-    const deadline = Date.now() + CLICK_WAIT_MS;
+    const clickDeadline = Math.min(deadline, Date.now() + CLICK_WAIT_MS);
 
     // Новая вкладка: window.open стартует с about:blank, waitForLoadState
     // резолвится до навигации — ждём реальный http(s) URL, параллельно
     // гоним download-ивент вкладки; пустой/чужой URL — не победа.
     const inspectNewPage = async (p) => {
-      const until = Math.min(deadline, Date.now() + 6000);
+      const until = Math.min(clickDeadline, Date.now() + 6000);
       const urlP = (async () => {
         while (!settled && Date.now() < until) {
           let u = '';
@@ -4615,7 +4619,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     if (dlListener) {
       waiters.push(
         (async () => {
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             if (dlEvents.length) return { kind: 'download', dl: dlEvents[0] };
             await sleep(60);
           }
@@ -4625,7 +4629,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     } else if (typeof page.waitForEvent === 'function') {
       waiters.push(
         page
-          .waitForEvent('download', { timeout: Math.max(1, deadline - Date.now()) })
+          .waitForEvent('download', { timeout: Math.max(1, clickDeadline - Date.now()) })
           .then((dl) => ({ kind: 'download', dl }))
           .catch(() => null)
       );
@@ -4636,7 +4640,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       waiters.push(
         (async () => {
           const seenPages = new Set();
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             while (pageEvents.length) {
               const p = pageEvents.shift();
               if (seenPages.has(p)) continue;
@@ -4654,7 +4658,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     if (respListener) {
       waiters.push(
         (async () => {
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             if (respEvents.length) return { kind: 'response', ...respEvents[0] };
             await sleep(60);
           }
@@ -4665,7 +4669,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     // 4) fetch→blob: опрос blob-URL, записанных хуком после клика.
     waiters.push(
       (async () => {
-        while (!settled && Date.now() < deadline) {
+        while (!settled && Date.now() < clickDeadline) {
           try {
             const list = await page.evaluate(
               ({ since }) =>
@@ -4923,6 +4927,10 @@ async function collectGeneratedFiles(page, opts = {}) {
       skipNote(c.name || c.href || 'file', `count limit (${maxCount})`);
       continue;
     }
+    if (Date.now() >= deadline) {
+      skipNote(c.name || c.href || 'file', 'session cap exceeded');
+      break;
+    }
     if (opts.throwIfCancelled) {
       try {
         await opts.throwIfCancelled();
@@ -4930,11 +4938,11 @@ async function collectGeneratedFiles(page, opts = {}) {
         return packResult({ hasGeneratedFile: files.length > 0 });
       }
     }
-    if (tries >= attemptBudget) {
+    if (attemptsState.tries >= attemptBudget) {
       skipNote(c.name || c.href || 'file', `attempt budget (${attemptBudget})`);
       continue;
     }
-    tries += 1;
+    attemptsState.tries += 1;
     if (c.kind === 'link') {
       const linkName = c.name || nameFromUrl(c.href) || 'file';
       const hrefCls = classifyDlUrl(c.href);
@@ -4946,10 +4954,19 @@ async function collectGeneratedFiles(page, opts = {}) {
         skipNote(linkName, `host not allowed (${dlHostNote(c.href)})`);
       } else {
         try {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) {
+            skipNote(linkName, 'session cap exceeded');
+            break;
+          }
           const ctx = page.context && page.context();
           const req = ctx && ctx.request;
           if (!req) throw new Error('no request context');
-          const resp = await req.get(c.href, { timeout: 15000 });
+          const resp = await req.get(c.href, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
+          if (Date.now() >= deadline) {
+            skipNote(linkName, 'session cap exceeded');
+            break;
+          }
           // req.get идёт по редиректам — финальный хост проверяем тоже.
           const finalUrl = (typeof resp.url === 'function' && resp.url()) || c.href;
           const fCls = classifyDlUrl(finalUrl);
@@ -4970,6 +4987,10 @@ async function collectGeneratedFiles(page, opts = {}) {
               skipNote(linkName, `too large (${cl} bytes > ${maxBytes})`);
             } else {
               const body = await resp.body();
+              if (Date.now() >= deadline) {
+                skipNote(linkName, 'session cap exceeded');
+                break;
+              }
               if (body.length > maxBytes) {
                 skipNote(linkName, `too large (${body.length} bytes > ${maxBytes})`);
               } else {
