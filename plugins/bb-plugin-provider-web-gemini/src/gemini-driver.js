@@ -2280,11 +2280,13 @@ async function sendPrompt({
       // stop button is visible the turn may not be stalled (author-driven); the
       // window starts at the first poll without a stop button and without an answer
       // and is not extended by spinner / isGenerating / domSig progress signals.
-      // PLUG-413 / PLUG-381 (r35.2): while the target is found, answer is hasFinishedContent (§4.2).
-      // For a lost target, captured content is ONLY message-content text (lastSrc === 'mc')
-      // in the driver's buffer. An uncollected file card or image is NOT captured content:
-      // files are collected post-turn on a living DOM node (§4.5), so a lost target without
-      // captured mc-text is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
+      // PLUG-413 / PLUG-381 (r35.3): while the target is found, answer is hasFinishedContent (§4.2).
+      // For a lost target, captured content is message-content text (lastSrc === 'mc') in the
+      // driver's buffer OR files already collected by collectGeneratedFiles (generatedFiles).
+      // Files are collected post-turn on a living DOM node (§4.5); the target may vanish on the
+      // final probe after collection or between rescans, and a saved file is then deliverable.
+      // An uncollected file card or image is NOT captured content: a lost target without
+      // captured content is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
       // resulting in WEB_GEMINI_STALLED with 'response element lost'.
       const hasCapturedMcText = () =>
         Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0);
@@ -2322,8 +2324,8 @@ async function sendPrompt({
         // Цель потеряна и захваченного контента нет — ждать до потолка
         // сессии бессмысленно: fail fast, как при застрявшей генерации.
         // Содержимым считается текст message-content (PLUG-381) или уже
-        // успешно собранные файлы (PLUG-381 r35.2). Несобранные карточки
-        // контентом не считаются.
+        // успешно собранные файлы (PLUG-381 r35.3, §2.3 п.2). Несобранные
+        // карточки контентом не считаются.
         const lostWithoutContent = stopProbeSucceeded && !isGenerating && !hasCapturedContent();
         // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
         // нет контента); thinking: "high" использует окно PLUG-411/PLUG-413.
