@@ -956,12 +956,12 @@ function checkTurnStatus(doc, idx, promptPrefix) {
     if (target.getAttribute('aria-busy') === 'true' || target.querySelector(busySelector) !== null) {
       isBusyOrThinking = true;
     }
-  }
-  if (!isBusyOrThinking) {
-    const globalBusy = doc.querySelector(
-      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-    );
-    if (globalBusy) isBusyOrThinking = true;
+    if (!isBusyOrThinking) {
+      const globalBusy = doc.querySelector(
+        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+      );
+      if (globalBusy) isBusyOrThinking = true;
+    }
   }
 
   let currentText = null;
@@ -1314,6 +1314,7 @@ async function sendPrompt({
     await throwIfCancelled();
 
     let lastText = '';
+    let lastSrc = null;
     let rawText = null;
     let fileResponse;
     let downloadedPath = null;
@@ -1344,6 +1345,7 @@ async function sendPrompt({
       onSubmitted?.();
       const turnRes = await driverHooks.runTurn(page);
       lastText = turnRes.text || '';
+      lastSrc = turnRes.textSource ?? null;
       rawText = turnRes.rawText ?? null;
       returnedConvId = turnRes.convId || convId;
       downloadedPath = turnRes.downloaded || null;
@@ -1524,7 +1526,9 @@ async function sendPrompt({
     onSubmitted?.();
 
     lastText = '';
-    let lastSrc = null;
+    lastSrc = null;
+    let probeFailedAt = null;
+    let lastTargetFound = false;
     let stableStartTime = null;
     const STABLE_DURATION_MS = Number(process.env.WEB_GEMINI_STABLE_DURATION_MS || process.env.ARGON_STABLE_DURATION_MS) || 500;
     const STABLE_FALLBACK_MS = Number(process.env.WEB_GEMINI_STABLE_NO_ACTIONS_MS || process.env.ARGON_STABLE_NO_ACTIONS_MS) || 5000;
@@ -1543,6 +1547,21 @@ async function sendPrompt({
       const baseStall = Number.isFinite(envStall) && envStall > 0 ? envStall : 120_000;
       STALL_MS = String(thinking || '').toLowerCase() === 'high' ? Math.max(baseStall, 600_000) : baseStall;
     }
+    // PLUG-381: a model-response that vanished mid-turn (Gemini drops the
+    // node during web-search) leaves raw status text that is NOT an
+    // answer — but a missing node is not an early verdict either. While
+    // the response element is gone the driver takes no early exit at
+    // all: the remount is awaited inside the loop and the only refusals
+    // are the stall detector (STALL_MS → WEB_GEMINI_STALLED) and the
+    // SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
+    // page chrome proved unsafe — a stale hidden error banner anywhere
+    // in the document counted as a terminal state and killed healthy
+    // turns that were still thinking with the node unmounted. Mutation
+    // note: even a VISIBLE terminal banner of the current turn gets no
+    // early exit — document-wide chrome cannot be attributed to this
+    // turn reliably, and a false kill is worse than a slow cap. If a
+    // signal that is both visible and provably scoped to this turn ever
+    // exists, an early exit may be re-armed here.
     const streamStartTime = Date.now();
     let lastProgressTime = streamStartTime;
     let lastDomSignature = null;
@@ -1555,11 +1574,6 @@ async function sendPrompt({
     // button is visible (the turn then waits for the stop press, the session cap or
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
-    // PLUG-413: whether the last poll that found the target reported finished
-    // content (text / image / generated file, §4.2). Used after the target is lost:
-    // the answer counts as captured only from real content, never from raw
-    // pending-response chrome ("Searching the web…", "Show thinking…").
-    let lastHadFinishedContent = false;
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -1606,6 +1620,13 @@ async function sendPrompt({
         }
       );
 
+      if (status !== null) {
+        probeFailedAt = null;
+        lastTargetFound = Boolean(status.targetFound);
+      } else {
+        probeFailedAt = Date.now();
+      }
+
       const stopButton = await safeQuery(
         page,
         'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
@@ -1615,20 +1636,21 @@ async function sendPrompt({
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
-      // PLUG-411 / PLUG-413: stall-window predicate for thinking: "high". While the
+      // PLUG-411 / PLUG-413 / PLUG-381 (r35.2): stall-window predicate for thinking: "high". While the
       // stop button is visible the turn may not be stalled (author-driven); the
       // window starts at the first poll without a stop button and without an answer
       // and is not extended by spinner / isGenerating / domSig progress signals.
-      // PLUG-413: "answer" = hasFinishedContent (§4.2) or text captured from
-      // message-content. Raw pending-response text (src 'raw': "Searching the
-      // web…", "Show thinking…") is not an answer and does not reset the window.
-      // With the target found the answer is hasFinishedContent only (§2.3 п.3):
-      // stale captured text must not count once message-content has emptied.
+      // PLUG-413 / PLUG-381 (r35.2): while the target is found, answer is hasFinishedContent (§4.2).
+      // For a lost target, captured content is ONLY message-content text (lastSrc === 'mc')
+      // in the driver's buffer. An uncollected file card or image is NOT captured content:
+      // files are collected post-turn on a living DOM node (§4.5), so a lost target without
+      // captured mc-text is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
+      // resulting in WEB_GEMINI_STALLED with 'response element lost'.
       const answered = () =>
         Boolean(
           status && status.targetFound
             ? status.hasFinishedContent
-            : lastHadFinishedContent || (lastSrc === 'mc' && lastText && lastText.length > 0)
+            : lastSrc === 'mc' && lastText && lastText.length > 0
         );
       const highStalled = () => {
         if (hasStopButton) {
@@ -1645,13 +1667,20 @@ async function sendPrompt({
 
       if (!status || !status.targetFound) {
         stableStartTime = null;
-        // Цель потеряна и захваченного текста нет — ждать до потолка сессии
-        // бессмысленно: fail fast, как при застрявшей генерации.
-        const lostWithoutContent = !isGenerating && !(lastText && lastText.length);
-        const stalled = isHighThinking ? highStalled() : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
+        // Цель потеряна и захваченного mc-контента нет — ждать до потолка
+        // сессии бессмысленно: fail fast, как при застрявшей генерации.
+        // Содержимым считается только текст message-content (PLUG-381):
+        // сырой chrome-текст страницы («Searching the web» и т.п.) ответом
+        // не является, его потеря stall не вооружает.
+        const lostWithoutContent = !isGenerating && !(lastSrc === 'mc' && lastText && lastText.length);
+        // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
+        // нет mc-контента); thinking: "high" использует окно PLUG-411/PLUG-413.
+        const stalled = isHighThinking
+          ? highStalled()
+          : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
         if (stalled) {
           await stopGeneration(page);
-          const e = new Error(`generation stalled — no progress for ${Math.round(STALL_MS / 1000)}s`);
+          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
           e.code = 'WEB_GEMINI_STALLED';
           throw e;
         }
@@ -1667,7 +1696,6 @@ async function sendPrompt({
         continue;
       }
 
-      lastHadFinishedContent = Boolean(status.hasFinishedContent);
       let hadProgress = false;
       const currentText = status.currentText;
       if (currentText !== null && currentText.text.length) {
@@ -1746,11 +1774,24 @@ async function sendPrompt({
     }
 
     // Hit the cap mid-generation → the answer is truncated, not complete.
-    if (Date.now() - streamStartTime >= SESSION_CAP_MS && (await safeQuery(page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-    ))) {
-      await stopGeneration(page);
-      const e = new Error(`generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`);
+    // PLUG-381: the session cap is a failure whether or not a stop button
+    // survives — it only decides if the tab still needs a stop click. A
+    // web-search phase with no response element must not fall through as
+    // an answer.
+    if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+      const stillRunning = await safeQuery(page,
+        'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
+      );
+      if (stillRunning) await stopGeneration(page);
+      const probeNote = probeFailedAt !== null
+        ? ' (last status probe failed — page may be navigating or the context was destroyed)'
+        : '';
+      const reasonText = stillRunning
+        ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
+        : lastTargetFound
+        ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
+        : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
+      const e = new Error(reasonText + probeNote);
       e.code = 'WEB_GEMINI_STREAM_TIMEOUT';
       throw e;
     }
@@ -1773,6 +1814,7 @@ async function sendPrompt({
           onChunk(finalText.slice(lastText.length));
         }
         lastText = finalText;
+        lastSrc = 'mc';
       }
     } catch {}
 
@@ -1847,6 +1889,7 @@ async function sendPrompt({
     resObj = new String(lastText);
     resObj.text = lastText;
     if (typeof rawText === 'string') resObj.rawText = rawText;
+    resObj.textSource = lastSrc;
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.thinking = null;
     resObj.meta = {};
