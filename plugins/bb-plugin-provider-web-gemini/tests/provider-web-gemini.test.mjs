@@ -78,6 +78,7 @@ const {
   unwrapUrl,
   isGoogleSearchUrl,
   dismissOverlays,
+  candidateId,
 } = driver;
 const { withUsageLock, KNOWN_CANDIDATE_RPCIDS } = usageLimitsModule;
 
@@ -135,6 +136,12 @@ function createMockElement({
         check(ch);
       }
       return results;
+    },
+    closest(sel) {
+      for (let p = this; p; p = p.parent) {
+        if (nodeMatchesSelector(p, sel)) return p;
+      }
+      return null;
     },
     children,
   };
@@ -10233,5 +10240,178 @@ test("40. PLUG-381 review fixes: disabled Stop before active Stop, container id 
 
     await stopGeneration(mockPage);
     assert.equal(clickedStop, "active", "stopGeneration must click the active stop button");
+  }
+});
+
+test("41. PLUG-381 review blocker: distinct URLs in file card are identified and downloaded", async () => {
+  const link1 = createMockElement({
+    id: "a-1",
+    tagName: "a",
+    innerText: "Download PDF",
+    attributes: {
+      href: "https://contribution.usercontent.google.com/report.pdf",
+      download: "report.pdf",
+    },
+  });
+  const link2 = createMockElement({
+    id: "a-2",
+    tagName: "a",
+    innerText: "Download appendix",
+    attributes: {
+      href: "https://contribution.usercontent.google.com/appendix.pdf",
+      download: "appendix.pdf",
+    },
+  });
+  const wrapper = createMockElement({
+    id: "generated-artifacts",
+    tagName: "div",
+    attributes: { "data-file-id": "same-card" },
+    children: [link1, link2],
+  });
+  link1.parent = wrapper;
+  link2.parent = wrapper;
+
+  const target = createMockElement({
+    id: "r0",
+    tagName: "model-response",
+    children: [wrapper],
+  });
+  wrapper.parent = target;
+
+  const scan = findGeneratedFileCandidates(target, { tagAttr: "dl-test" });
+  assert.equal(scan.length, 2, "Both links should be detected as candidates");
+  assert.equal(scan[0].cardId, "same-card");
+  assert.equal(scan[1].cardId, "same-card");
+
+  // candidateId must distinguish them by href first rather than shared cardId
+  assert.equal(candidateId(scan[0]), "link:https://contribution.usercontent.google.com/report.pdf");
+  assert.equal(candidateId(scan[1]), "link:https://contribution.usercontent.google.com/appendix.pdf");
+  assert.notEqual(candidateId(scan[0]), candidateId(scan[1]), "Candidates with different hrefs must have distinct candidateId");
+
+  // Test collectGeneratedFiles downloads both files
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-card-"));
+  try {
+    const mockPage = {
+      $: async () => null,
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: scan, meta: {} };
+        }
+        return null;
+      },
+      context: () => ({
+        request: {
+          get: async (url) => ({
+            ok: () => true,
+            url: () => url,
+            headers: () => ({ "content-type": "application/pdf" }),
+            body: async () => Buffer.from(`%PDF-1.4\ncontent-of-${url}\n%%EOF\n`),
+          }),
+        },
+      }),
+    };
+    const coll = await collectGeneratedFiles(mockPage, { dir: tmpDir, tagAttr: "dl-test" });
+    assert.equal(coll.files.length, 2, "Both distinct files from the same card must be downloaded");
+    assert.equal(coll.skipped.length, 0, "No file should be skipped");
+    const names = coll.files.map((f) => f.name).sort();
+    assert.ok(names.some((n) => n.includes("report.pdf")));
+    assert.ok(names.some((n) => n.includes("appendix.pdf")));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("42. PLUG-381 review blocker: post-cap evaluate hang with available Stop clicks Stop and throws STREAM_TIMEOUT swiftly", async () => {
+  const realDateNow = Date.now;
+  const clock = { now: 1_000_000 };
+  Date.now = () => clock.now;
+
+  let stopClicked = false;
+  let evalCallsAfterCap = 0;
+  const activeStop = {
+    disabled: false,
+    getAttribute: (a) => null,
+    click: async () => { stopClicked = true; },
+  };
+
+  const hangingTimers = [];
+  const mockPage = {
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    waitForSelector: async (sel) => ({
+      click: async () => {},
+      innerText: async () => "Neon high",
+      getAttribute: async () => null,
+    }),
+    waitForTimeout: async (ms) => {
+      clock.now += ms;
+    },
+    keyboard: {
+      press: async () => {},
+      insertText: async () => {},
+    },
+    $: async (sel) => (/stop/i.test(sel) ? activeStop : null),
+    $$: async (sel) => (/stop/i.test(sel) ? [activeStop] : []),
+    evaluate: async (fn, arg) => {
+      if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+      if (arg && arg.sel) return true;
+      if (arg && arg.fnSrc && !arg.checkSrc) return true;
+      if (arg && arg.checkSrc && arg.fnSrc) {
+        return {
+          targetFound: false,
+          hasStopButton: true,
+          isBusyOrThinking: true,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          hasActiveThinkingOrTool: false,
+          statusText: "Searching the web",
+          thoughtText: null,
+          childCount: 1,
+          targetTextLength: 17,
+          currentText: { src: "raw", text: "Searching the web" },
+        };
+      }
+      if (arg && (arg.candidates || arg.rpcid)) {
+        return { text: "", domTier: "pro" };
+      }
+      evalCallsAfterCap++;
+      return new Promise((resolve) => {
+        const t = setTimeout(resolve, 30000);
+        t.unref?.();
+        hangingTimers.push(t);
+      });
+    },
+  };
+
+  const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "2000";
+  _setDriverHooks({
+    ensureChrome: async () => {},
+    connectOverCDP: async () => ({ close: async () => {} }),
+    getGeminiPage: async () => mockPage,
+    dismissOverlays: async () => {},
+  });
+
+  try {
+    let threw = null;
+    const startT = realDateNow();
+    try {
+      await sendPrompt({ prompt: "Search web test", isNewChat: false, thinking: "high" });
+    } catch (err) {
+      threw = err;
+    }
+    const elapsed = realDateNow() - startT;
+    assert.ok(threw, "sendPrompt must reject on session cap");
+    assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+    assert.equal(stopClicked, true, "Active stop button must be clicked via DOM handle without relying on page.evaluate");
+    assert.equal(evalCallsAfterCap, 0, "No page.evaluate calls should be made after session cap is reached");
+    assert.ok(elapsed < 2000, `Post-cap cleanup must complete swiftly without hanging (took ${elapsed}ms)`);
+  } finally {
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+    for (const t of hangingTimers) clearTimeout(t);
+    if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+    else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
   }
 });

@@ -1080,32 +1080,56 @@ async function findActiveStopHandle(page, selector, retries = 3) {
   return null;
 }
 
-async function stopGeneration(page) {
+function withTimeout(promise, ms, fallbackValue = null) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallbackValue), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function stopGeneration(page, timeoutMs = 2000) {
   if (!page) return;
+  const deadline = Date.now() + timeoutMs;
   try {
-    const stopBtn = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR);
+    const stopBtn = await withTimeout(
+      findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
+      Math.max(200, deadline - Date.now()),
+      null
+    ).catch(() => null);
     if (stopBtn) {
-      await stopBtn.click({ timeout: 2000 }).catch(() => {});
+      await stopBtn.click({ timeout: Math.max(200, deadline - Date.now()) }).catch(() => {});
       return;
     }
 
-    await safeEval(
-      page,
-      ({ stopBtnSelector }) => {
-        const list = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
-        for (const el of list) {
-          if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
-            try {
-              if (typeof el.click === 'function') {
-                el.click();
-                return;
+    const remaining = deadline - Date.now();
+    if (remaining > 100) {
+      await withTimeout(
+        safeEval(
+          page,
+          ({ stopBtnSelector }) => {
+            const list = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+            for (const el of list) {
+              if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                try {
+                  if (typeof el.click === 'function') {
+                    el.click();
+                    return;
+                  }
+                } catch {}
               }
-            } catch {}
-          }
-        }
-      },
-      { stopBtnSelector: STOP_BUTTON_SELECTOR, fnSrc: findTurnTarget.toString() }
-    ).catch(() => {});
+            }
+          },
+          { stopBtnSelector: STOP_BUTTON_SELECTOR, fnSrc: findTurnTarget.toString() }
+        ),
+        remaining,
+        null
+      ).catch(() => {});
+    }
   } catch {}
 }
 
@@ -1199,8 +1223,8 @@ const ACTION_BUTTONS_SELECTOR = [
 
 function candidateId(c) {
   if (!c) return '';
-  if (c.cardId) return `${c.kind || 'click'}:card:${c.cardId}`;
   if (c.kind === 'link' && c.href) return `link:${c.href}`;
+  if (c.cardId) return `${c.kind || 'click'}:card:${c.cardId}`;
   if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}`;
   return `${c.kind || 'click'}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
@@ -2090,6 +2114,7 @@ async function sendPrompt({
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
     let completedSuccessfully = false;
+    let lastSuccessfulStatus = null;
     let lastConfirmedStopButton = null;
     const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
     const attemptBudget = Math.max(8, maxDownloadCount * 2);
@@ -2149,6 +2174,7 @@ async function sendPrompt({
       });
 
       if (status !== null) {
+        lastSuccessfulStatus = status;
         probeFailedAt = null;
         lastTargetFound = Boolean(status.targetFound);
         if (status.targetFound && status.hasFinishedContent) {
@@ -2976,41 +3002,32 @@ async function sendPrompt({
       let stopQueryFailed = false;
       try {
         let stopActive = false;
-        try {
-          const finalStatus = await safeEval(
-            page,
-            ({ checkSrc, idx, promptPrefix }) => {
-              const fn = (0, eval)('(' + checkSrc + ')');
-              return fn(document, idx, promptPrefix);
-            },
-            { checkSrc: checkTurnStatus.toString(), idx: initialCount, promptPrefix }
-          );
-          if (finalStatus && finalStatus.hasStopButton) {
-            stopActive = true;
-          }
-        } catch {}
-
-        if (!stopActive) {
-          const stopBtn = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0).catch((err) => {
-            stopQueryFailed = true;
-            return null;
-          });
-          if (stopBtn) stopActive = true;
-        }
-        stillRunning = stopActive || (stopQueryFailed && Boolean(lastConfirmedStopButton));
+        const stopBtn = await withTimeout(
+          findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
+          1500,
+          null
+        ).catch((err) => {
+          stopQueryFailed = true;
+          return null;
+        });
+        if (stopBtn) stopActive = true;
+        stillRunning = stopActive || (stopQueryFailed && Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton));
       } catch {
         stopQueryFailed = true;
+        stillRunning = Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton);
       }
       if (stopQueryFailed && probeFailedAt === null) {
         probeFailedAt = Date.now();
       }
-      if (stillRunning) await stopGeneration(page).catch(() => {});
+      if (stillRunning) {
+        await withTimeout(stopGeneration(page, 2000), 2000, null).catch(() => {});
+      }
       const probeNote = probeFailedAt !== null
         ? ' (last status probe failed — page may be navigating or the context was destroyed)'
         : '';
       const reasonText = stillRunning
         ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
-        : lastTargetFound
+        : (lastTargetFound || Boolean(lastSuccessfulStatus?.targetFound))
         ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
         : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
       const e = new Error(reasonText + probeNote);
@@ -3235,17 +3252,16 @@ async function sendPrompt({
     try {
       if (page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
         const timeoutMs = Number(process.env.WEB_GEMINI_USAGE_TIMEOUT_MS || process.env.ARGON_USAGE_TIMEOUT_MS || 10_000);
-        await Promise.race([
+        await withTimeout(
           usageLimits.captureUsageLimits(page, {
             accountId: accountId || (backend && backend.id) || profile,
             backend,
             stateDir,
             tier: tier || (backend && backend.tier),
           }),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('captureUsageLimits timeout')), timeoutMs)
-          ),
-        ]);
+          timeoutMs,
+          null
+        );
       }
     } catch (err) {
       if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
@@ -5362,5 +5378,6 @@ module.exports = {
   isGoogleSearchUrl,
   usageLimits,
   profileManager,
+  candidateId,
   _setDriverHooks
 };
