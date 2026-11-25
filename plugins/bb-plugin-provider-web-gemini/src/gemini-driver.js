@@ -1140,13 +1140,17 @@ const ACTION_BUTTONS_SELECTOR = [
 
 function candidateId(c) {
   if (!c) return '';
+  if (c.cardId) return `${c.kind || 'click'}:card:${c.cardId}`;
   if (c.kind === 'link' && c.href) return `link:${c.href}`;
+  if (c.nodeIndex !== undefined && c.nodeIndex !== null) {
+    return `${c.kind || 'click'}:node:${c.nodeIndex}:${c.name || ''}`;
+  }
   return `${c.kind || 'click'}:${c.name || ''}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidateSignature(c) {
   if (!c) return '';
-  return `${c.kind}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`;
+  return `${c.kind}:${c.cardId || (c.nodeIndex !== undefined ? c.nodeIndex : '')}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidatesSignature(cands) {
@@ -1241,14 +1245,14 @@ function checkTurnStatus(doc, idx, promptPrefix) {
       if (!isInsideThoughts(el)) isBusyOrThinking = true;
     }
   }
-  if (!isBusyOrThinking && doc.querySelectorAll) {
+  if (target && !isBusyOrThinking && doc.querySelectorAll) {
     const globalBusyList = Array.from(doc.querySelectorAll(
       '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
     ));
     if (globalBusyList.some((el) => !isInsideThoughts(el))) {
       isBusyOrThinking = true;
     }
-  } else if (!isBusyOrThinking && doc.querySelector) {
+  } else if (target && !isBusyOrThinking && doc.querySelector) {
     const el = doc.querySelector(
       '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
     );
@@ -2129,11 +2133,15 @@ async function sendPrompt({
         lastThoughtText = status.thoughtText;
       }
 
+      let stopQueryFailed = false;
       const stopButton = await safeQuery(
         page,
         'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
       ).catch((err) => {
-        if (isContextDestroyed(err)) return null;
+        if (isContextDestroyed(err)) {
+          stopQueryFailed = true;
+          return null;
+        }
         throw err;
       });
 
@@ -2207,9 +2215,12 @@ async function sendPrompt({
         // target loss during a DOM re-render) — keep polling, never truncate.
         // low/medium keep the previous behaviour (keep polling until the target
         // returns, a stall or the cap).
-        if (isHighThinking && !hasStopButton && answered()) {
-          completedSuccessfully = true;
-          break;
+        // Blocker 1: require successful probe confirming absence of Stop button / busy
+        if (isHighThinking && status !== null && !stopQueryFailed && !hasStopButton && !isBusyOrThinking && answered()) {
+          if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+            completedSuccessfully = true;
+            break;
+          }
         }
         continue;
       }
@@ -2522,27 +2533,12 @@ async function sendPrompt({
                     return false;
                   };
 
-                  let isBusy = false;
-                  if (document.querySelectorAll) {
-                    const globalBusyList = Array.from(document.querySelectorAll(
-                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                    ));
-                    if (globalBusyList.some((el) => !isInsideThoughts(el))) {
-                      isBusy = true;
-                    }
-                  } else if (!isBusy && document.querySelector) {
-                    const el = document.querySelector(
-                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                    );
-                    if (el && !isInsideThoughts(el)) isBusy = true;
-                  }
-
                   const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
                   if (!fn) {
                     return {
                       alive: false,
                       hasStop,
-                      isBusy,
+                      isBusy: false,
                       hasFinishedContent: false,
                       hasActionButtons: false,
                       hasFile: false,
@@ -2552,6 +2548,7 @@ async function sendPrompt({
                     };
                   }
                   const target = fn(document, idx, promptPrefix);
+                  let isBusy = false;
                   if (target) {
                     if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
                       isBusy = true;
@@ -2559,6 +2556,19 @@ async function sendPrompt({
                     const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
                     if (innerBusyList.some((el) => !isInsideThoughts(el))) {
                       isBusy = true;
+                    }
+                    if (!isBusy && document.querySelectorAll) {
+                      const globalBusyList = Array.from(document.querySelectorAll(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      ));
+                      if (globalBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
+                    } else if (!isBusy && document.querySelector) {
+                      const el = document.querySelector(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      );
+                      if (el && !isInsideThoughts(el)) isBusy = true;
                     }
                   }
                   if (!target || (target.tagName || '').toLowerCase() === 'pending-response') {
@@ -2591,13 +2601,24 @@ async function sendPrompt({
                       try {
                         const base = (typeof location !== 'undefined' && location.href) ? location.href : 'http://localhost';
                         const h = new URL(u, base).hostname.toLowerCase();
-                        return h === 'google.com' || h.endsWith('.google.com') || h === 'googleusercontent.com' || h.endsWith('.googleusercontent.com') || h === 'googleapis.com' || h.endsWith('.googleapis.com');
+                        return (
+                          h === 'google.com' ||
+                          h.endsWith('.google.com') ||
+                          h === 'googleusercontent.com' ||
+                          h.endsWith('.googleusercontent.com') ||
+                          h === 'googleapis.com' ||
+                          h.endsWith('.googleapis.com')
+                        );
                       } catch { return false; }
                     };
                     const FILE_EXT_RE = /\.(pdf|pptx?|xlsx?|docx?|csv|tsv|md|txt|zip|json|png|jpe?g|gif|svg|webp|mp3|wav|mp4|html?|ics|epub)(?:$|[?#])/i;
+                    const seen = new Set();
+                    const seenNodes = new Set();
+                    let candSeq = 0;
                     for (const a of target.querySelectorAll('a[href]')) {
+                      if (seenNodes.has(a)) continue;
                       const href = (a.getAttribute ? a.getAttribute('href') : '') || (a.href || '');
-                      if (!href || !okHost(href)) continue;
+                      if (!href || seen.has(href) || !okHost(href)) continue;
                       const hasDl = a.hasAttribute ? a.hasAttribute('download') : Boolean(a.getAttribute && a.getAttribute('download') !== null);
                       if (detectOnly) {
                         const isFileCard = Boolean(a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
@@ -2607,11 +2628,25 @@ async function sendPrompt({
                         const dlText = /download|скачать|export|экспорт/i.test(label);
                         if (!hasDl && !dlText && !FILE_EXT_RE.test(href)) continue;
                       }
+                      seen.add(href);
+                      seenNodes.add(a);
                       hasFile = true;
+                      const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+                      const cardId = card
+                        ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+                        : null;
                       const candName = (a.getAttribute && a.getAttribute('download')) || ((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '');
-                      fileCands.push({ kind: 'link', href, name: candName.slice(0, 120), canClick: hasDl });
+                      fileCands.push({
+                        kind: 'link',
+                        href,
+                        name: candName.slice(0, 120),
+                        canClick: hasDl,
+                        cardId: cardId || null,
+                        nodeIndex: candSeq++,
+                      });
                     }
                     for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
+                      if (seenNodes.has(b)) continue;
                       const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
                       if (detectOnly) {
                         const isFileCard = Boolean(b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
@@ -2620,14 +2655,25 @@ async function sendPrompt({
                         const label = ((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '');
                         if (!hasDl && !/download|скачать|export|экспорт/i.test(label)) continue;
                       }
+                      seenNodes.add(b);
                       hasFile = true;
+                      const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+                      const cardId = card
+                        ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+                        : null;
                       const label = ((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '');
-                      fileCands.push({ kind: 'click', name: label.slice(0, 120), canClick: hasDl });
+                      fileCands.push({
+                        kind: 'click',
+                        name: label.slice(0, 120),
+                        canClick: hasDl,
+                        cardId: cardId || null,
+                        nodeIndex: candSeq++,
+                      });
                     }
                   }
 
                   const hasFinishedContent = hasText || hasImg || hasFile;
-                  const candsSig = fileCands.map((c) => `${c.kind}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`).sort().join('|');
+                  const candsSig = fileCands.map((c) => `${c.kind}:${c.cardId || (c.nodeIndex !== undefined ? c.nodeIndex : '')}:${c.name}:${c.href || ''}:${Boolean(c.canClick)}`).sort().join('|');
 
                   return {
                     alive: true,
@@ -2670,29 +2716,31 @@ async function sendPrompt({
               continue;
             }
 
-            const isObj = typeof postCheck === 'object' && postCheck !== null;
-            const postHasStop = isObj ? Boolean(postCheck.hasStop) : effectiveStatus.hasStopButton;
-            const postIsBusy = isObj ? Boolean(postCheck.isBusy) : effectiveStatus.isBusyOrThinking;
+            let isObj = typeof postCheck === 'object' && postCheck !== null;
+            let postHasStop = isObj ? Boolean(postCheck.hasStop) : effectiveStatus.hasStopButton;
+            let postIsBusy = isObj ? Boolean(postCheck.isBusy) : effectiveStatus.isBusyOrThinking;
 
             if (postHasStop || postIsBusy) {
               stableStartTime = null;
               continue;
             }
 
-            const postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
-            const targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
-            const hasCapturedText = hasCapturedMcText();
-            const hasCollectedFilesNow = hasCollectedFiles();
+            let postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
+            let targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
+            let hasCapturedText = hasCapturedMcText();
+            let hasCollectedFilesNow = hasCollectedFiles();
 
             if (!postTargetAlive || !targetHasContent) {
               hasGeneratedFile = false;
               collHasFile = false;
 
-              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy) {
-                lastTargetFound = postTargetAlive;
-                probeFailedAt = null;
-                completedSuccessfully = true;
-                break;
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  lastTargetFound = postTargetAlive;
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
               }
 
               lastTargetFound = false;
@@ -2713,9 +2761,12 @@ async function sendPrompt({
               }
             }
 
-            // Check if actual file candidates changed since previous scan (blocker 3)
-            const postCandsSig = isObj ? postCheck.candsSig : scannedCandsSig;
-            if ((downloadsDir || requireFullDelivery) && isObj && postCandsSig !== scannedCandsSig) {
+            // Check if actual file candidates changed since previous scan (blocker 2, 3)
+            let postCandsSig = isObj ? postCheck.candsSig : scannedCandsSig;
+            while ((downloadsDir || requireFullDelivery) && isObj && postCheck.alive && !postHasStop && !postIsBusy && postCandsSig !== scannedCandsSig) {
+              if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
+
+              const currentSig = postCandsSig;
               const rescan = await collectGeneratedFiles(page, {
                 dir: downloadsDir,
                 sessionId: sessionId || returnedConvId || 'dl',
@@ -2727,12 +2778,12 @@ async function sendPrompt({
                 downloadedCandidateIds,
               }).catch((err) => {
                 console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
-                return { files: [], skipped: [], candidates: [] };
+                return { files: [], skipped: [], candidates: [], hasGeneratedFile: false };
               });
               collFiles = rescan.files || [];
               collSkipped = rescan.skipped || [];
               collHasFile = Boolean(rescan.hasGeneratedFile || postCheck.hasFile);
-              scannedCandsSig = postCandsSig;
+              scannedCandsSig = currentSig;
 
               const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
               for (const f of collFiles) {
@@ -2749,159 +2800,79 @@ async function sendPrompt({
                 }
               }
 
-              // Blocker 1: Re-probe page status after rescan/downloading
-              let recheck = null;
-              try {
-                recheck = await safeEval(page,
-                  ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector }) => {
-                    const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
-                    const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
+              if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
 
-                    const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
-                    const isInsideThoughts = (el) => {
-                      if (!el) return false;
-                      if (el.closest) {
-                        try {
-                          if (el.closest('model-thoughts')) return true;
-                        } catch {}
-                      }
-                      for (let p = el; p; p = parentOf(p)) {
-                        if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
-                      }
-                      return false;
-                    };
-
-                    let isBusy = false;
-                    if (document.querySelectorAll) {
-                      const globalBusyList = Array.from(document.querySelectorAll(
-                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                      ));
-                      if (globalBusyList.some((el) => !isInsideThoughts(el))) {
-                        isBusy = true;
-                      }
-                    } else if (!isBusy && document.querySelector) {
-                      const el = document.querySelector(
-                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                      );
-                      if (el && !isInsideThoughts(el)) isBusy = true;
-                    }
-
-                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-                    if (!fn) {
-                      return {
-                        alive: false,
-                        hasStop,
-                        isBusy,
-                        hasFinishedContent: false,
-                        hasActionButtons: false,
-                        hasFile: false,
-                        fileCands: [],
-                        candsSig: '',
-                        mcText: null,
-                      };
-                    }
-                    const target = fn(document, idx, promptPrefix);
-                    if (target) {
-                      if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
-                        isBusy = true;
-                      }
-                      const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
-                      if (innerBusyList.some((el) => !isInsideThoughts(el))) {
-                        isBusy = true;
-                      }
-                    }
-                    if (!target || (target.tagName || '').toLowerCase() === 'pending-response') {
-                      return {
-                        alive: false,
-                        hasStop,
-                        isBusy,
-                        hasFinishedContent: false,
-                        hasActionButtons: false,
-                        hasFile: false,
-                        fileCands: [],
-                        candsSig: '',
-                        mcText: null,
-                      };
-                    }
-
-                    const hasActionButtons = Boolean(target.querySelector && target.querySelector(actionSelector) !== null);
-
-                    const mc = target.querySelector ? target.querySelector("message-content") : null;
-                    const mcText = mc ? (mc.innerText || '') : null;
-                    const hasText = mc ? ((mcText || '').trim().length > 0) : false;
-                    const hasImg = target.querySelector ? (target.querySelector(
-                      'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
-                    ) !== null) : false;
-
-                    const hasRecheckContent = hasText || hasImg;
-
-                    return {
-                      alive: true,
-                      hasStop,
-                      isBusy,
-                      hasFinishedContent: hasRecheckContent,
-                      hasActionButtons,
-                      hasFile: false,
-                      fileCands: [],
-                      candsSig: '',
-                      mcText,
-                    };
-                  },
-                  {
-                    idx: initialCount,
-                    promptPrefix,
-                    fnSrc: findTurnTarget.toString(),
-                    stopBtnSelector: STOP_BUTTON_SELECTOR,
-                    busySelector: BUSY_INDICATOR_SELECTOR,
-                    actionSelector: ACTION_BUTTONS_SELECTOR,
-                  }
-                ).catch((err) => {
-                  if (isContextDestroyed(err)) return null;
-                  throw err;
-                });
-              } catch (err) {
-                if (isContextDestroyed(err)) recheck = null;
-                else throw err;
+              // Re-probe page status after rescan/downloading using the same scanner
+              postCheck = await runPostCheckProbe().catch((err) => {
+                postProbeErr = err;
+                return null;
+              });
+              if (postProbeErr !== null || !postCheck) {
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                break;
               }
-
-              if (recheck && typeof recheck === 'object') {
-                postCheck = recheck;
-                const reHasStop = Boolean(postCheck.hasStop);
-                const reIsBusy = Boolean(postCheck.isBusy);
-                if (reHasStop || reIsBusy) {
-                  stableStartTime = null;
-                  continue;
-                }
-                const reTargetAlive = Boolean(postCheck.alive);
-                const reTargetHasContent = Boolean(postCheck.hasFinishedContent || collHasFile);
-                if (!reTargetAlive || !reTargetHasContent) {
-                  hasGeneratedFile = false;
-                  collHasFile = false;
-                  if (isHighThinking && (hasCollectedFiles() || hasCapturedMcText()) && !reHasStop && !reIsBusy) {
-                    lastTargetFound = reTargetAlive;
-                    probeFailedAt = null;
-                    completedSuccessfully = true;
-                    break;
-                  }
-                  lastTargetFound = false;
-                  prevTargetHadFinishedContent = false;
-                  stableStartTime = null;
-                  lastProgressTime = Date.now();
-                  if (highWindowStart === null) highWindowStart = Date.now();
-                  continue;
+              isObj = typeof postCheck === 'object' && postCheck !== null;
+              if (isObj) {
+                postHasStop = Boolean(postCheck.hasStop);
+                postIsBusy = Boolean(postCheck.isBusy);
+                postTargetAlive = Boolean(postCheck.alive);
+                targetHasContent = Boolean(postCheck.hasFinishedContent);
+                postCandsSig = postCheck.candsSig;
+                if (postHasStop || postIsBusy || !postTargetAlive || !targetHasContent) {
+                  break;
                 }
                 if (postCheck.mcText !== null && postCheck.mcText !== undefined && postCheck.mcText.trim().length > 0) {
                   if (applyFinalMcText(postCheck.mcText)) {
                     hadProgress = true;
                     lastProgressTime = Date.now();
                     stableStartTime = null;
-                    continue;
+                    break;
                   }
                 }
-              } else {
-                stableStartTime = null;
-                continue;
               }
+            }
+
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            if (postProbeErr !== null) {
+              probeFailedAt = Date.now();
+              stableStartTime = null;
+              continue;
+            }
+
+            if (postHasStop || postIsBusy) {
+              stableStartTime = null;
+              continue;
+            }
+
+            postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
+            targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
+            hasCapturedText = hasCapturedMcText();
+            hasCollectedFilesNow = hasCollectedFiles();
+
+            if (!postTargetAlive || !targetHasContent) {
+              hasGeneratedFile = false;
+              collHasFile = false;
+
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  lastTargetFound = postTargetAlive;
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
+              }
+
+              lastTargetFound = false;
+              prevTargetHadFinishedContent = false;
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
             }
 
             // Verify stability with actual current action buttons (§4.2 & blocker 4)
@@ -2914,11 +2885,15 @@ async function sendPrompt({
             lastTargetFound = true;
             probeFailedAt = null;
             hasGeneratedFile = requireFullDelivery
-              ? Boolean(isObj ? postCheck.hasFile : collHasFile)
-              : Boolean(generatedFiles.length > 0 || (isObj ? postCheck.hasFile : collHasFile));
+              ? Boolean((isObj && postCheck.hasFile) || collHasFile)
+              : Boolean(generatedFiles.length > 0 || (isObj && postCheck.hasFile) || collHasFile);
 
             if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
               console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${postHasActionButtons}, stableMs=${Date.now() - stableStartTime}`);
+            }
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
             }
             completedSuccessfully = true;
             break;
@@ -2934,7 +2909,7 @@ async function sendPrompt({
     // survives — it only decides if the tab still needs a stop click. A
     // web-search phase with no response element must not fall through as
     // an answer.
-    if (!completedSuccessfully && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+    if (!completedSuccessfully || Date.now() - streamStartTime >= SESSION_CAP_MS) {
       let stillRunning = false;
       let stopQueryFailed = false;
       try {
@@ -3922,12 +3897,18 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     const tag = `${tagAttr}-${seq++}`;
     if (a.setAttribute) a.setAttribute('data-argon-dl', tag);
     const label = ((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || '')).trim();
+    const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+    const cardId = card
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+      : null;
     out.push({
       kind: 'link',
       tag,
       href,
       name: (a.getAttribute('download') || label || '').slice(0, 120),
       canClick: hasDl,
+      cardId: cardId || null,
+      nodeIndex: seq - 1,
     });
   }
   for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
@@ -3947,7 +3928,18 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
     const tag = `${tagAttr}-${seq++}`;
     if (b.setAttribute) b.setAttribute('data-argon-dl', tag);
-    out.push({ kind: 'click', tag, name: label.slice(0, 120) });
+    const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+    const cardId = card
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+      : null;
+    out.push({
+      kind: 'click',
+      tag,
+      name: label.slice(0, 120),
+      canClick: hasDl,
+      cardId: cardId || null,
+      nodeIndex: seq - 1,
+    });
   }
   return out;
 }
