@@ -51,6 +51,7 @@ const browserGroups = require("../src/browser-groups.cjs");
 const usageLimitsModule = require("../src/usage-limits.js");
 const {
   selectModelAndThinking,
+  stopGeneration,
   ModelUnavailable,
   RESET_REGEX_EXTENDED,
   waitForHistoryStabilization,
@@ -10140,5 +10141,97 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
     }
   } finally {
     restoreAll();
+  }
+});
+
+test("40. PLUG-381 review fixes: disabled Stop before active Stop, container id in candidateId, and stopGeneration active button click", async () => {
+  // 1. checkTurnStatus handles disabled stop button preceding active stop button
+  {
+    const disabledStop = createMockElement({
+      id: "stop-disabled",
+      tagName: "button",
+      attributes: { "aria-label": "Stop", disabled: "" },
+    });
+    disabledStop.disabled = true;
+
+    const activeStop = createMockElement({
+      id: "stop-active",
+      tagName: "button",
+      attributes: { class: "stop-button" },
+    });
+
+    const docWithBoth = {
+      querySelectorAll(sel) {
+        if (/stop/i.test(sel)) return [disabledStop, activeStop];
+        if (sel === "user-query") return [createMockElement({ id: "q0", tagName: "user-query", innerText: "hello" })];
+        return [];
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+
+    const st = checkTurnStatus(docWithBoth, 0, "hello");
+    assert.equal(st.hasStopButton, true, "Stop button must be detected as active when active button follows disabled one");
+  }
+
+  // 2. findGeneratedFileCandidates: wrapper container id does not override button candidate identity
+  {
+    const btn1 = createMockElement({
+      id: "btn-1",
+      tagName: "button",
+      attributes: { "aria-label": "Download report 1", download: "" },
+    });
+    const btn2 = createMockElement({
+      id: "btn-2",
+      tagName: "button",
+      attributes: { "aria-label": "Download report 2", download: "" },
+    });
+
+    const wrapper = createMockElement({
+      id: "generated-artifacts",
+      tagName: "div",
+      attributes: { "data-mime-type": "application/pdf" },
+      children: [btn1, btn2],
+    });
+    btn1.parent = wrapper;
+    btn2.parent = wrapper;
+
+    const target = createMockElement({
+      id: "r0",
+      tagName: "model-response",
+      children: [wrapper],
+    });
+    wrapper.parent = target;
+
+    const scan = findGeneratedFileCandidates(target, { tagAttr: "tag-seq" });
+    assert.equal(scan.length, 2, "Both buttons must be detected as candidates");
+    assert.equal(scan[0].cardId, null, "cardId must not inherit wrapper element id");
+    assert.equal(scan[1].cardId, null, "cardId must not inherit wrapper element id");
+    assert.notEqual(scan[0].nodeUid, scan[1].nodeUid, "Each candidate must have distinct nodeUid");
+  }
+
+  // 3. stopGeneration clicks active stop button when first button is disabled
+  {
+    let clickedStop = null;
+    const disabledBtn = {
+      disabled: true,
+      getAttribute: (a) => (a === "disabled" ? "" : null),
+      click: async () => { clickedStop = "disabled"; throw new Error("disabled"); },
+    };
+    const activeBtn = {
+      disabled: false,
+      getAttribute: (a) => null,
+      click: async () => { clickedStop = "active"; },
+    };
+
+    const mockPage = {
+      $$: async (sel) => [disabledBtn, activeBtn],
+      $: async (sel) => disabledBtn,
+      evaluate: async () => null,
+    };
+
+    await stopGeneration(mockPage);
+    assert.equal(clickedStop, "active", "stopGeneration must click the active stop button");
   }
 });

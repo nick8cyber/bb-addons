@@ -1037,16 +1037,75 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
   }
 }
 
+async function isElementHandleActive(handle) {
+  if (!handle) return false;
+  try {
+    if (typeof handle.isDisabled === 'function') {
+      const disabled = await handle.isDisabled().catch(() => false);
+      if (disabled) return false;
+    }
+    const [disabledAttr, ariaDisabled] = await Promise.all([
+      typeof handle.getAttribute === 'function'
+        ? Promise.resolve(handle.getAttribute('disabled')).catch(() => null)
+        : Promise.resolve(null),
+      typeof handle.getAttribute === 'function'
+        ? Promise.resolve(handle.getAttribute('aria-disabled')).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const isDisabled = Boolean(handle.disabled) || disabledAttr !== null;
+    const isAriaDisabled = ariaDisabled === 'true';
+    return !isDisabled && !isAriaDisabled;
+  } catch {
+    return false;
+  }
+}
+
+async function findActiveStopHandle(page, selector, retries = 3) {
+  if (!page) return null;
+  let handles = [];
+  try {
+    handles = await safeQueryAll(page, selector, retries);
+  } catch (err) {
+    if (!isContextDestroyed(err)) throw err;
+  }
+  if (Array.isArray(handles) && handles.length > 0) {
+    for (const h of handles) {
+      if (await isElementHandleActive(h)) return h;
+    }
+  }
+  const single = await safeQuery(page, selector, retries);
+  if (single && (await isElementHandleActive(single))) {
+    return single;
+  }
+  return null;
+}
+
 async function stopGeneration(page) {
   if (!page) return;
   try {
-    const stopBtn = await safeQuery(
-      page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i], .stop-button'
-    );
+    const stopBtn = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR);
     if (stopBtn) {
       await stopBtn.click({ timeout: 2000 }).catch(() => {});
+      return;
     }
+
+    await safeEval(
+      page,
+      ({ stopBtnSelector }) => {
+        const list = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+        for (const el of list) {
+          if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+            try {
+              if (typeof el.click === 'function') {
+                el.click();
+                return;
+              }
+            } catch {}
+          }
+        }
+      },
+      { stopBtnSelector: STOP_BUTTON_SELECTOR, fnSrc: findTurnTarget.toString() }
+    ).catch(() => {});
   } catch {}
 }
 
@@ -1199,11 +1258,18 @@ function checkTurnStatus(doc, idx, promptPrefix) {
     'button[data-test-id*="stop" i]',
     '.stop-button',
   ].join(', ');
-  const stopEl = doc.querySelector(stopBtnSelector);
-  const hasStopButton =
-    stopEl !== null &&
-    !stopEl.disabled &&
-    stopEl.getAttribute('aria-disabled') !== 'true';
+  let stopEls = doc.querySelectorAll ? doc.querySelectorAll(stopBtnSelector) : [];
+  if ((!stopEls || stopEls.length === 0) && doc.querySelector) {
+    const single = doc.querySelector(stopBtnSelector);
+    if (single) stopEls = [single];
+  }
+  let hasStopButton = false;
+  for (const el of stopEls) {
+    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+      hasStopButton = true;
+      break;
+    }
+  }
 
   const busySelector = [
     '[aria-busy="true"]',
@@ -2140,19 +2206,9 @@ async function sendPrompt({
       let stopButton = null;
       let stopButtonActive = false;
       try {
-        stopButton = await safeQuery(page, STOP_BUTTON_SELECTOR);
+        stopButton = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR);
         if (stopButton) {
-          const [disabledAttr, ariaDisabled] = await Promise.all([
-            typeof stopButton.getAttribute === 'function'
-              ? Promise.resolve(stopButton.getAttribute('disabled')).catch(() => null)
-              : Promise.resolve(null),
-            typeof stopButton.getAttribute === 'function'
-              ? Promise.resolve(stopButton.getAttribute('aria-disabled')).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          const isDisabled = Boolean(stopButton.disabled) || disabledAttr !== null;
-          const isAriaDisabled = ariaDisabled === 'true';
-          stopButtonActive = !isDisabled && !isAriaDisabled;
+          stopButtonActive = true;
         }
       } catch (err) {
         if (isContextDestroyed(err)) {
@@ -2320,8 +2376,14 @@ async function sendPrompt({
             try {
               const probeRes = await safeEval(page,
                 ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
-                  const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
-                  const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
+                  const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+                  let hasStop = false;
+                  for (const el of stopEls) {
+                    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                      hasStop = true;
+                      break;
+                    }
+                  }
 
                   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
                   const isInsideThoughts = (el) => {
@@ -2546,8 +2608,14 @@ async function sendPrompt({
             const runPostCheckProbe = async () => {
               return safeEval(page,
                 ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly, fileScanSrc }) => {
-                  const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
-                  const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
+                  const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+                  let hasStop = false;
+                  for (const el of stopEls) {
+                    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                      hasStop = true;
+                      break;
+                    }
+                  }
 
                   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
                   const isInsideThoughts = (el) => {
@@ -2907,24 +2975,27 @@ async function sendPrompt({
       let stillRunning = false;
       let stopQueryFailed = false;
       try {
-        const stopBtn = await safeQuery(
-          page,
-          STOP_BUTTON_SELECTOR
-        ).catch((err) => {
-          stopQueryFailed = true;
-          return null;
-        });
         let stopActive = false;
-        if (stopBtn) {
-          const [disabledAttr, ariaDisabled] = await Promise.all([
-            typeof stopBtn.getAttribute === 'function'
-              ? Promise.resolve(stopBtn.getAttribute('disabled')).catch(() => null)
-              : Promise.resolve(null),
-            typeof stopBtn.getAttribute === 'function'
-              ? Promise.resolve(stopBtn.getAttribute('aria-disabled')).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          stopActive = !Boolean(stopBtn.disabled) && disabledAttr === null && ariaDisabled !== 'true';
+        try {
+          const finalStatus = await safeEval(
+            page,
+            ({ checkSrc, idx, promptPrefix }) => {
+              const fn = (0, eval)('(' + checkSrc + ')');
+              return fn(document, idx, promptPrefix);
+            },
+            { checkSrc: checkTurnStatus.toString(), idx: initialCount, promptPrefix }
+          );
+          if (finalStatus && finalStatus.hasStopButton) {
+            stopActive = true;
+          }
+        } catch {}
+
+        if (!stopActive) {
+          const stopBtn = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0).catch((err) => {
+            stopQueryFailed = true;
+            return null;
+          });
+          if (stopBtn) stopActive = true;
         }
         stillRunning = stopActive || (stopQueryFailed && Boolean(lastConfirmedStopButton));
       } catch {
@@ -3905,12 +3976,12 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     const label = (((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '')).trim();
     const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
     const cardId = card
-      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || null) : null)
       : null;
     let nodeUid = null;
     if (a.getAttribute && typeof a.getAttribute === 'function') nodeUid = a.getAttribute('data-argon-uid');
     if (!nodeUid) {
-      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || (typeof globalThis !== 'undefined' && globalThis) || {};
       g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
       nodeUid = `n${g.__argonNodeUidSeq}`;
       if (a.setAttribute && typeof a.setAttribute === 'function') a.setAttribute('data-argon-uid', nodeUid);
@@ -3945,12 +4016,12 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     if (tag && b.setAttribute) b.setAttribute('data-argon-dl', tag);
     const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
     const cardId = card
-      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || card.id || null) : null)
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || null) : null)
       : null;
     let nodeUid = null;
     if (b.getAttribute && typeof b.getAttribute === 'function') nodeUid = b.getAttribute('data-argon-uid');
     if (!nodeUid) {
-      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || (typeof globalThis !== 'undefined' && globalThis) || {};
       g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
       nodeUid = `n${g.__argonNodeUidSeq}`;
       if (b.setAttribute && typeof b.setAttribute === 'function') b.setAttribute('data-argon-uid', nodeUid);
@@ -4800,7 +4871,7 @@ async function collectGeneratedFiles(page, opts = {}) {
             if (base64) {
               const body = Buffer.from(base64, 'base64');
               if (isValidResponseContent(body, 'image/png', candName)) {
-                saveBufferToFile(candName, 'image/png', body);
+                saveBufferToFile(candName, 'image/png', body, candId);
                 canvasSaved = true;
               }
             }
@@ -4810,7 +4881,7 @@ async function collectGeneratedFiles(page, opts = {}) {
               if (base64) {
                 const body = Buffer.from(base64, 'base64');
                 if (isValidResponseContent(body, 'image/png', candName)) {
-                  saveBufferToFile(candName, 'image/png', body);
+                  saveBufferToFile(candName, 'image/png', body, candId);
                   canvasSaved = true;
                 }
               }
