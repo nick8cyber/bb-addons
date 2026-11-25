@@ -8036,3 +8036,287 @@ test("37. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     assert.equal(noSrc.text, "A complete grounded answer.", "drivers without textSource keep the old verify path");
   }
 });
+
+test("38. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lost before collection stalls via stallMs with 'response element lost', not passed", async () => {
+  const PROMPT = "Generate download file report";
+  const PREFIX = PROMPT.replace(/\s+/g, " ").trim().slice(0, 40);
+  const ENV_KEYS = [
+    "WEB_GEMINI_STALL_MS",
+    "ARGON_STALL_MS",
+    "WEB_GEMINI_SESSION_CAP_MS",
+    "ARGON_SESSION_CAP_MS",
+  ];
+  const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  const realDateNow = Date.now;
+  const restoreAll = () => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+  };
+
+  const stopBtnEl = () =>
+    createMockElement({
+      id: "stop-0",
+      tagName: "button",
+      attributes: { "aria-label": "Stop generating", "data-test-id": "stop-button" },
+    });
+  const uq = (following) =>
+    createMockElement({ id: "q0", tagName: "user-query", innerText: PROMPT, following });
+  const docOf = (children) => {
+    const root = createMockElement({ id: "doc-root", tagName: "body", children });
+    return {
+      querySelectorAll(sel) {
+        const res = root.querySelectorAll(sel);
+        if (nodeMatchesSelector(root, sel)) res.unshift(root);
+        return res;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+  };
+
+  const fileDoc = ({ stop = true, rawText = "Searching the web" } = {}) =>
+    docOf([
+      uq(["r0"]),
+      createMockElement({
+        id: "r0",
+        tagName: "model-response",
+        preceding: ["q0"],
+        innerText: rawText,
+        children: [
+          createMockElement({
+            id: "fl0",
+            tagName: "a",
+            innerText: "report.pdf",
+            attributes: { href: "https://contribution.usercontent.google.com/file?id=abc", download: "" },
+          }),
+          createMockElement({ id: "fb0", tagName: "response-feedback" }),
+        ],
+      }),
+      ...(stop ? [stopBtnEl()] : []),
+    ]);
+
+  const noTargetDoc = ({ stop = false } = {}) => docOf([uq([]), ...(stop ? [stopBtnEl()] : [])]);
+
+  const harness = ({ advanceMs = 200 } = {}) => {
+    const state = {
+      doc: fileDoc({ stop: true }),
+      stopVisible: true,
+      stopClicked: false,
+      now: 1_000_000,
+      poll: 0,
+      firstStatusAt: null,
+      onPoll: null,
+    };
+    Date.now = () => state.now;
+    const page = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async () => {
+        state.now += advanceMs;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async (sel) => {
+        if (sel && /stop/i.test(sel) && state.stopVisible) {
+          return {
+            click: async () => {
+              state.stopClicked = true;
+            },
+            isDisabled: async () => false,
+          };
+        }
+        return null;
+      },
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        const src = typeof fn === "function" ? fn.toString() : "";
+        if (src.includes("maxLength")) return null;
+        if (src.includes("Before you continue")) return "none";
+        if (arg && arg.sel) return true;
+        if (arg && arg.checkSrc) {
+          state.firstStatusAt ??= state.now;
+          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+          const p = state.poll++;
+          state.onPoll?.(p, status);
+          return status;
+        }
+        if (arg && arg.candSrc) {
+          state.fileScans = (state.fileScans || 0) + 1;
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (!target) return { candidates: [], meta: {} };
+          return {
+            candidates: findGeneratedFileCandidates(target, {
+              detectOnly: arg.detectOnly,
+              tagAttr: arg.tagAttr,
+            }),
+            meta: {},
+          };
+        }
+        if (arg && arg.fnSrc) {
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (src.includes("querySelector('message-content')")) {
+            const mc = target && target.querySelector("message-content");
+            return mc ? mc.innerText : null;
+          }
+          return target !== null || state.stopVisible;
+        }
+        return null;
+      },
+    };
+    const drive = (args) => {
+      _setDriverHooks({
+        ensureChrome: async () => {},
+        connectOverCDP: async () => ({ close: async () => {} }),
+        getGeminiPage: async () => page,
+      });
+      return sendPrompt(args);
+    };
+    return { state, drive };
+  };
+
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "20000";
+
+  try {
+    // 1. (е3) Основной сценарий: карточка файла видна при Stop → узел и Stop
+    // исчезают до сбора файла → stalled на первом опросе после stallMs от потери цели
+    // с пометкой 'response element lost', не passed.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      let lostAt = null;
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          // Узел и Stop исчезают
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+          lostAt = h.state.now;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+          assert.match(err.message, /response element lost/, "error message must note 'response element lost'");
+          return true;
+        }
+      );
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1400,
+        `stall must occur on first poll after stallMs from loss of target, got ${delta}ms`
+      );
+    }
+
+    // 2. (е3) Remount цели без Stop и без ответа до истечения stallMs:
+    // окно НЕ сбрасывается — отсчёт продолжается от исходной потери цели,
+    // stall наступает ровно по stallMs от первой потери.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      let lostAt = null;
+      const emptyDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "",
+          children: [],
+        }),
+      ]);
+
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          // Узел и Stop исчезают
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+          lostAt = h.state.now;
+        }
+        if (p === 3) {
+          // Цель remount, но без Stop и без ответа (пустая)
+          h.state.doc = emptyDoc;
+          h.state.stopVisible = false;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          return true;
+        }
+      );
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1400,
+        `remount without stop or answer must not reset window; stalled at ${delta}ms from loss`
+      );
+    }
+
+    // 3. (е3) Remount цели С ответом (message-content) до истечения stallMs:
+    // окно сбрасывается, ход успешно продолжается и завершается.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      const answeredDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Final report answer",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Final report answer" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+        }
+        if (p === 3) {
+          // Цель remount с ответом
+          h.state.doc = answeredDoc;
+          h.state.stopVisible = false;
+        }
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+      });
+      assert.equal(String(res), "Final report answer", "turn must complete after remount with answer");
+    }
+  } finally {
+    restoreAll();
+  }
+});
+

@@ -1574,11 +1574,6 @@ async function sendPrompt({
     // button is visible (the turn then waits for the stop press, the session cap or
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
-    // PLUG-413: whether the last poll that found the target reported finished
-    // content (text / image / generated file, §4.2). Used after the target is lost:
-    // the answer counts as captured only from real content, never from raw
-    // pending-response chrome ("Searching the web…", "Show thinking…").
-    let lastHadFinishedContent = false;
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -1630,7 +1625,6 @@ async function sendPrompt({
         lastTargetFound = Boolean(status.targetFound);
       } else {
         probeFailedAt = Date.now();
-        lastTargetFound = false;
       }
 
       const stopButton = await safeQuery(
@@ -1642,20 +1636,21 @@ async function sendPrompt({
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
-      // PLUG-411 / PLUG-413: stall-window predicate for thinking: "high". While the
+      // PLUG-411 / PLUG-413 / PLUG-381 (r35.2): stall-window predicate for thinking: "high". While the
       // stop button is visible the turn may not be stalled (author-driven); the
       // window starts at the first poll without a stop button and without an answer
       // and is not extended by spinner / isGenerating / domSig progress signals.
-      // PLUG-413: "answer" = hasFinishedContent (§4.2) or text captured from
-      // message-content. Raw pending-response text (src 'raw': "Searching the
-      // web…", "Show thinking…") is not an answer and does not reset the window.
-      // With the target found the answer is hasFinishedContent only (§2.3 п.3):
-      // stale captured text must not count once message-content has emptied.
+      // PLUG-413 / PLUG-381 (r35.2): while the target is found, answer is hasFinishedContent (§4.2).
+      // For a lost target, captured content is ONLY message-content text (lastSrc === 'mc')
+      // in the driver's buffer. An uncollected file card or image is NOT captured content:
+      // files are collected post-turn on a living DOM node (§4.5), so a lost target without
+      // captured mc-text is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
+      // resulting in WEB_GEMINI_STALLED with 'response element lost'.
       const answered = () =>
         Boolean(
           status && status.targetFound
             ? status.hasFinishedContent
-            : lastHadFinishedContent || (lastSrc === 'mc' && lastText && lastText.length > 0)
+            : lastSrc === 'mc' && lastText && lastText.length > 0
         );
       const highStalled = () => {
         if (hasStopButton) {
@@ -1701,7 +1696,6 @@ async function sendPrompt({
         continue;
       }
 
-      lastHadFinishedContent = Boolean(status.hasFinishedContent);
       let hadProgress = false;
       const currentText = status.currentText;
       if (currentText !== null && currentText.text.length) {
