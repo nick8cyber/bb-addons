@@ -2137,24 +2137,36 @@ async function sendPrompt({
       }
 
       let stopQueryFailed = false;
-      const stopButton = await safeQuery(
-        page,
-        'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-      ).catch((err) => {
+      let stopButton = null;
+      let stopButtonActive = false;
+      try {
+        stopButton = await safeQuery(page, STOP_BUTTON_SELECTOR);
+        if (stopButton) {
+          const [disabledAttr, ariaDisabled] = await Promise.all([
+            typeof stopButton.getAttribute === 'function'
+              ? Promise.resolve(stopButton.getAttribute('disabled')).catch(() => null)
+              : Promise.resolve(null),
+            typeof stopButton.getAttribute === 'function'
+              ? Promise.resolve(stopButton.getAttribute('aria-disabled')).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const isDisabled = Boolean(stopButton.disabled) || disabledAttr !== null;
+          const isAriaDisabled = ariaDisabled === 'true';
+          stopButtonActive = !isDisabled && !isAriaDisabled;
+        }
+      } catch (err) {
         if (isContextDestroyed(err)) {
           stopQueryFailed = true;
-          return null;
+        } else {
+          throw err;
         }
-        throw err;
-      });
+      }
 
       const stopProbeSucceeded = status !== null || !stopQueryFailed;
       if (stopProbeSucceeded) {
-        lastConfirmedStopButton = Boolean(status?.hasStopButton || stopButton);
+        lastConfirmedStopButton = Boolean(status?.hasStopButton || (stopButton && stopButtonActive));
       }
-      const hasStopButton = stopProbeSucceeded
-        ? Boolean(lastConfirmedStopButton)
-        : Boolean(lastConfirmedStopButton);
+      const hasStopButton = Boolean(lastConfirmedStopButton);
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
@@ -2809,6 +2821,28 @@ async function sendPrompt({
               continue;
             }
 
+            if ((downloadsDir || requireFullDelivery) && isObj && postCandsSig !== scannedCandsSig) {
+              if (attemptsState.tries < attemptBudget) {
+                stableStartTime = null;
+                continue;
+              }
+              // If attempt budget is exhausted, explicitly record undelivered candidates in skippedDownloads
+              if (Array.isArray(postCheck.fileCands)) {
+                for (const cand of postCheck.fileCands) {
+                  const cId = candidateId(cand);
+                  const alreadyDl = generatedFiles.some((f) => (f.candidateId && f.candidateId === cId) || (f.path && f.name === cand.name));
+                  const candName = cand.name || cand.href || 'file';
+                  const alreadySkip = skippedDownloads.some((s) => s.name === candName);
+                  if (!alreadyDl && !alreadySkip) {
+                    skippedDownloads.push({
+                      name: candName,
+                      reason: `attempt budget (${attemptBudget})`,
+                    });
+                  }
+                }
+              }
+            }
+
             postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
             targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
             hasCapturedText = hasCapturedMcText();
@@ -2875,12 +2909,24 @@ async function sendPrompt({
       try {
         const stopBtn = await safeQuery(
           page,
-          'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
+          STOP_BUTTON_SELECTOR
         ).catch((err) => {
           stopQueryFailed = true;
           return null;
         });
-        stillRunning = Boolean(stopBtn);
+        let stopActive = false;
+        if (stopBtn) {
+          const [disabledAttr, ariaDisabled] = await Promise.all([
+            typeof stopBtn.getAttribute === 'function'
+              ? Promise.resolve(stopBtn.getAttribute('disabled')).catch(() => null)
+              : Promise.resolve(null),
+            typeof stopBtn.getAttribute === 'function'
+              ? Promise.resolve(stopBtn.getAttribute('aria-disabled')).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          stopActive = !Boolean(stopBtn.disabled) && disabledAttr === null && ariaDisabled !== 'true';
+        }
+        stillRunning = stopActive || (stopQueryFailed && Boolean(lastConfirmedStopButton));
       } catch {
         stopQueryFailed = true;
       }
@@ -3863,13 +3909,11 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
       : null;
     let nodeUid = null;
     if (a.getAttribute && typeof a.getAttribute === 'function') nodeUid = a.getAttribute('data-argon-uid');
-    if (!nodeUid && card && card.getAttribute && typeof card.getAttribute === 'function') nodeUid = card.getAttribute('data-argon-uid');
     if (!nodeUid) {
       const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
       g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
       nodeUid = `n${g.__argonNodeUidSeq}`;
       if (a.setAttribute && typeof a.setAttribute === 'function') a.setAttribute('data-argon-uid', nodeUid);
-      if (card && card.setAttribute && typeof card.setAttribute === 'function') card.setAttribute('data-argon-uid', nodeUid);
     }
     const candName = (((a.getAttribute && a.getAttribute('download')) || label || '')).trim();
     out.push({
@@ -3905,13 +3949,11 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
       : null;
     let nodeUid = null;
     if (b.getAttribute && typeof b.getAttribute === 'function') nodeUid = b.getAttribute('data-argon-uid');
-    if (!nodeUid && card && card.getAttribute && typeof card.getAttribute === 'function') nodeUid = card.getAttribute('data-argon-uid');
     if (!nodeUid) {
       const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || {};
       g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
       nodeUid = `n${g.__argonNodeUidSeq}`;
       if (b.setAttribute && typeof b.setAttribute === 'function') b.setAttribute('data-argon-uid', nodeUid);
-      if (card && card.setAttribute && typeof card.setAttribute === 'function') card.setAttribute('data-argon-uid', nodeUid);
     }
     out.push({
       kind: 'click',
@@ -4488,31 +4530,6 @@ async function collectGeneratedFiles(page, opts = {}) {
       }
     }
 
-    // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
-    // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
-    // elementHandle.click (E2E PLUG-372).
-    try {
-      await (el.scrollIntoViewIfNeeded && el.scrollIntoViewIfNeeded({ timeout: 3000 }));
-    } catch {}
-    let clicked = false;
-    let clickErr = null;
-    accept = true;
-    for (const attempt of [
-      () => el.click({ timeout: 5000 }),
-      () => el.click({ force: true, timeout: 3000 }),
-      () =>
-        typeof el.dispatchEvent === 'function'
-          ? el.dispatchEvent('click')
-          : Promise.reject(new Error('no dispatchEvent')),
-    ]) {
-      try {
-        await attempt();
-        clicked = true;
-        break;
-      } catch (e) {
-        clickErr = e;
-      }
-    }
     const cleanupWaiters = () => {
       settled = true;
       if (dlListener && typeof page.off === 'function') {
@@ -4540,6 +4557,47 @@ async function collectGeneratedFiles(page, opts = {}) {
         } catch {}
       }
     };
+
+    // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
+    // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
+    // elementHandle.click (E2E PLUG-372).
+    if (Date.now() >= deadline) {
+      cleanupWaiters();
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    try {
+      const scrollBudget = Math.max(1, Math.min(3000, deadline - Date.now()));
+      await (el.scrollIntoViewIfNeeded && el.scrollIntoViewIfNeeded({ timeout: scrollBudget }));
+    } catch {}
+    if (Date.now() >= deadline) {
+      cleanupWaiters();
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    let clicked = false;
+    let clickErr = null;
+    accept = true;
+    for (const attempt of [
+      () => el.click({ timeout: Math.max(1, Math.min(5000, deadline - Date.now())) }),
+      () => el.click({ force: true, timeout: Math.max(1, Math.min(3000, deadline - Date.now())) }),
+      () =>
+        typeof el.dispatchEvent === 'function'
+          ? el.dispatchEvent('click')
+          : Promise.reject(new Error('no dispatchEvent')),
+    ]) {
+      if (Date.now() >= deadline) {
+        clickErr = new Error('session cap exceeded');
+        break;
+      }
+      try {
+        await attempt();
+        clicked = true;
+        break;
+      } catch (e) {
+        clickErr = e;
+      }
+    }
     if (!clicked) {
       cleanupWaiters();
       skipNote(candName, String((clickErr && clickErr.message) || clickErr || 'click failed'));
@@ -4759,7 +4817,7 @@ async function collectGeneratedFiles(page, opts = {}) {
             } else if (/^https?:/i.test(imgMedia.src)) {
               const host = downloadUrlHost(imgMedia.src);
               if (host && isAllowedDownloadHost(host)) {
-                await fetchUrlToFile(imgMedia.src, candName);
+                await fetchUrlToFile(imgMedia.src, candName, candId);
                 canvasSaved = true;
               }
             }
@@ -4792,7 +4850,18 @@ async function collectGeneratedFiles(page, opts = {}) {
             (dl.suggestedFilename && dl.suggestedFilename()) || candName || 'file'
           );
           const dest = destFor(name);
+          if (Date.now() >= deadline) {
+            try { if (typeof dl.cancel === 'function') await dl.cancel(); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
           await dl.saveAs(`${dest}.part`);
+          if (Date.now() >= deadline) {
+            try { if (typeof dl.cancel === 'function') await dl.cancel(); } catch {}
+            try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
           let st;
           try {
             st = fs.statSync(`${dest}.part`);
@@ -4807,6 +4876,11 @@ async function collectGeneratedFiles(page, opts = {}) {
             skipNote(name, `too large (${st.size} bytes > ${maxBytes})`);
             return;
           }
+          if (Date.now() >= deadline) {
+            try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
           fs.renameSync(`${dest}.part`, dest);
           files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size, candidateId: candId });
           if (candId) downloadedCandidateIds.add(candId);
@@ -4818,7 +4892,7 @@ async function collectGeneratedFiles(page, opts = {}) {
           if (classifyDlUrl(winner.url) === 'drive') {
             skipNote(candName, 'requires Google Drive integration');
           } else {
-            await fetchUrlToFile(winner.url, candName);
+            await fetchUrlToFile(winner.url, candName, candId);
           }
         } finally {
           try {
@@ -4851,7 +4925,7 @@ async function collectGeneratedFiles(page, opts = {}) {
               );
             }
           } else if (winner.url) {
-            await fetchUrlToFile(winner.url, candName);
+            await fetchUrlToFile(winner.url, candName, candId);
           } else {
             skipNote(candName, 'download did not materialize');
           }
