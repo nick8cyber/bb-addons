@@ -1944,6 +1944,7 @@ async function sendPrompt({
     // button is visible (the turn then waits for the stop press, the session cap or
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
+    let completedSuccessfully = false;
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -2127,6 +2128,7 @@ async function sendPrompt({
         // low/medium keep the previous behaviour (keep polling until the target
         // returns, a stall or the cap).
         if (isHighThinking && !hasStopButton && answered()) {
+          completedSuccessfully = true;
           break;
         }
         continue;
@@ -2235,6 +2237,7 @@ async function sendPrompt({
               prevTargetHadFinishedContent = false;
               // §2.3 п. 2: Captured mc-text before loss allows completion
               if (hasCapturedMcText()) {
+                completedSuccessfully = true;
                 break;
               }
               // Target lost without captured content -> resume lost-target polling within STALL_MS window (§2.3 п.3)
@@ -2348,6 +2351,20 @@ async function sendPrompt({
                   const stopEl = document.querySelector ? document.querySelector(stopBtnSelector) : null;
                   const hasStop = stopEl !== null && !stopEl.disabled && stopEl.getAttribute && stopEl.getAttribute('aria-disabled') !== 'true';
 
+                  const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
+                  const isInsideThoughts = (el) => {
+                    if (!el) return false;
+                    if (el.closest) {
+                      try {
+                        if (el.closest('model-thoughts')) return true;
+                      } catch {}
+                    }
+                    for (let p = el; p; p = parentOf(p)) {
+                      if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
+                    }
+                    return false;
+                  };
+
                   const busySelector = [
                     '[aria-busy="true"]',
                     'mat-spinner',
@@ -2374,14 +2391,35 @@ async function sendPrompt({
                     '[class*="thinking-process-spinner" i]',
                   ].join(', ');
                   let isBusy = false;
-                  if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
-                    isBusy = true;
-                  } else if (target.querySelector && target.querySelector(busySelector) !== null) {
-                    isBusy = true;
+                  if (target) {
+                    if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                      isBusy = true;
+                    } else if (target.querySelectorAll) {
+                      const busyEls = Array.from(target.querySelectorAll(busySelector));
+                      const nonThoughtBusy = busyEls.filter((el) => !isInsideThoughts(el));
+                      if (nonThoughtBusy.length > 0) isBusy = true;
+                    } else if (target.querySelector && target.querySelector(busySelector) !== null) {
+                      const el = target.querySelector(busySelector);
+                      if (!isInsideThoughts(el)) isBusy = true;
+                    }
+                  }
+                  if (!isBusy && document.querySelectorAll) {
+                    const globalBusyList = Array.from(document.querySelectorAll(
+                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                    ));
+                    if (globalBusyList.some((el) => !isInsideThoughts(el))) {
+                      isBusy = true;
+                    }
+                  } else if (!isBusy && document.querySelector) {
+                    const el = document.querySelector(
+                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                    );
+                    if (el && !isInsideThoughts(el)) isBusy = true;
                   }
 
                   const mc = target.querySelector ? target.querySelector("message-content") : null;
-                  const hasText = mc ? ((mc.innerText || '').trim().length > 0) : false;
+                  const mcText = mc ? (mc.innerText || '') : null;
+                  const hasText = mc ? ((mcText || '').trim().length > 0) : false;
                   const hasImg = target.querySelector ? (target.querySelector(
                     'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
                   ) !== null) : false;
@@ -2425,6 +2463,7 @@ async function sendPrompt({
                     isBusy,
                     hasFinishedContent,
                     hasFile,
+                    mcText,
                   } : null;
                 },
                 { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
@@ -2450,12 +2489,24 @@ async function sendPrompt({
             const postTargetAlive = Boolean(postCheck && (typeof postCheck === 'object' ? postCheck.alive : postCheck));
             const targetHasContent = Boolean(postCheck && (typeof postCheck === 'object' ? postCheck.hasFinishedContent : postCheck));
             const hasCapturedText = hasCapturedMcText();
+            const hasCollectedFiles = collFiles && collFiles.length > 0;
 
             if (!postTargetAlive || !targetHasContent) {
               // Target disappeared, became pending, or finished content disappeared from DOM!
               // Clear uncollected file flags (§2.3 п. 2–3 & §6 п. 24)
               hasGeneratedFile = false;
               collHasFile = false;
+
+              if (hasCollectedFiles && !postCheck?.hasStop && !postCheck?.isBusy) {
+                // Confirmed downloaded files are delivered (§4.5 & blocker 4)
+                generatedFiles = collFiles;
+                skippedDownloads = collSkipped;
+                lastTargetFound = postTargetAlive;
+                probeFailedAt = null;
+                completedSuccessfully = true;
+                break;
+              }
+
               collFiles = [];
               collSkipped = [];
 
@@ -2463,6 +2514,7 @@ async function sendPrompt({
                 // §2.3 п. 2: Captured mc-text before loss allows completion
                 lastTargetFound = postTargetAlive;
                 probeFailedAt = null;
+                completedSuccessfully = true;
                 break;
               }
 
@@ -2475,16 +2527,34 @@ async function sendPrompt({
               continue;
             }
 
-            // Target is confirmed live (or content was captured before loss)
+            // Target is confirmed live
+            let answerChanged = false;
+            if (postCheck && postCheck.mcText !== null && postCheck.mcText !== undefined && postCheck.mcText.trim().length > 0) {
+              const prevSrc = lastSrc;
+              const prevText = lastText;
+              applyFinalMcText(postCheck.mcText);
+              if (lastSrc !== prevSrc || lastText !== prevText) {
+                answerChanged = true;
+              }
+            }
+
+            if (answerChanged) {
+              stableStartTime = null;
+              continue;
+            }
+
             lastTargetFound = true;
             probeFailedAt = null;
             generatedFiles = collFiles;
             skippedDownloads = collSkipped;
-            hasGeneratedFile = collHasFile;
+            hasGeneratedFile = (typeof postCheck === 'object' && postCheck !== null && ('hasFile' in postCheck))
+              ? Boolean(collHasFile && postCheck.hasFile)
+              : collHasFile;
 
             if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
               console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${effectiveStatus.hasActionButtons}, stableMs=${stableMs}`);
             }
+            completedSuccessfully = true;
             break;
           }
         }
@@ -2498,7 +2568,7 @@ async function sendPrompt({
     // survives — it only decides if the tab still needs a stop click. A
     // web-search phase with no response element must not fall through as
     // an answer.
-    if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+    if (!completedSuccessfully && Date.now() - streamStartTime >= SESSION_CAP_MS) {
       let stillRunning = false;
       let stopQueryFailed = false;
       try {

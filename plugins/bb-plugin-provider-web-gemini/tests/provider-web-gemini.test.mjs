@@ -10019,6 +10019,125 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
       });
       assert.equal(String(res), "", "medium thinking must complete cleanly after remount within stall window");
     }
+
+    // 16. (Blocker 1) Text appears on final postCheck validation:
+    // message-content text is captured, streamed via onChunk, and returned with textSource: "mc".
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Searching the web",
+          children: [
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      const shortDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Done.",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Done." }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      h.state.onPoll = (p) => {
+        if (p >= 3) {
+          h.state.doc = shortDoc;
+        }
+      };
+
+      let streamed = "";
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+        onChunk: (c) => { streamed += c; },
+      });
+      assert.equal(String(res), "Done.");
+      assert.equal(streamed, "Done.");
+      assert.equal(res.textSource, "mc");
+    }
+
+    // 17. (Blocker 2) Spinner in model-thoughts does not block completion:
+    // turn completes without timing out.
+    {
+      const h = harness({ advanceMs: 200 });
+      const thoughtSpinnerDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({
+              id: "mt0",
+              tagName: "model-thoughts",
+              children: [createMockElement({ id: "sp0", tagName: "mat-spinner" })],
+            }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = thoughtSpinnerDoc;
+      h.state.stopVisible = false;
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+      });
+      assert.equal(res.files.length, 0);
+    }
+
+    // 18. (Blocker 3) detectOnly card becomes text-only response:
+    // hasGeneratedFile is false and response text delivers.
+    {
+      const h = harness({ advanceMs: 200 });
+      const shortDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Done.",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Done." }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = fileDoc({ stop: false });
+      h.state.stopVisible = false;
+      h.state.onFileScan = () => {
+        h.state.doc = shortDoc;
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+        requireFullDelivery: true,
+      });
+      assert.equal(String(res), "Done.");
+      assert.ok(!res.hasGeneratedFile, "hasGeneratedFile must be false when card was replaced by text");
+      assert.equal(res.textSource, "mc");
+    }
   } finally {
     restoreAll();
   }
