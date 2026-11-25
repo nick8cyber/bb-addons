@@ -8347,3 +8347,1134 @@ test("36. PLUG-408: search metrics, hNvQHb parser, whitelist dialogs, wave prote
     }
   }
 });
+
+test("37. PLUG-381: lost mid-generation model-response never passes — the unconditional cap refuses; stale hidden error + live thinking cannot kill the turn", async () => {
+  const mkPage = (evaluate, waitAdvanceMs = 0, clock = null) => ({
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    waitForSelector: async () => ({ click: async () => {} }),
+    waitForTimeout: async () => {
+      if (clock) clock.now += waitAdvanceMs;
+    },
+    keyboard: { press: async () => {}, insertText: async () => {} },
+    $: async () => null,
+    $$: async () => [],
+    evaluate,
+  });
+
+  const runWith = async (page, env = {}) => {
+    const saved = {};
+    for (const [k, v] of Object.entries(env)) {
+      saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => page,
+    });
+    try {
+      return await sendPrompt({ prompt: "Research the latest fact", isNewChat: false });
+    } finally {
+      _setDriverHooks(null);
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+
+  /* ---- mock DOM: elements + selector matching good enough for the real
+          findTurnTarget / checkTurnStatus (tags, .class, [attr], [attr="v"],
+          [attr*="v" i], descendant combinators, compareDocumentPosition) --- */
+  const matchSimple = (el, simple) => {
+    const tokens = simple.match(/\.[a-zA-Z0-9_-]+|\[[^\]]*\]|[a-zA-Z0-9_-]+/g) || [];
+    for (const t of tokens) {
+      if (t.startsWith("[")) {
+        const inner = t.slice(1, -1).replace(/\s+i$/, "");
+        const m = inner.match(/^([a-zA-Z0-9_-]+)(?:([*]?=)"?(.*?)"?)?$/);
+        if (!m) return false;
+        const [, attr, op, rawVal] = m;
+        const actual = el.getAttribute(attr);
+        if (!op) {
+          if (actual === null) return false;
+          continue;
+        }
+        const want = (rawVal ?? "").replace(/["']/g, "");
+        if (op === "*=") {
+          if (actual === null || !actual.toLowerCase().includes(want.toLowerCase())) return false;
+        } else if (actual !== want) return false;
+      } else if (t.startsWith(".")) {
+        const cls = t.slice(1).toLowerCase();
+        const have = (el.getAttribute("class") || "").toLowerCase().split(/\s+/);
+        if (!have.includes(cls)) return false;
+      } else if (el.tagName.toLowerCase() !== t.toLowerCase()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const matchChain = (el, simples, i) => {
+    if (!matchSimple(el, simples[i])) return false;
+    if (i === 0) return true;
+    let cur = el.parent;
+    while (cur) {
+      if (matchChain(cur, simples, i - 1)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+  const matchSelector = (el, sel) =>
+    sel
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .some((complex) => matchChain(el, complex.split(/\s+/), complex.split(/\s+/).length - 1));
+  const queryIn = (root, sel) => {
+    const out = [];
+    const visit = (n) => {
+      for (const ch of n.children || []) {
+        if (matchSelector(ch, sel)) out.push(ch);
+        visit(ch);
+      }
+    };
+    visit(root);
+    return out;
+  };
+  const mkEl = (id, tagName, { text = "", attrs = {}, children = [] } = {}) => {
+    const el = {
+      __id: id,
+      __ord: -1,
+      tagName: tagName.toUpperCase(),
+      innerText: text,
+      disabled: Boolean(attrs.disabled),
+      children,
+      parent: null,
+      getAttribute: (name) => attrs[name] ?? null,
+      querySelector: (sel) => queryIn(el, sel)[0] ?? null,
+      querySelectorAll: (sel) => queryIn(el, sel),
+      compareDocumentPosition: (other) => (other && other.__ord > el.__ord ? 4 : 0),
+    };
+    for (const ch of children) ch.parent = el;
+    return el;
+  };
+  const mkDoc = (roots) => {
+    const all = [];
+    let ord = 0;
+    const visit = (n, parent) => {
+      n.__ord = ord++;
+      n.parent = parent;
+      all.push(n);
+      for (const c of n.children || []) visit(c, n);
+    };
+    for (const r of roots) visit(r, null);
+    return {
+      children: roots,
+      querySelector: (sel) => all.find((e) => matchSelector(e, sel)) ?? null,
+      querySelectorAll: (sel) => all.filter((e) => matchSelector(e, sel)),
+    };
+  };
+  // Runs the REAL checkTurnStatus+findTurnTarget sources the driver ships in
+  // fnSrc/checkSrc — in a vm context where `window` holds the same globals
+  // the in-page eval installs. No canned status fields: detection is real.
+  const realStatusProbe = () => {
+    const sandbox = { window: {} };
+    vm.createContext(sandbox);
+    let installed = false;
+    return (arg, doc) => {
+      if (!installed) {
+        vm.runInContext(
+          "window.__webGeminiFindTurnTarget = (" + arg.fnSrc + ");" +
+            "window.__webGeminiCheckTurnStatus = (" + arg.checkSrc + ");",
+          sandbox
+        );
+        installed = true;
+      }
+      sandbox.document = doc;
+      sandbox.__idx = arg.idx;
+      sandbox.__prefix = arg.promptPrefix;
+      return vm.runInContext(
+        "window.__webGeminiCheckTurnStatus(document, __idx, __prefix)",
+        sandbox
+      );
+    };
+  };
+  const PROMPT = "Research the latest fact";
+  const mkQuery = () => mkEl("q", "user-query", { text: PROMPT });
+
+  /* --- A. PLUG-377 replay: raw "Searching the web" → response node gone →
+          the stall detector refuses with WEB_GEMINI_STALLED long before
+          the session cap — raw page chrome is not content and the raw
+          status text must never surface as the answer --- */
+  const realDateNow = Date.now;
+  const clockA = { now: 1_000_000 };
+  Date.now = () => clockA.now;
+  let pollA = 0;
+  const pageA = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollA++;
+      if (poll < 3) {
+        return {
+          targetFound: true,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          currentText: { src: "raw", text: "Searching the web" },
+        };
+      }
+      return {
+        targetFound: false,
+        hasStopButton: false,
+        isBusyOrThinking: false,
+        hasFinishedContent: false,
+        hasActionButtons: false,
+        currentText: null,
+      };
+    }
+    return null;
+  }, 1000, clockA);
+
+  const startA = clockA.now;
+  try {
+    await assert.rejects(
+      runWith(pageA, { WEB_GEMINI_STALL_MS: "5000", WEB_GEMINI_SESSION_CAP_MS: "60000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+        assert.match(err.message, /response element lost/, "last poll had no response node — taxonomy must say so");
+        return true;
+      }
+    );
+    assert.ok(
+      clockA.now - startA >= 5_000 && clockA.now - startA < 60_000,
+      `lost target with only raw chrome must stall, not run to the cap (took ${clockA.now - startA}ms fake)`
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- B. Mandatory: the response node stays unmounted for a long stretch
+          while a thinking indicator lives OUTSIDE model-response (real
+          Gemini remount: the status element sits in the conversation
+          container as the node's sibling). Under the unconditional-cap
+          contract no early verdict exists, so the turn survives the whole
+          disappearance and the full answer arrives — the former grace and
+          terminal triggers would have killed it inside this window. --- */
+  const clockB = { now: 2_000_000 };
+  Date.now = () => clockB.now;
+  let pollB = 0;
+  const finalB = "Final grounded answer with primary source.";
+
+  const docThinking = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("r", "model-response", {
+          text: "Thinking",
+          children: [mkEl("t", "thinking-indicator")],
+        }),
+      ],
+    }),
+  ]);
+  const docLostWithThinking = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [mkQuery(), mkEl("t2", "thinking-indicator")],
+    }),
+  ]);
+  const docDone = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("r", "model-response", {
+          children: [
+            mkEl("mc", "message-content", { text: finalB }),
+            mkEl("fb", "response-feedback", {
+              children: [
+                mkEl("cb", "button", {
+                  attrs: { "aria-label": "Copy message", "data-test-id": "copy-button" },
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    }),
+  ]);
+
+  const probeB = realStatusProbe();
+  const pageB = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollB++;
+      // 20 polls thinking inside the node (~30s), then 10 polls (15s) of the
+      // node being gone with the indicator living in chat-window — far
+      // beyond any former early-exit window — then the mounted answer.
+      const doc = poll < 20 ? docThinking : poll < 30 ? docLostWithThinking : docDone;
+      return probeB(arg, doc);
+    }
+    return null;
+  }, 1500, clockB);
+
+  const startB = clockB.now;
+  try {
+    const res = await runWith(pageB);
+    assert.equal(String(res), finalB, "turn with thinking indicator outside model-response must complete");
+    assert.ok(
+      clockB.now - startB >= 45_000,
+      `disappearance must span well past any early-exit scale (took ${clockB.now - startB}ms fake)`
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- C. Response element never rendered, nothing streamed: the stall
+          detector refuses with WEB_GEMINI_STALLED long before the session
+          cap — a lost node without progress must never fall through as an
+          answer --- */
+  const clockC = { now: 3_000_000 };
+  Date.now = () => clockC.now;
+  const pageC = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      return {
+        targetFound: false,
+        hasStopButton: false,
+        isBusyOrThinking: false,
+        hasFinishedContent: false,
+        hasActionButtons: false,
+        currentText: null,
+      };
+    }
+    return null;
+  }, 1000, clockC);
+
+  try {
+    await assert.rejects(
+      runWith(pageC, { WEB_GEMINI_STALL_MS: "5000", WEB_GEMINI_SESSION_CAP_MS: "60000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+        assert.match(err.message, /response element lost|stalled/, "stall reason must mark the turn incomplete");
+        return true;
+      }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- D. Even a VISIBLE terminal sign gets no early exit: the snackbar
+          "Something went wrong" is document-wide chrome that cannot be
+          attributed to the vanished turn — the refusal still lands at the
+          session cap (or the stall detector), never before --- */
+  const clockD = { now: 4_000_000 };
+  Date.now = () => clockD.now;
+  let pollD = 0;
+  const docTermFound = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [mkQuery(), mkEl("r", "model-response", { text: "Searching the web" })],
+    }),
+  ]);
+  const docTermGone = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("sn", "snackbar-container", { text: "Something went wrong. Try again." }),
+      ],
+    }),
+  ]);
+  const probeD = realStatusProbe();
+  const pageD = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollD++;
+      return probeD(arg, poll < 3 ? docTermFound : docTermGone);
+    }
+    return null;
+  }, 1000, clockD);
+
+  const startD = clockD.now;
+  try {
+    await assert.rejects(
+      runWith(pageD, { WEB_GEMINI_SESSION_CAP_MS: "10000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT", `expected WEB_GEMINI_STREAM_TIMEOUT, got ${err.code} ${err.message}`);
+        assert.match(err.message, /did not complete/, "cap refusal text must mark the turn incomplete");
+        return true;
+      }
+    );
+    assert.ok(
+      clockD.now - startD >= 10_000,
+      `a visible terminal sign must NOT exit early — refusal lands at the cap (took ${clockD.now - startD}ms fake)`
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- E. Negative: vanished node with NO indicators at all — the
+          refusal lands at the session cap, never as an answer --- */
+  const clockE = { now: 5_000_000 };
+  Date.now = () => clockE.now;
+  let pollE = 0;
+  const docEfound = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [mkQuery(), mkEl("r", "model-response", { text: "Searching the web" })],
+    }),
+  ]);
+  const docSilent = mkDoc([mkEl("w", "chat-window", { children: [mkQuery()] })]);
+  const probeE = realStatusProbe();
+  const pageE = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollE++;
+      return probeE(arg, poll < 3 ? docEfound : docSilent);
+    }
+    return null;
+  }, 1000, clockE);
+
+  try {
+    await assert.rejects(
+      runWith(pageE, { WEB_GEMINI_SESSION_CAP_MS: "10000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT", `expected WEB_GEMINI_STREAM_TIMEOUT, got ${err.code} ${err.message}`);
+        assert.match(err.message, /did not complete/, "cap refusal text must mark the turn incomplete");
+        return true;
+      }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- F. Probe failure: evaluate throws "Execution context was destroyed"
+          (page navigating / dead context) — the refusal still lands at the session cap and
+          the error text must say the probe failed, preserving lastTargetFound --- */
+  const clockF = { now: 6_000_000 };
+  Date.now = () => clockF.now;
+  let pollF = 0;
+  const pageF = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollF++;
+      if (poll < 3) {
+        return {
+          targetFound: true,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          currentText: { src: "raw", text: "Searching the web" },
+        };
+      }
+      throw new Error("Execution context was destroyed");
+    }
+    return null;
+  }, 1000, clockF);
+
+  try {
+    await assert.rejects(
+      runWith(pageF, { WEB_GEMINI_SESSION_CAP_MS: "10000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT", `expected WEB_GEMINI_STREAM_TIMEOUT, got ${err.code} ${err.message}`);
+        assert.match(err.message, /status probe failed/, "probe failure must be named in the error text");
+        // lastTargetFound was preserved from poll < 3
+        assert.match(err.message, /generation did not complete within 10s cap/);
+        return true;
+      }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- F2. Probe failure with remount: evaluate throws "Execution context was destroyed"
+           during polls, then recovers with valid mc answer --- */
+  const clockF2 = { now: 6_500_000 };
+  Date.now = () => clockF2.now;
+  let pollF2 = 0;
+  const pageF2 = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollF2++;
+      if (poll < 3) {
+        return {
+          targetFound: true,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          currentText: { src: "raw", text: "Searching the web" },
+        };
+      }
+      if (poll < 6) {
+        throw new Error("Execution context was destroyed");
+      }
+      return {
+        targetFound: true,
+        hasStopButton: false,
+        isBusyOrThinking: false,
+        hasFinishedContent: true,
+        hasActionButtons: true,
+        currentText: { src: "mc", text: "Recovered answer after navigation" },
+      };
+    }
+    if (typeof fn === "function" && fn.toString().includes("querySelector('message-content')")) {
+      return "Recovered answer after navigation";
+    }
+    return null;
+  }, 1000, clockF2);
+
+  try {
+    const res = await runWith(pageF2, { WEB_GEMINI_SESSION_CAP_MS: "30000" });
+    assert.equal(String(res), "Recovered answer after navigation");
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- G. Заход-3 blocker repro: node unmounted + VISIBLE thinking
+          indicator + a STALE hidden error banner in the document — the
+          old document-wide terminal detection matched the leftover chrome
+          and killed the healthy turn instantly. Now nothing exits early:
+          the node remounts and the turn answers --- */
+  const clockG = { now: 7_000_000 };
+  Date.now = () => clockG.now;
+  let pollG = 0;
+  const finalG = "Grounded answer after a survived false-terminal phase.";
+  const docGThinking = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("r", "model-response", {
+          text: "Thinking",
+          children: [mkEl("t", "thinking-indicator")],
+        }),
+      ],
+    }),
+  ]);
+  const docGLostThinkingOldError = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("t2", "thinking-indicator"),
+        // stale hidden error chrome left by a PREVIOUS turn — matches the
+        // old document-wide error selectors while belonging to no turn
+        mkEl("e", "div", {
+          text: "Something went wrong",
+          attrs: { class: "error-banner", style: "display:none" },
+        }),
+      ],
+    }),
+  ]);
+  const docGDone = mkDoc([
+    mkEl("w", "chat-window", {
+      children: [
+        mkQuery(),
+        mkEl("r", "model-response", {
+          children: [
+            mkEl("mc", "message-content", { text: finalG }),
+            mkEl("fb", "response-feedback", {
+              children: [
+                mkEl("cb", "button", {
+                  attrs: { "aria-label": "Copy message", "data-test-id": "copy-button" },
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    }),
+  ]);
+  const probeG = realStatusProbe();
+  const pageG = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollG++;
+      const doc = poll < 3 ? docGThinking : poll < 12 ? docGLostThinkingOldError : docGDone;
+      return probeG(arg, doc);
+    }
+    return null;
+  }, 1000, clockG);
+
+  try {
+    const res = await runWith(pageG);
+    assert.equal(
+      String(res),
+      finalG,
+      "live thinking + stale hidden error + unmounted node must NOT kill the turn"
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  /* --- H. Node absent + a page-level aria-busy OUTSIDE the turn target
+          (web-search indicator living in the conversation chrome): the
+          global busy signal cannot keep a lost turn alive — with no
+          captured mc content the refusal lands at the stall detector,
+          never as an answer and never at the wall-clock cap --- */
+  const clockH = { now: 8_000_000 };
+  Date.now = () => clockH.now;
+  let pollH = 0;
+  const docHFound = mkDoc([
+    mkEl("m", "main", {
+      children: [
+        mkEl("w", "chat-window", {
+          children: [mkQuery(), mkEl("r", "model-response", { text: "Searching the web" })],
+        }),
+        mkEl("b", "div", { attrs: { "aria-busy": "true" } }),
+      ],
+    }),
+  ]);
+  const docHLost = mkDoc([
+    mkEl("m", "main", {
+      children: [
+        mkEl("w", "chat-window", { children: [mkQuery()] }),
+        mkEl("b", "div", { attrs: { "aria-busy": "true" } }),
+      ],
+    }),
+  ]);
+  const probeH = realStatusProbe();
+  const pageH = mkPage(async (fn, arg) => {
+    if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+    if (arg && arg.sel) return true;
+    if (arg && arg.fnSrc && !arg.checkSrc) return true;
+    if (arg && arg.checkSrc) {
+      const poll = pollH++;
+      return probeH(arg, poll < 3 ? docHFound : docHLost);
+    }
+    return null;
+  }, 1000, clockH);
+
+  const startH = clockH.now;
+  try {
+    await assert.rejects(
+      runWith(pageH, { WEB_GEMINI_STALL_MS: "5000", WEB_GEMINI_SESSION_CAP_MS: "60000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+        assert.match(err.message, /response element lost/, "lost node + global busy must still name the lost element");
+        return true;
+      }
+    );
+    assert.ok(
+      clockH.now - startH < 60_000,
+      `global busy with no target must not block until the cap (took ${clockH.now - startH}ms fake)`
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("38. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn and rotates to the next account on !convId && !streamedAny", async () => {
+  const mkRpc = (serverProc) => {
+    const lines = [];
+    serverProc.stdout.on("data", (data) => {
+      for (const line of data.toString().split("\n")) {
+        if (line.trim()) {
+          try {
+            lines.push(JSON.parse(line.trim()));
+          } catch {}
+        }
+      }
+    });
+    const sendReq = (req) => serverProc.stdin.write(JSON.stringify(req) + "\n");
+    const waitForResponse = async (id, timeoutMs = 15_000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const idx = lines.findIndex((l) => l.id === id);
+        if (idx >= 0) return lines.splice(idx, 1)[0];
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timeout waiting for response id=${id}`);
+    };
+    return { sendReq, waitForResponse, lines };
+  };
+  const initSession = async (rpc, cwd) => {
+    rpc.sendReq({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await rpc.waitForResponse(1);
+    rpc.sendReq({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd } });
+    const r2 = await rpc.waitForResponse(2);
+    return r2.result.sessionId;
+  };
+  const mockDriver = path.join(PLUGIN_ROOT, "tests", "test-driver.js");
+
+  /* --- Rotation: first account's driver call raises WEB_GEMINI_STREAM_TIMEOUT
+          before any chunk/convId → transient rotatable + !convId +
+          !streamedAny → the next account answers and the turn ends OK --- */
+  {
+    const tmpDir = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "argon-rot-test-")));
+    const poolFile = path.join(tmpDir, "pool.json");
+    fs.writeFileSync(
+      poolFile,
+      JSON.stringify({
+        accounts: [
+          { id: "acc-a", email: "a@example.com", profileDir: path.join(tmpDir, "pa"), cdpPort: 9222, priority: 10 },
+          { id: "acc-b", email: "b@example.com", profileDir: path.join(tmpDir, "pb"), cdpPort: 9223, priority: 10 },
+        ],
+      })
+    );
+    const driverLog = path.join(tmpDir, "driver-calls.jsonl");
+    const serverProc = spawnServer({
+      ...process.env,
+      ARGON_STATE_DIR: tmpDir,
+      ARGON_POOL_FILE: poolFile,
+      WEB_GEMINI_DRIVER_MODULE: mockDriver,
+      WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout_once",
+      WEB_GEMINI_TEST_DRIVER_LOG: driverLog,
+    });
+    const rpc = mkRpc(serverProc);
+    try {
+      const sessionId = await initSession(rpc, tmpDir);
+      rpc.sendReq({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "say hi" }] },
+      });
+      const r3 = await rpc.waitForResponse(3);
+      assert.equal(r3.result?.stopReason, "end_turn", `expected end_turn after rotation, got ${JSON.stringify(r3)}`);
+      const calls = fs
+        .readFileSync(driverLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      assert.equal(calls.length, 2, `expected 2 driver calls (failed attempt + rotated), got ${JSON.stringify(calls)}`);
+      assert.notEqual(calls[0].accountId, calls[1].accountId, "second attempt must run on a different account");
+      assert.equal(calls[0].convId, null, "failed attempt must carry no convId");
+    } finally {
+      serverProc.stdin.end();
+    }
+  }
+
+  /* --- Outcome failed: no free account left to rotate to — the typed
+          driver error surfaces as a JSON-RPC failure, never as passed --- */
+  {
+    const tmpDir = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "argon-lost-test-")));
+    const poolFile = path.join(tmpDir, "pool.json");
+    fs.writeFileSync(
+      poolFile,
+      JSON.stringify({
+        accounts: [
+          { id: "acc-a", email: "a@example.com", profileDir: path.join(tmpDir, "pa"), cdpPort: 9222, priority: 10 },
+        ],
+      })
+    );
+    const serverProc = spawnServer({
+      ...process.env,
+      ARGON_STATE_DIR: tmpDir,
+      ARGON_POOL_FILE: poolFile,
+      WEB_GEMINI_DRIVER_MODULE: mockDriver,
+      WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout",
+    });
+    const rpc = mkRpc(serverProc);
+    try {
+      const sessionId = await initSession(rpc, tmpDir);
+      rpc.sendReq({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "say hi" }] },
+      });
+      const r3 = await rpc.waitForResponse(3);
+      assert.ok(r3.error, `expected JSON-RPC error, got ${JSON.stringify(r3)}`);
+      assert.match(r3.error.message, /did not complete within (?:540|900|\d+)s cap/i);
+    } finally {
+      serverProc.stdin.end();
+    }
+  }
+
+  /* --- Verify-stage guard: a final answer whose text came from raw page
+          chrome (textSource 'raw', no message-content, no files) is
+          rejected — defense in depth under the driver-side refusal --- */
+  {
+    const { checkedAnswer } = await import("../src/inner-context.mjs");
+    const context = { settings: { maskResponse: (value) => value }, verdict: null };
+    const chrome = checkedAnswer(context, { text: "Searching the web", textSource: "raw" });
+    assert.ok(chrome.denied, `raw chrome text must be denied at verify, got ${JSON.stringify(chrome)}`);
+    assert.match(chrome.denied, /lost mid-generation/i);
+    const real = checkedAnswer(context, { text: "A complete grounded answer.", textSource: "mc" });
+    assert.equal(real.text, "A complete grounded answer.", "mc-sourced answer must pass verify");
+    const noSrc = checkedAnswer(context, { text: "A complete grounded answer." });
+    assert.equal(noSrc.text, "A complete grounded answer.", "drivers without textSource keep the old verify path");
+  }
+});
+
+test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lost before collection stalls via stallMs with 'response element lost', not passed", async () => {
+  const PROMPT = "Generate download file report";
+  const PREFIX = PROMPT.replace(/\s+/g, " ").trim().slice(0, 40);
+  const ENV_KEYS = [
+    "WEB_GEMINI_STALL_MS",
+    "ARGON_STALL_MS",
+    "WEB_GEMINI_SESSION_CAP_MS",
+    "ARGON_SESSION_CAP_MS",
+  ];
+  const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  const realDateNow = Date.now;
+  const restoreAll = () => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+  };
+
+  const stopBtnEl = () =>
+    createMockElement({
+      id: "stop-0",
+      tagName: "button",
+      attributes: { "aria-label": "Stop generating", "data-test-id": "stop-button" },
+    });
+  const uq = (following) =>
+    createMockElement({ id: "q0", tagName: "user-query", innerText: PROMPT, following });
+  const docOf = (children) => {
+    const root = createMockElement({ id: "doc-root", tagName: "body", children });
+    return {
+      querySelectorAll(sel) {
+        const res = root.querySelectorAll(sel);
+        if (nodeMatchesSelector(root, sel)) res.unshift(root);
+        return res;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+  };
+
+  const fileDoc = ({ stop = true, rawText = "Searching the web" } = {}) =>
+    docOf([
+      uq(["r0"]),
+      createMockElement({
+        id: "r0",
+        tagName: "model-response",
+        preceding: ["q0"],
+        innerText: rawText,
+        children: [
+          createMockElement({
+            id: "fl0",
+            tagName: "a",
+            innerText: "report.pdf",
+            attributes: { href: "https://contribution.usercontent.google.com/file?id=abc", download: "" },
+          }),
+          createMockElement({ id: "fb0", tagName: "response-feedback" }),
+        ],
+      }),
+      ...(stop ? [stopBtnEl()] : []),
+    ]);
+
+  const noTargetDoc = ({ stop = false } = {}) => docOf([uq([]), ...(stop ? [stopBtnEl()] : [])]);
+
+  const harness = ({ advanceMs = 200 } = {}) => {
+    const state = {
+      doc: fileDoc({ stop: true }),
+      stopVisible: true,
+      stopClicked: false,
+      now: 1_000_000,
+      poll: 0,
+      firstStatusAt: null,
+      onPoll: null,
+    };
+    Date.now = () => state.now;
+    const page = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async () => {
+        state.now += advanceMs;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async (sel) => {
+        if (sel && /stop/i.test(sel) && state.stopVisible) {
+          return {
+            click: async () => {
+              state.stopClicked = true;
+            },
+            isDisabled: async () => false,
+          };
+        }
+        return null;
+      },
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        const src = typeof fn === "function" ? fn.toString() : "";
+        if (src.includes("maxLength")) return null;
+        if (src.includes("Before you continue")) return "none";
+        if (arg && arg.sel) return true;
+        if (arg && arg.checkSrc) {
+          state.firstStatusAt ??= state.now;
+          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+          const p = state.poll++;
+          state.onPoll?.(p, status);
+          return status;
+        }
+        if (arg && arg.candSrc) {
+          state.onFileScan?.();
+          state.fileScans = (state.fileScans || 0) + 1;
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (!target) return { candidates: [], meta: {} };
+          return {
+            candidates: findGeneratedFileCandidates(target, {
+              detectOnly: arg.detectOnly,
+              tagAttr: arg.tagAttr,
+            }),
+            meta: {},
+          };
+        }
+        if (arg && arg.fnSrc) {
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (src.includes("querySelector('message-content')")) {
+            const mc = target && target.querySelector("message-content");
+            return mc ? mc.innerText : null;
+          }
+          return target !== null || state.stopVisible;
+        }
+        return null;
+      },
+    };
+    const drive = (args) => {
+      _setDriverHooks({
+        ensureChrome: async () => {},
+        connectOverCDP: async () => ({ close: async () => {} }),
+        getGeminiPage: async () => page,
+      });
+      return sendPrompt(args);
+    };
+    return { state, drive };
+  };
+
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "20000";
+
+  try {
+    // 1. (е3) Основной сценарий: карточка файла видна при Stop → узел и Stop
+    // исчезают до сбора файла → stalled на первом опросе после stallMs от потери цели
+    // с пометкой 'response element lost', не passed.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      let lostAt = null;
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          // Узел и Stop исчезают
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+          lostAt = h.state.now;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+          assert.match(err.message, /response element lost/, "error message must note 'response element lost'");
+          return true;
+        }
+      );
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1400,
+        `stall must occur on first poll after stallMs from loss of target, got ${delta}ms`
+      );
+    }
+
+    // 2. (е3) Remount цели без Stop и без ответа до истечения stallMs:
+    // окно НЕ сбрасывается — отсчёт продолжается от исходной потери цели,
+    // stall наступает ровно по stallMs от первой потери.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      let lostAt = null;
+      const emptyDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "",
+          children: [],
+        }),
+      ]);
+
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          // Узел и Stop исчезают
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+          lostAt = h.state.now;
+        }
+        if (p === 3) {
+          // Цель remount, но без Stop и без ответа (пустая)
+          h.state.doc = emptyDoc;
+          h.state.stopVisible = false;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          return true;
+        }
+      );
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1400,
+        `remount without stop or answer must not reset window; stalled at ${delta}ms from loss`
+      );
+    }
+
+    // 3. (е3) Remount цели С ответом (message-content) до истечения stallMs:
+    // окно сбрасывается, ход успешно продолжается и завершается.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: true });
+      h.state.stopVisible = true;
+      const answeredDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Final report answer",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Final report answer" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+        }
+        if (p === 3) {
+          // Цель remount с ответом
+          h.state.doc = answeredDoc;
+          h.state.stopVisible = false;
+        }
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+      });
+      assert.equal(String(res), "Final report answer", "turn must complete after remount with answer");
+    }
+
+    // 4. (Blocker 1) Карточка файла видна БЕЗ Stop на последнем опросе → узел исчезает
+    // между последним успешным снимком и сбором файла (post-turn capture) →
+    // ход не считается завершённым с raw-текстом и 0 файлов, а уходит в ожидание
+    // remount и падает по STALL_MS с пометкой 'response element lost'.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: false });
+      h.state.stopVisible = false;
+      let lostAt = null;
+
+      h.state.onFileScan = () => {
+        h.state.doc = noTargetDoc({ stop: false });
+        lostAt ??= h.state.now;
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+          requireFullDelivery: true,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED", `expected WEB_GEMINI_STALLED, got ${err.code} ${err.message}`);
+          assert.match(err.message, /response element lost/, "error message must note 'response element lost'");
+          return true;
+        }
+      );
+      assert.ok(lostAt !== null, "target must have been lost before post-turn capture");
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1600,
+        `stall must occur on first poll after stallMs from loss of target, got ${delta}ms`
+      );
+    }
+
+    // 5. (Minor) message-content из пробельных символов ("\n\n") не считается
+    // захваченным ответом при потере узла: узел исчезает без Stop → stall по stallMs
+    // с пометкой 'response element lost', а не ложное завершение.
+    {
+      const h = harness({ advanceMs: 200 });
+      const whitespaceDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "\n\n",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "\n\n" }),
+          ],
+        }),
+      ]);
+      h.state.doc = whitespaceDoc;
+      h.state.stopVisible = true;
+      let lostAt = null;
+      h.state.onPoll = (p) => {
+        if (p === 1) {
+          h.state.doc = noTargetDoc({ stop: false });
+          h.state.stopVisible = false;
+          lostAt = h.state.now;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          assert.match(err.message, /response element lost/);
+          return true;
+        }
+      );
+      const delta = h.state.now - lostAt;
+      assert.ok(
+        delta >= 1000 && delta < 1400,
+        `stall must occur after stallMs from loss of target, got ${delta}ms`
+      );
+    }
+  } finally {
+    restoreAll();
+  }
+});

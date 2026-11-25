@@ -1662,6 +1662,7 @@ async function sendPrompt({
     }
 
     let lastText = '';
+    let lastSrc = null;
     let rawText = null;
     let initialCount = 0;
     let fileResponse;
@@ -1693,6 +1694,7 @@ async function sendPrompt({
       onSubmitted?.();
       const turnRes = await driverHooks.runTurn(page);
       lastText = turnRes.text || '';
+      lastSrc = turnRes.textSource ?? null;
       rawText = turnRes.rawText ?? null;
       returnedConvId = turnRes.convId || convId;
       downloadedPath = turnRes.downloaded || null;
@@ -1889,7 +1891,9 @@ async function sendPrompt({
     onSubmitted?.();
 
     lastText = '';
-    let lastSrc = null;
+    lastSrc = null;
+    let probeFailedAt = null;
+    let lastTargetFound = false;
     let stableStartTime = null;
     const STABLE_DURATION_MS = Number(process.env.WEB_GEMINI_STABLE_DURATION_MS || process.env.ARGON_STABLE_DURATION_MS) || 500;
     const STABLE_FALLBACK_MS = Number(process.env.WEB_GEMINI_STABLE_NO_ACTIONS_MS || process.env.ARGON_STABLE_NO_ACTIONS_MS) || 5000;
@@ -1908,6 +1912,21 @@ async function sendPrompt({
       const baseStall = Number.isFinite(envStall) && envStall > 0 ? envStall : 120_000;
       STALL_MS = String(thinking || '').toLowerCase() === 'high' ? Math.max(baseStall, 600_000) : baseStall;
     }
+    // PLUG-381: a model-response that vanished mid-turn (Gemini drops the
+    // node during web-search) leaves raw status text that is NOT an
+    // answer — but a missing node is not an early verdict either. While
+    // the response element is gone the driver takes no early exit at
+    // all: the remount is awaited inside the loop and the only refusals
+    // are the stall detector (STALL_MS → WEB_GEMINI_STALLED) and the
+    // SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
+    // page chrome proved unsafe — a stale hidden error banner anywhere
+    // in the document counted as a terminal state and killed healthy
+    // turns that were still thinking with the node unmounted. Mutation
+    // note: even a VISIBLE terminal banner of the current turn gets no
+    // early exit — document-wide chrome cannot be attributed to this
+    // turn reliably, and a false kill is worse than a slow cap. If a
+    // signal that is both visible and provably scoped to this turn ever
+    // exists, an early exit may be re-armed here.
     const streamStartTime = Date.now();
     let lastProgressTime = streamStartTime;
     let lastDomSignature = null;
@@ -1924,11 +1943,6 @@ async function sendPrompt({
     // button is visible (the turn then waits for the stop press, the session cap or
     // a finished answer instead of declaring a stall).
     let highWindowStart = null;
-    // PLUG-413: whether the last poll that found the target reported finished
-    // content (text / image / generated file, §4.2). Used after the target is lost:
-    // the answer counts as captured only from real content, never from raw
-    // pending-response chrome ("Searching the web…", "Show thinking…").
-    let lastHadFinishedContent = false;
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -1978,7 +1992,17 @@ async function sendPrompt({
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
         }
-      );
+      ).catch((err) => {
+        if (isContextDestroyed(err)) return null;
+        throw err;
+      });
+
+      if (status !== null) {
+        probeFailedAt = null;
+        lastTargetFound = Boolean(status.targetFound);
+      } else {
+        probeFailedAt = Date.now();
+      }
 
       if (status && status.statusText && status.statusText !== lastStatusText) {
         lastStatusText = status.statusText;
@@ -2027,26 +2051,33 @@ async function sendPrompt({
       const stopButton = await safeQuery(
         page,
         'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-      );
+      ).catch((err) => {
+        if (isContextDestroyed(err)) return null;
+        throw err;
+      });
 
       const hasStopButton = Boolean(status?.hasStopButton || stopButton);
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
-      // PLUG-411 / PLUG-413: stall-window predicate for thinking: "high". While the
+      // PLUG-411 / PLUG-413 / PLUG-381 (r35.2): stall-window predicate for thinking: "high". While the
       // stop button is visible the turn may not be stalled (author-driven); the
       // window starts at the first poll without a stop button and without an answer
       // and is not extended by spinner / isGenerating / domSig progress signals.
-      // PLUG-413: "answer" = hasFinishedContent (§4.2) or text captured from
-      // message-content. Raw pending-response text (src 'raw': "Searching the
-      // web…", "Show thinking…") is not an answer and does not reset the window.
-      // With the target found the answer is hasFinishedContent only (§2.3 п.3):
-      // stale captured text must not count once message-content has emptied.
+      // PLUG-413 / PLUG-381 (r35.2): while the target is found, answer is hasFinishedContent (§4.2).
+      // For a lost target, captured content is ONLY message-content text (lastSrc === 'mc')
+      // in the driver's buffer. An uncollected file card or image is NOT captured content:
+      // files are collected post-turn on a living DOM node (§4.5), so a lost target without
+      // captured mc-text is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
+      // resulting in WEB_GEMINI_STALLED with 'response element lost'.
+      const hasCapturedMcText = () =>
+        Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0);
+
       const answered = () =>
         Boolean(
           status && status.targetFound
             ? status.hasFinishedContent
-            : lastHadFinishedContent || (lastSrc === 'mc' && lastText && lastText.length > 0)
+            : hasCapturedMcText()
         );
       const highStalled = () => {
         if (hasStopButton) {
@@ -2063,13 +2094,20 @@ async function sendPrompt({
 
       if (!status || !status.targetFound) {
         stableStartTime = null;
-        // Цель потеряна и захваченного текста нет — ждать до потолка сессии
-        // бессмысленно: fail fast, как при застрявшей генерации.
-        const lostWithoutContent = !isGenerating && !(lastText && lastText.length);
-        const stalled = isHighThinking ? highStalled() : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
+        // Цель потеряна и захваченного mc-контента нет — ждать до потолка
+        // сессии бессмысленно: fail fast, как при застрявшей генерации.
+        // Содержимым считается только текст message-content (PLUG-381):
+        // сырой chrome-текст страницы («Searching the web» и т.п.) ответом
+        // не является, его потеря stall не вооружает.
+        const lostWithoutContent = !isGenerating && !hasCapturedMcText();
+        // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
+        // нет mc-контента); thinking: "high" использует окно PLUG-411/PLUG-413.
+        const stalled = isHighThinking
+          ? highStalled()
+          : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
         if (stalled) {
           await stopGeneration(page);
-          const e = new Error(`generation stalled — no progress for ${Math.round(STALL_MS / 1000)}s`);
+          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
           e.code = 'WEB_GEMINI_STALLED';
           throw e;
         }
@@ -2084,8 +2122,6 @@ async function sendPrompt({
         }
         continue;
       }
-
-      lastHadFinishedContent = Boolean(status.hasFinishedContent);
 
       let hadProgress = false;
       const currentText = status.currentText;
@@ -2153,10 +2189,64 @@ async function sendPrompt({
         } else {
           const stableMs = Date.now() - stableStartTime;
           if (isTurnComplete(effectiveStatus, { stableMs, stableDurationMs: STABLE_DURATION_MS, fallbackDurationMs: STABLE_FALLBACK_MS })) {
-            if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
-              console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${effectiveStatus.hasActionButtons}, stableMs=${stableMs}`);
+            // Check for latest message-content text before leaving the loop
+            try {
+              const finalText = await safeEval(page,
+                ({ idx, promptPrefix, fnSrc }) => {
+                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                  if (!fn) return null;
+                  const target = fn(document, idx, promptPrefix);
+                  if (!target) return null;
+                  const mc = target.querySelector('message-content');
+                  return mc ? mc.innerText : null;
+                },
+                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+              ).catch((err) => {
+                if (isContextDestroyed(err)) return null;
+                throw err;
+              });
+              if (finalText && finalText.length > 0) {
+                if (finalText.length > lastText.length && onChunk && typeof onChunk === 'function') {
+                  onChunk(finalText.slice(lastText.length));
+                }
+                lastText = finalText;
+                lastSrc = 'mc';
+              }
+            } catch {}
+
+            if (downloadsDir || requireFullDelivery) {
+              const coll = await collectGeneratedFiles(page, {
+                dir: downloadsDir,
+                sessionId: sessionId || returnedConvId || 'dl',
+                turnIndex: initialCount,
+                promptPrefix,
+                throwIfCancelled,
+                detectOnly: requireFullDelivery,
+              }).catch((err) => {
+                console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
+                return { files: [], skipped: [] };
+              });
+              generatedFiles = coll.files || [];
+              skippedDownloads = coll.skipped || [];
+              hasGeneratedFile = Boolean(coll.hasGeneratedFile);
             }
-            break;
+
+            const hasConfirmedAnswer =
+              Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0) ||
+              Boolean(generatedFiles.length > 0 || hasGeneratedFile || fileResponse) ||
+              Boolean(effectiveStatus.hasFinishedContent && !requireFullDelivery && !downloadsDir && (lastSrc === 'mc' || !lastText || lastText.trim().length === 0));
+
+            if (hasConfirmedAnswer) {
+              if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
+                console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${effectiveStatus.hasActionButtons}, stableMs=${stableMs}`);
+              }
+              break;
+            }
+
+            // Target or uncollected file card was lost before/during final capture!
+            // §2.3 п. 2–3 & §6 п. 24: return to lost-target handling, do not exit with raw chrome text.
+            stableStartTime = null;
+            if (highWindowStart === null) highWindowStart = Date.now();
           }
         }
       } else {
@@ -2165,11 +2255,24 @@ async function sendPrompt({
     }
 
     // Hit the cap mid-generation → the answer is truncated, not complete.
-    if (Date.now() - streamStartTime >= SESSION_CAP_MS && (await safeQuery(page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-    ))) {
-      await stopGeneration(page);
-      const e = new Error(`generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`);
+    // PLUG-381: the session cap is a failure whether or not a stop button
+    // survives — it only decides if the tab still needs a stop click. A
+    // web-search phase with no response element must not fall through as
+    // an answer.
+    if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+      const stillRunning = await safeQuery(page,
+        'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
+      );
+      if (stillRunning) await stopGeneration(page);
+      const probeNote = probeFailedAt !== null
+        ? ' (last status probe failed — page may be navigating or the context was destroyed)'
+        : '';
+      const reasonText = stillRunning
+        ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
+        : lastTargetFound
+        ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
+        : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
+      const e = new Error(reasonText + probeNote);
       e.code = 'WEB_GEMINI_STREAM_TIMEOUT';
       throw e;
     }
@@ -2192,6 +2295,7 @@ async function sendPrompt({
           onChunk(finalText.slice(lastText.length));
         }
         lastText = finalText;
+        lastSrc = 'mc';
       }
     } catch {}
 
@@ -2222,7 +2326,7 @@ async function sendPrompt({
       }
     }
 
-    if (downloadsDir || requireFullDelivery) {
+    if ((downloadsDir || requireFullDelivery) && generatedFiles.length === 0 && !hasGeneratedFile) {
       // PLUG-291: файлы, сгенерированные в ответе, скачиваются post-turn —
       // пока DOM текущего ответа ещё жив (до ephemeral-удаления и парковки).
       const coll = await collectGeneratedFiles(page, {
@@ -2243,6 +2347,17 @@ async function sendPrompt({
 
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
       fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled);
+    }
+
+    const hasConfirmedAnswer =
+      Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0) ||
+      Boolean(generatedFiles.length > 0 || hasGeneratedFile || fileResponse) ||
+      Boolean(!requireFullDelivery && !downloadsDir && (lastSrc === 'mc' || !lastText || lastText.trim().length === 0));
+    if (!hasConfirmedAnswer) {
+      await stopGeneration(page).catch(() => {});
+      const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
+      e.code = 'WEB_GEMINI_STALLED';
+      throw e;
     }
 
     if (ephemeral) {
@@ -2404,6 +2519,7 @@ async function sendPrompt({
     resObj = new String(lastText);
     resObj.text = lastText;
     if (typeof rawText === 'string') resObj.rawText = rawText;
+    resObj.textSource = lastSrc;
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.thinking = null;
     resObj.meta = {};
