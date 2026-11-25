@@ -1,6 +1,5 @@
-const { sendPrompt, ensureChrome } = require('../src/gemini-driver');
-
 async function run() {
+  const { sendPrompt, ensureChrome } = require('../src/gemini-driver');
   console.log('[test-driver] Ensuring Chrome is running...');
   await ensureChrome();
   console.log('[test-driver] Chrome ready.');
@@ -56,7 +55,44 @@ async function run() {
   console.log('\n[test-driver] All tests passed cleanly!');
 }
 
-run().catch((err) => {
-  console.error('[test-driver] Test failed with error:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  run().catch((err) => {
+    console.error('[test-driver] Test failed with error:', err);
+    process.exit(1);
+  });
+} else {
+  // Mock driver for acp-server tests: the server loads this module when
+  // WEB_GEMINI_DRIVER_MODULE points at it — no browser is touched.
+  // WEB_GEMINI_TEST_DRIVER_MODE:
+  //   ok                  — always returns a completed answer
+  //   stream_timeout      — always throws {code:'WEB_GEMINI_STREAM_TIMEOUT'}
+  //   stream_timeout_once — first call throws STREAM_TIMEOUT, later calls succeed
+  // WEB_GEMINI_TEST_DRIVER_LOG — JSONL file appended with one line per call
+  // ({accountId, convId}) so tests can observe which account was attempted.
+  const fs = require('fs');
+  let failedOnce = false;
+  module.exports = {
+    sendPrompt: async (opts = {}) => {
+      const logPath = process.env.WEB_GEMINI_TEST_DRIVER_LOG;
+      if (logPath) {
+        try {
+          fs.appendFileSync(logPath, JSON.stringify({
+            accountId: opts.accountId || null,
+            convId: opts.convId || null,
+            model: opts.model || null,
+          }) + '\n');
+        } catch {}
+      }
+      const mode = process.env.WEB_GEMINI_TEST_DRIVER_MODE || 'ok';
+      if (mode === 'stream_timeout' || (mode === 'stream_timeout_once' && !failedOnce)) {
+        failedOnce = true;
+        const e = new Error('generation did not complete within 900s cap — response element lost or never rendered');
+        e.code = 'WEB_GEMINI_STREAM_TIMEOUT';
+        throw e;
+      }
+      const text = 'MOCK_DRIVER_ANSWER';
+      if (typeof opts.onChunk === 'function') opts.onChunk(text);
+      return { convId: opts.convId || 'mock-conv-1', text };
+    },
+  };
+}
