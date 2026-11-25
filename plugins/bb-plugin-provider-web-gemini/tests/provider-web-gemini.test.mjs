@@ -9378,6 +9378,8 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
               throw new Error("Execution context was destroyed");
             }
             if (!target || (target.tagName || "").toLowerCase() === "pending-response") return false;
+            const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+            if (!status.hasFinishedContent || status.hasStopButton || status.isBusyOrThinking) return false;
             return true;
           }
           return target !== null || state.stopVisible;
@@ -9825,6 +9827,197 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
       } finally {
         process.env.WEB_GEMINI_SESSION_CAP_MS = "20000";
       }
+    }
+
+    // 12. (Blocker 1) empty model-response (shell) replaces image before final scan:
+    // node exists but finished content is lost without captured text ->
+    // stalls via STALL_MS with 'response element lost', not passed with raw text.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Searching the web",
+          children: [
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      const shellDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Searching the web",
+          children: [],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      h.state.onPoll = (p) => {
+        if (p >= 3) {
+          h.state.doc = shellDoc;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          return true;
+        }
+      );
+    }
+
+    // 13. (Blocker 2) short message-content replaces raw text during last capture:
+    // onChunk streams chunk starting from offset 0, streamedAny is true.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Searching the web",
+          children: [
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      const shortDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Done.",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Done." }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      h.state.onPoll = (p) => {
+        if (p >= 3) {
+          h.state.doc = shortDoc;
+        }
+      };
+
+      let streamedChunk = "";
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+        onChunk: (c) => { streamedChunk += c; },
+      });
+      assert.equal(String(res), "Done.");
+      assert.equal(streamedChunk, "Done.");
+      assert.equal(res.textSource, "mc");
+    }
+
+    // 14. (Blocker 2) whitespace from remount does not overwrite captured text:
+    // captured text is retained and returned.
+    {
+      const h = harness({ advanceMs: 200 });
+      const textDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Final answer retained.",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "Final answer retained." }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      const whitespaceDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "   ",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "   " }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = textDoc;
+      h.state.stopVisible = false;
+      h.state.onPoll = (p) => {
+        if (p >= 3) {
+          h.state.doc = whitespaceDoc;
+        }
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+        requireFullDelivery: true,
+      });
+      assert.equal(String(res), "Final answer retained.");
+      assert.equal(res.textSource, "mc");
+    }
+
+    // 15. (Blocker 3) late loss before remount within stall window in medium mode:
+    // stall window is measured from loss; turn survives and succeeds after remount.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      let restoreAt = null;
+      h.state.onTimeout = () => {
+        if (restoreAt !== null && h.state.now >= restoreAt) {
+          h.state.doc = imgDoc;
+        }
+      };
+      h.state.onPoll = (p) => {
+        if (p === 3) {
+          h.state.doc = noTargetDoc({ stop: false });
+          restoreAt = h.state.now + 400;
+        }
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "medium",
+        stallMs: 1500,
+      });
+      assert.equal(String(res), "", "medium thinking must complete cleanly after remount within stall window");
     }
   } finally {
     restoreAll();
