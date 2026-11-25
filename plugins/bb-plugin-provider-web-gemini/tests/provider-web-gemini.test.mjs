@@ -10415,3 +10415,421 @@ test("42. PLUG-381 review blocker: post-cap evaluate hang with available Stop cl
     else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
   }
 });
+
+test("43. PLUG-381 review blocker: two download buttons in one card with common data-file-id", async () => {
+  const btn1 = createMockElement({
+    id: "btn-1",
+    tagName: "button",
+    attributes: { "aria-label": "Download report", download: "" },
+  });
+  const btn2 = createMockElement({
+    id: "btn-2",
+    tagName: "button",
+    attributes: { "aria-label": "Download appendix", download: "" },
+  });
+
+  const wrapper = createMockElement({
+    id: "shared-exports",
+    tagName: "div",
+    attributes: { "data-file-id": "shared-exports" },
+    children: [btn1, btn2],
+  });
+  btn1.parent = wrapper;
+  btn2.parent = wrapper;
+
+  const target = createMockElement({
+    id: "r0",
+    tagName: "model-response",
+    children: [wrapper],
+  });
+  wrapper.parent = target;
+
+  const scan = findGeneratedFileCandidates(target, { tagAttr: "dl-btn" });
+  assert.equal(scan.length, 2, "Both buttons should be detected as candidates");
+  assert.equal(scan[0].cardId, "shared-exports");
+  assert.equal(scan[1].cardId, "shared-exports");
+
+  const id1 = candidateId(scan[0]);
+  const id2 = candidateId(scan[1]);
+  assert.notEqual(id1, id2, "Two buttons in the same card must have distinct candidateId");
+  assert.ok(id1.includes("Download report"), `Candidate 1 ID must reflect its button: ${id1}`);
+  assert.ok(id2.includes("Download appendix"), `Candidate 2 ID must reflect its button: ${id2}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-btns-"));
+  try {
+    const clickedTags = [];
+    let downloadListener = null;
+    const mockPage = {
+      $: async (sel) => {
+        const match = /data-argon-dl="([^"]+)"/.exec(sel);
+        if (match) {
+          const tag = match[1];
+          return {
+            scrollIntoViewIfNeeded: async () => {},
+            click: async () => {
+              clickedTags.push(tag);
+              if (downloadListener) {
+                downloadListener({
+                  suggestedFilename: () => (tag === scan[1].tag ? "appendix.pdf" : "report.pdf"),
+                  saveAs: async (dest) => {
+                    fs.writeFileSync(dest, "%PDF-1.4 mock content");
+                  },
+                });
+              }
+            },
+          };
+        }
+        return null;
+      },
+      evaluate: async (fn, arg) => {
+        if (arg && arg.candSrc) return scan;
+        return null;
+      },
+      on: (evt, fn) => {
+        if (evt === "download") downloadListener = fn;
+      },
+      off: () => {
+        downloadListener = null;
+      },
+    };
+
+    const res = await collectGeneratedFiles(mockPage, {
+      dir: tmpDir,
+      sessionId: "test-btns",
+      candidates: scan,
+    });
+    assert.equal(res.files.length, 2, "Both buttons must result in downloaded files");
+    assert.equal(clickedTags.length, 2, "Both button candidates must be clicked");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("44. PLUG-381 review blocker: session cap during file download exits swiftly without hanging post-download evaluate", async () => {
+  const realDateNow = Date.now;
+  const clock = { now: 1_000_000 };
+  Date.now = () => clock.now;
+
+  let stopClicked = false;
+  let hangingEvaluateEntered = false;
+  const activeStop = {
+    disabled: false,
+    getAttribute: (a) => null,
+    click: async () => {
+      stopClicked = true;
+    },
+  };
+
+  const hangingTimers = [];
+  const mockPage = {
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    waitForSelector: async (sel) => ({
+      click: async () => {},
+      innerText: async () => "Neon high",
+      getAttribute: async () => null,
+    }),
+    waitForTimeout: async (ms) => {
+      clock.now += ms;
+    },
+    keyboard: {
+      press: async () => {},
+      insertText: async () => {},
+    },
+    $: async (sel) => (/stop/i.test(sel) ? activeStop : null),
+    $$: async (sel) => (/stop/i.test(sel) ? [activeStop] : []),
+    context: () => ({
+      request: {
+        get: async (url) => {
+          clock.now += 3000;
+          return {
+            ok: () => true,
+            url: () => url,
+            headers: () => ({ "content-type": "application/pdf" }),
+            body: async () => Buffer.from("%PDF-1.4\ncontent"),
+          };
+        },
+      },
+    }),
+    evaluate: async (fn, arg) => {
+      if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+      if (arg && arg.sel) return true;
+      if (arg && arg.fnSrc && !arg.checkSrc && !arg.detectOnly) return true;
+      if (arg && arg.candSrc) {
+        return [
+          {
+            kind: "link",
+            tag: "dl-1",
+            href: "https://contribution.usercontent.google.com/file.pdf",
+            name: "file.pdf",
+            canClick: false,
+            cardId: null,
+            nodeUid: "n1",
+          },
+        ];
+      }
+      if (arg && arg.checkSrc && arg.fnSrc) {
+        return {
+          targetFound: true,
+          hasStopButton: true,
+          isBusyOrThinking: false,
+          hasFinishedContent: true,
+          hasActionButtons: true,
+          hasActiveThinkingOrTool: false,
+          statusText: "The answer starts here.",
+          thoughtText: null,
+          childCount: 1,
+          targetTextLength: 23,
+          currentText: { src: "mc", text: "The answer starts here." },
+        };
+      }
+      if (arg && (arg.candidates || arg.rpcid)) {
+        return { text: "", domTier: "pro" };
+      }
+      hangingEvaluateEntered = true;
+      return new Promise((resolve) => {
+        const t = setTimeout(resolve, 30000);
+        t.unref?.();
+        hangingTimers.push(t);
+      });
+    },
+  };
+
+  const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "2000";
+  _setDriverHooks({
+    ensureChrome: async () => {},
+    connectOverCDP: async () => ({ close: async () => {} }),
+    getGeminiPage: async () => mockPage,
+    dismissOverlays: async () => {},
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-cap-"));
+  try {
+    let threw = null;
+    const startT = realDateNow();
+    try {
+      await sendPrompt({
+        prompt: "Generate a report",
+        isNewChat: false,
+        thinking: "high",
+        downloadsDir: tmpDir,
+      });
+    } catch (err) {
+      threw = err;
+    }
+    const elapsed = realDateNow() - startT;
+    assert.ok(threw, "sendPrompt must reject on session cap exceeded during download");
+    assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+    assert.equal(hangingEvaluateEntered, false, "Post-download evaluate must NOT be entered when cap has expired");
+    assert.equal(stopClicked, true, "Stop button must be clicked when cap is reached");
+    assert.ok(elapsed < 2000, `Post-download cap handling must complete swiftly (took ${elapsed}ms)`);
+  } finally {
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+    for (const t of hangingTimers) clearTimeout(t);
+    if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+    else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("45. PLUG-381 review blocker: slow stop query recognition and target loss taxonomy", async () => {
+  // Part 1: Slow stop query times out at 1.5s, falls back to last confirmed status, and clicks active stop
+  {
+    const realDateNow = Date.now;
+    const clock = { now: 1_000_000 };
+    Date.now = () => clock.now;
+
+    let stopQueries = 0;
+    let stopClicked = false;
+    const hangingTimers = [];
+    const hangingResolves = [];
+    const stopBtn = {
+      disabled: false,
+      getAttribute: () => null,
+      click: async () => {
+        stopClicked = true;
+      },
+    };
+
+    const mockPage = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async (sel) => ({
+        click: async () => {},
+        innerText: async () => "Neon high",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async (ms) => {
+        clock.now += ms;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async (sel) => {
+        if (!/stop/i.test(sel)) return [];
+        if (clock.now >= 1_001_000) {
+          stopQueries++;
+          if (stopQueries === 1) {
+            return new Promise((resolve) => {
+              const t = setTimeout(() => resolve([stopBtn]), 1800);
+              hangingTimers.push(t);
+              hangingResolves.push(resolve);
+            });
+          }
+        }
+        return [stopBtn];
+      },
+      evaluate: async (fn, arg) => {
+        if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+        if (arg && arg.sel) return true;
+        if (arg && arg.fnSrc && !arg.checkSrc) return true;
+        if (arg && arg.checkSrc && arg.fnSrc) {
+          clock.now += 500;
+          return {
+            targetFound: false,
+            hasStopButton: true,
+            isBusyOrThinking: true,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasActiveThinkingOrTool: false,
+            statusText: "Searching the web",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 17,
+            currentText: { src: "raw", text: "Searching the web" },
+          };
+        }
+        if (arg && (arg.candidates || arg.rpcid)) {
+          return { text: "", domTier: "pro" };
+        }
+        return null;
+      },
+    };
+
+    const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "1000";
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => mockPage,
+      dismissOverlays: async () => {},
+    });
+
+    try {
+      let threw = null;
+      try {
+        await sendPrompt({ prompt: "Search test", isNewChat: false, thinking: "high" });
+      } catch (err) {
+        threw = err;
+      }
+      assert.ok(threw, "sendPrompt must reject on cap");
+      assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+      assert.ok(
+        threw.message.includes("generation still running"),
+        `Error must indicate generation still running: ${threw.message}`
+      );
+      assert.equal(stopClicked, true, "Stop button must be clicked despite slow initial stop lookup");
+    } finally {
+      Date.now = realDateNow;
+      _setDriverHooks(null);
+      for (const res of hangingResolves) res([stopBtn]);
+      for (const t of hangingTimers) clearTimeout(t);
+      await new Promise((r) => setTimeout(r, 50));
+      if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+      else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    }
+  }
+
+  // Part 2: When post-scan probe reports target lost, lastTargetFound = false produces 'response element lost'
+  {
+    const realDateNow = Date.now;
+    const clock = { now: 1_000_000 };
+    Date.now = () => clock.now;
+
+    let evalTurn = 0;
+    const mockPage = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async (sel) => ({
+        click: async () => {},
+        innerText: async () => "Neon medium",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async (ms) => {
+        clock.now += ms;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+        if (arg && arg.sel) return true;
+        if (arg && arg.fnSrc && !arg.checkSrc && !arg.stopBtnSelector) return true;
+        if (arg && arg.checkSrc && arg.fnSrc) {
+          evalTurn++;
+          return {
+            targetFound: evalTurn === 1,
+            hasStopButton: false,
+            isBusyOrThinking: false,
+            hasFinishedContent: evalTurn === 1,
+            hasActionButtons: true,
+            hasActiveThinkingOrTool: false,
+            statusText: "The answer starts here.",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 23,
+            currentText: { src: "mc", text: "The answer starts here." },
+          };
+        }
+        if (arg && arg.stopBtnSelector) {
+          clock.now += 2000;
+          return {
+            alive: false,
+            hasStop: false,
+            isBusy: false,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasFile: false,
+            fileCands: [],
+            candsSig: "",
+            mcText: null,
+          };
+        }
+        if (arg && (arg.candidates || arg.rpcid)) {
+          return { text: "", domTier: "pro" };
+        }
+        return null;
+      },
+    };
+
+    const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "1000";
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => mockPage,
+      dismissOverlays: async () => {},
+    });
+
+    try {
+      let threw = null;
+      try {
+        await sendPrompt({ prompt: "Medium loss test", isNewChat: false, thinking: "medium" });
+      } catch (err) {
+        threw = err;
+      }
+      assert.ok(threw, "sendPrompt must reject on cap");
+      assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+      assert.ok(
+        threw.message.includes("response element lost or never rendered"),
+        `Error message must note response element lost: ${threw.message}`
+      );
+    } finally {
+      Date.now = realDateNow;
+      _setDriverHooks(null);
+      if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+      else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    }
+  }
+});

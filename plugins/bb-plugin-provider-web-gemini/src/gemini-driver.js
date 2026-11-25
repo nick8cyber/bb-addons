@@ -1092,10 +1092,14 @@ function withTimeout(promise, ms, fallbackValue = null) {
   });
 }
 
-async function stopGeneration(page, timeoutMs = 2000) {
+async function stopGeneration(page, timeoutMs = 2000, knownBtn = null) {
   if (!page) return;
   const deadline = Date.now() + timeoutMs;
   try {
+    if (knownBtn && typeof knownBtn.click === 'function') {
+      await knownBtn.click({ timeout: Math.max(200, deadline - Date.now()) }).catch(() => {});
+      return;
+    }
     const stopBtn = await withTimeout(
       findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
       Math.max(200, deadline - Date.now()),
@@ -1224,14 +1228,19 @@ const ACTION_BUTTONS_SELECTOR = [
 function candidateId(c) {
   if (!c) return '';
   if (c.kind === 'link' && c.href) return `link:${c.href}`;
-  if (c.cardId) return `${c.kind || 'click'}:card:${c.cardId}`;
-  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}`;
+  if (c.cardId) {
+    const sub = [c.nodeUid ? `uid:${c.nodeUid}` : '', (c.name || '').trim()].filter(Boolean).join(':');
+    return `${c.kind || 'click'}:card:${c.cardId}${sub ? `:${sub}` : ''}`;
+  }
+  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}:${(c.name || '').trim()}`;
   return `${c.kind || 'click'}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidateSignature(c) {
   if (!c) return '';
-  const idPart = c.cardId ? `card:${c.cardId}` : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+  const idPart = c.cardId
+    ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
+    : (c.nodeUid ? `uid:${c.nodeUid}` : '');
   return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
@@ -2606,18 +2615,33 @@ async function sendPrompt({
               }
             }
 
+            // Check budget immediately after collecting files (Blocker 1)
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
             // 4. Final check for latest message-content text before confirming completion
             try {
-              const finalText = await safeEval(page,
-                ({ idx, promptPrefix, fnSrc }) => {
-                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-                  if (!fn) return null;
-                  const target = fn(document, idx, promptPrefix);
-                  if (!target) return null;
-                  const mc = target.querySelector('message-content');
-                  return mc ? mc.innerText : null;
-                },
-                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+              const remainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+              if (remainingBudget <= 0) {
+                completedSuccessfully = false;
+                break;
+              }
+              const finalText = await withTimeout(
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc }) => {
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return null;
+                    const target = fn(document, idx, promptPrefix);
+                    if (!target) return null;
+                    const mc = target.querySelector('message-content');
+                    return mc ? mc.innerText : null;
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                ),
+                remainingBudget,
+                null
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
                 throw err;
@@ -2729,7 +2753,9 @@ async function sendPrompt({
                   const hasFile = Array.isArray(fileCands) && fileCands.length > 0;
                   const candSig = (c) => {
                     if (!c) return '';
-                    const idPart = c.cardId ? `card:${c.cardId}` : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+                    const idPart = c.cardId
+                      ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
+                      : (c.nodeUid ? `uid:${c.nodeUid}` : '');
                     return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
                   };
                   const candsSig = Array.isArray(fileCands) ? fileCands.map(candSig).sort().join('|') : '';
@@ -2761,15 +2787,30 @@ async function sendPrompt({
               );
             };
 
+            const postRemainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (postRemainingBudget <= 0) {
+              completedSuccessfully = false;
+              break;
+            }
+
             let postCheck = null;
             let postProbeErr = null;
             try {
-              postCheck = await runPostCheckProbe().catch((err) => {
+              postCheck = await withTimeout(
+                runPostCheckProbe(),
+                postRemainingBudget,
+                null
+              ).catch((err) => {
                 postProbeErr = err;
                 return null;
               });
             } catch (err) {
               postProbeErr = err;
+            }
+
+            if (postCheck === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
             }
 
             if (postProbeErr !== null) {
@@ -2868,8 +2909,15 @@ async function sendPrompt({
 
               if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
 
+              const rescanRemainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+              if (rescanRemainingBudget <= 0) break;
+
               // Re-probe page status after rescan/downloading using the same scanner
-              postCheck = await runPostCheckProbe().catch((err) => {
+              postCheck = await withTimeout(
+                runPostCheckProbe(),
+                rescanRemainingBudget,
+                null
+              ).catch((err) => {
                 postProbeErr = err;
                 return null;
               });
@@ -3000,34 +3048,42 @@ async function sendPrompt({
     if (!completedSuccessfully || Date.now() - streamStartTime >= SESSION_CAP_MS) {
       let stillRunning = false;
       let stopQueryFailed = false;
+      let stopActive = false;
+      let stopBtn = null;
+      const STOP_QUERY_TIMEOUT = Symbol('STOP_QUERY_TIMEOUT');
       try {
-        let stopActive = false;
-        const stopBtn = await withTimeout(
+        stopBtn = await withTimeout(
           findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
           1500,
-          null
+          STOP_QUERY_TIMEOUT
         ).catch((err) => {
           stopQueryFailed = true;
           return null;
         });
-        if (stopBtn) stopActive = true;
-        stillRunning = stopActive || (stopQueryFailed && Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton));
+        if (stopBtn === STOP_QUERY_TIMEOUT) {
+          stopQueryFailed = true;
+        } else if (stopBtn) {
+          stopActive = true;
+        }
       } catch {
         stopQueryFailed = true;
-        stillRunning = Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton);
       }
       if (stopQueryFailed && probeFailedAt === null) {
         probeFailedAt = Date.now();
       }
+      stillRunning = stopQueryFailed
+        ? Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton)
+        : stopActive;
       if (stillRunning) {
-        await withTimeout(stopGeneration(page, 2000), 2000, null).catch(() => {});
+        const knownBtn = stopActive && stopBtn !== STOP_QUERY_TIMEOUT ? stopBtn : null;
+        await withTimeout(stopGeneration(page, 2000, knownBtn), 2000, null).catch(() => {});
       }
       const probeNote = probeFailedAt !== null
         ? ' (last status probe failed — page may be navigating or the context was destroyed)'
         : '';
       const reasonText = stillRunning
         ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
-        : (lastTargetFound || Boolean(lastSuccessfulStatus?.targetFound))
+        : lastTargetFound
         ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
         : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
       const e = new Error(reasonText + probeNote);
