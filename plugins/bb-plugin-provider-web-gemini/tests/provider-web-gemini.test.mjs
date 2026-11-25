@@ -6584,12 +6584,23 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
           state.fileScans = (state.fileScans || 0) + 1;
           const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
           if (!target) return { candidates: [], meta: {} };
+          const meta = {};
+          const txt = String(target.innerText || '');
+          if (
+            /(подключ\w+|connect\w*|requires?|требуется|нужно|activate)\b[\s\S]{0,80}google drive/i.test(txt) ||
+            /google drive[\s\S]{0,80}(требуется|required|integration|интеграци|подключ)/i.test(txt)
+          ) {
+            meta.driveGate = true;
+          } else if (target.querySelector && target.querySelector('.file-card, generated-image, [data-file-id]')) {
+            meta.nonExportable = true;
+            meta.mediaKind = 'card';
+          }
           return {
             candidates: findGeneratedFileCandidates(target, {
               detectOnly: arg.detectOnly,
               tagAttr: arg.tagAttr,
             }),
-            meta: {},
+            meta,
           };
         }
         if (arg && arg.fnSrc) {
@@ -7292,6 +7303,76 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
       assert.equal(String(res), "", "image-only answer completes with empty text");
       const span = h.state.now - h.state.firstStatusAt;
       assert.ok(span < 1000, `image-only answer must complete before the stall window, got ${span}ms`);
+    }
+
+    // (е-chat) Answer is only an image (no text) with downloadsDir set (standard ACP chat) —
+    // completes with empty text and does not repeatedly re-scan until cap.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.stopVisible = false;
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 1000,
+        downloadsDir: "/tmp/mock-downloads",
+      });
+      assert.equal(String(res), "", "image-only answer with downloadsDir completes with empty text");
+      const span = h.state.now - h.state.firstStatusAt;
+      assert.ok(span < 1000, `image-only answer with downloadsDir must complete before stall window, got ${span}ms`);
+      assert.ok((h.state.fileScans || 0) <= 2, `image-only answer must not repeatedly scan files until cap, got ${h.state.fileScans} scans`);
+    }
+
+    // (е-nonexportable) Answer is a Drive export gate card / non-exportable card with downloadsDir —
+    // completes with skippedDownloads and does not repeatedly re-scan until cap.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          innerText: "Requires Google Drive integration to export",
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({
+              id: "fc0",
+              tagName: "button",
+              attributes: { class: "file-card", "aria-label": "Export to Google Drive" },
+              innerText: "Export to Google Drive (Requires Google Drive integration to export)",
+            }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.stopVisible = false;
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 1000,
+        downloadsDir: "/tmp/mock-downloads",
+      });
+      assert.equal(String(res), "", "non-exportable card answer completes with empty text");
+      assert.ok(Array.isArray(res.skippedDownloads) && res.skippedDownloads.length > 0, "must return skippedDownloads");
+      assert.ok(res.skippedDownloads[0].reason, "must report reason in skippedDownloads");
+      const span = h.state.now - h.state.firstStatusAt;
+      assert.ok(span < 1000, `non-exportable card must complete before stall window, got ${span}ms`);
+      assert.ok((h.state.fileScans || 0) <= 2, `non-exportable card must not repeatedly scan files until cap, got ${h.state.fileScans} scans`);
     }
 
     // (е2) Answer is only a generated file — a link with an empty download=""
@@ -8349,7 +8430,7 @@ test("36. PLUG-408: search metrics, hNvQHb parser, whitelist dialogs, wave prote
 });
 
 test("37. PLUG-381: lost mid-generation model-response never passes — the unconditional cap refuses; stale hidden error + live thinking cannot kill the turn", async () => {
-  const mkPage = (evaluate, waitAdvanceMs = 0, clock = null) => ({
+  const mkPage = (evaluate, waitAdvanceMs = 0, clock = null, querySelector = async () => null) => ({
     url: () => "https://gemini.google.com/app",
     goto: async () => {},
     waitForSelector: async () => ({ click: async () => {} }),
@@ -8357,7 +8438,7 @@ test("37. PLUG-381: lost mid-generation model-response never passes — the unco
       if (clock) clock.now += waitAdvanceMs;
     },
     keyboard: { press: async () => {}, insertText: async () => {} },
-    $: async () => null,
+    $: querySelector,
     $$: async () => [],
     evaluate,
   });
@@ -8842,6 +8923,52 @@ test("37. PLUG-381: lost mid-generation model-response never passes — the unco
     Date.now = realDateNow;
   }
 
+  /* --- F3. (Blocker 3) Session cap with safeQuery exception: page.$ throws "Execution context was destroyed"
+           when checking stop-button at cap — must yield WEB_GEMINI_STREAM_TIMEOUT with probe-failed note --- */
+  const clockF3 = { now: 6_800_000 };
+  Date.now = () => clockF3.now;
+  let pollF3 = 0;
+  const pageF3 = mkPage(
+    async (fn, arg) => {
+      if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+      if (arg && arg.sel) return true;
+      if (arg && arg.fnSrc && !arg.checkSrc) return true;
+      if (arg && arg.checkSrc) {
+        pollF3++;
+        return {
+          targetFound: true,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          currentText: { src: "raw", text: "Searching the web" },
+        };
+      }
+      return null;
+    },
+    1000,
+    clockF3,
+    async (sel) => {
+      if (sel && /stop/i.test(sel) && clockF3.now - 6_800_000 >= 10000) {
+        throw new Error("Execution context was destroyed");
+      }
+      return null;
+    }
+  );
+
+  try {
+    await assert.rejects(
+      runWith(pageF3, { WEB_GEMINI_SESSION_CAP_MS: "10000" }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT");
+        assert.match(err.message, /status probe failed — page may be navigating or the context was destroyed/);
+        return true;
+      }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+
   /* --- G. Заход-3 blocker repro: node unmounted + VISIBLE thinking
           indicator + a STALE hidden error banner in the document — the
           old document-wide terminal detection matched the leftover chrome
@@ -9227,11 +9354,15 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
           state.fileScans = (state.fileScans || 0) + 1;
           const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
           if (!target) return { candidates: [], meta: {} };
+          const cands = findGeneratedFileCandidates(target, {
+            detectOnly: arg.detectOnly,
+            tagAttr: arg.tagAttr,
+          });
+          if (state.dropAfterFileScan) {
+            state.doc = noTargetDoc({ stop: false });
+          }
           return {
-            candidates: findGeneratedFileCandidates(target, {
-              detectOnly: arg.detectOnly,
-              tagAttr: arg.tagAttr,
-            }),
+            candidates: cands,
             meta: {},
           };
         }
@@ -9472,6 +9603,76 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
       assert.ok(
         delta >= 1000 && delta < 1400,
         `stall must occur after stallMs from loss of target, got ${delta}ms`
+      );
+    }
+
+    // 6. (Blocker 2) Потеря несобранного ответа после успешного detectOnly (task mode):
+    // scan находит карточку (hasGeneratedFile: true), но узел уходит сразу после скана ->
+    // hasGeneratedFile сбрасывается, ход ожидает remount и падает по STALL_MS с 'response element lost',
+    // а не возвращает ложный успех с hasGeneratedFile: true.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: false });
+      h.state.stopVisible = false;
+      h.state.dropAfterFileScan = true;
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+          requireFullDelivery: true,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          assert.match(err.message, /response element lost/);
+          return true;
+        }
+      );
+    }
+
+    // 7. (Blocker 2) Исчезновение изображения без downloadsDir (CLI mode):
+    // стабильное изображение исчезает во время финальной пробы ->
+    // ход падает по STALL_MS с 'response element lost', а не завершается успехом с пустым текстом.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      let lostAt = null;
+      h.state.onPoll = (p) => {
+        // Drop node on poll 2 (after stability reached)
+        if (p >= 2) {
+          h.state.doc = noTargetDoc({ stop: false });
+          lostAt ??= h.state.now;
+        }
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          assert.match(err.message, /response element lost/);
+          return true;
+        }
       );
     }
   } finally {
