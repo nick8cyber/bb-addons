@@ -9323,6 +9323,7 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
       }),
       waitForTimeout: async () => {
         state.now += advanceMs;
+        state.onTimeout?.(advanceMs);
       },
       keyboard: { press: async () => {}, insertText: async () => {} },
       $: async (sel) => {
@@ -9371,6 +9372,13 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
           if (src.includes("querySelector('message-content')")) {
             const mc = target && target.querySelector("message-content");
             return mc ? mc.innerText : null;
+          }
+          if (src.includes("pending-response")) {
+            if (state.postProbeError) {
+              throw new Error("Execution context was destroyed");
+            }
+            if (!target || (target.tagName || "").toLowerCase() === "pending-response") return false;
+            return true;
           }
           return target !== null || state.stopVisible;
         }
@@ -9674,6 +9682,149 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
           return true;
         }
       );
+    }
+
+    // 8. (Blocker 2) Временное исчезновение изображения во время финальной проверки с запланированным remount:
+    // узел исчезает во время финальной проверки (400мс до remount), ход не завершается преждевременно с ошибкой через 0мс,
+    // а дожидается восстановления узла в окне stallMs и успешно завершается.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+      let restoreAt = null;
+      h.state.onTimeout = () => {
+        if (restoreAt !== null && h.state.now >= restoreAt) {
+          h.state.doc = imgDoc;
+        }
+      };
+      h.state.onPoll = (p) => {
+        if (p === 3) {
+          // Drop node right after stable check starts finalization
+          h.state.doc = noTargetDoc({ stop: false });
+          restoreAt = h.state.now + 400;
+        }
+      };
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 1500,
+      });
+      assert.equal(String(res), "", "turn must complete cleanly after remount within stall window");
+    }
+
+    // 9. (Blocker 1) Карточка в task-режиме подменяется на pending-response после detectOnly:
+    // hasGeneratedFile сбрасывается, ход не завершается ложным успехом с raw-текстом "Searching the web",
+    // а ожидает remount и падает по STALL_MS.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: false });
+      h.state.stopVisible = false;
+      const pendingDoc = docOf([
+        uq(["p0"]),
+        createMockElement({
+          id: "p0",
+          tagName: "pending-response",
+          preceding: ["q0"],
+          innerText: "Searching the web",
+        }),
+      ]);
+      h.state.onFileScan = () => {
+        h.state.doc = pendingDoc;
+      };
+
+      await assert.rejects(
+        h.drive({
+          prompt: PROMPT,
+          isNewChat: false,
+          thinking: "high",
+          stallMs: 1000,
+          requireFullDelivery: true,
+        }),
+        (err) => {
+          assert.equal(err.code, "WEB_GEMINI_STALLED");
+          return true;
+        }
+      );
+    }
+
+    // 10. (Blocker 3) Живое изображение в task-режиме (requireFullDelivery: true):
+    // драйвер не классифицирует живое изображение как потерю узла и не падает по STALL,
+    // а штатно возвращает результат для verify.
+    {
+      const h = harness({ advanceMs: 200 });
+      const imgDoc = docOf([
+        uq(["r0"]),
+        createMockElement({
+          id: "r0",
+          tagName: "model-response",
+          preceding: ["q0"],
+          children: [
+            createMockElement({ id: "mc0", tagName: "message-content", innerText: "" }),
+            createMockElement({ id: "gi0", tagName: "generated-image" }),
+            createMockElement({ id: "fb0", tagName: "response-feedback" }),
+          ],
+        }),
+      ]);
+      h.state.doc = imgDoc;
+      h.state.stopVisible = false;
+
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 1000,
+        requireFullDelivery: true,
+      });
+      assert.equal(String(res), "", "must complete cleanly without stall in task mode");
+      assert.equal(res.files.length, 0);
+      assert.equal(res.hasGeneratedFile, undefined);
+    }
+
+    // 11. (Diagnosis) Сбой пробы после скана (Execution context was destroyed) при пересечении капа:
+    // lastTargetFound сохраняется, probeFailedAt устанавливается -> ошибка WEB_GEMINI_STREAM_TIMEOUT
+    // содержит пометку probe failed, а не 'response element lost or never rendered'.
+    {
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = fileDoc({ stop: false });
+      h.state.stopVisible = false;
+      h.state.postProbeError = true;
+
+      process.env.WEB_GEMINI_SESSION_CAP_MS = "1000";
+      try {
+        await assert.rejects(
+          h.drive({
+            prompt: PROMPT,
+            isNewChat: false,
+            thinking: "high",
+            stallMs: 20000,
+            requireFullDelivery: true,
+          }),
+          (err) => {
+            assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT");
+            assert.match(err.message, /status probe failed — page may be navigating or the context was destroyed/);
+            assert.match(err.message, /generation did not complete within 1s cap/);
+            assert.doesNotMatch(err.message, /response element lost or never rendered/);
+            return true;
+          }
+        );
+      } finally {
+        process.env.WEB_GEMINI_SESSION_CAP_MS = "20000";
+      }
     }
   } finally {
     restoreAll();

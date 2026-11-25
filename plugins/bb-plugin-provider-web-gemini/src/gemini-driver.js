@@ -2282,29 +2282,72 @@ async function sendPrompt({
               collHasFile = Boolean(coll.hasGeneratedFile);
             }
 
-            // 4. Verify post-scan target survival when relying on uncollected content / detected file / image
+            // 4. Final check for latest message-content text before confirming completion
+            try {
+              const finalText = await safeEval(page,
+                ({ idx, promptPrefix, fnSrc }) => {
+                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                  if (!fn) return null;
+                  const target = fn(document, idx, promptPrefix);
+                  if (!target) return null;
+                  const mc = target.querySelector('message-content');
+                  return mc ? mc.innerText : null;
+                },
+                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+              ).catch((err) => {
+                if (isContextDestroyed(err)) return null;
+                throw err;
+              });
+              if (finalText && finalText.length > 0) {
+                if (finalText.length > lastText.length && onChunk && typeof onChunk === 'function') {
+                  onChunk(finalText.slice(lastText.length));
+                }
+                lastText = finalText;
+                lastSrc = 'mc';
+              }
+            } catch {}
+
+            // 5. Verify post-scan / final target survival inside the loop
+            // When relying on uncollected content / detected file / image, the target node
+            // must still be alive and must not be a pending-response indicator.
             const hasCapturedText = hasCapturedMcText();
             const hasDownloadedFiles = collFiles.length > 0 || Boolean(fileResponse);
             if (!hasCapturedText && !hasDownloadedFiles) {
               let postAlive = false;
+              let postProbeErr = null;
               try {
                 postAlive = Boolean(await safeEval(page,
                   ({ idx, promptPrefix, fnSrc }) => {
                     const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
                     if (!fn) return false;
+                    const target = fn(document, idx, promptPrefix);
+                    if (!target) return false;
+                    if ((target.tagName || '').toLowerCase() === 'pending-response') return false;
                     return Boolean(fn(document, idx, promptPrefix));
                   },
                   { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-                ).catch(() => false));
-              } catch {
-                postAlive = false;
+                ).catch((err) => {
+                  postProbeErr = err;
+                  return false;
+                }));
+              } catch (err) {
+                postProbeErr = err;
+              }
+
+              if (postProbeErr !== null) {
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                continue;
               }
 
               if (!postAlive) {
-                // Target disappeared during/after file scan!
+                // Target disappeared or became pending during/after file scan or final probe!
                 // §2.3 п. 2–3 & §6 п. 24: clear uncollected file card flag, return to lost-target polling.
                 lastTargetFound = false;
                 hasGeneratedFile = false;
+                collHasFile = false;
+                collFiles = [];
+                collSkipped = [];
                 stableStartTime = null;
                 if (highWindowStart === null) highWindowStart = Date.now();
                 continue;
@@ -2312,6 +2355,8 @@ async function sendPrompt({
             }
 
             // Target is confirmed live (or content was captured before loss)
+            lastTargetFound = true;
+            probeFailedAt = null;
             generatedFiles = collFiles;
             skippedDownloads = collSkipped;
             hasGeneratedFile = collHasFile;
@@ -2364,28 +2409,6 @@ async function sendPrompt({
       throw e;
     }
 
-    // Final check for the latest message-content text
-    try {
-      const finalText = await safeEval(page,
-        ({ idx, promptPrefix, fnSrc }) => {
-          const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-          if (!fn) return null;
-          const target = fn(document, idx, promptPrefix);
-          if (!target) return null;
-          const mc = target.querySelector('message-content');
-          return mc ? mc.innerText : null;
-        },
-        { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-      );
-      if (finalText && finalText.length > 0) {
-        if (finalText.length > lastText.length && onChunk && typeof onChunk === 'function') {
-          onChunk(finalText.slice(lastText.length));
-        }
-        lastText = finalText;
-        lastSrc = 'mc';
-      }
-    } catch {}
-
     returnedConvId = convId;
     if (isNewChat) {
       const deadline = Date.now() + 5000;
@@ -2413,52 +2436,8 @@ async function sendPrompt({
       }
     }
 
-    if ((downloadsDir || requireFullDelivery) && generatedFiles.length === 0 && !hasGeneratedFile && skippedDownloads.length === 0) {
-      // PLUG-291: файлы, сгенерированные в ответе, скачиваются post-turn —
-      // пока DOM текущего ответа ещё жив (до ephemeral-удаления и парковки).
-      const coll = await collectGeneratedFiles(page, {
-        dir: downloadsDir,
-        sessionId: sessionId || returnedConvId || 'dl',
-        turnIndex: initialCount,
-        promptPrefix,
-        throwIfCancelled,
-        detectOnly: requireFullDelivery,
-      }).catch((err) => {
-        console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
-        return { files: [], skipped: [] };
-      });
-      generatedFiles = coll.files || [];
-      skippedDownloads = coll.skipped || [];
-      hasGeneratedFile = Boolean(coll.hasGeneratedFile);
-    }
-
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
       fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled);
-    }
-
-    let postLoopTargetFound = false;
-    try {
-      postLoopTargetFound = Boolean(await safeEval(page,
-        ({ idx, promptPrefix, fnSrc }) => {
-          const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-          if (!fn) return false;
-          return Boolean(fn(document, idx, promptPrefix));
-        },
-        { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-      ).catch(() => false));
-    } catch {
-      postLoopTargetFound = false;
-    }
-
-    const hasConfirmedAnswer =
-      Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0) ||
-      Boolean(generatedFiles.length > 0 || fileResponse) ||
-      Boolean(postLoopTargetFound && (hasGeneratedFile || skippedDownloads.length > 0 || !requireFullDelivery));
-    if (!hasConfirmedAnswer) {
-      await stopGeneration(page).catch(() => {});
-      const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
-      e.code = 'WEB_GEMINI_STALLED';
-      throw e;
     }
 
     if (ephemeral) {
