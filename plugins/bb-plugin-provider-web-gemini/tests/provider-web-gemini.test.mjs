@@ -10452,8 +10452,8 @@ test("43. PLUG-381 review blocker: two download buttons in one card with common 
   const id1 = candidateId(scan[0]);
   const id2 = candidateId(scan[1]);
   assert.notEqual(id1, id2, "Two buttons in the same card must have distinct candidateId");
-  assert.ok(id1.includes("Download report"), `Candidate 1 ID must reflect its button: ${id1}`);
-  assert.ok(id2.includes("Download appendix"), `Candidate 2 ID must reflect its button: ${id2}`);
+  assert.ok(id1.includes(scan[0].nodeUid), `Candidate 1 ID must reflect its button: ${id1}`);
+  assert.ok(id2.includes(scan[1].nodeUid), `Candidate 2 ID must reflect its button: ${id2}`);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-btns-"));
   try {
@@ -10825,6 +10825,152 @@ test("45. PLUG-381 review blocker: slow stop query recognition and target loss t
         threw.message.includes("response element lost or never rendered"),
         `Error message must note response element lost: ${threw.message}`
       );
+    } finally {
+      Date.now = realDateNow;
+      _setDriverHooks(null);
+      if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+      else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    }
+  }
+});
+
+test("46. PLUG-381 review blocker (round 34): candidateId stable across relabel, stop retry on detached handle, live shell taxonomy", async () => {
+  // Part 1: candidateId remains identical when button changes label/text
+  const btn = createMockElement({
+    id: "btn-x",
+    tagName: "button",
+    attributes: { "aria-label": "Download report", download: "" },
+  });
+  const wrapper = createMockElement({
+    id: "shared-wrap",
+    tagName: "div",
+    attributes: { "data-file-id": "shared-wrap" },
+    children: [btn],
+  });
+  btn.parent = wrapper;
+  const target = createMockElement({
+    id: "r1",
+    tagName: "model-response",
+    children: [wrapper],
+  });
+  wrapper.parent = target;
+
+  const scan1 = findGeneratedFileCandidates(target, { tagAttr: "dl-btn" });
+  assert.equal(scan1.length, 1);
+  const idBefore = candidateId(scan1[0]);
+
+  // Mutate label
+  btn.setAttribute("aria-label", "Download again");
+  const scan2 = findGeneratedFileCandidates(target, { tagAttr: "dl-btn" });
+  assert.equal(scan2.length, 1);
+  const idAfter = candidateId(scan2[0]);
+  assert.equal(idBefore, idAfter, "candidateId must remain stable after label mutation");
+
+  // Part 2: stopGeneration retries after detached handle error
+  let detachedClicked = false;
+  let freshClicked = false;
+  const detachedHandle = {
+    click: async () => {
+      detachedClicked = true;
+      throw new Error("element is not attached to the DOM");
+    },
+  };
+  const freshHandle = {
+    click: async () => {
+      freshClicked = true;
+    },
+  };
+  let lookups = 0;
+  const mockStopPage = {
+    $: async () => null,
+    $$: async () => {
+      lookups++;
+      return lookups === 1 ? [detachedHandle] : [freshHandle];
+    },
+    evaluate: async () => null,
+  };
+  await stopGeneration(mockStopPage, 1000, detachedHandle);
+  assert.ok(detachedClicked, "Initial detached handle must have been attempted");
+  assert.ok(freshClicked, "Fresh handle must be clicked after detached handle fails");
+
+  // Part 3: Live shell (alive: true, hasFinishedContent: false) reports normal cap without 'response element lost'
+  {
+    const realDateNow = Date.now;
+    const clock = { now: 1_000_000 };
+    Date.now = () => clock.now;
+
+    let evalTurn = 0;
+    const mockShellPage = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "Neon high",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async (ms) => { clock.now += ms; },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+        if (arg && arg.sel) return true;
+        if (arg && arg.fnSrc && !arg.checkSrc && !arg.stopBtnSelector) return true;
+        if (arg && arg.checkSrc && arg.fnSrc) {
+          evalTurn++;
+          return {
+            targetFound: true,
+            hasStopButton: false,
+            isBusyOrThinking: false,
+            hasFinishedContent: true,
+            hasActionButtons: true,
+            hasActiveThinkingOrTool: false,
+            statusText: "Searching the web",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 17,
+            currentText: { src: "raw", text: "Searching the web" },
+          };
+        }
+        if (arg && arg.stopBtnSelector) {
+          clock.now += 2000;
+          return {
+            alive: true,
+            hasStop: false,
+            isBusy: false,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasFile: false,
+            fileCands: [],
+            candsSig: "",
+            mcText: null,
+          };
+        }
+        if (arg && (arg.candidates || arg.rpcid)) return { text: "", domTier: "pro" };
+        return null;
+      },
+    };
+
+    const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "1000";
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => mockShellPage,
+      dismissOverlays: async () => {},
+    });
+
+    try {
+      let threw = null;
+      try {
+        await sendPrompt({ prompt: "Live shell test", isNewChat: false, thinking: "high" });
+      } catch (err) {
+        threw = err;
+      }
+      assert.ok(threw, "sendPrompt must reject on cap");
+      assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+      assert.match(threw.message, /generation did not complete within 1s cap/);
+      assert.doesNotMatch(threw.message, /response element lost or never rendered/);
     } finally {
       Date.now = realDateNow;
       _setDriverHooks(null);

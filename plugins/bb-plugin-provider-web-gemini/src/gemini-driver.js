@@ -1097,17 +1097,32 @@ async function stopGeneration(page, timeoutMs = 2000, knownBtn = null) {
   const deadline = Date.now() + timeoutMs;
   try {
     if (knownBtn && typeof knownBtn.click === 'function') {
-      await knownBtn.click({ timeout: Math.max(200, deadline - Date.now()) }).catch(() => {});
-      return;
+      try {
+        await knownBtn.click({ timeout: Math.max(200, deadline - Date.now()) });
+        return;
+      } catch {
+        // knownBtn was detached or failed — fall through and search for fresh stop button
+      }
     }
-    const stopBtn = await withTimeout(
-      findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
-      Math.max(200, deadline - Date.now()),
-      null
-    ).catch(() => null);
-    if (stopBtn) {
-      await stopBtn.click({ timeout: Math.max(200, deadline - Date.now()) }).catch(() => {});
-      return;
+
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 50) break;
+      const stopBtn = await withTimeout(
+        findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
+        Math.max(100, remaining),
+        null
+      ).catch(() => null);
+      if (stopBtn) {
+        try {
+          await stopBtn.click({ timeout: Math.max(100, deadline - Date.now()) });
+          return;
+        } catch {
+          // click failed (detached or error), retry within remaining deadline
+          continue;
+        }
+      }
+      break;
     }
 
     const remaining = deadline - Date.now();
@@ -1229,10 +1244,10 @@ function candidateId(c) {
   if (!c) return '';
   if (c.kind === 'link' && c.href) return `link:${c.href}`;
   if (c.cardId) {
-    const sub = [c.nodeUid ? `uid:${c.nodeUid}` : '', (c.name || '').trim()].filter(Boolean).join(':');
-    return `${c.kind || 'click'}:card:${c.cardId}${sub ? `:${sub}` : ''}`;
+    const sub = c.nodeUid ? `:uid:${c.nodeUid}` : '';
+    return `${c.kind || 'click'}:card:${c.cardId}${sub}`;
   }
-  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}:${(c.name || '').trim()}`;
+  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}`;
   return `${c.kind || 'click'}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
@@ -1241,7 +1256,7 @@ function candidateSignature(c) {
   const idPart = c.cardId
     ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
     : (c.nodeUid ? `uid:${c.nodeUid}` : '');
-  return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+  return `${c.kind}:${idPart}:${c.nodeUid ? '' : (c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
 }
 
 function candidatesSignature(cands) {
@@ -2404,72 +2419,95 @@ async function sendPrompt({
           const stableMs = Date.now() - stableStartTime;
           if (isTurnComplete(effectiveStatus, { stableMs, stableDurationMs: STABLE_DURATION_MS, fallbackDurationMs: STABLE_FALLBACK_MS })) {
             // 1. Probe target existence to distinguish missing target, probe failure, and live node without text.
+            const preRemainingBudget1 = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (preRemainingBudget1 <= 0) {
+              completedSuccessfully = false;
+              break;
+            }
+
             let targetAlive = false;
             let targetProbeErr = null;
             let probeHasStop = false;
             let probeIsBusy = false;
             try {
-              const probeRes = await safeEval(page,
-                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
-                  const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
-                  let hasStop = false;
-                  for (const el of stopEls) {
-                    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
-                      hasStop = true;
-                      break;
+              const probeRes = await withTimeout(
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
+                    const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+                    let hasStop = false;
+                    for (const el of stopEls) {
+                      if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                        hasStop = true;
+                        break;
+                      }
                     }
-                  }
 
-                  const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
-                  const isInsideThoughts = (el) => {
-                    if (!el) return false;
-                    if (el.closest) {
-                      try {
-                        if (el.closest('model-thoughts')) return true;
-                      } catch {}
-                    }
-                    for (let p = el; p; p = parentOf(p)) {
-                      if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
-                    }
-                    return false;
-                  };
+                    const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
+                    const isInsideThoughts = (el) => {
+                      if (!el) return false;
+                      if (el.closest) {
+                        try {
+                          if (el.closest('model-thoughts')) return true;
+                        } catch {}
+                      }
+                      for (let p = el; p; p = parentOf(p)) {
+                        if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
+                      }
+                      return false;
+                    };
 
-                  let isBusy = false;
-                  if (document.querySelectorAll) {
-                    const busyEls = Array.from(document.querySelectorAll(
-                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                    ));
-                    if (busyEls.some((el) => !isInsideThoughts(el))) isBusy = true;
-                  } else if (document.querySelector) {
-                    const el = document.querySelector(
-                      '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
-                    );
-                    if (el && !isInsideThoughts(el)) isBusy = true;
-                  }
+                    let isBusy = false;
+                    if (document.querySelectorAll) {
+                      const busyEls = Array.from(document.querySelectorAll(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      ));
+                      if (busyEls.some((el) => !isInsideThoughts(el))) isBusy = true;
+                    } else if (document.querySelector) {
+                      const el = document.querySelector(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      );
+                      if (el && !isInsideThoughts(el)) isBusy = true;
+                    }
 
-                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-                  if (!fn) return { alive: false, hasStop, isBusy };
-                  const target = fn(document, idx, promptPrefix);
-                  if (target) {
-                    if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
-                      isBusy = true;
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return { alive: false, hasStop, isBusy };
+                    const target = fn(document, idx, promptPrefix);
+                    if (target) {
+                      if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                        isBusy = true;
+                      }
+                      const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                      if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
                     }
-                    const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
-                    if (innerBusyList.some((el) => !isInsideThoughts(el))) {
-                      isBusy = true;
-                    }
-                  }
-                  const alive = Boolean(target && (target.tagName || '').toLowerCase() !== 'pending-response');
-                  return { alive, hasStop, isBusy };
-                },
-                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), stopBtnSelector: STOP_BUTTON_SELECTOR, busySelector: BUSY_INDICATOR_SELECTOR }
+                    const alive = Boolean(target && (target.tagName || '').toLowerCase() !== 'pending-response');
+                    return { alive, hasStop, isBusy };
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), stopBtnSelector: STOP_BUTTON_SELECTOR, busySelector: BUSY_INDICATOR_SELECTOR }
+                ),
+                preRemainingBudget1,
+                null
               ).catch((err) => {
                 if (isContextDestroyed(err)) {
                   targetProbeErr = err;
+                  probeFailedAt = Date.now();
                   return null;
                 }
                 throw err;
               });
+
+              if (targetProbeErr !== null) {
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                continue;
+              }
+
+              if (probeRes === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+                completedSuccessfully = false;
+                break;
+              }
+
               if (probeRes) {
                 if (typeof probeRes === 'object' && probeRes !== null) {
                   targetAlive = Boolean(probeRes.alive);
@@ -2480,19 +2518,20 @@ async function sendPrompt({
                   probeHasStop = effectiveStatus.hasStopButton;
                   probeIsBusy = effectiveStatus.isBusyOrThinking;
                 }
+                lastTargetFound = targetAlive;
+                if (probeHasStop) {
+                  lastConfirmedStopButton = true;
+                }
               }
             } catch (err) {
               if (isContextDestroyed(err)) {
                 targetProbeErr = err;
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                continue;
               } else {
                 throw err;
               }
-            }
-
-            if (targetProbeErr !== null) {
-              probeFailedAt = Date.now();
-              stableStartTime = null;
-              continue;
             }
 
             if (probeHasStop || probeIsBusy) {
@@ -2538,21 +2577,36 @@ async function sendPrompt({
             };
 
             // 2. Target is live: capture latest message-content text
+            const preRemainingBudget2 = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (preRemainingBudget2 <= 0) {
+              completedSuccessfully = false;
+              break;
+            }
             try {
-              const finalText = await safeEval(page,
-                ({ idx, promptPrefix, fnSrc }) => {
-                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-                  if (!fn) return null;
-                  const target = fn(document, idx, promptPrefix);
-                  if (!target) return null;
-                  const mc = target.querySelector('message-content');
-                  return mc ? mc.innerText : null;
-                },
-                { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+              const finalText = await withTimeout(
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc }) => {
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return null;
+                    const target = fn(document, idx, promptPrefix);
+                    if (!target) return null;
+                    const mc = target.querySelector('message-content');
+                    return mc ? mc.innerText : null;
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                ),
+                preRemainingBudget2,
+                null
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
                 throw err;
               });
+
+              if (finalText === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+                completedSuccessfully = false;
+                break;
+              }
+
               if (applyFinalMcText(finalText)) {
                 hadProgress = true;
                 lastProgressTime = Date.now();
@@ -2756,7 +2810,7 @@ async function sendPrompt({
                     const idPart = c.cardId
                       ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
                       : (c.nodeUid ? `uid:${c.nodeUid}` : '');
-                    return `${c.kind}:${idPart}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+                    return `${c.kind}:${idPart}:${c.nodeUid ? '' : (c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
                   };
                   const candsSig = Array.isArray(fileCands) ? fileCands.map(candSig).sort().join('|') : '';
 
@@ -2823,6 +2877,10 @@ async function sendPrompt({
             let postHasStop = isObj ? Boolean(postCheck.hasStop) : effectiveStatus.hasStopButton;
             let postIsBusy = isObj ? Boolean(postCheck.isBusy) : effectiveStatus.isBusyOrThinking;
 
+            if (postHasStop) {
+              lastConfirmedStopButton = true;
+            }
+
             if (postHasStop || postIsBusy) {
               stableStartTime = null;
               continue;
@@ -2833,21 +2891,43 @@ async function sendPrompt({
             let hasCapturedText = hasCapturedMcText();
             let hasCollectedFilesNow = hasCollectedFiles();
 
-            if (!postTargetAlive || !targetHasContent) {
+            if (isObj || postCheck) {
+              lastTargetFound = postTargetAlive;
+            }
+
+            if (!postTargetAlive) {
+              lastTargetFound = false;
               hasGeneratedFile = false;
               collHasFile = false;
+              prevTargetHadFinishedContent = false;
 
               if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
                 if (Date.now() - streamStartTime < SESSION_CAP_MS) {
-                  lastTargetFound = postTargetAlive;
                   probeFailedAt = null;
                   completedSuccessfully = true;
                   break;
                 }
               }
 
-              lastTargetFound = false;
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            if (!targetHasContent) {
+              hasGeneratedFile = false;
+              collHasFile = false;
               prevTargetHadFinishedContent = false;
+
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
+              }
+
               stableStartTime = null;
               lastProgressTime = Date.now();
               if (highWindowStart === null) highWindowStart = Date.now();
@@ -2932,6 +3012,10 @@ async function sendPrompt({
                 postIsBusy = Boolean(postCheck.isBusy);
                 postTargetAlive = Boolean(postCheck.alive);
                 targetHasContent = Boolean(postCheck.hasFinishedContent);
+                lastTargetFound = postTargetAlive;
+                if (postHasStop) {
+                  lastConfirmedStopButton = true;
+                }
                 postCandsSig = postCheck.candsSig;
                 if (postHasStop || postIsBusy || !postTargetAlive || !targetHasContent) {
                   break;
@@ -2990,21 +3074,43 @@ async function sendPrompt({
             hasCapturedText = hasCapturedMcText();
             hasCollectedFilesNow = hasCollectedFiles();
 
-            if (!postTargetAlive || !targetHasContent) {
+            if (isObj || postCheck) {
+              lastTargetFound = postTargetAlive;
+            }
+
+            if (!postTargetAlive) {
+              lastTargetFound = false;
               hasGeneratedFile = false;
               collHasFile = false;
+              prevTargetHadFinishedContent = false;
 
               if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
                 if (Date.now() - streamStartTime < SESSION_CAP_MS) {
-                  lastTargetFound = postTargetAlive;
                   probeFailedAt = null;
                   completedSuccessfully = true;
                   break;
                 }
               }
 
-              lastTargetFound = false;
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            if (!targetHasContent) {
+              hasGeneratedFile = false;
+              collHasFile = false;
               prevTargetHadFinishedContent = false;
+
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
+              }
+
               stableStartTime = null;
               lastProgressTime = Date.now();
               if (highWindowStart === null) highWindowStart = Date.now();
