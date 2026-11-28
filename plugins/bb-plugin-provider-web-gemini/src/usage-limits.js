@@ -298,6 +298,7 @@ async function captureUsageLimits(page, opts = {}) {
   const candidates = Array.from(new Set([activeRpcid, ...KNOWN_CANDIDATE_RPCIDS].filter(Boolean))).slice(0, 3);
 
   let evalRes;
+  let evalTimer = null;
   try {
     evalRes = await Promise.race([
       page.evaluate(async ({ candidates, rpcid, args }) => {
@@ -384,15 +385,17 @@ async function captureUsageLimits(page, opts = {}) {
           return { error: e.message || String(e) };
         }
       }, { candidates, rpcid: candidates[0], args }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('page.evaluate timeout after 9s')), 9000)
-      ),
+      new Promise((_, reject) => {
+        evalTimer = setTimeout(() => reject(new Error('page.evaluate timeout after 9s')), 9000);
+      }),
     ]);
   } catch (err) {
     if (debugEnabled()) {
       console.warn('[argon] Runtime.evaluate failed during captureUsageLimits:', err.message);
     }
     return null;
+  } finally {
+    if (evalTimer) clearTimeout(evalTimer);
   }
 
   if (!evalRes || evalRes.error) {

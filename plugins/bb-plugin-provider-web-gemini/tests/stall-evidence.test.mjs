@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -454,6 +455,8 @@ test("deadline before generation stage does not collect stall evidence", async (
 test("user cancellation does not collect stall evidence", async (t) => {
   const tmpDir = setupTempDir(t);
   const ac = new AbortController();
+  const callOrder = [];
+  let stopClicked = false;
 
   let fakeNow = 1_000_000;
   const realDateNow = Date.now;
