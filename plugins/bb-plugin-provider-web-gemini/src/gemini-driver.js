@@ -3169,8 +3169,12 @@ async function sendPrompt({
                     'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
                   ) !== null) : false;
 
-                  if (!window.__webGeminiFindGeneratedFileCandidates && !window.__argonFindGeneratedFileCandidates && fileScanSrc) {
+                  // Кеш живёт до перезагрузки вкладки — при продолжении чата
+                  // без навигации старая версия сканера сохраняла бы старый
+                  // дедуп; ключ версионируем по исходнику.
+                  if (fileScanSrc && window.__webGeminiFindGeneratedFileCandidatesSrc !== fileScanSrc) {
                     window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
+                    window.__webGeminiFindGeneratedFileCandidatesSrc = fileScanSrc;
                   }
                   const scanFn = window.__webGeminiFindGeneratedFileCandidates || window.__argonFindGeneratedFileCandidates;
                   let fileCands = [];
@@ -4771,8 +4775,11 @@ async function collectGeneratedFiles(page, opts = {}) {
         if (!window.__argonFindTurnTarget && fnSrc) {
           window.__argonFindTurnTarget = (0, eval)('(' + fnSrc + ')');
         }
-        if (!window.__argonFindGeneratedFileCandidates && candSrc) {
+        // Кеш живёт до перезагрузки вкладки — версионируем по исходнику,
+        // иначе при продолжении чата без навигации остаётся старый дедуп.
+        if (candSrc && window.__argonFindGeneratedFileCandidatesSrc !== candSrc) {
           window.__argonFindGeneratedFileCandidates = (0, eval)('(' + candSrc + ')');
+          window.__argonFindGeneratedFileCandidatesSrc = candSrc;
         }
         const fn = window.__argonFindTurnTarget;
         const target = fn ? fn(document, idx, promptPrefix) : null;
@@ -5220,7 +5227,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       () => el.click({ force: true, timeout: Math.max(1, Math.min(3000, deadline - Date.now())) }),
       () =>
         typeof el.dispatchEvent === 'function'
-          ? el.dispatchEvent('click')
+          ? dlCall(() => el.dispatchEvent('click'))
           : Promise.reject(new Error('no dispatchEvent')),
     ]) {
       if (Date.now() >= deadline) {
@@ -5228,7 +5235,11 @@ async function collectGeneratedFiles(page, opts = {}) {
         break;
       }
       try {
-        await attempt();
+        const res = await attempt();
+        if (res === GEN_BUDGET_EXHAUSTED) {
+          clickErr = new Error('session cap exceeded');
+          break;
+        }
         clicked = true;
         break;
       } catch (e) {

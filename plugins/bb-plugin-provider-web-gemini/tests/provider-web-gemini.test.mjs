@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11352,6 +11353,50 @@ test("49. PLUG-381 r42: budget-bounded CDP calls — hung Stop query after node 
       );
       assert.equal(untagged.length, 1, "nested button inside a counted link adds no candidate");
       assert.equal(untagged[0].kind, "link");
+    }
+  }
+
+  // Part 4: fallback el.dispatchEvent('click') must be budget-bounded too —
+  // a hung CDP dispatch resolves GEN_BUDGET_EXHAUSTED and the candidate is
+  // skipped with 'session cap exceeded', not awaited forever.
+  {
+    const el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {
+        throw new Error("click blocked");
+      },
+      dispatchEvent: () => new Promise(() => {}), // never resolves
+    };
+    const hangingDispatchPage = {
+      $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+      on: () => {},
+      off: () => {},
+      evaluate: async (fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: [{ kind: "click", tag: "t1", name: "file.pdf" }], meta: {} };
+        }
+        return null; // blob hook install + blob polling
+      },
+    };
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-dispatch-hang-"));
+    try {
+      const t0 = Date.now();
+      const res = await collectGeneratedFiles(hangingDispatchPage, {
+        dir: tmp,
+        deadline: Date.now() + 200,
+      });
+      const elapsed = Date.now() - t0;
+      assert.ok(
+        elapsed < 2000,
+        `hung dispatchEvent must exit at the deadline, not wait forever (took ${elapsed}ms)`
+      );
+      assert.equal((res.files || []).length, 0, "no files from a hung dispatch");
+      assert.ok(
+        (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
+        `candidate must be skipped with 'session cap exceeded': ${JSON.stringify(res.skipped)}`
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
 });

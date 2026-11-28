@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 process.env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL ?? "/dev/null";
 import { execFileSync, spawn } from "node:child_process";
@@ -72,7 +73,11 @@ async function waitFor(predicate, seconds = 25) {
 }
 
 function rpcProcess(t, args, env) {
-  const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+  // detached: фикстура — лидер своей группы процессов. Внуки (вызовы bb CLI
+  // из server-fixture) наследуют pgid и stdio-пайпы: SIGKILL одного ребёнка
+  // их не трогал, а унаследованный пайп держал event loop тестового процесса
+  // после последнего сабтеста. Гасим всю группу и явно рвём пайпы.
+  const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   const messages = [];
   child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -83,9 +88,14 @@ function rpcProcess(t, args, env) {
     try { child.stdin.end(); } catch {}
     for (const sig of ["SIGTERM", "SIGKILL"]) {
       if (child.exitCode !== null || child.signalCode !== null) break;
-      child.kill(sig);
+      try { process.kill(-child.pid, sig); }
+      catch { try { child.kill(sig); } catch {} }
       await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
     }
+    // Пайп мог унаследовать внук, переживший ребёнка, — рвём явно.
+    try { child.stdout.destroy(); } catch {}
+    try { child.stderr.destroy(); } catch {}
+    try { child.stdin.destroy(); } catch {}
   });
   let id = 0;
   function notify(method, params, id) {

@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
