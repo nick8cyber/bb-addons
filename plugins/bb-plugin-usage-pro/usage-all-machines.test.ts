@@ -55,6 +55,20 @@ const FN_NAMES = [
   "configuredMachines",
   "allMachinesSelected",
   "shouldShowFooterStrip",
+  "logicalMachines",
+  "machineProviderAccounts",
+  "normalizeLogicalAccountKey",
+  "machineSpecificPlanLabel",
+  "nonMachinePlanLabel",
+  "logicalWindowsForRow",
+  "logicalEntryUsable",
+  "compareLogicalObservations",
+  "logicalQuotaPlanLabel",
+  "completeLogicalQuota",
+  "buildLogicalQuotas",
+  "machinesNeedingStatusRows",
+  "logicalEntryState",
+  "logicalEntryMarks",
   "accountRotationWindows",
   "freestMachine",
   "machineWorstPct",
@@ -81,10 +95,12 @@ const okAccount = (
   windows: Window_[],
   planLabel: string | null = "Team",
   id = `${providerId}:${Math.random().toString(36).slice(2, 8)}`,
+  extra: Record<string, unknown> = {},
 ) => ({
   id,
   providerId,
   usage: { status: "ok", accountEmail: null, planLabel, windows },
+  ...extra,
 });
 
 const machine = (
@@ -221,6 +237,365 @@ describe("PLUG-411 freestMachine («Свободнее всего»)", () => {
   });
 });
 
+describe("PLUG-437 logical quota identity and availability", () => {
+  const keyed = (
+    providerId: string,
+    accountKey: string | null,
+    pct: number,
+    observedAt: number | null,
+    extra: Record<string, unknown> = {},
+  ) => okAccount(
+    providerId,
+    [win("Weekly limit", pct)],
+    "Team",
+    `${providerId}:${accountKey ?? "unknown"}:${pct}:${observedAt ?? "none"}`,
+    { accountKey, observedAt, ...extra },
+  );
+
+  it("merges one known accountKey across machines into one quota with newest windows and two availability entries", () => {
+    const key = "anthropic:account:00000000-0000-4000-8000-000000000001";
+    const server = machine("server", [keyed("claude-code", key, 20, 1000)], "connected", { server: true, displayName: "S" });
+    const worker = machine("worker", [keyed("claude-code", key, 70, 2000)], "connected", { displayName: "W" });
+
+    const quotas = H.buildLogicalQuotas([worker, server], "claude-code", false);
+    expect(quotas).toHaveLength(1);
+    expect(quotas[0].entries.map((entry: any) => entry.machine.id)).toEqual(["server", "worker"]);
+    expect(quotas[0].windows.map((w: Window_) => w.usedPercent)).toEqual([70]);
+    expect(quotas[0].windowsDimmed).toBe(false);
+  });
+
+  it("keeps different known keys separate even when labels match, and keys are scoped by provider", () => {
+    const machines = [
+      machine("server", [
+        keyed("claude-code", "anthropic:account:a", 10, 1000, { accountLabel: "Same label" }),
+        keyed("claude-code", "anthropic:account:b", 20, 1000, { accountLabel: "Same label" }),
+      ], "connected", { server: true }),
+    ];
+    expect(H.buildLogicalQuotas(machines, "claude-code", false)).toHaveLength(2);
+
+    const mixed = [
+      machine("server", [
+        keyed("claude-code", "shared-key", 10, 1000),
+        keyed("codex", "shared-key", 30, 1000),
+      ], "connected", { server: true }),
+    ];
+    expect(H.buildLogicalQuotas(mixed, "claude-code", false)).toHaveLength(1);
+    expect(H.buildLogicalQuotas(mixed, "codex", false)).toHaveLength(1);
+  });
+
+  it("never merges null, missing, empty, or whitespace keys, even for equal ids and labels", () => {
+    const row = (machineId: string, extra: Record<string, unknown>) => ({
+      ...okAccount("codex", [win("Weekly limit", 10)], "Team", "same-id"),
+      accountLabel: "same label",
+      ...extra,
+    });
+    const machines = [
+      machine("server", [
+        row("server", {}),
+        row("server", { accountKey: null }),
+        row("server", { accountKey: "" }),
+        row("server", { accountKey: "   " }),
+        row("server", { accountKey: "openai:chatgpt:known" }),
+      ], "connected", { server: true }),
+      machine("worker", [row("worker", {})], "connected"),
+    ];
+
+    const quotas = H.buildLogicalQuotas(machines, "codex", false);
+    expect(quotas).toHaveLength(6);
+    expect(quotas.filter((q: any) => q.key.startsWith("known:"))).toHaveLength(1);
+    expect(quotas.filter((q: any) => q.key.startsWith("unknown:"))).toHaveLength(5);
+  });
+
+  it("uses fresh windows when the same quota is stale on another machine and keeps the stale availability entry", () => {
+    const key = "openai:chatgpt:shared";
+    const stale = {
+      ...keyed("codex", key, 80, 3000),
+      warning: "Данные устарели",
+    };
+    const machines = [
+      machine("server", [stale], "connected", { server: true }),
+      machine("worker", [keyed("codex", key, 50, 1000)], "connected"),
+    ];
+
+    const quotas = H.buildLogicalQuotas(machines, "codex", false);
+    expect(quotas).toHaveLength(1);
+    expect(quotas[0].windows[0].usedPercent).toBe(50);
+    expect(quotas[0].windowsDimmed).toBe(false);
+    expect(quotas[0].entries).toHaveLength(2);
+    expect(H.logicalEntryState(quotas[0].entries[0]).text).toBe("Данные устарели");
+    expect(H.machineWorstPct(machines[0], "codex", false, machines)).toBeNull();
+    expect(H.machineWorstPct(machines[1], "codex", false, machines)).toBe(50);
+  });
+
+  it("uses fresh windows when the same quota has only an offline snapshot or an error on the other machine", () => {
+    const key = "openai:chatgpt:fresh-wins";
+    const offlineSnapshot = machine("server", [keyed("codex", key, 80, 3000)], "disconnected", { server: true });
+    const freshWorker = machine("worker", [keyed("codex", key, 50, 1000)], "connected");
+    let quotas = H.buildLogicalQuotas([offlineSnapshot, freshWorker], "codex", false);
+    expect(quotas[0].windows[0].usedPercent).toBe(50);
+    expect(quotas[0].windowsDimmed).toBe(false);
+    expect(H.logicalEntryState(quotas[0].entries[0]).text).toBe("Машина недоступна");
+
+    const errorRow = {
+      ...keyed("codex", key, 90, 3000),
+      usage: { status: "error", message: "Native: quota endpoint failed" },
+    };
+    const errorServer = machine("server", [errorRow], "connected", { server: true });
+    quotas = H.buildLogicalQuotas([errorServer, freshWorker], "codex", false);
+    expect(quotas[0].windows[0].usedPercent).toBe(50);
+    expect(H.logicalEntryState(quotas[0].entries[0]).text).toBe("Native: quota endpoint failed");
+    expect(H.machineWorstPct(errorServer, "codex", false, [errorServer, freshWorker])).toBeNull();
+  });
+
+  it("counts a shared quota once: both footers use 70%, no hint for identical sets, then separate 90% recommends the 70% machine", () => {
+    const key = "anthropic:account:shared";
+    const makePair = (withExtra: boolean) => [
+      machine("server", [
+        keyed("claude-code", key, 20, 1000),
+        ...(withExtra ? [keyed("claude-code", "anthropic:account:server-only", 90, 1000)] : []),
+      ], "connected", { server: true }),
+      machine("worker", [keyed("claude-code", key, 70, 2000)], "connected"),
+    ];
+
+    const identical = makePair(false);
+    expect(H.machineWorstPct(identical[0], "claude-code", false, identical)).toBe(70);
+    expect(H.machineWorstPct(identical[1], "claude-code", false, identical)).toBe(70);
+    expect(H.freestMachine(identical, "claude-code", false)).toBeNull();
+
+    const distinct = makePair(true);
+    expect(H.machineWorstPct(distinct[0], "claude-code", false, distinct)).toBe(90);
+    expect(H.machineWorstPct(distinct[1], "claude-code", false, distinct)).toBe(70);
+    const best = H.freestMachine(distinct, "claude-code", false);
+    expect(best.machine.id).toBe("worker");
+    expect(best.freePct).toBe(30);
+  });
+
+  it("keeps card order A, B, C, U stable when percentages and observedAt change", () => {
+    const scenario = (shift: number) => [
+      machine("server", [
+        keyed("codex", "key-A", 10 + shift, 1000 + shift),
+        keyed("codex", "key-B", 20 + shift, 2000 + shift),
+      ], "connected", { server: true }),
+      machine("worker", [
+        keyed("codex", "key-B", 30 + shift, 3000 + shift),
+        keyed("codex", "key-C", 40 + shift, 4000 + shift),
+        keyed("codex", null, 50 + shift, 5000 + shift, { id: "unknown-row" }),
+      ], "connected"),
+    ];
+    const orderOf = (machines: any[]) => H.buildLogicalQuotas(machines, "codex", false)
+      .map((q: any) => q.entries[0].account.accountKey ?? "unknown");
+
+    const first = orderOf(scenario(0));
+    expect(first).toEqual(["key-A", "key-B", "key-C", "unknown"]);
+    expect(orderOf(scenario(17))).toEqual(first);
+
+    const quotas = H.buildLogicalQuotas(scenario(0), "codex", false);
+    const b = quotas.find((q: any) => q.entries[0].account.accountKey === "key-B");
+    expect(b.entries.map((entry: any) => entry.machine.id)).toEqual(["server", "worker"]);
+  });
+
+  it("marks offline-only and warning-only windows dimmed and excludes them from current calculations", () => {
+    const offline = machine("server", [keyed("codex", "key-offline", 80, 1000)], "disconnected", {
+      server: true,
+      updatedAtMs: Date.now() - 10 * 60000,
+    });
+    const offlineQuota = H.buildLogicalQuotas([offline], "codex", false)[0];
+    expect(offlineQuota.windowsDimmed).toBe(true);
+    expect(offlineQuota.windows[0].usedPercent).toBe(80);
+
+    const warnedRow = { ...keyed("codex", "key-warning", 60, 1000), warning: "Данные устарели" };
+    const warned = machine("server", [warnedRow], "connected", { server: true });
+    const warnedQuota = H.buildLogicalQuotas([warned], "codex", false)[0];
+    expect(warnedQuota.windowsDimmed).toBe(true);
+    expect(H.freestMachine([warned, machine("worker", [keyed("codex", "other", 20, 1000)])], "codex", false)).toBeNull();
+  });
+
+  it("renders dimmed fallback windows at opacity .55 with a machine source line, amber for warning", () => {
+    const bundle = fs.readFileSync(path.join(pluginDir, "app.bundle.js"), "utf8");
+    const names = [
+      "offlineMachineText",
+      "sortUsageWindows",
+      "machineSpecificPlanLabel",
+      "logicalEntryState",
+      "logicalEntryMarks",
+      "LogicalAvailabilityList",
+      "LogicalQuotaCard",
+    ];
+    const body = names.map((name) => extractFunctionSource(bundle, name)).join("\n");
+    const renderCard = (quota: any) => {
+      const fn = new Function("quota", `
+        const p = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
+        const A = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
+        const w = (...args) => args.filter(Boolean).join(" ");
+        const qm = (props) => ({ type: "qm", props });
+        ${body}
+        return LogicalQuotaCard({ quota, snapshot: {} });
+      `);
+      return fn(quota);
+    };
+    const walk = (node: any, predicate: (n: any) => boolean): any[] => {
+      if (!node || typeof node !== "object") return [];
+      if (Array.isArray(node)) return node.flatMap((item) => walk(item, predicate));
+      return [
+        ...(predicate(node) ? [node] : []),
+        ...walk(node.props?.children, predicate),
+      ];
+    };
+
+    const offlineRow = {
+      ...okAccount("codex", [win("Weekly limit", 80)], "Team", "offline-row"),
+      accountKey: "key-offline-render",
+      observedAt: 1000,
+    };
+    const offlineMachine = machine("server", [offlineRow], "disconnected", {
+      server: true,
+      displayName: "Server",
+      updatedAtMs: null,
+    });
+    const offlineQuota = H.buildLogicalQuotas([offlineMachine], "codex", false)[0];
+    const offlineOut = renderCard(offlineQuota);
+    expect(walk(offlineOut, (n) => n.props?.style?.opacity === 0.55)).toHaveLength(1);
+    expect(walk(offlineOut, (n) => n.props?.children === "Server: Машина недоступна").length).toBeGreaterThanOrEqual(1);
+
+    const warnedRow = {
+      ...okAccount("codex", [win("Weekly limit", 60)], "Team", "warned-row"),
+      accountKey: "key-warning-render",
+      observedAt: 1000,
+      warning: "Данные устарели",
+    };
+    const warnedMachine = machine("server", [warnedRow], "connected", { server: true, displayName: "Server" });
+    const warnedQuota = H.buildLogicalQuotas([warnedMachine], "codex", false)[0];
+    const warnedOut = renderCard(warnedQuota);
+    expect(walk(warnedOut, (n) => n.props?.style?.opacity === 0.55)).toHaveLength(1);
+    const sourceLines = walk(warnedOut, (n) => n.props?.children === "Server: Данные устарели");
+    expect(sourceLines.length).toBeGreaterThanOrEqual(1);
+    expect(sourceLines.some((n) => String(n.props.className).includes("text-amber-500"))).toBe(true);
+  });
+
+  it("ignores machine-specific plan labels for the tariff and falls back to the first non-machine ok planLabel", () => {
+    const rotated = keyed("codex", "key-plan", 80, 2000, {}, );
+    rotated.usage.planLabel = "Out of rotation";
+    const noWindows = {
+      ...okAccount("codex", [], "Max", "codex:no-windows"),
+      accountKey: "key-plan",
+      observedAt: 1000,
+    };
+    const machines = [
+      machine("server", [rotated], "connected", { server: true }),
+      machine("worker", [noWindows], "connected"),
+    ];
+    const quota = H.buildLogicalQuotas(machines, "codex", false)[0];
+    expect(quota.planLabel).toBe("Max");
+    expect(H.logicalEntryMarks(quota.entries[0])).toContain("Out of rotation");
+
+    const onlyRotated = H.buildLogicalQuotas([machines[0]], "codex", false)[0];
+    expect(onlyRotated.planLabel).toBeNull();
+  });
+
+  it("returns machine status rows only for offline/error machines without any availability entry", () => {
+    const quotaRow = keyed("claude-code", "key-status", 20, 1000);
+    const offlineEmpty = machine("offline-empty", [], "disconnected");
+    const brokenOnline = machine("broken-online", [], "connected", { error: "host rpc failed" });
+    const offlineWithSnapshot = machine("offline-snapshot", [quotaRow], "disconnected");
+    const healthy = machine("healthy", [keyed("claude-code", "key-healthy", 30, 1000)], "connected");
+    const machines = [offlineEmpty, brokenOnline, offlineWithSnapshot, healthy];
+    const quotas = H.buildLogicalQuotas(machines, "claude-code", false);
+
+    expect(H.machinesNeedingStatusRows(machines, quotas, "claude-code").map((m: any) => m.id)).toEqual([
+      "offline-empty",
+      "broken-online",
+    ]);
+  });
+});
+
+describe("PLUG-437 settings all-machines logical cards", () => {
+  const bundle = fs.readFileSync(path.join(pluginDir, "app.bundle.js"), "utf8");
+
+  const renderSettingsAll = (machines: any[]) => {
+    const names = [
+      "configuredMachines",
+      "logicalMachines",
+      "machineProviderAccounts",
+      "normalizeLogicalAccountKey",
+      "machineSpecificPlanLabel",
+      "nonMachinePlanLabel",
+      "logicalWindowsForRow",
+      "logicalEntryUsable",
+      "compareLogicalObservations",
+      "logicalQuotaPlanLabel",
+      "completeLogicalQuota",
+      "buildLogicalQuotas",
+      "providerTabsFor",
+      "SettingsAllMachineProviders",
+    ];
+    const body = names.map((name) => extractFunctionSource(bundle, name)).join("\n");
+    const fn = new Function("machines", `
+      const useHideClaude = () => [false, () => {}];
+      const p = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
+      const A = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
+      const MachineStatusRow = (props) => ({ type: "MachineStatusRow", props });
+      const SettingsLogicalQuotaCard = (props) => ({ type: "SettingsLogicalQuotaCard", props });
+      ${body}
+      return SettingsAllMachineProviders({ machines, loading: false, error: null });
+    `);
+    return fn(machines);
+  };
+
+  const findNodes = (node: any, predicate: (n: any) => boolean): any[] => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap((item) => findNodes(item, predicate));
+    return [
+      ...(predicate(node) ? [node] : []),
+      ...findNodes(node.props?.children, predicate),
+    ];
+  };
+
+  it("renders one settings card per logical quota with availability entries and machine rows above providers", () => {
+    const key = "anthropic:account:settings-shared";
+    const row = (pct: number, observedAt: number, id: string) => ({
+      ...okAccount("claude-code", [win("Weekly limit", pct)], "Max", id),
+      accountKey: key,
+      observedAt,
+    });
+    const machines = [
+      machine("server", [row(20, 1000, "server-claude")], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [row(70, 2000, "worker-claude")], "connected", { displayName: "Worker" }),
+      machine("offline-empty", [], "disconnected", { displayName: "Offline" }),
+    ];
+
+    const out = renderSettingsAll(machines);
+    const cards = findNodes(out, (n) => n.type === "SettingsLogicalQuotaCard");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].props.quota.entries.map((entry: any) => entry.machine.id)).toEqual(["server", "worker"]);
+    expect(cards[0].props.quota.windows[0].usedPercent).toBe(70);
+
+    const significant = findNodes(out, (n) => n.type === "MachineStatusRow" || n.type === "SettingsLogicalQuotaCard")
+      .map((n) => n.type);
+    expect(significant).toEqual(["MachineStatusRow", "SettingsLogicalQuotaCard"]);
+    const rows = findNodes(out, (n) => n.type === "MachineStatusRow");
+    expect(rows[0].props.machine.id).toBe("offline-empty");
+  });
+
+  it("keeps settings cards separate for different or unknown keys", () => {
+    const keyedRow = (accountKey: string | null, id: string) => ({
+      ...okAccount("claude-code", [win("Weekly limit", 20)], "Max", id),
+      accountKey,
+      observedAt: 1000,
+    });
+    const machines = [
+      machine("server", [
+        keyedRow("anthropic:account:a", "row-a"),
+        keyedRow(null, "row-unknown"),
+      ], "connected", { server: true }),
+      machine("worker", [keyedRow("anthropic:account:b", "row-b")], "connected"),
+    ];
+
+    const out = renderSettingsAll(machines);
+    const cards = findNodes(out, (n) => n.type === "SettingsLogicalQuotaCard");
+    expect(cards).toHaveLength(3);
+  });
+});
+
 describe("PLUG-411 footer strip model", () => {
   it("is hidden by default (footerMachines off) or below two machines, and always visible when footerMachines is on", () => {
     const two = [machine("main", []), machine("worker", [])];
@@ -235,22 +610,20 @@ describe("PLUG-411 footer strip model", () => {
       okAccount("agy", [win("Claude 5h", 95), win("Gemini 5h", 40)]),
       okAccount("claude-code", [win("Weekly limit", 55)]),
     ]);
-    expect(H.machineWorstPct(m, "agy", true)).toBe(40);
-    expect(H.machineWorstPct(m, "agy", false)).toBe(95);
-    expect(H.machineWorstPct(m, "claude-code", true)).toBe(55);
-    expect(H.machineWorstPct(m, "codex", true)).toBeNull();
+    expect(H.machineWorstPct(m, "agy", true, [m])).toBe(40);
+    expect(H.machineWorstPct(m, "agy", false, [m])).toBe(95);
+    expect(H.machineWorstPct(m, "claude-code", true, [m])).toBe(55);
+    expect(H.machineWorstPct(m, "codex", true, [m])).toBeNull();
   });
 
-  it("machineWorstPct preserves last-known percentage on warned/stale accounts (unlike freestMachine)", () => {
+  it("machineWorstPct excludes warned/stale accounts from current calculations, like freestMachine", () => {
     const staleAcct = {
       ...okAccount("codex", [win("5h limit", 72)]),
       warning: "Данные устарели",
     };
     const m = machine("remote", [staleAcct]);
-    // machineWorstPct includes warned accounts for the mini-bar
-    expect(H.machineWorstPct(m, "codex", false)).toBe(72);
+    expect(H.machineWorstPct(m, "codex", false, [m])).toBeNull();
 
-    // freestMachine excludes warned accounts
     const machines = [
       machine("main", [okAccount("codex", [win("5h limit", 30)])]),
       m,
@@ -275,17 +648,19 @@ describe("PLUG-411 offline machine cold-start sections visibility (#2127 Item 1)
   const srcSettingsMachineSection = extractFunctionSource(bundle, "SettingsMachineSection");
   const srcMachineProviderAccounts = extractFunctionSource(bundle, "machineProviderAccounts");
   const srcOfflineMachineText = extractFunctionSource(bundle, "offlineMachineText");
+  const srcMachineStatusRow = extractFunctionSource(bundle, "MachineStatusRow");
 
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const makeComponents = new Function(`
-    const A = (type, props) => ({ type, props });
-    const p = (type, props) => ({ type, props });
+    const A = (type, props) => typeof type === "function" ? type(props) : ({ type, props });
+    const p = (type, props) => typeof type === "function" ? type(props) : ({ type, props });
     const MachineSectionHeader = (props) => ({ type: "Header", props });
     const UsageAccountCard = (props) => ({ type: "Card", props });
     const ClaudeKeyToggle = () => ({ type: "Toggle" });
     const Rm = (props) => ({ type: "Rm", props });
     ${srcMachineProviderAccounts}
     ${srcOfflineMachineText}
+    ${srcMachineStatusRow}
     ${srcMachineSectionAll}
     ${srcSettingsMachineSection}
     return { MachineSectionAll, SettingsMachineSection };
@@ -499,6 +874,82 @@ describe("PLUG-411 Fix 4: ClaudeKeyToggle hides switcher when available is false
     expect(rendered).not.toBeNull();
     expect(rendered.type).toBe("div");
   });
+
+  it("does not mutate on mount or polling, and one explicit click calls set once with inverse enabled then re-reads status", async () => {
+    const srcClaudeKeyToggle = extractFunctionSource(bundle, "ClaudeKeyToggle");
+    const rpcCalls: { method: string; args?: any }[] = [];
+    const stateLog: any[] = [];
+    const stateBox = { value: { available: true, enabled: false, busy: false, failed: false } };
+
+    const fn = new Function("stateBox", "stateLog", "rpcCalls", `
+      let effect = null;
+      let intervalCb = null;
+      const G = () => [stateBox.value, (next) => {
+        stateBox.value = typeof next === "function" ? next(stateBox.value) : next;
+        stateLog.push(stateBox.value);
+      }];
+      const J = (cb) => cb;
+      const pu = (cb) => { effect = cb; };
+      const window = {
+        setInterval: (cb) => { intervalCb = cb; return 1; },
+        clearInterval: () => {},
+      };
+      const document = { visibilityState: "visible" };
+      const p = (type, props) => ({ type, props });
+      const A = (type, props) => ({ type, props });
+      const K = () => null;
+      const w = (...args) => args.filter(Boolean).join(" ");
+      const CLAUDE_KEY_HINT = "hint";
+      const CLAUDE_KEY_POLL_MS = 10000;
+      const claudeKeyRpc = async (method, args) => {
+        rpcCalls.push({ method, args });
+        if (method === "claudeKey.status") return { available: true, enabled: false, settingsReadable: true };
+        if (method === "claudeKey.set") return { enabled: args.enabled, settingsReadable: true };
+        throw new Error("unexpected RPC " + method);
+      };
+      ${srcClaudeKeyToggle}
+      return {
+        rendered: ClaudeKeyToggle(),
+        runEffect: () => effect(),
+        poll: () => intervalCb(),
+      };
+    `);
+    const fixture = fn(stateBox, stateLog, rpcCalls);
+    const rendered = fixture.rendered;
+    expect(rendered).not.toBeNull();
+    expect(rpcCalls).toHaveLength(0);
+
+    fixture.runEffect();
+    await Promise.resolve();
+    await Promise.resolve();
+    fixture.poll();
+    fixture.poll();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcCalls.filter((call) => call.method === "claudeKey.set")).toHaveLength(0);
+    expect(rpcCalls.filter((call) => call.method === "claudeKey.status").length).toBeGreaterThanOrEqual(1);
+
+    const walk = (node: any, predicate: (n: any) => boolean): any[] => {
+      if (!node || typeof node !== "object") return [];
+      if (Array.isArray(node)) return node.flatMap((item) => walk(item, predicate));
+      return [
+        ...(predicate(node) ? [node] : []),
+        ...walk(node.props?.children, predicate),
+      ];
+    };
+    const switchButton = walk(rendered, (n) => n.props?.role === "switch")[0];
+    expect(switchButton).toBeDefined();
+    switchButton.props.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const setCalls = rpcCalls.filter((call) => call.method === "claudeKey.set");
+    expect(setCalls).toHaveLength(1);
+    expect(setCalls[0].args).toEqual({ enabled: true });
+    expect(stateLog.some((entry) => entry.busy === true)).toBe(true);
+    expect(rpcCalls[rpcCalls.length - 1].method).toBe("claudeKey.status");
+  });
 });
 
 describe("PLUG-411 review #2189: single getUsage in Vm settings", () => {
@@ -592,6 +1043,7 @@ describe("PLUG-411 audit: settings cards show stale-provider warning (Rm → Lm)
       const p = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props, key });
       const A = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props, key });
       const At = (props) => ({ type: "At", props });
+      const w = (...args) => args.filter(Boolean).join(" ");
       const Nu = () => "settings-card-heading";
       const Nt = () => null;
       const Om = (props) => ({ type: "Om", props });
@@ -687,6 +1139,7 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
   const renderPopover = (opts: {
     machines: any[];
     selectedTab?: string | null;
+    machineSelection?: string;
     isRefreshing?: boolean;
     error?: any;
   }) => {
@@ -701,10 +1154,24 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     const srcSortUsageWindows = extractFunctionSource(bundle, "sortUsageWindows");
     const srcMachineWorstPct = extractFunctionSource(bundle, "machineWorstPct");
     const srcAccountRotationWindows = extractFunctionSource(bundle, "accountRotationWindows");
+    const srcLogicalModel = [
+      "logicalMachines",
+      "machineProviderAccounts",
+      "normalizeLogicalAccountKey",
+      "machineSpecificPlanLabel",
+      "nonMachinePlanLabel",
+      "logicalWindowsForRow",
+      "logicalEntryUsable",
+      "compareLogicalObservations",
+      "logicalQuotaPlanLabel",
+      "completeLogicalQuota",
+      "buildLogicalQuotas",
+      "machinesNeedingStatusRows",
+    ].map((name) => extractFunctionSource(bundle, name)).join("\n");
 
     const fn = new Function("opts", `
       let selectedTabId = opts.selectedTab ?? null;
-      let kt = "all";
+      let kt = opts.machineSelection ?? "all";
       const ALL_MACHINES_ID = "all";
       const W = { refreshFailed: "refreshFailed", loadFailed: "loadFailed", loading: "loading", noSources: "noSources" };
       const Ft = 120000;
@@ -726,6 +1193,8 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
       const K = (props) => ({ type: "Icon", props });
       const M4 = (props) => ({ type: "M4", props });
       const MachineSectionAll = (props) => ({ type: "MachineSectionAll", props });
+      const MachineStatusRow = (props) => ({ type: "MachineStatusRow", props });
+      const LogicalQuotaCard = (props) => ({ type: "LogicalQuotaCard", props });
       const MachineSectionHeader = (props) => ({ type: "MachineSectionHeader", props });
       const UsageAccountCard = (props) => ({ type: "UsageAccountCard", props });
       const ClaudeKeyToggle = () => ({ type: "ClaudeKeyToggle" });
@@ -735,6 +1204,7 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
 
       ${srcFormatWindowLabel}
       ${srcSortUsageWindows}
+      ${srcLogicalModel}
       ${srcAccountRotationWindows}
       ${srcMachineWorstPct}
       ${srcFreestMachine}
@@ -795,11 +1265,11 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     // Prepended displayName if prefix was absent
     expect(errorRows[1].props.message).toBe("Argon: Daemon timeout");
 
-    // Healthy machine sections are still rendered underneath
-    const machineSections = findNodes(out, (n) => n.type === "MachineSectionAll");
-    expect(machineSections).toHaveLength(4);
-    expect(machineSections[0].props.machine.id).toBe("main");
-    expect(machineSections[1].props.machine.id).toBe("worker");
+    // Healthy quota cards are still rendered underneath as logical cards.
+    const quotaCards = findNodes(out, (n) => n.type === "LogicalQuotaCard");
+    expect(quotaCards).toHaveLength(2);
+    expect(quotaCards[0].props.quota.entries[0].machine.id).toBe("main");
+    expect(quotaCards[1].props.quota.entries[0].machine.id).toBe("worker");
   });
 
   it("renders failed source rows when no provider tabs are available (g === null)", () => {
@@ -821,4 +1291,115 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     const emptyNotes = findNodes(out, (n) => n.type === "p" && n.props?.children === "noSources");
     expect(emptyNotes).toHaveLength(1);
   });
+
+  it("renders one logical card for a shared key with two availability entries in the popover", () => {
+    const key = "anthropic:account:shared-popover";
+    const row = (pct: number, observedAt: number, suffix: string) => ({
+      ...okAccount("claude-code", [win("Weekly limit", pct)], "Max", `claude-${suffix}`),
+      accountKey: key,
+      observedAt,
+    });
+    const machines = [
+      machine("server", [row(20, 1000, "server")], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [row(70, 2000, "worker")], "connected", { displayName: "Worker" }),
+    ];
+
+    const out = renderPopover({ machines, selectedTab: "claude-code" });
+    const cards = findNodes(out, (n) => n.type === "LogicalQuotaCard");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].props.quota.entries.map((entry: any) => entry.machine.id)).toEqual(["server", "worker"]);
+    expect(cards[0].props.quota.windows[0].usedPercent).toBe(70);
+  });
+
+  it("orders source errors, machine status rows, the freest hint, and logical cards", () => {
+    const key = "claude:shared-order";
+    const row = (providerId: string, accountKey: string, pct: number, observedAt: number, id: string) => ({
+      ...okAccount(providerId, [win("Weekly limit", pct)], "Max", id),
+      accountKey,
+      observedAt,
+    });
+    const machines = [
+      machine("server", [
+        row("claude-code", key, 20, 1000, "server-shared"),
+        row("claude-code", "claude:server-only", 90, 1000, "server-only"),
+      ], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [row("claude-code", key, 70, 2000, "worker-shared")], "connected", { displayName: "Worker" }),
+      machine("offline-empty", [], "disconnected", { displayName: "Offline" }),
+      machine("broken-online", [], "connected", { displayName: "Broken", error: "host rpc failed" }),
+      machine("offline-snapshot", [row("claude-code", key, 80, 500, "offline-shared")], "disconnected", { displayName: "Snapshot" }),
+      machine("source:pool", [], "connected", { displayName: "Pool", error: "Pool: unavailable" }),
+    ];
+
+    const out = renderPopover({ machines, selectedTab: "claude-code" });
+    const significant = findNodes(out, (n) =>
+      n.type === "M4" || n.type === "MachineSectionAll" || n.type === "LogicalQuotaCard" ||
+      (n.type === "div" && typeof n.props?.style?.background === "string"),
+    ).map((n) => n.type === "div" ? "freest" : n.type);
+
+    expect(significant).toEqual([
+      "M4",
+      "MachineSectionAll",
+      "MachineSectionAll",
+      "freest",
+      "LogicalQuotaCard",
+      "LogicalQuotaCard",
+    ]);
+    const statusRows = findNodes(out, (n) => n.type === "MachineSectionAll");
+    expect(statusRows.map((n) => n.props.machine.id)).toEqual(["offline-empty", "broken-online"]);
+    const cards = findNodes(out, (n) => n.type === "LogicalQuotaCard");
+    expect(cards[0].props.quota.entries.map((entry: any) => entry.machine.id)).toEqual([
+      "server",
+      "worker",
+      "offline-snapshot",
+    ]);
+  });
+
+  it("places exactly one Claude billing toggle in the bottom root slot in all-machines mode, even without server cards", () => {
+    const row = {
+      ...okAccount("claude-code", [win("Weekly limit", 30)], "Max", "worker-claude"),
+      accountKey: "anthropic:account:no-server-card",
+      observedAt: 1000,
+    };
+    const machines = [
+      machine("server", [], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [row], "connected", { displayName: "Worker" }),
+    ];
+
+    const out = renderPopover({ machines, selectedTab: "claude-code" });
+    const rootChildren = out.props.children.filter((n: any) => n && typeof n === "object");
+    expect(rootChildren.filter((n: any) => n.type === "ClaudeKeyToggle")).toHaveLength(1);
+    const tabPanel = rootChildren.find((n: any) => n.props?.role === "tabpanel");
+    expect(tabPanel).toBeDefined();
+    expect(findNodes(tabPanel, (n) => n.type === "ClaudeKeyToggle")).toHaveLength(0);
+  });
+
+  it("places the same single bottom toggle when one worker machine is selected, and omits it on other providers", () => {
+    const claudeRow = {
+      ...okAccount("claude-code", [win("Weekly limit", 30)], "Max", "worker-claude"),
+      accountKey: "anthropic:account:worker-selected",
+      observedAt: 1000,
+    };
+    const codexRow = {
+      ...okAccount("codex", [win("Weekly limit", 40)], "Team", "worker-codex"),
+      accountKey: "openai:chatgpt:worker-selected",
+      observedAt: 1000,
+    };
+    const machines = [
+      machine("server", [], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [claudeRow], "connected", { displayName: "Worker" }),
+    ];
+
+    const single = renderPopover({ machines, selectedTab: "claude-code", machineSelection: "worker" });
+    expect(single.props.children.filter((n: any) => n?.type === "ClaudeKeyToggle")).toHaveLength(1);
+    const singlePanel = single.props.children.find((n: any) => n?.props?.role === "tabpanel");
+    expect(findNodes(singlePanel, (n) => n.type === "ClaudeKeyToggle")).toHaveLength(0);
+
+    const codexMachines = [
+      machine("server", [], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [codexRow], "connected", { displayName: "Worker" }),
+    ];
+    const codexOut = renderPopover({ machines: codexMachines, selectedTab: "codex" });
+    expect(findNodes(codexOut, (n) => n.type === "ClaudeKeyToggle")).toHaveLength(0);
+  });
+
 });

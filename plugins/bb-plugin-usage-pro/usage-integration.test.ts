@@ -345,6 +345,8 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(card.usage.status).toBe("ok");
     expect(card.usage.planLabel).toBe("Team");
     expect(card.usage.windows.length).toBeGreaterThanOrEqual(1);
+    expect(card.accountKey).toBe(canonicalKey);
+    expect(typeof card.observedAt).toBe("number");
     expect(card.accountLabel).not.toBe("Plus");
     expect(primary.error).toBeNull();
   });
@@ -496,7 +498,10 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     const primary = snapshot.machines.find((x: any) => x.id === "host-primary2");
     const remote2 = snapshot.machines.find((x: any) => x.id === "host-remote2");
 
-    expect(primary.providers.some((p: any) => p.id === "codex:pi-team")).toBe(true);
+    const piCard = primary.providers.find((p: any) => p.id === "codex:pi-team");
+    expect(piCard).toBeDefined();
+    expect(piCard.accountKey).toBe("openai:chatgpt:pi-server-acc");
+    expect(piCard.observedAt).toBeNull();
     expect(remote2.providers.some((p: any) => p.id === "codex:pi-team")).toBe(false);
     expect(remote2.providers).toHaveLength(1);
     expect(remote2.providers[0].id).toBe("source-native:res-remote2");
@@ -1328,7 +1333,10 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(parkedCard.usage.status).toBe("ok");
     expect(parkedCard.usage.planLabel).toBe("Out of rotation");
     expect(parkedCard.usage.windows).toHaveLength(0);
+    expect(parkedCard.accountKey).toBeNull();
+    expect(parkedCard.observedAt).toBeNull();
     expect(agyCards.some((p: any) => p.accountLabel === "other@example.com")).toBe(true);
+    expect(agyCards.every((p: any) => p.accountKey === null && p.observedAt === null)).toBe(true);
 
     // The token file decides inclusion by existence only; it is never read.
     expect(
@@ -1596,6 +1604,8 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(work.usage.planLabel).toBe("Ultra");
     expect(work.usage.accountEmail).toBeNull();
     expect(work.warning).toBeNull();
+    expect(work.accountKey).toBeNull();
+    expect(work.observedAt).toBeNull();
     expect(work.usage.windows.map((w: any) => w.label)).toEqual(["Gemini 5h", "Gemini Weekly"]);
     expect(work.usage.windows[0].usedPercent).toBe(25);
     expect(work.usage.windows[0].resetsAt).toBe(new Date(currentTime + 3_600_000).toISOString());
@@ -2249,4 +2259,78 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(m1Second.providers[0].usage.status).toBe("error");
     expect(m1Second.updatedAtMs).toBe(m1First.updatedAtMs);
   });
+
+  it("PLUG-437: canonical Claude accountKey and observedAt reach machines[].providers[]; whitespace keys normalize to null", async () => {
+    const canonicalKey = "anthropic:account:00000000-0000-4000-8000-000000000001";
+    const h = setupHarness({
+      hosts: [
+        { id: "host-primary", name: "Primary", status: "connected" },
+        { id: "host-remote", name: "Remote", status: "connected" },
+      ],
+      primaryHostId: "host-primary",
+      sources: [{ pluginId: "source-native", displayName: "Native Claude" }],
+      inventories: {
+        "source-native": {
+          resources: [
+            {
+              id: "res-claude-primary",
+              label: "claude-label-must-not-become-key",
+              providerId: "claude-code",
+              scope: { kind: "host", hostId: "host-primary", hostName: "Primary" },
+              accountKey: canonicalKey,
+            },
+            {
+              id: "res-claude-remote",
+              label: "remote-label",
+              providerId: "claude-code",
+              scope: { kind: "host", hostId: "host-remote", hostName: "Remote" },
+              accountKey: "   ",
+            },
+          ],
+        },
+      },
+      measurements: {
+        "source-native:res-claude-primary": {
+          accountKey: canonicalKey,
+          observedAt: currentTime - 1234,
+          usage: {
+            status: "ok",
+            accountEmail: "claude@example.com",
+            planLabel: "Max",
+            windows: [{ label: "Weekly limit", usedPercent: 22, resetsAt: null, cost: null }],
+          },
+        },
+        "source-native:res-claude-remote": {
+          accountKey: "   ",
+          observedAt: currentTime - 5678,
+          usage: {
+            status: "ok",
+            accountEmail: "remote@example.com",
+            planLabel: "Pro",
+            windows: [{ label: "Weekly limit", usedPercent: 33, resetsAt: null, cost: null }],
+          },
+        },
+      },
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snapshot = await h.registeredRpc.getUsage({
+      force: true,
+      machineIds: null,
+      providerId: "claude-code",
+      maxAgeMs: 0,
+    });
+
+    const primary = snapshot.machines.find((m: any) => m.id === "host-primary");
+    const remote = snapshot.machines.find((m: any) => m.id === "host-remote");
+    const primaryRow = primary.providers.find((row: any) => row.providerId === "claude-code");
+    const remoteRow = remote.providers.find((row: any) => row.providerId === "claude-code");
+
+    expect(primaryRow.accountKey).toBe(canonicalKey);
+    expect(primaryRow.accountKey).not.toBe(primaryRow.accountLabel);
+    expect(primaryRow.observedAt).toBe(currentTime - 1234);
+    expect(remoteRow.accountKey).toBeNull();
+    expect(remoteRow.observedAt).toBe(currentTime - 5678);
+  });
+
 });

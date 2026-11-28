@@ -24,6 +24,9 @@ var __export = (target, all) => {
 };
 
 // ../.bundled-stage-1wlsmu/usage-normalization.ts
+function normalizeQuotaAccountKey(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
 function normalizeUsageMeasurement(measurement) {
   if (measurement.usage.status !== "ok") return measurement;
   const usage = measurement.usage;
@@ -12897,6 +12900,7 @@ function date4(params) {
 
 // ../.bundled-stage-1wlsmu/usage-schema.ts
 var nonemptyStringSchema = external_exports.string().check(external_exports.minLength(1));
+var usageProviderAccountKeySchema = external_exports.string().check(external_exports.minLength(1)).check(external_exports.refine((value) => value.trim().length > 0));
 var costSchema = external_exports.strictObject({
   usedUsdCents: external_exports.number().check(external_exports.nonnegative()),
   limitUsdCents: external_exports.number().check(external_exports.positive())
@@ -12940,7 +12944,11 @@ var usageProviderSchema = external_exports.strictObject({
   signInHint: nonemptyStringSchema,
   expiredHint: nonemptyStringSchema,
   usage: external_exports.nullable(providerUsageSchema),
-  warning: external_exports.optional(external_exports.nullable(nonemptyStringSchema))
+  warning: external_exports.optional(external_exports.nullable(nonemptyStringSchema)),
+  accountKey: external_exports.optional(external_exports.nullable(usageProviderAccountKeySchema)),
+  observedAt: external_exports.optional(
+    external_exports.nullable(external_exports.number().check(external_exports.int(), external_exports.nonnegative()))
+  )
 });
 var usageMachineSchema = external_exports.strictObject({
   id: nonemptyStringSchema,
@@ -16183,6 +16191,7 @@ function providerUsagePlugin(bb, options = {}) {
       }
 
       const value = normalizeUsageMeasurement(raw);
+      value.accountKey = normalizeQuotaAccountKey(value.accountKey);
       const resource = inventories.get(pluginId)?.resources.find((item) => item.id === resourceId);
       if (resource?.accountKey && value.accountKey && resource.accountKey !== value.accountKey) {
         throw new Error("Usage belongs to a previous account scope.");
@@ -16278,7 +16287,10 @@ function providerUsagePlugin(bb, options = {}) {
               outputSchema: usageSourceRpcContract[usageListMethod].output,
               signal: AbortSignal.timeout(45e3)
             });
-            let resources = inventory.resources;
+            let resources = inventory.resources.map((resource) => ({
+              ...resource,
+              accountKey: normalizeQuotaAccountKey(resource.accountKey)
+            }));
             if (source.pluginId === "account-pool") {
               try {
                 const accounts = await bb.sdk.plugins.callRpc({
@@ -16495,7 +16507,9 @@ function providerUsagePlugin(bb, options = {}) {
             warning = `${sourceName}: ${source.error}`;
           }
 
-          let effectiveKey = measurement?.accountKey ?? resource.accountKey ?? lastKnownAccountKey.get(key) ?? null;
+          let effectiveKey = normalizeQuotaAccountKey(
+            measurement?.accountKey ?? resource.accountKey ?? lastKnownAccountKey.get(key) ?? null
+          );
           if (measurement && measurement.usage.status === "ok" && measurement.accountKey === null) {
             effectiveKey = null;
           }
@@ -16553,6 +16567,8 @@ function providerUsagePlugin(bb, options = {}) {
               prov.usage.planLabel = actualPlanLabel(prov.usage.planLabel);
             }
           }
+          prov.accountKey = normalizeQuotaAccountKey(winner.accountKey);
+          prov.observedAt = typeof winner.observedAt === "number" ? winner.observedAt : null;
           machine.providers.push(prov);
         } else if (winner.kind === "pi") {
           machine.providers.push({
@@ -16566,7 +16582,9 @@ function providerUsagePlugin(bb, options = {}) {
             signInHint: "Sign in with pi auth login --provider openai-codex",
             expiredHint: "Codex session expired. Sign in again with Pi, then reload usage.",
             usage: winner.usage ? normalizedUsage(winner.usage) : null,
-            warning: winner.warning ?? null
+            warning: winner.warning ?? null,
+            accountKey: normalizeQuotaAccountKey(winner.accountKey),
+            observedAt: typeof winner.observedAt === "number" ? winner.observedAt : null
           });
         }
       }
@@ -16588,7 +16606,9 @@ function providerUsagePlugin(bb, options = {}) {
               strings: { iconTint: null },
               signInHint: "Run agy on the machine to sign in.",
               expiredHint: "Session expired. Run agy to sign in again.",
-              usage: acc.usage ?? null
+              usage: acc.usage ?? null,
+              accountKey: null,
+              observedAt: null
             });
           }
         } catch (e) {
@@ -16649,7 +16669,9 @@ function providerUsagePlugin(bb, options = {}) {
               ? ageText !== null
                 ? `Данные устарели — обновлено ${ageText}`
                 : "Данные устарели"
-              : null
+              : null,
+            accountKey: null,
+            observedAt: null
           });
         }
       }
