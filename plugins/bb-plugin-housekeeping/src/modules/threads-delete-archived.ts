@@ -9,7 +9,7 @@ import { evaluateTreeForDeletion } from "../veto.js";
 import { performBackupCheck } from "../backup-check.js";
 import type { JournalStore } from "../db.js";
 import { emptyProtectionSnapshot, type ThreadProtectionProvider, type ThreadProtectionSnapshot } from "../protection.js";
-import { asThreadArray, listAllThreads, threadIdOf, yieldEventLoop } from "../thread-utils.js";
+import { asThreadArray, listAllThreads, threadIdOf, yieldEventLoop, parseDescendantsResponse, listThreadsByIds } from "../thread-utils.js";
 
 export interface SdkThreadsApi {
   list(args?: {
@@ -62,53 +62,6 @@ function toVetoInput(thread: Record<string, unknown>, protection: ThreadProtecti
     isDutyThread: protection.dutyThreads.has(threadId),
     hasOrchestratorRescue: protection.orchestratorRescues.has(threadId),
   };
-}
-
-function parseDescendantsResponse(raw: unknown): Map<string, string[]> {
-  const result = new Map<string, string[]>();
-
-  // Current SDK shape: { threads: [{ threadId, descendantIds }] }.
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    if (Array.isArray(obj.threads)) {
-      for (const item of obj.threads) {
-        if (!item || typeof item !== "object") throw new Error("Malformed descendants response item");
-        const row = item as Record<string, unknown>;
-        if (typeof row.threadId !== "string" || !Array.isArray(row.descendantIds) || row.descendantIds.some((id) => typeof id !== "string")) {
-          throw new Error("Malformed descendants response row");
-        }
-        result.set(row.threadId, row.descendantIds as string[]);
-      }
-      return result;
-    }
-
-    // Older/test shape: Record<rootId, descendantIds[]>.
-    const values = Object.values(obj);
-    if (values.every((v) => Array.isArray(v) && v.every((id) => typeof id === "string"))) {
-      for (const [key, value] of Object.entries(obj)) result.set(key, value as string[]);
-      return result;
-    }
-  }
-
-  throw new Error("Malformed descendants response");
-}
-
-async function listThreadsByIds(sdkThreads: SdkThreadsApi, ids: string[]): Promise<Map<string, Record<string, unknown>>> {
-  const found = new Map<string, Record<string, unknown>>();
-  for (let start = 0; start < ids.length; start += 200) {
-    const chunk = ids.slice(start, start + 200);
-    // `archived` is a filter, not an inclusion flag. Query both sides so live
-    // descendants are visible instead of silently omitted.
-    for (const archived of [true, false]) {
-      const rows = asThreadArray(await sdkThreads.list({ threadIds: chunk, archived, includeHidden: true, limit: 200 }));
-      for (const row of rows) {
-        const id = threadIdOf(row);
-        if (id) found.set(id, row);
-      }
-    }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
-  }
-  return found;
 }
 
 async function loadTree(
@@ -278,7 +231,13 @@ export async function runThreadsDeleteArchived(
       return result;
     }
     try {
-      protection = await deps.protectionProvider(Array.from(new Set(trees.flatMap((tree) => tree.nodes.map(threadIdOf).filter(Boolean)))));
+      protection = await deps.protectionProvider(
+        Array.from(new Set(trees.flatMap((tree) => tree.nodes.map(threadIdOf).filter(Boolean)))),
+        {
+          checkAutomationTargets: config.protect.automationTargets,
+          checkOrchestratorRescue: config.protect.orchestratorRescue,
+        },
+      );
     } catch (err) {
       result.status = "skipped";
       result.error = `Runtime protection data unavailable: ${String(err)}`;
@@ -354,7 +313,10 @@ export async function runThreadsDeleteArchived(
 
       let freshProtection = protection;
       if (needsProtection && deps.protectionProvider) {
-        freshProtection = await deps.protectionProvider(freshIds);
+        freshProtection = await deps.protectionProvider(freshIds, {
+          checkAutomationTargets: config.protect.automationTargets,
+          checkOrchestratorRescue: config.protect.orchestratorRescue,
+        });
         if (freshProtection.unavailable.length > 0) throw new Error(freshProtection.unavailable.join("; "));
       }
       const freshInputs = freshTree.nodes.map((node) => toVetoInput(node, freshProtection));

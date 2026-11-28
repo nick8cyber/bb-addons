@@ -99,3 +99,60 @@ export async function listAllThreads(
 
   return results;
 }
+
+export function parseDescendantsResponse(raw: unknown): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+
+  // Current SDK shape: { threads: [{ threadId, descendantIds }] }.
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.threads)) {
+      for (const item of obj.threads) {
+        if (!item || typeof item !== "object") throw new Error("Malformed descendants response item");
+        const row = item as Record<string, unknown>;
+        if (
+          typeof row.threadId !== "string" ||
+          !Array.isArray(row.descendantIds) ||
+          row.descendantIds.some((id) => typeof id !== "string")
+        ) {
+          throw new Error("Malformed descendants response row");
+        }
+        result.set(row.threadId, row.descendantIds as string[]);
+      }
+      return result;
+    }
+
+    // Older/test shape: Record<rootId, descendantIds[]>.
+    const values = Object.values(obj);
+    if (values.every((v) => Array.isArray(v) && v.every((id) => typeof id === "string"))) {
+      for (const [key, value] of Object.entries(obj)) result.set(key, value as string[]);
+      return result;
+    }
+  }
+
+  throw new Error("Malformed descendants response");
+}
+
+export async function listThreadsByIds(
+  sdkThreads: SdkThreadsApiLike,
+  ids: string[],
+): Promise<Map<string, Record<string, unknown>>> {
+  const found = new Map<string, Record<string, unknown>>();
+  for (let start = 0; start < ids.length; start += 200) {
+    const chunk = ids.slice(start, start + 200);
+    // `archived` is a filter, not an inclusion flag. Query both sides so live
+    // descendants are visible instead of silently omitted.
+    for (const archived of [true, false]) {
+      const rows = asThreadArray(
+        await sdkThreads.list({ threadIds: chunk, archived, includeHidden: true, limit: 200 }),
+      );
+      for (const row of rows) {
+        const id = threadIdOf(row);
+        if (id) found.set(id, row);
+      }
+    }
+    await yieldEventLoop();
+  }
+  return found;
+}
+

@@ -1,27 +1,18 @@
 import type { HousekeepingConfig, ModuleExecutionResult, VetoCheckInput } from "../types.js";
 import { evaluateThreadVeto } from "../veto.js";
 import type { JournalStore } from "../db.js";
-import { emptyProtectionSnapshot, type ThreadProtectionProvider } from "../protection.js";
-import { listAllThreads, threadIdOf } from "../thread-utils.js";
+import { emptyProtectionSnapshot, type ThreadProtectionProvider, type ThreadProtectionSnapshot } from "../protection.js";
+import {
+  listAllThreads,
+  listThreadsByIds,
+  parseDescendantsResponse,
+  threadIdOf,
+  yieldEventLoop,
+  type SdkThreadsApiLike,
+} from "../thread-utils.js";
 
 export interface ArchiveIdleDeps {
-  sdkThreads: {
-    list(args?: {
-      archived?: boolean;
-      includeHidden?: boolean;
-      limit?: number;
-      offset?: number;
-      threadIds?: string[];
-      parentThreadId?: string;
-    }): Promise<Array<Record<string, unknown>>>;
-    archive(args: { threadId: string }): Promise<unknown>;
-    get?(args: { threadId: string }): Promise<Record<string, unknown>>;
-    experimental_listDescendants?(args: {
-      threadIds: string[];
-      includeArchived?: boolean;
-      includeHidden?: boolean;
-    }): Promise<unknown>;
-  };
+  sdkThreads: SdkThreadsApiLike;
   journal: JournalStore;
   nowMs?: () => number;
   protectionProvider?: ThreadProtectionProvider;
@@ -30,6 +21,27 @@ export interface ArchiveIdleDeps {
     info(msg: string): void;
     warn(msg: string): void;
     error(msg: string): void;
+  };
+}
+
+function toVetoInput(thread: Record<string, unknown>, protection: ThreadProtectionSnapshot): VetoCheckInput {
+  const threadId = threadIdOf(thread);
+  return {
+    threadId,
+    projectId: (thread.projectId as string | null | undefined) ?? null,
+    status: (thread.status as string | null | undefined) ?? null,
+    visibility: (thread.visibility as string | null | undefined) ?? null,
+    lifecycleOwnerThreadId: (thread.lifecycleOwnerThreadId as string | null | undefined) ?? null,
+    pinned: Boolean(thread.pinned),
+    archivedAt: (thread.archivedAt as string | number | null | undefined) ?? null,
+    deletedAt: (thread.deletedAt as string | number | null | undefined) ?? null,
+    updatedAt: (thread.updatedAt as string | number | null | undefined) ?? null,
+    parentThreadId: (thread.parentThreadId as string | null | undefined) ?? null,
+    eventCount: typeof thread.eventCount === "number" ? thread.eventCount : 0,
+    originPluginId: (thread.originPluginId as string | null | undefined) ?? null,
+    isAutomationTarget: protection.automationTargets.has(threadId),
+    isDutyThread: protection.dutyThreads.has(threadId),
+    hasOrchestratorRescue: protection.orchestratorRescues.has(threadId),
   };
 }
 
@@ -65,6 +77,14 @@ export async function runThreadsArchiveIdle(
   const recordSkipReason = (reason: string) => {
     result.skippedReasons![reason] = (result.skippedReasons![reason] ?? 0) + 1;
   };
+
+  // Fail-closed check: experimental_listDescendants is required to prove subtree completeness
+  if (!deps.sdkThreads.experimental_listDescendants) {
+    result.status = "skipped";
+    result.error = "threads.experimental_listDescendants is unavailable; refusing archive pass";
+    recordSkipReason(result.error);
+    return result;
+  }
 
   let activeThreads: Array<Record<string, unknown>>;
   try {
@@ -112,6 +132,54 @@ export async function runThreadsArchiveIdle(
     }
   }
 
+  const candidateRootIds = candidates.map((c) => threadIdOf(c.thread)).filter(Boolean);
+
+  // Enumerate complete descendant subtrees for all candidate roots in chunks of <= 200
+  const descendantsMap = new Map<string, string[]>();
+  try {
+    for (let start = 0; start < candidateRootIds.length; start += 200) {
+      const chunk = candidateRootIds.slice(start, start + 200);
+      const raw = await deps.sdkThreads.experimental_listDescendants({
+        threadIds: chunk,
+        includeArchived: true,
+        includeHidden: true,
+      });
+      const parsed = parseDescendantsResponse(raw);
+      for (const [id, descIds] of parsed) {
+        descendantsMap.set(id, descIds);
+      }
+      await yieldEventLoop();
+    }
+  } catch (err) {
+    const reason = `Failed to enumerate complete descendant trees: ${String(err)}`;
+    result.status = "error";
+    result.error = reason;
+    recordSkipReason("Tree enumeration unavailable");
+    return result;
+  }
+
+  // Collect all unique descendant IDs across all candidates
+  const allDescendantIds: string[] = [];
+  for (const descIds of descendantsMap.values()) {
+    for (const id of descIds) {
+      allDescendantIds.push(id);
+    }
+  }
+  const uniqueDescendantIds = Array.from(new Set(allDescendantIds.filter(Boolean)));
+
+  // Load all descendant threads
+  let descendantThreadsMap: Map<string, Record<string, unknown>>;
+  try {
+    descendantThreadsMap = await listThreadsByIds(deps.sdkThreads, uniqueDescendantIds);
+  } catch (err) {
+    const reason = `Failed to load descendant threads: ${String(err)}`;
+    result.status = "error";
+    result.error = reason;
+    recordSkipReason("Descendant thread loading failed");
+    return result;
+  }
+
+  // Runtime protection check covering candidates AND all descendants
   let protection = emptyProtectionSnapshot();
   const needsProtection = config.protect.automationTargets || config.protect.orchestratorRescue;
   if (needsProtection) {
@@ -121,10 +189,12 @@ export async function runThreadsArchiveIdle(
       recordSkipReason(result.error);
       return result;
     }
+    const allIdsForProtection = Array.from(new Set([...candidateRootIds, ...uniqueDescendantIds]));
     try {
-      protection = await deps.protectionProvider(
-        candidates.map((c) => threadIdOf(c.thread)).filter(Boolean),
-      );
+      protection = await deps.protectionProvider(allIdsForProtection, {
+        checkAutomationTargets: config.protect.automationTargets,
+        checkOrchestratorRescue: config.protect.orchestratorRescue,
+      });
     } catch (err) {
       result.status = "skipped";
       result.error = `Runtime protection data unavailable: ${String(err)}`;
@@ -141,7 +211,7 @@ export async function runThreadsArchiveIdle(
 
   for (const t of activeThreads) {
     result.itemsExamined++;
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await yieldEventLoop();
 
     const threadId = threadIdOf(t);
     if (!threadId) continue;
@@ -163,28 +233,15 @@ export async function runThreadsArchiveIdle(
     const thresholdDays = isSubagent ? subagentThresholdDays : rootThresholdDays;
     const thresholdMs = isSubagent ? subagentThresholdMs : rootThresholdMs;
 
-    const vetoInput: VetoCheckInput = {
-      threadId,
-      projectId: (t.projectId as string | null | undefined) ?? null,
-      status: (t.status as string | null | undefined) ?? null,
-      visibility: (t.visibility as string | null | undefined) ?? null,
-      pinned: Boolean(t.pinned),
-      archivedAt: null,
-      parentThreadId: (t.parentThreadId as string | null | undefined) ?? null,
-      eventCount: typeof t.eventCount === "number" ? t.eventCount : 0,
-      originPluginId: (t.originPluginId as string | null | undefined) ?? null,
-      isAutomationTarget: protection.automationTargets.has(threadId),
-      isDutyThread: protection.dutyThreads.has(threadId),
-      hasOrchestratorRescue: protection.orchestratorRescues.has(threadId),
-    };
-
+    // 1. Candidate's own VETO
+    const vetoInput: VetoCheckInput = toVetoInput(t, protection);
     const veto = evaluateThreadVeto(vetoInput, config.protect);
     if (!veto.allowed) {
       recordSkipReason(veto.vetoReason ?? "Vetoed");
       continue;
     }
 
-    // Check idle duration
+    // 2. Candidate's own idle duration
     const updatedAt = t.updatedAt ?? t.lastActivityAt ?? t.createdAt;
     const updatedMs = typeof updatedAt === "number" ? updatedAt : updatedAt ? new Date(String(updatedAt)).getTime() : 0;
     if (!updatedMs || nowMs - updatedMs < thresholdMs) {
@@ -192,7 +249,58 @@ export async function runThreadsArchiveIdle(
       continue;
     }
 
-    // Worktree cleanliness check before archive (never destroy a dirty worktree)
+    // 3. Subtree completeness and descendants VETO/inactivity/freshness verification
+    if (!descendantsMap.has(threadId)) {
+      recordSkipReason(`Descendants response incomplete for ${threadId}`);
+      continue;
+    }
+    const descIds = descendantsMap.get(threadId) ?? [];
+    let subtreeBlocked = false;
+
+    for (const dId of descIds) {
+      const dThread = descendantThreadsMap.get(dId);
+      if (!dThread) {
+        recordSkipReason(`Descendant thread metadata missing: ${dId}`);
+        subtreeBlocked = true;
+        break;
+      }
+
+      // VETO check on descendant (pinned, automation target, duty thread, orchestrator rescue, in protect.threads/projects, giant thread)
+      const dVetoInput = toVetoInput(dThread, protection);
+      const dVeto = evaluateThreadVeto(dVetoInput, config.protect);
+      if (!dVeto.allowed) {
+        recordSkipReason(`Descendant vetoed (${dId}): ${dVeto.vetoReason ?? "vetoed"}`);
+        subtreeBlocked = true;
+        break;
+      }
+
+      // Descendant activity and freshness check for live nodes
+      const isArchived = Boolean(dThread.archived || dThread.archivedAt);
+      if (!isArchived) {
+        // Status must be quiescent / idle / error
+        const dStatus = (dThread.status as string | null | undefined) ?? null;
+        if (dStatus && dStatus !== "idle" && dStatus !== "error") {
+          recordSkipReason(`Descendant is active (${dId}, status: ${dStatus})`);
+          subtreeBlocked = true;
+          break;
+        }
+
+        // Descendant activity must be older than threshold
+        const dUpdatedAt = dThread.updatedAt ?? dThread.lastActivityAt ?? dThread.createdAt;
+        const dUpdatedMs = typeof dUpdatedAt === "number" ? dUpdatedAt : dUpdatedAt ? new Date(String(dUpdatedAt)).getTime() : 0;
+        const isDescSubagent = subagentsEnabled && dThread.visibility === "hidden";
+        const dThresholdMs = isDescSubagent ? subagentThresholdMs : thresholdMs;
+        const dThresholdDays = isDescSubagent ? subagentThresholdDays : thresholdDays;
+        if (!dUpdatedMs || nowMs - dUpdatedMs < dThresholdMs) {
+          recordSkipReason(`Descendant activity too recent (${dId}, < ${dThresholdDays}d)`);
+          subtreeBlocked = true;
+          break;
+        }
+      }
+    }
+    if (subtreeBlocked) continue;
+
+    // 4. Worktree cleanliness check before archive (never destroy a dirty worktree)
     if (deps.checkWorktreeClean) {
       try {
         const isClean = await deps.checkWorktreeClean(threadId, t);
@@ -200,6 +308,19 @@ export async function runThreadsArchiveIdle(
           recordSkipReason(`Worktree has uncommitted changes: ${threadId}`);
           continue;
         }
+        let descWorktreeDirty = false;
+        for (const dId of descIds) {
+          const dThread = descendantThreadsMap.get(dId);
+          if (dThread) {
+            const isDescClean = await deps.checkWorktreeClean(dId, dThread);
+            if (!isDescClean) {
+              recordSkipReason(`Descendant worktree has uncommitted changes: ${dId}`);
+              descWorktreeDirty = true;
+              break;
+            }
+          }
+        }
+        if (descWorktreeDirty) continue;
       } catch (err) {
         recordSkipReason(`Worktree cleanliness check failed: ${String(err)}`);
         continue;
@@ -224,25 +345,46 @@ export async function runThreadsArchiveIdle(
       });
     } else {
       try {
-        // Pre-archive re-verification (status, pinned, archivedAt, eventCount, updatedAt)
+        let preCheckPassed = true;
+
+        // Pre-archive re-verification of runtime protection for tree
+        let freshProtection = protection;
+        if (needsProtection && deps.protectionProvider) {
+          try {
+            freshProtection = await deps.protectionProvider([threadId, ...descIds], {
+              checkAutomationTargets: config.protect.automationTargets,
+              checkOrchestratorRescue: config.protect.orchestratorRescue,
+            });
+            if (freshProtection.unavailable.length > 0) {
+              recordSkipReason(`Pre-archive protection data unavailable: ${freshProtection.unavailable.join("; ")}`);
+              continue;
+            }
+          } catch (err) {
+            recordSkipReason(`Pre-archive protection check failed: ${String(err)}`);
+            continue;
+          }
+        }
+
+        // Pre-archive re-verification for all nodes in subtree
         if (deps.sdkThreads.get) {
-          const fresh = await deps.sdkThreads.get({ threadId });
-          const freshInput: VetoCheckInput = {
-            ...vetoInput,
-            status: (fresh.status as string | null | undefined) ?? null,
-            pinned: Boolean(fresh.pinned),
-            archivedAt: (fresh.archivedAt as string | number | null | undefined) ?? null,
-            eventCount: typeof fresh.eventCount === "number" ? fresh.eventCount : vetoInput.eventCount,
-            updatedAt: (fresh.updatedAt as string | number | null | undefined) ?? null,
+          // Re-check root thread
+          const freshRoot = await deps.sdkThreads.get({ threadId });
+          const freshVetoInput: VetoCheckInput = {
+            ...toVetoInput(freshRoot, freshProtection),
+            threadId,
+            status: (freshRoot.status as string | null | undefined) ?? null,
+            pinned: Boolean(freshRoot.pinned),
+            archivedAt: (freshRoot.archivedAt as string | number | null | undefined) ?? null,
+            eventCount: typeof freshRoot.eventCount === "number" ? freshRoot.eventCount : vetoInput.eventCount,
+            updatedAt: (freshRoot.updatedAt as string | number | null | undefined) ?? null,
           };
-          const freshVeto = evaluateThreadVeto(freshInput, config.protect);
-          if (!freshVeto.allowed) {
-            recordSkipReason(`Pre-archive re-verification failed: ${freshVeto.vetoReason ?? "vetoed"}`);
+          const freshRootVeto = evaluateThreadVeto(freshVetoInput, config.protect);
+          if (!freshRootVeto.allowed) {
+            recordSkipReason(`Pre-archive re-verification failed: ${freshRootVeto.vetoReason ?? "vetoed"}`);
             continue;
           }
 
-          // Re-check idle duration on fresh metadata
-          const freshUpdated = fresh.updatedAt ?? fresh.lastActivityAt ?? fresh.createdAt;
+          const freshUpdated = freshRoot.updatedAt ?? freshRoot.lastActivityAt ?? freshRoot.createdAt;
           const freshUpdatedMs =
             typeof freshUpdated === "number"
               ? freshUpdated
@@ -253,7 +395,54 @@ export async function runThreadsArchiveIdle(
             recordSkipReason(`Activity too recent on re-check (< ${thresholdDays}d)`);
             continue;
           }
+
+          // Re-check all descendants
+          for (const dId of descIds) {
+            const freshDesc = await deps.sdkThreads.get({ threadId: dId });
+            const dThread = descendantThreadsMap.get(dId) ?? {};
+            const freshDescVetoInput: VetoCheckInput = {
+              ...toVetoInput(dThread, freshProtection),
+              threadId: dId,
+              status: (freshDesc.status as string | null | undefined) ?? null,
+              pinned: Boolean(freshDesc.pinned),
+              archivedAt: (freshDesc.archivedAt as string | number | null | undefined) ?? null,
+              eventCount: typeof freshDesc.eventCount === "number" ? freshDesc.eventCount : 0,
+              updatedAt: (freshDesc.updatedAt as string | number | null | undefined) ?? null,
+            };
+            const freshDescVeto = evaluateThreadVeto(freshDescVetoInput, config.protect);
+            if (!freshDescVeto.allowed) {
+              recordSkipReason(`Pre-archive descendant re-verification failed (${dId}): ${freshDescVeto.vetoReason ?? "vetoed"}`);
+              preCheckPassed = false;
+              break;
+            }
+
+            const isArchived = Boolean(freshDesc.archived || freshDesc.archivedAt);
+            if (!isArchived) {
+              const dStatus = (freshDesc.status as string | null | undefined) ?? null;
+              if (dStatus && dStatus !== "idle" && dStatus !== "error") {
+                recordSkipReason(`Pre-archive descendant active (${dId}, status: ${dStatus})`);
+                preCheckPassed = false;
+                break;
+              }
+              const freshDUpdated = freshDesc.updatedAt ?? freshDesc.lastActivityAt ?? freshDesc.createdAt;
+              const freshDUpdatedMs =
+                typeof freshDUpdated === "number"
+                  ? freshDUpdated
+                  : freshDUpdated
+                    ? new Date(String(freshDUpdated)).getTime()
+                    : 0;
+              const isDescSubagent = subagentsEnabled && freshDesc.visibility === "hidden";
+              const dThresholdMs = isDescSubagent ? subagentThresholdMs : thresholdMs;
+              const dThresholdDays = isDescSubagent ? subagentThresholdDays : thresholdDays;
+              if (freshDUpdatedMs && nowMs - freshDUpdatedMs < dThresholdMs) {
+                recordSkipReason(`Pre-archive descendant activity too recent (${dId}, < ${dThresholdDays}d)`);
+                preCheckPassed = false;
+                break;
+              }
+            }
+          }
         }
+        if (!preCheckPassed) continue;
 
         // Re-check worktree cleanliness immediately before archive
         if (deps.checkWorktreeClean) {
@@ -262,6 +451,19 @@ export async function runThreadsArchiveIdle(
             recordSkipReason(`Worktree is dirty during pre-archive check: ${threadId}`);
             continue;
           }
+          let descWorktreeDirty = false;
+          for (const dId of descIds) {
+            const dThread = descendantThreadsMap.get(dId);
+            if (dThread) {
+              const isDescClean = await deps.checkWorktreeClean(dId, dThread);
+              if (!isDescClean) {
+                recordSkipReason(`Descendant worktree is dirty during pre-archive check: ${dId}`);
+                descWorktreeDirty = true;
+                break;
+              }
+            }
+          }
+          if (descWorktreeDirty) continue;
         }
 
         await deps.sdkThreads.archive({ threadId });

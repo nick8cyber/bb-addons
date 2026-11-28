@@ -30,6 +30,9 @@ test("blocker 2: archiveIdle uses runtime automation protection data", async () 
         archive: async ({ threadId }) => {
           archived.push(threadId);
         },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
       },
       journal,
       nowMs: () => now,
@@ -52,6 +55,9 @@ test("blocker 2: archiveIdle fails closed when protection data is unavailable", 
       sdkThreads: {
         list: async () => [{ id: "thr-root", status: "idle", updatedAt: now - 60 * 86400000 }],
         archive: async () => {},
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
       },
       journal,
       nowMs: () => now,
@@ -60,6 +66,28 @@ test("blocker 2: archiveIdle fails closed when protection data is unavailable", 
   );
 
   assert.equal(res.status, "skipped");
+  assert.equal(res.itemsActioned, 0);
+});
+
+test("fail-closed: archiveIdle fails closed when experimental_listDescendants is unavailable", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [{ id: "thr-root", status: "idle", updatedAt: now - 60 * 86400000 }],
+        archive: async () => {},
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "report",
+  );
+
+  assert.equal(res.status, "skipped");
+  assert.ok(res.error?.includes("experimental_listDescendants is unavailable"));
   assert.equal(res.itemsActioned, 0);
 });
 
@@ -122,6 +150,9 @@ test("owner requirement 3: archiveHiddenSubagents archives idle hidden subagents
         archive: async ({ threadId }) => {
           archived.push(threadId);
         },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
       },
       checkWorktreeClean: async (threadId) => {
         return threadId === "thr-tasks-clean";
@@ -137,4 +168,299 @@ test("owner requirement 3: archiveHiddenSubagents archives idle hidden subagents
   assert.equal(res.itemsActioned, 1);
   assert.deepEqual(archived, ["thr-tasks-clean"]);
   assert.ok(Object.keys(res.skippedReasons ?? {}).some((k) => k.includes("uncommitted changes")));
+});
+
+test("review #2952: archiveIdle blocks archiving when descendant is active", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000, // 40 days idle (> 30d)
+  };
+  const childThread = {
+    id: "thr-child-active",
+    parentThreadId: "thr-root",
+    status: "running", // active!
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const allThreadsMap = new Map<string, Record<string, unknown>>([
+    ["thr-root", rootThread],
+    ["thr-child-active", childThread],
+  ]);
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.threadIds) {
+            return args.threadIds.map((id) => allThreadsMap.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+          }
+          return [rootThread, childThread];
+        },
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-root" ? ["thr-child-active"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Descendant is active") || r.includes("running")),
+    `Expected skip reason for active descendant, got: ${JSON.stringify(res.skippedReasons)}`,
+  );
+});
+
+test("review #2952: archiveIdle blocks archiving when descendant is fresh", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000, // 40 days idle (> 30d)
+  };
+  const childThread = {
+    id: "thr-child-fresh",
+    parentThreadId: "thr-root",
+    status: "idle",
+    updatedAt: now - 5 * 86400000, // only 5 days idle (< 30d threshold) -> fresh!
+  };
+
+  const allThreadsMap = new Map<string, Record<string, unknown>>([
+    ["thr-root", rootThread],
+    ["thr-child-fresh", childThread],
+  ]);
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.threadIds) {
+            return args.threadIds.map((id) => allThreadsMap.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+          }
+          return [rootThread, childThread];
+        },
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-root" ? ["thr-child-fresh"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Descendant activity too recent")),
+    `Expected skip reason for fresh descendant, got: ${JSON.stringify(res.skippedReasons)}`,
+  );
+});
+
+test("review #2952: archiveIdle blocks archiving when descendant is protected (pinned or automation target)", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+  const childThread = {
+    id: "thr-child-pinned",
+    parentThreadId: "thr-root",
+    status: "idle",
+    pinned: true, // protected!
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const allThreadsMap = new Map<string, Record<string, unknown>>([
+    ["thr-root", rootThread],
+    ["thr-child-pinned", childThread],
+  ]);
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.threadIds) {
+            return args.threadIds.map((id) => allThreadsMap.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+          }
+          return [rootThread, childThread];
+        },
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-root" ? ["thr-child-pinned"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Thread is pinned") || r.includes("Descendant vetoed")),
+    `Expected skip reason for pinned descendant, got: ${JSON.stringify(res.skippedReasons)}`,
+  );
+});
+
+test("review #2952: pre-archive re-check blocks archiving if descendant becomes active before archive call", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+  const childThread = {
+    id: "thr-child",
+    parentThreadId: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const allThreadsMap = new Map<string, Record<string, unknown>>([
+    ["thr-root", rootThread],
+    ["thr-child", childThread],
+  ]);
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.threadIds) {
+            return args.threadIds.map((id) => allThreadsMap.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+          }
+          return [rootThread, childThread];
+        },
+        get: async ({ threadId }) => {
+          if (threadId === "thr-child") {
+            // Descendant became active right before archive!
+            return { ...childThread, status: "working" };
+          }
+          return allThreadsMap.get(threadId)!;
+        },
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-root" ? ["thr-child"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Pre-archive descendant active") || r.includes("Pre-archive descendant re-verification failed")),
+    `Expected skip reason on re-check, got: ${JSON.stringify(res.skippedReasons)}`,
+  );
+});
+
+test("review #2952: archiveIdle succeeds when root and descendant are both idle, old, and quiescent", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+  const childThread = {
+    id: "thr-child",
+    parentThreadId: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const allThreadsMap = new Map<string, Record<string, unknown>>([
+    ["thr-root", rootThread],
+    ["thr-child", childThread],
+  ]);
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.threadIds) {
+            return args.threadIds.map((id) => allThreadsMap.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+          }
+          return [rootThread, childThread];
+        },
+        get: async ({ threadId }) => allThreadsMap.get(threadId)!,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-root" ? ["thr-child"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 1);
+  assert.deepEqual(archived, ["thr-root"]);
 });

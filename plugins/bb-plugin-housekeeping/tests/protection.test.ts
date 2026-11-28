@@ -89,3 +89,32 @@ test("protection: disabled checks do not query RPC or fail closed", async () => 
   assert.equal(snapshot.unavailable.length, 0);
   assert.equal(rpcCalls.length, 0); // No RPC calls made when both checks disabled
 });
+
+test("protection: dynamic config getters and call-time options disable queries and avoid fail-closed on missing plugins", async () => {
+  let automationsEnabled = false;
+  let orchestratorEnabled = false;
+
+  const provider = createRpcThreadProtectionProvider({
+    checkAutomationTargets: () => automationsEnabled,
+    checkOrchestratorRescue: () => orchestratorEnabled,
+    pluginsApi: {
+      callRpc: async (args) => {
+        throw new Error(`Plugin ${args.pluginId} not found`);
+      },
+    },
+  });
+
+  // 1. Both disabled: no error, empty snapshot
+  const s1 = await provider(["thr-1"]);
+  assert.equal(s1.unavailable.length, 0);
+
+  // 2. Automations enabled via dynamic getter: fails closed when plugin call fails
+  automationsEnabled = true;
+  const s2 = await provider(["thr-1"]);
+  assert.equal(s2.unavailable.length, 1);
+  assert.ok(s2.unavailable[0].includes("Automation target data is unavailable"));
+
+  // 3. Call-time options override getter: disabling automations check avoids error
+  const s3 = await provider(["thr-1"], { checkAutomationTargets: false, checkOrchestratorRescue: false });
+  assert.equal(s3.unavailable.length, 0);
+});

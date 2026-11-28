@@ -38,15 +38,21 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
-  const effectiveConfig = valResult.valid && valResult.config ? valResult.config : DEFAULT_CONFIG;
+  let currentConfig = valResult.valid && valResult.config ? valResult.config : DEFAULT_CONFIG;
 
   // 2. Storage database initialization
   const db = bb.storage.database();
 
   const dataDir = process.env.BB_DATA_DIR || join(homedir(), ".bb");
-  const protectionProvider = createRpcThreadProtectionProvider({
-    pluginsApi: bb.sdk.plugins as never,
-  });
+
+  const createProtectionProvider = (cfg: typeof currentConfig) =>
+    createRpcThreadProtectionProvider({
+      pluginsApi: bb.sdk.plugins as never,
+      checkAutomationTargets: () => cfg.protect.automationTargets,
+      checkOrchestratorRescue: () => cfg.protect.orchestratorRescue,
+    });
+
+  let protectionProvider = createProtectionProvider(currentConfig);
 
   const isProjectManagedByOrchestrator = async (projectId: string): Promise<boolean> => {
     try {
@@ -135,7 +141,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // 3. Instantiate Engine
   const engine = new HousekeepingEngine({
-    config: effectiveConfig,
+    config: currentConfig,
     db: db as never,
     sdkThreads: bb.sdk.threads as never,
     pluginsApi: bb.sdk.plugins as never,
@@ -162,17 +168,26 @@ export default async function plugin(bb: BbPluginApi) {
       parsed = JSON.parse(next.configJson || "{}");
     } catch (err) {
       bb.log.warn(`[housekeeping] Failed to parse updated config JSON, disabling plugin (§7): ${String(err)}`);
-      engine.updateConfig({ ...DEFAULT_CONFIG, enabled: false });
+      currentConfig = { ...DEFAULT_CONFIG, enabled: false };
+      engine.updateConfig(currentConfig);
+      protectionProvider = createProtectionProvider(currentConfig);
+      engine.updateProtectionProvider(protectionProvider);
       return;
     }
 
     const res = validateConfig(parsed);
     if (res.valid && res.config) {
-      engine.updateConfig(res.config);
+      currentConfig = res.config;
+      engine.updateConfig(currentConfig);
+      protectionProvider = createProtectionProvider(currentConfig);
+      engine.updateProtectionProvider(protectionProvider);
       bb.log.info("[housekeeping] Configuration updated successfully.");
     } else {
       bb.log.warn(`[housekeeping] Config update rejected, disabling plugin (§7): ${res.errors.join("; ")}`);
-      engine.updateConfig({ ...DEFAULT_CONFIG, enabled: false });
+      currentConfig = { ...DEFAULT_CONFIG, enabled: false };
+      engine.updateConfig(currentConfig);
+      protectionProvider = createProtectionProvider(currentConfig);
+      engine.updateProtectionProvider(protectionProvider);
     }
   });
 

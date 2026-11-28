@@ -5,7 +5,15 @@ export interface ThreadProtectionSnapshot {
   unavailable: string[];
 }
 
-export type ThreadProtectionProvider = (threadIds: string[]) => Promise<ThreadProtectionSnapshot>;
+export interface ThreadProtectionQueryOptions {
+  checkAutomationTargets?: boolean;
+  checkOrchestratorRescue?: boolean;
+}
+
+export type ThreadProtectionProvider = (
+  threadIds: string[],
+  options?: ThreadProtectionQueryOptions,
+) => Promise<ThreadProtectionSnapshot>;
 
 export function emptyProtectionSnapshot(): ThreadProtectionSnapshot {
   return {
@@ -65,8 +73,8 @@ export interface ProtectionProviderOptions {
   pluginsApi?: PluginsApiLike;
   automationsPluginId?: string;
   orchestratorPluginId?: string;
-  checkAutomationTargets?: boolean;
-  checkOrchestratorRescue?: boolean;
+  checkAutomationTargets?: boolean | (() => boolean);
+  checkOrchestratorRescue?: boolean | (() => boolean);
 }
 
 /**
@@ -79,12 +87,27 @@ export interface ProtectionProviderOptions {
 export function createRpcThreadProtectionProvider(deps: ProtectionProviderOptions): ThreadProtectionProvider {
   const automationsPluginId = deps.automationsPluginId ?? "automations";
   const orchestratorPluginId = deps.orchestratorPluginId ?? "orchestrator";
-  const checkAutomations = deps.checkAutomationTargets !== false;
-  const checkOrchestrator = deps.checkOrchestratorRescue !== false;
 
-  return async (threadIds: string[]): Promise<ThreadProtectionSnapshot> => {
+  return async (
+    threadIds: string[],
+    options?: ThreadProtectionQueryOptions,
+  ): Promise<ThreadProtectionSnapshot> => {
     const snapshot = emptyProtectionSnapshot();
     const uniqueIds = Array.from(new Set(threadIds.filter(Boolean)));
+
+    const checkAutomations =
+      options?.checkAutomationTargets !== undefined
+        ? options.checkAutomationTargets
+        : typeof deps.checkAutomationTargets === "function"
+          ? deps.checkAutomationTargets()
+          : deps.checkAutomationTargets !== false;
+
+    const checkOrchestrator =
+      options?.checkOrchestratorRescue !== undefined
+        ? options.checkOrchestratorRescue
+        : typeof deps.checkOrchestratorRescue === "function"
+          ? deps.checkOrchestratorRescue()
+          : deps.checkOrchestratorRescue !== false;
 
     // If neither protection check is requested, return empty snapshot immediately
     if (!checkAutomations && !checkOrchestrator) {

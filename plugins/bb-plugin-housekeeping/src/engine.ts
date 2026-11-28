@@ -58,6 +58,10 @@ export class HousekeepingEngine {
     this.config = newConfig;
   }
 
+  public updateProtectionProvider(provider: ThreadProtectionProvider): void {
+    this.deps.protectionProvider = provider;
+  }
+
   public getConfig(): HousekeepingConfig {
     return this.config;
   }
