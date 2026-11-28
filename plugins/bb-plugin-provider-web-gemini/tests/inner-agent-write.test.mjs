@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 process.env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL ?? "/dev/null";
 import { execFileSync, spawn } from "node:child_process";
@@ -79,12 +80,20 @@ function repoFixture(t, tracked = {}) {
     "console.log(" + JSON.stringify(JSON.stringify(dto)) + ");\n", { mode: 0o700 });
   const processes = [];
   t.after(async () => {
+    // Фикстуры обязаны умереть: живой child держит stdio-пайпы и вешает
+    // весь node --test процесс навсегда. Сначала graceful, потом SIGKILL.
     for (const child of processes) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.stdin.end();
-        child.kill();
+      try { child.stdin.end(); } catch {}
+      for (const sig of ["SIGTERM", "SIGKILL"]) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        try { process.kill(-child.pid, sig); }
+        catch { try { child.kill(sig); } catch {} }
         await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
       }
+      // Пайп мог унаследовать внук, переживший ребёнка, — рвём явно.
+      try { child.stdout.destroy(); } catch {}
+      try { child.stderr.destroy(); } catch {}
+      try { child.stdin.destroy(); } catch {}
     }
     rmSync(dir, { force: true, recursive: true });
   });
@@ -124,7 +133,10 @@ function acp(repo, model, { mode = "write", owner = true, env = {} } = {}) {
   const child = spawn(process.execPath, args, {
     env: { ...inheritedEnv, BB_CLI: repo.bb, WEB_GEMINI_STATE_DIR: repo.state, WEB_GEMINI_POOL_FILE: repo.pool,
       WEB_GEMINI_FAKE: "0", ARGON_FAKE: "0", WEB_GEMINI_BACKENDS: "[]", WEB_GEMINI_SESSION_CAP_MS: "120000", ...env },
+    // detached: фикстура — лидер группы; внуки с унаследованными stdio-пайпами
+    // гасятся вместе с ней (process.kill(-pid)) и не держат event loop теста.
     stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
   });
   repo.processes.push(child);
   const messages = [];
@@ -149,7 +161,18 @@ function acp(repo, model, { mode = "write", owner = true, env = {} } = {}) {
     session: () => send("session/new", { cwd: repo.cwd }),
     load: (sessionId) => send("session/load", { sessionId, cwd: repo.cwd }),
     prompt: (sessionId, text) => send("session/prompt", { sessionId, prompt: [{ type: "text", text }] }),
-    requests: () => existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n").map(JSON.parse) : [],
+    requests: () => {
+      if (!existsSync(log)) return [];
+      // Хвостовая строка может быть прочитана в середине append — под
+      // нагрузкой полного прогона это давало 'Unexpected end of JSON input'.
+      const lines = readFileSync(log, "utf8").split("\n").filter((l) => l.trim());
+      return lines
+        .map((l, i) => {
+          try { return JSON.parse(l); }
+          catch (e) { if (i === lines.length - 1) return null; throw e; }
+        })
+        .filter(Boolean);
+    },
     text: () => messages.map((message) => message.params?.update)
       .filter((item) => item?.sessionUpdate === "agent_message_chunk").map((item) => item.content.text).join(""),
     kill: async () => { const exited = once(child, "exit"); child.kill("SIGKILL"); await exited; },
