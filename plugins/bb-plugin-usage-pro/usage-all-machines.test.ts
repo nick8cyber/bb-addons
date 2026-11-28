@@ -391,6 +391,67 @@ describe("PLUG-437 logical quota identity and availability", () => {
     expect(H.machineWorstPct(errorServer, "codex", false, [errorServer, freshWorker])).toBeNull();
   });
 
+  it("keeps offline status and stale warning together when another machine provides fresh windows", () => {
+    const key = "openai:chatgpt:offline-warning-fresh";
+    const offlineWarned = {
+      ...keyed("codex", key, 80, 3000),
+      warning: "Данные устарели",
+    };
+    const machines = [
+      machine("server", [offlineWarned], "disconnected", { server: true }),
+      machine("worker", [keyed("codex", key, 50, 1000)], "connected"),
+    ];
+
+    const quotas = H.buildLogicalQuotas(machines, "codex", false);
+    expect(quotas[0].windows[0].usedPercent).toBe(50);
+    expect(quotas[0].windowsDimmed).toBe(false);
+    const state = H.logicalEntryState(quotas[0].entries[0]);
+    expect(state.text).toBe("Машина недоступна");
+    expect(state.parts.map((part: any) => part.text)).toEqual([
+      "Машина недоступна",
+      "Данные устарели",
+    ]);
+    expect(state.parts[1].tone).toBe("amber");
+  });
+
+  it("keeps a resource error and source warning together on an online machine", () => {
+    const key = "openai:chatgpt:error-warning";
+    const errorWarned = {
+      ...keyed("codex", key, 90, 3000),
+      usage: { status: "error", message: "Native: quota endpoint failed" },
+      warning: "Usage could not be refreshed. Showing last known data.",
+    };
+    const quotas = H.buildLogicalQuotas([
+      machine("server", [errorWarned], "connected", { server: true }),
+    ], "codex", false);
+
+    const state = H.logicalEntryState(quotas[0].entries[0]);
+    expect(state.parts.map((part: any) => part.text)).toEqual([
+      "Native: quota endpoint failed",
+      "Usage could not be refreshed. Showing last known data.",
+    ]);
+    expect(state.parts[1].tone).toBe("amber");
+  });
+
+  it("orders simultaneous machine, resource, and source diagnostics without suppression", () => {
+    const key = "openai:chatgpt:triple-diagnostic";
+    const offlineErrorWarned = {
+      ...keyed("codex", key, 90, 3000),
+      usage: { status: "error", message: "Native: quota endpoint failed" },
+      warning: "Данные устарели",
+    };
+    const quotas = H.buildLogicalQuotas([
+      machine("server", [offlineErrorWarned], "disconnected", { server: true }),
+    ], "codex", false);
+
+    const state = H.logicalEntryState(quotas[0].entries[0]);
+    expect(state.parts.map((part: any) => part.text)).toEqual([
+      "Машина недоступна",
+      "Native: quota endpoint failed",
+      "Данные устарели",
+    ]);
+  });
+
   it("counts a shared quota once: both footers use 70%, no hint for identical sets, then separate 90% recommends the 70% machine", () => {
     const key = "anthropic:account:shared";
     const makePair = (withExtra: boolean) => [
@@ -514,6 +575,34 @@ describe("PLUG-437 logical quota identity and availability", () => {
     const sourceLines = walk(warnedOut, (n) => n.props?.children === "Server: Данные устарели");
     expect(sourceLines.length).toBeGreaterThanOrEqual(1);
     expect(sourceLines.some((n) => String(n.props.className).includes("text-amber-500"))).toBe(true);
+
+    const sharedKey = "key-offline-warning-fresh-render";
+    const combinedOfflineRow = {
+      ...okAccount("codex", [win("Weekly limit", 80)], "Team", "combined-offline-row"),
+      accountKey: sharedKey,
+      observedAt: 3000,
+      warning: "Данные устарели",
+    };
+    const combinedFreshRow = {
+      ...okAccount("codex", [win("Weekly limit", 50)], "Team", "combined-fresh-row"),
+      accountKey: sharedKey,
+      observedAt: 1000,
+    };
+    const combinedOfflineMachine = machine("server", [combinedOfflineRow], "disconnected", {
+      server: true,
+      displayName: "Server",
+      updatedAtMs: null,
+    });
+    const combinedFreshMachine = machine("worker", [combinedFreshRow], "connected", { displayName: "Worker" });
+    const combinedQuota = H.buildLogicalQuotas([combinedOfflineMachine, combinedFreshMachine], "codex", false)[0];
+    expect(combinedQuota.windows[0].usedPercent).toBe(50);
+    expect(combinedQuota.windowsDimmed).toBe(false);
+    const combinedOut = renderCard(combinedQuota);
+    expect(walk(combinedOut, (n) => n.props?.children === "Машина недоступна").length).toBeGreaterThanOrEqual(1);
+    const warningLines = walk(combinedOut, (n) => n.props?.children === "Данные устарели");
+    expect(warningLines.length).toBeGreaterThanOrEqual(1);
+    expect(warningLines.some((n) => String(n.props.className).includes("text-amber-500"))).toBe(true);
+    expect(walk(combinedOut, (n) => n.props?.children === "Server: Данные устарели")).toHaveLength(0);
   });
 
   it("ignores machine-specific plan labels for the tariff and falls back to the first non-machine ok planLabel", () => {
