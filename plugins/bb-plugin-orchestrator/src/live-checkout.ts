@@ -20,14 +20,11 @@
  *     миграцию в новом экземпляре по журналу (`resumeLiveCheckout`).
  *  5. Только после всех — одна подтверждённая запись `postPublish.checkout`.
  */
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -35,8 +32,18 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import {
+  chmod as chmodP,
+  lstat as lstatP,
+  readdir as readdirP,
+  readFile as readFileP,
+  rename as renameP,
+  rm as rmP,
+  stat as statP,
+  writeFile as writeFileP,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { OrchestratorError } from "./errors.js";
 import type { DelegationStore } from "./store.js";
 import type { BbCli } from "./bb-cli.js";
@@ -52,12 +59,32 @@ function real(p: string): string {
   }
 }
 
-function gitOut(args: string[]): string {
+/** §24.1 п.7: git-common-dir без спавна git — читаем `.git`/`commondir`
+ * напрямую. Корректно для обычного клона (`.git` — каталог) и linked
+ * worktree (`.git` — файл `gitdir:`, рядом `commondir`). */
+export function gitCommonDirFromFs(copy: string): string {
   try {
-    return execFileSync("git", args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    const root = real(copy);
+    const dotgit = join(root, ".git");
+    let st;
+    try {
+      st = statSync(dotgit);
+    } catch {
+      return "";
+    }
+    let gitDir = "";
+    if (st.isDirectory()) gitDir = dotgit;
+    else if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotgit, "utf8"));
+      if (!m) return "";
+      const target = m[1].trim();
+      gitDir = isAbsolute(target) ? target : resolve(root, target);
+    } else return "";
+    try {
+      const rel = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+      if (rel) return real(isAbsolute(rel) ? rel : resolve(gitDir, rel));
+    } catch {}
+    return real(gitDir);
   } catch {
     return "";
   }
@@ -65,14 +92,125 @@ function gitOut(args: string[]): string {
 
 /** Канонический корень репозитория: родитель общего каталога git. */
 export function canonicalRepoPath(repo: string): string {
-  const common = gitOut([
-    "-C",
-    resolve(repo),
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-common-dir",
-  ]);
+  const common = gitCommonDirFromFs(resolve(repo));
   return real(common ? dirname(common) : repo);
+}
+
+export interface ProcessResult {
+  exitCode: number;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  error?: string;
+}
+
+/** §24.1 п.7.2: все подпроцессы live-checkout — async spawn в своей
+ * группе процессов (detached, PGID) с таймаутом SIGTERM→SIGKILL по
+ * группе. Блокировки event loop нет: ввод-вывод потоковый. */
+export async function runProcess(
+  file: string,
+  args: string[],
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<ProcessResult> {
+  return await new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawn(file, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolvePromise({
+        exitCode: 127,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let finished = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {}
+      }
+    };
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      killGroup("SIGTERM");
+      killTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
+      killTimer.unref?.();
+    }, opts.timeoutMs ?? 120_000);
+    timeout.unref?.();
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      stdout += String(chunk);
+      if (stdout.length > 1024 * 1024) stdout = stdout.slice(-1024 * 1024);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += String(chunk);
+      if (stderr.length > 1024 * 1024) stderr = stderr.slice(-1024 * 1024);
+    });
+    child.on("error", (e) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({ exitCode: 127, signal: null, stdout, stderr, timedOut, error: e.message });
+    });
+    child.on("close", (exitCode, signal) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({ exitCode: exitCode ?? 1, signal, stdout, stderr, timedOut });
+    });
+  });
+}
+
+/** git через async runner; бросает при ненулевом коде. */
+export async function gitRun(
+  args: string[],
+  opts: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
+): Promise<string> {
+  const r = await runProcess("git", args, opts);
+  if (r.error || r.exitCode !== 0) {
+    throw new Error(
+      r.error || r.stderr.trim() || `git ${args[0] ?? ""} завершился с кодом ${r.exitCode}`,
+    );
+  }
+  return r.stdout.trim();
+}
+
+/** Таймауты §24.1 п.7.2. */
+export const LIVE_TIMEOUTS = {
+  fetchMs: 120_000,
+  cloneMs: 300_000,
+  npmCiMs: 600_000,
+  buildMs: 300_000,
+} as const;
+
+/** Запуск ресурсоёмкой команды с пониженным приоритетом CPU (`nice -n 10`). */
+export async function runNice(
+  file: string,
+  args: string[],
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<ProcessResult> {
+  return await runProcess("nice", ["-n", "10", file, ...args], opts);
 }
 
 function keyOf(path: string): string {
@@ -113,7 +251,7 @@ export function defaultLiveDir(repoRoot: string): string {
  * «только для чтения» и не попадёт под reference-transaction. */
 export function hasLiveMarker(p: string): boolean {
   if (!p || !existsSync(p)) return false;
-  const common = gitOut(["-C", resolve(p), "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const common = gitCommonDirFromFs(resolve(p));
   return Boolean(common && existsSync(join(common, LIVE_MARKER)));
 }
 
@@ -121,21 +259,117 @@ export function hasLiveMarker(p: string): boolean {
  * после успешной миграции. `.git` уже может быть «только чтение»
  * (продолжение после самоперевода) — права каталога временно
  * возвращаются и восстанавливаются. */
-export function writeLiveMarker(
+/** Маркер схемы 2 (§24.1 п.7.4): сохраняет прежние поля, дописывает
+ * schemaVersion/migratedAt/nodeModulesWritable. `.git` уже может быть
+ * «только чтение» — права каталога временно возвращаются и
+ * восстанавливаются. Запись атомарна (tmp + rename). */
+export async function writeLiveMarker(
   liveDir: string,
   data: { projectId: string; repo: string; sha: string },
-): void {
-  const common =
-    gitOut(["-C", liveDir, "rev-parse", "--path-format=absolute", "--git-common-dir"]) ||
-    join(liveDir, ".git");
-  const mode = statSync(common).mode & 0o777;
-  if ((mode & 0o200) === 0) chmodSync(common, mode | 0o700);
+): Promise<void> {
+  const common = gitCommonDirFromFs(liveDir) || join(liveDir, ".git");
+  const file = join(common, LIVE_MARKER);
+  const mode = (await statP(common)).mode & 0o777;
+  const locked = (mode & 0o200) === 0;
+  if (locked) await chmodP(common, mode | 0o700);
   try {
-    const file = join(common, LIVE_MARKER);
-    rmSync(file, { force: true });
-    writeFileSync(file, JSON.stringify({ ...data, at: Date.now() }) + "\n", { mode: 0o444 });
+    let prev: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(await readFileP(file, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        prev = parsed as Record<string, unknown>;
+      }
+    } catch {}
+    const payload = {
+      ...prev,
+      ...data,
+      at: Date.now(),
+      schemaVersion: 2,
+      migratedAt: Date.now(),
+      nodeModulesWritable: true,
+    };
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+    await writeFileP(tmp, JSON.stringify(payload) + "\n", { mode: 0o644 });
+    await renameP(tmp, file);
+    try {
+      await chmodP(file, 0o444);
+    } catch {}
   } finally {
-    if ((mode & 0o200) === 0) chmodSync(common, mode);
+    if (locked) {
+      try {
+        await chmodP(common, mode);
+      } catch {}
+    }
+  }
+}
+
+/** Откат §24.1 п.5: при сбое writeCheckout созданный маркер удаляется.
+ * `.git` может быть «только чтение» — права временно возвращаются. */
+export async function removeLiveMarker(liveDir: string): Promise<void> {
+  const common = gitCommonDirFromFs(liveDir) || join(liveDir, ".git");
+  const file = join(common, LIVE_MARKER);
+  if (!existsSync(file)) return;
+  let mode = 0o755;
+  try {
+    mode = (await statP(common)).mode & 0o777;
+  } catch {}
+  const locked = (mode & 0o200) === 0;
+  if (locked) {
+    try {
+      await chmodP(common, mode | 0o700);
+    } catch {}
+  }
+  try {
+    await rmP(file, { force: true });
+  } finally {
+    if (locked) {
+      try {
+        await chmodP(common, mode);
+      } catch {}
+    }
+  }
+}
+
+export interface LiveMarkerData {
+  schemaVersion?: number;
+  migratedAt?: number;
+  nodeModulesWritable?: boolean;
+  [key: string]: unknown;
+}
+
+/** Чтение маркера: пустой/повреждённый/не-JSON — старый формат ({}).
+ * Нет маркера — null. */
+export function readLiveMarker(copy: string): LiveMarkerData | null {
+  const common = gitCommonDirFromFs(copy);
+  if (!common) return null;
+  const file = join(common, LIVE_MARKER);
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as LiveMarkerData;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+/** §24.1 п.5: служебная копия — отдельный clone. Общий каталог git
+ * обязан совпадать с realpath(<liveDir>/.git); linked worktree чужого
+ * репозитория отклоняется. */
+export function assertStandaloneClone(liveDir: string): void {
+  const common = gitCommonDirFromFs(liveDir);
+  const dotgit = join(liveDir, ".git");
+  let dgReal = "";
+  try {
+    dgReal = realpathSync(dotgit);
+  } catch {}
+  if (!common || !dgReal || real(common) !== dgReal) {
+    throw new OrchestratorError(
+      "live-checkout-not-standalone-clone",
+      `live-checkout-not-standalone-clone: ${liveDir} — не отдельный clone (общий каталог git: ${common || "нет"}, .git: ${dgReal || "нет"}); маркер не ставится`,
+    );
   }
 }
 
@@ -216,36 +450,64 @@ export function revokeLiveToken(liveDir: string, token: string): void {
   }
 }
 
+export interface ChmodStats {
+  nodes: number;
+  changed: number;
+  skippedNodeModules: number;
+  skippedSymlinks: number;
+}
+
+const yieldLoop = () => new Promise<void>((r) => setImmediate(r));
+
 /**
- * Права служебной живой копии (§24.1 п.3): `makeWritable=false` —
+ * Права служебной живой копии (§24.1 п.3, п.7.3): `makeWritable=false` —
  * каталоги и исполняемые 0555, прочие 0444; `true` — 0755/0644.
- * Символические ссылки не трогаются. `only` — подкаталог (например,
- * `.git`), остальное дерево не меняется.
+ * - `node_modules` (в корне и подпапках) целиком исключаются из обхода;
+ * - символические ссылки пропускаются через lstat (цели не трогаются);
+ * - асинхронно через node:fs/promises, уступка event loop каждые 100
+ *   узлов — блокировка главного потока ≤ 50 мс;
+ * - rw — pre-order (родитель u+w до спуска), ro — post-order (родитель
+ *   a-w после потомков).
  */
-export function chmodRecursive(dir: string, makeWritable: boolean): void {
-  if (!existsSync(dir)) return;
-  const walk = (p: string) => {
+export async function chmodRecursive(dir: string, makeWritable: boolean): Promise<ChmodStats> {
+  const stats: ChmodStats = { nodes: 0, changed: 0, skippedNodeModules: 0, skippedSymlinks: 0 };
+  if (!existsSync(dir)) return stats;
+  const tick = async () => {
+    stats.nodes += 1;
+    if (stats.nodes % 100 === 0) await yieldLoop();
+  };
+  const walk = async (p: string): Promise<void> => {
     let st;
     try {
-      st = lstatSync(p);
+      st = await lstatP(p);
     } catch {
       return;
     }
-    if (st.isSymbolicLink()) return;
+    await tick();
+    if (st.isSymbolicLink()) {
+      stats.skippedSymlinks += 1;
+      return;
+    }
     if (st.isDirectory()) {
+      if (basename(p) === "node_modules") {
+        stats.skippedNodeModules += 1;
+        return;
+      }
       if (makeWritable) {
         try {
-          chmodSync(p, 0o755);
+          await chmodP(p, 0o755);
+          stats.changed += 1;
         } catch {}
       }
       let entries: string[] = [];
       try {
-        entries = readdirSync(p);
+        entries = await readdirP(p);
       } catch {}
-      for (const e of entries) walk(join(p, e));
+      for (const e of entries) await walk(join(p, e));
       if (!makeWritable) {
         try {
-          chmodSync(p, 0o555);
+          await chmodP(p, 0o555);
+          stats.changed += 1;
         } catch {}
       }
       return;
@@ -253,11 +515,149 @@ export function chmodRecursive(dir: string, makeWritable: boolean): void {
     if (st.isFile()) {
       const exec = (st.mode & 0o111) !== 0;
       try {
-        chmodSync(p, makeWritable ? (exec ? 0o755 : 0o644) : exec ? 0o555 : 0o444);
+        await chmodP(p, makeWritable ? (exec ? 0o755 : 0o644) : exec ? 0o555 : 0o444);
+        stats.changed += 1;
       } catch {}
     }
   };
-  walk(dir);
+  await walk(dir);
+  return stats;
+}
+
+// ── Разовая миграция u+w для node_modules (§24.1 п.7.4) ───────────────
+
+export interface NodeModulesMigrationResult {
+  status: "no-marker" | "already-current" | "migrated";
+  /** Число каталогов node_modules, по которым прошёл обход chmod. */
+  migratedDirs: number;
+  /** Каталоги node_modules, уже бывшие записываемыми (обход пропущен). */
+  alreadyWritableDirs: number;
+}
+
+/** Каталоги node_modules копии: корневой и вложенные (подпапки плагинов/
+ * пакетов). Внутрь node_modules не спускаемся. */
+async function findNodeModulesDirs(root: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (p: string, depth: number): Promise<void> => {
+    if (depth > 8) return;
+    let entries;
+    try {
+      entries = await readdirP(p, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const full = join(p, e.name);
+      if (e.name === "node_modules") {
+        out.push(full);
+        continue;
+      }
+      if (e.name.startsWith(".") && e.name !== ".config") continue;
+      await walk(full, depth + 1);
+    }
+  };
+  await walk(root, 0);
+  return out;
+}
+
+/** u+w внутри одного каталога node_modules: async внешний find под
+ * `nice -n 10` (§24.1 п.7.4), симлинки не трогаются (-type l -prune),
+ * потомки живут в группе процессов runner'а. При недоступности find —
+ * асинхронный обход fs/promises. */
+async function unlockNodeModulesDir(
+  nmDir: string,
+  runner?: (file: string, args: string[], opts: { timeoutMs?: number }) => Promise<ProcessResult>,
+): Promise<void> {
+  const run = runner ?? ((f: string, a: string[], o: { timeoutMs?: number }) => runProcess(f, a, o));
+  const r = await run("nice", [
+    "-n",
+    "10",
+    "find",
+    nmDir,
+    "-type",
+    "l",
+    "-prune",
+    "-o",
+    "-exec",
+    "chmod",
+    "u+w",
+    "{}",
+    "+",
+  ], { timeoutMs: 600_000 });
+  if (!r.error && r.exitCode === 0) return;
+  // Fallback без nice/find: асинхронный обход с уступкой event loop.
+  let count = 0;
+  const walk = async (p: string): Promise<void> => {
+    let st;
+    try {
+      st = await lstatP(p);
+    } catch {
+      return;
+    }
+    count += 1;
+    if (count % 100 === 0) await yieldLoop();
+    if (st.isSymbolicLink()) return;
+    try {
+      await chmodP(p, (st.mode & 0o7777) | 0o200);
+    } catch {}
+    if (st.isDirectory()) {
+      let entries: string[] = [];
+      try {
+        entries = await readdirP(p);
+      } catch {}
+      for (const e of entries) await walk(join(p, e));
+    }
+  };
+  await walk(nmDir);
+}
+
+/**
+ * Разовая строго идемпотентная миграция u+w node_modules (§24.1 п.7.4).
+ * - нет маркера `.bb-live-checkout` — строгий no-op (ничего не пишем,
+ *   прав не меняем);
+ * - schemaVersion >= 2 — строгий no-op (0 stat/chmod по node_modules);
+ * - старый формат/без schemaVersion — u+w залоченным node_modules
+ *   (записываемые пропускаются без обхода), маркер обновляется до
+ *   schemaVersion: 2 с временным u+w общего каталога git и возвратом в ro.
+ */
+export async function migrateLiveCopyNodeModules(
+  liveDir: string,
+  opts: {
+    runner?: (file: string, args: string[], opts: { timeoutMs?: number }) => Promise<ProcessResult>;
+    data?: { projectId: string; repo: string; sha: string };
+  } = {},
+): Promise<NodeModulesMigrationResult> {
+  const none: NodeModulesMigrationResult = { status: "no-marker", migratedDirs: 0, alreadyWritableDirs: 0 };
+  const marker = readLiveMarker(liveDir);
+  if (marker === null) return none;
+  if (typeof marker.schemaVersion === "number" && marker.schemaVersion >= 2) {
+    return { status: "already-current", migratedDirs: 0, alreadyWritableDirs: 0 };
+  }
+  const nmDirs = await findNodeModulesDirs(liveDir);
+  let migratedDirs = 0;
+  let alreadyWritableDirs = 0;
+  for (const nm of nmDirs) {
+    let writable = false;
+    try {
+      writable = (((await statP(nm)).mode & 0o200) !== 0);
+    } catch {
+      continue;
+    }
+    if (writable) {
+      alreadyWritableDirs += 1;
+      continue;
+    }
+    await unlockNodeModulesDir(nm, opts.runner);
+    migratedDirs += 1;
+  }
+  const common = gitCommonDirFromFs(liveDir) || join(liveDir, ".git");
+  await writeLiveMarker(liveDir, {
+    projectId: typeof marker.projectId === "string" ? marker.projectId : "",
+    repo: typeof marker.repo === "string" ? marker.repo : common,
+    sha: typeof marker.sha === "string" ? marker.sha : "",
+  });
+  return { status: "migrated", migratedDirs, alreadyWritableDirs };
 }
 
 // ── Миграция идёт? ─────────────────────────────────────────────────────
@@ -343,11 +743,17 @@ export function beginPublish(
   return done;
 }
 
-function activePublishes(repo: string): string[] {
+async function activePublishes(repo: string): Promise<string[]> {
   const dir = projectLockDir();
   const prefix = publishMarkerPrefix(repo);
   const out: string[] = [];
-  for (const f of readdirSync(dir)) {
+  let files: string[] = [];
+  try {
+    files = await readdirP(dir);
+  } catch {
+    return out;
+  }
+  for (const f of files) {
     if (!f.startsWith(prefix)) continue;
     const pid = lockPid(join(dir, f));
     if (pid !== null && pidAlive(pid)) out.push(f);
@@ -623,11 +1029,21 @@ async function defaultBuild(deps: MigrationDeps, dir: string, liveSha: string): 
   const pkgFile = join(dir, "package.json");
   if (!existsSync(pkgFile)) return;
   const pkg = JSON.parse(readFileSync(pkgFile, "utf8"));
+  const fail = (what: string, r: ProcessResult) => {
+    throw new Error(
+      `${what} в ${dir}: код ${r.exitCode}${r.timedOut ? " (таймаут)" : ""}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`,
+    );
+  };
   if (!existsSync(join(dir, "node_modules")) && existsSync(join(dir, "package-lock.json"))) {
-    execFileSync("npm", ["ci", "--no-audit", "--no-fund"], { cwd: dir, stdio: "pipe" });
+    const r = await runNice("npm", ["ci", "--no-audit", "--no-fund"], {
+      cwd: dir,
+      timeoutMs: LIVE_TIMEOUTS.npmCiMs,
+    });
+    if (r.error || r.exitCode !== 0) fail("npm ci", r);
   }
   if (pkg.scripts?.build) {
-    execFileSync("npm", ["run", "build"], { cwd: dir, stdio: "pipe" });
+    const r = await runNice("npm", ["run", "build"], { cwd: dir, timeoutMs: LIVE_TIMEOUTS.buildMs });
+    if (r.error || r.exitCode !== 0) fail("npm run build", r);
   }
   // Сборка сделана в живой копии на liveSha: метка сборки — факт этой
   // сборки. Свою метку (postbuild) с другим SHA не переписываем — это сбой.
@@ -747,7 +1163,7 @@ export async function runLiveCheckoutMigration(
   let selfHandoff = false;
   try {
     setLiveCheckoutMigrating(store, repoRoot, true);
-    const busy = activePublishes(repoRoot);
+    const busy = await activePublishes(repoRoot);
     if (busy.length) {
       throw new OrchestratorError(
         "live-checkout-busy",
@@ -759,34 +1175,43 @@ export async function runLiveCheckoutMigration(
     finishRequest(store, req, "migrating", "");
 
     // (а) служебная копия: clone на origin/<target> либо fetch + ff.
-    const origin = gitOut(["-C", repoRoot, "remote", "get-url", "origin"]) || repoRoot;
+    let origin = repoRoot;
+    try {
+      origin = (await gitRun(["-C", repoRoot, "remote", "get-url", "origin"], { timeoutMs: 30_000 })) || repoRoot;
+    } catch {}
     const env = { ...process.env } as Record<string, string>;
     delete env.GIT_DIR;
     delete env.GIT_WORK_TREE;
     delete env.GIT_INDEX_FILE;
     if (!existsSync(liveDir)) {
-      execFileSync("git", ["clone", "--branch", req.targetBranch, origin, liveDir], {
-        stdio: "pipe",
+      await gitRun(["clone", "--branch", req.targetBranch, origin, liveDir], {
         env,
+        timeoutMs: LIVE_TIMEOUTS.cloneMs,
       });
     } else {
-      chmodRecursive(liveDir, true);
+      // Старый маркер — разовая миграция u+w node_modules до сборки
+      // (§24.1 п.7.4); без маркера — строгий no-op.
+      await migrateLiveCopyNodeModules(liveDir);
+      await chmodRecursive(liveDir, true);
       token = issueLiveToken(liveDir);
       const tenv = { ...env, ORCH_LIVE_TOKEN: token };
-      execFileSync("git", ["-C", liveDir, "fetch", "origin"], { stdio: "pipe", env: tenv });
-      const br = gitOut(["-C", liveDir, "symbolic-ref", "--short", "-q", "HEAD"]);
+      await gitRun(["-C", liveDir, "fetch", "origin"], { env: tenv, timeoutMs: LIVE_TIMEOUTS.fetchMs });
+      const br = await gitRun(["-C", liveDir, "symbolic-ref", "--short", "-q", "HEAD"], {
+        env: tenv,
+        timeoutMs: 30_000,
+      }).catch(() => "");
       if (br !== req.targetBranch) {
         throw new OrchestratorError(
           "live-checkout-failed",
           `служебная копия ${liveDir} на ветке ${br || "detached"}, ожидалась ${req.targetBranch}`,
         );
       }
-      execFileSync("git", ["-C", liveDir, "merge", "--ff-only", `origin/${req.targetBranch}`], {
-        stdio: "pipe",
+      await gitRun(["-C", liveDir, "merge", "--ff-only", `origin/${req.targetBranch}`], {
         env: tenv,
+        timeoutMs: LIVE_TIMEOUTS.fetchMs,
       });
     }
-    const liveSha = gitOut(["-C", liveDir, "rev-parse", "HEAD"]);
+    const liveSha = await gitRun(["-C", liveDir, "rev-parse", "HEAD"], { env, timeoutMs: 30_000 });
     if (!liveSha) throw new OrchestratorError("live-checkout-failed", `нет HEAD в ${liveDir}`);
 
     // Плагины проекта: источник path: внутри репозитория.
@@ -874,9 +1299,20 @@ export async function runLiveCheckoutMigration(
     }
     store.metaSet(INFLIGHT(repoRoot), "");
 
-    // (г) одна подтверждённая запись postPublish.checkout.
+    // (г) атомарность маркера (§24.1 п.5): служебная копия обязана быть
+    // отдельным clone; маркер со schemaVersion 2 пишется ДО записи
+    // postPublish.checkout; сбой записи — маркер удаляется, плагины
+    // возвращаются, настройка остаётся прежней. Сбой перевода плагинов
+    // выше — маркера ещё нет.
+    assertStandaloneClone(liveDir);
     try {
-      await deps.writeCheckout(req.projectId, liveDir);
+      await writeLiveMarker(liveDir, { projectId: req.projectId, repo: repoRoot, sha: liveSha });
+      try {
+        await deps.writeCheckout(req.projectId, liveDir);
+      } catch (e) {
+        await removeLiveMarker(liveDir).catch(() => {});
+        throw e;
+      }
     } catch (e) {
       const errs = await rollback(deps, switched);
       throw new OrchestratorError(
@@ -884,8 +1320,6 @@ export async function runLiveCheckoutMigration(
         `сбой записи postPublish.checkout: ${(e as Error).message ?? String(e)}; ${rollbackText(errs)}`,
       );
     }
-    // Маркер `.bb-live-checkout` — только после успешной миграции (§24.1 п.3).
-    writeLiveMarker(liveDir, { projectId: req.projectId, repo: repoRoot, sha: liveSha });
     if (deps.hooksDir) {
       try {
         registerLiveCopy(deps.hooksDir, liveDir);
@@ -904,7 +1338,7 @@ export async function runLiveCheckoutMigration(
     throw e instanceof OrchestratorError ? e : new OrchestratorError("live-checkout-failed", reason);
   } finally {
     if (token) revokeLiveToken(liveDir, token);
-    if (existsSync(liveDir)) chmodRecursive(liveDir, false);
+    if (existsSync(liveDir)) await chmodRecursive(liveDir, false);
     if (!selfHandoff) setLiveCheckoutMigrating(store, repoRoot, false);
     releaseLive?.();
     if (!selfHandoff) releaseMigrate();
@@ -959,8 +1393,14 @@ export async function resumeLiveCheckout(
     const loadedFromLive = selfRoot !== "" && selfRoot === newSelf;
     if (loadedFromLive && readBuildSha(selfRoot) === inf.liveSha) {
       try {
-        await deps.writeCheckout(inf.projectId, inf.liveDir);
-        writeLiveMarker(inf.liveDir, { projectId: inf.projectId, repo: inf.canonicalRoot, sha: inf.liveSha });
+        assertStandaloneClone(inf.liveDir);
+        await writeLiveMarker(inf.liveDir, { projectId: inf.projectId, repo: inf.canonicalRoot, sha: inf.liveSha });
+        try {
+          await deps.writeCheckout(inf.projectId, inf.liveDir);
+        } catch (e) {
+          await removeLiveMarker(inf.liveDir).catch(() => {});
+          throw e;
+        }
         if (deps.hooksDir) {
           try {
             registerLiveCopy(deps.hooksDir, inf.liveDir);
@@ -994,4 +1434,107 @@ export async function resumeLiveCheckout(
     }
   }
   return out;
+}
+
+// ── Авто-восстановление ro при рестарте (§24.1 п.3, п.5) ─────────────
+
+export interface StartupRecoveryDeps {
+  hooksDir: string;
+  /** postPublish.checkout всех проектов принятой настройки. */
+  configuredCheckouts: string[];
+  /** Владелец замков — экземпляр плагина. */
+  instanceId: string;
+  notifyOwner?: (line: string) => Promise<boolean>;
+}
+
+export interface StartupRecoveryResult {
+  copies: string[];
+  recoveredRo: string[];
+  migrated: string[];
+  tokenRemoved: boolean;
+  errors: string[];
+}
+
+/**
+ * Старт плагина: находит все копии с маркером `.bb-live-checkout`
+ * (источники путей: live-copies.json + postPublish.checkout проектов),
+ * под замком копии завершает миграцию u+w node_modules и возвращает
+ * `.git` и рабочее дерево в «только чтение»; безусловно удаляет
+ * осиротевший `~/.bb/plugin-live/.token` и шлёт диагностику владельцу.
+ * Копия без маркера — строгий no-op: ни маркера, ни смены прав, ни ro.
+ */
+export async function recoverLiveCopiesAtStartup(
+  deps: StartupRecoveryDeps,
+): Promise<StartupRecoveryResult> {
+  const result: StartupRecoveryResult = {
+    copies: [],
+    recoveredRo: [],
+    migrated: [],
+    tokenRemoved: false,
+    errors: [],
+  };
+  // Безусловное удаление осиротевшего токена: активного postPublish при
+  // старте процесса нет по определению.
+  try {
+    if (existsSync(liveTokenFile())) {
+      rmSync(liveTokenFile(), { force: true });
+      result.tokenRemoved = true;
+    }
+  } catch {}
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const p of [...readRegistry(deps.hooksDir), ...deps.configuredCheckouts]) {
+    if (!p || typeof p !== "string") continue;
+    const rp = real(p);
+    if (seen.has(rp)) continue;
+    seen.add(rp);
+    candidates.push(p);
+  }
+  const dirty: string[] = [];
+  for (const copy of candidates) {
+    if (!existsSync(copy)) continue;
+    // Строгий no-op без маркера: обычная копия владельца не трогается.
+    if (!hasLiveMarker(copy)) continue;
+    result.copies.push(copy);
+    let release: (() => void) | null = null;
+    try {
+      release = await acquireCopyLock(dummyGit, copy, liveCopyLockPath(copy), {
+        owner: deps.instanceId,
+      });
+      const common = gitCommonDirFromFs(copy);
+      let wasWritable = false;
+      try {
+        if (((statSync(copy).mode & 0o200) !== 0)) wasWritable = true;
+      } catch {}
+      if (!wasWritable && common) {
+        try {
+          if (((statSync(common).mode & 0o200) !== 0)) wasWritable = true;
+        } catch {}
+      }
+      const mig = await migrateLiveCopyNodeModules(copy);
+      if (mig.status === "migrated") result.migrated.push(copy);
+      if (common) await chmodRecursive(common, false);
+      await chmodRecursive(copy, false);
+      if (wasWritable) {
+        result.recoveredRo.push(copy);
+        dirty.push(copy);
+      }
+    } catch (e) {
+      result.errors.push(`${copy}: ${(e as Error).message ?? String(e)}`);
+    } finally {
+      release?.();
+    }
+  }
+  if ((dirty.length || result.tokenRemoved) && deps.notifyOwner) {
+    const bits: string[] = [];
+    if (dirty.length) {
+      bits.push(`живые копии после перезапуска возвращены в ro: ${dirty.join(", ")}`);
+    }
+    if (result.tokenRemoved) bits.push("осиротевший токен plugin-live удалён");
+    if (result.migrated.length) bits.push(`миграция node_modules u+w: ${result.migrated.join(", ")}`);
+    await deps
+      .notifyOwner(`orchestrator старт: ${bits.join("; ")}`)
+      .catch(() => false);
+  }
+  return result;
 }

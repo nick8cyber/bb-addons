@@ -7,11 +7,11 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { readdir as readdirP } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { OrchestratorError } from "./errors.js";
@@ -370,13 +370,15 @@ export async function ensureKbRepo(
   }
 }
 
-export function listKbFiles(kbPath: string): string[] {
+/** §24.1 п.7.1: рекурсивный обход — только async (fs/promises),
+ * без блокировки event loop сервера. */
+export async function listKbFiles(kbPath: string): Promise<string[]> {
   if (!existsSync(kbPath)) return [];
   const results: string[] = [];
-  function walk(dir: string, base: string) {
+  async function walk(dir: string, base: string): Promise<void> {
     let entries;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = await readdirP(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -385,13 +387,13 @@ export function listKbFiles(kbPath: string): string[] {
       const full = join(dir, entry.name);
       const rel = base ? `${base}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        walk(full, rel);
+        await walk(full, rel);
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         results.push(rel);
       }
     }
   }
-  walk(kbPath, "");
+  await walk(kbPath, "");
   return results.sort();
 }
 
@@ -401,13 +403,13 @@ export interface KbSearchMatch {
   text: string;
 }
 
-export function searchKbFiles(
+export async function searchKbFiles(
   kbPath: string,
   query: string,
   limit: number = 50,
-): KbSearchMatch[] {
+): Promise<KbSearchMatch[]> {
   if (!query || !existsSync(kbPath)) return [];
-  const files = listKbFiles(kbPath);
+  const files = await listKbFiles(kbPath);
   const matches: KbSearchMatch[] = [];
   const qLower = query.toLowerCase();
 
@@ -1066,14 +1068,14 @@ export class KbService {
     }
   }
 
-  list(): string[] {
+  async list(): Promise<string[]> {
     this.assertEnabled();
-    return listKbFiles(this.kbPath);
+    return await listKbFiles(this.kbPath);
   }
 
-  search(query: string, limit?: number): KbSearchMatch[] {
+  async search(query: string, limit?: number): Promise<KbSearchMatch[]> {
     this.assertEnabled();
-    return searchKbFiles(this.kbPath, query, limit);
+    return await searchKbFiles(this.kbPath, query, limit);
   }
 
   read(subPath: string): string {

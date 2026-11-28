@@ -6,7 +6,7 @@
  * (`HOOK_NAMES`), и установщик `hooks/install.mjs`, и проверка свежести
  * в release; второго списка нет.
  */
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -22,6 +22,8 @@ import {
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readdir as readdirP, readFile as readFileP } from "node:fs/promises";
+import { gitCommonDirFromFs } from "./live-checkout.js";
 import { OrchestratorError } from "./errors.js";
 import type { DelegationStore } from "./store.js";
 import type { BbProjectListItem } from "./delegate-base.js";
@@ -98,17 +100,31 @@ export function writeChainConfig(hooksDir: string, cfg: ChainConfig): void {
   renameSync(tmp, file);
 }
 
-export type RunCmd = (cmd: string, args: string[]) => string;
+/** §24.1 п.7.1: синхронные подпроцессы запрещены — runner всегда
+ * await'ится; синхронная строка в ответе допустима только для тестовых
+ * заглушек. */
+export type RunCmd = (cmd: string, args: string[]) => string | Promise<string>;
 
 const defaultExec: RunCmd = (cmd, args) =>
-  execFileSync(cmd, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  new Promise<string>((resolvePromise, rejectPromise) => {
+    execFile(
+      cmd,
+      args,
+      { encoding: "utf8", timeout: 30_000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          (error as { stderr?: string }).stderr = String(stderr ?? "");
+          rejectPromise(error);
+          return;
+        }
+        resolvePromise(String(stdout).trim());
+      },
+    );
+  });
 
-function tryExec(exec: RunCmd, cmd: string, args: string[]): string {
+async function tryExec(exec: RunCmd, cmd: string, args: string[]): Promise<string> {
   try {
-    return exec(cmd, args);
+    return await exec(cmd, args);
   } catch {
     return "";
   }
@@ -251,7 +267,7 @@ export async function collectProjectsRegistry(
   } else {
     try {
       const exec = deps.runCmd ?? defaultExec;
-      const raw = exec(process.env.BB_CLI ?? "bb", ["project", "list", "--json"]);
+      const raw = await exec(process.env.BB_CLI ?? "bb", ["project", "list", "--json"]);
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) {
         return {
@@ -295,7 +311,7 @@ export async function collectProjectsRegistry(
         commonRaw = r.stdout.trim();
       } else {
         const exec = deps.runCmd ?? defaultExec;
-        commonRaw = exec("git", ["-C", mainPath, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        commonRaw = await exec("git", ["-C", mainPath, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
       }
       if (!commonRaw) {
         failures.push({ project: pid, reason: `${mainPath} — пустой путь git-common-dir` });
@@ -319,11 +335,11 @@ export async function collectProjectsRegistry(
 }
 
 /** Значения core.hooksPath копии по областям (`--show-scope`). */
-export function hooksPathScopes(
+export async function hooksPathScopes(
   exec: RunCmd,
   copy: string,
-): Array<{ scope: string; value: string }> {
-  const out = tryExec(exec, "git", [
+): Promise<Array<{ scope: string; value: string }>> {
+  const out = await tryExec(exec, "git", [
     "-C",
     copy,
     "config",
@@ -340,17 +356,24 @@ export function hooksPathScopes(
 }
 
 /** Действующий каталог хуков копии (`rev-parse --git-path hooks`). */
-export function effectiveHooksPath(exec: RunCmd, copy: string): string | null {
-  const out = tryExec(exec, "git", ["-C", copy, "rev-parse", "--git-path", "hooks"]);
+export async function effectiveHooksPath(exec: RunCmd, copy: string): Promise<string | null> {
+  const out = await tryExec(exec, "git", ["-C", copy, "rev-parse", "--git-path", "hooks"]);
   if (!out) return null;
   let p = out;
   if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
-  const top = tryExec(exec, "git", ["-C", copy, "rev-parse", "--show-toplevel"]) || copy;
+  const top = (await tryExec(exec, "git", ["-C", copy, "rev-parse", "--show-toplevel"])) || copy;
   return realPath(isAbsolute(p) ? p : resolve(top, p));
 }
 
-function listWorktrees(exec: RunCmd, copy: string): string[] {
-  const out = tryExec(exec, "git", ["-C", copy, "worktree", "list", "--porcelain"]);
+async function listWorktrees(exec: RunCmd, copy: string): Promise<string[]> {
+  const out = await tryExec(exec, "git", ["-C", copy, "worktree", "list", "--porcelain"]);
+  return parseWorktreeList(out);
+}
+
+/** Разбор `git worktree list --porcelain`: missing-dir/prunable записи
+ * отсекаются без запуска git — `git worktree prune` строго запрещён
+ * (§16.3, PLUG-203). */
+export function parseWorktreeList(out: string): string[] {
   const res: string[] = [];
   for (const line of out.split("\n")) {
     if (line.startsWith("worktree ")) {
@@ -359,6 +382,86 @@ function listWorktrees(exec: RunCmd, copy: string): string[] {
     }
   }
   return res;
+}
+
+/** Каталог gitdir копии без процессов: `.git` каталог или файл gitdir. */
+function gitDirOf(copy: string): string {
+  try {
+    const dotgit = join(copy, ".git");
+    const st = statSync(dotgit);
+    if (st.isDirectory()) return realPath(dotgit);
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotgit, "utf8"));
+      if (!m) return "";
+      const t = m[1].trim();
+      return realPath(isAbsolute(t) ? t : resolve(copy, t));
+    }
+  } catch {}
+  return "";
+}
+
+/** Минимальный разбор ini-подобного config.worktree: значение
+ * core.hooksPath (последнее в файле). */
+export function parseConfigWorktreeHooksPath(text: string): string | undefined {
+  let section = "";
+  let value: string | undefined;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const sm = /^\[([^\]"]+)(?:"[^"]*")?\]/.exec(line);
+    if (sm) {
+      section = sm[1]!.trim().toLowerCase();
+      continue;
+    }
+    const km = /^([\w.-]+)\s*=\s*(.*)$/.exec(line);
+    if (!km) continue;
+    if (section === "core" && km[1]!.toLowerCase() === "hookspath") {
+      let v = km[2]!.trim();
+      if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) v = v.slice(1, -1);
+      value = v;
+    }
+  }
+  return value;
+}
+
+/** §24.1 п.7.1: worktree-переопределения core.hooksPath — прямое
+ * асинхронное чтение `<commonDir>/config.worktree` (основная копия) и
+ * `<commonDir>/worktrees/*\/config.worktree` (linked) через fs/promises.
+ * Ключ — реальный путь копии. Без единого процесса git. */
+export async function readWorktreeHooksPaths(commonDir: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const readOne = async (file: string): Promise<string | undefined> => {
+    try {
+      return parseConfigWorktreeHooksPath(await readFileP(file, "utf8"));
+    } catch {
+      return undefined;
+    }
+  };
+  // Основная копия: её overrides лежат в <commonDir>/config.worktree.
+  const mainCopy = commonDir.endsWith("/.git") ? realPath(commonDir.slice(0, -"/.git".length)) : "";
+  const mainVal = await readOne(join(commonDir, "config.worktree"));
+  if (mainCopy && mainVal !== undefined) out.set(mainCopy, mainVal);
+  // Linked worktrees: каталоги <commonDir>/worktrees/<id>.
+  let ids: string[] = [];
+  try {
+    ids = await readdirP(join(commonDir, "worktrees"));
+  } catch {
+    return out;
+  }
+  for (const id of ids) {
+    const dir = join(commonDir, "worktrees", id);
+    let copyPath = "";
+    try {
+      const gitdir = (await readFileP(join(dir, "gitdir"), "utf8")).trim();
+      if (gitdir) copyPath = realPath(dirname(gitdir));
+    } catch {
+      continue; // missing-dir и битые записи отсекаются без git
+    }
+    if (!copyPath) continue;
+    const v = await readOne(join(dir, "config.worktree"));
+    if (v !== undefined) out.set(copyPath, v);
+  }
+  return out;
 }
 
 const OVERRIDE_SCOPES = new Set(["local", "worktree", "command"]);
@@ -379,11 +482,11 @@ function pointsAt(value: string, copy: string, target: string): boolean {
  * каждой затронутой копии стал общим каталогом. Не стал — настройка
  * возвращается, chain.json прежний, отказ.
  */
-function fixLocal(
+async function fixLocal(
   opts: InstallHooksOptions,
   hooksDir: string,
   exec: RunCmd,
-): InstallHooksResult {
+): Promise<InstallHooksResult> {
   if (!opts.owner) {
     throw new OrchestratorError(
       "permission-denied",
@@ -397,12 +500,12 @@ function fixLocal(
     );
   }
   const copyArg = resolve(opts.fixLocalCopy!);
-  const top = tryExec(exec, "git", ["-C", copyArg, "rev-parse", "--show-toplevel"]);
+  const top = await tryExec(exec, "git", ["-C", copyArg, "rev-parse", "--show-toplevel"]);
   if (!top) {
     throw new OrchestratorError("invalid-arguments", `${copyArg} — не рабочая копия git`);
   }
   const copy = realPath(top);
-  const own = hooksPathScopes(exec, copy).filter((s) => OVERRIDE_SCOPES.has(s.scope));
+  const own = (await hooksPathScopes(exec, copy)).filter((s) => OVERRIDE_SCOPES.has(s.scope));
   const local = own.filter((s) => s.scope === "local").at(-1);
   const wt = own.filter((s) => s.scope === "worktree").at(-1);
   if (!local && !wt) {
@@ -411,19 +514,19 @@ function fixLocal(
   // Копии, чей действующий путь сейчас задан локальной областью: эта
   // копия и (если снимается `local`) все worktree без своей настройки.
   const affected = new Map<string, string>(); // копия → прежний путь
-  const before = effectiveHooksPath(exec, copy);
+  const before = await effectiveHooksPath(exec, copy);
   if (before) affected.set(copy, before);
   if (local) {
-    for (const w of listWorktrees(exec, copy)) {
+    for (const w of await listWorktrees(exec, copy)) {
       if (w === copy) continue;
-      const scopes = hooksPathScopes(exec, w).filter((s) => OVERRIDE_SCOPES.has(s.scope));
+      const scopes = (await hooksPathScopes(exec, w)).filter((s) => OVERRIDE_SCOPES.has(s.scope));
       if (scopes.at(-1)?.scope === "local") {
-        const p = effectiveHooksPath(exec, w);
+        const p = await effectiveHooksPath(exec, w);
         if (p) affected.set(w, p);
       }
     }
   }
-  const commonRaw = tryExec(exec, "git", [
+  const commonRaw = await tryExec(exec, "git", [
     "-C",
     copy,
     "rev-parse",
@@ -455,13 +558,13 @@ function fixLocal(
   writeChainConfig(hooksDir, chain);
 
   const restore = () => {
-    if (wt) tryExec(exec, "git", ["-C", copy, "config", "--worktree", "core.hooksPath", wt.value]);
-    if (local) tryExec(exec, "git", ["-C", copy, "config", "--local", "core.hooksPath", local.value]);
+    if (wt) void tryExec(exec, "git", ["-C", copy, "config", "--worktree", "core.hooksPath", wt.value]);
+    if (local) void tryExec(exec, "git", ["-C", copy, "config", "--local", "core.hooksPath", local.value]);
     writeChainConfig(hooksDir, chainBefore);
   };
   try {
-    if (wt) exec("git", ["-C", copy, "config", "--worktree", "--unset-all", "core.hooksPath"]);
-    if (local) exec("git", ["-C", copy, "config", "--local", "--unset-all", "core.hooksPath"]);
+    if (wt) await exec("git", ["-C", copy, "config", "--worktree", "--unset-all", "core.hooksPath"]);
+    if (local) await exec("git", ["-C", copy, "config", "--local", "--unset-all", "core.hooksPath"]);
   } catch (err) {
     restore();
     throw new OrchestratorError(
@@ -472,7 +575,7 @@ function fixLocal(
   const want = realPath(hooksDir);
   const wrong: string[] = [];
   for (const c of affected.keys()) {
-    const now = effectiveHooksPath(exec, c);
+    const now = await effectiveHooksPath(exec, c);
     if (now !== want) wrong.push(`${c} → ${now ?? "?"}`);
   }
   if (wrong.length) {
@@ -509,7 +612,7 @@ export async function installHooks(
   const hooksSrc = opts.hooksSrcDir ? resolve(opts.hooksSrcDir) : PLUGIN_HOOKS_SRC;
   const exec = opts.runCmd ?? defaultExec;
 
-  if (opts.fixLocalCopy) return fixLocal(opts, hooksDir, exec);
+  if (opts.fixLocalCopy) return await fixLocal(opts, hooksDir, exec);
 
   // 1. Сбор и запись projects.json (п.2; сбой — projects-registry-failed, ничего не записано).
   let projRegistry: string[] | undefined;
@@ -634,7 +737,7 @@ export async function installHooks(
 
   // 4. Файлы хуков и core.hooksPath
   // Прежний глобальный core.hooksPath — как его читает git.
-  const raw = tryExec(exec, "git", ["config", "--global", "core.hooksPath"]);
+  const raw = await tryExec(exec, "git", ["config", "--global", "core.hooksPath"]);
   const chain = readChainConfig(hooksDir);
   if (raw) {
     const abs = raw.startsWith("~/")
@@ -665,8 +768,8 @@ export async function installHooks(
   // push-to-checkout НЕ входит в HOOK_NAMES (§17.3) — убираем старую обёртку.
   rmSync(join(hooksDir, "push-to-checkout"), { force: true });
 
-  exec("git", ["config", "--global", "core.hooksPath", hooksDir]);
-  const after = tryExec(exec, "git", ["config", "--global", "core.hooksPath"]);
+  await exec("git", ["config", "--global", "core.hooksPath", hooksDir]);
+  const after = await tryExec(exec, "git", ["config", "--global", "core.hooksPath"]);
   if (opts.runCmd === undefined && realPath(after || "/nonexistent") !== realPath(hooksDir)) {
     throw new OrchestratorError(
       "git-failed",
@@ -828,67 +931,118 @@ export async function runHooksDoctor(
     }
   }
 
-  // 2. Копии.
+  // 2. Копии (§24.1 п.7.1 — O(1) вызовов git от числа worktree).
   const copies = new Set<string>();
   const add = (p: string | null | undefined) => {
     if (p && existsSync(p)) copies.add(realPath(p));
   };
-  if (opts.copy) {
-    add(opts.copy);
-  } else {
-    const repo = opts.repo ? resolve(opts.repo) : process.cwd();
-    add(repo);
-    const common = tryExec(exec, "git", [
-      "-C",
-      repo,
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-common-dir",
-    ]);
-    const commonReal = common ? realPath(common) : "";
-    for (const w of listWorktrees(exec, repo)) add(w);
-    for (const live of opts.liveCheckouts ?? []) add(live);
-    if (opts.store) {
-      try {
-        for (const row of opts.store.activeCoordinatorWorktrees?.() ?? []) {
-          const p = row.worktree_path;
-          if (!p || !existsSync(p)) continue;
-          const c = tryExec(exec, "git", [
-            "-C",
-            p,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-          ]);
-          if (c && commonReal && realPath(c) === commonReal) add(p);
-        }
-      } catch {
-        /* база без таблицы — копии координаторов не добавляются */
+  const repo = opts.copy ? resolve(opts.copy) : opts.repo ? resolve(opts.repo) : process.cwd();
+  add(repo);
+  const mainCommon = gitCommonDirFromFs(repo);
+  // Вызов git №1 на основной репозиторий: список worktree. missing-dir
+  // отсекаются existsSync внутри разбора, prune не запускается никогда.
+  const wtOut = await tryExec(exec, "git", ["-C", repo, "worktree", "list", "--porcelain"]);
+  for (const w of parseWorktreeList(wtOut)) add(w);
+  for (const live of opts.liveCheckouts ?? []) add(live);
+  if (opts.store && mainCommon) {
+    try {
+      for (const row of opts.store.activeCoordinatorWorktrees?.() ?? []) {
+        const p = row.worktree_path;
+        if (!p || !existsSync(p)) continue;
+        // Принадлежность к репозиторию — чтением .git/commondir, без git.
+        if (gitCommonDirFromFs(p) === mainCommon) add(p);
       }
+    } catch {
+      /* база без таблицы — копии координаторов не добавляются */
     }
   }
 
-  // 3. Каждая копия.
-  const ownerLines: string[] = [];
+  // 3. Группировка копий по общему каталогу git (без процессов), затем
+  // не более 2 вызовов git на независимый репозиторий: config --list
+  // --show-scope и rev-parse effective path. Относительные пути и
+  // worktree-переопределения разрешаются аналитически.
+  const groups = new Map<string, string[]>();
   for (const copy of copies) {
-    const override = hooksPathScopes(exec, copy)
-      .filter((s) => OVERRIDE_SCOPES.has(s.scope))
-      .at(-1);
-    if (override) {
-      const detail =
-        `копия ${copy} имеет ${override.scope} core.hooksPath=${override.value}; ` +
-        `перенос — владельцем: bb orchestrator hooks install --fix-local ${copy} --confirm`;
-      issues.push({ copy, type: "local-hooks-path", detail });
-      ownerLines.push(detail);
-      continue;
+    const common = gitCommonDirFromFs(copy) || `unknown:${copy}`;
+    const arr = groups.get(common) ?? [];
+    arr.push(copy);
+    groups.set(common, arr);
+  }
+
+  const ownerLines: string[] = [];
+  for (const [common, groupCopies] of groups) {
+    if (common.startsWith("unknown:")) continue;
+    const probe = groupCopies[0]!;
+    const cfgOut = await tryExec(exec, "git", ["-C", probe, "config", "--show-scope", "--list"]);
+    const revOut = await tryExec(exec, "git", [
+      "-C",
+      probe,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "hooks",
+      "--show-toplevel",
+    ]);
+    const revLines = revOut.split("\n").map((l) => l.trim());
+    const probeEffectiveRaw = revLines[0] || "";
+
+    // scope/key записи конфигурации репозитория (один раз на репозиторий).
+    const scoped: Array<{ scope: string; key: string; value: string }> = [];
+    for (const line of cfgOut.split("\n")) {
+      const m = /^(\w+)\t([^=]+)=(.*)$/.exec(line);
+      if (m) scoped.push({ scope: m[1]!, key: m[2]!.toLowerCase(), value: m[3]! });
     }
-    const eff = effectiveHooksPath(exec, copy);
-    if (eff !== want) {
-      issues.push({
-        copy,
-        type: "effective-path-mismatch",
-        detail: `копия ${copy}: действующий путь хуков (${eff ?? "не определён"}) не равен ${want}`,
-      });
+    const hooksEntries = scoped.filter((e) => e.key === "core.hookspath");
+    const worktreeConfigEnabled = scoped.some(
+      (e) => e.key === "extensions.worktreeconfig" && e.value.trim() === "true",
+    );
+    const shared = hooksEntries.filter((e) => e.scope !== "worktree").at(-1);
+
+    // Worktree-переопределения: ТОЛЬКО при extensions.worktreeConfig=true,
+    // прямым чтением config.worktree через fs/promises — без процессов git.
+    const wtOverrides = worktreeConfigEnabled ? await readWorktreeHooksPaths(common) : new Map<string, string>();
+
+    for (const copy of groupCopies) {
+      const wtValue = wtOverrides.get(copy);
+      const overrideEntry = wtValue !== undefined
+        ? { scope: "worktree", value: wtValue }
+        : shared && OVERRIDE_SCOPES.has(shared.scope)
+          ? { scope: shared.scope, value: shared.value }
+          : undefined;
+      if (overrideEntry && OVERRIDE_SCOPES.has(overrideEntry.scope)) {
+        if (!pointsAt(overrideEntry.value, copy, want)) {
+          const detail =
+            `копия ${copy} имеет ${overrideEntry.scope} core.hooksPath=${overrideEntry.value}; ` +
+            `перенос — владельцем: bb orchestrator hooks install --fix-local ${copy} --confirm`;
+          issues.push({ copy, type: "local-hooks-path", detail });
+          ownerLines.push(detail);
+          continue;
+        }
+      }
+      // Действующий путь: сконфигурированное значение одно на репозиторий
+      // (абсолютное — общее; относительное разрешается от корня каждой
+      // копии, как git); без настройки — gitdir/hooks копии; worktree-
+      // переопределение — только своя копия.
+      let eff: string | null;
+      const configured = wtValue !== undefined ? wtValue : shared?.value;
+      if (configured) {
+        const v = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+        eff = realPath(isAbsolute(v) ? v : resolve(copy, v));
+      } else if (copy === probe && probeEffectiveRaw) {
+        eff = realPath(probeEffectiveRaw);
+      } else {
+        // Умолчание без настройки: <gitdir>/hooks — у linked worktree
+        // свой gitdir в <common>/worktrees/<id>.
+        const gd = gitDirOf(copy);
+        eff = gd ? realPath(join(gd, "hooks")) : null;
+      }
+      if (eff !== want) {
+        issues.push({
+          copy,
+          type: "effective-path-mismatch",
+          detail: `копия ${copy}: действующий путь хуков (${eff ?? "не определён"}) не равен ${want}`,
+        });
+      }
     }
   }
 

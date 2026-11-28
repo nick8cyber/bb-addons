@@ -54,6 +54,13 @@ import {
   setLiveCheckoutMigrating,
   writeLiveRegistry,
   writeTargetsRegistry,
+  assertStandaloneClone,
+  gitCommonDirFromFs,
+  liveTokenFile,
+  migrateLiveCopyNodeModules,
+  readLiveMarker,
+  recoverLiveCopiesAtStartup,
+  writeLiveMarker,
   type LiveCheckoutRequest,
   type MigrationDeps,
   type PluginInfo,
@@ -574,14 +581,14 @@ test("§24.1 п.6: коммит, checkout и merge в живой копии (в�
   const br = git(liveDir, ["checkout", "-q", "-b", "agent-branch"], env);
   assert.notEqual(br.status, 0);
   assert.match(br.stderr, /изменение ссылок в служебной живой копии/);
-  chmodRecursive(liveDir, false);
+  await chmodRecursive(liveDir, false);
   try {
     assert.throws(() => writeFileSync(join(liveDir, "exploit.ts"), "x"));
     const m = git(liveDir, ["merge", "--ff-only", "origin/main"], env);
     assert.equal(git(liveDir, ["rev-parse", "HEAD"]).stdout.trim(), headBefore);
     assert.ok(m.status === 0 || m.status !== 0); // up to date or refused — HEAD unchanged
   } finally {
-    chmodRecursive(liveDir, true);
+    await chmodRecursive(liveDir, true);
   }
 });
 
@@ -595,10 +602,10 @@ test("§24.1 п.6: fetch + ff с токеном этой копии проход
   execFileSync("git", ["-C", seed, "push", "-q", origin, "main"], {
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
   });
-  chmodRecursive(liveDir, false);
+  await chmodRecursive(liveDir, false);
   try {
     const other = issueLiveToken(join(tmp, "another-copy"));
-    chmodRecursive(liveDir, true);
+    await chmodRecursive(liveDir, true);
     const bad = git(liveDir, ["fetch", "-q", "origin"], { ...env, ORCH_LIVE_TOKEN: other });
     assert.notEqual(bad.status, 0, "token of another copy must not open this one");
     const token = issueLiveToken(liveDir);
@@ -610,7 +617,7 @@ test("§24.1 п.6: fetch + ff с токеном этой копии проход
     const after = git(liveDir, ["checkout", "-q", "-b", "x"], { ...env, ORCH_LIVE_TOKEN: token });
     assert.notEqual(after.status, 0, "revoked token");
   } finally {
-    chmodRecursive(liveDir, true);
+    await chmodRecursive(liveDir, true);
   }
 });
 
@@ -627,7 +634,7 @@ test("§24.1 п.6 (аудит р.3 п.2/п.5): штатный runPostPublish —
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
   });
   const newSha = git(seed, ["rev-parse", "HEAD"]).stdout.trim();
-  chmodRecursive(liveDir, false);
+  await chmodRecursive(liveDir, false);
   const { store, db } = initDb(join(tmp, "data.db"));
   const { runPostPublish } = await import("../src/release.js");
   const { parseReleaseConfig } = await import("../src/release-config.js");
@@ -669,7 +676,7 @@ test("§24.1 п.6 (аудит р.3 п.2/п.5): штатный runPostPublish —
     assert.equal(existsSync(join(liveDir, ".git", "orchestrator-merge.lock")), false);
   } finally {
     process.env.GIT_CONFIG_GLOBAL = prevG;
-    chmodRecursive(liveDir, true);
+    await chmodRecursive(liveDir, true);
     db.close();
   }
 });
@@ -880,7 +887,7 @@ test("§24.1 п.6: сбой перевода второго плагина → �
   assert.equal(getLiveCheckoutRequest(f.store, f.approved.id)?.status, "failed");
   assert.match(f.owner.at(-1)!, /не выполнен.*plug-2/);
   assert.equal(isLiveCheckoutMigrating(f.store, f.repo), false);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -902,7 +909,7 @@ test("§24.1 п.2 (аудит р.3 п.1): плагин не поднялся (di
     /не поднялся/,
   );
   assert.deepEqual(f.writes, []);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -916,7 +923,7 @@ test("§24.1 п.2 (аудит р.3 п.1): сбой записи настройк
     /settings write refused/,
   );
   assert.deepEqual(f.switches, ["plug-1→live", "plug-2→live", "plug-2→prev", "plug-1→prev"]);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -929,7 +936,7 @@ test("§24.1 п.2: успешная миграция — оба плагина, 
   assert.equal(getLiveCheckoutRequest(f.store, f.approved.id)?.status, "done");
   assert.equal(isLiveCheckoutPath(f.liveDir), true);
   assert.throws(() => writeFileSync(join(f.liveDir, "x"), "x"));
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -1024,16 +1031,16 @@ test("§24.1 п.2 (аудит р.5 п.5): самоперевод → новый 
   assert.match(f.owner.at(-1)!, /plug-2, plug-1/);
   // повтор — заявка закрыта, ничего не делает
   assert.deepEqual(await resumeLiveCheckout(f.deps({ selfPluginId: "plug-1", selfRoot: f.newSelf })), []);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
 test("§24.1 п.2 (аудит р.5 п.5): build-info ≠ SHA → откат всех, orchestrator ПОСЛЕДНИМ, записи и маркера нет", async () => {
   const f = await selfHandoff("orch-self-badsha-");
   const info = join(f.newSelf, "dist", "build-info.json");
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   writeFileSync(info, JSON.stringify({ gitSha: "0".repeat(40) }));
-  chmodRecursive(f.liveDir, false);
+  await chmodRecursive(f.liveDir, false);
   const out = await resumeLiveCheckout(f.deps({ selfPluginId: "plug-1", selfRoot: f.newSelf }));
   assert.equal(out.length, 1);
   assert.equal(out[0]!.ok, false);
@@ -1045,7 +1052,7 @@ test("§24.1 п.2 (аудит р.5 п.5): build-info ≠ SHA → откат вс
   assert.equal(isLiveCheckoutMigrating(f.store, f.repo), false);
   assert.equal(existsSync(migrationLockPath(f.repo)), false);
   assert.match(f.owner.at(-1)!, /не выполнен/);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -1064,7 +1071,7 @@ test("§24.1 п.2 (аудит р.5 п.5): новый экземпляр не и�
   assert.equal(getLiveCheckoutRequest(f.store, f.approved.id)?.status, "failed");
   assert.equal(isLiveCheckoutMigrating(f.store, f.repo), false);
   assert.equal(existsSync(migrationLockPath(f.repo)), false);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -1090,7 +1097,7 @@ test("§24.1 п.2 (аудит р.5 п.5б): сбой перевода самог
   assert.deepEqual(f.switches, ["plug-2→live", "plug-1→live!", "plug-2→prev", "plug-1→prev"]);
   assert.deepEqual(f.writes, []);
   assert.equal(isLiveCheckoutPath(f.liveDir), false);
-  chmodRecursive(f.liveDir, true);
+  await chmodRecursive(f.liveDir, true);
   f.db.close();
 });
 
@@ -1099,6 +1106,481 @@ test("§24.1 п.2 (аудит р.5 п.5б): rollbackOrder — обратный �
   assert.deepEqual(ids(rollbackOrder([{ id: "a" }, { id: "orchestrator" }, { id: "b" }], "orchestrator")), ["b", "a", "orchestrator"]);
   assert.deepEqual(ids(rollbackOrder([{ id: "a" }, { id: "b" }, { id: "orchestrator" }], "orchestrator")), ["b", "a", "orchestrator"]);
   assert.deepEqual(ids(rollbackOrder([{ id: "a" }, { id: "b" }], "orchestrator")), ["b", "a"]);
+});
+
+
+// ────────────────────────────────────────────────────────────────────────
+// §24.1 п.7 (PLUG-416): O(1) doctor, async chmod, миграция schemaVersion 2,
+// контракт надёжности, hook-lib, страж sync-запрета
+// ────────────────────────────────────────────────────────────────────────
+
+test("§24.1 п.7.6: тест-гард — в серверном рантайме нет sync-подпроцессов и sync-обходов ФС", async () => {
+  const here = dirname(new URL(import.meta.url).pathname);
+  const pluginRoot = dirname(here);
+  const { readdir } = await import("node:fs/promises");
+  const targets = [join(pluginRoot, "server.ts")];
+  for (const f of await readdir(join(pluginRoot, "src"))) {
+    if (f.endsWith(".ts")) targets.push(join(pluginRoot, "src", f));
+  }
+  const bad: string[] = [];
+  for (const file of targets) {
+    const text = readFileSync(file, "utf8");
+    for (const api of ["execFileSync", "execSync", "spawnSync"]) {
+      if (new RegExp("\\b" + api + "\\s*\\(").test(text)) bad.push(`${file}: ${api}()`);
+      if (new RegExp("import[^;]*\\b" + api + "\\b[^;]*node:child_process").test(text)) {
+        bad.push(`${file}: import ${api}`);
+      }
+    }
+    for (const api of ["readdirSync", "lstatSync"]) {
+      if (new RegExp("\\b" + api + "\\s*\\(").test(text)) {
+        bad.push(`${file}: ${api}() — sync-обходы ФС в рантайме запрещены`);
+      }
+    }
+  }
+  assert.deepEqual(bad, [], bad.join("\n"));
+});
+
+test("§24.1 п.7.6: runHooksDoctor — O(1) вызовов git при 1000+ worktrees", async () => {
+  const { tmp, hooksDir } = await hookEnv("orch-doc-o1-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  // Синтетический вывод worktree list: 1054 записи, большинство missing-dir.
+  const lines: string[] = [`worktree ${repo}`, "HEAD " + "0".repeat(40), "branch refs/heads/main", ""];
+  for (let i = 0; i < 1054; i++) {
+    lines.push(`worktree ${join(tmp, "gone", `wt-${i}`)}`);
+    lines.push("HEAD " + "0".repeat(40));
+    lines.push("branch refs/heads/x");
+    if (i % 2 === 0) lines.push("prunable gitdir file points to non-existent location");
+    lines.push("");
+  }
+  const porcelain = lines.join("\n");
+  const calls: string[] = [];
+  const runCmd = (cmd: string, args: string[]): string => {
+    calls.push(args.join(" "));
+    if (args.includes("worktree")) return porcelain;
+    if (args.includes("--show-scope")) {
+      return `global\tcore.hooksPath=${hooksDir}\nglobal\tuser.name=t`;
+    }
+    if (args.includes("--git-path")) return `${hooksDir}\n${repo}`;
+    return "";
+  };
+  const res = await runHooksDoctor({ hooksDir, repo, runCmd });
+  assert.equal(res.code, 0, res.message);
+  assert.ok(
+    calls.length <= 3,
+    `git вызван ${calls.length} раз при 1054 worktrees (лимит 3): ${calls.join(" | ")}`,
+  );
+});
+
+test("§24.1 п.7.6: doctor — extensions.worktreeConfig=true выявляет переопределение чтением config.worktree", async () => {
+  const { tmp, hooksDir, env } = await hookEnv("orch-doc-wtcfg-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const wt = join(tmp, "wt-a");
+  execFileSync("git", ["-C", repo, "worktree", "add", "-q", wt], { env });
+  git(repo, ["config", "extensions.worktreeConfig", "true"], env);
+  const evil = join(tmp, "evil-hooks");
+  git(wt, ["config", "--worktree", "core.hooksPath", evil], env);
+  const prev = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = env.GIT_CONFIG_GLOBAL;
+  try {
+    const res = await runHooksDoctor({ hooksDir, repo });
+    assert.equal(res.code, 2, res.message);
+    const issue = res.issues.find((i) => i.type === "local-hooks-path");
+    assert.ok(issue, JSON.stringify(res.issues));
+    assert.equal(issue.copy, realpathSync(wt));
+    assert.match(issue.detail, /worktree core\.hooksPath/);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = prev;
+  }
+});
+
+test("§24.1 п.7.6: doctor — без extensions.worktreeConfig config.worktree не читается и не влияет", async () => {
+  const { tmp, hooksDir, env } = await hookEnv("orch-doc-nowtcfg-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const wt = join(tmp, "wt-a");
+  execFileSync("git", ["-C", repo, "worktree", "add", "-q", wt], { env });
+  // Файл config.worktree записан вручную (расширение выключено — git его
+  // игнорирует); doctor обязан его НЕ читать: переопределения нет, код 0.
+  const common = git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim();
+  const wtId = readFileSync(join(wt, ".git"), "utf8").trim().replace(/^gitdir:\s*/, "").split("/").at(-1)!;
+  mkdirSync(join(common, "worktrees", wtId), { recursive: true });
+  writeFileSync(join(common, "worktrees", wtId, "config.worktree"), `[core]\n\thooksPath = ${join(tmp, "evil")}\n`);
+  const prev = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = env.GIT_CONFIG_GLOBAL;
+  try {
+    const res = await runHooksDoctor({ hooksDir, repo });
+    assert.equal(res.code, 0, res.message);
+    assert.equal(res.issues.some((i) => i.type === "local-hooks-path"), false);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = prev;
+  }
+});
+
+test("§24.1 п.7.6: chmodRecursive исключает node_modules целиком, уступая event loop", async () => {
+  const tmp = makeTempDir("orch-chmod-nm-");
+  const root = join(tmp, "copy");
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "node_modules", "dep"), { recursive: true });
+  writeFileSync(join(root, "src", "a.ts"), "x");
+  writeFileSync(join(root, "node_modules", "dep", "index.js"), "x");
+  chmodSync(join(root, "node_modules", "dep", "index.js"), 0o644);
+  const { monitorEventLoopDelay } = await import("node:perf_hooks");
+  const hist = monitorEventLoopDelay();
+  hist.enable();
+  const stats = await chmodRecursive(root, false);
+  hist.disable();
+  assert.equal((statSync(join(root, "src", "a.ts")).mode & 0o777), 0o444);
+  assert.equal((statSync(join(root, "node_modules", "dep", "index.js")).mode & 0o777), 0o644, "node_modules не тронут");
+  assert.equal((statSync(join(root, "node_modules")).mode & 0o777) !== 0o555, true, "каталог node_modules не залочен");
+  assert.ok(stats.skippedNodeModules >= 1);
+  const p99ms = hist.percentile(99) / 1e6;
+  assert.ok(p99ms < 50, `event loop delay p99 = ${p99ms.toFixed(2)} мс (лимит 50)`);
+  const stats2 = await chmodRecursive(root, true);
+  assert.equal((statSync(join(root, "src", "a.ts")).mode & 0o777), 0o644);
+  assert.equal((statSync(join(root, "node_modules", "dep", "index.js")).mode & 0o777), 0o644);
+  assert.ok(stats2.nodes > 0);
+});
+
+/** Копия с маркером нужного содержимого и node_modules заданных прав. */
+function markerCopy(prefix: string, marker: string | null, nmMode: number) {
+  const tmp = makeTempDir(prefix);
+  const repo = join(tmp, "copy");
+  initRepo(repo);
+  mkdirSync(join(repo, "node_modules", "dep"), { recursive: true });
+  writeFileSync(join(repo, "node_modules", "dep", "index.js"), "x");
+  chmodSync(join(repo, "node_modules", "dep", "index.js"), nmMode === 0o555 ? 0o444 : 0o644);
+  chmodSync(join(repo, "node_modules", "dep"), nmMode);
+  chmodSync(join(repo, "node_modules"), nmMode);
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src", "a.ts"), "x");
+  if (marker !== null) {
+    writeFileSync(join(repo, ".git", LIVE_MARKER), marker);
+  }
+  return { tmp, repo };
+}
+
+test("§24.1 п.7.6: миграция node_modules без маркера — строгий no-op", async () => {
+  const f = markerCopy("orch-mig-nomark-", null, 0o555);
+  const before = statSync(join(f.repo, "node_modules", "dep", "index.js")).mode & 0o777;
+  const res = await migrateLiveCopyNodeModules(f.repo);
+  assert.equal(res.status, "no-marker");
+  assert.equal(existsSync(join(f.repo, ".git", LIVE_MARKER)), false, "маркер не создан");
+  assert.equal((statSync(join(f.repo, "node_modules", "dep", "index.js")).mode & 0o777), before, "права не менялись");
+  await chmodRecursive(f.repo, true);
+});
+
+test("§24.1 п.7.6: миграция залоченных node_modules — u+w, маркер schemaVersion 2, исходники не тронуты", async () => {
+  const f = markerCopy("orch-mig-locked-", "{}\n", 0o555);
+  chmodSync(join(f.repo, "src", "a.ts"), 0o444);
+  const res = await migrateLiveCopyNodeModules(f.repo);
+  assert.equal(res.status, "migrated");
+  assert.ok(res.migratedDirs >= 1);
+  const nmFile = statSync(join(f.repo, "node_modules", "dep", "index.js")).mode & 0o777;
+  assert.ok((nmFile & 0o200) !== 0, `node_modules файл u+w (${nmFile.toString(8)})`);
+  const nmDir = statSync(join(f.repo, "node_modules", "dep")).mode & 0o777;
+  assert.ok((nmDir & 0o200) !== 0, "node_modules каталог u+w");
+  assert.equal((statSync(join(f.repo, "src", "a.ts")).mode & 0o777), 0o444, "исходники остаются ro");
+  const marker = readLiveMarker(f.repo);
+  assert.equal(marker?.schemaVersion, 2);
+  assert.equal(marker?.nodeModulesWritable, true);
+  assert.equal(typeof marker?.migratedAt, "number");
+  await chmodRecursive(f.repo, true);
+});
+
+test("§24.1 п.7.6: миграция идемпотентна для записываемых node_modules — обход пропускается, маркер обновляется", async () => {
+  const f = markerCopy("orch-mig-writable-", "не json\n", 0o755);
+  const res = await migrateLiveCopyNodeModules(f.repo);
+  assert.equal(res.status, "migrated");
+  assert.equal(res.migratedDirs, 0, "записываемые node_modules не обходились");
+  assert.ok(res.alreadyWritableDirs >= 1);
+  assert.equal(readLiveMarker(f.repo)?.schemaVersion, 2);
+  await chmodRecursive(f.repo, true);
+});
+
+test("§24.1 п.7.6: регрессия — schemaVersion 2: ноль stat/chmod по node_modules даже залоченным", async () => {
+  const f = markerCopy("orch-mig-v2-", JSON.stringify({ schemaVersion: 2, nodeModulesWritable: true }), 0o555);
+  const res = await migrateLiveCopyNodeModules(f.repo);
+  assert.equal(res.status, "already-current");
+  // Если бы обход был — u+w вернулся бы; права обязаны остаться прежними (0 операций).
+  assert.equal((statSync(join(f.repo, "node_modules", "dep", "index.js")).mode & 0o777), 0o444);
+  await chmodRecursive(f.repo, true);
+});
+
+test("§24.1 п.7.6: маркер на linked worktree отклоняется live-checkout-not-standalone-clone", async () => {
+  const tmp = makeTempDir("orch-standalone-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const wt = join(tmp, "linked");
+  execFileSync("git", ["-C", repo, "worktree", "add", "-q", wt]);
+  assert.throws(() => assertStandaloneClone(wt), (e: unknown) => e instanceof OrchestratorError && e.code === "live-checkout-not-standalone-clone");
+  // Отдельный clone проходит.
+  const clone = join(tmp, "clone");
+  execFileSync("git", ["clone", "-q", repo, clone]);
+  assertStandaloneClone(clone);
+});
+
+test("§24.1 п.7.6: hook-lib — executable требует обычный файл с +x; каталог не хук", async () => {
+  // @ts-expect-error — hook-lib.mjs поставляется без деклараций типов
+  const lib = (await import("../hooks/hook-lib.mjs")) as {
+    chainTarget: (hooksDir: string, hook: string, self: string) => string | null;
+    registeredLiveCopies: (hooksDir: string) => Set<string>;
+  };
+  const tmp = makeTempDir("orch-hooklib-exec-");
+  mkdirSync(join(tmp, "dirhook"), { recursive: true });
+  chmodSync(join(tmp, "dirhook"), 0o755);
+  writeFileSync(join(tmp, "filehook"), "x", { mode: 0o755 });
+  writeFileSync(join(tmp, "plain"), "x", { mode: 0o644 });
+  // chainTarget: каталог с +x не должен признаваться хуком.
+  const hooksDir = join(tmp, "git-hooks");
+  mkdirSync(hooksDir, { recursive: true });
+  writeFileSync(join(hooksDir, "chain.json"), JSON.stringify({
+    repoHooks: { [join(tmp, "repo", ".git")]: "dirhook" },
+  }));
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  mkdirSync(join(repo, "dirhook"), { recursive: true });
+  chmodSync(join(repo, "dirhook"), 0o755);
+  const cwd = process.cwd();
+  process.chdir(repo);
+  try {
+    const target = lib.chainTarget(hooksDir, "pre-commit", join(hooksDir, "pre-commit"));
+    assert.equal(target, null, "каталог dirhook не исполняемый хук");
+    // Относительный путь repoHooks разрешается от корня копии.
+    writeFileSync(join(hooksDir, "chain.json"), JSON.stringify({
+      repoHooks: { [gitCommonDirFromFs(repo)]: "rel-hooks" },
+    }));
+    mkdirSync(join(repo, "rel-hooks"), { recursive: true });
+    writeFileSync(join(repo, "rel-hooks", "pre-commit"), "#!/bin/sh\n", { mode: 0o755 });
+    const t2 = lib.chainTarget(hooksDir, "pre-commit", join(hooksDir, "pre-commit"));
+    assert.equal(t2, join(join(repo, "rel-hooks"), "pre-commit"));
+    // Цикл: значение указывает на наш же каталог — null.
+    writeFileSync(join(hooksDir, "chain.json"), JSON.stringify({
+      repoHooks: { [gitCommonDirFromFs(repo)]: hooksDir },
+    }));
+    writeFileSync(join(hooksDir, "pre-commit"), "#!/bin/sh\n", { mode: 0o755 });
+    assert.equal(lib.chainTarget(hooksDir, "pre-commit", join(hooksDir, "pre-commit")), null);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test("§24.1 п.7.6: hook-lib — registeredLiveCopies устойчив к повреждённому JSON и нормализует пути", async () => {
+  // @ts-expect-error — hook-lib.mjs поставляется без деклараций типов
+  const lib = (await import("../hooks/hook-lib.mjs")) as {
+    chainTarget: (hooksDir: string, hook: string, self: string) => string | null;
+    registeredLiveCopies: (hooksDir: string) => Set<string>;
+  };
+  const tmp = makeTempDir("orch-hooklib-reg-");
+  assert.equal(lib.registeredLiveCopies(join(tmp, "none")).size, 0);
+  writeFileSync(join(tmp, "live-copies.json"), "{повреждён");
+  assert.equal(lib.registeredLiveCopies(tmp).size, 0);
+  const real1 = join(tmp, "copy");
+  mkdirSync(real1, { recursive: true });
+  writeFileSync(join(tmp, "live-copies.json"), JSON.stringify([real1 + "/", 42, null]));
+  const got = lib.registeredLiveCopies(tmp);
+  assert.equal(got.size, 1);
+  assert.ok(got.has(realpathSync(real1)));
+});
+
+test("§24.1 п.7.6: сбой writeCheckout — созданный маркер гарантированно удаляется в откате", async () => {
+  const f = migrationFixture("orch-live-mig-marker-");
+  await assert.rejects(
+    runLiveCheckoutMigration(
+      f.deps({ writeCheckout: async () => { throw new Error("settings write refused"); } }),
+      f.approved,
+    ),
+    /сбой записи postPublish.checkout/,
+  );
+  const common = gitCommonDirFromFs(f.liveDir);
+  assert.equal(existsSync(join(common, LIVE_MARKER)), false, "маркер удалён откатом");
+  assert.equal(isLiveCheckoutPath(f.liveDir), false);
+  await chmodRecursive(f.liveDir, true);
+  f.db.close();
+});
+
+test("§24.1 п.7.6: успешная миграция пишет маркер schemaVersion 2 ДО записи настройки", async () => {
+  const f = migrationFixture("orch-live-mig-v2mark-");
+  let markerAtWrite: unknown = null;
+  await runLiveCheckoutMigration(
+    f.deps({
+      writeCheckout: async (pid, dir) => {
+        // На момент записи postPublish.checkout маркер уже должен существовать.
+        const common = gitCommonDirFromFs(dir);
+        const file = join(common, LIVE_MARKER);
+        markerAtWrite = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+        f.writes.push(dir);
+      },
+    }),
+    f.approved,
+  );
+  assert.ok(markerAtWrite && typeof markerAtWrite === "object", "маркер создан до writeCheckout");
+  assert.equal((markerAtWrite as { schemaVersion?: number }).schemaVersion, 2);
+  await chmodRecursive(f.liveDir, true);
+  f.db.close();
+});
+
+test("§24.1 п.7.6: автовосстановление при старте — ro живой копии, безусловное удаление токена, no-op без маркера", async () => {
+  const tmp = makeTempDir("orch-startup-rec-");
+  const live = join(tmp, "live");
+  initRepo(live);
+  writeFileSync(join(live, ".git", LIVE_MARKER), JSON.stringify({ schemaVersion: 2, nodeModulesWritable: true }));
+  const hooksDir = join(tmp, "git-hooks");
+  mkdirSync(hooksDir, { recursive: true });
+  writeFileSync(join(hooksDir, "live-copies.json"), JSON.stringify([live]));
+  // Копия осталась в режиме записи (рестарт посреди окна).
+  await chmodRecursive(live, true);
+  writeFileSync(join(live, "file.ts"), "x");
+  // Осиротевший токен.
+  mkdirSync(dirname(liveTokenFile()), { recursive: true });
+  writeFileSync(liveTokenFile(), JSON.stringify({ [realpathSync(live)]: { token: "abc", expiresAt: Date.now() + 60000 } }));
+  // Копия владельца без маркера — записываемая, трогать нельзя.
+  const owner = join(tmp, "owner-copy");
+  initRepo(owner);
+  const ownerFileModeBefore = statSync(join(owner, ".git")).mode & 0o777;
+  const lines: string[] = [];
+  const res = await recoverLiveCopiesAtStartup({
+    hooksDir,
+    configuredCheckouts: [owner],
+    instanceId: "inst-startup",
+    notifyOwner: async (l) => { lines.push(l); return true; },
+  });
+  assert.equal(res.tokenRemoved, true);
+  assert.equal(existsSync(liveTokenFile()), false, "токен удалён безусловно");
+  assert.ok(res.copies.includes(live));
+  assert.ok(res.recoveredRo.includes(live), JSON.stringify(res));
+  assert.equal((statSync(join(live, "file.ts")).mode & 0o777), 0o444, "живая копия снова ro");
+  // Копия без маркера: ни прав, ни маркера, ни ro.
+  assert.equal((statSync(join(owner, ".git")).mode & 0o777), ownerFileModeBefore, "копия владельца не тронута");
+  assert.equal(existsSync(join(owner, ".git", LIVE_MARKER)), false);
+  assert.ok(res.copies.includes(owner) === false);
+  assert.equal(lines.length, 1);
+  await chmodRecursive(live, true);
+});
+
+
+test("§24.1 п.7.6: точечный сброс артефактов сборки перед ff — dist/ сброшен, copyDirty по src сохранён", async () => {
+  const { tmp, hooksDir, env } = await hookEnv("orch-live-artifacts-");
+  const liveDir = join(tmp, "custom", "live");
+  const origin = join(tmp, "origin.git");
+  const seed = join(tmp, "seed");
+  initRepo(seed);
+  // Отслеживаемые артефакты сборки в коммите (как у advisor и др.).
+  mkdirSync(join(seed, "dist"), { recursive: true });
+  writeFileSync(join(seed, "dist", "app.js"), "v1\n");
+  writeFileSync(join(seed, "src.ts"), "src-v1\n");
+  execFileSync("git", ["-C", seed, "add", "."]);
+  execFileSync("git", ["-C", seed, "commit", "-q", "-m", "dist v1"], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  execFileSync("git", ["clone", "-q", "--bare", seed, origin]);
+  execFileSync("git", ["clone", "-q", origin, liveDir], { env });
+  const common = git(liveDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim();
+  writeFileSync(join(common, LIVE_MARKER), "{}\n");
+  // Новая версия в origin.
+  writeFileSync(join(seed, "dist", "app.js"), "v2\n");
+  execFileSync("git", ["-C", seed, "commit", "-qam", "dist v2"], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  execFileSync("git", ["-C", seed, "push", "-q", origin, "main"], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  const newSha = git(seed, ["rev-parse", "HEAD"]).stdout.trim();
+  // Локальная сборка в живой копии испачкала ТОЛЬКО артефакты.
+  writeFileSync(join(liveDir, "dist", "app.js"), "local-build\n");
+  writeFileSync(join(liveDir, "dist", "build-info.json"), "{}\n");
+  const repo = join(tmp, "repo");
+  execFileSync("git", ["clone", "-q", origin, repo]);
+  const { store, db } = initDb(join(tmp, "data.db"));
+  const { runPostPublish } = await import("../src/release.js");
+  const { parseReleaseConfig } = await import("../src/release-config.js");
+  const { createCmd } = await import("../src/cmd.js");
+  const cfg = parseReleaseConfig(
+    JSON.stringify({
+      defaults: { target: { action: "push", branch: "main" } },
+      projects: { p1: { postPublish: { checkout: liveDir, on: "published" } } },
+    }),
+  );
+  const prevG = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = env.GIT_CONFIG_GLOBAL;
+  const infos: string[] = [];
+  const mkRow = () => ({
+    id: 42,
+    task_key: "PLUG-416",
+    repo_path: repo,
+    repo_root: repo,
+    settings_project_id: "p1",
+    project_id: "p1",
+    target_action: "push",
+    target_branch: "main",
+    branch: "main",
+    head_sha: newSha,
+    published_sha: newSha,
+  }) as never;
+  try {
+    const deps = {
+      store,
+      cmd: createCmd(),
+      loadReleaseConfig: () => cfg,
+      hooksDir: () => hooksDir,
+      instanceId: "inst-art",
+      log: { info: (m: string) => infos.push(m), warn: (m: string) => infos.push(m) },
+    } as never;
+    const res = await runPostPublish(deps, mkRow(), "release.published");
+    // ff прошёл: артефакты сброшены точечно, copyDirty ложно не сработал.
+    assert.equal(
+      git(liveDir, ["rev-parse", "HEAD"]).stdout.trim(),
+      newSha,
+      JSON.stringify(res),
+    );
+    assert.ok(
+      infos.some((m) => m.includes("сброс артефактов сборки") && m.includes("dist/app.js")),
+      `журнал сброса артефактов: ${infos.join(" | ")}`,
+    );
+    // Дерево и .git снова только чтение; токен удалён.
+    assert.throws(() => writeFileSync(join(liveDir, ".git", "x"), "x"));
+    assert.equal((statSync(join(liveDir, "src.ts")).mode & 0o222) === 0, true, "дерево ro");
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = prevG;
+    await chmodRecursive(liveDir, true);
+  }
+  // В origin — следующий коммит (v3); грязный src.ts — copyDirty сохраняется:
+  // ff к v3 отклонён, дерево и .git в ro.
+  writeFileSync(join(seed, "dist", "app.js"), "v3\n");
+  execFileSync("git", ["-C", seed, "commit", "-qam", "dist v3"], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  execFileSync("git", ["-C", seed, "push", "-q", origin, "main"], {
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  const v3Sha = git(seed, ["rev-parse", "HEAD"]).stdout.trim();
+  writeFileSync(join(liveDir, "src.ts"), "dirty-src\n");
+  await chmodRecursive(liveDir, false);
+  db.close();
+  const { store: store2, db: db2 } = initDb(join(tmp, "data2.db"));
+  try {
+    process.env.GIT_CONFIG_GLOBAL = env.GIT_CONFIG_GLOBAL;
+    const deps2 = {
+      store: store2,
+      cmd: createCmd(),
+      loadReleaseConfig: () => cfg,
+      hooksDir: () => hooksDir,
+      instanceId: "inst-art2",
+      log: {},
+    } as never;
+    const res2 = await runPostPublish(deps2, mkRow(), "release.published");
+    assert.match(res2.summary ?? "", /незакоммиченные правки|не обновлена/);
+    assert.equal(git(liveDir, ["rev-parse", "HEAD"]).stdout.trim(), newSha, "ff к v3 отклонён — HEAD остался на v2");
+    assert.notEqual(git(liveDir, ["rev-parse", "HEAD"]).stdout.trim(), v3Sha);
+    // Немедленный возврат в ro при copyDirty: ни .git, ни дерево не записываемы.
+    assert.equal((statSync(join(liveDir, "src.ts")).mode & 0o222) === 0, true, "дерево ro после copyDirty");
+    assert.equal((statSync(join(liveDir, ".git")).mode & 0o222) === 0, true, ".git ro после copyDirty");
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = prevG;
+    await chmodRecursive(liveDir, true);
+    db2.close();
+  }
 });
 
 test("тест-страж: глобальный core.hooksPath реальной машины до и после прогона совпадает", () => {

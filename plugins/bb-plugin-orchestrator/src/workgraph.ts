@@ -2306,13 +2306,23 @@ export async function runApprove(
       try {
         const cmdRunner = (deps as any).cmd ?? {
           run: async (file: string, args: string[], opts?: any) => {
-            const { execFileSync } = await import("node:child_process");
-            try {
-              const stdout = execFileSync(file, args, { cwd: opts?.cwd, encoding: "utf8" });
-              return { exitCode: 0, stdout, stderr: "" };
-            } catch (e: any) {
-              return { exitCode: e.status ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
-            }
+            // §24.1 п.7.1: только async execFile — sync-подпроцессы в
+            // серверном рантайме запрещены.
+            const { execFile } = await import("node:child_process");
+            return await new Promise((resolvePromise) => {
+              execFile(
+                file,
+                args,
+                { cwd: opts?.cwd, encoding: "utf8", timeout: 30_000 },
+                (error: any, stdout: any, stderr: any) => {
+                  resolvePromise({
+                    exitCode: error ? (error.code ?? 1) : 0,
+                    stdout: String(stdout ?? ""),
+                    stderr: String(stderr ?? "") + (error ? String(error.message ?? "") : ""),
+                  });
+                },
+              );
+            });
           },
         };
         const diffRes = await cmdRunner.run(
