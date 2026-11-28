@@ -82,6 +82,8 @@ const {
   dismissOverlays,
   candidateId,
   candidatesSignature,
+  MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
+  extractMessageContentAnswerText,
 } = driver;
 const { withUsageLock, KNOWN_CANDIDATE_RPCIDS } = usageLimitsModule;
 
@@ -8577,7 +8579,9 @@ test("37. PLUG-381: lost mid-generation model-response never passes — the unco
       if (!installed) {
         vm.runInContext(
           "window.__webGeminiFindTurnTarget = (" + arg.fnSrc + ");" +
-            "window.__webGeminiCheckTurnStatus = (" + arg.checkSrc + ");",
+            "window.__webGeminiCheckTurnStatus = (" + arg.checkSrc + ");" +
+            (arg.mcTextSrc ? "window.__webGeminiExtractMessageContentAnswerText = (" + arg.mcTextSrc + ");" : "") +
+            "window.__webGeminiMessageContentServiceStatusSelector = " + JSON.stringify(arg.statusSelector || "") + ";",
           sandbox
         );
         installed = true;
@@ -8586,7 +8590,7 @@ test("37. PLUG-381: lost mid-generation model-response never passes — the unco
       sandbox.__idx = arg.idx;
       sandbox.__prefix = arg.promptPrefix;
       return vm.runInContext(
-        "window.__webGeminiCheckTurnStatus(document, __idx, __prefix)",
+        "window.__webGeminiCheckTurnStatus(document, __idx, __prefix, { statusSelector: window.__webGeminiMessageContentServiceStatusSelector })",
         sandbox
       );
     };
@@ -11998,5 +12002,225 @@ test("52. PLUG-381 review round 2: parallel loser cancel and unified accepted-do
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  }
+});
+
+
+test("53. PLUG-381 audit4: service-only message-content is not an answer in live or lost turns", async () => {
+  const PROMPT = "Deep research service-only message-content regression";
+  const PREFIX = PROMPT.replace(/\s+/g, " ").trim().slice(0, 40);
+  const serviceText = "Поиск в интернете";
+
+  const docOf = (children) => {
+    const root = createMockElement({ id: "doc-root", tagName: "body", children });
+    return {
+      querySelectorAll(sel) {
+        const res = root.querySelectorAll(sel);
+        if (nodeMatchesSelector(root, sel)) res.unshift(root);
+        return res;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+  };
+  const userQuery = () => createMockElement({
+    id: "q0",
+    tagName: "user-query",
+    innerText: PROMPT,
+    following: ["r0"],
+  });
+  const serviceStatusDoc = ({ answer = null } = {}) => {
+    const service = createMockElement({
+      id: "ts0",
+      tagName: "div",
+      innerText: serviceText,
+      attributes: { class: "tool-status" },
+    });
+    const answerEl = answer === null ? null : createMockElement({
+      id: "answer0",
+      tagName: "div",
+      innerText: answer,
+    });
+    const mc = createMockElement({
+      id: "mc0",
+      tagName: "message-content",
+      innerText: [serviceText, answer].filter((part) => part !== null).join("\n"),
+      children: [service, ...(answerEl ? [answerEl] : [])],
+    });
+    return docOf([
+      userQuery(),
+      createMockElement({
+        id: "r0",
+        tagName: "model-response",
+        preceding: ["q0"],
+        innerText: mc.innerText,
+        children: [mc],
+      }),
+    ]);
+  };
+  const lostDoc = () => docOf([userQuery()]);
+
+  {
+    const doc = serviceStatusDoc();
+    const status = checkTurnStatus(doc, 0, PREFIX);
+    assert.equal(status.currentText?.src, "mc");
+    assert.equal(status.currentText?.text, "", "service-only message-content must extract as empty answer text");
+    assert.equal(status.hasFinishedContent, false, "service-only message-content must not count as finished content");
+
+    const mc = doc.querySelector("message-content");
+    assert.equal(
+      extractMessageContentAnswerText(mc, MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR),
+      "",
+      "the shared extractor must remove the tool-status subtree"
+    );
+  }
+
+  {
+    const answer = "First paragraph.\n\nSecond paragraph with code:\n  indented()";
+    const doc = serviceStatusDoc({ answer });
+    const mc = doc.querySelector("message-content");
+    assert.equal(
+      extractMessageContentAnswerText(mc, MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR),
+      answer,
+      "answer formatting in non-service content must be preserved"
+    );
+    const status = checkTurnStatus(doc, 0, PREFIX);
+    assert.equal(status.currentText?.text, answer);
+    assert.equal(status.hasFinishedContent, true, "real answer text outside the service subtree remains finished content");
+
+    const directTextMc = createMockElement({
+      id: "mc-direct",
+      tagName: "message-content",
+      innerText: `Direct answer\n${serviceText}`,
+      children: [createMockElement({
+        id: "ts-direct",
+        tagName: "div",
+        innerText: serviceText,
+        attributes: { class: "tool-status" },
+      })],
+    });
+    directTextMc.childNodes = [
+      { nodeType: 3, nodeValue: "Direct answer" },
+      ...(directTextMc.children || []),
+    ];
+    assert.equal(
+      extractMessageContentAnswerText(directTextMc, MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR),
+      "Direct answer",
+      "direct text nodes outside the service subtree must survive extraction"
+    );
+  }
+
+  {
+    const context = { settings: { maskResponse: (value) => value }, verdict: null };
+    const serviceOnly = checkedAnswer(context, { text: serviceText, textSource: "mc" });
+    assert.ok(serviceOnly.denied, `service-only mc text must be denied at verify, got ${JSON.stringify(serviceOnly)}`);
+    assert.match(serviceOnly.denied, /service status text/i);
+    const mixed = checkedAnswer(context, { text: `Grounded answer\n${serviceText} details`, textSource: "mc" });
+    assert.equal(mixed.text, `Grounded answer\n${serviceText} details`, "ordinary answer text containing similar words is not rejected");
+  }
+
+  const runDriver = async (docForPoll, { thinking = "low", stallMs = 600, chunks }) => {
+    const savedEnv = {};
+    for (const key of ["WEB_GEMINI_SESSION_CAP_MS", "WEB_GEMINI_STABLE_NO_ACTIONS_MS", "GEMINI_PARK_IDLE"]) {
+      savedEnv[key] = process.env[key];
+    }
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "5000";
+    process.env.WEB_GEMINI_STABLE_NO_ACTIONS_MS = "400";
+    process.env.GEMINI_PARK_IDLE = "0";
+    const realDateNow = Date.now;
+    const clock = { now: 11_000_000 };
+    Date.now = () => clock.now;
+    let poll = 0;
+    const page = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({ click: async () => {}, innerText: async () => "", getAttribute: async () => null }),
+      waitForTimeout: async () => {
+        clock.now += 200;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        const src = typeof fn === "function" ? fn.toString() : "";
+        if (src.includes("maxLength")) return null;
+        if (src.includes("Before you continue")) return "none";
+        if (arg && arg.sel) return true;
+        if (arg && arg.checkSrc) {
+          const doc = docForPoll(poll++);
+          return checkTurnStatus(doc, arg.idx, arg.promptPrefix, {
+            detectOnly: arg.detectOnly,
+            statusSelector: arg.statusSelector,
+          });
+        }
+        if (arg && arg.candSrc) return { candidates: [], meta: {} };
+        if (arg && arg.fnSrc) {
+          const doc = docForPoll(poll);
+          const target = findTurnTarget(doc, arg.idx, arg.promptPrefix);
+          if (src.includes("querySelector('message-content')")) {
+            const mc = target && target.querySelector("message-content");
+            return mc ? extractMessageContentAnswerText(mc, arg.statusSelector || MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR) : null;
+          }
+          return target !== null;
+        }
+        return null;
+      },
+    };
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => page,
+    });
+    try {
+      return await sendPrompt({
+        prompt: PROMPT,
+        thinking,
+        isNewChat: false,
+        stallMs,
+        onChunk: (chunk) => chunks.push(chunk),
+      });
+    } finally {
+      _setDriverHooks(null);
+      Date.now = realDateNow;
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  };
+
+  {
+    const chunks = [];
+    await assert.rejects(
+      runDriver(() => serviceStatusDoc(), { thinking: "low", stallMs: 600, chunks }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `live service-only message-content must stall, got ${err.code}: ${err.message}`);
+        return true;
+      }
+    );
+    assert.deepEqual(chunks, [], "service status text must never stream as answer chunks");
+  }
+
+  {
+    const chunks = [];
+    await assert.rejects(
+      runDriver((poll) => (poll < 2 ? serviceStatusDoc() : lostDoc()), { thinking: "high", stallMs: 600, chunks }),
+      (err) => {
+        assert.equal(err.code, "WEB_GEMINI_STALLED", `lost service-only target in high mode must stall, got ${err.code}: ${err.message}`);
+        assert.match(err.message, /response element lost/);
+        return true;
+      }
+    );
+    assert.deepEqual(chunks, [], "a vanished service-only target must not leave captured answer text");
+  }
+
+  {
+    const answer = "Grounded answer line 1.\n\nGrounded answer line 2.";
+    const chunks = [];
+    const res = await runDriver(() => serviceStatusDoc({ answer }), { thinking: "low", stallMs: 600, chunks });
+    assert.equal(String(res), answer, "mixed service+answer content must return only the answer");
+    assert.equal(chunks.join(""), answer, "streaming must contain only cleaned answer text");
+    assert.equal(res.textSource, "mc");
   }
 });

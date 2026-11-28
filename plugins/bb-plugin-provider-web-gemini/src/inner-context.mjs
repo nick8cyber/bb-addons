@@ -376,6 +376,16 @@ function finalLine(text) {
   return String(text).match(/(?:^|\n)([^\n]*\S[^\n]*)(?:\r?\n[ \t\r]*)*$/)?.[1]?.replace(/\r$/, "") ?? "";
 }
 
+function isServiceOnlyStatusText(text) {
+  const lines = String(text ?? "")
+    .replace(/…/g, "...")
+    .split(/\n+/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (!lines.length) return false;
+  return lines.every((line) => /^(?:searching the web|thinking|ищу в интернете|поиск в интернете|думаю)(?:\.\.\.)?$/iu.test(line));
+}
+
 export function checkedAnswer(context, response) {
   const page = String(response?.text ?? response ?? "");
   const raw = typeof response?.rawText === "string" && response.rawText.trim() ? response.rawText : null;
@@ -384,6 +394,9 @@ export function checkedAnswer(context, response) {
     /^BBG-\S+-ENVELOPE[ \t\r]*$/m.test(text);
   if (isFileEnvelope(source) || isFileEnvelope(page) || response?.files?.length || response?.hasGeneratedFile) {
     return { denied: "file output requires a write-enabled preset and a dedicated worktree; full grants read-only access" };
+  }
+  if (response?.textSource === "mc" && isServiceOnlyStatusText(page)) {
+    return { denied: "service status text inside message-content is not an answer" };
   }
   // PLUG-381: текст ответа не из message-content (textSource 'raw') — это
   // сырой chrome-текст страницы («Searching the web» и т.п. статусы),

@@ -1281,6 +1281,174 @@ function candidatesSignature(cands) {
   return cands.map(candidateSignature).sort().join('|');
 }
 
+const MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR = [
+  'thinking-overlay',
+  '.thinking-container',
+  '.animated-thinking-content',
+  '.tool-status',
+  '[role="status"]',
+  '.status-container',
+  '.gpi-static-text-loader',
+].join(', ');
+
+function extractMessageContentAnswerText(root, statusSelector) {
+  if (!root) return '';
+  const selector = statusSelector ||
+    (typeof MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR !== 'undefined' ? MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR : '');
+  if (!selector) return '';
+
+  const isElement = (node) => Boolean(node && (node.nodeType === 1 || (!node.nodeType && node.tagName)));
+  const isText = (node) => Boolean(node && node.nodeType === 3);
+  const attr = (el, name) => (el && typeof el.getAttribute === 'function' ? el.getAttribute(name) : null);
+  const classList = (el) => String(attr(el, 'class') || '').toLowerCase().split(/\s+/).filter(Boolean);
+
+  const matchesSimple = (el, simple) => {
+    if (!isElement(el) || !simple) return false;
+    if (simple.startsWith('.')) {
+      return classList(el).includes(simple.slice(1).toLowerCase());
+    }
+    const attrMatch = simple.match(/^([a-z0-9_-]+)?\[([^\]]+)\]$/i);
+    if (attrMatch) {
+      const wantTag = attrMatch[1];
+      if (wantTag && String(el.tagName || '').toLowerCase() !== wantTag.toLowerCase()) return false;
+      const expr = attrMatch[2].replace(/\s+i$/, '');
+      const eq = expr.indexOf('=');
+      if (eq < 0) return attr(el, expr.trim()) !== null;
+      const name = expr.slice(0, eq).trim();
+      const want = expr.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+      return attr(el, name) === want;
+    }
+    return String(el.tagName || '').toLowerCase() === simple.toLowerCase();
+  };
+  const matchesService = (el) => {
+    if (!isElement(el)) return false;
+    if (typeof el.matches === 'function') {
+      try {
+        return Boolean(el.matches(selector));
+      } catch {}
+    }
+    return selector.split(',').some((part) => matchesSimple(el, part.trim()));
+  };
+
+  const elementChildrenOf = (node) => {
+    const list = node && node.children;
+    if (!list) return [];
+    try {
+      return Array.from(list);
+    } catch {
+      const out = [];
+      for (let i = 0; i < list.length; i++) out.push(list[i]);
+      return out;
+    }
+  };
+  const childNodesOf = (node) => {
+    const list = node && node.childNodes;
+    if (list && list.length) {
+      try {
+        return Array.from(list);
+      } catch {
+        const out = [];
+        for (let i = 0; i < list.length; i++) out.push(list[i]);
+        return out;
+      }
+    }
+    return elementChildrenOf(node);
+  };
+  const serviceCache = new Map();
+  const hasService = (el) => {
+    if (!isElement(el)) return false;
+    if (serviceCache.has(el)) return serviceCache.get(el);
+    const ownServiceText = matchesService(el) && visibleText(el).trim().length > 0;
+    const result = ownServiceText || elementChildrenOf(el).some((child) => hasService(child));
+    serviceCache.set(el, result);
+    return result;
+  };
+  const visibleText = (el) => {
+    const inner = typeof el.innerText === 'string' ? el.innerText : '';
+    if (inner || (typeof window !== 'undefined' && el.nodeType === 1)) return inner;
+    return typeof el.textContent === 'string' ? el.textContent : '';
+  };
+  const blockLike = (el) => {
+    if (!isElement(el)) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'br') return true;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && el.nodeType === 1) {
+      try {
+        const display = String(window.getComputedStyle(el).display || '');
+        if (/^(block|flow-root|flex|grid|list-item|table(?:-row|-cell|-header-group|-footer-group)?)/.test(display)) return true;
+        if (/^inline/.test(display)) return false;
+      } catch {}
+    }
+    return /^(address|article|aside|blockquote|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)$/.test(tag);
+  };
+  const finish = (text) => {
+    const normalized = String(text)
+      .replace(/\r\n?/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\n+/, '')
+      .replace(/\n+$/, '');
+    return normalized.trim().length ? normalized : '';
+  };
+
+  if (!hasService(root)) {
+    return visibleText(root);
+  }
+
+  const blockBreaks = (el) => {
+    if (!blockLike(el)) return 0;
+    const tag = String(el.tagName || '').toLowerCase();
+    return /^(article|aside|blockquote|details|dl|fieldset|figcaption|figure|footer|form|h[1-6]|header|main|nav|ol|p|pre|section|table|ul)$/.test(tag) ? 2 : 1;
+  };
+  const ensureTrailingBreaks = (out, count) => {
+    let present = 0;
+    for (let i = out.length - 1; i >= 0 && out[i] === '\n' && present < count; i--) present++;
+    while (present < count) {
+      out += '\n';
+      present++;
+    }
+    return out;
+  };
+  const appendPiece = (out, piece, el) => {
+    if (!piece) return out;
+    const breaks = blockBreaks(el);
+    if (breaks && out) out = ensureTrailingBreaks(out, breaks);
+    out += piece;
+    if (breaks) out = ensureTrailingBreaks(out, breaks);
+    return out;
+  };
+  const collect = (node) => {
+    if (!node) return '';
+    if (isText(node)) return node.nodeValue || node.textContent || '';
+    if (!isElement(node) || matchesService(node)) return '';
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag === 'br') return '\n';
+    if (!hasService(node)) return visibleText(node);
+    let out = '';
+    for (const child of childNodesOf(node)) {
+      if (isText(child)) {
+        out += child.nodeValue || child.textContent || '';
+        continue;
+      }
+      if (!isElement(child) || matchesService(child)) continue;
+      const piece = collect(child);
+      out = appendPiece(out, piece, child);
+    }
+    return out;
+  };
+
+  let out = '';
+  for (const child of childNodesOf(root)) {
+    if (isText(child)) {
+      out += child.nodeValue || child.textContent || '';
+      continue;
+    }
+    if (!isElement(child) || matchesService(child)) continue;
+    const piece = collect(child);
+    out = appendPiece(out, piece, child);
+  }
+  return finish(out);
+}
+
 function checkTurnStatus(doc, idx, promptPrefix, opts) {
   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const isInsideThoughts = (el) => {
@@ -1392,6 +1560,13 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
   let currentText = null;
   let hasFinishedContent = false;
   let hasActionButtons = false;
+  const statusSelector =
+    (opts && opts.statusSelector) ||
+    (typeof window !== 'undefined' && window.__webGeminiMessageContentServiceStatusSelector) ||
+    (typeof MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR !== 'undefined' ? MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR : '');
+  const extractMcText =
+    (typeof window !== 'undefined' && window.__webGeminiExtractMessageContentAnswerText) ||
+    (typeof extractMessageContentAnswerText !== 'undefined' ? extractMessageContentAnswerText : null);
 
   const getTextExcludingThoughts = (root) => {
     if (!root) return '';
@@ -1421,13 +1596,16 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
 
   if (target) {
     const mc = target.querySelector('message-content');
+    const mcText = mc
+      ? (extractMcText ? extractMcText(mc, statusSelector) : '')
+      : null;
     if (mc) {
-      currentText = { src: 'mc', text: mc.innerText || '' };
+      currentText = { src: 'mc', text: mcText || '' };
     } else {
       currentText = { src: 'raw', text: getTextExcludingThoughts(target) };
     }
 
-    const hasText = mc ? (mc.innerText || '').trim().length > 0 : false;
+    const hasText = mc ? (mcText || '').trim().length > 0 : false;
     const hasImg =
       target.querySelector(
         'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
@@ -1486,15 +1664,6 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
   // message-content and model-thoughts subtrees are strictly excluded.
   let hasActiveThinkingOrTool = false;
   let statusText = null;
-  const statusSelector = [
-    'thinking-overlay',
-    '.thinking-container',
-    '.animated-thinking-content',
-    '.tool-status',
-    '[role="status"]',
-    '.status-container',
-    '.gpi-static-text-loader',
-  ].join(', ');
   const statusPhrases = [
     'Searching the web',
     'Ищу в интернете',
@@ -1867,22 +2036,29 @@ async function sendPrompt({
     let rawState = null;
     if (page && typeof page.evaluate === 'function') {
       try {
-        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, detectOnly }) => {
+        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly }) => {
           let status = null;
           try {
-            if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
+            if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
               window.__webGeminiFindTurnTarget = (0, eval)('(' + fnSrc + ')');
+              window.__webGeminiFindTurnTargetSrc = fnSrc;
             }
-            if (!window.__webGeminiCheckTurnStatus && checkSrc) {
+            if (checkSrc && window.__webGeminiCheckTurnStatusSrc !== checkSrc) {
               window.__webGeminiCheckTurnStatus = (0, eval)('(' + checkSrc + ')');
+              window.__webGeminiCheckTurnStatusSrc = checkSrc;
             }
+            if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
+              window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
+              window.__webGeminiExtractMessageContentAnswerTextSrc = mcTextSrc;
+            }
+            window.__webGeminiMessageContentServiceStatusSelector = statusSelector;
             if (fileScanSrc && window.__webGeminiFindGeneratedFileCandidatesSrc !== fileScanSrc) {
               window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
               window.__webGeminiFindGeneratedFileCandidatesSrc = fileScanSrc;
             }
             const checkFn = window.__webGeminiCheckTurnStatus;
             if (checkFn) {
-              status = checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly) });
+              status = checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly), statusSelector });
             }
           } catch {}
 
@@ -1927,6 +2103,8 @@ async function sendPrompt({
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
           fileScanSrc: findGeneratedFileCandidates.toString(),
+          mcTextSrc: extractMessageContentAnswerText.toString(),
+          statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
           detectOnly: Boolean(requireFullDelivery),
         });
         rawState = await Promise.race([
@@ -2475,15 +2653,22 @@ async function sendPrompt({
       }
 
       const statusProbe = await genCall(() => safeEval(page,
-        ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, detectOnly }) => {
-          if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
+        ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly }) => {
+          if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
             // Safe driver evaluation: fnSrc is findTurnTarget.toString() from gemini-driver.js
             window.__webGeminiFindTurnTarget = (0, eval)('(' + fnSrc + ')');
+            window.__webGeminiFindTurnTargetSrc = fnSrc;
           }
-          if (!window.__webGeminiCheckTurnStatus && checkSrc) {
+          if (checkSrc && window.__webGeminiCheckTurnStatusSrc !== checkSrc) {
             // Safe driver evaluation: checkSrc is checkTurnStatus.toString() from gemini-driver.js
             window.__webGeminiCheckTurnStatus = (0, eval)('(' + checkSrc + ')');
+            window.__webGeminiCheckTurnStatusSrc = checkSrc;
           }
+          if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
+            window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
+            window.__webGeminiExtractMessageContentAnswerTextSrc = mcTextSrc;
+          }
+          window.__webGeminiMessageContentServiceStatusSelector = statusSelector;
           // Safe driver evaluation: fileScanSrc is
           // findGeneratedFileCandidates.toString() from gemini-driver.js —
           // checkTurnStatus считает файл готовым по тому же фильтру, что и
@@ -2494,26 +2679,28 @@ async function sendPrompt({
           }
           const checkFn = window.__webGeminiCheckTurnStatus;
           if (checkFn) {
-            return checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly) });
+            return checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly), statusSelector });
           }
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
           if (!target) return null;
           const mc = target.querySelector('message-content');
+          const extractFn = window.__webGeminiExtractMessageContentAnswerText;
+          const mcText = mc ? (extractFn ? extractFn(mc, statusSelector) : '') : null;
           const src = mc ? 'mc' : 'raw';
           const childCount = target.querySelectorAll('*').length;
           return {
             targetFound: true,
             hasStopButton: document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Остановить" i]') !== null,
             isBusyOrThinking: false,
-            hasFinishedContent: (mc?.innerText || '').trim().length > 0,
+            hasFinishedContent: (mcText || '').trim().length > 0,
             hasActionButtons: false,
             hasActiveThinkingOrTool: false,
             statusText: null,
             thoughtText: null,
             childCount,
             targetTextLength: (target.innerText || '').length,
-            currentText: { src, text: ((mc || target).innerText || '') },
+            currentText: { src, text: mc ? (mcText || '') : ((target.innerText || '')) },
           };
         },
         {
@@ -2522,6 +2709,8 @@ async function sendPrompt({
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
           fileScanSrc: findGeneratedFileCandidates.toString(),
+          mcTextSrc: extractMessageContentAnswerText.toString(),
+          statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
           detectOnly: Boolean(requireFullDelivery),
         }
       )).catch((err) => {
@@ -2947,15 +3136,27 @@ async function sendPrompt({
             try {
               const finalText = await genCall(() =>
                 safeEval(page,
-                  ({ idx, promptPrefix, fnSrc }) => {
+                  ({ idx, promptPrefix, fnSrc, mcTextSrc, statusSelector }) => {
+                    if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
+                      window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
+                      window.__webGeminiExtractMessageContentAnswerTextSrc = mcTextSrc;
+                    }
+                    window.__webGeminiMessageContentServiceStatusSelector = statusSelector;
                     const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
                     if (!fn) return null;
                     const target = fn(document, idx, promptPrefix);
                     if (!target) return null;
                     const mc = target.querySelector('message-content');
-                    return mc ? mc.innerText : null;
+                    const extractFn = window.__webGeminiExtractMessageContentAnswerText;
+                    return mc ? (extractFn ? extractFn(mc, statusSelector) : '') : null;
                   },
-                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                  {
+                    idx: initialCount,
+                    promptPrefix,
+                    fnSrc: findTurnTarget.toString(),
+                    mcTextSrc: extractMessageContentAnswerText.toString(),
+                    statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
+                  }
                 )
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
@@ -3049,15 +3250,27 @@ async function sendPrompt({
               }
               const finalText = await genCall(() =>
                 safeEval(page,
-                  ({ idx, promptPrefix, fnSrc }) => {
+                  ({ idx, promptPrefix, fnSrc, mcTextSrc, statusSelector }) => {
+                    if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
+                      window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
+                      window.__webGeminiExtractMessageContentAnswerTextSrc = mcTextSrc;
+                    }
+                    window.__webGeminiMessageContentServiceStatusSelector = statusSelector;
                     const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
                     if (!fn) return null;
                     const target = fn(document, idx, promptPrefix);
                     if (!target) return null;
                     const mc = target.querySelector('message-content');
-                    return mc ? mc.innerText : null;
+                    const extractFn = window.__webGeminiExtractMessageContentAnswerText;
+                    return mc ? (extractFn ? extractFn(mc, statusSelector) : '') : null;
                   },
-                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                  {
+                    idx: initialCount,
+                    promptPrefix,
+                    fnSrc: findTurnTarget.toString(),
+                    mcTextSrc: extractMessageContentAnswerText.toString(),
+                    statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
+                  }
                 )
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
@@ -3078,7 +3291,12 @@ async function sendPrompt({
             // 5. Verify post-scan / final target survival inside the loop
             const runPostCheckProbe = async () => {
               return safeEval(page,
-                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly, fileScanSrc }) => {
+                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly, fileScanSrc, mcTextSrc, statusSelector }) => {
+                  if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
+                    window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
+                    window.__webGeminiExtractMessageContentAnswerTextSrc = mcTextSrc;
+                  }
+                  window.__webGeminiMessageContentServiceStatusSelector = statusSelector;
                   const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
                   let hasStop = false;
                   for (const el of stopEls) {
@@ -3157,7 +3375,8 @@ async function sendPrompt({
                   const hasActionButtons = Boolean(target.querySelector && target.querySelector(actionSelector) !== null);
 
                   const mc = target.querySelector ? target.querySelector("message-content") : null;
-                  const mcText = mc ? (mc.innerText || '') : null;
+                  const extractFn = window.__webGeminiExtractMessageContentAnswerText;
+                  const mcText = mc ? (extractFn ? extractFn(mc, statusSelector) : '') : null;
                   const hasText = mc ? ((mcText || '').trim().length > 0) : false;
                   const hasImg = target.querySelector ? (target.querySelector(
                     'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
@@ -3208,6 +3427,8 @@ async function sendPrompt({
                   actionSelector: ACTION_BUTTONS_SELECTOR,
                   detectOnly: Boolean(requireFullDelivery),
                   fileScanSrc: findGeneratedFileCandidates.toString(),
+                  mcTextSrc: extractMessageContentAnswerText.toString(),
+                  statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
                 }
               );
             };
@@ -6055,5 +6276,7 @@ module.exports = {
   profileManager,
   candidateId,
   candidatesSignature,
+  MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
+  extractMessageContentAnswerText,
   _setDriverHooks
 };
