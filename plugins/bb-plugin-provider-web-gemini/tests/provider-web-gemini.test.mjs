@@ -11836,11 +11836,15 @@ test("52. PLUG-381 review round 2: parallel loser cancel and unified accepted-do
     wireScanPage(page, "t-round2-winner");
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-parallel-cancel-"));
     try {
+      const startedAt = Date.now();
+      const deadline = startedAt + 220;
       const res = await collectGeneratedFiles(page, {
         dir: tmp,
         sessionId: "test-parallel-cancel",
-        deadline: Date.now() + 220,
+        deadline,
       });
+      const elapsed = Date.now() - startedAt;
+      assert.ok(Date.now() < deadline, `successful collection must return before the cap (took ${elapsed}ms)`);
       assert.equal(events.includes("winner-save"), true, "winner saveAs must start despite the hanging loser cancel");
       assert.equal(events.includes("loser-cancel"), true, "loser download must be canceled");
       assert.equal(events.includes("winner-cancel"), false, "successfully saved winner must not be canceled");

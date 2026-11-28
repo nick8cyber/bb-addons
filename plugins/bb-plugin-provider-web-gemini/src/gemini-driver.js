@@ -5093,6 +5093,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     const downloadCleanupTasks = new Set();
     let successfulDownload = null;
     let downloadCleanupArmed = false;
+    let winnerProcessingErrored = false;
     const trackDownloadCleanup = (task) => {
       downloadCleanupTasks.add(task);
       task.then(
@@ -5122,9 +5123,12 @@ async function collectGeneratedFiles(page, opts = {}) {
       if (downloadCleanupArmed) startDownloadCancel(dl);
       return dl;
     };
-    const flushDownloadCleanup = async () => {
+    const armDownloadCleanup = () => {
       downloadCleanupArmed = true;
       startCancelAcceptedDownloads(successfulDownload);
+    };
+    const flushDownloadCleanup = async () => {
+      armDownloadCleanup();
       const cleanupDeadline = Date.now() + DL_CLEANUP_BUDGET_MS;
       while (downloadCleanupTasks.size) {
         const remainingMs = cleanupDeadline - Date.now();
@@ -5716,14 +5720,23 @@ async function collectGeneratedFiles(page, opts = {}) {
         }
       }
     } catch (e) {
+      winnerProcessingErrored = true;
       skipNote(candName, String((e && e.message) || e));
     } finally {
-      // Вкладка, отдавшая download-ивент, тоже закрывается.
-      const cleanupJobs = [flushDownloadCleanup()];
-      if (winner && winner.page && typeof winner.page.close === 'function') {
-        cleanupJobs.push(dlCleanupCall(() => winner.page.close()));
+      const waitForCleanup = winnerProcessingErrored || Date.now() >= deadline;
+      const cleanupJobs = [];
+      if (waitForCleanup) {
+        cleanupJobs.push(flushDownloadCleanup());
+      } else {
+        armDownloadCleanup();
       }
-      await Promise.allSettled(cleanupJobs);
+      // Вкладка, отдавшая download-ивент, тоже закрывается.
+      if (winner && winner.page && typeof winner.page.close === 'function') {
+        const closeJob = dlCleanupCall(() => winner.page.close());
+        if (waitForCleanup) cleanupJobs.push(closeJob);
+        else closeJob.catch(() => {});
+      }
+      if (cleanupJobs.length) await Promise.allSettled(cleanupJobs);
     }
   };
 
