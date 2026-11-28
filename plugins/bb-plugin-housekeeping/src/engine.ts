@@ -1,0 +1,258 @@
+import type {
+  HousekeepingConfig,
+  ModuleExecutionResult,
+  OverallStatus,
+  JournalEntry,
+  BackupCheckResult,
+} from "./types.js";
+import { JournalStore, type SqliteDb } from "./db.js";
+import { runThreadsDeleteArchived, type SdkThreadsApi } from "./modules/threads-delete-archived.js";
+import { runThreadsArchiveIdle } from "./modules/threads-archive-idle.js";
+import { runReportHealth, type HealthReportOutput } from "./modules/report-health.js";
+import { runStorageNative, type StorageRetentionRpcApi } from "./modules/storage-native.js";
+import { runStorageHeavyArtifacts } from "./modules/storage-heavy-artifacts.js";
+import { runHostTmp } from "./modules/host-tmp.js";
+import { runHostProviderSessions } from "./modules/host-provider-sessions.js";
+import { runGitCopies } from "./modules/git-copies.js";
+import { generateGiantThreadSummary, type GiantThreadSummaryResult } from "./modules/giant-thread-summary.js";
+import type { ThreadProtectionProvider } from "./protection.js";
+
+export interface HousekeepingEngineDeps {
+  config: HousekeepingConfig;
+  db: SqliteDb;
+  sdkThreads: SdkThreadsApi;
+  pluginsApi?: StorageRetentionRpcApi;
+  dataDir?: string;
+  nowMs?: () => number;
+  log?: {
+    info(msg: string): void;
+    warn(msg: string): void;
+    error(msg: string): void;
+  };
+  mockBackupCheck?: () => BackupCheckResult | Promise<BackupCheckResult>;
+  protectionProvider?: ThreadProtectionProvider;
+  hasProcessInDir?: (dirPath: string) => boolean | null | Promise<boolean | null>;
+  hasBbEnvironmentInDir?: (dirPath: string) => boolean | Promise<boolean>;
+  isProjectManagedByOrchestrator?: (projectId: string) => boolean | Promise<boolean>;
+  listProjectWorktrees?: (projectId: string, projectConfig: { baseBranch?: string; protectedBranches?: string[]; idleDays?: number }) => Promise<Array<{ path: string; branch: string; isClean: boolean; isMerged?: boolean; idleMs: number }>>;
+  removeProjectWorktree?: (projectId: string, worktree: { path: string; branch: string }, projectConfig: { baseBranch?: string; protectedBranches?: string[]; idleDays?: number }) => Promise<void>;
+}
+
+export class HousekeepingEngine {
+  private deps: HousekeepingEngineDeps;
+  private journal: JournalStore;
+  private config: HousekeepingConfig;
+  private lastRunAt: string | null = null;
+  private lastRunStatus: string | null = null;
+  private moduleResults: Map<string, ModuleExecutionResult> = new Map();
+
+  constructor(deps: HousekeepingEngineDeps) {
+    this.deps = deps;
+    this.config = deps.config;
+    this.journal = new JournalStore(deps.db);
+    this.journal.init();
+  }
+
+  public updateConfig(newConfig: HousekeepingConfig): void {
+    this.config = newConfig;
+  }
+
+  public getConfig(): HousekeepingConfig {
+    return this.config;
+  }
+
+  public getJournal(): JournalStore {
+    return this.journal;
+  }
+
+  public getStatus(): OverallStatus {
+    const modules: OverallStatus["modules"] = {};
+    for (const [name, modCfg] of Object.entries(this.config.modules)) {
+      modules[name] = {
+        enabled: modCfg.enabled,
+        mode: "mode" in modCfg ? (modCfg.mode as "report" | "apply") : "report",
+        schedule: "schedule" in modCfg ? (modCfg.schedule as string) : undefined,
+        lastResult: this.moduleResults.get(name) ?? null,
+      };
+    }
+
+    return {
+      enabled: this.config.enabled,
+      lastRunAt: this.lastRunAt,
+      lastRunStatus: this.lastRunStatus,
+      modules,
+      recentJournalCount: this.journal.count(),
+    };
+  }
+
+  public async runModule(
+    moduleName: string,
+    options?: { dryRun?: boolean; forceApply?: boolean },
+  ): Promise<ModuleExecutionResult> {
+    const now = this.deps.nowMs ? this.deps.nowMs() : Date.now();
+    const modeOverride = options?.dryRun ? "report" : options?.forceApply ? "apply" : undefined;
+
+    let result: ModuleExecutionResult;
+
+    switch (moduleName) {
+      case "threads.deleteArchived":
+        result = await runThreadsDeleteArchived(
+          this.config,
+          {
+            sdkThreads: this.deps.sdkThreads,
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+            dataDir: this.deps.dataDir,
+            mockBackupCheck: this.deps.mockBackupCheck,
+            protectionProvider: this.deps.protectionProvider,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "threads.archiveIdle":
+        result = await runThreadsArchiveIdle(
+          this.config,
+          {
+            sdkThreads: {
+              list: (args) => this.deps.sdkThreads.list(args),
+              get: (args) => this.deps.sdkThreads.get(args),
+              archive: (args) => (this.deps.sdkThreads as never as { archive: (a: unknown) => Promise<unknown> }).archive(args),
+            },
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+            protectionProvider: this.deps.protectionProvider,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "report.health": {
+        const { result: r } = await runReportHealth(this.config, {
+          sdkThreads: this.deps.sdkThreads,
+          journal: this.journal,
+          dataDir: this.deps.dataDir,
+          nowMs: this.deps.nowMs,
+        });
+        result = r;
+        break;
+      }
+
+      case "storage.native":
+        result = await runStorageNative(
+          this.config,
+          {
+            pluginsApi: this.deps.pluginsApi,
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "storage.heavyArtifacts":
+        result = await runStorageHeavyArtifacts(
+          this.config,
+          {
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "host.tmp":
+        result = await runHostTmp(
+          this.config,
+          {
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            hasProcessInDir: this.deps.hasProcessInDir,
+            hasBbEnvironmentInDir: this.deps.hasBbEnvironmentInDir,
+            log: this.deps.log,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "host.providerSessions":
+        result = await runHostProviderSessions(
+          this.config,
+          {
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+          },
+          modeOverride,
+        );
+        break;
+
+      case "git.copies":
+        result = await runGitCopies(
+          this.config,
+          {
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            isProjectManagedByOrchestrator: this.deps.isProjectManagedByOrchestrator,
+            listProjectWorktrees: this.deps.listProjectWorktrees,
+            removeProjectWorktree: this.deps.removeProjectWorktree,
+            log: this.deps.log,
+          },
+          modeOverride,
+        );
+        break;
+
+      default:
+        throw new Error(`Unknown housekeeping module: "${moduleName}"`);
+    }
+
+    this.moduleResults.set(moduleName, result);
+    this.lastRunAt = new Date(now).toISOString();
+    this.lastRunStatus = result.status;
+    return result;
+  }
+
+  public async runAll(options?: { dryRun?: boolean; forceApply?: boolean }): Promise<ModuleExecutionResult[]> {
+    const results: ModuleExecutionResult[] = [];
+    const orderedModules = [
+      "threads.deleteArchived",
+      "threads.archiveIdle",
+      "report.health",
+      "storage.native",
+      "storage.heavyArtifacts",
+      "host.tmp",
+      "host.providerSessions",
+      "git.copies",
+    ];
+
+    for (const name of orderedModules) {
+      const modCfg = this.config.modules[name as keyof HousekeepingConfig["modules"]];
+      if (modCfg && modCfg.enabled) {
+        const res = await this.runModule(name, options);
+        results.push(res);
+      }
+    }
+
+    return results;
+  }
+
+  public async getHealthReport(): Promise<HealthReportOutput> {
+    const { data } = await runReportHealth(this.config, {
+      sdkThreads: this.deps.sdkThreads,
+      journal: this.journal,
+      dataDir: this.deps.dataDir,
+      nowMs: this.deps.nowMs,
+    });
+    return data;
+  }
+
+  public async getGiantThreadSummary(threadId: string): Promise<GiantThreadSummaryResult> {
+    return generateGiantThreadSummary(threadId, {
+      sdkThreads: this.deps.sdkThreads,
+    });
+  }
+}
