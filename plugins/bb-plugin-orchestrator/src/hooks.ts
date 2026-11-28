@@ -74,7 +74,7 @@ export function realPath(p: string): string {
   }
 }
 
-const yieldEventLoop = () => new Promise<void>((r) => setTimeout(r, 0));
+const yieldEventLoop = () => new Promise<void>((r) => setImmediate(r));
 
 /** realpath без падения на отсутствующем пути — семантика sync realPath,
  * но без удержания event loop в metadata-циклах doctor. */
@@ -86,8 +86,16 @@ async function realPathAsync(p: string): Promise<string> {
   }
 }
 
-/** realpath только существующего пути; missing-dir — null. */
+/** realpath только существующего пути; missing-dir — null.
+ * Сначала дешёвая проверка существования (statP), чтобы не вызывать
+ * дорогостоящий realpathP на заведомо отсутствующих путях и не перегружать
+ * пул потоков libuv при 1000+ отсутствующих worktree. */
 async function realPathIfExists(p: string): Promise<string | null> {
+  try {
+    await statP(p);
+  } catch {
+    return null;
+  }
   try {
     return await realpathP(p);
   } catch {
@@ -413,15 +421,31 @@ export function parseWorktreeList(out: string): string[] {
 
 /** Асинхронная фильтрация missing-dir + канонизация realpath с уступкой
  * event loop: при 1000+ зарегистрированных worktree ни один sync-сисколл
- * не выполняется внутри цикла doctor. */
+ * не выполняется внутри цикла doctor. Заведомо отсутствующие пути
+ * отсекаются дешёвой асинхронной проверкой statP до вызова realpath, снижая
+ * конкуренцию в пуле потоков libuv. */
 async function filterExistingRealPaths(paths: string[]): Promise<string[]> {
   const out: string[] = [];
   const batchSize = 16;
   for (let start = 0; start < paths.length; start += batchSize) {
-    const part = await Promise.all(
-      paths.slice(start, start + batchSize).map((p) => realPathIfExists(p)),
-    );
-    for (const rp of part) if (rp) out.push(rp);
+    const chunk = paths.slice(start, start + batchSize);
+    const existing = (
+      await Promise.all(
+        chunk.map(async (p) => {
+          try {
+            await statP(p);
+            return p;
+          } catch {
+            return null;
+          }
+        }),
+      )
+    ).filter((p): p is string => p !== null);
+
+    if (existing.length > 0) {
+      const part = await Promise.all(existing.map((p) => realPathIfExists(p)));
+      for (const rp of part) if (rp) out.push(rp);
+    }
     await yieldEventLoop();
   }
   return out;
