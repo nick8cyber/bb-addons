@@ -79,10 +79,13 @@ function repoFixture(t, tracked = {}) {
     "console.log(" + JSON.stringify(JSON.stringify(dto)) + ");\n", { mode: 0o700 });
   const processes = [];
   t.after(async () => {
+    // Фикстуры обязаны умереть: живой child держит stdio-пайпы и вешает
+    // весь node --test процесс навсегда. Сначала graceful, потом SIGKILL.
     for (const child of processes) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.stdin.end();
-        child.kill();
+      try { child.stdin.end(); } catch {}
+      for (const sig of ["SIGTERM", "SIGKILL"]) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        child.kill(sig);
         await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
       }
     }

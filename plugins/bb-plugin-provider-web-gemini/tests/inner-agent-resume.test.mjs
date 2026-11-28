@@ -78,10 +78,13 @@ function rpcProcess(t, args, env) {
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   createInterface({ input: child.stdout }).on("line", (line) => messages.push(JSON.parse(line)));
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.stdin.end();
+    // Фикстура обязана умереть: живой child держит stdio-пайпы и вешает
+    // весь node --test процесс навсегда. Сначала graceful, потом SIGKILL.
+    try { child.stdin.end(); } catch {}
+    for (const sig of ["SIGTERM", "SIGKILL"]) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      child.kill(sig);
       await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
-      if (child.exitCode === null && child.signalCode === null) child.kill();
     }
   });
   let id = 0;
@@ -166,7 +169,18 @@ startServer({ webDriver: { async sendPrompt(options) {
   return {
     child, messages, send, notify, state, bridgeOptions,
     kill: () => child.kill("SIGKILL"),
-    requests: () => existsSync(requests) ? readFileSync(requests, "utf8").trimEnd().split("\n").map(JSON.parse) : [],
+    requests: () => {
+      if (!existsSync(requests)) return [];
+      // Хвостовая строка может быть прочитана в середине append — под
+      // нагрузкой полного прогона это давало 'Unexpected end of JSON input'.
+      const lines = readFileSync(requests, "utf8").split("\n").filter((l) => l.trim());
+      return lines
+        .map((l, i) => {
+          try { return JSON.parse(l); }
+          catch (e) { if (i === lines.length - 1) return null; throw e; }
+        })
+        .filter(Boolean);
+    },
     newSession: async (cwd = repo.repo) => {
       const response = await send("session/new", { cwd });
       return response.result.sessionId;

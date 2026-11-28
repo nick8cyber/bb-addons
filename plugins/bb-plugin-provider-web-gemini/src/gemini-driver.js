@@ -1038,15 +1038,133 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
   }
 }
 
-async function stopGeneration(page) {
-  if (!page) return;
+async function isElementHandleActive(handle) {
+  if (!handle) return false;
   try {
-    const stopBtn = await safeQuery(
-      page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i], .stop-button'
-    );
-    if (stopBtn) {
-      await stopBtn.click({ timeout: 2000 }).catch(() => {});
+    if (typeof handle.isDisabled === 'function') {
+      const disabled = await handle.isDisabled().catch(() => false);
+      if (disabled) return false;
+    }
+    const [disabledAttr, ariaDisabled] = await Promise.all([
+      typeof handle.getAttribute === 'function'
+        ? Promise.resolve(handle.getAttribute('disabled')).catch(() => null)
+        : Promise.resolve(null),
+      typeof handle.getAttribute === 'function'
+        ? Promise.resolve(handle.getAttribute('aria-disabled')).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const isDisabled = Boolean(handle.disabled) || disabledAttr !== null;
+    const isAriaDisabled = ariaDisabled === 'true';
+    return !isDisabled && !isAriaDisabled;
+  } catch {
+    return false;
+  }
+}
+
+async function findActiveStopHandle(page, selector, retries = 3) {
+  if (!page) return null;
+  let handles = [];
+  try {
+    handles = await safeQueryAll(page, selector, retries);
+  } catch (err) {
+    if (!isContextDestroyed(err)) throw err;
+  }
+  if (Array.isArray(handles) && handles.length > 0) {
+    for (const h of handles) {
+      if (await isElementHandleActive(h)) return h;
+    }
+  }
+  const single = await safeQuery(page, selector, retries);
+  if (single && (await isElementHandleActive(single))) {
+    return single;
+  }
+  return null;
+}
+
+function withTimeout(promise, ms, fallbackValue = null) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallbackValue), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+// PLUG-381 (r42): a CDP/eval call must never outlive its caller's budget —
+// a hung evaluate otherwise waits past the session cap forever (audit: a
+// stuck Stop query at the turn loop, a stuck scan in collectGeneratedFiles).
+// `call` is a thunk: it is not invoked at all when the budget is already
+// gone, so no evaluate starts after the cap. Resolves GEN_BUDGET_EXHAUSTED
+// on exhaustion; callers unwind to the shared cap path
+// (collectStallEvidence('cap') → WEB_GEMINI_STREAM_TIMEOUT).
+const GEN_BUDGET_EXHAUSTED = Symbol('GEN_BUDGET_EXHAUSTED');
+
+function withinBudget(call, remainingMs) {
+  if (typeof call !== 'function' || !Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return Promise.resolve(GEN_BUDGET_EXHAUSTED);
+  }
+  return withTimeout(Promise.resolve().then(call), remainingMs, GEN_BUDGET_EXHAUSTED);
+}
+
+async function stopGeneration(page, timeoutMs = 2000, knownBtn = null) {
+  if (!page) return;
+  const deadline = Date.now() + timeoutMs;
+  try {
+    if (knownBtn && typeof knownBtn.click === 'function') {
+      try {
+        await knownBtn.click({ timeout: Math.max(200, deadline - Date.now()) });
+        return;
+      } catch {
+        // knownBtn was detached or failed — fall through and search for fresh stop button
+      }
+    }
+
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 50) break;
+      const stopBtn = await withTimeout(
+        findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
+        Math.max(100, remaining),
+        null
+      ).catch(() => null);
+      if (stopBtn) {
+        try {
+          await stopBtn.click({ timeout: Math.max(100, deadline - Date.now()) });
+          return;
+        } catch {
+          // click failed (detached or error), retry within remaining deadline
+          continue;
+        }
+      }
+      break;
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining > 100) {
+      await withTimeout(
+        safeEval(
+          page,
+          ({ stopBtnSelector }) => {
+            const list = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+            for (const el of list) {
+              if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                try {
+                  if (typeof el.click === 'function') {
+                    el.click();
+                    return;
+                  }
+                } catch {}
+              }
+            }
+          },
+          { stopBtnSelector: STOP_BUTTON_SELECTOR, fnSrc: findTurnTarget.toString() }
+        ),
+        remaining,
+        null
+      ).catch(() => {});
     }
   } catch {}
 }
@@ -1078,6 +1196,89 @@ function findTurnTarget(doc, idx, promptPrefix) {
     return null;
   }
   return target;
+}
+
+const STOP_BUTTON_SELECTOR = [
+  'button[aria-label*="Stop" i]',
+  'button[aria-label*="Остановить" i]',
+  'button[aria-label*="Прекратить" i]',
+  'button[data-test-id="stop-button"]',
+  'button[data-test-id*="stop" i]',
+  '.stop-button',
+].join(', ');
+
+const BUSY_INDICATOR_SELECTOR = [
+  '[aria-busy="true"]',
+  'mat-spinner',
+  'mat-progress-bar',
+  '[role="progressbar"]',
+  '.spinner',
+  '.loading-spinner',
+  '.mat-mdc-progress-spinner',
+  '.mat-mdc-progress-bar',
+  '[data-test-id*="spinner" i]',
+  '[data-test-id*="loader" i]',
+  '[data-test-id*="loading" i]',
+  '.shimmer',
+  '[class*="shimmer" i]',
+  'sparkle-animation',
+  '[class*="sparkle-anim" i]',
+  '.animated-sparkle',
+  '.loading-dots',
+  '[class*="loading-dot" i]',
+  'thinking-indicator',
+  '.thinking-indicator',
+  '[data-test-id*="thinking-indicator" i]',
+  '[class*="thinking-spinner" i]',
+  '[class*="thinking-process-spinner" i]',
+].join(', ');
+
+const ACTION_BUTTONS_SELECTOR = [
+  'response-feedback',
+  '.response-feedback',
+  '.actions-container',
+  '.luminous-actions-container',
+  'message-actions',
+  '[data-test-id="response-actions"]',
+  '[data-test-id="message-actions"]',
+  'button[aria-label*="Copy" i]',
+  'button[aria-label*="Копировать" i]',
+  'button[data-test-id="copy-button"]',
+  'button[data-test-id*="copy" i]',
+  'button[aria-label*="Good response" i]',
+  'button[aria-label*="Хороший ответ" i]',
+  'button[aria-label*="Thumbs up" i]',
+  'button[aria-label*="Нравится" i]',
+  'button[data-test-id*="thumb" i]',
+  'button[data-test-id*="like" i]',
+  'button[aria-label*="Bad response" i]',
+  'button[aria-label*="Плохой ответ" i]',
+  'button[aria-label*="Share" i]',
+  'button[aria-label*="Поделиться" i]',
+].join(', ');
+
+function candidateId(c) {
+  if (!c) return '';
+  if (c.kind === 'link' && c.href) return `link:${c.href}`;
+  if (c.cardId) {
+    const sub = c.nodeUid ? `:uid:${c.nodeUid}` : '';
+    return `${c.kind || 'click'}:card:${c.cardId}${sub}`;
+  }
+  if (c.nodeUid) return `${c.kind || 'click'}:uid:${c.nodeUid}`;
+  return `${c.kind || 'click'}:${(c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+}
+
+function candidateSignature(c) {
+  if (!c) return '';
+  const idPart = c.cardId
+    ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
+    : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+  return `${c.kind}:${idPart}:${c.nodeUid ? '' : (c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+}
+
+function candidatesSignature(cands) {
+  if (!Array.isArray(cands) || !cands.length) return '';
+  return cands.map(candidateSignature).sort().join('|');
 }
 
 function checkTurnStatus(doc, idx, promptPrefix) {
@@ -1122,11 +1323,18 @@ function checkTurnStatus(doc, idx, promptPrefix) {
     'button[data-test-id*="stop" i]',
     '.stop-button',
   ].join(', ');
-  const stopEl = doc.querySelector(stopBtnSelector);
-  const hasStopButton =
-    stopEl !== null &&
-    !stopEl.disabled &&
-    stopEl.getAttribute('aria-disabled') !== 'true';
+  let stopEls = doc.querySelectorAll ? doc.querySelectorAll(stopBtnSelector) : [];
+  if ((!stopEls || stopEls.length === 0) && doc.querySelector) {
+    const single = doc.querySelector(stopBtnSelector);
+    if (single) stopEls = [single];
+  }
+  let hasStopButton = false;
+  for (const el of stopEls) {
+    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+      hasStopButton = true;
+      break;
+    }
+  }
 
   const busySelector = [
     '[aria-busy="true"]',
@@ -1167,14 +1375,14 @@ function checkTurnStatus(doc, idx, promptPrefix) {
       if (!isInsideThoughts(el)) isBusyOrThinking = true;
     }
   }
-  if (!isBusyOrThinking && doc.querySelectorAll) {
+  if (target && !isBusyOrThinking && doc.querySelectorAll) {
     const globalBusyList = Array.from(doc.querySelectorAll(
       '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
     ));
     if (globalBusyList.some((el) => !isInsideThoughts(el))) {
       isBusyOrThinking = true;
     }
-  } else if (!isBusyOrThinking && doc.querySelector) {
+  } else if (target && !isBusyOrThinking && doc.querySelector) {
     const el = doc.querySelector(
       '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
     );
@@ -1959,6 +2167,7 @@ async function sendPrompt({
     }
 
     let lastText = '';
+    let lastSrc = null;
     let rawText = null;
     initialCount = 0;
     let fileResponse;
@@ -1966,6 +2175,7 @@ async function sendPrompt({
     let generatedFiles = [];
     let hasGeneratedFile = false;
     let skippedDownloads = [];
+    const downloadedCandidateIds = new Set();
 
     // PLUG-291: пользовательские файлы прикладываются веб-вложениями до
     // вставки текста/хода — в т.ч. на хуковом пути runTurn (тесты).
@@ -1990,6 +2200,7 @@ async function sendPrompt({
       onSubmitted?.();
       const turnRes = await driverHooks.runTurn(page);
       lastText = turnRes.text || '';
+      lastSrc = turnRes.textSource ?? null;
       rawText = turnRes.rawText ?? null;
       returnedConvId = turnRes.convId || convId;
       downloadedPath = turnRes.downloaded || null;
@@ -2161,10 +2372,11 @@ async function sendPrompt({
     const genDeadline = Date.now() + 120000;
     for (;;) {
       await throwIfCancelled();
-      await safeDismissOverlays(page, overlayOpts).catch((e) => {
+      await withinBudget(() => safeDismissOverlays(page, overlayOpts), genDeadline - Date.now()).catch((e) => {
         if (e.code === 'WEB_GEMINI_UNKNOWN_DIALOG' || e.code === 'WEB_GEMINI_DIALOG_UNCLOSED') throw e;
       });
-      const started = await safeEval(page,
+      const startedProbe = await withinBudget(
+        () => safeEval(page,
         ({ idx, promptPrefix, fnSrc }) => {
           const stopBtn = document.querySelector(
             'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[data-test-id="stop-button"]'
@@ -2178,7 +2390,10 @@ async function sendPrompt({
           return fn(document, idx, promptPrefix) !== null;
         },
         { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+        ),
+        Math.max(0, genDeadline - Date.now())
       );
+      const started = startedProbe === GEN_BUDGET_EXHAUSTED ? false : startedProbe;
       if (started) break;
       if (Date.now() >= genDeadline) {
         const evidence = await collectStallEvidence('no-start', { code: null });
@@ -2191,7 +2406,10 @@ async function sendPrompt({
     onSubmitted?.();
 
     lastText = '';
-    let lastSrc = null;
+    lastSrc = null;
+    let probeFailedAt = null;
+    let lastTargetFound = false;
+    let prevTargetHadFinishedContent = false;
     let stableStartTime = null;
     const STABLE_DURATION_MS = Number(process.env.WEB_GEMINI_STABLE_DURATION_MS || process.env.ARGON_STABLE_DURATION_MS) || 500;
     const STABLE_FALLBACK_MS = Number(process.env.WEB_GEMINI_STABLE_NO_ACTIONS_MS || process.env.ARGON_STABLE_NO_ACTIONS_MS) || 5000;
@@ -2210,6 +2428,21 @@ async function sendPrompt({
       const baseStall = Number.isFinite(envStall) && envStall > 0 ? envStall : 120_000;
       STALL_MS = String(thinking || '').toLowerCase() === 'high' ? Math.max(baseStall, 600_000) : baseStall;
     }
+    // PLUG-381: a model-response that vanished mid-turn (Gemini drops the
+    // node during web-search) leaves raw status text that is NOT an
+    // answer — but a missing node is not an early verdict either. While
+    // the response element is gone the driver takes no early exit at
+    // all: the remount is awaited inside the loop and the only refusals
+    // are the stall detector (STALL_MS → WEB_GEMINI_STALLED) and the
+    // SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
+    // page chrome proved unsafe — a stale hidden error banner anywhere
+    // in the document counted as a terminal state and killed healthy
+    // turns that were still thinking with the node unmounted. Mutation
+    // note: even a VISIBLE terminal banner of the current turn gets no
+    // early exit — document-wide chrome cannot be attributed to this
+    // turn reliably, and a false kill is worse than a slow cap. If a
+    // signal that is both visible and provably scoped to this turn ever
+    // exists, an early exit may be re-armed here.
     const thinkingKey = String(thinking || '').trim().toLowerCase();
     const isHighThinking = thinkingKey === 'high';
     streamStartTime = Date.now();
@@ -2234,16 +2467,35 @@ async function sendPrompt({
     // the answer counts as captured only from real content, never from raw
     // pending-response chrome ("Searching the web…", "Show thinking…").
     let lastHadFinishedContent = false;
+    let completedSuccessfully = false;
+    let lastSuccessfulStatus = null;
+    let lastConfirmedStopButton = null;
+    const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+    const attemptBudget = Math.max(8, maxDownloadCount * 2);
+    const attemptsState = { tries: 0 };
+
+    // PLUG-381 (r42): one budget helper for every CDP/eval call inside the
+    // generation window — each gets only the remaining session budget. On
+    // exhaustion the call resolves GEN_BUDGET_EXHAUSTED and the loop unwinds
+    // to the shared cap path instead of waiting on a stuck evaluate (the
+    // while-condition is only re-checked between iterations, so an unbounded
+    // call would otherwise wait past SESSION_CAP_MS forever).
+    const genRemainingMs = () => Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+    const genCall = (fn) => withinBudget(fn, genRemainingMs());
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
       await page.waitForTimeout(POLL_INTERVAL_MS);
       if (Date.now() - lastOverlayCheck >= 2000) {
         lastOverlayCheck = Date.now();
-        await safeDismissOverlays(page, overlayOpts);
+        const overlayRes = await genCall(() => safeDismissOverlays(page, overlayOpts));
+        if (overlayRes === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
       }
 
-      const status = await safeEval(page,
+      const statusProbe = await genCall(() => safeEval(page,
         ({ idx, promptPrefix, fnSrc, checkSrc }) => {
           if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
             // Safe driver evaluation: fnSrc is findTurnTarget.toString() from gemini-driver.js
@@ -2283,7 +2535,26 @@ async function sendPrompt({
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
         }
-      );
+      )).catch((err) => {
+        if (isContextDestroyed(err)) return null;
+        throw err;
+      });
+      if (statusProbe === GEN_BUDGET_EXHAUSTED) {
+        completedSuccessfully = false;
+        break;
+      }
+      const status = statusProbe;
+
+      if (status !== null) {
+        lastSuccessfulStatus = status;
+        probeFailedAt = null;
+        lastTargetFound = Boolean(status.targetFound);
+        if (status.targetFound && status.hasFinishedContent) {
+          prevTargetHadFinishedContent = true;
+        }
+      } else {
+        probeFailedAt = Date.now();
+      }
 
       if (status && status.statusText && status.statusText !== lastStatusText) {
         lastStatusText = status.statusText;
@@ -2294,7 +2565,7 @@ async function sendPrompt({
       }
 
       if (status && status.targetFound && !accordionExpanded) {
-        const expanded = await safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
+        const expanded = await genCall(() => safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
           if (!target) return false;
@@ -2310,7 +2581,11 @@ async function sendPrompt({
             return true;
           }
           return true;
-        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => false);
+        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() })).catch(() => false);
+        if (expanded === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
         if (expanded) {
           accordionExpanded = true;
         }
@@ -2331,32 +2606,61 @@ async function sendPrompt({
         lastThoughtText = status.thoughtText;
       }
 
-      const stopButton = await safeQuery(
-        page,
-        'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-      );
+      let stopQueryFailed = false;
+      let stopButton = null;
+      let stopButtonActive = false;
+      try {
+        stopButton = await genCall(() => findActiveStopHandle(page, STOP_BUTTON_SELECTOR));
+        if (stopButton === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
+        if (stopButton) {
+          stopButtonActive = true;
+        }
+      } catch (err) {
+        if (isContextDestroyed(err)) {
+          stopQueryFailed = true;
+        } else {
+          throw err;
+        }
+      }
 
-      const hasStopButton = Boolean(status?.hasStopButton || stopButton);
+      const stopProbeSucceeded = status !== null || !stopQueryFailed;
+      if (stopProbeSucceeded) {
+        lastConfirmedStopButton = Boolean(status?.hasStopButton || (stopButton && stopButtonActive));
+      }
+      const hasStopButton = Boolean(lastConfirmedStopButton);
       const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
 
-      // PLUG-411 / PLUG-413: stall-window predicate for thinking: "high". While the
+      // PLUG-411 / PLUG-413 / PLUG-381 (r35.2): stall-window predicate for thinking: "high". While the
       // stop button is visible the turn may not be stalled (author-driven); the
       // window starts at the first poll without a stop button and without an answer
       // and is not extended by spinner / isGenerating / domSig progress signals.
-      // PLUG-413: "answer" = hasFinishedContent (§4.2) or text captured from
-      // message-content. Raw pending-response text (src 'raw': "Searching the
-      // web…", "Show thinking…") is not an answer and does not reset the window.
-      // With the target found the answer is hasFinishedContent only (§2.3 п.3):
-      // stale captured text must not count once message-content has emptied.
+      // PLUG-413 / PLUG-381 (r35.3): while the target is found, answer is hasFinishedContent (§4.2).
+      // For a lost target, captured content is message-content text (lastSrc === 'mc') in the
+      // driver's buffer OR files already collected by collectGeneratedFiles (generatedFiles).
+      // Files are collected post-turn on a living DOM node (§4.5); the target may vanish on the
+      // final probe after collection or between rescans, and a saved file is then deliverable.
+      // An uncollected file card or image is NOT captured content: a lost target without
+      // captured content is an uncompleted turn subject to the STALL_MS window (§2.3 п.3)
+      // resulting in WEB_GEMINI_STALLED with 'response element lost'.
+      const hasCapturedMcText = () =>
+        Boolean(lastSrc === 'mc' && lastText && lastText.trim().length > 0);
+      const hasCollectedFiles = () =>
+        Boolean(generatedFiles && generatedFiles.length > 0);
+      const hasCapturedContent = () =>
+        Boolean(hasCapturedMcText() || hasCollectedFiles());
+
       const answered = () =>
         Boolean(
           status && status.targetFound
             ? status.hasFinishedContent
-            : lastHadFinishedContent || (lastSrc === 'mc' && lastText && lastText.length > 0)
+            : hasCapturedContent()
         );
       const highStalled = () => {
-        if (hasStopButton) {
+        if (!stopProbeSucceeded || hasStopButton) {
           highWindowStart = null;
           return false;
         }
@@ -2370,14 +2674,26 @@ async function sendPrompt({
 
       if (!status || !status.targetFound) {
         stableStartTime = null;
-        // Цель потеряна и захваченного текста нет — ждать до потолка сессии
-        // бессмысленно: fail fast, как при застрявшей генерации.
-        const lostWithoutContent = !isGenerating && !(lastText && lastText.length);
-        const stalled = isHighThinking ? highStalled() : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
+        if (prevTargetHadFinishedContent) {
+          lastProgressTime = Date.now();
+          if (highWindowStart === null) highWindowStart = Date.now();
+          prevTargetHadFinishedContent = false;
+        }
+        // Цель потеряна и захваченного контента нет — ждать до потолка
+        // сессии бессмысленно: fail fast, как при застрявшей генерации.
+        // Содержимым считается текст message-content (PLUG-381) или уже
+        // успешно собранные файлы (PLUG-381 r35.3, §2.3 п.2). Несобранные
+        // карточки контентом не считаются.
+        const lostWithoutContent = stopProbeSucceeded && !isGenerating && !hasCapturedContent();
+        // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
+        // нет контента); thinking: "high" использует окно PLUG-411/PLUG-413.
+        const stalled = isHighThinking
+          ? highStalled()
+          : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
         if (stalled) {
           const evidence = await collectStallEvidence('target-lost', { code: 'WEB_GEMINI_STALLED' });
           await stopGeneration(page);
-          const e = new Error(`generation stalled — no progress for ${Math.round(STALL_MS / 1000)}s`);
+          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
           e.code = 'WEB_GEMINI_STALLED';
           if (evidence) e.stallEvidence = evidence;
           throw e;
@@ -2388,13 +2704,15 @@ async function sendPrompt({
         // target loss during a DOM re-render) — keep polling, never truncate.
         // low/medium keep the previous behaviour (keep polling until the target
         // returns, a stall or the cap).
-        if (isHighThinking && !hasStopButton && answered()) {
-          break;
+        // Blocker 1: require successful probe confirming absence of Stop button / busy
+        if (isHighThinking && status !== null && !stopQueryFailed && !hasStopButton && !isBusyOrThinking && answered()) {
+          if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+            completedSuccessfully = true;
+            break;
+          }
         }
         continue;
       }
-
-      lastHadFinishedContent = Boolean(status.hasFinishedContent);
 
       let hadProgress = false;
       const currentText = status.currentText;
@@ -2465,9 +2783,715 @@ async function sendPrompt({
         } else {
           const stableMs = Date.now() - stableStartTime;
           if (isTurnComplete(effectiveStatus, { stableMs, stableDurationMs: STABLE_DURATION_MS, fallbackDurationMs: STABLE_FALLBACK_MS })) {
-            if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
-              console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${effectiveStatus.hasActionButtons}, stableMs=${stableMs}`);
+            // 1. Probe target existence to distinguish missing target, probe failure, and live node without text.
+            const preRemainingBudget1 = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (preRemainingBudget1 <= 0) {
+              completedSuccessfully = false;
+              break;
             }
+
+            let targetAlive = false;
+            let targetProbeErr = null;
+            let probeHasStop = false;
+            let probeIsBusy = false;
+            try {
+              const probeRes = await genCall(() =>
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
+                    const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+                    let hasStop = false;
+                    for (const el of stopEls) {
+                      if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                        hasStop = true;
+                        break;
+                      }
+                    }
+
+                    const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
+                    const isInsideThoughts = (el) => {
+                      if (!el) return false;
+                      if (el.closest) {
+                        try {
+                          if (el.closest('model-thoughts')) return true;
+                        } catch {}
+                      }
+                      for (let p = el; p; p = parentOf(p)) {
+                        if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
+                      }
+                      return false;
+                    };
+
+                    let isBusy = false;
+                    if (document.querySelectorAll) {
+                      const busyEls = Array.from(document.querySelectorAll(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      ));
+                      if (busyEls.some((el) => !isInsideThoughts(el))) isBusy = true;
+                    } else if (document.querySelector) {
+                      const el = document.querySelector(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      );
+                      if (el && !isInsideThoughts(el)) isBusy = true;
+                    }
+
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return { alive: false, hasStop, isBusy };
+                    const target = fn(document, idx, promptPrefix);
+                    if (target) {
+                      if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                        isBusy = true;
+                      }
+                      const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                      if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
+                    }
+                    const alive = Boolean(target && (target.tagName || '').toLowerCase() !== 'pending-response');
+                    return { alive, hasStop, isBusy };
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), stopBtnSelector: STOP_BUTTON_SELECTOR, busySelector: BUSY_INDICATOR_SELECTOR }
+                )
+              ).catch((err) => {
+                if (isContextDestroyed(err)) {
+                  targetProbeErr = err;
+                  probeFailedAt = Date.now();
+                  return null;
+                }
+                throw err;
+              });
+
+              if (probeRes === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
+
+              if (targetProbeErr !== null) {
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                continue;
+              }
+
+              if (probeRes === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+                completedSuccessfully = false;
+                break;
+              }
+
+              if (probeRes) {
+                if (typeof probeRes === 'object' && probeRes !== null) {
+                  targetAlive = Boolean(probeRes.alive);
+                  probeHasStop = Boolean(probeRes.hasStop);
+                  probeIsBusy = Boolean(probeRes.isBusy);
+                } else {
+                  targetAlive = Boolean(probeRes);
+                  probeHasStop = effectiveStatus.hasStopButton;
+                  probeIsBusy = effectiveStatus.isBusyOrThinking;
+                }
+                lastTargetFound = targetAlive;
+                if (probeHasStop) {
+                  lastConfirmedStopButton = true;
+                }
+              }
+            } catch (err) {
+              if (isContextDestroyed(err)) {
+                targetProbeErr = err;
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                continue;
+              } else {
+                throw err;
+              }
+            }
+
+            if (probeHasStop || probeIsBusy) {
+              stableStartTime = null;
+              continue;
+            }
+
+            if (!targetAlive) {
+              lastTargetFound = false;
+              prevTargetHadFinishedContent = false;
+              // §2.3 п. 2: Captured content before loss allows completion only if thinking: high and stop/busy absent
+              if (isHighThinking && (hasCapturedMcText() || hasCollectedFiles()) && !probeHasStop && !probeIsBusy) {
+                completedSuccessfully = true;
+                break;
+              }
+              // Target lost without captured content -> resume lost-target polling within STALL_MS window (§2.3 п.3)
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            lastTargetFound = true;
+            probeFailedAt = null;
+
+            const applyFinalMcText = (finalText) => {
+              if (finalText === null || finalText === undefined) return false;
+              if (finalText.trim().length === 0) return false;
+              const prevText = lastText;
+              const prevSrc = lastSrc;
+              if (lastSrc !== 'mc' || !finalText.startsWith(lastText)) {
+                lastText = '';
+              }
+              lastSrc = 'mc';
+              if (finalText.length > lastText.length) {
+                const chunk = finalText.slice(lastText.length);
+                if (onChunk && typeof onChunk === 'function') {
+                  onChunk(chunk);
+                }
+                lastText = finalText;
+              }
+              return lastSrc !== prevSrc || lastText !== prevText;
+            };
+
+            // 2. Target is live: capture latest message-content text
+            const preRemainingBudget2 = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (preRemainingBudget2 <= 0) {
+              completedSuccessfully = false;
+              break;
+            }
+            try {
+              const finalText = await genCall(() =>
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc }) => {
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return null;
+                    const target = fn(document, idx, promptPrefix);
+                    if (!target) return null;
+                    const mc = target.querySelector('message-content');
+                    return mc ? mc.innerText : null;
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                )
+              ).catch((err) => {
+                if (isContextDestroyed(err)) return null;
+                throw err;
+              });
+
+              if (finalText === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
+
+              if (finalText === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+                completedSuccessfully = false;
+                break;
+              }
+
+              if (applyFinalMcText(finalText)) {
+                hadProgress = true;
+                lastProgressTime = Date.now();
+                stableStartTime = null;
+                continue;
+              }
+            } catch {}
+
+            // Check budget before collecting files (Blocker 5)
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            // 3. Collect files if requested
+            let collFiles = [];
+            let collSkipped = [];
+            let collHasFile = false;
+            let scannedCandsSig = '';
+            if (downloadsDir || requireFullDelivery) {
+              const coll = await collectGeneratedFiles(page, {
+                dir: downloadsDir,
+                sessionId: sessionId || returnedConvId || 'dl',
+                turnIndex: initialCount,
+                promptPrefix,
+                throwIfCancelled,
+                detectOnly: requireFullDelivery,
+                alreadyDownloadedCount: generatedFiles.length,
+                downloadedCandidateIds,
+                attemptBudget,
+                attemptsState,
+                deadline: streamStartTime + SESSION_CAP_MS,
+              }).catch((err) => {
+                console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
+                return { files: [], skipped: [], candidates: [] };
+              });
+              collFiles = coll.files || [];
+              collSkipped = coll.skipped || [];
+              collHasFile = Boolean(coll.hasGeneratedFile);
+              if (Array.isArray(coll.candidates)) {
+                scannedCandsSig = candidatesSignature(coll.candidates);
+              } else if (collHasFile) {
+                scannedCandsSig = `hasFile:${collFiles.length}`;
+              }
+
+              // Accumulate successful downloads at turn level (§4.5 & blocker 3)
+              const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+              for (const f of collFiles) {
+                if (generatedFiles.length >= maxDownloadCount) break;
+                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || (ex.candidateId && f.candidateId && ex.candidateId === f.candidateId));
+                if (!already) {
+                  generatedFiles.push(f);
+                }
+              }
+              for (const s of collSkipped) {
+                const already = skippedDownloads.some((ex) => ex.name === s.name && ex.reason === s.reason);
+                if (!already) {
+                  skippedDownloads.push(s);
+                }
+              }
+            }
+
+            // Check budget immediately after collecting files (Blocker 1)
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            // 4. Final check for latest message-content text before confirming completion
+            try {
+              const remainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+              if (remainingBudget <= 0) {
+                completedSuccessfully = false;
+                break;
+              }
+              const finalText = await genCall(() =>
+                safeEval(page,
+                  ({ idx, promptPrefix, fnSrc }) => {
+                    const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                    if (!fn) return null;
+                    const target = fn(document, idx, promptPrefix);
+                    if (!target) return null;
+                    const mc = target.querySelector('message-content');
+                    return mc ? mc.innerText : null;
+                  },
+                  { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+                )
+              ).catch((err) => {
+                if (isContextDestroyed(err)) return null;
+                throw err;
+              });
+              if (finalText === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
+              if (applyFinalMcText(finalText)) {
+                hadProgress = true;
+                lastProgressTime = Date.now();
+                stableStartTime = null;
+                continue;
+              }
+            } catch {}
+
+            // 5. Verify post-scan / final target survival inside the loop
+            const runPostCheckProbe = async () => {
+              return safeEval(page,
+                ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector, actionSelector, detectOnly, fileScanSrc }) => {
+                  const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
+                  let hasStop = false;
+                  for (const el of stopEls) {
+                    if (!el.disabled && (!el.getAttribute || (el.getAttribute('disabled') === null && el.getAttribute('aria-disabled') !== 'true'))) {
+                      hasStop = true;
+                      break;
+                    }
+                  }
+
+                  const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
+                  const isInsideThoughts = (el) => {
+                    if (!el) return false;
+                    if (el.closest) {
+                      try {
+                        if (el.closest('model-thoughts')) return true;
+                      } catch {}
+                    }
+                    for (let p = el; p; p = parentOf(p)) {
+                      if ((p.tagName || '').toLowerCase() === 'model-thoughts') return true;
+                    }
+                    return false;
+                  };
+
+                  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+                  if (!fn) {
+                    return {
+                      alive: false,
+                      hasStop,
+                      isBusy: false,
+                      hasFinishedContent: false,
+                      hasActionButtons: false,
+                      hasFile: false,
+                      fileCands: [],
+                      candsSig: '',
+                      mcText: null,
+                    };
+                  }
+                  const target = fn(document, idx, promptPrefix);
+                  let isBusy = false;
+                  if (target) {
+                    if (target.getAttribute && target.getAttribute('aria-busy') === 'true') {
+                      isBusy = true;
+                    }
+                    const innerBusyList = Array.from(target.querySelectorAll ? target.querySelectorAll(busySelector) : []);
+                    if (innerBusyList.some((el) => !isInsideThoughts(el))) {
+                      isBusy = true;
+                    }
+                    if (!isBusy && document.querySelectorAll) {
+                      const globalBusyList = Array.from(document.querySelectorAll(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      ));
+                      if (globalBusyList.some((el) => !isInsideThoughts(el))) {
+                        isBusy = true;
+                      }
+                    } else if (!isBusy && document.querySelector) {
+                      const el = document.querySelector(
+                        '.conversation-container [aria-busy="true"], main [aria-busy="true"], .input-area [aria-busy="true"]'
+                      );
+                      if (el && !isInsideThoughts(el)) isBusy = true;
+                    }
+                  }
+                  if (!target || (target.tagName || '').toLowerCase() === 'pending-response') {
+                    return {
+                      alive: false,
+                      hasStop,
+                      isBusy,
+                      hasFinishedContent: false,
+                      hasActionButtons: false,
+                      hasFile: false,
+                      fileCands: [],
+                      candsSig: '',
+                      mcText: null,
+                    };
+                  }
+
+                  const hasActionButtons = Boolean(target.querySelector && target.querySelector(actionSelector) !== null);
+
+                  const mc = target.querySelector ? target.querySelector("message-content") : null;
+                  const mcText = mc ? (mc.innerText || '') : null;
+                  const hasText = mc ? ((mcText || '').trim().length > 0) : false;
+                  const hasImg = target.querySelector ? (target.querySelector(
+                    'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
+                  ) !== null) : false;
+
+                  if (!window.__webGeminiFindGeneratedFileCandidates && !window.__argonFindGeneratedFileCandidates && fileScanSrc) {
+                    window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
+                  }
+                  const scanFn = window.__webGeminiFindGeneratedFileCandidates || window.__argonFindGeneratedFileCandidates;
+                  let fileCands = [];
+                  if (scanFn && target) {
+                    fileCands = scanFn(target, { detectOnly, tagAttr: false });
+                  }
+                  const hasFile = Array.isArray(fileCands) && fileCands.length > 0;
+                  const candSig = (c) => {
+                    if (!c) return '';
+                    const idPart = c.cardId
+                      ? `card:${c.cardId}${c.nodeUid ? `:uid:${c.nodeUid}` : ''}`
+                      : (c.nodeUid ? `uid:${c.nodeUid}` : '');
+                    return `${c.kind}:${idPart}:${c.nodeUid ? '' : (c.name || '').trim()}:${c.href || ''}:${Boolean(c.canClick)}`;
+                  };
+                  const candsSig = Array.isArray(fileCands) ? fileCands.map(candSig).sort().join('|') : '';
+
+                  const hasFinishedContent = hasText || hasImg || hasFile;
+
+                  return {
+                    alive: true,
+                    hasStop,
+                    isBusy,
+                    hasFinishedContent,
+                    hasActionButtons,
+                    hasFile,
+                    fileCands,
+                    candsSig,
+                    mcText,
+                  };
+                },
+                {
+                  idx: initialCount,
+                  promptPrefix,
+                  fnSrc: findTurnTarget.toString(),
+                  stopBtnSelector: STOP_BUTTON_SELECTOR,
+                  busySelector: BUSY_INDICATOR_SELECTOR,
+                  actionSelector: ACTION_BUTTONS_SELECTOR,
+                  detectOnly: Boolean(requireFullDelivery),
+                  fileScanSrc: findGeneratedFileCandidates.toString(),
+                }
+              );
+            };
+
+            const postRemainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+            if (postRemainingBudget <= 0) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            let postCheck = null;
+            let postProbeErr = null;
+            try {
+              postCheck = await genCall(() => runPostCheckProbe()).catch((err) => {
+                postProbeErr = err;
+                return null;
+              });
+            } catch (err) {
+              postProbeErr = err;
+            }
+            if (postCheck === GEN_BUDGET_EXHAUSTED) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            if (postCheck === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            if (postProbeErr !== null) {
+              probeFailedAt = Date.now();
+              stableStartTime = null;
+              continue;
+            }
+
+            let isObj = typeof postCheck === 'object' && postCheck !== null;
+            let postHasStop = isObj ? Boolean(postCheck.hasStop) : effectiveStatus.hasStopButton;
+            let postIsBusy = isObj ? Boolean(postCheck.isBusy) : effectiveStatus.isBusyOrThinking;
+            let postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
+            let targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
+            let hasCapturedText = hasCapturedMcText();
+            let hasCollectedFilesNow = hasCollectedFiles();
+
+            if (isObj || postCheck) {
+              lastTargetFound = postTargetAlive;
+            }
+
+            if (postHasStop) {
+              lastConfirmedStopButton = true;
+            }
+
+            if (postHasStop || postIsBusy) {
+              stableStartTime = null;
+              continue;
+            }
+
+            if (!postTargetAlive) {
+              lastTargetFound = false;
+              hasGeneratedFile = false;
+              collHasFile = false;
+              prevTargetHadFinishedContent = false;
+
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
+              }
+
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            if (!targetHasContent) {
+              hasGeneratedFile = false;
+              collHasFile = false;
+              prevTargetHadFinishedContent = false;
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            // Target is confirmed live
+            if (isObj && postCheck.mcText !== null && postCheck.mcText !== undefined && postCheck.mcText.trim().length > 0) {
+              if (applyFinalMcText(postCheck.mcText)) {
+                hadProgress = true;
+                lastProgressTime = Date.now();
+                stableStartTime = null;
+                continue;
+              }
+            }
+
+            // Check if actual file candidates changed since previous scan (blocker 2, 3)
+            let postCandsSig = isObj ? postCheck.candsSig : scannedCandsSig;
+            let rescanIters = 0;
+            while ((downloadsDir || requireFullDelivery) && isObj && postCheck.alive && !postHasStop && !postIsBusy && postCandsSig !== scannedCandsSig) {
+              if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
+              if (++rescanIters > 5) break;
+
+              const rescan = await collectGeneratedFiles(page, {
+                dir: downloadsDir,
+                sessionId: sessionId || returnedConvId || 'dl',
+                turnIndex: initialCount,
+                promptPrefix,
+                throwIfCancelled,
+                detectOnly: requireFullDelivery,
+                alreadyDownloadedCount: generatedFiles.length,
+                downloadedCandidateIds,
+                attemptBudget,
+                attemptsState,
+                deadline: streamStartTime + SESSION_CAP_MS,
+              }).catch((err) => {
+                console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
+                return { files: [], skipped: [], candidates: [], hasGeneratedFile: false };
+              });
+              collFiles = rescan.files || [];
+              collSkipped = rescan.skipped || [];
+              collHasFile = Boolean(rescan.hasGeneratedFile || postCheck.hasFile);
+              scannedCandsSig = candidatesSignature(rescan.candidates || []);
+
+              const maxDownloadCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+              for (const f of collFiles) {
+                if (generatedFiles.length >= maxDownloadCount) break;
+                const already = generatedFiles.some((ex) => (ex.path && f.path && ex.path === f.path) || (ex.candidateId && f.candidateId && ex.candidateId === f.candidateId));
+                if (!already) {
+                  generatedFiles.push(f);
+                }
+              }
+              for (const s of collSkipped) {
+                const already = skippedDownloads.some((ex) => ex.name === s.name && ex.reason === s.reason);
+                if (!already) {
+                  skippedDownloads.push(s);
+                }
+              }
+
+              if (Date.now() - streamStartTime >= SESSION_CAP_MS) break;
+
+              const rescanRemainingBudget = Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+              if (rescanRemainingBudget <= 0) break;
+
+              // Re-probe page status after rescan/downloading using the same scanner
+              postCheck = await genCall(() => runPostCheckProbe()).catch((err) => {
+                postProbeErr = err;
+                return null;
+              });
+              if (postCheck === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
+              if (postProbeErr !== null || !postCheck) {
+                probeFailedAt = Date.now();
+                stableStartTime = null;
+                break;
+              }
+              isObj = typeof postCheck === 'object' && postCheck !== null;
+              if (isObj) {
+                postHasStop = Boolean(postCheck.hasStop);
+                postIsBusy = Boolean(postCheck.isBusy);
+                postTargetAlive = Boolean(postCheck.alive);
+                targetHasContent = Boolean(postCheck.hasFinishedContent);
+                lastTargetFound = postTargetAlive;
+                if (postHasStop) {
+                  lastConfirmedStopButton = true;
+                }
+                postCandsSig = postCheck.candsSig;
+                if (postHasStop || postIsBusy || !postTargetAlive || !targetHasContent) {
+                  break;
+                }
+                if (postCheck.mcText !== null && postCheck.mcText !== undefined && postCheck.mcText.trim().length > 0) {
+                  if (applyFinalMcText(postCheck.mcText)) {
+                    hadProgress = true;
+                    lastProgressTime = Date.now();
+                    stableStartTime = null;
+                    break;
+                  }
+                }
+              }
+            }
+
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+
+            if (postProbeErr !== null) {
+              probeFailedAt = Date.now();
+              stableStartTime = null;
+              continue;
+            }
+
+            if (postHasStop || postIsBusy) {
+              stableStartTime = null;
+              continue;
+            }
+
+            if ((downloadsDir || requireFullDelivery) && isObj && postCandsSig !== scannedCandsSig) {
+              if (attemptsState.tries < attemptBudget) {
+                stableStartTime = null;
+                continue;
+              }
+              // If attempt budget is exhausted, explicitly record undelivered candidates in skippedDownloads
+              if (Array.isArray(postCheck.fileCands)) {
+                for (const cand of postCheck.fileCands) {
+                  const cId = candidateId(cand);
+                  const alreadyDl = generatedFiles.some((f) => (f.candidateId && f.candidateId === cId) || (f.path && f.name === cand.name));
+                  const candName = cand.name || cand.href || 'file';
+                  const alreadySkip = skippedDownloads.some((s) => s.name === candName);
+                  if (!alreadyDl && !alreadySkip) {
+                    skippedDownloads.push({
+                      name: candName,
+                      reason: `attempt budget (${attemptBudget})`,
+                    });
+                  }
+                }
+              }
+            }
+
+            postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
+            targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
+            hasCapturedText = hasCapturedMcText();
+            hasCollectedFilesNow = hasCollectedFiles();
+
+            if (isObj || postCheck) {
+              lastTargetFound = postTargetAlive;
+            }
+
+            if (!postTargetAlive) {
+              lastTargetFound = false;
+              hasGeneratedFile = false;
+              collHasFile = false;
+              prevTargetHadFinishedContent = false;
+
+              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
+                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
+                  probeFailedAt = null;
+                  completedSuccessfully = true;
+                  break;
+                }
+              }
+
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            if (!targetHasContent) {
+              hasGeneratedFile = false;
+              collHasFile = false;
+              prevTargetHadFinishedContent = false;
+              stableStartTime = null;
+              lastProgressTime = Date.now();
+              if (highWindowStart === null) highWindowStart = Date.now();
+              continue;
+            }
+
+            // Verify stability with actual current action buttons (§4.2 & blocker 4)
+            const postHasActionButtons = isObj ? Boolean(postCheck.hasActionButtons) : effectiveStatus.hasActionButtons;
+            const requiredStableMs = postHasActionButtons ? STABLE_DURATION_MS : STABLE_FALLBACK_MS;
+            if (stableStartTime === null || Date.now() - stableStartTime < requiredStableMs) {
+              continue;
+            }
+
+            lastTargetFound = true;
+            probeFailedAt = null;
+            hasGeneratedFile = requireFullDelivery
+              ? Boolean((isObj && postCheck.hasFile) || collHasFile)
+              : Boolean(generatedFiles.length > 0 || (isObj && postCheck.hasFile) || collHasFile);
+
+            if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
+              console.log(`[web-gemini] stream complete: length=${lastText.length}, actions=${postHasActionButtons}, stableMs=${Date.now() - stableStartTime}`);
+            }
+            if (Date.now() - streamStartTime >= SESSION_CAP_MS) {
+              completedSuccessfully = false;
+              break;
+            }
+            completedSuccessfully = true;
             break;
           }
         }
@@ -2477,37 +3501,57 @@ async function sendPrompt({
     }
 
     // Hit the cap mid-generation → the answer is truncated, not complete.
-    if (Date.now() - streamStartTime >= SESSION_CAP_MS && (await safeQuery(page,
-      'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
-    ))) {
+    // PLUG-381: the session cap is a failure whether or not a stop button
+    // survives — it only decides if the tab still needs a stop click. A
+    // web-search phase with no response element must not fall through as
+    // an answer.
+    if (!completedSuccessfully || Date.now() - streamStartTime >= SESSION_CAP_MS) {
       const evidence = await collectStallEvidence('cap', { code: 'WEB_GEMINI_STREAM_TIMEOUT' });
-      await stopGeneration(page);
-      const e = new Error(`generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`);
+      let stillRunning = false;
+      let stopQueryFailed = false;
+      let stopActive = false;
+      let stopBtn = null;
+      const STOP_QUERY_TIMEOUT = Symbol('STOP_QUERY_TIMEOUT');
+      try {
+        stopBtn = await withTimeout(
+          findActiveStopHandle(page, STOP_BUTTON_SELECTOR, 0),
+          1500,
+          STOP_QUERY_TIMEOUT
+        ).catch((err) => {
+          stopQueryFailed = true;
+          return null;
+        });
+        if (stopBtn === STOP_QUERY_TIMEOUT) {
+          stopQueryFailed = true;
+        } else if (stopBtn) {
+          stopActive = true;
+        }
+      } catch {
+        stopQueryFailed = true;
+      }
+      if (stopQueryFailed && probeFailedAt === null) {
+        probeFailedAt = Date.now();
+      }
+      stillRunning = stopQueryFailed
+        ? Boolean(lastConfirmedStopButton || lastSuccessfulStatus?.hasStopButton)
+        : stopActive;
+      if (stillRunning) {
+        const knownBtn = stopActive && stopBtn !== STOP_QUERY_TIMEOUT ? stopBtn : null;
+        await withTimeout(stopGeneration(page, 2000, knownBtn), 2000, null).catch(() => {});
+      }
+      const probeNote = probeFailedAt !== null
+        ? ' (last status probe failed — page may be navigating or the context was destroyed)'
+        : '';
+      const reasonText = stillRunning
+        ? `generation still running after ${SESSION_CAP_MS / 1000}s cap — answer truncated`
+        : lastTargetFound
+        ? `generation did not complete within ${SESSION_CAP_MS / 1000}s cap`
+        : `generation did not complete within ${SESSION_CAP_MS / 1000}s cap — response element lost or never rendered`;
+      const e = new Error(reasonText + probeNote);
       e.code = 'WEB_GEMINI_STREAM_TIMEOUT';
       if (evidence) e.stallEvidence = evidence;
       throw e;
     }
-
-    // Final check for the latest message-content text
-    try {
-      const finalText = await safeEval(page,
-        ({ idx, promptPrefix, fnSrc }) => {
-          const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
-          if (!fn) return null;
-          const target = fn(document, idx, promptPrefix);
-          if (!target) return null;
-          const mc = target.querySelector('message-content');
-          return mc ? mc.innerText : null;
-        },
-        { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-      );
-      if (finalText && finalText.length > 0) {
-        if (finalText.length > lastText.length && onChunk && typeof onChunk === 'function') {
-          onChunk(finalText.slice(lastText.length));
-        }
-        lastText = finalText;
-      }
-    } catch {}
 
     returnedConvId = convId;
     if (isNewChat) {
@@ -2519,7 +3563,7 @@ async function sendPrompt({
           returnedConvId = match[1];
           break;
         }
-        const domId = await safeEval(page, () => {
+        const domId = await withinBudget(() => safeEval(page, () => {
           const a = document.querySelector(
             'gem-nav-list-item[data-test-id="conversation"] a[href*="/app/"], gem-nav-list-item a[href*="/app/"], a[href*="/app/"]'
           );
@@ -2527,32 +3571,14 @@ async function sendPrompt({
           const href = a.getAttribute('href') || '';
           const m = href.match(/\/app\/([a-f0-9]{8,})/i) || href.match(/\/app\/([a-zA-Z0-9_-]+)/);
           return m && m[1] && m[1] !== 'new' ? m[1] : null;
-        }).catch(() => null);
+        }).catch(() => null), deadline - Date.now());
+        if (domId === GEN_BUDGET_EXHAUSTED) break;
         if (domId) {
           returnedConvId = domId;
           break;
         }
         await page.waitForTimeout(200);
       }
-    }
-
-    if (downloadsDir || requireFullDelivery) {
-      // PLUG-291: файлы, сгенерированные в ответе, скачиваются post-turn —
-      // пока DOM текущего ответа ещё жив (до ephemeral-удаления и парковки).
-      const coll = await collectGeneratedFiles(page, {
-        dir: downloadsDir,
-        sessionId: sessionId || returnedConvId || 'dl',
-        turnIndex: initialCount,
-        promptPrefix,
-        throwIfCancelled,
-        detectOnly: requireFullDelivery,
-      }).catch((err) => {
-        console.warn('[gemini] collectGeneratedFiles error:', err && err.message);
-        return { files: [], skipped: [] };
-      });
-      generatedFiles = coll.files || [];
-      skippedDownloads = coll.skipped || [];
-      hasGeneratedFile = Boolean(coll.hasGeneratedFile);
     }
 
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
@@ -2580,7 +3606,7 @@ async function sendPrompt({
     let searchResult = resObj?.search || null;
     try {
       if (!capturedResponseId && page) {
-        const domRespId = await safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
+        const domRespId = await withTimeout(safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
           if (!target) return null;
@@ -2602,7 +3628,7 @@ async function sendPrompt({
             if (found) return found;
           }
           return null;
-        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => null);
+        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => null), 8000, null);
         if (typeof domRespId === 'string' && /^(?:r_)?[0-9a-f]{16}$/i.test(domRespId)) {
           capturedResponseId = domRespId;
         }
@@ -2619,7 +3645,7 @@ async function sendPrompt({
           } else if (lastHNvQHbBody && parseHNvQHb(lastHNvQHbBody, capturedResponseId).status !== 'unbound') {
             rawHNvQHb = lastHNvQHbBody;
           } else if (page && typeof page.evaluate === 'function') {
-            rawHNvQHb = await safeEval(page, async (cId) => {
+            rawHNvQHb = await withTimeout(safeEval(page, async (cId) => {
               try {
                 const wiz = window.WIZ_global_data || {};
                 const at = wiz.SNlM0e;
@@ -2657,7 +3683,7 @@ async function sendPrompt({
               } catch {
                 return null;
               }
-            }, returnedConvId).catch(() => null);
+            }, returnedConvId).catch(() => null), 10000, null);
           }
           if (rawHNvQHb) {
             const parsed = parseHNvQHb(rawHNvQHb, capturedResponseId);
@@ -2718,6 +3744,7 @@ async function sendPrompt({
     resObj = new String(lastText);
     resObj.text = lastText;
     if (typeof rawText === 'string') resObj.rawText = rawText;
+    resObj.textSource = lastSrc;
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.thinking = null;
     resObj.meta = {};
@@ -2744,17 +3771,16 @@ async function sendPrompt({
     try {
       if (page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
         const timeoutMs = Number(process.env.WEB_GEMINI_USAGE_TIMEOUT_MS || process.env.ARGON_USAGE_TIMEOUT_MS || 10_000);
-        await Promise.race([
+        await withTimeout(
           usageLimits.captureUsageLimits(page, {
             accountId: accountId || (backend && backend.id) || profile,
             backend,
             stateDir,
             tier: tier || (backend && backend.tier),
           }),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('captureUsageLimits timeout')), timeoutMs)
-          ),
-        ]);
+          timeoutMs,
+          null
+        );
       }
     } catch (err) {
       if (process.env.WEB_GEMINI_DEBUG || process.env.ARGON_DEBUG) {
@@ -3442,6 +4468,7 @@ function fileNameFromDisposition(disposition) {
  */
 function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'argon-dl' } = {}) {
   if (!target) return [];
+  const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const FILE_EXT_RE =
     /\.(pdf|pptx?|xlsx?|docx?|csv|tsv|md|txt|zip|json|png|jpe?g|gif|svg|webp|mp3|wav|mp4|html?|ics|epub)(?:$|[?#])/i;
   const okHost = (u) => {
@@ -3469,46 +4496,89 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     const href = a.href || a.getAttribute('href') || '';
     if (!href || seen.has(href)) continue;
     if (!okHost(href)) continue;
-    const hasDl = a.hasAttribute('download');
+    const hasDl = a.hasAttribute ? a.hasAttribute('download') : Boolean(a.getAttribute && a.getAttribute('download') !== null);
     if (detectOnly) {
-      const isFileCard = Boolean(a.closest?.('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
+      const isFileCard = Boolean(a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
       if (!hasDl && !isFileCard) continue;
     } else {
-      const label = ((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || '')).trim();
+      const label = (((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '')).trim();
       const dlText = /download|скачать|export|экспорт/i.test(label);
       if (!hasDl && !dlText && !FILE_EXT_RE.test(href)) continue;
     }
     seen.add(href);
     seenNodes.add(a);
-    const tag = `${tagAttr}-${seq++}`;
-    if (a.setAttribute) a.setAttribute('data-argon-dl', tag);
-    const label = ((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || '')).trim();
+    const tag = tagAttr ? `${tagAttr}-${seq++}` : '';
+    if (tag && a.setAttribute) a.setAttribute('data-argon-dl', tag);
+    const label = (((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '')).trim();
+    const card = (a.closest && a.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+    const cardId = card
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || null) : null)
+      : null;
+    let nodeUid = null;
+    if (a.getAttribute && typeof a.getAttribute === 'function') nodeUid = a.getAttribute('data-argon-uid');
+    if (!nodeUid) {
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || (typeof globalThis !== 'undefined' && globalThis) || {};
+      g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
+      nodeUid = `n${g.__argonNodeUidSeq}`;
+      if (a.setAttribute && typeof a.setAttribute === 'function') a.setAttribute('data-argon-uid', nodeUid);
+    }
+    const candName = (((a.getAttribute && a.getAttribute('download')) || label || '')).trim();
     out.push({
       kind: 'link',
       tag,
       href,
-      name: (a.getAttribute('download') || label || '').slice(0, 120),
+      name: candName.slice(0, 120),
       canClick: hasDl,
+      cardId: cardId || null,
+      nodeUid,
     });
   }
   for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
-    // Дедуп по DOM-узлу: кнопка внутри уже размеченного якоря — один файл.
-    // Префикс tagAttr — чужие разметки прошлых сканов не считаем своими.
+    // Дедуп по DOM-узлу: элемент внутри уже учтённого (ссылки или кнопки) —
+    // один файл. Ход по предкам, а не по разметке data-argon-dl: первичный
+    // сбор (tagAttr задан) и postCheck (tagAttr: false) обязаны давать
+    // одинаковый набор кандидатов на неизменном DOM (аудит PLUG-381 r42).
     if (seenNodes.has(b)) continue;
-    if (b.closest && b.closest(`[data-argon-dl^="${tagAttr}-"]`)) continue;
-    const hasDl = b.hasAttribute('download');
+    let nestedInCounted = false;
+    for (let p = parentOf(b); p; p = parentOf(p)) {
+      if (seenNodes.has(p)) {
+        nestedInCounted = true;
+        break;
+      }
+    }
+    if (nestedInCounted) continue;
+    const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
     if (detectOnly) {
-      const isFileCard = Boolean(b.closest?.('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
+      const isFileCard = Boolean(b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
       if (!hasDl && !isFileCard) continue;
     } else {
-      const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
+      const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
       if (!/download|скачать|export|экспорт/i.test(label)) continue;
     }
     seenNodes.add(b);
-    const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
-    const tag = `${tagAttr}-${seq++}`;
-    if (b.setAttribute) b.setAttribute('data-argon-dl', tag);
-    out.push({ kind: 'click', tag, name: label.slice(0, 120) });
+    const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
+    const tag = tagAttr ? `${tagAttr}-${seq++}` : '';
+    if (tag && b.setAttribute) b.setAttribute('data-argon-dl', tag);
+    const card = (b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]')) || null;
+    const cardId = card
+      ? (card.getAttribute ? (card.getAttribute('data-file-id') || card.getAttribute('data-attachment-id') || null) : null)
+      : null;
+    let nodeUid = null;
+    if (b.getAttribute && typeof b.getAttribute === 'function') nodeUid = b.getAttribute('data-argon-uid');
+    if (!nodeUid) {
+      const g = (typeof window !== 'undefined' && window) || (typeof document !== 'undefined' && document) || (typeof globalThis !== 'undefined' && globalThis) || {};
+      g.__argonNodeUidSeq = (g.__argonNodeUidSeq || 0) + 1;
+      nodeUid = `n${g.__argonNodeUidSeq}`;
+      if (b.setAttribute && typeof b.setAttribute === 'function') b.setAttribute('data-argon-uid', nodeUid);
+    }
+    out.push({
+      kind: 'click',
+      tag,
+      name: label.slice(0, 120),
+      canClick: hasDl,
+      cardId: cardId || null,
+      nodeUid,
+    });
   }
   return out;
 }
@@ -3667,15 +4737,35 @@ async function collectGeneratedFiles(page, opts = {}) {
   const dir = opts.dir;
   const files = [];
   const skipped = [];
-  if ((!dir && !opts.detectOnly) || !page) return { files, skipped };
-  const maxCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+  let cands = null;
+  const packResult = (extra = {}) => {
+    const res = { files, skipped, ...extra };
+    Object.defineProperty(res, 'candidates', {
+      value: cands || [],
+      enumerable: Boolean(opts.returnCandidates),
+      configurable: true,
+      writable: true,
+    });
+    return res;
+  };
+  if ((!dir && !opts.detectOnly) || !page) return packResult();
+  const totalMaxCount = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_COUNT', 'ARGON_MAX_DOWNLOAD_COUNT'], 5);
+  const maxCount = Math.max(0, totalMaxCount - (opts.alreadyDownloadedCount || 0));
+  const downloadedCandidateIds = opts.downloadedCandidateIds || new Set();
   const maxBytes = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_BYTES', 'ARGON_MAX_DOWNLOAD_BYTES'], 50 * 1024 * 1024);
   const nonce = `n${Date.now().toString(36)}`;
 
-  let cands = null;
+  // PLUG-381 (r42): every CDP/eval step of the collection is bounded by the
+  // remaining overall deadline — a hung evaluate in the scan or in a
+  // download step must not outlive the caller's generation budget. On
+  // exhaustion GEN_BUDGET_EXHAUSTED resolves and the step exits into the
+  // shared 'session cap exceeded' path.
+  const deadline = typeof opts.deadline === 'number' ? opts.deadline : (Date.now() + 900000);
+  const dlCall = (fn) => withinBudget(fn, Math.max(0, deadline - Date.now()));
+
   let scanMeta = {};
   try {
-    const scan = await safeEval(
+    const scan = await dlCall(() => safeEval(
       page,
       ({ idx, promptPrefix, fnSrc, candSrc, tagAttr, detectOnly }) => {
         if (!window.__argonFindTurnTarget && fnSrc) {
@@ -3723,11 +4813,12 @@ async function collectGeneratedFiles(page, opts = {}) {
         return { candidates, meta };
       },
       { idx: opts.turnIndex ?? 0, promptPrefix: opts.promptPrefix || '', fnSrc: findTurnTarget.toString(), candSrc: findGeneratedFileCandidates.toString(), tagAttr: nonce, detectOnly: Boolean(opts.detectOnly) }
-    );
+    ));
+    if (scan === GEN_BUDGET_EXHAUSTED) return packResult();
     cands = Array.isArray(scan) ? scan : (scan && scan.candidates) || null;
     scanMeta = (scan && !Array.isArray(scan) && scan.meta) || {};
   } catch {
-    return { files, skipped };
+    return packResult();
   }
 
   if (!Array.isArray(cands) || !cands.length) {
@@ -3741,14 +4832,14 @@ async function collectGeneratedFiles(page, opts = {}) {
         });
       }
     }
-    return { files, skipped };
+    return packResult();
   }
-  if (opts.detectOnly) return { files, skipped, hasGeneratedFile: true };
+  if (opts.detectOnly) return packResult({ hasGeneratedFile: true });
 
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
-    return { files, skipped };
+    return packResult();
   }
   const sessTag = sanitizeDownloadName(opts.sessionId || 'dl');
   const ts = Date.now();
@@ -3767,13 +4858,17 @@ async function collectGeneratedFiles(page, opts = {}) {
 
   // Потолок попыток: длинный хвост неудачных кандидатов по ~15–25с
   // таймаутов не должен растягивать ход на минуты (ревью PLUG-291).
-  const attemptBudget = Math.max(8, maxCount * 2);
-  let tries = 0;
+  const attemptBudget = typeof opts.attemptBudget === 'number' ? opts.attemptBudget : Math.max(8, maxCount * 2);
+  const attemptsState = opts.attemptsState || { tries: 0 };
 
   const CLICK_WAIT_MS = typeof opts.clickWaitMs === 'number' ? opts.clickWaitMs : 10000;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  const saveBufferToFile = (nameHint, mime, body) => {
+  const saveBufferToFile = (nameHint, mime, body, candId) => {
+    if (Date.now() >= deadline) {
+      skipNote(nameHint || 'file', 'session cap exceeded');
+      return;
+    }
     if (body.length > maxBytes) {
       skipNote(nameHint || 'file', `too large (${body.length} bytes > ${maxBytes})`);
       return;
@@ -3788,7 +4883,9 @@ async function collectGeneratedFiles(page, opts = {}) {
       name,
       mimeType: String(mime || '').split(';')[0].trim() || mimeFromName(name),
       sizeBytes: body.length,
+      candidateId: candId,
     });
+    if (candId) downloadedCandidateIds.add(candId);
   };
 
   const nameForFetched = (headers, url, fallback) =>
@@ -3882,8 +4979,13 @@ async function collectGeneratedFiles(page, opts = {}) {
   // request-контекст браузера. Хост проверяется и до запроса, и после —
   // req.get идёт по редиректам, финальный URL может уйти с белого списка
   // или на Drive-гейт (ревью PLUG-376).
-  const fetchUrlToFile = async (url, fallbackName) => {
+  const fetchUrlToFile = async (url, fallbackName, candId) => {
     const name = fallbackName || nameFromUrl(url) || 'file';
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      skipNote(name, 'session cap exceeded');
+      return;
+    }
     const cls0 = classifyDlUrl(url);
     if (cls0 === 'drive') {
       skipNote(name, 'requires Google Drive integration');
@@ -3900,7 +5002,11 @@ async function collectGeneratedFiles(page, opts = {}) {
       return;
     }
     try {
-      const resp = await req.get(url, { timeout: 15000 });
+      const resp = await req.get(url, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
+      if (Date.now() >= deadline) {
+        skipNote(name, 'session cap exceeded');
+        return;
+      }
       if (!resp.ok()) {
         skipNote(name, `http ${resp.status()}`);
         return;
@@ -3921,22 +5027,41 @@ async function collectGeneratedFiles(page, opts = {}) {
         skipNote(name, `too large (${cl} bytes > ${maxBytes})`);
         return;
       }
-      const body = await resp.body();
+      const bodyRemMs = deadline - Date.now();
+      if (bodyRemMs <= 0) {
+        skipNote(name, 'session cap exceeded');
+        return;
+      }
+      const body = await withTimeout(resp.body(), Math.max(1, bodyRemMs), null).catch(() => null);
+      if (!body || Date.now() >= deadline) {
+        skipNote(name, 'session cap exceeded');
+        return;
+      }
       const ct = String(headers['content-type'] || '').toLowerCase();
       const fetchedName = nameForFetched(headers, finalUrl, fallbackName);
       if (isBinaryMimeOrExt(ct, fetchedName) && (isJsonEnvelope(body) || isTelemetryOrRpcName(fetchedName))) {
         skipNote(fallbackName || fetchedName, 'telemetry/rpc');
         return;
       }
-      saveBufferToFile(fetchedName, headers['content-type'], body);
+      saveBufferToFile(fetchedName, headers['content-type'], body, candId);
     } catch (e) {
       skipNote(name, String((e && e.message) || e));
     }
   };
 
   const tryDownloadByClick = async (c, fallbackName) => {
-    const el = await safeQuery(page, `[data-argon-dl="${c.tag}"]`);
+    const remainingMs = deadline - Date.now();
     const candName = fallbackName || c.name || 'download';
+    if (remainingMs <= 0) {
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    const el = await dlCall(() => safeQuery(page, `[data-argon-dl="${c.tag}"]`));
+    const candId = candidateId(c);
+    if (el === GEN_BUDGET_EXHAUSTED) {
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
     if (!el) {
       skipNote(candName, 'element gone');
       return;
@@ -3957,7 +5082,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     // держим в записи — revokeObjectURL байты уже не отбирает (ревью
     // PLUG-376: паттерн create→click→revoke обгонял опрос по URL).
     try {
-      await page.evaluate(({ since }) => {
+      const hookRes = await dlCall(() => page.evaluate(({ since }) => {
         try {
           const rec = (window.__argonDlBlobs = []);
           rec.since = since;
@@ -3978,7 +5103,11 @@ async function collectGeneratedFiles(page, opts = {}) {
             };
           }
         } catch {}
-      }, { since: clickStart });
+      }, { since: clickStart }));
+      if (hookRes === GEN_BUDGET_EXHAUSTED) {
+        skipNote(candName, 'session cap exceeded');
+        return;
+      }
     } catch {}
 
     // Подписки ставятся до первой попытки клика — событие, пришедшее во
@@ -4038,31 +5167,6 @@ async function collectGeneratedFiles(page, opts = {}) {
       }
     }
 
-    // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
-    // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
-    // elementHandle.click (E2E PLUG-372).
-    try {
-      await (el.scrollIntoViewIfNeeded && el.scrollIntoViewIfNeeded({ timeout: 3000 }));
-    } catch {}
-    let clicked = false;
-    let clickErr = null;
-    accept = true;
-    for (const attempt of [
-      () => el.click({ timeout: 5000 }),
-      () => el.click({ force: true, timeout: 3000 }),
-      () =>
-        typeof el.dispatchEvent === 'function'
-          ? el.dispatchEvent('click')
-          : Promise.reject(new Error('no dispatchEvent')),
-    ]) {
-      try {
-        await attempt();
-        clicked = true;
-        break;
-      } catch (e) {
-        clickErr = e;
-      }
-    }
     const cleanupWaiters = () => {
       settled = true;
       if (dlListener && typeof page.off === 'function') {
@@ -4090,6 +5194,47 @@ async function collectGeneratedFiles(page, opts = {}) {
         } catch {}
       }
     };
+
+    // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
+    // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
+    // elementHandle.click (E2E PLUG-372).
+    if (Date.now() >= deadline) {
+      cleanupWaiters();
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    try {
+      const scrollBudget = Math.max(1, Math.min(3000, deadline - Date.now()));
+      await (el.scrollIntoViewIfNeeded && el.scrollIntoViewIfNeeded({ timeout: scrollBudget }));
+    } catch {}
+    if (Date.now() >= deadline) {
+      cleanupWaiters();
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
+    let clicked = false;
+    let clickErr = null;
+    accept = true;
+    for (const attempt of [
+      () => el.click({ timeout: Math.max(1, Math.min(5000, deadline - Date.now())) }),
+      () => el.click({ force: true, timeout: Math.max(1, Math.min(3000, deadline - Date.now())) }),
+      () =>
+        typeof el.dispatchEvent === 'function'
+          ? el.dispatchEvent('click')
+          : Promise.reject(new Error('no dispatchEvent')),
+    ]) {
+      if (Date.now() >= deadline) {
+        clickErr = new Error('session cap exceeded');
+        break;
+      }
+      try {
+        await attempt();
+        clicked = true;
+        break;
+      } catch (e) {
+        clickErr = e;
+      }
+    }
     if (!clicked) {
       cleanupWaiters();
       skipNote(candName, String((clickErr && clickErr.message) || clickErr || 'click failed'));
@@ -4098,13 +5243,13 @@ async function collectGeneratedFiles(page, opts = {}) {
 
     // Дедлайн гонки — после успешного клика: бюджет на скролл и ретраи
     // клика из него не вычитается (ревью PLUG-376).
-    const deadline = Date.now() + CLICK_WAIT_MS;
+    const clickDeadline = Math.min(deadline, Date.now() + CLICK_WAIT_MS);
 
     // Новая вкладка: window.open стартует с about:blank, waitForLoadState
     // резолвится до навигации — ждём реальный http(s) URL, параллельно
     // гоним download-ивент вкладки; пустой/чужой URL — не победа.
     const inspectNewPage = async (p) => {
-      const until = Math.min(deadline, Date.now() + 6000);
+      const until = Math.min(clickDeadline, Date.now() + 6000);
       const urlP = (async () => {
         while (!settled && Date.now() < until) {
           let u = '';
@@ -4148,7 +5293,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       });
       if (settled || !first) {
         try {
-          await (p.close && p.close());
+          await dlCall(() => (p.close ? p.close() : null));
         } catch {}
         return null;
       }
@@ -4158,7 +5303,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         return { kind: 'page', page: p, url: first };
       }
       try {
-        await (p.close && p.close());
+        await dlCall(() => (p.close ? p.close() : null));
       } catch {}
       return null;
     };
@@ -4169,7 +5314,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     if (dlListener) {
       waiters.push(
         (async () => {
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             if (dlEvents.length) return { kind: 'download', dl: dlEvents[0] };
             await sleep(60);
           }
@@ -4179,7 +5324,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     } else if (typeof page.waitForEvent === 'function') {
       waiters.push(
         page
-          .waitForEvent('download', { timeout: Math.max(1, deadline - Date.now()) })
+          .waitForEvent('download', { timeout: Math.max(1, clickDeadline - Date.now()) })
           .then((dl) => ({ kind: 'download', dl }))
           .catch(() => null)
       );
@@ -4190,7 +5335,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       waiters.push(
         (async () => {
           const seenPages = new Set();
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             while (pageEvents.length) {
               const p = pageEvents.shift();
               if (seenPages.has(p)) continue;
@@ -4208,7 +5353,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     if (respListener) {
       waiters.push(
         (async () => {
-          while (!settled && Date.now() < deadline) {
+          while (!settled && Date.now() < clickDeadline) {
             if (respEvents.length) return { kind: 'response', ...respEvents[0] };
             await sleep(60);
           }
@@ -4219,9 +5364,9 @@ async function collectGeneratedFiles(page, opts = {}) {
     // 4) fetch→blob: опрос blob-URL, записанных хуком после клика.
     waiters.push(
       (async () => {
-        while (!settled && Date.now() < deadline) {
+        while (!settled && Date.now() < clickDeadline) {
           try {
-            const list = await page.evaluate(
+            const list = await withinBudget(() => page.evaluate(
               ({ since }) =>
                 Array.isArray(window.__argonDlBlobs)
                   ? window.__argonDlBlobs
@@ -4229,7 +5374,8 @@ async function collectGeneratedFiles(page, opts = {}) {
                       .map((e) => ({ url: e.url, type: e.type, ts: e.ts }))
                   : [],
               { since: clickStart - 500 }
-            );
+            ), Math.min(clickDeadline, deadline) - Date.now());
+            if (list === GEN_BUDGET_EXHAUSTED) return null;
             const hit = (list || []).find((e) => typeof e.url === 'string' && e.url.startsWith('blob:'));
             if (hit) return { kind: 'blob', entry: hit };
           } catch {
@@ -4252,7 +5398,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         // из контейнера сообщения (механизм downloadGeneratedMedia).
         let canvasSaved = false;
         try {
-          const imgMedia = await safeEval(
+          const imgMedia = await dlCall(() => safeEval(
             page,
             ({ tag, idx, promptPrefix }) => {
               const btn = document.querySelector(`[data-argon-dl="${tag}"]`);
@@ -4285,14 +5431,18 @@ async function collectGeneratedFiles(page, opts = {}) {
               return null;
             },
             { tag: c.tag, idx: opts.turnIndex ?? 0, promptPrefix: opts.promptPrefix || '' }
-          );
+          ));
+          if (imgMedia === GEN_BUDGET_EXHAUSTED) {
+            skipNote(candName, 'session cap exceeded');
+            return;
+          }
 
           if (imgMedia && imgMedia.dataUrl && imgMedia.dataUrl.startsWith('data:image/')) {
             const base64 = imgMedia.dataUrl.split(',')[1];
             if (base64) {
               const body = Buffer.from(base64, 'base64');
               if (isValidResponseContent(body, 'image/png', candName)) {
-                saveBufferToFile(candName, 'image/png', body);
+                saveBufferToFile(candName, 'image/png', body, candId);
                 canvasSaved = true;
               }
             }
@@ -4302,14 +5452,14 @@ async function collectGeneratedFiles(page, opts = {}) {
               if (base64) {
                 const body = Buffer.from(base64, 'base64');
                 if (isValidResponseContent(body, 'image/png', candName)) {
-                  saveBufferToFile(candName, 'image/png', body);
+                  saveBufferToFile(candName, 'image/png', body, candId);
                   canvasSaved = true;
                 }
               }
             } else if (/^https?:/i.test(imgMedia.src)) {
               const host = downloadUrlHost(imgMedia.src);
               if (host && isAllowedDownloadHost(host)) {
-                await fetchUrlToFile(imgMedia.src, candName);
+                await fetchUrlToFile(imgMedia.src, candName, candId);
                 canvasSaved = true;
               }
             }
@@ -4342,7 +5492,24 @@ async function collectGeneratedFiles(page, opts = {}) {
             (dl.suggestedFilename && dl.suggestedFilename()) || candName || 'file'
           );
           const dest = destFor(name);
-          await dl.saveAs(`${dest}.part`);
+          const saveRemMs = deadline - Date.now();
+          if (saveRemMs <= 0) {
+            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
+          const CAP_TIMEOUT = Symbol('CAP_TIMEOUT');
+          const saveRes = await withTimeout(
+            dl.saveAs(`${dest}.part`),
+            Math.max(1, saveRemMs),
+            CAP_TIMEOUT
+          ).catch(() => null);
+          if (saveRes === CAP_TIMEOUT || Date.now() >= deadline) {
+            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
+            try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
           let st;
           try {
             st = fs.statSync(`${dest}.part`);
@@ -4357,8 +5524,14 @@ async function collectGeneratedFiles(page, opts = {}) {
             skipNote(name, `too large (${st.size} bytes > ${maxBytes})`);
             return;
           }
+          if (Date.now() >= deadline) {
+            try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            skipNote(name, 'session cap exceeded');
+            return;
+          }
           fs.renameSync(`${dest}.part`, dest);
-          files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size });
+          files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size, candidateId: candId });
+          if (candId) downloadedCandidateIds.add(candId);
         }
       } else if (winner.kind === 'page') {
         const p = winner.page;
@@ -4367,11 +5540,11 @@ async function collectGeneratedFiles(page, opts = {}) {
           if (classifyDlUrl(winner.url) === 'drive') {
             skipNote(candName, 'requires Google Drive integration');
           } else {
-            await fetchUrlToFile(winner.url, candName);
+            await fetchUrlToFile(winner.url, candName, candId);
           }
         } finally {
           try {
-            await (p.close && p.close());
+            await dlCall(() => (p.close ? p.close() : null));
           } catch {}
         }
       } else if (winner.kind === 'response') {
@@ -4384,8 +5557,15 @@ async function collectGeneratedFiles(page, opts = {}) {
           let headers = {};
           try {
             headers = (resp.headers && resp.headers()) || {};
-            body = await resp.body();
+            const respRemMs = deadline - Date.now();
+            if (respRemMs > 0) {
+              body = await withTimeout(resp.body(), Math.max(1, respRemMs), null).catch(() => null);
+            }
           } catch {}
+          if (!body || Date.now() >= deadline) {
+            skipNote(candName, 'session cap exceeded');
+            return;
+          }
           if (body && body.length) {
             const ct = String(headers['content-type'] || '').toLowerCase();
             const candNameOrFetched = nameForFetched(headers, winner.url, candName);
@@ -4395,11 +5575,12 @@ async function collectGeneratedFiles(page, opts = {}) {
               saveBufferToFile(
                 candNameOrFetched,
                 headers['content-type'],
-                body
+                body,
+                candId
               );
             }
           } else if (winner.url) {
-            await fetchUrlToFile(winner.url, candName);
+            await fetchUrlToFile(winner.url, candName, candId);
           } else {
             skipNote(candName, 'download did not materialize');
           }
@@ -4412,7 +5593,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         } else {
           // Байты читаем из сохранённого Blob — переживает revokeObjectURL;
           // запасной путь — fetch(blob: URL) по старой схеме (ревью PLUG-376).
-          const data = await page
+          const data = await dlCall(() => page
             .evaluate(async ({ url, lim }) => {
               try {
                 let buf = null;
@@ -4442,13 +5623,16 @@ async function collectGeneratedFiles(page, opts = {}) {
               } catch {
                 return null;
               }
-            }, { url: entry.url, lim: maxBytes })
-            .catch(() => null);
+            }, { url: entry.url, lim: maxBytes })).catch(() => null);
+          if (data === GEN_BUDGET_EXHAUSTED) {
+            skipNote(candName, 'session cap exceeded');
+            return;
+          }
           if (data && data.tooLarge != null) {
             skipNote(candName, `too large (${data.tooLarge} bytes > ${maxBytes})`);
           } else if (data && data.b64) {
             const body = Buffer.from(data.b64, 'base64');
-            saveBufferToFile(candName, data.mime || entry.type, body);
+            saveBufferToFile(candName, data.mime || entry.type, body, candId);
           } else {
             skipNote(candName, 'blob fetch failed');
           }
@@ -4460,29 +5644,37 @@ async function collectGeneratedFiles(page, opts = {}) {
       // Вкладка, отдавшая download-ивент, тоже закрывается.
       if (winner && winner.page && typeof winner.page.close === 'function') {
         try {
-          await winner.page.close();
+          await dlCall(() => winner.page.close());
         } catch {}
       }
     }
   };
 
   for (const c of cands) {
+    const candId = candidateId(c);
+    if (downloadedCandidateIds.has(candId)) {
+      continue;
+    }
     if (files.length >= maxCount) {
       skipNote(c.name || c.href || 'file', `count limit (${maxCount})`);
       continue;
+    }
+    if (Date.now() >= deadline) {
+      skipNote(c.name || c.href || 'file', 'session cap exceeded');
+      break;
     }
     if (opts.throwIfCancelled) {
       try {
         await opts.throwIfCancelled();
       } catch {
-        return { files, skipped };
+        return packResult({ hasGeneratedFile: files.length > 0 });
       }
     }
-    if (tries >= attemptBudget) {
+    if (attemptsState.tries >= attemptBudget) {
       skipNote(c.name || c.href || 'file', `attempt budget (${attemptBudget})`);
       continue;
     }
-    tries += 1;
+    attemptsState.tries += 1;
     if (c.kind === 'link') {
       const linkName = c.name || nameFromUrl(c.href) || 'file';
       const hrefCls = classifyDlUrl(c.href);
@@ -4494,10 +5686,19 @@ async function collectGeneratedFiles(page, opts = {}) {
         skipNote(linkName, `host not allowed (${dlHostNote(c.href)})`);
       } else {
         try {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) {
+            skipNote(linkName, 'session cap exceeded');
+            break;
+          }
           const ctx = page.context && page.context();
           const req = ctx && ctx.request;
           if (!req) throw new Error('no request context');
-          const resp = await req.get(c.href, { timeout: 15000 });
+          const resp = await req.get(c.href, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
+          if (Date.now() >= deadline) {
+            skipNote(linkName, 'session cap exceeded');
+            break;
+          }
           // req.get идёт по редиректам — финальный хост проверяем тоже.
           const finalUrl = (typeof resp.url === 'function' && resp.url()) || c.href;
           const fCls = classifyDlUrl(finalUrl);
@@ -4517,7 +5718,16 @@ async function collectGeneratedFiles(page, opts = {}) {
             if (cl > maxBytes) {
               skipNote(linkName, `too large (${cl} bytes > ${maxBytes})`);
             } else {
-              const body = await resp.body();
+              const linkRemMs = deadline - Date.now();
+              if (linkRemMs <= 0) {
+                skipNote(linkName, 'session cap exceeded');
+                break;
+              }
+              const body = await withTimeout(resp.body(), Math.max(1, linkRemMs), null).catch(() => null);
+              if (!body || Date.now() >= deadline) {
+                skipNote(linkName, 'session cap exceeded');
+                break;
+              }
               if (body.length > maxBytes) {
                 skipNote(linkName, `too large (${body.length} bytes > ${maxBytes})`);
               } else {
@@ -4529,14 +5739,25 @@ async function collectGeneratedFiles(page, opts = {}) {
                 );
                 const dest = destFor(name);
                 const tmp = `${dest}.part`;
+                if (Date.now() >= deadline) {
+                  skipNote(linkName, 'session cap exceeded');
+                  break;
+                }
                 fs.writeFileSync(tmp, body);
+                if (Date.now() >= deadline) {
+                  try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+                  skipNote(linkName, 'session cap exceeded');
+                  break;
+                }
                 fs.renameSync(tmp, dest);
                 files.push({
                   path: dest,
                   name,
                   mimeType: String(headers['content-type'] || '').split(';')[0].trim() || mimeFromName(name),
                   sizeBytes: body.length,
+                  candidateId: candId,
                 });
+                if (candId) downloadedCandidateIds.add(candId);
               }
             }
           }
@@ -4552,7 +5773,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       await tryDownloadByClick(c);
     }
   }
-  return { files, skipped };
+  return packResult({ hasGeneratedFile: files.length > 0 });
 }
 
 async function downloadGeneratedMedia(page, targetPath) {
@@ -4742,5 +5963,7 @@ module.exports = {
   isGoogleSearchUrl,
   usageLimits,
   profileManager,
+  candidateId,
+  candidatesSignature,
   _setDriverHooks
 };
