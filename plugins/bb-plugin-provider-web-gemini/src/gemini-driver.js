@@ -5207,6 +5207,21 @@ async function collectGeneratedFiles(page, opts = {}) {
       }
     };
 
+    const canceledDownloads = new Set();
+    const cancelBufferedDownloads = async (except = null) => {
+      const batch = [];
+      for (const dl of dlEvents.splice(0)) {
+        if (!dl || dl === except || canceledDownloads.has(dl)) continue;
+        canceledDownloads.add(dl);
+        batch.push(dl);
+      }
+      await Promise.all(batch.map(async (dl) => {
+        try {
+          if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel());
+        } catch {}
+      }));
+    };
+
     // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
     // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
     // elementHandle.click (E2E PLUG-372).
@@ -5253,6 +5268,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     }
     if (!clicked) {
       cleanupWaiters();
+      await cancelBufferedDownloads();
       skipNote(candName, String((clickErr && clickErr.message) || clickErr || 'click failed'));
       return;
     }
@@ -5405,6 +5421,7 @@ async function collectGeneratedFiles(page, opts = {}) {
 
     const winner = await firstNonNull(waiters);
     cleanupWaiters();
+    await cancelBufferedDownloads(winner && winner.kind === 'download' ? winner.dl : null);
 
     try {
       if (!winner) {
@@ -5525,8 +5542,13 @@ async function collectGeneratedFiles(page, opts = {}) {
             try { if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel()); } catch {}
             // Дожидаемся отменённого saveAs в пределах бюджета уборки:
             // запоздалое завершение не должно записать .part после unlink.
-            try { await withTimeout(savePromise.then(() => {}, () => {}), DL_CLEANUP_BUDGET_MS, null); } catch {}
-            try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            const cleanupPartFile = () => {
+              try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
+            };
+            const saveSettled = savePromise.then(() => {}, () => {});
+            saveSettled.then(cleanupPartFile);
+            try { await withTimeout(saveSettled, DL_CLEANUP_BUDGET_MS, null); } catch {}
+            cleanupPartFile();
             skipNote(name, 'session cap exceeded');
             return;
           }

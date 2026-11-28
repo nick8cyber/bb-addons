@@ -11431,20 +11431,18 @@ test("50. PLUG-381 audit3: dl.cancel on cap, unified file-ready filter, probeFai
   {
     let cancelled = false;
     let downloadListener = null;
+    let finishSaveAs = null;
     const dl = {
       url: () => "https://contribution.usercontent.google.com/file.pdf",
       suggestedFilename: () => "file.pdf",
-      // saveAs lands AFTER the cap: with Playwright semantics a cancelled
-      // download rejects instead of writing the file.
+      // Playwright may finish copying the already downloaded artifact after
+      // cancel(): the write lands only when the test settles saveAs below.
       saveAs: (dest) =>
-        new Promise((resolve, reject) => {
-          setTimeout(() => {
-            if (cancelled) reject(new Error("download canceled"));
-            else {
-              fs.writeFileSync(dest, "%PDF-1.4 late");
-              resolve();
-            }
-          }, 350);
+        new Promise((resolve) => {
+          finishSaveAs = () => {
+            fs.writeFileSync(dest, "%PDF-1.4 late");
+            resolve();
+          };
         }),
       cancel: async () => {
         cancelled = true;
@@ -11485,12 +11483,13 @@ test("50. PLUG-381 audit3: dl.cancel on cap, unified file-ready filter, probeFai
         (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
         `candidate must be skipped with 'session cap exceeded': ${JSON.stringify(res.skipped)}`
       );
-      // The saveAs lands at ~+350ms — give it room, then no .part may remain.
-      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(typeof finishSaveAs, "function", "saveAs must be started before the cap path");
+      finishSaveAs();
+      await new Promise((r) => setTimeout(r, 30));
       assert.deepEqual(
         fs.readdirSync(tmp),
         [],
-        "late saveAs after cancel must leave no .part in downloads dir"
+        "late saveAs settlement after the cleanup wait must leave no .part in downloads dir"
       );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -11731,5 +11730,61 @@ test("50. PLUG-381 audit3: dl.cancel on cap, unified file-ready filter, probeFai
       if (prevCap3 !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap3;
       else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
     }
+  }
+});
+
+test("51. PLUG-381 audit4: native download accepted during a cap-exhausted click is canceled", async () => {
+  let cancelled = false;
+  let saveAsCalled = false;
+  let downloadListener = null;
+  const dl = {
+    url: () => "https://contribution.usercontent.google.com/file.pdf",
+    suggestedFilename: () => "file.pdf",
+    saveAs: async () => {
+      saveAsCalled = true;
+    },
+    cancel: async () => {
+      cancelled = true;
+    },
+  };
+  const el = {
+    scrollIntoViewIfNeeded: async () => {},
+    click: async () => {
+      if (downloadListener) downloadListener(dl);
+      await new Promise((r) => setTimeout(r, 180));
+    },
+  };
+  const mockPage = {
+    $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+    on: (evt, fn) => {
+      if (evt === "download") downloadListener = fn;
+    },
+    off: () => {},
+    evaluate: async (fn, arg) => {
+      if (arg && arg.candSrc) {
+        return { candidates: [{ kind: "click", tag: "t-cap-click", name: "file.pdf" }], meta: {} };
+      }
+      return null;
+    },
+  };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-click-cap-"));
+  const started = Date.now();
+  try {
+    const res = await collectGeneratedFiles(mockPage, {
+      dir: tmp,
+      sessionId: "test-click-cap",
+      deadline: Date.now() + 80,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(cancelled, true, "buffered native download must be canceled when the click exhausts the cap");
+    assert.equal(saveAsCalled, false, "the late winner must never reach saveAs after the cap");
+    assert.ok(
+      (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
+      `candidate must be skipped with 'session cap exceeded': ${JSON.stringify(res.skipped)}`
+    );
+    assert.ok(elapsed < 2000, `cap cleanup must exit swiftly (took ${elapsed}ms)`);
+    assert.deepEqual(fs.readdirSync(tmp), [], "no artifact may be written for the canceled download");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
