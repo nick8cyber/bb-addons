@@ -66,6 +66,7 @@ const FN_NAMES = [
   "logicalQuotaPlanLabel",
   "completeLogicalQuota",
   "buildLogicalQuotas",
+  "logicalProviderTabTone",
   "machinesNeedingStatusRows",
   "logicalEntryState",
   "logicalEntryMarks",
@@ -262,6 +263,49 @@ describe("PLUG-437 logical quota identity and availability", () => {
     expect(quotas[0].entries.map((entry: any) => entry.machine.id)).toEqual(["server", "worker"]);
     expect(quotas[0].windows.map((w: Window_) => w.usedPercent)).toEqual([70]);
     expect(quotas[0].windowsDimmed).toBe(false);
+  });
+
+  it("computes provider tab tone from logical quota windows instead of raw machine rows", () => {
+    const key = "anthropic:account:tab-tone";
+    const row = (pct: number, observedAt: number) => keyed("claude-code", key, pct, observedAt);
+    const machines = [
+      machine("server", [row(70, 1000)], "connected", { server: true }),
+      machine("worker", [row(20, 2000)], "connected"),
+    ];
+    expect(H.logicalProviderTabTone(machines, "claude-code", false)).toBeNull();
+
+    const olderHigh = [
+      machine("server", [row(90, 1000)], "connected", { server: true }),
+      machine("worker", [row(20, 2000)], "connected"),
+    ];
+    expect(H.logicalProviderTabTone(olderHigh, "claude-code", false)).toBeNull();
+
+    const control = [
+      machine("server", [row(70, 1000)], "connected", { server: true }),
+      machine("worker", [row(85, 2000)], "connected"),
+    ];
+    expect(H.logicalProviderTabTone(control, "claude-code", false)).toBe("warning");
+  });
+
+  it("excludes stale and offline duplicate observations from provider tab tone", () => {
+    const key = "anthropic:account:tab-tone-stale";
+    const fresh = machine("worker", [keyed("claude-code", key, 20, 1000)], "connected");
+    const staleRow = {
+      ...keyed("claude-code", key, 95, 3000),
+      warning: "Данные устарели",
+    };
+    const staleMachines = [
+      machine("server", [staleRow], "connected", { server: true }),
+      fresh,
+    ];
+    expect(H.logicalProviderTabTone(staleMachines, "claude-code", false)).toBeNull();
+
+    const offlineMachines = [
+      machine("server", [keyed("claude-code", key, 95, 3000)], "disconnected", { server: true }),
+      fresh,
+    ];
+    expect(H.logicalProviderTabTone(offlineMachines, "claude-code", false)).toBeNull();
+    expect(H.logicalProviderTabTone([offlineMachines[0]], "claude-code", false)).toBeNull();
   });
 
   it("keeps different known keys separate even when labels match, and keys are scoped by provider", () => {
@@ -1154,6 +1198,8 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     const srcSortUsageWindows = extractFunctionSource(bundle, "sortUsageWindows");
     const srcMachineWorstPct = extractFunctionSource(bundle, "machineWorstPct");
     const srcAccountRotationWindows = extractFunctionSource(bundle, "accountRotationWindows");
+    const srcLogicalProviderTabTone = extractFunctionSource(bundle, "logicalProviderTabTone");
+    const srcNm = extractFunctionSource(bundle, "Nm");
     const srcLogicalModel = [
       "logicalMachines",
       "machineProviderAccounts",
@@ -1187,7 +1233,7 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
       const useHideClaude = () => [false, () => {}];
       const tt = (machines, id) => machines?.find(m => m.id === id);
       const w = (...args) => args.filter(Boolean).join(" ");
-      const Nm = (acc) => null;
+      const getHideClaude = () => false;
       const Nt = (props) => ({ type: "Nt", props });
       const Hm = (props) => ({ type: "Hm", props });
       const K = (props) => ({ type: "Icon", props });
@@ -1213,6 +1259,8 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
       ${srcProviderTabsFor}
       ${srcFailedSourceMachines}
       ${srcOfflineMachineText}
+      ${srcLogicalProviderTabTone}
+      ${srcNm}
       ${srcYm}
 
       const snapshot = {
@@ -1242,6 +1290,11 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     walk(node);
     return hits;
   };
+
+  const toneValues = (out: any) => findNodes(
+    out,
+    (n) => typeof n.props?.["data-provider-usage-tone"] === "string",
+  ).map((n) => n.props["data-provider-usage-tone"]);
 
   it("renders failed source rows when provider tabs are present (g !== null) with no double prefix and healthy sections intact", () => {
     const machines = [
@@ -1352,6 +1405,25 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
       "worker",
       "offline-snapshot",
     ]);
+  });
+
+  it("wires the all-machines tab indicator to logical quotas and keeps raw tone for one selected machine", () => {
+    const key = "anthropic:account:tab-tone-render";
+    const row = (pct: number, observedAt: number, suffix: string) => ({
+      ...okAccount("claude-code", [win("Weekly limit", pct)], "Max", `claude-tone-${suffix}`),
+      accountKey: key,
+      observedAt,
+    });
+    const machines = [
+      machine("server", [row(90, 1000, "server")], "connected", { server: true, displayName: "Server" }),
+      machine("worker", [row(20, 2000, "worker")], "connected", { displayName: "Worker" }),
+    ];
+
+    const allOut = renderPopover({ machines, selectedTab: "claude-code" });
+    expect(toneValues(allOut)).toEqual([]);
+
+    const singleOut = renderPopover({ machines, selectedTab: "claude-code", machineSelection: "server" });
+    expect(toneValues(singleOut)).toEqual(["warning"]);
   });
 
   it("places exactly one Claude billing toggle in the bottom root slot in all-machines mode, even without server cards", () => {
