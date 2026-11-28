@@ -14385,10 +14385,197 @@ function devinClassifyToolCall(event) {
   };
 }
 
+// -------------------------------------------------------------
+// SWE-2.1: подпись в каталоге и проверка «применено == запрошено» (§11.2–§11.3)
+// -------------------------------------------------------------
+
+// Технический ID семейства SWE-2.1, как его публикует Devin ACP. Суффикс
+// "medium" — часть ID, а не reasoning запуска (§11.1).
+var DEVIN_SWE_2_1_MODEL_ID = "swe-2-1-medium";
+var DEVIN_SWE_2_1_DISPLAY_NAME = "SWE-2.1";
+
+function devinPresentModel(model) {
+  if (!model || model.id !== DEVIN_SWE_2_1_MODEL_ID) {
+    return model;
+  }
+  return { ...model, displayName: DEVIN_SWE_2_1_DISPLAY_NAME };
+}
+
 var DEVIN_ACP_DIALECT = {
   id: "devin",
-  classifyToolCall: devinClassifyToolCall
+  classifyToolCall: devinClassifyToolCall,
+  presentModel: devinPresentModel
 };
+
+class DevinAcpConfigError extends Error {
+  constructor(message) {
+    super(`Devin ACP: ${message}. The request was not sent to the model.`);
+    this.name = "DevinAcpConfigError";
+  }
+}
+
+var devinAcpPassThroughSchema = {
+  safeParse(value) {
+    return { success: true, data: value };
+  }
+};
+
+function devinAcpConfigTimeoutMs() {
+  return typeof ACP_SESSION_CONFIG_TIMEOUT_MS === "number" ? ACP_SESSION_CONFIG_TIMEOUT_MS : 60000;
+}
+
+function findDevinAcpModelOption(configOptions) {
+  const options = Array.isArray(configOptions) ? configOptions : [];
+  return options.find((option) => option?.category === "model") ?? options.find((option) => option?.id === "model");
+}
+
+function findDevinAcpThoughtLevelOption(configOptions) {
+  const options = Array.isArray(configOptions) ? configOptions : [];
+  return options.find((option) => option?.category === "thought_level");
+}
+
+// Модель из состояния, которое вернул сам ACP. Локальное зеркало сюда не попадает:
+// devin-путь пишет в nativeConfig только ответы ACP.
+function devinAcpCurrentModel(state) {
+  const option = findDevinAcpModelOption(state?.configOptions);
+  if (option && typeof option.currentValue === "string") {
+    return option.currentValue;
+  }
+  const currentModelId = state?.models?.currentModelId;
+  return typeof currentModelId === "string" ? currentModelId : void 0;
+}
+
+function devinAcpStateFromResponse(response) {
+  if (!response || typeof response !== "object") {
+    return void 0;
+  }
+  const configOptions = Array.isArray(response.configOptions) && response.configOptions.length > 0 ? response.configOptions : void 0;
+  const models = response.models && typeof response.models === "object" && typeof response.models.currentModelId === "string" ? response.models : void 0;
+  if (configOptions === void 0 && models === void 0) {
+    return void 0;
+  }
+  return { configOptions, models };
+}
+
+function devinRecordAcpState(session, state) {
+  session.nativeConfig = {
+    configOptions: state.configOptions ?? session.nativeConfig?.configOptions,
+    models: state.models ?? session.nativeConfig?.models
+  };
+}
+
+function devinErrorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function devinApplyAcpModel(session, sessionId, modelId) {
+  const state = session.nativeConfig ?? {};
+  const current = devinAcpCurrentModel(state);
+  if (current === modelId) {
+    return;
+  }
+  const modelOption = findDevinAcpModelOption(state.configOptions);
+  const availableModels = Array.isArray(state.models?.availableModels) ? state.models.availableModels : [];
+  const sessionModelsIncludeSelection = availableModels.some((model) => model?.modelId === modelId);
+  if (modelOption && !(modelOption.options ?? []).some((option) => option?.value === modelId) && !sessionModelsIncludeSelection) {
+    throw new DevinAcpConfigError(`model "${modelId}" is not available in this ACP session (current "${current ?? "unknown"}")`);
+  }
+  if (!modelOption && !sessionModelsIncludeSelection) {
+    throw new DevinAcpConfigError(`model "${modelId}" cannot be selected: the ACP session reported no model option (current "${current ?? "unknown"}")`);
+  }
+  let response;
+  let useSetModel = !modelOption;
+  if (modelOption) {
+    try {
+      response = await session.connection.request({
+        method: "session/set_config_option",
+        params: { sessionId, configId: modelOption.id, value: modelId },
+        resultSchema: devinAcpPassThroughSchema,
+        timeoutMs: devinAcpConfigTimeoutMs()
+      });
+    } catch (error) {
+      if (!sessionModelsIncludeSelection) {
+        throw new DevinAcpConfigError(`setting model "${modelId}" was rejected: ${devinErrorText(error)}`);
+      }
+      useSetModel = true;
+    }
+  }
+  if (useSetModel) {
+    try {
+      response = await session.connection.request({
+        method: "session/set_model",
+        params: { sessionId, modelId },
+        resultSchema: devinAcpPassThroughSchema,
+        timeoutMs: devinAcpConfigTimeoutMs()
+      });
+    } catch (error) {
+      throw new DevinAcpConfigError(`setting model "${modelId}" was rejected: ${devinErrorText(error)}`);
+    }
+  }
+  const confirmed = devinAcpStateFromResponse(response);
+  if (confirmed === void 0) {
+    throw new DevinAcpConfigError(`model "${modelId}" was not confirmed: the ACP response carried no session state`);
+  }
+  devinRecordAcpState(session, confirmed);
+}
+
+async function devinApplyAcpReasoning(session, sessionId, reasoningLevel) {
+  const thoughtOption = findDevinAcpThoughtLevelOption(session.nativeConfig?.configOptions);
+  if (!thoughtOption) {
+    throw new DevinAcpConfigError(`reasoning "${reasoningLevel}" was not confirmed: the ACP session reported no reasoning (thought_level) option`);
+  }
+  const values = (thoughtOption.options ?? []).map((option) => option?.value).filter((value) => typeof value === "string");
+  if (!values.includes(reasoningLevel)) {
+    throw new DevinAcpConfigError(`reasoning "${reasoningLevel}" is not offered by the ACP session (offered: ${values.join(", ") || "none"})`);
+  }
+  if (thoughtOption.currentValue === reasoningLevel) {
+    return;
+  }
+  let response;
+  try {
+    response = await session.connection.request({
+      method: "session/set_config_option",
+      params: { sessionId, configId: thoughtOption.id, value: reasoningLevel },
+      resultSchema: devinAcpPassThroughSchema,
+      timeoutMs: devinAcpConfigTimeoutMs()
+    });
+  } catch (error) {
+    throw new DevinAcpConfigError(`setting reasoning "${reasoningLevel}" was rejected: ${devinErrorText(error)}`);
+  }
+  const confirmed = devinAcpStateFromResponse(response);
+  if (confirmed?.configOptions === void 0) {
+    throw new DevinAcpConfigError(`reasoning "${reasoningLevel}" was not confirmed: the ACP response carried no session options`);
+  }
+  devinRecordAcpState(session, confirmed);
+}
+
+// Заменяет selectAcpNativeModel SDK для диалекта devin. Устанавливает запрошенные
+// модель и reasoning и сверяет их с состоянием, которое вернул сам ACP, до
+// session/prompt. Не подставляет близкий уровень, не пишет локальное зеркало и
+// не проверяет, что запрошено именно max (это делают вызывающие стороны, §11.1).
+async function devinSelectAndVerifyNativeModel(args) {
+  const selection = args.modelSelection;
+  if (!selection || !("modelId" in selection)) {
+    return;
+  }
+  const { session, sessionId } = args;
+  const modelId = selection.modelId;
+  const reasoningLevel = selection.reasoningLevel;
+  await devinApplyAcpModel(session, sessionId, modelId);
+  if (reasoningLevel !== void 0) {
+    await devinApplyAcpReasoning(session, sessionId, reasoningLevel);
+  }
+  const appliedModel = devinAcpCurrentModel(session.nativeConfig);
+  if (appliedModel !== modelId) {
+    throw new DevinAcpConfigError(`requested model "${modelId}" but the ACP session reports "${appliedModel ?? "unknown"}"`);
+  }
+  if (reasoningLevel !== void 0) {
+    const appliedReasoning = findDevinAcpThoughtLevelOption(session.nativeConfig?.configOptions)?.currentValue;
+    if (appliedReasoning !== reasoningLevel) {
+      throw new DevinAcpConfigError(`requested reasoning "${reasoningLevel}" but the ACP session reports "${appliedReasoning ?? "unknown"}"`);
+    }
+  }
+}
 
 function getDevinStateDir() {
   return process.env.BB_DEVIN_STATE_DIR || devinPath.join(devinOs.homedir(), ".local", "state", "bb-devin");
@@ -23229,6 +23416,17 @@ async function resolveAgentLaunchArgs(params) {
   };
 }
 async function selectAcpNativeModel(args) {
+  if (args.session.dialect?.id === DEVIN_ACP_DIALECT.id) {
+    await devinSelectAndVerifyNativeModel(args);
+    if (args.modelSelection && "modelId" in args.modelSelection) {
+      await selectAcpNativeServiceTier({
+        session: args.session,
+        sessionId: args.sessionId,
+        modelSelection: args.modelSelection
+      });
+    }
+    return;
+  }
   const selection = args.modelSelection;
   if (!selection || !("modelId" in selection)) {
     return;

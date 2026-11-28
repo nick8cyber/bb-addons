@@ -1,5 +1,5 @@
 /**
- * Провайдер Devin (SWE-2) для bb — объявление. Исполнение — ACP-мост в host.ts.
+ * Провайдер Devin (SWE-2.1 для субагентов, PLUG-438) для bb — объявление. Исполнение — ACP-мост в host.ts.
  *
  * Чем отличается от custom agent во встроенном provider-acp: мост знает
  * диалект "devin" (src/devin-dialect.js) — субагенты Devin (`run_subagent`)
@@ -55,7 +55,7 @@ export default function plugin(bb: BbPluginApi) {
       acpLaunchSpec: {
         displayName: "Devin",
         command: resolveDevinBin(),
-        args: ["acp", "--model", "swe-2"],
+        args: ["acp", "--model", "swe-2-1-medium"],
         env: {},
         permissionCli: {
           full: ["--permission-mode", "dangerous"],

@@ -248,3 +248,22 @@ test("set_config_option error is fail-open: warning, no throw", async () => {
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /failed to set ACP session mode "bypass"/);
 });
+
+// PLUG-438 §11.3: подпись SWE-2.1 в model/list под прежним техническим ID.
+test("presentModel labels swe-2-1-medium as SWE-2.1 and keeps id, model and reasoning fields", () => {
+  const entry = {
+    id: "swe-2-1-medium",
+    model: "swe-2-1-medium",
+    displayName: "swe-2-1-medium",
+    defaultReasoningEffort: "medium",
+    supportedReasoningEfforts: [{ reasoningEffort: "max", description: "max" }],
+  };
+  const presented = DEVIN_ACP_DIALECT.presentModel(entry);
+  assert.equal(presented.displayName, "SWE-2.1");
+  assert.equal(presented.id, "swe-2-1-medium");
+  assert.equal(presented.model, "swe-2-1-medium");
+  assert.equal(presented.defaultReasoningEffort, "medium");
+  assert.deepEqual(presented.supportedReasoningEfforts, entry.supportedReasoningEfforts);
+  const other = { id: "swe-1.6", displayName: "SWE-1.6" };
+  assert.equal(DEVIN_ACP_DIALECT.presentModel(other), other);
+});
