@@ -7,6 +7,7 @@ import os from "node:os";
 import net from "node:net";
 import vm from "node:vm";
 import { spawn, spawnSync, execSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
 import { createRequire } from "node:module";
@@ -11786,5 +11787,212 @@ test("51. PLUG-381 audit4: native download accepted during a cap-exhausted click
     assert.deepEqual(fs.readdirSync(tmp), [], "no artifact may be written for the canceled download");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("52. PLUG-381 review round 2: parallel loser cancel and unified accepted-download cleanup", async () => {
+  const clickCandidate = (tag, name = "file.pdf") => ({ kind: "click", tag, name });
+  const wireScanPage = (page, tag) => {
+    page.$ = async (sel) => (/data-argon-dl/.test(sel) ? page.__el : null);
+    page.evaluate = async (_fn, arg) => {
+      if (arg && arg.candSrc) return { candidates: [clickCandidate(tag)], meta: {} };
+      return null;
+    };
+  };
+
+  {
+    const page = new EventEmitter();
+    const events = [];
+    const winner = {
+      url: () => "https://contribution.usercontent.google.com/winner.pdf",
+      suggestedFilename: () => "winner.pdf",
+      saveAs: async (dest) => {
+        events.push("winner-save");
+        fs.writeFileSync(dest, "%PDF-1.4 winner");
+      },
+      cancel: async () => {
+        events.push("winner-cancel");
+      },
+    };
+    const loser = {
+      url: () => "https://contribution.usercontent.google.com/loser.pdf",
+      suggestedFilename: () => "loser.pdf",
+      saveAs: async () => {
+        events.push("loser-save");
+      },
+      cancel: () => {
+        events.push("loser-cancel");
+        return new Promise(() => {});
+      },
+    };
+    page.__el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {
+        page.emit("download", winner);
+        page.emit("download", loser);
+      },
+    };
+    wireScanPage(page, "t-round2-winner");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-parallel-cancel-"));
+    try {
+      const res = await collectGeneratedFiles(page, {
+        dir: tmp,
+        sessionId: "test-parallel-cancel",
+        deadline: Date.now() + 220,
+      });
+      assert.equal(events.includes("winner-save"), true, "winner saveAs must start despite the hanging loser cancel");
+      assert.equal(events.includes("loser-cancel"), true, "loser download must be canceled");
+      assert.equal(events.includes("winner-cancel"), false, "successfully saved winner must not be canceled");
+      assert.equal(events.includes("loser-save"), false, "loser download must never reach saveAs");
+      assert.equal((res.files || []).length, 1, `winner file must be collected: ${JSON.stringify(res)}`);
+      assert.equal((res.skipped || []).length, 0, `no skip expected for the saved winner: ${JSON.stringify(res.skipped)}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const page = new EventEmitter();
+    let cancelled = false;
+    let saveAsCalled = false;
+    const blocked = {
+      url: () => "https://unapproved.invalid/blocked.pdf",
+      suggestedFilename: () => "blocked.pdf",
+      saveAs: async () => {
+        saveAsCalled = true;
+      },
+      cancel: async () => {
+        cancelled = true;
+      },
+    };
+    page.__el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {
+        page.emit("download", blocked);
+      },
+    };
+    wireScanPage(page, "t-round2-blocked");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-blocked-cancel-"));
+    try {
+      const res = await collectGeneratedFiles(page, {
+        dir: tmp,
+        sessionId: "test-blocked-cancel",
+        deadline: Date.now() + 200,
+      });
+      assert.equal(cancelled, true, "host-rejected winner must be canceled");
+      assert.equal(saveAsCalled, false, "host-rejected winner must never reach saveAs");
+      assert.ok(
+        (res.skipped || []).some((s) => /host not allowed/.test(s.reason)),
+        `host rejection must be reported: ${JSON.stringify(res.skipped)}`
+      );
+      assert.deepEqual(fs.readdirSync(tmp), [], "no artifact may be written for the rejected download");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const page = new EventEmitter();
+    const ctx = new EventEmitter();
+    page.context = () => ctx;
+    let popupCancelled = false;
+    let popupClosed = false;
+    const popupDownload = {
+      url: () => "https://contribution.usercontent.google.com/popup.pdf",
+      suggestedFilename: () => "popup.pdf",
+      saveAs: async () => {},
+      cancel: async () => {
+        popupCancelled = true;
+      },
+    };
+    const popup = {
+      url: () => "about:blank",
+      waitForLoadState: async () => {},
+      waitForEvent: async (evt) => {
+        if (evt !== "download") throw new Error("unexpected event");
+        await new Promise((r) => setTimeout(r, 30));
+        return popupDownload;
+      },
+      close: async () => {
+        popupClosed = true;
+      },
+    };
+    const response = {
+      url: () => "https://contribution.usercontent.google.com/response.pdf",
+      headers: () => ({ "content-type": "application/pdf" }),
+      status: () => 200,
+      body: () => new Promise(() => {}),
+    };
+    page.__el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {
+        ctx.emit("page", popup);
+        page.emit("response", response);
+      },
+    };
+    wireScanPage(page, "t-round2-popup");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-popup-cancel-"));
+    try {
+      const res = await collectGeneratedFiles(page, {
+        dir: tmp,
+        sessionId: "test-popup-cancel",
+        deadline: Date.now() + 180,
+      });
+      assert.equal(popupCancelled, true, "popup-accepted download must be canceled on cap exit");
+      assert.equal(popupClosed, true, "losing popup must still be closed");
+      assert.ok(
+        (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
+        `response-body cap must be reported: ${JSON.stringify(res.skipped)}`
+      );
+      assert.deepEqual(fs.readdirSync(tmp), [], "no artifact may be written after the response-body cap");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  {
+    let resolveDownload = null;
+    const downloadPromise = new Promise((resolve) => {
+      resolveDownload = resolve;
+    });
+    let cancelled = false;
+    let saveAsCalled = false;
+    const direct = {
+      url: () => "https://unapproved.invalid/direct.pdf",
+      suggestedFilename: () => "direct.pdf",
+      saveAs: async () => {
+        saveAsCalled = true;
+      },
+      cancel: async () => {
+        cancelled = true;
+      },
+    };
+    const page = {
+      __el: {
+        scrollIntoViewIfNeeded: async () => {},
+        click: async () => {
+          resolveDownload(direct);
+        },
+      },
+      waitForEvent: async () => downloadPromise,
+    };
+    wireScanPage(page, "t-round2-direct");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-direct-cancel-"));
+    try {
+      const res = await collectGeneratedFiles(page, {
+        dir: tmp,
+        sessionId: "test-direct-cancel",
+        deadline: Date.now() + 200,
+      });
+      assert.equal(cancelled, true, "download accepted through waitForEvent fallback must be canceled");
+      assert.equal(saveAsCalled, false, "host-rejected fallback download must never reach saveAs");
+      assert.ok(
+        (res.skipped || []).some((s) => /host not allowed/.test(s.reason)),
+        `fallback host rejection must be reported: ${JSON.stringify(res.skipped)}`
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   }
 });

@@ -5088,6 +5088,52 @@ async function collectGeneratedFiles(page, opts = {}) {
     const dlEvents = [];
     const pageEvents = [];
     const respEvents = [];
+    const acceptedDownloads = new Set();
+    const canceledDownloads = new Set();
+    const downloadCleanupTasks = new Set();
+    let successfulDownload = null;
+    let downloadCleanupArmed = false;
+    const trackDownloadCleanup = (task) => {
+      downloadCleanupTasks.add(task);
+      task.then(
+        () => downloadCleanupTasks.delete(task),
+        () => downloadCleanupTasks.delete(task)
+      );
+      return task;
+    };
+    const startDownloadCancel = (dl) => {
+      if (!dl || canceledDownloads.has(dl) || dl === successfulDownload) return null;
+      canceledDownloads.add(dl);
+      const task = (async () => {
+        try {
+          if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel());
+        } catch {}
+      })();
+      return trackDownloadCleanup(task);
+    };
+    const startCancelAcceptedDownloads = (except = null) => {
+      for (const dl of acceptedDownloads) {
+        if (dl !== except) startDownloadCancel(dl);
+      }
+    };
+    const registerDownload = (dl) => {
+      if (!dl) return dl;
+      acceptedDownloads.add(dl);
+      if (downloadCleanupArmed) startDownloadCancel(dl);
+      return dl;
+    };
+    const flushDownloadCleanup = async () => {
+      downloadCleanupArmed = true;
+      startCancelAcceptedDownloads(successfulDownload);
+      const cleanupDeadline = Date.now() + DL_CLEANUP_BUDGET_MS;
+      while (downloadCleanupTasks.size) {
+        const remainingMs = cleanupDeadline - Date.now();
+        if (remainingMs <= 0) break;
+        try {
+          await withTimeout(Promise.allSettled([...downloadCleanupTasks]), Math.max(1, remainingMs), null);
+        } catch {}
+      }
+    };
 
     // Канал fetch→blob: страница собирает blob и «кликает» по нему —
     // download-ивента нет. Хукаем createObjectURL до клика; сам Blob
@@ -5130,7 +5176,11 @@ async function collectGeneratedFiles(page, opts = {}) {
     let pageListener = null;
     if (typeof page.on === 'function') {
       dlListener = (dl) => {
-        if (accept && !settled) dlEvents.push(dl);
+        if (accept && !settled) {
+          const registered = registerDownload(dl);
+          dlEvents.push(registered);
+          if (dlEvents.length > 1) startDownloadCancel(registered);
+        }
       };
       respListener = (resp) => {
         if (!accept || settled) return;
@@ -5207,21 +5257,6 @@ async function collectGeneratedFiles(page, opts = {}) {
       }
     };
 
-    const canceledDownloads = new Set();
-    const cancelBufferedDownloads = async (except = null) => {
-      const batch = [];
-      for (const dl of dlEvents.splice(0)) {
-        if (!dl || dl === except || canceledDownloads.has(dl)) continue;
-        canceledDownloads.add(dl);
-        batch.push(dl);
-      }
-      await Promise.all(batch.map(async (dl) => {
-        try {
-          if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel());
-        } catch {}
-      }));
-    };
-
     // Надёжность клика: scrollIntoView → обычный → force → dispatchEvent —
     // кнопки экспорта под оверлеями/в нестабильном состоянии падают на
     // elementHandle.click (E2E PLUG-372).
@@ -5268,7 +5303,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     }
     if (!clicked) {
       cleanupWaiters();
-      await cancelBufferedDownloads();
+      await flushDownloadCleanup();
       skipNote(candName, String((clickErr && clickErr.message) || clickErr || 'click failed'));
       return;
     }
@@ -5303,7 +5338,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         typeof p.waitForEvent === 'function'
           ? p
               .waitForEvent('download', { timeout: Math.max(1, until - Date.now()) })
-              .then((dl) => ({ dl }))
+              .then((dl) => ({ dl: registerDownload(dl) }))
               .catch(() => null)
           : Promise.resolve(null);
       // Берём первый НЕ-пустой результат — ошибка одного канала не
@@ -5357,7 +5392,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       waiters.push(
         page
           .waitForEvent('download', { timeout: Math.max(1, clickDeadline - Date.now()) })
-          .then((dl) => ({ kind: 'download', dl }))
+          .then((dl) => ({ kind: 'download', dl: registerDownload(dl) }))
           .catch(() => null)
       );
     }
@@ -5421,7 +5456,7 @@ async function collectGeneratedFiles(page, opts = {}) {
 
     const winner = await firstNonNull(waiters);
     cleanupWaiters();
-    await cancelBufferedDownloads(winner && winner.kind === 'download' ? winner.dl : null);
+    startCancelAcceptedDownloads(winner && winner.kind === 'download' ? winner.dl : null);
 
     try {
       if (!winner) {
@@ -5527,7 +5562,6 @@ async function collectGeneratedFiles(page, opts = {}) {
           const dest = destFor(name);
           const saveRemMs = deadline - Date.now();
           if (saveRemMs <= 0) {
-            try { if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel()); } catch {}
             skipNote(name, 'session cap exceeded');
             return;
           }
@@ -5539,7 +5573,7 @@ async function collectGeneratedFiles(page, opts = {}) {
             CAP_TIMEOUT
           ).catch(() => null);
           if (saveRes === CAP_TIMEOUT || Date.now() >= deadline) {
-            try { if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel()); } catch {}
+            startDownloadCancel(dl);
             // Дожидаемся отменённого saveAs в пределах бюджета уборки:
             // запоздалое завершение не должно записать .part после unlink.
             const cleanupPartFile = () => {
@@ -5574,6 +5608,7 @@ async function collectGeneratedFiles(page, opts = {}) {
           fs.renameSync(`${dest}.part`, dest);
           files.push({ path: dest, name, mimeType: mimeFromName(name), sizeBytes: st.size, candidateId: candId });
           if (candId) downloadedCandidateIds.add(candId);
+          successfulDownload = dl;
         }
       } else if (winner.kind === 'page') {
         const p = winner.page;
@@ -5684,11 +5719,11 @@ async function collectGeneratedFiles(page, opts = {}) {
       skipNote(candName, String((e && e.message) || e));
     } finally {
       // Вкладка, отдавшая download-ивент, тоже закрывается.
+      const cleanupJobs = [flushDownloadCleanup()];
       if (winner && winner.page && typeof winner.page.close === 'function') {
-        try {
-          await dlCleanupCall(() => winner.page.close());
-        } catch {}
+        cleanupJobs.push(dlCleanupCall(() => winner.page.close()));
       }
+      await Promise.allSettled(cleanupJobs);
     }
   };
 
