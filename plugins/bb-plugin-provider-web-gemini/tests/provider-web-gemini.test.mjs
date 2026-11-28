@@ -10983,3 +10983,221 @@ test("46. PLUG-381 review blocker (round 34): candidateId stable across relabel,
     }
   }
 });
+
+test("47. PLUG-381 blocker: live empty shell in high thinking with captured prefix waits and returns full answer", async () => {
+  const realDateNow = Date.now;
+  const clock = { now: 1_000_000 };
+  Date.now = () => clock.now;
+
+  let step = 0;
+  const mockPage = {
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    waitForSelector: async (sel) => ({
+      click: async () => {},
+      innerText: async () => "Neon high",
+      getAttribute: async () => null,
+    }),
+    waitForTimeout: async (ms) => {
+      clock.now += ms;
+    },
+    keyboard: { press: async () => {}, insertText: async () => {} },
+    $: async () => null,
+    $$: async () => [],
+    evaluate: async (fn, arg) => {
+      if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+      if (arg && arg.sel) return true;
+      if (arg && arg.fnSrc && !arg.checkSrc && !arg.stopBtnSelector && !arg.candSrc) return true;
+      if (arg && arg.checkSrc && arg.fnSrc) {
+        step++;
+        if (step <= 2) {
+          return {
+            targetFound: true,
+            hasStopButton: false,
+            isBusyOrThinking: false,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasActiveThinkingOrTool: false,
+            statusText: "Thinking...",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 12,
+            currentText: { src: "mc", text: "Prefix text " },
+          };
+        }
+        return {
+          targetFound: true,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: true,
+          hasActionButtons: true,
+          hasActiveThinkingOrTool: false,
+          statusText: "Complete",
+          thoughtText: null,
+          childCount: 2,
+          targetTextLength: 35,
+          currentText: { src: "mc", text: "Prefix text and full answer here." },
+        };
+      }
+      if (arg && arg.stopBtnSelector) {
+        if (step <= 2) {
+          return {
+            alive: true,
+            hasStop: false,
+            isBusy: false,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasFile: false,
+            fileCands: [],
+            candsSig: "",
+            mcText: null,
+          };
+        }
+        return {
+          alive: true,
+          hasStop: false,
+          isBusy: false,
+          hasFinishedContent: true,
+          hasActionButtons: true,
+          hasFile: false,
+          fileCands: [],
+          candsSig: "",
+          mcText: "Prefix text and full answer here.",
+        };
+      }
+      if (arg && (arg.candidates || arg.rpcid)) return { text: "", domTier: "pro" };
+      return null;
+    },
+  };
+
+  const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "5000";
+  _setDriverHooks({
+    ensureChrome: async () => {},
+    connectOverCDP: async () => ({ close: async () => {} }),
+    getGeminiPage: async () => mockPage,
+    dismissOverlays: async () => {},
+  });
+
+  try {
+    const res = await sendPrompt({
+      prompt: "Live shell test",
+      isNewChat: false,
+      thinking: "high",
+    });
+    assert.equal(res.text, "Prefix text and full answer here.", "Driver must return full answer, not early prefix");
+  } finally {
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+    if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+    else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+  }
+});
+
+test("48. PLUG-381 blocker: postCheck alive:false with hasStop:true sets lastTargetFound=false so subsequent loss reports 'response element lost'", async () => {
+  const realDateNow = Date.now;
+  const clock = { now: 1_000_000 };
+  Date.now = () => clock.now;
+
+  let pollCount = 0;
+  const mockPage = {
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    waitForSelector: async (sel) => ({
+      click: async () => {},
+      innerText: async () => "Neon high",
+      getAttribute: async () => null,
+    }),
+    waitForTimeout: async (ms) => {
+      clock.now += pollCount >= 1 ? 1500 : ms;
+    },
+    keyboard: { press: async () => {}, insertText: async () => {} },
+    $: async () => null,
+    $$: async () => [],
+    evaluate: async (fn, arg) => {
+      if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+      if (arg && arg.sel) return true;
+      if (arg && arg.fnSrc && !arg.checkSrc && !arg.stopBtnSelector && !arg.candSrc) return true;
+      if (arg && arg.checkSrc && arg.fnSrc) {
+        pollCount++;
+        if (pollCount === 1) {
+          return {
+            targetFound: true,
+            hasStopButton: false,
+            isBusyOrThinking: false,
+            hasFinishedContent: true,
+            hasActionButtons: true,
+            hasActiveThinkingOrTool: false,
+            statusText: "Initial answer",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 14,
+            currentText: { src: "mc", text: "Initial answer" },
+          };
+        }
+        return {
+          targetFound: false,
+          hasStopButton: false,
+          isBusyOrThinking: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          hasActiveThinkingOrTool: false,
+          statusText: "",
+          thoughtText: null,
+          childCount: 0,
+          targetTextLength: 0,
+          currentText: null,
+        };
+      }
+      if (arg && arg.stopBtnSelector) {
+        return {
+          alive: false,
+          hasStop: true,
+          isBusy: false,
+          hasFinishedContent: false,
+          hasActionButtons: false,
+          hasFile: false,
+          fileCands: [],
+          candsSig: "",
+          mcText: null,
+        };
+      }
+      if (arg && (arg.candidates || arg.rpcid)) return { text: "", domTier: "pro" };
+      return null;
+    },
+  };
+
+  const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "1000";
+  _setDriverHooks({
+    ensureChrome: async () => {},
+    connectOverCDP: async () => ({ close: async () => {} }),
+    getGeminiPage: async () => mockPage,
+    dismissOverlays: async () => {},
+  });
+
+  try {
+    let threw = null;
+    try {
+      await sendPrompt({
+        prompt: "Target loss postCheck test",
+        isNewChat: false,
+        thinking: "medium",
+      });
+    } catch (err) {
+      threw = err;
+    }
+    assert.ok(threw, "sendPrompt must reject on cap");
+    assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+    assert.match(
+      threw.message,
+      /response element lost or never rendered/,
+      "Error must report response element lost because postCheck marked lastTargetFound=false"
+    );
+  } finally {
+    Date.now = realDateNow;
+    _setDriverHooks(null);
+    if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+    else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+  }
+});

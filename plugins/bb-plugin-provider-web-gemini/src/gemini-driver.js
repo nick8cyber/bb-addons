@@ -3195,6 +3195,14 @@ async function sendPrompt({
             let isObj = typeof postCheck === 'object' && postCheck !== null;
             let postHasStop = isObj ? Boolean(postCheck.hasStop) : effectiveStatus.hasStopButton;
             let postIsBusy = isObj ? Boolean(postCheck.isBusy) : effectiveStatus.isBusyOrThinking;
+            let postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
+            let targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
+            let hasCapturedText = hasCapturedMcText();
+            let hasCollectedFilesNow = hasCollectedFiles();
+
+            if (isObj || postCheck) {
+              lastTargetFound = postTargetAlive;
+            }
 
             if (postHasStop) {
               lastConfirmedStopButton = true;
@@ -3203,15 +3211,6 @@ async function sendPrompt({
             if (postHasStop || postIsBusy) {
               stableStartTime = null;
               continue;
-            }
-
-            let postTargetAlive = Boolean(postCheck && (isObj ? postCheck.alive : postCheck));
-            let targetHasContent = Boolean(postCheck && (isObj ? postCheck.hasFinishedContent : postCheck));
-            let hasCapturedText = hasCapturedMcText();
-            let hasCollectedFilesNow = hasCollectedFiles();
-
-            if (isObj || postCheck) {
-              lastTargetFound = postTargetAlive;
             }
 
             if (!postTargetAlive) {
@@ -3238,15 +3237,6 @@ async function sendPrompt({
               hasGeneratedFile = false;
               collHasFile = false;
               prevTargetHadFinishedContent = false;
-
-              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
-                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
-                  probeFailedAt = null;
-                  completedSuccessfully = true;
-                  break;
-                }
-              }
-
               stableStartTime = null;
               lastProgressTime = Date.now();
               if (highWindowStart === null) highWindowStart = Date.now();
@@ -3421,15 +3411,6 @@ async function sendPrompt({
               hasGeneratedFile = false;
               collHasFile = false;
               prevTargetHadFinishedContent = false;
-
-              if (isHighThinking && (hasCollectedFilesNow || hasCapturedText) && !postHasStop && !postIsBusy && postProbeErr === null) {
-                if (Date.now() - streamStartTime < SESSION_CAP_MS) {
-                  probeFailedAt = null;
-                  completedSuccessfully = true;
-                  break;
-                }
-              }
-
               stableStartTime = null;
               lastProgressTime = Date.now();
               if (highWindowStart === null) highWindowStart = Date.now();
