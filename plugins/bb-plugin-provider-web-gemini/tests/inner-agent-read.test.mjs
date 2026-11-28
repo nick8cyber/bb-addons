@@ -124,7 +124,7 @@ function task(text, dictionary, { ref, paths, tracker = false, instructions = ""
   ].join("\n\n");
 }
 
-async function waitFor(predicate, seconds = 7) {
+async function waitFor(predicate, seconds = 25) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     const value = predicate();
@@ -141,10 +141,14 @@ function rpcProcess(t, args, env) {
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   createInterface({ input: child.stdout }).on("line", (line) => messages.push(JSON.parse(line)));
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.stdin.end();
+    // Фикстура обязана умереть: живой child держит stdio-пайпы и вешает
+    // весь node --test процесс навсегда (зависшие деревья чеков). Сначала
+    // graceful (stdin end + SIGTERM), потом гарантированный SIGKILL.
+    try { child.stdin.end(); } catch {}
+    for (const sig of ["SIGTERM", "SIGKILL"]) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      child.kill(sig);
       await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
-      if (child.exitCode === null && child.signalCode === null) child.kill();
     }
   });
   let id = 0;

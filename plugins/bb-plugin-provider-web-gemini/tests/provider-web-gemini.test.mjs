@@ -79,6 +79,7 @@ const {
   isGoogleSearchUrl,
   dismissOverlays,
   candidateId,
+  candidatesSignature,
 } = driver;
 const { withUsageLock, KNOWN_CANDIDATE_RPCIDS } = usageLimitsModule;
 
@@ -11109,7 +11110,10 @@ test("48. PLUG-381 blocker: postCheck alive:false with hasStop:true sets lastTar
       getAttribute: async () => null,
     }),
     waitForTimeout: async (ms) => {
-      clock.now += pollCount >= 1 ? 1500 : ms;
+      // Jump past the cap only after the second poll: the target-loss read
+      // must land inside the budget — CDP calls at/after the cap are cut
+      // by the budget helper before they can evaluate (PLUG-381 r42).
+      clock.now += pollCount >= 2 ? 1500 : ms;
     },
     keyboard: { press: async () => {}, insertText: async () => {} },
     $: async () => null,
@@ -11199,5 +11203,155 @@ test("48. PLUG-381 blocker: postCheck alive:false with hasStop:true sets lastTar
     _setDriverHooks(null);
     if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
     else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+  }
+});
+
+test("49. PLUG-381 r42: budget-bounded CDP calls — hung Stop query after node loss, hung collection scans, uniform nested dedup", async () => {
+  // Part 1: hung findActiveStopHandle ($$ never resolves) inside the turn loop —
+  // the driver must still exit via the shared cap path, not wait forever.
+  {
+    const realDateNow = Date.now;
+    const clock = { now: 1_000_000 };
+    Date.now = () => clock.now;
+
+    let stopQueries = 0;
+    const mockPage = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "Neon medium",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async (ms) => {
+        clock.now += ms;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async (sel) => {
+        if (!/stop/i.test(sel)) return [];
+        stopQueries++;
+        // CDP query hangs forever — the budget helper must cut it short.
+        return new Promise(() => {});
+      },
+      evaluate: async (fn, arg) => {
+        if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+        if (arg && arg.sel) return true;
+        if (arg && arg.fnSrc && !arg.checkSrc) return true;
+        if (arg && arg.checkSrc && arg.fnSrc) {
+          // model-response vanished mid-generation after raw "Searching the web".
+          return {
+            targetFound: false,
+            hasStopButton: false,
+            isBusyOrThinking: false,
+            hasFinishedContent: false,
+            hasActionButtons: false,
+            hasActiveThinkingOrTool: false,
+            statusText: "Searching the web",
+            thoughtText: null,
+            childCount: 1,
+            targetTextLength: 17,
+            currentText: { src: "raw", text: "Searching the web" },
+          };
+        }
+        if (arg && arg.candSrc) return { candidates: [], meta: {} };
+        if (arg && (arg.candidates || arg.rpcid)) {
+          return { text: "", domTier: "pro" };
+        }
+        return null;
+      },
+    };
+
+    const prevCap = process.env.WEB_GEMINI_SESSION_CAP_MS;
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "1500";
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => mockPage,
+      dismissOverlays: async () => {},
+    });
+
+    try {
+      let threw = null;
+      const startT = realDateNow();
+      try {
+        await sendPrompt({ prompt: "Search web test", isNewChat: false, thinking: "medium" });
+      } catch (err) {
+        threw = err;
+      }
+      const elapsed = realDateNow() - startT;
+      assert.ok(stopQueries >= 1, "the in-loop Stop query must have been attempted");
+      assert.ok(threw, "sendPrompt must reject when the Stop query hangs past the cap");
+      assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+      assert.match(
+        threw.message,
+        /response element lost or never rendered|did not complete within/,
+        `cap reason must reflect the lost response element: ${threw.message}`
+      );
+      assert.ok(elapsed < 9000, `hung Stop query must exit at the cap, not hang (took ${elapsed}ms)`);
+    } finally {
+      Date.now = realDateNow;
+      _setDriverHooks(null);
+      if (prevCap !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap;
+      else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    }
+  }
+
+  // Part 2: hung initial scan evaluate in collectGeneratedFiles — both modes
+  // (detectOnly and full download) must return within the deadline budget.
+  {
+    const hangingPage = {
+      evaluate: () => new Promise(() => {}), // evaluate never resolves
+    };
+    for (const mode of ["detectOnly", "download"]) {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-hang-"));
+      try {
+        const t0 = Date.now();
+        const res = await collectGeneratedFiles(hangingPage, {
+          dir: mode === "download" ? tmp : undefined,
+          detectOnly: mode === "detectOnly",
+          deadline: Date.now() + 25,
+        });
+        const elapsed = Date.now() - t0;
+        assert.ok(
+          elapsed < 1000,
+          `${mode} scan must return at the 25ms deadline, not wait on the hung evaluate (took ${elapsed}ms)`
+        );
+        assert.deepEqual(res.files || [], [], `${mode} scan returns no files on budget exhaustion`);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  }
+
+  // Part 3: a button nested inside an already counted <a> must be deduped
+  // identically in the primary scan (tagAttr set) and postCheck (tagAttr:false)
+  // — identical candidate signatures on an unchanged DOM.
+  {
+    for (const detectOnly of [false, true]) {
+      const btn = createMockElement({
+        id: "nested-btn",
+        tagName: "button",
+        attributes: { "aria-label": "Download file", download: "" },
+      });
+      const link = createMockElement({
+        id: "file-link",
+        tagName: "a",
+        attributes: { href: "https://contribution.usercontent.google.com/file.pdf", download: "" },
+        children: [btn],
+      });
+      // Same DOM both scans — as in the driver, where postCheck re-scans the
+      // same node the primary collection already tagged with data-argon-uid.
+      const target = createMockElement({ id: "r0", tagName: "model-response", children: [link] });
+      const tagged = findGeneratedFileCandidates(target, { detectOnly, tagAttr: "sig-a" });
+      const untagged = findGeneratedFileCandidates(target, { detectOnly, tagAttr: false });
+      assert.equal(
+        candidatesSignature(untagged),
+        candidatesSignature(tagged),
+        `detectOnly=${detectOnly}: postCheck (tagAttr:false) and primary scan must agree`
+      );
+      assert.equal(untagged.length, 1, "nested button inside a counted link adds no candidate");
+      assert.equal(untagged[0].kind, "link");
+    }
   }
 });

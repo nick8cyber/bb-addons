@@ -1093,6 +1093,22 @@ function withTimeout(promise, ms, fallbackValue = null) {
   });
 }
 
+// PLUG-381 (r42): a CDP/eval call must never outlive its caller's budget —
+// a hung evaluate otherwise waits past the session cap forever (audit: a
+// stuck Stop query at the turn loop, a stuck scan in collectGeneratedFiles).
+// `call` is a thunk: it is not invoked at all when the budget is already
+// gone, so no evaluate starts after the cap. Resolves GEN_BUDGET_EXHAUSTED
+// on exhaustion; callers unwind to the shared cap path
+// (collectStallEvidence('cap') → WEB_GEMINI_STREAM_TIMEOUT).
+const GEN_BUDGET_EXHAUSTED = Symbol('GEN_BUDGET_EXHAUSTED');
+
+function withinBudget(call, remainingMs) {
+  if (typeof call !== 'function' || !Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return Promise.resolve(GEN_BUDGET_EXHAUSTED);
+  }
+  return withTimeout(Promise.resolve().then(call), remainingMs, GEN_BUDGET_EXHAUSTED);
+}
+
 async function stopGeneration(page, timeoutMs = 2000, knownBtn = null) {
   if (!page) return;
   const deadline = Date.now() + timeoutMs;
@@ -2356,10 +2372,11 @@ async function sendPrompt({
     const genDeadline = Date.now() + 120000;
     for (;;) {
       await throwIfCancelled();
-      await safeDismissOverlays(page, overlayOpts).catch((e) => {
+      await withinBudget(() => safeDismissOverlays(page, overlayOpts), genDeadline - Date.now()).catch((e) => {
         if (e.code === 'WEB_GEMINI_UNKNOWN_DIALOG' || e.code === 'WEB_GEMINI_DIALOG_UNCLOSED') throw e;
       });
-      const started = await safeEval(page,
+      const startedProbe = await withinBudget(
+        () => safeEval(page,
         ({ idx, promptPrefix, fnSrc }) => {
           const stopBtn = document.querySelector(
             'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[data-test-id="stop-button"]'
@@ -2373,7 +2390,10 @@ async function sendPrompt({
           return fn(document, idx, promptPrefix) !== null;
         },
         { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
+        ),
+        Math.max(0, genDeadline - Date.now())
       );
+      const started = startedProbe === GEN_BUDGET_EXHAUSTED ? false : startedProbe;
       if (started) break;
       if (Date.now() >= genDeadline) {
         const evidence = await collectStallEvidence('no-start', { code: null });
@@ -2454,15 +2474,28 @@ async function sendPrompt({
     const attemptBudget = Math.max(8, maxDownloadCount * 2);
     const attemptsState = { tries: 0 };
 
+    // PLUG-381 (r42): one budget helper for every CDP/eval call inside the
+    // generation window — each gets only the remaining session budget. On
+    // exhaustion the call resolves GEN_BUDGET_EXHAUSTED and the loop unwinds
+    // to the shared cap path instead of waiting on a stuck evaluate (the
+    // while-condition is only re-checked between iterations, so an unbounded
+    // call would otherwise wait past SESSION_CAP_MS forever).
+    const genRemainingMs = () => Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
+    const genCall = (fn) => withinBudget(fn, genRemainingMs());
+
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
       await page.waitForTimeout(POLL_INTERVAL_MS);
       if (Date.now() - lastOverlayCheck >= 2000) {
         lastOverlayCheck = Date.now();
-        await safeDismissOverlays(page, overlayOpts);
+        const overlayRes = await genCall(() => safeDismissOverlays(page, overlayOpts));
+        if (overlayRes === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
       }
 
-      const status = await safeEval(page,
+      const statusProbe = await genCall(() => safeEval(page,
         ({ idx, promptPrefix, fnSrc, checkSrc }) => {
           if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
             // Safe driver evaluation: fnSrc is findTurnTarget.toString() from gemini-driver.js
@@ -2502,10 +2535,15 @@ async function sendPrompt({
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
         }
-      ).catch((err) => {
+      )).catch((err) => {
         if (isContextDestroyed(err)) return null;
         throw err;
       });
+      if (statusProbe === GEN_BUDGET_EXHAUSTED) {
+        completedSuccessfully = false;
+        break;
+      }
+      const status = statusProbe;
 
       if (status !== null) {
         lastSuccessfulStatus = status;
@@ -2527,7 +2565,7 @@ async function sendPrompt({
       }
 
       if (status && status.targetFound && !accordionExpanded) {
-        const expanded = await safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
+        const expanded = await genCall(() => safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
           if (!target) return false;
@@ -2543,7 +2581,11 @@ async function sendPrompt({
             return true;
           }
           return true;
-        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => false);
+        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() })).catch(() => false);
+        if (expanded === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
         if (expanded) {
           accordionExpanded = true;
         }
@@ -2568,7 +2610,11 @@ async function sendPrompt({
       let stopButton = null;
       let stopButtonActive = false;
       try {
-        stopButton = await findActiveStopHandle(page, STOP_BUTTON_SELECTOR);
+        stopButton = await genCall(() => findActiveStopHandle(page, STOP_BUTTON_SELECTOR));
+        if (stopButton === GEN_BUDGET_EXHAUSTED) {
+          completedSuccessfully = false;
+          break;
+        }
         if (stopButton) {
           stopButtonActive = true;
         }
@@ -2749,7 +2795,7 @@ async function sendPrompt({
             let probeHasStop = false;
             let probeIsBusy = false;
             try {
-              const probeRes = await withTimeout(
+              const probeRes = await genCall(() =>
                 safeEval(page,
                   ({ idx, promptPrefix, fnSrc, stopBtnSelector, busySelector }) => {
                     const stopEls = document.querySelectorAll ? document.querySelectorAll(stopBtnSelector) : (document.querySelector ? [document.querySelector(stopBtnSelector)].filter(Boolean) : []);
@@ -2804,9 +2850,7 @@ async function sendPrompt({
                     return { alive, hasStop, isBusy };
                   },
                   { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString(), stopBtnSelector: STOP_BUTTON_SELECTOR, busySelector: BUSY_INDICATOR_SELECTOR }
-                ),
-                preRemainingBudget1,
-                null
+                )
               ).catch((err) => {
                 if (isContextDestroyed(err)) {
                   targetProbeErr = err;
@@ -2815,6 +2859,11 @@ async function sendPrompt({
                 }
                 throw err;
               });
+
+              if (probeRes === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
 
               if (targetProbeErr !== null) {
                 probeFailedAt = Date.now();
@@ -2902,7 +2951,7 @@ async function sendPrompt({
               break;
             }
             try {
-              const finalText = await withTimeout(
+              const finalText = await genCall(() =>
                 safeEval(page,
                   ({ idx, promptPrefix, fnSrc }) => {
                     const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
@@ -2913,13 +2962,16 @@ async function sendPrompt({
                     return mc ? mc.innerText : null;
                   },
                   { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-                ),
-                preRemainingBudget2,
-                null
+                )
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
                 throw err;
               });
+
+              if (finalText === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
 
               if (finalText === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
                 completedSuccessfully = false;
@@ -3001,7 +3053,7 @@ async function sendPrompt({
                 completedSuccessfully = false;
                 break;
               }
-              const finalText = await withTimeout(
+              const finalText = await genCall(() =>
                 safeEval(page,
                   ({ idx, promptPrefix, fnSrc }) => {
                     const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
@@ -3012,13 +3064,15 @@ async function sendPrompt({
                     return mc ? mc.innerText : null;
                   },
                   { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }
-                ),
-                remainingBudget,
-                null
+                )
               ).catch((err) => {
                 if (isContextDestroyed(err)) return null;
                 throw err;
               });
+              if (finalText === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
               if (applyFinalMcText(finalText)) {
                 hadProgress = true;
                 lastProgressTime = Date.now();
@@ -3169,16 +3223,16 @@ async function sendPrompt({
             let postCheck = null;
             let postProbeErr = null;
             try {
-              postCheck = await withTimeout(
-                runPostCheckProbe(),
-                postRemainingBudget,
-                null
-              ).catch((err) => {
+              postCheck = await genCall(() => runPostCheckProbe()).catch((err) => {
                 postProbeErr = err;
                 return null;
               });
             } catch (err) {
               postProbeErr = err;
+            }
+            if (postCheck === GEN_BUDGET_EXHAUSTED) {
+              completedSuccessfully = false;
+              break;
             }
 
             if (postCheck === null && Date.now() - streamStartTime >= SESSION_CAP_MS) {
@@ -3302,14 +3356,14 @@ async function sendPrompt({
               if (rescanRemainingBudget <= 0) break;
 
               // Re-probe page status after rescan/downloading using the same scanner
-              postCheck = await withTimeout(
-                runPostCheckProbe(),
-                rescanRemainingBudget,
-                null
-              ).catch((err) => {
+              postCheck = await genCall(() => runPostCheckProbe()).catch((err) => {
                 postProbeErr = err;
                 return null;
               });
+              if (postCheck === GEN_BUDGET_EXHAUSTED) {
+                completedSuccessfully = false;
+                break;
+              }
               if (postProbeErr !== null || !postCheck) {
                 probeFailedAt = Date.now();
                 stableStartTime = null;
@@ -3509,7 +3563,7 @@ async function sendPrompt({
           returnedConvId = match[1];
           break;
         }
-        const domId = await safeEval(page, () => {
+        const domId = await withinBudget(() => safeEval(page, () => {
           const a = document.querySelector(
             'gem-nav-list-item[data-test-id="conversation"] a[href*="/app/"], gem-nav-list-item a[href*="/app/"], a[href*="/app/"]'
           );
@@ -3517,7 +3571,8 @@ async function sendPrompt({
           const href = a.getAttribute('href') || '';
           const m = href.match(/\/app\/([a-f0-9]{8,})/i) || href.match(/\/app\/([a-zA-Z0-9_-]+)/);
           return m && m[1] && m[1] !== 'new' ? m[1] : null;
-        }).catch(() => null);
+        }).catch(() => null), deadline - Date.now());
+        if (domId === GEN_BUDGET_EXHAUSTED) break;
         if (domId) {
           returnedConvId = domId;
           break;
@@ -3551,7 +3606,7 @@ async function sendPrompt({
     let searchResult = resObj?.search || null;
     try {
       if (!capturedResponseId && page) {
-        const domRespId = await safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
+        const domRespId = await withTimeout(safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
           if (!target) return null;
@@ -3573,7 +3628,7 @@ async function sendPrompt({
             if (found) return found;
           }
           return null;
-        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => null);
+        }, { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() }).catch(() => null), 8000, null);
         if (typeof domRespId === 'string' && /^(?:r_)?[0-9a-f]{16}$/i.test(domRespId)) {
           capturedResponseId = domRespId;
         }
@@ -3590,7 +3645,7 @@ async function sendPrompt({
           } else if (lastHNvQHbBody && parseHNvQHb(lastHNvQHbBody, capturedResponseId).status !== 'unbound') {
             rawHNvQHb = lastHNvQHbBody;
           } else if (page && typeof page.evaluate === 'function') {
-            rawHNvQHb = await safeEval(page, async (cId) => {
+            rawHNvQHb = await withTimeout(safeEval(page, async (cId) => {
               try {
                 const wiz = window.WIZ_global_data || {};
                 const at = wiz.SNlM0e;
@@ -3628,7 +3683,7 @@ async function sendPrompt({
               } catch {
                 return null;
               }
-            }, returnedConvId).catch(() => null);
+            }, returnedConvId).catch(() => null), 10000, null);
           }
           if (rawHNvQHb) {
             const parsed = parseHNvQHb(rawHNvQHb, capturedResponseId);
@@ -4413,6 +4468,7 @@ function fileNameFromDisposition(disposition) {
  */
 function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'argon-dl' } = {}) {
   if (!target) return [];
+  const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const FILE_EXT_RE =
     /\.(pdf|pptx?|xlsx?|docx?|csv|tsv|md|txt|zip|json|png|jpe?g|gif|svg|webp|mp3|wav|mp4|html?|ics|epub)(?:$|[?#])/i;
   const okHost = (u) => {
@@ -4478,10 +4534,19 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
     });
   }
   for (const b of target.querySelectorAll('button, [role="button"], a:not([href])')) {
-    // Дедуп по DOM-узлу: кнопка внутри уже размеченного якоря — один файл.
-    // Префикс tagAttr — чужие разметки прошлых сканов не считаем своими.
+    // Дедуп по DOM-узлу: элемент внутри уже учтённого (ссылки или кнопки) —
+    // один файл. Ход по предкам, а не по разметке data-argon-dl: первичный
+    // сбор (tagAttr задан) и postCheck (tagAttr: false) обязаны давать
+    // одинаковый набор кандидатов на неизменном DOM (аудит PLUG-381 r42).
     if (seenNodes.has(b)) continue;
-    if (tagAttr && b.closest && b.closest(`[data-argon-dl^="${tagAttr}-"]`)) continue;
+    let nestedInCounted = false;
+    for (let p = parentOf(b); p; p = parentOf(p)) {
+      if (seenNodes.has(p)) {
+        nestedInCounted = true;
+        break;
+      }
+    }
+    if (nestedInCounted) continue;
     const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
     if (detectOnly) {
       const isFileCard = Boolean(b.closest && b.closest('.file-card, .file-chip, [data-file-id], [data-mime-type], [data-attachment-id]'));
@@ -4690,9 +4755,17 @@ async function collectGeneratedFiles(page, opts = {}) {
   const maxBytes = numEnv(['WEB_GEMINI_MAX_DOWNLOAD_BYTES', 'ARGON_MAX_DOWNLOAD_BYTES'], 50 * 1024 * 1024);
   const nonce = `n${Date.now().toString(36)}`;
 
+  // PLUG-381 (r42): every CDP/eval step of the collection is bounded by the
+  // remaining overall deadline — a hung evaluate in the scan or in a
+  // download step must not outlive the caller's generation budget. On
+  // exhaustion GEN_BUDGET_EXHAUSTED resolves and the step exits into the
+  // shared 'session cap exceeded' path.
+  const deadline = typeof opts.deadline === 'number' ? opts.deadline : (Date.now() + 900000);
+  const dlCall = (fn) => withinBudget(fn, Math.max(0, deadline - Date.now()));
+
   let scanMeta = {};
   try {
-    const scan = await safeEval(
+    const scan = await dlCall(() => safeEval(
       page,
       ({ idx, promptPrefix, fnSrc, candSrc, tagAttr, detectOnly }) => {
         if (!window.__argonFindTurnTarget && fnSrc) {
@@ -4740,7 +4813,8 @@ async function collectGeneratedFiles(page, opts = {}) {
         return { candidates, meta };
       },
       { idx: opts.turnIndex ?? 0, promptPrefix: opts.promptPrefix || '', fnSrc: findTurnTarget.toString(), candSrc: findGeneratedFileCandidates.toString(), tagAttr: nonce, detectOnly: Boolean(opts.detectOnly) }
-    );
+    ));
+    if (scan === GEN_BUDGET_EXHAUSTED) return packResult();
     cands = Array.isArray(scan) ? scan : (scan && scan.candidates) || null;
     scanMeta = (scan && !Array.isArray(scan) && scan.meta) || {};
   } catch {
@@ -4786,7 +4860,6 @@ async function collectGeneratedFiles(page, opts = {}) {
   // таймаутов не должен растягивать ход на минуты (ревью PLUG-291).
   const attemptBudget = typeof opts.attemptBudget === 'number' ? opts.attemptBudget : Math.max(8, maxCount * 2);
   const attemptsState = opts.attemptsState || { tries: 0 };
-  const deadline = typeof opts.deadline === 'number' ? opts.deadline : (Date.now() + 900000);
 
   const CLICK_WAIT_MS = typeof opts.clickWaitMs === 'number' ? opts.clickWaitMs : 10000;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -4983,8 +5056,12 @@ async function collectGeneratedFiles(page, opts = {}) {
       skipNote(candName, 'session cap exceeded');
       return;
     }
-    const el = await safeQuery(page, `[data-argon-dl="${c.tag}"]`);
+    const el = await dlCall(() => safeQuery(page, `[data-argon-dl="${c.tag}"]`));
     const candId = candidateId(c);
+    if (el === GEN_BUDGET_EXHAUSTED) {
+      skipNote(candName, 'session cap exceeded');
+      return;
+    }
     if (!el) {
       skipNote(candName, 'element gone');
       return;
@@ -5005,7 +5082,7 @@ async function collectGeneratedFiles(page, opts = {}) {
     // держим в записи — revokeObjectURL байты уже не отбирает (ревью
     // PLUG-376: паттерн create→click→revoke обгонял опрос по URL).
     try {
-      await page.evaluate(({ since }) => {
+      const hookRes = await dlCall(() => page.evaluate(({ since }) => {
         try {
           const rec = (window.__argonDlBlobs = []);
           rec.since = since;
@@ -5026,7 +5103,11 @@ async function collectGeneratedFiles(page, opts = {}) {
             };
           }
         } catch {}
-      }, { since: clickStart });
+      }, { since: clickStart }));
+      if (hookRes === GEN_BUDGET_EXHAUSTED) {
+        skipNote(candName, 'session cap exceeded');
+        return;
+      }
     } catch {}
 
     // Подписки ставятся до первой попытки клика — событие, пришедшее во
@@ -5212,7 +5293,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       });
       if (settled || !first) {
         try {
-          await (p.close && p.close());
+          await dlCall(() => (p.close ? p.close() : null));
         } catch {}
         return null;
       }
@@ -5222,7 +5303,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         return { kind: 'page', page: p, url: first };
       }
       try {
-        await (p.close && p.close());
+        await dlCall(() => (p.close ? p.close() : null));
       } catch {}
       return null;
     };
@@ -5285,7 +5366,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       (async () => {
         while (!settled && Date.now() < clickDeadline) {
           try {
-            const list = await page.evaluate(
+            const list = await withinBudget(() => page.evaluate(
               ({ since }) =>
                 Array.isArray(window.__argonDlBlobs)
                   ? window.__argonDlBlobs
@@ -5293,7 +5374,8 @@ async function collectGeneratedFiles(page, opts = {}) {
                       .map((e) => ({ url: e.url, type: e.type, ts: e.ts }))
                   : [],
               { since: clickStart - 500 }
-            );
+            ), Math.min(clickDeadline, deadline) - Date.now());
+            if (list === GEN_BUDGET_EXHAUSTED) return null;
             const hit = (list || []).find((e) => typeof e.url === 'string' && e.url.startsWith('blob:'));
             if (hit) return { kind: 'blob', entry: hit };
           } catch {
@@ -5316,7 +5398,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         // из контейнера сообщения (механизм downloadGeneratedMedia).
         let canvasSaved = false;
         try {
-          const imgMedia = await safeEval(
+          const imgMedia = await dlCall(() => safeEval(
             page,
             ({ tag, idx, promptPrefix }) => {
               const btn = document.querySelector(`[data-argon-dl="${tag}"]`);
@@ -5349,7 +5431,11 @@ async function collectGeneratedFiles(page, opts = {}) {
               return null;
             },
             { tag: c.tag, idx: opts.turnIndex ?? 0, promptPrefix: opts.promptPrefix || '' }
-          );
+          ));
+          if (imgMedia === GEN_BUDGET_EXHAUSTED) {
+            skipNote(candName, 'session cap exceeded');
+            return;
+          }
 
           if (imgMedia && imgMedia.dataUrl && imgMedia.dataUrl.startsWith('data:image/')) {
             const base64 = imgMedia.dataUrl.split(',')[1];
@@ -5408,17 +5494,18 @@ async function collectGeneratedFiles(page, opts = {}) {
           const dest = destFor(name);
           const saveRemMs = deadline - Date.now();
           if (saveRemMs <= 0) {
-            try { if (typeof dl.cancel === 'function') await dl.cancel(); } catch {}
+            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
             skipNote(name, 'session cap exceeded');
             return;
           }
+          const CAP_TIMEOUT = Symbol('CAP_TIMEOUT');
           const saveRes = await withTimeout(
             dl.saveAs(`${dest}.part`),
             Math.max(1, saveRemMs),
-            Symbol('CAP_TIMEOUT')
+            CAP_TIMEOUT
           ).catch(() => null);
-          if (saveRes === Symbol('CAP_TIMEOUT') || Date.now() >= deadline) {
-            try { if (typeof dl.cancel === 'function') await dl.cancel(); } catch {}
+          if (saveRes === CAP_TIMEOUT || Date.now() >= deadline) {
+            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
             try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
             skipNote(name, 'session cap exceeded');
             return;
@@ -5457,7 +5544,7 @@ async function collectGeneratedFiles(page, opts = {}) {
           }
         } finally {
           try {
-            await (p.close && p.close());
+            await dlCall(() => (p.close ? p.close() : null));
           } catch {}
         }
       } else if (winner.kind === 'response') {
@@ -5506,7 +5593,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         } else {
           // Байты читаем из сохранённого Blob — переживает revokeObjectURL;
           // запасной путь — fetch(blob: URL) по старой схеме (ревью PLUG-376).
-          const data = await page
+          const data = await dlCall(() => page
             .evaluate(async ({ url, lim }) => {
               try {
                 let buf = null;
@@ -5536,8 +5623,11 @@ async function collectGeneratedFiles(page, opts = {}) {
               } catch {
                 return null;
               }
-            }, { url: entry.url, lim: maxBytes })
-            .catch(() => null);
+            }, { url: entry.url, lim: maxBytes })).catch(() => null);
+          if (data === GEN_BUDGET_EXHAUSTED) {
+            skipNote(candName, 'session cap exceeded');
+            return;
+          }
           if (data && data.tooLarge != null) {
             skipNote(candName, `too large (${data.tooLarge} bytes > ${maxBytes})`);
           } else if (data && data.b64) {
@@ -5554,7 +5644,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       // Вкладка, отдавшая download-ивент, тоже закрывается.
       if (winner && winner.page && typeof winner.page.close === 'function') {
         try {
-          await winner.page.close();
+          await dlCall(() => winner.page.close());
         } catch {}
       }
     }
@@ -5874,5 +5964,6 @@ module.exports = {
   usageLimits,
   profileManager,
   candidateId,
+  candidatesSignature,
   _setDriverHooks
 };
