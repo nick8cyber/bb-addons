@@ -278,9 +278,10 @@ const longThreadEvents = Array.from({ length: 25 }, (_, i) => {
     : { id: `e${seq}`, seq, type: "item/completed", createdAt: 1000 + seq, data: { item: { type: "agentMessage", text: `Ответ ${seq}` } } };
 });
 
-function makeMessageCall(targetMessage?: ThreadMessage, selectedText?: string, events = longThreadEvents) {
+function makeMessageCall(targetMessage?: ThreadMessage, selectedText?: string, events = longThreadEvents, callsProjectId?: string) {
   const store = new CallStore(new Database(":memory:"));
   const frames: ServerFrame[] = [];
+  const spawnCalls: Record<string, unknown>[] = [];
   const fakeSdk = {
     threads: {
       get: async ({ threadId }: { threadId: string }) => ({
@@ -289,7 +290,10 @@ function makeMessageCall(targetMessage?: ThreadMessage, selectedText?: string, e
         projectId: "proj_test",
         status: "idle",
       }),
-      spawn: async () => ({ id: "thr_brain_spawned" }),
+      spawn: async (args: Record<string, unknown>) => {
+        spawnCalls.push(args);
+        return { id: "thr_brain_spawned" };
+      },
       list: async () => [],
       events: { list: async () => events },
     },
@@ -309,6 +313,7 @@ function makeMessageCall(targetMessage?: ThreadMessage, selectedText?: string, e
     store,
     sdk: fakeSdk as never,
     targetThreadId: "thr_testmsg01",
+    ...(callsProjectId ? { callsProjectId } : {}),
     ...(targetMessage ? { targetMessage, ...(selectedText ? { targetSelectedText: selectedText } : {}) } : {}),
     toBrowser: (f) => frames.push(f),
     sendBrowserAudio: () => {},
@@ -318,7 +323,7 @@ function makeMessageCall(targetMessage?: ThreadMessage, selectedText?: string, e
     endCallThread: async () => {},
     wsFactory: (url) => new FakeWs(url) as unknown as WebSocket,
   });
-  return { s, store, frames };
+  return { s, store, frames, spawnCalls };
 }
 
 const eventKinds = (store: CallStore) => store.transcript("call_mc").map((r) => r.kind);
@@ -354,6 +359,23 @@ describe("звонок по сообщению в сессии (§12.13)", () =>
     expect(kinds[tc + 1]).toBe("message_context");
     const mc = eventPayload(store, "message_context");
     expect(mc[0]).toEqual({ number: 12, role: "agent", chars: "Ответ 12".length, selectedChars: "фрагмент ответа".length });
+    await s.end("owner");
+  });
+
+  it("PLUG-438 §12.11.1: мозг звонка по сообщению — acp-devin / swe-2-1-medium / max", async () => {
+    const target = msg(12, "agent", "Ответ 12", 12);
+    const { s, spawnCalls } = makeMessageCall(target, undefined, longThreadEvents, "proj_calls");
+    await s.start();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(spawnCalls.length).toBeGreaterThanOrEqual(1);
+    const brain = spawnCalls.find((a) => String(a.title ?? "").includes("Мозговой центр"));
+    expect(brain).toBeDefined();
+    expect(brain!.providerId).toBe("acp-devin");
+    expect(brain!.model).toBe("swe-2-1-medium");
+    expect(brain!.reasoningLevel).toBe("max");
+    for (const forbidden of ["swe-2", "swe-2-high", "swe-2-flash-medium"]) {
+      expect(spawnCalls.some((a) => a.model === forbidden)).toBe(false);
+    }
     await s.end("owner");
   });
 
