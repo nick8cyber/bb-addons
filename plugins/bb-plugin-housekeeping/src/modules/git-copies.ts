@@ -77,6 +77,9 @@ export async function runGitCopies(
     }
 
     const projectConfig = modConfig.projects[projectId] ?? {};
+    const projectIdleDays = projectConfig.idleDays ?? idleDays;
+    const projectIdleMsThreshold = projectIdleDays * 24 * 60 * 60 * 1000;
+
     const worktrees = await deps.listProjectWorktrees(projectId, projectConfig);
     for (const wt of worktrees) {
       // Invariant §5.6: Uncommitted work is never touched
@@ -85,13 +88,14 @@ export async function runGitCopies(
         continue;
       }
 
-      if (wt.isMerged === false) {
+      // Invariant §5.6: Only proven merged branches may be cleaned (fail-closed if undefined)
+      if (wt.isMerged !== true) {
         recordSkipReason(`Worktree branch is not merged: ${wt.branch}`);
         continue;
       }
 
-      if (wt.idleMs < idleMsThreshold) {
-        recordSkipReason(`Worktree idle duration too recent (< ${idleDays}d)`);
+      if (wt.idleMs < projectIdleMsThreshold) {
+        recordSkipReason(`Worktree idle duration too recent (< ${projectIdleDays}d)`);
         continue;
       }
 
@@ -105,7 +109,7 @@ export async function runGitCopies(
           targetId: wt.path,
           targetType: "directory",
           status: "ok",
-          reason: `Eligible clean worktree idle > ${idleDays}d on branch ${wt.branch}`,
+          reason: `Eligible clean worktree idle > ${projectIdleDays}d on branch ${wt.branch}`,
         });
       } else {
         try {
@@ -118,7 +122,7 @@ export async function runGitCopies(
             targetId: wt.path,
             targetType: "directory",
             status: "ok",
-            reason: `Pruned clean merged worktree idle > ${idleDays}d on branch ${wt.branch}`,
+            reason: `Pruned clean merged worktree idle > ${projectIdleDays}d on branch ${wt.branch}`,
           });
         } catch (err) {
           deps.journal.record({

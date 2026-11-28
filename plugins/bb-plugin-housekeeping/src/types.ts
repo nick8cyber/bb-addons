@@ -19,9 +19,16 @@ export interface ThreadsDeleteArchivedConfig {
   enabled: boolean;
   mode: ModuleMode;
   afterDays: number;
+  hiddenAfterDays?: number;
   perProject: Record<string, number>;
   maxPerRun: number;
   schedule: string;
+}
+
+export interface ArchiveHiddenSubagentsConfig {
+  enabled: boolean;
+  afterDays: number;
+  origins: string[];
 }
 
 export interface ThreadsArchiveIdleConfig {
@@ -29,6 +36,7 @@ export interface ThreadsArchiveIdleConfig {
   mode?: ModuleMode;
   afterDays: number;
   schedule: string;
+  archiveHiddenSubagents?: ArchiveHiddenSubagentsConfig;
 }
 
 export interface GitCopiesConfig {
@@ -97,9 +105,12 @@ export interface VetoCheckInput {
   threadId: string;
   projectId?: string | null;
   status?: string | null;
+  visibility?: string | null;
+  lifecycleOwnerThreadId?: string | null;
   pinned?: boolean | null;
   archivedAt?: string | number | null;
   deletedAt?: string | number | null;
+  updatedAt?: string | number | null;
   parentThreadId?: string | null;
   eventCount?: number | null;
   originPluginId?: string | null;
@@ -122,6 +133,7 @@ export interface TreeEvaluation {
   oldestArchivedAt?: number;
   newestArchivedAt?: number;
   thresholdDays: number;
+  hiddenThresholdDays?: number;
 }
 
 export interface BackupCheckResult {

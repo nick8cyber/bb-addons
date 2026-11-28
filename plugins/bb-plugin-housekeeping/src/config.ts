@@ -27,6 +27,11 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
       enabled: false,
       afterDays: 30,
       schedule: "0 2 * * *",
+      archiveHiddenSubagents: {
+        enabled: false,
+        afterDays: 2,
+        origins: ["tasks", "advisor", "perspectives", "catchup", "live-call-spike"],
+      },
     },
     "git.copies": {
       enabled: false,
@@ -185,6 +190,29 @@ export function validateConfig(raw: unknown): ValidationResult {
         if (mc.mode !== undefined && mc.mode !== "report" && mc.mode !== "apply") {
           errors.push(`"${modName}.mode" must be "report" or "apply"`);
         }
+        if (modName === "threads.deleteArchived") {
+          if (mc.hiddenAfterDays !== undefined && (typeof mc.hiddenAfterDays !== "number" || mc.hiddenAfterDays <= 0)) {
+            errors.push(`"threads.deleteArchived.hiddenAfterDays" must be a positive number`);
+          }
+        }
+        if (modName === "threads.archiveIdle") {
+          if (mc.archiveHiddenSubagents !== undefined) {
+            if (!mc.archiveHiddenSubagents || typeof mc.archiveHiddenSubagents !== "object" || Array.isArray(mc.archiveHiddenSubagents)) {
+              errors.push(`"threads.archiveIdle.archiveHiddenSubagents" must be an object`);
+            } else {
+              const sub = mc.archiveHiddenSubagents as Record<string, unknown>;
+              if (sub.enabled !== undefined && typeof sub.enabled !== "boolean") {
+                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.enabled" must be a boolean`);
+              }
+              if (sub.afterDays !== undefined && (typeof sub.afterDays !== "number" || sub.afterDays <= 0)) {
+                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.afterDays" must be a positive number`);
+              }
+              if (sub.origins !== undefined && (!Array.isArray(sub.origins) || sub.origins.some((o) => typeof o !== "string"))) {
+                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.origins" must be an array of strings`);
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -219,6 +247,35 @@ export function mergeWithDefaults(raw: Record<string, unknown>): HousekeepingCon
     const def = DEFAULT_CONFIG.modules[name];
     const user = modulesRaw[name];
     if (!user) return { ...def };
+    if (name === "threads.archiveIdle") {
+      const defArchive = def as ModulesConfig["threads.archiveIdle"];
+      const userArchive = user as unknown as Partial<ModulesConfig["threads.archiveIdle"]>;
+      return {
+        ...defArchive,
+        ...userArchive,
+        archiveHiddenSubagents: userArchive.archiveHiddenSubagents
+          ? {
+              enabled:
+                typeof userArchive.archiveHiddenSubagents.enabled === "boolean"
+                  ? userArchive.archiveHiddenSubagents.enabled
+                  : defArchive.archiveHiddenSubagents?.enabled ?? false,
+              afterDays:
+                typeof userArchive.archiveHiddenSubagents.afterDays === "number"
+                  ? userArchive.archiveHiddenSubagents.afterDays
+                  : defArchive.archiveHiddenSubagents?.afterDays ?? 2,
+              origins: Array.isArray(userArchive.archiveHiddenSubagents.origins)
+                ? userArchive.archiveHiddenSubagents.origins
+                : defArchive.archiveHiddenSubagents?.origins ?? [
+                    "tasks",
+                    "advisor",
+                    "perspectives",
+                    "catchup",
+                    "live-call-spike",
+                  ],
+            }
+          : defArchive.archiveHiddenSubagents,
+      } as ModulesConfig[K];
+    }
     return { ...def, ...user } as ModulesConfig[K];
   };
 

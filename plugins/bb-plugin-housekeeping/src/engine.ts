@@ -34,6 +34,7 @@ export interface HousekeepingEngineDeps {
   hasProcessInDir?: (dirPath: string) => boolean | null | Promise<boolean | null>;
   hasBbEnvironmentInDir?: (dirPath: string) => boolean | Promise<boolean>;
   isProjectManagedByOrchestrator?: (projectId: string) => boolean | Promise<boolean>;
+  checkWorktreeClean?: (threadId: string, thread: Record<string, unknown>) => Promise<boolean>;
   listProjectWorktrees?: (projectId: string, projectConfig: { baseBranch?: string; protectedBranches?: string[]; idleDays?: number }) => Promise<Array<{ path: string; branch: string; isClean: boolean; isMerged?: boolean; idleMs: number }>>;
   removeProjectWorktree?: (projectId: string, worktree: { path: string; branch: string }, projectConfig: { baseBranch?: string; protectedBranches?: string[]; idleDays?: number }) => Promise<void>;
 }
@@ -92,6 +93,47 @@ export class HousekeepingEngine {
     const now = this.deps.nowMs ? this.deps.nowMs() : Date.now();
     const modeOverride = options?.dryRun ? "report" : options?.forceApply ? "apply" : undefined;
 
+    const modConfig = (this.config.modules as Record<string, { enabled?: boolean; mode?: "report" | "apply" }>)[moduleName];
+    if (!modConfig) {
+      return {
+        module: moduleName,
+        mode: modeOverride ?? "report",
+        ranAt: new Date(now).toISOString(),
+        status: "error",
+        itemsExamined: 0,
+        itemsActioned: 0,
+        error: `Unknown module: ${moduleName}`,
+      };
+    }
+
+    if (!this.config.enabled && !options?.dryRun) {
+      const reason = "Housekeeping is disabled (config.enabled: false)";
+      this.deps.log?.info(`[housekeeping] ${reason}`);
+      return {
+        module: moduleName,
+        mode: modeOverride ?? modConfig.mode ?? "report",
+        ranAt: new Date(now).toISOString(),
+        status: "skipped",
+        itemsExamined: 0,
+        itemsActioned: 0,
+        skippedReasons: { [reason]: 1 },
+      };
+    }
+
+    if (!modConfig.enabled && !options?.dryRun) {
+      const reason = `Module "${moduleName}" is disabled in configuration`;
+      this.deps.log?.info(`[housekeeping] ${reason}`);
+      return {
+        module: moduleName,
+        mode: modeOverride ?? modConfig.mode ?? "report",
+        ranAt: new Date(now).toISOString(),
+        status: "skipped",
+        itemsExamined: 0,
+        itemsActioned: 0,
+        skippedReasons: { [reason]: 1 },
+      };
+    }
+
     let result: ModuleExecutionResult;
 
     switch (moduleName) {
@@ -119,11 +161,15 @@ export class HousekeepingEngine {
               list: (args) => this.deps.sdkThreads.list(args),
               get: (args) => this.deps.sdkThreads.get(args),
               archive: (args) => (this.deps.sdkThreads as never as { archive: (a: unknown) => Promise<unknown> }).archive(args),
+              experimental_listDescendants: this.deps.sdkThreads.experimental_listDescendants
+                ? (args) => this.deps.sdkThreads.experimental_listDescendants!(args)
+                : undefined,
             },
             journal: this.journal,
             nowMs: this.deps.nowMs,
             log: this.deps.log,
             protectionProvider: this.deps.protectionProvider,
+            checkWorktreeClean: this.deps.checkWorktreeClean,
           },
           modeOverride,
         );

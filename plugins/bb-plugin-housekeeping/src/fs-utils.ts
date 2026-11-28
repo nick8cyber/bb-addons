@@ -29,12 +29,17 @@ const yieldEventLoop = () => new Promise<void>((resolvePromise) => setTimeout(re
  * Newest mtime inside a directory tree. The directory entry itself counts too:
  * an old directory containing a fresh file must be treated as fresh (§5.3).
  * Symlinks are inspected as entries but never followed.
+ *
+ * Fail-closed: on FS errors (EACCES/EPERM) or when subdirectories exist beyond
+ * maxDepth, returns Date.now() so caller will NOT delete the directory (§5.2, §5.3).
  */
 export async function getNewestMtimeMs(path: string, maxDepth = 4): Promise<number> {
   let newest = 0;
   let operations = 0;
+  let encounteredErrorOrExceededDepth = false;
 
   async function walk(current: string, depth: number): Promise<void> {
+    if (encounteredErrorOrExceededDepth) return;
     operations++;
     if (operations % 25 === 0) await yieldEventLoop();
 
@@ -42,23 +47,51 @@ export async function getNewestMtimeMs(path: string, maxDepth = 4): Promise<numb
     try {
       entry = await lstat(current);
     } catch {
+      encounteredErrorOrExceededDepth = true;
       return;
     }
     newest = Math.max(newest, entry.mtimeMs);
-    if (!entry.isDirectory() || entry.isSymbolicLink() || depth >= maxDepth) return;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) return;
+
+    if (depth >= maxDepth) {
+      try {
+        const children = await readdir(current, { withFileTypes: true });
+        if (children.some((c) => c.isDirectory())) {
+          encounteredErrorOrExceededDepth = true;
+          return;
+        }
+        for (const child of children) {
+          try {
+            const childStat = await lstat(join(current, child.name));
+            newest = Math.max(newest, childStat.mtimeMs);
+          } catch {
+            encounteredErrorOrExceededDepth = true;
+            return;
+          }
+        }
+      } catch {
+        encounteredErrorOrExceededDepth = true;
+      }
+      return;
+    }
 
     let children: string[] = [];
     try {
       children = await readdir(current);
     } catch {
+      encounteredErrorOrExceededDepth = true;
       return;
     }
     for (const child of children) {
       await walk(join(current, child), depth + 1);
+      if (encounteredErrorOrExceededDepth) return;
     }
   }
 
   await walk(path, 0);
+  if (encounteredErrorOrExceededDepth) {
+    return Date.now();
+  }
   return newest;
 }
 
@@ -110,6 +143,16 @@ export async function hasProcessInDir(root: string): Promise<boolean | null> {
 }
 
 export async function hasBbEnvironmentInDir(root: string): Promise<boolean> {
+  let rootStat;
+  try {
+    rootStat = await lstat(root);
+  } catch {
+    return false;
+  }
+  if (!rootStat.isDirectory()) {
+    return false;
+  }
+
   const markers = [".bb", "bb-environment.json", "environment.json"];
   for (const marker of markers) {
     if (await pathExists(join(root, marker))) return true;

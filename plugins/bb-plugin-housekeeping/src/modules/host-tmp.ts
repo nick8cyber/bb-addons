@@ -22,8 +22,21 @@ const DEFAULT_PROTECTED_NAMES = new Set([
   ".ICE-unix",
   ".Test-unix",
   ".font-unix",
-  "systemd-private",
+  "systemd-private*",
 ]);
+
+function matchesProtectedName(name: string, patterns: Set<string>): boolean {
+  if (patterns.has(name)) return true;
+  for (const pattern of patterns) {
+    if (pattern.endsWith("*") && name.startsWith(pattern.slice(0, -1))) return true;
+    if (pattern.startsWith("*") && name.endsWith(pattern.slice(1))) return true;
+    if (pattern.includes("*")) {
+      const parts = pattern.split("*");
+      if (parts.length === 2 && name.startsWith(parts[0]) && name.endsWith(parts[1])) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * §5.3: Age MUST be evaluated by the most recent file/subfolder inside,
@@ -84,12 +97,19 @@ export async function runHostTmp(
     ...(modConfig.protectedNames ?? []),
   ]);
 
+  const maxPerRun = 100;
+
   for (const entry of entries) {
     result.itemsExamined++;
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    if (protectedSet.has(entry) || entry.startsWith("systemd-private")) {
+    if (matchesProtectedName(entry, protectedSet)) {
       recordSkipReason("Protected system directory/socket");
+      continue;
+    }
+
+    if (result.itemsActioned >= maxPerRun) {
+      recordSkipReason(`maxPerRun cap reached (${maxPerRun})`);
       continue;
     }
 
@@ -141,6 +161,20 @@ export async function runHostTmp(
       });
     } else {
       try {
+        // Pre-removal re-check (§5.2, §5.5)
+        const recheckStat = await lstat(itemPath);
+        if (nowMs - recheckStat.mtimeMs < ageMs) {
+          recordSkipReason("Entry touched right before deletion");
+          continue;
+        }
+        if (deps.hasProcessInDir) {
+          const recheckProc = await deps.hasProcessInDir(itemPath);
+          if (recheckProc !== false) {
+            recordSkipReason("Process became active during deletion pre-check");
+            continue;
+          }
+        }
+
         await removePath(itemPath);
         deps.journal.record({
           timestamp: new Date(nowMs).toISOString(),

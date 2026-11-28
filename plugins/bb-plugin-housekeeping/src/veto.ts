@@ -1,10 +1,18 @@
 import type { ProtectConfig, VetoCheckInput, VetoEvaluation, TreeEvaluation } from "./types.js";
 
 const GIANT_THREAD_EVENT_THRESHOLD = 25000;
+const NON_QUIESCENT_STATUSES = new Set([
+  "active",
+  "running",
+  "working",
+  "starting",
+  "stopping",
+  "pending",
+]);
 
 export function evaluateThreadVeto(thread: VetoCheckInput, protect: ProtectConfig): VetoEvaluation {
   // 1. Active or running thread
-  if (thread.status === "active" || thread.status === "running") {
+  if (thread.status && NON_QUIESCENT_STATUSES.has(thread.status)) {
     return {
       allowed: false,
       vetoReason: `Thread is currently active or running (status: ${thread.status})`,
@@ -84,6 +92,7 @@ export function evaluateTreeForDeletion(
   protect: ProtectConfig,
   thresholdDays: number,
   nowMs: number = Date.now(),
+  hiddenAfterDays?: number,
 ): TreeEvaluation {
   const allNodes = [rootThread, ...descendants];
   const allIds = allNodes.map((n) => n.threadId);
@@ -91,8 +100,6 @@ export function evaluateTreeForDeletion(
 
   let oldestArchivedAt: number | undefined;
   let newestArchivedAt: number | undefined;
-
-  const thresholdMs = thresholdDays * 24 * 60 * 60 * 1000;
 
   for (const node of allNodes) {
     // 1. Check thread-level vetoes
@@ -128,13 +135,19 @@ export function evaluateTreeForDeletion(
       newestArchivedAt = archivedMs;
     }
 
-    // 3. Must be older than thresholdDays
+    // 3. Must be older than thresholdDays (or hiddenAfterDays for hidden threads)
+    const effectiveDays =
+      node.visibility === "hidden" && hiddenAfterDays !== undefined
+        ? hiddenAfterDays
+        : thresholdDays;
+    const thresholdMs = effectiveDays * 24 * 60 * 60 * 1000;
+
     const ageMs = nowMs - archivedMs;
     if (ageMs < thresholdMs) {
       const remainingHours = Math.ceil((thresholdMs - ageMs) / (60 * 60 * 1000));
       vetoReasons.push({
         threadId: node.threadId,
-        reason: `Archived too recently (${Math.floor(ageMs / (24 * 3600 * 1000))}d < ${thresholdDays}d threshold, ${remainingHours}h remaining)`,
+        reason: `Archived too recently (${Math.floor(ageMs / (24 * 3600 * 1000))}d < ${effectiveDays}d threshold, ${remainingHours}h remaining)`,
       });
     }
   }
@@ -147,5 +160,6 @@ export function evaluateTreeForDeletion(
     oldestArchivedAt,
     newestArchivedAt,
     thresholdDays,
+    hiddenThresholdDays: hiddenAfterDays,
   };
 }

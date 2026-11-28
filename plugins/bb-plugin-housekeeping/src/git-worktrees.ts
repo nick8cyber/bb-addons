@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { getNewestMtimeMs } from "./fs-utils.js";
+import { getNewestMtimeMs, hasBbEnvironmentInDir, hasProcessInDir } from "./fs-utils.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -92,10 +92,28 @@ export async function removeGitWorktree(
   repoRoot: string,
   worktree: { path: string; branch: string },
   config: GitProjectConfig,
+  guards?: {
+    hasBbEnvironmentInDir?: (path: string) => Promise<boolean>;
+    hasProcessInDir?: (path: string) => Promise<boolean | null>;
+  },
 ): Promise<void> {
   const baseBranch = config.baseBranch || "main";
   const protectedBranches = new Set(["main", "master", "dev", baseBranch, ...(config.protectedBranches ?? [])]);
   if (protectedBranches.has(worktree.branch)) throw new Error(`protected branch: ${worktree.branch}`);
+
+  // Invariant §5.4 / §6.3: Path with BB environment must be cleaned by BB itself
+  const checkBbEnv = guards?.hasBbEnvironmentInDir ?? hasBbEnvironmentInDir;
+  if (await checkBbEnv(worktree.path)) {
+    throw new Error(`worktree contains BB environment (§5.4, §6.3): ${worktree.path}`);
+  }
+
+  // Invariant §5.5: Process with cwd inside the directory blocks deletion
+  const checkProc = guards?.hasProcessInDir ?? hasProcessInDir;
+  const procInDir = await checkProc(worktree.path);
+  if (procInDir !== false) {
+    throw new Error(`worktree has active running process or unprovable state (§5.5): ${worktree.path}`);
+  }
+
   const status = await git(["-C", worktree.path, "status", "--porcelain"]);
   if (status.trim() !== "") throw new Error("worktree is dirty at removal time");
   const mergedOutput = await git(["-C", repoRoot, "branch", "--merged", baseBranch, "--format", "%(refname:short)"]);

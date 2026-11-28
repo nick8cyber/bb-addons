@@ -1,10 +1,11 @@
 import { stat, statfs } from "node:fs/promises";
 import type { HousekeepingConfig, ModuleExecutionResult } from "../types.js";
 import type { JournalStore } from "../db.js";
+import { listAllThreads } from "../thread-utils.js";
 
 export interface HealthReportDeps {
   sdkThreads: {
-    list(args?: { archived?: boolean; limit?: number }): Promise<Array<Record<string, unknown>>>;
+    list(args?: { archived?: boolean; includeHidden?: boolean; limit?: number; offset?: number }): Promise<Array<Record<string, unknown>>>;
   };
   journal: JournalStore;
   dataDir?: string;
@@ -103,8 +104,8 @@ export async function runReportHealth(
 
   try {
     const [archived, active] = await Promise.all([
-      deps.sdkThreads.list({ archived: true, limit: 1000 }),
-      deps.sdkThreads.list({ archived: false, limit: 1000 }),
+      listAllThreads(deps.sdkThreads, { archived: true, includeHidden: true }),
+      listAllThreads(deps.sdkThreads, { archived: false, includeHidden: true }),
     ]);
     allArchived = archived;
     allActive = active;

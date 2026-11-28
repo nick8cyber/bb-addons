@@ -88,40 +88,94 @@ export async function runStorageNative(
     }
   }
 
-  // 3. Native preview or actions
+  // 3. Query hosts list for persistent machines
+  let hosts: Array<Record<string, unknown>> = [];
   try {
-    const preview = (await deps.pluginsApi.callRpc({
+    const rawHosts = await deps.pluginsApi.callRpc({
+      pluginId: "bb--storage-retention",
+      method: "hosts",
+      input: {},
+    });
+    if (Array.isArray(rawHosts)) {
+      hosts = rawHosts.filter((h): h is Record<string, unknown> => Boolean(h) && typeof h === "object");
+    } else if (rawHosts && typeof rawHosts === "object" && Array.isArray((rawHosts as { hosts?: unknown[] }).hosts)) {
+      hosts = ((rawHosts as { hosts: unknown[] }).hosts).filter(
+        (h): h is Record<string, unknown> => Boolean(h) && typeof h === "object",
+      );
+    }
+  } catch (err) {
+    deps.log?.warn(`[housekeeping] storage-retention hosts query warning: ${String(err)}`);
+  }
+
+  // 4. Trigger scanAll (disk report update across hosts)
+  try {
+    await deps.pluginsApi.callRpc({
+      pluginId: "bb--storage-retention",
+      method: "scanAll",
+      input: {},
+    });
+    result.itemsExamined++;
+  } catch (err) {
+    deps.log?.warn(`[housekeeping] storage-retention scanAll warning: ${String(err)}`);
+  }
+
+  // 5. Native preview
+  let preview: unknown = null;
+  try {
+    preview = await deps.pluginsApi.callRpc({
       pluginId: "bb--storage-retention",
       method: "preview",
       input: {
         archiveAfterDays: 30,
         deleteAfterDays: 90,
       },
-    })) as Record<string, unknown>;
-
-    deps.journal.record({
-      timestamp: new Date(nowMs).toISOString(),
-      module: "storage.native",
-      mode,
-      action: mode === "apply" ? "clean" : "report",
-      targetId: "bb--storage-retention",
-      targetType: "storage",
-      details: JSON.stringify({ pluginState, preview }),
-      status: "ok",
-      reason: "Storage retention adapter synchronization completed",
     });
   } catch (err) {
-    deps.journal.record({
-      timestamp: new Date(nowMs).toISOString(),
-      module: "storage.native",
-      mode,
-      action: "report",
-      targetId: "bb--storage-retention",
-      targetType: "storage",
-      status: "failed",
-      reason: String(err),
-    });
+    deps.log?.warn(`[housekeeping] storage-retention preview warning: ${String(err)}`);
   }
+
+  // 6. In apply mode: execute startCleanup, removeOrphans, clearLargeFiles, retryWorktreeCleanup
+  const actionSummary: Record<string, number> = {};
+  if (mode === "apply") {
+    const targetMachines = hosts.length > 0 ? hosts : [{}];
+    const cleanupActions = ["startCleanup", "removeOrphans", "clearLargeFiles", "retryWorktreeCleanup"];
+
+    for (const target of targetMachines) {
+      const machineId = (target.id ?? target.machineId ?? target.name) as string | undefined;
+      const input = machineId ? { machineId } : {};
+
+      for (const actionMethod of cleanupActions) {
+        try {
+          await deps.pluginsApi.callRpc({
+            pluginId: "bb--storage-retention",
+            method: actionMethod,
+            input,
+          });
+          result.itemsActioned++;
+          actionSummary[actionMethod] = (actionSummary[actionMethod] ?? 0) + 1;
+        } catch (actionErr) {
+          deps.log?.warn(
+            `[housekeeping] ${actionMethod} for machine ${machineId ?? "default"}: ${String(actionErr)}`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+  }
+
+  deps.journal.record({
+    timestamp: new Date(nowMs).toISOString(),
+    module: "storage.native",
+    mode,
+    action: mode === "apply" ? "clean" : "report",
+    targetId: "bb--storage-retention",
+    targetType: "storage",
+    details: JSON.stringify({ pluginState, preview, hostsCount: hosts.length, actions: actionSummary }),
+    status: "ok",
+    reason: mode === "apply"
+      ? `Storage retention actions executed across ${hosts.length || 1} machines`
+      : "Storage retention adapter scan and preview completed",
+  });
 
   return result;
 }

@@ -72,9 +72,32 @@ export async function runStorageHeavyArtifacts(
     return result;
   }
 
+  const dirPatterns = modConfig.directories ?? Array.from(REBUILDABLE_DIRS);
+  const extPatterns = modConfig.fileExtensions ?? Array.from(LARGE_EXTENSIONS);
+  const isRebuildableDir = (name: string) => {
+    const lower = name.toLowerCase();
+    return dirPatterns.some((p) => {
+      const pLower = p.toLowerCase();
+      if (pLower.startsWith("*") && pLower.endsWith("*")) return lower.includes(pLower.slice(1, -1));
+      if (pLower.startsWith("*")) return lower.endsWith(pLower.slice(1));
+      if (pLower.endsWith("*")) return lower.startsWith(pLower.slice(0, -1));
+      return lower === pLower;
+    });
+  };
+  const isLargeExtension = (ext: string) => {
+    const lower = ext.toLowerCase();
+    return extPatterns.some((e) => e.toLowerCase() === lower);
+  };
+  const TEXT_EXTENSIONS = new Set([".md", ".txt", ".json", ".ts", ".js", ".py", ".yaml", ".yml", ".html", ".css", ".toml"]);
+
   for (const dirName of threadDirs) {
     result.itemsExamined++;
     await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Protect threads invariant (§5.2, §11.2)
+    if (config.protect.threads.includes(dirName)) {
+      continue;
+    }
 
     const threadPath = join(root, dirName);
     let threadStat;
@@ -106,13 +129,14 @@ export async function runStorageHeavyArtifacts(
         let isPrunable = false;
         let size = itemStat.size;
 
-        if (itemStat.isDirectory() && REBUILDABLE_DIRS.has(item.toLowerCase())) {
+        if (itemStat.isDirectory() && isRebuildableDir(item)) {
           isPrunable = true;
           // Approximate size
           size = 50 * 1024 * 1024;
         } else if (itemStat.isFile() && size >= minFileBytes) {
           const ext = item.includes(".") ? item.slice(item.lastIndexOf(".")).toLowerCase() : "";
-          if (LARGE_EXTENSIONS.has(ext)) {
+          // Invariant §6.5: Text is never deleted
+          if (!TEXT_EXTENSIONS.has(ext) && isLargeExtension(ext)) {
             isPrunable = true;
           }
         }

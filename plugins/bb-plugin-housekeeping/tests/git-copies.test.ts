@@ -76,13 +76,15 @@ test("§5.6: Dirty worktree with uncommitted changes is never touched", async ()
       journal,
       isProjectManagedByOrchestrator: () => false,
       listProjectWorktrees: async () => [
-        { path: "/tmp/wt-dirty", branch: "feat-1", isClean: false, idleMs: 20 * 86400000 },
-        { path: "/tmp/wt-clean", branch: "feat-2", isClean: true, idleMs: 20 * 86400000 },
+        { path: "/tmp/wt-dirty", branch: "feat-1", isClean: false, isMerged: true, idleMs: 20 * 86400000 },
+        { path: "/tmp/wt-clean-unmerged", branch: "feat-unmerged", isClean: true, idleMs: 20 * 86400000 },
+        { path: "/tmp/wt-clean", branch: "feat-2", isClean: true, isMerged: true, idleMs: 20 * 86400000 },
       ],
     },
     "report",
   );
 
-  assert.equal(res.itemsActioned, 1); // Only the clean one!
+  assert.equal(res.itemsActioned, 1); // Only the clean merged one!
   assert.equal(res.skippedReasons!["Worktree has uncommitted changes: /tmp/wt-dirty"], 1);
+  assert.equal(res.skippedReasons!["Worktree branch is not merged: feat-unmerged"], 1);
 });

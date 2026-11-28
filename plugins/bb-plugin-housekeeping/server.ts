@@ -7,6 +7,10 @@ import { hasBbEnvironmentInDir as hasBbEnvironmentMarkers, hasProcessInDir, isPa
 import { listGitWorktrees, removeGitWorktree } from "./src/git-worktrees.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export default async function plugin(bb: BbPluginApi) {
   // 1. Define settings
@@ -43,6 +47,7 @@ export default async function plugin(bb: BbPluginApi) {
   const protectionProvider = createRpcThreadProtectionProvider({
     pluginsApi: bb.sdk.plugins as never,
   });
+
   const isProjectManagedByOrchestrator = async (projectId: string): Promise<boolean> => {
     try {
       const raw = await bb.sdk.plugins.callRpc({
@@ -95,6 +100,39 @@ export default async function plugin(bb: BbPluginApi) {
     return source.path;
   };
 
+  const checkWorktreeClean = async (threadId: string): Promise<boolean> => {
+    try {
+      const raw = (await bb.sdk.environments.list()) as unknown;
+      const rows = Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).environments)
+          ? ((raw as Record<string, unknown>).environments as unknown[])
+          : [];
+
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const env = row as Record<string, unknown>;
+        const envThreadId = env.threadId ?? env.targetThreadId;
+        if (envThreadId === threadId && typeof env.path === "string" && env.path) {
+          try {
+            const { stdout } = await execFileAsync("git", ["-C", env.path, "status", "--porcelain"], {
+              encoding: "utf8",
+              timeout: 10000,
+            });
+            if (stdout.trim() !== "") {
+              return false; // uncommitted changes exist
+            }
+          } catch {
+            return false; // fail-closed on git error
+          }
+        }
+      }
+      return true;
+    } catch {
+      return false; // fail-closed
+    }
+  };
+
   // 3. Instantiate Engine
   const engine = new HousekeepingEngine({
     config: effectiveConfig,
@@ -106,26 +144,35 @@ export default async function plugin(bb: BbPluginApi) {
     hasProcessInDir,
     hasBbEnvironmentInDir,
     isProjectManagedByOrchestrator,
+    checkWorktreeClean,
     listProjectWorktrees: async (projectId, projectConfig) =>
       listGitWorktrees(await getProjectRepoRoot(projectId), projectConfig),
     removeProjectWorktree: async (projectId, worktree, projectConfig) =>
-      removeGitWorktree(await getProjectRepoRoot(projectId), worktree, projectConfig),
+      removeGitWorktree(await getProjectRepoRoot(projectId), worktree, projectConfig, {
+        hasBbEnvironmentInDir,
+        hasProcessInDir,
+      }),
     log: bb.log,
   });
 
-  // Re-validate on settings change
+  // Re-validate on settings change; transition to disabled state on invalid config (§7)
   settingsDef.onChange((next) => {
+    let parsed: unknown = null;
     try {
-      const parsed = JSON.parse(next.configJson || "{}");
-      const res = validateConfig(parsed);
-      if (res.valid && res.config) {
-        engine.updateConfig(res.config);
-        bb.log.info("[housekeeping] Configuration updated successfully.");
-      } else {
-        bb.log.warn(`[housekeeping] Config update rejected: ${res.errors.join("; ")}`);
-      }
+      parsed = JSON.parse(next.configJson || "{}");
     } catch (err) {
-      bb.log.warn(`[housekeeping] Failed to parse updated config JSON: ${String(err)}`);
+      bb.log.warn(`[housekeeping] Failed to parse updated config JSON, disabling plugin (§7): ${String(err)}`);
+      engine.updateConfig({ ...DEFAULT_CONFIG, enabled: false });
+      return;
+    }
+
+    const res = validateConfig(parsed);
+    if (res.valid && res.config) {
+      engine.updateConfig(res.config);
+      bb.log.info("[housekeeping] Configuration updated successfully.");
+    } else {
+      bb.log.warn(`[housekeeping] Config update rejected, disabling plugin (§7): ${res.errors.join("; ")}`);
+      engine.updateConfig({ ...DEFAULT_CONFIG, enabled: false });
     }
   });
 
@@ -146,41 +193,38 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // 5. Register background schedules
-  if (effectiveConfig.enabled) {
-    const delMod = effectiveConfig.modules["threads.deleteArchived"];
-    if (delMod && delMod.enabled) {
-      bb.background.schedule("threads-delete-archived", delMod.schedule || "0 * * * *", async () => {
-        try {
-          await engine.runModule("threads.deleteArchived");
-        } catch (err) {
-          bb.log.error(`[housekeeping] Scheduled threads.deleteArchived failed: ${String(err)}`);
-        }
-      });
+  // 5. Register background schedules (engine checks enabled state per run)
+  bb.background.schedule("threads-delete-archived", effectiveConfig.modules["threads.deleteArchived"]?.schedule || "0 * * * *", async () => {
+    try {
+      await engine.runModule("threads.deleteArchived");
+    } catch (err) {
+      bb.log.error(`[housekeeping] Scheduled threads.deleteArchived failed: ${String(err)}`);
     }
+  });
 
-    const nativeMod = effectiveConfig.modules["storage.native"];
-    if (nativeMod && nativeMod.enabled) {
-      bb.background.schedule("storage-native-rescan", nativeMod.rescan || "0 4 * * *", async () => {
-        try {
-          await engine.runModule("storage.native");
-        } catch (err) {
-          bb.log.error(`[housekeeping] Scheduled storage.native failed: ${String(err)}`);
-        }
-      });
+  bb.background.schedule("storage-native-rescan", effectiveConfig.modules["storage.native"]?.rescan || "0 4 * * *", async () => {
+    try {
+      await engine.runModule("storage.native");
+    } catch (err) {
+      bb.log.error(`[housekeeping] Scheduled storage.native failed: ${String(err)}`);
     }
+  });
 
-    const healthMod = effectiveConfig.modules["report.health"];
-    if (healthMod && healthMod.enabled) {
-      bb.background.schedule("report-health", healthMod.schedule || "0 8 * * *", async () => {
-        try {
-          await engine.runModule("report.health");
-        } catch (err) {
-          bb.log.error(`[housekeeping] Scheduled report.health failed: ${String(err)}`);
-        }
-      });
+  bb.background.schedule("report-health", effectiveConfig.modules["report.health"]?.schedule || "0 8 * * *", async () => {
+    try {
+      await engine.runModule("report.health");
+    } catch (err) {
+      bb.log.error(`[housekeeping] Scheduled report.health failed: ${String(err)}`);
     }
-  }
+  });
+
+  bb.background.schedule("threads-archive-idle", effectiveConfig.modules["threads.archiveIdle"]?.schedule || "0 2 * * *", async () => {
+    try {
+      await engine.runModule("threads.archiveIdle");
+    } catch (err) {
+      bb.log.error(`[housekeeping] Scheduled threads.archiveIdle failed: ${String(err)}`);
+    }
+  });
 
   bb.log.info("[housekeeping] Plugin initialized successfully.");
 }

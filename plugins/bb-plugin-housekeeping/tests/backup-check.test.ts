@@ -18,6 +18,7 @@ test("§12.2 / §11.11: Fresh backup (<26h) and adequate disk space passes backu
   const res = await performBackupCheck(DEFAULT_BACKUP_CONFIG, {
     mockNowMs: now,
     mockFreeDiskGb: 14.5,
+    mockLocalPaths: [],
     mockExec: () => `ExecMainExitTimestamp=${backupTime}\nExecMainStatus=0\nActiveState=inactive\n`,
   });
 
@@ -35,6 +36,7 @@ test("§12.2: Stale backup (>26h) fails backupCheck", async () => {
   const res = await performBackupCheck(DEFAULT_BACKUP_CONFIG, {
     mockNowMs: now,
     mockFreeDiskGb: 14.5,
+    mockLocalPaths: [],
     mockExec: () => `ExecMainExitTimestamp=${backupTime}\nExecMainStatus=0\nActiveState=inactive\n`,
   });
 
@@ -49,6 +51,7 @@ test("§12.2: Low free disk space (<5 GB) fails backupCheck", async () => {
   const res = await performBackupCheck(DEFAULT_BACKUP_CONFIG, {
     mockNowMs: now,
     mockFreeDiskGb: 2.1, // only 2.1 GB free
+    mockLocalPaths: [],
     mockExec: () => `ExecMainExitTimestamp=${backupTime}\nExecMainStatus=0\nActiveState=inactive\n`,
   });
 

@@ -9,6 +9,7 @@ import { evaluateTreeForDeletion } from "../veto.js";
 import { performBackupCheck } from "../backup-check.js";
 import type { JournalStore } from "../db.js";
 import { emptyProtectionSnapshot, type ThreadProtectionProvider, type ThreadProtectionSnapshot } from "../protection.js";
+import { asThreadArray, listAllThreads, threadIdOf, yieldEventLoop } from "../thread-utils.js";
 
 export interface SdkThreadsApi {
   list(args?: {
@@ -20,7 +21,7 @@ export interface SdkThreadsApi {
     parentThreadId?: string;
   }): Promise<Array<Record<string, unknown>>>;
   get(args: { threadId: string }): Promise<Record<string, unknown>>;
-  delete(args: { threadId: string }): Promise<unknown>;
+  delete(args: { threadId: string; childThreadsConfirmed?: boolean }): Promise<unknown>;
   experimental_listDescendants?(args: {
     threadIds: string[];
     includeArchived?: boolean;
@@ -42,41 +43,18 @@ export interface DeleteArchivedDeps {
   };
 }
 
-function asThreadArray(value: unknown): Array<Record<string, unknown>> {
-  if (Array.isArray(value)) return value.filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === "object");
-  if (value && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    for (const key of ["threads", "items", "data", "results"]) {
-      if (Array.isArray(obj[key])) {
-        return (obj[key] as unknown[]).filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === "object");
-      }
-    }
-  }
-  return [];
-}
-
-function threadIdOf(thread: Record<string, unknown>): string {
-  return String(thread.id ?? thread.threadId ?? "");
-}
-
-function timestampMs(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value) {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
 function toVetoInput(thread: Record<string, unknown>, protection: ThreadProtectionSnapshot): VetoCheckInput {
   const threadId = threadIdOf(thread);
   return {
     threadId,
     projectId: (thread.projectId as string | null | undefined) ?? null,
     status: (thread.status as string | null | undefined) ?? null,
+    visibility: (thread.visibility as string | null | undefined) ?? null,
+    lifecycleOwnerThreadId: (thread.lifecycleOwnerThreadId as string | null | undefined) ?? null,
     pinned: Boolean(thread.pinned),
     archivedAt: (thread.archivedAt as string | number | null | undefined) ?? null,
     deletedAt: (thread.deletedAt as string | number | null | undefined) ?? null,
+    updatedAt: (thread.updatedAt as string | number | null | undefined) ?? null,
     parentThreadId: (thread.parentThreadId as string | null | undefined) ?? null,
     eventCount: typeof thread.eventCount === "number" ? thread.eventCount : 0,
     originPluginId: (thread.originPluginId as string | null | undefined) ?? null,
@@ -157,14 +135,30 @@ async function loadTree(
   return { rootId, descendantIds, nodes: ids.map((id) => threads.get(id)!) };
 }
 
-function dedupeRoots(archivedThreads: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+function findCandidateRoots(archivedThreads: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const archivedIdSet = new Set<string>();
+  for (const thread of archivedThreads) {
+    const id = threadIdOf(thread);
+    if (id) archivedIdSet.add(id);
+  }
+
   const seen = new Set<string>();
   const roots: Array<Record<string, unknown>> = [];
   for (const thread of archivedThreads) {
     const id = threadIdOf(thread);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    if (!thread.parentThreadId) roots.push(thread);
+
+    // If it has a lifecycle owner thread, it belongs to that owner's lifecycle
+    if (thread.lifecycleOwnerThreadId) continue;
+
+    const parentId = thread.parentThreadId ? String(thread.parentThreadId) : null;
+    // Candidate root if:
+    // 1) top-level thread (!parentId), OR
+    // 2) its parent is NOT in archivedIdSet (e.g. parent is a live coordinator)
+    if (!parentId || !archivedIdSet.has(parentId)) {
+      roots.push(thread);
+    }
   }
   return roots;
 }
@@ -227,7 +221,7 @@ export async function runThreadsDeleteArchived(
 
   let archivedThreads: Array<Record<string, unknown>>;
   try {
-    archivedThreads = asThreadArray(await deps.sdkThreads.list({ archived: true, includeHidden: true, limit: 500 }));
+    archivedThreads = await listAllThreads(deps.sdkThreads, { archived: true, includeHidden: true });
   } catch (err) {
     const reason = `Failed to list archived threads: ${String(err)}`;
     deps.log?.error(`[housekeeping] ${reason}`);
@@ -236,7 +230,7 @@ export async function runThreadsDeleteArchived(
     return result;
   }
 
-  const roots = dedupeRoots(archivedThreads);
+  const roots = findCandidateRoots(archivedThreads);
   if (roots.length === 0) return result;
 
   let descendantsMap: Map<string, string[]>;
@@ -310,7 +304,14 @@ export async function runThreadsDeleteArchived(
     const rootInput = inputs[0];
     const thresholdDays =
       (rootInput.projectId && modConfig.perProject?.[rootInput.projectId]) || modConfig.afterDays || 14;
-    const evaluation: TreeEvaluation = evaluateTreeForDeletion(rootInput, inputs.slice(1), config.protect, thresholdDays, nowMs);
+    const evaluation: TreeEvaluation = evaluateTreeForDeletion(
+      rootInput,
+      inputs.slice(1),
+      config.protect,
+      thresholdDays,
+      nowMs,
+      modConfig.hiddenAfterDays,
+    );
 
     if (!evaluation.eligibleForDeletion) {
       for (const veto of evaluation.vetoReasons) countSkip(result, veto.reason);
@@ -357,7 +358,14 @@ export async function runThreadsDeleteArchived(
         if (freshProtection.unavailable.length > 0) throw new Error(freshProtection.unavailable.join("; "));
       }
       const freshInputs = freshTree.nodes.map((node) => toVetoInput(node, freshProtection));
-      const freshEvaluation = evaluateTreeForDeletion(freshInputs[0], freshInputs.slice(1), config.protect, thresholdDays, nowMs);
+      const freshEvaluation = evaluateTreeForDeletion(
+        freshInputs[0],
+        freshInputs.slice(1),
+        config.protect,
+        thresholdDays,
+        nowMs,
+        modConfig.hiddenAfterDays,
+      );
       if (!freshEvaluation.eligibleForDeletion) {
         const reason = freshEvaluation.vetoReasons[0]?.reason ?? "Pre-delete re-verification failed";
         countSkip(result, reason);
@@ -365,7 +373,7 @@ export async function runThreadsDeleteArchived(
         continue;
       }
 
-      await deps.sdkThreads.delete({ threadId: tree.rootId });
+      await deps.sdkThreads.delete({ threadId: tree.rootId, childThreadsConfirmed: true });
       result.itemsActioned++;
       deps.journal.record({
         timestamp: new Date(nowMs).toISOString(),

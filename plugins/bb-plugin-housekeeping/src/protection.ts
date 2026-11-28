@@ -57,68 +57,94 @@ function isRecurringAutomation(automation: Record<string, unknown>): boolean {
   return Boolean(trigger && typeof trigger === "object" && (trigger as Record<string, unknown>).triggerType === "schedule");
 }
 
-interface PluginsApiLike {
+export interface PluginsApiLike {
   callRpc(args: { pluginId: string; method: string; input?: unknown; outputSchema?: unknown }): Promise<unknown>;
 }
 
-/**
- * Runtime protection source. It deliberately returns `unavailable` instead of
- * guessing: VETO inputs are safety-critical and missing data must block deletion.
- */
-export function createRpcThreadProtectionProvider(deps: {
+export interface ProtectionProviderOptions {
   pluginsApi?: PluginsApiLike;
   automationsPluginId?: string;
   orchestratorPluginId?: string;
-}): ThreadProtectionProvider {
+  checkAutomationTargets?: boolean;
+  checkOrchestratorRescue?: boolean;
+}
+
+/**
+ * Runtime protection source.
+ * Addresses:
+ * - O(1) single-RPC query for automations_list
+ * - Chunking <= 500 for orchestrator.housekeepingProtection (.max(500))
+ * - Config flags check: disabled protection does not fail-closed when plugin is absent (§8)
+ */
+export function createRpcThreadProtectionProvider(deps: ProtectionProviderOptions): ThreadProtectionProvider {
   const automationsPluginId = deps.automationsPluginId ?? "automations";
   const orchestratorPluginId = deps.orchestratorPluginId ?? "orchestrator";
+  const checkAutomations = deps.checkAutomationTargets !== false;
+  const checkOrchestrator = deps.checkOrchestratorRescue !== false;
 
-  return async (threadIds) => {
+  return async (threadIds: string[]): Promise<ThreadProtectionSnapshot> => {
     const snapshot = emptyProtectionSnapshot();
     const uniqueIds = Array.from(new Set(threadIds.filter(Boolean)));
+
+    // If neither protection check is requested, return empty snapshot immediately
+    if (!checkAutomations && !checkOrchestrator) {
+      return snapshot;
+    }
 
     if (!deps.pluginsApi?.callRpc) {
       snapshot.unavailable.push("Plugin RPC API is unavailable");
       return snapshot;
     }
 
-    let automationsFailed = false;
-    for (const threadId of uniqueIds) {
+    // 1. Automations query: single O(1) call with input: {}
+    if (checkAutomations) {
       try {
         const raw = await deps.pluginsApi.callRpc({
           pluginId: automationsPluginId,
           method: "automations_list",
-          input: { targetThreadId: threadId },
+          input: {},
         });
         for (const automation of asArray(raw)) {
           const target = automationTargetThreadId(automation);
           if (!target) continue;
           snapshot.automationTargets.add(target);
-          if (isRecurringAutomation(automation)) snapshot.dutyThreads.add(target);
+          if (isRecurringAutomation(automation)) {
+            snapshot.dutyThreads.add(target);
+          }
         }
-      } catch {
-        automationsFailed = true;
-        break;
+      } catch (err) {
+        snapshot.unavailable.push(`Automation target data is unavailable: ${String(err)}`);
       }
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
     }
-    if (automationsFailed) snapshot.unavailable.push("Automation target data is unavailable");
 
-    try {
-      const raw = await deps.pluginsApi.callRpc({
-        pluginId: orchestratorPluginId,
-        method: "housekeepingProtection",
-        input: { threadIds: uniqueIds },
-      });
-      if (!raw || typeof raw !== "object") throw new Error("invalid orchestrator protection response");
-      const obj = raw as Record<string, unknown>;
-      const rescueIds = obj.undeliveredRescueThreadIds;
-      if (!Array.isArray(rescueIds) || rescueIds.some((id) => typeof id !== "string")) {
-        throw new Error("invalid orchestrator rescue response");
+    // 2. Orchestrator rescue query: chunked in slices of <= 500
+    if (checkOrchestrator && uniqueIds.length > 0) {
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+        try {
+          const raw = await deps.pluginsApi.callRpc({
+            pluginId: orchestratorPluginId,
+            method: "housekeepingProtection",
+            input: { threadIds: chunk },
+          });
+          if (!raw || typeof raw !== "object") {
+            throw new Error("invalid orchestrator protection response");
+          }
+          const obj = raw as Record<string, unknown>;
+          const rescueIds = obj.undeliveredRescueThreadIds;
+          if (!Array.isArray(rescueIds) || rescueIds.some((id) => typeof id !== "string")) {
+            throw new Error("invalid orchestrator rescue response");
+          }
+          for (const id of rescueIds) {
+            snapshot.orchestratorRescues.add(id);
+          }
+        } catch (err) {
+          snapshot.unavailable.push(`Orchestrator rescue data is unavailable: ${String(err)}`);
+          break;
+        }
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
       }
-      for (const id of rescueIds) snapshot.orchestratorRescues.add(id);
-    } catch {
-      snapshot.unavailable.push("Orchestrator rescue data is unavailable");
     }
 
     return snapshot;

@@ -252,3 +252,185 @@ test("blocker 3: pinned state is re-checked immediately before delete", async ()
   assert.equal(res.itemsActioned, 0);
   assert.ok(Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("pinned")));
 });
+
+test("owner requirement 1: archived subtree under live coordinator is recognized as candidate root and deleted", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const deletedActions: Array<{ threadId: string; childThreadsConfirmed?: boolean }> = [];
+  const sdkThreads: SdkThreadsApi = {
+    list: async (args) => {
+      let out = [
+        { id: "thr-coordinator", status: "working", archivedAt: null, parentThreadId: null },
+        { id: "thr-sub1", parentThreadId: "thr-coordinator", archivedAt: now - 20 * dayMs, status: "idle" },
+        { id: "thr-sub1-child", parentThreadId: "thr-sub1", archivedAt: now - 18 * dayMs, status: "idle" },
+      ];
+      if (args?.threadIds) out = out.filter((row) => args.threadIds!.includes(String(row.id)));
+      if (args?.archived !== undefined) {
+        out = out.filter((row) => Boolean(row.archivedAt) === args.archived);
+      }
+      return out;
+    },
+    get: async ({ threadId }) => {
+      const all = [
+        { id: "thr-coordinator", status: "working", archivedAt: null, parentThreadId: null },
+        { id: "thr-sub1", parentThreadId: "thr-coordinator", archivedAt: now - 20 * dayMs, status: "idle" },
+        { id: "thr-sub1-child", parentThreadId: "thr-sub1", archivedAt: now - 18 * dayMs, status: "idle" },
+      ];
+      const r = all.find((x) => x.id === threadId);
+      if (!r) throw new Error("not found");
+      return r;
+    },
+    delete: async (args) => {
+      deletedActions.push(args);
+    },
+    experimental_listDescendants: async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({
+        threadId,
+        descendantIds: threadId === "thr-sub1" ? ["thr-sub1-child"] : [],
+      })),
+    }),
+  };
+
+  const res = await runThreadsDeleteArchived(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads,
+      journal,
+      nowMs: () => now,
+      protectionProvider: emptyProtection,
+      mockBackupCheck: () => ({ ok: true, reasons: [] }),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 1);
+  assert.equal(deletedActions.length, 1);
+  assert.equal(deletedActions[0].threadId, "thr-sub1");
+  assert.equal(deletedActions[0].childThreadsConfirmed, true);
+});
+
+test("owner requirement 2 & blocker 4: pagination retrieves threads beyond first 500 limit", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const deletedActions: Array<{ threadId: string; childThreadsConfirmed?: boolean }> = [];
+
+  // Generate 700 archived threads: first 550 are fresh (1d old), remaining 150 are old (20d old)
+  const allArchivedRows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < 550; i++) {
+    allArchivedRows.push({ id: `thr-fresh-${i}`, archivedAt: now - 1 * dayMs, status: "idle" });
+  }
+  for (let i = 0; i < 150; i++) {
+    allArchivedRows.push({ id: `thr-old-${i}`, archivedAt: now - 20 * dayMs, status: "idle" });
+  }
+
+  const sdkThreads: SdkThreadsApi = {
+    list: async (args) => {
+      if (args?.threadIds) {
+        return allArchivedRows.filter((r) => args.threadIds!.includes(String(r.id)));
+      }
+      let filtered = allArchivedRows;
+      if (args?.archived !== undefined) {
+        filtered = filtered.filter((r) => Boolean(r.archivedAt) === args.archived);
+      }
+      const offset = args?.offset ?? 0;
+      const limit = args?.limit ?? 500;
+      return filtered.slice(offset, offset + limit);
+    },
+    get: async ({ threadId }) => {
+      const r = allArchivedRows.find((x) => x.id === threadId);
+      if (!r) throw new Error("not found");
+      return r;
+    },
+    delete: async (args) => {
+      deletedActions.push(args);
+    },
+    experimental_listDescendants: async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({
+        threadId,
+        descendantIds: [],
+      })),
+    }),
+  };
+
+  const res = await runThreadsDeleteArchived(
+    {
+      ...DEFAULT_CONFIG,
+      enabled: true,
+      modules: {
+        ...DEFAULT_CONFIG.modules,
+        "threads.deleteArchived": {
+          ...DEFAULT_CONFIG.modules["threads.deleteArchived"],
+          maxPerRun: 50,
+        },
+      },
+    },
+    {
+      sdkThreads,
+      journal,
+      nowMs: () => now,
+      protectionProvider: emptyProtection,
+      mockBackupCheck: () => ({ ok: true, reasons: [] }),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 50);
+  assert.equal(deletedActions.length, 50);
+  assert.ok(deletedActions[0].threadId.startsWith("thr-old-"));
+});
+
+test("owner requirement 4: hiddenAfterDays applies lower threshold to visibility: hidden threads", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const deletedActions: Array<{ threadId: string; childThreadsConfirmed?: boolean }> = [];
+
+  const rows = [
+    // 5 days old, visible: should NOT be deleted (needs 14 days)
+    { id: "thr-vis-5d", visibility: "visible", archivedAt: now - 5 * dayMs, status: "idle" },
+    // 5 days old, hidden: SHOULD be deleted (needs hiddenAfterDays: 3 days)
+    { id: "thr-hid-5d", visibility: "hidden", archivedAt: now - 5 * dayMs, status: "idle" },
+  ];
+
+  const sdkThreads: SdkThreadsApi = {
+    list: async (args) => {
+      let filtered = rows;
+      if (args?.threadIds) filtered = filtered.filter((r) => args.threadIds!.includes(String(r.id)));
+      if (args?.archived !== undefined) filtered = filtered.filter((r) => Boolean(r.archivedAt) === args.archived);
+      return filtered;
+    },
+    get: async ({ threadId }) => rows.find((x) => x.id === threadId)!,
+    delete: async (args) => { deletedActions.push(args); },
+    experimental_listDescendants: async ({ threadIds }) => ({
+      threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+    }),
+  };
+
+  const res = await runThreadsDeleteArchived(
+    {
+      ...DEFAULT_CONFIG,
+      enabled: true,
+      modules: {
+        ...DEFAULT_CONFIG.modules,
+        "threads.deleteArchived": {
+          ...DEFAULT_CONFIG.modules["threads.deleteArchived"],
+          afterDays: 14,
+          hiddenAfterDays: 3,
+        },
+      },
+    },
+    {
+      sdkThreads,
+      journal,
+      nowMs: () => now,
+      protectionProvider: emptyProtection,
+      mockBackupCheck: () => ({ ok: true, reasons: [] }),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 1);
+  assert.deepEqual(deletedActions.map((a) => a.threadId), ["thr-hid-5d"]);
+});
