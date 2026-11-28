@@ -5235,8 +5235,10 @@ async function collectGeneratedFiles(page, opts = {}) {
       return;
     }
     try {
-      const resp = await req.get(url, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
-      if (Date.now() >= deadline) {
+      const resp = await dlCall(() =>
+        req.get(url, { timeout: Math.min(15000, Math.max(1, deadline - Date.now())) })
+      );
+      if (resp === GEN_BUDGET_EXHAUSTED || Date.now() >= deadline) {
         skipNote(name, 'session cap exceeded');
         return;
       }
@@ -5490,11 +5492,15 @@ async function collectGeneratedFiles(page, opts = {}) {
       skipNote(candName, 'session cap exceeded');
       return;
     }
+    let scrollRes = null;
     try {
-      const scrollBudget = Math.max(1, Math.min(3000, deadline - Date.now()));
-      await (el.scrollIntoViewIfNeeded && el.scrollIntoViewIfNeeded({ timeout: scrollBudget }));
+      scrollRes = await dlCall(() => {
+        if (!el.scrollIntoViewIfNeeded) return null;
+        const scrollBudget = Math.max(1, Math.min(3000, deadline - Date.now()));
+        return el.scrollIntoViewIfNeeded({ timeout: scrollBudget });
+      });
     } catch {}
-    if (Date.now() >= deadline) {
+    if (scrollRes === GEN_BUDGET_EXHAUSTED || Date.now() >= deadline) {
       cleanupWaiters();
       skipNote(candName, 'session cap exceeded');
       return;
@@ -5503,8 +5509,8 @@ async function collectGeneratedFiles(page, opts = {}) {
     let clickErr = null;
     accept = true;
     for (const attempt of [
-      () => el.click({ timeout: Math.max(1, Math.min(5000, deadline - Date.now())) }),
-      () => el.click({ force: true, timeout: Math.max(1, Math.min(3000, deadline - Date.now())) }),
+      () => dlCall(() => el.click({ timeout: Math.max(1, Math.min(5000, deadline - Date.now())) })),
+      () => dlCall(() => el.click({ force: true, timeout: Math.max(1, Math.min(3000, deadline - Date.now())) })),
       () =>
         typeof el.dispatchEvent === 'function'
           ? dlCall(() => el.dispatchEvent('click'))
@@ -5536,6 +5542,10 @@ async function collectGeneratedFiles(page, opts = {}) {
     // Дедлайн гонки — после успешного клика: бюджет на скролл и ретраи
     // клика из него не вычитается (ревью PLUG-376).
     const clickDeadline = Math.min(deadline, Date.now() + CLICK_WAIT_MS);
+    const sleepWithin = async (ms, endMs) => {
+      const remainingMs = endMs - Date.now();
+      if (remainingMs > 0) await sleep(Math.min(ms, remainingMs));
+    };
 
     // Новая вкладка: window.open стартует с about:blank, waitForLoadState
     // резолвится до навигации — ждём реальный http(s) URL, параллельно
@@ -5550,20 +5560,28 @@ async function collectGeneratedFiles(page, opts = {}) {
           } catch {}
           if (u && /^https?:/i.test(u)) return u;
           try {
-            await (p.waitForLoadState &&
-              p.waitForLoadState('domcontentloaded', {
-                timeout: Math.min(1500, Math.max(1, until - Date.now())),
-              }));
+            const loadRemMs = Math.min(1500, Math.max(0, until - Date.now()));
+            if (p.waitForLoadState && loadRemMs > 0) {
+              await withinBudget(
+                () =>
+                  p.waitForLoadState('domcontentloaded', {
+                    timeout: Math.max(1, loadRemMs),
+                  }),
+                loadRemMs
+              );
+            }
           } catch {}
-          await sleep(120);
+          await sleepWithin(120, until);
         }
         return null;
       })();
       const dlP =
         typeof p.waitForEvent === 'function'
-          ? p
-              .waitForEvent('download', { timeout: Math.max(1, until - Date.now()) })
-              .then((dl) => ({ dl: registerDownload(dl) }))
+          ? withinBudget(
+              () => p.waitForEvent('download', { timeout: Math.max(1, until - Date.now()) }),
+              Math.max(0, until - Date.now())
+            )
+              .then((dl) => (dl && dl !== GEN_BUDGET_EXHAUSTED ? { dl: registerDownload(dl) } : null))
               .catch(() => null)
           : Promise.resolve(null);
       // Берём первый НЕ-пустой результат — ошибка одного канала не
@@ -5608,16 +5626,20 @@ async function collectGeneratedFiles(page, opts = {}) {
         (async () => {
           while (!settled && Date.now() < clickDeadline) {
             if (dlEvents.length) return { kind: 'download', dl: dlEvents[0] };
-            await sleep(60);
+            await sleepWithin(60, clickDeadline);
           }
           return null;
         })()
       );
     } else if (typeof page.waitForEvent === 'function') {
       waiters.push(
-        page
-          .waitForEvent('download', { timeout: Math.max(1, clickDeadline - Date.now()) })
-          .then((dl) => ({ kind: 'download', dl: registerDownload(dl) }))
+        withinBudget(
+          () => page.waitForEvent('download', { timeout: Math.max(1, clickDeadline - Date.now()) }),
+          Math.max(0, clickDeadline - Date.now())
+        )
+          .then((dl) =>
+            dl && dl !== GEN_BUDGET_EXHAUSTED ? { kind: 'download', dl: registerDownload(dl) } : null
+          )
           .catch(() => null)
       );
     }
@@ -5635,7 +5657,7 @@ async function collectGeneratedFiles(page, opts = {}) {
               const r = await inspectNewPage(p);
               if (r) return r;
             }
-            await sleep(80);
+            await sleepWithin(80, clickDeadline);
           }
           return null;
         })()
@@ -5647,7 +5669,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         (async () => {
           while (!settled && Date.now() < clickDeadline) {
             if (respEvents.length) return { kind: 'response', ...respEvents[0] };
-            await sleep(60);
+            await sleepWithin(60, clickDeadline);
           }
           return null;
         })()
@@ -5673,7 +5695,7 @@ async function collectGeneratedFiles(page, opts = {}) {
           } catch {
             return null;
           }
-          await sleep(200);
+          await sleepWithin(200, clickDeadline);
         }
         return null;
       })()
@@ -6005,8 +6027,10 @@ async function collectGeneratedFiles(page, opts = {}) {
           const ctx = page.context && page.context();
           const req = ctx && ctx.request;
           if (!req) throw new Error('no request context');
-          const resp = await req.get(c.href, { timeout: Math.min(15000, Math.max(1, remainingMs)) });
-          if (Date.now() >= deadline) {
+          const resp = await dlCall(() =>
+            req.get(c.href, { timeout: Math.min(15000, Math.max(1, deadline - Date.now())) })
+          );
+          if (resp === GEN_BUDGET_EXHAUSTED || Date.now() >= deadline) {
             skipNote(linkName, 'session cap exceeded');
             break;
           }

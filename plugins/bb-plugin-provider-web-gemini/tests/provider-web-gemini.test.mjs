@@ -11404,6 +11404,190 @@ test("49. PLUG-381 r42: budget-bounded CDP calls — hung Stop query after node 
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
+
+  const runCollectionWithWatchdog = async (page, opts, label) => {
+    const started = Date.now();
+    let watchdog = null;
+    const outcome = await Promise.race([
+      collectGeneratedFiles(page, opts).then(
+        (value) => ({ done: true, value }),
+        (error) => ({ done: true, error })
+      ),
+      new Promise((resolve) => {
+        watchdog = setTimeout(() => resolve({ done: false }), 700);
+      }),
+    ]);
+    clearTimeout(watchdog);
+    const elapsed = Date.now() - started;
+    assert.ok(
+      outcome.done,
+      `${label}: collectGeneratedFiles must finish at the 50ms deadline instead of awaiting the hung CDP call (still unresolved after ${elapsed}ms)`
+    );
+    if (outcome.error) throw outcome.error;
+    assert.ok(
+      elapsed < 1200,
+      `${label}: collection must exit within the deadline plus allowance (took ${elapsed}ms)`
+    );
+    return outcome.value;
+  };
+  const expectCapSkip = (res, label) => {
+    assert.equal((res.files || []).length, 0, `${label}: no files from a capped interaction`);
+    assert.ok(
+      (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
+      `${label}: candidate must be skipped with 'session cap exceeded': ${JSON.stringify(res.skipped)}`
+    );
+  };
+
+  // Part 5: scrollIntoViewIfNeeded is a CDP call too. If it never settles,
+  // the absolute deadline — not the scroll promise — decides the outcome.
+  {
+    let scrollCalled = false;
+    let scrollOpts = null;
+    let clickCalled = false;
+    const el = {
+      scrollIntoViewIfNeeded: (opts) => {
+        scrollCalled = true;
+        scrollOpts = opts || null;
+        return new Promise(() => {});
+      },
+      click: async () => {
+        clickCalled = true;
+      },
+    };
+    const hangingScrollPage = {
+      $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+      on: () => {},
+      off: () => {},
+      evaluate: async (_fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: [{ kind: "click", tag: "t-scroll-hang", name: "file.pdf" }], meta: {} };
+        }
+        return null;
+      },
+    };
+    const tmp = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-scroll-hang-")));
+    const res = await runCollectionWithWatchdog(
+      hangingScrollPage,
+      { dir: tmp, deadline: Date.now() + 50 },
+      "hung scroll"
+    );
+    assert.equal(scrollCalled, true, "the hanging scroll path must actually be exercised");
+    assert.ok(
+      scrollOpts && typeof scrollOpts.timeout === "number" && scrollOpts.timeout > 0 && scrollOpts.timeout <= 50,
+      `scroll timeout must be clamped to the remaining 50ms budget, got ${JSON.stringify(scrollOpts)}`
+    );
+    assert.equal(clickCalled, false, "click must not start after the scroll exhausted the cap");
+    expectCapSkip(res, "hung scroll");
+  }
+
+  // Part 6: both Playwright click cascade variants are bounded as promises,
+  // not only by their timeout options — a hung click/CDP call exits into the
+  // same cap cleanup path as the dispatchEvent regression above.
+  const runHungClickCase = async (label, clickImpl, expectedClickCalls) => {
+    const clickCalls = [];
+    let dispatchCalled = false;
+    const el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: (opts) => {
+        clickCalls.push(opts || {});
+        return clickImpl(opts, clickCalls.length);
+      },
+      dispatchEvent: async () => {
+        dispatchCalled = true;
+      },
+    };
+    const hangingClickPage = {
+      $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+      on: () => {},
+      off: () => {},
+      evaluate: async (_fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: [{ kind: "click", tag: `t-${label.replace(/\s+/g, "-")}`, name: "file.pdf" }], meta: {} };
+        }
+        return null;
+      },
+    };
+    const tmp = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-click-hang-")));
+    const res = await runCollectionWithWatchdog(
+      hangingClickPage,
+      { dir: tmp, deadline: Date.now() + 50 },
+      label
+    );
+    assert.equal(
+      clickCalls.length,
+      expectedClickCalls,
+      `${label}: expected click cascade length before the cap, got ${JSON.stringify(clickCalls)}`
+    );
+    assert.ok(
+      clickCalls.every((opts) => typeof opts.timeout === "number" && opts.timeout > 0 && opts.timeout <= 50),
+      `${label}: every click timeout must be clamped to the remaining 50ms budget, got ${JSON.stringify(clickCalls)}`
+    );
+    assert.equal(dispatchCalled, false, `${label}: dispatchEvent must not start after click exhausted the cap`);
+    expectCapSkip(res, label);
+  };
+  await runHungClickCase("hung plain click", () => new Promise(() => {}), 1);
+  await runHungClickCase(
+    "hung force click",
+    (opts) => (opts && opts.force ? new Promise(() => {}) : Promise.reject(new Error("plain click blocked"))),
+    2
+  );
+
+  // Part 7: the remaining download waits use the same hard budget: the direct
+  // download-event fallback and the link GET must not outlive the cap when
+  // their promises never settle.
+  {
+    const el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {},
+    };
+    const hangingEventPage = {
+      $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+      evaluate: async (_fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: [{ kind: "click", tag: "t-event-hang", name: "file.pdf" }], meta: {} };
+        }
+        return null;
+      },
+      waitForEvent: () => new Promise(() => {}),
+    };
+    const tmp = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-event-hang-")));
+    const res = await runCollectionWithWatchdog(
+      hangingEventPage,
+      { dir: tmp, deadline: Date.now() + 50 },
+      "hung download event wait"
+    );
+    expectCapSkip(res, "hung download event wait");
+  }
+
+  {
+    const hangingGetPage = {
+      evaluate: async (_fn, arg) => {
+        if (arg && arg.candSrc) {
+          return {
+            candidates: [
+              {
+                kind: "link",
+                tag: "t-get-hang",
+                href: "https://contribution.usercontent.google.com/file.pdf",
+                name: "file.pdf",
+                canClick: false,
+              },
+            ],
+            meta: {},
+          };
+        }
+        return null;
+      },
+      context: () => ({ request: { get: () => new Promise(() => {}) } }),
+    };
+    const tmp = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-get-hang-")));
+    const res = await runCollectionWithWatchdog(
+      hangingGetPage,
+      { dir: tmp, deadline: Date.now() + 50 },
+      "hung link GET"
+    );
+    expectCapSkip(res, "hung link GET");
+  }
 });
 
 test("50. PLUG-381 audit3: dl.cancel on cap, unified file-ready filter, probeFailedAt on probe budget exhaustion", async () => {
