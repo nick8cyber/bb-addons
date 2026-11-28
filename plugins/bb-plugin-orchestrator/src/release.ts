@@ -29,10 +29,12 @@ import {
   isLiveCheckoutMigrating,
   isLiveCheckoutPath,
   chmodRecursive,
+  migrateLiveCopyNodeModules,
   liveCopyLockPath,
   beginPublish,
   issueLiveToken,
   revokeLiveToken,
+  LIVE_TIMEOUTS,
 } from "./live-checkout.js";
 import { verifyReleaseDocumentsGate } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph.js";
@@ -2968,7 +2970,7 @@ async function finishMergedUpstream(
     force: true,
   });
   if (!pp.done) return;
-  releasePostPublishLock(fresh.id);
+  await releasePostPublishLock(fresh.id);
   ppSummary = pp.summary;
   selfReload = pp.selfReload;
   const checks = await postCheck(
@@ -3877,7 +3879,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
       if (!pp.done) continue;
       // Замок копии не переживает итог postPublish — в том числе при
       // раннем done внутри runPostPublish (идемпотентно).
-      releasePostPublishLock(fresh.id);
+      await releasePostPublishLock(fresh.id);
       const sha7 = (fresh.pr_merge_sha ?? "").slice(0, 7);
       const parts = [
         t("rel.prMerged", {
@@ -4944,7 +4946,7 @@ async function finishPublished(
     if (!pp.done) return;
     // Замок копии не переживает итог postPublish — в том числе при
     // раннем done внутри runPostPublish (идемпотентно).
-    releasePostPublishLock(fresh.id);
+    await releasePostPublishLock(fresh.id);
     ppSummary = pp.summary;
     selfReload = pp.selfReload;
   }
@@ -5102,18 +5104,20 @@ const DROP_UNMERGED_META = (id: number) => `release-drop-unmerged:${id}`;
 /** §6 r11: замок копии держится весь postPublish — в том числе пока
  * журнальные команды ждут/работают (карта по release id, переживает
  * такты внутри процесса; файл — между процессами). */
-const postPublishLocks = new Map<number, () => void>();
+const postPublishLocks = new Map<number, () => Promise<void>>();
 
-const releasePostPublishLock = (id: number): void => {
-  postPublishLocks.get(id)?.();
+const releasePostPublishLock = async (id: number): Promise<void> => {
+  const release = postPublishLocks.get(id);
   postPublishLocks.delete(id);
+  await release?.();
 };
 
 /** Остановка плагина: все замки копий postPublish снимаются (PLUG-245
  * Б2 — замок не переживает экземпляр). */
-export function releaseAllPostPublishLocks(): void {
-  for (const release of postPublishLocks.values()) release();
+export async function releaseAllPostPublishLocks(): Promise<void> {
+  const all = [...postPublishLocks.values()];
   postPublishLocks.clear();
+  for (const release of all) await release();
 }
 
 /** §18.5 + PLUG-245 заход 3 (Б2): срок шагов postPublish — только на
@@ -5292,7 +5296,7 @@ async function runPostPublishGuarded(
       );
       return { done: false, summary: null, selfReload: null };
     }
-    releasePostPublishLock(row.id);
+    await releasePostPublishLock(row.id);
     return {
       done: true,
       summary: `postPublish: ${message(e)}`,
@@ -5321,12 +5325,12 @@ export async function runPostPublish(
   const t = deps.t ?? T_RU;
   const now = deps.now?.() ?? Date.now();
   const groupKey = `pp:${row.id}`;
-  const done = (summary: string | null = null): PostPublishResult => {
+  const done = async (summary: string | null = null): Promise<PostPublishResult> => {
     // PLUG-245 заход 4 (ревью Б1): любой done снимает замок копии.
     // Ранние выходы (нет настроек, проект не определён, `on` не совпал)
     // иначе оставляют замок от прошлого такта навсегда — с замком по
     // экземпляру следующие выкладки его уже не ломают. Идемпотентно.
-    releasePostPublishLock(row.id);
+    await releasePostPublishLock(row.id);
     return { done: true, summary, selfReload: null };
   };
   const pending: PostPublishResult = {
@@ -5459,7 +5463,9 @@ export async function runPostPublish(
     runKey: `${groupKey}:${c.name}`,
     groupKey,
     name: c.name,
-    argv: c.argv,
+    // §24.1 п.7.2: сборки postPublish — пониженный приоритет CPU,
+    // чтобы компиляция не вытесняла серверный процесс BB.
+    argv: c.argv[0] === "nice" ? c.argv : ["nice", "-n", "10", ...c.argv],
     cwd,
     env: cmdEnv,
     timeoutSec: c.timeoutSec ?? project.timing.commandTimeoutSec,
@@ -5515,7 +5521,7 @@ export async function runPostPublish(
           now,
         );
       }
-      releasePostPublishLock(row.id);
+      await releasePostPublishLock(row.id);
       return fail(
         [...bits, ppReasonText(t, PP_REASON.notWaited(waiting))].join("; "),
       );
@@ -5579,10 +5585,10 @@ export async function runPostPublish(
       }
       // Конец postPublish (все команды с cwd: checkout отработали) —
       // живая копия целиком снова «только чтение».
-      const combinedRelease = () => {
+      const combinedRelease = async () => {
         try {
           if (isLive) {
-            chmodRecursive(co, false);
+            await chmodRecursive(co, false);
           }
         } catch {}
         release();
@@ -5663,9 +5669,15 @@ export async function runPostPublish(
           const isLive = isLiveCheckoutPath(co, deps.hooksDir());
           let liveTokenVal: string | null = null;
           if (isLive) {
-            // §24.1 п.3: одноразовый токен этой копии + временная запись.
+            // §24.1 п.7.4: под тем же замком — разовая миграция u+w
+            // node_modules при старом маркере, строго до сборки;
+            // schemaVersion >= 2 или отсутствие маркера — no-op.
+            await migrateLiveCopyNodeModules(co);
+            // §24.1 п.3: одноразовый токен этой копии + временная запись
+            // (кроме node_modules — они остаются записываемыми после
+            // миграции, п.7.3).
             liveTokenVal = issueLiveToken(co, 300_000);
-            chmodRecursive(co, true);
+            await chmodRecursive(co, true);
           }
           const liveEnv = liveTokenVal
             ? { ORCH_LIVE_TOKEN: liveTokenVal }
@@ -5674,7 +5686,7 @@ export async function runPostPublish(
             const fetchRes = await deps.cmd.run(
               "git",
               ["-C", co, "fetch", "origin"],
-              { timeoutMs: 180_000, ...(liveEnv ? { env: liveEnv } : {}) },
+              { timeoutMs: LIVE_TIMEOUTS.fetchMs, ...(liveEnv ? { env: liveEnv } : {}) },
             );
             // §22.3: инфраструктурный сбой (fetch/ff) — понятная строка,
             // сырой вывод git — только в журнал плагина.
@@ -5705,6 +5717,46 @@ export async function runPostPublish(
                   target: row.target_branch,
                 });
               } else {
+                // (2.5) §24.1 п.5: для живой копии — точечный сброс
+                // отслеживаемых артефактов сборки (`**/dist/**`,
+                // `**/build-info.json`): локальная сборка меняет их до
+                // ff, остальные отслеживаемые правки остаются грязью.
+                if (isLive) {
+                  const isArtifact = (path: string): boolean => {
+                    const parts = path.split("/");
+                    return (
+                      parts.includes("dist") ||
+                      parts.at(-1) === "build-info.json"
+                    );
+                  };
+                  const modified = (
+                    await gitOut(["diff", "--name-only", "HEAD"]).catch(
+                      () => "",
+                    )
+                  )
+                    .split("\n")
+                    .filter(Boolean);
+                  const artifacts = modified.filter(isArtifact);
+                  if (artifacts.length) {
+                    deps.log?.info?.(
+                      `orchestrator: postPublish ${row.task_key}: сброс артефактов сборки (${artifacts.length}): ${artifacts.join(", ")}`,
+                    );
+                    await deps.cmd.run(
+                      "git",
+                      [
+                        "-C",
+                        co,
+                        "restore",
+                        "--source=HEAD",
+                        "--staged",
+                        "--worktree",
+                        "--",
+                        ...artifacts,
+                      ],
+                      { timeoutMs: 60_000, ...(liveEnv ? { env: liveEnv } : {}) },
+                    );
+                  }
+                }
                 // (3) грязная: правки в отслеживаемых файлах или
                 // неотслеживаемые файлы, пересекающиеся с входящим диффом
                 // `HEAD..origin/<цель>` (прочие untracked не мешают).
@@ -5788,7 +5840,12 @@ export async function runPostPublish(
                 "--path-format=absolute",
                 "--git-common-dir",
               ]).catch(() => "");
-              chmodRecursive(coCommon || join(co, ".git"), false);
+              await chmodRecursive(coCommon || join(co, ".git"), false);
+              if (!copyOk) {
+                // §24.1 п.5: при непрошедшем ff (copyDiverged/copyDirty/
+                // сбой fetch или ff) рабочее дерево немедленно в ro.
+                await chmodRecursive(co, false);
+              }
             }
           }
         }
@@ -5883,6 +5940,12 @@ export async function runPostPublish(
     if (!(await ensureCopyLock())) return pending;
     await deps.commandRunner?.pump();
     return pending;
+  }
+  // §24.1 п.5: окно записи дерева закрывается строго сразу после
+  // завершения команд сборки — до перезагрузок и записи в KB (им
+  // «только чтение» не мешает). Замок держится до конца postPublish.
+  if (co && copyOk && isLiveCheckoutPath(co, deps.hooksDir())) {
+    await chmodRecursive(co, false).catch(() => undefined);
   }
   const bits: string[] = [];
   if (co) {
@@ -6055,10 +6118,10 @@ export async function runPostPublish(
 
   if (co && isLiveCheckoutPath(co)) {
     try {
-      chmodRecursive(co, false);
+      await chmodRecursive(co, false);
     } catch {}
   }
-  releasePostPublishLock(row.id);
+  await releasePostPublishLock(row.id);
   if (!bits.length) return { done: true, summary: null, selfReload };
   return {
     done: true,

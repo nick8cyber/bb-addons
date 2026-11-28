@@ -824,13 +824,13 @@ test("defaultHasProcessIn matches a live process through a symlinked path", asyn
     let found = false;
     for (let i = 0; i < 40 && !found; i++) {
       found =
-        defaultHasProcessIn(link) === true &&
-        defaultHasProcessIn(real) === true;
+        (await defaultHasProcessIn(link)) === true &&
+        (await defaultHasProcessIn(real)) === true;
       if (!found) await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(found, "process with cwd inside the copy not detected");
     mkdirSync(join(dir, "empty"));
-    assert.equal(defaultHasProcessIn(join(dir, "empty")), false);
+    assert.equal(await defaultHasProcessIn(join(dir, "empty")), false);
   } finally {
     child.kill("SIGKILL");
   }
