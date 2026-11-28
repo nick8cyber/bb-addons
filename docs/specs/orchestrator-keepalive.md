@@ -3,12 +3,12 @@ title: Orchestrator — будильник треда с учётом кэша �
 status: draft
 updated: 2026-11-28
 revision: 35 (PLUG-433)
-adr: ../adr/0045-orchestrator-keepalive.md
+adr: ../adr/0046-orchestrator-keepalive.md
 ---
 
 # Будильник треда с учётом кэша провайдера (keepalive)
 
-Раздел §35 спеки [orchestrator.md](orchestrator.md). Решения и причины — [ADR-0045](../adr/0045-orchestrator-keepalive.md).
+Раздел §35 спеки [orchestrator.md](orchestrator.md). Решения и причины — [ADR-0046](../adr/0046-orchestrator-keepalive.md).
 
 > [!NOTE]
 > **Зачем.** Сейчас агент сам ставит себе напоминания. Кэш подсказки у провайдера живёт ограниченное время; тред на 270 тыс. токенов после остывания кэша стоит около $4.3 за пробуждение против $0.05 из тёплого кэша. Будить тред должен плагин, и только когда это выгодно: пока есть открытая работа и кэш ещё тёплый. Когда работы нет — один раз сжать контекст, пока кэш тёплый, и больше не трогать.
@@ -86,7 +86,7 @@ adr: ../adr/0045-orchestrator-keepalive.md
 
 1. есть строка `task_queue` с `coordinator_thread_id = T` и `status NOT IN ('done', 'cancelled')`;
 2. есть делегирование с `coordinator_thread_id = T` и `status IN ('dispatching', 'running')`;
-3. есть несданные в выкладку итоги по критериям сторожа §5.6 п.1 (а) и (б): `store.coordinatorPendingTasks(T, coordinator_watchdog_installed_at)` за вычетом задач, закрытых в кэше трекера (`trackerTaskClosed`, §5.6 «Сверка с фактом» п.1) — тот же фильтр, что у `coordinatorPass`.
+3. есть несданные в выкладку итоги по критериям сторожа §5.6 п.1 (а) и (б): `store.coordinatorPendingTasks(T, coordinator_watchdog_installed_at)` за вычетом задач, закрытых в кэше трекера (`trackerTaskClosed`, §5.6 «Сверка с фактом» п.1) — тот же фильтр, что у `coordinatorPass`. Функция `trackerTaskClosed` экспортируется напрямую из API сторожа `watchdog.trackerTaskClosed` (§35.11) и передаётся в зависимости `keepalive`, чтобы не дублировать кэш статусов задач трекера и сетевые запросы.
 
 **Архитектор** (`role = architect`) — открытая работа есть, если она есть (по правилам выше) хотя бы у одного треда с ролью `orchestrator`, у которого `projectId` совпадает с `projectId` треда архитектора. `projectId` берётся из `threads.get()` и хранится в `keepalive_state.project_id` (обновляется не чаще раза в 10 минут; вызов локального сервера BB, не сеть).
 
@@ -129,7 +129,7 @@ adr: ../adr/0045-orchestrator-keepalive.md
 10. `usage = threads.context().usage`; `usage == null` → `keepalive.skip` `reason: "context-unknown"`; `usage.usedTokens < P.minContextTokens` → `keepalive.skip` `reason: "context-small"`, режим «мало контекста» (ни пингов, ни сжатия) — оба по одному разу на `turnEnd`.
 11. Нет открытой работы (§35.3) **или** `now − lastEventAt ≥ P.maxWarmHours·3 600 000` → **сон**: если `P.compactOnSleep !== false` — `threads.compact({ threadId })`, `compact_requested_at = now`, событие `keepalive.compact` с `reason: "no-open-work" | "max-warm"`; затем `mode = asleep`, `asleep_at = now`, событие `keepalive.sleep` (с тем же `reason`, полем `compacted: true|false`). Ошибка `compact` — событие `keepalive.compact` с `outcome: "failed"` и текстом ошибки; тред всё равно переходит в `asleep`.
 12. Окно лимита (§35.6 п.3) `≥ keepAlive.usageSkipPercent` → `keepalive.skip` `reason: "usage-high"` с `usedPercent` и `window`; одно событие на `turnEnd`, проверка повторяется до `cold`.
-13. Иначе — **пинг** (§35.5): непосредственно перед отправкой повторно `threads.get()` — `status === "idle"` и `queuedMessageCount === 0`, иначе правило 9. Отправка `threads.send({ threadId, mode: "queue-if-active", input: [<текст>] })`, событие `keepalive.ping` с `summaryLines`, `changed: true|false`, `contextTokens`, `profileKey`, `usedPercent|null`. Второй пинг на тот же `turnEnd` невозможен (`last_ping_turn_end = turnEnd`).
+13. Иначе — **пинг** (§35.5): непосредственно перед отправкой повторно `threads.get()` — `status === "idle"` и `queuedMessageCount === 0`, иначе правило 9. Отправка выполняется **напрямую через `bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: [<текст>] })`** без промежуточных серверных обёрток/хелперов (таких как `tellCoordinator` или функций уведомлений, добавляющих префикс `[orchestrator]`), чтобы исключить дублирование префикса вида `[orchestrator] [orchestrator:keepalive]`. Перед отправкой в `keepalive_state` атомарно взводится флаг `ping_in_flight = 1` и `last_ping_at = now`. Событие `keepalive.ping` с `summaryLines`, `changed: true|false`, `contextTokens`, `profileKey`, `usedPercent|null`. Второй пинг на тот же `turnEnd` невозможен (`last_ping_turn_end = turnEnd`).
 
 Следствия:
 
@@ -149,10 +149,12 @@ adr: ../adr/0045-orchestrator-keepalive.md
 | итог выкладки | `release.published`, `release.rejected`, `release.failed`, `pr.merged`, `pr.closed` | `payload.coordinatorThreadId = T` |
 | завершённая раздача | `delegation.done` | `payload.coordinatorThreadId = T` |
 | упавшая раздача | `delegation.failed`, `delegation.stalled` | `payload.coordinatorThreadId = T` |
-| превышение лимита кругов | `task.blocked` | `payload.taskKey` есть в `task_queue` с `coordinator_thread_id = T` |
+| превышение лимита кругов / блокировка | `task.blocked` (из `events`) и/или переходы `task_transitions` в `blocked` | `payload.taskKey` или `task_transitions.task_key` есть в `task_queue` с `coordinator_thread_id = T` |
 | координатор простаивает при открытой работе | — (из `coordinator_watchdog_state`) | только для архитектора: у координатора его проекта `last_nudge_at` или `escalated_at` позже прошлого пинга архитектора |
 
 Для архитектора — объединение строк всех координаторов его проекта (§35.3) с пометкой `@thread:<id>` координатора.
+
+**Эмиссия события `task.blocked`:** при переходе задачи в статус `blocked` (превышение лимита кругов ревью, проверок, релизов в `workgraph.ts` / матрице переходов) код плагина обязан записывать событие `task.blocked` через `store.recordTaskEvent("task.blocked", { task: task.key, taskKey: task.key, coordinatorThreadId: task.coordinator_thread_id, project: task.project, reason })`. Для надёжности и независимости от порядка наката `buildKeepAliveSummary` для этой строки читает как события `task.blocked` из `events` (`id > summary_event_id`), так и новые строки `task_transitions` (`to_state = 'blocked'` с `created_at > last_summary_at`).
 
 Формат (каталог i18n `src/i18n/ru.ts` / `en.ts`, §18.1; ключи `keepalive.ping`, `keepalive.noChanges`, `keepalive.line.*`):
 
@@ -171,8 +173,17 @@ adr: ../adr/0045-orchestrator-keepalive.md
 **Пинг ходом владельца не считается:**
 
 1. Префикс `[orchestrator:keepalive]` добавляется в `COORD_SYS_PREFIXES` (`watchdog.ts`) — пинг не обновляет `last_activity_at`, не сбрасывает `nudge_count` и не закрывает эпоху (`idle_since`) сторожа §5.6. (Без этого префикс не совпадает с `[orchestrator]` из-за двоеточия.)
-2. `onThreadIdle` сторожа координатора не (пере)ставляет `idle_since`, если закончившийся ход — пинг будильника (флаг `keepalive_state.ping_in_flight`, снимается на конце хода пинга).
-3. Счётчики напоминаний §5.6 и шкала эскалации пингом не трогаются.
+2. **Защита отсчёта простоя сторожа:** пинг не сбивает зафиксированное время простоя `idle_since`:
+   - В `onThreadActive` сторожа (`watchdog.ts:2856-2870`): пропуск сброса `idle_since: null`, если для треда координатора активен флаг `ping_in_flight` (`store.keepAlivePingInFlight(thread.id)`).
+   - В активной ветке прохода координатора `coordinatorPass` (`watchdog.ts:3720-3727`): пропуск сброса `idle_since: null`, если для треда координатора активен флаг `ping_in_flight`.
+   - В `onThreadIdle` сторожа (`watchdog.ts:2884-2898`): не сбрасывать и не переставлять `idle_since: now()`, если `ping_in_flight` равен `1`. Существующий `idle_since` сохраняется неизменным.
+3. **Детерминированный порядок снятия флага `ping_in_flight`:**
+   - При отправке пинга `threads.send`: в `keepalive_state` атомарно взводится `ping_in_flight = 1` и фиксируется `last_ping_at = now()`.
+   - На событии завершения хода пинга `thread.idle`: порядок вызовов строго детерминирован в очереди `enqueue`:
+     (а) первым вызывается `watchdog.onThreadIdle(thread)`: видит `ping_in_flight = 1` и не трогает `idle_since` (сохраняет существующий якорь простоя);
+     (б) вторым вызывается `keepalive.onThreadIdle(thread)`: фиксирует `turnEnd` по `turn/completed`, проверяет `was_read` и при отсутствии изменений вызывает `markRead`, фиксирует `last_ping_turn_end = turnEnd`, и только в конце своей обработки сбрасывает флаг `ping_in_flight = 0`.
+   - Предохранитель от зависания флага: если тред завершился сбоем (`thread.failed`) или таймаут ожидания ответа на пинг превысил 10 минут (`now - last_ping_at > 10 * 60_000`), в очередном проходе `keepAlivePass` флаг `ping_in_flight` принудительно сбрасывается в `0` без изменения `idle_since`.
+4. Счётчики напоминаний §5.6 и шкала эскалации пингом не трогаются.
 
 **Непрочитанность.** Перед пингом в `keepalive_state.was_read` сохраняется `lastReadAt != null && lastReadAt >= latestAttentionAt`. После конца хода пинга, если сводка была «изменений нет» и `was_read = 1`, — `threads.markRead({ threadId })`. С изменениями или если тред и до пинга был непрочитанным — отметку не трогать.
 
@@ -245,14 +256,15 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
 
 | Место | Что |
 |---|---|
-| `src/keepalive.ts` (новый) | разбор настроек, выбор профиля, `keepAliveOpenWork`, `buildKeepAliveSummary`, `keepAlivePass`, `keepAliveUsageRefresh`, обработчик `onThreadIdle` будильника; свой интерфейс швов SDK (`context`, `compact`, `markRead`, `defaultExecutionOptions`, `usageLimits`) и DTO треда с полями `providerId`, `projectId`, `status`, `archivedAt`, `deletedAt`, `queuedMessageCount`, `lastReadAt`, `latestAttentionAt` (в `WatchdogThreadDto` последних трёх и `providerId` нет — сторож не расширяется) |
-| `src/store.ts` | миграция `keepalive_state`, запросы состояния, выборка событий сводки |
+| `src/keepalive.ts` (новый) | разбор настроек, выбор профиля, `keepAliveOpenWork` (с использованием экспортированного `deps.trackerTaskClosed`), `buildKeepAliveSummary` (по `events` и `task_transitions`), `keepAlivePass`, `keepAliveUsageRefresh`, обработчик `onThreadIdle` будильника; отправка пинга напрямую через `deps.threads.send` без промежуточных серверных обёрток (без двоения префикса `[orchestrator]`); свой интерфейс швов SDK (`context`, `compact`, `markRead`, `defaultExecutionOptions`, `usageLimits`) и DTO треда с полями `providerId`, `projectId`, `status`, `archivedAt`, `deletedAt`, `queuedMessageCount`, `lastReadAt`, `latestAttentionAt` (в `WatchdogThreadDto` последних трёх и `providerId` нет — сторож не расширяется) |
+| `src/store.ts` | миграция `keepalive_state`, запросы состояния, методы `keepAliveGet`, `keepAliveUpsert`, `keepAlivePingInFlight`, выборка событий сводки из `events` и переходов `task_transitions` |
 | `src/events.ts` | виды `keepalive.*` в `EVENT_KINDS` |
-| `src/watchdog.ts` | только: префикс в `COORD_SYS_PREFIXES`; пропуск `idle_since` при `ping_in_flight`; пропуск памятки §35.8 |
-| `server.ts` | настройки `keepAlive`, `cacheProfiles`; `CRITICAL_SETTINGS`; принятая копия; швы SDK (`threads.context`, `compact`, `markRead`, `defaultExecutionOptions`, `system.usageLimits`); вызов из `reconcileTimer`; блок в `statusReport` |
+| `src/workgraph.ts` | запись события `task.blocked` через `store.recordTaskEvent('task.blocked', { task, taskKey, coordinatorThreadId, project, reason })` при переходе задачи в статус `blocked` (превышение лимитов кругов) |
+| `src/watchdog.ts` | префикс в `COORD_SYS_PREFIXES`; экспорт `trackerTaskClosed` из `createWatchdog` / `Watchdog` API для переиспользования кэша статусов задач трекера; пропуск сброса `idle_since: null` при `ping_in_flight = 1` в `onThreadActive` (строки 2856–2870) и в активной ветке `coordinatorPass` (строки 3720–3727); пропуск перестановки `idle_since` в `onThreadIdle` при `ping_in_flight = 1`; пропуск памятки §35.8 |
+| `server.ts` | настройки `keepAlive`, `cacheProfiles`; `CRITICAL_SETTINGS`; принятая копия; передача `watchdog.trackerTaskClosed` в зависимости `keepalive`; швы SDK (`threads.context`, `compact`, `markRead`, `defaultExecutionOptions`, `system.usageLimits`); детерминированный порядок вызовов в `thread.idle`: `watchdog.onThreadIdle` перед `keepalive.onThreadIdle`; вызов из `reconcileTimer`; блок в `statusReport` |
 | `src/i18n/ru.ts`, `en.ts` | тексты пинга и строк сводки |
 
-Очередь: после раздачи спек PLUG-426 и PLUG-428, раньше PLUG-431 (обе трогают `watchdog.ts`; правки этой задачи в `watchdog.ts` — три точечные).
+Очередь: после раздачи спек PLUG-426 и PLUG-428, раньше PLUG-431 (обе трогают `watchdog.ts`; правки этой задачи в `watchdog.ts` — точечные и изолированные).
 
 ## 35.12 Договор приёмки (тесты через настоящие входы, время подставное)
 
@@ -267,9 +279,9 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
 7. Ключ `"prov-alpha/model-x"` (ttl 30) и `"prov-alpha"` (ttl 60): тред с моделью `model-x` пингуется на 25-й минуте, тред с моделью `model-y` — на 55-й.
 8. Контекст ниже `minContextTokens` → ноль пингов и сжатий, одно `keepalive.skip` `context-small`; `usage = null` → ноль действий, `context-unknown`.
 9. Тред в `active`, тред в архиве, тред с ролью `executor` → ноль действий.
-10. Сводка: по подставным событиям (`release.published`, `delegation.failed`, `task.blocked`) содержит ровно эти строки и не содержит событий других координаторов; без событий — `изменений нет`; при сборке швы SDK/CLI бросают исключение на любой вызов — сборка проходит (ноль сетевых вызовов).
+10. Сводка: по подставным событиям (`release.published`, `delegation.failed`, `task.blocked`, а также переходам `task_transitions` в `blocked`) содержит ровно эти строки и не содержит событий других координаторов; без событий — `изменений нет`; отправка выполняется напрямую через `threads.send` без промежуточных обёрток и двойных префиксов `[orchestrator]`; при сборке швы SDK/CLI бросают исключение на любой вызов — сборка проходит (ноль сетевых вызовов).
 11. Окно лимита 90% → пропуск с `keepalive.skip` `usage-high`; 89% → пинг; запись провайдера `status: "error"` → пинг с `usedPercent: null`.
-12. Пинг и конец его хода не меняют `last_activity_at`, `nudge_count` и `idle_since` в `coordinator_watchdog_state`.
+12. Пинг, нахождение в активном ходе пинга (`onThreadActive`, активная ветка `coordinatorPass`) и завершение его хода (`onThreadIdle`) не меняют `last_activity_at`, `nudge_count` и сохраняют неизменным `idle_since` в `coordinator_watchdog_state`; флаг `ping_in_flight` снимается строго после `watchdog.onThreadIdle`.
 13. Первый запуск после включения: тред с `turnEnd` до `keepalive_installed_at` → ничего; события до включения в сводку не попадают; выключение → включение сбрасывает `keepalive_state`.
 14. `compactOnSleep: false`, работы нет → `asleep` без вызова `compact`.
 15. Сжатие будильником не вызывает памятку §16.5 (ноль `send` от `compactionReminders`).
