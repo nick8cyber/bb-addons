@@ -6584,7 +6584,7 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
         if (arg && arg.sel) return true;
         if (arg && arg.checkSrc) {
           state.firstStatusAt ??= state.now;
-          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix, { detectOnly: arg.detectOnly });
           const p = state.poll++;
           state.onPoll?.(p, status);
           return status;
@@ -9355,7 +9355,7 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
         if (arg && arg.sel) return true;
         if (arg && arg.checkSrc) {
           state.firstStatusAt ??= state.now;
-          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+          const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix, { detectOnly: arg.detectOnly });
           const p = state.poll++;
           state.onPoll?.(p, status);
           return status;
@@ -9388,7 +9388,7 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
               throw new Error("Execution context was destroyed");
             }
             if (!target || (target.tagName || "").toLowerCase() === "pending-response") return false;
-            const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix);
+            const status = checkTurnStatus(state.doc, arg.idx, arg.promptPrefix, { detectOnly: arg.detectOnly });
             if (!status.hasFinishedContent || status.hasStopButton || status.isBusyOrThinking) return false;
             return true;
           }
@@ -11397,6 +11397,339 @@ test("49. PLUG-381 r42: budget-bounded CDP calls — hung Stop query after node 
       );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("50. PLUG-381 audit3: dl.cancel on cap, unified file-ready filter, probeFailedAt on probe budget exhaustion", async () => {
+  const PROMPT = "Generate report";
+  const stopBtnEl = () =>
+    createMockElement({
+      id: "stop-0",
+      tagName: "button",
+      attributes: { "aria-label": "Stop generating", "data-test-id": "stop-button" },
+    });
+  const uq = (following) =>
+    createMockElement({ id: "q0", tagName: "user-query", innerText: PROMPT, following });
+  const docOf = (children) => {
+    const root = createMockElement({ id: "doc-root", tagName: "body", children });
+    return {
+      querySelectorAll(sel) {
+        const res = root.querySelectorAll(sel);
+        if (nodeMatchesSelector(root, sel)) res.unshift(root);
+        return res;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+  };
+
+  // 1) §4.5: при исчерпании бюджета download отменяется — dl.cancel() обязан
+  // выполниться и при нулевом остатке капа (отдельный бюджет уборки), а
+  // запоздалый saveAs не должен оставить .part после уборки.
+  {
+    let cancelled = false;
+    let downloadListener = null;
+    const dl = {
+      url: () => "https://contribution.usercontent.google.com/file.pdf",
+      suggestedFilename: () => "file.pdf",
+      // saveAs lands AFTER the cap: with Playwright semantics a cancelled
+      // download rejects instead of writing the file.
+      saveAs: (dest) =>
+        new Promise((resolve, reject) => {
+          setTimeout(() => {
+            if (cancelled) reject(new Error("download canceled"));
+            else {
+              fs.writeFileSync(dest, "%PDF-1.4 late");
+              resolve();
+            }
+          }, 350);
+        }),
+      cancel: async () => {
+        cancelled = true;
+      },
+    };
+    const el = {
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {
+        if (downloadListener) downloadListener(dl);
+      },
+    };
+    const mockPage = {
+      $: async (sel) => (/data-argon-dl/.test(sel) ? el : null),
+      on: (evt, fn) => {
+        if (evt === "download") downloadListener = fn;
+      },
+      off: () => {},
+      evaluate: async (fn, arg) => {
+        if (arg && arg.candSrc) {
+          return { candidates: [{ kind: "click", tag: "t1", name: "file.pdf" }], meta: {} };
+        }
+        return null;
+      },
+    };
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-dl-cancel-"));
+    try {
+      const res = await collectGeneratedFiles(mockPage, {
+        dir: tmp,
+        sessionId: "test-cancel",
+        deadline: Date.now() + 200,
+      });
+      assert.equal(
+        cancelled,
+        true,
+        "dl.cancel() must run on cap even with the generation budget spent (own cleanup budget)"
+      );
+      assert.ok(
+        (res.skipped || []).some((s) => /session cap exceeded/.test(s.reason)),
+        `candidate must be skipped with 'session cap exceeded': ${JSON.stringify(res.skipped)}`
+      );
+      // The saveAs lands at ~+350ms — give it room, then no .part may remain.
+      await new Promise((r) => setTimeout(r, 600));
+      assert.deepEqual(
+        fs.readdirSync(tmp),
+        [],
+        "late saveAs after cancel must leave no .part in downloads dir"
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 2) §4.2: единый признак готового файла — основная проба и сканер сбора
+  // считают кандидатов одним фильтром с учётом режима. Ответ из одной
+  // кнопки с атрибутом download без подписи завершается в обоих режимах,
+  // без опроса до потолка.
+  const bareButtonDoc = () =>
+    docOf([
+      uq(["r0"]),
+      createMockElement({
+        id: "r0",
+        tagName: "model-response",
+        preceding: ["q0"],
+        innerText: "",
+        children: [
+          createMockElement({
+            id: "b0",
+            tagName: "button",
+            attributes: { download: "" },
+            innerText: "",
+          }),
+          createMockElement({ id: "fb0", tagName: "response-feedback" }),
+        ],
+      }),
+    ]);
+  {
+    const doc = bareButtonDoc();
+    const target = findTurnTarget(doc, 0, PROMPT);
+    for (const detectOnly of [false, true]) {
+      const st = checkTurnStatus(doc, 0, PROMPT, { detectOnly });
+      const cands = findGeneratedFileCandidates(target, { detectOnly, tagAttr: false });
+      assert.equal(
+        st.hasFinishedContent,
+        cands.length > 0,
+        `detectOnly=${detectOnly}: main probe and collection scanner must agree on a bare download button`
+      );
+      assert.ok(cands.length > 0, `detectOnly=${detectOnly}: bare button[download] is a file candidate`);
+    }
+  }
+
+  const realDateNow2 = Date.now;
+  const harness2 = ({ advanceMs = 200 } = {}) => {
+    const state = {
+      doc: bareButtonDoc(),
+      stopVisible: false,
+      now: 1_000_000,
+      poll: 0,
+      firstStatusAt: null,
+      fileScans: 0,
+    };
+    Date.now = () => state.now;
+    const page = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async () => {
+        state.now += advanceMs;
+      },
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async () => null,
+      $$: async () => [],
+      evaluate: async (fn, arg) => {
+        const src = typeof fn === "function" ? fn.toString() : "";
+        if (src.includes("maxLength")) return null;
+        if (src.includes("Before you continue")) return "none";
+        if (arg && arg.sel) return true;
+        if (arg && arg.checkSrc) {
+          state.firstStatusAt ??= state.now;
+          return checkTurnStatus(state.doc, arg.idx, arg.promptPrefix, { detectOnly: arg.detectOnly });
+        }
+        if (arg && arg.stopBtnSelector) {
+          // postCheck with the same scanner semantics as the real probe.
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          const fileCands = target
+            ? findGeneratedFileCandidates(target, { detectOnly: Boolean(arg.detectOnly), tagAttr: false })
+            : [];
+          const hasFile = fileCands.length > 0;
+          const mc = target && target.querySelector ? target.querySelector("message-content") : null;
+          const mcText = mc ? mc.innerText || "" : null;
+          const hasText = (mcText || "").trim().length > 0;
+          const hasImg = Boolean(
+            target &&
+              target.querySelector &&
+              target.querySelector(
+                'generated-image, img.generated-image, message-content img, .image-container img[src*="googleusercontent"], .image-container img[src*="blob:"], .image-container img[src*="data:image"]'
+              )
+          );
+          return {
+            alive: Boolean(target),
+            hasStop: state.stopVisible,
+            isBusy: false,
+            hasFinishedContent: Boolean(target) && (hasText || hasImg || hasFile),
+            hasActionButtons: Boolean(
+              target && target.querySelector && target.querySelector("response-feedback")
+            ),
+            hasFile,
+            fileCands,
+            candsSig: candidatesSignature(fileCands),
+            mcText,
+          };
+        }
+        if (arg && arg.candSrc) {
+          state.fileScans++;
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (!target) return { candidates: [], meta: {} };
+          return {
+            candidates: findGeneratedFileCandidates(target, {
+              detectOnly: arg.detectOnly,
+              tagAttr: arg.tagAttr,
+            }),
+            meta: {},
+          };
+        }
+        if (arg && arg.fnSrc) {
+          const target = findTurnTarget(state.doc, arg.idx, arg.promptPrefix);
+          if (src.includes("querySelector('message-content')")) {
+            const mc = target && target.querySelector("message-content");
+            return mc ? mc.innerText : null;
+          }
+          return target !== null || state.stopVisible;
+        }
+        return null;
+      },
+    };
+    const drive = (args) => {
+      _setDriverHooks({
+        ensureChrome: async () => {},
+        connectOverCDP: async () => ({ close: async () => {} }),
+        getGeminiPage: async () => page,
+      });
+      return sendPrompt(args);
+    };
+    return { state, drive };
+  };
+
+  const prevCap2 = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "20000";
+  try {
+    for (const mode of ["download", "detectOnly"]) {
+      const h = harness2();
+      const res = await h.drive({
+        prompt: PROMPT,
+        isNewChat: false,
+        thinking: "high",
+        stallMs: 2000,
+        ...(mode === "download" ? { downloadsDir: "/tmp/mock-downloads" } : { requireFullDelivery: true }),
+      });
+      assert.equal(String(res), "", `${mode}: bare download-button answer completes with empty text`);
+      const span = h.state.now - h.state.firstStatusAt;
+      assert.ok(
+        span < 2000,
+        `${mode}: single-file answer must complete before the stall window, got ${span}ms`
+      );
+      assert.ok(h.state.fileScans >= 1, `${mode}: collection scan must run`);
+    }
+  } finally {
+    Date.now = realDateNow2;
+    _setDriverHooks(null);
+    if (prevCap2 !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap2;
+    else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+  }
+
+  // 3) §2.3: исчерпание бюджета основной DOM-пробы — неудачная проба:
+  // probeFailedAt выставляется, и сообщение потолка при успешном итоговом
+  // запросе Stop несёт суффикс ошибки пробы.
+  {
+    let stopClicked = false;
+    const activeStop = {
+      disabled: false,
+      getAttribute: () => null,
+      isDisabled: async () => false,
+      click: async () => {
+        stopClicked = true;
+      },
+    };
+    const hangingPage = {
+      url: () => "https://gemini.google.com/app",
+      goto: async () => {},
+      waitForSelector: async () => ({
+        click: async () => {},
+        innerText: async () => "Neon high",
+        getAttribute: async () => null,
+      }),
+      waitForTimeout: async () => {},
+      keyboard: { press: async () => {}, insertText: async () => {} },
+      $: async (sel) => (/stop/i.test(sel) ? activeStop : null),
+      $$: async (sel) => (/stop/i.test(sel) ? [activeStop] : []),
+      evaluate: async (fn, arg) => {
+        if (typeof fn === "function" && fn.toString().includes("maxLength")) return null;
+        if (arg && arg.sel) return true;
+        if (arg && arg.checkSrc) return new Promise(() => {}); // hung DOM status probe
+        if (arg && arg.candSrc) return { candidates: [], meta: {} };
+        if (arg && arg.fnSrc && !arg.checkSrc) return true;
+        if (arg && (arg.candidates || arg.rpcid)) return { text: "", domTier: "pro" };
+        return null;
+      },
+    };
+    const prevCap3 = process.env.WEB_GEMINI_SESSION_CAP_MS;
+    process.env.WEB_GEMINI_SESSION_CAP_MS = "1500";
+    _setDriverHooks({
+      ensureChrome: async () => {},
+      connectOverCDP: async () => ({ close: async () => {} }),
+      getGeminiPage: async () => hangingPage,
+      dismissOverlays: async () => {},
+    });
+    const t0 = Date.now();
+    try {
+      let threw = null;
+      try {
+        await sendPrompt({
+          prompt: "probe hang test",
+          isNewChat: false,
+          thinking: "medium",
+        });
+      } catch (err) {
+        threw = err;
+      }
+      const elapsed = Date.now() - t0;
+      assert.ok(threw, "sendPrompt must reject when the status probe hangs past the cap");
+      assert.equal(threw.code, "WEB_GEMINI_STREAM_TIMEOUT");
+      assert.match(
+        threw.message,
+        /last status probe failed/,
+        `cap message must keep the failed-probe suffix: ${threw.message}`
+      );
+      assert.equal(stopClicked, true, "live Stop must be clicked at the cap");
+      assert.ok(elapsed < 9000, `cap path must exit swiftly (took ${elapsed}ms)`);
+    } finally {
+      _setDriverHooks(null);
+      if (prevCap3 !== undefined) process.env.WEB_GEMINI_SESSION_CAP_MS = prevCap3;
+      else delete process.env.WEB_GEMINI_SESSION_CAP_MS;
     }
   }
 });

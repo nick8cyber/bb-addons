@@ -1281,7 +1281,7 @@ function candidatesSignature(cands) {
   return cands.map(candidateSignature).sort().join('|');
 }
 
-function checkTurnStatus(doc, idx, promptPrefix) {
+function checkTurnStatus(doc, idx, promptPrefix, opts) {
   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const isInsideThoughts = (el) => {
     if (!el) return false;
@@ -1436,46 +1436,19 @@ function checkTurnStatus(doc, idx, promptPrefix) {
     // target) is finished content as well as text or image — one hasFinishedContent
     // predicate feeds both the turn-completion check (§4.2) and the stall window
     // (§2.3): an answer that is only a generated file must not open a stall window.
+    // Один фильтр кандидатов с основной и финальной пробами (§4.2 «те же
+    // селекторы, что у collectGeneratedFiles», §4.5): файл засчитывается
+    // готовым ответом ровно тогда, когда его взял бы сканер в текущем режиме
+    // сбора — иначе основная проба закрывала окно стола по кнопке, которую
+    // сканер пропускал, а postCheck гонял опрос до потолка (аудит PLUG-381).
     let hasGeneratedFile = false;
     try {
-      const fileAnchors = target ? Array.from(target.querySelectorAll('a[href]')) : [];
-      for (const a of fileAnchors) {
-        const href = (a.getAttribute ? a.getAttribute('href') : '') || (a.href || '');
-        if (!href) continue;
-        let hostOk = false;
-        try {
-          const base = (typeof location !== 'undefined' && location.href) ? location.href : 'http://localhost';
-          const h = new URL(href, base).hostname.toLowerCase();
-          hostOk =
-            h === 'google.com' ||
-            h.endsWith('.google.com') ||
-            h === 'googleusercontent.com' ||
-            h.endsWith('.googleusercontent.com') ||
-            h === 'googleapis.com' ||
-            h.endsWith('.googleapis.com');
-        } catch {
-          hostOk = false;
-        }
-        // download="" (empty value) still marks a file link — same as collectGeneratedFiles.
-        const hasDl = a.hasAttribute ? a.hasAttribute('download') : Boolean(a.getAttribute && a.getAttribute('download') !== null);
-        const label = ((a.getAttribute ? a.getAttribute('aria-label') : '') || '') + ' ' + (a.innerText || '');
-        const fileExt = /\.(pdf|pptx?|xlsx?|docx?|csv|tsv|md|txt|zip|json|png|jpe?g|gif|svg|webp|mp3|wav|mp4|html?|ics|epub)(?:$|[?#])/i;
-        if (hostOk && (hasDl || /download|скачать|export|экспорт/i.test(label) || fileExt.test(href))) {
-          hasGeneratedFile = true;
-          break;
-        }
-      }
-      if (!hasGeneratedFile) {
-        const fileBtns = target ? Array.from(target.querySelectorAll('button, [role="button"]')) : [];
-        for (const b of fileBtns) {
-          const label = ((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '');
-          const hasDl = b.hasAttribute ? b.hasAttribute('download') : Boolean(b.getAttribute && b.getAttribute('download') !== null);
-          if (hasDl || /download|скачать|export|экспорт/i.test(label)) {
-            hasGeneratedFile = true;
-            break;
-          }
-        }
-      }
+      const scanFn =
+        (typeof window !== 'undefined' && (window.__webGeminiFindGeneratedFileCandidates || window.__argonFindGeneratedFileCandidates)) ||
+        (typeof findGeneratedFileCandidates !== 'undefined' ? findGeneratedFileCandidates : null);
+      hasGeneratedFile = Boolean(
+        scanFn && scanFn(target, { detectOnly: Boolean(opts && opts.detectOnly), tagAttr: false }).length
+      );
     } catch {
       hasGeneratedFile = false;
     }
@@ -1894,7 +1867,7 @@ async function sendPrompt({
     let rawState = null;
     if (page && typeof page.evaluate === 'function') {
       try {
-        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc }) => {
+        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, detectOnly }) => {
           let status = null;
           try {
             if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
@@ -1903,9 +1876,13 @@ async function sendPrompt({
             if (!window.__webGeminiCheckTurnStatus && checkSrc) {
               window.__webGeminiCheckTurnStatus = (0, eval)('(' + checkSrc + ')');
             }
+            if (fileScanSrc && window.__webGeminiFindGeneratedFileCandidatesSrc !== fileScanSrc) {
+              window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
+              window.__webGeminiFindGeneratedFileCandidatesSrc = fileScanSrc;
+            }
             const checkFn = window.__webGeminiCheckTurnStatus;
             if (checkFn) {
-              status = checkFn(document, idx, promptPrefix);
+              status = checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly) });
             }
           } catch {}
 
@@ -1949,6 +1926,8 @@ async function sendPrompt({
           promptPrefix,
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
+          fileScanSrc: findGeneratedFileCandidates.toString(),
+          detectOnly: Boolean(requireFullDelivery),
         });
         rawState = await Promise.race([
           evalPromise,
@@ -2496,7 +2475,7 @@ async function sendPrompt({
       }
 
       const statusProbe = await genCall(() => safeEval(page,
-        ({ idx, promptPrefix, fnSrc, checkSrc }) => {
+        ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, detectOnly }) => {
           if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
             // Safe driver evaluation: fnSrc is findTurnTarget.toString() from gemini-driver.js
             window.__webGeminiFindTurnTarget = (0, eval)('(' + fnSrc + ')');
@@ -2505,9 +2484,17 @@ async function sendPrompt({
             // Safe driver evaluation: checkSrc is checkTurnStatus.toString() from gemini-driver.js
             window.__webGeminiCheckTurnStatus = (0, eval)('(' + checkSrc + ')');
           }
+          // Safe driver evaluation: fileScanSrc is
+          // findGeneratedFileCandidates.toString() from gemini-driver.js —
+          // checkTurnStatus считает файл готовым по тому же фильтру, что и
+          // collectGeneratedFiles/postCheck (§4.2/§4.5, аудит PLUG-381).
+          if (fileScanSrc && window.__webGeminiFindGeneratedFileCandidatesSrc !== fileScanSrc) {
+            window.__webGeminiFindGeneratedFileCandidates = (0, eval)('(' + fileScanSrc + ')');
+            window.__webGeminiFindGeneratedFileCandidatesSrc = fileScanSrc;
+          }
           const checkFn = window.__webGeminiCheckTurnStatus;
           if (checkFn) {
-            return checkFn(document, idx, promptPrefix);
+            return checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly) });
           }
           const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
           const target = fn ? fn(document, idx, promptPrefix) : null;
@@ -2534,12 +2521,19 @@ async function sendPrompt({
           promptPrefix,
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
+          fileScanSrc: findGeneratedFileCandidates.toString(),
+          detectOnly: Boolean(requireFullDelivery),
         }
       )).catch((err) => {
         if (isContextDestroyed(err)) return null;
         throw err;
       });
       if (statusProbe === GEN_BUDGET_EXHAUSTED) {
+        // Исчерпание бюджета основной DOM-пробы — тоже неудачная проба
+        // статуса (§2.3): без отметки сообщение потолка теряет диагностику
+        // сбоя пробы при успешном итоговом запросе Stop. lastTargetFound
+        // остаётся от последней успешной пробы и здесь не затирается.
+        probeFailedAt = Date.now();
         completedSuccessfully = false;
         break;
       }
@@ -4557,7 +4551,11 @@ function findGeneratedFileCandidates(target, { detectOnly = false, tagAttr = 'ar
       if (!hasDl && !isFileCard) continue;
     } else {
       const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
-      if (!/download|скачать|export|экспорт/i.test(label)) continue;
+      // Кнопка с атрибутом download — тот же признак готового файла, что и
+      // подпись Download/Export (§4.2 «кнопка скачивания»): без него основная
+      // проба считала такой ответ готовым, а сбор его пропускал — единый
+      // фильтр кандидатов обязан совпадать в обеих пробах (аудит PLUG-381).
+      if (!hasDl && !/download|скачать|export|экспорт/i.test(label)) continue;
     }
     seenNodes.add(b);
     const label = (((b.getAttribute ? b.getAttribute('aria-label') : '') || '') + ' ' + (b.innerText || '')).trim();
@@ -4766,6 +4764,13 @@ async function collectGeneratedFiles(page, opts = {}) {
   // shared 'session cap exceeded' path.
   const deadline = typeof opts.deadline === 'number' ? opts.deadline : (Date.now() + 900000);
   const dlCall = (fn) => withinBudget(fn, Math.max(0, deadline - Date.now()));
+  // Уборка — отдельный маленький фиксированный бюджет, не из остатка капа
+  // (§4.5): отмена download и закрытие буферных вкладок обязаны выполняться
+  // и при уже исчерпанном бюджете генерации — dlCall с нулевым остатком
+  // вернулся бы до вызова dl.cancel(), и запоздалый saveAs оставил бы
+  // .part после уборки (аудит PLUG-381).
+  const DL_CLEANUP_BUDGET_MS = 500;
+  const dlCleanupCall = (fn) => withinBudget(fn, DL_CLEANUP_BUDGET_MS);
 
   let scanMeta = {};
   try {
@@ -5304,7 +5309,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       });
       if (settled || !first) {
         try {
-          await dlCall(() => (p.close ? p.close() : null));
+          await dlCleanupCall(() => (p.close ? p.close() : null));
         } catch {}
         return null;
       }
@@ -5314,7 +5319,7 @@ async function collectGeneratedFiles(page, opts = {}) {
         return { kind: 'page', page: p, url: first };
       }
       try {
-        await dlCall(() => (p.close ? p.close() : null));
+        await dlCleanupCall(() => (p.close ? p.close() : null));
       } catch {}
       return null;
     };
@@ -5505,18 +5510,22 @@ async function collectGeneratedFiles(page, opts = {}) {
           const dest = destFor(name);
           const saveRemMs = deadline - Date.now();
           if (saveRemMs <= 0) {
-            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
+            try { if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel()); } catch {}
             skipNote(name, 'session cap exceeded');
             return;
           }
           const CAP_TIMEOUT = Symbol('CAP_TIMEOUT');
+          const savePromise = dl.saveAs(`${dest}.part`);
           const saveRes = await withTimeout(
-            dl.saveAs(`${dest}.part`),
+            savePromise,
             Math.max(1, saveRemMs),
             CAP_TIMEOUT
           ).catch(() => null);
           if (saveRes === CAP_TIMEOUT || Date.now() >= deadline) {
-            try { if (typeof dl.cancel === 'function') await dlCall(() => dl.cancel()); } catch {}
+            try { if (typeof dl.cancel === 'function') await dlCleanupCall(() => dl.cancel()); } catch {}
+            // Дожидаемся отменённого saveAs в пределах бюджета уборки:
+            // запоздалое завершение не должно записать .part после unlink.
+            try { await withTimeout(savePromise.then(() => {}, () => {}), DL_CLEANUP_BUDGET_MS, null); } catch {}
             try { if (fs.existsSync(`${dest}.part`)) fs.unlinkSync(`${dest}.part`); } catch {}
             skipNote(name, 'session cap exceeded');
             return;
@@ -5555,7 +5564,7 @@ async function collectGeneratedFiles(page, opts = {}) {
           }
         } finally {
           try {
-            await dlCall(() => (p.close ? p.close() : null));
+            await dlCleanupCall(() => (p.close ? p.close() : null));
           } catch {}
         }
       } else if (winner.kind === 'response') {
@@ -5655,7 +5664,7 @@ async function collectGeneratedFiles(page, opts = {}) {
       // Вкладка, отдавшая download-ивент, тоже закрывается.
       if (winner && winner.page && typeof winner.page.close === 'function') {
         try {
-          await dlCall(() => winner.page.close());
+          await dlCleanupCall(() => winner.page.close());
         } catch {}
       }
     }
