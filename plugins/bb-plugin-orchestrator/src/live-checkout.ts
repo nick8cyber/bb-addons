@@ -37,6 +37,7 @@ import {
   lstat as lstatP,
   readdir as readdirP,
   readFile as readFileP,
+  realpath as realpathP,
   rename as renameP,
   rm as rmP,
   stat as statP,
@@ -85,6 +86,45 @@ export function gitCommonDirFromFs(copy: string): string {
       if (rel) return real(isAbsolute(rel) ? rel : resolve(gitDir, rel));
     } catch {}
     return real(gitDir);
+  } catch {
+    return "";
+  }
+}
+
+/** Асинхронный вариант `gitCommonDirFromFs` для циклов по множеству
+ * копий в серверном рантайме: тот же разбор `.git`/`commondir` через
+ * fs/promises, без спавна git и без удержания event loop синхронными
+ * stat/readFile/realpath. */
+export async function gitCommonDirFromFsAsync(copy: string): Promise<string> {
+  const realAsync = async (p: string): Promise<string> => {
+    try {
+      return await realpathP(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  try {
+    const root = await realAsync(copy);
+    const dotgit = join(root, ".git");
+    let st;
+    try {
+      st = await statP(dotgit);
+    } catch {
+      return "";
+    }
+    let gitDir = "";
+    if (st.isDirectory()) gitDir = dotgit;
+    else if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(await readFileP(dotgit, "utf8"));
+      if (!m) return "";
+      const target = m[1].trim();
+      gitDir = isAbsolute(target) ? target : resolve(root, target);
+    } else return "";
+    try {
+      const rel = (await readFileP(join(gitDir, "commondir"), "utf8")).trim();
+      if (rel) return await realAsync(isAbsolute(rel) ? rel : resolve(gitDir, rel));
+    } catch {}
+    return await realAsync(gitDir);
   } catch {
     return "";
   }
@@ -457,7 +497,7 @@ export interface ChmodStats {
   skippedSymlinks: number;
 }
 
-const yieldLoop = () => new Promise<void>((r) => setImmediate(r));
+const yieldLoop = () => new Promise<void>((r) => setTimeout(r, 0));
 
 /**
  * Права служебной живой копии (§24.1 п.3, п.7.3): `makeWritable=false` —
@@ -563,8 +603,11 @@ async function findNodeModulesDirs(root: string): Promise<string[]> {
 
 /** u+w внутри одного каталога node_modules: async внешний find под
  * `nice -n 10` (§24.1 п.7.4), симлинки не трогаются (-type l -prune),
- * потомки живут в группе процессов runner'а. При недоступности find —
- * асинхронный обход fs/promises. */
+ * потомки живут в группе процессов runner'а. Порядок строго
+ * children-first/root-last: корень становится записываемым только после
+ * полного прохода по потомкам, поэтому прерванная миграция не маскируется
+ * записываемым корнем при повторе. При недоступности find — асинхронный
+ * обход fs/promises в том же post-order. */
 async function unlockNodeModulesDir(
   nmDir: string,
   runner?: (file: string, args: string[], opts: { timeoutMs?: number }) => Promise<ProcessResult>,
@@ -575,6 +618,9 @@ async function unlockNodeModulesDir(
     "10",
     "find",
     nmDir,
+    "-mindepth",
+    "1",
+    "-depth",
     "-type",
     "l",
     "-prune",
@@ -585,7 +631,10 @@ async function unlockNodeModulesDir(
     "{}",
     "+",
   ], { timeoutMs: 600_000 });
-  if (!r.error && r.exitCode === 0) return;
+  if (!r.error && r.exitCode === 0) {
+    const root = await run("chmod", ["u+w", nmDir], { timeoutMs: 30_000 });
+    if (!root.error && root.exitCode === 0) return;
+  }
   // Fallback без nice/find: асинхронный обход с уступкой event loop.
   let count = 0;
   const walk = async (p: string): Promise<void> => {
@@ -598,9 +647,6 @@ async function unlockNodeModulesDir(
     count += 1;
     if (count % 100 === 0) await yieldLoop();
     if (st.isSymbolicLink()) return;
-    try {
-      await chmodP(p, (st.mode & 0o7777) | 0o200);
-    } catch {}
     if (st.isDirectory()) {
       let entries: string[] = [];
       try {
@@ -608,8 +654,43 @@ async function unlockNodeModulesDir(
       } catch {}
       for (const e of entries) await walk(join(p, e));
     }
+    // post-order: потомки уже обработаны, корень node_modules — последним.
+    try {
+      await chmodP(p, (st.mode & 0o7777) | 0o200);
+    } catch {}
   };
   await walk(nmDir);
+}
+
+/** Есть ли внутри node_modules хотя бы один несимлинк без u+w.
+ * Внешний `find` read-only: частично прерванная старая миграция
+ * распознаётся даже когда сам корень уже записываемый. */
+async function hasLockedNodeModulesEntry(
+  nmDir: string,
+  runner?: (file: string, args: string[], opts: { timeoutMs?: number }) => Promise<ProcessResult>,
+): Promise<boolean> {
+  const run = runner ?? ((f: string, a: string[], o: { timeoutMs?: number }) => runProcess(f, a, o));
+  const r = await run("nice", [
+    "-n",
+    "10",
+    "find",
+    nmDir,
+    "-mindepth",
+    "1",
+    "-type",
+    "l",
+    "-prune",
+    "-o",
+    "!",
+    "-perm",
+    "-u+w",
+    "-print",
+    "-quit",
+  ], { timeoutMs: 600_000 });
+  if (!r.error && r.exitCode === 0) return r.stdout.trim().length > 0;
+  // Fallback: консервативно считаем дерево подозрительным и пускаем
+  // идемпотентный unlock — chmod существующего u+w безопасен.
+  return true;
 }
 
 /**
@@ -644,7 +725,12 @@ export async function migrateLiveCopyNodeModules(
     } catch {
       continue;
     }
-    if (writable) {
+    // Корень u+w сам по себе не доказывает завершение миграции: старый
+    // прерванный проход мог успеть разблокировать его до вложенных узлов.
+    // Поэтому записываемый корень проходит read-only проверку смешанного
+    // состояния; chmod нужен только при реальной залоченной записи внутри.
+    const needsUnlock = !writable || await hasLockedNodeModulesEntry(nm, opts.runner);
+    if (!needsUnlock) {
       alreadyWritableDirs += 1;
       continue;
     }

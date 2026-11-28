@@ -22,8 +22,13 @@ import {
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readdir as readdirP, readFile as readFileP } from "node:fs/promises";
-import { gitCommonDirFromFs } from "./live-checkout.js";
+import {
+  readdir as readdirP,
+  readFile as readFileP,
+  realpath as realpathP,
+  stat as statP,
+} from "node:fs/promises";
+import { gitCommonDirFromFsAsync } from "./live-checkout.js";
 import { OrchestratorError } from "./errors.js";
 import type { DelegationStore } from "./store.js";
 import type { BbProjectListItem } from "./delegate-base.js";
@@ -66,6 +71,27 @@ export function realPath(p: string): string {
     return realpathSync(p);
   } catch {
     return resolve(p);
+  }
+}
+
+const yieldEventLoop = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** realpath без падения на отсутствующем пути — семантика sync realPath,
+ * но без удержания event loop в metadata-циклах doctor. */
+async function realPathAsync(p: string): Promise<string> {
+  try {
+    return await realpathP(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+/** realpath только существующего пути; missing-dir — null. */
+async function realPathIfExists(p: string): Promise<string | null> {
+  try {
+    return await realpathP(p);
+  } catch {
+    return null;
   }
 }
 
@@ -367,34 +393,52 @@ export async function effectiveHooksPath(exec: RunCmd, copy: string): Promise<st
 
 async function listWorktrees(exec: RunCmd, copy: string): Promise<string[]> {
   const out = await tryExec(exec, "git", ["-C", copy, "worktree", "list", "--porcelain"]);
-  return parseWorktreeList(out);
+  return await filterExistingRealPaths(parseWorktreeList(out));
 }
 
-/** Разбор `git worktree list --porcelain`: missing-dir/prunable записи
- * отсекаются без запуска git — `git worktree prune` строго запрещён
+/** Разбор `git worktree list --porcelain` — чистый синтаксический разбор
+ * без обращения к ФС. Проверка missing-dir и realpath — только асинхронная
+ * в `filterExistingRealPaths`; `git worktree prune` строго запрещён
  * (§16.3, PLUG-203). */
 export function parseWorktreeList(out: string): string[] {
   const res: string[] = [];
   for (const line of out.split("\n")) {
     if (line.startsWith("worktree ")) {
       const p = line.slice("worktree ".length).trim();
-      if (p && existsSync(p)) res.push(realPath(p));
+      if (p) res.push(p);
     }
   }
   return res;
 }
 
-/** Каталог gitdir копии без процессов: `.git` каталог или файл gitdir. */
-function gitDirOf(copy: string): string {
+/** Асинхронная фильтрация missing-dir + канонизация realpath с уступкой
+ * event loop: при 1000+ зарегистрированных worktree ни один sync-сисколл
+ * не выполняется внутри цикла doctor. */
+async function filterExistingRealPaths(paths: string[]): Promise<string[]> {
+  const out: string[] = [];
+  const batchSize = 16;
+  for (let start = 0; start < paths.length; start += batchSize) {
+    const part = await Promise.all(
+      paths.slice(start, start + batchSize).map((p) => realPathIfExists(p)),
+    );
+    for (const rp of part) if (rp) out.push(rp);
+    await yieldEventLoop();
+  }
+  return out;
+}
+
+/** Каталог gitdir копии без процессов и sync-ФС: `.git` каталог или
+ * файл gitdir, читаемые через fs/promises. */
+async function gitDirOf(copy: string): Promise<string> {
   try {
     const dotgit = join(copy, ".git");
-    const st = statSync(dotgit);
-    if (st.isDirectory()) return realPath(dotgit);
+    const st = await statP(dotgit);
+    if (st.isDirectory()) return await realPathAsync(dotgit);
     if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotgit, "utf8"));
+      const m = /^gitdir:\s*(.+)$/m.exec(await readFileP(dotgit, "utf8"));
       if (!m) return "";
       const t = m[1].trim();
-      return realPath(isAbsolute(t) ? t : resolve(copy, t));
+      return await realPathAsync(isAbsolute(t) ? t : resolve(copy, t));
     }
   } catch {}
   return "";
@@ -438,7 +482,7 @@ export async function readWorktreeHooksPaths(commonDir: string): Promise<Map<str
     }
   };
   // Основная копия: её overrides лежат в <commonDir>/config.worktree.
-  const mainCopy = commonDir.endsWith("/.git") ? realPath(commonDir.slice(0, -"/.git".length)) : "";
+  const mainCopy = commonDir.endsWith("/.git") ? await realPathAsync(commonDir.slice(0, -"/.git".length)) : "";
   const mainVal = await readOne(join(commonDir, "config.worktree"));
   if (mainCopy && mainVal !== undefined) out.set(mainCopy, mainVal);
   // Linked worktrees: каталоги <commonDir>/worktrees/<id>.
@@ -448,12 +492,15 @@ export async function readWorktreeHooksPaths(commonDir: string): Promise<Map<str
   } catch {
     return out;
   }
+  let n = 0;
   for (const id of ids) {
+    n += 1;
+    if (n % 50 === 0) await yieldEventLoop();
     const dir = join(commonDir, "worktrees", id);
     let copyPath = "";
     try {
       const gitdir = (await readFileP(join(dir, "gitdir"), "utf8")).trim();
-      if (gitdir) copyPath = realPath(dirname(gitdir));
+      if (gitdir) copyPath = (await realPathIfExists(dirname(gitdir))) ?? "";
     } catch {
       continue; // missing-dir и битые записи отсекаются без git
     }
@@ -471,6 +518,17 @@ const OVERRIDE_SCOPES = new Set(["local", "worktree", "command"]);
 function pointsAt(value: string, copy: string, target: string): boolean {
   const v = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
   return realPath(isAbsolute(v) ? v : resolve(copy, v)) === target;
+}
+
+/** Асинхронный вариант для цикла doctor по копиям. */
+async function pointsAtAsync(
+  value: string,
+  copy: string,
+  target: string,
+  real: (p: string) => Promise<string> = realPathAsync,
+): Promise<boolean> {
+  const v = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+  return (await real(isAbsolute(v) ? v : resolve(copy, v))) === target;
 }
 
 /**
@@ -835,7 +893,7 @@ export async function runHooksDoctor(
   opts: DoctorOptions = {},
 ): Promise<DoctorResult> {
   const hooksDir = opts.hooksDir ? resolve(opts.hooksDir) : defaultHooksDir();
-  const want = realPath(hooksDir);
+  const want = await realPathAsync(hooksDir);
   const exec = opts.runCmd ?? defaultExec;
   const issues: DoctorIssue[] = [];
 
@@ -845,7 +903,7 @@ export async function runHooksDoctor(
   for (const name of HOOK_NAMES) {
     const file = join(hooksDir, name);
     try {
-      const st = statSync(file);
+      const st = await statP(file);
       if (!st.isFile()) missing.push(name);
       else if (!(st.mode & 0o111)) nonExec.push(name);
     } catch {
@@ -853,7 +911,11 @@ export async function runHooksDoctor(
     }
   }
   for (const f of HOOK_SUPPORT_FILES) {
-    if (!existsSync(join(hooksDir, f))) missing.push(f);
+    try {
+      await statP(join(hooksDir, f));
+    } catch {
+      missing.push(f);
+    }
   }
   if (missing.length) {
     issues.push({
@@ -871,14 +933,18 @@ export async function runHooksDoctor(
   // 1b. Реестр projects.json (§24.4 п.2).
   const projFile = join(hooksDir, "projects.json");
   let projectsList: string[] | null = null;
-  if (!existsSync(projFile)) {
+  let projRaw = "";
+  try {
+    projRaw = await readFileP(projFile, "utf8");
+  } catch {
     issues.push({
       type: "missing-projects-registry",
       detail: `реестр проектов не найден: ${projFile}; запусти bb orchestrator hooks install`,
     });
-  } else {
+  }
+  if (projRaw) {
     try {
-      const parsed = JSON.parse(readFileSync(projFile, "utf8"));
+      const parsed = JSON.parse(projRaw);
       if (Array.isArray(parsed)) {
         projectsList = parsed;
       } else {
@@ -897,22 +963,24 @@ export async function runHooksDoctor(
 
   // 1c. Проверка exclusions на покрытие проектов (§24.4 п.5).
   const exclusionsFile = join(hooksDir, "exclusions");
-  if (existsSync(exclusionsFile)) {
+  let exclRaw = "";
+  try {
+    exclRaw = await readFileP(exclusionsFile, "utf8");
+  } catch {}
+  if (exclRaw) {
     let liveList: string[] = [];
     const liveFile = join(hooksDir, "live-copies.json");
-    if (existsSync(liveFile)) {
-      try {
-        const p = JSON.parse(readFileSync(liveFile, "utf8"));
-        if (Array.isArray(p)) liveList = p;
-      } catch {}
-    }
+    try {
+      const p = JSON.parse(await readFileP(liveFile, "utf8"));
+      if (Array.isArray(p)) liveList = p;
+    } catch {}
     const targets: string[] = [];
     if (projectsList) {
       for (const p of projectsList) targets.push(dirname(p));
     }
     for (const l of liveList) targets.push(l);
 
-    const lines = readFileSync(exclusionsFile, "utf8").split("\n");
+    const lines = exclRaw.split("\n");
     const covered: string[] = [];
     for (const line of lines) {
       const raw = line.trim();
@@ -932,25 +1000,61 @@ export async function runHooksDoctor(
   }
 
   // 2. Копии (§24.1 п.7.1 — O(1) вызовов git от числа worktree).
+  // Вся metadata-фильтрация асинхронная: при 1000+ worktree ни один
+  // existsSync/realpathSync/statSync/readFileSync не выполняется в цикле,
+  // а каждые 50 узлов цикл дополнительно уступает event loop.
   const copies = new Set<string>();
-  const add = (p: string | null | undefined) => {
-    if (p && existsSync(p)) copies.add(realPath(p));
+  const copyCommon = new Map<string, string>();
+  let metadataOps = 0;
+  const metadataTick = async () => {
+    metadataOps += 1;
+    if (metadataOps % 16 === 0) await yieldEventLoop();
+  };
+  const add = async (p: string | null | undefined, common?: string): Promise<string | null> => {
+    if (!p) return null;
+    await metadataTick();
+    const rp = await realPathIfExists(p);
+    if (!rp) return null;
+    copies.add(rp);
+    if (common && !copyCommon.has(rp)) copyCommon.set(rp, common);
+    return rp;
   };
   const repo = opts.copy ? resolve(opts.copy) : opts.repo ? resolve(opts.repo) : process.cwd();
-  add(repo);
-  const mainCommon = gitCommonDirFromFs(repo);
+  const repoCopy = await add(repo);
+  const mainCommon = repoCopy ? await gitCommonDirFromFsAsync(repoCopy) : "";
+  if (repoCopy && mainCommon) copyCommon.set(repoCopy, mainCommon);
   // Вызов git №1 на основной репозиторий: список worktree. missing-dir
-  // отсекаются existsSync внутри разбора, prune не запускается никогда.
+  // отсекаются async realpath, prune не запускается никогда.
   const wtOut = await tryExec(exec, "git", ["-C", repo, "worktree", "list", "--porcelain"]);
-  for (const w of parseWorktreeList(wtOut)) add(w);
-  for (const live of opts.liveCheckouts ?? []) add(live);
+  // Все записи одного `worktree list` заведомо делят один git-common-dir —
+  // per-worktree резолвинг common dir не нужен вовсе. Фильтрация missing-dir
+  // идёт ограниченными async-пачками, а не последовательным O(N)-ожиданием.
+  for (const w of await filterExistingRealPaths(parseWorktreeList(wtOut))) {
+    copies.add(w);
+    if (mainCommon && !copyCommon.has(w)) copyCommon.set(w, mainCommon);
+  }
+  for (const live of opts.liveCheckouts ?? []) {
+    const rp = await add(live);
+    if (rp && !copyCommon.has(rp)) {
+      await metadataTick();
+      const common = await gitCommonDirFromFsAsync(rp);
+      if (common) copyCommon.set(rp, common);
+    }
+  }
   if (opts.store && mainCommon) {
     try {
       for (const row of opts.store.activeCoordinatorWorktrees?.() ?? []) {
         const p = row.worktree_path;
-        if (!p || !existsSync(p)) continue;
-        // Принадлежность к репозиторию — чтением .git/commondir, без git.
-        if (gitCommonDirFromFs(p) === mainCommon) add(p);
+        if (!p) continue;
+        await metadataTick();
+        const rp = await realPathIfExists(p);
+        if (!rp) continue;
+        // Принадлежность к репозиторию — async чтением .git/commondir, без git.
+        const common = copyCommon.get(rp) ?? await gitCommonDirFromFsAsync(rp);
+        if (common === mainCommon) {
+          copies.add(rp);
+          if (!copyCommon.has(rp)) copyCommon.set(rp, common);
+        }
       }
     } catch {
       /* база без таблицы — копии координаторов не добавляются */
@@ -963,13 +1067,23 @@ export async function runHooksDoctor(
   // worktree-переопределения разрешаются аналитически.
   const groups = new Map<string, string[]>();
   for (const copy of copies) {
-    const common = gitCommonDirFromFs(copy) || `unknown:${copy}`;
+    await metadataTick();
+    const common = (copyCommon.get(copy) ?? (await gitCommonDirFromFsAsync(copy))) || `unknown:${copy}`;
+    if (!common.startsWith("unknown:") && !copyCommon.has(copy)) copyCommon.set(copy, common);
     const arr = groups.get(common) ?? [];
     arr.push(copy);
     groups.set(common, arr);
   }
 
   const ownerLines: string[] = [];
+  const realPathCache = new Map<string, string>();
+  const cachedRealPathAsync = async (p: string): Promise<string> => {
+    const hit = realPathCache.get(p);
+    if (hit !== undefined) return hit;
+    const rp = await realPathAsync(p);
+    realPathCache.set(p, rp);
+    return rp;
+  };
   for (const [common, groupCopies] of groups) {
     if (common.startsWith("unknown:")) continue;
     const probe = groupCopies[0]!;
@@ -1010,7 +1124,7 @@ export async function runHooksDoctor(
           ? { scope: shared.scope, value: shared.value }
           : undefined;
       if (overrideEntry && OVERRIDE_SCOPES.has(overrideEntry.scope)) {
-        if (!pointsAt(overrideEntry.value, copy, want)) {
+        if (!(await pointsAtAsync(overrideEntry.value, copy, want, cachedRealPathAsync))) {
           const detail =
             `копия ${copy} имеет ${overrideEntry.scope} core.hooksPath=${overrideEntry.value}; ` +
             `перенос — владельцем: bb orchestrator hooks install --fix-local ${copy} --confirm`;
@@ -1027,15 +1141,16 @@ export async function runHooksDoctor(
       const configured = wtValue !== undefined ? wtValue : shared?.value;
       if (configured) {
         const v = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
-        eff = realPath(isAbsolute(v) ? v : resolve(copy, v));
+        eff = await cachedRealPathAsync(isAbsolute(v) ? v : resolve(copy, v));
       } else if (copy === probe && probeEffectiveRaw) {
-        eff = realPath(probeEffectiveRaw);
+        eff = await realPathAsync(probeEffectiveRaw);
       } else {
         // Умолчание без настройки: <gitdir>/hooks — у linked worktree
         // свой gitdir в <common>/worktrees/<id>.
-        const gd = gitDirOf(copy);
-        eff = gd ? realPath(join(gd, "hooks")) : null;
+        const gd = await gitDirOf(copy);
+        eff = gd ? await realPathAsync(join(gd, "hooks")) : null;
       }
+      await metadataTick();
       if (eff !== want) {
         issues.push({
           copy,

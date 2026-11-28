@@ -34,6 +34,7 @@ import {
   beginPublish,
   issueLiveToken,
   revokeLiveToken,
+  LIVE_TIMEOUTS,
 } from "./live-checkout.js";
 import { verifyReleaseDocumentsGate } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph.js";
@@ -5685,7 +5686,7 @@ export async function runPostPublish(
             const fetchRes = await deps.cmd.run(
               "git",
               ["-C", co, "fetch", "origin"],
-              { timeoutMs: 180_000, ...(liveEnv ? { env: liveEnv } : {}) },
+              { timeoutMs: LIVE_TIMEOUTS.fetchMs, ...(liveEnv ? { env: liveEnv } : {}) },
             );
             // §22.3: инфраструктурный сбой (fetch/ff) — понятная строка,
             // сырой вывод git — только в журнал плагина.
