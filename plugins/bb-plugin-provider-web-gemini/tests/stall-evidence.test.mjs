@@ -454,6 +454,8 @@ test("deadline before generation stage does not collect stall evidence", async (
 test("user cancellation does not collect stall evidence", async (t) => {
   const tmpDir = setupTempDir(t);
   const ac = new AbortController();
+  const callOrder = [];
+  let stopClicked = false;
 
   let fakeNow = 1_000_000;
   const realDateNow = Date.now;
