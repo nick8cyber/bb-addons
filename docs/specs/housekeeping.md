@@ -2,7 +2,7 @@
 title: housekeeping — единая уборка BB (треды, хранилища, рабочие копии, временные файлы)
 status: approved
 updated: 2026-11-28
-revision: 2 (решения владельца утверждены 28.11)
+revision: 3 (заход по аудиту владельца 28.11: корни архивных поддеревьев под живыми координаторами, пагинация listAllThreads, archiveHiddenSubagents, hiddenAfterDays, O(1) automations, RPC storage-native — реализовано в 16d9fef; 2 — решения владельца утверждены 28.11)
 ---
 
 # housekeeping
