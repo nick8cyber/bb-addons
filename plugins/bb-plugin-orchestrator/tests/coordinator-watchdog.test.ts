@@ -41,7 +41,7 @@ function makeHarness(
   opts: {
     timing?: Policy["timing"];
     limits?: Policy["limits"];
-    workGraphMode?: "off" | "observe" | "strict";
+    workGraphMode?: string | ((projectId?: string | null) => string);
     upstream?: WatchdogDeps["upstream"];
   } = {},
 ) {
@@ -169,7 +169,12 @@ function makeHarness(
     enqueue: async (fn) => fn(),
     now: () => nowMs,
     ...(opts.workGraphMode
-      ? { workGraphMode: () => opts.workGraphMode! }
+      ? {
+          workGraphMode:
+            typeof opts.workGraphMode === "function"
+              ? opts.workGraphMode
+              : () => opts.workGraphMode as string,
+        }
       : {}),
     ...(opts.upstream ? { upstream: opts.upstream } : {}),
   };
@@ -981,6 +986,71 @@ test("§5.6 (r34.1/r34): work graph on — only intervention queue states wake t
   const text = h.sends[0]!.input[0]!.text!;
   assert.match(text, /PLUG-6/);
   assert.doesNotMatch(text, /PLUG-5/);
+});
+
+test("§5.6 (r34.17, PLUG-447) test 17: workGraphMode=shadow wakes coordinator on completed delegation despite task in task_queue", async () => {
+  const h = makeHarness({ workGraphMode: "shadow" });
+  const c = h.coordinator("thr_c");
+  h.doneDelegation("thr_c", "PLUG-447");
+
+  // Task is in task_queue (e.g. adopted in shadow mode)
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('PLUG-447', 'proj_bb', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+    )
+    .run();
+
+  await h.warm();
+  await h.watchdog.onThreadIdle(c);
+  await h.watchdog.checkTimers();
+  h.advance(NUDGE_MIN * 60_000 + 1);
+  await h.watchdog.checkTimers();
+
+  assert.equal(h.sends.length, 1, "coordinator is nudged in shadow mode on completed delegation");
+  assert.match(h.sends[0]!.input[0]!.text!, /PLUG-447/);
+});
+
+test("§5.6 (r34.17, PLUG-447) test 18: project-level strict vs shadow: only strict tasks are excluded from coordinator watchdog", async () => {
+  const h = makeHarness({
+    workGraphMode: (pid?: string | null) => (pid === "proj_strict" ? "strict" : "shadow"),
+  });
+  const c = h.coordinator("thr_c");
+
+  // PLUG-1 is in strict project: done delegation + running in task_queue -> excluded from watchdog
+  h.doneDelegation("thr_c", "PLUG-1", "done", { projectId: "proj_strict" });
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('PLUG-1', 'proj_strict', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+    )
+    .run();
+
+  // PLUG-2 is in shadow project: done delegation + running in task_queue -> NOT excluded from watchdog
+  h.doneDelegation("thr_c", "PLUG-2", "done", { projectId: "proj_shadow" });
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('PLUG-2', 'proj_shadow', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+    )
+    .run();
+
+  await h.warm();
+  await h.watchdog.onThreadIdle(c);
+  await h.watchdog.checkTimers();
+  h.advance(NUDGE_MIN * 60_000 + 1);
+  await h.watchdog.checkTimers();
+
+  assert.equal(h.sends.length, 1);
+  const text = h.sends[0]!.input[0]!.text!;
+  assert.match(text, /PLUG-2/, "shadow task wakes coordinator");
+  assert.doesNotMatch(text, /PLUG-1/, "strict task is driven by run-queue and does not wake coordinator");
 });
 
 test("§5.6 (r34.1): an owner message after escalation revives the coordinator", async () => {

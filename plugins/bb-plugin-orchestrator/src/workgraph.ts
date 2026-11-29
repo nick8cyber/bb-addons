@@ -4189,6 +4189,232 @@ async function advancePrOpenTask(
   return false;
 }
 
+/**
+ * §32.5.9 (r34.13, PLUG-447): Теневой проход только читает: гейт спеки без записи и база из ветки задачи.
+ * Ref базы выбирает вызывающий код теневого прохода по порядку 1)–3) и передаёт в from.
+ * Базовая ветка пресета/проекта по умолчанию (origin/main) не используется.
+ */
+async function evaluateShadowSpecGate(opts: {
+  t: TaskQueueRow;
+  wouldTransition: any;
+  payload: any;
+  defaultRepoRoot?: string | null;
+  deps: RunQueueDeps;
+  getTaskMode: (projectId?: string | null) => WorkGraphMode;
+  writeShadowEval: (taskKey: string, evalObj: any) => void;
+}): Promise<void> {
+  const { t, wouldTransition, payload, defaultRepoRoot, deps, getTaskMode, writeShadowEval } = opts;
+  try {
+    const tRepo = deps.resolveTaskRepoContext
+      ? await Promise.resolve(deps.resolveTaskRepoContext(t)).catch(() => null)
+      : null;
+    const proj =
+      t.project_id && deps.resolveProject
+        ? await Promise.resolve(deps.resolveProject(t.project_id)).catch(() => null)
+        : (deps.project ?? null);
+    const effectiveRepo = tRepo?.repoRoot ?? defaultRepoRoot;
+
+    if (!deps.cmd || !effectiveRepo) {
+      writeShadowEval(t.task_key, {
+        command: "run-queue",
+        evaluated_at: Date.now(),
+        would_transition: wouldTransition,
+        spec_gate: {
+          outcome: "not_run",
+          detail: "task-branch-unresolved",
+        },
+        note: "вычислено, но не подключено",
+        current_node: t.node,
+        current_status: t.status,
+      });
+      return;
+    }
+
+    // §32.5.9 п. 3: Ref базы выбирает вызывающий код теневого прохода
+    let chosenRef: string | null = null;
+    let chosenSource: "task-branch" | "merge-base-branch" | null = null;
+    let chosenBaseBranchName: string | null = null;
+
+    const b =
+      t.branch?.trim() ||
+      computeTaskBranch(t.task_key, t.route);
+    if (b) {
+      // 1) сначала локальный ref <branch>
+      const localCheck = await deps.cmd
+        .run("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${b}`], { cwd: effectiveRepo })
+        .catch(() => ({ exitCode: 1, stdout: "" }));
+      if (localCheck.exitCode === 0 && localCheck.stdout.trim().length === 40) {
+        chosenRef = b;
+        chosenSource = "task-branch";
+        chosenBaseBranchName = b;
+      } else {
+        // затем origin/<branch>
+        const originCheck = await deps.cmd
+          .run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`], { cwd: effectiveRepo })
+          .catch(() => ({ exitCode: 1, stdout: "" }));
+        if (originCheck.exitCode === 0 && originCheck.stdout.trim().length === 40) {
+          chosenRef = `origin/${b}`;
+          chosenSource = "task-branch";
+          chosenBaseBranchName = b;
+        }
+      }
+    }
+
+    // 2) ветка задана, но ещё не создана, и запись на узле start -> origin/<mergeBaseBranch>
+    if (!chosenRef && b && t.node === "start") {
+      const mergeBase =
+        tRepo?.mergeBaseBranch?.trim() ||
+        (proj as any)?.baseBranch?.trim() ||
+        deps.mergeBaseBranch?.trim() ||
+        (deps.resolveTaskRepoContext ? null : "main");
+      if (mergeBase) {
+        const mbOriginCheck = await deps.cmd
+          .run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${mergeBase}`], { cwd: effectiveRepo })
+          .catch(() => ({ exitCode: 1, stdout: "" }));
+        if (mbOriginCheck.exitCode === 0 && mbOriginCheck.stdout.trim().length === 40) {
+          chosenRef = `origin/${mergeBase}`;
+          chosenSource = "merge-base-branch";
+          chosenBaseBranchName = mergeBase;
+        } else {
+          const mbLocalCheck = await deps.cmd
+            .run("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${mergeBase}`], { cwd: effectiveRepo })
+            .catch(() => ({ exitCode: 1, stdout: "" }));
+          if (mbLocalCheck.exitCode === 0 && mbLocalCheck.stdout.trim().length === 40) {
+            chosenRef = mergeBase;
+            chosenSource = "merge-base-branch";
+            chosenBaseBranchName = mergeBase;
+          }
+        }
+      }
+    }
+
+    // 3) иначе -> not_run (task-branch-unresolved)
+    if (!chosenRef || !chosenSource || !chosenBaseBranchName) {
+      writeShadowEval(t.task_key, {
+        command: "run-queue",
+        evaluated_at: Date.now(),
+        would_transition: wouldTransition,
+        spec_gate: {
+          outcome: "not_run",
+          detail: "task-branch-unresolved",
+        },
+        note: "вычислено, но не подключено",
+        current_node: t.node,
+        current_status: t.status,
+      });
+      return;
+    }
+
+    // Без неявного отката: передаём from = chosenRef
+    const gateBase = await resolveSpecGateBase({
+      cmd: deps.cmd,
+      repoRoot: effectiveRepo,
+      from: chosenRef,
+      presetName: presetForLevel(deps.policy, t.level) ?? deps.policy?.routes?.[t.route]?.preset,
+      policy: deps.policy,
+      project: (proj as any) ?? (tRepo?.mergeBaseBranch ? { baseBranch: tRepo.mergeBaseBranch } : null),
+    });
+
+    if (!gateBase.baseSha || gateBase.baseSha.length !== 40) {
+      writeShadowEval(t.task_key, {
+        command: "run-queue",
+        evaluated_at: Date.now(),
+        would_transition: wouldTransition,
+        spec_gate: {
+          outcome: "not_run",
+          detail: "base-unresolved",
+        },
+        note: "вычислено, но не подключено",
+        current_node: t.node,
+        current_status: t.status,
+      });
+      return;
+    }
+
+    // Вызываем verifySpecBeforeCodeGate с readOnly: true и baseBranchName выбранной базы
+    try {
+      const gateRes = await verifySpecBeforeCodeGate({
+        taskKey: t.task_key,
+        role: "executor",
+        level: t.level,
+        store: deps.store,
+        cmd: deps.cmd,
+        repoRoot: effectiveRepo,
+        baseSha: gateBase.baseSha,
+        preparedBaseSha: chosenRef,
+        baseBranchName: chosenBaseBranchName,
+        presetName: gateBase.presetName,
+        workGraphMode: getTaskMode(t.project_id),
+        policy: deps.policy,
+        project: proj,
+        approvalMode: deps.approvalMode,
+        task: t,
+        payload,
+        readOnly: true,
+      });
+
+      const passEval: Record<string, any> = {
+        command: "run-queue",
+        evaluated_at: Date.now(),
+        would_transition: wouldTransition,
+        spec_gate: {
+          outcome: "pass",
+          base: {
+            ref: chosenRef,
+            sha: gateBase.baseSha,
+            source: chosenSource,
+          },
+          ...(gateRes && (gateRes as any).wouldSaveContract
+            ? { would_save_contract: (gateRes as any).wouldSaveContract }
+            : {}),
+        },
+        note: "вычислено, но не подключено",
+        current_node: t.node,
+        current_status: t.status,
+      };
+      writeShadowEval(t.task_key, passEval);
+    } catch (err: any) {
+      if (err?.code === "spec-gate-violation") {
+        const blockedEval = {
+          command: "run-queue",
+          evaluated_at: Date.now(),
+          would_transition: wouldTransition,
+          would_reject: "spec-gate-violation",
+          would_block: { reason: "spec-gate-violation" },
+          spec_gate: {
+            outcome: "reject",
+            detail: "spec-gate-violation",
+            base: {
+              ref: chosenRef,
+              sha: gateBase.baseSha,
+              source: chosenSource,
+            },
+          },
+          note: "вычислено, но не подключено",
+          current_node: t.node,
+          current_status: t.status,
+        };
+        writeShadowEval(t.task_key, blockedEval);
+      } else {
+        writeShadowEval(t.task_key, {
+          command: "run-queue",
+          evaluated_at: Date.now(),
+          would_transition: wouldTransition,
+          spec_gate: {
+            outcome: "not_run",
+            detail: err?.message || "error",
+          },
+          note: "вычислено, но не подключено",
+          current_node: t.node,
+          current_status: t.status,
+        });
+      }
+    }
+  } catch (e) {
+    // Continue loop in shadow evaluation
+  }
+}
+
 export async function runRunQueue(
   deps: RunQueueDeps,
 ): Promise<RunQueueResult> {
@@ -4552,50 +4778,15 @@ export async function runRunQueue(
         writeShadowEval(t.task_key, shadowEval);
 
         if (res.allowed && res.toNode === "code") {
-          try {
-            const tRepo = deps.resolveTaskRepoContext ? await Promise.resolve(deps.resolveTaskRepoContext(t)).catch(() => null) : null;
-            const proj = t.project_id && deps.resolveProject ? await Promise.resolve(deps.resolveProject(t.project_id)).catch(() => null) : (deps.project ?? null);
-            const effectiveRepo = tRepo?.repoRoot ?? repoRoot;
-            // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
-            const gateBase = await resolveSpecGateBase({
-              cmd: deps.cmd,
-              repoRoot: effectiveRepo,
-              presetName: presetForLevel(deps.policy, t.level) ?? deps.policy?.routes?.[t.route]?.preset,
-              policy: deps.policy,
-              project: (proj as any) ?? (tRepo?.mergeBaseBranch ? { baseBranch: tRepo.mergeBaseBranch } : null),
-            });
-            await verifySpecBeforeCodeGate({
-              taskKey: t.task_key,
-              role: "executor",
-              level: t.level,
-              store: deps.store,
-              cmd: deps.cmd,
-              repoRoot: effectiveRepo,
-              baseSha: gateBase.baseSha,
-              baseBranchName: gateBase.baseBranchName,
-              presetName: gateBase.presetName,
-              workGraphMode: getTaskMode(t.project_id),
-              policy: deps.policy,
-              project: proj,
-              approvalMode: deps.approvalMode,
-              task: t,
-              payload,
-            });
-          } catch (err: any) {
-            if (err?.code === "spec-gate-violation") {
-              const blockedEval = {
-                command: "run-queue",
-                evaluated_at: Date.now(),
-                would_transition: shadowEval.would_transition,
-                would_reject: "spec-gate-violation",
-                would_block: { reason: "spec-gate-violation" },
-                note: "вычислено, но не подключено",
-                current_node: t.node,
-                current_status: t.status,
-              };
-              writeShadowEval(t.task_key, blockedEval);
-            }
-          }
+          await evaluateShadowSpecGate({
+            t,
+            wouldTransition: shadowEval.would_transition,
+            payload,
+            defaultRepoRoot: repoRoot,
+            deps,
+            getTaskMode,
+            writeShadowEval,
+          });
         }
       } catch (e) {
         // Continue loop in shadow evaluation
@@ -4731,50 +4922,15 @@ export async function runRunQueue(
         writeShadowEval(t.task_key, shadowEval);
 
         if (t.node === "code" || wouldTrans?.to_node === "code") {
-          try {
-            const tRepo = deps.resolveTaskRepoContext ? await Promise.resolve(deps.resolveTaskRepoContext(t)).catch(() => null) : null;
-            const proj = t.project_id && deps.resolveProject ? await Promise.resolve(deps.resolveProject(t.project_id)).catch(() => null) : (deps.project ?? null);
-            const effectiveRepo = tRepo?.repoRoot ?? repoRoot;
-            // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
-            const gateBase = await resolveSpecGateBase({
-              cmd: deps.cmd,
-              repoRoot: effectiveRepo,
-              presetName: presetForLevel(deps.policy, t.level) ?? deps.policy?.routes?.[t.route]?.preset,
-              policy: deps.policy,
-              project: (proj as any) ?? (tRepo?.mergeBaseBranch ? { baseBranch: tRepo.mergeBaseBranch } : null),
-            });
-            await verifySpecBeforeCodeGate({
-              taskKey: t.task_key,
-              role: "executor",
-              level: t.level,
-              store: deps.store,
-              cmd: deps.cmd,
-              repoRoot: effectiveRepo,
-              baseSha: gateBase.baseSha,
-              baseBranchName: gateBase.baseBranchName,
-              presetName: gateBase.presetName,
-              workGraphMode: getTaskMode(t.project_id),
-              policy: deps.policy,
-              project: proj,
-              approvalMode: deps.approvalMode,
-              task: t,
-              payload,
-            });
-          } catch (err: any) {
-            if (err?.code === "spec-gate-violation") {
-              const blockedEval = {
-                command: "run-queue",
-                evaluated_at: Date.now(),
-                would_transition: wouldTrans,
-                would_reject: "spec-gate-violation",
-                would_block: { reason: "spec-gate-violation" },
-                note: "вычислено, но не подключено",
-                current_node: t.node,
-                current_status: t.status,
-              };
-              writeShadowEval(t.task_key, blockedEval);
-            }
-          }
+          await evaluateShadowSpecGate({
+            t,
+            wouldTransition: wouldTrans,
+            payload,
+            defaultRepoRoot: repoRoot,
+            deps,
+            getTaskMode,
+            writeShadowEval,
+          });
         }
       } catch (e) {
         // Continue loop in shadow evaluation

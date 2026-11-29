@@ -506,6 +506,8 @@ export interface VerifySpecGateInput {
   payload?: any;
   specBeforeCode?: boolean;
   approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  /** §32.5.9 (r34.13, PLUG-447): shadow-mode observer pass — validate without mutating task_spec_contracts or task_queue. */
+  readOnly?: boolean;
 }
 
 export interface VerifyReleaseDocumentsInput {
@@ -1034,7 +1036,15 @@ export async function resolveExecutorBaseSha(opts: {
  */
 export async function verifySpecBeforeCodeGate(
   input: VerifySpecGateInput,
-): Promise<void> {
+): Promise<{
+  contract?: SpecContract;
+  wouldSaveContract?: {
+    kind: string;
+    spec_path?: string | null;
+    spec_sha?: string | null;
+    adr_path?: string | null;
+  };
+} | void> {
   // 1. Is enforcement active?
   const enforced = isSpecBeforeCodeEnforced({
     workGraphMode: input.workGraphMode,
@@ -1608,7 +1618,11 @@ export async function verifySpecBeforeCodeGate(
           prepSha = rev.stdout.trim();
         }
       }
-      if (prepSha && prepSha !== currentBaseSha) {
+      if (
+        prepSha &&
+        prepSha !== currentBaseSha &&
+        (!contract.specSha || isShaMatch(prepSha, contract.specSha))
+      ) {
         const diffPaths = [...specFiles, ...adrFiles];
         const diffRes = await cmd.run(
           "git",
@@ -1775,7 +1789,7 @@ export async function verifySpecBeforeCodeGate(
     );
   }
 
-  if (pendingContractToSave) {
+  if (pendingContractToSave && !input.readOnly) {
     const now = Date.now();
     input.store.saveSpecContract(
       {
@@ -1800,6 +1814,207 @@ export async function verifySpecBeforeCodeGate(
       });
     }
   }
+
+  return {
+    contract: contract ?? (pendingContractToSave ? {
+      ...pendingContractToSave,
+      taskKey: input.taskKey,
+    } : undefined),
+    wouldSaveContract: pendingContractToSave
+      ? {
+          kind: pendingContractToSave.kind,
+          spec_path: pendingContractToSave.specPath,
+          spec_sha: pendingContractToSave.specSha,
+          adr_path: pendingContractToSave.adrPath,
+        }
+      : undefined,
+  };
+}
+
+/**
+ * §31.9 (r34.13, PLUG-447): Materialize SpecContract into `task_spec_contracts`
+ * upon positive spec_review verdict ({"verdict":"OK","blockers":0}) in 3 steps:
+ * 1) verdict claims verdict_event_at (in setStatusIf);
+ * 2) asynchronous git range and ancestry checks outside transaction;
+ * 3) atomic recording of delegations.spec_contract_at and persisting contract into
+ *    task_spec_contracts and task_queue in a single transaction.
+ */
+export async function materializeSpecReviewContractOnVerdict(opts: {
+  store: DelegationStore;
+  delegation: {
+    id: number;
+    task_key: string;
+    project_id?: string | null;
+    continue_from?: string | null;
+    attach?: string | null;
+    finished_at?: number | null;
+    updated_at?: number | null;
+    created_at?: number | null;
+  };
+  reviewVerdict?: { verdict?: string; blockers?: number | null } | null;
+  cmd?: CmdRunner;
+  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  policy?: Policy | null;
+  project?: any;
+  resolveProject?: (projectId: string) => any;
+  workGraphMode?: string | ((projectId?: string | null) => string);
+}): Promise<boolean> {
+  const { store, delegation } = opts;
+  if (!delegation.attach) return false;
+  let att: any = null;
+  try {
+    att = JSON.parse(delegation.attach);
+  } catch {
+    return false;
+  }
+  if (!att || att.kind !== "spec_review" || !att.baseSha || !att.headSha || !att.repo) {
+    return false;
+  }
+
+  // §31.9: Check review verdict (must be OK with 0 blockers)
+  let reviewVerdict = opts.reviewVerdict;
+  if (!reviewVerdict) {
+    const verdictEvents = store.listEvents("review.verdict");
+    for (const ev of verdictEvents) {
+      try {
+        const doc = JSON.parse(ev.payload);
+        if (doc.delegationId === delegation.id) {
+          reviewVerdict = { verdict: doc.verdict, blockers: doc.blockers };
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (
+    !reviewVerdict ||
+    reviewVerdict.verdict !== "OK" ||
+    (reviewVerdict.blockers != null && reviewVerdict.blockers > 0)
+  ) {
+    return false;
+  }
+
+  const normKey = normalizeTaskKey(delegation.task_key);
+  const taskRow = store.getTask(normKey);
+
+  // Check enforcement: regardless of workGraph mode (including off), unless explicitly false
+  const enforced =
+    (opts.policy as any)?.specBeforeCode !== false &&
+    (opts.project as any)?.specBeforeCode !== false;
+  if (!enforced) {
+    return false;
+  }
+
+  // Check effective approval mode (must be auto, §31.9 item 2 and item 5)
+  const effectiveMode = resolveEffectiveApprovalMode({
+    taskConfirmationMode: (taskRow as any)?.confirmation_mode,
+    approvalMode: opts.approvalMode ?? "auto",
+    route: (taskRow as any)?.route,
+  });
+  if (effectiveMode === "manual") {
+    return false;
+  }
+
+  // Step 2: asynchronous git checks outside transaction (§31.9 item 1.2, item 2, item 4)
+  if (!opts.cmd || !att.repo) return false;
+
+  const rangeCheck = await verifySpecReviewRange(
+    opts.cmd,
+    att.repo,
+    att.baseSha,
+    att.headSha,
+  ).catch(() => ({ ok: false, specPaths: [] as string[] }));
+
+  if (!rangeCheck.ok) return false;
+
+  if (rangeCheck.specPaths.length > 0 && (!Array.isArray(att.specPaths) || att.specPaths.length === 0)) {
+    att.specPaths = rangeCheck.specPaths;
+  }
+
+  const rawPaths: string[] = Array.isArray(att.specPaths)
+    ? att.specPaths
+    : Array.isArray(att.paths)
+      ? att.paths
+      : [];
+  if (rawPaths.length === 0) return false;
+
+  // Check if replacing an older contract: git merge-base --is-ancestor
+  const existing = resolveTaskSpecContract(normKey, store);
+  if (existing?.specSha && existing.specSha !== att.headSha) {
+    const anc = await opts.cmd.run(
+      "git",
+      ["merge-base", "--is-ancestor", existing.specSha, att.headSha],
+      { cwd: att.repo },
+    ).catch(() => ({ exitCode: 1 }));
+    if (anc.exitCode !== 0) {
+      return false;
+    }
+  }
+
+  const uniqueSpecs = Array.from(new Set(rawPaths.filter((p) => p.includes("specs/") || p.endsWith(".md"))));
+  const docSpecs = uniqueSpecs.filter((p) => !p.includes("/adr/") && !p.startsWith("docs/adr/"));
+  const adrSpecs = uniqueSpecs.filter((p) => p.includes("/adr/") || p.startsWith("docs/adr/"));
+  const specPath =
+    docSpecs.length > 0
+      ? docSpecs.join(",")
+      : uniqueSpecs.length > 0
+        ? uniqueSpecs.join(",")
+        : rawPaths[0]!;
+  const adrPath = adrSpecs.length > 0 ? adrSpecs.join(",") : undefined;
+  const projId = delegation.project_id ?? att.projectId ?? (taskRow as any)?.project_id ?? "proj";
+
+  // Step 3: Atomic recording of spec_contract_at on delegation and persisting the contract
+  return store.recordSpecContractOnVerdict(delegation.id, (now: number) => {
+    // Re-check existing contract inside transaction
+    const storedRev = store.getSpecContract(normKey);
+    const reviewFinishedTime =
+      delegation.finished_at ?? delegation.updated_at ?? delegation.created_at ?? now;
+
+    // Check human revocation (§31.9 item 4)
+    const isRevoked =
+      Boolean(storedRev && (!storedRev.approval_id || !storedRev.approval_id.trim())) &&
+      reviewFinishedTime <= (storedRev?.updated_at ?? 0);
+    if (isRevoked) {
+      return false;
+    }
+
+    if (storedRev?.approval_id && storedRev.spec_sha === att.headSha) {
+      // Already approved on same revision — nothing to change, but mark record as done
+      return true;
+    }
+
+    const approvalId = `appr:${projId}:${normKey}:${att.headSha}:${now}`;
+    const contract: SpecContract = {
+      ...(existing ?? {}),
+      kind: existing?.kind ?? ((taskRow as any)?.route === "fix" ? "bugfix" : "behavior_change"),
+      projectId: projId,
+      specPath,
+      specSha: att.headSha,
+      preparedBaseSha: att.baseSha,
+      adrPath: adrPath ?? existing?.adrPath,
+      isArchitectural: Boolean(adrPath || existing?.isArchitectural),
+      approvalId,
+    };
+
+    store.saveSpecContract({ ...contract, taskKey: normKey }, now);
+
+    const freshTaskRow = store.getTask(normKey);
+    if (freshTaskRow) {
+      let plObj: any = {};
+      if (freshTaskRow.payload) {
+        try {
+          plObj = JSON.parse(freshTaskRow.payload);
+        } catch {}
+      }
+      plObj.approval_id = approvalId;
+      plObj.spec_sha = att.headSha;
+      plObj.spec_path = specPath;
+      store.updateTask(freshTaskRow.task_key, {
+        spec_sha: att.headSha,
+        payload: JSON.stringify(plObj),
+      });
+    }
+    return true;
+  });
 }
 
 /**
@@ -1809,7 +2024,7 @@ export async function verifySpecBeforeCodeGate(
 export async function verifyReleaseDocumentsGate(
   input: VerifyReleaseDocumentsInput,
 ): Promise<void> {
-  const contract =
+  let contract =
     input.contract ??
     resolveTaskSpecContract(input.taskKey, input.store, undefined, {
       ...input,
@@ -1825,6 +2040,74 @@ export async function verifyReleaseDocumentsGate(
 
   if (!enforced) {
     return;
+  }
+
+  // F-07: In auto mode, synthesize/refresh contract directly from an accepted
+  // `spec_review` covering `publishedSha` (e.g. docs-only tasks or post-code
+  // spec updates reviewed via `spec_review` without a dummy code-holder round).
+  const taskRow = (input.task as any) ?? input.store.getTask(input.taskKey);
+  const effectiveConfMode = resolveEffectiveApprovalMode({
+    taskConfirmationMode: taskRow?.confirmation_mode,
+    approvalMode: (input as any).approvalMode ?? "auto",
+    route: taskRow?.route,
+  });
+  if (
+    effectiveConfMode === "auto" &&
+    input.cmd &&
+    input.repoRoot &&
+    input.publishedSha
+  ) {
+    const storedRev = input.store.getSpecContract(input.taskKey);
+    const needsAutoResolve =
+      !contract ||
+      !contract.approvalId ||
+      !contract.approvalId.trim() ||
+      (Boolean(contract.specSha) && !isShaMatch(contract.specSha, input.publishedSha));
+    if (needsAutoResolve) {
+      const specRev = await findAcceptedSpecReview({
+        taskKey: input.taskKey,
+        store: input.store,
+        cmd: input.cmd,
+        repoRoot: input.repoRoot,
+        projectId: taskRow?.project_id ?? (input.project as any)?.id,
+        targetSha: input.publishedSha,
+      });
+      if (specRev) {
+        const reviewFinishedTime =
+          specRev.delegation.finished_at ??
+          specRev.delegation.updated_at ??
+          specRev.delegation.created_at;
+        const isRevoked =
+          Boolean(storedRev && (!storedRev.approval_id || !storedRev.approval_id.trim())) &&
+          reviewFinishedTime != null &&
+          reviewFinishedTime <= (storedRev?.updated_at ?? 0);
+        if (!isRevoked) {
+          const synthesized: SpecContract = {
+            ...(contract ?? {}),
+            kind:
+              contract?.kind ??
+              (taskRow?.route === "fix" ? "bugfix" : "behavior_change"),
+            projectId:
+              taskRow?.project_id ??
+              (input.project as any)?.id ??
+              contract?.projectId,
+            specPath: specRev.specPath,
+            specSha: specRev.reviewedSha,
+            preparedBaseSha: specRev.delegation.continue_from ?? undefined,
+            adrPath: specRev.adrPath ?? contract?.adrPath,
+            isArchitectural: Boolean(
+              specRev.adrPath || contract?.isArchitectural,
+            ),
+            approvalId: specRev.approvalId,
+          };
+          input.store.saveSpecContract(
+            { ...synthesized, taskKey: input.taskKey },
+            Date.now(),
+          );
+          contract = synthesized;
+        }
+      }
+    }
   }
 
   // If no contract found or approval missing/revoked, check if spec gate was enforced

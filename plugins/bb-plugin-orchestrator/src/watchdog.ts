@@ -65,7 +65,11 @@ import {
 import { DEFAULT_HANDOFF_PATH } from "./roles.js";
 import { isPluginUiFile, pluginNameForPaths } from "./staged.js";
 import { T_RU, type T } from "./i18n/index.js";
-import { isSpecBeforeCodeEnforced, resolveTaskSpecContract } from "./spec-gate.js";
+import {
+  isSpecBeforeCodeEnforced,
+  materializeSpecReviewContractOnVerdict,
+  resolveTaskSpecContract,
+} from "./spec-gate.js";
 import { resolveTaskProjectId } from "./workgraph.js";
 
 /** §5.2 built-in quota text patterns; `routes.*.quotaPatterns` extends. */
@@ -441,9 +445,10 @@ export interface WatchdogDeps {
     releaseConfig(): ReleaseConfigLoad;
     git: UpstreamGit;
   };
-  /** §5.6 (r34): the work-graph mode — when not `off`, task_queue owns
-   * its tasks and the watchdog only wakes on its intervention states. */
-  workGraphMode?(): string;
+  /** §5.6 (r34) + F-02: the work-graph mode (optionally per projectId) —
+   * ONLY in `strict` mode does task_queue drive tasks autonomously; in `shadow`
+   * mode coordinatorWatchdog must still wake the coordinator on completed delegations. */
+  workGraphMode?(projectId?: string | null): string;
   resolveProject?: (projectId: string) => any;
   project?: any;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
@@ -2810,11 +2815,39 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       // PLUG-184: the status move is conditional — a row that left
       // `running` meanwhile (manual cancel, revive) never flips to done.
-      if (!store.setStatusIf(row.id, "running", "done", { reviewVerdict })) {
+      let verdictClaimed = false;
+      if (
+        !store.setStatusIf(row.id, "running", "done", {
+          reviewVerdict,
+          onVerdictClaimed: () => {
+            verdictClaimed = true;
+          },
+        })
+      ) {
         return;
       }
       clearMarks(row.id);
       const finished = store.get(row.id) ?? row;
+      // §31.9 (r34.13, PLUG-447): eagerly materialize SpecContract upon positive spec_review verdict
+      if (
+        verdictClaimed &&
+        reviewVerdict?.verdict === "OK" &&
+        (reviewVerdict.blockers === 0 || reviewVerdict.blockers == null)
+      ) {
+        await materializeSpecReviewContractOnVerdict({
+          store,
+          delegation: finished,
+          reviewVerdict,
+          cmd: (deps as any).cmd,
+          approvalMode: (deps as any).approvalMode,
+          policy: (deps as any).policy,
+          project: (deps as any).project,
+          resolveProject: (deps as any).resolveProject,
+          workGraphMode: (deps as any).workGraphMode,
+        }).catch((e) =>
+          log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
+        );
+      }
       await collectRoundResult(finished);
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
@@ -3667,8 +3700,27 @@ export function createWatchdog(deps: WatchdogDeps) {
     const maxAgeMs =
       (tm?.coordinatorMaxThreadAgeHours ??
         DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS) * 3_600_000;
-    const graphOn =
-      (deps.workGraphMode?.() ?? "off") !== "off";
+    const isStrictForTask = (taskKey: string): boolean => {
+      if (!deps.workGraphMode) return false;
+      const tRow = store.getTask(taskKey);
+      let pid = tRow?.project_id ?? null;
+      if (!pid && tRow?.payload) {
+        try {
+          const pl = JSON.parse(tRow.payload);
+          if (typeof pl.project_id === "string" && pl.project_id.trim()) {
+            pid = pl.project_id.trim();
+          }
+        } catch {}
+      }
+      if (!pid) {
+        pid = store.delegationsByTask(taskKey)[0]?.project_id ?? null;
+      }
+      const rawMode =
+        typeof deps.workGraphMode === "function"
+          ? deps.workGraphMode(pid)
+          : deps.workGraphMode;
+      return (rawMode ?? "off") === "strict";
+    };
     const fullDiscovery = nowMs - lastCoordDiscovery >= COORD_DISCOVERY_MS;
     if (fullDiscovery) lastCoordDiscovery = nowMs;
     let backScans = 0;
@@ -3677,27 +3729,29 @@ export function createWatchdog(deps: WatchdogDeps) {
       try {
         let w = store.coordinatorWatchdogGet(threadId);
         // Cheap filter first: pending deals minus tracker-closed tasks;
-        // with the graph on, queued tasks are driven by run-queue and
-        // only its intervention states wake the coordinator (§5.6 r34).
-        const queuedKeys = graphOn
-          ? store.taskQueueKeys(threadId)
-          : new Set<string>();
+        // F-02: ONLY in `strict` mode does run-queue drive queued tasks — in
+        // `shadow` mode run-queue adopts tasks as `running` passively without
+        // advancing them, so coordinatorWatchdog MUST keep watching pending delegations.
+        const rawQueuedKeys = store.taskQueueKeys(threadId);
+        const strictQueuedKeys = new Set<string>();
+        for (const k of rawQueuedKeys) {
+          if (isStrictForTask(k)) strictQueuedKeys.add(k);
+        }
         const pending = store
           .coordinatorPendingTasks(threadId, installedAt)
           .filter(
             (p) =>
-              !queuedKeys.has(p.task_key) &&
+              !strictQueuedKeys.has(p.task_key) &&
               !trackerTaskClosed(p.task_key),
           );
         const taskList = pending.map((p) => p.task_key);
-        if (graphOn) {
-          for (const key of store.taskQueueWatchKeys(threadId)) {
-            if (
-              !trackerTaskClosed(key) &&
-              !taskList.includes(key)
-            ) {
-              taskList.push(key);
-            }
+        for (const key of store.taskQueueWatchKeys(threadId)) {
+          if (
+            isStrictForTask(key) &&
+            !trackerTaskClosed(key) &&
+            !taskList.includes(key)
+          ) {
+            taskList.push(key);
           }
         }
         // §5.6 п.1: working executors make sleeping the contract — the

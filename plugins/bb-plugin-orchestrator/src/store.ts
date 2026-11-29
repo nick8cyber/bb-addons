@@ -538,6 +538,8 @@ export const MIGRATIONS: readonly string[] = [
     WHERE state != 'removed';
   CREATE INDEX IF NOT EXISTS coordinator_worktrees_branch_idx
     ON coordinator_worktrees(branch)`,
+  // §31.9 (r34.17, PLUG-447): spec_contract_at on delegations
+  `ALTER TABLE delegations ADD COLUMN spec_contract_at INTEGER`,
 ];
 
 export type CommandRunStatus =
@@ -661,6 +663,9 @@ export interface DelegationRow {
    * делегирование — оживший тред повторяет delegation.done, но не
    * review.verdict). */
   verdict_event_at: number | null;
+  /** §31.9 (r34.17, PLUG-447): отметка времени однократной фиксации договора
+   * по одобренному ревью спеки этим делегированием. */
+  spec_contract_at: number | null;
   /** §20.1 п.5: parked behind a busy `maxActive` route — the watchdog
    * retries in `queued_at` order; null when not queued. */
   queued_at: number | null;
@@ -1236,7 +1241,10 @@ export class DelegationStore {
     to: DelegationStatus,
     /** §18.5: у делегирования ревью — прочитанный вердикт (r31) для
      * события review.verdict в той же транзакции. */
-    opts?: { reviewVerdict?: { verdict: string; blockers: number | null } },
+    opts?: {
+      reviewVerdict?: { verdict: string; blockers: number | null };
+      onVerdictClaimed?: () => void;
+    },
   ): boolean {
     const moved = this.db.transaction(() => {
       const at = Date.now();
@@ -3689,7 +3697,10 @@ export class DelegationStore {
     row: DelegationRow,
     to: DelegationStatus,
     at: number,
-    opts?: { reviewVerdict?: { verdict: string; blockers: number | null } },
+    opts?: {
+      reviewVerdict?: { verdict: string; blockers: number | null };
+      onVerdictClaimed?: () => void;
+    },
   ): void {
     const base = {
       task: row.task_key,
@@ -3726,6 +3737,7 @@ export class DelegationStore {
             },
             at,
           );
+          opts.onVerdictClaimed?.();
         }
       }
       return;
@@ -5079,6 +5091,38 @@ export class DelegationStore {
       .prepare(`SELECT * FROM task_spec_contracts WHERE task_key = ?`)
       .get(key) as TaskSpecContractRow | undefined;
     return row ?? null;
+  }
+
+  /**
+   * §31.9 (r34.17, PLUG-447): Step 3 of spec_review contract materialization:
+   * Sets delegations.spec_contract_at = now in a transaction (atomic single-shot guard).
+   * If 0 rows updated, returns false (already materialized by this delegation).
+   * Otherwise runs fn within the transaction to persist the contract and update task_queue.
+   */
+  recordSpecContractOnVerdict(
+    delegationId: number,
+    fn: (now: number) => boolean,
+  ): boolean {
+    try {
+      return this.db.transaction(() => {
+        const now = Date.now();
+        const info = this.db
+          .prepare(
+            `UPDATE delegations SET spec_contract_at = ?
+             WHERE id = ? AND spec_contract_at IS NULL`,
+          )
+          .run(now, delegationId);
+        if (info.changes === 0) return false;
+        const ok = fn(now);
+        if (!ok) {
+          throw new Error("abort-spec-contract-record");
+        }
+        return true;
+      })();
+    } catch (e: any) {
+      if (e?.message === "abort-spec-contract-record") return false;
+      throw e;
+    }
   }
 
   /**
