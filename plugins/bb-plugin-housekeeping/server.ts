@@ -220,9 +220,9 @@ export default async function plugin(bb: BbPluginApi) {
     summary: "Manage BB housekeeping, db cleanup, thread deletion and disk maintenance",
     commands: [
       { name: "status", summary: "Inspect housekeeping module status and schedules", usage: "bb housekeeping status" },
-      { name: "report", summary: "Preview eligible deletions without taking action", usage: "bb housekeeping report [module]" },
-      { name: "run", summary: "Execute housekeeping cleanup passes", usage: "bb housekeeping run [module] [--dry-run] [--apply]" },
-      { name: "journal", summary: "View the audit log of cleanup actions", usage: "bb housekeeping journal [--limit N]" },
+      { name: "report", summary: "Preview eligible deletions without taking action", usage: "bb housekeeping report [--module M]" },
+      { name: "run", summary: "Execute housekeeping cleanup passes", usage: "bb housekeeping run [--module M] [--dry-run]" },
+      { name: "journal", summary: "View the audit log of cleanup actions", usage: "bb housekeeping journal [--since 7d] [--module M] [--limit N]" },
       { name: "config", summary: "Validate housekeeping configuration schema", usage: "bb housekeeping config validate [--json]" },
       { name: "giant-thread-summary", summary: "Generate handoff summary for a giant thread", usage: "bb housekeeping giant-thread-summary <threadId>" },
     ],

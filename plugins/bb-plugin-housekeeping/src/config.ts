@@ -25,7 +25,7 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
     },
     "threads.archiveIdle": {
       enabled: false,
-      afterDays: 30,
+      idleDays: 30,
       schedule: "0 2 * * *",
       archiveHiddenSubagents: {
         enabled: false,
@@ -86,6 +86,283 @@ const KNOWN_MODULE_NAMES = new Set([
   "host.providerSessions",
   "report.health",
 ]);
+
+const KNOWN_MODULE_KEYS: Record<keyof ModulesConfig, ReadonlySet<string>> = {
+  "threads.deleteArchived": new Set([
+    "enabled",
+    "mode",
+    "afterDays",
+    "hiddenAfterDays",
+    "perProject",
+    "maxPerRun",
+    "schedule",
+  ]),
+  "threads.archiveIdle": new Set([
+    "enabled",
+    "mode",
+    "idleDays",
+    "schedule",
+    "archiveHiddenSubagents",
+  ]),
+  "git.copies": new Set(["enabled", "mode", "projects", "idleDays"]),
+  "storage.native": new Set([
+    "enabled",
+    "mode",
+    "deleteStorageOnArchive",
+    "rescan",
+  ]),
+  "storage.heavyArtifacts": new Set([
+    "enabled",
+    "mode",
+    "idleDays",
+    "minFileMb",
+    "directories",
+    "fileExtensions",
+  ]),
+  "host.tmp": new Set(["enabled", "mode", "ageDays", "protectedNames"]),
+  "host.providerSessions": new Set(["enabled", "mode", "ageDays", "providers"]),
+  "report.health": new Set(["enabled", "heavyThreadEvents", "schedule"]),
+};
+
+const KNOWN_ARCHIVE_HIDDEN_SUBAGENT_KEYS = new Set([
+  "enabled",
+  "afterDays",
+  "origins",
+]);
+
+const KNOWN_GIT_PROJECT_KEYS = new Set([
+  "baseBranch",
+  "protectedBranches",
+  "idleDays",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPositiveNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return isPositiveNumber(value) && Number.isInteger(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function validateModuleConfig(
+  moduleName: string,
+  moduleConfig: Record<string, unknown>,
+  errors: string[],
+): void {
+  const knownModuleName = moduleName as keyof ModulesConfig;
+  const allowedKeys = KNOWN_MODULE_KEYS[knownModuleName];
+  if (!allowedKeys) {
+    errors.push(`Unknown module: "${moduleName}"`);
+    return;
+  }
+
+  for (const key of Object.keys(moduleConfig)) {
+    if (!allowedKeys.has(key)) {
+      errors.push(`Unknown property in module "${moduleName}": "${key}"`);
+    }
+  }
+
+  if (moduleConfig.enabled !== undefined && typeof moduleConfig.enabled !== "boolean") {
+    errors.push(`"${moduleName}.enabled" must be a boolean`);
+  }
+  if (
+    moduleConfig.mode !== undefined &&
+    moduleConfig.mode !== "report" &&
+    moduleConfig.mode !== "apply"
+  ) {
+    errors.push(`"${moduleName}.mode" must be "report" or "apply"`);
+  }
+
+  if (moduleName === "threads.deleteArchived") {
+    if (moduleConfig.afterDays !== undefined && !isPositiveNumber(moduleConfig.afterDays)) {
+      errors.push(`"threads.deleteArchived.afterDays" must be a positive number`);
+    }
+    if (
+      moduleConfig.hiddenAfterDays !== undefined &&
+      !isPositiveNumber(moduleConfig.hiddenAfterDays)
+    ) {
+      errors.push(`"threads.deleteArchived.hiddenAfterDays" must be a positive number`);
+    }
+    if (moduleConfig.perProject !== undefined) {
+      if (!isPlainObject(moduleConfig.perProject)) {
+        errors.push(`"threads.deleteArchived.perProject" must be an object`);
+      } else {
+        for (const [projectId, days] of Object.entries(moduleConfig.perProject)) {
+          if (!isPositiveNumber(days)) {
+            errors.push(
+              `"threads.deleteArchived.perProject.${projectId}" must be a positive number`,
+            );
+          }
+        }
+      }
+    }
+    if (moduleConfig.maxPerRun !== undefined && !isPositiveInteger(moduleConfig.maxPerRun)) {
+      errors.push(`"threads.deleteArchived.maxPerRun" must be a positive integer`);
+    }
+    if (
+      moduleConfig.schedule !== undefined &&
+      (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
+    ) {
+      errors.push(`"threads.deleteArchived.schedule" must be a non-empty string`);
+    }
+  }
+
+  if (moduleName === "threads.archiveIdle") {
+    if (moduleConfig.idleDays !== undefined && !isPositiveNumber(moduleConfig.idleDays)) {
+      errors.push(`"threads.archiveIdle.idleDays" must be a positive number`);
+    }
+    if (
+      moduleConfig.schedule !== undefined &&
+      (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
+    ) {
+      errors.push(`"threads.archiveIdle.schedule" must be a non-empty string`);
+    }
+    if (moduleConfig.archiveHiddenSubagents !== undefined) {
+      if (!isPlainObject(moduleConfig.archiveHiddenSubagents)) {
+        errors.push(`"threads.archiveIdle.archiveHiddenSubagents" must be an object`);
+      } else {
+        const subagents = moduleConfig.archiveHiddenSubagents;
+        for (const key of Object.keys(subagents)) {
+          if (!KNOWN_ARCHIVE_HIDDEN_SUBAGENT_KEYS.has(key)) {
+            errors.push(
+              `Unknown property in "threads.archiveIdle.archiveHiddenSubagents": "${key}"`,
+            );
+          }
+        }
+        if (subagents.enabled !== undefined && typeof subagents.enabled !== "boolean") {
+          errors.push(`"threads.archiveIdle.archiveHiddenSubagents.enabled" must be a boolean`);
+        }
+        if (subagents.afterDays !== undefined && !isPositiveNumber(subagents.afterDays)) {
+          errors.push(
+            `"threads.archiveIdle.archiveHiddenSubagents.afterDays" must be a positive number`,
+          );
+        }
+        if (subagents.origins !== undefined && !isStringArray(subagents.origins)) {
+          errors.push(
+            `"threads.archiveIdle.archiveHiddenSubagents.origins" must be an array of strings`,
+          );
+        }
+      }
+    }
+  }
+
+  if (moduleName === "git.copies") {
+    if (moduleConfig.idleDays !== undefined && !isPositiveNumber(moduleConfig.idleDays)) {
+      errors.push(`"git.copies.idleDays" must be a positive number`);
+    }
+    if (moduleConfig.projects !== undefined) {
+      if (!isPlainObject(moduleConfig.projects)) {
+        errors.push(`"git.copies.projects" must be an object`);
+      } else {
+        for (const [projectId, projectConfig] of Object.entries(moduleConfig.projects)) {
+          if (!isPlainObject(projectConfig)) {
+            errors.push(`"git.copies.projects.${projectId}" must be an object`);
+            continue;
+          }
+          for (const key of Object.keys(projectConfig)) {
+            if (!KNOWN_GIT_PROJECT_KEYS.has(key)) {
+              errors.push(`Unknown property in "git.copies.projects.${projectId}": "${key}"`);
+            }
+          }
+          if (
+            projectConfig.baseBranch !== undefined &&
+            typeof projectConfig.baseBranch !== "string"
+          ) {
+            errors.push(`"git.copies.projects.${projectId}.baseBranch" must be a string`);
+          }
+          if (
+            projectConfig.protectedBranches !== undefined &&
+            !isStringArray(projectConfig.protectedBranches)
+          ) {
+            errors.push(
+              `"git.copies.projects.${projectId}.protectedBranches" must be an array of strings`,
+            );
+          }
+          if (projectConfig.idleDays !== undefined && !isPositiveNumber(projectConfig.idleDays)) {
+            errors.push(`"git.copies.projects.${projectId}.idleDays" must be a positive number`);
+          }
+        }
+      }
+    }
+  }
+
+  if (moduleName === "storage.native") {
+    if (
+      moduleConfig.deleteStorageOnArchive !== undefined &&
+      typeof moduleConfig.deleteStorageOnArchive !== "boolean"
+    ) {
+      errors.push(`"storage.native.deleteStorageOnArchive" must be a boolean`);
+    }
+    if (
+      moduleConfig.rescan !== undefined &&
+      (typeof moduleConfig.rescan !== "string" || moduleConfig.rescan.trim() === "")
+    ) {
+      errors.push(`"storage.native.rescan" must be a non-empty string`);
+    }
+  }
+
+  if (moduleName === "storage.heavyArtifacts") {
+    if (moduleConfig.idleDays !== undefined && !isPositiveNumber(moduleConfig.idleDays)) {
+      errors.push(`"storage.heavyArtifacts.idleDays" must be a positive number`);
+    }
+    if (moduleConfig.minFileMb !== undefined && !isPositiveNumber(moduleConfig.minFileMb)) {
+      errors.push(`"storage.heavyArtifacts.minFileMb" must be a positive number`);
+    }
+    if (moduleConfig.directories !== undefined && !isStringArray(moduleConfig.directories)) {
+      errors.push(`"storage.heavyArtifacts.directories" must be an array of strings`);
+    }
+    if (
+      moduleConfig.fileExtensions !== undefined &&
+      !isStringArray(moduleConfig.fileExtensions)
+    ) {
+      errors.push(`"storage.heavyArtifacts.fileExtensions" must be an array of strings`);
+    }
+  }
+
+  if (moduleName === "host.tmp") {
+    if (moduleConfig.ageDays !== undefined && !isPositiveNumber(moduleConfig.ageDays)) {
+      errors.push(`"host.tmp.ageDays" must be a positive number`);
+    }
+    if (
+      moduleConfig.protectedNames !== undefined &&
+      !isStringArray(moduleConfig.protectedNames)
+    ) {
+      errors.push(`"host.tmp.protectedNames" must be an array of strings`);
+    }
+  }
+
+  if (moduleName === "host.providerSessions") {
+    if (moduleConfig.ageDays !== undefined && !isPositiveNumber(moduleConfig.ageDays)) {
+      errors.push(`"host.providerSessions.ageDays" must be a positive number`);
+    }
+    if (moduleConfig.providers !== undefined && !isStringArray(moduleConfig.providers)) {
+      errors.push(`"host.providerSessions.providers" must be an array of strings`);
+    }
+  }
+
+  if (moduleName === "report.health") {
+    if (
+      moduleConfig.heavyThreadEvents !== undefined &&
+      !isPositiveInteger(moduleConfig.heavyThreadEvents)
+    ) {
+      errors.push(`"report.health.heavyThreadEvents" must be a positive integer`);
+    }
+    if (
+      moduleConfig.schedule !== undefined &&
+      (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
+    ) {
+      errors.push(`"report.health.schedule" must be a non-empty string`);
+    }
+  }
+}
 
 export interface ValidationResult {
   valid: boolean;
@@ -169,49 +446,46 @@ export function validateConfig(raw: unknown): ValidationResult {
 
   // Modules
   if (obj.modules !== undefined) {
-    if (!obj.modules || typeof obj.modules !== "object" || Array.isArray(obj.modules)) {
+    if (!isPlainObject(obj.modules)) {
       errors.push(`"modules" must be an object`);
     } else {
-      const m = obj.modules as Record<string, unknown>;
-      for (const modName of Object.keys(m)) {
-        if (!KNOWN_MODULE_NAMES.has(modName)) {
-          errors.push(`Unknown module: "${modName}"`);
+      const modules = obj.modules;
+      for (const moduleName of Object.keys(modules)) {
+        if (!KNOWN_MODULE_NAMES.has(moduleName)) {
+          errors.push(`Unknown module: "${moduleName}"`);
           continue;
         }
-        const modCfg = m[modName];
-        if (!modCfg || typeof modCfg !== "object" || Array.isArray(modCfg)) {
-          errors.push(`Module "${modName}" configuration must be an object`);
+        const moduleConfig = modules[moduleName];
+        if (!isPlainObject(moduleConfig)) {
+          errors.push(`Module "${moduleName}" configuration must be an object`);
           continue;
         }
-        const mc = modCfg as Record<string, unknown>;
-        if (mc.enabled !== undefined && typeof mc.enabled !== "boolean") {
-          errors.push(`"${modName}.enabled" must be a boolean`);
+        validateModuleConfig(moduleName, moduleConfig, errors);
+      }
+    }
+  }
+
+  // Per-machine overrides use the same module schema. Machine identifiers
+  // are external values, but module names and their properties are strict.
+  if (obj.machines !== undefined) {
+    if (!isPlainObject(obj.machines)) {
+      errors.push(`"machines" must be an object`);
+    } else {
+      for (const [machineId, overrides] of Object.entries(obj.machines)) {
+        if (!isPlainObject(overrides)) {
+          errors.push(`"machines.${machineId}" must be an object`);
+          continue;
         }
-        if (mc.mode !== undefined && mc.mode !== "report" && mc.mode !== "apply") {
-          errors.push(`"${modName}.mode" must be "report" or "apply"`);
-        }
-        if (modName === "threads.deleteArchived") {
-          if (mc.hiddenAfterDays !== undefined && (typeof mc.hiddenAfterDays !== "number" || mc.hiddenAfterDays <= 0)) {
-            errors.push(`"threads.deleteArchived.hiddenAfterDays" must be a positive number`);
+        for (const [moduleName, moduleConfig] of Object.entries(overrides)) {
+          if (!KNOWN_MODULE_NAMES.has(moduleName)) {
+            errors.push(`Unknown module in "machines.${machineId}": "${moduleName}"`);
+            continue;
           }
-        }
-        if (modName === "threads.archiveIdle") {
-          if (mc.archiveHiddenSubagents !== undefined) {
-            if (!mc.archiveHiddenSubagents || typeof mc.archiveHiddenSubagents !== "object" || Array.isArray(mc.archiveHiddenSubagents)) {
-              errors.push(`"threads.archiveIdle.archiveHiddenSubagents" must be an object`);
-            } else {
-              const sub = mc.archiveHiddenSubagents as Record<string, unknown>;
-              if (sub.enabled !== undefined && typeof sub.enabled !== "boolean") {
-                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.enabled" must be a boolean`);
-              }
-              if (sub.afterDays !== undefined && (typeof sub.afterDays !== "number" || sub.afterDays <= 0)) {
-                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.afterDays" must be a positive number`);
-              }
-              if (sub.origins !== undefined && (!Array.isArray(sub.origins) || sub.origins.some((o) => typeof o !== "string"))) {
-                errors.push(`"threads.archiveIdle.archiveHiddenSubagents.origins" must be an array of strings`);
-              }
-            }
+          if (!isPlainObject(moduleConfig)) {
+            errors.push(`"machines.${machineId}.${moduleName}" must be an object`);
+            continue;
           }
+          validateModuleConfig(moduleName, moduleConfig, errors);
         }
       }
     }

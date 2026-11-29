@@ -60,7 +60,7 @@ export async function runThreadsArchiveIdle(
   const modConfig = config.modules["threads.archiveIdle"];
   const mode = modeOverride ?? modConfig.mode ?? "report";
   const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  const rootThresholdDays = modConfig.afterDays || 30;
+  const rootThresholdDays = modConfig.idleDays || 30;
   const rootThresholdMs = rootThresholdDays * 24 * 60 * 60 * 1000;
 
   const subagentsCfg = modConfig.archiveHiddenSubagents;

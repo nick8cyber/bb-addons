@@ -46,6 +46,102 @@ test("§7: Unknown module name causes validation failure", () => {
   assert.ok(res.errors.some((e) => e.includes('Unknown module: "unsupported.module"')));
 });
 
+test("§7: Unknown key inside a module causes validation failure", () => {
+  const bad = {
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.deleteArchived": {
+        ...DEFAULT_CONFIG.modules["threads.deleteArchived"],
+        unknownField: true,
+      },
+    },
+  };
+  const res = validateConfig(bad);
+  assert.equal(res.valid, false);
+  assert.ok(
+    res.errors.some((e) =>
+      e.includes('Unknown property in module "threads.deleteArchived": "unknownField"'),
+    ),
+  );
+});
+
+test("§7: Unknown nested key inside a module causes validation failure", () => {
+  const bad = {
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": {
+        ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+        archiveHiddenSubagents: {
+          ...DEFAULT_CONFIG.modules["threads.archiveIdle"].archiveHiddenSubagents,
+          unknownField: true,
+        },
+      },
+    },
+  };
+  const res = validateConfig(bad);
+  assert.equal(res.valid, false);
+  assert.ok(
+    res.errors.some((e) =>
+      e.includes(
+        'Unknown property in "threads.archiveIdle.archiveHiddenSubagents": "unknownField"',
+      ),
+    ),
+  );
+});
+
+test("§6.2 / §7: threads.archiveIdle accepts the documented idleDays key", () => {
+  const res = validateConfig({
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": {
+        ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+        idleDays: 60,
+      },
+    },
+  });
+  assert.equal(res.valid, true);
+  assert.equal(res.config?.modules["threads.archiveIdle"].idleDays, 60);
+});
+
+test("§7: legacy threads.archiveIdle.afterDays is rejected as an unknown key", () => {
+  const res = validateConfig({
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": {
+        ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+        afterDays: 60,
+      },
+    },
+  });
+  assert.equal(res.valid, false);
+  assert.ok(
+    res.errors.some((e) =>
+      e.includes('Unknown property in module "threads.archiveIdle": "afterDays"'),
+    ),
+  );
+});
+
+test("§7: Unknown module in a machine override causes validation failure", () => {
+  const res = validateConfig({
+    ...DEFAULT_CONFIG,
+    machines: {
+      "host-1": {
+        "unsupported.module": { enabled: true },
+      },
+    },
+  });
+  assert.equal(res.valid, false);
+  assert.ok(
+    res.errors.some((e) =>
+      e.includes('Unknown module in "machines.host-1": "unsupported.module"'),
+    ),
+  );
+});
+
 test("§7: Unknown key in backupCheck causes validation failure", () => {
   const bad = {
     ...DEFAULT_CONFIG,

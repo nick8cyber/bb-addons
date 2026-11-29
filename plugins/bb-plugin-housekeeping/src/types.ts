@@ -34,7 +34,7 @@ export interface ArchiveHiddenSubagentsConfig {
 export interface ThreadsArchiveIdleConfig {
   enabled: boolean;
   mode?: ModuleMode;
-  afterDays: number;
+  idleDays: number;
   schedule: string;
   archiveHiddenSubagents?: ArchiveHiddenSubagentsConfig;
 }

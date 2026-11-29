@@ -190,7 +190,8 @@ Commands:
   status                                 Show current status and schedule of modules
   report [--module M]                    Show what would be cleaned without taking action
   run [--module M] [--dry-run]           Execute housekeeping modules
-  journal [--since 7d] [--module M]      Inspect the audit journal of deletions
+  journal [--since 7d] [--module M] [--limit N]
+                                         Inspect the audit journal of deletions
   config validate                        Validate housekeeping configuration schema
   giant-thread-summary <threadId>        Safely extract diagnostic handoff summary for a giant thread
 

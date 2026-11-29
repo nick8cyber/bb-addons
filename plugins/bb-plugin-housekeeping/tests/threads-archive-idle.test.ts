@@ -91,6 +91,52 @@ test("fail-closed: archiveIdle fails closed when experimental_listDescendants is
   assert.equal(res.itemsActioned, 0);
 });
 
+test("§6.2: archiveIdle honors the configured idleDays threshold", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const res = await runThreadsArchiveIdle(
+    {
+      ...DEFAULT_CONFIG,
+      enabled: true,
+      modules: {
+        ...DEFAULT_CONFIG.modules,
+        "threads.archiveIdle": {
+          ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+          idleDays: 60,
+        },
+      },
+    },
+    {
+      sdkThreads: {
+        list: async () => [rootThread],
+        get: async () => rootThread,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.deepEqual(archived, []);
+  assert.ok(Object.keys(res.skippedReasons ?? {}).some((reason) => reason.includes("< 60d")));
+});
+
 test("owner requirement 3: archiveHiddenSubagents archives idle hidden subagents if clean, skips orchestrator and dirty worktrees", async () => {
   const journal = makeJournal();
   const now = Date.now();
@@ -134,7 +180,7 @@ test("owner requirement 3: archiveHiddenSubagents archives idle hidden subagents
         ...DEFAULT_CONFIG.modules,
         "threads.archiveIdle": {
           enabled: true,
-          afterDays: 30,
+          idleDays: 30,
           schedule: "0 2 * * *",
           archiveHiddenSubagents: {
             enabled: true,
