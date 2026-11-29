@@ -92,10 +92,10 @@ function fakeCmd(
           return { exitCode: 0, stdout: "", stderr: "" };
         }
         if (c === "git" && a[0] === "rev-parse" && a[1]?.startsWith("refs/heads/")) {
-          return { exitCode: 0, stdout: "acc-parent-sha-12345", stderr: "" };
+          return { exitCode: 0, stdout: "3333333333333333333333333333333333333333", stderr: "" };
         }
         if (c === "git" && a[0] === "rev-parse" && a[1] === "--verify") {
-          return { exitCode: 0, stdout: "base-sha-1234567890", stderr: "" };
+          return { exitCode: 0, stdout: "0000000000000000000000000000000000000001", stderr: "" };
         }
         if (c === "git" && a[0] === "merge-base" && a[1] === "--is-ancestor") {
           return { exitCode: 0, stdout: "", stderr: "" };
@@ -341,7 +341,31 @@ test("Concurrency limit maxActiveTasks allows parallel tasks when limit > 1", as
 
 test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> review -> design_check -> release -> done", async () => {
   const store = createTestStore();
-  const { cmd } = fakeCmd();
+  const { cmd } = fakeCmd((c, a) => {
+    const key = `${c} ${a.join(" ")}`;
+    if (c === "git" && a.includes("docs/specs/acceptance/FEAT-1.md")) {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (c === "git" && a[0] === "cat-file") {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (c === "git" && a[0] === "diff-tree") {
+      return { exitCode: 0, stdout: "docs/specs/FEAT-1.md\n", stderr: "" };
+    }
+    if (c === "git" && a[0] === "diff" && a.includes("--name-only") && (key.includes("22222222") || key.includes("00000001"))) {
+      return { exitCode: 0, stdout: "docs/specs/FEAT-1.md\n", stderr: "" };
+    }
+    if (c === "git" && a[0] === "log" && a.includes("--no-merges") && (key.includes("22222222") || key.includes("00000001"))) {
+      return { exitCode: 0, stdout: "docs/specs/FEAT-1.md\n", stderr: "" };
+    }
+    if (c === "git" && a[0] === "log" && a.includes("--merges")) {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (key.includes("rev-parse") && key.includes("--git-common-dir")) {
+      return { exitCode: 0, stdout: "/tmp/fake-repo", stderr: "" };
+    }
+    return undefined;
+  });
   const { cli } = fakeCli();
 
   store.insertTask({
@@ -370,18 +394,42 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
 
   // 3. Spec -> spec_review
   store.updateTask("FEAT-1", {
-    payload: JSON.stringify({ spec_done: true, spec_sha: "sha-spec-feat1" }),
+    payload: JSON.stringify({ spec_done: true, spec_sha: "2222222222222222222222222222222222222222" }),
   });
   await runRunQueue({ store, workGraphMode: "strict", cmd });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "spec_review");
-  assert.equal(t.spec_sha, "sha-spec-feat1");
+  assert.equal(t.spec_sha, "2222222222222222222222222222222222222222");
 
   // 4. Spec review OK -> code (auto mode)
+  const delRev = store.insert({
+    taskKey: "FEAT-1",
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "spec_review",
+    route: "feature",
+    preset: "default",
+    provider: "test",
+    continueFrom: "2222222222222222222222222222222222222222",
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: "FEAT-1",
+      projectId: "proj_test",
+      repo: "/tmp/fake-repo",
+      baseSha: "0000000000000000000000000000000000000001",
+      headSha: "2222222222222222222222222222222222222222",
+      paths: ["docs/specs/FEAT-1.md"],
+    }),
+  });
+  store.setStatus(delRev.id, "running");
+  store.setStatusIf(delRev.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  });
+
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ spec_review_verdict: "OK" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ store, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo" });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "code");
 

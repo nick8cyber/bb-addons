@@ -1026,8 +1026,29 @@ test("§29.9: mock cmdRunner, threads.stop and external systems receive 0 calls 
 test("§29.9 & §31.9: task PLUG-414 passes §31.9 gate via standard feature pipeline without owner", async () => {
   const fake = fakeCmd((file, args) => {
     const key = `${file} ${args.join(" ")}`;
+    if (file === "git" && args.includes("docs/specs/acceptance/PLUG-414.md")) {
+      return ok("");
+    }
     if (key.includes("rev-parse --verify refs/heads/bb/plug-414-test-task-slug-feature")) {
       return ok("branch-sha-414");
+    }
+    if (file === "git" && args[0] === "cat-file") {
+      return ok("");
+    }
+    if (file === "git" && args[0] === "diff-tree") {
+      return ok("docs/specs/PLUG-414.md\n");
+    }
+    if (file === "git" && args[0] === "diff" && args.includes("--name-only") && (key.includes("sha-spec-plug414") || key.includes("00000001"))) {
+      return ok("docs/specs/PLUG-414.md\n");
+    }
+    if (file === "git" && args[0] === "log" && args.includes("--no-merges") && (key.includes("sha-spec-plug414") || key.includes("00000001"))) {
+      return ok("docs/specs/PLUG-414.md\n");
+    }
+    if (file === "git" && args[0] === "log" && args.includes("--merges")) {
+      return ok("");
+    }
+    if (key.includes("rev-parse") && key.includes("--git-common-dir")) {
+      return ok("/tmp/fake-repo");
     }
     return undefined;
   });
@@ -1128,6 +1149,30 @@ test("§29.9 & §31.9: task PLUG-414 passes §31.9 gate via standard feature pip
 
   // Step 6: Spec review approves: spec_review -> code
   // In auto mode, §31.9 automatically links and approves spec without owner!
+  const delRev = store.insert({
+    taskKey: "PLUG-414",
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    level: "spec_review",
+    route: "feature",
+    preset: "default",
+    provider: "test",
+    continueFrom: "sha-spec-plug414",
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: "PLUG-414",
+      projectId: "proj_bb",
+      repo: "/tmp/fake-repo",
+      baseSha: "0000000000000000000000000000000000000001",
+      headSha: "sha-spec-plug414",
+      paths: ["docs/specs/PLUG-414.md"],
+    }),
+  });
+  store.setStatus(delRev.id, "running");
+  store.setStatusIf(delRev.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  });
+
   store.updateTask("PLUG-414", {
     payload: JSON.stringify({
       spec_review_verdict: "OK",
