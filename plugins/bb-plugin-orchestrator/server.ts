@@ -326,6 +326,7 @@ export const rpcContract = defineRpcContract({
       taskKey: z.string(),
       node: z.string(),
       status: z.string(),
+         next_command: z.string().optional(),
     }),
   },
   ownerDefer: {
@@ -3385,7 +3386,8 @@ export async function createPlugin(
       if (res.task?.coordinator_thread_id) {
         pushToThread(
           res.task.coordinator_thread_id,
-          `[orchestrator] Задача ${res.task.task_key} отклонена владельцем: ${input.reason} (возврат в ${res.task.node}).`,
+          `[orchestrator] Задача ${res.task.task_key} отклонена владельцем: ${input.reason} (возврат в ${res.task.node}).` +
+            (res.nextStep ? ` ${res.nextStep}` : ""),
         );
       }
       return {
@@ -3393,6 +3395,7 @@ export async function createPlugin(
         taskKey: res.task.task_key,
         node: res.task.node,
         status: res.task.status,
+        ...(res.nextCommand ? { next_command: res.nextCommand } : {}),
       };
     },
     async ownerDefer(input) {
@@ -5801,10 +5804,12 @@ abandoned: ${res.reported
             now,
           });
           return json
-            ? jsonOk(res)
+            ? jsonOk({ ...res, ...(res.nextCommand ? { next_command: res.nextCommand } : {}) })
             : {
                 exitCode: 0,
-                stdout: `rejected ${res.task.task_key} -> node: ${res.task.node}, status: ${res.task.status}\n`,
+                stdout:
+                  `rejected ${res.task.task_key} -> node: ${res.task.node}, status: ${res.task.status}\n` +
+                  (res.nextStep ? `${res.nextStep}\n` : ""),
               };
         }
 

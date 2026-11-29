@@ -30,7 +30,7 @@ import {
   verifySpecReviewRange,
   type SpecContract,
 } from "../src/spec-gate.js";
-import { runRunQueue, runApprove, runReject } from "../src/workgraph.js";
+import { runRunQueue, runApprove, runReject, runReroute } from "../src/workgraph.js";
 import { runDelegate, dispatchToRoute } from "../src/delegate.js";
 import { OrchestratorError } from "../src/errors.js";
 
@@ -5225,7 +5225,7 @@ test("§31.9 GH-684 Acceptance: global auto+shadow, NO task_queue, two OK review
     },
     (err: any) => {
       assert.equal(err.code, "spec-gate-violation");
-      assert.match(err.message, /отсутствует принятое ревью спецификации либо спецификация была изменена после ревью/);
+      assert.match(err.message, /спецификация изменилась после принятия ревью/);
       return true;
     },
   );
@@ -5780,4 +5780,1077 @@ test("§31.9: revocation bypass prevented when pre-revocation code review exists
     rejected = e.code === "spec-gate-violation";
   }
   assert.ok(rejected, "gate must reject after revocation (same spec revision, no new review)");
+});
+
+function setupPlug441SpecBranch(key: string): {
+  dir: string;
+  run: (args: string[]) => string;
+  cmd: CmdRunner;
+  branch: string;
+  baseSha: string;
+  headSha: string;
+  specPath: string;
+} {
+  const dir = makeTempDir(`plug441-${key.toLowerCase()}-`);
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = `bb/${key.toLowerCase()}-spec`;
+  run(["checkout", "-qb", branch]);
+  const specPath = `docs/specs/${key}.md`;
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), `# Spec ${key}\n§1: requirement\n`);
+  run(["add", specPath]);
+  run(["commit", "-qm", `docs: ${key} spec`]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+  return { dir, run, cmd, branch, baseSha, headSha, specPath };
+}
+
+function createPlug441Store(): DelegationStore {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  return new DelegationStore(db);
+}
+
+function insertPlug441Task(
+  store: DelegationStore,
+  key: string,
+  branch: string | null,
+  confirmationMode: "auto" | "manual" = "auto",
+): void {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode,
+    branch,
+  } as any);
+}
+
+function finishPlug441Review(
+  store: DelegationStore,
+  key: string,
+  continueFrom: string,
+  opts: { attach?: string | null; verdict: "OK" | "CHANGES"; blockers: number | null },
+) {
+  const row = store.insert({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "auditor",
+    provider: "acp-devin",
+    round: 1,
+    continueFrom,
+    attach: opts.attach ?? null,
+  });
+  store.setStatus(row.id, "running");
+  store.setStatusIf(row.id, "running", "done", {
+    reviewVerdict: { verdict: opts.verdict, blockers: opts.blockers },
+  });
+  return row;
+}
+
+async function capturePlug441Error(runCheck: () => Promise<void>): Promise<any> {
+  try {
+    await runCheck();
+  } catch (err: any) {
+    return err;
+  }
+  assert.fail("spec gate must reject");
+}
+
+function assertPlug441NoApproveOrOwner(err: any): void {
+  assert.doesNotMatch(err.message, /approve|владел/i);
+  assert.doesNotMatch(err.hint ?? "", /approve|владел/i);
+}
+
+function assertPlug441ReviewCommand(
+  err: any,
+  key: string,
+  baseSha: string,
+  headSha: string,
+): void {
+  const command = `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${baseSha} --from ${headSha}`;
+  assert.equal(
+    err.hint,
+    command,
+    `hint must be the ready command itself; got: ${err.hint}`,
+  );
+  assert.doesNotMatch(err.hint ?? "", /<[A-Za-z][A-Za-z0-9_-]*>/);
+  assertPlug441NoApproveOrOwner(err);
+}
+
+function assertPlug441CreateSpecCommand(err: any, key: string): void {
+  const command = `сначала создай коммит спецификации: bb orchestrator delegate ${key} --level spec`;
+  assert.ok(
+    (err.hint ?? "").includes(command),
+    `hint must contain create-spec command ${command}; got: ${err.hint}`,
+  );
+  assert.doesNotMatch(err.hint ?? "", /<[A-Za-z][A-Za-z0-9_-]*>/);
+  assertPlug441NoApproveOrOwner(err);
+}
+
+test("§31.9 PLUG-441 auto case A: missing spec review names the cause and gives a ready ranged review command", async () => {
+  const key = "PLUG-A1";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /нет завершённого ревью спецификации/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 auto case A: old spec review without proven range names the cause and gives a ready command", async () => {
+  const key = "PLUG-A2";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  finishPlug441Review(store, key, env.headSha, {
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: key,
+      projectId: "proj_1",
+      repo: env.dir,
+      headSha: env.headSha,
+      paths: [env.specPath],
+    }),
+    verdict: "OK",
+    blockers: 0,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /старой записи ревью без доказанного базового коммита/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 auto case A: missing approvalId names revoked or absent acceptance without internal undefined text", async () => {
+  const key = "PLUG-A3";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: env.specPath,
+    specSha: env.headSha,
+    approvalId: null,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.headSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /отсутствует или его принятие было отозвано|идентификатор принятия отсутствует/);
+  assert.doesNotMatch(err.message, /approvalId отсутствует или неверный формат: undefined/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 auto case B: latest ordinary review includes delegation id and never counts as spec review", async () => {
+  const key = "PLUG-B1";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.updateTask(key, { spec_sha: env.headSha } as any);
+  const review = finishPlug441Review(store, key, env.headSha, {
+    attach: JSON.stringify({ kind: "review", paths: ["src/code.ts"], from: env.headSha }),
+    verdict: "OK",
+    blockers: 0,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /обычным ревью кода/);
+  assert.match(err.message, new RegExp(`делегирование ${review.id}`));
+  assert.match(err.message, /kind=review/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 auto case C: CHANGES spec review includes delegation id and safe zero blockers", async () => {
+  const key = "PLUG-C1";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  const review = finishPlug441Review(store, key, env.headSha, {
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: key,
+      projectId: "proj_1",
+      repo: env.dir,
+      baseSha: env.baseSha,
+      headSha: env.headSha,
+      paths: [env.specPath],
+    }),
+    verdict: "CHANGES",
+    blockers: null,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, new RegExp(`делегирование ${review.id}`));
+  assert.match(err.message, /вердикт CHANGES \(0 блокеров\)/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 auto case D: spec drift after acceptance includes both full SHAs and a ready command", async () => {
+  const key = "PLUG-D1";
+  const dir = makeTempDir("plug441-drift-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-d1-spec";
+  run(["checkout", "-qb", branch]);
+  const specPath = "docs/specs/PLUG-D1.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), "# Spec v1\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec v1"]);
+  const acceptedSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, specPath), "# Spec v2 without re-acceptance\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: drift spec"]);
+  const currentSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath,
+    specSha: acceptedSha,
+    approvalId: `appr:proj_1:${key}:${acceptedSha}:1`,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseSha: currentSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /была изменена по сравнению с принятой версией/);
+  assert.ok(err.message.includes(acceptedSha), `message must include accepted SHA ${acceptedSha}: ${err.message}`);
+  assert.ok(err.message.includes(currentSha), `message must include current SHA ${currentSha}: ${err.message}`);
+  assertPlug441ReviewCommand(err, key, baseSha, currentSha);
+});
+
+test("§31.9 PLUG-441 auto: baseSha === headSha produces create-spec command instead of a ranged review command", async () => {
+  const key = "PLUG-E1";
+  const dir = makeTempDir("plug441-equal-sha-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-e1-no-spec";
+  run(["branch", branch, baseSha]);
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assertPlug441CreateSpecCommand(err, key);
+});
+
+test("§31.9 PLUG-441 manual: missing acceptance keeps the owner approve hint", async () => {
+  const key = "PLUG-M1";
+  const dir = makeTempDir("plug441-manual-");
+  const { cmd } = initGitRepo(dir);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, null, "manual");
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      workGraphMode: "shadow",
+      approvalMode: "manual",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.hint ?? "", /approve/);
+  assert.match(err.hint ?? "", /Одобри спецификацию через команду approve до запуска кода/);
+});
+
+test("§31.9 PLUG-441 auto: hint SHA priority is --from, then task_queue.spec_sha, then branch tip", async () => {
+  const key = "PLUG-SHA1";
+  const env = setupPlug441SpecBranch(key);
+  const recordedSpecSha = env.headSha;
+  writeFileSync(join(env.dir, env.specPath), `# Spec ${key}\n§1: requirement\n§2: branch advanced\n`);
+  env.run(["add", env.specPath]);
+  env.run(["commit", "-qm", `docs: ${key} branch advanced`]);
+  const branchTipSha = env.run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.updateTask(key, { spec_sha: recordedSpecSha } as any);
+
+  const gateInput = {
+    taskKey: key,
+    role: "executor" as const,
+    level: "complex" as const,
+    store,
+    cmd: env.cmd,
+    repoRoot: env.dir,
+    baseBranchName: "main",
+    workGraphMode: "shadow" as const,
+    approvalMode: "auto" as const,
+    task: store.getTask(key),
+  };
+
+  const errFromQueueSha = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate(gateInput),
+  );
+  assertPlug441ReviewCommand(errFromQueueSha, key, env.baseSha, recordedSpecSha);
+
+  const errFromExplicitFrom = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      ...gateInput,
+      preparedBaseSha: branchTipSha,
+    }),
+  );
+  assertPlug441ReviewCommand(errFromExplicitFrom, key, env.baseSha, branchTipSha);
+});
+
+test("§31.9 PLUG-441 auto: runDelegate at owner_gate uses the unified gate diagnostic and ready command", async () => {
+  const key = "PLUG-4411";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.updateTask(key, { node: "owner_gate", status: "waiting_approval" } as any);
+
+  const pol = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      specBeforeCode: true,
+      routes: {
+        complex: { preset: "complex", provider: "acp-devin" },
+      },
+      levels: {
+        complex: { chain: ["complex"] },
+      },
+      presets: {
+        complex: { baseBranch: "main" },
+      },
+    }),
+  );
+
+  let spawnCount = 0;
+  const err = await capturePlug441Error(async () => {
+    await runDelegate(
+      {
+        taskKey: key,
+        level: "complex",
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_1",
+        },
+      },
+      {
+        store,
+        policy: () => pol.policy,
+        loadPolicy: async () => pol,
+        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        threads: {
+          spawn: async () => {
+            spawnCount += 1;
+            return { id: "thr_exec" };
+          },
+          update: async () => ({}),
+        },
+        probes: { roleByThreadId: () => "orchestrator" },
+        primaryHostId: async () => "host_1",
+        cmd: env.cmd,
+        repoRoot: env.dir,
+        workGraphMode: "shadow",
+      } as any,
+    );
+  });
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /ещё не имеет принятой спецификации; автоматический запуск кода запрещён/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+  assert.equal(spawnCount, 0, "spec gate must reject before spawning an executor");
+  assert.equal(store.delegationsByTask(key).length, 0, "spec gate must reject before inserting a delegation");
+});
+
+test("§31.9 PLUG-441 auto: dispatchToRoute without continuation uses the task branch tip, not the executor base, in the hint", async () => {
+  const key = "PLUG-E2E2";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+
+  const pol = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      specBeforeCode: true,
+      routes: {
+        complex: { preset: "complex", provider: "acp-devin" },
+      },
+      levels: {
+        complex: { chain: ["complex"] },
+      },
+      presets: {
+        complex: { baseBranch: "main" },
+      },
+    }),
+  );
+  const row = store.insert({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    level: "complex",
+    route: "complex",
+    preset: "complex",
+    provider: "acp-devin",
+    round: 1,
+  });
+
+  const err = await capturePlug441Error(async () => {
+    await dispatchToRoute(
+      row,
+      {},
+      {
+        store,
+        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        threads: {
+          spawn: async () => ({ id: "thr_exec" }),
+          update: async () => ({}),
+        },
+        primaryHostId: async () => "host_1",
+        policy: () => pol.policy,
+        cmd: env.cmd,
+        repoRoot: env.dir,
+        workGraphMode: "shadow",
+      } as any,
+    );
+  });
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /нет завершённого ревью спецификации/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+  assert.equal(store.get(row.id), undefined, "the refused dispatching row is rolled back");
+});
+
+test("§31.9 PLUG-441 audit 1: owner_gate blocks direct manual delegate even when specBeforeCode=false", async () => {
+  const key = "PLUG-4412";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch, "manual");
+  store.updateTask(key, { node: "owner_gate", status: "waiting_approval" } as any);
+
+  const pol = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      specBeforeCode: true,
+      routes: {
+        complex: { preset: "complex", provider: "acp-devin" },
+      },
+      levels: {
+        complex: { chain: ["complex"] },
+      },
+      presets: {
+        complex: { baseBranch: "main" },
+      },
+    }),
+  );
+
+  let spawnCount = 0;
+  const err = await capturePlug441Error(async () => {
+    await runDelegate(
+      {
+        taskKey: key,
+        level: "complex",
+        specBeforeCode: false,
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_1",
+        },
+      },
+      {
+        store,
+        policy: () => pol.policy,
+        loadPolicy: async () => pol,
+        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        threads: {
+          spawn: async () => {
+            spawnCount += 1;
+            return { id: "thr_exec" };
+          },
+          update: async () => ({}),
+        },
+        probes: { roleByThreadId: () => "orchestrator" },
+        primaryHostId: async () => "host_1",
+        cmd: env.cmd,
+        repoRoot: env.dir,
+        workGraphMode: "shadow",
+      } as any,
+    );
+  });
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /owner_gate|одобрения владельца/);
+  assert.match(err.hint ?? "", /approve/);
+  assert.equal(spawnCount, 0, "spec gate must reject before spawning an executor");
+  assert.equal(store.delegationsByTask(key).length, 0, "spec gate must reject before inserting a delegation");
+});
+
+test("§31.9 PLUG-441 audit 2: strict run-queue stores and sends a graph-allowed reroute hint", async () => {
+  const key = "PLUG-ST1";
+  const dir = makeTempDir("plug441-strict-hint-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+
+  const store = createPlug441Store();
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "simple",
+    level: "simple",
+    confirmationMode: "auto",
+  } as any);
+
+  const tells: string[] = [];
+  const bbCli: BbCli = {
+    run: async (args) => {
+      if (args[0] === "thread" && args[1] === "tell") {
+        tells.push(String(args[3] ?? ""));
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  };
+
+  let dispatched = 0;
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    cmd,
+    approvalMode: "auto",
+    bbCli,
+    dispatchNode: async () => {
+      dispatched += 1;
+      return { ok: true };
+    },
+  } as any);
+
+  const expectedHint = `bb orchestrator reroute ${key} --route feature --reason spec-gate-requires-feature-pipeline`;
+  const blocked = store.getTask(key)!;
+  const payload = JSON.parse(blocked.payload ?? "{}");
+  assert.equal(blocked.node, "start");
+  assert.equal(blocked.status, "queued");
+  assert.equal(dispatched, 0);
+  assert.match(String(payload.spec_gate_error ?? ""), /spec-gate-violation/);
+  assert.equal(payload.spec_gate_hint, expectedHint);
+  assert.ok(tells.some((line) => line.includes(`Подсказка: ${expectedHint}`)), `coordinator notification must include hint; got: ${tells.join("\n---\n")}`);
+
+  const rerouted = await runReroute(
+    key,
+    "feature",
+    "spec-gate-requires-feature-pipeline",
+    "thr_coord",
+    { store, workGraphMode: "strict" },
+  );
+  assert.equal(rerouted.task.route, "feature");
+
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    cmd,
+    approvalMode: "auto",
+    bbCli,
+    dispatchNode: async () => ({ ok: true }),
+  } as any);
+  const advanced = store.getTask(key)!;
+  assert.equal(advanced.route, "feature");
+  assert.equal(advanced.node, "design");
+  assert.equal(advanced.status, "running");
+});
+
+test("§31.9 PLUG-441 review 2870: strict active spec_review refusal keeps state, stores and sends a recovery command", async () => {
+  const key = "PLUG-SA1";
+  const dir = makeTempDir("plug441-strict-active-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-sa1-spec";
+  run(["checkout", "-qb", branch]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/PLUG-SA1.md"), "# Spec\n");
+  run(["add", "docs/specs/PLUG-SA1.md"]);
+  run(["commit", "-qm", "docs: spec"]);
+
+  const store = createPlug441Store();
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+    branch,
+  } as any);
+  store.updateTask(key, {
+    node: "spec_review",
+    status: "running",
+    payload: JSON.stringify({ spec_review_verdict: "OK", spec_review_blockers: 0 }),
+  } as any);
+
+  const tells: string[] = [];
+  const bbCli: BbCli = {
+    run: async (args) => {
+      if (args[0] === "thread" && args[1] === "tell") {
+        tells.push(String(args[3] ?? ""));
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  };
+
+  let dispatched = 0;
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    cmd,
+    approvalMode: "auto",
+    bbCli,
+    dispatchNode: async () => {
+      dispatched += 1;
+      return { ok: true };
+    },
+  } as any);
+
+  const expectedHint = `bb orchestrator reject ${key} --target spec --reason spec-approval-missing`;
+  const blocked = store.getTask(key)!;
+  const payload = JSON.parse(blocked.payload ?? "{}");
+  assert.equal(blocked.node, "spec_review", "gate refusal must happen before the CAS transition to code");
+  assert.equal(blocked.status, "running");
+  assert.equal(dispatched, 0, "executor must not be dispatched when the spec gate refuses");
+  assert.match(String(payload.spec_gate_error ?? ""), /spec-gate-violation/);
+  assert.equal(payload.spec_gate_hint, expectedHint);
+  assert.notEqual(payload.spec_gate_hint, "bb orchestrator run-queue --once");
+  assert.ok(
+    tells.some((line) => line.includes(`Подсказка: ${expectedHint}`)),
+    `coordinator notification must include the recovery command; got: ${tells.join("\n---\n")}`,
+  );
+
+  await assert.rejects(
+    () =>
+      runReject(
+        key,
+        "spec",
+        "spec-approval-missing",
+        {
+          store,
+          ctx: { threadId: "thr_other" } as any,
+          workGraphMode: "strict",
+        },
+      ),
+    /owner-or-coordinator-only/,
+  );
+
+  const recoveryDispatches: string[] = [];
+  const recovered = await runReject(
+    key,
+    "spec",
+    "spec-approval-missing",
+    {
+      store,
+      ctx: { threadId: "thr_coord" } as any,
+      workGraphMode: "strict",
+      dispatchNode: async (_task, node) => {
+        recoveryDispatches.push(node);
+        return { ok: true, delegationId: 777 };
+      },
+    },
+  );
+  assert.equal(recovered.task.node, "spec");
+  assert.equal(recovered.task.status, "running");
+  assert.deepEqual(recoveryDispatches, ["spec"], "graph-allowed recovery must dispatch the spec node");
+  const recoveredPayload = JSON.parse(store.getTask(key)!.payload ?? "{}");
+  assert.equal(recoveredPayload.spec_review_verdict, undefined);
+  assert.equal(recoveredPayload.spec_gate_error, undefined);
+  assert.equal(recoveredPayload.spec_gate_hint, undefined);
+});
+
+test("§31.9 PLUG-441 review 2870: strict reject recovers a legacy false code/running feature back to spec", async () => {
+  const key = "PLUG-SA2";
+  const store = createPlug441Store();
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, {
+    node: "code",
+    status: "running",
+    payload: JSON.stringify({
+      spec_gate_error: "spec-gate-violation: no accepted spec review",
+      spec_gate_hint: `bb orchestrator reject ${key} --target spec --reason spec-review-missing`,
+    }),
+  } as any);
+
+  const recoveryDispatches: string[] = [];
+  const recovered = await runReject(
+    key,
+    "spec",
+    "spec-gate-requires-spec-revision",
+    {
+      store,
+      ctx: { threadId: "thr_coord" } as any,
+      workGraphMode: "strict",
+      dispatchNode: async (_task, node) => {
+        recoveryDispatches.push(node);
+        return { ok: true, delegationId: 778 };
+      },
+    },
+  );
+
+  assert.equal(recovered.task.node, "spec");
+  assert.equal(recovered.task.status, "running");
+  assert.deepEqual(recoveryDispatches, ["spec"]);
+  const payload = JSON.parse(store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.spec_gate_error, undefined);
+  assert.equal(payload.spec_gate_hint, undefined);
+});
+
+test("§31.9 PLUG-441 audit 3: drift hint uses the fresh drifted SHA instead of stale task_queue.spec_sha", async () => {
+  const key = "PLUG-DR2";
+  const dir = makeTempDir("plug441-drift-stale-sha-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-dr2-spec";
+  run(["checkout", "-qb", branch]);
+  const specPath = "docs/specs/PLUG-DR2.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), "# Spec v1\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec v1"]);
+  const acceptedSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, specPath), "# Spec v2\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec v2"]);
+  const currentSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+  store.updateTask(key, { spec_sha: acceptedSha } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath,
+    specSha: acceptedSha,
+    approvalId: `appr:proj_1:${key}:${acceptedSha}:1`,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseSha: currentSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /была изменена по сравнению с принятой версией/);
+  assertPlug441ReviewCommand(err, key, baseSha, currentSha);
+  assert.ok(!(err.hint ?? "").includes(`--from ${acceptedSha}`), `hint must not use stale accepted SHA: ${err.hint}`);
+});
+
+test("§31.9 PLUG-441 audit 4: hint does not offer a review command for a range containing code", async () => {
+  const key = "PLUG-RC1";
+  const dir = makeTempDir("plug441-range-code-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-rc1-mixed";
+  run(["checkout", "-qb", branch]);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const mixed = true;\n");
+  run(["add", "src/code.ts"]);
+  run(["commit", "-qm", "feat: mixed code"]);
+  const specPath = "docs/specs/PLUG-RC1.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), "# Spec after code\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec after code"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.hint ?? "", /содержит изменения кода/);
+  assert.match(err.hint ?? "", /отдельный диапазон только со спецификацией/);
+  assert.match(err.hint ?? "", new RegExp(`bb orchestrator delegate ${key} --level spec --fresh`));
+  assert.doesNotMatch(err.hint ?? "", /--kind spec_review/);
+  assert.doesNotMatch(err.hint ?? "", /<[A-Za-z][A-Za-z0-9_-]*>/);
+  assertPlug441NoApproveOrOwner(err);
+});
+
+test("§31.9 PLUG-441 audit 5: ordinary review without continue_from keeps delegation id in the refusal but never approves the spec", async () => {
+  const key = "PLUG-NC1";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  const review = store.insert({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "auditor",
+    provider: "acp-devin",
+    round: 1,
+    continueFrom: null,
+    attach: JSON.stringify({ kind: "review", paths: ["src/code.ts"], from: null }),
+  });
+  store.setStatus(review.id, "running");
+  store.setStatusIf(review.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+
+  assert.equal(
+    await findAcceptedSpecReview({
+      taskKey: key,
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      projectId: "proj_1",
+      targetSha: env.headSha,
+    }),
+    null,
+    "ordinary review without continue_from must not create acceptance",
+  );
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /обычным ревью кода/);
+  assert.match(err.message, new RegExp(`делегирование ${review.id}`));
+  assert.match(err.message, /kind=review/);
+  assertPlug441ReviewCommand(err, key, env.baseSha, env.headSha);
+});
+
+test("§31.9 PLUG-441 заход 9: strict drift after acceptance is classified as spec-drift-after-acceptance", async () => {
+  const key = "PLUG-DR9";
+  const dir = makeTempDir("plug441-drift-slug-");
+  const { run, cmd } = initGitRepo(dir);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/main", baseSha]);
+  const branch = "bb/plug-dr9-spec";
+  run(["checkout", "-qb", branch]);
+  const specPath = "docs/specs/PLUG-DR9.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), "# Spec v1\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec v1"]);
+  const acceptedSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, specPath), "# Spec v2\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec v2"]);
+  const currentSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+  store.updateTask(key, { node: "spec_review", status: "running" } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath,
+    specSha: currentSha,
+    approvalId: `appr:proj_1:${key}:${acceptedSha}:1`,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseSha: currentSha,
+      baseBranchName: "main",
+      workGraphMode: "strict",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /изменилась после/);
+  assert.doesNotMatch(err.message, /отсутствует принятое ревью/);
+  assert.equal(err.hint, `bb orchestrator reject ${key} --target spec --reason spec-drift-after-acceptance`);
+  assertPlug441NoApproveOrOwner(err);
 });

@@ -531,6 +531,21 @@ export async function assertGraphAllowsDirectAction(
         `задача ${key} завершена (done); для повторной доработки выполни bb orchestrator enqueue ${key}`,
       );
     }
+
+    // §32.1 п.1, §31.9 п.5 (r34.18 / PLUG-441): исключение восстановления узла spec
+    // Прямой delegate <KEY> --level spec в strict разрешён исключительно при одновременном выполнении условий:
+    // task.node === 'spec', task.status === 'running' и нет активного делегирования (!store.hasActiveDelegation(key)).
+    const command = action?.command ?? "delegate";
+    if (
+      command === "delegate" &&
+      action?.level === "spec" &&
+      task.node === "spec" &&
+      task.status === "running" &&
+      !store.hasActiveDelegation(key)
+    ) {
+      return;
+    }
+
     throw new OrchestratorError(
       "graph-managed",
       `задача ${key} управляется графом (текущее состояние: node=${task.node}, status=${task.status}). Прямой вызов запрещён; продвижение выполняется конвейером run-queue`,
@@ -1705,7 +1720,39 @@ export async function runReject(
     ctx: PluginCliContext;
     workGraphMode: WorkGraphMode;
     now?: () => number;
+    dispatchNode?: (
+      task: TaskQueueRow,
+      node: TaskNode,
+    ) => Promise<{ ok: boolean; delegationId?: number; error?: string } | void>;
   },
+): Promise<{ ok: boolean; task: TaskQueueRow; nextCommand?: string; nextStep?: string }> {
+  const out = await runRejectInner(taskKey, target, reason, deps);
+  // §31.9 п.5 (заход 9): двухшаговое восстановление. Диспетчера узлов в production
+  // нет — reject не запускает исполнителя, а выдаёт готовую команду шага 2.
+  if (out.task && target === "spec" && out.task.node === "spec" && !deps.dispatchNode) {
+    const step = specRecoveryNextStep(out.task.task_key, reason);
+    return { ...out, ...step };
+  }
+  return out;
+}
+
+/** Готовая команда шага 2 восстановления (§31.9 п.5): запуск узла spec координатором. */
+export function specRecoveryNextStep(
+  taskKey: string,
+  reason: string | undefined,
+): { nextCommand: string; nextStep: string } {
+  const nextCommand = `bb orchestrator delegate ${taskKey} --level spec`;
+  return {
+    nextCommand,
+    nextStep: `задача ${taskKey} возвращена в узел spec (причина: ${reason ?? "rejected"}); запусти спецификацию: ${nextCommand}`,
+  };
+}
+
+async function runRejectInner(
+  taskKey: string,
+  target: string | undefined,
+  reason: string | undefined,
+  deps: Parameters<typeof runReject>[3],
 ): Promise<{ ok: boolean; task: TaskQueueRow }> {
   if (deps.workGraphMode === "off") {
     throw new OrchestratorError(
@@ -1738,6 +1785,7 @@ export async function runReject(
 
   const now = deps.now ? deps.now() : Date.now();
   const isOwner = isOwnerCalling(deps.ctx);
+  const callerThreadId = deps.ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
 
   if (task.node === "owner_gate") {
     assertOwnerOnly(deps.ctx);
@@ -1813,6 +1861,87 @@ export async function runReject(
     return { ok: true, task: res.task! };
   }
 
+  if (task.node === "spec_review") {
+    if (task.status !== "running") {
+      throw new OrchestratorError(
+        "invalid-status",
+        `возврат узла spec_review возможен только в статусе running (current: ${task.status})`,
+      );
+    }
+    if (task.route !== "feature") {
+      throw new OrchestratorError(
+        "invalid-status",
+        `возврат spec_review через reject --target spec поддержан только для feature (route: ${task.route})`,
+      );
+    }
+    if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
+      throw new OrchestratorError(
+        "permission-denied",
+        "permission-denied: owner-or-coordinator-only",
+      );
+    }
+    if (target !== "spec") {
+      throw new OrchestratorError(
+        "target-invalid",
+        `недопустимая цель ${target ?? "undefined"} для узла spec_review; используй --target spec`,
+      );
+    }
+    const resolution = resolveTransition({
+      route: task.route,
+      node: "spec_review",
+      status: task.status,
+      event: {
+        type: "spec_review_reject",
+        reason: reason!,
+        target: "spec",
+        isOwnerOrCoordinator: true,
+      },
+      mode: task.confirmation_mode,
+      counters: extractCounters(task),
+    });
+    if (!resolution.allowed) {
+      throw new OrchestratorError(
+        resolution.errorCode ?? "invalid-status",
+        resolution.errorMessage ?? "reject failed",
+      );
+    }
+
+    let rejectPayload: Record<string, unknown> = {};
+    try {
+      if (task.payload) rejectPayload = JSON.parse(task.payload);
+    } catch {}
+    delete rejectPayload.spec_review_verdict;
+    delete rejectPayload.spec_review_blockers;
+    delete rejectPayload.spec_gate_error;
+    delete rejectPayload.spec_gate_hint;
+
+    const res = deps.store.transitionTask(
+      {
+        taskKey: key,
+        expectedNode: "spec_review",
+        expectedStatus: task.status,
+        toNode: resolution.toNode,
+        toStatus: resolution.toStatus,
+        actor: isOwner ? "owner" : "coordinator",
+        reason: reason ?? "rejected",
+        now,
+        updates: { payload: JSON.stringify(rejectPayload) },
+      },
+      now,
+    );
+    if (!res.ok) {
+      throw new OrchestratorError(
+        "transition-failed",
+        `не удалось отклонить задачу ${key}: конфликт CAS`,
+      );
+    }
+    deps.store.revokeSpecContractApproval(key, now);
+    if (res.task && resolution.action?.dispatchNode && deps.dispatchNode) {
+      await deps.dispatchNode(res.task, resolution.action.dispatchNode);
+    }
+    return { ok: true, task: res.task! };
+  }
+
   if (task.node === "code") {
     if (task.status !== "running" && task.status !== "stalled") {
       throw new OrchestratorError(
@@ -1820,21 +1949,38 @@ export async function runReject(
         `возврат узла code возможен только в статусе running или stalled (current: ${task.status})`,
       );
     }
-    if (target && target !== "code") {
+    if (target && target !== "code" && !(task.route === "feature" && target === "spec")) {
       throw new OrchestratorError(
         "target-invalid",
         `недопустимая цель ${target} для узла code`,
+      );
+    }
+    if (target === "spec" && !isOwner && callerThreadId !== task.coordinator_thread_id) {
+      throw new OrchestratorError(
+        "permission-denied",
+        "permission-denied: owner-or-coordinator-only",
       );
     }
     const resolution = resolveTransition({
       route: task.route,
       node: "code",
       status: task.status,
-      event: { type: "code_reject", reason: reason!, isOwnerOrCoordinator: true },
+      event: { type: "code_reject", reason: reason!, target: target as TaskNode | undefined, isOwnerOrCoordinator: true },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
     });
 
+    let rejectPayload: Record<string, unknown> = {};
+    try {
+      if (task.payload) rejectPayload = JSON.parse(task.payload);
+    } catch {}
+    if (resolution.toNode === "spec" || resolution.toNode === "design") {
+      // §31.9 п.5 (заход 9): устаревший вердикт spec_review не должен пережить возврат.
+      delete rejectPayload.spec_review_verdict;
+      delete rejectPayload.spec_review_blockers;
+      delete rejectPayload.spec_gate_error;
+      delete rejectPayload.spec_gate_hint;
+    }
     const res = deps.store.transitionTask(
       {
         taskKey: key,
@@ -1845,6 +1991,7 @@ export async function runReject(
         actor: isOwner ? "owner" : "coordinator",
         reason: reason ?? "rejected",
         now,
+        updates: { payload: JSON.stringify(rejectPayload) },
       },
       now,
     );
@@ -1856,6 +2003,9 @@ export async function runReject(
     }
     if (resolution.toNode === "spec" || resolution.toNode === "design") {
       deps.store.revokeSpecContractApproval(key, now);
+    }
+    if (res.task && resolution.action?.dispatchNode && deps.dispatchNode) {
+      await deps.dispatchNode(res.task, resolution.action.dispatchNode);
     }
     return { ok: true, task: res.task! };
   }
@@ -4573,12 +4723,19 @@ export async function runRunQueue(
             });
           } catch (err: any) {
             if (err?.code === "spec-gate-violation") {
+              const gateHint =
+                typeof err.hint === "string" && err.hint.trim()
+                  ? err.hint.trim()
+                  : undefined;
               const blockedEval = {
                 command: "run-queue",
                 evaluated_at: Date.now(),
                 would_transition: shadowEval.would_transition,
                 would_reject: "spec-gate-violation",
-                would_block: { reason: "spec-gate-violation" },
+                would_block: {
+                  reason: "spec-gate-violation",
+                  ...(gateHint ? { hint: gateHint } : {}),
+                },
                 note: "вычислено, но не подключено",
                 current_node: t.node,
                 current_status: t.status,
@@ -4752,12 +4909,19 @@ export async function runRunQueue(
             });
           } catch (err: any) {
             if (err?.code === "spec-gate-violation") {
+              const gateHint =
+                typeof err.hint === "string" && err.hint.trim()
+                  ? err.hint.trim()
+                  : undefined;
               const blockedEval = {
                 command: "run-queue",
                 evaluated_at: Date.now(),
                 would_transition: wouldTrans,
                 would_reject: "spec-gate-violation",
-                would_block: { reason: "spec-gate-violation" },
+                would_block: {
+                  reason: "spec-gate-violation",
+                  ...(gateHint ? { hint: gateHint } : {}),
+                },
                 note: "вычислено, но не подключено",
                 current_node: t.node,
                 current_status: t.status,
@@ -4783,6 +4947,104 @@ export async function runRunQueue(
   };
 }
 
+async function verifySpecGateForCodeDispatch(
+  deps: RunQueueDeps,
+  task: TaskQueueRow,
+  repoRoot: string,
+  payload?: Record<string, unknown>,
+  contract?: SpecContract,
+): Promise<void> {
+  const taskMode =
+    deps.getWorkGraphMode?.(task.project_id) ??
+    resolveWorkGraphMode(
+      task.project_id,
+      deps.workGraphMode,
+      deps.workGraphProjects,
+    );
+  const proj = task.project_id && deps.resolveProject
+    ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
+    : (deps.project ?? null);
+  // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
+  const gateBase = await resolveSpecGateBase({
+    cmd: deps.cmd,
+    repoRoot,
+    presetName: presetForLevel(deps.policy, task.level) ?? deps.policy?.routes?.[task.route]?.preset,
+    policy: deps.policy,
+    project: proj as any,
+  });
+  await verifySpecBeforeCodeGate({
+    taskKey: task.task_key,
+    role: "executor",
+    level: task.level,
+    store: deps.store,
+    cmd: deps.cmd,
+    repoRoot,
+    baseSha: gateBase.baseSha,
+    baseBranchName: gateBase.baseBranchName,
+    presetName: gateBase.presetName,
+    workGraphMode: taskMode,
+    policy: deps.policy,
+    project: proj,
+    approvalMode: deps.approvalMode,
+    task,
+    ...(payload ? { payload } : {}),
+    ...(contract ? { contract } : {}),
+  });
+}
+
+async function recordSpecGateRefusal(opts: {
+  deps: RunQueueDeps;
+  task: TaskQueueRow;
+  taskMode: WorkGraphMode;
+  payload: Record<string, unknown>;
+  error: any;
+  now: number;
+}): Promise<void> {
+  const { deps, task, taskMode, payload, error, now } = opts;
+  const gateHint =
+    typeof error?.hint === "string" && error.hint.trim()
+      ? error.hint.trim()
+      : undefined;
+  if (taskMode === "shadow") {
+    payload.shadow_eval = {
+      command: "run-queue",
+      evaluated_at: now,
+      would_reject: "spec-gate-violation",
+      would_block: {
+        reason: error.message,
+        ...(gateHint ? { hint: gateHint } : {}),
+      },
+      current_node: task.node,
+      current_status: task.status,
+    };
+    deps.store.updateTask(task.task_key, {
+      payload: JSON.stringify(payload),
+    });
+    return;
+  }
+
+  deps.log?.warn?.(`orchestrator: task ${task.task_key} refused by spec gate: ${error.message}`);
+  const prevGateErr = (payload as any)?.spec_gate_error;
+  const prevGateHint = (payload as any)?.spec_gate_hint;
+  payload.spec_gate_error = error.message;
+  if (gateHint) {
+    payload.spec_gate_hint = gateHint;
+  } else {
+    delete (payload as any).spec_gate_hint;
+  }
+  deps.store.updateTask(task.task_key, {
+    payload: JSON.stringify(payload),
+  });
+  if ((prevGateErr !== error.message || prevGateHint !== gateHint) && task.coordinator_thread_id && deps.bbCli) {
+    deps.bbCli.run([
+      "thread",
+      "tell",
+      task.coordinator_thread_id,
+      `[orchestrator] Задача ${task.task_key} не может быть запущена: ${error.message}${gateHint ? `\nПодсказка: ${gateHint}` : ""}`,
+    ]).catch(() => {});
+  }
+}
+
 async function dispatchTaskNode(
   deps: RunQueueDeps,
   task: TaskQueueRow,
@@ -4790,34 +5052,7 @@ async function dispatchTaskNode(
   repoRoot: string,
 ): Promise<void> {
   if (node === "code") {
-    const taskMode = deps.getWorkGraphMode?.(task.project_id) ?? deps.workGraphMode ?? "off";
-    const proj = task.project_id && deps.resolveProject
-      ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
-      : (deps.project ?? null);
-    // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
-    const gateBase = await resolveSpecGateBase({
-      cmd: deps.cmd,
-      repoRoot,
-      presetName: presetForLevel(deps.policy, task.level) ?? deps.policy?.routes?.[task.route]?.preset,
-      policy: deps.policy,
-      project: proj as any,
-    });
-    await verifySpecBeforeCodeGate({
-      taskKey: task.task_key,
-      role: "executor",
-      level: task.level,
-      store: deps.store,
-      cmd: deps.cmd,
-      repoRoot,
-      baseSha: gateBase.baseSha,
-      baseBranchName: gateBase.baseBranchName,
-      presetName: gateBase.presetName,
-      workGraphMode: taskMode,
-      policy: deps.policy,
-      project: proj,
-      approvalMode: deps.approvalMode,
-      task,
-    });
+    await verifySpecGateForCodeDispatch(deps, task, repoRoot);
   }
   await deps.dispatchNode?.(task, node);
 }
@@ -5261,12 +5496,19 @@ async function startQueuedTask(
       });
     } catch (gateErr: any) {
       if (gateErr?.code === "spec-gate-violation") {
+        const gateHint =
+          typeof gateErr.hint === "string" && gateErr.hint.trim()
+            ? gateErr.hint.trim()
+            : undefined;
         if (taskMode === "shadow") {
           const blockedEval = {
             command: "run-queue",
             evaluated_at: now,
             would_reject: "spec-gate-violation",
-            would_block: { reason: gateErr.message },
+            would_block: {
+              reason: gateErr.message,
+              ...(gateHint ? { hint: gateHint } : {}),
+            },
             current_node: task.node,
             current_status: task.status,
           };
@@ -5278,16 +5520,22 @@ async function startQueuedTask(
         } else {
           deps.log?.warn?.(`orchestrator: task ${task.task_key} refused by spec gate: ${gateErr.message}`);
           const prevGateErr = (cleanedPayload as any)?.spec_gate_error;
+          const prevGateHint = (cleanedPayload as any)?.spec_gate_hint;
           cleanedPayload.spec_gate_error = gateErr.message;
+          if (gateHint) {
+            cleanedPayload.spec_gate_hint = gateHint;
+          } else {
+            delete (cleanedPayload as any).spec_gate_hint;
+          }
           deps.store.updateTask(task.task_key, {
             payload: JSON.stringify(cleanedPayload),
           });
-          if (prevGateErr !== gateErr.message && task.coordinator_thread_id && deps.bbCli) {
+          if ((prevGateErr !== gateErr.message || prevGateHint !== gateHint) && task.coordinator_thread_id && deps.bbCli) {
             deps.bbCli.run([
               "thread",
               "tell",
               task.coordinator_thread_id,
-              `[orchestrator] Задача ${task.task_key} не может быть запущена: ${gateErr.message}`,
+              `[orchestrator] Задача ${task.task_key} не может быть запущена: ${gateErr.message}${gateHint ? `\nПодсказка: ${gateHint}` : ""}`,
             ]).catch(() => {});
           }
           return false;
@@ -6646,6 +6894,79 @@ async function advanceActiveTask(
           Object.assign(updates, resolution.counterUpdates);
         }
 
+        // §31.9 (PLUG-441, заход 7): проверка гейта спеки выполняется до
+        // CAS-перехода в code. Auto-принятие при OK-ревью сначала существует
+        // только как вход preflight-проверки; запись в БД выполняется после
+        // успешного CAS, поэтому отказ не оставляет ни ложный code/running,
+        // ни новое принятие спеки.
+        let pendingAutoApproval:
+          | { contract: SpecContract; specSha: string; approvalId: string }
+          | null = null;
+        if (
+          (resolution.toNode === "code" || resolution.action?.dispatchNode === "code") &&
+          verdict === "OK" &&
+          blockers === 0 &&
+          task.confirmation_mode === "auto"
+        ) {
+          const approvedContract = resolveTaskSpecContract(task.task_key, deps.store, payload, { task });
+          if (approvedContract) {
+            const specSha =
+              task.spec_sha ||
+              approvedContract.specSha ||
+              ((payload as any)?.spec_sha ?? (payload as any)?.specSha) ||
+              task.acceptance_sha;
+            if (specSha && specSha !== "base") {
+              const approvalId =
+                approvedContract.approvalId ??
+                `appr:${task.project_id ?? "proj"}:${normKey}:${specSha}:${now}`;
+              pendingAutoApproval = {
+                contract: {
+                  ...approvedContract,
+                  specSha,
+                  approvalId,
+                },
+                specSha,
+                approvalId,
+              };
+            }
+          }
+        }
+
+        if (resolution.toNode === "code" || resolution.action?.dispatchNode === "code") {
+          const taskMode =
+            deps.getWorkGraphMode?.(task.project_id) ??
+            resolveWorkGraphMode(
+              task.project_id,
+              deps.workGraphMode,
+              deps.workGraphProjects,
+            );
+          const gatePayload = JSON.parse(String(updates.payload ?? JSON.stringify(payload))) as Record<string, unknown>;
+          try {
+            await verifySpecGateForCodeDispatch(
+              deps,
+              { ...task, payload: JSON.stringify(gatePayload) },
+              repoRoot,
+              gatePayload,
+              pendingAutoApproval?.contract,
+            );
+          } catch (gateErr: any) {
+            if (gateErr?.code === "spec-gate-violation") {
+              await recordSpecGateRefusal({
+                deps,
+                task,
+                taskMode,
+                // CAS-переход не состоялся — его payload-updates не применяем;
+                // сохраняем только диагностику поверх исходного payload.
+                payload: { ...payload },
+                error: gateErr,
+                now,
+              });
+              return false;
+            }
+            throw gateErr;
+          }
+        }
+
         const transReason =
           tddOutcome === "skipped_new_test"
             ? `${resolution.reason} [tdd: skipped_new_test (${(tddNewTests ?? []).join(", ")})]`
@@ -6663,32 +6984,25 @@ async function advanceActiveTask(
           timeoutSeconds: getNodeTimeoutSeconds(deps.policy, resolution.toNode),
         }, now);
         if (tr.ok && tr.task) {
-          if (verdict === "OK" && blockers === 0) {
-            if (task.confirmation_mode === "auto") {
-              const approvedContract = resolveTaskSpecContract(task.task_key, deps.store, payload, { task: tr.task });
-              if (approvedContract) {
-                const specSha =
-                  tr.task?.spec_sha ||
-                  task.spec_sha ||
-                  approvedContract.specSha ||
-                  ((payload as any)?.spec_sha ?? (payload as any)?.specSha) ||
-                  task.acceptance_sha;
-                if (specSha && specSha !== "base") {
-                  const approvalId = `appr:${task.project_id ?? "proj"}:${normKey}:${specSha}:${now}`;
-                  deps.store.saveSpecContract(
-                    {
-                      ...approvedContract,
-                      taskKey: task.task_key,
-                      projectId: task.project_id ?? undefined,
-                      specSha,
-                      approvalId,
-                    },
-                    now,
-                  );
-                }
-              }
+          // Persist auto-acceptance only after the successful CAS transition.
+          // If the gate itself synthesized an approval from a proven spec review,
+          // keep that approvalId instead of overwriting it.
+          if (pendingAutoApproval) {
+            const storedContract = deps.store.getSpecContract(task.task_key);
+            if (!storedContract?.approval_id) {
+              deps.store.saveSpecContract(
+                {
+                  ...pendingAutoApproval.contract,
+                  taskKey: task.task_key,
+                  projectId: task.project_id ?? undefined,
+                  specSha: pendingAutoApproval.specSha,
+                  approvalId: pendingAutoApproval.approvalId,
+                },
+                now,
+              );
             }
-          } else if (verdict === "CHANGES") {
+          }
+          if (verdict === "CHANGES") {
             if (resolution.toNode === "spec" || resolution.toNode === "design") {
               deps.store.revokeSpecContractApproval(task.task_key, now);
             }

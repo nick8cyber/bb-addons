@@ -20,7 +20,7 @@ function defaultCounters(): TransitionCounters {
   };
 }
 
-test("TRANSITION_TABLE contains exactly 82 rules matching §28.1 matrix", () => {
+test("TRANSITION_TABLE contains exactly 84 rules matching §28.1 matrix", () => {
   const graphSpecPath = new URL(
     "../../../docs/specs/orchestrator-graph.md",
     import.meta.url,
@@ -38,13 +38,13 @@ test("TRANSITION_TABLE contains exactly 82 rules matching §28.1 matrix", () => 
     .filter((l) => l.startsWith("|") && !l.startsWith("| Маршрут") && !l.startsWith("|:---") && !l.startsWith("|---"));
 
   assert.equal(TRANSITION_TABLE.length, tableLines.length);
-  assert.equal(TRANSITION_TABLE.length, 82);
+  assert.equal(TRANSITION_TABLE.length, 84);
 
   const ids = new Set<string>();
   const rowNumbers = new Set<number>();
   for (const rule of TRANSITION_TABLE) {
     assert.ok(rule.id, "rule must have an id");
-    assert.ok(rule.rowNumber >= 1 && rule.rowNumber <= 82, `valid rowNumber: ${rule.rowNumber}`);
+    assert.ok(rule.rowNumber >= 1 && rule.rowNumber <= 84, `valid rowNumber: ${rule.rowNumber}`);
     assert.ok(!ids.has(rule.id), `duplicate id: ${rule.id}`);
     assert.ok(!rowNumbers.has(rule.rowNumber), `duplicate rowNumber: ${rule.rowNumber}`);
     ids.add(rule.id);
@@ -1320,12 +1320,12 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
   assert.equal(res82running.counterUpdates?.check_attempts, 1);
 });
 
-test("Coverage: all 82 rules in TRANSITION_TABLE are exercised and verified", () => {
+test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", () => {
   const allRuleIds = new Set<string>();
   for (const rule of TRANSITION_TABLE) {
     allRuleIds.add(rule.id);
   }
-  assert.equal(allRuleIds.size, 82);
+  assert.equal(allRuleIds.size, 84);
 
   // Execute every rule explicitly and verify ruleId matches
   const exercisedRuleIds = new Set<string>();
@@ -1500,8 +1500,12 @@ test("Coverage: all 82 rules in TRANSITION_TABLE are exercised and verified", ()
   check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "acceptance_vacuous" }, mode: "auto", counters: defaultCounters() }), "rule-81-acceptance-vacuous-feature");
   // Row 82
   check(resolveTransition({ route: "fix", node: "start", status: "queued", event: { type: "acceptance_vacuous" }, mode: "auto", counters: defaultCounters() }), "rule-82-acceptance-vacuous-fix-simple");
+  // Row 83
+  check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true }, mode: "auto", counters: defaultCounters() }), "rule-83-feature-spec-review-reject-spec");
+  // Row 84
+  check(resolveTransition({ route: "feature", node: "code", status: "running", event: { type: "code_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true }, mode: "auto", counters: defaultCounters() }), "rule-84-feature-code-reject-spec");
 
-  assert.equal(exercisedRuleIds.size, 82, `all 82 rules must be exercised, exercised count: ${exercisedRuleIds.size}`);
+  assert.equal(exercisedRuleIds.size, 84, `all 84 rules must be exercised, exercised count: ${exercisedRuleIds.size}`);
   for (const id of allRuleIds) {
     assert.ok(exercisedRuleIds.has(id), `rule ${id} must be exercised`);
   }
