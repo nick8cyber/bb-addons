@@ -415,6 +415,14 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
       { bypassed: true, rule: "git-no-verify" },
     );
     assert.deepEqual(
+      detectCoordinatorBypassCommand("env -u FOO git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -C /tmp git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
       detectCoordinatorBypassCommand("command gh pr merge 1"),
       { bypassed: true, rule: "gh-pr-merge" },
     );
@@ -551,6 +559,22 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
       detectCoordinatorBypassCommand(`""git push --no-verify`),
       { bypassed: true, rule: "git-no-verify" },
     );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("g$''it push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("g$'\\x69't push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<$'EOF'\nbody\nEOF\ngit push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('cat <<$"EOF"\nbody\nEOF\ngit push --no-verify'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
   });
 
   it("Lock 2a: detectCoordinatorBypassCommand honors heredoc body continuations", () => {
@@ -583,6 +607,80 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
         `cat <<EOF ${continuation}  ; git push --no-verify\nbody\nEOF`,
       ),
       `cat <<EOF ${continuation}  ; git push --no-verify`,
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand treats shell comments as line-local text", () => {
+    const continuation = "\\" + "\n";
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("# <<EOF\ngit push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo hi # <<EOF\ngit push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`# comment ${continuation}git push --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`echo hi # comment ${continuation}gh pr merge 1`),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.equal(
+      stripHeredocs("# <<EOF\ngit push --no-verify"),
+      "# <<EOF\ngit push --no-verify",
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand skips redirections outside the command word", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(">/dev/null git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("2>/dev/null git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo hi; >/dev/null git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("2>&1 git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("&>/dev/null gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("</dev/null git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("{fd}>/dev/null git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git >/dev/null push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand normalizes command paths by basename", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("/usr/bin/git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("/usr/bin/gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('"/usr/bin/git" push --no-verify'),
+      { bypassed: true, rule: "git-no-verify" },
     );
   });
 
@@ -625,6 +723,10 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
     assert.deepEqual(
       detectCoordinatorBypassCommand('git log | grep "gh pr merge"'),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo foo\\;git push --no-verify"),
       { bypassed: false },
     );
     assert.deepEqual(

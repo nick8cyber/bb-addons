@@ -252,24 +252,30 @@ export async function ensureTrackerProjectLinked(
 }
 
 type HeredocSpec = { delimiter: string; stripTabs: boolean; quoted: boolean };
+type ShellQuoteState = { char: "'" | '"'; ansi: boolean };
 
 function scanHeredocOpeners(line: string): HeredocSpec[] {
   const found: HeredocSpec[] = [];
-  let quote: "'" | '"' | null = null;
+  let quote: ShellQuoteState | null = null;
   let i = 0;
   while (i < line.length) {
     const c = line[i]!;
     if (quote) {
-      if (quote === '"' && c === "\\") {
+      if ((quote.char === '"' || quote.ansi) && c === "\\") {
         i += 2;
         continue;
       }
-      if (c === quote) quote = null;
+      if (c === quote.char) quote = null;
       i++;
       continue;
     }
+    if (c === "$" && (line[i + 1] === "'" || line[i + 1] === '"')) {
+      quote = { char: line[i + 1] as "'" | '"', ansi: line[i + 1] === "'" };
+      i += 2;
+      continue;
+    }
     if (c === "'" || c === '"') {
-      quote = c;
+      quote = { char: c, ansi: false };
       i++;
       continue;
     }
@@ -294,38 +300,34 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
     }
     while (line[j] === " " || line[j] === "\t") j++;
 
-    let delimiter = "";
+    let rawDelimiter = "";
     let delimiterQuoted = false;
-    let delimiterQuote: "'" | '"' | null = null;
     while (j < line.length) {
       const ch = line[j]!;
-      if (delimiterQuote) {
-        if (ch === delimiterQuote) {
-          delimiterQuote = null;
-        } else {
-          delimiter += ch;
-        }
-        j++;
-        continue;
-      }
       if (/\s/.test(ch) || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
         break;
       }
-      if (ch === "'" || ch === '"') {
-        delimiterQuoted = true;
-        delimiterQuote = ch;
-        j++;
-        continue;
-      }
       if (ch === "\\" && j + 1 < line.length) {
         delimiterQuoted = true;
-        delimiter += line[j + 1]!;
+        rawDelimiter += ch + line[j + 1]!;
         j += 2;
         continue;
       }
-      delimiter += ch;
+      if (
+        ch === "'" ||
+        ch === '"' ||
+        (ch === "$" && (line[j + 1] === "'" || line[j + 1] === '"'))
+      ) {
+        const quoted = scanShellQuotedRaw(line, j);
+        delimiterQuoted = true;
+        rawDelimiter += line.slice(j, quoted.end);
+        j = quoted.end;
+        continue;
+      }
+      rawDelimiter += ch;
       j++;
     }
+    const delimiter = unquote(rawDelimiter);
     if (delimiter) {
       found.push({ delimiter, stripTabs, quoted: delimiterQuoted });
       i = j;
@@ -346,9 +348,22 @@ function endsWithUnquotedHeredocContinuation(line: string): boolean {
 
 type LogicalShellLine = { text: string; endIdx: number };
 
+function isShellOperatorChar(ch: string): boolean {
+  return (
+    ch === ";" ||
+    ch === "|" ||
+    ch === "&" ||
+    ch === "(" ||
+    ch === ")" ||
+    ch === "<" ||
+    ch === ">"
+  );
+}
+
 function readLogicalShellLine(lines: string[], startIdx: number): LogicalShellLine {
   let text = "";
-  let quote: "'" | '"' | null = null;
+  let quote: ShellQuoteState | null = null;
+  let wordCanStart = true;
 
   for (let lineIdx = startIdx; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx]!;
@@ -356,13 +371,18 @@ function readLogicalShellLine(lines: string[], startIdx: number): LogicalShellLi
     let trailingEscape = false;
     while (i < line.length) {
       const ch = line[i]!;
-      if (quote === "'") {
+      if (quote?.char === "'") {
+        if (quote.ansi && ch === "\\" && i + 1 < line.length) {
+          text += ch + line[i + 1]!;
+          i += 2;
+          continue;
+        }
         text += ch;
         if (ch === "'") quote = null;
         i++;
         continue;
       }
-      if (quote === '"') {
+      if (quote?.char === '"') {
         if (ch === "\\") {
           if (i + 1 < line.length) {
             text += ch + line[i + 1]!;
@@ -378,15 +398,27 @@ function readLogicalShellLine(lines: string[], startIdx: number): LogicalShellLi
         i++;
         continue;
       }
+      if (ch === "#" && wordCanStart) {
+        break;
+      }
+      if (ch === "$" && (line[i + 1] === "'" || line[i + 1] === '"')) {
+        quote = { char: line[i + 1] as "'" | '"', ansi: line[i + 1] === "'" };
+        text += ch + line[i + 1]!;
+        wordCanStart = false;
+        i += 2;
+        continue;
+      }
       if (ch === "'" || ch === '"') {
-        quote = ch;
+        quote = { char: ch, ansi: false };
         text += ch;
+        wordCanStart = false;
         i++;
         continue;
       }
       if (ch === "\\") {
         if (i + 1 < line.length) {
           text += ch + line[i + 1]!;
+          wordCanStart = false;
           i += 2;
         } else {
           trailingEscape = true;
@@ -395,6 +427,7 @@ function readLogicalShellLine(lines: string[], startIdx: number): LogicalShellLi
         continue;
       }
       text += ch;
+      wordCanStart = /\s/.test(ch) || isShellOperatorChar(ch);
       i++;
     }
 
@@ -451,21 +484,27 @@ export function stripHeredocs(input: string): string {
   return result.join("\n");
 }
 
-/** Remove shell line continuations outside single quotes. */
+/** Remove shell comments and line continuations outside single quotes. */
 function collapseShellContinuations(input: string): string {
   let out = "";
-  let quote: "'" | '"' | null = null;
+  let quote: ShellQuoteState | null = null;
+  let wordCanStart = true;
   let i = 0;
   while (i < input.length) {
     const ch = input[i]!;
     const next = input[i + 1];
-    if (quote === "'") {
+    if (quote?.char === "'") {
+      if (quote.ansi && ch === "\\" && next !== undefined) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
       out += ch;
       if (ch === "'") quote = null;
       i++;
       continue;
     }
-    if (quote === '"') {
+    if (quote?.char === '"') {
       if (ch === "\\" && next === "\n") {
         i += 2;
         continue;
@@ -480,9 +519,21 @@ function collapseShellContinuations(input: string): string {
       i++;
       continue;
     }
+    if (ch === "#" && wordCanStart) {
+      while (i < input.length && input[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "$" && (next === "'" || next === '"')) {
+      quote = { char: next, ansi: next === "'" };
+      out += ch + next;
+      wordCanStart = false;
+      i += 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
-      quote = ch;
+      quote = { char: ch, ansi: false };
       out += ch;
+      wordCanStart = false;
       i++;
       continue;
     }
@@ -498,15 +549,38 @@ function collapseShellContinuations(input: string): string {
       } else {
         i++;
       }
+      wordCanStart = false;
       continue;
     }
     out += ch;
+    wordCanStart = /\s/.test(ch) || isShellOperatorChar(ch);
     i++;
   }
   return out;
 }
 
-/** Tokenize shell input into words, quotes, and command separators. */
+const SHELL_REDIRECTION_OPERATORS = [
+  "&>>",
+  "<<<",
+  "<<",
+  "<&",
+  "<>",
+  ">>",
+  ">&",
+  ">|",
+  "&>",
+  "<",
+  ">",
+] as const;
+
+function shellRedirectionOperatorAt(s: string, pos: number): string | null {
+  for (const op of SHELL_REDIRECTION_OPERATORS) {
+    if (s.startsWith(op, pos)) return op;
+  }
+  return null;
+}
+
+/** Tokenize shell input into words, quotes, redirections, and command separators. */
 export function tokenizeShell(s: string): string[] {
   const tokens: string[] = [];
   let i = 0;
@@ -516,6 +590,35 @@ export function tokenizeShell(s: string): string[] {
     if (/\s/.test(c)) {
       if (c === "\n") tokens.push("\n");
       i++;
+      continue;
+    }
+    if (c === "#") {
+      while (i < n && s[i] !== "\n") i++;
+      continue;
+    }
+    if (/\d/.test(c)) {
+      let fdEnd = i;
+      while (fdEnd < n && /\d/.test(s[fdEnd]!)) fdEnd++;
+      const redir = shellRedirectionOperatorAt(s, fdEnd);
+      if (fdEnd > i && redir) {
+        tokens.push(s.slice(i, fdEnd) + redir);
+        i = fdEnd + redir.length;
+        continue;
+      }
+    }
+    if (c === "{") {
+      const fdName = /^\{[A-Za-z_][A-Za-z0-9_]*\}/.exec(s.slice(i));
+      const redir = fdName ? shellRedirectionOperatorAt(s, i + fdName[0].length) : null;
+      if (fdName && redir) {
+        tokens.push(fdName[0] + redir);
+        i += fdName[0].length + redir.length;
+        continue;
+      }
+    }
+    const redir = shellRedirectionOperatorAt(s, i);
+    if (redir) {
+      tokens.push(redir);
+      i += redir.length;
       continue;
     }
     if (s.slice(i, i + 2) === "&&" || s.slice(i, i + 2) === "||" || s.slice(i, i + 2) === "$(") {
@@ -529,15 +632,36 @@ export function tokenizeShell(s: string): string[] {
       continue;
     }
     const start = i;
-    while (i < n && !/\s/.test(s[i]!) && s[i] !== ";" && s[i] !== "|" && s[i] !== "&" && s[i] !== "(" && s[i] !== ")") {
-      if (s.slice(i, i + 2) === "&&" || s.slice(i, i + 2) === "||" || s.slice(i, i + 2) === "$(") {
+    while (
+      i < n &&
+      !/\s/.test(s[i]!) &&
+      s[i] !== ";" &&
+      s[i] !== "|" &&
+      s[i] !== "&" &&
+      s[i] !== "(" &&
+      s[i] !== ")" &&
+      s[i] !== "<" &&
+      s[i] !== ">"
+    ) {
+      if (s.slice(i, i + 2) === "$(") {
         break;
       }
-      if (s[i] === "'" || s[i] === '"') {
+      if (s[i] === "\\") {
+        i += i + 1 < n ? 2 : 1;
+        continue;
+      }
+      if (
+        s[i] === "'" ||
+        s[i] === '"' ||
+        (s[i] === "$" && (s[i + 1] === "'" || s[i + 1] === '"'))
+      ) {
+        const dollarPrefixed = s[i] === "$";
+        if (dollarPrefixed) i++;
         const q = s[i]!;
+        const ansi = dollarPrefixed && q === "'";
         i++;
         while (i < n) {
-          if (s[i] === "\\" && q === '"') {
+          if (s[i] === "\\" && (q === '"' || ansi)) {
             i += 2;
             continue;
           }
@@ -556,6 +680,149 @@ export function tokenizeShell(s: string): string[] {
   return tokens;
 }
 
+type ShellQuotedScan = {
+  end: number;
+  closed: boolean;
+  quote: "'" | '"';
+  dollarPrefixed: boolean;
+  bodyStart: number;
+  bodyEnd: number;
+};
+
+function scanShellQuotedRaw(s: string, start: number): ShellQuotedScan {
+  let i = start;
+  let dollarPrefixed = false;
+  if (s[i] === "$" && (s[i + 1] === "'" || s[i + 1] === '"')) {
+    dollarPrefixed = true;
+    i++;
+  }
+  const quote = s[i] as "'" | '"';
+  const bodyStart = i + 1;
+  i++;
+  while (i < s.length) {
+    if (s[i] === quote) {
+      return {
+        end: i + 1,
+        closed: true,
+        quote,
+        dollarPrefixed,
+        bodyStart,
+        bodyEnd: i,
+      };
+    }
+    if (s[i] === "\\" && (quote === '"' || dollarPrefixed)) {
+      i += i + 1 < s.length ? 2 : 1;
+      continue;
+    }
+    i++;
+  }
+  return {
+    end: s.length,
+    closed: false,
+    quote,
+    dollarPrefixed,
+    bodyStart,
+    bodyEnd: s.length,
+  };
+}
+
+function decodeDoubleQuotedBody(body: string): string {
+  let out = "";
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    if (ch === "\\" && i + 1 < body.length) {
+      const next = body[i + 1]!;
+      if (next === "\n") {
+        i += 2;
+        continue;
+      }
+      if (next === '"' || next === "\\" || next === "$" || next === "`") {
+        out += next;
+      } else {
+        out += ch + next;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function decodeAnsiCBody(body: string): string {
+  let out = "";
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (i + 1 >= body.length) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const esc = body[i + 1]!;
+    const simple: Record<string, string> = {
+      a: "\x07",
+      b: "\b",
+      e: "\x1b",
+      E: "\x1b",
+      f: "\f",
+      n: "\n",
+      r: "\r",
+      t: "\t",
+      v: "\v",
+      "\\": "\\",
+      "'": "'",
+      '"': '"',
+      "?": "?",
+    };
+    if (simple[esc] !== undefined) {
+      out += simple[esc]!;
+      i += 2;
+      continue;
+    }
+    if (esc === "x" || esc === "u" || esc === "U") {
+      const maxDigits = esc === "x" ? 2 : esc === "u" ? 4 : 8;
+      let end = i + 2;
+      while (end < body.length && end < i + 2 + maxDigits && /[0-9A-Fa-f]/.test(body[end]!)) {
+        end++;
+      }
+      if (end === i + 2) {
+        out += ch + esc;
+        i += 2;
+        continue;
+      }
+      const code = parseInt(body.slice(i + 2, end), 16);
+      out += code <= 0x10ffff ? String.fromCodePoint(code) : ch + esc + body.slice(i + 2, end);
+      i = end;
+      continue;
+    }
+    if (/[0-7]/.test(esc)) {
+      let end = i + 2;
+      while (end < body.length && end < i + 4 && /[0-7]/.test(body[end]!)) {
+        end++;
+      }
+      out += String.fromCodePoint(parseInt(body.slice(i + 1, end), 8));
+      i = end;
+      continue;
+    }
+    if (esc === "c" && i + 2 < body.length) {
+      out += String.fromCodePoint(body[i + 2]!.toUpperCase().charCodeAt(0) & 0x1f);
+      i += 3;
+      continue;
+    }
+    out += ch + esc;
+    i += 2;
+  }
+  return out;
+}
+
 function unquote(tok: string): string {
   let out = "";
   let i = 0;
@@ -571,38 +838,97 @@ function unquote(tok: string): string {
       }
       continue;
     }
-    if (ch !== "'" && ch !== '"') {
-      out += ch;
-      i++;
+    if (
+      ch === "'" ||
+      ch === '"' ||
+      (ch === "$" && (tok[i + 1] === "'" || tok[i + 1] === '"'))
+    ) {
+      const quoted = scanShellQuotedRaw(tok, i);
+      if (!quoted.closed) return tok;
+      const body = tok.slice(quoted.bodyStart, quoted.bodyEnd);
+      if (quoted.quote === "'") {
+        out += quoted.dollarPrefixed ? decodeAnsiCBody(body) : body;
+      } else {
+        out += decodeDoubleQuotedBody(body);
+      }
+      i = quoted.end;
       continue;
     }
-
-    const quote = ch;
+    out += ch;
     i++;
-    let closed = false;
-    while (i < tok.length) {
-      const inner = tok[i]!;
-      if (inner === quote) {
-        closed = true;
-        i++;
-        break;
-      }
-      if (quote === '"' && inner === "\\" && i + 1 < tok.length) {
-        const next = tok[i + 1]!;
-        if (next === '"' || next === "\\" || next === "$" || next === "`") {
-          out += next;
-        } else {
-          out += inner + next;
-        }
-        i += 2;
-        continue;
-      }
-      out += inner;
-      i++;
-    }
-    if (!closed) return tok;
   }
   return out;
+}
+
+const SHELL_REDIRECTION_TOKEN_RE =
+  /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<<|<<|<&|<>|<|>>|>&|>\||>|&>>|&>)$/;
+
+function redirectionTokenLength(segment: readonly string[], idx: number): number {
+  if (!SHELL_REDIRECTION_TOKEN_RE.test(segment[idx]!)) return 0;
+  return idx + 1 < segment.length ? 2 : 1;
+}
+
+function shellCommandBasename(cmd: string): string {
+  const slash = cmd.lastIndexOf("/");
+  return slash >= 0 ? cmd.slice(slash + 1) : cmd;
+}
+
+function skipEnvArguments(segment: readonly string[], startIdx: number): number {
+  let idx = startIdx;
+  while (idx < segment.length) {
+    const redirLen = redirectionTokenLength(segment, idx);
+    if (redirLen > 0) {
+      idx += redirLen;
+      continue;
+    }
+    const tok = unquote(segment[idx]!);
+    if (tok === "--") {
+      idx++;
+      break;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx++;
+      continue;
+    }
+    if (
+      tok === "-" ||
+      tok === "-i" ||
+      tok === "--ignore-environment" ||
+      tok === "-0" ||
+      tok === "--null"
+    ) {
+      idx++;
+      continue;
+    }
+    if (
+      tok === "-u" ||
+      tok === "--unset" ||
+      tok === "-C" ||
+      tok === "--chdir" ||
+      tok === "-S" ||
+      tok === "--split-string"
+    ) {
+      idx += 2;
+      continue;
+    }
+    if (
+      tok.startsWith("--unset=") ||
+      tok.startsWith("--chdir=") ||
+      tok.startsWith("--split-string=") ||
+      (tok.startsWith("-u") && tok.length > 2) ||
+      (tok.startsWith("-C") && tok.length > 2) ||
+      (tok.startsWith("-S") && tok.length > 2)
+    ) {
+      idx++;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+  return idx;
 }
 
 /**
@@ -646,12 +972,22 @@ export function detectCoordinatorBypassCommand(
   for (const seg of segments) {
     let idx = 0;
     while (idx < seg.length) {
+      const redirLen = redirectionTokenLength(seg, idx);
+      if (redirLen > 0) {
+        idx += redirLen;
+        continue;
+      }
       const tok = unquote(seg[idx]!);
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
         idx++;
         continue;
       }
-      if (tok === "env" || tok === "command") {
+      const prefixCmd = shellCommandBasename(tok);
+      if (prefixCmd === "env") {
+        idx = skipEnvArguments(seg, idx + 1);
+        continue;
+      }
+      if (prefixCmd === "command") {
         idx++;
         while (idx < seg.length && unquote(seg[idx]!).startsWith("-")) {
           idx++;
@@ -662,35 +998,43 @@ export function detectCoordinatorBypassCommand(
     }
     if (idx >= seg.length) continue;
 
-    const cmd = unquote(seg[idx]!);
+    const cmd = shellCommandBasename(unquote(seg[idx]!));
     idx++;
     if (cmd !== "git" && cmd !== "gh") {
       continue;
     }
 
-    const args: string[] = [];
+    const commandWords: string[] = [];
     while (idx < seg.length) {
-      const rawArg = seg[idx]!;
+      const redirLen = redirectionTokenLength(seg, idx);
+      if (redirLen > 0) {
+        idx += redirLen;
+        continue;
+      }
+      commandWords.push(seg[idx]!);
+      idx++;
+    }
+
+    const args: string[] = [];
+    for (let argIdx = 0; argIdx < commandWords.length; argIdx++) {
+      const rawArg = commandWords[argIdx]!;
       const arg = unquote(rawArg);
       if (arg === "-m" || arg === "--message" || arg === "-b" || arg === "--body") {
-        idx += 2; // skip flag and message value
+        argIdx++; // skip flag and message value
         continue;
       }
       if (arg.startsWith("--message=") || arg.startsWith("--body=")) {
-        idx++;
         continue;
       }
       if (arg.startsWith("-m") && arg.length > 2 && !arg.startsWith("-m=")) {
-        idx++;
         continue;
       }
       if (/^-[a-zA-Z]*m$/.test(unquote(rawArg))) {
-        idx += 2;
+        argIdx++;
         args.push(unquote(rawArg));
         continue;
       }
       args.push(arg);
-      idx++;
     }
 
     if (cmd === "gh") {
