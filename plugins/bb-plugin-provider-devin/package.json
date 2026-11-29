@@ -2,7 +2,7 @@
   "name": "bb-plugin-provider-devin",
   "version": "0.1.0",
   "type": "module",
-  "description": "Devin (SWE-2) for bb over ACP, with Devin subagents shown as bb subagents.",
+  "description": "Devin (SWE-2.1) for bb over ACP, with Devin subagents shown as bb subagents.",
   "engines": {
     "bb": ">=0.49.0",
     "bbPluginSdk": ">=0.6.132",
@@ -10,7 +10,7 @@
   },
   "bb": {
     "name": "Devin provider",
-    "description": "Devin (SWE-2) over ACP; Devin subagents appear inside the thread like Claude's and Cursor's.",
+    "description": "Devin (SWE-2.1) over ACP; Devin subagents appear inside the thread like Claude's and Cursor's.",
     "branding": {
       "icon": "./icons/devin.svg"
     },

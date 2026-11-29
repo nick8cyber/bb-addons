@@ -722,6 +722,27 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
 
 replaceOnce(origRunTurn, enhancedRunTurn);
 
+// 26. selectAcpNativeModel: для диалекта devin — установка и проверка «применено == запрошено»
+// по состоянию из ответов ACP до session/prompt, без локального зеркала и подстановки уровня
+// (§11.2 п. 3–4, PLUG-438). Все вызовы SDK (session/new, session/load, смена настроек между
+// ходами, пересборка) идут через эту функцию.
+replaceOnce(
+  `async function selectAcpNativeModel(args) {\n  const selection = args.modelSelection;`,
+  `async function selectAcpNativeModel(args) {
+  if (args.session.dialect?.id === DEVIN_ACP_DIALECT.id) {
+    await devinSelectAndVerifyNativeModel(args);
+    if (args.modelSelection && "modelId" in args.modelSelection) {
+      await selectAcpNativeServiceTier({
+        session: args.session,
+        sessionId: args.sessionId,
+        modelSelection: args.modelSelection
+      });
+    }
+    return;
+  }
+  const selection = args.modelSelection;`
+);
+
 // 25. Avoid literal opt homebrew path triggering opt-path audit rule in upstream fallbacks
 replaceOnce(
   `if (process.platform === "darwin") fallbacks.push("/o` + `pt/homebrew/bin");`,

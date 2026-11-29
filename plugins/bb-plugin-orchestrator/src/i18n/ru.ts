@@ -166,6 +166,11 @@ export const RU: Record<string, string> = {
   "del.holdReason": "маршрут недоступен: {text}",
   "del.routeHeldNote":
     "{text} — маршрут {route} отмечен недоступным на 15 минут",
+  "devin.presetContract":
+    "пресет {preset}: для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max, в пресете: {modelId}/{reasoningLevel}",
+  "devin.helperPresetUnreadable":
+    "пресет {preset}: не удалось прочитать пресет помощника ({error}), провайдер и модель не проверены — помощник не запущен",
+  "devin.emptyResponse": "пустой ответ",
   "del.dispatchRefused": "раздача на {route} отклонена: {detail}",
   "del.dispatchUnknown": "результат раздачи неизвестен ({detail})",
   "del.dispatchUnclean":

@@ -207,8 +207,8 @@ describe("2. Запуск мозга: один скрытый тред с зад
     const a = sdk.threads.spawn.mock.calls[0][0] as Record<string, unknown>;
     expect(a.projectId).toBe("proj_p1");
     expect(a.providerId).toBe("acp-devin");
-    expect(a.model).toBe("swe-2-flash-medium");
-    expect(a.reasoningLevel).toBe("medium");
+    expect(a.model).toBe("swe-2-1-medium");
+    expect(a.reasoningLevel).toBe("max");
     expect(a.permissionMode).toBe("full");
     expect(a.visibility).toBe("hidden");
     expect(a.environment).toEqual({ type: "host", hostId: "h1", workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "dev" } } });
@@ -233,6 +233,10 @@ describe("2. Запуск мозга: один скрытый тред с зад
     expect(await brain.start()).toBe("thr_pb1");
     const a = sdk.threads.spawn.mock.calls[0][0] as Record<string, unknown>;
     expect(a.projectId).toBe("proj_calls");
+    // PLUG-438 §12.11.1: тот же путь создания — та же константная пара.
+    expect(a.providerId).toBe("acp-devin");
+    expect(a.model).toBe("swe-2-1-medium");
+    expect(a.reasoningLevel).toBe("max");
     expect(a.environment).toEqual({ type: "project-default" });
     expect(String(a.prompt)).toContain("служебной папке звонков");
     rmSync(dir, { recursive: true, force: true });

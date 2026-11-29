@@ -60,8 +60,9 @@ const PRESETS = new Set(["w-r", "l-r", "w-r2", "simple"]);
 
 const FULL_PRESET = {
   providerId: "acp-devin",
-  modelId: "m1",
-  reasoningLevel: "medium",
+  // §2.3 (PLUG-438): an acp-devin preset carries the swe-2-1-medium + max pair.
+  modelId: "swe-2-1-medium",
+  reasoningLevel: "max",
   serviceTier: null,
   permissionMode: "full",
   environmentKind: "project-default",

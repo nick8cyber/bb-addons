@@ -358,6 +358,7 @@ describe("advisor model settings", () => {
           hostName: "Laptop",
           connected: true,
           selection: null,
+          selectionIssue: null,
           options: [
             {
               providerId: "codex",
@@ -423,6 +424,7 @@ describe("advisor model settings", () => {
                   model: "gpt-advisor",
                   reasoningLevel: "default" as const,
                 },
+                selectionIssue: null,
                 options: [
                   {
                     providerId: "codex",
@@ -463,6 +465,128 @@ describe("advisor model settings", () => {
         },
       }),
     );
+  });
+});
+
+describe("advisor model settings: acp-devin reviewer (PLUG-438)", () => {
+  const devinOption = (
+    model: string,
+    levels: string[] = ["low", "medium", "high", "xhigh", "max"],
+  ) => ({
+    providerId: "acp-devin",
+    providerName: "Devin",
+    model,
+    modelName: model === "swe-2-1-medium" ? "SWE-2.1" : model,
+    isDefault: false,
+    supportedReasoningLevels: levels,
+    defaultReasoningLevel: "medium",
+  });
+  const codexOption = {
+    providerId: "codex",
+    providerName: "Codex",
+    model: "gpt-advisor",
+    modelName: "GPT Advisor",
+    isDefault: false,
+    supportedReasoningLevels: ["low", "medium", "high"],
+    defaultReasoningLevel: "medium",
+  };
+  const render = (host: Record<string, unknown>) =>
+    renderSlot(
+      app.settingsSections[0]!,
+      {},
+      {
+        rpc: {
+          modelConfiguration: () =>
+            ({
+              hosts: [
+                {
+                  hostId: "host-laptop",
+                  hostName: "Laptop",
+                  connected: true,
+                  selection: null,
+                  selectionIssue: null,
+                  options: [codexOption, devinOption("swe-2-1-medium"), devinOption("swe-2")],
+                  error: null,
+                  ...host,
+                },
+              ],
+            }) as never,
+          setHostModel: () => ({ ok: true as const }),
+        },
+      },
+    );
+
+  it("offers only SWE-2.1 of acp-devin and saves it with max at once", async () => {
+    const slot = render({});
+    const select = (await slot.findByLabelText(
+      "Advisor model for Laptop",
+    )) as HTMLSelectElement;
+    expect(select.textContent).toContain("Devin · SWE-2.1");
+    expect(select.textContent).not.toContain("swe-2\u00a0");
+    expect(Array.from(select.options).map((o) => o.textContent)).not.toContain("Devin · swe-2");
+    const devinIndex = Array.from(select.options).findIndex((o) =>
+      o.textContent?.includes("SWE-2.1"),
+    );
+    fireEvent.change(select, { target: { value: select.options[devinIndex]!.value } });
+    await waitFor(() =>
+      expect(slot.rpcCalls).toContainEqual({
+        method: "setHostModel",
+        input: {
+          hostId: "host-laptop",
+          selection: {
+            providerId: "acp-devin",
+            model: "swe-2-1-medium",
+            reasoningLevel: "max",
+          },
+        },
+      }),
+    );
+  });
+
+  it("does not offer SWE-2.1 when the catalog declares no max", async () => {
+    const slot = render({
+      options: [codexOption, devinOption("swe-2-1-medium", ["low", "medium", "high", "xhigh"])],
+    });
+    const select = (await slot.findByLabelText(
+      "Advisor model for Laptop",
+    )) as HTMLSelectElement;
+    expect(select.textContent).not.toContain("SWE-2.1");
+  });
+
+  it("the reasoning list of a saved SWE-2.1 pair holds only max", async () => {
+    const slot = render({
+      selection: { providerId: "acp-devin", model: "swe-2-1-medium", reasoningLevel: "max" },
+    });
+    const reasoning = (await slot.findByLabelText(
+      "Advisor reasoning for Laptop",
+    )) as HTMLSelectElement;
+    expect(reasoning.value).toBe("max");
+    expect(Array.from(reasoning.options).map((o) => o.value)).toEqual(["max"]);
+    expect(slot.queryByText(/is\s+unavailable/)).toBeNull();
+  });
+
+  it("selectionIssue shows the warning with its reason and the saved level as current", async () => {
+    const slot = render({
+      selection: { providerId: "acp-devin", model: "swe-2-1-medium", reasoningLevel: "default" },
+      selectionIssue:
+        "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+    });
+    const reasoning = (await slot.findByLabelText(
+      "Advisor reasoning for Laptop",
+    )) as HTMLSelectElement;
+    expect(reasoning.value).toBe("default");
+    const warning = await slot.findByText(/Reviews currently follow the primary model/);
+    expect(warning.textContent).toContain(
+      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+    );
+  });
+
+  it("no warning when selectionIssue is null, even for a default level", async () => {
+    const slot = render({
+      selection: { providerId: "codex", model: "gpt-advisor", reasoningLevel: "default" },
+    });
+    await slot.findByLabelText("Advisor reasoning for Laptop");
+    expect(slot.queryByText(/Reviews currently follow the primary model/)).toBeNull();
   });
 });
 
