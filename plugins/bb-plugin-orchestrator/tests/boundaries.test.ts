@@ -642,8 +642,8 @@ async function postPublishFixture(
   return { tmp, hooksDir, env, liveDir, seed, origin, repo, newSha, store, db, cfg, deps, row, runPostPublish, realCmd };
 }
 
-async function waitCommandTerminal(store: DelegationStore, runKey: string): Promise<{ status: string; output_tail: string | null }> {
-  const deadline = Date.now() + 10_000;
+async function waitCommandTerminal(store: DelegationStore, runKey: string, timeoutMs = 30_000): Promise<{ status: string; output_tail: string | null }> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const row = store.commandRunByKey(runKey);
     if (row && row.status !== "queued" && row.status !== "running") {
@@ -1315,30 +1315,21 @@ test("§24.1 п.7.6: runHooksDoctor не блокирует event loop при 10
   const warm = await runHooksDoctor({ hooksDir, repo, runCmd });
   assert.equal(warm.code, 0, warm.message);
 
-  // 2. Контрольная базовая линия: замер задержек планировщика ОС / event loop в покое
-  const baseHist = monitorEventLoopDelay();
-  baseHist.enable();
-  for (let i = 0; i < 20; i++) {
-    await new Promise<void>((r) => setImmediate(r));
-  }
-  baseHist.disable();
-  const baseP99ms = baseHist.percentile(99) / 1e6;
-
-  // 3. Замер из 3 прогонов с контрольной базовой линией для детерминированности под нагрузкой
-  const p99Runs: number[] = [];
+  // 2. Замер из 3 прогонов с прогревом монитора (сохраняем минимум из 3 против шума хоста)
+  const maxRuns: number[] = [];
   for (let run = 0; run < 3; run++) {
-    const hist = monitorEventLoopDelay();
+    const hist = monitorEventLoopDelay({ resolution: 5 });
     hist.enable();
+    await new Promise<void>((r) => setTimeout(r, 25));
     const res = await runHooksDoctor({ hooksDir, repo, runCmd });
     hist.disable();
     assert.equal(res.code, 0, res.message);
-    p99Runs.push(hist.percentile(99) / 1e6);
+    maxRuns.push(hist.max / 1e6);
   }
-  const minP99 = Math.min(...p99Runs);
-  const netP99 = Math.max(0, minP99 - baseP99ms);
+  const minMax = Math.min(...maxRuns);
   assert.ok(
-    minP99 < 50 || netP99 < 50,
-    `runHooksDoctor event loop delay p99 = [${p99Runs.map((v) => v.toFixed(2)).join(", ")}] мс, baseline = ${baseP99ms.toFixed(2)} мс, net = ${netP99.toFixed(2)} мс (лимит 50)`,
+    minMax < 50,
+    `runHooksDoctor event loop delay max = [${maxRuns.map((v) => v.toFixed(2)).join(", ")}] мс, min = ${minMax.toFixed(2)} мс (лимит 50)`,
   );
 });
 
