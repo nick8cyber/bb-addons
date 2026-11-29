@@ -950,7 +950,7 @@ export async function runEnqueue(
     projectId?: string | null;
     tracker?: TaskTrackerLike | null;
     repoRoot?: string;
-    mergeBaseBranch?: string;
+    mergeBaseBranch?: string | null;
     now?: () => number;
     hasChecksCommands?: boolean;
     approvalMode?: "auto" | "manual" | null;
@@ -4141,12 +4141,12 @@ export interface RunQueueDeps {
   autoAdvance?: boolean;
   maxActiveTasks?: number;
   repoRoot?: string;
-  mergeBaseBranch?: string;
+  mergeBaseBranch?: string | null;
   resolveTaskRepoContext?: (
     task: TaskQueueRow,
   ) =>
-    | Promise<{ repoRoot: string; mergeBaseBranch: string } | null>
-    | { repoRoot: string; mergeBaseBranch: string }
+    | Promise<{ repoRoot: string; mergeBaseBranch?: string | null } | null>
+    | { repoRoot: string; mergeBaseBranch?: string | null }
     | null;
   cmd?: CmdRunner;
   bbCli?: BbCli;

@@ -2651,6 +2651,20 @@ export async function createPlugin(
    * environment show` its facts (§4.1, §14). Shared by the watchdog's
    * round-result reader and `merge`'s coordinator copy.
    */
+  const nonEmptyBranchName = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+  const configuredMergeBaseBranch = (projectId?: string): string | undefined => {
+    if (!projectId || !releaseConfig.config) return undefined;
+    try {
+      const own = releaseConfig.config.projects?.[projectId]?.target?.branch;
+      const inherited = releaseConfig.config.defaults?.target?.branch;
+      return nonEmptyBranchName(own) ?? nonEmptyBranchName(inherited);
+    } catch {
+      return undefined;
+    }
+  };
+
   const environmentOf = async (threadId: string) => {
     const t = (await bb.sdk.threads.get({ threadId })) as {
       environmentId?: string | null;
@@ -2658,10 +2672,11 @@ export async function createPlugin(
     if (!t.environmentId) return null;
     const env = await environmentFacts(t.environmentId);
     const mergeBase =
-      env.mergeBaseBranch ??
+      nonEmptyBranchName(env.mergeBaseBranch) ??
       (typeof env.baseBranch === "string"
-        ? env.baseBranch
-        : (env.baseBranch?.name ?? null));
+        ? nonEmptyBranchName(env.baseBranch)
+        : nonEmptyBranchName(env.baseBranch?.name)) ??
+      null;
     return {
       id: env.id ?? t.environmentId,
       path: env.path,
@@ -2675,6 +2690,8 @@ export async function createPlugin(
     projectId?: string,
     callCwd?: string,
   ) => {
+    let repoRoot: string | null = null;
+    let mergeBaseBranch: string | undefined;
     if (threadId) {
       let matchesProject = !projectId;
       if (projectId) {
@@ -2690,31 +2707,24 @@ export async function createPlugin(
       if (matchesProject) {
         const env = await environmentOf(threadId).catch(() => null);
         if (env?.path) {
-          return {
-            repoRoot: env.path,
-            mergeBaseBranch: env.mergeBaseBranch || "main",
-          };
+          repoRoot = env.path;
+          mergeBaseBranch = nonEmptyBranchName(env.mergeBaseBranch);
         }
       }
     }
-    let repoRoot: string | null = null;
-    let mergeBaseBranch = "main";
     if (projectId) {
-      try {
-        const projects = (await bb.sdk.projects.list().catch(() => [])) as BbProjectListItem[];
-        const localHost = String((await localHostId()) ?? "");
-        const projRepo = projectRepoPath(projects, projectId, localHost, localHost);
-        if (projRepo) {
-          repoRoot = projRepo;
-        }
-      } catch {}
-      if (releaseConfig.config) {
+      if (!repoRoot) {
         try {
-          const proj = resolveProject(releaseConfig.config, projectId);
-          if (proj?.target?.branch) {
-            mergeBaseBranch = proj.target.branch;
+          const projects = (await bb.sdk.projects.list().catch(() => [])) as BbProjectListItem[];
+          const localHost = String((await localHostId()) ?? "");
+          const projRepo = projectRepoPath(projects, projectId, localHost, localHost);
+          if (projRepo) {
+            repoRoot = projRepo;
           }
         } catch {}
+      }
+      if (!mergeBaseBranch) {
+        mergeBaseBranch = configuredMergeBaseBranch(projectId);
       }
     }
     const cwdToCheck = callCwd;
