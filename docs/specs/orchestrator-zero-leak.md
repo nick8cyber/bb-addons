@@ -1,8 +1,8 @@
 ---
 title: Изоляция данных и исполнение в песочнице (Zero-Leak Sandbox)
 status: approved
-updated: 2026-11-20
-revision: 34.6
+updated: 2026-11-28
+revision: 34.7 (r34.7 / PLUG-438 — Б5 по уровню доверия, не по имени маршрута)
 ---
 
 # Изоляция данных и исполнение в песочнице (Zero-Leak Sandbox)

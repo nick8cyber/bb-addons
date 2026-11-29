@@ -1,7 +1,7 @@
 ---
 title: External Compact — сжатие остывшего контекста на бесплатной Gemini
 status: implemented
-updated: 2026-11-10
+updated: 2026-11-28
 tags: [bb, compaction, cache, external-compact, plugin]
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: Devin SWE-2.1 с максимальным reasoning для субагентов
-status: proposed
+status: accepted
 date: 2026-11-28
 ---
 
