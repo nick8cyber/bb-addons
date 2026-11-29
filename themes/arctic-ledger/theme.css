@@ -270,8 +270,10 @@ diffs-container {
 
 /* Components that paint the dark --sidebar fill OUTSIDE the rail — e.g. the
  * server-update banner renders its changelog preview as bg-sidebar — must
- * keep light text tiers, or dark --muted-foreground lands on navy. */
-.bg-sidebar {
+ * keep light text tiers, or dark --muted-foreground lands on navy.
+ * Exclude BB 0.50+ framed desktop's root [data-framed] wrapper, which layers
+ * light --surface-recessed over bg-sidebar and wraps the whole <main> workspace. */
+.bg-sidebar:not([data-framed]) {
   --foreground: #edf4ff;
   --secondary-foreground: #edf4ff;
   --muted-foreground: #c8d8ed;
