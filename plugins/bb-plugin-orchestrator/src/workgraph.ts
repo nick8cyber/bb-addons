@@ -6894,42 +6894,17 @@ async function advanceActiveTask(
           Object.assign(updates, resolution.counterUpdates);
         }
 
-        // §31.9 (PLUG-441, заход 7): проверка гейта спеки выполняется до
-        // CAS-перехода в code. Auto-принятие при OK-ревью сначала существует
-        // только как вход preflight-проверки; запись в БД выполняется после
-        // успешного CAS, поэтому отказ не оставляет ни ложный code/running,
-        // ни новое принятие спеки.
-        let pendingAutoApproval:
-          | { contract: SpecContract; specSha: string; approvalId: string }
-          | null = null;
+        // §31.9 (PLUG-441, заход 7, заход 13): проверка гейта спеки выполняется до
+        // CAS-перехода в code. В auto-режиме не создаём синтетический approvalId
+        // до проверки гейта; передаём существующий контракт без сфабрикованного
+        // approvalId. Принятие создаётся исключительно через findAcceptedSpecReview
+        // по доказанному spec_review.
+        let existingContract: SpecContract | null = null;
         if (
-          (resolution.toNode === "code" || resolution.action?.dispatchNode === "code") &&
-          verdict === "OK" &&
-          blockers === 0 &&
-          task.confirmation_mode === "auto"
+          resolution.toNode === "code" ||
+          resolution.action?.dispatchNode === "code"
         ) {
-          const approvedContract = resolveTaskSpecContract(task.task_key, deps.store, payload, { task });
-          if (approvedContract) {
-            const specSha =
-              task.spec_sha ||
-              approvedContract.specSha ||
-              ((payload as any)?.spec_sha ?? (payload as any)?.specSha) ||
-              task.acceptance_sha;
-            if (specSha && specSha !== "base") {
-              const approvalId =
-                approvedContract.approvalId ??
-                `appr:${task.project_id ?? "proj"}:${normKey}:${specSha}:${now}`;
-              pendingAutoApproval = {
-                contract: {
-                  ...approvedContract,
-                  specSha,
-                  approvalId,
-                },
-                specSha,
-                approvalId,
-              };
-            }
-          }
+          existingContract = resolveTaskSpecContract(task.task_key, deps.store, payload, { task });
         }
 
         if (resolution.toNode === "code" || resolution.action?.dispatchNode === "code") {
@@ -6947,7 +6922,7 @@ async function advanceActiveTask(
               { ...task, payload: JSON.stringify(gatePayload) },
               repoRoot,
               gatePayload,
-              pendingAutoApproval?.contract,
+              existingContract ?? undefined,
             );
           } catch (gateErr: any) {
             if (gateErr?.code === "spec-gate-violation") {
@@ -6984,24 +6959,6 @@ async function advanceActiveTask(
           timeoutSeconds: getNodeTimeoutSeconds(deps.policy, resolution.toNode),
         }, now);
         if (tr.ok && tr.task) {
-          // Persist auto-acceptance only after the successful CAS transition.
-          // If the gate itself synthesized an approval from a proven spec review,
-          // keep that approvalId instead of overwriting it.
-          if (pendingAutoApproval) {
-            const storedContract = deps.store.getSpecContract(task.task_key);
-            if (!storedContract?.approval_id) {
-              deps.store.saveSpecContract(
-                {
-                  ...pendingAutoApproval.contract,
-                  taskKey: task.task_key,
-                  projectId: task.project_id ?? undefined,
-                  specSha: pendingAutoApproval.specSha,
-                  approvalId: pendingAutoApproval.approvalId,
-                },
-                now,
-              );
-            }
-          }
           if (verdict === "CHANGES") {
             if (resolution.toNode === "spec" || resolution.toNode === "design") {
               deps.store.revokeSpecContractApproval(task.task_key, now);

@@ -6854,3 +6854,83 @@ test("§31.9 PLUG-441 заход 9: strict drift after acceptance is classified 
   assert.equal(err.hint, `bb orchestrator reject ${key} --target spec --reason spec-drift-after-acceptance`);
   assertPlug441NoApproveOrOwner(err);
 });
+
+test("§31.9 PLUG-441 regression: task with spec_path/spec_sha and ordinary review rejects without synthetic approval", async () => {
+  const key = "PLUG-REG1";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.updateTask(key, {
+    spec_sha: env.headSha,
+    payload: JSON.stringify({ spec_path: env.specPath, spec_sha: env.headSha }),
+  } as any);
+
+  const review = finishPlug441Review(store, key, env.headSha, {
+    attach: JSON.stringify({ kind: "review", paths: ["src/code.ts"], from: env.headSha }),
+    verdict: "OK",
+    blockers: 0,
+  });
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "strict",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /обычным ревью кода/);
+  assert.match(err.message, new RegExp(`делегирование ${review.id}`));
+  assert.match(err.message, /kind=review/);
+  assert.doesNotMatch(err.message, /approvalId отсутствует или неверный формат: undefined/);
+  assertPlug441NoApproveOrOwner(err);
+
+  // Verification that contract was NOT synthesized or stored in DB
+  const storedContract = store.getSpecContract(key);
+  assert.equal(storedContract, null, "spec contract must not be synthesized or saved for ordinary review");
+
+  // Also verify runRunQueue does NOT advance the task to code
+  store.updateTask(key, {
+    node: "spec_review",
+    status: "running",
+    confirmation_mode: "auto",
+    payload: JSON.stringify({
+      spec_path: env.specPath,
+      spec_sha: env.headSha,
+      spec_review_verdict: "OK",
+      spec_review_blockers: 0,
+    }),
+  } as any);
+
+  let codeDispatched = 0;
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    repoRoot: env.dir,
+    mergeBaseBranch: "main",
+    cmd: env.cmd,
+    approvalMode: "auto",
+    dispatchNode: async () => {
+      codeDispatched += 1;
+      return { ok: true };
+    },
+  } as any);
+
+  const taskAfter = store.getTask(key)!;
+  assert.equal(taskAfter.node, "spec_review", "task must stay in spec_review, not advance to code");
+  assert.equal(taskAfter.status, "running");
+  assert.equal(codeDispatched, 0, "executor must not be dispatched");
+  const contractAfter = store.getSpecContract(key);
+  assert.equal(contractAfter, null, "contract must not be saved to task_spec_contracts table");
+  const payloadAfter = JSON.parse(taskAfter.payload ?? "{}");
+  assert.match(String(payloadAfter.spec_gate_error ?? ""), /обычным ревью кода/);
+});

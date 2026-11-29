@@ -1361,6 +1361,8 @@ export async function verifySpecBeforeCodeGate(
 
   const targetSha = currentBaseSha ?? input.preparedBaseSha ?? input.baseSha;
 
+  const storedContract = input.store.getSpecContract(input.taskKey);
+
   // §31.9 NET-46: in auto mode, positive spec review on exact SHA automatically resolves & persists contract
   if (isAutoMode) {
     const specRev = await findAcceptedSpecReview({
@@ -1376,12 +1378,11 @@ export async function verifySpecBeforeCodeGate(
       targetSha,
     });
     if (specRev) {
-      const storedRev = input.store.getSpecContract(input.taskKey);
       let isRevokedForSameRev = false;
 
-      if (storedRev && (!storedRev.approval_id || !storedRev.approval_id.trim())) {
+      if (storedContract && (!storedContract.approval_id || !storedContract.approval_id.trim())) {
         const reviewFinishedTime = specRev.delegation.finished_at ?? specRev.delegation.updated_at ?? specRev.delegation.created_at;
-        if (reviewFinishedTime != null && reviewFinishedTime <= storedRev.updated_at) {
+        if (reviewFinishedTime != null && reviewFinishedTime <= storedContract.updated_at) {
           isRevokedForSameRev = true;
         }
       }
@@ -1445,7 +1446,24 @@ export async function verifySpecBeforeCodeGate(
     }
   }
 
-  if (!contract) {
+  const normKey = normalizeTaskKey(input.taskKey);
+  const targetProjId = (taskRow as any)?.project_id ?? (input.project as any)?.id;
+  const taskReviews = input.store.delegationsByTask(normKey).filter(
+    (d) =>
+      (d.level.includes("review") || d.level === "audit" || d.level === "spec_review") &&
+      d.level !== "release-audit" &&
+      d.status === "done" &&
+      (!targetProjId || !d.project_id || d.project_id === targetProjId),
+  );
+
+  const isStoredRevoked = Boolean(
+    storedContract && (!storedContract.approval_id || !storedContract.approval_id.trim()),
+  );
+  const hasValidApproval = Boolean(
+    contract?.approvalId && contract.approvalId.trim(),
+  );
+
+  if (!contract || (isAutoMode && !hasValidApproval && !isStoredRevoked && taskReviews.length > 0)) {
     if (!isAutoMode) {
       if (effectiveApprovalMode === "manual") {
         throw new OrchestratorError(
@@ -1461,16 +1479,7 @@ export async function verifySpecBeforeCodeGate(
       );
     }
 
-    const normKey = normalizeTaskKey(input.taskKey);
-    const delegations = input.store.delegationsByTask(normKey);
-    const targetProjId = (taskRow as any)?.project_id ?? (input.project as any)?.id;
-    const reviews = delegations.filter(
-      (d) =>
-        (d.level.includes("review") || d.level === "audit" || d.level === "spec_review") &&
-        d.level !== "release-audit" &&
-        d.status === "done" &&
-        (!targetProjId || !d.project_id || d.project_id === targetProjId),
-    );
+    const reviews = taskReviews;
 
     const autoViolation = async (
       message: string,
@@ -1645,7 +1654,6 @@ export async function verifySpecBeforeCodeGate(
   }
 
   // If stored contract exists in DB or task is manual, ensure approvalId matches and is not revoked
-  const storedContract = input.store.getSpecContract(input.taskKey);
   const effectiveConfMode =
     (taskConfMode === "auto" || taskConfMode === "manual")
       ? taskConfMode
