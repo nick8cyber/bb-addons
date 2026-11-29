@@ -34,4 +34,12 @@ describe("owned sidebar control styles",()=>{
   expect(SIDEBAR_CONTROLS_CSS).not.toMatch(/data-nav-badge-tone="(?:warning|critical)"/);
   expect(SIDEBAR_CONTROLS_CSS).toContain("var(--sidebar-foreground)");
  });
+ it("expands non-flex framed desktop top reserve row only when cloned nav icons live inside it",()=>{
+  expect(SIDEBAR_CONTROLS_CSS).toContain(
+   'html[data-bb-nav-icons-active] [data-testid="app-sidebar-top-reserve-row"]:not(.flex):has(> [data-bb-nav-top-icons])',
+  );
+  expect(SIDEBAR_CONTROLS_CSS).toContain("display: flex !important;");
+  expect(SIDEBAR_CONTROLS_CSS).toContain("min-height: 36px !important;");
+  expect(SIDEBAR_CONTROLS_CSS).toContain("padding: 4px 8px !important;");
+ });
 });

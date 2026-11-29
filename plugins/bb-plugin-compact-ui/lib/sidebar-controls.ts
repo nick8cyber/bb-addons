@@ -140,6 +140,17 @@ section:has(> header[data-queued-messages-mode="collapsed"]) > [data-queued-mess
 html[data-bb-nav-icons-active] [data-testid="sidebar-navigation-region"] {
   position: absolute !important; visibility: hidden !important; pointer-events: none !important;
 }
+/* BB 0.50+ framed desktop shell shrinks app-sidebar-top-reserve-row to h-2 (8px)
+   without flex when the window title bar owns back/forward/toggle controls.
+   Expand only that non-flex spacer while our cloned nav icons live inside it,
+   keeping the 48px flex chrome row intact on web and BB 0.49. */
+html[data-bb-nav-icons-active] [data-testid="app-sidebar-top-reserve-row"]:not(.flex):has(> [data-bb-nav-top-icons]) {
+  display: flex !important;
+  align-items: center !important;
+  height: auto !important;
+  min-height: 36px !important;
+  padding: 4px 8px !important;
+}
 .bb-nav-top-icons { display: flex; align-items: center; gap: 2px; margin-right: auto; }
 .bb-nav-top-icons > button {
   position: relative; display: inline-flex; align-items: center; justify-content: center;
