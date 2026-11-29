@@ -478,6 +478,30 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
   });
 
+  it("Lock 2a: detectCoordinatorBypassCommand joins shell line continuations", () => {
+    const continuation = "\\" + "\n";
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git push ${continuation}  --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git commit -n ${continuation}  -m x`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`gh pr ${continuation}  merge 123`),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`gh ${continuation}  pr merge 123`),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git push --no-${continuation}verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
   it("Lock 2a: stripHeredocs removes heredoc bodies but preserves the rest of the opening line", () => {
     assert.equal(
       stripHeredocs("cat <<EOF; gh pr merge 123\nbody\nEOF"),

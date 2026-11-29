@@ -352,6 +352,61 @@ export function stripHeredocs(input: string): string {
   return result.join("\n");
 }
 
+/** Remove shell line continuations outside single quotes. */
+function collapseShellContinuations(input: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i]!;
+    const next = input[i + 1];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = null;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next === "\n") {
+        i += 2;
+        continue;
+      }
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      if (next === "\n") {
+        i += 2;
+        continue;
+      }
+      out += ch;
+      if (next !== undefined) {
+        out += next;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 /** Tokenize shell input into words, quotes, and command separators. */
 export function tokenizeShell(s: string): string[] {
   const tokens: string[] = [];
@@ -440,7 +495,7 @@ export function detectCoordinatorBypassCommand(
 ): { bypassed: true; rule: string } | { bypassed: false } {
   if (!rawCommand) return { bypassed: false };
   const stripped = stripHeredocs(rawCommand);
-  const tokens = tokenizeShell(stripped);
+  const tokens = tokenizeShell(collapseShellContinuations(stripped));
 
   const segments: string[][] = [];
   let curr: string[] = [];
