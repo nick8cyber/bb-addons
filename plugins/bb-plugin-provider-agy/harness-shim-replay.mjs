@@ -188,10 +188,11 @@ parent.kill("SIGKILL");
 const orphanT0 = Date.now();
 const orphanGone = await waitForSoft(
   () => !alive(orphanShimPid) && orphanFakePids.every((p) => !alive(p)),
-  10000,
+  2000,
 );
-check("lifecycle/no-orphan-on-parent-death", orphanGone,
-  `${Date.now() - orphanT0}ms shimAlive=${alive(orphanShimPid)} kidsAlive=${orphanFakePids.filter(alive)}`);
+const orphanElapsed = Date.now() - orphanT0;
+check("lifecycle/no-orphan-on-parent-death", orphanGone && orphanElapsed < 2000,
+  `${orphanElapsed}ms shimAlive=${alive(orphanShimPid)} kidsAlive=${orphanFakePids.filter(alive)}`);
 check("lifecycle/control-removed", !existsSync(ctlOrphan), "");
 
 // SIGTERM on a live shim: clean exit with cleanup — no kill -9 needed.
