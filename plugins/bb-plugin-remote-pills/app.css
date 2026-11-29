@@ -1,0 +1,75 @@
+/* Mirrors BB's native .prompt-mention-pill (ug + lI(true)) without mutating React child nodes.
+ * IMPORTANT: never set overflow:hidden on the inline-flex <a> itself — in CSS Flexbox that
+ * moves the inline baseline to the bottom border edge and shifts the pill ~5px upward. */
+a[data-bb-remote-pill] {
+  display: inline-flex !important;
+  max-width: 100%;
+  align-items: baseline !important;
+  vertical-align: baseline !important;
+  gap: calc(var(--spacing, 0.25rem) * 0.5);
+  border-radius: 9999px !important;
+  border: 1px solid var(--pill-surface-border) !important;
+  background: var(--pill-surface) !important;
+  box-shadow: var(--pill-shadow);
+  color: var(--pill-foreground) !important;
+  padding-block: calc(var(--spacing, 0.25rem) * 0.5) !important;
+  padding-left: calc(var(--spacing, 0.25rem) * 1) !important;
+  padding-right: calc(var(--spacing, 0.25rem) * 1.5) !important;
+  font-family: var(--font-sans, inherit) !important;
+  font-size: var(--text-xs, 0.75rem) !important;
+  line-height: calc(var(--spacing, 0.25rem) * 4) !important;
+  font-weight: 400 !important;
+  text-decoration: none !important;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+a[data-bb-remote-pill]:hover {
+  background: var(--pill-surface-selected, var(--state-hover)) !important;
+  border-color: var(--pill-surface-selected-border, var(--pill-surface-border)) !important;
+  text-decoration: none !important;
+}
+
+/* Exact UserRound icon from BB's native thread mention pill (size-3.5 shrink-0 self-center) */
+a[data-bb-remote-pill]::before {
+  content: "";
+  display: inline-block;
+  width: calc(var(--spacing, 0.25rem) * 3.5);
+  height: calc(var(--spacing, 0.25rem) * 3.5);
+  flex-shrink: 0;
+  align-self: center;
+  background-color: var(--pill-icon, var(--muted-foreground));
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='M20 21.0001C19.713 17.269 16.7289 14.3151 12.995 14.0662L12 13.9999C11.6446 14.0096 11.3134 14.0225 11.0008 14.0378C7.3 14.2192 4.28417 17.3057 4 21.0001' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='6.99988' r='4' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='M20 21.0001C19.713 17.269 16.7289 14.3151 12.995 14.0662L12 13.9999C11.6446 14.0096 11.3134 14.0225 11.0008 14.0378C7.3 14.2192 4.28417 17.3057 4 21.0001' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='6.99988' r='4' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+/* Strip rectangular code styling if an older message wrapped inline `code` */
+a[data-bb-remote-pill] code {
+  all: unset;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+/* Shorten bare pasted https://.../threads/thr_... links without mutating React text nodes */
+a[data-bb-remote-pill="compact"] {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+
+a[data-bb-remote-pill="compact"] > * {
+  display: none !important;
+}
+
+a[data-bb-remote-pill="compact"]::after {
+  content: attr(data-bb-remote-pill-label);
+  font-size: var(--text-xs, 0.75rem);
+  line-height: calc(var(--spacing, 0.25rem) * 4);
+  white-space: nowrap;
+}

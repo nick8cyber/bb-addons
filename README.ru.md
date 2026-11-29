@@ -13,6 +13,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin speak
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin compact-ui
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin tasks-pro
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin orchestrator
 ```
 
@@ -109,6 +110,12 @@ bb plugin install ./plugins/bb-plugin-ru
 Постоянное отображение точной даты и времени над сообщениями пользователя и ассистента в локальном часовом поясе.
 
 Подробности: [plugins/bb-plugin-thread-timestamps/README.md](plugins/bb-plugin-thread-timestamps/README.md).
+
+### `remote-pills`
+
+Оформляет ссылки на треды других серверов bb (`https://<handle>.getbb.app/projects/<projectId>/threads/thr_<id>` и собственные VPN/туннельные домены или порты) точь-в-точь как штатные скруглённые чипы `.prompt-mention-pill`: капсула с иконкой `UserRound`, токенами активной темы (`--pill-surface`, `--pill-surface-border`, `--pill-foreground`, `--pill-icon`), выравниванием по базовой линии строки и переходом в один клик без вмешательства в дочерние React-узлы. Голые вставленные URL автоматически сворачиваются в `<host> · thr_<id>`.
+
+Подробности: [спека](docs/specs/remote-pills.md), [ADR 0045](docs/adr/0045-remote-thread-pills.md), [plugins/bb-plugin-remote-pills/README.md](plugins/bb-plugin-remote-pills/README.md).
 
 ### `tasks-pro`
 

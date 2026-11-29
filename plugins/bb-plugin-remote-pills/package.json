@@ -1,0 +1,40 @@
+{
+  "name": "bb-plugin-remote-pills",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "description": "Оформляет ссылки на треды удалённых инстансов BB как нативные скруглённые чипы (.prompt-mention-pill).",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nick8cyber/bb-addons.git",
+    "directory": "plugins/bb-plugin-remote-pills"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test pills.test.ts",
+    "build": "bb plugin build .",
+    "verify": "npm run typecheck && npm test && npm run build"
+  },
+  "engines": {
+    "bb": ">=0.46.0",
+    "bbPluginSdk": "^0.6.104"
+  },
+  "bb": {
+    "name": "Remote Thread Pills",
+    "description": "Рендерит ссылки на треды других серверов BB в виде нативных круглых чипов с иконкой треда и переходом в 1 клик.",
+    "branding": {
+      "icon": "Link"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.104",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

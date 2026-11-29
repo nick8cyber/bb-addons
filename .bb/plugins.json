@@ -46,6 +46,10 @@
     {
       "name": "tasks-pro",
       "source": "./plugins/bb-plugin-tasks-pro"
+    },
+    {
+      "name": "remote-pills",
+      "source": "./plugins/bb-plugin-remote-pills"
     }
   ]
 }

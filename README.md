@@ -13,6 +13,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin speak
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin compact-ui
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin tasks-pro
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
 ```
 
 Or from a local clone — handy while developing, since bb reloads a `path:`
@@ -340,6 +341,16 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 Details and upstream attribution: [Server Switcher](plugins/bb-plugin-server-switcher/README.md).
+
+### `remote-pills` — Native pills for cross-instance thread links
+
+Styles links to threads on other bb servers (`https://<handle>.getbb.app/projects/<projectId>/threads/thr_<id>` as well as private VPN/tunnel origins) identically to bb's native `.prompt-mention-pill` chips: rounded capsule, `UserRound` glyph, active theme pill tokens (`--pill-surface`, `--pill-surface-border`, `--pill-foreground`, `--pill-icon`), true alphabetic baseline alignment, and one-click navigation. Bare pasted URLs fold into `<host> · thr_<id>` without mutating React-owned child nodes.
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills --yes
+```
+
+[Spec](docs/specs/remote-pills.md), [ADR 0045](docs/adr/0045-remote-thread-pills.md), [plugin README](plugins/bb-plugin-remote-pills/README.md).
 
 ## Development
 
