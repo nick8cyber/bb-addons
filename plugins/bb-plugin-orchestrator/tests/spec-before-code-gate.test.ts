@@ -5854,7 +5854,7 @@ function finishPlug441Review(
   return row;
 }
 
-async function capturePlug441Error(runCheck: () => Promise<void>): Promise<any> {
+async function capturePlug441Error(runCheck: () => Promise<unknown>): Promise<any> {
   try {
     await runCheck();
   } catch (err: any) {
