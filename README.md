@@ -93,12 +93,12 @@ The README also documents a real trap worth reading before writing any provider
 bridge: how a refused `write_to_file` argument silently costs you a whole run —
 [plugins/bb-plugin-provider-agy/README.md](plugins/bb-plugin-provider-agy/README.md).
 
-### `provider-devin` — Devin (SWE-2)
+### `provider-devin` — Devin
 
-Runs bb threads on Devin's SWE-2 as a native `acp-devin` provider: an ACP
-bridge with a `devin` dialect, plus hooks that return bb thread rules after
-compaction, hide executor threads and pin them to the coordinator. Requires
-the `devin` CLI and its hook set installed.
+Runs bb threads through the native `acp-devin` provider. Its ACP bridge and
+hooks restore bb thread rules after compaction, hide executor threads and
+link them to the coordinator. Requires the `devin` CLI and its hook set.
+PLUG-438 specifies SWE-2.1 with `max` reasoning for Devin subagents.
 
 Details in
 [plugins/bb-plugin-provider-devin/README.md](plugins/bb-plugin-provider-devin/README.md).

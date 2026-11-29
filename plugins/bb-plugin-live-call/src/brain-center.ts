@@ -1,6 +1,6 @@
 /**
  * Мозговой центр звонка по треду (контракт §12.11).
- * Скрытый тред acp-devin (swe-2-flash-medium) в отдельном worktree.
+ * Скрытый тред acp-devin (SWE-2.1, reasoning max — PLUG-438) в отдельном worktree.
  * Готовит глубокую сводку переписки и отвечает на вопросы / выполняет задания.
  */
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -11,6 +11,7 @@ import { fetchThreadMessages, formatAllThreadMessagesText, type ThreadMessage } 
 import { truncate } from "./tools.js";
 import { QuestionFlight } from "./single-flight.js";
 import type { ToolResult } from "./contract.js";
+import { BRAIN_MODEL, BRAIN_PROVIDER_ID, BRAIN_REASONING_LEVEL } from "./brain-model.js";
 
 export interface BrainCenterOptions {
   sdk: BbPluginApi["sdk"];
@@ -113,9 +114,9 @@ ${historyFile}
         spawned = (await this.opts.sdk.threads.spawn({
           // не-git: служебный проект «Звонки» (его папка не связана с проектом треда)
           projectId: this.opts.isGitRepo ? this.opts.targetProjectId : this.opts.fallbackProjectId,
-          providerId: "acp-devin",
-          model: "swe-2-flash-medium",
-          reasoningLevel: "medium",
+          providerId: BRAIN_PROVIDER_ID,
+          model: BRAIN_MODEL,
+          reasoningLevel: BRAIN_REASONING_LEVEL,
           // full: тред скрытый — approve-промпты отвечать некому, без этого brain_task встал бы на первом гранте
           permissionMode: "full",
           visibility: "hidden",

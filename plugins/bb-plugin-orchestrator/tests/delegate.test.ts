@@ -60,8 +60,9 @@ interface Call {
  * provider, model, reasoning, permission and environment kind all set. */
 const FULL_PRESET = {
   providerId: "acp-devin",
-  modelId: "m1",
-  reasoningLevel: "medium",
+  // §2.3 (PLUG-438): an acp-devin preset carries the swe-2-1-medium + max pair.
+  modelId: "swe-2-1-medium",
+  reasoningLevel: "max",
   serviceTier: null,
   permissionMode: "full",
   environmentKind: "project-default",
@@ -238,7 +239,8 @@ test("happy path: record → spawn → attach → bypass → running → comment
   assert.deepEqual(spawn.pluginMetadata, { delegationId: row.id });
   assert.equal(spawn.title, "PLUG-1 · do it");
   assert.equal(spawn.providerId, "acp-devin");
-  assert.equal(spawn.model, "m1");
+  assert.equal(spawn.model, "swe-2-1-medium");
+  assert.equal(spawn.reasoningLevel, "max");
   assert.equal(spawn.permissionMode, "full");
   assert.deepEqual(spawn.environment, { type: "project-default" });
   assert.match(String(spawn.prompt), /^# PLUG-1 · do it\n/);
@@ -1217,7 +1219,7 @@ test("§2.3 --preset: a legacy-spelled held group refuses an aliased one-off", a
 });
 
 test("§2.3 --preset: a same-provider route on ANOTHER model stays open", async () => {
-  // Same scenario but the one-off runs model m9 — "complex" (m1) is a
+  // Same scenario but the one-off runs model swe-2-1-medium — "complex" (m1) is a
   // different quota pool, so its hold does not block the dispatch.
   const { deps, store } = makeDeps({
     held: [["complex", Date.now() + 60_000]],
@@ -1229,7 +1231,8 @@ test("§2.3 --preset: a same-provider route on ANOTHER model stays open", async 
             preset: {
               ...FULL_PRESET,
               providerId: "acp-devin",
-              modelId: "m9",
+              modelId: "swe-2-1-medium",
+              reasoningLevel: "max",
               permissionMode: "auto",
             },
           }),
@@ -1238,7 +1241,7 @@ test("§2.3 --preset: a same-provider route on ANOTHER model stays open", async 
         return ok(
           JSON.stringify({
             presets: [
-              { name: "one-off", providerId: "acp-devin", modelId: "m9" },
+              { name: "one-off", providerId: "acp-devin", modelId: "swe-2-1-medium" },
               { name: "complex", providerId: "acp-devin", modelId: "m1" },
             ],
           }),
@@ -1830,7 +1833,7 @@ test("§4 r30 (б): truncateToWidth clips by display width — CJK and emoji cou
   assert.equal(cjk, `PLUG-1 · ${"界".repeat(55)}`);
 });
 
-test("§4 r30 (а): a preset without modelId/reasoningLevel still spawns — BB defaults apply", async () => {
+test("§4 r30 (а): a non-Devin preset without modelId/reasoningLevel still spawns — BB defaults apply (§2.3 test 5)", async () => {
   const { deps, spawnArgs } = makeDeps({
     cli: (args) => {
       const key = args.join(" ");
@@ -1838,7 +1841,7 @@ test("§4 r30 (а): a preset without modelId/reasoningLevel still spawns — BB 
         return ok(
           JSON.stringify({
             preset: {
-              providerId: "acp-devin",
+              providerId: "acp-opencode",
               modelId: null,
               reasoningLevel: null,
               permissionMode: "full",
@@ -1858,7 +1861,7 @@ test("§4 r30 (а): a preset without modelId/reasoningLevel still spawns — BB 
   // the fields are left unset, not refused — BB picks the defaults
   assert.equal(spawnArgs[0]!.model, undefined);
   assert.equal(spawnArgs[0]!.reasoningLevel, undefined);
-  assert.equal(spawnArgs[0]!.providerId, "acp-devin");
+  assert.equal(spawnArgs[0]!.providerId, "acp-opencode");
 });
 
 test("§4 r30 (в): a system.config failure is dispatch-unknown — spawn never attempted", async () => {
@@ -2024,7 +2027,12 @@ test("§4 r30 (в): empty modelId/reasoningLevel in the preset are not passed to
       if (args.join(" ").startsWith("tasks preset show")) {
         return ok(
           JSON.stringify({
-            preset: { ...FULL_PRESET, modelId: "", reasoningLevel: "" },
+            preset: {
+              ...FULL_PRESET,
+              providerId: "acp-opencode",
+              modelId: "",
+              reasoningLevel: "",
+            },
           }),
         );
       }
@@ -2721,4 +2729,136 @@ test("cross-project delegation preserves task projectId in delegation row, attac
   assert.equal(row.project_id, "proj_isolated");
   // Threads spawn must also carry task's project ID
   assert.equal(spawnArgs[0]?.projectId, "proj_isolated");
+});
+
+// ── §2.3 r34.15–r34.18 (PLUG-438): the Devin-subagent preset contract ──
+
+const devinPresetCli =
+  (byName: Record<string, Record<string, unknown>>) => (args: string[]) => {
+    const key = args.join(" ");
+    if (key.startsWith("tasks preset show")) {
+      const name = args[3] ?? "";
+      const preset = byName[name];
+      if (preset) return ok(JSON.stringify({ preset }));
+    }
+    if (key.startsWith("tasks preset list"))
+      return ok(
+        JSON.stringify({
+          presets: Object.entries(byName).map(([name, p]) => ({ name, ...p })),
+        }),
+      );
+    return defaultCli(args);
+  };
+
+test("§2.3 PLUG-438 (1): an acp-devin swe-2-1-medium/max preset reaches threads.spawn with the pair", async () => {
+  const { deps, spawnArgs } = makeDeps({
+    cli: devinPresetCli({ complex: { ...FULL_PRESET } }),
+  });
+  const res = await runDelegate(
+    { taskKey: "PLUG-1", level: "complex", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  assert.equal(spawnArgs.length, 1);
+  assert.equal(spawnArgs[0]!.providerId, "acp-devin");
+  assert.equal(spawnArgs[0]!.model, "swe-2-1-medium");
+  assert.equal(spawnArgs[0]!.reasoningLevel, "max");
+});
+
+const DEVIN_BAD_PRESETS: [string, Record<string, unknown>, RegExp][] = [
+  ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }, /swe-2\/max$/],
+  ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }, /swe-2-high\/max$/],
+  ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }, /swe-2-flash-medium\/max$/],
+  ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }, /swe-2-1-medium\/xhigh$/],
+  ["no reasoningLevel", { modelId: "swe-2-1-medium", reasoningLevel: null }, /swe-2-1-medium\/—$/],
+  ["no modelId", { modelId: null, reasoningLevel: "max" }, /—\/max$/],
+];
+
+for (const [name, fields, shown] of DEVIN_BAD_PRESETS) {
+  test(`§2.3 PLUG-438 (2): acp-devin preset ${name} → devin-preset-contract, no spawn, no next route`, async () => {
+    const { deps, store, calls, spawnArgs } = makeDeps({
+      cli: devinPresetCli({
+        complex: { ...FULL_PRESET, ...fields },
+        "complex-alt": { ...FULL_PRESET, providerId: "agy", modelId: "m2" },
+      }),
+    });
+    await assert.rejects(
+      runDelegate(
+        { taskKey: "PLUG-1", level: "complex", caller: COORDINATOR },
+        deps,
+      ),
+      (e: unknown) => {
+        const err = e as OrchestratorError;
+        assert.equal(err.code, "devin-preset-contract");
+        assert.match(
+          err.message,
+          /^пресет complex: для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max, в пресете: /,
+        );
+        assert.match(err.message, shown);
+        return true;
+      },
+    );
+    assert.equal(spawnArgs.length, 0);
+    const cmds = calls.map((c) => c.args.join(" "));
+    assert.ok(!cmds.some((c) => c.startsWith("tasks preset show complex-alt")), "no next route of the chain");
+    assert.ok(!cmds.some((c) => c.startsWith("tasks dispatch")));
+    assert.equal(store.listActive().length, 0, "the record is removed (onDispatchFailure: remove)");
+    assert.ok(
+      cmds.some((c) => c.startsWith("tasks comment PLUG-1") && c.includes("devin")),
+      "the refusal is commented on the task (§17.2)",
+    );
+  });
+}
+
+test("§2.3 PLUG-438 (3): a one-off --preset on acp-devin with the old model is refused before spawn", async () => {
+  const { deps, spawnArgs } = makeDeps({
+    cli: devinPresetCli({
+      "one-off": { ...FULL_PRESET, modelId: "swe-2", reasoningLevel: "max" },
+      complex: { ...FULL_PRESET },
+    }),
+  });
+  await assert.rejects(
+    runDelegate(
+      { taskKey: "PLUG-1", level: "complex", preset: "one-off", caller: COORDINATOR },
+      deps,
+    ),
+    (e: unknown) => (e as OrchestratorError).code === "devin-preset-contract",
+  );
+  assert.equal(spawnArgs.length, 0);
+});
+
+test("§2.3 PLUG-438 (3): --route onto an acp-devin route with a bad preset is refused before spawn", async () => {
+  const { deps, spawnArgs } = makeDeps({
+    cli: devinPresetCli({
+      complex: { ...FULL_PRESET, reasoningLevel: "high" },
+    }),
+  });
+  await assert.rejects(
+    runDelegate(
+      { taskKey: "PLUG-1", level: "simple", route: "complex", caller: COORDINATOR },
+      deps,
+    ),
+    (e: unknown) => (e as OrchestratorError).code === "devin-preset-contract",
+  );
+  assert.equal(spawnArgs.length, 0);
+});
+
+test("§2.3 PLUG-438 (5): another provider's preset without modelId/reasoningLevel still dispatches", async () => {
+  const { deps, spawnArgs } = makeDeps({
+    cli: devinPresetCli({
+      simple: {
+        ...FULL_PRESET,
+        providerId: "acp-opencode",
+        modelId: null,
+        reasoningLevel: null,
+      },
+    }),
+  });
+  const res = await runDelegate(
+    { taskKey: "PLUG-1", level: "simple", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  assert.equal(spawnArgs[0]!.providerId, "acp-opencode");
+  assert.equal(spawnArgs[0]!.model, undefined);
 });

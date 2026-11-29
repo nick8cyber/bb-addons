@@ -6,6 +6,8 @@ import {
   chunkSummaryInput,
   commonPrefixLength,
   compactThread,
+  continuationSpawnArgs,
+  continuationTargetFrom,
   ExternalCompactError,
   isCompactionOffered,
   mapGeminiHttpError,
@@ -35,6 +37,7 @@ function makeDeps(overrides: Partial<CompactThreadDeps> = {}): CompactThreadDeps
       environmentId: "env_test",
       providerId: "provider-test",
       model: "model-test",
+      reasoningLevel: "high",
       title: "source thread",
     }),
     getUsage: async () => ({ usedTokens: 150_000, compactionOfferAt: null }),
@@ -532,5 +535,95 @@ describe("compactUiStore", () => {
     compactUiStore.cancel();
     expect(calls).toBe(0);
     unsub();
+  });
+});
+
+// provider-devin §11.1 «Продолжение треда в external-compact» и §11.4 (PLUG-438).
+describe("продолжение переносит провайдера, модель и reasoning (PLUG-438)", () => {
+  const SOURCE_THREAD = {
+    projectId: "proj_src",
+    environmentId: "env_src",
+    title: "исполнитель",
+  };
+
+  async function runWith(
+    providerId: string,
+    defaults: { model?: string | null; reasoningLevel?: string | null } | null,
+  ) {
+    const calls: string[] = [];
+    const spawned: ReturnType<typeof continuationSpawnArgs>[] = [];
+    const deps = makeDeps({
+      getAutoArchive: async () => true,
+      getThread: async () => continuationTargetFrom({ ...SOURCE_THREAD, providerId }, defaults),
+      exportHistory: async () => {
+        calls.push("export");
+        return "H";
+      },
+      listCutSeqs: async () => {
+        calls.push("listCutSeqs");
+        return [];
+      },
+      summarize: async () => {
+        calls.push("summarize");
+        return "S";
+      },
+      spawnContinuation: async (target, prompt) => {
+        calls.push("spawn");
+        spawned.push(continuationSpawnArgs(target, prompt));
+        return "thread-new-438";
+      },
+      archiveSource: async () => {
+        calls.push("archive");
+      },
+    });
+    const res = await compactThread(deps, { threadId: "thread-src-438" });
+    return { res, calls, spawned };
+  }
+
+  it("acp-devin swe-2-1-medium / max → threads.spawn с той же парой", async () => {
+    const { res, spawned } = await runWith("acp-devin", { model: "swe-2-1-medium", reasoningLevel: "max" });
+    expect(res.ok).toBe(true);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      projectId: "proj_src",
+      providerId: "acp-devin",
+      model: "swe-2-1-medium",
+      reasoningLevel: "max",
+      environment: { type: "reuse", environmentId: "env_src" },
+    });
+  });
+
+  it("другой провайдер с известным reasoning переносит его, с null — поле не передаёт", async () => {
+    const known = await runWith("claude-code", { model: "claude-opus-5-5", reasoningLevel: "high" });
+    expect(known.spawned[0]).toMatchObject({ providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" });
+    const unknown = await runWith("claude-code", { model: "claude-opus-5-5", reasoningLevel: null });
+    expect(unknown.res.ok).toBe(true);
+    expect(unknown.spawned[0]).not.toHaveProperty("reasoningLevel");
+    const noDefaults = await runWith("codex", null);
+    expect(noDefaults.res.ok).toBe(true);
+    expect(noDefaults.spawned[0]).not.toHaveProperty("reasoningLevel");
+    expect(noDefaults.spawned[0]).not.toHaveProperty("model");
+  });
+
+  for (const [name, defaults] of [
+    ["defaultExecutionOptions = null", null],
+    ["без reasoningLevel", { model: "swe-2-1-medium" }],
+    ["reasoningLevel = null", { model: "swe-2-1-medium", reasoningLevel: null }],
+    ["без модели", { reasoningLevel: "max" }],
+  ] as const) {
+    it(`acp-devin, ${name} → spawn_failed до экспорта, Gemini, spawn и архивации`, async () => {
+      const { res, calls } = await runWith("acp-devin", defaults);
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe(
+        "spawn_failed: у исходного Devin-треда неизвестны модель или reasoning — продолжение на default каталога не создаётся",
+      );
+      expect(calls).toEqual([]);
+    });
+  }
+
+  it("значение max плагин не подставляет: acp-devin с high переносится как есть", async () => {
+    const { res, spawned } = await runWith("acp-devin", { model: "swe-2-1-medium", reasoningLevel: "high" });
+    expect(res.ok).toBe(true);
+    expect(spawned[0]).toMatchObject({ model: "swe-2-1-medium", reasoningLevel: "high" });
   });
 });

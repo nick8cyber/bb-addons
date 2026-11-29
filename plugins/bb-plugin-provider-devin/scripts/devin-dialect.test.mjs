@@ -29,6 +29,9 @@ const {
   isBbSystemNotice,
   applyDevinAcpSessionMode,
   DEVIN_ACP_MODE_BY_PERMISSION_MODE,
+  devinRecordAcpState,
+  devinSelectAndVerifyNativeModel,
+  findDevinAcpThoughtLevelOption,
 } = new Function(
   "devinFsSync",
   "devinFsPromises",
@@ -36,7 +39,7 @@ const {
   "devinPath",
   "resolveDevinBin",
   "delegationPresentation",
-  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE };`,
+  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE, devinRecordAcpState, devinSelectAndVerifyNativeModel, findDevinAcpThoughtLevelOption };`,
 )(fsSync, fsPromises, fakeOs, path, () => "devin", delegationPresentation);
 
 // Реальное событие из bb (<thread> seq 2346), до выключения субагентов.
@@ -247,4 +250,86 @@ test("set_config_option error is fail-open: warning, no throw", async () => {
   assert.equal(requests.length, 1);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /failed to set ACP session mode "bypass"/);
+});
+
+// PLUG-438 §11.3: подпись SWE-2.1 в model/list под прежним техническим ID.
+test("presentModel labels swe-2-1-medium as SWE-2.1 and keeps id, model and reasoning fields", () => {
+  const entry = {
+    id: "swe-2-1-medium",
+    model: "swe-2-1-medium",
+    displayName: "swe-2-1-medium",
+    defaultReasoningEffort: "medium",
+    supportedReasoningEfforts: [{ reasoningEffort: "max", description: "max" }],
+  };
+  const presented = DEVIN_ACP_DIALECT.presentModel(entry);
+  assert.equal(presented.displayName, "SWE-2.1");
+  assert.equal(presented.id, "swe-2-1-medium");
+  assert.equal(presented.model, "swe-2-1-medium");
+  assert.equal(presented.defaultReasoningEffort, "medium");
+  assert.deepEqual(presented.supportedReasoningEfforts, entry.supportedReasoningEfforts);
+  const other = { id: "swe-1.6", displayName: "SWE-1.6" };
+  assert.equal(DEVIN_ACP_DIALECT.presentModel(other), other);
+});
+
+// PLUG-438: после session/set_model без configOptions в ответе reasoning сбрасывается
+// и устанавливается заново, не полагаясь на старое значение от прежней модели.
+test("devinRecordAcpState clears thought_level currentValue when resetReasoning: true", () => {
+  const session = {
+    nativeConfig: {
+      configOptions: [
+        { id: "mode", category: "mode", currentValue: "accept-edits" },
+        { id: "thought_level", category: "thought_level", currentValue: "max", options: [{ value: "medium" }, { value: "max" }] },
+      ],
+      models: { currentModelId: "swe-2" },
+    },
+  };
+  devinRecordAcpState(session, { models: { currentModelId: "swe-2-1-medium" } }, { resetReasoning: true });
+  assert.equal(session.nativeConfig.models.currentModelId, "swe-2-1-medium");
+  const thoughtOpt = findDevinAcpThoughtLevelOption(session.nativeConfig.configOptions);
+  assert.equal(thoughtOpt.currentValue, undefined, "thought_level currentValue must be unconfirmed (undefined)");
+  assert.equal(session.nativeConfig.configOptions.find((o) => o.id === "mode").currentValue, "accept-edits");
+});
+
+test("devinSelectAndVerifyNativeModel re-applies reasoning after session/set_model without configOptions", async () => {
+  const requests = [];
+  const connection = {
+    async request({ method, params }) {
+      requests.push({ method, params });
+      if (method === "session/set_model") {
+        return { models: { currentModelId: params.modelId } };
+      }
+      if (method === "session/set_config_option" && params.configId === "thought_level") {
+        return {
+          configOptions: [
+            { id: "thought_level", category: "thought_level", currentValue: params.value, options: [{ value: "medium" }, { value: "max" }] },
+          ],
+        };
+      }
+      return null;
+    },
+  };
+  const session = {
+    connection,
+    nativeConfig: {
+      configOptions: [
+        { id: "thought_level", category: "thought_level", currentValue: "max", options: [{ value: "medium" }, { value: "max" }] },
+      ],
+      models: {
+        currentModelId: "swe-2",
+        availableModels: [{ modelId: "swe-2" }, { modelId: "swe-2-1-medium" }],
+      },
+    },
+  };
+
+  await devinSelectAndVerifyNativeModel({
+    session,
+    sessionId: "sess-1",
+    modelSelection: { modelId: "swe-2-1-medium", reasoningLevel: "max" },
+  });
+
+  assert.deepEqual(requests, [
+    { method: "session/set_model", params: { sessionId: "sess-1", modelId: "swe-2-1-medium" } },
+    { method: "session/set_config_option", params: { sessionId: "sess-1", configId: "thought_level", value: "max" } },
+  ]);
+  assert.equal(findDevinAcpThoughtLevelOption(session.nativeConfig.configOptions).currentValue, "max");
 });

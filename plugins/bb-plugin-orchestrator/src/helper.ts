@@ -14,6 +14,7 @@
  */
 
 import { OrchestratorError } from "./errors.js";
+import { DEVIN_PRESET_CONTRACT, assertDevinPreset } from "./devin-preset.js";
 import {
   canonicalQuotaGroup,
   canonicalRouteName,
@@ -216,8 +217,10 @@ export interface HelperDeps {
   /** §19.1: `bb tasks preset show <name> --json` — resolves the route's
    * preset into the provider/model fields `threads.spawn` needs (the
    * server spawn schema has no `preset` field — the preset is carried
-   * BY its resolved fields, exactly like the delegate dispatch). */
-  presetShow?(preset: string): Promise<{
+   * BY its resolved fields, exactly like the delegate dispatch).
+   * Required since §2.3 r34.17 (PLUG-438): a helper is never started
+   * without reading — and checking — its preset. */
+  presetShow(preset: string): Promise<{
     providerId?: string;
     modelId?: string | null;
     reasoningLevel?: string | null;
@@ -596,15 +599,48 @@ export async function runHelper(
     // §19.1: the spawn carries the route's preset RESOLVED — the server
     // spawn schema has no `preset` field; provider/model/etc. carry it
     // (same mechanism as the delegate dispatch, §4 r30).
-    const p = deps.presetShow
-      ? await deps.presetShow(route.preset)
-      : undefined;
-    if (deps.presetShow && !p?.providerId) {
+    // §2.3 r34.17–r34.18 (PLUG-438): reading the preset is mandatory.
+    // A missing dependency, a throw or an empty answer refuses fail-closed
+    // with a neutral text (the provider is unknown before the read) — for
+    // a helper preset of ANY provider.
+    let p: Awaited<ReturnType<HelperDeps["presetShow"]>>;
+    try {
+      if (typeof deps.presetShow !== "function") {
+        throw new Error("presetShow is not available");
+      }
+      p = await deps.presetShow(route.preset);
+    } catch (e) {
+      deps.store.setHelperTerminal(row.id, "failed");
+      throw new OrchestratorError(
+        DEVIN_PRESET_CONTRACT,
+        deps.t("devin.helperPresetUnreadable", {
+          preset: route.preset,
+          error: describeErr(e),
+        }),
+      );
+    }
+    if (p === undefined || p === null) {
+      deps.store.setHelperTerminal(row.id, "failed");
+      throw new OrchestratorError(
+        DEVIN_PRESET_CONTRACT,
+        deps.t("devin.helperPresetUnreadable", {
+          preset: route.preset,
+          error: deps.t("devin.emptyResponse"),
+        }),
+      );
+    }
+    if (!p.providerId) {
       deps.store.setHelperTerminal(row.id, "failed");
       throw new OrchestratorError(
         "dispatch-failed",
         `bb tasks preset show ${route.preset}: missing providerId`,
       );
+    }
+    try {
+      assertDevinPreset(route.preset, p, deps.t);
+    } catch (e) {
+      deps.store.setHelperTerminal(row.id, "failed");
+      throw e;
     }
     const prompt = p?.instructions
       ? `${input.prompt}\n\n${p.instructions}`

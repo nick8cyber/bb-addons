@@ -964,10 +964,10 @@ rl.on("line", (line) => {
   } else if (msg.method === "session/load" || msg.method === "session/resume") {
     send({ jsonrpc: "2.0", id: msg.id, result: {
       sessionId: "sess-1",
-      models: { currentModelId: "swe-2", availableModels: [{ modelId: "swe-2" }, { modelId: "swe-1.5" }] },
+      models: { currentModelId: "model-a", availableModels: [{ modelId: "model-a" }, { modelId: "model-b" }] },
       configOptions: [
         { id: "mode", category: "mode", type: "select", options: [{ value: "bypass" }, { value: "accept-edits" }], currentValue: "accept-edits" },
-        { id: "model", category: "model", type: "select", options: [{ value: "swe-2" }, { value: "swe-1.5" }], currentValue: "swe-2" }
+        { id: "model", category: "model", type: "select", options: [{ value: "model-a" }, { value: "model-b" }], currentValue: "model-a" }
       ]
     } });
   } else if (msg.method === "session/set_config_option") {
@@ -977,14 +977,14 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", id: msg.id, result: {
         configOptions: [
           { id: "mode", category: "mode", type: "select", options: [{ value: "bypass" }, { value: "accept-edits" }], currentValue: msg.params.value },
-          { id: "model", category: "model", type: "select", options: [{ value: "swe-2" }, { value: "swe-1.5" }], currentValue: "swe-2" }
+          { id: "model", category: "model", type: "select", options: [{ value: "model-a" }, { value: "model-b" }], currentValue: "model-a" }
         ]
       } });
     } else if (msg.params.configId === "model") {
       send({ jsonrpc: "2.0", id: msg.id, result: {
         configOptions: [
           { id: "mode", category: "mode", type: "select", options: [{ value: "bypass" }, { value: "accept-edits" }], currentValue: lastModeSetByClient },
-          { id: "model", category: "model", type: "select", options: [{ value: "swe-2" }, { value: "swe-1.5" }], currentValue: msg.params.value }
+          { id: "model", category: "model", type: "select", options: [{ value: "model-a" }, { value: "model-b" }], currentValue: msg.params.value }
         ]
       } });
     }
@@ -993,7 +993,7 @@ rl.on("line", (line) => {
 `;
   const harness = new BridgeTestHarness(tmp, fakeScript);
   try {
-    const res = await harness.resumeThread("thr_test1", "sess-1", "full", harness.fakeAgentPath, { model: "swe-1.5" });
+    const res = await harness.resumeThread("thr_test1", "sess-1", "full", harness.fakeAgentPath, { model: "model-b" });
     assert.ok(res);
 
     const setConfigCalls = readFileSync(callsFile, "utf8")
@@ -1001,9 +1001,9 @@ rl.on("line", (line) => {
       .split("\n")
       .map((line) => JSON.parse(line));
     const modeCall = setConfigCalls.find((c) => c.configId === "mode" && c.value === "bypass");
-    const modelCall = setConfigCalls.find((c) => c.configId === "model" && c.value === "swe-1.5");
+    const modelCall = setConfigCalls.find((c) => c.configId === "model" && c.value === "model-b");
     assert.ok(modeCall, "session/set_config_option was called for mode === bypass");
-    assert.ok(modelCall, "session/set_config_option was called for model === swe-1.5");
+    assert.ok(modelCall, "session/set_config_option was called for model === model-b");
 
     const delta = await harness.waitForDelta(
       (d) => d.kind === "extension.state" && d.extensionKind === "bb/session-options" && d.payload?.options?.some((o) => o.id === "mode" && o.value === "bypass"),
@@ -1314,6 +1314,321 @@ rl.on("line", (line) => {
     assert.equal(calls.load, 0, "session/load must not be called (0 calls)");
     assert.equal(calls.resume, 0, "session/resume must not be called (0 calls)");
     assert.equal(calls.new, 1, "session/new must be called exactly once");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+// -------------------------------------------------------------------------------------
+// PLUG-438 (§11.2, §11.4): SWE-2.1 в аргументах запуска и проверка «применено == запрошено»
+// по состоянию из ответов ACP до session/prompt.
+// -------------------------------------------------------------------------------------
+const SWE21 = "swe-2-1-medium";
+const FORBIDDEN_DEVIN_MODELS = ["swe-2", "swe-2-high", "swe-2-flash-medium"];
+
+async function serverLaunchArgs() {
+  const mod = await import(resolve(import.meta.dirname, "../server.ts"));
+  let declaration;
+  mod.default({ settings: { define() {} }, providers: { register(value) { declaration = value; } } });
+  return declaration.experimental_bridgeOptions.acpLaunchSpec.args;
+}
+
+/**
+ * Фейковый Devin ACP с опциями модели и уровня reasoning. Поведение задаётся объектом cfg:
+ * - startModel / loadModel / loadReasoning — состояние session/new и session/load;
+ * - levels — значения опции thought_level (null — опции нет вовсе);
+ * - modelResult — какую модель ACP «применяет» в ответ на установку (по умолчанию запрошенную);
+ * - reasoning — "ok" | "null" | "throw" | "ignore" (ответ с прежним значением);
+ * - exitAfterPrompts — после N-го session/prompt процесс завершается.
+ * Аргументы запуска и все методы пишутся в файлы рядом.
+ */
+function modelFakeAgent(dir, cfg) {
+  const argvFile = join(dir, "argv.jsonl");
+  const callsFile = join(dir, "calls.jsonl");
+  return {
+    argvFile,
+    callsFile,
+    script: `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const cfg = ${JSON.stringify(cfg)};
+fs.appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+const models = cfg.models ?? ["swe-2-1-medium", "swe-2", "model-x"];
+let model = cfg.startModel ?? "swe-2-1-medium";
+let thought = "medium";
+let prompts = 0;
+function state() {
+  const options = [
+    { id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }, { value: "bypass" }], currentValue: "accept-edits" },
+    { id: "model", category: "model", type: "select", options: models.map((value) => ({ value })), currentValue: model }
+  ];
+  if (cfg.levels !== null) {
+    options.push({ id: "thought_level", category: "thought_level", type: "select", options: (cfg.levels ?? ["low", "medium", "high", "xhigh", "max"]).map((value) => ({ value })), currentValue: thought });
+  }
+  return { configOptions: options };
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ method: msg.method, params: msg.params ?? null }) + "\\n");
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", ...state() } });
+  } else if (msg.method === "session/load") {
+    if (cfg.loadModel !== undefined) model = cfg.loadModel;
+    if (cfg.loadReasoning !== undefined) thought = cfg.loadReasoning;
+    send({ jsonrpc: "2.0", id: msg.id, result: state() });
+  } else if (msg.method === "session/set_config_option") {
+    const { configId, value } = msg.params;
+    if (configId === "model") {
+      model = cfg.modelResult ?? value;
+      thought = "medium";
+      send({ jsonrpc: "2.0", id: msg.id, result: state() });
+    } else if (configId === "thought_level") {
+      const mode = cfg.reasoning ?? "ok";
+      if (mode === "throw") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "thought level rejected" } });
+      } else if (mode === "null") {
+        send({ jsonrpc: "2.0", id: msg.id, result: null });
+      } else {
+        if (mode === "ok") thought = value;
+        send({ jsonrpc: "2.0", id: msg.id, result: state() });
+      }
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, result: state() });
+    }
+  } else if (msg.method === "session/prompt") {
+    prompts += 1;
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok " + model + "/" + thought } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    if (cfg.exitAfterPrompts !== undefined && prompts >= cfg.exitAfterPrompts) {
+      setTimeout(() => process.exit(1), 20);
+    }
+  }
+});
+`,
+  };
+}
+
+function readJsonl(file) {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+function threadOptions(harness, launchArgs, selection) {
+  return {
+    permissionMode: "accept-edits",
+    permissionScope: "workspace",
+    approvalReviewer: "user",
+    permissionEscalation: "ask",
+    ...(selection.model !== undefined ? { model: selection.model } : {}),
+    ...(selection.reasoningLevel !== undefined ? { reasoningLevel: selection.reasoningLevel } : {}),
+    providerOptions: {
+      acpDialect: "devin",
+      acpLaunchSpec: { displayName: "Devin", command: harness.fakeAgentPath, args: launchArgs, env: {} },
+    },
+  };
+}
+
+function startWithModel(harness, launchArgs, selection, threadId = "thr_test1") {
+  return harness.send("thread/start", {
+    threadId,
+    cwd: harness.testDir,
+    instructionMode: "replace",
+    options: threadOptions(harness, launchArgs, selection),
+  });
+}
+
+function resumeWithModel(harness, launchArgs, selection, threadId = "thr_test1") {
+  return harness.send("thread/resume", {
+    threadId,
+    providerThreadId: "sess-1",
+    cwd: harness.testDir,
+    instructionMode: "replace",
+    options: threadOptions(harness, launchArgs, selection),
+  });
+}
+
+function turnWithModel(harness, launchArgs, selection, text, clientRequestId, threadId = "thr_test1") {
+  return harness.send("turn/start", {
+    threadId,
+    providerThreadId: "sess-1",
+    clientRequestId,
+    input: [{ type: "text", text }],
+    options: threadOptions(harness, launchArgs, selection),
+  });
+}
+
+function configCalls(fake, configId) {
+  return readJsonl(fake.callsFile).filter((c) => c.method === "session/set_config_option" && c.params.configId === configId);
+}
+
+function promptCount(fake) {
+  return readJsonl(fake.callsFile).filter((c) => c.method === "session/prompt").length;
+}
+
+test("18. launch spec starts Devin on SWE-2.1 before native selection, on first start and after restart", async () => {
+  const args = await serverLaunchArgs();
+  assert.deepEqual(args, ["acp", "--model", SWE21]);
+  for (const forbidden of FORBIDDEN_DEVIN_MODELS) {
+    assert.ok(!args.includes(forbidden), `launch args must not contain ${forbidden}`);
+  }
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-18-"));
+  const fake = modelFakeAgent(tmp, { exitAfterPrompts: 1 });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await startWithModel(harness, args, { model: SWE21, reasoningLevel: "max" });
+    await turnWithModel(harness, args, { model: SWE21, reasoningLevel: "max" }, "first", "creq_qaaaaaaaaa");
+    await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed");
+    await new Promise((r) => setTimeout(r, 150));
+    await turnWithModel(harness, args, { model: SWE21, reasoningLevel: "max" }, "second", "creq_qbbbbbbbbb");
+    await harness.waitForDelta((d) => d.kind === "item.textDelta" && d.text === `ok ${SWE21}/max` && harness.receivedDeltas.filter((x) => x.kind === "turn.boundary" && x.status === "completed").length >= 2, 4000);
+    const launches = readJsonl(fake.argvFile);
+    assert.ok(launches.length >= 2, `process restarted (launches: ${launches.length})`);
+    for (const argv of launches) {
+      const modelFlag = argv.indexOf("--model");
+      assert.ok(modelFlag !== -1, "every launch passes --model");
+      assert.equal(argv[modelFlag + 1], SWE21);
+      for (const forbidden of FORBIDDEN_DEVIN_MODELS) {
+        assert.ok(!argv.includes(forbidden), `launch argv must not contain ${forbidden}`);
+      }
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("19. thread/start confirms swe-2-1-medium + max from ACP responses before the first session/prompt", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-19-"));
+  const fake = modelFakeAgent(tmp, { startModel: "swe-2" });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await startWithModel(harness, [], { model: SWE21, reasoningLevel: "max" });
+    assert.equal(configCalls(fake, "model").at(-1)?.params.value, SWE21);
+    assert.equal(configCalls(fake, "thought_level").at(-1)?.params.value, "max");
+    assert.equal(promptCount(fake), 0);
+    await turnWithModel(harness, [], { model: SWE21, reasoningLevel: "max" }, "go", "creq_raaaaaaaaa");
+    await harness.waitForDelta((d) => d.kind === "item.textDelta" && d.text === `ok ${SWE21}/max`);
+    const calls = readJsonl(fake.callsFile).map((c) => c.method);
+    assert.ok(calls.lastIndexOf("session/set_config_option") < calls.indexOf("session/prompt"));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("20. thread/resume after session/load confirms the restored pair and re-sets reasoning when ACP restored another level", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-20-"));
+  const fake = modelFakeAgent(tmp, { loadModel: SWE21, loadReasoning: "medium" });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await resumeWithModel(harness, [], { model: SWE21, reasoningLevel: "max" });
+    assert.equal(configCalls(fake, "model").length, 0, "model restored as requested — no re-set");
+    assert.equal(configCalls(fake, "thought_level").at(-1)?.params.value, "max");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("21. restored old generation is replaced by the requested SWE-2.1; ACP keeping the old model fails before session/prompt", async () => {
+  const tmpOk = mkdtempSync(join(tmpdir(), "devin-e2e-21a-"));
+  const fakeOk = modelFakeAgent(tmpOk, { loadModel: "swe-2", loadReasoning: "max" });
+  const harnessOk = new BridgeTestHarness(tmpOk, fakeOk.script);
+  try {
+    await resumeWithModel(harnessOk, [], { model: SWE21, reasoningLevel: "max" });
+    assert.equal(configCalls(fakeOk, "model").at(-1)?.params.value, SWE21);
+    assert.equal(configCalls(fakeOk, "thought_level").at(-1)?.params.value, "max", "model switch reset reasoning, so max is set again");
+  } finally {
+    await harnessOk.cleanup();
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-21b-"));
+  const fake = modelFakeAgent(tmp, { loadModel: "swe-2", modelResult: "swe-2" });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await assert.rejects(
+      resumeWithModel(harness, [], { model: SWE21, reasoningLevel: "max" }),
+      /requested model "swe-2-1-medium" but the ACP session reports "swe-2"/,
+    );
+    assert.equal(promptCount(fake), 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("22. reasoning not confirmed: rejected, null response, missing thought_level, max absent with xhigh — no session/prompt", async () => {
+  const cases = [
+    { name: "throw", cfg: { reasoning: "throw" }, error: /setting reasoning "max" was rejected/ },
+    { name: "null", cfg: { reasoning: "null" }, error: /reasoning "max" was not confirmed: the ACP response carried no session options/ },
+    { name: "ignore", cfg: { reasoning: "ignore" }, error: /requested reasoning "max" but the ACP session reports "medium"/ },
+    { name: "no-option", cfg: { levels: null }, error: /reported no reasoning \(thought_level\) option/ },
+    { name: "no-max", cfg: { levels: ["low", "medium", "high", "xhigh"] }, error: /reasoning "max" is not offered by the ACP session/ },
+  ];
+  for (const c of cases) {
+    const tmp = mkdtempSync(join(tmpdir(), `devin-e2e-22-${c.name}-`));
+    const fake = modelFakeAgent(tmp, c.cfg);
+    const harness = new BridgeTestHarness(tmp, fake.script);
+    try {
+      await assert.rejects(startWithModel(harness, [], { model: SWE21, reasoningLevel: "max" }), c.error, c.name);
+      assert.equal(promptCount(fake), 0, `${c.name}: no session/prompt`);
+      assert.ok(!configCalls(fake, "thought_level").some((call) => call.params.value === "xhigh"), `${c.name}: no xhigh substitution`);
+    } finally {
+      await harness.cleanup();
+    }
+  }
+});
+
+test("23. model unavailable in the ACP session fails before session/prompt", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-23-"));
+  const fake = modelFakeAgent(tmp, { models: ["swe-2", "model-x"], startModel: "swe-2" });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await assert.rejects(startWithModel(harness, [], { model: SWE21, reasoningLevel: "max" }), /model "swe-2-1-medium" is not available/);
+    assert.equal(promptCount(fake), 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("24. interactive thread: requested high is confirmed, not rejected; no reasoning requested starts without a check", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-24a-"));
+  const fake = modelFakeAgent(tmp, {});
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await startWithModel(harness, [], { model: SWE21, reasoningLevel: "high" });
+    assert.equal(configCalls(fake, "thought_level").at(-1)?.params.value, "high");
+    await turnWithModel(harness, [], { model: SWE21, reasoningLevel: "high" }, "go", "creq_xaaaaaaaaa");
+    await harness.waitForDelta((d) => d.kind === "item.textDelta" && d.text === `ok ${SWE21}/high`);
+  } finally {
+    await harness.cleanup();
+  }
+
+  const tmpNo = mkdtempSync(join(tmpdir(), "devin-e2e-24b-"));
+  const fakeNo = modelFakeAgent(tmpNo, { levels: null });
+  const harnessNo = new BridgeTestHarness(tmpNo, fakeNo.script);
+  try {
+    await startWithModel(harnessNo, [], { model: SWE21 });
+    assert.equal(configCalls(fakeNo, "thought_level").length, 0);
+    await turnWithModel(harnessNo, [], { model: SWE21 }, "go", "creq_xbbbbbbbbb");
+    await harnessNo.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed");
+  } finally {
+    await harnessNo.cleanup();
+  }
+});
+
+test("25. reasoning change between turns is verified; unconfirmed change fails the turn without session/prompt", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-25-"));
+  const fake = modelFakeAgent(tmp, { levels: ["low", "medium", "high", "xhigh"] });
+  const harness = new BridgeTestHarness(tmp, fake.script);
+  try {
+    await startWithModel(harness, [], { model: SWE21, reasoningLevel: "high" });
+    await assert.rejects(
+      turnWithModel(harness, [], { model: SWE21, reasoningLevel: "max" }, "go", "creq_yaaaaaaaaa"),
+      /reasoning "max" is not offered by the ACP session \(offered: low, medium, high, xhigh\)/,
+    );
+    assert.equal(promptCount(fake), 0);
   } finally {
     await harness.cleanup();
   }

@@ -13,6 +13,8 @@ import {
 import { contract, type StatusOutput } from "./src/contract.js";
 import {
   compactThread,
+  continuationSpawnArgs,
+  continuationTargetFrom,
   ExternalCompactError,
   exportThreadHistory,
   parseGeminiKeys,
@@ -73,13 +75,8 @@ export default async function plugin(bb: BbPluginApi) {
           bb.sdk.threads.get({ threadId }),
           bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null),
         ]);
-        return {
-          projectId: thread.projectId,
-          environmentId: thread.environmentId,
-          providerId: thread.providerId,
-          model: defaults?.model ?? null,
-          title: thread.title ?? thread.titleFallback ?? null,
-        };
+        // provider-devin §11.1 (PLUG-438): модель и reasoning исходного треда.
+        return continuationTargetFrom(thread, defaults);
       } catch {
         return null;
       }
@@ -125,16 +122,7 @@ export default async function plugin(bb: BbPluginApi) {
           "у исходного треда нет проекта — продолжение создать некуда",
         );
       }
-      const spawned = await bb.sdk.threads.spawn({
-        projectId: target.projectId,
-        ...(target.providerId ? { providerId: target.providerId } : {}),
-        ...(target.model ? { model: target.model } : {}),
-        environment: target.environmentId
-          ? { type: "reuse" as const, environmentId: target.environmentId }
-          : { type: "project-default" as const },
-        title: target.title ?? undefined,
-        prompt,
-      });
+      const spawned = await bb.sdk.threads.spawn(continuationSpawnArgs(target, prompt));
       return spawned.id;
     },
     archiveSource: async (threadId) => {

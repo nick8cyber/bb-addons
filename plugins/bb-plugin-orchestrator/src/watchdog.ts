@@ -14,6 +14,7 @@
  * `delegate` and `cancel` cannot interleave.
  */
 import { OrchestratorError } from "./errors.js";
+import { DEVIN_PRESET_CONTRACT } from "./devin-preset.js";
 import {
   BUILTIN_UNAVAILABLE_PATTERNS,
   canonicalQuotaGroup,
@@ -1091,9 +1092,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           ) {
             return;
           }
+          // §2.3 r34.17 (PLUG-438): a `devin-preset-contract` refusal is a
+          // dispatch refusal by contract, not a failure — reported as
+          // `wd.reissueRefused`, never held as an unavailable route.
           await report(
             row,
-            code === "dispatch-failed"
+            code === "dispatch-failed" || code === DEVIN_PRESET_CONTRACT
               ? t("wd.reissueRefused", {
                   outcome: outcomeText,
                   task: row.task_key,
@@ -4067,12 +4071,16 @@ export function createWatchdog(deps: WatchdogDeps) {
             }
           } catch (e) {
             const err = e as { code?: string };
-            if (err.code === "dispatch-failed") {
+            if (
+              err.code === "dispatch-failed" ||
+              err.code === DEVIN_PRESET_CONTRACT
+            ) {
               if (
-                await dispatchRefusalIsUnavailable(
+                err.code === "dispatch-failed" &&
+                (await dispatchRefusalIsUnavailable(
                   store.get(row.id) ?? row,
                   message(e),
-                )
+                ))
               ) {
                 return;
               }

@@ -110,6 +110,13 @@ const hostModelConfigurationSchema = z.object({
   hostName: z.string(),
   connected: z.boolean(),
   selection: modelSelectionSchema.nullable(),
+  /**
+   * Why the saved selection is not used for reviews (provider-devin §11.1 п. 5,
+   * PLUG-438): the acp-devin pair check, a model missing from this machine's
+   * options, or a saved level the model does not support. `null` — usable or
+   * nothing saved.
+   */
+  selectionIssue: z.string().nullable(),
   options: z.array(modelOptionSchema),
   error: z.string().nullable(),
 });
@@ -377,6 +384,71 @@ const hostModelRowSchema = z.object({
   reasoning_level: savedReasoningLevelSchema,
 });
 
+/**
+ * Devin-subagent contract (provider-devin §11, PLUG-438): a reviewer on
+ * acp-devin runs only on SWE-2.1 (`swe-2-1-medium`, the ACP family id — the
+ * suffix is not the reasoning level) with reasoning `max`.
+ */
+export const DEVIN_PROVIDER_ID = "acp-devin";
+export const DEVIN_REVIEWER_MODEL = "swe-2-1-medium";
+export const DEVIN_REVIEWER_REASONING = "max";
+
+/**
+ * The single server check of the acp-devin reviewer pair (§11.1 п. 5): `null`
+ * when the pair is suitable (always for other providers), otherwise the reason.
+ */
+export function devinReviewerSelectionIssue(
+  providerId: string,
+  model: string,
+  reasoningLevel: string | null | undefined,
+): string | null {
+  if (providerId !== DEVIN_PROVIDER_ID) return null;
+  if (
+    model === DEVIN_REVIEWER_MODEL &&
+    reasoningLevel === DEVIN_REVIEWER_REASONING
+  ) {
+    return null;
+  }
+  return `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: ${model}/${reasoningLevel ?? "—"}`;
+}
+
+/** Reason the saved host selection is not used for reviews, or `null`. */
+export function hostSelectionIssue(
+  selection: {
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+  } | null,
+  options: readonly {
+    providerId: string;
+    model: string;
+    supportedReasoningLevels: readonly string[];
+  }[],
+): string | null {
+  if (!selection) return null;
+  const devinIssue = devinReviewerSelectionIssue(
+    selection.providerId,
+    selection.model,
+    selection.reasoningLevel,
+  );
+  if (devinIssue !== null) return devinIssue;
+  const option = options.find(
+    (candidate) =>
+      candidate.providerId === selection.providerId &&
+      candidate.model === selection.model,
+  );
+  if (!option) {
+    return `model ${selection.providerId}/${selection.model} is not available on this machine`;
+  }
+  if (
+    selection.reasoningLevel !== "default" &&
+    !option.supportedReasoningLevels.includes(selection.reasoningLevel)
+  ) {
+    return `reasoning ${selection.reasoningLevel} is not supported by ${selection.providerId}/${selection.model}`;
+  }
+  return null;
+}
+
 interface PrimaryContext {
   projectId: string;
   providerId: string;
@@ -389,7 +461,7 @@ interface RuntimeSettings {
   enabled: boolean;
   autoReview: boolean;
   autoContinue: boolean;
-  advisorReasoning: "inherit" | "low" | "medium" | "high" | "xhigh";
+  advisorReasoning: "inherit" | "low" | "medium" | "high" | "xhigh" | "max";
   severityThreshold: AdvisorSeverity;
   outputLanguage: OutputLanguage;
   watchdogFile: string;
@@ -449,7 +521,7 @@ const runtimeSettingsSchema: z.ZodType<RuntimeSettings> = z.object({
   enabled: z.boolean(),
   autoReview: z.boolean(),
   autoContinue: z.boolean(),
-  advisorReasoning: z.enum(["inherit", "low", "medium", "high", "xhigh"]),
+  advisorReasoning: z.enum(["inherit", "low", "medium", "high", "xhigh", "max"]),
   severityThreshold: z.enum(["pass", "nit", "concern", "blocker"]),
   outputLanguage: z.enum(["ru", "auto"]),
   watchdogFile: z.string(),
@@ -666,7 +738,7 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Fallback advisor reasoning",
       description:
         "Used only when a machine follows the primary model instead of selecting its own model and reasoning level.",
-      options: ["inherit", "low", "medium", "high", "xhigh"],
+      options: ["inherit", "low", "medium", "high", "xhigh", "max"],
       default: "inherit",
     },
     severityThreshold: {
@@ -1058,23 +1130,27 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       hosts: await Promise.all(
         hosts.map(async (host) => {
+          const selection = readHostModel(host.id);
           if (host.status !== "connected") {
             return {
               hostId: host.id,
               hostName: host.name,
               connected: false,
-              selection: readHostModel(host.id),
+              selection,
+              selectionIssue: hostSelectionIssue(selection, []),
               options: [],
               error: "Machine is disconnected; its live model catalog is unavailable.",
             };
           }
           try {
+            const options = await listHostModelOptions(host.id);
             return {
               hostId: host.id,
               hostName: host.name,
               connected: true,
-              selection: readHostModel(host.id),
-              options: await listHostModelOptions(host.id),
+              selection,
+              selectionIssue: hostSelectionIssue(selection, options),
+              options,
               error: null,
             };
           } catch (error) {
@@ -1082,7 +1158,8 @@ export default async function plugin(bb: BbPluginApi) {
               hostId: host.id,
               hostName: host.name,
               connected: true,
-              selection: readHostModel(host.id),
+              selection,
+              selectionIssue: hostSelectionIssue(selection, []),
               options: [],
               error: `Could not load models: ${String(error)}`,
             };
@@ -1575,6 +1652,17 @@ export default async function plugin(bb: BbPluginApi) {
         );
         return { ok: true } as const;
       }
+      // §11.1 п. 5 (PLUG-438): an acp-devin selection without the
+      // swe-2-1-medium + max pair is refused before the write; the previous
+      // host record stays as it was.
+      const devinIssue = devinReviewerSelectionIssue(
+        selection.providerId,
+        selection.model,
+        selection.reasoningLevel,
+      );
+      if (devinIssue !== null) {
+        throw new Error(devinIssue);
+      }
       const options = await listHostModelOptions(hostId);
       const available = options.some(
         (option) =>
@@ -1737,8 +1825,18 @@ export default async function plugin(bb: BbPluginApi) {
   async function providerCanReview(
     environmentId: string,
     providerId: string,
+    model: string,
   ): Promise<
-    | { kind: "supported"; permissionMode: AdvisorPermissionMode }
+    | {
+        kind: "supported";
+        permissionMode: AdvisorPermissionMode;
+        /**
+         * The reasoning levels the catalog declares for `model`, or `null`
+         * when the catalog has no such model or reported `modelLoadError` —
+         * the spawn itself is then the check (§11.1 п. 3, PLUG-438).
+         */
+        supportedReasoningLevels: readonly string[] | null;
+      }
     | "unsupported"
     | "unknown"
   > {
@@ -1755,9 +1853,21 @@ export default async function plugin(bb: BbPluginApi) {
       const permissionMode = narrowestReviewMode(
         provider.capabilities.permissionModes,
       );
+      const catalogModel =
+        catalog.modelLoadError === null
+          ? catalog.models.find((candidate) => candidate.model === model)
+          : undefined;
       return permissionMode === null
         ? "unsupported"
-        : { kind: "supported", permissionMode };
+        : {
+            kind: "supported",
+            permissionMode,
+            supportedReasoningLevels: catalogModel
+              ? catalogModel.supportedReasoningEfforts.map(
+                  (effort) => effort.reasoningEffort,
+                )
+              : null,
+          };
     } catch (error) {
       bb.log.warn(
         `Could not read the ${providerId} catalog for advisor review: ${String(error)}`,
@@ -1766,12 +1876,36 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /**
+   * provider-devin §11.1 п. 1 (PLUG-438): the primary thread's reasoning,
+   * read fresh on every review — never from `primaryContexts`, which cannot
+   * learn it (`configure` carries no reasoning) and never sees it change.
+   * `null` when unknown or the read failed.
+   */
+  async function freshPrimaryReasoning(
+    primaryThreadId: string,
+  ): Promise<ReasoningLevel | null> {
+    try {
+      const defaults = await bb.sdk.threads.defaultExecutionOptions({
+        threadId: primaryThreadId,
+      });
+      return defaults?.reasoningLevel ?? null;
+    } catch (error) {
+      bb.log.warn(
+        `Could not read the primary thread reasoning for advisor review: ${String(error)}`,
+      );
+      return null;
+    }
+  }
+
   async function followPrimaryModel(
+    primaryThreadId: string,
     context: PrimaryContext,
   ): Promise<AdvisorModelResolution> {
     const capability = await providerCanReview(
       context.environmentId,
       context.providerId,
+      context.model,
     );
     if (capability === "unsupported") {
       return {
@@ -1779,14 +1913,49 @@ export default async function plugin(bb: BbPluginApi) {
         reason: `this thread runs on ${context.providerId}, which cannot host a reviewer in ${ADVISOR_PERMISSION_MODE_LABEL}, and this machine has no advisor model configured (set one in Settings → Extensions → Advisor)`,
       };
     }
+    const explicitLevel =
+      currentSettings.advisorReasoning === "inherit"
+        ? null
+        : currentSettings.advisorReasoning;
+    // §11.1 п. 2: `inherit` on acp-devin is the primary thread's fresh
+    // reasoning; on any other provider it stays `null` with no extra read.
+    const reasoningLevel: ReasoningLevel | null =
+      explicitLevel ??
+      (context.providerId === DEVIN_PROVIDER_ID
+        ? await freshPrimaryReasoning(primaryThreadId)
+        : null);
+    // §11.1 п. 4: the acp-devin reviewer pair gate — no silent substitution.
+    if (
+      devinReviewerSelectionIssue(
+        context.providerId,
+        context.model,
+        reasoningLevel,
+      ) !== null
+    ) {
+      return {
+        kind: "unavailable",
+        reason: `ревьюер на acp-devin требует swe-2-1-medium и reasoning max, получено: ${context.model}/${reasoningLevel ?? "—"}; задайте reasoning ревьюера max или модель ревьюера для хоста`,
+      };
+    }
+    // §11.1 п. 3: an explicit level must be declared by the catalog for the
+    // primary model. An unread catalog, a model missing from it or a
+    // `modelLoadError` leave the spawn as the check.
+    if (
+      explicitLevel !== null &&
+      capability !== "unknown" &&
+      capability.supportedReasoningLevels !== null &&
+      !capability.supportedReasoningLevels.includes(explicitLevel)
+    ) {
+      return {
+        kind: "unavailable",
+        reason: `reasoning ${explicitLevel} не поддерживается моделью ${context.providerId}/${context.model}; выберите другой уровень ревьюера или модель ревьюера для хоста`,
+      };
+    }
     return {
       kind: "ready",
       providerId: context.providerId,
       model: context.model,
-      reasoningLevel:
-        currentSettings.advisorReasoning === "inherit"
-          ? null
-          : currentSettings.advisorReasoning,
+      reasoningLevel,
       // "unknown" means the catalog could not be read. Probing narrowest-first
       // keeps a transient outage from disabling reviews without letting it
       // silently hand the reviewer a wider mode than the host would have.
@@ -1798,11 +1967,25 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function resolveAdvisorModel(
+    primaryThreadId: string,
     context: PrimaryContext,
   ): Promise<AdvisorModelResolution> {
     const selection = readHostModel(context.hostId);
     if (!selection) {
-      return followPrimaryModel(context);
+      return followPrimaryModel(primaryThreadId, context);
+    }
+    // §11.1 п. 5: a saved acp-devin record without the pair (for instance one
+    // saved before PLUG-438) is unusable, like an unavailable model.
+    const devinIssue = devinReviewerSelectionIssue(
+      selection.providerId,
+      selection.model,
+      selection.reasoningLevel,
+    );
+    if (devinIssue !== null) {
+      bb.log.warn(
+        `Advisor configuration on host ${context.hostId} is not used: ${devinIssue}; following the primary model for this review.`,
+      );
+      return followPrimaryModel(primaryThreadId, context);
     }
     try {
       const catalog = await bb.sdk.providers.models({
@@ -1851,7 +2034,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.warn(
       `Advisor configuration ${selection.providerId}/${selection.model}/${selection.reasoningLevel} is unavailable on host ${context.hostId}; following the primary model for this review.`,
     );
-    return followPrimaryModel(context);
+    return followPrimaryModel(primaryThreadId, context);
   }
 
   async function getOrCreateAdvisorThread(
@@ -2172,7 +2355,7 @@ export default async function plugin(bb: BbPluginApi) {
     let resolved: Extract<AdvisorModelResolution, { kind: "ready" }>;
     try {
       context = await resolvePrimaryContext(primaryThreadId);
-      const model = await resolveAdvisorModel(context);
+      const model = await resolveAdvisorModel(primaryThreadId, context);
       if (model.kind === "unavailable") return unavailable(model.reason);
       resolved = model;
     } catch (error) {
