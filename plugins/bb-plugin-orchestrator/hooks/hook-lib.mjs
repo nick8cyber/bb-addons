@@ -401,6 +401,24 @@ export function isManaged(hooksDir, commonDir) {
  * Entries from exclusions: matched as written AND after realpath (preserving trailing /).
  */
 export function isExcluded(hooksDir, top, commonDir) {
+  if (commonDir) {
+    const snap = readJson(join(commonDir, "orchestrator-leaks.json"));
+    if (snap && typeof snap === "object" && snap.excluded === true) return true;
+  }
+  const releaseExcluded = readJson(join(hooksDir, "excluded-projects.json"));
+  if (Array.isArray(releaseExcluded)) {
+    const candidates = new Set();
+    if (top) candidates.add(real(top));
+    if (commonDir) {
+      candidates.add(real(commonDir));
+      candidates.add(real(dirname(commonDir)));
+    }
+    for (const entry of releaseExcluded) {
+      if (typeof entry === "string" && entry && candidates.has(real(entry))) {
+        return true;
+      }
+    }
+  }
   const { managed } = isManaged(hooksDir, commonDir);
   const roots = [];
   if (managed) {

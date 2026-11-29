@@ -278,6 +278,7 @@ export interface ReleaseInput {
   taskKey: string;
   caller: ThreadFacts;
   noDocs?: string;
+  noAdr?: string;
   kb?: string;
   noKb?: string;
   /** §2 шаг 0.1 (r11.4): `--force-drop-unmerged <причина>` — снять
@@ -328,6 +329,18 @@ async function git(
     );
   }
   return res.stdout.trim();
+}
+
+async function gitTreePathExists(
+  deps: ReleaseDeps,
+  repo: string,
+  sha: string,
+  path: string,
+): Promise<boolean> {
+  const out = await git(deps, repo, ["ls-tree", "--full-tree", sha, "--", path], {
+    timeoutMs: 30_000,
+  });
+  return out.length > 0;
 }
 
 /** §17.3 (ревью PLUG-216 Б1): the stable patch-id of one commit — a
@@ -1267,18 +1280,22 @@ async function runProjectChecks(
   }
 }
 
-// ── Docs-not-needed trailer (§3) ──────────────────────────────────────
+// ── Docs-not-needed & Adr-not-needed trailers (§3) ────────────────────
 
 const DOCS_TRAILER_RE = /^Docs-not-needed\s*:/im;
+const ADR_TRAILER_RE = /^Adr-not-needed\s*:/im;
 
-async function applyDocsTrailer(
+async function applyReleaseTrailer(
   deps: ReleaseDeps,
   repo: string,
+  regex: RegExp,
+  trailerPrefix: string,
   reason: string,
+  commitSubjectKey: "rel.docsTrailerCommit" | "rel.adrTrailerCommit",
 ): Promise<void> {
   const t = deps.t ?? T_RU;
   const body = await git(deps, repo, ["log", "-1", "--format=%B"]);
-  if (DOCS_TRAILER_RE.test(body)) return;
+  if (regex.test(body)) return;
   // An already-published HEAD may not be amended (no force-push ever) —
   // the trailer lands in an empty commit instead.
   const published = await git(
@@ -1287,13 +1304,13 @@ async function applyDocsTrailer(
     ["branch", "-r", "--contains", "HEAD"],
     { allowFail: true },
   );
-  const trailer = `Docs-not-needed: ${reason}`;
+  const trailer = `${trailerPrefix} ${reason}`;
   if (published.trim()) {
     await git(deps, repo, [
       "commit",
       "--allow-empty",
       "-m",
-      t("rel.docsTrailerCommit"),
+      t(commitSubjectKey),
       "-m",
       trailer,
     ]);
@@ -1370,12 +1387,23 @@ export async function resolveCommitIdentity(
 
 // ── Step 5: audit packet + verdict ─────────────────────────────────────
 
+/** Helper to identify code files (excluding docs, markdown, and tests at any depth). */
+export function isCodeFile(path: string): boolean {
+  if (path.startsWith("docs/")) return false;
+  if (path.endsWith(".md")) return false;
+  if (/(?:^|\/)[Tt]ests\//.test(path)) return false;
+  if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path)) return false;
+  return true;
+}
+
 /** Docs the auditor checks (§6 `docsMap`): the union of map entries whose
  * path prefix covers a changed file; without a map — the repo's whole
- * `docs/` + `README*` + ADR. */
+ * `docs/` + `README*` + ADR. When `opts.hasAdrDir` is true and code files changed,
+ * `docs/adr/` is always included even under a narrow `docsMap`. */
 export function docsForChanges(
   changed: readonly string[],
   docsMap: Record<string, string[]>,
+  opts?: { hasAdrDir?: boolean },
 ): string[] | null {
   const keys = Object.keys(docsMap);
   if (!keys.length) return null;
@@ -1385,7 +1413,53 @@ export function docsForChanges(
       for (const d of list) docs.add(d);
     }
   }
+  const hasCodeChange = changed.some(isCodeFile);
+  if (opts?.hasAdrDir && hasCodeChange) {
+    const alreadyCoversAdr = [...docs].some(
+      (d) => d === "docs/" || d.startsWith("docs/adr"),
+    );
+    if (!alreadyCoversAdr) docs.add("docs/adr/");
+  }
   return [...docs].sort();
+}
+
+export function buildAdrAuditNote(input: {
+  changed: readonly string[];
+  hasAdrDir: boolean;
+  noDocs?: string;
+  noAdr?: string;
+  commits: readonly CommitMeta[];
+  existingAdrIndexes?: readonly string[];
+  t?: (key: string, vars?: Record<string, string | number>) => string;
+}): string | null {
+  const t = input.t ?? T_RU;
+  if (!input.hasAdrDir) return null;
+  const codeChanged = input.changed.some(isCodeFile);
+  if (!codeChanged) return null;
+  const adrTouched = input.changed.some((f) => f.startsWith("docs/adr/"));
+  if (adrTouched) {
+    if (input.existingAdrIndexes !== undefined) {
+      if (input.existingAdrIndexes.length === 0) return null;
+      const indexTouched = input.changed.some((f) =>
+        input.existingAdrIndexes!.includes(f),
+      );
+      return indexTouched ? null : t("packet.adrIndexOutdated");
+    }
+    const indexTouched = input.changed.some(
+      (f) => f === "docs/adr/README.md" || f === "docs/adr/decision-tree.md",
+    );
+    return indexTouched ? null : t("packet.adrIndexOutdated");
+  }
+  if (input.noAdr) return t("packet.adrOptOut", { reason: input.noAdr });
+  if (input.noDocs) return null;
+  if (
+    input.commits.some(
+      (c) => ADR_TRAILER_RE.test(c.body) || DOCS_TRAILER_RE.test(c.body),
+    )
+  ) {
+    return null;
+  }
+  return t("packet.adrMissing");
 }
 
 export interface AuditVerdict {
@@ -2814,6 +2888,7 @@ async function runReleaseMergedUpstream(
         targetAction: "push",
         targetBranch,
         noDocsReason: input.noDocs ?? null,
+        noAdrReason: input.noAdr ?? null,
         kbNote: input.kb ?? null,
         noKbReason: input.noKb ?? null,
         settingsProjectId: settingsProject,
@@ -3111,6 +3186,7 @@ async function runReleaseSteps(
       targetAction: project.target.action,
       targetBranch: project.target.branch,
       noDocsReason: input.noDocs ?? null,
+      noAdrReason: input.noAdr ?? null,
       kbNote: input.kb ?? null,
       noKbReason: input.noKb ?? null,
       settingsProjectId: ctx.settingsProjectId,
@@ -3252,23 +3328,34 @@ async function runReleaseSteps(
         t("rel.stopHint"),
       );
     }
-    let trailerTip: string | null = null;
-    if (input.noDocs) {
-      await applyDocsTrailer(deps, repo, input.noDocs);
-      // Only the pipeline's own trailer commit lands in pipeline_shas:
-      // an amend and an empty trailer commit both carry the SAME tree
-      // as preTrailerSha — a tip with a real diff, or more than one new
-      // commit, is foreign work.
-      trailerTip = await git(deps, repo, ["rev-parse", "HEAD"]);
-      if (trailerTip !== preTrailerSha) {
+    // §17.3 (ревью PLUG-217 Б1): the audited/published tip is the last
+    // one already verified — each trailer step is checked against it, and
+    // no fresh rev-parse may pick up a commit slipped into the gap.
+    let verifiedTip = preTrailerSha;
+    const applyTrailer = async (
+      regex: RegExp,
+      trailerPrefix: string,
+      reason: string,
+      commitSubjectKey: "rel.docsTrailerCommit" | "rel.adrTrailerCommit",
+    ) => {
+      const beforeSha = verifiedTip;
+      await applyReleaseTrailer(
+        deps,
+        repo,
+        regex,
+        trailerPrefix,
+        reason,
+        commitSubjectKey,
+      );
+      const afterSha = await git(deps, repo, ["rev-parse", "HEAD"]);
+      if (afterSha !== beforeSha) {
         const sameTree =
-          (await git(deps, repo, ["diff", preTrailerSha, trailerTip])) ===
-          "";
+          (await git(deps, repo, ["diff", beforeSha, afterSha])) === "";
         const count = Number(
           await git(deps, repo, [
             "rev-list",
             "--count",
-            `${preTrailerSha}..${trailerTip}`,
+            `${beforeSha}..${afterSha}`,
           ]),
         );
         if (!sameTree || count !== 1) {
@@ -3277,21 +3364,33 @@ async function runReleaseSteps(
             t("rel.trailerForeign", {
               taskKey,
               branch,
-              head: trailerTip.slice(0, 7),
+              head: afterSha.slice(0, 7),
             }),
             t("rel.stopHint"),
           );
         }
-        deps.store.addReleasePipelineShas(release.id, [trailerTip]);
+        deps.store.addReleasePipelineShas(release.id, [afterSha]);
+        verifiedTip = afterSha;
       }
+    };
+
+    if (input.noDocs) {
+      await applyTrailer(
+        DOCS_TRAILER_RE,
+        "Docs-not-needed:",
+        input.noDocs,
+        "rel.docsTrailerCommit",
+      );
     }
-    // §17.3 (ревью PLUG-217 Б1): the audited/published tip is the one
-    // already verified — a fresh rev-parse here would let a commit
-    // slipped into the gap go to the auditor unreviewed.
-    const headSha =
-      trailerTip !== null && trailerTip !== preTrailerSha
-        ? trailerTip
-        : preTrailerSha;
+    if (input.noAdr) {
+      await applyTrailer(
+        ADR_TRAILER_RE,
+        "Adr-not-needed:",
+        input.noAdr,
+        "rel.adrTrailerCommit",
+      );
+    }
+    const headSha = verifiedTip;
     deps.store.updateRelease(release.id, { headSha, remoteBaseSha });
 
     // Step 4 — машинный скан категорий 1–4.
@@ -3358,27 +3457,37 @@ async function runReleaseSteps(
       );
     }
 
+    const changedFiles = (
+      await git(deps, repo, ["diff", "--name-only", baseSha, headSha])
+    )
+      .split("\n")
+      .filter(Boolean);
+    const hasAdrDir = await gitTreePathExists(deps, repo, headSha, "docs/adr");
+    const existingAdrIndexes = [];
+    for (const p of ["docs/adr/README.md", "docs/adr/decision-tree.md"]) {
+      if (await gitTreePathExists(deps, repo, headSha, p)) {
+        existingAdrIndexes.push(p);
+      }
+    }
     const packetPath = await writeAuditPacket(deps, {
       release,
       taskTitle: title,
       commits,
-      changed: await git(deps, repo, [
-        "diff",
-        "--name-only",
-        baseSha,
-        headSha,
-      ]).then((t) => t.split("\n").filter(Boolean)),
+      changed: changedFiles,
       diff: await git(deps, repo, ["diff", baseSha, headSha]),
-      docs: docsForChanges(
-        (
-          await git(deps, repo, ["diff", "--name-only", baseSha, headSha])
-        )
-          .split("\n")
-          .filter(Boolean),
-        project.docsMap,
-      ),
+      docs: docsForChanges(changedFiles, project.docsMap, { hasAdrDir }),
       findings,
       noDocs: input.noDocs,
+      noAdr: input.noAdr,
+      adrNote: buildAdrAuditNote({
+        changed: changedFiles,
+        hasAdrDir,
+        noDocs: input.noDocs,
+        noAdr: input.noAdr,
+        commits,
+        existingAdrIndexes,
+        t: deps.t ?? T_RU,
+      }),
       kb: input.kb,
       noKb: input.noKb,
       // §2 шаг 0.1 (r11.4): `--force-drop-unmerged` — обход гейта
@@ -3467,6 +3576,8 @@ async function writeAuditPacket(
     docs: string[] | null;
     findings: ScanFinding[];
     noDocs?: string;
+    noAdr?: string;
+    adrNote?: string | null;
     kb?: string;
     noKb?: string;
     forceDropUnmerged?: string;
@@ -3497,6 +3608,7 @@ async function writeAuditPacket(
     }),
     t("packet.range", { base: input.baseSha, head: input.headSha }),
     input.noDocs ? t("packet.noDocs", { text: input.noDocs }) : null,
+    input.adrNote ? `- ${input.adrNote}` : null,
     input.kb ? t("packet.kb", { text: input.kb }) : null,
     input.noKb ? t("packet.noKb", { text: input.noKb }) : null,
     input.forceDropUnmerged

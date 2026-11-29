@@ -1,0 +1,764 @@
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+
+import {
+  type CoordinatorBypassEvent,
+  deriveTaskPrefix,
+  detectCoordinatorBypassCommand,
+  ensureHooksInstalledOnBoot,
+  ensureTrackerProjectLinked,
+  filterCoordinatorBypassEvents,
+  resetOnboardingCacheForTests,
+  stripHeredocs,
+} from "../src/onboarding.js";
+import { collectProjectsRegistry } from "../src/hooks.js";
+import { projectLocalPath } from "../src/delegate-base.js";
+import { buildAdrAuditNote, docsForChanges, isCodeFile } from "../src/release.js";
+import { roleInstructions, ROLE_IDS, ROLE_INSTRUCTIONS_MAX } from "../src/roles.js";
+import { createT } from "../src/i18n/index.js";
+
+describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR gate (ADR-0048)", () => {
+  beforeEach(() => {
+    resetOnboardingCacheForTests();
+  });
+
+  it("Lock 1a: deriveTaskPrefix derives clean collision-free uppercase prefixes", () => {
+    assert.equal(deriveTaskPrefix("OmniFlow", new Set()), "OMFL");
+    assert.equal(deriveTaskPrefix("open-switcher", new Set(["OPSW"])), "OPSW2");
+    assert.equal(deriveTaskPrefix("SingleWord", new Set()), "SIWO");
+    assert.equal(deriveTaskPrefix("monolith", new Set()), "MNLT");
+    assert.equal(deriveTaskPrefix("123-numeric", new Set(["PRJ"])), "PRJ2");
+  });
+
+  it("Lock 1b: ensureHooksInstalledOnBoot installs hooks when pre-push/pre-commit missing and skips when present", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orch-boot-hooks-"));
+    try {
+      let installs = 0;
+      const installed = await ensureHooksInstalledOnBoot({
+        hooksDir: dir,
+        install: async () => {
+          installs++;
+          writeFileSync(join(dir, "pre-push"), "#!/bin/sh\n");
+          writeFileSync(join(dir, "pre-commit"), "#!/bin/sh\n");
+          chmodSync(join(dir, "pre-push"), 0o755);
+          chmodSync(join(dir, "pre-commit"), 0o755);
+        },
+      });
+      assert.equal(installed, true);
+      assert.equal(installs, 1);
+
+      const second = await ensureHooksInstalledOnBoot({
+        hooksDir: dir,
+        install: async () => {
+          installs++;
+        },
+      });
+      assert.equal(second, false);
+      assert.equal(installs, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Lock 1c: ensureTrackerProjectLinked auto-creates and links missing tracker project once and caches failures", async () => {
+    const tmpSourceDir = mkdtempSync(join(tmpdir(), "orch-test-source-"));
+    try {
+      const calls: string[][] = [];
+      const res = await ensureTrackerProjectLinked("proj_omni", {
+        bbCli: {
+          async run(args) {
+            calls.push(args);
+            if (args[0] === "tasks" && args[1] === "project" && args[2] === "list") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify([
+                  { prefix: "OSW", linkedBbProjectId: "proj_other" },
+                ]),
+                stderr: "",
+              };
+            }
+            if (args[0] === "project" && args[1] === "list") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify([
+                  {
+                    id: "proj_omni",
+                    name: "OmniFlow",
+                    kind: "standard",
+                    sources: [{ type: "local_path", path: tmpSourceDir, isDefault: true }],
+                  },
+                ]),
+                stderr: "",
+              };
+            }
+            if (args[0] === "tasks" && args[1] === "project" && args[2] === "create") {
+              return { exitCode: 0, stdout: '{"ok":true}', stderr: "" };
+            }
+            return { exitCode: 1, stdout: "", stderr: "unexpected" };
+          },
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.created, true);
+      assert.equal(calls.length, 3);
+      assert.deepEqual(calls[2]?.slice(0, 3), ["tasks", "project", "create"]);
+
+      // Cached on second call
+      const cached = await ensureTrackerProjectLinked("proj_omni", {
+        bbCli: {
+          async run() {
+            throw new Error("should not run when cached");
+          },
+        },
+      });
+      assert.equal(cached.ok, true);
+      assert.equal(cached.created, false);
+
+      // Permanent failure: project-not-standard (personal project)
+      let personalCalls = 0;
+      const personalCli = {
+        async run(args: string[]) {
+          personalCalls++;
+          if (args[0] === "tasks") {
+            return { exitCode: 0, stdout: "[]", stderr: "" };
+          }
+          if (args[0] === "project") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                { id: "proj_pers", name: "Personal", kind: "personal", sources: [] },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+      };
+      const resPersonal = await ensureTrackerProjectLinked("proj_pers", { bbCli: personalCli });
+      assert.equal(resPersonal.ok, false);
+      assert.equal(resPersonal.reason, "project-not-standard");
+      assert.equal(personalCalls, 2);
+
+      // Second call must be cached without extra CLI invocations
+      const resPersonalCached = await ensureTrackerProjectLinked("proj_pers", {
+        bbCli: {
+          async run() {
+            throw new Error("should not run when failure cached");
+          },
+        },
+      });
+      assert.equal(resPersonalCached.ok, false);
+      assert.equal(resPersonalCached.reason, "project-not-standard");
+      assert.equal(personalCalls, 2);
+
+      // Permanent failure: no-local-source (non-existent path or remote only)
+      let remoteCalls = 0;
+      const remoteCli = {
+        async run(args: string[]) {
+          remoteCalls++;
+          if (args[0] === "tasks") {
+            return { exitCode: 0, stdout: "[]", stderr: "" };
+          }
+          if (args[0] === "project") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  id: "proj_rem",
+                  name: "Remote",
+                  kind: "standard",
+                  sources: [{ type: "local_path", path: "/non/existent/path/for/test", isDefault: true }],
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+      };
+      const resRemote = await ensureTrackerProjectLinked("proj_rem", {
+        bbCli: remoteCli,
+        localHostId: async () => "host_1",
+      });
+      assert.equal(resRemote.ok, false);
+      assert.equal(resRemote.reason, "no-local-source");
+      assert.equal(remoteCalls, 2);
+
+      // Second call must be cached
+      const resRemoteCached = await ensureTrackerProjectLinked("proj_rem", {
+        bbCli: {
+          async run() {
+            throw new Error("should not run when failure cached");
+          },
+        },
+      });
+      assert.equal(resRemoteCached.ok, false);
+      assert.equal(resRemoteCached.reason, "no-local-source");
+      assert.equal(remoteCalls, 2);
+    } finally {
+      rmSync(tmpSourceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Lock 1c: ensureTrackerProjectLinked honors host-scoped sources and retries after local host recovery", async () => {
+    const tmpSourceDir = mkdtempSync(join(tmpdir(), "orch-host-source-"));
+    try {
+      const makeCli = (projects: object[], counter: { creates: number }) => ({
+        async run(args: string[]) {
+          if (args[0] === "tasks" && args[1] === "project" && args[2] === "list") {
+            return { exitCode: 0, stdout: "[]", stderr: "" };
+          }
+          if (args[0] === "project" && args[1] === "list") {
+            return { exitCode: 0, stdout: JSON.stringify(projects), stderr: "" };
+          }
+          if (args[0] === "tasks" && args[1] === "project" && args[2] === "create") {
+            counter.creates += 1;
+            return { exitCode: 0, stdout: '{"ok":true}', stderr: "" };
+          }
+          return { exitCode: 1, stdout: "", stderr: "unexpected" };
+        },
+      });
+
+      const foreignCounter = { creates: 0 };
+      const foreign = await ensureTrackerProjectLinked("proj_for", {
+        localHostId: async () => "",
+        bbCli: makeCli([
+          {
+            id: "proj_for",
+            name: "Foreign",
+            kind: "standard",
+            sources: [{ type: "local_path", path: tmpSourceDir, hostId: "host_a" }],
+          },
+        ], foreignCounter),
+      });
+      assert.equal(foreign.ok, false);
+      assert.equal(foreign.reason, "no-local-source");
+      assert.equal(foreignCounter.creates, 0);
+
+      const recoveredCounter = { creates: 0 };
+      const recoveredCli = makeCli([
+        {
+          id: "proj_rec",
+          name: "Recovered",
+          kind: "standard",
+          sources: [{ type: "local_path", path: tmpSourceDir, hostId: "host_b" }],
+        },
+      ], recoveredCounter);
+      const transient = await ensureTrackerProjectLinked("proj_rec", {
+        localHostId: async () => "",
+        bbCli: recoveredCli,
+      });
+      assert.equal(transient.ok, false);
+      assert.equal(transient.reason, "no-local-source");
+      assert.equal(recoveredCounter.creates, 0);
+
+      const recovered = await ensureTrackerProjectLinked("proj_rec", {
+        localHostId: async () => "host_b",
+        bbCli: recoveredCli,
+      });
+      assert.equal(recovered.ok, true);
+      assert.equal(recovered.created, true);
+      assert.equal(recoveredCounter.creates, 1);
+
+      const legacyCounter = { creates: 0 };
+      const legacy = await ensureTrackerProjectLinked("proj_leg", {
+        localHostId: async () => "",
+        bbCli: makeCli([
+          {
+            id: "proj_leg",
+            name: "Legacy",
+            kind: "standard",
+            sources: [{ type: "local_path", path: tmpSourceDir }],
+          },
+        ], legacyCounter),
+      });
+      assert.equal(legacy.ok, true);
+      assert.equal(legacy.created, true);
+      assert.equal(legacyCounter.creates, 1);
+    } finally {
+      rmSync(tmpSourceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Lock 1d: collectProjectsRegistry protects unconfigured local git BB projects only when releaseConfig is present", async () => {
+    const root = mkdtempSync(join(tmpdir(), "orch-unconf-proj-"));
+    const gitRepo = join(root, "omniflow");
+    const nonGit = join(root, "plain-folder");
+    mkdirSync(gitRepo, { recursive: true });
+    mkdirSync(nonGit, { recursive: true });
+    execFileSync("git", ["init", "-q", gitRepo]);
+    try {
+      // Without releaseConfig: must NOT protect unconfigured projects (returns empty registry)
+      const resNoConfig = await collectProjectsRegistry(null, {
+        includeUnconfiguredGitProjects: true,
+        localHostId: async () => "host_1",
+        projectsList: [
+          {
+            id: "proj_omni",
+            name: "OmniFlow",
+            sources: [{ type: "local_path", path: gitRepo, hostId: "host_1", isDefault: true }],
+          } as any,
+          {
+            id: "proj_plain",
+            name: "Plain",
+            sources: [{ type: "local_path", path: nonGit, hostId: "host_1", isDefault: true }],
+          } as any,
+        ],
+      });
+      assert.equal(resNoConfig.ok, true);
+      assert.equal(resNoConfig.registry.length, 0);
+
+      // With releaseConfig: protects unconfigured git project
+      const resWithConfig = await collectProjectsRegistry({ defaults: { checks: [] } }, {
+        includeUnconfiguredGitProjects: true,
+        localHostId: async () => "host_1",
+        projectsList: [
+          {
+            id: "proj_omni",
+            name: "OmniFlow",
+            sources: [{ type: "local_path", path: gitRepo, hostId: "host_1", isDefault: true }],
+          } as any,
+          {
+            id: "proj_plain",
+            name: "Plain",
+            sources: [{ type: "local_path", path: nonGit, hostId: "host_1", isDefault: true }],
+          } as any,
+        ],
+      });
+      assert.equal(resWithConfig.ok, true);
+      assert.equal(resWithConfig.registry.length, 1);
+      assert.match(resWithConfig.registry[0]!, /omniflow\/\.git$/);
+
+      const resSingleSource = await collectProjectsRegistry({ defaults: { checks: [] } }, {
+        includeUnconfiguredGitProjects: true,
+        localHostId: async () => "host_1",
+        projectsList: [
+          {
+            id: "proj_leg2",
+            name: "Legacy",
+            sources: [{ type: "local_path", path: gitRepo, hostId: "host_1" }],
+          } as any,
+        ],
+      });
+      assert.equal(resSingleSource.ok, true);
+      assert.deepEqual(resSingleSource.registry, resWithConfig.registry);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Lock 1d: collectProjectsRegistry uses only current-host local_path sources", async () => {
+    const root = mkdtempSync(join(tmpdir(), "orch-multihost-proj-"));
+    const gitRepo = join(root, "multi-host");
+    const secondGitRepo = join(root, "second-local");
+    mkdirSync(gitRepo, { recursive: true });
+    mkdirSync(secondGitRepo, { recursive: true });
+    execFileSync("git", ["init", "-q", gitRepo]);
+    execFileSync("git", ["init", "-q", secondGitRepo]);
+    try {
+      const multiHostSources = [
+        { type: "local_path", path: "/definitely/not/on/this/host", hostId: "host_a" },
+        { type: "local_path", path: gitRepo, hostId: "host_b" },
+      ];
+      assert.equal(projectLocalPath(multiHostSources, "host_b", "host_b"), gitRepo);
+
+      const multiHost = await collectProjectsRegistry({ defaults: { checks: [] } }, {
+        includeUnconfiguredGitProjects: true,
+        localHostId: async () => "host_b",
+        projectsList: [
+          {
+            id: "proj_mh",
+            name: "MultiHost",
+            sources: multiHostSources,
+          } as any,
+        ],
+      });
+      assert.equal(multiHost.ok, true);
+      assert.equal(multiHost.registry.length, 1);
+      assert.match(multiHost.registry[0]!, /multi-host\/\.git$/);
+
+      const ambiguousSources = [
+        { type: "local_path", path: gitRepo, hostId: "host_b" },
+        { type: "local_path", path: secondGitRepo, hostId: "host_b" },
+      ];
+      assert.equal(projectLocalPath(ambiguousSources, "host_b", "host_b"), null);
+
+      const ambiguous = await collectProjectsRegistry({ defaults: { checks: [] } }, {
+        includeUnconfiguredGitProjects: true,
+        localHostId: async () => "host_b",
+        projectsList: [
+          {
+            id: "proj_amb",
+            name: "AmbiguousHost",
+            sources: ambiguousSources,
+          } as any,
+        ],
+      });
+      assert.equal(ambiguous.ok, true);
+      assert.equal(ambiguous.registry.length, 0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand catches positive bypass commands", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("GIT_TRACE=1 git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env git commit -n -m x"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("command gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git -C /repo push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git commit -n -m "test"'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git commit -am "test" -n'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git commit -anm "test"'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cmd1 && gh pr merge 123"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('gh api -X PUT "repos/o/r/pulls/1/merge"'),
+      { bypassed: true, rule: "gh-api-pull-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git -c "core.hooksPath=/dev/null" push'),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git -c core.hooksPath=/dev/null commit -m x"),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git -c core.hookspath=/dev/null push"),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("gh pr merge 7 --squash"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "gh api repos/acme/OmniFlow/pulls/8/merge -X PUT -f merge_method=squash",
+      ),
+      { bypassed: true, rule: "gh-api-pull-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF; gh pr merge 123\nbody\nEOF"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<'EOF' && git push --no-verify\nbody\nEOF"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF\nbody\nEOF\ngit push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand joins shell line continuations", () => {
+    const continuation = "\\" + "\n";
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git push ${continuation}  --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git commit -n ${continuation}  -m x`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`gh pr ${continuation}  merge 123`),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`gh ${continuation}  pr merge 123`),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`git push --no-${continuation}verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
+  it("Lock 2a: stripHeredocs removes heredoc bodies but preserves the rest of the opening line", () => {
+    assert.equal(
+      stripHeredocs("cat <<EOF; gh pr merge 123\nbody\nEOF"),
+      "cat <<EOF; gh pr merge 123",
+    );
+    assert.equal(
+      stripHeredocs("cat <<'EOF' && git push --no-verify\nbody\nEOF"),
+      "cat <<'EOF' && git push --no-verify",
+    );
+    assert.equal(
+      stripHeredocs("printf '%s' <<EOF\nbody\nEOF\nnext"),
+      "printf '%s' <<EOF\nnext",
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand avoids false positives on negative examples", () => {
+    // Heredoc body with bypass command must NOT trigger
+    const heredocCmd = "cat << 'EOF'\ngh pr merge 1\nEOF";
+    assert.deepEqual(detectCoordinatorBypassCommand(heredocCmd), {
+      bypassed: false,
+    });
+
+    // git push -n is dry-run, must NOT be intercepted
+    assert.deepEqual(detectCoordinatorBypassCommand("git push -n origin main"), {
+      bypassed: false,
+    });
+
+    // -uno in commit is --untracked-files=no, must NOT trigger git-no-verify
+    assert.deepEqual(detectCoordinatorBypassCommand("git commit -uno -m x"), {
+      bypassed: false,
+    });
+
+    // Subshell interpreter wrapper
+    assert.deepEqual(detectCoordinatorBypassCommand("bash -c 'gh pr merge 1'"), {
+      bypassed: false,
+    });
+
+    // Commands in arguments of search / task comment
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('grep -rn "gh pr merge" skills/'),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        'bb tasks comment PLUG-452 --body "запрещены gh pr merge"',
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git commit -m "docs: forbid --no-verify"'),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('git log | grep "gh pr merge"'),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("gh api repos/acme/OmniFlow/pulls/8 --jq .state"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("bb orchestrator release PLUG-416"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: после перезапуска плагина старое событие обхода не срабатывает повторно", () => {
+    const processStartTime = 10000;
+    const seen = new Set<string>();
+
+    const oldEvents: CoordinatorBypassEvent[] = [
+      {
+        id: "ev_historical",
+        createdAt: 9500, // before processStartTime
+        data: {
+          item: {
+            type: "commandExecution",
+            command: "gh pr merge 123",
+          },
+        },
+      },
+    ];
+    const oldHits = filterCoordinatorBypassEvents(
+      oldEvents,
+      processStartTime,
+      seen,
+    );
+    assert.equal(
+      oldHits.length,
+      0,
+      "старые события до старта процесса игнорируются",
+    );
+
+    const newEvents: CoordinatorBypassEvent[] = [
+      {
+        id: "ev_fresh",
+        createdAt: 10500, // after processStartTime
+        data: {
+          item: {
+            type: "commandExecution",
+            command: "gh pr merge 123",
+          },
+        },
+      },
+    ];
+    const newHits = filterCoordinatorBypassEvents(
+      newEvents,
+      processStartTime,
+      seen,
+    );
+    assert.equal(newHits.length, 1);
+    assert.equal(newHits[0]!.rule, "gh-pr-merge");
+
+    // Replay of same event is ignored via seen cache
+    const replayHits = filterCoordinatorBypassEvents(
+      newEvents,
+      processStartTime,
+      seen,
+    );
+    assert.equal(replayHits.length, 0);
+  });
+
+  it("Lock 2b & 3c: all RU and EN role instructions stay within ROLE_INSTRUCTIONS_MAX (2500 chars)", () => {
+    for (const lang of ["ru", "en"] as const) {
+      const t = createT(lang);
+      for (const id of ROLE_IDS) {
+        const composed = roleInstructions(id, { t });
+        assert.ok(
+          composed.length <= ROLE_INSTRUCTIONS_MAX,
+          `${lang}:${id} length ${composed.length} exceeds ${ROLE_INSTRUCTIONS_MAX}`,
+        );
+      }
+      assert.match(
+        roleInstructions("orchestrator", { t }),
+        /bb orchestrator release/,
+      );
+    }
+  });
+
+  it("Lock 3a: docsForChanges always includes docs/adr/ when hasAdrDir is true and code changed", () => {
+    const docs = docsForChanges(
+      ["Sources/PasteboardPolicy.swift"],
+      { "Sources/": ["docs/spec/"] },
+      { hasAdrDir: true },
+    );
+    assert.deepEqual(docs, ["docs/adr/", "docs/spec/"]);
+
+    // Test files changes do not count as code changes for ADR gate
+    const testOnlyDocs = docsForChanges(
+      ["tests/PasteboardPolicy.test.ts", "sub/Tests/helper.spec.js"],
+      { "tests/": ["docs/spec/"] },
+      { hasAdrDir: true },
+    );
+    assert.deepEqual(testOnlyDocs, ["docs/spec/"]);
+  });
+
+  it("Lock 3: isCodeFile correctly identifies code vs non-code/test paths", () => {
+    assert.equal(isCodeFile("src/release.ts"), true);
+    assert.equal(isCodeFile("Sources/App.swift"), true);
+    assert.equal(isCodeFile("docs/specs/orchestrator.md"), false);
+    assert.equal(isCodeFile("README.md"), false);
+    assert.equal(isCodeFile("tests/unit.test.ts"), false);
+    assert.equal(isCodeFile("plugins/foo/tests/bar.ts"), false);
+    assert.equal(isCodeFile("sub/Tests/baz.ts"), false);
+    assert.equal(isCodeFile("src/foo.test.ts"), false);
+    assert.equal(isCodeFile("src/foo.spec.js"), false);
+  });
+
+  it("Lock 3b: buildAdrAuditNote flags code changes without ADR update unless --no-adr or trailer present", () => {
+    const warnNote = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift", "docs/spec/00-architecture.md"],
+      hasAdrDir: true,
+      commits: [
+        {
+          sha: "abc",
+          authorName: "Dev",
+          authorEmail: "dev@example.com",
+          committerName: "Dev",
+          committerEmail: "dev@example.com",
+          body: "fix: isolate pasteboard",
+        },
+      ],
+    });
+    assert.ok(warnNote && warnNote.includes("ВНИМАНИЕ"));
+
+    // Changes to tests only do not produce an ADR warning
+    const testOnlyNote = buildAdrAuditNote({
+      changed: ["plugins/foo/tests/unit.test.ts", "tests/release.test.ts"],
+      hasAdrDir: true,
+      commits: [],
+    });
+    assert.equal(testOnlyNote, null);
+
+    const withOptOut = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift"],
+      hasAdrDir: true,
+      noAdr: "pure bugfix within existing ADR-0009 contract",
+      commits: [],
+    });
+    assert.equal(
+      withOptOut,
+      "ADR opt-out (--no-adr): pure bugfix within existing ADR-0009 contract",
+    );
+
+    const withTrailer = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift"],
+      hasAdrDir: true,
+      commits: [
+        {
+          sha: "abc",
+          authorName: "Dev",
+          authorEmail: "dev@example.com",
+          committerName: "Dev",
+          committerEmail: "dev@example.com",
+          body: "fix: isolate pasteboard\n\nAdr-not-needed: trivial fix",
+        },
+      ],
+    });
+    assert.equal(withTrailer, null);
+
+    const withAdrAndIndex = buildAdrAuditNote({
+      changed: [
+        "Sources/PasteboardPolicy.swift",
+        "docs/adr/0011-pasteboard.md",
+        "docs/adr/README.md",
+      ],
+      hasAdrDir: true,
+      commits: [],
+    });
+    assert.equal(withAdrAndIndex, null);
+
+    // Outdated ADR index produces localized warning
+    const outdatedIndex = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift", "docs/adr/0011-pasteboard.md"],
+      hasAdrDir: true,
+      commits: [],
+      existingAdrIndexes: ["docs/adr/README.md"],
+    });
+    assert.ok(outdatedIndex && outdatedIndex.includes("индекс docs/adr/README.md"));
+
+    // English localized notes
+    const enT = createT("en");
+    const enWarn = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift"],
+      hasAdrDir: true,
+      commits: [],
+      t: enT,
+    });
+    assert.ok(enWarn && enWarn.includes("ADR check (WARNING)"));
+
+    const enIndexOutdated = buildAdrAuditNote({
+      changed: ["Sources/PasteboardPolicy.swift", "docs/adr/0011-pasteboard.md"],
+      hasAdrDir: true,
+      commits: [],
+      existingAdrIndexes: ["docs/adr/README.md"],
+      t: enT,
+    });
+    assert.ok(enIndexOutdated && enIndexOutdated.includes("files in docs/adr/ were modified"));
+  });
+});

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cpSync, existsSync, writeFileSync, mkdirSync, mkdtempSync } from "node:fs";
+import { cpSync, existsSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
@@ -8382,5 +8382,91 @@ test("§2 п.0.2 (r34.1): merged-upstream with the commit NOT on origin/<target>
       (c) => c.join(" ") === "tasks update PLUG-1 --status done",
     ).length,
     0,
+  );
+});
+
+test("PLUG-452 (ADR-0048): --no-adr writes Adr-not-needed trailer and both trailers together enter pipeline_shas", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease(
+    {
+      taskKey: "PLUG-1",
+      caller: COORD,
+      noDocs: "docs not needed for test",
+      noAdr: "adr not needed for test",
+    },
+    deps,
+  );
+  assert.equal(res.status, "auditing");
+  const row = store.releasesByStatuses(["auditing"])[0]!;
+  assert.equal(row.no_docs_reason, "docs not needed for test");
+  assert.equal(row.no_adr_reason, "adr not needed for test");
+  const headMsg = gitR(repo, ["log", "-1", "--format=%B"]);
+  assert.match(headMsg, /Docs-not-needed:\s*docs not needed for test/);
+  assert.match(headMsg, /Adr-not-needed:\s*adr not needed for test/);
+  const pipelineShas = JSON.parse(row.pipeline_shas ?? "[]") as string[];
+  assert.ok(row.head_sha && pipelineShas.includes(row.head_sha));
+});
+
+test("PLUG-452 review: ADR directory and indexes come from the headSha tree, not the working copy", async () => {
+  const releaseText = JSON.stringify({
+    commitIdentity: "Agent <agent@x.io>",
+    defaults: { target: { action: "push", branch: "main" }, checks: [] },
+    projects: {
+      proj_main: { docsMap: { "f.txt": ["docs/specs/foo.md"] } },
+    },
+  });
+
+  const runCase = async (
+    withCommittedIndex: boolean,
+    mutateFs: (repo: string) => void,
+  ): Promise<string> => {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, "docs", "adr"), { recursive: true });
+    writeFileSync(join(repo, "docs", "adr", "0001-test.md"), "# test ADR\n");
+    if (withCommittedIndex) {
+      writeFileSync(join(repo, "docs", "adr", "README.md"), "# ADR index\n");
+    }
+    gitR(repo, ["add", "docs/adr"]);
+    gitR(repo, ["commit", "-m", "docs: add test adr"]);
+
+    const { deps } = makeDeps(repo, { releaseText });
+    const pktDir = mkdtempSync(join(tmpdir(), "pkt-adr-tree-"));
+    deps.packetDir = () => pktDir;
+    const realRun = deps.cmd.run.bind(deps.cmd);
+    let mutated = false;
+    deps.cmd.run = async (file, args, opts) => {
+      if (
+        !mutated &&
+        file === "git" &&
+        args.includes("diff") &&
+        args.includes("--name-only") &&
+        args[args.length - 1] !== "HEAD"
+      ) {
+        mutateFs(repo);
+        mutated = true;
+      }
+      return realRun(file, args, opts);
+    };
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.equal(res.status, "auditing");
+    assert.equal(mutated, true);
+    return readFileSync(join(pktDir, `release-${res.releaseId}-audit.md`), "utf8");
+  };
+
+  const untrackedIndexPacket = await runCase(false, (repo) => {
+    writeFileSync(join(repo, "docs", "adr", "README.md"), "# stray local index\n");
+  });
+  assert.ok(
+    !untrackedIndexPacket.includes("индекс docs/adr/README.md или docs/adr/decision-tree.md не затронут"),
+    "an untracked leftover index must not count as an existing ADR index",
+  );
+
+  const missingFsPacket = await runCase(true, (repo) => {
+    renameSync(join(repo, "docs"), join(repo, "docs-hidden"));
+  });
+  assert.ok(
+    missingFsPacket.includes("- docs/adr/"),
+    "docs/adr/ must be included when it exists in the headSha tree even if the working copy lacks it",
   );
 });

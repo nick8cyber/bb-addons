@@ -31,7 +31,7 @@ import {
 import { gitCommonDirFromFsAsync } from "./live-checkout.js";
 import { OrchestratorError } from "./errors.js";
 import type { DelegationStore } from "./store.js";
-import type { BbProjectListItem } from "./delegate-base.js";
+import { projectLocalPath, type BbProjectListItem } from "./delegate-base.js";
 
 const PLUGIN_HOOKS_SRC = fileURLToPath(new URL("../hooks", import.meta.url));
 
@@ -55,6 +55,8 @@ export const SPECIALIZED_HOOK_NAMES = [
 
 /** Не хуки, а модули рядом с ними: общий код хуков и сканер утечек. */
 export const HOOK_SUPPORT_FILES = ["hook-lib.mjs", "leak-scan.ts"] as const;
+
+export const EXCLUDED_PROJECTS_REGISTRY_FILE = "excluded-projects.json";
 
 export const PASSTHROUGH_HOOK_NAMES = HOOK_NAMES.filter(
   (n) => !(SPECIALIZED_HOOK_NAMES as readonly string[]).includes(n),
@@ -170,6 +172,8 @@ export interface InstallHooksOptions {
   localHostId?: () => Promise<string | null>;
   asyncGit?: (repo: string, args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
   projectsList?: BbProjectListItem[];
+  /** Auto-protect local BB git projects not yet added to `release.projects`. */
+  includeUnconfiguredGitProjects?: boolean;
 }
 
 export interface InstallHooksResult {
@@ -224,12 +228,7 @@ function writeContentAtomic(file: string, content: string, mode = 0o644): void {
 }
 
 export function mainPathOf(p: BbProjectListItem, localHost: string): string | null {
-  for (const s of p.sources ?? []) {
-    if (s.type !== "local_path" || !s.path || s.isDefault !== true) continue;
-    if (s.hostId && s.hostId !== localHost) continue;
-    return s.path;
-  }
-  return null;
+  return projectLocalPath(p.sources, localHost, localHost);
 }
 
 export interface CollectProjectsDeps {
@@ -238,11 +237,14 @@ export interface CollectProjectsDeps {
   runCmd?: RunCmd;
   asyncGit?: (repo: string, args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
   projectsList?: BbProjectListItem[];
+  /** Auto-protect local BB git projects not yet added to `release.projects`. */
+  includeUnconfiguredGitProjects?: boolean;
 }
 
 export interface CollectProjectsResult {
   ok: boolean;
   registry: string[];
+  excludedRegistry: string[];
   failures: Array<{ project: string; reason: string }>;
 }
 
@@ -254,8 +256,12 @@ export async function collectProjectsRegistry(
   releaseConfig: any,
   deps: CollectProjectsDeps = {},
 ): Promise<CollectProjectsResult> {
-  if (!releaseConfig || !releaseConfig.projects || Object.keys(releaseConfig.projects).length === 0) {
-    return { ok: true, registry: [], failures: [] };
+  const hasReleaseConfig = Boolean(releaseConfig);
+  const hasExplicit = Boolean(
+    releaseConfig && releaseConfig.projects && Object.keys(releaseConfig.projects).length > 0,
+  );
+  if (!hasExplicit && (!deps.includeUnconfiguredGitProjects || !hasReleaseConfig)) {
+    return { ok: true, registry: [], excludedRegistry: [], failures: [] };
   }
 
   const failures: Array<{ project: string; reason: string }> = [];
@@ -271,6 +277,7 @@ export async function collectProjectsRegistry(
         return {
           ok: false,
           registry: [],
+          excludedRegistry: [],
           failures: [{ project: "*", reason: `bb project list завершился с кодом ${res.exitCode}: ${res.stderr}` }],
         };
       }
@@ -279,6 +286,7 @@ export async function collectProjectsRegistry(
         return {
           ok: false,
           registry: [],
+          excludedRegistry: [],
           failures: [{ project: "*", reason: "bb project list вернул не массив" }],
         };
       }
@@ -287,6 +295,7 @@ export async function collectProjectsRegistry(
       return {
         ok: false,
         registry: [],
+        excludedRegistry: [],
         failures: [{ project: "*", reason: `сбой bb project list: ${(e as Error).message ?? String(e)}` }],
       };
     }
@@ -299,6 +308,7 @@ export async function collectProjectsRegistry(
         return {
           ok: false,
           registry: [],
+          excludedRegistry: [],
           failures: [{ project: "*", reason: "bb project list вернул не массив" }],
         };
       }
@@ -307,18 +317,43 @@ export async function collectProjectsRegistry(
       return {
         ok: false,
         registry: [],
+        excludedRegistry: [],
         failures: [{ project: "*", reason: `сбой bb project list: ${(e as Error).message ?? String(e)}` }],
       };
     }
   }
 
   const registry: string[] = [];
-  for (const [pid, pcfg] of Object.entries(releaseConfig.projects)) {
-    if (pcfg && (pcfg as any).excluded === true) {
-      continue;
-    }
+  const excludedRegistry: string[] = [];
+  const configuredProjects: Record<string, any> = releaseConfig?.projects ?? {};
+  for (const [pid, pcfg] of Object.entries(configuredProjects)) {
     const item = bbProjects.find((p) => p.id === pid || (p as any).name === pid);
     const mainPath = item ? mainPathOf(item, localHost) : null;
+    if (pcfg && (pcfg as any).excluded === true) {
+      if (mainPath && existsSync(mainPath)) {
+        try {
+          excludedRegistry.push(realpathSync(mainPath));
+        } catch {}
+        try {
+          let commonRaw = "";
+          if (deps.asyncGit) {
+            const r = await deps.asyncGit(mainPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+            if (r.exitCode === 0) commonRaw = r.stdout.trim();
+          } else {
+            const exec = deps.runCmd ?? defaultExec;
+            commonRaw = await tryExec(exec, "git", [
+              "-C",
+              mainPath,
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-common-dir",
+            ]);
+          }
+          if (commonRaw) excludedRegistry.push(realpathSync(commonRaw));
+        } catch {}
+      }
+      continue;
+    }
     if (!mainPath || !existsSync(mainPath)) {
       continue;
     }
@@ -353,11 +388,56 @@ export async function collectProjectsRegistry(
     }
   }
 
-  if (failures.length > 0) {
-    return { ok: false, registry: [], failures };
+  if (deps.includeUnconfiguredGitProjects && hasReleaseConfig) {
+    for (const item of bbProjects) {
+      if ((item as any).kind === "personal") continue;
+      if (
+        (item.id && item.id in configuredProjects) ||
+        ((item as any).name && (item as any).name in configuredProjects)
+      ) {
+        continue;
+      }
+      const mainPath = mainPathOf(item, localHost);
+      if (!mainPath || !existsSync(mainPath)) continue;
+      try {
+        let commonRaw = "";
+        if (deps.asyncGit) {
+          const r = await deps.asyncGit(mainPath, [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+          ]);
+          if (r.exitCode !== 0) continue;
+          commonRaw = r.stdout.trim();
+        } else {
+          const exec = deps.runCmd ?? defaultExec;
+          commonRaw = await tryExec(exec, "git", [
+            "-C",
+            mainPath,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+          ]);
+        }
+        if (commonRaw) {
+          registry.push(realpathSync(commonRaw));
+        }
+      } catch {
+        // Unconfigured non-git folders are skipped silently.
+      }
+    }
   }
 
-  return { ok: true, registry: [...new Set(registry)].sort(), failures: [] };
+  if (failures.length > 0) {
+    return { ok: false, registry: [], excludedRegistry: [], failures };
+  }
+
+  return {
+    ok: true,
+    registry: [...new Set(registry)].sort(),
+    excludedRegistry: [...new Set(excludedRegistry)].sort(),
+    failures: [],
+  };
 }
 
 /** Значения core.hooksPath копии по областям (`--show-scope`). */
@@ -675,13 +755,18 @@ export async function installHooks(
 
   // 1. Сбор и запись projects.json (п.2; сбой — projects-registry-failed, ничего не записано).
   let projRegistry: string[] | undefined;
-  if (opts.releaseConfig !== undefined || opts.projectsList !== undefined) {
+  if (
+    opts.releaseConfig !== undefined ||
+    opts.projectsList !== undefined ||
+    opts.includeUnconfiguredGitProjects
+  ) {
     const projRes = await collectProjectsRegistry(opts.releaseConfig, {
       bbCli: opts.bbCli,
       localHostId: opts.localHostId,
       runCmd: exec,
       asyncGit: opts.asyncGit,
       projectsList: opts.projectsList,
+      includeUnconfiguredGitProjects: opts.includeUnconfiguredGitProjects,
     });
     if (!projRes.ok) {
       throw new OrchestratorError(
@@ -691,16 +776,24 @@ export async function installHooks(
     }
     mkdirSync(hooksDir, { recursive: true, mode: 0o755 });
     writeJsonAtomic(join(hooksDir, "projects.json"), projRes.registry);
+    writeJsonAtomic(
+      join(hooksDir, EXCLUDED_PROJECTS_REGISTRY_FILE),
+      projRes.excludedRegistry,
+    );
     projRegistry = projRes.registry;
   } else if (!existsSync(join(hooksDir, "projects.json"))) {
     mkdirSync(hooksDir, { recursive: true, mode: 0o755 });
     writeJsonAtomic(join(hooksDir, "projects.json"), []);
+    writeJsonAtomic(join(hooksDir, EXCLUDED_PROJECTS_REGISTRY_FILE), []);
     projRegistry = [];
   } else {
     try {
       const p = JSON.parse(readFileSync(join(hooksDir, "projects.json"), "utf8"));
       if (Array.isArray(p)) projRegistry = p;
     } catch {}
+  }
+  if (!existsSync(join(hooksDir, EXCLUDED_PROJECTS_REGISTRY_FILE))) {
+    writeJsonAtomic(join(hooksDir, EXCLUDED_PROJECTS_REGISTRY_FILE), []);
   }
 
   // 2. Проверка новых --exclude по свежему реестру и live-copies.json

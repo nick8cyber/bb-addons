@@ -87,7 +87,7 @@ export type DelegateBaseResult =
  * polices. */
 const TARGET_BRANCH_NAMES = new Set(["main", "master", "dev"]);
 
-interface BbProjectListSource {
+export interface BbProjectListSource {
   type?: string;
   path?: string | null;
   isDefault?: boolean;
@@ -126,19 +126,16 @@ async function git(
   });
 }
 
-/** The project's `local_path` source ON the target host — a source
- * without `hostId` is a pre-hostfield record and counts as local
- * (same rule as `settingsProjectId`); exported for the server's
- * leaks-snapshot sweep, which resolves the same path. */
-export function projectRepoPath(
-  projects: BbProjectListItem[],
-  projectId: string,
+/** The `local_path` source of one project ON the target host — a source
+ * without `hostId` is a pre-hostfield record and counts as local. A
+ * single local source names the project's repo even without `isDefault`;
+ * several sources stay ambiguous unless one is the default. */
+export function projectLocalPath(
+  sources: readonly BbProjectListSource[] | undefined,
   hostId: string,
   localHost: string,
 ): string | null {
-  const p = projects.find((x) => x.id === projectId);
-  if (!p) return null;
-  const local = (p.sources ?? []).filter(
+  const local = (sources ?? []).filter(
     (s) => s.type === "local_path" && s.path,
   );
   // A source without `hostId` is a pre-hostfield record and counts as
@@ -149,11 +146,21 @@ export function projectRepoPath(
   );
   const def = onHost.find((s) => s.isDefault === true);
   if (def) return def.path!;
-  // A single local_path source still names the project's repo even
-  // without `isDefault` (pre-default records) — several sources stay
-  // ambiguous and skip.
-  if (local.length === 1 && onHost.length === 1) return local[0]!.path!;
+  if (onHost.length === 1) return onHost[0]!.path!;
   return null;
+}
+
+/** The project's `local_path` source ON the target host — exported for
+ * the server's leaks-snapshot sweep, which resolves the same path. */
+export function projectRepoPath(
+  projects: BbProjectListItem[],
+  projectId: string,
+  hostId: string,
+  localHost: string,
+): string | null {
+  const p = projects.find((x) => x.id === projectId);
+  if (!p) return null;
+  return projectLocalPath(p.sources, hostId, localHost);
 }
 
 /** The "из этой задачи" allowance of `from-unpublished` (§22.2):

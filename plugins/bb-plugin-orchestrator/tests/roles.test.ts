@@ -19,6 +19,7 @@ import {
   reviewLevelName,
   roleForLevel,
   roleInstructions,
+  ROLE_IDS,
   ROLE_INSTRUCTIONS_MAX,
   roleTextsError,
   ROLES,
@@ -626,6 +627,23 @@ test("§3 budget: longest role + a 1500-char rule stays under 4096", () => {
       ROLES.orchestrator.instructions.slice(0, 30),
     ),
   );
+});
+
+test("§35.5: all role instructions stay within 2500 chars in RU and EN catalogs", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const id of ROLE_IDS) {
+      const text = roleInstructions(id, { t });
+      assert.ok(
+        text.length <= ROLE_INSTRUCTIONS_MAX,
+        `${lang}:${id} length ${text.length} exceeds ${ROLE_INSTRUCTIONS_MAX}`,
+      );
+    }
+    assert.match(
+      roleInstructions("orchestrator", { t }),
+      /bb orchestrator release/,
+    );
+  }
 });
 
 test("§17.1: orchestrator and executor instructions forbid host changes", () => {
