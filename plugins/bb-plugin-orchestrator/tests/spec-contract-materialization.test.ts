@@ -473,14 +473,20 @@ test("§31.9 Тест 4: диапазон с коммитом кода -> фик
     reviewVerdict: { verdict: "OK", blockers: 0 },
   });
 
-  const ok = await materializeSpecReviewContractOnVerdict({
+  const warnings: string[] = [];
+  const materializeOpts = {
     store,
     delegation: store.get(d.id)!,
-    cmd,
-    approvalMode: "auto",
+    approvalMode: "auto" as const,
     policy: parsePolicy(POLICY_TEXT).policy,
-  });
+    log: { warn: (message: string) => warnings.push(message) },
+  };
+  assert.equal(await materializeSpecReviewContractOnVerdict(materializeOpts), false);
+  assert.match(warnings[0] ?? "", /MAT-4: git runner unavailable/);
+
+  const ok = await materializeSpecReviewContractOnVerdict({ ...materializeOpts, cmd });
   assert.equal(ok, false, "диапазон с кодом должен вернуть false");
+  assert.match(warnings[1] ?? "", /MAT-4: spec review range .+ failed validation/);
   assert.equal(store.getSpecContract("MAT-4"), null);
   assert.equal(store.get(d.id)!.spec_contract_at, null);
 });
@@ -500,7 +506,16 @@ test("§31.9 Тест 5: оживление и повторное заверше
   const repoId = (await resolveRepoIdentity(cmd, dir))!;
 
   const store = setupStore();
-  const d = store.insert({
+  store.insertTask({
+    taskKey: "MAT-5",
+    projectId: "proj_mat",
+    coordinatorThreadId: "thr_coord",
+    route: "fix",
+    level: "complex",
+    confirmationMode: "auto",
+    payload: "{}",
+  });
+  const insertReview = (round: number) => store.insert({
     taskKey: "MAT-5",
     projectId: "proj_mat",
     coordinatorThreadId: "thr_coord",
@@ -508,7 +523,7 @@ test("§31.9 Тест 5: оживление и повторное заверше
     route: "review-route",
     preset: "auditor",
     provider: "acp-devin",
-    round: 1,
+    round,
     continueFrom: specSha,
     explicitRoute: false,
     noCode: true,
@@ -522,6 +537,7 @@ test("§31.9 Тест 5: оживление и повторное заверше
       specPaths: ["docs/specs/MAT-5.md"],
     }),
   });
+  const d = insertReview(1);
   store.setStatus(d.id, "running");
 
   // 1-е завершение
@@ -542,6 +558,7 @@ test("§31.9 Тест 5: оживление и повторное заверше
   });
   const contract1 = store.getSpecContract("MAT-5")!;
   assert.ok(contract1.approval_id);
+  assert.equal(contract1.kind, "behavior_change");
   const specContractAt1 = store.get(d.id)!.spec_contract_at;
   assert.ok(specContractAt1);
 
@@ -571,6 +588,23 @@ test("§31.9 Тест 5: оживление и повторное заверше
   const contract2 = store.getSpecContract("MAT-5")!;
   assert.equal(contract2.updated_at, contract1.updated_at);
   assert.equal(store.get(d.id)!.spec_contract_at, specContractAt1);
+
+  // Другое ревью той же одобренной редакции тоже не записывает договор.
+  const repeated = insertReview(2);
+  store.setStatus(repeated.id, "running");
+  assert.ok(store.setStatusIf(repeated.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  }));
+  const wroteRepeated = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(repeated.id)!,
+    cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+  });
+  assert.equal(wroteRepeated, false);
+  assert.equal(store.get(repeated.id)!.spec_contract_at, null);
+  assert.deepEqual(store.getSpecContract("MAT-5"), contract1);
 
   // Проверка отзыва: если одобрение отозвано после завершения ревью, оно не восстанавливается
   store.revokeSpecContractApproval("MAT-5", Date.now() + 1000);
@@ -1078,6 +1112,7 @@ test("§32.5.8 10 / §32.5.9 п. 3: база из ветки задачи, бе�
   run(["add", "."]);
   run(["commit", "-qm", "dev commit"]);
   const devSha = run(["rev-parse", "HEAD"]).trim();
+  run(["update-ref", "refs/remotes/origin/dev", devSha]);
   run(["checkout", "-q", "main"]);
 
   store.insertTask({
@@ -1105,7 +1140,8 @@ test("§32.5.8 10 / §32.5.9 п. 3: база из ветки задачи, бе�
   const tStart = store.getTask("MAT-9-START")!;
   const pStart = JSON.parse(tStart.payload ?? "{}");
   assert.equal(pStart.shadow_eval?.spec_gate?.base?.source, "merge-base-branch");
-  assert.equal(pStart.shadow_eval?.spec_gate?.base?.ref, "dev");
+  assert.equal(pStart.shadow_eval?.spec_gate?.base?.ref, "origin/dev");
+  assert.equal(pStart.shadow_eval?.spec_gate?.base?.sha, devSha);
 
   // 3) Ветки нет на узле code -> spec_gate.outcome = "not_run", detail = "task-branch-unresolved", would_reject не пишется
   store.insertTask({
@@ -1180,12 +1216,13 @@ test("§32.5.8 10 / §32.5.9 п. 3: база из ветки задачи, бе�
 });
 
 // ── Тест 10: пустая ветка и неопределённая база проекта (§32.5.9 п. 3, §32.5.8 п. 10) ──
-test("§32.5.8 10 / §32.5.9 п. 3: пустой t.branch и база проекта не задана -> not_run task-branch-unresolved, без подстановки main", async () => {
+test("§32.5.8 10 / §32.5.9 п. 3: пустая ветка или недоступная удалённая база проекта -> not_run task-branch-unresolved", async () => {
   const { dir, run, cmd } = createGitRepo();
   mkdirSync(join(dir, "docs/specs"), { recursive: true });
   writeFileSync(join(dir, "docs/specs/MAT-10.md"), "# Spec on main\n");
   run(["add", "."]);
   run(["commit", "-qm", "main base with spec"]);
+  run(["branch", "local-only-base"]);
 
   const pol = parsePolicy(POLICY_TEXT);
 
@@ -1269,12 +1306,11 @@ test("§32.5.8 10 / §32.5.9 п. 3: пустой t.branch и база проек
     assert.deepEqual(touchesMain(gitCalls), [], "ни одного разрешения main/origin/main");
   }
 
-  // 2) Ветка задана, но не создана, узел start; базовая ветка проекта задачи не определена
-  //    (контекст проекта не вычислился / базовая ветка пустая) -> not_run, без отката на
-  //    deps.mergeBaseBranch, базу проекта из resolveProject и main.
+  // 2) Ветка задачи ещё не создана, а origin/<mergeBaseBranch> недоступна.
   for (const [label, ctx] of [
     ["no-context", null],
     ["empty-base", { repoRoot: dir, mergeBaseBranch: "" }],
+    ["local-only-base", { repoRoot: dir, mergeBaseBranch: "local-only-base" }],
   ] as const) {
     const store = setupStore();
     const key = `MAT-10-START-${label.toUpperCase()}`;
@@ -1311,5 +1347,9 @@ test("§32.5.8 10 / §32.5.9 п. 3: пустой t.branch и база проек
 
     assertUnresolved(store, key);
     assert.deepEqual(touchesMain(gitCalls), [], `${label}: ни одного разрешения main/origin/main`);
+    if (label === "local-only-base") {
+      assert.ok(gitCalls.some((args) => args.includes("refs/remotes/origin/local-only-base")));
+      assert.ok(gitCalls.every((args) => !args.includes("refs/heads/local-only-base")));
+    }
   }
 });

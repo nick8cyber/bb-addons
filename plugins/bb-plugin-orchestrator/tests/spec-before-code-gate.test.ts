@@ -257,7 +257,8 @@ test("§31.9 Favorite Models: run-queue in shadow mode rejects with spec-gate-vi
   });
 
   const repoDir = makeTempDir("orch-spec-rq-");
-  const { cmd } = initGitRepo(repoDir);
+  const { cmd, run } = initGitRepo(repoDir);
+  run(["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
   const dispatchedNodes: string[] = [];
   const runQueueDeps = {
@@ -816,7 +817,8 @@ test("§31.9 Blocker 2: simple route with arbitrary text or single SHA without c
   });
 
   const repoDir = makeTempDir("orch-simple-arb-");
-  const { cmd } = initGitRepo(repoDir);
+  const { cmd, run } = initGitRepo(repoDir);
+  run(["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
   await assert.rejects(
     async () => {

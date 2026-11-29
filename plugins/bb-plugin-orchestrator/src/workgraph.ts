@@ -4424,15 +4424,6 @@ async function evaluateShadowSpecGate(opts: {
           chosenRef = `origin/${mergeBase}`;
           chosenSource = "merge-base-branch";
           chosenBaseBranchName = mergeBase;
-        } else {
-          const mbLocalCheck = await deps.cmd
-            .run("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${mergeBase}`], { cwd: effectiveRepo })
-            .catch(() => ({ exitCode: 1, stdout: "" }));
-          if (mbLocalCheck.exitCode === 0 && mbLocalCheck.stdout.trim().length === 40) {
-            chosenRef = mergeBase;
-            chosenSource = "merge-base-branch";
-            chosenBaseBranchName = mergeBase;
-          }
         }
       }
     }

@@ -2088,8 +2088,9 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   project?: any;
   resolveProject?: (projectId: string) => any;
   workGraphMode?: string | ((projectId?: string | null) => string);
+  log?: { warn?(message: string): void };
 }): Promise<boolean> {
-  const { store, delegation } = opts;
+  const { store, delegation, log = {} } = opts;
   if (!delegation.attach) return false;
   let att: any = null;
   try {
@@ -2162,7 +2163,10 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   }
 
   // Step 2: asynchronous git checks outside transaction (§31.9 item 1.2, item 2, item 4)
-  if (!opts.cmd || !att.repo) return false;
+  if (!opts.cmd) {
+    log.warn?.(`orchestrator: materialize spec contract ${normKey}: git runner unavailable`);
+    return false;
+  }
 
   const rangeCheck = await verifySpecReviewRange(
     opts.cmd,
@@ -2171,7 +2175,12 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     att.headSha,
   ).catch(() => ({ ok: false, specPaths: [] as string[] }));
 
-  if (!rangeCheck.ok) return false;
+  if (!rangeCheck.ok) {
+    log.warn?.(
+      `orchestrator: materialize spec contract ${normKey}: spec review range ${att.baseSha}..${att.headSha} failed validation`,
+    );
+    return false;
+  }
 
   if (rangeCheck.specPaths.length > 0 && (!Array.isArray(att.specPaths) || att.specPaths.length === 0)) {
     att.specPaths = rangeCheck.specPaths;
@@ -2182,7 +2191,10 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     : Array.isArray(att.paths)
       ? att.paths
       : [];
-  if (rawPaths.length === 0) return false;
+  if (rawPaths.length === 0) {
+    log.warn?.(`orchestrator: materialize spec contract ${normKey}: spec review has no document paths`);
+    return false;
+  }
 
   // Check if replacing an older contract: git merge-base --is-ancestor
   const existing = resolveTaskSpecContract(normKey, store);
@@ -2193,6 +2205,9 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
       { cwd: att.repo },
     ).catch(() => ({ exitCode: 1 }));
     if (anc.exitCode !== 0) {
+      log.warn?.(
+        `orchestrator: materialize spec contract ${normKey}: git merge-base --is-ancestor could not verify ${existing.specSha} as an ancestor of ${att.headSha}`,
+      );
       return false;
     }
   }
@@ -2225,14 +2240,13 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     }
 
     if (storedRev?.approval_id && storedRev.spec_sha === att.headSha) {
-      // Already approved on same revision — nothing to change, but mark record as done
-      return true;
+      return false;
     }
 
     const approvalId = `appr:${projId}:${normKey}:${att.headSha}:${now}`;
     const contract: SpecContract = {
       ...(existing ?? {}),
-      kind: existing?.kind ?? ((taskRow as any)?.route === "fix" ? "bugfix" : "behavior_change"),
+      kind: storedRev?.kind ?? "behavior_change",
       projectId: projId,
       specPath,
       specSha: att.headSha,

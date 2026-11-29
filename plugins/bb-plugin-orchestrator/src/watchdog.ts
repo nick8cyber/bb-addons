@@ -2868,6 +2868,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           project: deps.project,
           resolveProject: deps.resolveProject,
           workGraphMode: deps.workGraphMode,
+          log,
         }).catch((e) =>
           log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
         );

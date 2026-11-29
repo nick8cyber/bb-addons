@@ -2896,7 +2896,7 @@ export async function createPlugin(
     },
     workGraphMode: getWorkGraphMode,
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
-    // §31.9 (r34.13, PLUG-447): the contract fixation on an approved spec
+    // §31.9 (r34.24, PLUG-447): the contract fixation on an approved spec
     // review needs git for the range checks, the real approval mode and
     // the live policy (`specBeforeCode`).
     cmd,
