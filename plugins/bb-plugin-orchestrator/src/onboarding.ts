@@ -251,7 +251,7 @@ export async function ensureTrackerProjectLinked(
   return work;
 }
 
-type HeredocSpec = { delimiter: string; stripTabs: boolean };
+type HeredocSpec = { delimiter: string; stripTabs: boolean; quoted: boolean };
 
 function scanHeredocOpeners(line: string): HeredocSpec[] {
   const found: HeredocSpec[] = [];
@@ -295,6 +295,7 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
     while (line[j] === " " || line[j] === "\t") j++;
 
     let delimiter = "";
+    let delimiterQuoted = false;
     let delimiterQuote: "'" | '"' | null = null;
     while (j < line.length) {
       const ch = line[j]!;
@@ -311,11 +312,13 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
         break;
       }
       if (ch === "'" || ch === '"') {
+        delimiterQuoted = true;
         delimiterQuote = ch;
         j++;
         continue;
       }
       if (ch === "\\" && j + 1 < line.length) {
+        delimiterQuoted = true;
         delimiter += line[j + 1]!;
         j += 2;
         continue;
@@ -324,7 +327,7 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
       j++;
     }
     if (delimiter) {
-      found.push({ delimiter, stripTabs });
+      found.push({ delimiter, stripTabs, quoted: delimiterQuoted });
       i = j;
       continue;
     }
@@ -333,21 +336,117 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
   return found;
 }
 
+function endsWithUnquotedHeredocContinuation(line: string): boolean {
+  let slashes = 0;
+  for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i--) {
+    slashes++;
+  }
+  return slashes % 2 === 1;
+}
+
+type LogicalShellLine = { text: string; endIdx: number };
+
+function readLogicalShellLine(lines: string[], startIdx: number): LogicalShellLine {
+  let text = "";
+  let quote: "'" | '"' | null = null;
+
+  for (let lineIdx = startIdx; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
+    let i = 0;
+    let trailingEscape = false;
+    while (i < line.length) {
+      const ch = line[i]!;
+      if (quote === "'") {
+        text += ch;
+        if (ch === "'") quote = null;
+        i++;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === "\\") {
+          if (i + 1 < line.length) {
+            text += ch + line[i + 1]!;
+            i += 2;
+          } else {
+            trailingEscape = true;
+            i++;
+          }
+          continue;
+        }
+        text += ch;
+        if (ch === '"') quote = null;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        text += ch;
+        i++;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 < line.length) {
+          text += ch + line[i + 1]!;
+          i += 2;
+        } else {
+          trailingEscape = true;
+          i++;
+        }
+        continue;
+      }
+      text += ch;
+      i++;
+    }
+
+    if (lineIdx + 1 >= lines.length) {
+      if (trailingEscape) text += "\\";
+      return { text, endIdx: lineIdx };
+    }
+    if (trailingEscape) {
+      continue;
+    }
+    if (quote) {
+      text += "\n";
+      continue;
+    }
+    return { text, endIdx: lineIdx };
+  }
+
+  return { text, endIdx: lines.length - 1 };
+}
+
 /** Strip heredoc body contents from multi-line shell text. */
 export function stripHeredocs(input: string): string {
   const lines = input.split("\n");
   const result: string[] = [];
   const pending: HeredocSpec[] = [];
 
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
     if (pending.length > 0) {
       const current = pending[0]!;
-      const delimiterLine = current.stripTabs ? line.replace(/^\t+/, "") : line;
+      let bodyLine = line;
+      let bodyEndIdx = lineIdx;
+      while (
+        !current.quoted &&
+        endsWithUnquotedHeredocContinuation(bodyLine) &&
+        bodyEndIdx + 1 < lines.length
+      ) {
+        bodyEndIdx++;
+        bodyLine = bodyLine.slice(0, -1) + lines[bodyEndIdx]!;
+      }
+      const delimiterLine = current.stripTabs ? bodyLine.replace(/^\t+/, "") : bodyLine;
       if (delimiterLine === current.delimiter) pending.shift();
+      lineIdx = bodyEndIdx;
       continue;
     }
-    result.push(line);
-    pending.push(...scanHeredocOpeners(line));
+
+    const logicalLine = readLogicalShellLine(lines, lineIdx);
+    for (let pushIdx = lineIdx; pushIdx <= logicalLine.endIdx; pushIdx++) {
+      result.push(lines[pushIdx]!);
+    }
+    pending.push(...scanHeredocOpeners(logicalLine.text));
+    lineIdx = logicalLine.endIdx;
   }
   return result.join("\n");
 }
@@ -429,24 +528,6 @@ export function tokenizeShell(s: string): string[] {
       i++;
       continue;
     }
-    if (c === "'" || c === '"') {
-      const quote = c;
-      const start = i;
-      i++;
-      while (i < n) {
-        if (s[i] === "\\" && quote === '"') {
-          i += 2;
-          continue;
-        }
-        if (s[i] === quote) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      tokens.push(s.slice(start, i));
-      continue;
-    }
     const start = i;
     while (i < n && !/\s/.test(s[i]!) && s[i] !== ";" && s[i] !== "|" && s[i] !== "&" && s[i] !== "(" && s[i] !== ")") {
       if (s.slice(i, i + 2) === "&&" || s.slice(i, i + 2) === "||" || s.slice(i, i + 2) === "$(") {
@@ -476,13 +557,52 @@ export function tokenizeShell(s: string): string[] {
 }
 
 function unquote(tok: string): string {
-  if (
-    (tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2) ||
-    (tok.startsWith("'") && tok.endsWith("'") && tok.length >= 2)
-  ) {
-    return tok.slice(1, -1);
+  let out = "";
+  let i = 0;
+  while (i < tok.length) {
+    const ch = tok[i]!;
+    if (ch === "\\") {
+      if (i + 1 < tok.length) {
+        out += tok[i + 1]!;
+        i += 2;
+      } else {
+        out += ch;
+        i++;
+      }
+      continue;
+    }
+    if (ch !== "'" && ch !== '"') {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    const quote = ch;
+    i++;
+    let closed = false;
+    while (i < tok.length) {
+      const inner = tok[i]!;
+      if (inner === quote) {
+        closed = true;
+        i++;
+        break;
+      }
+      if (quote === '"' && inner === "\\" && i + 1 < tok.length) {
+        const next = tok[i + 1]!;
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          out += next;
+        } else {
+          out += inner + next;
+        }
+        i += 2;
+        continue;
+      }
+      out += inner;
+      i++;
+    }
+    if (!closed) return tok;
   }
-  return tok;
+  return out;
 }
 
 /**

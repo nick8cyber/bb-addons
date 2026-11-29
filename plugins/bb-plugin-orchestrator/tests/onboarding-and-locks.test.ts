@@ -502,6 +502,68 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
   });
 
+  it("Lock 2a: detectCoordinatorBypassCommand keeps heredoc continuation commands outside the body", () => {
+    const continuation = "\\" + "\n";
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        `cat <<EOF ${continuation}  ; git push --no-verify\nbody\nEOF`,
+      ),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        `cat <<EOF ${continuation}  ; gh pr merge 123\nbody\nEOF`,
+      ),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand keeps commands after multiline quotes outside the heredoc body", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        `cat <<EOF; echo "x\n"; git push --no-verify\nbody\nEOF`,
+      ),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        `cat <<EOF; echo 'x\n'; gh pr merge 123\nbody\nEOF`,
+      ),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand concatenates quoted shell words", () => {
+    const continuation = "\\" + "\n";
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`g""it push --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`g"${continuation}"it push --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`"g"it push --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(`""git push --no-verify`),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand honors heredoc body continuations", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF\nfoo\\\nEOF\ngit push --no-verify"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<'EOF'\nfoo\\\nEOF\ngit push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
   it("Lock 2a: stripHeredocs removes heredoc bodies but preserves the rest of the opening line", () => {
     assert.equal(
       stripHeredocs("cat <<EOF; gh pr merge 123\nbody\nEOF"),
@@ -514,6 +576,13 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     assert.equal(
       stripHeredocs("printf '%s' <<EOF\nbody\nEOF\nnext"),
       "printf '%s' <<EOF\nnext",
+    );
+    const continuation = "\\" + "\n";
+    assert.equal(
+      stripHeredocs(
+        `cat <<EOF ${continuation}  ; git push --no-verify\nbody\nEOF`,
+      ),
+      `cat <<EOF ${continuation}  ; git push --no-verify`,
     );
   });
 
