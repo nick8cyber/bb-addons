@@ -705,14 +705,6 @@ export async function runDelegate(
     role === "researcher";
   const effectiveNoCode = isArchitectNode || isVerificationRole ? true : (params.noCode ?? false);
 
-  // §31.9: Prevent direct delegation while waiting at owner_gate
-  if (role === "executor" && !effectiveNoCode && (taskRow?.status === "waiting_approval" || taskRow?.node === "owner_gate")) {
-    throw new OrchestratorError(
-      "spec-gate-violation",
-      `spec-gate-violation: задача ${taskKey} ожидает одобрения владельца (owner_gate); запуск кода до решения владельца запрещён`,
-    );
-  }
-
   let executorBaseSha: string | undefined;
 
   // §31.9 (ADR-0032): spec-before-code gate before creating delegation row
@@ -1163,7 +1155,7 @@ export async function dispatchToRoute(
         policy,
         project: proj,
         baseSha: executorBaseSha,
-        preparedBaseSha: resolvedBaseSha ?? executorBaseSha,
+        preparedBaseSha: resolvedBaseSha,
         baseBranchName: presetBaseBranch,
         presetName,
         workGraphMode: mode,
