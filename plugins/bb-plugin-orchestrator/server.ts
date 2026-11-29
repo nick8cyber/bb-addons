@@ -376,6 +376,20 @@ export const rpcContract = defineRpcContract({
       task: z.any(),
     }),
   },
+  /** Additive housekeeping contract: safety-critical protection facts for
+   * another local plugin. It exposes only ids/booleans, never rescue content. */
+  housekeepingProtection: {
+    input: z.object({
+      threadIds: z.array(z.string().min(1)).max(500).optional(),
+      projectIds: z.array(z.string().min(1)).max(200).optional(),
+    }).strict(),
+    output: z.object({
+      undeliveredRescueThreadIds: z.array(z.string()),
+      janitorConfigured: z.boolean(),
+      janitorEnabled: z.boolean(),
+      janitorExcludedProjectIds: z.array(z.string()),
+    }).strict(),
+  },
   taskDetails: {
     input: z.object({ taskKey: z.string() }),
     output: z.object({
@@ -3254,6 +3268,24 @@ export async function createPlugin(
         bb.sdk.threads.updatePluginMetadata(a as never),
       log: bb.log,
     }),
+    async housekeepingProtection(input) {
+      const requested = input.threadIds?.length ? new Set(input.threadIds) : null;
+      const undeliveredRescueThreadIds = Array.from(
+        new Set(
+          janitorStore
+            .rescues()
+            .filter((r) => !r.notified && (!requested || requested.has(r.thread_id)))
+            .map((r) => r.thread_id),
+        ),
+      );
+      const cfg = janitorConfig().config;
+      return {
+        undeliveredRescueThreadIds,
+        janitorConfigured: Boolean(cfg),
+        janitorEnabled: Boolean(cfg?.enabled),
+        janitorExcludedProjectIds: cfg?.excludeProjects ?? [],
+      };
+    },
     async projectApprovalMode(input) {
       let pid = input?.projectId;
       if (!pid && input?.threadId) {
