@@ -684,6 +684,223 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
   });
 
+  it("Lock 2a: detectCoordinatorBypassCommand expands env split-string recursively", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --split-string='gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'git push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --split-string='git push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -vS'gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'VAR=1 git push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'git\\_push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'gh \"pr\" merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --s 'gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --split='git push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --u FOO -S 'gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env --ch /tmp -S 'git push --no-verify'"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    // In env -S quoting groups argv words; "pr merge" is one argument, not the gh subcommand pair.
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'gh \"pr merge\" 1'"),
+      { bypassed: false },
+    );
+    // Backslash-space is invalid GNU env split syntax, so nothing executes.
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -S 'git\\ push --no-verify'"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand recursively detects eval and command substitutions", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('eval "gh pr merge 1"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('eval "git push --no-verify"'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("eval 'echo hi; gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('eval \'eval "gh pr merge 1"\''),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo `gh pr merge 1`"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("x=`git push --no-verify`"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "`gh pr merge 1`"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('x="$(git push --no-verify)"'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(case x in x) gh pr merge 1;; esac)"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo '`gh pr merge 1`'"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("eval echo hi"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand sees through shell execution contexts", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("nice gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("nice -n 5 git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("time gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("time -p git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("nohup gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("! git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("if true; then gh pr merge 1; fi"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("for x in a; do git push --no-verify; done"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("{ gh pr merge 1; }"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("case x in x) gh pr merge 1;; esac"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("coproc gh pr merge 1"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("function f { gh pr merge 1; }; f"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('builtin eval "gh pr merge 1"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("builtin gh pr merge 1"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand handles separate-value git global options", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --git-dir /tmp/x push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --work-tree /tmp/x push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --namespace ns push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --git-dir=/tmp/x push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --config-env core.hooksPath=HOOKS push"),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git --config-env=core.hooksPath=HOOKS push"),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand detects substitutions in expanding heredoc bodies", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF\n`gh pr merge 1`\nEOF"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('cat <<EOF\n"$(git push --no-verify)"\nEOF'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<'EOF'\n`gh pr merge 1`\nEOF"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF\ngh pr merge 1\nEOF"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("cat <<EOF\n\\`gh pr merge 1\\`\nEOF"),
+      { bypassed: false },
+    );
+  });
+
   it("Lock 2a: detectCoordinatorBypassCommand avoids false positives on negative examples", () => {
     // Heredoc body with bypass command must NOT trigger
     const heredocCmd = "cat << 'EOF'\ngh pr merge 1\nEOF";
