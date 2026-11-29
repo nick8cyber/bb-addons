@@ -4340,7 +4340,7 @@ async function advancePrOpenTask(
 }
 
 /**
- * §32.5.9 (r34.13, PLUG-447): Теневой проход только читает: гейт спеки без записи и база из ветки задачи.
+ * §32.5.9 (r34.24, PLUG-447): Теневой проход только читает: гейт спеки без записи и база из ветки задачи.
  * Ref базы выбирает вызывающий код теневого прохода по порядку 1)–3) и передаёт в from.
  * Базовая ветка пресета/проекта по умолчанию (origin/main) не используется.
  */
@@ -4385,9 +4385,9 @@ async function evaluateShadowSpecGate(opts: {
     let chosenSource: "task-branch" | "merge-base-branch" | null = null;
     let chosenBaseBranchName: string | null = null;
 
-    const b =
-      t.branch?.trim() ||
-      computeTaskBranch(t.task_key, t.route);
+    // §32.5.9 п. 3 случай 3): пустой t.branch (NULL или "") — без вычисления имени
+    // ветки (computeTaskBranch не вызывается): ниже -> not_run / task-branch-unresolved.
+    const b = typeof t.branch === "string" ? t.branch.trim() : "";
     if (b) {
       // 1) сначала локальный ref <branch>
       const localCheck = await deps.cmd
@@ -4410,13 +4410,12 @@ async function evaluateShadowSpecGate(opts: {
       }
     }
 
-    // 2) ветка задана, но ещё не создана, и запись на узле start -> origin/<mergeBaseBranch>
+    // 2) ветка задана, но ещё не создана, и запись на узле start -> origin/<mergeBaseBranch>.
+    // mergeBaseBranch — только у проекта задачи (resolveTaskRepoContext по project_id);
+    // без проекта, без контекста или без базовой ветки — не подставляем main/пресет/общую
+    // базу прохода, ниже -> not_run / task-branch-unresolved.
     if (!chosenRef && b && t.node === "start") {
-      const mergeBase =
-        tRepo?.mergeBaseBranch?.trim() ||
-        (proj as any)?.baseBranch?.trim() ||
-        deps.mergeBaseBranch?.trim() ||
-        (deps.resolveTaskRepoContext ? null : "main");
+      const mergeBase = t.project_id ? tRepo?.mergeBaseBranch?.trim() || null : null;
       if (mergeBase) {
         const mbOriginCheck = await deps.cmd
           .run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${mergeBase}`], { cwd: effectiveRepo })

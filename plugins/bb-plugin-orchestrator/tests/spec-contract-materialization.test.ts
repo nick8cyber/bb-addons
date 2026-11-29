@@ -1,5 +1,5 @@
 /**
- * §31.9 (r34.13, PLUG-447): Фиксация договора при одобрении ревью спеки.
+ * §31.9 (r34.24, PLUG-447): Фиксация договора при одобрении ревью спеки.
  * Обязательные тесты приёмки 1–6 (в shadow и strict), а также интеграция через сторож.
  */
 import assert from "node:assert/strict";
@@ -1087,6 +1087,8 @@ test("§32.5.8 10 / §32.5.9 п. 3: база из ветки задачи, бе�
     route: "simple",
     level: "simple",
     confirmationMode: "auto",
+    // ветка задана, но ещё не создана (§32.5.9 п. 3 случай 2)
+    branch: "bb/mat-9-start",
   });
 
   await runRunQueue({
@@ -1175,4 +1177,139 @@ test("§32.5.8 10 / §32.5.9 п. 3: база из ветки задачи, бе�
   assert.equal(pBroken.shadow_eval?.spec_gate?.detail, "base-unresolved");
   assert.equal(pBroken.shadow_eval?.would_reject, undefined);
   assert.equal(pBroken.shadow_eval?.would_block, undefined);
+});
+
+// ── Тест 10: пустая ветка и неопределённая база проекта (§32.5.9 п. 3, §32.5.8 п. 10) ──
+test("§32.5.8 10 / §32.5.9 п. 3: пустой t.branch и база проекта не задана -> not_run task-branch-unresolved, без подстановки main", async () => {
+  const { dir, run, cmd } = createGitRepo();
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/MAT-10.md"), "# Spec on main\n");
+  run(["add", "."]);
+  run(["commit", "-qm", "main base with spec"]);
+
+  const pol = parsePolicy(POLICY_TEXT);
+
+  const assertUnresolved = (store: DelegationStore, key: string) => {
+    const t = store.getTask(key)!;
+    const p = JSON.parse(t.payload ?? "{}");
+    assert.equal(p.shadow_eval?.spec_gate?.outcome, "not_run", `${key}: outcome`);
+    assert.equal(p.shadow_eval?.spec_gate?.detail, "task-branch-unresolved", `${key}: detail`);
+    assert.equal(p.shadow_eval?.spec_gate?.base, undefined, `${key}: base не пишется`);
+    assert.equal(p.shadow_eval?.would_reject, undefined, `${key}: would_reject`);
+    assert.equal(p.shadow_eval?.would_block, undefined, `${key}: would_block`);
+  };
+  const touchesMain = (calls: string[][]) =>
+    calls.filter((args) =>
+      args.some((a) => a === "main" || a === "refs/heads/main" || a.includes("origin/main")),
+    );
+
+  // 1) Пустой task_queue.branch (NULL и "") на узлах start и code -> гейт не вызван,
+  //    имя ветки не вычисляется (computeTaskBranch не используется).
+  {
+    const store = setupStore();
+    const keys: string[] = [];
+    for (const [suffix, branch] of [["NULL", null], ["EMPTY", ""]] as const) {
+      for (const node of ["start", "code"] as const) {
+        const key = `MAT-10-${suffix}-${node.toUpperCase()}`;
+        keys.push(key);
+        store.insertTask({
+          taskKey: key,
+          projectId: "proj_mat",
+          coordinatorThreadId: "thr_coord",
+          // start -> code только у маршрута simple (feature идёт в spec)
+          route: node === "start" ? "simple" : "feature",
+          level: node === "start" ? "simple" : "complex",
+          confirmationMode: "auto",
+          branch,
+        });
+        if (node === "code") {
+          store.transitionTask({
+            taskKey: key,
+            expectedNode: "start",
+            expectedStatus: "queued",
+            toNode: "code",
+            toStatus: "running",
+            actor: "coordinator",
+            reason: "test",
+          });
+        }
+      }
+    }
+    // Вычисленная ветка существует: старый откат на computeTaskBranch выбрал бы её.
+    for (const key of keys) {
+      run(["branch", `bb/${key.toLowerCase()}`]);
+    }
+
+    const gitCalls: string[][] = [];
+    const trackedCmd: CmdRunner = {
+      run: async (file, args, opts) => {
+        gitCalls.push(args);
+        return cmd.run(file, args, opts);
+      },
+    };
+
+    await runRunQueue({
+      store,
+      cmd: trackedCmd,
+      repoRoot: dir,
+      mergeBaseBranch: "main",
+      workGraphMode: "shadow",
+      policy: pol.policy,
+      approvalMode: "auto",
+      resolveTaskRepoContext: async () => ({ repoRoot: dir, mergeBaseBranch: "main" }),
+    });
+
+    for (const key of keys) {
+      assertUnresolved(store, key);
+      assert.equal(store.getTask(key)!.branch ?? null, key.includes("EMPTY") ? "" : null, `${key}: branch не меняется`);
+    }
+    // Гейт не вызван: ни одной проверки ref ветки (ни вычисленной, ни базовой).
+    const refProbes = gitCalls.filter((args) => args[0] === "rev-parse");
+    assert.deepEqual(refProbes, [], "гейт и выбор базы не должны обращаться к git rev-parse");
+    assert.deepEqual(touchesMain(gitCalls), [], "ни одного разрешения main/origin/main");
+  }
+
+  // 2) Ветка задана, но не создана, узел start; базовая ветка проекта задачи не определена
+  //    (контекст проекта не вычислился / базовая ветка пустая) -> not_run, без отката на
+  //    deps.mergeBaseBranch, базу проекта из resolveProject и main.
+  for (const [label, ctx] of [
+    ["no-context", null],
+    ["empty-base", { repoRoot: dir, mergeBaseBranch: "" }],
+  ] as const) {
+    const store = setupStore();
+    const key = `MAT-10-START-${label.toUpperCase()}`;
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_mat",
+      coordinatorThreadId: "thr_coord",
+      route: "simple",
+      level: "simple",
+      confirmationMode: "auto",
+      branch: "bb/not-created-yet",
+    });
+    assert.equal(store.getTask(key)!.node, "start");
+
+    const gitCalls: string[][] = [];
+    const trackedCmd: CmdRunner = {
+      run: async (file, args, opts) => {
+        gitCalls.push(args);
+        return cmd.run(file, args, opts);
+      },
+    };
+
+    await runRunQueue({
+      store,
+      cmd: trackedCmd,
+      repoRoot: dir,
+      mergeBaseBranch: "main",
+      workGraphMode: "shadow",
+      policy: pol.policy,
+      approvalMode: "auto",
+      resolveProject: async () => ({ baseBranch: "main" }) as any,
+      resolveTaskRepoContext: async () => ctx as any,
+    });
+
+    assertUnresolved(store, key);
+    assert.deepEqual(touchesMain(gitCalls), [], `${label}: ни одного разрешения main/origin/main`);
+  }
 });

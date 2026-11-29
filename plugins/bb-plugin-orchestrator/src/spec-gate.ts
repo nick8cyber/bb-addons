@@ -526,7 +526,7 @@ export interface VerifySpecGateInput {
   payload?: any;
   specBeforeCode?: boolean;
   approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
-  /** §32.5.9 (r34.13, PLUG-447): shadow-mode observer pass — validate without mutating task_spec_contracts or task_queue. */
+  /** §32.5.9 (r34.24, PLUG-447): shadow-mode observer pass — validate without mutating task_spec_contracts or task_queue. */
   readOnly?: boolean;
 }
 
@@ -2062,7 +2062,7 @@ export async function verifySpecBeforeCodeGate(
 }
 
 /**
- * §31.9 (r34.13, PLUG-447): Materialize SpecContract into `task_spec_contracts`
+ * §31.9 (r34.24, PLUG-447): Materialize SpecContract into `task_spec_contracts`
  * upon positive spec_review verdict ({"verdict":"OK","blockers":0}) in 3 steps:
  * 1) verdict claims verdict_event_at (in setStatusIf);
  * 2) asynchronous git range and ancestry checks outside transaction;

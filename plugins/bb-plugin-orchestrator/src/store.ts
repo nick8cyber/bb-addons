@@ -538,7 +538,7 @@ export const MIGRATIONS: readonly string[] = [
     WHERE state != 'removed';
   CREATE INDEX IF NOT EXISTS coordinator_worktrees_branch_idx
     ON coordinator_worktrees(branch)`,
-  // §31.9 (r34.17, PLUG-447): spec_contract_at on delegations
+  // §31.9 (r34.24, PLUG-447): spec_contract_at on delegations
   `ALTER TABLE delegations ADD COLUMN spec_contract_at INTEGER`,
 ];
 
@@ -663,7 +663,7 @@ export interface DelegationRow {
    * делегирование — оживший тред повторяет delegation.done, но не
    * review.verdict). */
   verdict_event_at: number | null;
-  /** §31.9 (r34.17, PLUG-447): отметка времени однократной фиксации договора
+  /** §31.9 (r34.24, PLUG-447): отметка времени однократной фиксации договора
    * по одобренному ревью спеки этим делегированием. */
   spec_contract_at: number | null;
   /** §20.1 п.5: parked behind a busy `maxActive` route — the watchdog
@@ -5098,7 +5098,7 @@ export class DelegationStore {
   }
 
   /**
-   * §31.9 (r34.17, PLUG-447): Step 3 of spec_review contract materialization:
+   * §31.9 (r34.24, PLUG-447): Step 3 of spec_review contract materialization:
    * Sets delegations.spec_contract_at = now in a transaction (atomic single-shot guard).
    * If 0 rows updated, returns false (already materialized by this delegation).
    * Otherwise runs fn within the transaction to persist the contract and update task_queue.

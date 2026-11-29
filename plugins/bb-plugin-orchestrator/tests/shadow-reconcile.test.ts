@@ -895,6 +895,10 @@ test("§32.5.2: run-queue пишет shadow_eval поверх свежего pay
   const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
   await delegate(c, "SMK-34", "complex");
   await delegate(c, "SMK-35", "complex");
+  // §32.5.9 п. 3: с пустой веткой теневой гейт не вызывается и внешних вызовов нет —
+  // задаём ветку задачи, чтобы выбор базы шёл через git (await между задачами).
+  c.store.updateTask("SMK-34", { branch: "bb/smk-34" });
+  c.store.updateTask("SMK-35", { branch: "bb/smk-35" });
   let fired = false;
   c.hook.fn = () => {
     if (fired) return;

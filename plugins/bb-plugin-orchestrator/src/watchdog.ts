@@ -454,7 +454,7 @@ export interface WatchdogDeps {
    * ONLY in `strict` mode does task_queue drive tasks autonomously; in `shadow`
    * mode coordinatorWatchdog must still wake the coordinator on completed delegations. */
   workGraphMode?(projectId?: string | null): string;
-  /** §31.9 (r34.13, PLUG-447): the release-config project of a bb project
+  /** §31.9 (r34.24, PLUG-447): the release-config project of a bb project
    * (`specBeforeCode` and other per-project switches); null without config. */
   resolveProject?(projectId: string): ResolvedProject | null;
   /** §31.9 п. 2 (PLUG-447): git runner for the spec-review range checks of
@@ -2848,7 +2848,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       clearMarks(row.id);
       const finished = store.get(row.id) ?? row;
-      // §31.9 (r34.13, PLUG-447): eagerly materialize SpecContract upon positive spec_review verdict
+      // §31.9 (r34.24, PLUG-447): eagerly materialize SpecContract upon positive spec_review verdict
       if (
         verdictClaimed &&
         reviewVerdict?.verdict === "OK" &&
@@ -3724,7 +3724,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     const maxAgeMs =
       (tm?.coordinatorMaxThreadAgeHours ??
         DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS) * 3_600_000;
-    // §5.6 п. 1 (r34.17, PLUG-447): a queue row leaves the wait list only
+    // §5.6 п. 1 (r34.24, PLUG-447): a queue row leaves the wait list only
     // when ITS project's effective mode is `strict`. `project_id IS NULL`
     // (or an unresolvable mode) is never `strict` — no borrowing of a
     // project from the payload or the task's delegations, and no falling

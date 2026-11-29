@@ -988,7 +988,7 @@ test("§5.6 (r34.1/r34): work graph on — only intervention queue states wake t
   assert.doesNotMatch(text, /PLUG-5/);
 });
 
-test("§5.6 (r34.17, PLUG-447) test 17: workGraphMode=shadow wakes coordinator on completed delegation despite task in task_queue", async () => {
+test("§5.6 (r34.24, PLUG-447) test 17: workGraphMode=shadow wakes coordinator on completed delegation despite task in task_queue", async () => {
   const h = makeHarness({ workGraphMode: "shadow" });
   const c = h.coordinator("thr_c");
   h.doneDelegation("thr_c", "PLUG-447");
@@ -1013,7 +1013,7 @@ test("§5.6 (r34.17, PLUG-447) test 17: workGraphMode=shadow wakes coordinator o
   assert.match(h.sends[0]!.input[0]!.text!, /PLUG-447/);
 });
 
-test("§5.6 (r34.17, PLUG-447) test 18: project-level strict vs shadow: only strict tasks are excluded from coordinator watchdog", async () => {
+test("§5.6 (r34.24, PLUG-447) test 18: project-level strict vs shadow: only strict tasks are excluded from coordinator watchdog", async () => {
   const h = makeHarness({
     // `null` → strict models the global `workGraph=strict` fallback of
     // `resolveWorkGraphMode(null, …)`: a queue row without project_id must
