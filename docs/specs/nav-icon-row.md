@@ -1,7 +1,7 @@
 ---
 title: Навигация сайдбара — иконочная строка вместо вертикального меню
 status: implemented
-updated: 2026-11-11
+updated: 2026-11-29
 tags: [bb, sidebar, navigation, layout]
 ---
 
@@ -38,6 +38,7 @@ tags: [bb, sidebar, navigation, layout]
 5. **Ресинхронизация** — `setInterval` 1.5с с подписью источников (aria-label+icon+badge); MutationObserver не используется (постмортем ниже).
 6. **Канал самодиагностики `navDiag`** (настройка, выкл. по умолчанию): content script → overlay bridge → RPC → `/tmp/compact-ui-nav-top-row.json` + командный файл `/tmp/compact-ui-nav-cmd.txt` (самотест «Ещё», пробники точек/зон). Нужен для живой проверки DOM без Playwright. В выключенном состоянии — никаких опросов, RPC и записей.
 7. **Fail-open**: без top-row или источников ничего не вставляется, меню штатное; регион не скрывается, пока клон не смонтирован (`data-bb-nav-icons-active`).
+8. **BB 0.50+ Desktop (`app-sidebar-top-reserve-row` без `.flex`, 2026-11-29)**: в framed desktop-окне (macOS titlebar забирает `< >` и `Toggle sidebar`) хост рендерит top-reserve-row как не-flex распорку `h-2 shrink-0` (`8px`). Правило `html[data-bb-nav-icons-active] [data-testid="app-sidebar-top-reserve-row"]:not(.flex):has(> [data-bb-nav-top-icons])` в `SIDEBAR_CONTROLS_CSS` разворачивает только эту распорку (`display: flex; align-items: center; height: auto; min-height: 36px; padding: 4px 8px`), не затрагивая 48px `.flex`-строку веба и BB 0.49; при наличии клонов первый заголовок проекта гарантированно сдвигается ниже ряда иконок.
 
 **Постмортем — MutationObserver:** первая версия наблюдателя пересобирала клоны от собственных вставок — бесконечный цикл заморозил хост. Урок: не наблюдать DOM, который сам мутируешь.
 
