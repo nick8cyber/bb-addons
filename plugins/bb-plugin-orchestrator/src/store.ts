@@ -540,6 +540,8 @@ export const MIGRATIONS: readonly string[] = [
     ON coordinator_worktrees(branch)`,
   // §31.9 (r34.24, PLUG-447): spec_contract_at on delegations
   `ALTER TABLE delegations ADD COLUMN spec_contract_at INTEGER`,
+  // §2 / ADR-0048 (r11.15, PLUG-452): no_adr_reason column for --no-adr
+  `ALTER TABLE releases ADD COLUMN no_adr_reason TEXT`,
 ];
 
 export type CommandRunStatus =
@@ -716,6 +718,7 @@ export interface ReleaseRow {
   remote_base_sha: string | null;
   audit_delegation_id: number | null;
   no_docs_reason: string | null;
+  no_adr_reason: string | null;
   kb_note: string | null;
   no_kb_reason: string | null;
   pr_url: string | null;
@@ -2797,6 +2800,7 @@ export class DelegationStore {
     targetAction: "push" | "pr";
     targetBranch: string;
     noDocsReason?: string | null;
+    noAdrReason?: string | null;
     kbNote?: string | null;
     noKbReason?: string | null;
     /** §6 (r8): resolved on step 1; absent only on pre-r8 rows. */
@@ -2832,10 +2836,10 @@ export class DelegationStore {
         .prepare(
           `INSERT INTO releases (
             task_key, project_id, coordinator_thread_id, repo_path, branch,
-            target_action, target_branch, status, no_docs_reason, kb_note,
+            target_action, target_branch, status, no_docs_reason, no_adr_reason, kb_note,
             no_kb_reason, settings_project_id, repo_root, created_at,
             updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           normalizeTaskKey(input.taskKey),
@@ -2846,6 +2850,7 @@ export class DelegationStore {
           input.targetAction,
           input.targetBranch,
           input.noDocsReason ?? null,
+          input.noAdrReason ?? null,
           input.kbNote ?? null,
           input.noKbReason ?? null,
           input.settingsProjectId ?? null,
