@@ -3,6 +3,7 @@
 // Spec: docs/specs/orchestrator.md §24.3, r34.3
 
 import fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CmdRunner } from "./cmd.js";
@@ -171,17 +172,24 @@ export async function verifyInstalledBuild(options?: {
   }
 
   if (fs.existsSync(srcDir)) {
-    const scanDir = (dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    // §24.1 п.7.1: рекурсивный обход — async, без блокировки event loop.
+    const scanDir = async (dir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          scanDir(full);
+          await scanDir(full);
         } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx"))) {
           newestSourceMtime = Math.max(newestSourceMtime, fs.statSync(full).mtimeMs);
         }
       }
     };
-    scanDir(srcDir);
+    await scanDir(srcDir);
   }
 
   // If source files are newer than dist artifacts by more than 1 second, it's stale

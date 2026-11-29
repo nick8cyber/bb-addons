@@ -6293,7 +6293,9 @@ test("§2 п.6 r11 (без prProvider): postPublish-команды через ж
   assert.equal(fake.spawned.length, 1);
   const sp = fake.spawned[0];
   assert.equal(sp.spec.cwd, seed, "cwd:checkout — каталог копии");
-  assert.equal(sp.spec.argv[0], "/bin/true");
+  // §24.1 п.7.2: команды postPublish идут под nice -n 10.
+  assert.deepEqual(sp.spec.argv.slice(0, 3), ["nice", "-n", "10"]);
+  assert.equal(sp.spec.argv[3], "/bin/true");
   assert.equal(sp.spec.env.ORCH_EVENT, "release.published");
   assert.equal(sp.spec.env.ORCH_TASK, "PLUG-1");
   assert.match(sp.spec.env.ORCH_SHA, /^[0-9a-f]{40}$/);

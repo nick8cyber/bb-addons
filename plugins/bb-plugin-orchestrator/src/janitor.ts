@@ -90,14 +90,13 @@
 import {
   existsSync,
   mkdtempSync,
-  readdirSync,
   readlinkSync,
   realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, readlink as readlinkP, stat as statP } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { runJson, type BbCli } from "./bb-cli.js";
@@ -397,7 +396,9 @@ async function gitRes(
  * `realpath`. A platform without `/proc` (macOS) cannot prove the
  * negative — `null` keeps the copy (`process-unknown`).
  */
-export function defaultHasProcessIn(root: string): boolean | null {
+/** §24.1 п.7.1: скан /proc — async, без пачки sync-syscall в главном
+ * потоке сервера. */
+export async function defaultHasProcessIn(root: string): Promise<boolean | null> {
   let realRoot = root;
   try {
     realRoot = realpathSync(root);
@@ -409,17 +410,20 @@ export function defaultHasProcessIn(root: string): boolean | null {
   const uid = typeof process.getuid === "function" ? process.getuid() : -1;
   let pids: string[];
   try {
-    pids = readdirSync("/proc").filter((e) => /^\d+$/.test(e));
+    pids = (await readdir("/proc")).filter((e) => /^\d+$/.test(e));
   } catch {
     return null;
   }
+  let scanned = 0;
   for (const pid of pids) {
+    scanned += 1;
+    if (scanned % 50 === 0) await new Promise<void>((r) => setImmediate(r));
     try {
       if (uid >= 0) {
-        const st = statSync(`/proc/${pid}`);
+        const st = await statP(`/proc/${pid}`);
         if (st.uid !== uid) continue;
       }
-      const target = readlinkSync(`/proc/${pid}/cwd`);
+      const target = await readlinkP(`/proc/${pid}/cwd`);
       for (const r of roots) {
         const prefix = r.endsWith("/") ? r : `${r}/`;
         if (target === r || target.startsWith(prefix)) return true;
@@ -575,8 +579,7 @@ export function createJanitor(deps: JanitorDeps) {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? {};
   const t = deps.t ?? T_RU;
-  const hasProcessIn =
-    deps.hasProcessIn ?? (async (p: string) => defaultHasProcessIn(p));
+  const hasProcessIn = deps.hasProcessIn ?? defaultHasProcessIn;
   // §15 (ревизия 25): «--dry-run и mode: report не ставят first_seen_at
   // и не меняют состояние копий; служебные отметки отчёта (janitor_meta)
   // пишутся». The merged-sighting streak and the daily-notify watermark

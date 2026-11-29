@@ -156,6 +156,7 @@ import {
   listLiveCheckoutRequests,
   runLiveCheckoutMigration,
   resumeLiveCheckout,
+  recoverLiveCopiesAtStartup,
   pruneLiveRegistry,
   writeTargetsRegistry,
   type LiveCheckoutRequest,
@@ -2220,6 +2221,26 @@ export async function createPlugin(
   void Promise.resolve()
     .then(() => resumeLiveCheckout(migrationDeps()))
     .catch((e) => bb.log.warn(`orchestrator: live-checkout resume: ${describeError(e)}`));
+  // §24.1 п.5: автовосстановление ro при рестарте — все живые копии с
+  // маркером (live-copies.json + postPublish.checkout проектов) под
+  // замком возвращаются в «только чтение», осиротевший токен удаляется
+  // безусловно, владельцу — диагностическая строка. Копии без маркера
+  // не трогаются (строгий no-op). Фоном — старт сервера не ждёт.
+  void Promise.resolve()
+    .then(() =>
+      recoverLiveCopiesAtStartup({
+        hooksDir: defaultHooksDir(),
+        configuredCheckouts: liveCheckoutsForRepo(""),
+        instanceId: orchInstanceId,
+        notifyOwner: (line) => notifyOwnerLine(line),
+      }),
+    )
+    .then((r) => {
+      if (r.errors.length) {
+        bb.log.warn(`orchestrator: live-checkout startup recovery: ${r.errors.join("; ")}`);
+      }
+    })
+    .catch((e) => bb.log.warn(`orchestrator: live-checkout startup recovery: ${describeError(e)}`));
   void syncLeaksSnapshots().catch((e) =>
     bb.log.warn(`orchestrator: leaks snapshot sync: ${describeError(e)}`),
   );
@@ -3008,7 +3029,7 @@ export async function createPlugin(
           // §18.2: живым группам SIGTERM, записи — interrupted.
           void commandRunner.stopAll();
           // §18.5: замки копий postPublish не переживают экземпляр.
-          releaseAllPostPublishLocks();
+          void releaseAllPostPublishLocks();
           resolve();
         };
         if (signal.aborted) {

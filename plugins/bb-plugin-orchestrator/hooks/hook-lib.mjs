@@ -26,11 +26,10 @@
  */
 import { spawnSync } from "node:child_process";
 import {
-  accessSync,
-  constants,
   existsSync,
   readFileSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -72,11 +71,14 @@ export function readJson(file) {
   }
 }
 
+/** §24.1 п.5: исполняемый хук — обычный ФАЙЛ с битом исполнения;
+ * каталоги (у них тоже есть +x) хуками не признаются, ошибки stat
+ * перехватываются. */
 function executable(p) {
-  if (!p || !existsSync(p)) return false;
+  if (!p) return false;
   try {
-    accessSync(p, constants.X_OK);
-    return true;
+    const st = statSync(p);
+    return st.isFile() && (st.mode & 0o111) !== 0;
   } catch {
     return false;
   }
@@ -96,7 +98,11 @@ export function chainTarget(hooksDir, name, self) {
   const local = chain.localHooks && typeof chain.localHooks === "object" ? chain.localHooks : {};
   for (const key of [top, gitDir, common]) {
     if (key && typeof local[key] === "string") {
-      candidates.push(join(local[key], name));
+      // Относительное значение разрешается от корня текущей копии,
+      // как его разрешал бы git (§24.1 п.5).
+      const raw = expandHome(local[key]);
+      const base = isAbsolute(raw) ? raw : resolve(top || process.cwd(), raw);
+      candidates.push(join(base, name));
     }
   }
   // The repository's migrated `local` core.hooksPath, kept as written and
@@ -116,16 +122,21 @@ export function chainTarget(hooksDir, name, self) {
   if (typeof chain.previousGlobalHooksPath === "string" && chain.previousGlobalHooksPath) {
     const raw = expandHome(chain.previousGlobalHooksPath);
     // git resolves a relative core.hooksPath from the directory the hook
-    // runs in (the top level of a non-bare copy).
-    const base = isAbsolute(raw) ? raw : resolve(process.cwd(), raw);
+    // runs in (the top level of a non-bare copy); cwd — запасной вариант.
+    const base = isAbsolute(raw) ? raw : resolve(top || process.cwd(), raw);
     candidates.push(join(base, name));
   }
   const me = real(self);
   const myDir = real(hooksDir);
+  const seen = new Set();
   for (const c of candidates) {
     if (!executable(c)) continue;
+    // Циклы вызовов исключены: ни сам хук, ни файл из нашего каталога
+    // (ошибки stat внутри real перехватываются).
     const rc = real(c);
     if (rc === me || dirname(rc) === myDir) continue;
+    if (seen.has(rc)) continue;
+    seen.add(rc);
     return c;
   }
   return null;
@@ -144,11 +155,23 @@ export function runChain(hooksDir, name, self, input) {
 }
 
 /** Real paths of migrated live copies (registry written by setup). */
+/** §24.1 п.5: отсутствующий/повреждённый JSON — пустой Set, пути
+ * нормализуются через realpath; ошибки чтения не пробрасываются. */
 export function registeredLiveCopies(hooksDir) {
-  const list = readJson(join(hooksDir, "live-copies.json"));
+  let list = null;
+  try {
+    list = readJson(join(hooksDir, "live-copies.json"));
+  } catch {
+    return new Set();
+  }
   const out = new Set();
   if (Array.isArray(list)) {
-    for (const p of list) if (typeof p === "string" && p) out.add(real(p));
+    for (const p of list) {
+      if (typeof p !== "string" || !p) continue;
+      try {
+        out.add(real(p));
+      } catch {}
+    }
   }
   return out;
 }

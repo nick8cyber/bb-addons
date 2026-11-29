@@ -248,8 +248,8 @@ test("KbService: throws kb-disabled on all operations when kb.enabled: false", a
     t,
   });
 
-  assert.throws(
-    () => service.list(),
+  await assert.rejects(
+    async () => { await service.list(); },
     (err: unknown) => {
       assert(err instanceof OrchestratorError);
       assert.equal(err.code, "kb-disabled");
@@ -258,8 +258,8 @@ test("KbService: throws kb-disabled on all operations when kb.enabled: false", a
     },
   );
 
-  assert.throws(
-    () => service.read("any.md"),
+  await assert.rejects(
+    async () => { await service.read("any.md"); },
     (err: unknown) => {
       assert(err instanceof OrchestratorError);
       assert.equal(err.code, "kb-disabled");
@@ -268,8 +268,8 @@ test("KbService: throws kb-disabled on all operations when kb.enabled: false", a
     },
   );
 
-  assert.throws(
-    () => service.search("query"),
+  await assert.rejects(
+    async () => { await service.search("query"); },
     (err: unknown) => {
       assert(err instanceof OrchestratorError);
       assert.equal(err.code, "kb-disabled");
@@ -1697,11 +1697,11 @@ test("ensureKbRepo: throws init-failed when mkdir fails", async () => {
   );
 });
 
-test("searchKbFiles: applies default limit 50 when limit is not specified", () => {
+test("searchKbFiles: applies default limit 50 when limit is not specified", async () => {
   const base = makeTempDir("kb-search-limit-");
   const manyLines = Array.from({ length: 100 }, (_, i) => `match line ${i}`).join("\n");
   writeFileSync(join(base, "doc.md"), manyLines);
-  const results = searchKbFiles(base, "match");
+  const results = await searchKbFiles(base, "match");
   assert.equal(results.length, 50);
 });
 
