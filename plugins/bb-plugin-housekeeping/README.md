@@ -10,4 +10,4 @@
 - Модули диска (`storage.heavyArtifacts`, `host.tmp`, `host.providerSessions`, `git.copies`).
 - Журналирование всех операций в SQLite и подробный CLI (`bb housekeeping`).
 
-Спека: `docs/specs/housekeeping.md`, ADR: `docs/adr/0045-housekeeping-policy-layer-over-native-retention.md`.
+Спека: `docs/specs/housekeeping.md`, ADR: `docs/adr/0046-housekeeping-policy-layer-over-native-retention.md`.
