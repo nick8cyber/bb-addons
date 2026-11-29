@@ -101,6 +101,19 @@ export interface BbProjectListItem {
 
 const shaRe = /^[0-9a-f]{40}$/i;
 
+export function normalizeMergeBaseBranchName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let branch = value.trim();
+  if (!branch) return undefined;
+  if (branch.startsWith("refs/remotes/origin/")) {
+    branch = branch.slice("refs/remotes/origin/".length);
+  } else if (branch.startsWith("origin/")) {
+    branch = branch.slice("origin/".length);
+  }
+  if (!branch || shaRe.test(branch)) return undefined;
+  return branch;
+}
+
 async function git(
   cmd: CmdRunner,
   repo: string,

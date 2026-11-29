@@ -46,6 +46,7 @@ import {
   verifySpecReferences,
   type SpecReferenceCheckResult,
 } from "./spec-check.js";
+import { normalizeMergeBaseBranchName } from "./delegate-base.js";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import type { T } from "./i18n/index.js";
 import type { ResolvedProject } from "./release-config.js";
@@ -4415,7 +4416,9 @@ async function evaluateShadowSpecGate(opts: {
     // без проекта, без контекста или без базовой ветки — не подставляем main/пресет/общую
     // базу прохода, ниже -> not_run / task-branch-unresolved.
     if (!chosenRef && b && t.node === "start") {
-      const mergeBase = t.project_id ? tRepo?.mergeBaseBranch?.trim() || null : null;
+      const mergeBase = t.project_id
+        ? (normalizeMergeBaseBranchName(tRepo?.mergeBaseBranch) ?? null)
+        : null;
       if (mergeBase) {
         const mbOriginCheck = await deps.cmd
           .run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${mergeBase}`], { cwd: effectiveRepo })

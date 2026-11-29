@@ -163,6 +163,7 @@ import {
   type MigrationDeps,
 } from "./src/live-checkout.js";
 import {
+  normalizeMergeBaseBranchName,
   projectRepoPath,
   type BbProjectListItem,
 } from "./src/delegate-base.js";
@@ -2651,15 +2652,12 @@ export async function createPlugin(
    * environment show` its facts (§4.1, §14). Shared by the watchdog's
    * round-result reader and `merge`'s coordinator copy.
    */
-  const nonEmptyBranchName = (value: unknown): string | undefined =>
-    typeof value === "string" && value.trim() ? value.trim() : undefined;
-
   const configuredMergeBaseBranch = (projectId?: string): string | undefined => {
     if (!projectId || !releaseConfig.config) return undefined;
     try {
       const own = releaseConfig.config.projects?.[projectId]?.target?.branch;
       const inherited = releaseConfig.config.defaults?.target?.branch;
-      return nonEmptyBranchName(own) ?? nonEmptyBranchName(inherited);
+      return normalizeMergeBaseBranchName(own) ?? normalizeMergeBaseBranchName(inherited);
     } catch {
       return undefined;
     }
@@ -2671,11 +2669,11 @@ export async function createPlugin(
     };
     if (!t.environmentId) return null;
     const env = await environmentFacts(t.environmentId);
+    const envBaseBranch =
+      typeof env.baseBranch === "string" ? env.baseBranch : env.baseBranch?.name;
     const mergeBase =
-      nonEmptyBranchName(env.mergeBaseBranch) ??
-      (typeof env.baseBranch === "string"
-        ? nonEmptyBranchName(env.baseBranch)
-        : nonEmptyBranchName(env.baseBranch?.name)) ??
+      normalizeMergeBaseBranchName(env.mergeBaseBranch) ??
+      normalizeMergeBaseBranchName(envBaseBranch) ??
       null;
     return {
       id: env.id ?? t.environmentId,
@@ -2708,7 +2706,7 @@ export async function createPlugin(
         const env = await environmentOf(threadId).catch(() => null);
         if (env?.path) {
           repoRoot = env.path;
-          mergeBaseBranch = nonEmptyBranchName(env.mergeBaseBranch);
+          mergeBaseBranch = normalizeMergeBaseBranchName(env.mergeBaseBranch);
         }
       }
     }
@@ -2723,8 +2721,9 @@ export async function createPlugin(
           }
         } catch {}
       }
-      if (!mergeBaseBranch) {
-        mergeBaseBranch = configuredMergeBaseBranch(projectId);
+      const configured = configuredMergeBaseBranch(projectId);
+      if (configured) {
+        mergeBaseBranch = configured;
       }
     }
     const cwdToCheck = callCwd;

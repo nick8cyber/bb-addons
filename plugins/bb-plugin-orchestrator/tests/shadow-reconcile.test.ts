@@ -949,8 +949,13 @@ test("§32.5.2: run-queue пишет shadow_eval поверх свежего pay
 });
 
 test("§32.5.9 п. 3: production resolveTaskRepoContext не подставляет main; явная база берётся из release-конфигурации", async () => {
-  const insertAndRun = async (c: Ctx, key: string, repo: string) => {
-    c.envPaths.set("env_coord", { path: repo });
+  const insertAndRun = async (
+    c: Ctx,
+    key: string,
+    repo: string,
+    env: Omit<EnvFacts, "path"> = {},
+  ) => {
+    c.envPaths.set("env_coord", { path: repo, ...env });
     c.store.insertTask({
       taskKey: key,
       projectId: PROJECT,
@@ -976,19 +981,51 @@ test("§32.5.9 п. 3: production resolveTaskRepoContext не подставля�
     assert.equal(gate?.base, undefined, `${key}: без явной базы synthetic origin/main не выбирается`);
   }
 
+  const releaseDev = () => JSON.stringify({
+    defaults: {},
+    projects: {
+      [PROJECT]: { target: { action: "push", branch: "dev" } },
+    },
+  });
   const configured = (await makeHost({
     approvalMode: "auto",
-    release: JSON.stringify({
-      defaults: {},
-      projects: {
-        [PROJECT]: { target: { action: "push", branch: "dev" } },
-      },
-    }),
+    release: releaseDev(),
   })) as Ctx;
   const configuredGate = await insertAndRun(configured, "SMB-52", setupOriginRepo(["dev"]));
   assert.equal(configuredGate?.outcome, "pass", JSON.stringify(configuredGate));
   assert.equal(configuredGate?.base?.ref, "origin/dev");
   assert.equal(configuredGate?.base?.source, "merge-base-branch");
+
+  for (const [key, mergeBaseBranch] of [
+    ["SMB-53", "origin/main"],
+    ["SMB-54", "refs/remotes/origin/main"],
+  ] as const) {
+    const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+    const gate = await insertAndRun(c, key, setupOriginRepo(), { mergeBaseBranch });
+    assert.equal(gate?.outcome, "pass", `${key}: ${JSON.stringify(gate)}`);
+    assert.equal(gate?.base?.ref, "origin/main");
+    assert.equal(gate?.base?.source, "merge-base-branch");
+  }
+
+  const envSha = "f".repeat(40);
+  for (const [key, mergeBaseBranch] of [
+    ["SMB-55", "origin/main"],
+    ["SMB-56", envSha],
+  ] as const) {
+    const c = (await makeHost({ approvalMode: "auto", release: releaseDev() })) as Ctx;
+    const gate = await insertAndRun(c, key, setupOriginRepo(["dev"]), { mergeBaseBranch });
+    assert.equal(gate?.outcome, "pass", `${key}: ${JSON.stringify(gate)}`);
+    assert.equal(gate?.base?.ref, "origin/dev");
+    assert.equal(gate?.base?.source, "merge-base-branch");
+  }
+
+  const shaOnly = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const shaOnlyGate = await insertAndRun(shaOnly, "SMB-57", setupOriginRepo([envSha]), {
+    mergeBaseBranch: envSha,
+  });
+  assert.equal(shaOnlyGate?.outcome, "not_run", JSON.stringify(shaOnlyGate));
+  assert.equal(shaOnlyGate?.detail, "task-branch-unresolved");
+  assert.equal(shaOnlyGate?.base, undefined);
 });
 
 // ── регрессии ревью PLUG-398 (заход 2) и уточнение спеки r34.10 ─────────
