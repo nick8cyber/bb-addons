@@ -1353,3 +1353,136 @@ test("§32.5.8 10 / §32.5.9 п. 3: пустая ветка или недост�
     }
   }
 });
+
+// ── Тест 11: гонка замены договора во время проверки предка ───────────────
+test("§31.9 Тест 11: договор, заменённый во время merge-base на divergent SHA, не перезаписывается", async () => {
+  const { dir, run, cmd } = createGitRepo();
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/MAT-11.md"), "# Spec base\n");
+  run(["add", "."]);
+  run(["commit", "-qm", "base"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "docs/specs/MAT-11.md"), "# Spec rev 0\n");
+  run(["commit", "-qam", "docs: rev 0"]);
+  const c0Sha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "docs/specs/MAT-11.md"), "# Spec rev 2\n");
+  run(["commit", "-qam", "docs: rev 2"]);
+  const c2Sha = run(["rev-parse", "HEAD"]).trim();
+
+  run(["checkout", "-q", "-b", "divergent", c0Sha]);
+  writeFileSync(join(dir, "docs/specs/MAT-11.md"), "# Spec divergent rev 1\n");
+  run(["commit", "-qam", "docs: divergent rev 1"]);
+  const c1Sha = run(["rev-parse", "HEAD"]).trim();
+  run(["checkout", "-q", "main"]);
+
+  const store = setupStore();
+  store.insertTask({
+    taskKey: "MAT-11",
+    projectId: "proj_mat",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+    payload: "{}",
+  });
+  store.saveSpecContract(
+    {
+      taskKey: "MAT-11",
+      projectId: "proj_mat",
+      kind: "behavior_change",
+      specPath: "docs/specs/MAT-11.md",
+      specSha: c0Sha,
+      preparedBaseSha: baseSha,
+      approvalId: `appr:proj_mat:MAT-11:${c0Sha}:1`,
+    },
+    1000,
+  );
+
+  const d = store.insert({
+    taskKey: "MAT-11",
+    projectId: "proj_mat",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "auditor",
+    provider: "acp-devin",
+    round: 1,
+    continueFrom: c2Sha,
+    explicitRoute: false,
+    noCode: true,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: "MAT-11",
+      projectId: "proj_mat",
+      repo: dir,
+      baseSha,
+      headSha: c2Sha,
+      specPaths: ["docs/specs/MAT-11.md"],
+    }),
+  });
+  store.setStatus(d.id, "running");
+  store.setStatusIf(d.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  });
+
+  let ancestorStarted!: () => void;
+  const ancestorStartedPromise = new Promise<void>((resolve) => {
+    ancestorStarted = resolve;
+  });
+  let releaseAncestor!: () => void;
+  const releaseAncestorPromise = new Promise<void>((resolve) => {
+    releaseAncestor = resolve;
+  });
+  const replacementChecks: string[][] = [];
+  const delayingCmd: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (args[0] === "merge-base" && args[3] === c2Sha && args[2] !== baseSha) {
+        replacementChecks.push([args[2]!, args[3]!]);
+      }
+      if (args[0] === "merge-base" && args[2] === c0Sha && args[3] === c2Sha) {
+        ancestorStarted();
+        await releaseAncestorPromise;
+      }
+      return cmd.run(file, args, opts);
+    },
+  };
+
+  const matPromise = materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(d.id)!,
+    cmd: delayingCmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+  });
+
+  await ancestorStartedPromise;
+  const c1ApprovalId = `appr:proj_mat:MAT-11:${c1Sha}:2`;
+  store.saveSpecContract(
+    {
+      taskKey: "MAT-11",
+      projectId: "proj_mat",
+      kind: "behavior_change",
+      specPath: "docs/specs/MAT-11.md",
+      specSha: c1Sha,
+      preparedBaseSha: c0Sha,
+      approvalId: c1ApprovalId,
+    },
+    2000,
+  );
+  releaseAncestor();
+
+  const result = await matPromise;
+  assert.equal(result, false, "divergent договор нельзя перезаписать по проверке устаревшего снимка");
+  assert.deepEqual(
+    replacementChecks,
+    [[c0Sha, c2Sha], [c1Sha, c2Sha]],
+    "после смены строки проверка предка повторяется для свежего spec_sha",
+  );
+  const finalContract = store.getSpecContract("MAT-11")!;
+  assert.equal(finalContract.spec_sha, c1Sha, "договор должен остаться на divergent SHA");
+  assert.equal(finalContract.approval_id, c1ApprovalId);
+  assert.equal(finalContract.updated_at, 2000);
+  assert.equal(store.get(d.id)!.spec_contract_at, null, "отметка однократной записи должна откатиться");
+});
