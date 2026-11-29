@@ -1,6 +1,6 @@
 /**
  * Мозговой центр звонка по проекту (§15.9, ADR-0017, live-call-project-brain.md).
- * Один скрытый тред acp-devin (swe-2-flash-medium) на звонок, без targetThreadId:
+ * Один скрытый тред acp-devin (SWE-2.1, reasoning max — PLUG-438) на звонок, без targetThreadId:
  * git-проект — отдельный managed-worktree на хосте источника, не-git — служебный
  * проект «Звонки». Данные коннекторов мозг запрашивает серверным мостом:
  * каждый завершённый ход — один JSON-объект { requestId, kind: "read" | "answer" }.
@@ -17,6 +17,7 @@ import { buildSecretFilterSet, maskSecrets } from "./secret-filter.js";
 import { truncate } from "./tools.js";
 import { QuestionFlight } from "./single-flight.js";
 import type { Json, ToolResult } from "./contract.js";
+import { BRAIN_MODEL, BRAIN_PROVIDER_ID, BRAIN_REASONING_LEVEL } from "./brain-model.js";
 
 /** Бюджет одного вопроса владельца: готовность мозга и все шаги (спека §3). */
 const QUESTION_BUDGET_MS = 120_000;
@@ -231,9 +232,9 @@ export class ProjectBrain {
 
       const spawned = (await this.opts.sdk.threads.spawn({
         projectId: env.kind === "git" ? this.opts.projectId : this.opts.callsProjectId,
-        providerId: "acp-devin",
-        model: "swe-2-flash-medium",
-        reasoningLevel: "medium",
+        providerId: BRAIN_PROVIDER_ID,
+        model: BRAIN_MODEL,
+        reasoningLevel: BRAIN_REASONING_LEVEL,
         // Тред скрытый — approve-промпты отвечать некому.
         permissionMode: "full",
         visibility: "hidden",

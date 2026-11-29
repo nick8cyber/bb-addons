@@ -1,12 +1,12 @@
 {
   "sdkMajor": 0,
-  "sdkVersion": "0.6.104",
+  "sdkVersion": "0.6.132",
   "artifactFormatVersion": 1,
   "pluginId": "advisor",
   "pluginVersion": "0.1.0",
   "builtWith": {
-    "bbVersion": "0.48.1",
-    "pluginSdkVersion": "0.6.104"
+    "bbVersion": "0.36.0",
+    "pluginSdkVersion": "0.6.132"
   },
   "runtimeSlots": [
     "jsxRuntime",

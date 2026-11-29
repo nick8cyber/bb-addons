@@ -2455,3 +2455,403 @@ END_ADVISOR_RESULT`);
     );
   });
 });
+
+// ── provider-devin §11.1 «Скрытый ревьюер advisor» и §11.4 (PLUG-438) ──
+
+const PLUG438_PASS = `ADVISOR_RESULT
+severity: pass
+summary: Looks correct
+details:
+none
+END_ADVISOR_RESULT`;
+
+const ALL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+function catalogFor(
+  providerId: string,
+  models: { model: string; efforts: string[] }[],
+  modelLoadError: string | null = null,
+) {
+  return {
+    providers: [
+      {
+        id: providerId,
+        displayName: providerId,
+        available: true,
+        capabilities: {
+          permissionModes:
+            providerId === "acp-devin" ? ["accept-edits", "full"] : ["readonly"],
+        },
+      },
+    ],
+    models: models.map(({ model, efforts }) => ({
+      model,
+      displayName: model,
+      isDefault: false,
+      supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+        reasoningEffort,
+      })),
+      defaultReasoningEffort: efforts.includes("medium") ? "medium" : efforts[0],
+    })),
+    modelLoadError,
+  };
+}
+
+/**
+ * A primary thread on `providerId/model`: the cache is filled through
+ * `bb.agents.configure` (rememberContext), the reasoning comes from a mutable
+ * `defaultExecutionOptions` stub.
+ */
+async function loadPrimaryOn(
+  providerId: string,
+  model: string,
+  options: {
+    reasoning?: string | null | Error;
+    settings?: Record<string, string | boolean>;
+    efforts?: string[];
+    catalogModels?: { model: string; efforts: string[] }[];
+    modelLoadError?: string | null;
+  } = {},
+) {
+  const host = await loadAdvisor(PLUG438_PASS, options.settings ?? {});
+  let reasoning: string | null | Error =
+    options.reasoning === undefined ? "max" : options.reasoning;
+  const defaultExecutionOptions = vi.fn(async () => {
+    if (reasoning instanceof Error) throw reasoning;
+    return {
+      model,
+      serviceTier: "none",
+      reasoningLevel: reasoning,
+      permissionMode: "accept-edits",
+      source: "client/turn/start",
+    };
+  });
+  host.harness.sdk.stub("threads.defaultExecutionOptions", defaultExecutionOptions);
+  host.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({
+      id: threadId,
+      projectId: "project-test",
+      environmentId: "environment-test",
+      providerId,
+      title: threadId === "thread-primary" ? "Implement feature" : "Advisor",
+      status: "idle",
+    }),
+  );
+  host.harness.sdk.stub("providers.models", async () =>
+    catalogFor(
+      providerId,
+      options.catalogModels ?? [{ model, efforts: options.efforts ?? ALL_EFFORTS }],
+      options.modelLoadError ?? null,
+    ),
+  );
+  host.harness.sdk.stub("providers.list", async () => catalogFor(providerId, []).providers);
+  await host.harness.resolveAgentConfiguration({
+    ...primaryContext,
+    provider: { ...primaryContext.provider, id: providerId, model },
+  });
+  let seq = 42;
+  const panel = async () =>
+    (await host.harness.callRpc("threadReviews", {
+      threadId: "thread-primary",
+    })) as { incidents: { reason: string }[]; reviews: unknown[] };
+  const incidents = async () => (await panel()).incidents;
+  return {
+    ...host,
+    defaultExecutionOptions,
+    setReasoning(next: string | null | Error) {
+      reasoning = next;
+    },
+    incidents,
+    /** One review through `advisor_review` or the manual `requestReview`. */
+    async review(via: "tool" | "manual") {
+      seq += 1;
+      host.setTimelineSeq(seq);
+      const spawnsBefore = host.spawn.mock.calls.length;
+      const incidentsBefore = (await incidents()).length;
+      const reviewsBefore = (await panel()).reviews.length;
+      if (via === "tool") {
+        await host.harness.callAgentTool(
+          "advisor_review",
+          { focus: "Review." },
+          { threadId: "thread-primary" },
+        );
+      } else {
+        await host.harness.callRpc("requestReview", { threadId: "thread-primary" });
+        await vi.waitFor(async () => {
+          const badge = (await host.harness.callRpc("threadBadge", {
+            threadId: "thread-primary",
+          })) as { reviewing: boolean };
+          expect(badge.reviewing).toBe(false);
+          const after = await panel();
+          expect(
+            host.spawn.mock.calls.length > spawnsBefore ||
+              after.incidents.length > incidentsBefore ||
+              after.reviews.length > reviewsBefore,
+          ).toBe(true);
+        });
+      }
+      const newIncidents = (await incidents()).slice(incidentsBefore);
+      return {
+        spawned: host.spawn.mock.calls.slice(spawnsBefore).map(
+          ([args]) => args as Record<string, unknown>,
+        ),
+        unavailable: newIncidents.map((incident) => incident.reason),
+      };
+    },
+  };
+}
+
+const VIAS = ["tool", "manual"] as const;
+
+describe("PLUG-438: hidden reviewer on acp-devin", () => {
+  for (const via of VIAS) {
+    it(`[${via}] inherit: cached context + fresh reasoning max → spawn swe-2-1-medium/max`, async () => {
+      const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium");
+      const callsBefore = h.defaultExecutionOptions.mock.calls.length;
+      const { spawned, unavailable } = await h.review(via);
+      expect(unavailable).toEqual([]);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]).toMatchObject({
+        providerId: "acp-devin",
+        model: "swe-2-1-medium",
+        reasoningLevel: "max",
+      });
+      expect(h.defaultExecutionOptions.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+
+    it(`[${via}] reasoning change max → high → max without a new configure`, async () => {
+      const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium");
+      expect((await h.review(via)).spawned).toHaveLength(1);
+      h.setReasoning("high");
+      const high = await h.review(via);
+      expect(high.spawned).toEqual([]);
+      expect(high.unavailable).toHaveLength(1);
+      expect(high.unavailable[0]).toContain(
+        "ревьюер на acp-devin требует swe-2-1-medium и reasoning max, получено: swe-2-1-medium/high",
+      );
+      h.setReasoning("max");
+      const back = await h.review(via);
+      expect(back.unavailable).toEqual([]);
+      // The stored reviewer session (same provider/model/max) is reused or a
+      // new one spawned with max — never a reviewer on another level.
+      for (const args of h.spawn.mock.calls.map(([a]) => a as Record<string, unknown>)) {
+        expect(args.reasoningLevel).toBe("max");
+      }
+    });
+
+    for (const [name, reasoning, settings] of [
+      ["null reasoning", null, {}],
+      ["defaultExecutionOptions error", new Error("boom"), {}],
+      ["inherit on high", "high", {}],
+      ["explicit xhigh", "max", { advisorReasoning: "xhigh" }],
+    ] as const) {
+      it(`[${via}] gate: ${name} → unavailable without threads.spawn`, async () => {
+        const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium", {
+          reasoning,
+          settings,
+        });
+        const { spawned, unavailable } = await h.review(via);
+        expect(spawned).toEqual([]);
+        expect(unavailable).toHaveLength(1);
+        expect(unavailable[0]).toContain("ревьюер на acp-devin требует swe-2-1-medium и reasoning max");
+      });
+    }
+
+    it(`[${via}] explicit advisorReasoning max → max even when the primary runs on high`, async () => {
+      const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium", {
+        reasoning: "high",
+        settings: { advisorReasoning: "max" },
+      });
+      const { spawned } = await h.review(via);
+      expect(spawned[0]).toMatchObject({ model: "swe-2-1-medium", reasoningLevel: "max" });
+    });
+
+    it(`[${via}] model gate: primary acp-devin/swe-2/max under inherit and under explicit max → unavailable`, async () => {
+      for (const settings of [{}, { advisorReasoning: "max" }] as Record<string, string>[]) {
+        const h = await loadPrimaryOn("acp-devin", "swe-2", { settings });
+        const { spawned, unavailable } = await h.review(via);
+        expect(spawned).toEqual([]);
+        expect(unavailable[0]).toContain("получено: swe-2/max");
+      }
+    });
+
+    it(`[${via}] catalog: explicit max on Codex without max → unavailable; with max → spawn`, async () => {
+      const without = await loadPrimaryOn("codex", "gpt-5.6", {
+        settings: { advisorReasoning: "max" },
+        efforts: ["low", "medium", "high", "xhigh"],
+      });
+      const refused = await without.review(via);
+      expect(refused.spawned).toEqual([]);
+      expect(refused.unavailable[0]).toContain(
+        "reasoning max не поддерживается моделью codex/gpt-5.6; выберите другой уровень ревьюера или модель ревьюера для хоста",
+      );
+      const withMax = await loadPrimaryOn("codex", "gpt-5.6", {
+        settings: { advisorReasoning: "max" },
+      });
+      const ok = await withMax.review(via);
+      expect(ok.spawned[0]).toMatchObject({ providerId: "codex", reasoningLevel: "max" });
+    });
+
+    it(`[${via}] catalog: explicit xhigh on Claude/Codex without xhigh → unavailable`, async () => {
+      for (const providerId of ["claude-code", "codex"]) {
+        const h = await loadPrimaryOn(providerId, "model-x", {
+          settings: { advisorReasoning: "xhigh" },
+          efforts: ["low", "medium", "high"],
+        });
+        const { spawned, unavailable } = await h.review(via);
+        expect(spawned).toEqual([]);
+        expect(unavailable[0]).toContain(`reasoning xhigh не поддерживается моделью ${providerId}/model-x`);
+      }
+    });
+
+    it(`[${via}] catalog: explicit high, model missing from the catalog or modelLoadError → spawn with high`, async () => {
+      for (const providerId of ["claude-code", "codex"]) {
+        const missing = await loadPrimaryOn(providerId, "model-x", {
+          settings: { advisorReasoning: "high" },
+          catalogModels: [{ model: "other-model", efforts: ["low"] }],
+        });
+        expect((await missing.review(via)).spawned[0]).toMatchObject({ reasoningLevel: "high" });
+        const loadError = await loadPrimaryOn(providerId, "model-x", {
+          settings: { advisorReasoning: "high" },
+          efforts: ["low"],
+          modelLoadError: "catalog failed",
+        });
+        expect((await loadError.review(via)).spawned[0]).toMatchObject({ reasoningLevel: "high" });
+      }
+    });
+
+    it(`[${via}] other providers unchanged: inherit → reasoningLevel null, no reasoning read`, async () => {
+      for (const providerId of ["claude-code", "codex"]) {
+        const h = await loadPrimaryOn(providerId, "model-x", { reasoning: "high" });
+        const callsBefore = h.defaultExecutionOptions.mock.calls.length;
+        const { spawned } = await h.review(via);
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]!.reasoningLevel ?? null).toBeNull();
+        expect(h.defaultExecutionOptions.mock.calls.length).toBe(callsBefore);
+      }
+    });
+  }
+
+  it("advisorReasoning: max is accepted by the settings schema", () => {
+    expect(
+      parseRuntimeSettings({
+        enabled: true,
+        autoReview: false,
+        autoContinue: false,
+        advisorReasoning: "max",
+        severityThreshold: "nit",
+        outputLanguage: "auto",
+        watchdogFile: "WATCHDOG.md",
+        timeoutSeconds: "2 minutes",
+        transcriptSize: "60,000 characters",
+      }).advisorReasoning,
+    ).toBe("max");
+  });
+
+  it("setHostModel: acp-devin needs swe-2-1-medium + max; refused selections keep the record", async () => {
+    const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium", {
+      catalogModels: [
+        { model: "swe-2-1-medium", efforts: ALL_EFFORTS },
+        { model: "swe-2", efforts: ALL_EFFORTS },
+      ],
+    });
+    const db = h.bb.storage.database();
+    const record = () =>
+      db
+        .prepare(
+          `SELECT provider_id, model, reasoning_level FROM advisor_host_models WHERE host_id = ?`,
+        )
+        .get("host-test");
+    for (const [model, reasoningLevel] of [
+      ["swe-2-1-medium", "default"],
+      ["swe-2-1-medium", "xhigh"],
+      ["swe-2", "max"],
+    ] as const) {
+      await expect(
+        h.harness.callRpc("setHostModel", {
+          hostId: "host-test",
+          selection: { providerId: "acp-devin", model, reasoningLevel },
+        }),
+      ).rejects.toThrow(
+        `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: ${model}/${reasoningLevel}`,
+      );
+      expect(record()).toBeUndefined();
+    }
+    await h.harness.callRpc("setHostModel", {
+      hostId: "host-test",
+      selection: { providerId: "acp-devin", model: "swe-2-1-medium", reasoningLevel: "max" },
+    });
+    expect(record()).toEqual({
+      provider_id: "acp-devin",
+      model: "swe-2-1-medium",
+      reasoning_level: "max",
+    });
+  });
+
+  it("a pre-migration acp-devin record is not used and carries selectionIssue", async () => {
+    const h = await loadPrimaryOn("codex", "gpt-5.6");
+    h.harness.sdk.stub("hosts.list", async () => [
+      { id: "host-test", name: "Laptop", status: "connected" },
+    ]);
+    const devinAndCodex = {
+      providers: [
+        ...catalogFor("acp-devin", []).providers,
+        ...catalogFor("codex", []).providers,
+      ],
+    };
+    h.harness.sdk.stub("providers.list", async () => devinAndCodex.providers);
+    h.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) =>
+      providerId === "acp-devin"
+        ? catalogFor("acp-devin", [{ model: "swe-2-1-medium", efforts: ALL_EFFORTS }])
+        : catalogFor("codex", [{ model: "gpt-5.6", efforts: ALL_EFFORTS }]),
+    );
+    const db = h.bb.storage.database();
+    const save = (providerId: string, model: string, reasoningLevel: string) =>
+      db
+        .prepare(
+          `INSERT INTO advisor_host_models (host_id, provider_id, model, reasoning_level, updated_at)
+           VALUES ('host-test', ?, ?, ?, 0)
+           ON CONFLICT(host_id) DO UPDATE SET provider_id = excluded.provider_id,
+             model = excluded.model, reasoning_level = excluded.reasoning_level`,
+        )
+        .run(providerId, model, reasoningLevel);
+    const issue = async () =>
+      (
+        (await h.harness.callRpc("modelConfiguration", null)) as {
+          hosts: { selectionIssue: string | null }[];
+        }
+      ).hosts[0]!.selectionIssue;
+
+    save("acp-devin", "swe-2-1-medium", "default");
+    expect(await issue()).toBe(
+      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+    );
+    const { spawned } = await h.review("tool");
+    // Not used: the review follows the primary model (codex).
+    expect(spawned[0]).toMatchObject({ providerId: "codex", model: "gpt-5.6" });
+    expect(
+      (db.prepare(`SELECT reasoning_level FROM advisor_host_models`).get() as {
+        reasoning_level: string;
+      }).reasoning_level,
+    ).toBe("default");
+
+    save("acp-devin", "swe-2-1-medium", "max");
+    expect(await issue()).toBeNull();
+    save("codex", "gpt-5.6", "default");
+    expect(await issue()).toBeNull();
+  });
+
+  it("a stored reviewer session keyed default is not reused for max", async () => {
+    const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium");
+    const db = h.bb.storage.database();
+    db.prepare(
+      `INSERT INTO advisor_sessions (primary_thread_id, advisor_thread_id, provider_id, model,
+         reasoning_level, environment_id, permission_mode, created_at, updated_at)
+       VALUES ('thread-primary', 'thread-old-advisor', 'acp-devin', 'swe-2-1-medium',
+         'default', 'environment-test', 'accept-edits', 0, 0)`,
+    ).run();
+    const { spawned } = await h.review("tool");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ model: "swe-2-1-medium", reasoningLevel: "max" });
+  });
+});

@@ -51,9 +51,9 @@ bb plugin install ./plugins/bb-plugin-ru
 
 Подробности: [plugins/bb-plugin-provider-agy/README.md](plugins/bb-plugin-provider-agy/README.md).
 
-### `provider-devin` — Devin (SWE-2)
+### `provider-devin` — Devin
 
-Запускает треды bb на базе SWE-2 от Devin как нативный ACP-провайдер `acp-devin`. Хуки восстанавливают правила треда после сжатия, скрывают исполнительские треды и связывают их с координатором.
+Запускает треды bb через нативный ACP-провайдер `acp-devin`. Хуки восстанавливают правила треда после сжатия, скрывают исполнительские треды и связывают их с координатором. PLUG-438 задаёт для Devin-субагентов SWE-2.1 с reasoning `max`.
 
 Подробности: [plugins/bb-plugin-provider-devin/README.md](plugins/bb-plugin-provider-devin/README.md).
 

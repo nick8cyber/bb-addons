@@ -110,3 +110,20 @@ describe("звонок по проекту: без правил звонка п�
     expect(t).not.toMatch(/ОТВЕТ АГЕНТУ/);
   });
 });
+
+describe("PLUG-438 §12.11.1: мозговой центр на SWE-2.1 + max", () => {
+  it("инструкция голоса и описания brain_ask называют SWE-2.1 и не обещают ответ за 15–20 с", async () => {
+    const { threadVoiceInstruction } = await import("../src/prompt.js");
+    const { brainAskTool, projectBrainAskTool } = await import("../src/tools.js");
+    const base = { thread: { id: "t", title: "Тред" }, nowUtc: "2026-11-28T00:00:00Z", threadState: { status: "свободен" }, messagesBlock: "", memory: [] } as never;
+    const on = threadVoiceInstruction({ ...(base as object), brainAvailable: true } as never);
+    for (const text of [on, brainAskTool.description, projectBrainAskTool.description]) {
+      expect(text).not.toMatch(/15[–-]20/);
+      expect(text).not.toMatch(/SWE-2 Flash|swe-2-flash/);
+    }
+    expect(on).toContain("Devin SWE-2.1");
+    expect(on).toContain("без обещания срока ответа");
+    expect(brainAskTool.description).toContain("Devin SWE-2.1");
+    expect(projectBrainAskTool.description).toContain("Devin SWE-2.1");
+  });
+});

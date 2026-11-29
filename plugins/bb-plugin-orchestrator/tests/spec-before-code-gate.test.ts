@@ -3904,6 +3904,9 @@ test("§31.9 Acceptance Scenario 3: missing recorded baseSha in old review requi
           stdout: JSON.stringify({
             preset: {
               providerId: "acp-devin",
+              // §2.3 (PLUG-438): the Devin-subagent pair.
+              modelId: "swe-2-1-medium",
+              reasoningLevel: "max",
               permissionMode: "full",
               environmentKind: "host",
               baseBranch: "main",
@@ -4095,6 +4098,9 @@ test("§31.9 Acceptance Scenario 2: ordinary review of multi-commit branch with 
           stdout: JSON.stringify({
             preset: {
               providerId: "acp-devin",
+              // §2.3 (PLUG-438): the Devin-subagent pair.
+              modelId: "swe-2-1-medium",
+              reasoningLevel: "max",
               permissionMode: "full",
               environmentKind: "host",
               baseBranch: "main",
@@ -5170,6 +5176,9 @@ test("§31.9 GH-684 Acceptance: global auto+shadow, NO task_queue, two OK review
           stdout: JSON.stringify({
             preset: {
               providerId: "acp-devin",
+              // §2.3 (PLUG-438): the Devin-subagent pair.
+              modelId: "swe-2-1-medium",
+              reasoningLevel: "max",
               permissionMode: "full",
               environmentKind: "host",
               baseBranch: "main",

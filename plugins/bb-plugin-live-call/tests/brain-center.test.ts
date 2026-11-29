@@ -62,8 +62,8 @@ describe("BrainCenter (§12.11)", () => {
     expect(spawnArgs).not.toBeNull();
     const args = spawnArgs as unknown as Record<string, unknown>;
     expect(args.providerId).toBe("acp-devin");
-    expect(args.model).toBe("swe-2-flash-medium");
-    expect(args.reasoningLevel).toBe("medium");
+    expect(args.model).toBe("swe-2-1-medium");
+    expect(args.reasoningLevel).toBe("max");
     expect(args.permissionMode).toBe("full");
     expect(args.visibility).toBe("hidden");
     expect(args.environment).toEqual({
@@ -263,6 +263,10 @@ describe("BrainCenter — изоляция (§12.11 п.1, приёмка 03.11)"
     expect(await b.start()).toBe("thr_brain_calls");
     expect(calls[0].projectId).toBe("proj_calls_test");
     expect(calls[0].projectId).not.toBe("proj_iso");
+    // PLUG-438 §12.11.1: не-git путь передаёт ту же константную пару.
+    expect(calls[0].providerId).toBe("acp-devin");
+    expect(calls[0].model).toBe("swe-2-1-medium");
+    expect(calls[0].reasoningLevel).toBe("max");
     expect(JSON.stringify(calls[0].environment)).toContain("project-default");
     expect(b.canModify).toBe(false);
     expect(prompt).toContain("файлов проекта треда здесь нет");

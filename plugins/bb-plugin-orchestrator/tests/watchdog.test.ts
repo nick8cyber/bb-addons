@@ -6410,3 +6410,105 @@ test("PLUG-158: an unreadable journal defers the revive-on-active check", async 
   assert.equal(fresh.status, "done", "unproven is not a revive");
   assert.equal(fresh.revived_count, 0);
 });
+
+// §2.3 r34.17 (PLUG-438): the reissue refused by the Devin preset contract.
+test("PLUG-438: reissue refused by devin-preset-contract → one wd.reissueRefused, no hold, new row failed", async () => {
+  const h = makeHarness({
+    cli: (args) => {
+      const key = args.join(" ");
+      if (key.startsWith("tasks preset show simple-alt"))
+        return ok(
+          JSON.stringify({
+            preset: {
+              providerId: "acp-devin",
+              modelId: "swe-2",
+              reasoningLevel: "max",
+              permissionMode: "full",
+              environmentKind: "project-default",
+            },
+          }),
+        );
+      if (key.startsWith("tasks threads"))
+        return ok(JSON.stringify({ taskThreads: [] }));
+      return undefined;
+    },
+  });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+  h.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+  h.setNow(T0 + 31_000);
+  await h.wd.checkTimers();
+
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+  const children = h.store.listByStatuses(["failed"]);
+  assert.equal(children.length, 1);
+  assert.equal(children[0]!.reissue_of, row.id);
+  assert.equal(children[0]!.route, "simple-alt");
+  const texts = h.sends.map((s) => JSON.stringify(s.input));
+  const refused = texts.filter((x) => /перевыпуск потерян/.test(x));
+  assert.equal(refused.length, 1, "exactly one wd.reissueRefused report");
+  assert.match(refused[0]!, /для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max, в пресете: swe-2\/max/);
+  assert.ok(!texts.some((x) => /не удался/.test(x)), "no wd.reissueFailed");
+  assert.deepEqual(
+    h.store.holds().map((x) => x.quota_group ?? (x as { group?: string }).group),
+    [],
+    "dispatchRefusalIsUnavailable did not hold the route",
+  );
+  assert.equal(h.spawnCalls.length, 0);
+  assert.equal(
+    h.calls.filter((c) => c.join(" ").startsWith("tasks preset show")).length,
+    1,
+    "no dispatch onto a further route",
+  );
+});
+
+test("PLUG-438: reconcile drives reissue_of row whose preset violates Devin contract → wd.reissueDispatchLost, no hold, row failed", async () => {
+  const h = makeHarness({
+    cli: (args) => {
+      const key = args.join(" ");
+      if (key.startsWith("tasks preset show simple-alt"))
+        return ok(
+          JSON.stringify({
+            preset: {
+              providerId: "acp-devin",
+              modelId: "swe-2",
+              reasoningLevel: "max",
+              permissionMode: "full",
+              environmentKind: "project-default",
+            },
+          }),
+        );
+      if (key.startsWith("tasks threads"))
+        return ok(JSON.stringify({ taskThreads: [] }));
+      return undefined;
+    },
+  });
+  const old = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  h.store.setStatus(old.id, "stalled");
+  const row2 = h.store.reissue(old.id, {
+    route: "simple-alt",
+    preset: "simple-alt",
+    provider: "acp-devin",
+  })!;
+  h.db.prepare(`UPDATE delegations SET created_at = ? WHERE id = ?`).run(
+    T0 - 6 * 60_000,
+    row2.id,
+  );
+
+  const summary = await h.wd.reconcile();
+  const fresh = h.store.get(row2.id)!;
+  assert.equal(fresh.status, "failed");
+  const texts = h.sends.map((s) => JSON.stringify(s.input));
+  const lost = texts.filter((x) => /перевыпуск потерян/.test(x));
+  assert.equal(lost.length, 1, "exactly one wd.reissueDispatchLost report");
+  assert.match(lost[0]!, /для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max/);
+  assert.deepEqual(
+    h.store.holds().map((x) => x.quota_group ?? (x as { group?: string }).group),
+    [],
+    "dispatchRefusalIsUnavailable did not hold the route",
+  );
+  assert.equal(h.spawnCalls.length, 0);
+  assert.equal(summary.errors.length, 1);
+  assert.match(summary.errors[0]!, /reissue dispatch failed/);
+});
