@@ -187,15 +187,20 @@ export async function resolveRepoIdentity(cmd?: CmdRunner, repoRoot?: string): P
  * 3. Merge commits (`git diff-tree --cc`) introduce only docs/specs changes (e.g. clean merge of base with code).
  * 4. Net diff (`git diff`) is non-empty, contains only docs/specs and no code.
  */
-export async function verifySpecReviewRange(
+async function inspectSpecReviewRange(
   cmd: CmdRunner,
   repoRoot: string,
   baseSha: string,
   headSha: string,
-): Promise<{ ok: boolean; specPaths: string[] }> {
+): Promise<{ ok: boolean; specPaths: string[]; blockingPaths: string[] }> {
+  const fail = (blockingPaths: string[] = []) => ({
+    ok: false,
+    specPaths: [] as string[],
+    blockingPaths,
+  });
   try {
     const ancRes = await cmd.run("git", ["merge-base", "--is-ancestor", baseSha, headSha], { cwd: repoRoot });
-    if (ancRes.exitCode !== 0) return { ok: false, specPaths: [] };
+    if (ancRes.exitCode !== 0) return fail();
 
     // 1) Non-merge commits in range
     const logRes = await cmd.run(
@@ -203,7 +208,7 @@ export async function verifySpecReviewRange(
       ["log", "--no-merges", "--format=", "--name-only", "--no-renames", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (logRes.exitCode !== 0) return { ok: false, specPaths: [] };
+    if (logRes.exitCode !== 0) return fail();
 
     const allRangeFiles = logRes.stdout
       .split("\n")
@@ -216,7 +221,7 @@ export async function verifySpecReviewRange(
       ["log", "--merges", "--format=%H", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (mergesRes.exitCode !== 0) return { ok: false, specPaths: [] };
+    if (mergesRes.exitCode !== 0) return fail();
     const mergeShas = mergesRes.stdout
       .split("\n")
       .map((s) => s.trim())
@@ -227,7 +232,7 @@ export async function verifySpecReviewRange(
         ["diff-tree", "--cc", "--name-only", "-r", "--no-commit-id", mSha],
         { cwd: repoRoot },
       );
-      if (diffTreeRes.exitCode !== 0) return { ok: false, specPaths: [] };
+      if (diffTreeRes.exitCode !== 0) return fail();
       const mFiles = diffTreeRes.stdout
         .split("\n")
         .map((s) => s.trim())
@@ -235,37 +240,52 @@ export async function verifySpecReviewRange(
       allRangeFiles.push(...mFiles);
     }
 
+    const blockingPaths = new Set<string>();
     for (const f of allRangeFiles) {
       if (f === ".orch-test-tmpdir" || f.endsWith("/.orch-test-tmpdir")) continue;
       if (!isDocOrSpecPath(f) || isCodePath(f)) {
-        return { ok: false, specPaths: [] };
+        blockingPaths.add(f);
       }
     }
+    if (blockingPaths.size > 0) return fail([...blockingPaths]);
 
     // 3) Net diff between base and head
     const diffRes = await cmd.run("git", ["diff", "--name-only", baseSha, headSha], { cwd: repoRoot });
-    if (diffRes.exitCode !== 0) return { ok: false, specPaths: [] };
+    if (diffRes.exitCode !== 0) return fail();
 
     const changedFiles = diffRes.stdout
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (changedFiles.length === 0) return { ok: false, specPaths: [] };
+    if (changedFiles.length === 0) return fail();
 
     const specPaths: string[] = [];
+    blockingPaths.clear();
     for (const f of changedFiles) {
       if (f === ".orch-test-tmpdir" || f.endsWith("/.orch-test-tmpdir")) continue;
       if (!isDocOrSpecPath(f) || isCodePath(f)) {
-        return { ok: false, specPaths: [] };
+        blockingPaths.add(f);
+        continue;
       }
       specPaths.push(f);
     }
-    if (specPaths.length === 0) return { ok: false, specPaths: [] };
+    if (blockingPaths.size > 0) return fail([...blockingPaths]);
+    if (specPaths.length === 0) return fail();
 
-    return { ok: true, specPaths };
+    return { ok: true, specPaths, blockingPaths: [] };
   } catch {
-    return { ok: false, specPaths: [] };
+    return fail();
   }
+}
+
+export async function verifySpecReviewRange(
+  cmd: CmdRunner,
+  repoRoot: string,
+  baseSha: string,
+  headSha: string,
+): Promise<{ ok: boolean; specPaths: string[] }> {
+  const checked = await inspectSpecReviewRange(cmd, repoRoot, baseSha, headSha);
+  return { ok: checked.ok, specPaths: checked.specPaths };
 }
 
 /**
@@ -1028,6 +1048,187 @@ export async function resolveExecutorBaseSha(opts: {
   );
 }
 
+function fullCommitSha(value: string | null | undefined): string | undefined {
+  const clean = value?.trim() ?? "";
+  return /^[0-9a-fA-F]{40}$/.test(clean) ? clean.toLowerCase() : undefined;
+}
+
+async function resolveCommitSha(
+  cmd: CmdRunner,
+  repoRoot: string,
+  ref: string | null | undefined,
+): Promise<string | undefined> {
+  const clean = ref?.trim();
+  if (!clean) return undefined;
+  try {
+    const rev = await cmd.run(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `${clean}^{commit}`],
+      { cwd: repoRoot },
+    );
+    return rev.exitCode === 0 ? fullCommitSha(rev.stdout.trim()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function strictSpecGateCauseSlug(cause?: string | null): string {
+  const text = (cause ?? "").toLowerCase();
+  if (
+    text.includes("нет завершённого ревью") ||
+    text.includes("принятая спецификация отсутствует") ||
+    text.includes("не имеет принятой спецификации")
+  ) {
+    return "spec-review-missing";
+  }
+  if (
+    text.includes("обычным ревью") ||
+    text.includes("без доказанного диапазона") ||
+    text.includes("kind=review") ||
+    text.includes("не создаёт принятие")
+  ) {
+    return "spec-review-not-proven";
+  }
+  if (text.includes("changes") || text.includes("блокер")) {
+    return "spec-review-changes";
+  }
+  if (
+    text.includes("была изменена") ||
+    text.includes("изменилась после") ||
+    text.includes("дрейф") ||
+    text.includes("drift") ||
+    text.includes("после принятия")
+  ) {
+    return "spec-drift-after-acceptance";
+  }
+  if (
+    text.includes("approvalid") ||
+    text.includes("approval id") ||
+    text.includes("идентификатор принятия") ||
+    text.includes("принятие отозвано") ||
+    text.includes("принятие было отозвано") ||
+    text.includes("отсутствует принятие") ||
+    (text.includes("ревью спецификации") && text.includes("отсутствует"))
+  ) {
+    return "spec-approval-missing";
+  }
+  return "spec-gate-requires-spec-revision";
+}
+
+function strictSpecRecoveryHint(
+  input: VerifySpecGateInput,
+  taskRow: TaskQueueRow | null | undefined,
+  taskKey: string,
+  cause?: string | null,
+): string {
+  const key = normalizeTaskKey(taskKey);
+  const route = (taskRow as any)?.route ?? (input.task as any)?.route;
+  const node = (taskRow as any)?.node ?? (input.task as any)?.node;
+  if (route === "fix" || route === "simple") {
+    return `bb orchestrator reroute ${key} --route feature --reason spec-gate-requires-feature-pipeline`;
+  }
+  if (route === "feature" && (node === "spec_review" || node === "code")) {
+    return `bb orchestrator reject ${key} --target spec --reason ${strictSpecGateCauseSlug(cause)}`;
+  }
+  return "bb orchestrator run-queue --once";
+}
+
+async function resolveAutoSpecReviewHint(
+  input: VerifySpecGateInput,
+  taskRow: TaskQueueRow | null | undefined,
+  taskKey: string,
+  opts: { headSha?: string | null; cause?: string | null } = {},
+): Promise<string> {
+  const key = normalizeTaskKey(taskKey);
+  const createSpecHint = `сначала создай коммит спецификации: bb orchestrator delegate ${key} --level spec`;
+  if (input.workGraphMode === "strict") {
+    return strictSpecRecoveryHint(input, taskRow, key, opts.cause);
+  }
+  if (!input.cmd || !input.repoRoot) return createSpecHint;
+
+  let payloadObj: any = input.payload;
+  if (typeof payloadObj === "string") {
+    try {
+      payloadObj = JSON.parse(payloadObj);
+    } catch {
+      payloadObj = null;
+    }
+  }
+  if (!payloadObj && taskRow?.payload) {
+    try {
+      payloadObj = JSON.parse(taskRow.payload);
+    } catch {}
+  }
+
+  const payloadSpecSha =
+    payloadObj && typeof payloadObj === "object"
+      ? ((payloadObj.spec_sha ?? payloadObj.specSha) as string | undefined)
+      : undefined;
+  const branch = taskRow?.branch?.trim();
+  const headCandidates = [
+    opts.headSha ?? undefined,
+    input.preparedBaseSha,
+    taskRow?.spec_sha ?? undefined,
+    payloadSpecSha,
+    branch ? `refs/heads/${branch}` : undefined,
+  ];
+
+  let headSha: string | undefined;
+  for (const candidate of headCandidates) {
+    headSha = await resolveCommitSha(input.cmd, input.repoRoot, candidate);
+    if (headSha) break;
+  }
+  if (!headSha) return createSpecHint;
+
+  const mergeBaseBranch =
+    ((input.project as any)?.mergeBaseBranch as string | undefined) ??
+    ((input.project as any)?.baseBranch as string | undefined) ??
+    ((input.project as any)?.target?.branch as string | undefined) ??
+    input.baseBranchName ??
+    ((input.policy as any)?.baseBranch as string | undefined) ??
+    "main";
+  const cleanBaseBranch = mergeBaseBranch.trim() || "main";
+  const baseRefs = [
+    cleanBaseBranch.startsWith("origin/") ? cleanBaseBranch : `origin/${cleanBaseBranch}`,
+    ...(cleanBaseBranch !== "main" ? ["origin/main"] : []),
+    cleanBaseBranch,
+    ...(cleanBaseBranch !== "main" ? ["main"] : []),
+  ].filter((ref, index, arr) => arr.indexOf(ref) === index);
+
+  let baseTip: string | undefined;
+  for (const ref of baseRefs) {
+    baseTip = await resolveCommitSha(input.cmd, input.repoRoot, ref);
+    if (baseTip) break;
+  }
+  if (!baseTip) return createSpecHint;
+
+  let mergeBaseSha: string | undefined;
+  try {
+    const mergeBase = await input.cmd.run("git", ["merge-base", baseTip, headSha], {
+      cwd: input.repoRoot,
+    });
+    if (mergeBase.exitCode === 0) {
+      mergeBaseSha = fullCommitSha(mergeBase.stdout.trim().split("\n")[0]);
+    }
+  } catch {}
+  if (!mergeBaseSha || mergeBaseSha === headSha) return createSpecHint;
+
+  const rangeCheck = await inspectSpecReviewRange(input.cmd, input.repoRoot, mergeBaseSha, headSha);
+  if (!rangeCheck.ok) {
+    const codePaths = rangeCheck.blockingPaths.filter((p) => isCodePath(p));
+    const shownCode = codePaths.slice(0, 3).join(", ");
+    const shownBlocking = rangeCheck.blockingPaths.slice(0, 3).join(", ");
+    const cause = codePaths.length > 0
+      ? `содержит изменения кода (${shownCode}${codePaths.length > 3 ? ", …" : ""})`
+      : rangeCheck.blockingPaths.length > 0
+        ? `содержит файлы вне спецификации (${shownBlocking}${rangeCheck.blockingPaths.length > 3 ? ", …" : ""})`
+        : "не является доказанным диапазоном спецификации";
+    return `диапазон ${mergeBaseSha}..${headSha} ${cause}; ревью спецификации по нему не создаст принятие. Подготовь отдельный диапазон только со спецификацией от базовой ветки: bb orchestrator delegate ${key} --level spec --fresh`;
+  }
+
+  return `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${mergeBaseSha} --from ${headSha}`;
+}
+
 /**
  * §31.9: Unified verification before code launch.
  * Throws OrchestratorError("spec-gate-violation", ...) if any requirement fails.
@@ -1035,18 +1236,7 @@ export async function resolveExecutorBaseSha(opts: {
 export async function verifySpecBeforeCodeGate(
   input: VerifySpecGateInput,
 ): Promise<void> {
-  // 1. Is enforcement active?
-  const enforced = isSpecBeforeCodeEnforced({
-    workGraphMode: input.workGraphMode,
-    project: input.project,
-    policy: input.policy,
-    specBeforeCode: input.specBeforeCode,
-  });
-  if (!enforced) {
-    return;
-  }
-
-  // 2. Only code executors are subject to the gate (§31.9)
+  // 1. Only code executors are subject to the gate (§31.9)
   // Non-code tasks, auditors, architects, reviewers, researchers, and post-code release verifiers bypass
   if (input.noCode === true) return;
   if (input.role && input.role !== "executor") return;
@@ -1060,13 +1250,62 @@ export async function verifySpecBeforeCodeGate(
     return;
   }
 
+  const taskRow = input.task ?? input.store.getTask(input.taskKey);
+  const taskConfMode = (taskRow as any)?.confirmation_mode ?? (input.task as any)?.confirmationMode;
+  const effectiveApprovalMode = resolveEffectiveApprovalMode({
+    taskConfirmationMode: taskConfMode,
+    approvalMode: input.approvalMode,
+    route: (taskRow as any)?.route ?? (input.task as any)?.route,
+  });
+  const isAutoMode = effectiveApprovalMode === "auto";
+
+  let autoSpecReviewHintPromise: Promise<string> | undefined;
+  const autoSpecReviewHint = (
+    headSha?: string | null,
+    cause?: string | null,
+  ): Promise<string> => {
+    if (headSha || cause) {
+      return resolveAutoSpecReviewHint(input, taskRow, input.taskKey, { headSha, cause });
+    }
+    if (!autoSpecReviewHintPromise) {
+      autoSpecReviewHintPromise = resolveAutoSpecReviewHint(input, taskRow, input.taskKey);
+    }
+    return autoSpecReviewHintPromise;
+  };
+  const errorWithModeHint = async (
+    message: string,
+    fallbackHint?: string,
+    headSha?: string | null,
+  ): Promise<OrchestratorError> =>
+    new OrchestratorError(
+      "spec-gate-violation",
+      message,
+      isAutoMode ? await autoSpecReviewHint(headSha, message) : fallbackHint,
+    );
+
   // §31.9: Task waiting at owner_gate cannot launch code before owner decision
-  if (input.task?.status === "waiting_approval" || input.task?.node === "owner_gate") {
+  if (input.task?.status === "waiting_approval" || input.task?.node === "owner_gate" || taskRow?.status === "waiting_approval" || taskRow?.node === "owner_gate") {
+    if (isAutoMode) {
+      throw await errorWithModeHint(
+        `spec-gate-violation: задача ${input.taskKey} ещё не имеет принятой спецификации; автоматический запуск кода запрещён`,
+      );
+    }
     throw new OrchestratorError(
       "spec-gate-violation",
       `spec-gate-violation: задача ${input.taskKey} ожидает одобрения владельца (owner_gate); запуск кода до решения владельца запрещён`,
       "Одобри спецификацию через команду approve до запуска кода",
     );
+  }
+
+  // 2. Is documentation enforcement active?
+  const enforced = isSpecBeforeCodeEnforced({
+    workGraphMode: input.workGraphMode,
+    project: input.project,
+    policy: input.policy,
+    specBeforeCode: input.specBeforeCode,
+  });
+  if (!enforced) {
+    return;
   }
 
   // 3. Resolve contract
@@ -1078,15 +1317,6 @@ export async function verifySpecBeforeCodeGate(
       input.payload,
       input,
     );
-
-  const taskRow = input.task ?? input.store.getTask(input.taskKey);
-  const taskConfMode = (taskRow as any)?.confirmation_mode ?? (input.task as any)?.confirmationMode;
-  const effectiveApprovalMode = resolveEffectiveApprovalMode({
-    taskConfirmationMode: taskConfMode,
-    approvalMode: input.approvalMode,
-    route: (taskRow as any)?.route ?? (input.task as any)?.route,
-  });
-  const isAutoMode = effectiveApprovalMode === "auto";
 
   let pendingContractToSave: SpecContract | null = null;
 
@@ -1131,6 +1361,8 @@ export async function verifySpecBeforeCodeGate(
 
   const targetSha = currentBaseSha ?? input.preparedBaseSha ?? input.baseSha;
 
+  const storedContract = input.store.getSpecContract(input.taskKey);
+
   // §31.9 NET-46: in auto mode, positive spec review on exact SHA automatically resolves & persists contract
   if (isAutoMode) {
     const specRev = await findAcceptedSpecReview({
@@ -1146,12 +1378,11 @@ export async function verifySpecBeforeCodeGate(
       targetSha,
     });
     if (specRev) {
-      const storedRev = input.store.getSpecContract(input.taskKey);
       let isRevokedForSameRev = false;
 
-      if (storedRev && (!storedRev.approval_id || !storedRev.approval_id.trim())) {
+      if (storedContract && (!storedContract.approval_id || !storedContract.approval_id.trim())) {
         const reviewFinishedTime = specRev.delegation.finished_at ?? specRev.delegation.updated_at ?? specRev.delegation.created_at;
-        if (reviewFinishedTime != null && reviewFinishedTime <= storedRev.updated_at) {
+        if (reviewFinishedTime != null && reviewFinishedTime <= storedContract.updated_at) {
           isRevokedForSameRev = true;
         }
       }
@@ -1215,7 +1446,24 @@ export async function verifySpecBeforeCodeGate(
     }
   }
 
-  if (!contract) {
+  const normKey = normalizeTaskKey(input.taskKey);
+  const targetProjId = (taskRow as any)?.project_id ?? (input.project as any)?.id;
+  const taskReviews = input.store.delegationsByTask(normKey).filter(
+    (d) =>
+      (d.level.includes("review") || d.level === "audit" || d.level === "spec_review") &&
+      d.level !== "release-audit" &&
+      d.status === "done" &&
+      (!targetProjId || !d.project_id || d.project_id === targetProjId),
+  );
+
+  const isStoredRevoked = Boolean(
+    storedContract && (!storedContract.approval_id || !storedContract.approval_id.trim()),
+  );
+  const hasValidApproval = Boolean(
+    contract?.approvalId && contract.approvalId.trim(),
+  );
+
+  if (!contract || (isAutoMode && !hasValidApproval && !isStoredRevoked && taskReviews.length > 0)) {
     if (!isAutoMode) {
       if (effectiveApprovalMode === "manual") {
         throw new OrchestratorError(
@@ -1231,168 +1479,141 @@ export async function verifySpecBeforeCodeGate(
       );
     }
 
-    const normKey = normalizeTaskKey(input.taskKey);
-    const delegations = input.store.delegationsByTask(normKey);
-    const targetProjId = (taskRow as any)?.project_id ?? (input.project as any)?.id;
-    const reviews = delegations.filter(
-      (d) =>
-        (d.level.includes("review") || d.level === "audit" || d.level === "spec_review") &&
-        d.level !== "release-audit" &&
-        d.status === "done" &&
-        Boolean(d.continue_from) &&
-        (!targetProjId || !d.project_id || d.project_id === targetProjId),
-    );
+    const reviews = taskReviews;
 
-    const specReviews = reviews.filter((r) => {
-      if (!r.attach) return false;
-      try {
-        const att = JSON.parse(r.attach);
-        return att?.kind === "spec_review";
-      } catch {
-        return false;
-      }
-    });
+    const autoViolation = async (
+      message: string,
+      headSha?: string | null,
+    ): Promise<OrchestratorError> =>
+      new OrchestratorError(
+        "spec-gate-violation",
+        message,
+        await autoSpecReviewHint(headSha, message),
+      );
 
     if (reviews.length === 0) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: задача ${input.taskKey} изменяет кодовую базу, но принятая спецификация или договор приёмки отсутствует (§31.9; approvalMode: auto)`,
-        "Назначь ревью спецификации через bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <headSha>",
+      throw await autoViolation(
+        `spec-gate-violation: по задаче ${input.taskKey} нет завершённого ревью спецификации для целевого коммита; принятая спецификация отсутствует (§31.9; approvalMode: auto)`,
       );
+    }
+
+    const latestReview = reviews[0];
+    let latestAttach: any = null;
+    if (latestReview.attach) {
+      try {
+        latestAttach = JSON.parse(latestReview.attach);
+      } catch {}
     }
 
     const events = input.store.listEvents("review.verdict");
-
-    // Check if there is a review specifically targeting targetSha
-    const targetReview = targetSha
-      ? (specReviews.find((r) => {
-          if (r.continue_from && isShaMatch(r.continue_from, targetSha)) {
-            return true;
-          }
-          if (r.attach) {
-            try {
-              const att = JSON.parse(r.attach);
-              if (att?.headSha && isShaMatch(att.headSha, targetSha)) {
-                return true;
-              }
-            } catch {}
-          }
-          return false;
-        }) ??
-        reviews.find((r) => {
-          if (r.continue_from && isShaMatch(r.continue_from, targetSha)) {
-            return true;
-          }
-          if (r.attach) {
-            try {
-              const att = JSON.parse(r.attach);
-              if (att?.headSha && isShaMatch(att.headSha, targetSha)) {
-                return true;
-              }
-            } catch {}
-          }
-          return false;
-        }))
-      : null;
-
-    if (targetSha && !targetReview) {
-      const shortSha = targetSha.slice(0, 7);
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для коммита ${shortSha} отсутствует принятое ревью спецификации либо спецификация была изменена после ревью (§31.9; approvalMode: auto)`,
-        `Назначь ревью спецификации на коммит ${shortSha} через bb orchestrator delegate ${input.taskKey} --level review --kind spec_review --from ${shortSha}`,
-      );
-    }
-
-    const reviewToCheck = targetReview ?? specReviews[0] ?? reviews[0];
-    const delEvent = events.slice().reverse().find((e) => {
+    const verdictEvent = events.slice().reverse().find((e) => {
       try {
-        return JSON.parse(e.payload).delegationId === reviewToCheck.id;
+        return JSON.parse(e.payload).delegationId === latestReview.id;
       } catch {
         return false;
       }
     });
-
-    let reviewToCheckVerdictOk = false;
-    if (delEvent) {
+    let verdictPayload: any = null;
+    if (verdictEvent) {
       try {
-        const p = JSON.parse(delEvent.payload);
-        reviewToCheckVerdictOk = p.verdict === "OK" && (p.blockers === 0 || p.blockers == null);
+        verdictPayload = JSON.parse(verdictEvent.payload);
       } catch {}
     }
+    const verdict = typeof verdictPayload?.verdict === "string" ? verdictPayload.verdict.toUpperCase() : undefined;
+    const blockers = typeof verdictPayload?.blockers === "number" ? verdictPayload.blockers : 0;
+    const verdictOk = verdict === "OK" && blockers === 0;
+    const attachKind = typeof latestAttach?.kind === "string" ? latestAttach.kind : undefined;
 
-    if (!reviewToCheckVerdictOk) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: спецификация для задачи ${input.taskKey} не принята ревью (последний вердикт: CHANGES или наличие блокеров; approvalMode: auto)`,
-        "Исправь замечания ревью и назначь повторное ревью спецификации",
+    if (attachKind && attachKind !== "spec_review") {
+      throw await autoViolation(
+        `spec-gate-violation: последнее ревью по задаче ${input.taskKey} было обычным ревью кода (делегирование ${latestReview.id}, kind=${attachKind}), требуется ревью спецификации (kind=spec_review)`,
       );
     }
 
-    let reviewToCheckProven = false;
-    if (reviewToCheck.attach) {
-      try {
-        const att = JSON.parse(reviewToCheck.attach);
-        reviewToCheckProven = Boolean(att && att.kind === "spec_review" && att.baseSha && att.headSha && att.repo);
-      } catch {}
+    if (attachKind !== "spec_review") {
+      throw await autoViolation(
+        `spec-gate-violation: последнее ревью по задаче ${input.taskKey} было обычным ревью кода или старой записью без доказанного диапазона (делегирование ${latestReview.id}, kind=review), требуется ревью спецификации (kind=spec_review). Для старой записи ревью без доказанного базового коммита требуется назначить ревью спецификации с явным диапазоном SHA (baseSha и headSha) до запуска кода`,
+      );
     }
+
+    if (verdict === "CHANGES" || blockers > 0) {
+      throw await autoViolation(
+        `spec-gate-violation: последнее ревью спецификации по задаче ${input.taskKey} (делегирование ${latestReview.id}) вернуло вердикт CHANGES (${blockers} блокеров)`,
+      );
+    }
+
+    if (!verdictOk) {
+      throw await autoViolation(
+        `spec-gate-violation: последнее ревью спецификации по задаче ${input.taskKey} (делегирование ${latestReview.id}) не содержит положительного вердикта OK; принятое ревью спецификации отсутствует`,
+      );
+    }
+
+    const reviewToCheckProven = Boolean(
+      latestAttach &&
+        latestAttach.kind === "spec_review" &&
+        latestAttach.baseSha &&
+        latestAttach.headSha &&
+        latestAttach.repo,
+    );
 
     if (!reviewToCheckProven) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
+      throw await autoViolation(
         `spec-gate-violation: задача ${input.taskKey} изменяет кодовую базу, но принятая спецификация отсутствует (§31.9). Для старой записи ревью без доказанного базового коммита требуется назначить ревью спецификации с явным диапазоном SHA (baseSha и headSha) до запуска кода`,
-        "Назначь ревью спецификации с явным диапазоном SHA через bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <headSha> или одобри спецификацию через команду approve",
       );
     }
 
-    if (reviewToCheck && reviewToCheck.attach) {
-      try {
-        const att = JSON.parse(reviewToCheck.attach);
-        if (att?.baseSha && att?.headSha && input.cmd && input.repoRoot) {
-          const currentRepo = await resolveRepoIdentity(input.cmd, input.repoRoot);
-          if (att.repo && currentRepo && att.repo !== currentRepo) {
-            throw new OrchestratorError(
-              "spec-gate-violation",
-              `spec-gate-violation: ревью спецификации выполнено в другом репозитории (${att.repo} !== ${currentRepo}; approvalMode: auto)`,
-              "Назначь ревью спецификации в репозитории текущего проекта",
-            );
-          }
-          const rangeCheck = await verifySpecReviewRange(input.cmd, input.repoRoot, att.baseSha, att.headSha);
-          if (!rangeCheck.ok) {
-            throw new OrchestratorError(
-              "spec-gate-violation",
-              `spec-gate-violation: диапазон ревью спецификации ${att.baseSha.slice(0, 7)}..${att.headSha.slice(0, 7)} содержит изменения исходного кода (§31.9; approvalMode: auto)`,
-              "Ревью спецификации должно охватывать только файлы спецификаций и документации",
-            );
-          }
+    if (latestAttach?.baseSha && latestAttach?.headSha && input.cmd && input.repoRoot) {
+      const currentRepo = await resolveRepoIdentity(input.cmd, input.repoRoot);
+      if (latestAttach.repo && currentRepo && latestAttach.repo !== currentRepo) {
+        let attachedRepo = latestAttach.repo;
+        try {
+          attachedRepo = realpathSync(latestAttach.repo);
+        } catch {}
+        let repoMatches = attachedRepo === currentRepo;
+        if (!repoMatches) {
+          try {
+            repoMatches = (await resolveRepoIdentity(input.cmd, latestAttach.repo)) === currentRepo;
+          } catch {}
         }
-      } catch (err: any) {
-        if (err instanceof OrchestratorError) throw err;
+        if (!repoMatches) {
+          throw await autoViolation(
+            `spec-gate-violation: ревью спецификации выполнено в другом репозитории (${latestAttach.repo} !== ${currentRepo}; approvalMode: auto)`,
+          );
+        }
+      }
+      const rangeCheck = await verifySpecReviewRange(input.cmd, input.repoRoot, latestAttach.baseSha, latestAttach.headSha);
+      if (!rangeCheck.ok) {
+        throw await autoViolation(
+          `spec-gate-violation: диапазон ревью спецификации ${latestAttach.baseSha.slice(0, 7)}..${latestAttach.headSha.slice(0, 7)} содержит изменения исходного кода (§31.9; approvalMode: auto)`,
+        );
       }
     }
 
-    if (targetSha) {
-      const shortSha = targetSha.slice(0, 7);
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для коммита ${shortSha} отсутствует принятое ревью спецификации либо спецификация была изменена после ревью (§31.9; approvalMode: auto)`,
-        `Назначь ревью спецификации на коммит ${shortSha} через bb orchestrator delegate ${input.taskKey} --level review --kind spec_review --from ${shortSha}`,
+    if (targetSha && latestAttach?.headSha && !isShaMatch(latestAttach.headSha, targetSha)) {
+      throw await autoViolation(
+        `spec-gate-violation: спецификация изменилась после принятия ревью: ревью спецификации принято для редакции ${latestAttach.headSha}, текущая целевая редакция ${targetSha} (§31.9; approvalMode: auto)`,
+        targetSha,
       );
     }
 
-    throw new OrchestratorError(
-      "spec-gate-violation",
-      `spec-gate-violation: задача ${input.taskKey} изменяет кодовую базу, но принятая спецификация или договор приёмки отсутствует (§31.9; approvalMode: auto)`,
-      "Прими спецификацию (spec) или зафиксируй ссылку на существующий пункт/основание до запуска кода",
+    throw await autoViolation(
+      `spec-gate-violation: по задаче ${input.taskKey} не удалось подтвердить принятое ревью спецификации для целевого коммита; принятая спецификация отсутствует (§31.9; approvalMode: auto)`,
     );
   }
 
   // 4. Verify approval linkage (§31.9: "привязано к той же редакции")
   if (!contract.approvalId || !contract.approvalId.trim() || !contract.approvalId.startsWith("appr:")) {
+    if (isAutoMode) {
+      throw await errorWithModeHint(
+        `spec-gate-violation: ревью спецификации по задаче ${input.taskKey} отсутствует или его принятие было отозвано; идентификатор принятия отсутствует либо имеет неверный формат`,
+      );
+    }
     throw new OrchestratorError(
       "spec-gate-violation",
-      `spec-gate-violation: принятие спецификации или договора приёмки для задачи ${input.taskKey} отсутствует или было отозвано (approvalId отсутствует или неверный формат: ${contract.approvalId})`,
-      "Одобри спецификацию через команду approve или дождись подтверждения ревью до запуска кода",
+      `spec-gate-violation: принятие спецификации или договора приёмки для задачи ${input.taskKey} отсутствует или было отозвано (approvalId отсутствует, отозван или имеет неверный формат)`,
+      effectiveApprovalMode === "manual"
+        ? "Одобри спецификацию через команду approve до запуска кода"
+        : undefined,
     );
   }
   if (contract.approvalId.startsWith("appr:")) {
@@ -1423,16 +1644,16 @@ export async function verifySpecBeforeCodeGate(
       /^[0-9a-fA-F]{4,40}$/.test(apprSha)
     ) {
       if (!isShaMatch(apprSha, contract.specSha)) {
-        throw new OrchestratorError(
-          "spec-gate-violation",
-          `spec-gate-violation: принятие ${contract.approvalId} привязано к другой редакции спецификации (${apprSha} !== ${contract.specSha})`,
+        throw await errorWithModeHint(
+          `spec-gate-violation: спецификация изменилась после одобрения: принятие ${contract.approvalId} привязано к редакции ${apprSha}, текущая редакция спецификации ${contract.specSha}`,
+          undefined,
+          contract.specSha,
         );
       }
     }
   }
 
   // If stored contract exists in DB or task is manual, ensure approvalId matches and is not revoked
-  const storedContract = input.store.getSpecContract(input.taskKey);
   const effectiveConfMode =
     (taskConfMode === "auto" || taskConfMode === "manual")
       ? taskConfMode
@@ -1458,10 +1679,17 @@ export async function verifySpecBeforeCodeGate(
   } else if (storedContract) {
     if (!storedContract.approval_id || !storedContract.approval_id.trim()) {
       if (!pendingContractToSave) {
+        if (isAutoMode) {
+          throw await errorWithModeHint(
+            `spec-gate-violation: ревью спецификации по задаче ${input.taskKey} отсутствует или его принятие было отозвано в task_spec_contracts`,
+          );
+        }
         throw new OrchestratorError(
           "spec-gate-violation",
           `spec-gate-violation: задача ${input.taskKey} требует одобрения владельца в task_spec_contracts, но запись отсутствует или была отозвана`,
-          "Одобри спецификацию через команду approve до запуска кода",
+          effectiveApprovalMode === "manual"
+            ? "Одобри спецификацию через команду approve до запуска кода"
+            : undefined,
         );
       }
     } else if (!pendingContractToSave) {
@@ -1617,9 +1845,10 @@ export async function verifySpecBeforeCodeGate(
         );
         if (diffRes.exitCode === 0 && diffRes.stdout.trim()) {
           const changed = diffRes.stdout.trim().split("\n").map((s) => s.trim()).filter(Boolean);
-          throw new OrchestratorError(
-            "spec-gate-violation",
-            `spec-gate-violation: целевая базовая ветка изменилась (${prepSha.slice(0, 7)} -> ${currentBaseSha.slice(0, 7)}), спецификация была изменена: ${changed.join(", ")}; требуется новая сверка`,
+          throw await errorWithModeHint(
+            `spec-gate-violation: спецификация изменилась после одобрения: целевая базовая ветка изменилась (${prepSha} -> ${currentBaseSha}), изменены документы: ${changed.join(", ")}; требуется новая сверка`,
+            "Согласуй изменения спецификации заново перед запуском реализации",
+            currentBaseSha,
           );
         }
       }
@@ -1633,10 +1862,10 @@ export async function verifySpecBeforeCodeGate(
             { cwd },
           );
           if (specDiff.exitCode !== 0) {
-            throw new OrchestratorError(
-              "spec-gate-violation",
-              `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha.slice(0, 7)} была изменена по сравнению с принятой версией (${contract.specSha.slice(0, 7)})`,
+            throw await errorWithModeHint(
+              `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`,
               "Согласуй изменения спецификации заново перед запуском реализации",
+              currentBaseSha,
             );
           }
         }
@@ -1663,10 +1892,10 @@ export async function verifySpecBeforeCodeGate(
               { cwd },
             );
             if (adrDiff.exitCode !== 0) {
-              throw new OrchestratorError(
-                "spec-gate-violation",
-                `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha.slice(0, 7)} был изменен по сравнению с принятой версией (${contract.specSha.slice(0, 7)})`,
+              throw await errorWithModeHint(
+                `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha})`,
                 "Согласуй изменения ADR заново перед запуском реализации",
+                currentBaseSha,
               );
             }
           }
@@ -1752,9 +1981,10 @@ export async function verifySpecBeforeCodeGate(
             { cwd },
           );
           if (specDiff.exitCode !== 0) {
-            throw new OrchestratorError(
-              "spec-gate-violation",
-              `spec-gate-violation: спецификация ${sp} в базовом коммите была изменена по сравнению с принятой версией`,
+            throw await errorWithModeHint(
+              `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`,
+              "Согласуй изменения спецификации заново перед запуском реализации",
+              currentBaseSha,
             );
           }
         }

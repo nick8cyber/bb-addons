@@ -1,7 +1,7 @@
 // plugins/bb-plugin-orchestrator/src/transition-matrix.ts
 // Pure Transition Matrix & Engine for bb-plugin-orchestrator
 // Spec: docs/specs/orchestrator.md §28.1 (Revision 34.2)
-// Exactly 82 rules matching §28.1 matrix rows 1..82.
+// Rules matching §28.1 matrix rows; rows 83–84 cover strict spec-gate recovery.
 
 import { OrchestratorError } from "./errors.js";
 
@@ -107,6 +107,12 @@ export type TransitionEvent =
       reason?: string;
     }
   | {
+      type: "spec_review_reject";
+      reason: string;
+      target?: TaskNode;
+      isOwnerOrCoordinator?: boolean;
+    }
+  | {
       type: "spec_review_question_or_no_verdict";
       exhausted?: boolean;
       nudgeCount?: number;
@@ -165,6 +171,7 @@ export type TransitionEvent =
   | {
       type: "code_reject";
       reason: string;
+      target?: TaskNode;
       isOwnerOrCoordinator?: boolean;
     }
   | {
@@ -385,7 +392,7 @@ function matchesEventType(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §28.1 TRANSITION TABLE AS PURE DATA (82 rules matching spec §28.1 matrix)
+// §28.1 TRANSITION TABLE AS PURE DATA
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const TRANSITION_TABLE: readonly TransitionRule[] = [
@@ -1618,6 +1625,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     description: "ручной возврат на доработку владельцем/координатором -> code (running)",
     resolve(input) {
       if (input.event.type !== "code_reject") return null;
+      if (input.event.target && input.event.target !== "code") return null;
       if (input.event.isOwnerOrCoordinator === false) {
         return {
           allowed: false,
@@ -2971,6 +2979,83 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       };
     },
   },
+
+  // ── Row 83: feature | spec_review | coordinator/owner reject --target spec -> spec (running)
+  {
+    id: "rule-83-feature-spec-review-reject-spec",
+    rowNumber: 83,
+    route: "feature",
+    node: "spec_review",
+    status: "running",
+    eventType: "spec_review_reject",
+    description: "возврат feature со spec_review в spec координатором/владельцем для восстановления spec-gate",
+    resolve(input) {
+      if (input.event.type !== "spec_review_reject") return null;
+      if (input.event.isOwnerOrCoordinator === false) {
+        return {
+          allowed: false,
+          errorCode: "permission-denied",
+          errorMessage: "permission-denied: owner-or-coordinator-only",
+          toNode: "spec_review",
+          toStatus: input.status,
+          reason: "permission-denied: owner-or-coordinator-only",
+          ruleId: "rule-83-feature-spec-review-reject-spec",
+        };
+      }
+      if (input.event.target !== "spec") {
+        return {
+          allowed: false,
+          errorCode: "target-invalid",
+          errorMessage: `target-invalid: target ${input.event.target ?? "undefined"} not allowed for spec_review`,
+          toNode: "spec_review",
+          toStatus: input.status,
+          reason: "target-invalid: spec_review accepts only target spec",
+          ruleId: "rule-83-feature-spec-review-reject-spec",
+        };
+      }
+      return {
+        allowed: true,
+        toNode: "spec",
+        toStatus: "running",
+        reason: input.event.reason || "spec review rejected -> return to spec",
+        ruleId: "rule-83-feature-spec-review-reject-spec",
+        action: { retryDispatch: true, dispatchNode: "spec" },
+      };
+    },
+  },
+
+  // ── Row 84: feature | code | coordinator/owner reject --target spec -> spec (running)
+  {
+    id: "rule-84-feature-code-reject-spec",
+    rowNumber: 84,
+    route: "feature",
+    node: "code",
+    status: ["running", "stalled"],
+    eventType: "code_reject",
+    description: "возврат feature из ложного/дефектного code в spec координатором/владельцем для восстановления spec-gate",
+    resolve(input) {
+      if (input.event.type !== "code_reject" || input.event.target !== "spec") return null;
+      if (input.event.isOwnerOrCoordinator === false) {
+        return {
+          allowed: false,
+          errorCode: "permission-denied",
+          errorMessage: "permission-denied: owner-or-coordinator-only",
+          toNode: "code",
+          toStatus: input.status,
+          reason: "permission-denied: owner-or-coordinator-only",
+          ruleId: "rule-84-feature-code-reject-spec",
+        };
+      }
+      return {
+        allowed: true,
+        toNode: "spec",
+        toStatus: "running",
+        reason: input.event.reason || "code rejected because spec acceptance is invalid -> return to spec",
+        ruleId: "rule-84-feature-code-reject-spec",
+        action: { retryDispatch: true, dispatchNode: "spec" },
+      };
+    },
+  }
 ];
 
 export function resolveTransition(input: TransitionInput): TransitionResolution {

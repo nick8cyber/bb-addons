@@ -12,6 +12,7 @@ import { type CmdRunner, createCmd } from "../src/cmd.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { createPlugin } from "../server.js";
 import {
+  assertGraphAllowsDirectAction,
   checkAndPrepareTaskBranch,
   archiveAndCleanupTaskBranch,
   computeTaskBranch,
@@ -3541,3 +3542,375 @@ test("§34.5 / Reviewer Б8: executeChecks uses task.branch when task.result_sha
 });
 
 
+
+// ── §31.9 п.5 (PLUG-441 заход 9): двухшаговое восстановление через production CLI reject ──
+
+for (const fromNode of ["spec_review", "code"] as const) {
+  test(`§31.9 п.5 PLUG-441: CLI reject --target spec from ${fromNode} clears stale verdict and prints delegate --level spec`, async () => {
+    const key = fromNode === "spec_review" ? "PLUG-RS1" : "PLUG-RS2";
+    const host = await hostWith({ workGraph: "strict" });
+    const db = (host.bb.storage as any).database();
+    const store = new DelegationStore(db);
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    } as any);
+    store.updateTask(key, {
+      node: fromNode,
+      status: "running",
+      payload: JSON.stringify({
+        spec_review_verdict: "OK",
+        spec_review_blockers: 0,
+        spec_gate_error: "spec-gate-violation: test",
+        spec_gate_hint: `bb orchestrator reject ${key} --target spec --reason spec-review-missing`,
+      }),
+    } as any);
+    const specSha = "a".repeat(40);
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_1",
+      kind: "behavior_change",
+      specPath: `docs/specs/${key}.md`,
+      specSha,
+      approvalId: `appr:proj_1:${key}:${specSha}:1`,
+    });
+
+    // Текстовый вывод: готовая команда шага 2 с реальным ключом, без плейсхолдеров.
+    const res = await host.harness.runCli(
+      ["reject", key, "--target", "spec", "--reason", "spec-review-missing"],
+      { threadId: "thr_coord" } as any,
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    const nextCommand = `bb orchestrator delegate ${key} --level spec`;
+    assert.ok(
+      res.stdout.includes(
+        `задача ${key} возвращена в узел spec (причина: spec-review-missing); запусти спецификацию: ${nextCommand}`,
+      ),
+      `stdout must contain step-2 command; got: ${res.stdout}`,
+    );
+    assert.ok(!/<KEY>|<SHA>|approve/.test(res.stdout), `no placeholders/approve: ${res.stdout}`);
+
+    const task = store.getTask(key)!;
+    assert.equal(task.node, "spec");
+    assert.equal(task.status, "running");
+    const payload = JSON.parse(task.payload ?? "{}");
+    assert.equal(payload.spec_review_verdict, undefined);
+    assert.equal(payload.spec_review_blockers, undefined);
+    assert.equal(payload.spec_gate_error, undefined);
+    assert.equal(payload.spec_gate_hint, undefined);
+    const contract = store.getSpecContract(key);
+    assert.ok(contract, "spec contract row must remain (revoked, not deleted)");
+    assert.equal(contract.approval_id, null, "spec contract approval must be revoked");
+    assert.equal(contract.spec_sha, null, "spec contract spec_sha must be revoked");
+  });
+}
+
+test("§31.9 п.5 PLUG-441: CLI reject --target spec --json returns next_command", async () => {
+  const key = "PLUG-RS3";
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, { node: "spec_review", status: "running" } as any);
+  const res = await host.harness.runCli(
+    ["reject", key, "--target", "spec", "--reason", "spec-review-changes", "--json"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(res.exitCode, 0, res.stderr);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.task.node, "spec");
+  assert.equal(data.next_command, `bb orchestrator delegate ${key} --level spec`);
+});
+
+// ── §32.1 п.1, §31.9 п.5 (PLUG-441 заход 12): исключение strict mode для шага 2 восстановления spec ──
+
+test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --level spec in strict when node=spec, status=running and no active delegation", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const key = "PLUG-ST1";
+
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, { node: "spec", status: "running" } as any);
+
+  // 1. Прямой delegate --level spec разрешён в strict (исключение шага 2)
+  await assertGraphAllowsDirectAction(store, key, "strict", {
+    command: "delegate",
+    level: "spec",
+  });
+
+  // 2. Другой уровень на spec/running отклонён graph-managed
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "complex",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // 3. Другая команда (merge, release) отклонена graph-managed
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "merge",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "release",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // 4. delegate --level spec на другом узле (spec_review, code) отклонён graph-managed
+  store.updateTask(key, { node: "spec_review", status: "running" } as any);
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  store.updateTask(key, { node: "code", status: "running" } as any);
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // 5. delegate --level spec на другом статусе (например, stalled) отклонён graph-managed
+  store.updateTask(key, { node: "spec", status: "stalled" } as any);
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // 6. delegate --level spec на spec/running, пока есть активное делегирование (dispatching/running) отклонён graph-managed
+  store.updateTask(key, { node: "spec", status: "running" } as any);
+  const del = store.insert({
+    taskKey: key,
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "feature",
+    preset: "preset_1",
+    provider: "provider_1",
+  });
+  // status is 'dispatching'
+  assert.equal(store.hasActiveDelegation(key), true);
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // status is 'running'
+  store.setStatus(del.id, "running");
+  assert.equal(store.hasActiveDelegation(key), true);
+  await assert.rejects(
+    async () =>
+      await assertGraphAllowsDirectAction(store, key, "strict", {
+        command: "delegate",
+        level: "spec",
+      }),
+    (err: any) => err.code === "graph-managed",
+  );
+
+  // status is 'done' (не активно) -> снова разрешён
+  store.setStatus(del.id, "done");
+  assert.equal(store.hasActiveDelegation(key), false);
+  await assertGraphAllowsDirectAction(store, key, "strict", {
+    command: "delegate",
+    level: "spec",
+  });
+});
+
+const POLICY_WITH_SPEC = JSON.stringify({
+  version: 1,
+  limits: { maxActive: 5 },
+  levels: {
+    simple: { chain: ["simple"] },
+    complex: { chain: ["simple"] },
+    spec: { chain: ["simple"] },
+  },
+  routes: {
+    simple: { preset: "simple", provider: "acp-opencode" },
+  },
+});
+
+test("§31.9 п.5 PLUG-441: End-to-end recovery through CLI reject then delegate --level spec in strict", async () => {
+  const key = "PLUG-RS4";
+  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+
+  let spawned = 0;
+  host.harness.sdk.stub("threads.get", async () => ({
+    id: "thr_coord",
+    parentThreadId: null,
+    title: "coordinator",
+    titleFallback: null,
+    originPluginId: null,
+    projectId: "proj_1",
+  }));
+  host.harness.sdk.stub("threads.spawn", async () => ({ id: `thr_exec_${++spawned}` }));
+
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, { node: "spec_review", status: "running" } as any);
+
+  // Шаг 1: CLI reject --target spec переводит задачу в spec/running и печатает команду шага 2
+  const rejRes = await host.harness.runCli(
+    ["reject", key, "--target", "spec", "--reason", "spec-review-changes"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(rejRes.exitCode, 0, rejRes.stderr);
+  assert.ok(rejRes.stdout.includes(`bb orchestrator delegate ${key} --level spec`));
+
+  const taskAfterReject = store.getTask(key)!;
+  assert.equal(taskAfterReject.node, "spec");
+  assert.equal(taskAfterReject.status, "running");
+
+  // Шаг 2: Выполнение команды шага 2 через CLI в strict проходит и создаёт делегирование
+  const delRes = await host.harness.runCli(
+    ["delegate", key, "--level", "spec"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(delRes.exitCode, 0, delRes.stderr);
+
+  // Проверяем созданное делегирование уровня spec
+  const activeDel = store.activeByTaskKey(key);
+  assert.ok(activeDel, "delegation row of level spec must be created");
+  assert.equal(activeDel.level, "spec");
+
+  // Повторный вызов delegate --level spec пока активно делегирование отклонён graph-managed
+  const repeatRes = await host.harness.runCli(
+    ["delegate", key, "--level", "spec", "--json"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(repeatRes.exitCode, 1);
+  const repeatData = JSON.parse(repeatRes.stdout);
+  assert.equal(repeatData.error.code, "graph-managed");
+});
+
+test("§31.9 п.5 PLUG-441: Tool orchestrator_delegate allows --level spec in strict when node=spec, status=running", async () => {
+  const key = "PLUG-RS5";
+  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+
+  let spawned = 0;
+  host.harness.sdk.stub("threads.get", async () => ({
+    id: "thr_coord",
+    parentThreadId: null,
+    title: "coordinator",
+    titleFallback: null,
+    originPluginId: null,
+    projectId: "proj_1",
+  }));
+  host.harness.sdk.stub("threads.spawn", async () => ({ id: `thr_exec_${++spawned}` }));
+
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, { node: "spec", status: "running" } as any);
+
+  const rawRes = (await host.harness.callAgentTool(
+    "orchestrator_delegate",
+    { taskKey: key, level: "spec" },
+    { threadId: "thr_coord" },
+  )) as string;
+  const parsed = JSON.parse(rawRes);
+  assert.equal(parsed.ok, true, `tool call must succeed: ${rawRes}`);
+  assert.equal(parsed.level, "spec");
+
+  // Проверяем, что в store создано активное делегирование уровня spec
+  assert.ok(store.activeByTaskKey(key));
+});
+
+test("§31.9 п.5 PLUG-441: RPC ownerReject pushes step 2 command to coordinator thread", async () => {
+  const key = "PLUG-RS6";
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord_99",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, { node: "spec_review", status: "running" } as any);
+
+  const sentMessages: { threadId: string; text: string }[] = [];
+  host.harness.sdk.stub("threads.send", async (args: any) => {
+    if (args.input?.[0]?.text) {
+      sentMessages.push({ threadId: args.threadId, text: args.input[0].text });
+    }
+    return { id: "msg_1" };
+  });
+
+  const res = (await host.harness.callRpc("ownerReject", {
+    taskKey: key,
+    target: "spec",
+    reason: "spec-review-changes",
+  })) as any;
+
+  assert.equal(res.ok, true);
+  assert.equal(res.node, "spec");
+  assert.equal(res.next_command, `bb orchestrator delegate ${key} --level spec`);
+
+  // Проверяем доставку сообщения в тред координатора
+  const coordMsg = sentMessages.find((m) => m.threadId === "thr_coord_99");
+  assert.ok(coordMsg, "message must be pushed to coordinator thread");
+  assert.ok(
+    coordMsg.text.includes(`bb orchestrator delegate ${key} --level spec`),
+    `coordinator message must include step 2 command, got: ${coordMsg.text}`,
+  );
+});

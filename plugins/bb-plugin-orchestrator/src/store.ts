@@ -1125,6 +1125,10 @@ export class DelegationStore {
       .get(normalizeTaskKey(taskKey)) as DelegationRow | undefined;
   }
 
+  hasActiveDelegation(taskKey: string): boolean {
+    return Boolean(this.activeByTaskKey(taskKey));
+  }
+
   list(filter: { coordinatorThreadId?: string; status?: string } = {}): DelegationRow[] {
     const where: string[] = [];
     const args: unknown[] = [];
