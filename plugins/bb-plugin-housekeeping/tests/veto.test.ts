@@ -21,8 +21,8 @@ test("§11.2: Active and running threads are strictly vetoed", () => {
 });
 
 test("§11.2: Pinned threads are strictly vetoed", () => {
-  const pinned: VetoCheckInput = { threadId: "thr-pin", pinned: true };
-  const unpinned: VetoCheckInput = { threadId: "thr-unpin", pinned: false };
+  const pinned: VetoCheckInput = { threadId: "thr-pin", pinnedAt: Date.now() };
+  const unpinned: VetoCheckInput = { threadId: "thr-unpin", pinnedAt: null };
 
   assert.equal(evaluateThreadVeto(pinned, DEFAULT_PROTECT).allowed, false);
   assert.equal(evaluateThreadVeto(unpinned, DEFAULT_PROTECT).allowed, true);
@@ -101,7 +101,7 @@ test("§11.3: Tree deletion requires ALL nodes in tree to be archived longer tha
   assert.ok(eval3.vetoReasons.some((r) => r.reason.includes("Thread is not archived")));
 
   // Case 4: Child is pinned -> REJECTED
-  const childPinned: VetoCheckInput = { threadId: "thr-child-pinned", archivedAt: oldArchiveDate, pinned: true };
+  const childPinned: VetoCheckInput = { threadId: "thr-child-pinned", archivedAt: oldArchiveDate, pinnedAt: oldArchiveDate };
   const eval4 = evaluateTreeForDeletion(rootOld, [childPinned], DEFAULT_PROTECT, thresholdDays, now);
   assert.equal(eval4.eligibleForDeletion, false);
   assert.ok(eval4.vetoReasons.some((r) => r.reason.includes("Thread is pinned")));

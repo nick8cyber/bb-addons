@@ -21,7 +21,7 @@ export function evaluateThreadVeto(thread: VetoCheckInput, protect: ProtectConfi
   }
 
   // 2. Pinned thread
-  if (thread.pinned) {
+  if (thread.pinnedAt != null || thread.pinned) {
     return {
       allowed: false,
       vetoReason: "Thread is pinned",

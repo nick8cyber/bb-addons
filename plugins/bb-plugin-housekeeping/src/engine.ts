@@ -16,6 +16,8 @@ import { runHostProviderSessions } from "./modules/host-provider-sessions.js";
 import { runGitCopies } from "./modules/git-copies.js";
 import { generateGiantThreadSummary, type GiantThreadSummaryResult } from "./modules/giant-thread-summary.js";
 import type { ThreadProtectionProvider } from "./protection.js";
+import { SqliteThreadEventReader, type ThreadEventReader } from "./thread-events.js";
+import { join } from "node:path";
 
 export interface HousekeepingEngineDeps {
   config: HousekeepingConfig;
@@ -24,6 +26,7 @@ export interface HousekeepingEngineDeps {
   pluginsApi?: StorageRetentionRpcApi;
   dataDir?: string;
   nowMs?: () => number;
+  eventReader?: ThreadEventReader;
   log?: {
     info(msg: string): void;
     warn(msg: string): void;
@@ -43,6 +46,7 @@ export class HousekeepingEngine {
   private deps: HousekeepingEngineDeps;
   private journal: JournalStore;
   private config: HousekeepingConfig;
+  private eventReader: ThreadEventReader;
   private lastRunAt: string | null = null;
   private lastRunStatus: string | null = null;
   private moduleResults: Map<string, ModuleExecutionResult> = new Map();
@@ -52,6 +56,9 @@ export class HousekeepingEngine {
     this.config = deps.config;
     this.journal = new JournalStore(deps.db);
     this.journal.init();
+    this.eventReader =
+      deps.eventReader ??
+      new SqliteThreadEventReader(deps.dataDir ? join(deps.dataDir, "bb.db") : undefined);
   }
 
   public updateConfig(newConfig: HousekeepingConfig): void {
@@ -173,6 +180,7 @@ export class HousekeepingEngine {
             nowMs: this.deps.nowMs,
             log: this.deps.log,
             protectionProvider: this.deps.protectionProvider,
+            eventReader: this.eventReader,
             checkWorktreeClean: this.deps.checkWorktreeClean,
           },
           modeOverride,
@@ -185,6 +193,7 @@ export class HousekeepingEngine {
           journal: this.journal,
           dataDir: this.deps.dataDir,
           nowMs: this.deps.nowMs,
+          eventReader: this.eventReader,
         });
         result = r;
         break;
@@ -296,6 +305,7 @@ export class HousekeepingEngine {
       journal: this.journal,
       dataDir: this.deps.dataDir,
       nowMs: this.deps.nowMs,
+      eventReader: this.eventReader,
     });
     return data;
   }
@@ -303,6 +313,7 @@ export class HousekeepingEngine {
   public async getGiantThreadSummary(threadId: string): Promise<GiantThreadSummaryResult> {
     return generateGiantThreadSummary(threadId, {
       sdkThreads: this.deps.sdkThreads,
+      eventReader: this.eventReader,
     });
   }
 }

@@ -106,34 +106,54 @@ export default async function plugin(bb: BbPluginApi) {
     return source.path;
   };
 
-  const checkWorktreeClean = async (threadId: string): Promise<boolean> => {
+  const checkWorktreeClean = async (
+    threadId: string,
+    thread?: Record<string, unknown>,
+  ): Promise<boolean> => {
     try {
-      const raw = (await bb.sdk.environments.list()) as unknown;
-      const rows = Array.isArray(raw)
-        ? raw
-        : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).environments)
-          ? ((raw as Record<string, unknown>).environments as unknown[])
-          : [];
+      let t = thread;
+      if (!t && bb.sdk.threads?.get) {
+        t = (await bb.sdk.threads.get({ threadId })) as Record<string, unknown>;
+      }
+      let envPath =
+        typeof t?.environmentPath === "string" && t.environmentPath ? t.environmentPath : undefined;
+      const environmentId =
+        typeof t?.environmentId === "string" && t.environmentId ? t.environmentId : undefined;
 
-      for (const row of rows) {
-        if (!row || typeof row !== "object") continue;
-        const env = row as Record<string, unknown>;
-        const envThreadId = env.threadId ?? env.targetThreadId;
-        if (envThreadId === threadId && typeof env.path === "string" && env.path) {
-          try {
-            const { stdout } = await execFileAsync("git", ["-C", env.path, "status", "--porcelain"], {
-              encoding: "utf8",
-              timeout: 10000,
-            });
-            if (stdout.trim() !== "") {
-              return false; // uncommitted changes exist
-            }
-          } catch {
-            return false; // fail-closed on git error
+      if (!envPath && environmentId) {
+        try {
+          const env = (await bb.sdk.environments.get({ environmentId })) as Record<string, unknown>;
+          if (typeof env?.path === "string" && env.path) {
+            envPath = env.path;
           }
+        } catch {
+          // fail closed: if environmentId exists but get() failed, consider worktree dirty
+          return false;
         }
       }
-      return true;
+
+      // If environmentId exists but we still don't have envPath -> fail-closed: dirty
+      if (environmentId && !envPath) {
+        return false;
+      }
+
+      // If thread has no environment associated, worktree is not dirty
+      if (!envPath) {
+        return true;
+      }
+
+      try {
+        const { stdout } = await execFileAsync("git", ["-C", envPath, "status", "--porcelain"], {
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        if (stdout.trim() !== "") {
+          return false; // uncommitted changes exist
+        }
+        return true;
+      } catch {
+        return false; // fail-closed on git error
+      }
     } catch {
       return false; // fail-closed
     }

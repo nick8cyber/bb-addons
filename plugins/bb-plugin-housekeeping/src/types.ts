@@ -107,6 +107,7 @@ export interface VetoCheckInput {
   status?: string | null;
   visibility?: string | null;
   lifecycleOwnerThreadId?: string | null;
+  pinnedAt?: string | number | null;
   pinned?: boolean | null;
   archivedAt?: string | number | null;
   deletedAt?: string | number | null;

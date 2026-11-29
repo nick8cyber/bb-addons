@@ -1,9 +1,12 @@
+import type { ThreadEventReader } from "../thread-events.js";
+
 export interface GiantThreadDeps {
   sdkThreads: {
     get(args: { threadId: string }): Promise<Record<string, unknown>>;
     childSummary?(args: { threadId: string }): Promise<unknown>;
     experimental_listDescendants?(args: { threadIds: string[]; includeArchived?: boolean; includeHidden?: boolean }): Promise<unknown>;
   };
+  eventReader?: ThreadEventReader;
 }
 
 export interface GiantThreadSummaryResult {
@@ -26,7 +29,10 @@ export async function generateGiantThreadSummary(
   const title = (thread.title as string) || "Untitled Thread";
   const projectId = (thread.projectId as string) || "unknown";
   const status = (thread.status as string) || "unknown";
-  const eventCount = (thread.eventCount as number) || 0;
+  if (!deps.eventReader) {
+    throw new Error("Thread event count reader is unavailable (fail-closed)");
+  }
+  const eventCount = await deps.eventReader.getEventCount(threadId);
   const createdAt = thread.createdAt ? String(thread.createdAt) : undefined;
   const updatedAt = thread.updatedAt ? String(thread.updatedAt) : undefined;
 

@@ -226,13 +226,13 @@ test("blocker 3: pinned state is re-checked immediately before delete", async ()
   const journal = makeJournal();
   const now = Date.now();
   const deletedIds: string[] = [];
-  const root = { id: "thr-root", archivedAt: now - 20 * dayMs, status: "idle", pinned: false };
+  const root = { id: "thr-root", archivedAt: now - 20 * dayMs, status: "idle", pinnedAt: null as number | null };
   const sdkThreads = makeSdk([root], { "thr-root": [] }, deletedIds);
   let descendantCalls = 0;
   const originalListDescendants = sdkThreads.experimental_listDescendants!;
   sdkThreads.experimental_listDescendants = async (args) => {
     descendantCalls++;
-    if (descendantCalls > 1) root.pinned = true;
+    if (descendantCalls > 1) root.pinnedAt = Date.now();
     return originalListDescendants(args);
   };
 

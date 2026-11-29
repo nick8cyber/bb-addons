@@ -4,6 +4,7 @@ import { HousekeepingEngine } from "../src/engine.js";
 import { executeHousekeepingCli } from "../src/cli.js";
 import { createTestDb } from "./mock-db.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
+import { MockThreadEventReader } from "../src/thread-events.js";
 
 function setupEngine() {
   const db = createTestDb();
@@ -14,7 +15,6 @@ function setupEngine() {
     get: async ({ threadId }: { threadId: string }) => ({
       id: threadId,
       title: "Task 1",
-      eventCount: 30000,
       projectId: "proj-test",
       status: "active",
       archivedAt: Date.now() - 20 * 86400000,
@@ -22,10 +22,13 @@ function setupEngine() {
     delete: async () => {},
   };
 
+  const eventReader = new MockThreadEventReader({ "thr-1": 30000 });
+
   const engine = new HousekeepingEngine({
     config: { ...DEFAULT_CONFIG, enabled: true },
     db,
     sdkThreads: sdkThreads as never,
+    eventReader,
   });
 
   return { engine, db };

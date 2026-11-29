@@ -25,7 +25,7 @@ test("blocker 2: archiveIdle uses runtime automation protection data", async () 
     {
       sdkThreads: {
         list: async () => [
-          { id: "thr-duty", status: "idle", updatedAt: now - 60 * 86400000, eventCount: 1 },
+          { id: "thr-duty", status: "idle", updatedAt: now - 60 * 86400000 },
         ],
         archive: async ({ threadId }) => {
           archived.push(threadId);
@@ -147,6 +147,7 @@ test("owner requirement 3: archiveHiddenSubagents archives idle hidden subagents
     {
       sdkThreads: {
         list: async () => threads,
+        get: async ({ threadId }) => threads.find((t) => t.id === threadId)!,
         archive: async ({ threadId }) => {
           archived.push(threadId);
         },
@@ -300,7 +301,7 @@ test("review #2952: archiveIdle blocks archiving when descendant is protected (p
     id: "thr-child-pinned",
     parentThreadId: "thr-root",
     status: "idle",
-    pinned: true, // protected!
+    pinnedAt: now - 40 * 86400000, // protected by pinnedAt!
     updatedAt: now - 40 * 86400000,
   };
 
@@ -463,4 +464,141 @@ test("review #2952: archiveIdle succeeds when root and descendant are both idle,
   assert.equal(res.status, "ok");
   assert.equal(res.itemsActioned, 1);
   assert.deepEqual(archived, ["thr-root"]);
+});
+
+test("review #2980: pre-archive re-check discovers newly spawned descendant and blocks archiving", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+  const newlySpawnedDescendant = {
+    id: "thr-child-new",
+    parentThreadId: "thr-root",
+    status: "active", // newly spawned active child!
+    updatedAt: now,
+  };
+
+  let listDescendantsCalls = 0;
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [rootThread],
+        get: async ({ threadId }) => (threadId === "thr-root" ? rootThread : newlySpawnedDescendant),
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => {
+          listDescendantsCalls++;
+          // First call in candidate phase: no descendants
+          // Second call in pre-archive re-check: new descendant discovered!
+          return {
+            threads: threadIds.map((id) => ({
+              threadId: id,
+              descendantIds: id === "thr-root" && listDescendantsCalls > 1 ? ["thr-child-new"] : [],
+            })),
+          };
+        },
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some(
+      (r) =>
+        r.includes("Pre-archive descendant active") ||
+        r.includes("Pre-archive descendant re-verification failed"),
+    ),
+    `Expected skip reason for newly discovered active descendant, got: ${JSON.stringify(res.skippedReasons)}`,
+  );
+});
+
+test("review #2980: missing sdkThreads.get skips thread (fail-closed)", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root",
+    status: "idle",
+    updatedAt: now - 40 * 86400000,
+  };
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [rootThread],
+        // sdkThreads.get is missing!
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async () => ({
+          threads: [{ threadId: "thr-root", descendantIds: [] }],
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("threads.get is unavailable")),
+  );
+});
+
+test("review #2980: empty or missing updatedAt on root or descendant skips thread (fail-closed)", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  // Root with missing updatedAt
+  const rootThreadNoDate = {
+    id: "thr-root-nodate",
+    status: "idle",
+  };
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [rootThreadNoDate],
+        get: async () => rootThreadNoDate,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async () => ({
+          threads: [{ threadId: "thr-root-nodate", descendantIds: [] }],
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("updatedAt is empty or invalid")),
+  );
 });

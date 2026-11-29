@@ -2,6 +2,7 @@ import { stat, statfs } from "node:fs/promises";
 import type { HousekeepingConfig, ModuleExecutionResult } from "../types.js";
 import type { JournalStore } from "../db.js";
 import { listAllThreads } from "../thread-utils.js";
+import type { ThreadEventReader } from "../thread-events.js";
 
 export interface HealthReportDeps {
   sdkThreads: {
@@ -10,6 +11,7 @@ export interface HealthReportDeps {
   journal: JournalStore;
   dataDir?: string;
   nowMs?: () => number;
+  eventReader?: ThreadEventReader;
   mockDiskStats?: { totalBytes: number; freeBytes: number };
   mockDbStats?: { dbSizeBytes: number; walSizeBytes: number; freePages: number };
 }
@@ -117,12 +119,67 @@ export async function runReportHealth(
   const allThreads = [...allArchived, ...allActive];
   result.itemsExamined = allThreads.length;
 
+  // FAIL-CLOSED: SQL event count reader must be available
+  if (!deps.eventReader) {
+    result.status = "error";
+    result.error = "Thread event count reader is unavailable; refusing health report";
+    return {
+      result,
+      data: {
+        timestamp: new Date(nowMs).toISOString(),
+        database: {
+          bbDbSizeBytes: dbSizeBytes,
+          walSizeBytes: walSizeBytes,
+          freePages,
+          totalThreads: allThreads.length,
+          archivedThreads: allArchived.length,
+          activeThreads: allActive.length,
+        },
+        disk: {
+          freeGb: Math.round(freeGb * 100) / 100,
+          totalGb: Math.round(totalGb * 100) / 100,
+          usedPercent: Math.round(usedPercent * 10) / 10,
+        },
+        giantThreads: [],
+      },
+    };
+  }
+
+  let eventCounts: Map<string, number>;
+  try {
+    const allThreadIds = allThreads.map((t) => String(t.id ?? t.threadId)).filter(Boolean);
+    eventCounts = await deps.eventReader.getEventCounts(allThreadIds);
+  } catch (err) {
+    result.status = "error";
+    result.error = `Failed to query event counts: ${String(err)}`;
+    return {
+      result,
+      data: {
+        timestamp: new Date(nowMs).toISOString(),
+        database: {
+          bbDbSizeBytes: dbSizeBytes,
+          walSizeBytes: walSizeBytes,
+          freePages,
+          totalThreads: allThreads.length,
+          archivedThreads: allArchived.length,
+          activeThreads: allActive.length,
+        },
+        disk: {
+          freeGb: Math.round(freeGb * 100) / 100,
+          totalGb: Math.round(totalGb * 100) / 100,
+          usedPercent: Math.round(usedPercent * 10) / 10,
+        },
+        giantThreads: [],
+      },
+    };
+  }
+
   const giantThreads: HealthReportOutput["giantThreads"] = [];
 
   for (const t of allThreads) {
-    const events = typeof t.eventCount === "number" ? t.eventCount : 0;
+    const threadId = String(t.id ?? t.threadId);
+    const events = eventCounts.get(threadId) ?? 0;
     if (events >= heavyThreshold) {
-      const threadId = String(t.id ?? t.threadId);
       const isArchived = Boolean(t.archivedAt);
       giantThreads.push({
         threadId,
@@ -142,9 +199,16 @@ export async function runReportHealth(
   const totalCount = allThreads.length;
   const archivedCount = allArchived.length;
   const activeCount = allActive.length;
-  const eventCountOf = (thread: Record<string, unknown>) => (typeof thread.eventCount === "number" ? thread.eventCount : 0);
-  const totalEvents = allThreads.reduce((sum, thread) => sum + eventCountOf(thread), 0);
-  const archivedEvents = allArchived.reduce((sum, thread) => sum + eventCountOf(thread), 0);
+  let totalEvents = 0;
+  let archivedEvents = 0;
+  for (const t of allThreads) {
+    const threadId = String(t.id ?? t.threadId);
+    totalEvents += eventCounts.get(threadId) ?? 0;
+  }
+  for (const t of allArchived) {
+    const threadId = String(t.id ?? t.threadId);
+    archivedEvents += eventCounts.get(threadId) ?? 0;
+  }
   const estimatedArchivedEventPercent = totalEvents > 0 ? Math.round((archivedEvents / totalEvents) * 1000) / 10 : undefined;
 
   const data: HealthReportOutput = {
