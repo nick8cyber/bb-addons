@@ -4071,12 +4071,16 @@ export function createWatchdog(deps: WatchdogDeps) {
             }
           } catch (e) {
             const err = e as { code?: string };
-            if (err.code === "dispatch-failed") {
+            if (
+              err.code === "dispatch-failed" ||
+              err.code === DEVIN_PRESET_CONTRACT
+            ) {
               if (
-                await dispatchRefusalIsUnavailable(
+                err.code === "dispatch-failed" &&
+                (await dispatchRefusalIsUnavailable(
                   store.get(row.id) ?? row,
                   message(e),
-                )
+                ))
               ) {
                 return;
               }

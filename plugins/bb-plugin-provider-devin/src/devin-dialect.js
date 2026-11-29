@@ -115,9 +115,25 @@ function devinAcpStateFromResponse(response) {
   return { configOptions, models };
 }
 
-function devinRecordAcpState(session, state) {
+function devinRecordAcpState(session, state, options) {
+  let configOptions = state.configOptions ?? session.nativeConfig?.configOptions;
+  if (options?.resetReasoning && Array.isArray(configOptions)) {
+    configOptions = configOptions.map((option) => {
+      if (option?.category === "thought_level" || option?.id === "thought_level") {
+        const { currentValue: _ignored, ...rest } = option;
+        return rest;
+      }
+      if (option?.category === "model" || option?.id === "model") {
+        const currentModelId = state.models?.currentModelId;
+        if (typeof currentModelId === "string") {
+          return { ...option, currentValue: currentModelId };
+        }
+      }
+      return option;
+    });
+  }
   session.nativeConfig = {
-    configOptions: state.configOptions ?? session.nativeConfig?.configOptions,
+    configOptions,
     models: state.models ?? session.nativeConfig?.models
   };
 }
@@ -174,7 +190,9 @@ async function devinApplyAcpModel(session, sessionId, modelId) {
   if (confirmed === void 0) {
     throw new DevinAcpConfigError(`model "${modelId}" was not confirmed: the ACP response carried no session state`);
   }
-  devinRecordAcpState(session, confirmed);
+  devinRecordAcpState(session, confirmed, {
+    resetReasoning: useSetModel && confirmed.configOptions === void 0
+  });
 }
 
 async function devinApplyAcpReasoning(session, sessionId, reasoningLevel) {
