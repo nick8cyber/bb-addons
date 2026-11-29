@@ -1885,10 +1885,12 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
       } catch {}
     }
   }
+  // §31.9 п. 1: only an approval — `OK` with exactly `blockers = 0`
+  // (unknown is not zero, §31.4).
   if (
     !reviewVerdict ||
     reviewVerdict.verdict !== "OK" ||
-    (reviewVerdict.blockers != null && reviewVerdict.blockers > 0)
+    reviewVerdict.blockers !== 0
   ) {
     return false;
   }
@@ -1896,21 +1898,36 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   const normKey = normalizeTaskKey(delegation.task_key);
   const taskRow = store.getTask(normKey);
 
-  // Check enforcement: regardless of workGraph mode (including off), unless explicitly false
-  const enforced =
-    (opts.policy as any)?.specBeforeCode !== false &&
-    (opts.project as any)?.specBeforeCode !== false;
+  // §31.9 п. 2: the gate is enforced for the task's project — the same
+  // resolution as the gate itself (policy/project `specBeforeCode`, else
+  // the project's effective work-graph mode).
+  const taskPid =
+    (taskRow as any)?.project_id ?? delegation.project_id ?? null;
+  const graphMode =
+    typeof opts.workGraphMode === "function"
+      ? opts.workGraphMode(taskPid)
+      : opts.workGraphMode;
+  const project =
+    taskPid && opts.resolveProject
+      ? (opts.resolveProject(taskPid) ?? null)
+      : (opts.project ?? null);
+  const enforced = isSpecBeforeCodeEnforced({
+    workGraphMode: graphMode as WorkGraphMode | undefined,
+    policy: opts.policy ?? null,
+    project,
+  });
   if (!enforced) {
     return false;
   }
 
-  // Check effective approval mode (must be auto, §31.9 item 2 and item 5)
+  // §31.9 п. 2, п. 5: the effective approval mode (§32.5.7) must be `auto`;
+  // the global setting comes from the real `getApprovalMode` — no default.
   const effectiveMode = resolveEffectiveApprovalMode({
     taskConfirmationMode: (taskRow as any)?.confirmation_mode,
-    approvalMode: opts.approvalMode ?? "auto",
+    approvalMode: opts.approvalMode ?? null,
     route: (taskRow as any)?.route,
   });
-  if (effectiveMode === "manual") {
+  if (effectiveMode !== "auto") {
     return false;
   }
 
@@ -2024,7 +2041,7 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
 export async function verifyReleaseDocumentsGate(
   input: VerifyReleaseDocumentsInput,
 ): Promise<void> {
-  let contract =
+  const contract =
     input.contract ??
     resolveTaskSpecContract(input.taskKey, input.store, undefined, {
       ...input,
@@ -2040,74 +2057,6 @@ export async function verifyReleaseDocumentsGate(
 
   if (!enforced) {
     return;
-  }
-
-  // F-07: In auto mode, synthesize/refresh contract directly from an accepted
-  // `spec_review` covering `publishedSha` (e.g. docs-only tasks or post-code
-  // spec updates reviewed via `spec_review` without a dummy code-holder round).
-  const taskRow = (input.task as any) ?? input.store.getTask(input.taskKey);
-  const effectiveConfMode = resolveEffectiveApprovalMode({
-    taskConfirmationMode: taskRow?.confirmation_mode,
-    approvalMode: (input as any).approvalMode ?? "auto",
-    route: taskRow?.route,
-  });
-  if (
-    effectiveConfMode === "auto" &&
-    input.cmd &&
-    input.repoRoot &&
-    input.publishedSha
-  ) {
-    const storedRev = input.store.getSpecContract(input.taskKey);
-    const needsAutoResolve =
-      !contract ||
-      !contract.approvalId ||
-      !contract.approvalId.trim() ||
-      (Boolean(contract.specSha) && !isShaMatch(contract.specSha, input.publishedSha));
-    if (needsAutoResolve) {
-      const specRev = await findAcceptedSpecReview({
-        taskKey: input.taskKey,
-        store: input.store,
-        cmd: input.cmd,
-        repoRoot: input.repoRoot,
-        projectId: taskRow?.project_id ?? (input.project as any)?.id,
-        targetSha: input.publishedSha,
-      });
-      if (specRev) {
-        const reviewFinishedTime =
-          specRev.delegation.finished_at ??
-          specRev.delegation.updated_at ??
-          specRev.delegation.created_at;
-        const isRevoked =
-          Boolean(storedRev && (!storedRev.approval_id || !storedRev.approval_id.trim())) &&
-          reviewFinishedTime != null &&
-          reviewFinishedTime <= (storedRev?.updated_at ?? 0);
-        if (!isRevoked) {
-          const synthesized: SpecContract = {
-            ...(contract ?? {}),
-            kind:
-              contract?.kind ??
-              (taskRow?.route === "fix" ? "bugfix" : "behavior_change"),
-            projectId:
-              taskRow?.project_id ??
-              (input.project as any)?.id ??
-              contract?.projectId,
-            specPath: specRev.specPath,
-            specSha: specRev.reviewedSha,
-            preparedBaseSha: specRev.delegation.continue_from ?? undefined,
-            adrPath: specRev.adrPath ?? contract?.adrPath,
-            isArchitectural: Boolean(
-              specRev.adrPath || contract?.isArchitectural,
-            ),
-            approvalId: specRev.approvalId,
-          };
-          input.store.saveSpecContract(
-            { ...synthesized, taskKey: input.taskKey },
-            Date.now(),
-          );
-          contract = synthesized;
-        }
-      }
-    }
   }
 
   // If no contract found or approval missing/revoked, check if spec gate was enforced

@@ -11,13 +11,21 @@ import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
 import type { CmdRunner } from "../src/cmd.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
-import { parsePolicy } from "../src/policy.js";
+import { parsePolicy, type PolicyLoad } from "../src/policy.js";
+import type { BbCli } from "../src/bb-cli.js";
 import {
   materializeSpecReviewContractOnVerdict,
   verifySpecBeforeCodeGate,
+  verifyReleaseDocumentsGate,
   resolveRepoIdentity,
 } from "../src/spec-gate.js";
-import { createWatchdog, type WatchdogThreadDto, type WatchdogThreadEvent } from "../src/watchdog.js";
+import {
+  createWatchdog,
+  type WatchdogDeps,
+  type WatchdogThreadDto,
+  type WatchdogThreadEvent,
+  type WatchdogThreads,
+} from "../src/watchdog.js";
 import { runRunQueue } from "../src/workgraph.js";
 
 const POLICY_TEXT = JSON.stringify({
@@ -278,6 +286,45 @@ test("§31.9 Тест 2: вердикт CHANGES или blockers > 0 -> дого�
   assert.equal(okBlockers, false);
   assert.equal(store.getSpecContract("MAT-2B"), null);
   assert.equal(store.get(d2.id)!.spec_contract_at, null);
+
+  // OK без числа блокеров (blockers = null): неизвестное — не ноль (§31.4)
+  const d3 = store.insert({
+    taskKey: "MAT-2C",
+    projectId: "proj_mat",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "auditor",
+    provider: "acp-devin",
+    round: 1,
+    continueFrom: specSha,
+    explicitRoute: false,
+    noCode: true,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: "MAT-2C",
+      projectId: "proj_mat",
+      repo: repoId,
+      baseSha,
+      headSha: specSha,
+      specPaths: ["docs/specs/MAT-2.md"],
+    }),
+  });
+  store.setStatus(d3.id, "running");
+  store.setStatusIf(d3.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: null },
+  });
+  const okNullBlockers = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(d3.id)!,
+    reviewVerdict: { verdict: "OK", blockers: null },
+    cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+  });
+  assert.equal(okNullBlockers, false);
+  assert.equal(store.getSpecContract("MAT-2C"), null);
+  assert.equal(store.get(d3.id)!.spec_contract_at, null);
 });
 
 // ── Тест 3: manual mode -> строки нет, гейт кода отклоняет до approve ─────
@@ -362,6 +409,20 @@ test("§31.9 Тест 3: manual mode -> договор не создаётся, 
     rejected = e.code === "spec-gate-violation";
   }
   assert.ok(rejected, "гейт кода в manual режиме обязан отклонить задачу без approve");
+
+  // Гейт выкладки договор не пишет (§31.9: договор фиксирует только сторож
+  // по вердикту ревью): принятое ревью спеки на публикуемом коммите в manual
+  // не создаёт строку task_spec_contracts, каким бы ни был исход гейта.
+  await verifyReleaseDocumentsGate({
+    taskKey: "MAT-3",
+    store,
+    cmd,
+    repoRoot: dir,
+    publishedSha: specSha,
+    workGraphMode: "shadow",
+    policy: parsePolicy(POLICY_TEXT).policy,
+  }).catch(() => undefined);
+  assert.equal(store.getSpecContract("MAT-3"), null, "гейт выкладки не пишет договор");
 });
 
 // ── Тест 4: Диапазон с коммитом кода -> строки нет ───────────────────────
@@ -676,46 +737,55 @@ test("§31.9 Тест 7: сторож автоматически материа�
   const eventLog = new Map<string, WatchdogThreadEvent[]>();
   const outputs = new Map<string, string>();
 
-  const wd = createWatchdog({
+  // Зависимости — как в server.ts (createWatchdog): cmd, approvalMode
+  // (getApprovalMode), policy из живого policyLoad, resolveProject, режим
+  // графа по проекту.
+  const policyLoad: PolicyLoad = pol;
+  const threads: WatchdogThreads = {
+    get: async ({ threadId: tid }) =>
+      threadDtos.get(tid) ?? { id: tid, status: "idle" },
+    output: async ({ threadId: tid }) => ({ output: outputs.get(tid) ?? "" }),
+    stop: async () => ({}),
+    send: async () => ({}),
+    update: async () => ({}),
+    queuedMessages: { list: async () => [] },
+    events: {
+      list: async (args) => {
+        let rows = (eventLog.get(args.threadId) ?? []).slice();
+        if (args.afterSeq != null) {
+          const a = Number(args.afterSeq);
+          rows = rows.filter((r) => r.seq > a);
+        }
+        if (args.types?.length) {
+          rows = rows.filter((r) => args.types!.includes(r.type));
+        }
+        if (args.order === "desc") rows.reverse();
+        if (args.limit) rows = rows.slice(0, Number(args.limit));
+        return rows;
+      },
+    },
+  };
+  const bbCli: BbCli = {
+    run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  };
+  const deps: WatchdogDeps = {
     store,
-    cmd,
-    loadPolicy: async () => pol,
-    policy: pol.policy,
-    approvalMode: () => "auto",
+    bbCli,
+    threads,
+    loadPolicy: async () => policyLoad,
+    dispatch: async () => {
+      throw new Error("dispatch не ожидается");
+    },
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
     workGraphMode: () => "shadow",
-    enqueue: (fn: any) => fn(),
-    bbCli: {
-      run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
-    } as any,
-    threads: {
-      get: async (id: string) => threadDtos.get(id) ?? { id, status: "idle" },
-      output: async (arg: any) => {
-        const tid = typeof arg === "string" ? arg : arg?.threadId;
-        return { output: outputs.get(tid) ?? "" };
-      },
-      stop: async () => {},
-      send: async () => ({}),
-      queuedMessages: {
-        list: async () => [],
-      },
-      events: {
-        list: async (args: any) => {
-          const tid = typeof args === "string" ? args : args?.threadId;
-          let rows = (eventLog.get(tid) ?? []).slice();
-          if (args?.afterSeq != null) {
-            const a = Number(args.afterSeq);
-            rows = rows.filter((r) => r.seq > a);
-          }
-          if (args?.types?.length) {
-            rows = rows.filter((r) => args.types.includes(r.type));
-          }
-          if (args?.order === "desc") rows.reverse();
-          if (args?.limit) rows = rows.slice(0, Number(args.limit));
-          return rows;
-        },
-      },
-    } as any,
-  } as any);
+    resolveProject: () => null,
+    cmd,
+    approvalMode: () => "auto",
+    policy: () => policyLoad.policy,
+    enqueue: (fn) => fn(),
+  };
+  const wd = createWatchdog(deps);
 
   threadDtos.set(threadId, { id: threadId, status: "idle" });
   outputs.set(threadId, 'итог:\n{"verdict":"OK","blockers":0}');

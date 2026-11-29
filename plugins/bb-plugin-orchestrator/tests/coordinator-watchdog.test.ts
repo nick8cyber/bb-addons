@@ -1015,7 +1015,11 @@ test("§5.6 (r34.17, PLUG-447) test 17: workGraphMode=shadow wakes coordinator o
 
 test("§5.6 (r34.17, PLUG-447) test 18: project-level strict vs shadow: only strict tasks are excluded from coordinator watchdog", async () => {
   const h = makeHarness({
-    workGraphMode: (pid?: string | null) => (pid === "proj_strict" ? "strict" : "shadow"),
+    // `null` → strict models the global `workGraph=strict` fallback of
+    // `resolveWorkGraphMode(null, …)`: a queue row without project_id must
+    // still not be treated as strict (§5.6 п. 1, «Неопределённый проект»).
+    workGraphMode: (pid?: string | null) =>
+      pid === "proj_strict" || pid == null ? "strict" : "shadow",
   });
   const c = h.coordinator("thr_c");
 
@@ -1041,6 +1045,19 @@ test("§5.6 (r34.17, PLUG-447) test 18: project-level strict vs shadow: only str
     )
     .run();
 
+  // PLUG-3: queue row without a project (empty project_id; the column is
+  // NOT NULL — same as IS NULL for §5.6), delegation in the strict
+  // project) -> never strict, no project borrowed from the delegation.
+  h.doneDelegation("thr_c", "PLUG-3", "done", { projectId: "proj_strict" });
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('PLUG-3', '', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+    )
+    .run();
+
   await h.warm();
   await h.watchdog.onThreadIdle(c);
   await h.watchdog.checkTimers();
@@ -1050,6 +1067,7 @@ test("§5.6 (r34.17, PLUG-447) test 18: project-level strict vs shadow: only str
   assert.equal(h.sends.length, 1);
   const text = h.sends[0]!.input[0]!.text!;
   assert.match(text, /PLUG-2/, "shadow task wakes coordinator");
+  assert.match(text, /PLUG-3/, "queue row without project_id is not strict");
   assert.doesNotMatch(text, /PLUG-1/, "strict task is driven by run-queue and does not wake coordinator");
 });
 

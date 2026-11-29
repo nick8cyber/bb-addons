@@ -24,9 +24,11 @@ import {
   quotaGroupOf,
   quotaGroupsForOneOff,
   routeNameChain,
+  type Policy,
   type PolicyLoad,
   type PolicyRoute,
 } from "./policy.js";
+import type { CmdRunner } from "./cmd.js";
 import type { DelegationRow, DelegationStore } from "./store.js";
 import {
   presetModelMap,
@@ -49,6 +51,7 @@ import {
 import {
   resolveProject,
   type ReleaseConfigLoad,
+  type ResolvedProject,
 } from "./release-config.js";
 import {
   projectRepoPath,
@@ -71,6 +74,7 @@ import {
   resolveTaskSpecContract,
 } from "./spec-gate.js";
 import { resolveTaskProjectId } from "./workgraph.js";
+import type { WorkGraphMode } from "./workgraph-mode.js";
 
 /** §5.2 built-in quota text patterns; `routes.*.quotaPatterns` extends. */
 export const BUILTIN_QUOTA_PATTERNS = [
@@ -449,7 +453,19 @@ export interface WatchdogDeps {
    * ONLY in `strict` mode does task_queue drive tasks autonomously; in `shadow`
    * mode coordinatorWatchdog must still wake the coordinator on completed delegations. */
   workGraphMode?(projectId?: string | null): string;
-  resolveProject?: (projectId: string) => any;
+  /** §31.9 (r34.13, PLUG-447): the release-config project of a bb project
+   * (`specBeforeCode` and other per-project switches); null without config. */
+  resolveProject?(projectId: string): ResolvedProject | null;
+  /** §31.9 п. 2 (PLUG-447): git runner for the spec-review range checks of
+   * the contract fixation on an approved spec review. Absent → no fixation
+   * (the gate creates the contract lazily, §31.9 п. 7). */
+  cmd?: CmdRunner;
+  /** §32.5.7 (PLUG-447): the global `approvalMode` setting, read lazily —
+   * `manual` (effective) forbids the fixation (§31.9 п. 5). */
+  approvalMode?(): "auto" | "manual" | null;
+  /** §31.9 п. 2 (PLUG-447): the current policy (`specBeforeCode`), read
+   * lazily from the live `policyLoad`; absent → `loadPolicy()`. */
+  policy?(): Policy | null;
   project?: any;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
   /** §18.6: the handoff path for the §16.5 compaction reminder —
@@ -1001,7 +1017,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       if (!effectivePid && deps.bbCli) {
         effectivePid = await resolveTaskProjectId(store, row.task_key, {
           bbCli: deps.bbCli,
-          cmd: (deps as any).cmd,
+          cmd: deps.cmd,
           heal: true,
           log,
         }).catch(() => null);
@@ -1010,9 +1026,9 @@ export function createWatchdog(deps: WatchdogDeps) {
         effectivePid = row.project_id;
       }
       if (role === "executor" && !row.no_code) {
-        const mode = typeof (deps as any).workGraphMode === "function"
-          ? (deps as any).workGraphMode(effectivePid)
-          : (deps as any).workGraphMode;
+        const mode = deps.workGraphMode?.(effectivePid) as
+          | WorkGraphMode
+          | undefined;
         const proj = effectivePid && deps.resolveProject
           ? await Promise.resolve(deps.resolveProject(effectivePid)).catch(() => null)
           : (deps.project ?? null);
@@ -2832,18 +2848,22 @@ export function createWatchdog(deps: WatchdogDeps) {
       if (
         verdictClaimed &&
         reviewVerdict?.verdict === "OK" &&
-        (reviewVerdict.blockers === 0 || reviewVerdict.blockers == null)
+        reviewVerdict.blockers === 0
       ) {
+        const policyNow =
+          deps.policy?.() ??
+          (await deps.loadPolicy().catch(() => null))?.policy ??
+          null;
         await materializeSpecReviewContractOnVerdict({
           store,
           delegation: finished,
           reviewVerdict,
-          cmd: (deps as any).cmd,
-          approvalMode: (deps as any).approvalMode,
-          policy: (deps as any).policy,
-          project: (deps as any).project,
-          resolveProject: (deps as any).resolveProject,
-          workGraphMode: (deps as any).workGraphMode,
+          cmd: deps.cmd,
+          approvalMode: deps.approvalMode,
+          policy: policyNow,
+          project: deps.project,
+          resolveProject: deps.resolveProject,
+          workGraphMode: deps.workGraphMode,
         }).catch((e) =>
           log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
         );
@@ -3700,26 +3720,20 @@ export function createWatchdog(deps: WatchdogDeps) {
     const maxAgeMs =
       (tm?.coordinatorMaxThreadAgeHours ??
         DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS) * 3_600_000;
+    // §5.6 п. 1 (r34.17, PLUG-447): a queue row leaves the wait list only
+    // when ITS project's effective mode is `strict`. `project_id IS NULL`
+    // (or an unresolvable mode) is never `strict` — no borrowing of a
+    // project from the payload or the task's delegations, and no falling
+    // back to the global `workGraph` setting.
     const isStrictForTask = (taskKey: string): boolean => {
       if (!deps.workGraphMode) return false;
-      const tRow = store.getTask(taskKey);
-      let pid = tRow?.project_id ?? null;
-      if (!pid && tRow?.payload) {
-        try {
-          const pl = JSON.parse(tRow.payload);
-          if (typeof pl.project_id === "string" && pl.project_id.trim()) {
-            pid = pl.project_id.trim();
-          }
-        } catch {}
+      const pid = store.getTask(taskKey)?.project_id ?? null;
+      if (!pid) return false;
+      try {
+        return deps.workGraphMode(pid) === "strict";
+      } catch {
+        return false;
       }
-      if (!pid) {
-        pid = store.delegationsByTask(taskKey)[0]?.project_id ?? null;
-      }
-      const rawMode =
-        typeof deps.workGraphMode === "function"
-          ? deps.workGraphMode(pid)
-          : deps.workGraphMode;
-      return (rawMode ?? "off") === "strict";
     };
     const fullDiscovery = nowMs - lastCoordDiscovery >= COORD_DISCOVERY_MS;
     if (fullDiscovery) lastCoordDiscovery = nowMs;
