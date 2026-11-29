@@ -452,7 +452,58 @@ export interface ContinuationTarget {
   environmentId: string | null;
   providerId: string | null;
   model: string | null;
+  /** Уровень reasoning исходного треда (provider-devin §11.1, PLUG-438). */
+  reasoningLevel: string | null;
   title: string | null;
+}
+
+/** Провайдер, у которого продолжение без известных модели и reasoning не создаётся. */
+export const DEVIN_PROVIDER_ID = "acp-devin";
+
+export const DEVIN_UNKNOWN_EXECUTION_MESSAGE =
+  "у исходного Devin-треда неизвестны модель или reasoning — продолжение на default каталога не создаётся";
+
+/**
+ * Цель продолжения из исходного треда и его `defaultExecutionOptions`
+ * (provider-devin §11.1 п. 1): провайдер, модель и reasoning переносятся как есть.
+ */
+export function continuationTargetFrom(
+  thread: {
+    projectId?: string | null;
+    environmentId?: string | null;
+    providerId?: string | null;
+    title?: string | null;
+    titleFallback?: string | null;
+  },
+  defaults: { model?: string | null; reasoningLevel?: string | null } | null | undefined,
+): ContinuationTarget {
+  return {
+    projectId: thread.projectId ?? null,
+    environmentId: thread.environmentId ?? null,
+    providerId: thread.providerId ?? null,
+    model: defaults?.model ?? null,
+    reasoningLevel: defaults?.reasoningLevel ?? null,
+    title: thread.title ?? thread.titleFallback ?? null,
+  };
+}
+
+/**
+ * Аргументы `threads.spawn` продолжения (§11.1 п. 2): `model` и `reasoningLevel`
+ * передаются, только если известны. Значение `max` плагин не подставляет и не
+ * проверяет (п. 4) — подтверждение «применено == запрошено» делает мост провайдера.
+ */
+export function continuationSpawnArgs(target: ContinuationTarget, prompt: string) {
+  return {
+    projectId: target.projectId ?? "",
+    ...(target.providerId ? { providerId: target.providerId } : {}),
+    ...(target.model ? { model: target.model } : {}),
+    ...(target.reasoningLevel ? { reasoningLevel: target.reasoningLevel } : {}),
+    environment: target.environmentId
+      ? { type: "reuse" as const, environmentId: target.environmentId }
+      : { type: "project-default" as const },
+    title: target.title ?? undefined,
+    prompt,
+  };
 }
 
 export const COMPACT_TITLE_PREFIX = "[compact] ";
@@ -499,6 +550,15 @@ export async function compactThread(
     const thread = await deps.getThread(input.threadId);
     if (thread === null) {
       throw new ExternalCompactError("thread_not_found", `тред ${input.threadId} не найден`);
+    }
+    // provider-devin §11.1 п. 3 (PLUG-438): Devin-тред без известных модели или
+    // reasoning не продолжается на default каталога. Отказ до выгрузки истории
+    // и платного вызова Gemini; новый тред не создаётся, исходный не архивируется.
+    if (
+      thread.providerId === DEVIN_PROVIDER_ID &&
+      (thread.model === null || thread.reasoningLevel === null)
+    ) {
+      throw new ExternalCompactError("spawn_failed", DEVIN_UNKNOWN_EXECUTION_MESSAGE);
     }
     const usage = await deps.getUsage(input.threadId);
     const summary =

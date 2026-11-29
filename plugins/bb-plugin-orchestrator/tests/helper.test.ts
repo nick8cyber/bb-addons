@@ -165,6 +165,10 @@ function makeDeps(
     loadPolicy: async () => over.load ?? goodLoad,
     helpers: () => over.helpers ?? { maxActive: 3, defaultLevel: "simple" },
     callerFacts: async () => caller,
+    // §2.3 r34.17 (PLUG-438): `presetShow` is required — the shared stub
+    // answers with another provider's preset so the existing scenarios
+    // keep their behaviour.
+    presetShow: async () => ({ providerId: "claude-code" }),
     t: T,
     now: () => nowMs,
   };
@@ -1466,4 +1470,109 @@ test("review: archived helper lifts the executor's wait within the window", asyn
     "helpers-pending",
   );
   assert.ok(mark && mark.message !== "waiting");
+});
+
+// ── §2.3 r34.15–r34.18 (PLUG-438): the helper preset is read and checked ──
+
+const helperErr = async (fn: () => Promise<unknown>): Promise<OrchestratorError> => {
+  try {
+    await fn();
+  } catch (e) {
+    assert.ok(e instanceof OrchestratorError, `unexpected error ${e}`);
+    return e;
+  }
+  throw new Error("expected an OrchestratorError");
+};
+
+test("§2.3 PLUG-438: an acp-devin swe-2-1-medium/max helper preset spawns with the pair", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  h.deps.presetShow = async () => ({
+    providerId: "acp-devin",
+    modelId: "swe-2-1-medium",
+    reasoningLevel: "max",
+  });
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  assert.equal(h.spawnCalls.length, 1);
+  assert.equal(h.spawnCalls[0]!.providerId, "acp-devin");
+  assert.equal(h.spawnCalls[0]!.model, "swe-2-1-medium");
+  assert.equal(h.spawnCalls[0]!.reasoningLevel, "max");
+});
+
+for (const [name, fields] of [
+  ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }],
+  ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }],
+  ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }],
+  ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }],
+  ["no reasoningLevel", { modelId: "swe-2-1-medium" }],
+  ["no modelId", { reasoningLevel: "max" }],
+] as const) {
+  test(`§2.3 PLUG-438: acp-devin helper preset ${name} → devin-preset-contract, failed, no spawn`, async () => {
+    const h = makeDeps();
+    executorCaller(h);
+    h.deps.presetShow = async () => ({ providerId: "acp-devin", ...fields });
+    const err = await helperErr(() =>
+      runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
+    );
+    assert.equal(err.code, "devin-preset-contract");
+    assert.match(err.message, /acp-devin requires modelId swe-2-1-medium and reasoningLevel max/);
+    assert.equal(h.spawnCalls.length, 0);
+    assert.equal(h.store.helper(1)!.status, "failed");
+  });
+}
+
+for (const [name, presetShow, errorText] of [
+  ["no presetShow dependency", undefined, /presetShow is not available/],
+  ["presetShow throws", async () => { throw new Error("cli exploded"); }, /cli exploded/],
+  ["presetShow answers undefined", async () => undefined, /empty response/],
+] as const) {
+  test(`§2.3 PLUG-438: helper ${name} → neutral devin-preset-contract, failed, no spawn`, async () => {
+    const h = makeDeps();
+    executorCaller(h);
+    (h.deps as { presetShow?: unknown }).presetShow = presetShow;
+    const err = await helperErr(() =>
+      runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
+    );
+    assert.equal(err.code, "devin-preset-contract");
+    assert.match(err.message, /^preset opus: cannot read the helper preset \(/);
+    assert.match(err.message, errorText);
+    assert.match(err.message, /provider and model are unchecked — the helper was not started$/);
+    assert.doesNotMatch(err.message, /acp-devin/);
+    assert.equal(h.spawnCalls.length, 0);
+    assert.equal(h.store.helper(1)!.status, "failed");
+  });
+}
+
+test("§2.3 PLUG-438: an unreadable preset named claude is refused the same neutral way", async () => {
+  const claudePolicy = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      levels: { simple: { chain: ["c"] } },
+      routes: { c: { preset: "claude", provider: "claude-code" } },
+    }),
+  ).policy!;
+  const h = makeDeps({ load: { ...goodLoad, policy: claudePolicy } });
+  executorCaller(h);
+  h.deps.presetShow = async (name) => {
+    throw new Error(`preset ${name} not found`);
+  };
+  const err = await helperErr(() =>
+    runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
+  );
+  assert.equal(err.code, "devin-preset-contract");
+  assert.match(err.message, /^preset claude: cannot read the helper preset \(preset claude not found\)/);
+  assert.equal(h.spawnCalls.length, 0);
+  assert.equal(h.store.helper(1)!.status, "failed");
+});
+
+test("§2.3 PLUG-438: a read preset without providerId still refuses dispatch-failed", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  h.deps.presetShow = async () => ({ modelId: "m" });
+  const err = await helperErr(() =>
+    runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
+  );
+  assert.equal(err.code, "dispatch-failed");
+  assert.match(err.message, /missing providerId/);
+  assert.equal(h.spawnCalls.length, 0);
 });

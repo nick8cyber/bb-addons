@@ -1,6 +1,8 @@
 # bb-plugin-provider-devin
 
-Провайдер `acp-devin` для bb: Devin (SWE-2) через ACP, работающий так же, как Claude и Codex.
+Провайдер `acp-devin` подключает Devin к bb через ACP.
+
+Контракт миграции PLUG-438 задаёт для новых Devin-субагентов модель **SWE-2.1** с reasoning `max`. Для пресета укажите `modelId: swe-2-1-medium` и отдельное поле `reasoningLevel: max`. Суффикс в ID входит в имя семейства ACP. [Контракт запуска и приёмки](../../docs/specs/provider-devin.md#11-миграция-субагентов-на-swe-21-plug-438).
 
 ## Что внутри
 

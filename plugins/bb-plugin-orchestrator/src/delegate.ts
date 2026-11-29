@@ -19,6 +19,7 @@
  * and the reconcile stage (later) retries them.
  */
 import { OrchestratorError } from "./errors.js";
+import { DEVIN_PRESET_CONTRACT, devinPresetViolation } from "./devin-preset.js";
 import {
   mergeDispatchInstructions,
   reviewRoundLine,
@@ -1793,6 +1794,14 @@ async function dispatchViaSpawn(
     await refuse(
       `bb tasks preset show ${row.preset}: missing ${missing.join(", ")}`,
     );
+  }
+  // §2.3 (PLUG-438): an `acp-devin` preset must carry exactly
+  // `swe-2-1-medium` + `max` — the r30 «no modelId/reasoningLevel is
+  // fine» rule above does not apply to it. A configuration error, not
+  // an exhausted route: own code, no hold, no next route of the chain.
+  const devinViolation = devinPresetViolation(row.preset, p, t);
+  if (devinViolation !== null) {
+    await refuseDispatch(row, opts, deps, devinViolation, DEVIN_PRESET_CONTRACT);
   }
 
   // (в) The environment from the preset — `presetSpawnEnvironment`.

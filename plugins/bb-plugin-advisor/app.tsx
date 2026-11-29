@@ -19,6 +19,33 @@ import type { ModelConfiguration, rpcContract } from "./server";
 const PANEL_ACTION_ID = "reviews";
 
 /**
+ * provider-devin §11.1 п. 5 (PLUG-438): a reviewer on acp-devin runs only on
+ * SWE-2.1 (`swe-2-1-medium`) with reasoning `max`. Mirrors the server check —
+ * the client bundle imports only types from ./server.
+ */
+const DEVIN_PROVIDER_ID = "acp-devin";
+const DEVIN_REVIEWER_MODEL = "swe-2-1-medium";
+const DEVIN_REVIEWER_REASONING = "max" as const;
+
+type HostModelOption = ModelConfiguration["hosts"][number]["options"][number];
+
+function isDevinReviewerOption(option: HostModelOption): boolean {
+  return (
+    option.providerId === DEVIN_PROVIDER_ID &&
+    option.model === DEVIN_REVIEWER_MODEL
+  );
+}
+
+/** Other acp-devin models, or SWE-2.1 without a declared `max`, are not offered. */
+function isOfferedReviewerOption(option: HostModelOption): boolean {
+  if (option.providerId !== DEVIN_PROVIDER_ID) return true;
+  return (
+    isDevinReviewerOption(option) &&
+    option.supportedReasoningLevels.includes(DEVIN_REVIEWER_REASONING)
+  );
+}
+
+/**
  * Every shape below is inferred from the server's own contract rather than
  * mirrored by hand. A field added or renamed on the server is then a
  * typecheck failure here instead of a surface that silently reads `undefined`.
@@ -1415,21 +1442,28 @@ function AdvisorModelSettings() {
         without a selection follow the primary thread&apos;s provider and model.
       </p>
       {configuration.hosts.map((host) => {
+        // provider-devin §11.1 п. 5 (PLUG-438): of acp-devin only SWE-2.1
+        // with a declared `max` is offered as a reviewer.
+        const options = host.options.filter(isOfferedReviewerOption);
         const selectedIndex = host.selection
-          ? host.options.findIndex(
+          ? options.findIndex(
               (option) =>
                 option.providerId === host.selection?.providerId &&
                 option.model === host.selection.model,
             )
           : -1;
         const selectedOption =
-          selectedIndex >= 0 ? host.options[selectedIndex] : undefined;
-        const reasoningAvailable =
-          !host.selection ||
-          host.selection.reasoningLevel === "default" ||
-          selectedOption?.supportedReasoningLevels.includes(
-            host.selection.reasoningLevel,
-          ) === true;
+          selectedIndex >= 0 ? options[selectedIndex] : undefined;
+        const devinPair =
+          selectedOption !== undefined && isDevinReviewerOption(selectedOption);
+        const reasoningLevels = devinPair
+          ? [DEVIN_REVIEWER_REASONING]
+          : (selectedOption?.supportedReasoningLevels ?? []);
+        const savedLevelListed =
+          host.selection !== null &&
+          (host.selection.reasoningLevel === "default"
+            ? !devinPair
+            : reasoningLevels.includes(host.selection.reasoningLevel));
         const value = selectedIndex >= 0 ? String(selectedIndex) : "follow";
         const saveSelection = (
           selection: (typeof host)["selection"],
@@ -1469,12 +1503,16 @@ function AdvisorModelSettings() {
                   next === "follow"
                     ? null
                     : (() => {
-                        const option = host.options[Number(next)];
+                        const option = options[Number(next)];
                         return option
                           ? {
                               providerId: option.providerId,
                               model: option.model,
-                              reasoningLevel: "default" as const,
+                              // §11.1 п. 5: acp-devin is saved with max at once —
+                              // the server refuses it on "default".
+                              reasoningLevel: isDevinReviewerOption(option)
+                                ? DEVIN_REVIEWER_REASONING
+                                : ("default" as const),
                             }
                           : null;
                       })();
@@ -1482,7 +1520,7 @@ function AdvisorModelSettings() {
               }}
             >
               <option value="follow">Follow primary thread</option>
-              {host.options.map((option, index) => (
+              {options.map((option, index) => (
                 <option
                   key={`${option.providerId}:${option.model}`}
                   value={String(index)}
@@ -1508,21 +1546,31 @@ function AdvisorModelSettings() {
                   })
                 }
               >
-                <option value="default">
-                  Model default ({selectedOption.defaultReasoningLevel})
-                </option>
-                {selectedOption.supportedReasoningLevels.map((level) => (
+                {devinPair ? null : (
+                  <option value="default">
+                    Model default ({selectedOption.defaultReasoningLevel})
+                  </option>
+                )}
+                {reasoningLevels.map((level) => (
                   <option key={level} value={level}>
                     {level}
                   </option>
                 ))}
+                {savedLevelListed ? null : (
+                  // An unusable record shows its saved value as current, not
+                  // an empty choice.
+                  <option value={host.selection.reasoningLevel} disabled>
+                    {host.selection.reasoningLevel}
+                  </option>
+                )}
               </select>
             ) : null}
-            {host.selection && (selectedIndex < 0 || !reasoningAvailable) ? (
+            {host.selection && host.selectionIssue !== null ? (
               <p className="mt-2 text-xs text-destructive">
                 Saved configuration {host.selection.providerId}/
                 {host.selection.model}@{host.selection.reasoningLevel} is
-                unavailable. Reviews currently follow the primary model.
+                unavailable. Reviews currently follow the primary model.{" "}
+                {host.selectionIssue}
               </p>
             ) : null}
             {host.error ? (
