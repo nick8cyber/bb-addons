@@ -1848,13 +1848,13 @@ export async function verifySpecBeforeCodeGate(
       }
       if (
         prepSha &&
-        prepSha !== currentBaseSha &&
-        (!contract.specSha || isShaMatch(prepSha, contract.specSha))
+        prepSha !== currentBaseSha
       ) {
         const diffPaths = [...specFiles, ...adrFiles];
+        const driftBaseSha = contract.specSha ?? prepSha;
         const diffRes = await cmd.run(
           "git",
-          ["diff", "--name-only", prepSha, currentBaseSha, "--", ...diffPaths],
+          ["diff", "--name-only", driftBaseSha, currentBaseSha, "--", ...diffPaths],
           { cwd },
         );
         if (diffRes.exitCode === 0 && diffRes.stdout.trim()) {

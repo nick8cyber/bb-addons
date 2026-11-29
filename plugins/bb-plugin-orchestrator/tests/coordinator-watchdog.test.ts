@@ -1019,36 +1019,36 @@ test("§5.6 (r34.24, PLUG-447) test 18: project-level strict vs shadow: only str
     // `resolveWorkGraphMode(null, …)`: a queue row without project_id must
     // still not be treated as strict (§5.6 п. 1, «Неопределённый проект»).
     workGraphMode: (pid?: string | null) =>
-      pid === "proj_strict" || pid == null ? "strict" : "shadow",
+      pid === "project-a" || pid == null ? "strict" : "shadow",
   });
   const c = h.coordinator("thr_c");
 
   // PLUG-1 is in strict project: done delegation + running in task_queue -> excluded from watchdog
-  h.doneDelegation("thr_c", "PLUG-1", "done", { projectId: "proj_strict" });
+  h.doneDelegation("thr_c", "PLUG-1", "done", { projectId: "project-a" });
   h.db
     .prepare(
       `INSERT INTO task_queue (
         task_key, project_id, coordinator_thread_id, route, level,
         node, status, entered_at, created_at, updated_at
-      ) VALUES ('PLUG-1', 'proj_strict', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+      ) VALUES ('PLUG-1', 'project-a', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
     )
     .run();
 
   // PLUG-2 is in shadow project: done delegation + running in task_queue -> NOT excluded from watchdog
-  h.doneDelegation("thr_c", "PLUG-2", "done", { projectId: "proj_shadow" });
+  h.doneDelegation("thr_c", "PLUG-2", "done", { projectId: "project-b" });
   h.db
     .prepare(
       `INSERT INTO task_queue (
         task_key, project_id, coordinator_thread_id, route, level,
         node, status, entered_at, created_at, updated_at
-      ) VALUES ('PLUG-2', 'proj_shadow', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+      ) VALUES ('PLUG-2', 'project-b', 'thr_c', 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
     )
     .run();
 
   // PLUG-3: queue row without a project (empty project_id; the column is
   // NOT NULL — same as IS NULL for §5.6), delegation in the strict
   // project) -> never strict, no project borrowed from the delegation.
-  h.doneDelegation("thr_c", "PLUG-3", "done", { projectId: "proj_strict" });
+  h.doneDelegation("thr_c", "PLUG-3", "done", { projectId: "project-a" });
   h.db
     .prepare(
       `INSERT INTO task_queue (
