@@ -101,10 +101,11 @@ export class HousekeepingEngine {
     moduleName: string,
     options?: { dryRun?: boolean; forceApply?: boolean },
   ): Promise<ModuleExecutionResult> {
+    this.eventReader.clearCache?.();
     const now = this.deps.nowMs ? this.deps.nowMs() : Date.now();
     const modeOverride = options?.dryRun ? "report" : options?.forceApply ? "apply" : undefined;
 
-    const modConfig = (this.config.modules as Record<string, { enabled?: boolean; mode?: "report" | "apply" }>)[moduleName];
+    const modConfig = (this.config.modules as unknown as Record<string, { enabled?: boolean; mode?: "report" | "apply" }>)[moduleName];
     if (!modConfig) {
       return {
         module: moduleName,
@@ -300,6 +301,7 @@ export class HousekeepingEngine {
   }
 
   public async getHealthReport(): Promise<HealthReportOutput> {
+    this.eventReader.clearCache?.();
     const { data } = await runReportHealth(this.config, {
       sdkThreads: this.deps.sdkThreads,
       journal: this.journal,
@@ -311,6 +313,7 @@ export class HousekeepingEngine {
   }
 
   public async getGiantThreadSummary(threadId: string): Promise<GiantThreadSummaryResult> {
+    this.eventReader.clearCache?.();
     return generateGiantThreadSummary(threadId, {
       sdkThreads: this.deps.sdkThreads,
       eventReader: this.eventReader,

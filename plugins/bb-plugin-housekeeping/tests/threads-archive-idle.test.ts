@@ -564,15 +564,16 @@ test("review #2980: missing sdkThreads.get skips thread (fail-closed)", async ()
   );
 });
 
-test("review #2980: empty or missing updatedAt on root or descendant skips thread (fail-closed)", async () => {
+test("review #2980 & #3012: empty or missing updatedAt on root or descendant skips thread fail-closed (even with old createdAt)", async () => {
   const journal = makeJournal();
   const now = Date.now();
   const archived: string[] = [];
 
-  // Root with missing updatedAt
+  // Root with missing updatedAt, but old createdAt (>30d)
   const rootThreadNoDate = {
     id: "thr-root-nodate",
     status: "idle",
+    createdAt: now - 40 * 86_400_000,
   };
 
   const res = await runThreadsArchiveIdle(
@@ -600,5 +601,113 @@ test("review #2980: empty or missing updatedAt on root or descendant skips threa
   assert.equal(archived.length, 0);
   assert.ok(
     Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("updatedAt is empty or invalid")),
+  );
+});
+
+test("review #3012: pre-archive experimental_listDescendants missing threadId key skips fail-closed", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  const rootThread = {
+    id: "thr-root-incomplete-desc",
+    status: "idle",
+    updatedAt: now - 40 * 86_400_000,
+  };
+
+  let listDescendantsCount = 0;
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [rootThread],
+        get: async () => rootThread,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async () => {
+          listDescendantsCount++;
+          if (listDescendantsCount === 1) {
+            // initial scan has the key
+            return { threads: [{ threadId: "thr-root-incomplete-desc", descendantIds: [] }] };
+          }
+          // pre-archive re-check omits the key (incomplete response)
+          return { threads: [] };
+        },
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Pre-archive descendants response incomplete")),
+  );
+});
+
+test("review #3012: pre-archive worktree re-check uses freshRoot snapshot", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const archived: string[] = [];
+
+  // initial snapshot appears clean (no environment)
+  const initialRoot = {
+    id: "thr-root-wt-check",
+    status: "idle",
+    updatedAt: now - 40 * 86_400_000,
+  };
+
+  // fresh snapshot right before archive gained an environment
+  const freshRoot = {
+    id: "thr-root-wt-check",
+    status: "idle",
+    updatedAt: now - 40 * 86_400_000,
+    environmentId: "env-dirty",
+  };
+
+  let cleanCheckCount = 0;
+  const checkedSnapshots: unknown[] = [];
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => [initialRoot],
+        get: async () => freshRoot,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async () => ({
+          threads: [{ threadId: "thr-root-wt-check", descendantIds: [] }],
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+      checkWorktreeClean: async (id, snapshot) => {
+        cleanCheckCount++;
+        checkedSnapshots.push(snapshot);
+        // initial check (count 1) passes, re-check (count 2) sees freshRoot and fails because dirty
+        if (cleanCheckCount > 1 && snapshot === freshRoot) {
+          return false;
+        }
+        return true;
+      },
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.equal(archived.length, 0);
+  // Verify freshRoot was indeed passed on re-check
+  assert.equal(checkedSnapshots[1], freshRoot);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Worktree is dirty during pre-archive check")),
   );
 });

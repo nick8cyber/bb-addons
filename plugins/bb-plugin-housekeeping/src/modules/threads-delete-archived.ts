@@ -57,7 +57,7 @@ function toVetoInput(thread: Record<string, unknown>, protection: ThreadProtecti
     deletedAt: (thread.deletedAt as string | number | null | undefined) ?? null,
     updatedAt: (thread.updatedAt as string | number | null | undefined) ?? null,
     parentThreadId: (thread.parentThreadId as string | null | undefined) ?? null,
-    eventCount: typeof thread.eventCount === "number" ? thread.eventCount : 0,
+    eventCount: 0,
     originPluginId: (thread.originPluginId as string | null | undefined) ?? null,
     isAutomationTarget: protection.automationTargets.has(threadId),
     isDutyThread: protection.dutyThreads.has(threadId),

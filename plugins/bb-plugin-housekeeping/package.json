@@ -5,7 +5,7 @@
   "description": "Единая уборка BB: сжатие bb.db, чистка архивных тредов, хранилищ, рабочих копий и временных файлов.",
   "engines": {
     "bb": ">=0.48",
-    "bbPluginSdk": ">=0.6.104"
+    "bbPluginSdk": ">=0.6.132"
   },
   "bb": {
     "name": "Housekeeping",
@@ -20,6 +20,17 @@
   },
   "scripts": {
     "build": "bb plugin build",
+    "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --import ./tests/ts-resolver.mjs --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.132",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.11.1",
+    "cron-parser": "^5.10.6",
+    "hono": "^4.13.7",
+    "typescript": "^5.7.0",
+    "zod": "^4.5.4"
   }
 }

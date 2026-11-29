@@ -3,8 +3,9 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 
 export interface ThreadEventReader {
-  getEventCount(threadId: string): Promise<number>;
+  getEventCount(threadId: string, options?: { bypassCache?: boolean }): Promise<number>;
   getEventCounts(threadIds: string[]): Promise<Map<string, number>>;
+  clearCache?(): void;
   close?(): void;
 }
 
@@ -30,8 +31,8 @@ export class SqliteThreadEventReader implements ThreadEventReader {
     return { db: this.db, stmt: this.stmt };
   }
 
-  public async getEventCount(threadId: string): Promise<number> {
-    if (this.cache.has(threadId)) {
+  public async getEventCount(threadId: string, options?: { bypassCache?: boolean }): Promise<number> {
+    if (!options?.bypassCache && this.cache.has(threadId)) {
       return this.cache.get(threadId)!;
     }
     const { stmt } = this.ensureDb();
@@ -43,9 +44,14 @@ export class SqliteThreadEventReader implements ThreadEventReader {
 
   public async getEventCounts(threadIds: string[]): Promise<Map<string, number>> {
     const result = new Map<string, number>();
+    let countSoFar = 0;
     for (const id of threadIds) {
       const count = await this.getEventCount(id);
       result.set(id, count);
+      countSoFar++;
+      if (countSoFar % 150 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
     return result;
   }
@@ -74,7 +80,7 @@ export class MockThreadEventReader implements ThreadEventReader {
     this.counts = new Map(Object.entries(counts));
   }
 
-  public async getEventCount(threadId: string): Promise<number> {
+  public async getEventCount(threadId: string, options?: { bypassCache?: boolean }): Promise<number> {
     this.queryLog.push(threadId);
     if (this.shouldFail) {
       throw new Error("Mock SQLite query failed (fail-closed test)");
@@ -95,5 +101,9 @@ export class MockThreadEventReader implements ThreadEventReader {
 
   public setEventCount(threadId: string, count: number): void {
     this.counts.set(threadId, count);
+  }
+
+  public clearCache(): void {
+    // mock cache clear
   }
 }

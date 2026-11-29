@@ -262,7 +262,7 @@ export async function runThreadsArchiveIdle(
     }
 
     // 2. Candidate's own idle duration
-    const updatedAt = t.updatedAt ?? t.lastActivityAt ?? t.createdAt;
+    const updatedAt = t.updatedAt ?? t.lastActivityAt;
     const updatedMs = typeof updatedAt === "number" ? updatedAt : updatedAt ? new Date(String(updatedAt)).getTime() : 0;
     if (!updatedMs || isNaN(updatedMs)) {
       recordSkipReason("Cannot verify root freshness: updatedAt is empty or invalid");
@@ -310,7 +310,7 @@ export async function runThreadsArchiveIdle(
         }
 
         // Descendant activity must be older than threshold
-        const dUpdatedAt = dThread.updatedAt ?? dThread.lastActivityAt ?? dThread.createdAt;
+        const dUpdatedAt = dThread.updatedAt ?? dThread.lastActivityAt;
         const dUpdatedMs = typeof dUpdatedAt === "number" ? dUpdatedAt : dUpdatedAt ? new Date(String(dUpdatedAt)).getTime() : 0;
         if (!dUpdatedMs || isNaN(dUpdatedMs)) {
           recordSkipReason(`Cannot verify descendant freshness (${dId}): updatedAt is empty or invalid`);
@@ -391,6 +391,10 @@ export async function runThreadsArchiveIdle(
             includeHidden: true,
           });
           const freshMap = parseDescendantsResponse(freshRaw);
+          if (!freshMap.has(threadId)) {
+            recordSkipReason(`Pre-archive descendants response incomplete for ${threadId}`);
+            continue;
+          }
           freshDescIds = freshMap.get(threadId) ?? [];
         } catch (err) {
           recordSkipReason(`Pre-archive experimental_listDescendants failed: ${String(err)}`);
@@ -420,7 +424,7 @@ export async function runThreadsArchiveIdle(
         let freshRootEvents = 0;
         if (deps.eventReader) {
           try {
-            freshRootEvents = await deps.eventReader.getEventCount(threadId);
+            freshRootEvents = await deps.eventReader.getEventCount(threadId, { bypassCache: true });
           } catch (err) {
             recordSkipReason(`Pre-archive event count failed: ${String(err)}`);
             continue;
@@ -442,7 +446,7 @@ export async function runThreadsArchiveIdle(
           continue;
         }
 
-        const freshUpdated = freshRoot.updatedAt ?? freshRoot.lastActivityAt ?? freshRoot.createdAt;
+        const freshUpdated = freshRoot.updatedAt ?? freshRoot.lastActivityAt;
         const freshUpdatedMs =
           typeof freshUpdated === "number"
             ? freshUpdated
@@ -464,7 +468,7 @@ export async function runThreadsArchiveIdle(
           let freshDescEvents = 0;
           if (deps.eventReader) {
             try {
-              freshDescEvents = await deps.eventReader.getEventCount(dId);
+              freshDescEvents = await deps.eventReader.getEventCount(dId, { bypassCache: true });
             } catch (err) {
               recordSkipReason(`Pre-archive descendant event count failed (${dId}): ${String(err)}`);
               preCheckPassed = false;
@@ -496,7 +500,7 @@ export async function runThreadsArchiveIdle(
               preCheckPassed = false;
               break;
             }
-            const freshDUpdated = freshDesc.updatedAt ?? freshDesc.lastActivityAt ?? freshDesc.createdAt;
+            const freshDUpdated = freshDesc.updatedAt ?? freshDesc.lastActivityAt;
             const freshDUpdatedMs =
               typeof freshDUpdated === "number"
                 ? freshDUpdated
@@ -522,7 +526,7 @@ export async function runThreadsArchiveIdle(
 
         // Re-check worktree cleanliness immediately before archive
         if (deps.checkWorktreeClean) {
-          const isClean = await deps.checkWorktreeClean(threadId, t);
+          const isClean = await deps.checkWorktreeClean(threadId, freshRoot);
           if (!isClean) {
             recordSkipReason(`Worktree is dirty during pre-archive check: ${threadId}`);
             continue;
@@ -540,6 +544,10 @@ export async function runThreadsArchiveIdle(
           if (descWorktreeDirty) continue;
         }
 
+        if (!deps.sdkThreads.archive) {
+          recordSkipReason("threads.archive is unavailable");
+          continue;
+        }
         await deps.sdkThreads.archive({ threadId });
         result.itemsActioned++;
         deps.journal.record({

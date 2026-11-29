@@ -56,7 +56,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const isProjectManagedByOrchestrator = async (projectId: string): Promise<boolean> => {
     try {
-      const raw = await bb.sdk.plugins.callRpc({
+      const raw = await (bb.sdk.plugins as unknown as { callRpc: (args: unknown) => Promise<unknown> }).callRpc({
         pluginId: "orchestrator",
         method: "housekeepingProtection",
         input: { projectIds: [projectId] },
@@ -114,6 +114,9 @@ export default async function plugin(bb: BbPluginApi) {
       let t = thread;
       if (!t && bb.sdk.threads?.get) {
         t = (await bb.sdk.threads.get({ threadId })) as Record<string, unknown>;
+      }
+      if (!t) {
+        return false; // fail-closed if thread metadata cannot be retrieved
       }
       let envPath =
         typeof t?.environmentPath === "string" && t.environmentPath ? t.environmentPath : undefined;
@@ -182,7 +185,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // Re-validate on settings change; transition to disabled state on invalid config (§7)
-  settingsDef.onChange((next) => {
+  settingsDef.onChange((next: { configJson?: string }) => {
     let parsed: unknown = null;
     try {
       parsed = JSON.parse(next.configJson || "{}");
@@ -216,20 +219,20 @@ export default async function plugin(bb: BbPluginApi) {
     name: "housekeeping",
     summary: "Manage BB housekeeping, db cleanup, thread deletion and disk maintenance",
     commands: [
-      { name: "status", summary: "Inspect housekeeping module status and schedules" },
-      { name: "report", summary: "Preview eligible deletions without taking action" },
-      { name: "run", summary: "Execute housekeeping cleanup passes" },
-      { name: "journal", summary: "View the audit log of cleanup actions" },
-      { name: "config validate", summary: "Validate housekeeping configuration schema" },
-      { name: "giant-thread-summary", summary: "Generate handoff summary for a giant thread" },
+      { name: "status", summary: "Inspect housekeeping module status and schedules", usage: "bb housekeeping status" },
+      { name: "report", summary: "Preview eligible deletions without taking action", usage: "bb housekeeping report [module]" },
+      { name: "run", summary: "Execute housekeeping cleanup passes", usage: "bb housekeeping run [module] [--dry-run] [--apply]" },
+      { name: "journal", summary: "View the audit log of cleanup actions", usage: "bb housekeeping journal [--limit N]" },
+      { name: "config", summary: "Validate housekeeping configuration schema", usage: "bb housekeeping config validate [--json]" },
+      { name: "giant-thread-summary", summary: "Generate handoff summary for a giant thread", usage: "bb housekeeping giant-thread-summary <threadId>" },
     ],
-    async run(argv, _ctx) {
+    async run(argv: string[], _ctx: unknown) {
       return executeHousekeepingCli(argv, engine);
     },
   });
 
   // 5. Register background schedules (engine checks enabled state per run)
-  bb.background.schedule("threads-delete-archived", effectiveConfig.modules["threads.deleteArchived"]?.schedule || "0 * * * *", async () => {
+  bb.background.schedule("threads-delete-archived", currentConfig.modules["threads.deleteArchived"]?.schedule || "0 * * * *", async () => {
     try {
       await engine.runModule("threads.deleteArchived");
     } catch (err) {
@@ -237,7 +240,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
-  bb.background.schedule("storage-native-rescan", effectiveConfig.modules["storage.native"]?.rescan || "0 4 * * *", async () => {
+  bb.background.schedule("storage-native-rescan", currentConfig.modules["storage.native"]?.rescan || "0 4 * * *", async () => {
     try {
       await engine.runModule("storage.native");
     } catch (err) {
@@ -245,7 +248,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
-  bb.background.schedule("report-health", effectiveConfig.modules["report.health"]?.schedule || "0 8 * * *", async () => {
+  bb.background.schedule("report-health", currentConfig.modules["report.health"]?.schedule || "0 8 * * *", async () => {
     try {
       await engine.runModule("report.health");
     } catch (err) {
@@ -253,7 +256,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
-  bb.background.schedule("threads-archive-idle", effectiveConfig.modules["threads.archiveIdle"]?.schedule || "0 2 * * *", async () => {
+  bb.background.schedule("threads-archive-idle", currentConfig.modules["threads.archiveIdle"]?.schedule || "0 2 * * *", async () => {
     try {
       await engine.runModule("threads.archiveIdle");
     } catch (err) {
