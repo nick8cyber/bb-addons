@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -596,6 +597,81 @@ process.exit(0);
     stderrText.includes("private tmp cleanup refused") || shim.io.err.includes("private tmp cleanup refused"),
     (stderrText || shim.io.err).trim().split("\n").filter((line) => line.includes("private tmp")).join(" | ").slice(0, 220),
   );
+}
+
+// ---------------------------------------------------------------------------
+// 8b. Refusing an unsafe private dir: <dataDir>/accounts is never removed.
+// ---------------------------------------------------------------------------
+{
+  const layout = makeLayout("reject-accounts");
+  writeFileSync(join(layout.accountsDir, "sentinel"), "keep");
+  const childScript = writeNodeScript(layout, "reject-accounts-child.mjs", `
+process.exit(0);
+`);
+  const realBin = writeLauncher(layout, "fake-agy-reject-accounts.sh", childScript);
+  const shim = spawnShim(layout, {
+    threadId: "plug446-reject-accounts",
+    nonce: "reject-accounts",
+    controlName: "ctl-reject-accounts.ndjson",
+    realBin,
+    privateDir: layout.accountsDir,
+  });
+  const exit = await exitPromise(shim.proc);
+  await waitForSoft(() => !alive(shim.proc.pid), 2000);
+  const stderrFile = join(layout.shimDir, "stderr-plug446-reject-accounts-reject-accounts.log");
+  const stderrText = existsSync(stderrFile) ? readFileSync(stderrFile, "utf8") : "";
+  check("reject-accounts/child-zero-exit-stays-zero", exit.code === 0, `code=${exit.code} signal=${exit.signal}`);
+  check(
+    "reject-accounts/accounts-dir-not-deleted",
+    existsSync(layout.accountsDir) && existsSync(join(layout.accountsDir, "sentinel")) && dataIntact(layout),
+    layout.accountsDir,
+  );
+  check(
+    "reject-accounts/diagnostic-written",
+    stderrText.includes("private tmp cleanup refused") || shim.io.err.includes("private tmp cleanup refused"),
+    (stderrText || shim.io.err).trim().split("\n").filter((line) => line.includes("private tmp")).join(" | ").slice(0, 220),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 8c. Refusing an unsafe private dir: subdirectory of cwd is never removed.
+// ---------------------------------------------------------------------------
+{
+  const layout = makeLayout("reject-cwd");
+  const cwdSub = trackedMkdtemp(join(process.cwd(), ".test-plug446-cwd-"));
+  writeFileSync(join(cwdSub, "sentinel"), "keep");
+  try {
+    const childScript = writeNodeScript(layout, "reject-cwd-child.mjs", `
+process.exit(0);
+`);
+    const realBin = writeLauncher(layout, "fake-agy-reject-cwd.sh", childScript);
+    const shim = spawnShim(layout, {
+      threadId: "plug446-reject-cwd",
+      nonce: "reject-cwd",
+      controlName: "ctl-reject-cwd.ndjson",
+      realBin,
+      privateDir: cwdSub,
+    });
+    const exit = await exitPromise(shim.proc);
+    await waitForSoft(() => !alive(shim.proc.pid), 2000);
+    const stderrFile = join(layout.shimDir, "stderr-plug446-reject-cwd-reject-cwd.log");
+    const stderrText = existsSync(stderrFile) ? readFileSync(stderrFile, "utf8") : "";
+    check("reject-cwd/child-zero-exit-stays-zero", exit.code === 0, `code=${exit.code} signal=${exit.signal}`);
+    check(
+      "reject-cwd/subfolder-not-deleted",
+      existsSync(cwdSub) && existsSync(join(cwdSub, "sentinel")),
+      cwdSub,
+    );
+    check(
+      "reject-cwd/diagnostic-written",
+      stderrText.includes("private tmp cleanup refused") || shim.io.err.includes("private tmp cleanup refused"),
+      (stderrText || shim.io.err).trim().split("\n").filter((line) => line.includes("private tmp")).join(" | ").slice(0, 220),
+    );
+  } finally {
+    try {
+      rmSync(cwdSub, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
 console.log(`\n${passed}/${passed + failed} checks passed`);

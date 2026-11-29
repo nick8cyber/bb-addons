@@ -884,6 +884,9 @@ function main() {
       if (sameOrAncestor(candidate, realShared)) {
         return rejectPrivateTmp(`is ${label} or its ancestor`);
       }
+      if (sameOrAncestor(realShared, candidate)) {
+        return rejectPrivateTmp(`is inside ${label}`);
+      }
     }
     return { action: "delete", path: PRIVATE_TMP_DIR };
   }
