@@ -728,7 +728,9 @@ function makeDeps(repo: string, overrides: Partial<{
     output: async ({ threadId }: { threadId: string }) =>
       threadId === "thr_rev"
         ? { output: overrides.reviewThreadOutput ?? null }
-        : { output: null },
+        : overrides.auditVerdict !== undefined
+          ? { output: overrides.auditVerdict }
+          : { output: null },
   };
   const tmp = makeTempDir("hooks-");
   const deps = {
@@ -9035,4 +9037,38 @@ test("PLUG-448: primary local pre-spawn refusal marks delegation failed, release
   // 4. Partial unique index delegations(task_key) is freed: no active delegations for PLUG-1
   const active = store.activeByTaskKey("PLUG-1");
   assert.equal(active, undefined, "unique index slot must be freed immediately");
+});
+
+test("PLUG-448 verdict matrix: pumpReleases does not accept journal verdict when output and comments read without verdict", async () => {
+  const { repo } = makeRepo();
+  const taskComments: unknown[] = [
+    {
+      kind: "agent",
+      threadId: "thr_rev",
+      body: 'ОК, замечаний нет\n{"verdict":"OK","blockers":0}',
+      createdAt: "2026-01-01",
+    },
+  ];
+  const { deps, store } = makeDeps(repo, { comments: taskComments });
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "done");
+
+  // Output read without verdict:
+  (deps.threads as ReleaseDeps["threads"]).output = async () => ({ output: "отчёт закончен, вердикта тут нет" });
+  // Event journal has item/completed with APPROVE:
+  (deps.threads as ReleaseDeps["threads"]).events = {
+    list: async () => [
+      {
+        seq: 9,
+        type: "item/completed",
+        createdAt: 1,
+        data: { item: { type: "agentMessage", text: '{"verdict":"APPROVE","findings":[]}' } },
+      },
+    ],
+  };
+
+  const s = await pumpReleases(deps);
+  assert.equal(s.published, 0, "must not publish based on unreferenced journal verdict");
+  assert.equal(store.releasesByStatuses(["published"]).length, 0);
 });

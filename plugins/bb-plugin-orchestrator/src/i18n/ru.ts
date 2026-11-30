@@ -879,6 +879,7 @@ export const RU: Record<string, string> = {
   "wd.noVerdictReason": "аудит без вердикта",
   "wd.releaseRejectedText": "аудит выкладки {task} без вердикта — выкладка отклонена",
   "wd.reviewNoVerdict": "ревью {task} без вердикта: {thread}",
+  "wd.reviewVerdictUnreadable": "{task}: не удалось прочитать вердикт ревьюера из-за устойчивого сбоя API треда или трекера",
   "wd.approvalWait": "исполнитель ждёт решения: задача {task}, маршрут {route}, тред {thread} — {interaction}. Реши: bb thread interactions approve|deny|grant|answer|respond {id} {thread}",
   "wd.threadArchived": "тред в архиве",
   "wd.threadDeleted": "тред удалён",

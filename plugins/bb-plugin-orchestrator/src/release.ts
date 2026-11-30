@@ -1663,28 +1663,6 @@ export function parseAuditVerdict(text: string, tr: T = T_RU): AuditVerdict {
   return { verdict: v.verdict, findings, unparseable: false };
 }
 
-/** The auditor's last message — `item/completed` agentMessage text. */
-async function lastAgentMessage(
-  deps: ReleaseDeps,
-  threadId: string,
-): Promise<string | null> {
-  const events = await deps.threads.events.list({
-    threadId,
-    order: "desc",
-    limit: "50",
-    types: ["item/completed"],
-  });
-  for (const ev of events) {
-    const item = (ev.data ?? {}) as {
-      item?: { type?: unknown; text?: unknown };
-    };
-    if (item.item?.type === "agentMessage" && typeof item.item.text === "string") {
-      return item.item.text;
-    }
-  }
-  return null;
-}
-
 // ── §5 one-time push token ─────────────────────────────────────────────
 
 /**
@@ -4481,10 +4459,9 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           continue;
         }
         // ADR-0049/§16.7 unified source order: immutable review.verdict,
-        // then threads.output, then valid task comments of THIS thread,
-        // then the legacy journal tail. An unreadable source is a wait —
-        // never a fabricated REJECT — and a comment-only APPROVE wins
-        // over unparseable output.
+        // then threads.output, then valid task comments of THIS thread.
+        // An unreadable source is a wait — never a fabricated REJECT —
+        // and a comment-only APPROVE wins over unparseable output.
         let normalized = immutableReviewVerdict(
           deps.store,
           delegation,
@@ -4520,17 +4497,6 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
             );
           } catch {
             sourceUnreadable = true;
-          }
-        }
-        if (!normalized && delegation.thread_id) {
-          let legacy: string | null = null;
-          try {
-            legacy = await lastAgentMessage(deps, delegation.thread_id);
-          } catch {
-            sourceUnreadable = true;
-          }
-          if (legacy) {
-            normalized = validRoleVerdictInText(legacy, "release-audit", t);
           }
         }
         if (!normalized && sourceUnreadable) {

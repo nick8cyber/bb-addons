@@ -720,24 +720,28 @@ export async function findExactDelegatedThreadId(
     const matches: string[] = [];
     const metadataMap = new Map<string, Record<string, unknown> | null>();
     if (batchRpc && candidateIds.length > 0) {
-      try {
-        const raw = await batchRpc.call(threads, {
-          pluginId: "orchestrator",
-          threadIds: candidateIds,
-        });
-        if (Array.isArray(raw)) {
-          for (const item of raw) {
-            if (item && typeof item.threadId === "string") {
-              metadataMap.set(item.threadId, item.metadata ?? null);
+      const batchChunkSize = 200;
+      for (let i = 0; i < candidateIds.length; i += batchChunkSize) {
+        const chunk = candidateIds.slice(i, i + batchChunkSize);
+        try {
+          const raw = await batchRpc.call(threads, {
+            pluginId: "orchestrator",
+            threadIds: chunk,
+          });
+          if (Array.isArray(raw)) {
+            for (const item of raw) {
+              if (item && typeof item.threadId === "string") {
+                metadataMap.set(item.threadId, item.metadata ?? null);
+              }
+            }
+          } else if (raw && typeof raw === "object") {
+            for (const [id, meta] of Object.entries(raw)) {
+              metadataMap.set(id, (meta as Record<string, unknown>) ?? null);
             }
           }
-        } else if (raw && typeof raw === "object") {
-          for (const [id, meta] of Object.entries(raw)) {
-            metadataMap.set(id, (meta as Record<string, unknown>) ?? null);
-          }
+        } catch (e) {
+          throw new OrchestratorError("metadata-api-unavailable", message(e));
         }
-      } catch (e) {
-        throw new OrchestratorError("metadata-api-unavailable", message(e));
       }
     } else if (threads?.getPluginMetadata) {
       for (const candidate of children) {
@@ -2928,34 +2932,6 @@ export function createWatchdog(deps: WatchdogDeps) {
     return [...open].some((id) => !done.has(id));
   };
 
-  /** The auditor's last message — same `item/completed` agentMessage
-   * text the release pump reads. */
-  const auditorLastMessage = async (
-    row: DelegationRow,
-  ): Promise<string | null | undefined> => {
-    if (!row.thread_id) return null;
-    let events: WatchdogThreadEvent[];
-    try {
-      events = await deps.threads.events.list({
-        threadId: row.thread_id,
-        order: "desc",
-        limit: "50",
-        types: ["item/completed"],
-      });
-    } catch {
-      return undefined;
-    }
-    for (const ev of events) {
-      const item = ((ev.data ?? {}) as {
-        item?: { type?: unknown; text?: unknown };
-      }).item;
-      if (item?.type === "agentMessage" && typeof item.text === "string") {
-        return item.text;
-      }
-    }
-    return null;
-  };
-
   /** §17 r31 verdict check — "verdict" (any parseable verdict), "missing"
    * (a verdict-less turn end), "wait" (open background work or an
    * unreadable source — never a miss). Lookup order: for an ordinary
@@ -3036,17 +3012,6 @@ export function createWatchdog(deps: WatchdogDeps) {
       log.warn?.(
         `orchestrator: verdict comments ${row.task_key}: ${message(e)}`,
       );
-    }
-    // Release-audit legacy path: pre-migration threads may carry the
-    // verdict only in the journal's last agent message.
-    if (role === "release-audit") {
-      const text = await auditorLastMessage(row);
-      if (text === undefined) {
-        eventsFailure = true;
-      } else if (text != null) {
-        const v = validRoleVerdictInText(text, role, t);
-        if (v) return { state: "verdict", audit: v.audit };
-      }
     }
     if (outputFailure || commentsFailure || eventsFailure) {
       return { state: "wait", readFailure: true };
@@ -3206,14 +3171,55 @@ export function createWatchdog(deps: WatchdogDeps) {
           const maxAttempts =
             timingPolicy?.timing?.reviewVerdictMaxAttempts ?? 10;
           if (count > maxAttempts) {
+            let transitioned = false;
             store.inTransaction(() => {
               store.addSetupError(
                 row.id,
                 "review-verdict-unreadable",
                 `verdict unreadable after ${count} ticks`,
               );
-              store.setStatusIf(row.id, "running", "failed");
+              transitioned = store.setStatusIf(row.id, "running", "failed");
             });
+            if (transitioned) {
+              clearMarks(row.id);
+              if (row.level === RELEASE_AUDIT_LEVEL) {
+                const release = store.activeReleaseByTask(row.task_key);
+                if (
+                  release &&
+                  store.transitionReleaseStatus(
+                    release.id,
+                    ["auditing"],
+                    "failed",
+                    t("rel.auditUnreadable"),
+                    {
+                      kind: "failed",
+                      text: t("rel.auditFailClosedNotice", {
+                        taskKey: row.task_key,
+                        reason: "review verdict unreadable",
+                      }),
+                    },
+                  )
+                ) {
+                  await deliverReleaseNotice(
+                    deps,
+                    store.getRelease(release.id) ?? release,
+                  );
+                }
+              } else {
+                const cur = store.get(row.id) ?? row;
+                if (!hasSetupError(cur, "review-verdict-unreadable-reported")) {
+                  store.addSetupError(
+                    row.id,
+                    "review-verdict-unreadable-reported",
+                    "1",
+                  );
+                  await notifyCoordinator(
+                    row,
+                    t("wd.reviewVerdictUnreadable", { task: row.task_key }),
+                  );
+                }
+              }
+            }
           }
           return;
         }

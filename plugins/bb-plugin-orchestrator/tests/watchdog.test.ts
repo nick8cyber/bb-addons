@@ -6058,6 +6058,7 @@ test("§17 r31: вердикт аудитора в сообщении треда
       }),
       ev(3, "turn/completed", T0 + 10, { status: "completed" }),
     ],
+    output: '{"verdict":"APPROVE","findings":[]}',
   });
   await idleOnce(h, "thr_a", 3);
   assert.equal(h.store.get(row.id)!.status, "done");
@@ -7535,4 +7536,220 @@ test("PLUG-448: outcomeAndMaybeReissue silently clears reissue-pending when rele
     (c) => c[0] === "tasks" && c[1] === "comment",
   );
   assert.equal(taskComments.length, 0, "no task comments posted");
+});
+
+test("PLUG-448: findExactDelegatedThreadId chunks 201+ candidates into batches of <=200 and fails closed on any chunk error", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+
+  // 205 candidates: chunk 1 will have 200 items, chunk 2 will have 5 items
+  const candidates = Array.from({ length: 205 }, (_, i) => ({
+    id: `thr_${String(i).padStart(3, "0")}`,
+    createdAt: T0,
+  }));
+  const targetId = "thr_202";
+
+  // 1. Success path with batch RPC (experimental_listPluginMetadata)
+  const batchCalls: { pluginId: string; threadIds: string[] }[] = [];
+  const found = await findExactDelegatedThreadId(row, {
+    list: async ({ offset = 0, limit = 200 }: { offset?: number; limit?: number } = {}) =>
+      candidates.slice(offset, offset + limit),
+    experimental_listPluginMetadata: async ({ pluginId, threadIds }) => {
+      batchCalls.push({ pluginId, threadIds });
+      assert.ok(threadIds.length <= 200, `chunk size ${threadIds.length} must be <= 200`);
+      return threadIds.map((id) => ({
+        threadId: id,
+        metadata: id === targetId ? { delegationId: row.id } : null,
+      }));
+    },
+  });
+  assert.equal(found, targetId);
+  // 2 scans * 2 chunks = 4 batch RPC calls
+  assert.equal(batchCalls.length, 4, "2 control scans * 2 chunks = 4 batch RPC calls");
+  assert.equal(batchCalls[0]?.threadIds.length, 200, "first chunk is 200");
+  assert.equal(batchCalls[1]?.threadIds.length, 5, "second chunk is 5");
+  assert.equal(batchCalls[2]?.threadIds.length, 200, "second scan first chunk is 200");
+  assert.equal(batchCalls[3]?.threadIds.length, 5, "second scan second chunk is 5");
+
+  // 2. Failure path: error in any chunk throws metadata-api-unavailable
+  let callIndex = 0;
+  await assert.rejects(
+    findExactDelegatedThreadId(row, {
+      list: async ({ offset = 0, limit = 200 }: { offset?: number; limit?: number } = {}) =>
+        candidates.slice(offset, offset + limit),
+      listPluginMetadata: async ({ threadIds }) => {
+        callIndex++;
+        if (threadIds.length === 5) {
+          throw new Error("transient chunk error");
+        }
+        return Object.fromEntries(threadIds.map((id) => [id, null]));
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof OrchestratorError);
+      assert.equal(err.code, "metadata-api-unavailable");
+      assert.match(err.message, /transient chunk error/);
+      return true;
+    },
+  );
+});
+
+test("PLUG-448: reviewerVerdict does not accept legacy journal verdict after output and comments read without verdict", async () => {
+  const h = makeHarness({});
+  const row = reviewerRow(h, {
+    level: "release-audit",
+    threadId: "thr_auditor",
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "item/completed", T0 + 10, {
+        item: {
+          type: "agentMessage",
+          text: '{"verdict":"APPROVE","findings":[]}',
+        },
+      }),
+      ev(3, "turn/completed", T0 + 20, { status: "completed" }),
+    ],
+    output: "отчёт готов, но json вердикта здесь нет",
+  });
+  // Output has no verdict, comments return empty:
+  // Legacy journal fallback must NOT be used. First miss triggers nudge and remains running.
+  await idleOnce(h, "thr_auditor", 3);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "running", "must remain running under nudge, not done");
+  assert.ok(fresh.verdict_nudged_at != null, "nudge recorded");
+  assert.equal(h.store.releasesByStatuses(["published"]).length, 0, "not published from journal");
+});
+
+test("PLUG-448: watchdog sends single coordinator notification on review-verdict-unreadable without duplicates", async () => {
+  const policyText = JSON.stringify({
+    version: 1,
+    timing: { reviewVerdictMaxAttempts: 1 },
+    levels: { review: { chain: ["simple"], autoFallback: false } },
+    routes: { simple: { preset: "simple", provider: "p" } },
+  });
+  const h = makeHarness({
+    policyText,
+    cli: (args) => {
+      if (args.join(" ").startsWith("tasks show")) {
+        throw new Error("tracker api unavailable");
+      }
+      return ok();
+    },
+  });
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_rev",
+    output: "no verdict json",
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+
+  // Pass 1: read failure (1 <= maxAttempts=1) -> remains running, no coordinator notification yet
+  await idleOnce(h, "thr_rev", 2);
+  let cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "running");
+  assert.match(cur.setup_errors, /"step":"verdict-read-failure","message":"1"/);
+  assert.equal(
+    h.sends.filter((m) => m.threadId === "thr_coord").length,
+    0,
+    "no coordinator message on first read failure",
+  );
+
+  // Pass 2: count=2 > maxAttempts=1 -> transitions to failed, exactly one coordinator notification
+  await idleOnce(h, "thr_rev", 2);
+  cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "failed");
+  assert.match(cur.setup_errors, /"step":"review-verdict-unreadable"/);
+  const coordSends = h.sends.filter((m) => m.threadId === "thr_coord");
+  assert.equal(coordSends.length, 1, "exactly one notification to coordinator");
+  const msgText = JSON.stringify(coordSends[0]?.input ?? "");
+  assert.match(
+    msgText,
+    /не удалось прочитать вердикт ревьюера из-за устойчивого сбоя API треда или трекера/,
+  );
+
+  // Pass 3: repeat idle evaluation -> no duplicate notification
+  await idleOnce(h, "thr_rev", 2);
+  const afterSends = h.sends.filter((m) => m.threadId === "thr_coord");
+  assert.equal(afterSends.length, 1, "no duplicate notification on repeated pass");
+});
+
+test("PLUG-448: watchdog on release-audit unreadable delivers single release fail-closed notice without duplicate reviewVerdictUnreadable", async () => {
+  const policyText = JSON.stringify({
+    version: 1,
+    timing: { reviewVerdictMaxAttempts: 1 },
+    levels: { "release-audit": { chain: ["simple"], autoFallback: true } },
+    routes: { simple: { preset: "simple", provider: "p" } },
+  });
+  const h = makeHarness({
+    policyText,
+    cli: (args) => {
+      if (args.join(" ").startsWith("tasks show")) {
+        throw new Error("tracker api unavailable");
+      }
+      return ok();
+    },
+  });
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  const row = reviewerRow(h, {
+    level: "release-audit",
+    threadId: "thr_audit",
+    output: "no verdict json",
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+  });
+
+  // Pass 1: read failure (1 <= 1) -> running, release remains auditing
+  await idleOnce(h, "thr_audit", 2);
+  let cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "running");
+  assert.equal(h.store.getRelease(rel.id)!.status, "auditing");
+
+  // Pass 2: count=2 > 1 -> delegation failed with review-verdict-unreadable, release failed rel.auditUnreadable
+  await idleOnce(h, "thr_audit", 2);
+  cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "failed");
+  assert.match(cur.setup_errors, /"step":"review-verdict-unreadable"/);
+  const freshRel = h.store.getRelease(rel.id)!;
+  assert.equal(freshRel.status, "failed");
+  assert.match(freshRel.error ?? "", /review-verdict-unreadable|вердикт аудита не читается/);
+
+  // Exactly one release failure notice sent to coordinator, NO duplicate reviewVerdictUnreadable line
+  const coordSends = h.sends.filter((m) => m.threadId === "thr_coord");
+  assert.equal(coordSends.length, 1, "strictly one notice delivered to coordinator");
+  const msgText = JSON.stringify(coordSends[0]?.input ?? "");
+  assert.match(msgText, /отклонена fail-closed/);
+  assert.ok(
+    !msgText.includes("не удалось прочитать вердикт ревьюера из-за устойчивого сбоя"),
+    "must not deliver duplicate reviewVerdictUnreadable message",
+  );
+
+  // Pass 3: repeat pass does not duplicate notice
+  await idleOnce(h, "thr_audit", 2);
+  assert.equal(
+    h.sends.filter((m) => m.threadId === "thr_coord").length,
+    1,
+    "notice must not be duplicated on subsequent tick",
+  );
 });

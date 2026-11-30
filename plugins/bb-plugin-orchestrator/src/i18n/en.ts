@@ -869,6 +869,7 @@ export const EN: Record<string, string> = {
   "wd.noVerdictReason": "audit without a verdict",
   "wd.releaseRejectedText": "the release audit of {task} finished without a verdict — the release is rejected",
   "wd.reviewNoVerdict": "review of {task} without a verdict: {thread}",
+  "wd.reviewVerdictUnreadable": "{task}: could not read the reviewer verdict due to a persistent thread or tracker API failure",
   "wd.approvalWait": "the executor is waiting for a decision: task {task}, route {route}, thread {thread} — {interaction}. Decide: bb thread interactions approve|deny|grant|answer|respond {id} {thread}",
   "wd.threadArchived": "thread archived",
   "wd.threadDeleted": "thread deleted",
