@@ -6586,8 +6586,8 @@ test("PLUG-448 race matrix: exact match under coordinator-cancel-pending is stop
   });
   h.store.addSetupError(row.id, "coordinator-cancel-pending", "spawn refusal outcome unknown");
   h.threadDtos.set(
-    "thr_partial",
-    dto("thr_partial", "active", {
+    "thr_part",
+    dto("thr_part", "active", {
       parentThreadId: "thr_coord",
       visibility: "hidden",
       title: "PLUG-1 · do it",
@@ -6595,24 +6595,24 @@ test("PLUG-448 race matrix: exact match under coordinator-cancel-pending is stop
       originPluginId: "orchestrator",
     }),
   );
-  h.pluginMeta.set("thr_partial", { delegationId: row.id });
+  h.pluginMeta.set("thr_part", { delegationId: row.id });
   // First the queue cannot be proven empty: the row keeps the unique-index
   // holder and no stop is falsely confirmed.
-  h.queues.set("thr_partial", [{}]);
+  h.queues.set("thr_part", [{}]);
   await h.wd.reconcile();
   let fresh = h.store.get(row.id)!;
   assert.equal(fresh.status, "running");
-  assert.equal(fresh.thread_id, "thr_partial");
+  assert.equal(fresh.thread_id, "thr_part");
   assert.match(fresh.setup_errors, /coordinator-cancel-pending/);
   assert.equal(h.stops.length, 0);
 
-  h.queues.set("thr_partial", []);
+  h.queues.set("thr_part", []);
   await h.wd.reconcile();
   fresh = h.store.get(row.id)!;
   assert.equal(fresh.status, "cancelled");
-  assert.equal(fresh.thread_id, "thr_partial");
+  assert.equal(fresh.thread_id, "thr_part");
   assert.ok(!fresh.setup_errors.includes("coordinator-cancel-pending"));
-  assert.deepEqual(h.stops, ["thr_partial"]);
+  assert.deepEqual(h.stops, ["thr_part"]);
 });
 
 test("PLUG-448 race matrix: title-only candidate is NOT proof — exact negative is atomic thread-not-created", async () => {
@@ -6939,13 +6939,13 @@ test("PLUG-448 race matrix: crash after thread_id write resumes dispatch finaliz
   const h = makeHarness();
   const row = h.insertActive({
     level: "release-audit",
-    threadId: "thr_partial",
+    threadId: "thr_part",
     status: "dispatching",
     createdAt: T0 - 10 * 60_000,
   });
   h.threadDtos.set(
-    "thr_partial",
-    dto("thr_partial", "active", {
+    "thr_part",
+    dto("thr_part", "active", {
       parentThreadId: "thr_coord",
       visibility: "hidden",
       originPluginId: "orchestrator",
@@ -6953,7 +6953,7 @@ test("PLUG-448 race matrix: crash after thread_id write resumes dispatch finaliz
   );
   await h.wd.reconcile();
   const fresh = h.store.get(row.id)!;
-  assert.equal(fresh.thread_id, "thr_partial");
+  assert.equal(fresh.thread_id, "thr_part");
   assert.equal(fresh.status, "running");
 });
 
@@ -7493,7 +7493,7 @@ test("PLUG-448: outcomeAndMaybeReissue silently clears reissue-pending when rele
     route: "simple",
     preset: "simple",
     provider: "acp-opencode",
-    threadId: "thr_auditor",
+    threadId: "thr_aud",
     status: "running",
   });
   h.store.addSetupError(row.id, "reissue-pending", "quota");
@@ -7603,7 +7603,7 @@ test("PLUG-448: reviewerVerdict does not accept legacy journal verdict after out
   const h = makeHarness({});
   const row = reviewerRow(h, {
     level: "release-audit",
-    threadId: "thr_auditor",
+    threadId: "thr_aud",
     events: [
       ev(1, "turn/started", T0),
       ev(2, "item/completed", T0 + 10, {
@@ -7618,7 +7618,7 @@ test("PLUG-448: reviewerVerdict does not accept legacy journal verdict after out
   });
   // Output has no verdict, comments return empty:
   // Legacy journal fallback must NOT be used. First miss triggers nudge and remains running.
-  await idleOnce(h, "thr_auditor", 3);
+  await idleOnce(h, "thr_aud", 3);
   const fresh = h.store.get(row.id)!;
   assert.equal(fresh.status, "running", "must remain running under nudge, not done");
   assert.ok(fresh.verdict_nudged_at != null, "nudge recorded");
