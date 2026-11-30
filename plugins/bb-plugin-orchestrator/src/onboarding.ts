@@ -254,6 +254,55 @@ export async function ensureTrackerProjectLinked(
 type HeredocSpec = { delimiter: string; stripTabs: boolean; quoted: boolean };
 type ShellQuoteState = { char: "'" | '"'; ansi: boolean };
 
+function scanHeredocOpenerAt(
+  s: string,
+  start: number,
+): { spec: HeredocSpec; end: number } | null {
+  if (s[start] !== "<" || s[start + 1] !== "<" || s[start + 2] === "<") {
+    return null;
+  }
+
+  let j = start + 2;
+  let stripTabs = false;
+  if (s[j] === "-") {
+    stripTabs = true;
+    j++;
+  }
+  while (s[j] === " " || s[j] === "\t") j++;
+
+  let rawDelimiter = "";
+  let delimiterQuoted = false;
+  while (j < s.length) {
+    const ch = s[j]!;
+    if (/\s/.test(ch) || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+      break;
+    }
+    if (ch === "\\" && j + 1 < s.length) {
+      delimiterQuoted = true;
+      rawDelimiter += ch + s[j + 1]!;
+      j += 2;
+      continue;
+    }
+    if (
+      ch === "'" ||
+      ch === '"' ||
+      (ch === "$" && (s[j + 1] === "'" || s[j + 1] === '"'))
+    ) {
+      const quoted = scanShellQuotedRaw(s, j);
+      delimiterQuoted = true;
+      rawDelimiter += s.slice(j, quoted.end);
+      j = quoted.end;
+      continue;
+    }
+    rawDelimiter += ch;
+    j++;
+  }
+  const delimiter = unquote(rawDelimiter);
+  return delimiter
+    ? { spec: { delimiter, stripTabs, quoted: delimiterQuoted }, end: j }
+    : null;
+}
+
 function scanHeredocOpeners(line: string): HeredocSpec[] {
   const found: HeredocSpec[] = [];
   let quote: ShellQuoteState | null = null;
@@ -292,45 +341,10 @@ function scanHeredocOpeners(line: string): HeredocSpec[] {
       continue;
     }
 
-    let j = i + 2;
-    let stripTabs = false;
-    if (line[j] === "-") {
-      stripTabs = true;
-      j++;
-    }
-    while (line[j] === " " || line[j] === "\t") j++;
-
-    let rawDelimiter = "";
-    let delimiterQuoted = false;
-    while (j < line.length) {
-      const ch = line[j]!;
-      if (/\s/.test(ch) || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
-        break;
-      }
-      if (ch === "\\" && j + 1 < line.length) {
-        delimiterQuoted = true;
-        rawDelimiter += ch + line[j + 1]!;
-        j += 2;
-        continue;
-      }
-      if (
-        ch === "'" ||
-        ch === '"' ||
-        (ch === "$" && (line[j + 1] === "'" || line[j + 1] === '"'))
-      ) {
-        const quoted = scanShellQuotedRaw(line, j);
-        delimiterQuoted = true;
-        rawDelimiter += line.slice(j, quoted.end);
-        j = quoted.end;
-        continue;
-      }
-      rawDelimiter += ch;
-      j++;
-    }
-    const delimiter = unquote(rawDelimiter);
-    if (delimiter) {
-      found.push({ delimiter, stripTabs, quoted: delimiterQuoted });
-      i = j;
+    const opener = scanHeredocOpenerAt(line, i);
+    if (opener) {
+      found.push(opener.spec);
+      i = opener.end;
       continue;
     }
     i++;
@@ -863,7 +877,7 @@ function unquote(tok: string): string {
 
 type DollarParenScan = { end: number; content: string; arithmetic: boolean };
 
-/** Scan a `$()` command substitution, honoring nested quotes and parentheses. */
+/** Scan a `$()` command substitution, honoring nested quotes, parentheses, and heredocs. */
 function scanDollarParenSubstitution(s: string, start: number): DollarParenScan {
   const contentStart = start + 2;
   const arithmetic = s[contentStart] === "(";
@@ -871,9 +885,38 @@ function scanDollarParenSubstitution(s: string, start: number): DollarParenScan 
   let quote: ShellQuoteState | null = null;
   let wordCanStart = true;
   const caseDepths: number[] = [];
+  const pendingHeredocs: HeredocSpec[] = [];
+  let activeHeredoc: HeredocSpec | null = null;
   let i = contentStart;
 
   while (i < s.length) {
+    if (activeHeredoc) {
+      // Heredoc bodies are not shell command syntax: parentheses and quotes there
+      // must not affect the search for the closing parenthesis of `$()`.
+      let lineEnd = s.indexOf("\n", i);
+      let nextPos = lineEnd < 0 ? s.length : lineEnd + 1;
+      let logicalLine = s.slice(i, lineEnd < 0 ? s.length : lineEnd);
+      while (
+        !activeHeredoc.quoted &&
+        endsWithUnquotedHeredocContinuation(logicalLine) &&
+        nextPos < s.length
+      ) {
+        logicalLine = logicalLine.slice(0, -1);
+        lineEnd = s.indexOf("\n", nextPos);
+        logicalLine += s.slice(nextPos, lineEnd < 0 ? s.length : lineEnd);
+        nextPos = lineEnd < 0 ? s.length : lineEnd + 1;
+      }
+      const delimiterLine = activeHeredoc.stripTabs
+        ? logicalLine.replace(/^\t+/, "")
+        : logicalLine;
+      if (delimiterLine === activeHeredoc.delimiter) {
+        activeHeredoc = pendingHeredocs.shift() ?? null;
+        wordCanStart = true;
+      }
+      i = nextPos;
+      continue;
+    }
+
     const ch = s[i]!;
     const next = s[i + 1];
     if (quote?.char === "'") {
@@ -894,6 +937,14 @@ function scanDollarParenSubstitution(s: string, start: number): DollarParenScan 
         continue;
       }
       if (ch === '"') quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      if (pendingHeredocs.length > 0) {
+        activeHeredoc = pendingHeredocs.shift()!;
+      }
+      wordCanStart = true;
       i++;
       continue;
     }
@@ -931,6 +982,15 @@ function scanDollarParenSubstitution(s: string, start: number): DollarParenScan 
       i += i + 1 < s.length ? 2 : 1;
       wordCanStart = false;
       continue;
+    }
+    if (ch === "<" && next === "<") {
+      const opener = scanHeredocOpenerAt(s, i);
+      if (opener) {
+        pendingHeredocs.push(opener.spec);
+        wordCanStart = false;
+        i = opener.end;
+        continue;
+      }
     }
     if (ch === "$" && next === "(") {
       depth++;
@@ -1372,88 +1432,10 @@ function parseEnvLongToken(
   };
 }
 
-function envSplitOptionValue(token: string): { found: boolean; value?: string } {
-  if (token === "-S") return { found: true };
-  if (token.startsWith("--")) {
-    const parsed = parseEnvLongToken(token);
-    if (!parsed.valid || parsed.option !== "split-string") return { found: false };
-    return parsed.hasEquals ? { found: true, value: parsed.value ?? "" } : { found: true };
-  }
-  if (!token.startsWith("-")) return { found: false };
-  for (let i = 1; i < token.length; i++) {
-    const ch = token[i]!;
-    if (ch === "v" || ch === "i" || ch === "0") continue;
-    if (ch === "u" || ch === "C") return { found: false };
-    if (ch === "S") {
-      const value = token.slice(i + 1);
-      return value ? { found: true, value } : { found: true };
-    }
-    return { found: false };
-  }
-  return { found: false };
-}
-
-/** Expand `-S` arguments in the option prefix of env argv. */
-function expandEnvSplitArguments(args: readonly string[]): string[] {
-  const input = [...args];
-  const output: string[] = [];
-  let optionsOpen = true;
-  let idx = 0;
-
-  while (idx < input.length) {
-    const token = input[idx]!;
-    if (!optionsOpen) {
-      output.push(token);
-      idx++;
-      continue;
-    }
-    if (!token.startsWith("-")) {
-      // GNU env does not permute options after the first operand. Even a
-      // NAME=VALUE assignment closes the option prefix; later -S is argv data.
-      optionsOpen = false;
-      output.push(token);
-      idx++;
-      continue;
-    }
-
-    const split = envSplitOptionValue(token);
-    if (!split.found) {
-      output.push(token);
-      idx++;
-      if (token === "--") optionsOpen = false;
-      let consumesNext = token === "-u" || token === "-C";
-      if (token.startsWith("--")) {
-        const parsed = parseEnvLongToken(token);
-        consumesNext =
-          parsed.valid &&
-          (parsed.option === "unset" || parsed.option === "chdir") &&
-          !parsed.hasEquals;
-      }
-      if (consumesNext && idx < input.length) {
-        output.push(input[idx]!);
-        idx++;
-      }
-      continue;
-    }
-
-    let value = split.value;
-    let consumed = 1;
-    if (value === undefined) {
-      value = idx + 1 < input.length ? input[idx + 1]! : undefined;
-      consumed = 2;
-    }
-    if (value === undefined) return [];
-    const splitWords = splitEnvString(value);
-    if (!splitWords) return [];
-    input.splice(idx, consumed, ...splitWords);
-  }
-  return output;
-}
-
-function skipNiceArguments(words: readonly string[], startIdx: number): number {
+function skipNiceArguments(words: readonly ShellWord[], startIdx: number): number {
   let idx = startIdx + 1;
   while (idx < words.length) {
-    const word = words[idx]!;
+    const word = words[idx]!.value;
     if (word === "--") return idx + 1;
     if (word === "-n" || word === "--adjustment") {
       idx += 2;
@@ -1473,10 +1455,10 @@ function skipNiceArguments(words: readonly string[], startIdx: number): number {
   return idx;
 }
 
-function skipTimeArguments(words: readonly string[], startIdx: number): number {
+function skipTimeArguments(words: readonly ShellWord[], startIdx: number): number {
   let idx = startIdx + 1;
   while (idx < words.length) {
-    const word = words[idx]!;
+    const word = words[idx]!.value;
     if (word === "--") return idx + 1;
     if (word === "-o" || word === "--output" || word === "-f" || word === "--format") {
       idx += 2;
@@ -1495,10 +1477,10 @@ function skipTimeArguments(words: readonly string[], startIdx: number): number {
   return idx;
 }
 
-function skipExecArguments(words: readonly string[], startIdx: number): number {
+function skipExecArguments(words: readonly ShellWord[], startIdx: number): number {
   let idx = startIdx + 1;
   while (idx < words.length) {
-    const word = words[idx]!;
+    const word = words[idx]!.value;
     if (word === "--") return idx + 1;
     if (word === "-a") {
       idx += 2;
@@ -1547,9 +1529,348 @@ type BypassDetection = { bypassed: true; rule: string } | { bypassed: false };
 const NO_BYPASS: BypassDetection = { bypassed: false };
 const MAX_SHELL_ANALYSIS_DEPTH = 8;
 
+function isGitNoVerifyLongOption(arg: string): boolean {
+  // git parse-options accepts unambiguous long-option abbreviations. For
+  // --no-verify the shortest unambiguous forms are --no-veri and --no-verif;
+  // shorter prefixes are rejected as ambiguous by git 2.43+.
+  return arg === "--no-verify" || arg === "--no-veri" || arg === "--no-verif";
+}
+
+type ShellWord = { raw: string; value: string };
+
+type EnvOperation =
+  | { type: "clear" }
+  | { type: "unset"; name: string }
+  | { type: "set"; name: string; value: string }
+  | { type: "append"; name: string; value: string };
+
+type EnvVarState =
+  | { kind: "unknown"; suffix: string }
+  | { kind: "absent" }
+  | { kind: "exact"; value: string };
+
+function isGitConfigEnvName(name: string): boolean {
+  return (
+    name === "GIT_CONFIG_PARAMETERS" ||
+    name === "GIT_CONFIG_COUNT" ||
+    /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(name)
+  );
+}
+
+function defaultGitEnvState(cleared: boolean): EnvVarState {
+  return cleared ? { kind: "absent" } : { kind: "unknown", suffix: "" };
+}
+
+function collectGitEnvStates(
+  operations: readonly EnvOperation[],
+): Map<string, EnvVarState> {
+  let lastClear = -1;
+  for (let i = 0; i < operations.length; i++) {
+    if (operations[i]!.type === "clear") lastClear = i;
+  }
+  const cleared = lastClear >= 0;
+  const states = new Map<string, EnvVarState>();
+
+  for (const op of operations.slice(lastClear + 1)) {
+    if (op.type === "clear") continue;
+    if (!isGitConfigEnvName(op.name)) continue;
+    if (op.type === "unset") {
+      states.set(op.name, { kind: "absent" });
+      continue;
+    }
+    if (op.type === "set") {
+      states.set(op.name, { kind: "exact", value: op.value });
+      continue;
+    }
+    const current = states.get(op.name) ?? defaultGitEnvState(cleared);
+    if (current.kind === "exact") {
+      states.set(op.name, { kind: "exact", value: current.value + op.value });
+    } else if (current.kind === "absent") {
+      states.set(op.name, { kind: "exact", value: op.value });
+    } else {
+      states.set(op.name, { kind: "unknown", suffix: current.suffix + op.value });
+    }
+  }
+  return states;
+}
+
+function gitEnvState(
+  states: ReadonlyMap<string, EnvVarState>,
+  operations: readonly EnvOperation[],
+  name: string,
+): EnvVarState {
+  const existing = states.get(name);
+  if (existing) return existing;
+  const cleared = operations.some((op) => op.type === "clear");
+  return defaultGitEnvState(cleared);
+}
+
+type GitConfigParameterEntry = {
+  key: string;
+  value: string | null;
+};
+
+/**
+ * Dequote one sq_quote() word from git's internal GIT_CONFIG_PARAMETERS format.
+ * Unlike shell words in general, these entries must start with a single quote;
+ * unquoted entries are rejected by git as bogus before the command runs.
+ */
+function parseGitSqStep(
+  input: string,
+  start: number,
+): { value: string; end: number } | null {
+  if (input[start] !== "'") return null;
+  let value = "";
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch !== "'") {
+      value += ch;
+      i++;
+      continue;
+    }
+    // sq_quote() represents a literal apostrophe or exclamation mark as
+    // '<closing quote>\<char><reopening quote>'.
+    if (
+      input[i + 1] === "\\" &&
+      (input[i + 2] === "'" || input[i + 2] === "!") &&
+      input[i + 3] === "'"
+    ) {
+      value += input[i + 2];
+      i += 4;
+      continue;
+    }
+    return { value, end: i + 1 };
+  }
+  return null;
+}
+
+function skipGitConfigParameterWhitespace(input: string, pos: number): number {
+  let i = pos;
+  while (i < input.length && /\s/.test(input[i]!)) i++;
+  return i;
+}
+
+/**
+ * Parse the strict internal format documented in git's config.c:
+ * space-separated sq-quoted entries, either old-style `'key=value'` or
+ * new-style `'key'='value'`. A missing value is represented as null; for
+ * core.hooksPath that makes git fail before executing the command.
+ */
+function parseGitConfigParameters(input: string): GitConfigParameterEntry[] | null {
+  const entries: GitConfigParameterEntry[] = [];
+  let pos = 0;
+  while (pos < input.length) {
+    const keyScan = parseGitSqStep(input, pos);
+    if (!keyScan) return null;
+    pos = keyScan.end;
+
+    if (pos >= input.length || /\s/.test(input[pos]!)) {
+      // Old style: the complete flattened `key=value` pair was quoted as one
+      // word and is split at the first equals sign after dequoting.
+      const eq = keyScan.value.indexOf("=");
+      entries.push({
+        key: eq >= 0 ? keyScan.value.slice(0, eq) : keyScan.value,
+        value: eq >= 0 ? keyScan.value.slice(eq + 1) : null,
+      });
+      pos = skipGitConfigParameterWhitespace(input, pos);
+      continue;
+    }
+
+    if (input[pos] !== "=") return null;
+    pos++;
+    if (pos >= input.length || /\s/.test(input[pos]!)) {
+      // New-style implicit Boolean NULL value ('key'=). This is not a valid
+      // string value for core.hooksPath and git exits before running the command.
+      entries.push({ key: keyScan.value, value: null });
+      pos = skipGitConfigParameterWhitespace(input, pos);
+      continue;
+    }
+    if (input[pos] !== "'") return null;
+    const valueScan = parseGitSqStep(input, pos);
+    if (!valueScan) return null;
+    pos = valueScan.end;
+    if (pos < input.length && !/\s/.test(input[pos]!)) return null;
+    entries.push({ key: keyScan.value, value: valueScan.value });
+    pos = skipGitConfigParameterWhitespace(input, pos);
+  }
+  return entries;
+}
+
+function gitConfigParametersValueOverridesHooks(value: string): boolean {
+  if (!/core\.hookspath/i.test(value)) return false;
+  const entries = parseGitConfigParameters(value);
+  if (!entries) {
+    // A malformed exact value makes git exit before executing the command. An
+    // unknown append suffix is handled separately by the caller; for exact
+    // input malformed means no bypass rather than a reason to block.
+    return false;
+  }
+  return entries.some(
+    (entry) =>
+      entry.value !== null &&
+      entry.key.trim().toLowerCase() === "core.hookspath",
+  );
+}
+
+function gitConfigParametersStateOverridesHooks(state: EnvVarState): boolean {
+  if (state.kind === "exact") {
+    return gitConfigParametersValueOverridesHooks(state.value);
+  }
+  if (state.kind === "unknown" && state.suffix) {
+    // With an inherited unknown prefix the exact concatenation is unknowable.
+    // If the literal suffix can complete or contain a hooksPath entry, close
+    // the bypass instead of depending on environment state outside the command.
+    return /(?:^|[\s'\"])core\.hookspath\s*=/i.test(state.suffix) ||
+      gitConfigParametersValueOverridesHooks(state.suffix);
+  }
+  return false;
+}
+
+function gitConfigKeyStateMayBeHooksPath(state: EnvVarState): boolean {
+  if (state.kind === "exact") {
+    // Unlike flattened GIT_CONFIG_PARAMETERS entries, the KEY_n variable is
+    // used as the key verbatim: surrounding whitespace makes git reject the
+    // config before the command runs.
+    return state.value.toLowerCase() === "core.hookspath";
+  }
+  if (state.kind === "unknown") {
+    return /core\.hookspath/i.test(state.suffix);
+  }
+  return false;
+}
+
+function parseGitConfigCount(value: string): bigint | null {
+  // git uses strtol-like parsing: leading whitespace and an explicit plus are
+  // accepted, trailing whitespace or junk makes the whole command fail.
+  const match = /^[\t\n\v\f\r ]*([+-]?\d+)$/.exec(value);
+  if (!match) return null;
+  const count = BigInt(match[1]!);
+  return count >= 0n ? count : null;
+}
+
+function gitConfigCountMayInclude(state: EnvVarState, index: bigint): boolean {
+  if (state.kind === "unknown") return true;
+  if (state.kind === "absent") return false;
+  const count = parseGitConfigCount(state.value);
+  return count !== null && count > index;
+}
+
+function gitEnvOperationsOverrideHooks(operations: readonly EnvOperation[]): boolean {
+  const affectsGitEnv = operations.some((op) => {
+    if (op.type === "clear") return true;
+    return isGitConfigEnvName(op.name);
+  });
+  if (!affectsGitEnv) return false;
+  const states = collectGitEnvStates(operations);
+  const parameters = gitEnvState(states, operations, "GIT_CONFIG_PARAMETERS");
+  if (gitConfigParametersStateOverridesHooks(parameters)) return true;
+
+  for (const [name, keyState] of states) {
+    const match = /^GIT_CONFIG_KEY_(\d+)$/.exec(name);
+    // git iterates decimal indices 0..count-1 without leading zeroes. Names
+    // such as GIT_CONFIG_KEY_00 are never read and missing KEY_0 is an error.
+    if (!match || !/^(?:0|[1-9]\d*)$/.test(match[1]!)) continue;
+    if (!gitConfigKeyStateMayBeHooksPath(keyState)) continue;
+    const index = BigInt(match[1]!);
+    const countState = gitEnvState(states, operations, "GIT_CONFIG_COUNT");
+    if (!gitConfigCountMayInclude(countState, index)) continue;
+    const valueState = gitEnvState(states, operations, `GIT_CONFIG_VALUE_${index}`);
+    if (valueState.kind !== "absent") return true;
+  }
+  return false;
+}
+
+type ShellAssignmentPrefix = {
+  name: string;
+  append: boolean;
+  valueRaw: string;
+  isArray: boolean;
+};
+
+function scanArraySubscriptClose(raw: string, openIdx: number): number {
+  let depth = 1;
+  let quote: ShellQuoteState | null = null;
+  let i = openIdx + 1;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (quote?.char === "'") {
+      if (quote.ansi && ch === "\\" && next !== undefined) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") quote = null;
+      i++;
+      continue;
+    }
+    if (quote?.char === '"') {
+      if (ch === "\\" && next !== undefined) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "$" && (next === "'" || next === '"')) {
+      quote = { char: next, ansi: next === "'" };
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = { char: ch, ansi: false };
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      i += next !== undefined ? 2 : 1;
+      continue;
+    }
+    if (ch === "[") depth++;
+    if (ch === "]") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Recognize bash assignment words before quote removal. In particular, `A+=x`
+ * and array forms are command prefixes, while `A\=x` and `"A"=x` are not
+ * assignments at all and must not make the following word a command.
+ */
+function scanShellAssignmentPrefix(raw: string): ShellAssignmentPrefix | null {
+  if (!/^[A-Za-z_]/.test(raw)) return null;
+  let i = 1;
+  while (i < raw.length && /[A-Za-z0-9_]/.test(raw[i]!)) i++;
+  const name = raw.slice(0, i);
+  let isArray = false;
+  if (raw[i] === "[") {
+    const close = scanArraySubscriptClose(raw, i);
+    if (close < 0) return null;
+    isArray = true;
+    i = close + 1;
+  }
+
+  let append = false;
+  if (raw[i] === "+" && raw[i + 1] === "=") {
+    append = true;
+    i += 2;
+  } else if (raw[i] === "=") {
+    i++;
+  } else {
+    return null;
+  }
+  return { name, append, valueRaw: raw.slice(i), isArray };
+}
+
 function analyzeGitOrGhWords(
   cmd: string,
   commandWords: readonly string[],
+  envOperations: readonly EnvOperation[],
 ): BypassDetection {
   const args: string[] = [];
   for (let argIdx = 0; argIdx < commandWords.length; argIdx++) {
@@ -1589,6 +1910,10 @@ function analyzeGitOrGhWords(
   }
 
   if (cmd !== "git") return NO_BYPASS;
+
+  if (gitEnvOperationsOverrideHooks(envOperations)) {
+    return { bypassed: true, rule: "git-hooks-override" };
+  }
 
   const configValueIsHooksOverride = (value: string | undefined) =>
     value !== undefined && /^core\.hooksPath\s*=/i.test(value);
@@ -1660,7 +1985,7 @@ function analyzeGitOrGhWords(
 
   if (subcmd === "commit") {
     for (const a of args.slice(subcmdIdx + 1)) {
-      if (a === "--no-verify") {
+      if (isGitNoVerifyLongOption(a)) {
         return { bypassed: true, rule: "git-no-verify" };
       }
       if (a.startsWith("-") && !a.startsWith("--")) {
@@ -1690,7 +2015,7 @@ function analyzeGitOrGhWords(
     }
   } else if (subcmd === "push") {
     for (const a of args.slice(subcmdIdx + 1)) {
-      if (a === "--no-verify") {
+      if (isGitNoVerifyLongOption(a)) {
         return { bypassed: true, rule: "git-no-verify" };
       }
     }
@@ -1698,70 +2023,217 @@ function analyzeGitOrGhWords(
   return NO_BYPASS;
 }
 
-function envCommandStartIndex(words: readonly string[]): number {
+type EnvParseResult = {
+  valid: boolean;
+  commandIdx: number;
+  operations: EnvOperation[];
+  argv: string[];
+};
+
+function invalidEnvParse(): EnvParseResult {
+  return { valid: false, commandIdx: 0, operations: [], argv: [] };
+}
+
+function expandEnvSplitInArgv(
+  argv: string[],
+  optionIdx: number,
+  consumed: number,
+  value: string,
+): boolean {
+  const splitWords = splitEnvString(value);
+  if (!splitWords) return false;
+  argv.splice(optionIdx, consumed, ...splitWords);
+  return true;
+}
+
+/**
+ * Parse GNU env argv closely enough for command-position analysis. Short
+ * options are clusters: u/C/S consume the rest of their cluster when present,
+ * otherwise the next argv word. `-S` expansions are inserted back into argv and
+ * parsed in place; once the first operand is seen, later dashes are command
+ * argv rather than env options.
+ */
+function parseEnvArguments(initialArgs: readonly string[]): EnvParseResult {
+  const argv = [...initialArgs];
+  const operations: EnvOperation[] = [];
   let idx = 0;
   let optionsOpen = true;
-  while (idx < words.length) {
-    const word = words[idx]!;
+
+  while (idx < argv.length) {
+    const word = argv[idx]!;
     if (optionsOpen && word === "--") {
       optionsOpen = false;
       idx++;
       continue;
     }
-    // GNU env treats every operand containing '=' before COMMAND as an assignment,
-    // even when it is not a valid shell variable name. The first such operand
-    // closes getopt processing: a later -S/-i is the command or its argument.
-    if (word.includes("=")) {
-      optionsOpen = false;
+    if (optionsOpen && word === "-") {
+      operations.push({ type: "clear" });
       idx++;
       continue;
     }
-    if (optionsOpen && word.startsWith("-")) {
-      if (word === "-u" || word === "-C") {
-        idx += 2;
-        continue;
-      }
+
+    if (optionsOpen && word.startsWith("-") && word.length > 1) {
       if (word.startsWith("--")) {
         const parsed = parseEnvLongToken(word);
-        if (!parsed.valid) return words.length;
-        if (parsed.option === "unset" || parsed.option === "chdir") {
-          idx += parsed.hasEquals ? 1 : 2;
+        if (!parsed.valid || !parsed.option) return invalidEnvParse();
+        const option = parsed.option;
+        if (option === "help" || option === "version") {
+          return { valid: true, commandIdx: argv.length, operations, argv };
+        }
+        if (option === "ignore-environment") {
+          if (parsed.hasEquals) return invalidEnvParse();
+          operations.push({ type: "clear" });
+          idx++;
           continue;
         }
-        if (parsed.option === "help" || parsed.option === "version") {
-          return words.length;
+        if (option === "unset" || option === "chdir" || option === "split-string") {
+          let value = parsed.value;
+          let consumed = 1;
+          if (!parsed.hasEquals) {
+            if (idx + 1 >= argv.length) return invalidEnvParse();
+            value = argv[idx + 1]!;
+            consumed = 2;
+          }
+          if (value === undefined) return invalidEnvParse();
+          if (option === "unset") {
+            operations.push({ type: "unset", name: value });
+          } else if (option === "split-string") {
+            if (!expandEnvSplitInArgv(argv, idx, consumed, value)) {
+              return invalidEnvParse();
+            }
+            continue;
+          }
+          idx += consumed;
+          continue;
+        }
+        if (
+          (option === "null" ||
+            option === "debug" ||
+            option === "list-signal-handling") &&
+          parsed.hasEquals
+        ) {
+          return invalidEnvParse();
         }
         idx++;
         continue;
       }
+
+      let pos = 1;
+      let invalid = false;
+      let restartAtSplit = false;
+      let consumedExtra = 0;
+      while (pos < word.length) {
+        const ch = word[pos]!;
+        if (ch === "i") {
+          operations.push({ type: "clear" });
+          pos++;
+          continue;
+        }
+        if (ch === "0" || ch === "v") {
+          pos++;
+          continue;
+        }
+        if (ch === "u" || ch === "C" || ch === "S") {
+          let value: string;
+          let consumed = 1;
+          if (pos + 1 < word.length) {
+            value = word.slice(pos + 1);
+          } else if (idx + 1 < argv.length) {
+            value = argv[idx + 1]!;
+            consumed = 2;
+            consumedExtra = 1;
+          } else {
+            invalid = true;
+            break;
+          }
+          if (ch === "u") {
+            operations.push({ type: "unset", name: value });
+          } else if (ch === "S") {
+            if (!expandEnvSplitInArgv(argv, idx, consumed, value)) {
+              invalid = true;
+              break;
+            }
+            restartAtSplit = true;
+            break;
+          }
+          pos = word.length;
+          continue;
+        }
+        invalid = true;
+        break;
+      }
+      if (invalid) return invalidEnvParse();
+      if (restartAtSplit) continue;
+      idx += 1 + consumedExtra;
+      continue;
+    }
+
+    // GNU env treats operands containing '=' before COMMAND as assignments,
+    // even when the name would not be a valid shell identifier. The first
+    // operand closes option processing.
+    if (word.includes("=")) {
+      const eq = word.indexOf("=");
+      operations.push({
+        type: "set",
+        name: word.slice(0, eq),
+        value: word.slice(eq + 1),
+      });
+      optionsOpen = false;
       idx++;
       continue;
     }
     break;
   }
-  return idx;
+
+  return { valid: true, commandIdx: idx, operations, argv };
 }
 
-function analyzeEnvWords(words: readonly string[], depth: number): BypassDetection {
-  const expanded = expandEnvSplitArguments(words);
-  const commandIdx = envCommandStartIndex(expanded);
-  if (commandIdx >= expanded.length) return NO_BYPASS;
-  return analyzeCommandWords(expanded.slice(commandIdx), depth + 1, false);
+function shellWordFromArgv(value: string): ShellWord {
+  return { raw: value, value };
+}
+
+function analyzeEnvWords(
+  words: readonly ShellWord[],
+  depth: number,
+  inheritedOperations: readonly EnvOperation[],
+): BypassDetection {
+  const parsed = parseEnvArguments(words.map((word) => word.value));
+  if (!parsed.valid || parsed.commandIdx >= parsed.argv.length) return NO_BYPASS;
+  const commandArgv = parsed.argv.slice(parsed.commandIdx).map(shellWordFromArgv);
+  return analyzeCommandWords(
+    commandArgv,
+    depth + 1,
+    false,
+    [...inheritedOperations, ...parsed.operations],
+  );
 }
 
 function analyzeCommandWords(
-  words: readonly string[],
+  words: readonly ShellWord[],
   depth: number,
   shellSyntax: boolean,
+  inheritedOperations: readonly EnvOperation[] = [],
 ): BypassDetection {
   if (depth > MAX_SHELL_ANALYSIS_DEPTH) return NO_BYPASS;
   let idx = 0;
+  const envOperations = [...inheritedOperations];
 
   while (idx < words.length) {
-    const word = words[idx]!;
-    if (shellSyntax && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
-      idx++;
-      continue;
+    const shellWord = words[idx]!;
+    const word = shellWord.value;
+    if (shellSyntax) {
+      const assignment = scanShellAssignmentPrefix(shellWord.raw);
+      if (assignment) {
+        if (!assignment.isArray && isGitConfigEnvName(assignment.name)) {
+          envOperations.push({
+            type: assignment.append ? "append" : "set",
+            name: assignment.name,
+            value: unquote(assignment.valueRaw),
+          });
+        }
+        idx++;
+        continue;
+      }
     }
     if (shellSyntax && (word === "!" || word === "{" || word === "}")) {
       idx++;
@@ -1773,6 +2245,17 @@ function analyzeCommandWords(
     }
     if (shellSyntax && word === "coproc") {
       idx++;
+      // In bash a coprocess name is valid before a compound command. Most
+      // importantly, `coproc NAME { cmd; }` must not make NAME look like the
+      // command and hide cmd. A simple command after coproc is not a name:
+      // `coproc gh pr merge …` executes gh itself.
+      if (
+        idx < words.length &&
+        /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[idx]!.raw) &&
+        words[idx + 1]?.value === "{"
+      ) {
+        idx++;
+      }
       continue;
     }
     if (shellSyntax && word === "function") {
@@ -1783,13 +2266,13 @@ function analyzeCommandWords(
 
     const prefixCmd = shellCommandBasename(word);
     if (prefixCmd === "env") {
-      return analyzeEnvWords(words.slice(idx + 1), depth + 1);
+      return analyzeEnvWords(words.slice(idx + 1), depth + 1, envOperations);
     }
     if (shellSyntax && prefixCmd === "command") {
       let next = idx + 1;
       let lookupOnly = false;
       while (next < words.length) {
-        const option = words[next]!;
+        const option = words[next]!.value;
         if (option === "--") {
           next++;
           break;
@@ -1815,7 +2298,7 @@ function analyzeCommandWords(
     }
     if (prefixCmd === "nohup") {
       idx++;
-      if (words[idx] === "--") idx++;
+      if (words[idx]?.value === "--") idx++;
       continue;
     }
     if (prefixCmd === "time") {
@@ -1827,7 +2310,7 @@ function analyzeCommandWords(
       continue;
     }
     if (shellSyntax && prefixCmd === "builtin") {
-      const target = idx + 1 < words.length ? shellCommandBasename(words[idx + 1]!) : "";
+      const target = idx + 1 < words.length ? shellCommandBasename(words[idx + 1]!.value) : "";
       if (target !== "eval" && target !== "command" && target !== "exec" && target !== "builtin") {
         return NO_BYPASS;
       }
@@ -1838,19 +2321,23 @@ function analyzeCommandWords(
   }
 
   if (idx >= words.length) return NO_BYPASS;
-  const cmd = shellCommandBasename(words[idx]!);
-  const args = words.slice(idx + 1);
+  const cmd = shellCommandBasename(words[idx]!.value);
+  const args = words.slice(idx + 1).map((word) => word.value);
 
   if (shellSyntax && cmd === "eval") {
     if (args.length === 0) return NO_BYPASS;
-    return analyzeShellSource(args.join(" "), depth + 1);
+    return analyzeShellSource(args.join(" "), depth + 1, envOperations);
   }
 
-  return analyzeGitOrGhWords(cmd, args);
+  return analyzeGitOrGhWords(cmd, args, envOperations);
 }
 
-function analyzeShellSegment(seg: readonly string[], depth: number): BypassDetection {
-  const words: string[] = [];
+function analyzeShellSegment(
+  seg: readonly string[],
+  depth: number,
+  inheritedOperations: readonly EnvOperation[],
+): BypassDetection {
+  const words: ShellWord[] = [];
   let idx = 0;
   while (idx < seg.length) {
     const redirLen = redirectionTokenLength(seg, idx);
@@ -1858,18 +2345,23 @@ function analyzeShellSegment(seg: readonly string[], depth: number): BypassDetec
       idx += redirLen;
       continue;
     }
-    words.push(unquote(seg[idx]!));
+    const raw = seg[idx]!;
+    words.push({ raw, value: unquote(raw) });
     idx++;
   }
-  return analyzeCommandWords(words, depth, true);
+  return analyzeCommandWords(words, depth, true, inheritedOperations);
 }
 
-function analyzeShellSource(rawCommand: string, depth: number): BypassDetection {
+function analyzeShellSource(
+  rawCommand: string,
+  depth: number,
+  inheritedOperations: readonly EnvOperation[] = [],
+): BypassDetection {
   if (!rawCommand || depth > MAX_SHELL_ANALYSIS_DEPTH) return NO_BYPASS;
 
   for (const body of collectUnquotedHeredocBodies(rawCommand)) {
     for (const substitution of collectExecutableSubstitutionsInHeredoc(body)) {
-      const heredocHit = analyzeShellSource(substitution, depth + 1);
+      const heredocHit = analyzeShellSource(substitution, depth + 1, inheritedOperations);
       if (heredocHit.bypassed) return heredocHit;
     }
   }
@@ -1878,7 +2370,7 @@ function analyzeShellSource(rawCommand: string, depth: number): BypassDetection 
   const collapsed = collapseShellContinuations(stripped);
 
   for (const substitution of collectExecutableSubstitutions(collapsed)) {
-    const substitutionHit = analyzeShellSource(substitution, depth + 1);
+    const substitutionHit = analyzeShellSource(substitution, depth + 1, inheritedOperations);
     if (substitutionHit.bypassed) return substitutionHit;
   }
 
@@ -1910,7 +2402,7 @@ function analyzeShellSource(rawCommand: string, depth: number): BypassDetection 
   }
 
   for (const seg of segments) {
-    const hit = analyzeShellSegment(seg, depth);
+    const hit = analyzeShellSegment(seg, depth, inheritedOperations);
     if (hit.bypassed) return hit;
   }
   return NO_BYPASS;

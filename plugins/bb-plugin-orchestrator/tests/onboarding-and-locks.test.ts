@@ -878,6 +878,190 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
   });
 
+  it("Lock 2a: detectCoordinatorBypassCommand catches unambiguous --no-verify abbreviations only", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git push --no-veri"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git commit --no-verif -m x"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    // Shorter prefixes are ambiguous for git parse-options and do not disable hooks.
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git push --no-ver"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("git commit --no-v -m x"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand catches git hook overrides through literal environment config", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git push",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git push",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "env -S 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git push'",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='/dev/null'\" git push",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'user.name=x' 'core.hooksPath'='/dev/null'\" git push",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\" git push",
+      ),
+      { bypassed: false },
+    );
+    // Malformed GIT_CONFIG_PARAMETERS makes git fail before executing the command.
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=core.hooksPath=/dev/null git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath'=\" git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=release-bot git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "env -i GIT_CONFIG_COUNT=+1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git push",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "env -i GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_00=core.hooksPath GIT_CONFIG_VALUE_00=/dev/null git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "env -i GIT_CONFIG_COUNT=1 'GIT_CONFIG_KEY_0=core.hooksPath ' GIT_CONFIG_VALUE_0=/dev/null git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" env -i git push",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" env -u GIT_CONFIG_PARAMETERS git push",
+      ),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand parses clustered GNU env options", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -vu FOO git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -vC /tmp git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -vu FOO -S 'gh pr merge 1'"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -uFOO git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    // In GNU env, u consumes the attached remainder: FOO becomes the command here.
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("env -uv FOO git push --no-verify"),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand recognizes bash assignment-prefix forms without quoted false positives", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("A+=x git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("A[0]=x git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("A[0]+=x git push --no-verify"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("A\\=x git push --no-verify"),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('"A"=x git push --no-verify'),
+      { bypassed: false },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand detects named coproc brace groups and heredocs inside command substitutions", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("coproc X { gh pr merge 1; }"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("coproc { gh pr merge 1; }"),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(cat <<EOF\n)\nEOF\ngh pr merge 1\n)"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(cat <<EOF\n)\nEOF\n)"'),
+      { bypassed: false },
+    );
+  });
+
   it("Lock 2a: detectCoordinatorBypassCommand detects substitutions in expanding heredoc bodies", () => {
     assert.deepEqual(
       detectCoordinatorBypassCommand("cat <<EOF\n`gh pr merge 1`\nEOF"),
