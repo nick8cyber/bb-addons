@@ -4,8 +4,8 @@
   "type": "module",
   "description": "Task delegation orchestrator for bb: policy-driven routing, delegate dispatch, CLI and agent tools.",
   "engines": {
-    "bb": ">=0.48",
-    "bbPluginSdk": ">=0.4.87"
+    "bb": ">=0.50.0",
+    "bbPluginSdk": ">=0.6.132"
   },
   "bb": {
     "name": "Orchestrator",
@@ -29,7 +29,7 @@
     "test": "node --experimental-strip-types --import ./tests/register-hooks.ts --test tests/*.test.ts"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.4.87",
+    "@get-bb/plugin-sdk": "0.6.132",
     "@radix-ui/react-dropdown-menu": "^2.2.1",
     "react": "19.2.4",
     "react-dom": "19.2.4",

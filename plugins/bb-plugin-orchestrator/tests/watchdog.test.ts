@@ -87,6 +87,7 @@ function makeHarness(
     t?: WatchdogDeps["t"];
     /** §18.6: the configured handoff path for the §16.5 memo. */
     handoffPath?: string;
+    fs?: WatchdogDeps["fs"];
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
@@ -414,6 +415,7 @@ function makeHarness(
     ...(opts.handoffPath
       ? { handoffPath: () => opts.handoffPath! }
       : {}),
+    ...(opts.fs ? { fs: opts.fs } : {}),
     enqueue,
     now: () => nowVal,
     log: { warn: (m) => warns.push(m), info: () => {}, error: () => {} },
@@ -7201,4 +7203,336 @@ test("PLUG-448: findExactDelegatedThreadId throws metadata-api-unavailable when 
         (e as OrchestratorError).message,
       ),
   );
+});
+
+test("PLUG-448: reconcileUpstreamPass backfills terminal_at and unlinks audit packets older than 24h", async () => {
+  const unlinked: string[] = [];
+  const h = makeHarness({
+    fs: {
+      unlink: async (p: string) => {
+        unlinked.push(p);
+      },
+    },
+  });
+
+  const nowMs = 100_000_000;
+  h.setNow(nowMs);
+
+  // 1. Release with terminal_at = null -> must be backfilled
+  const relBackfill = h.store.insertRelease({
+    taskKey: "PLUG-BF",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relBackfill.id, ["auditing"], "published");
+  h.db
+    .prepare("UPDATE releases SET terminal_at = NULL, updated_at = 2000, created_at = 1000 WHERE id = ?")
+    .run(relBackfill.id);
+
+  // 2. Published release older than 24h with audit packet
+  const relPub = h.store.insertRelease({
+    taskKey: "PLUG-PUB",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relPub.id, ["auditing"], "published");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 25 * 3600 * 1000, "/tmp/audit-pub.json", relPub.id);
+
+  // 3. Failed release older than 24h with audit packet
+  const relFail = h.store.insertRelease({
+    taskKey: "PLUG-FAIL",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relFail.id, ["auditing"], "failed");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 26 * 3600 * 1000, "/tmp/audit-fail.json", relFail.id);
+
+  // 4. Rejected release older than 24h with audit packet
+  const relRej = h.store.insertRelease({
+    taskKey: "PLUG-REJ",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relRej.id, ["auditing"], "rejected");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 30 * 3600 * 1000, "/tmp/audit-rej.json", relRej.id);
+
+  // 5. Recent release (only 1 hour old) -> must NOT be cleaned
+  const relRecent = h.store.insertRelease({
+    taskKey: "PLUG-RECENT",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relRecent.id, ["auditing"], "published");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 1 * 3600 * 1000, "/tmp/audit-recent.json", relRecent.id);
+
+  await h.wd.reconcileUpstream();
+
+  // Assert backfill occurred
+  const bf = h.store.getRelease(relBackfill.id)!;
+  assert.equal(bf.terminal_at, 2000, "terminal_at backfilled to updated_at");
+
+  // Assert unlinks for stale published/failed/rejected
+  assert.deepEqual(unlinked.sort(), [
+    "/tmp/audit-fail.json",
+    "/tmp/audit-pub.json",
+    "/tmp/audit-rej.json",
+  ]);
+
+  // Assert DB fields cleared for stale
+  assert.equal(h.store.getRelease(relPub.id)!.audit_packet_path, null);
+  assert.equal(h.store.getRelease(relFail.id)!.audit_packet_path, null);
+  assert.equal(h.store.getRelease(relRej.id)!.audit_packet_path, null);
+
+  // Assert recent release keeps its packet
+  assert.equal(
+    h.store.getRelease(relRecent.id)!.audit_packet_path,
+    "/tmp/audit-recent.json",
+  );
+});
+
+test("PLUG-448: reconcileUpstreamPass handles ENOENT (clears field) and EACCES (preserves field and logs)", async () => {
+  const unlinked: string[] = [];
+  const h = makeHarness({
+    fs: {
+      unlink: async (p: string) => {
+        unlinked.push(p);
+        if (p.includes("enoent")) {
+          const err = new Error("ENOENT: no such file or directory");
+          (err as any).code = "ENOENT";
+          throw err;
+        }
+        if (p.includes("eacces")) {
+          const err = new Error("EACCES: permission denied");
+          (err as any).code = "EACCES";
+          throw err;
+        }
+      },
+    },
+  });
+
+  const nowMs = 100_000_000;
+  h.setNow(nowMs);
+
+  const relEnoent = h.store.insertRelease({
+    taskKey: "PLUG-ENO",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relEnoent.id, ["auditing"], "published");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 25 * 3600 * 1000, "/tmp/enoent.json", relEnoent.id);
+
+  const relEacces = h.store.insertRelease({
+    taskKey: "PLUG-EAC",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(relEacces.id, ["auditing"], "failed");
+  h.db
+    .prepare(
+      "UPDATE releases SET terminal_at = ?, audit_packet_path = ? WHERE id = ?",
+    )
+    .run(nowMs - 25 * 3600 * 1000, "/tmp/eacces.json", relEacces.id);
+
+  await h.wd.reconcileUpstream();
+
+  // ENOENT should clear field
+  assert.equal(
+    h.store.getRelease(relEnoent.id)!.audit_packet_path,
+    null,
+    "ENOENT clears audit_packet_path in DB",
+  );
+
+  // EACCES should preserve field for retry on next ticks
+  assert.equal(
+    h.store.getRelease(relEacces.id)!.audit_packet_path,
+    "/tmp/eacces.json",
+    "EACCES preserves audit_packet_path in DB",
+  );
+
+  // Warning logged
+  assert.ok(
+    h.warns.some((w) => w.includes("/tmp/eacces.json")),
+    "warning logged for EACCES",
+  );
+});
+
+test("PLUG-448: findExactDelegatedThreadId uses batch RPC (experimental_listPluginMetadata and listPluginMetadata) and falls back to getPluginMetadata", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+
+  const candidates = [
+    { id: "thr_1", createdAt: T0 },
+    { id: "thr_2", createdAt: T0 },
+    { id: "thr_3", createdAt: T0 },
+  ];
+
+  // 1. With experimental_listPluginMetadata
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const foundExp = await findExactDelegatedThreadId(row, {
+    list: async () => candidates,
+    experimental_listPluginMetadata: async ({ pluginId, threadIds }) => {
+      batchCalls++;
+      assert.equal(pluginId, "orchestrator");
+      assert.deepEqual(threadIds, ["thr_1", "thr_2", "thr_3"]);
+      return [
+        { threadId: "thr_1", metadata: { other: 1 } },
+        { threadId: "thr_2", metadata: { delegationId: row.id } },
+        { threadId: "thr_3", metadata: { delegationId: 999 } },
+      ];
+    },
+    getPluginMetadata: async () => {
+      singleCalls++;
+      return null;
+    },
+  });
+  assert.equal(foundExp, "thr_2");
+  assert.equal(batchCalls, 2, "called batch RPC once per control scan (2 total)");
+  assert.equal(singleCalls, 0, "did not call getPluginMetadata when batch RPC was available");
+
+  // 2. With listPluginMetadata
+  let listBatchCalls = 0;
+  const foundList = await findExactDelegatedThreadId(row, {
+    list: async () => candidates,
+    listPluginMetadata: async ({ pluginId, threadIds }) => {
+      listBatchCalls++;
+      assert.equal(pluginId, "orchestrator");
+      assert.deepEqual(threadIds, ["thr_1", "thr_2", "thr_3"]);
+      return {
+        thr_1: { other: 1 },
+        thr_2: { delegationId: row.id },
+        thr_3: { delegationId: 999 },
+      };
+    },
+  });
+  assert.equal(foundList, "thr_2");
+  assert.equal(listBatchCalls, 2);
+
+  // 3. Fallback when neither batch RPC is available
+  let fallbackCalls = 0;
+  const foundFallback = await findExactDelegatedThreadId(row, {
+    list: async () => candidates,
+    getPluginMetadata: async ({ threadId }) => {
+      fallbackCalls++;
+      if (threadId === "thr_2") return { delegationId: String(row.id) };
+      return null;
+    },
+  });
+  assert.equal(foundFallback, "thr_2");
+  assert.equal(fallbackCalls, 6, "called getPluginMetadata 3 candidates * 2 control scans = 6");
+});
+
+test("PLUG-448: outcomeAndMaybeReissue silently clears reissue-pending when release is already terminal", async () => {
+  const policyText = JSON.stringify({
+    version: 1,
+    levels: {
+      "release-audit": { chain: ["simple", "simple-alt"], autoFallback: true },
+    },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode" },
+      "simple-alt": { preset: "simple-alt", provider: "agy" },
+    },
+  });
+  const h = makeHarness({ policyText });
+  const row = h.insertActive({
+    level: "release-audit",
+    route: "simple",
+    preset: "simple",
+    provider: "acp-opencode",
+    threadId: "thr_auditor",
+    status: "running",
+  });
+  h.store.addSetupError(row.id, "reissue-pending", "quota");
+  h.db.prepare("UPDATE delegations SET status = 'quota' WHERE id = ?").run(row.id);
+
+  // Create a release for this task that is already TERMINAL ('published')
+  const rel = h.store.insertRelease({
+    taskKey: row.task_key,
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.transitionReleaseStatus(rel.id, ["auditing"], "published");
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
+  });
+
+  // Trigger outcome decision via watchdog reconcile
+  await h.wd.reconcile();
+
+  // The delegation should have finished reissue-pending
+  const after = h.store.get(row.id)!;
+  assert.equal(
+    after.setup_errors.includes('"step":"reissue-pending"'),
+    false,
+    "reissue-pending cleared",
+  );
+  assert.equal(after.status, "quota");
+  assert.ok(after.finished_at != null, "finished_at is set");
+
+  // Verify SILENT completion: NO messages to coordinator, NO task comments
+  assert.equal(h.sends.length, 0, "no coordinator messages sent");
+  const taskComments = h.calls.filter(
+    (c) => c[0] === "tasks" && c[1] === "comment",
+  );
+  assert.equal(taskComments.length, 0, "no task comments posted");
 });

@@ -14,6 +14,7 @@
  * `delegate` and `cancel` cannot interleave.
  */
 import { accessSync, constants as fsConstants } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { OrchestratorError } from "./errors.js";
 import {
   atomicThreadSpawnMetadataSupported,
@@ -126,6 +127,8 @@ const META_HISTORY_RECONCILED = "coordinator_history_reconciled_at";
  * `reconcileUpstreamPass` — `done`/`canceled` tasks drop out of the
  * pending set for this long (stale-on-error keeps the last answer). */
 const TRACKER_CACHE_TTL_MS = 10 * 60_000;
+/** §2 r11.16 / §7: удаление пакетов аудита через 24ч после terminal_at. */
+const AUDIT_PACKET_RETENTION_MS = 24 * 3600 * 1000;
 /** §5.6 (r34.1): journal back-scans of uninitialized coordinators per
  * tick — a storm of restored rows must not stall the pass. */
 const COORD_BACKSCAN_PER_TICK = 5;
@@ -494,6 +497,9 @@ export interface WatchdogDeps {
    * read lazily so a settings change applies without a reload. */
   handoffPath?(): string;
   now?: () => number;
+  fs?: {
+    unlink?(path: string): Promise<void> | void;
+  };
   log?: {
     info?(message: string): void;
     warn?(message: string): void;
@@ -558,6 +564,24 @@ export interface DelegatedThreadFinder {
   getPluginMetadata?(args: {
     threadId: string;
   }): Promise<Record<string, unknown> | null | undefined>;
+  listPluginMetadata?(args: {
+    pluginId: string;
+    threadIds: string[];
+  }): Promise<
+    | Array<{ threadId?: string; metadata?: Record<string, unknown> | null }>
+    | Record<string, Record<string, unknown> | null | undefined>
+    | null
+    | undefined
+  >;
+  experimental_listPluginMetadata?(args: {
+    pluginId: string;
+    threadIds: string[];
+  }): Promise<
+    | Array<{ threadId?: string; metadata?: Record<string, unknown> | null }>
+    | Record<string, Record<string, unknown> | null | undefined>
+    | null
+    | undefined
+  >;
 }
 
 /**
@@ -649,7 +673,9 @@ export async function findExactDelegatedThreadId(
       "metadata-api-unavailable",
       "metadata api unavailable",
     );
-  if (!threads?.list || !threads.getPluginMetadata) throw unavailable();
+  const batchRpc =
+    threads?.experimental_listPluginMetadata ?? threads?.listPluginMetadata;
+  if (!threads?.list || (!batchRpc && !threads.getPluginMetadata)) throw unavailable();
   const scan = async (): Promise<{ candidateIds: string[]; matches: string[] }> => {
     const children: FindThreadCandidate[] = [];
     const pageSize = 200;
@@ -692,19 +718,48 @@ export async function findExactDelegatedThreadId(
       ),
     ].sort();
     const matches: string[] = [];
-    for (const candidate of children) {
-      if (typeof candidate.id !== "string") continue;
-      let meta: Record<string, unknown> | null | undefined;
+    const metadataMap = new Map<string, Record<string, unknown> | null>();
+    if (batchRpc && candidateIds.length > 0) {
       try {
-        meta = await threads.getPluginMetadata!({ threadId: candidate.id });
+        const raw = await batchRpc.call(threads, {
+          pluginId: "orchestrator",
+          threadIds: candidateIds,
+        });
+        if (Array.isArray(raw)) {
+          for (const item of raw) {
+            if (item && typeof item.threadId === "string") {
+              metadataMap.set(item.threadId, item.metadata ?? null);
+            }
+          }
+        } else if (raw && typeof raw === "object") {
+          for (const [id, meta] of Object.entries(raw)) {
+            metadataMap.set(id, (meta as Record<string, unknown>) ?? null);
+          }
+        }
       } catch (e) {
         throw new OrchestratorError("metadata-api-unavailable", message(e));
       }
+    } else if (threads?.getPluginMetadata) {
+      for (const candidate of children) {
+        if (typeof candidate.id !== "string") continue;
+        let meta: Record<string, unknown> | null | undefined;
+        try {
+          meta = await threads.getPluginMetadata({ threadId: candidate.id });
+        } catch (e) {
+          throw new OrchestratorError("metadata-api-unavailable", message(e));
+        }
+        metadataMap.set(candidate.id, meta ?? null);
+      }
+    } else {
+      throw unavailable();
+    }
+    for (const candidateId of candidateIds) {
+      const meta = metadataMap.get(candidateId);
       const label = (meta as { delegationId?: unknown } | null)?.delegationId;
       // Spawn writes a number; older/test doubles may carry the same
       // delegation id as a string. Compare canonically, never by title.
       if (label != null && String(label) === String(row.id)) {
-        matches.push(candidate.id);
+        matches.push(candidateId);
       }
     }
     return {
@@ -1342,6 +1397,17 @@ export function createWatchdog(deps: WatchdogDeps) {
 
       let auditInstructions: string | undefined;
       if (row.level === RELEASE_AUDIT_LEVEL) {
+        const rootId = store.reissueChainRootId(row);
+        const auditRelease = store.auditingReleaseByAuditRoot(rootId);
+        if (!auditRelease) {
+          // docs/specs/orchestrator.md:284 и ADR-0049 п.5:
+          // Своей выкладки в auditing нет (отказ по таймауту, отклонена, отменена, или в auditing
+          // только другая выкладка той же задачи) → перевыпуска нет: раздача остаётся в своём исходе
+          // (stalled/quota/failed), метка reissue-pending снимается, строки координатору и комментария нет —
+          // конечный исход выкладки он уже получил одной строкой (release §2 п.5).
+          finishReleaseAuditWithoutSuccessor(row, outcome);
+          return;
+        }
         const restored = releaseAuditInstructions(row);
         if (restored == null) {
           failAuditInputLost(row, "audit packet missing or unreadable");
@@ -1440,6 +1506,19 @@ export function createWatchdog(deps: WatchdogDeps) {
                 }),
           );
         }
+        return;
+      }
+    }
+    if (row.level === RELEASE_AUDIT_LEVEL) {
+      const rootId = store.reissueChainRootId(row);
+      const auditRelease = store.auditingReleaseByAuditRoot(rootId);
+      if (!auditRelease) {
+        // docs/specs/orchestrator.md:284 и ADR-0049 п.5:
+        // Своей выкладки в auditing нет (отказ по таймауту, отклонена, отменена, или в auditing
+        // только другая выкладка той же задачи) → перевыпуска нет: раздача остаётся в своём исходе
+        // (stalled/quota/failed), метка reissue-pending снимается, строки координатору и комментария нет —
+        // конечный исход выкладки он уже получил одной строкой (release §2 п.5).
+        finishReleaseAuditWithoutSuccessor(row, outcome);
         return;
       }
     }
@@ -3991,6 +4070,33 @@ export function createWatchdog(deps: WatchdogDeps) {
     let trackerChecked = 0;
     let upstreamMarked = 0;
     try {
+      // §2 r11.16 / §7: очистка пакетов аудита через 24ч после terminal_at
+      const nowMs = now();
+      store.backfillTerminalReleasesTerminalAt(nowMs);
+      const staleReleases = store.staleAuditPacketReleases(
+        nowMs - AUDIT_PACKET_RETENTION_MS,
+      );
+      const unlinkFn = deps.fs?.unlink ?? unlink;
+      for (const rel of staleReleases) {
+        if (!rel.audit_packet_path) continue;
+        try {
+          await unlinkFn(rel.audit_packet_path);
+          store.clearReleaseAuditPacketPath(rel.id);
+        } catch (e: unknown) {
+          const code =
+            e && typeof e === "object" && "code" in e
+              ? (e as { code?: unknown }).code
+              : undefined;
+          if (code === "ENOENT") {
+            store.clearReleaseAuditPacketPath(rel.id);
+          } else {
+            log.warn?.(
+              `orchestrator: failed to clean audit packet ${rel.audit_packet_path} for release ${rel.id}: ${message(e)}`,
+            );
+          }
+        }
+      }
+
       const installedAt =
         Number(store.metaGet(META_INSTALLED_AT) ?? 0) || 0;
       const byProject = new Map<string | null, DelegationRow[]>();

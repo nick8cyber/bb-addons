@@ -3938,6 +3938,42 @@ export class DelegationStore {
     })();
   }
 
+  /** §2 r11.16 / §7: детерминированный backfill terminal_at для терминальных выкладок без него */
+  backfillTerminalReleasesTerminalAt(now: number = Date.now()): number {
+    const info = this.db
+      .prepare(
+        `UPDATE releases SET terminal_at = COALESCE(updated_at, created_at, ?)
+         WHERE status IN ('published','failed','rejected') AND terminal_at IS NULL`,
+      )
+      .run(now);
+    return info.changes;
+  }
+
+  /** §2 r11.16 / §7: выборка терминальных выкладок с пакетом аудита, подлежащим очистке по истечении срока хранения */
+  staleAuditPacketReleases(cutoffMs: number): ReleaseRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM releases
+         WHERE status IN ('published','failed','rejected')
+           AND audit_packet_path IS NOT NULL
+           AND terminal_at IS NOT NULL
+           AND terminal_at <= ?
+         ORDER BY id`,
+      )
+      .all(cutoffMs) as ReleaseRow[];
+  }
+
+  /** §2 r11.16 / §7: атомарная очистка пути к пакету аудита после unlink/ENOENT */
+  clearReleaseAuditPacketPath(id: number): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE releases SET audit_packet_path = NULL, updated_at = ?
+         WHERE id = ? AND audit_packet_path IS NOT NULL`,
+      )
+      .run(Date.now(), id);
+    return info.changes > 0;
+  }
+
   /**
    * §2.3 r24: all delegations of the task, newest first — the caller
    * filters by level role (the policy decides which levels audit) or
