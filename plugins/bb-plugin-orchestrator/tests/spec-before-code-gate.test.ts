@@ -2490,7 +2490,7 @@ test("§31.9 Opus Audit Round 7 Blocker 2 / R7-2: watchdog reissue checks contra
     store,
     loadPolicy: async () => policyLoad,
     dispatch: async () => { dispatched = true; return { ok: true } as any; },
-    threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {} } as any,
+    threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {}, queuedMessages: { list: async () => [], delete: async () => ({}) } } as any,
     workGraphMode: () => "shadow",
     enqueue: (fn: any) => fn(),
   } as any);
@@ -2670,7 +2670,7 @@ test("§31.9 Opus Audit Round 9 Blocker 2: watchdog respects specBeforeCode: fal
     store,
     loadPolicy: async () => policyLoad,
     dispatch: async () => { dispatched = true; return { threadId: "thr_new", status: "running", setupErrors: [] } as any; },
-    threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {} } as any,
+    threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {}, queuedMessages: { list: async () => [], delete: async () => ({}) } } as any,
     workGraphMode: () => "shadow",
     enqueue: (fn: any) => fn(),
   } as any);

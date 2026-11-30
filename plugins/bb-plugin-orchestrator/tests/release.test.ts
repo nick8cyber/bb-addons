@@ -27,6 +27,7 @@ import { createCommandRunner, type SpawnedCommand } from "../src/commands.js";
 import { acquireCopyLock } from "../src/merge.js";
 import {
   parseAuditVerdict,
+  validRoleVerdictInText,
   resolveCommitIdentity,
   reviewVerdictOk,
   docsForChanges,
@@ -630,6 +631,9 @@ function makeDeps(repo: string, overrides: Partial<{
         return overrides.dispatchFail
           ? { exitCode: 1, stdout: "", stderr: "boom" }
           : ok(JSON.stringify({ threadId: "thr_audit" }));
+      if (key.startsWith("provider-retry status"))
+        return ok(JSON.stringify({ retries: [] }));
+      if (key.startsWith("provider-retry cancel")) return ok();
       if (key.startsWith("tasks preset show"))
         return ok(
           JSON.stringify({
@@ -675,13 +679,22 @@ function makeDeps(repo: string, overrides: Partial<{
     },
   };
   let sendFailsLeft = overrides.sendFails ?? 0;
+  const stoppedThreads = new Set<string>();
+  const queuedRows = new Map<string, { id: string; threadId: string }[]>();
   const threads = {
     get: async ({ threadId }: { threadId: string }) =>
       threadId === "thr_exec"
         ? { id: threadId, status: overrides.execStatus ?? undefined, environmentPath: overrides.execPath ?? repo, environmentBranchName: overrides.execBranch ?? "feat-x", parentThreadId: null }
         : threadId === "thr_coord" && overrides.coordPath
           ? { id: threadId, environmentPath: overrides.coordPath, environmentBranchName: null, parentThreadId: null }
-          : { id: threadId, parentThreadId: null, title: null, originPluginId: null, projectId: "proj_main" },
+          : {
+              id: threadId,
+              status: stoppedThreads.has(threadId) ? "idle" : "active",
+              parentThreadId: null,
+              title: null,
+              originPluginId: null,
+              projectId: "proj_main",
+            },
     send: async (a: { threadId: string; input: unknown[] }) => {
       if (overrides.sendThreadGone) {
         // ревью заход 4 (Н5): SDK отвечает PluginRpcCallError c
@@ -768,7 +781,21 @@ function makeDeps(repo: string, overrides: Partial<{
         },
         list: async () => [],
         update: async () => ({}),
-        stop: async () => ({}),
+        stop: async ({ threadId }: { threadId: string }) => {
+          stoppedThreads.add(threadId);
+          return {};
+        },
+        queuedMessages: {
+          list: async ({ threadId }: { threadId: string }) =>
+            [...(queuedRows.get(threadId) ?? [])],
+          delete: async ({ threadId, queuedMessageId }: { threadId: string; queuedMessageId: string }) => {
+            queuedRows.set(
+              threadId,
+              (queuedRows.get(threadId) ?? []).filter((row) => row.id !== queuedMessageId),
+            );
+            return {};
+          },
+        },
         updatePluginMetadata: async () => ({}),
       },
       primaryHostId: async () => "host_test",
@@ -793,7 +820,7 @@ function makeDeps(repo: string, overrides: Partial<{
     killGraceMs: undefined as ReleaseDeps["killGraceMs"],
     log: {},
   } satisfies ReleaseDeps;
-  return { deps, store, calls, spawnCalls, comments, sent, tmp, exec, rev, bindReview, db };
+  return { deps, store, calls, spawnCalls, comments, sent, tmp, exec, rev, bindReview, db, stoppedThreads, queuedRows };
 }
 
 test("release: refuses without release config / level / coordinator", async () => {
@@ -8469,4 +8496,264 @@ test("PLUG-452 review: ADR directory and indexes come from the headSha tree, not
     missingFsPacket.includes("- docs/adr/"),
     "docs/adr/ must be included when it exists in the headSha tree even if the working copy lacks it",
   );
+});
+
+// ── PLUG-448 / ADR-0049: split-brain release-audit guards ─────────────
+
+test("PLUG-448 п.0.3: step 1 refuses with task-already-delegated when any delegation is active", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  // The orphaned-audit shape from the incident: the first release row is
+  // terminal but its audit delegation still runs — a retry must refuse at
+  // step 1, not crash on the unique index after steps 2–4.
+  const first = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  store.updateRelease(first.releaseId, { status: "failed", error: "test" });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) => (e as OrchestratorError).code === "task-already-delegated",
+  );
+  // No second release ever reached the pipeline — nothing is active.
+  assert.equal(store.releasesByStatuses(["auditing", "publishing"]).length, 0);
+});
+
+test("PLUG-448 п.3: release persists audit root/packet/head before dispatch", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const row = store.getRelease(res.releaseId)!;
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  assert.equal(row.audit_delegation_id, audit.id);
+  assert.equal(row.audit_root_delegation_id, audit.id, "first row is its own chain root");
+  assert.ok(row.audit_packet_path && existsSync(row.audit_packet_path), "packet path persisted and file exists");
+  assert.ok(row.audit_head_sha && row.audit_head_sha.length === 40, "head sha persisted");
+});
+
+test("PLUG-448 п.4: reissue-pending terminal row does not drop the release", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Real watchdog crash-window shape: the row is still ACTIVE and owns
+  // the unique index; only the reissue hold marker has been written.
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  assert.equal(store.get(audit.id)!.status, "running");
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 0, "marked active row must not drop the release");
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1, "release still auditing");
+});
+
+test("PLUG-448 п.4: pump follows the chain leaf, not the latest row of the task", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Atomic reissue: old row → reissued, successor inserted, pointer moved.
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  assert.equal(store.get(audit.id)!.status, "running", "hold written before terminal status");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+  assert.ok(next, "reissue of an auditing release chain succeeds");
+  const row = store.getRelease(res.releaseId)!;
+  assert.equal(row.audit_delegation_id, next.id, "pointer moved atomically to the successor");
+  assert.equal(row.audit_root_delegation_id, audit.id, "root unchanged");
+  // Marker stripped in the same transaction.
+  assert.ok(!store.get(audit.id)!.setup_errors.includes("reissue-pending"));
+  // The old reissued row is terminal, but the pump tracks the successor.
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 0);
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1);
+});
+
+test("PLUG-448 п.4: reissue refused once the release left auditing", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.updateRelease(res.releaseId, { status: "failed", error: "x" });
+  store.setStatus(audit.id, "quota");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" });
+  assert.equal(next, undefined, "no reissue against a terminal release");
+  assert.equal(store.get(audit.id)!.status, "quota", "old row keeps its outcome");
+});
+
+test("PLUG-448 п.4: coordinator-cancel blocks the reissue insert", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "quota");
+  store.addSetupError(audit.id, "coordinator-cancel", "thr_coord");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" });
+  assert.equal(next, undefined);
+});
+
+test("PLUG-448 п.4: timeout counts from the chain root, not the leaf", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+  // Model the watchdog's completed successor dispatch: in production the
+  // insert is immediately followed by spawn and thread_id persistence.
+  db.prepare(`UPDATE delegations SET thread_id = 'thr_audit_re', status = 'running' WHERE id = ?`).run(next.id);
+  // The successor is young; the ROOT is older than the 30-minute budget.
+  const old = Date.now() - 31 * 60_000;
+  db.prepare(`UPDATE delegations SET created_at = ? WHERE id = ?`).run(old, audit.id);
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1, "root-aged chain times out even with a young successor");
+  // Orphan cancellation: the active successor was cancelled and stopped.
+  assert.equal(store.get(next.id)!.status, "cancelled");
+});
+
+test("PLUG-448 п.4: missing audit row fails the release with audit-lost", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  db.prepare(`DELETE FROM delegations WHERE id = ?`).run(audit.id);
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1);
+  assert.match(store.releasesByStatuses(["failed"])[0]!.error ?? "", /аудит|audit/i);
+});
+
+
+test("PLUG-448 race matrix: server spawn refusal keeps dispatch-unknown holder and release auditing", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo, { dispatchFail: true });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) => (e as OrchestratorError).code === "dispatch-unknown",
+  );
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // A server-side 4xx is not proof of non-creation: the row must keep the
+  // unique-index slot and wait for the exact metadata reconcile.
+  assert.equal(audit.status, "dispatching");
+  assert.equal(audit.thread_id, null);
+  assert.match(audit.setup_errors, /coordinator-cancel-pending/);
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1);
+  assert.equal(store.releasesByStatuses(["failed"]).length, 0);
+});
+
+test("PLUG-448 race matrix: orphan cancellation waits for confirmed queue/thread cleanup", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, queuedRows, stoppedThreads } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  assert.equal(audit.thread_id, "thr_audit");
+  queuedRows.set("thr_audit", [{ id: "qm_1", threadId: "thr_audit" }]);
+  const queue = deps.stepsDeps.threads.queuedMessages!;
+  const realDelete = queue.delete!.bind(queue);
+  let deleteFails = true;
+  queue.delete = async (args: { threadId: string; queuedMessageId: string }) => {
+    if (deleteFails) throw new Error("queue delete down");
+    return realDelete(args);
+  };
+  store.updateRelease(res.releaseId, { status: "failed", error: "test terminal" });
+
+  await pumpReleases(deps);
+  let fresh = store.get(audit.id)!;
+  assert.equal(fresh.status, "running", "failed cleanup must not free the unique-index holder");
+  assert.match(fresh.setup_errors, /coordinator-cancel-pending/);
+  assert.equal(stoppedThreads.has("thr_audit"), false, "stop is not even claimed as confirmed");
+
+  deleteFails = false;
+  await pumpReleases(deps);
+  fresh = store.get(audit.id)!;
+  assert.equal(fresh.status, "cancelled");
+  assert.match(fresh.setup_errors, /coordinator-cancel/);
+  assert.ok(!fresh.setup_errors.includes("coordinator-cancel-pending"));
+  assert.equal(stoppedThreads.has("thr_audit"), true);
+  assert.equal((queuedRows.get("thr_audit") ?? []).length, 0);
+});
+
+test("PLUG-448 race matrix: queued pre-spawn audit row is cancelled without thread-not-created inference", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Simulate the busy-route state before the spawn call: no thread id and
+  // a live queued_at claim. This is proven pre-spawn, not dispatch-unknown.
+  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching', queued_at = ? WHERE id = ?`)
+    .run(Date.now(), audit.id);
+  store.updateRelease(res.releaseId, { status: "failed", error: "test terminal" });
+  await pumpReleases(deps);
+  const fresh = store.get(audit.id)!;
+  assert.equal(fresh.status, "cancelled");
+  assert.ok(!fresh.setup_errors.includes("thread-not-created"));
+  assert.match(fresh.setup_errors, /coordinator-cancel/);
+});
+
+test("PLUG-448 verdict matrix: APPROVE without findings is valid, REJECT requires findings", () => {
+  assert.equal(
+    validRoleVerdictInText('{"verdict":"APPROVE"}', "release-audit")?.audit?.verdict,
+    "APPROVE",
+  );
+  assert.equal(
+    validRoleVerdictInText('{"verdict":"APPROVE","findings":[]}', "release-audit")?.audit?.verdict,
+    "APPROVE",
+  );
+  assert.equal(
+    validRoleVerdictInText('{"verdict":"REJECT"}', "release-audit"),
+    null,
+  );
+});
+
+test("PLUG-448 verdict matrix: comment-only APPROVE without findings publishes", async () => {
+  const { repo } = makeRepo();
+  const taskComments: unknown[] = [
+    {
+      kind: "agent",
+      threadId: "thr_rev",
+      body: 'ОК, замечаний нет\n{"verdict":"OK","blockers":0}',
+      createdAt: "2026-01-01",
+    },
+  ];
+  const { deps, store } = makeDeps(repo, { comments: taskComments });
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  taskComments.push({
+    kind: "agent",
+    threadId: audit.thread_id,
+    body: '{"verdict":"APPROVE"}',
+    createdAt: new Date().toISOString(),
+  });
+  store.setStatus(audit.id, "done");
+  const s = await pumpReleases(deps);
+  assert.equal(s.rejected, 0);
+  assert.equal(s.failed, 0, JSON.stringify(store.releasesByStatuses(["failed"])[0] ?? null));
+  assert.equal(s.published, 1);
+});
+
+test("PLUG-448 verdict matrix: mixed source outage waits, then bounded unreadable terminal", async () => {
+  const { repo } = makeRepo();
+  const policyText = JSON.stringify({
+    version: 1,
+    timing: { reviewVerdictMaxAttempts: 1 },
+    levels: { "release-audit": { chain: ["ra"], autoFallback: true } },
+    routes: { ra: { preset: "ra", provider: "p" } },
+  });
+  const { deps, store } = makeDeps(repo, { policyText });
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "done");
+  (deps.threads as ReleaseDeps["threads"]).output = async () => ({ output: "not a verdict json" });
+  const realRun = deps.bbCli.run.bind(deps.bbCli);
+  deps.bbCli.run = async (args: string[]) => {
+    if (args.join(" ").startsWith("tasks show")) {
+      throw new Error("comments api down");
+    }
+    return realRun(args);
+  };
+
+  let s = await pumpReleases(deps);
+  assert.equal(s.rejected, 0, "a mixed read failure must never fabricate REJECT");
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1);
+  assert.match(store.get(audit.id)!.setup_errors, /verdict-read-failure/);
+
+  s = await pumpReleases(deps);
+  assert.equal(s.failed, 1);
+  const fresh = store.get(audit.id)!;
+  assert.match(fresh.setup_errors, /review-verdict-unreadable/);
+  const failed = store.releasesByStatuses(["failed"])[0]!;
+  assert.match(failed.error ?? "", /review-verdict-unreadable|вердикт аудита не читается/);
 });

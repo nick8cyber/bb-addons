@@ -1175,7 +1175,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
       levels: {
         simple: { chain: ["s"] },
         review: { chain: ["r"] },
-        "release-audit": { chain: ["ra"] },
+        "release-audit": { autoFallback: true, chain: ["ra"] },
       },
       routes: {
         s: { preset: "s", provider: "p" },
@@ -1193,7 +1193,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
       levels: {
         simple: { chain: ["s"] },
         audit: { chain: ["a"], role: "auditor" },
-        "release-audit": { chain: ["ra"] },
+        "release-audit": { autoFallback: true, chain: ["ra"] },
       },
       routes: {
         s: { preset: "s", provider: "p" },
@@ -1209,7 +1209,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
       version: 1,
       levels: {
         simple: { chain: ["s"] },
-        "release-audit": { chain: ["ra"] },
+        "release-audit": { autoFallback: true, chain: ["ra"] },
       },
       routes: {
         s: { preset: "s", provider: "p" },

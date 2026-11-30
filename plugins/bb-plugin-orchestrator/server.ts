@@ -2203,7 +2203,10 @@ export async function createPlugin(
       list: (a) =>
         bb.sdk.threads.events.list(a as never) as never,
     },
-    queuedMessages: { list: (a) => bb.sdk.threads.queuedMessages.list(a) },
+    queuedMessages: {
+      list: (a) => bb.sdk.threads.queuedMessages.list(a),
+      delete: (a) => bb.sdk.threads.queuedMessages.delete(a),
+    },
     send: (a) => bb.sdk.threads.send(a as never),
     stop: (a) => bb.sdk.threads.stop(a),
     output: (a) => bb.sdk.threads.output(a),

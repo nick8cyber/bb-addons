@@ -221,6 +221,12 @@ export interface DelegateThreads {
     visibility?: "hidden" | "visible";
   }): Promise<unknown>;
   stop(args: { threadId: string }): Promise<unknown>;
+  /** ADR-0049/§16.1: the message queue is drained row-by-row before a
+   * cancellation can be confirmed. Optional for older test doubles. */
+  queuedMessages?: {
+    list(args: { threadId: string }): Promise<unknown[]>;
+    delete?(args: { threadId: string; queuedMessageId: string }): Promise<unknown>;
+  };
   /** §13.2 п.4 display metadata; absent in tests that do not fake it. */
   updatePluginMetadata?(args: {
     threadId: string;
@@ -1408,6 +1414,25 @@ export async function dispatchToRoute(
     }
     if (!(e instanceof SpawnSchemaRefusal)) throw e;
     const t = deps.t ?? T_RU;
+    // ADR-0049: the release auditor never falls back to `bb tasks
+    // dispatch` after a schema refusal — the fallback would lose the
+    // strict release binding and silently continue under another owner.
+    if (row.level === "release-audit") {
+      store.addSetupError(row.id, "spawn-schema-rejected", message(e));
+      store.addSetupError(row.id, "dispatch-unknown", message(e));
+      store.addSetupError(
+        row.id,
+        "coordinator-cancel-pending",
+        "spawn-schema-rejected outcome unknown",
+      );
+      throw new OrchestratorError(
+        "dispatch-unknown",
+        t("del.dispatchUnknown", {
+          detail: `spawn-schema-rejected: ${message(e)}`,
+        }),
+        t("del.dispatchUnknownHint"),
+      );
+    }
     store.addSetupError(
       row.id,
       "own-spawn",
@@ -1924,6 +1949,13 @@ async function dispatchViaSpawn(
     });
   } catch (e) {
     if (isSpawnSchemaRefusal(e)) {
+      if (row.level === "release-audit") {
+        store.addSetupError(
+          row.id,
+          "coordinator-cancel-pending",
+          "spawn-schema-refusal outcome unknown",
+        );
+      }
       throw new SpawnSchemaRefusal(message(e));
     }
     const mapped = mapSpawnTargetError(e, p);
@@ -1934,8 +1966,34 @@ async function dispatchViaSpawn(
     ) {
       const reason =
         mapped.details?.reason ?? mapped.details?.message ?? mapped.message;
+      if (row.level === "release-audit") {
+        // ADR-0049: a server-side refusal is not proof of non-creation —
+        // BB may have partially created the thread before rejecting a
+        // later field. Keep the unique-index holder active and let the
+        // exact metadata reconcile decide; never fail/remove it here.
+        if (mapped.code === "spawn_target_invalid") {
+          store.addSetupError(row.id, "spawn_target_invalid", String(reason));
+        }
+        store.addSetupError(row.id, "dispatch-unknown", String(reason));
+        store.addSetupError(
+          row.id,
+          "coordinator-cancel-pending",
+          `spawn refusal outcome unknown: ${reason}`,
+        );
+        throw unknownDispatch(
+          `threads.spawn server refusal outcome unknown${mapped.code ? ` (${mapped.code})` : ""}: ${reason}`,
+        );
+      }
       await refuse(
         `spawn refused${mapped.code ? ` (${mapped.code})` : ""}: ${reason}`,
+      );
+    }
+    if (row.level === "release-audit") {
+      store.addSetupError(row.id, "dispatch-unknown", message(e));
+      store.addSetupError(
+        row.id,
+        "coordinator-cancel-pending",
+        `threads.spawn outcome unknown: ${message(e)}`,
       );
     }
     throw unknownDispatch(`threads.spawn: ${message(e)}`);
@@ -1943,6 +2001,14 @@ async function dispatchViaSpawn(
   const threadId =
     typeof spawned?.id === "string" && spawned.id ? spawned.id : null;
   if (!threadId) {
+    if (row.level === "release-audit") {
+      store.addSetupError(row.id, "dispatch-unknown", "spawn returned no thread id");
+      store.addSetupError(
+        row.id,
+        "coordinator-cancel-pending",
+        "threads.spawn returned no thread id",
+      );
+    }
     throw unknownDispatch("threads.spawn returned no thread id");
   }
 

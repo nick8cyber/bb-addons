@@ -59,7 +59,7 @@ const POLICY = {
     review: { role: "auditor", chain: ["r"] },
     "review-medium": { role: "auditor", chain: ["r"] },
     "review-simple": { role: "auditor", chain: ["r"] },
-    "release-audit": { role: "auditor", chain: ["r"] },
+    "release-audit": { role: "auditor", autoFallback: true, chain: ["r"] },
   },
   routes: { r: { preset: "simple", provider: "acp-opencode" } },
 };

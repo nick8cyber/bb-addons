@@ -1091,7 +1091,7 @@ test("release CLI: --no-docs/--kb/--no-kb values are not positional (§17.3 м7)
       policy: JSON.stringify({
         version: 1,
         levels: {
-          "release-audit": { chain: ["ra"] },
+          "release-audit": { autoFallback: true, chain: ["ra"] },
           complex: { chain: ["ra"] },
         },
         routes: { ra: { preset: "ra", provider: "p" } },

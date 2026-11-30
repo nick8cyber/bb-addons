@@ -542,6 +542,42 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE delegations ADD COLUMN spec_contract_at INTEGER`,
   // §2 / ADR-0048 (r11.15, PLUG-452): no_adr_reason column for --no-adr
   `ALTER TABLE releases ADD COLUMN no_adr_reason TEXT`,
+  // §2 r11.16 / ADR-0049 (PLUG-448): current audit leaf, immutable chain
+  // root, restored auditor input and the terminal timestamp. The root/leaf
+  // backfill walks `delegations.reissue_of` in both directions; corrupt
+  // cycles stop at the depth guard instead of looping forever.
+  `ALTER TABLE releases ADD COLUMN audit_root_delegation_id INTEGER;
+   ALTER TABLE releases ADD COLUMN audit_packet_path TEXT;
+   ALTER TABLE releases ADD COLUMN audit_head_sha TEXT;
+   ALTER TABLE releases ADD COLUMN terminal_at INTEGER`,
+  `WITH RECURSIVE up(release_id, cur, root, depth) AS (
+     SELECT id, audit_delegation_id, audit_delegation_id, 0 FROM releases
+       WHERE audit_delegation_id IS NOT NULL
+     UNION ALL
+     SELECT up.release_id, d.reissue_of, d.reissue_of, up.depth + 1
+       FROM up JOIN delegations d ON d.id = up.cur
+       WHERE d.reissue_of IS NOT NULL AND up.depth < 100
+   )
+   UPDATE releases SET audit_root_delegation_id = COALESCE((
+     SELECT root FROM up WHERE up.release_id = releases.id
+       ORDER BY depth DESC LIMIT 1
+   ), audit_delegation_id)
+   WHERE audit_delegation_id IS NOT NULL`,
+  `WITH RECURSIVE down(release_id, cur, depth) AS (
+     SELECT id, audit_root_delegation_id, 0 FROM releases
+       WHERE audit_root_delegation_id IS NOT NULL
+     UNION ALL
+     SELECT down.release_id, d.id, down.depth + 1
+       FROM down JOIN delegations d ON d.reissue_of = down.cur
+       WHERE down.depth < 100
+   )
+   UPDATE releases SET audit_delegation_id = COALESCE((
+     SELECT cur FROM down WHERE down.release_id = releases.id
+       ORDER BY depth DESC LIMIT 1
+   ), audit_delegation_id)
+   WHERE audit_root_delegation_id IS NOT NULL`,
+  `UPDATE releases SET terminal_at = COALESCE(updated_at, created_at)
+   WHERE status IN ('published','failed','rejected') AND terminal_at IS NULL`,
 ];
 
 export type CommandRunStatus =
@@ -717,6 +753,13 @@ export interface ReleaseRow {
   published_sha: string | null;
   remote_base_sha: string | null;
   audit_delegation_id: number | null;
+  /** §2 r11.16: корень цепочки перевыпусков аудита — точка таймаута. */
+  audit_root_delegation_id: number | null;
+  /** §2 r11.16: durable вход аудитора для всех перевыпусков. */
+  audit_packet_path: string | null;
+  audit_head_sha: string | null;
+  /** §2 r11.16: неизменяемая отметка терминального перехода выкладки. */
+  terminal_at: number | null;
   no_docs_reason: string | null;
   no_adr_reason: string | null;
   kb_note: string | null;
@@ -1112,6 +1155,56 @@ export class DelegationStore {
     return this.get(Number(info.lastInsertRowid))!;
   }
 
+  /** ADR-0049 п.2: insert the first release-audit delegation and bind the
+   * release's current/root audit ids plus durable packet input in ONE
+   * SQLite transaction, before any spawn await. */
+  insertReleaseAuditBinding(
+    releaseId: number,
+    input: {
+      taskKey: string;
+      taskId?: string;
+      projectId?: string;
+      coordinatorThreadId: string;
+      level: string;
+      route: string;
+      preset: string;
+      provider: string;
+      round?: number;
+      continueFrom?: string | null;
+      explicitRoute?: boolean;
+      noCode?: boolean;
+      attach?: string | null;
+      now?: number;
+    },
+    binding: {
+      auditPacketPath: string;
+      auditHeadSha: string;
+    },
+  ): DelegationRow {
+    return this.db.transaction(() => {
+      const row = this.insert(input);
+      const now = Date.now();
+      const info = this.db
+        .prepare(
+          `UPDATE releases SET audit_delegation_id = ?, audit_root_delegation_id = ?,
+           audit_packet_path = ?, audit_head_sha = ?, updated_at = ?
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(
+          row.id,
+          row.id,
+          binding.auditPacketPath,
+          binding.auditHeadSha,
+          now,
+          releaseId,
+        );
+      if (info.changes === 0) {
+        throw new Error(`release ${releaseId} is not auditing`);
+      }
+      return row;
+    })();
+  }
+
   get(id: number): DelegationRow | undefined {
     return this.db.prepare(`SELECT * FROM delegations WHERE id = ?`).get(id) as
       | DelegationRow
@@ -1249,7 +1342,7 @@ export class DelegationStore {
     /** §18.5: у делегирования ревью — прочитанный вердикт (r31) для
      * события review.verdict в той же транзакции. */
     opts?: {
-      reviewVerdict?: { verdict: string; blockers: number | null };
+      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown };
       onVerdictClaimed?: () => void;
     },
   ): boolean {
@@ -1334,6 +1427,25 @@ export class DelegationStore {
     errors = errors.filter(
       (e) => !(e?.step === step && e?.message === message),
     );
+    errors.push({ step, message });
+    this.db
+      .prepare(`UPDATE delegations SET setup_errors = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(errors), Date.now(), id);
+  }
+
+  /** Replace every entry of one step with a single durable value — used
+   * for bounded retry/read counters that must survive a process restart. */
+  setSetupError(id: number, step: string, message: string): void {
+    const row = this.get(id);
+    if (!row) return;
+    let errors: SetupError[] = [];
+    try {
+      const parsed = JSON.parse(row.setup_errors) as unknown;
+      if (Array.isArray(parsed)) errors = parsed as SetupError[];
+    } catch {
+      // A corrupt value is overwritten rather than grown.
+    }
+    errors = errors.filter((e) => e?.step !== step);
     errors.push({ step, message });
     this.db
       .prepare(`UPDATE delegations SET setup_errors = ?, updated_at = ? WHERE id = ?`)
@@ -1468,6 +1580,16 @@ export class DelegationStore {
     return this.db.transaction(() => {
       const row = this.get(id);
       if (!row) return false;
+      // ADR-0049: release-audit rows are strictly one-shot. A late turn,
+      // provider retry or tracker wake must never revive them — neither a
+      // reissued ancestor nor the current leaf awaiting its successor.
+      if (
+        row.level === "release-audit" &&
+        ((row.status !== "dispatching" && row.status !== "running") ||
+          row.setup_errors.includes('"step":"reissue-pending"'))
+      ) {
+        return false;
+      }
       const other = this.db
         .prepare(
           `SELECT 1 AS x FROM delegations
@@ -1804,6 +1926,62 @@ export class DelegationStore {
       .all(`%"step":"${step}"%`) as DelegationRow[];
   }
 
+  /** §5.4 r34.25 (PLUG-448): корень цепочки `reissue_of` с защитой
+   * от цикла — тот же обход, что определяет маршрутный бюджет цепочки. */
+  reissueChainRootId(row: DelegationRow): number {
+    const rows = this.delegationsByTask(row.task_key);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    let cur = row;
+    const seen = new Set<number>([cur.id]);
+    while (cur.reissue_of != null) {
+      if (seen.has(cur.reissue_of)) break;
+      seen.add(cur.reissue_of);
+      const prev = byId.get(cur.reissue_of);
+      if (!prev) break;
+      cur = prev;
+    }
+    return cur.id;
+  }
+
+  /** Последний лист цепочки `reissue_of` от корня (независимо от
+   * терминальности статуса); при повреждённой/разветвлённой истории —
+   * детерминированно самый новый лист. */
+  reissueChainLeaf(rootId: number): DelegationRow | undefined {
+    const root = this.get(rootId);
+    if (!root) return undefined;
+    const rows = this.delegationsByTask(root.task_key);
+    const children = new Map<number, DelegationRow[]>();
+    for (const r of rows) {
+      if (r.reissue_of == null) continue;
+      const list = children.get(r.reissue_of) ?? [];
+      list.push(r);
+      children.set(r.reissue_of, list);
+    }
+    let cur = root;
+    const seen = new Set<number>([cur.id]);
+    for (;;) {
+      const next = (children.get(cur.id) ?? [])
+        .filter((r) => !seen.has(r.id))
+        .sort((a, b) => b.id - a.id)[0];
+      if (!next) return cur;
+      seen.add(next.id);
+      cur = next;
+    }
+  }
+
+  /** Активная выкладка exactly этой аудит-цепочки: корень хранится в
+   * `audit_root_delegation_id`, у legacy-записей — в самом current id. */
+  auditingReleaseByAuditRoot(rootId: number): ReleaseRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM releases
+         WHERE status = 'auditing'
+           AND COALESCE(audit_root_delegation_id, audit_delegation_id) = ?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(rootId) as ReleaseRow | undefined;
+  }
+
   /**
    * §5.4 reissue in one transaction: the old row moves to `reissued` and a
    * new `dispatching` row with `reissue_of` is inserted atomically, so a
@@ -1819,20 +1997,49 @@ export class DelegationStore {
   ): DelegationRow | undefined {
     const next_ = this.db.transaction(() => {
       const row = this.get(id);
-      if (
-        !row ||
-        (row.status !== "stalled" &&
-          row.status !== "quota" &&
-          row.status !== "failed")
-      ) {
+      const isReleaseAudit = row?.level === "release-audit";
+      const reissuePending = row
+        ? row.setup_errors.includes('"step":"reissue-pending"')
+        : false;
+      const terminalReissueSource =
+        row?.status === "stalled" ||
+        row?.status === "quota" ||
+        row?.status === "failed";
+      const activeReleaseAuditSource =
+        isReleaseAudit &&
+        reissuePending &&
+        (row?.status === "running" || row?.status === "dispatching");
+      if (!row || (!terminalReissueSource && !activeReleaseAuditSource)) {
         return undefined;
       }
+      // ADR-0049: отмена, выигравшая CAS против перевыпуска, блокирует
+      // вставку преемника. Для аудита выкладки перевыпуск допустим только
+      // пока ЖИВАя выкладка этой же цепочки находится в auditing.
+      let auditRelease: ReleaseRow | undefined;
+      if (isReleaseAudit) {
+        if (row.setup_errors.includes('"step":"coordinator-cancel"')) {
+          return undefined;
+        }
+        const rootId = this.reissueChainRootId(row);
+        auditRelease = this.auditingReleaseByAuditRoot(rootId);
+        if (!auditRelease) return undefined;
+      }
       const now = Date.now();
-      this.db
-        .prepare(
-          `UPDATE delegations SET status = 'reissued', updated_at = ? WHERE id = ?`,
-        )
-        .run(now, id);
+      const oldUpdate = isReleaseAudit
+        ? this.db
+            .prepare(
+              `UPDATE delegations SET status = 'reissued', updated_at = ?
+               WHERE id = ?
+                 AND setup_errors LIKE '%"step":"reissue-pending"%'
+                 AND setup_errors NOT LIKE '%"step":"coordinator-cancel"%'`,
+            )
+            .run(now, id)
+        : this.db
+            .prepare(
+              `UPDATE delegations SET status = 'reissued', updated_at = ? WHERE id = ?`,
+            )
+            .run(now, id);
+      if (oldUpdate.changes === 0) return undefined;
       const info = this.db
         .prepare(
           `INSERT INTO delegations (
@@ -1866,7 +2073,40 @@ export class DelegationStore {
           now,
           now,
         );
-      return this.get(Number(info.lastInsertRowid));
+      const inserted = this.get(Number(info.lastInsertRowid));
+      // ADR-0049: split-brain guard — current audit pointer advances in
+      // the same SQLite transaction as `reissued` + successor insert.
+      if (inserted && isReleaseAudit && auditRelease) {
+        this.db
+          .prepare(
+            `UPDATE releases SET audit_delegation_id = ?, updated_at = ?
+             WHERE id = ? AND status = 'auditing'`,
+          )
+          .run(inserted.id, now, auditRelease.id);
+      }
+      // ADR-0049: the reissue-pending marker's lifetime ends with the
+      // successor insert — same transaction, so the pump never observes
+      // a completed reissue that still carries the hold marker.
+      if (inserted) {
+        try {
+          const parsed = JSON.parse(row.setup_errors) as unknown;
+          if (Array.isArray(parsed)) {
+            const kept = (parsed as { step?: string }[]).filter(
+              (e) => e?.step !== "reissue-pending",
+            );
+            if (kept.length !== parsed.length) {
+              this.db
+                .prepare(
+                  `UPDATE delegations SET setup_errors = ? WHERE id = ?`,
+                )
+                .run(JSON.stringify(kept), id);
+            }
+          }
+        } catch {
+          // corrupt setup_errors — the reissue itself already landed
+        }
+      }
+      return inserted;
     })();
     if (next_ !== undefined) this.onDelegationFinished?.(id, "reissued");
     return next_;
@@ -2026,6 +2266,176 @@ export class DelegationStore {
     this.db
       .prepare(`UPDATE delegations SET setup_errors = ?, updated_at = ? WHERE id = ?`)
       .run(JSON.stringify(kept), Date.now(), id);
+  }
+
+
+  /** Canonical audit-chain cancellation finalization: the terminal
+   * `cancelled` state, the permanent `coordinator-cancel` marker and the
+   * removal of `coordinator-cancel-pending` are one transaction — the
+   * reissue CAS never races a half-written cancellation. */
+  completeCoordinatorCancel(id: number): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        // corrupt setup_errors are replaced below
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel" &&
+          e?.step !== "reissue-pending",
+      );
+      errors.push({ step: "coordinator-cancel", message: "release-terminal" });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = 'cancelled', setup_errors = ?, updated_at = ?,
+           finished_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+      return true;
+    })();
+  }
+
+  /** ADR-0049 canonical dispatch-unknown negative: after the exact
+   * metadata search and its control re-read both prove that BB created no
+   * thread, the delegation terminal state and the release failure are one
+   * transaction. `thread-not-created` is machine-readable; the unique-index
+   * holder never remains active after the negative proof. */
+  failAuditThreadNotCreated(
+    id: number,
+    releaseError: string,
+    notice?: { kind: string; text: string },
+  ): { changed: boolean; releaseId: number | null } {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || (row.status !== "dispatching" && row.status !== "running")) {
+        return { changed: false, releaseId: null };
+      }
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        // corrupt setup_errors are replaced below
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel" &&
+          e?.step !== "reissue-pending" &&
+          e?.step !== "thread-not-created" &&
+          e?.step !== "metadata-api-unavailable",
+      );
+      errors.push({ step: "thread-not-created", message: "exact metadata search negative" });
+      errors.push({ step: "coordinator-cancel", message: "thread-not-created" });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = 'cancelled', setup_errors = ?, updated_at = ?,
+           finished_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+
+      const rootId = this.reissueChainRootId(row);
+      const release = this.db
+        .prepare(
+          `SELECT * FROM releases
+           WHERE status = 'auditing'
+             AND (audit_delegation_id = ?
+                  OR COALESCE(audit_root_delegation_id, audit_delegation_id) = ?)
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(id, rootId) as ReleaseRow | undefined;
+      if (!release) return { changed: true, releaseId: null };
+      const noticeSet = notice
+        ? ", notice_text = ?, notice_kind = ?, notified_at = NULL"
+        : "";
+      const args: unknown[] = [releaseError, at, at];
+      if (notice) args.push(notice.text, notice.kind);
+      this.db
+        .prepare(
+          `UPDATE releases SET status = 'failed', error = ?, updated_at = ?,
+             terminal_at = COALESCE(terminal_at, ?)${noticeSet}
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(...args, release.id);
+      const freshRelease = this.getRelease(release.id);
+      if (freshRelease) this.emitReleaseTransition(freshRelease, "failed", at);
+      return { changed: true, releaseId: release.id };
+    })();
+  }
+
+  /** ADR-0049 fail-closed: the durable audit input is gone. The terminal
+   * `failed` status, the machine-readable `audit-input-lost` marker and
+   * the removal of `reissue-pending` are one SQLite transaction. */
+  failAuditInputLost(id: number, detail: string): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        // corrupt setup_errors are replaced below
+      }
+      errors = errors.filter(
+        (e) => e?.step !== "reissue-pending" && e?.step !== "audit-input-lost",
+      );
+      errors.push({ step: "audit-input-lost", message: detail });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = 'failed', setup_errors = ?, updated_at = ?,
+           finished_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "failed", at);
+      return true;
+    })();
+  }
+
+  /** ADR-0049: end a reissue decision without a successor — the terminal
+   * outcome and the `reissue-pending` removal land in one transaction, so
+   * the pump never sees an unmarked active row nor a terminal row still
+   * holding the in-flight marker. */
+  finishReissuePending(id: number, status: DelegationStatus): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        // corrupt setup_errors are replaced by the terminal write below
+      }
+      const kept = errors.filter((e) => e?.step !== "reissue-pending");
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = ?, setup_errors = ?, updated_at = ?,
+           finished_at = CASE
+             WHEN ? IN ('done','failed','stalled','quota','cancelled') THEN ?
+             ELSE finished_at END
+           WHERE id = ?`,
+        )
+        .run(status, JSON.stringify(kept), at, status, at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, status, at);
+      return true;
+    })();
   }
 
   /** Quota groups and route names currently on hold (`route_holds.until` in the future). */
@@ -3157,6 +3567,9 @@ export class DelegationStore {
       publishedSha?: string | null;
       remoteBaseSha?: string | null;
       auditDelegationId?: number | null;
+      auditRootDelegationId?: number | null;
+      auditPacketPath?: string | null;
+      auditHeadSha?: string | null;
       prUrl?: string | null;
       publishBranch?: string | null;
       droppedUnmergedReason?: string | null;
@@ -3171,6 +3584,9 @@ export class DelegationStore {
       publishedSha: "published_sha",
       remoteBaseSha: "remote_base_sha",
       auditDelegationId: "audit_delegation_id",
+      auditRootDelegationId: "audit_root_delegation_id",
+      auditPacketPath: "audit_packet_path",
+      auditHeadSha: "audit_head_sha",
       prUrl: "pr_url",
       publishBranch: "publish_branch",
       droppedUnmergedReason: "dropped_unmerged_reason",
@@ -3193,6 +3609,17 @@ export class DelegationStore {
       this.db
         .prepare(`UPDATE releases SET ${sets.join(", ")} WHERE id = ?`)
         .run(...args);
+      if (
+        fields.status &&
+        ["published", "failed", "rejected"].includes(fields.status)
+      ) {
+        this.db
+          .prepare(
+            `UPDATE releases SET terminal_at = COALESCE(terminal_at, ?)
+             WHERE id = ?`,
+          )
+          .run(Date.now(), id);
+      }
       if (fields.status && prev && prev.status !== fields.status) {
         const row = this.getRelease(id);
         if (row) this.emitReleaseTransition(row, fields.status, Date.now());
@@ -3216,8 +3643,12 @@ export class DelegationStore {
     return this.db.transaction(() => {
       const at = Date.now();
       const marks = from.map(() => "?").join(",");
-      const sets = "status = ?, error = ?, updated_at = ?";
+      const terminalSet = ["published", "failed", "rejected"].includes(to)
+        ? ", terminal_at = COALESCE(terminal_at, ?)"
+        : "";
+      const sets = "status = ?, error = ?, updated_at = ?" + terminalSet;
       const args: unknown[] = [to, error ?? null, at];
+      if (terminalSet) args.push(at);
       const noticeSet = notice
         ? ", notice_text = ?, notice_kind = ?, notified_at = NULL"
         : "";
@@ -3707,7 +4138,7 @@ export class DelegationStore {
     to: DelegationStatus,
     at: number,
     opts?: {
-      reviewVerdict?: { verdict: string; blockers: number | null };
+      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown };
       onVerdictClaimed?: () => void;
     },
   ): void {
@@ -3743,6 +4174,9 @@ export class DelegationStore {
               ...base,
               verdict: opts.reviewVerdict.verdict,
               blockers: opts.reviewVerdict.blockers,
+              ...(opts.reviewVerdict.findings !== undefined
+                ? { findings: opts.reviewVerdict.findings }
+                : {}),
             },
             at,
           );

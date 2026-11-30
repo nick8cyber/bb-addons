@@ -17,6 +17,7 @@ import {
 } from "../src/delegate.js";
 import {
   createWatchdog,
+  findExactDelegatedThreadId,
   findTaskThreadId,
   type WatchdogDeps,
   type WatchdogThreadDto,
@@ -227,6 +228,15 @@ function makeHarness(
     queuedMessages: {
       list: async ({ threadId }: { threadId: string }) =>
         queues.get(threadId) ?? [],
+      delete: async ({ threadId, queuedMessageId }: { threadId: string; queuedMessageId: string }) => {
+        queues.set(
+          threadId,
+          (queues.get(threadId) ?? []).filter(
+            (row) => (row as { id?: unknown }).id !== queuedMessageId,
+          ),
+        );
+        return {};
+      },
     },
     send: async (args: {
       threadId: string;
@@ -279,6 +289,8 @@ function makeHarness(
       parentThreadId?: string;
       includeHidden?: boolean;
       limit?: number;
+      offset?: number;
+      originPluginId?: string;
     }) =>
       [...threadDtos.values()]
         .filter(
@@ -290,7 +302,12 @@ function makeHarness(
             a.includeHidden ||
             (d as { visibility?: string }).visibility !== "hidden",
         )
-        .slice(0, a.limit ?? 100),
+        .filter(
+          (d) =>
+            !a.originPluginId ||
+            (d as { originPluginId?: string | null }).originPluginId === a.originPluginId,
+        )
+        .slice(a.offset ?? 0, (a.offset ?? 0) + (a.limit ?? 100)),
     getPluginMetadata: async ({ threadId }: { threadId: string }) =>
       pluginMeta.get(threadId) ?? null,
   };
@@ -326,6 +343,7 @@ function makeHarness(
           visibility: "hidden",
           title: a.title ?? null,
           createdAt: nowVal,
+          originPluginId: "orchestrator",
         } as WatchdogThreadDto;
         threadDtos.set(id, dto);
         if (a.pluginMetadata) pluginMeta.set(id, a.pluginMetadata);
@@ -3215,9 +3233,10 @@ test("§16.1: reissue gate cancel failure → watchdog-stop + once-message, no r
   const h = makeHarness({ retryCancelFails: 1 });
   const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
   h.threadDtos.set("thr_e1", dto("thr_e1", "error"));
-  // 1st read — the entry gate (empty); 2nd — confirmStop's cancel
-  // (empty → threads.stop); 3rd — the reissue gate sees the new row.
-  h.retryStatusScript.push([], [], [{}]);
+  // 1st read — the entry gate (empty); 2nd/3rd — confirmStop before
+  // and after threads.stop (empty); 4th — the reissue gate sees the
+  // new row and its cancel is the one configured to fail.
+  h.retryStatusScript.push([], [], [], [{}]);
   await h.wd.onThreadFailed(dto("thr_e1", "error"), "provider blew up");
   const fresh = h.store.get(row.id)!;
   assert.equal(fresh.status, "failed"); // outcome kept
@@ -5892,7 +5911,7 @@ test("§18.5 (ревью Н7): review.verdict порождается на пут
   assert.equal(doc.task, "PLUG-1");
 });
 
-test("§17 r31: вердикт аудитора только в комментарии — считается отсутствующим", async () => {
+test("§17 r31 + ADR-0049: вердикт аудитора в валидном комментарии — единый fallback, считается вердиктом", async () => {
   const h = makeHarness({
     cli: (args) =>
       args.join(" ").startsWith("tasks show")
@@ -5919,12 +5938,12 @@ test("§17 r31: вердикт аудитора только в коммента
     ],
   });
   await idleOnce(h, "thr_a", 2);
+  // ADR-0049: the unified fallback reads valid reviewer comments — a
+  // comment-only verdict counts (tie-break by created_at,id), no nudge.
   const fresh = h.store.get(row.id)!;
-  assert.equal(fresh.status, "running");
-  assert.ok(fresh.verdict_nudged_at != null);
+  assert.equal(fresh.status, "done");
   const nudges = h.sends.filter((m) => m.threadId === "thr_a");
-  assert.equal(nudges.length, 1);
-  assert.match(JSON.stringify(nudges[0]!.input), /APPROVE/);
+  assert.equal(nudges.length, 0);
 });
 
 test("§17 r31: аудитор второй раз без вердикта — выкладка rejected «аудит без вердикта»", async () => {
@@ -6511,4 +6530,193 @@ test("PLUG-438: reconcile drives reissue_of row whose preset violates Devin cont
   assert.equal(h.spawnCalls.length, 0);
   assert.equal(summary.errors.length, 1);
   assert.match(summary.errors[0]!, /reissue dispatch failed/);
+});
+
+
+// ── PLUG-448 / ADR-0049 race matrix: dispatch-unknown и §16.1 ─────────
+
+test("PLUG-448 race matrix: exact metadata match wins without any title fallback", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  h.setNow(T0 + 6 * 60_000);
+  h.threadDtos.set(
+    "thr_exact",
+    dto("thr_exact", "active", {
+      parentThreadId: "thr_coord",
+      parentNotifications: "off",
+      visibility: "hidden",
+      title: "completely different title",
+      createdAt: T0,
+      originPluginId: "orchestrator",
+    }),
+  );
+  h.pluginMeta.set("thr_exact", { delegationId: row.id });
+  const summary = await h.wd.reconcile();
+  assert.equal(summary.relinked, 1);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.thread_id, "thr_exact");
+  assert.equal(fresh.status, "running");
+});
+
+test("PLUG-448 race matrix: exact match under coordinator-cancel-pending is stopped, never finalized", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  h.store.addSetupError(row.id, "coordinator-cancel-pending", "spawn refusal outcome unknown");
+  h.threadDtos.set(
+    "thr_partial",
+    dto("thr_partial", "active", {
+      parentThreadId: "thr_coord",
+      visibility: "hidden",
+      title: "PLUG-1 · do it",
+      createdAt: T0,
+      originPluginId: "orchestrator",
+    }),
+  );
+  h.pluginMeta.set("thr_partial", { delegationId: row.id });
+  // First the queue cannot be proven empty: the row keeps the unique-index
+  // holder and no stop is falsely confirmed.
+  h.queues.set("thr_partial", [{}]);
+  await h.wd.reconcile();
+  let fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "running");
+  assert.equal(fresh.thread_id, "thr_partial");
+  assert.match(fresh.setup_errors, /coordinator-cancel-pending/);
+  assert.equal(h.stops.length, 0);
+
+  h.queues.set("thr_partial", []);
+  await h.wd.reconcile();
+  fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "cancelled");
+  assert.equal(fresh.thread_id, "thr_partial");
+  assert.ok(!fresh.setup_errors.includes("coordinator-cancel-pending"));
+  assert.deepEqual(h.stops, ["thr_partial"]);
+});
+
+test("PLUG-448 race matrix: title-only candidate is NOT proof — exact negative is atomic thread-not-created", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  h.store.addSetupError(row.id, "coordinator-cancel-pending", "test");
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/nonexistent-copy",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+  });
+  // Same task-key title and right parentage, but no exact metadata label:
+  // the old fallback would have stolen this thread; ADR-0049 must not.
+  h.threadDtos.set(
+    "thr_title_only",
+    dto("thr_title_only", "active", {
+      parentThreadId: "thr_coord",
+      visibility: "hidden",
+      title: "PLUG-1 · do it",
+      createdAt: T0,
+      originPluginId: "orchestrator",
+    }),
+  );
+  await h.wd.reconcile();
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "cancelled");
+  assert.equal(fresh.thread_id, null);
+  assert.match(fresh.setup_errors, /thread-not-created/);
+  assert.equal(h.store.getRelease(rel.id)!.status, "failed");
+  assert.match(
+    h.store.getRelease(rel.id)!.error ?? "",
+    /не удалось запустить аудит выкладки/,
+  );
+});
+
+test("PLUG-448 race matrix: metadata API outage is not thread-not-created", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  await assert.rejects(
+    findExactDelegatedThreadId(row, {
+      list: async () => {
+        throw new Error("metadata down");
+      },
+      getPluginMetadata: async () => null,
+    }),
+    (e: unknown) => (e as { code?: string }).code === "metadata-api-unavailable",
+  );
+  assert.equal(h.store.get(row.id)!.status, "dispatching");
+  assert.ok(!h.store.get(row.id)!.setup_errors.includes("thread-not-created"));
+});
+
+test("PLUG-448 race matrix: exact metadata search reads past the first page", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  const all = Array.from({ length: 201 }, (_, i) => ({
+    id: `thr_page_${i}`,
+    createdAt: T0,
+  }));
+  const metadata = new Map<string, Record<string, unknown>>([
+    ["thr_page_200", { delegationId: row.id }],
+  ]);
+  const found = await findExactDelegatedThreadId(row, {
+    list: async (args) =>
+      all.slice(args.offset ?? 0, (args.offset ?? 0) + (args.limit ?? 200)),
+    getPluginMetadata: async ({ threadId }) => metadata.get(threadId) ?? null,
+  });
+  assert.equal(found, "thr_page_200");
+});
+
+test("PLUG-448 race matrix: queued message blocks reissue until the stop is fully confirmed", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+  h.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+  // A malformed/un-deletable queue row makes the queue non-provable-empty;
+  // the successor must not be inserted even if the thread can stop.
+  h.queues.set("thr_e1", [{}]);
+  h.setNow(T0 + 31_000);
+  await h.wd.checkTimers();
+  let fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "stalled");
+  assert.match(fresh.setup_errors, /watchdog-stop/);
+  assert.equal(h.store.listByStatuses(["reissued"]).length, 0);
+  assert.equal(h.stops.length, 0, "stop is not attempted before queue cleanup");
+
+  // Next reconcile can delete the well-formed row, stop, re-read empty
+  // queue/retry state and only then insert the successor.
+  h.queues.set("thr_e1", [{ id: "qm_1" }]);
+  await h.wd.reconcile();
+  fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "reissued");
+  assert.equal(h.stops.length, 1);
+  assert.equal((h.queues.get("thr_e1") ?? []).length, 0);
+  const successor = h.store.listActive()[0]!;
+  assert.equal(successor.reissue_of, row.id);
 });

@@ -1180,7 +1180,7 @@ test("release Step 1 gate: rejects when KB is dirty", async () => {
         version: 1,
         levels: {
           complex: { chain: ["c"] },
-          "release-audit": { chain: ["c"] },
+          "release-audit": { autoFallback: true, chain: ["c"] },
         },
         routes: { c: { preset: "p", provider: "p" } },
       },
@@ -1336,7 +1336,7 @@ test("release Step 1 gate: rejects when KB git status check fails", async () => 
         version: 1,
         levels: {
           complex: { chain: ["c"] },
-          "release-audit": { chain: ["c"] },
+          "release-audit": { autoFallback: true, chain: ["c"] },
         },
         routes: { c: { preset: "p", provider: "p" } },
       },
@@ -1483,7 +1483,7 @@ test("release Step 1 gate: rejects when KB directory does not exist on disk", as
         version: 1,
         levels: {
           complex: { chain: ["c"] },
-          "release-audit": { chain: ["c"] },
+          "release-audit": { autoFallback: true, chain: ["c"] },
         },
         routes: { c: { preset: "p", provider: "p" } },
       },

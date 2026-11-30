@@ -388,15 +388,28 @@ export const EN: Record<string, string> = {
   "rel.stoppedBeforeAudit": "the release stopped before the audit dispatch",
   "rel.stoppedBeforeAuditNotice":
     "release {taskKey} stopped before the audit dispatch — retry release",
+  "rel.taskDelegated":
+    "task already has active delegation #{id} ({level}, {status})",
+  "rel.taskDelegatedHint":
+    "wait for the delegation to finish or cancel it: bb orchestrator cancel {id}",
   "rel.auditTimeout": "the audit did not finish within {min} min",
   "rel.auditTimeoutNotice":
     "release {taskKey} stopped: the audit did not finish within {min} " +
     "min — retry release",
+  "rel.auditLost": "the release audit record is lost",
+  "rel.auditLostNotice":
+    "release {taskKey} stopped: the audit record is lost — retry release",
+  "rel.auditReissueLost": "the audit reissue did not happen",
   "rel.auditOutcome": "the audit finished with outcome {status}",
   "rel.auditOutcomeNotice":
     "release {taskKey} stopped: the reviewing agent finished with " +
     "outcome {status} — {why}",
   "rel.auditCancelled": "the audit was cancelled, no release",
+  "rel.auditInputLost": "audit input lost (audit-input-lost)",
+  "rel.auditDispatchFailed": "could not start the release audit",
+  "rel.auditUnreadable": "audit verdict unreadable (review-verdict-unreadable)",
+  "rel.auditFailClosedNotice":
+    "release {taskKey} failed closed: {reason}",
   "rel.auditExhausted": "the {level} chain is exhausted, no release",
   "rel.rejectReasonUnparsable": "the auditor's reply does not parse",
   "rel.rejectUnparsableSuffix": " (unparsable reply)",
@@ -653,6 +666,7 @@ export const EN: Record<string, string> = {
   "pol.levelsReq": "required object of level definitions",
   "pol.levelObject": "level must be an object",
   "pol.isString": "must be a string",
+  "pol.releaseAuditAutoFallbackRequired": "true required",
   "pol.isBool": "must be a boolean",
   "pol.roleEnum": 'must be "auditor", "researcher", "architect" or "executor"',
   "pol.toolsDeprecated":
