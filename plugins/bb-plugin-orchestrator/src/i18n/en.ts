@@ -630,6 +630,7 @@ export const EN: Record<string, string> = {
   "cli.note": "note: {note}",
   "cli.setupErrors": "setup errors: {list}",
   "cli.cancelled": "cancelled delegation #{id}",
+  "cli.cancelledQueued": "delegation #{id} cancelled (removed from the queue)",
   "cli.noDelegation": "no delegation {ref}",
   "cli.noDelegationHint": "see `bb orchestrator status`",
   "cli.policyEmpty": "(policy is empty)",

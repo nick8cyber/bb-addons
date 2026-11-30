@@ -2173,8 +2173,38 @@ export async function createPlugin(
       }
     }
   };
+  // ADR-0049: the step-1 gate and exact-negative scan need the server's
+  // own write-once/atomic-spawn contract. BB >=0.50.0 is the versioned
+  // proof; newer servers may additionally expose explicit capability
+  // flags in system.config.
+  const serverCapabilities = async () => {
+    const system = bb.sdk.system as unknown as {
+      config?: () => Promise<Record<string, unknown>>;
+      version?: () => Promise<{ currentVersion?: string }>;
+    };
+    const cfg = (await system.config?.().catch(() => undefined)) ?? {};
+    const ver = await system.version?.().catch(() => undefined);
+    const caps =
+      cfg.serverCapabilities && typeof cfg.serverCapabilities === "object"
+        ? (cfg.serverCapabilities as Record<string, unknown>)
+        : cfg.capabilities && typeof cfg.capabilities === "object"
+          ? (cfg.capabilities as Record<string, unknown>)
+          : {};
+    const version =
+      ver?.currentVersion ??
+      (typeof cfg.bbVersion === "string" ? cfg.bbVersion : undefined) ??
+      (typeof cfg.serverVersion === "string" ? cfg.serverVersion : undefined) ??
+      (typeof cfg.version === "string" ? cfg.version : undefined) ??
+      null;
+    return {
+      atomicThreadSpawnMetadata: caps.atomicThreadSpawnMetadata === true,
+      immutablePluginMetadata: caps.immutablePluginMetadata === true,
+      version,
+    };
+  };
   const stepsDeps = {
     store,
+    serverCapabilities,
     bbCli,
     threads: bb.sdk.threads as unknown as DelegateThreads,
     primaryHostId,
@@ -2252,6 +2282,7 @@ export async function createPlugin(
   let janitor: ReturnType<typeof createJanitor> | undefined;
   const releaseDeps = {
     store,
+    serverCapabilities,
     bbCli,
     cmd,
     localHostId,
@@ -2943,6 +2974,7 @@ export async function createPlugin(
 
   const watchdog = createWatchdog({
     t,
+    serverCapabilities,
     store,
     bbCli,
     threads: watchdogThreads,
@@ -3129,6 +3161,10 @@ export async function createPlugin(
           });
       };
       beat(async () => {
+        // ADR-0049: terminal-release safety cleanup strictly precedes
+        // queue advancement, so a queued audit row is cancelled before the
+        // watchdog can move it into spawn.
+        await pumpRelease();
         await watchdog.reconcile();
         await helperWatchdog.reconcile();
         // §32.5.4 п. 3 (PLUG-398): однократная стартовая метка сверки и
@@ -3144,7 +3180,6 @@ export async function createPlugin(
         await capOffOverrides().catch((e) =>
           bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`),
         );
-        await pumpRelease();
         await pumpRunQueue();
       });
       // §5.6 п.9 (r34.1): the one-time historical upstream sweep at
@@ -3154,13 +3189,14 @@ export async function createPlugin(
       maybeCheckPresets();
       const reconcileTimer = setInterval(() => {
         beat(async () => {
+          // ADR-0049: safety cleanup first, queue advancement second.
+          await pumpRelease();
           await watchdog.reconcile();
           await helperWatchdog.reconcile();
           // §32.5.4: проход reconcile — синхронизация shadow-очереди
           await runShadowSync(true).catch((e) =>
             bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`),
           );
-          await pumpRelease();
           await pumpRunQueue();
         });
         // §5.6 (r34.1): the 60 s tracker+git fact-check — OFF
@@ -4120,6 +4156,23 @@ export async function createPlugin(
           "not-active",
           `delegation ${row.id} is already ${row.status}`,
         );
+      }
+      // ADR-0049: a busy-route row that still carries `queue-waiting` is
+      // proven pre-spawn. Winning this CAS is the whole cancellation —
+      // no thread lookup, no dispatch-unknown search, and the self-cancel
+      // delivery marker is written in the same transaction.
+      if (
+        store.cancelQueuedPreSpawn(row.id, callerThreadId ?? "cli", {
+          selfCancel: true,
+        })
+      ) {
+        return {
+          ok: true as const,
+          delegationId: row.id,
+          status: "cancelled" as const,
+          queueCancelled: true as const,
+          warning: undefined as string | undefined,
+        };
       }
       // §6: a `dispatching` record without `thread_id` — the thread may
       // still exist (an uncertain spawn result); find it first so the
@@ -5128,7 +5181,9 @@ export async function createPlugin(
             : {
                 exitCode: 0,
                 stdout:
-                  t("cli.cancelled", { id: res.delegationId }) +
+                  ("queueCancelled" in res && res.queueCancelled
+                    ? t("cli.cancelledQueued", { id: res.delegationId })
+                    : t("cli.cancelled", { id: res.delegationId })) +
                   (res.warning ? ` (${res.warning})` : "") +
                   "\n",
               };

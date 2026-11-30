@@ -67,6 +67,8 @@ function makeHarness(
     retryCancelNoPending?: number;
     /** §4.1 round-result seam; absent → the done path skips collection. */
     round?: WatchdogDeps["round"];
+    /** ADR-0049: server capability probe seam. */
+    serverCapabilities?: WatchdogDeps["serverCapabilities"];
     /** §4 r30 (е): make `threads.spawn` throw this — refusal/unknown
      * outcome tests. */
     spawnThrow?: () => unknown;
@@ -323,6 +325,7 @@ function makeHarness(
   const stepsDeps = {
     store,
     bbCli: cli,
+    serverCapabilities: opts.serverCapabilities ?? (async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" })),
     threads: {
       // §4 r30: a correct own-spawn — bound, hidden, auto, labelled.
       spawn: async (a: {
@@ -403,6 +406,11 @@ function makeHarness(
     },
     ...(opts.t ? { t: opts.t } : {}),
     ...(opts.round ? { round: opts.round } : {}),
+    serverCapabilities: opts.serverCapabilities ?? (async () => ({
+      atomicThreadSpawnMetadata: true,
+      immutablePluginMetadata: true,
+      version: "0.50.0",
+    })),
     ...(opts.handoffPath
       ? { handoffPath: () => opts.handoffPath! }
       : {}),
@@ -449,6 +457,8 @@ function makeHarness(
     store,
     wd,
     db,
+    threads,
+    stepsDeps,
     calls,
     sends,
     stops,
@@ -6623,6 +6633,8 @@ test("PLUG-448 race matrix: title-only candidate is NOT proof — exact negative
   h.store.updateRelease(rel.id, {
     auditDelegationId: row.id,
     auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
   });
   // Same task-key title and right parentage, but no exact metadata label:
   // the old fallback would have stolen this thread; ADR-0049 must not.
@@ -6719,4 +6731,302 @@ test("PLUG-448 race matrix: queued message blocks reissue until the stop is full
   assert.equal((h.queues.get("thr_e1") ?? []).length, 0);
   const successor = h.store.listActive()[0]!;
   assert.equal(successor.reissue_of, row.id);
+});
+
+test("PLUG-448 race matrix: exact negative stays uncertain without atomic-spawn capability", async () => {
+  const h = makeHarness({
+    serverCapabilities: async () => ({
+      atomicThreadSpawnMetadata: false,
+      immutablePluginMetadata: false,
+      version: "0.49.0",
+    }),
+  });
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0 - 10 * 60_000,
+  });
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/nonexistent-copy",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
+  });
+  await h.wd.reconcile();
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "dispatching");
+  assert.equal(fresh.thread_id, null);
+  assert.match(fresh.setup_errors, /server-atomic-spawn-unsupported/);
+  assert.ok(!fresh.setup_errors.includes('"step":"thread-not-created"'));
+  assert.equal(h.store.getRelease(rel.id)!.status, "auditing");
+});
+
+test("PLUG-448 race matrix: transient metadata outages recover and relink exact thread", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0 - 10 * 60_000,
+  });
+  const originalList = h.threads.list;
+  let failures = 2;
+  h.threads.list = async (args: Parameters<typeof originalList>[0]) => {
+    if (failures > 0) {
+      failures--;
+      throw new Error("metadata down");
+    }
+    return originalList(args);
+  };
+  await h.wd.reconcile();
+  await h.wd.reconcile();
+  let fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "dispatching");
+  assert.match(fresh.setup_errors, /metadata-api-outage-count/);
+
+  h.threadDtos.set(
+    "thr_exact",
+    dto("thr_exact", "active", {
+      parentThreadId: "thr_coord",
+      visibility: "hidden",
+      createdAt: T0 + 1,
+      originPluginId: "orchestrator",
+    }),
+  );
+  h.pluginMeta.set("thr_exact", { delegationId: row.id });
+  await h.wd.reconcile();
+  fresh = h.store.get(row.id)!;
+  assert.equal(fresh.thread_id, "thr_exact");
+  assert.ok(!fresh.setup_errors.includes("metadata-api-outage-count"));
+  assert.ok(!fresh.setup_errors.includes("metadata-api-unavailable"));
+});
+
+test("PLUG-448 race matrix: tenth consecutive metadata outage fails release but keeps dispatching index", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0 - 10 * 60_000,
+  });
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/nonexistent-copy",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
+  });
+  h.threads.list = async () => {
+    throw new Error("metadata down");
+  };
+  for (let i = 0; i < 9; i++) await h.wd.reconcile();
+  assert.equal(h.store.getRelease(rel.id)!.status, "auditing");
+  await h.wd.reconcile();
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "dispatching");
+  assert.match(fresh.setup_errors, /retry-exhausted:metadata-api-unavailable/);
+  assert.equal(h.store.getRelease(rel.id)!.status, "failed");
+  assert.throws(
+    () =>
+      h.store.insert({
+        taskKey: "PLUG-1",
+        coordinatorThreadId: "thr_coord",
+        level: "release-audit",
+        route: "ra1",
+        preset: "ra1",
+        provider: "p",
+      }),
+    /UNIQUE|unique/i,
+  );
+});
+
+test("PLUG-448 race matrix: terminal release-audit reissue-pending recovery resumes pre-spawn unavailable refusal on fallback route", async () => {
+  const policyText = JSON.stringify({
+    version: 1,
+    levels: {
+      "release-audit": { chain: ["simple", "simple-alt"], autoFallback: true },
+    },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+      "simple-alt": { preset: "simple-alt", provider: "agy" },
+    },
+  });
+  const h = makeHarness({ policyText });
+  const row = h.insertActive({
+    level: "release-audit",
+    route: "simple",
+    preset: "simple",
+    provider: "acp-opencode",
+    threadId: null,
+    status: "dispatching",
+  });
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/nonexistent-copy",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
+  });
+  assert.equal(
+    h.store.failReleaseAuditDispatchRefused(row.id, "model not found", "dispatch-failed"),
+    true,
+  );
+  const crashed = h.store.get(row.id)!;
+  assert.equal(crashed.status, "failed");
+  assert.match(crashed.setup_errors, /reissue-pending/);
+  assert.match(crashed.setup_errors, /dispatch-refused:dispatch-failed/);
+  await h.wd.reconcile();
+  const active = h.store.listActive().find((r) => r.level === "release-audit");
+  assert.ok(active, "recovery inserted fallback successor");
+  assert.equal(active!.route, "simple-alt");
+  assert.equal(active!.status, "running");
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+});
+
+test("PLUG-448 race matrix: reissue spawn is refused closed without atomic-spawn capability", async () => {
+  const h = makeHarness({
+    serverCapabilities: async () => ({
+      atomicThreadSpawnMetadata: false,
+      immutablePluginMetadata: true,
+      version: "0.49.0",
+    }),
+  });
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+  });
+  await assert.rejects(
+    dispatchToRoute(row, { onDispatchFailure: "fail" }, h.stepsDeps),
+    (e: unknown) => (e as OrchestratorError).code === "server-atomic-spawn-unsupported",
+  );
+  assert.equal(h.spawnCalls.length, 0);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "dispatching");
+  assert.match(fresh.setup_errors, /server-atomic-spawn-unsupported/);
+});
+
+test("PLUG-448 race matrix: crash after thread_id write resumes dispatch finalization", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: "thr_partial",
+    status: "dispatching",
+    createdAt: T0 - 10 * 60_000,
+  });
+  h.threadDtos.set(
+    "thr_partial",
+    dto("thr_partial", "active", {
+      parentThreadId: "thr_coord",
+      visibility: "hidden",
+      originPluginId: "orchestrator",
+    }),
+  );
+  await h.wd.reconcile();
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.thread_id, "thr_partial");
+  assert.equal(fresh.status, "running");
+});
+
+test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls back without spawn", async () => {
+  const policyText = JSON.stringify({
+    version: 1,
+    firstResponseSeconds: 30,
+    levels: {
+      "release-audit": { chain: ["simple", "simple-alt", "strict"], autoFallback: true },
+    },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+      "simple-alt": {
+        preset: "simple-alt",
+        provider: "agy",
+        unavailablePatterns: ["no default machine"],
+      },
+      strict: { preset: "strict", provider: "acp-devin" },
+    },
+  });
+  const h = makeHarness({
+    policyText,
+    cli: (args) => {
+      if (args.join(" ").startsWith("tasks preset show simple-alt")) {
+        return ok(JSON.stringify({
+          preset: {
+            providerId: "agy",
+            modelId: "m1",
+            reasoningLevel: "medium",
+            permissionMode: "auto",
+            environmentKind: "new-worktree",
+          },
+        }));
+      }
+      return undefined;
+    },
+  });
+  const row = h.insertActive({
+    level: "release-audit",
+    route: "simple",
+    preset: "simple",
+    provider: "acp-opencode",
+    threadId: "thr_old_audit",
+  });
+  const rel = h.store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/nonexistent-copy",
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  h.store.updateRelease(rel.id, {
+    auditDelegationId: row.id,
+    auditRootDelegationId: row.id,
+    auditPacketPath: "/etc/hosts",
+    auditHeadSha: "f".repeat(40),
+  });
+  h.threadDtos.set("thr_old_audit", dto("thr_old_audit", "active"));
+  h.eventLog.set("thr_old_audit", [ev(1, "turn/started", T0)]);
+  await h.wd.onThreadEvents({ thread: dto("thr_old_audit"), sequence: 1 });
+  let hostReads = 0;
+  h.stepsDeps.primaryHostId = async () => (hostReads++ === 0 ? "" : "host_1");
+  h.setNow(T0 + 31_000);
+  await h.wd.checkTimers();
+  const active = h.store
+    .listActive()
+    .find((r) => r.level === "release-audit" && r.reissue_of != null);
+  assert.ok(active, "strict fallback successor is active");
+  assert.equal(active!.route, "strict");
+  assert.equal(active!.status, "running");
+  assert.equal(h.spawnCalls.length, 1, "only the strict fallback reached spawn");
+  assert.equal(
+    h.store.listByStatuses(["reissued"]).filter((r) => r.level === "release-audit").length,
+    2,
+    "original and refused simple-alt predecessors are reissued",
+  );
 });

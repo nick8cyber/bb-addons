@@ -227,6 +227,7 @@ test("§20.1 п.5: a busy maxActive route queues the row; an expired wait (defau
   assert.equal(res.status, "queued");
   assert.equal(spawnArgs.length, 0);
   assert.ok(store.get(r1.id)!.queued_at != null);
+  assert.match(store.get(r1.id)!.setup_errors, /queue-waiting/);
 
   const r2 = store.insert(
     row("PLUG-2", {
@@ -267,7 +268,37 @@ test("§20.1 п.5: a freed slot dispatches the parked row on its route (queued_a
   assert.equal(res.status, "running");
   assert.equal(store.get(r1.id)!.route, "web-review");
   assert.equal(store.get(r1.id)!.queued_at, null);
+  assert.ok(!store.get(r1.id)!.setup_errors.includes("queue-waiting"));
   assert.equal(spawnArgs.length, 1);
+});
+
+test("ADR-0049 queue CAS: cancellation wins only while queue-waiting is present", () => {
+  const { store } = makeDelegateDeps();
+  const delegation = store.insert(row("PLUG-1"));
+  store.setQueuedAt(delegation.id, T0);
+  assert.equal(store.cancelQueuedPreSpawn(delegation.id, "thr_coord", { selfCancel: true }), true);
+  const cancelled = store.get(delegation.id)!;
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.queued_at, null);
+  assert.equal(cancelled.result_notice, "self-cancel");
+  assert.match(cancelled.setup_errors, /coordinator-cancel/);
+  assert.ok(!cancelled.setup_errors.includes("queue-waiting"));
+  assert.ok(cancelled.finished_at != null);
+  // Terminal cancellation freed the task's partial unique index.
+  store.insert(row("PLUG-1"));
+});
+
+test("ADR-0049 queue CAS: once spawn cleared the marker, pre-spawn cancel cannot win", () => {
+  const { store } = makeDelegateDeps();
+  const delegation = store.insert(row("PLUG-1"));
+  store.setQueuedAt(delegation.id, T0);
+  assert.equal(store.clearQueueWaitingForSpawn(delegation.id), true);
+  assert.equal(store.clearQueueWaitingForSpawn(delegation.id), false, "CAS is one-shot");
+  assert.equal(store.cancelQueuedPreSpawn(delegation.id, "thr_coord", { selfCancel: true }), false);
+  const active = store.get(delegation.id)!;
+  assert.equal(active.status, "dispatching");
+  assert.equal(active.queued_at, null);
+  assert.ok(!active.setup_errors.includes("queue-waiting"));
 });
 
 test("§20.1 п.5: routeBusyWaitSeconds overrides the 1200s default", async () => {

@@ -1375,11 +1375,110 @@ export class DelegationStore {
    * retries (a re-check does not re-stamp).
    */
   setQueuedAt(id: number, at: number | null): void {
-    this.db
-      .prepare(
-        `UPDATE delegations SET queued_at = ?, updated_at = ? WHERE id = ?`,
-      )
-      .run(at, Date.now(), id);
+    this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      if (at == null) {
+        errors = errors.filter((e) => e?.step !== "queue-waiting");
+      } else if (!errors.some((e) => e?.step === "queue-waiting")) {
+        errors.push({
+          step: "queue-waiting",
+          message: "busy route queue; spawn not started",
+        });
+      }
+      this.db
+        .prepare(
+          `UPDATE delegations SET queued_at = ?, setup_errors = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(at, JSON.stringify(errors), Date.now(), id);
+    })();
+  }
+
+  /** ADR-0049: leaving the busy-route queue is the exact CAS boundary
+   * between proven pre-spawn and a possible server-side spawn. The marker
+   * and `queued_at` are removed together only while the row is still an
+   * unspawned dispatching record. False means cancellation/state ownership
+   * won the race and the caller must not enter the network spawn. */
+  clearQueueWaitingForSpawn(id: number): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      if (!errors.some((e) => e?.step === "queue-waiting")) return false;
+      const kept = errors.filter((e) => e?.step !== "queue-waiting");
+      const info = this.db
+        .prepare(
+          `UPDATE delegations SET queued_at = NULL, setup_errors = ?, updated_at = ?
+           WHERE id = ? AND status = 'dispatching' AND thread_id IS NULL
+             AND setup_errors LIKE '%"step":"queue-waiting"%'`,
+        )
+        .run(JSON.stringify(kept), Date.now(), id);
+      return info.changes > 0;
+    })();
+  }
+
+  /** ADR-0049 pre-spawn cancellation of a busy-route queue row. When the
+   * durable marker is still present this transaction itself is the CAS win:
+   * no spawn can have started, so the unique-index holder may become
+   * terminal immediately. Manual coordinator cancellation also records the
+   * self-cancel delivery marker atomically. */
+  cancelQueuedPreSpawn(
+    id: number,
+    actor: string,
+    opts: { selfCancel?: boolean } = {},
+  ): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.status !== "dispatching" || row.thread_id != null) {
+        return false;
+      }
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      if (!errors.some((e) => e?.step === "queue-waiting")) return false;
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "queue-waiting" &&
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel",
+      );
+      errors.push({ step: "coordinator-cancel", message: actor });
+      const at = Date.now();
+      const noticeSql = opts.selfCancel
+        ? ", result_notified_at = ?, result_notice = 'self-cancel'"
+        : "";
+      const args: unknown[] = [JSON.stringify(errors), at, at];
+      if (opts.selfCancel) args.push(at);
+      const info = this.db
+        .prepare(
+          `UPDATE delegations SET status = 'cancelled', queued_at = NULL,
+             setup_errors = ?, updated_at = ?, finished_at = ?${noticeSql}
+           WHERE id = ? AND status = 'dispatching' AND thread_id IS NULL
+             AND setup_errors LIKE '%"step":"queue-waiting"%'`,
+        )
+        .run(...args, id);
+      if (info.changes === 0) return false;
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+      return true;
+    })();
   }
 
   setContinueFrom(id: number, sha: string | null): void {
@@ -2002,9 +2101,10 @@ export class DelegationStore {
         ? row.setup_errors.includes('"step":"reissue-pending"')
         : false;
       const terminalReissueSource =
-        row?.status === "stalled" ||
-        row?.status === "quota" ||
-        row?.status === "failed";
+        (row?.status === "stalled" ||
+          row?.status === "quota" ||
+          row?.status === "failed") &&
+        (!isReleaseAudit || reissuePending);
       const activeReleaseAuditSource =
         isReleaseAudit &&
         reissuePending &&
@@ -2288,14 +2388,15 @@ export class DelegationStore {
         (e) =>
           e?.step !== "coordinator-cancel-pending" &&
           e?.step !== "coordinator-cancel" &&
-          e?.step !== "reissue-pending",
+          e?.step !== "reissue-pending" &&
+          e?.step !== "queue-waiting",
       );
       errors.push({ step: "coordinator-cancel", message: "release-terminal" });
       const at = Date.now();
       this.db
         .prepare(
-          `UPDATE delegations SET status = 'cancelled', setup_errors = ?, updated_at = ?,
-           finished_at = ? WHERE id = ?`,
+          `UPDATE delegations SET status = 'cancelled', queued_at = NULL,
+           setup_errors = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
         )
         .run(JSON.stringify(errors), at, at, id);
       const fresh = this.get(id);
@@ -2332,19 +2433,138 @@ export class DelegationStore {
           e?.step !== "coordinator-cancel" &&
           e?.step !== "reissue-pending" &&
           e?.step !== "thread-not-created" &&
-          e?.step !== "metadata-api-unavailable",
+          e?.step !== "metadata-api-unavailable" &&
+          e?.step !== "queue-waiting",
       );
       errors.push({ step: "thread-not-created", message: "exact metadata search negative" });
       errors.push({ step: "coordinator-cancel", message: "thread-not-created" });
       const at = Date.now();
       this.db
         .prepare(
-          `UPDATE delegations SET status = 'cancelled', setup_errors = ?, updated_at = ?,
-           finished_at = ? WHERE id = ?`,
+          `UPDATE delegations SET status = 'cancelled', queued_at = NULL,
+           setup_errors = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
         )
         .run(JSON.stringify(errors), at, at, id);
       const fresh = this.get(id);
       if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+
+      const rootId = this.reissueChainRootId(row);
+      const release = this.db
+        .prepare(
+          `SELECT * FROM releases
+           WHERE status = 'auditing'
+             AND (audit_delegation_id = ?
+                  OR COALESCE(audit_root_delegation_id, audit_delegation_id) = ?)
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(id, rootId) as ReleaseRow | undefined;
+      if (!release) return { changed: true, releaseId: null };
+      const noticeSet = notice
+        ? ", notice_text = ?, notice_kind = ?, notified_at = NULL"
+        : "";
+      const args: unknown[] = [releaseError, at, at];
+      if (notice) args.push(notice.text, notice.kind);
+      const info = this.db
+        .prepare(
+          `UPDATE releases SET status = 'failed', error = ?, updated_at = ?,
+             terminal_at = COALESCE(terminal_at, ?)${noticeSet}
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(...args, release.id);
+      const freshRelease = this.getRelease(release.id);
+      if (info.changes > 0 && freshRelease) {
+        this.emitReleaseTransition(freshRelease, "failed", at);
+      }
+      return { changed: info.changes > 0, releaseId: release.id };
+    })();
+  }
+
+  /** ADR-0049: a proven pre-spawn dispatch refusal is terminal, but the
+   * reissue decision is still in flight. Status, the hold marker and the
+   * machine-readable refusal state are one transaction; `finished_at` is
+   * written only when the reissue decision itself ends. */
+  failReleaseAuditDispatchRefused(
+    id: number,
+    detail: string,
+    refusalCode: string,
+  ): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.level !== "release-audit") return false;
+      if (row.status !== "dispatching" && row.status !== "running") return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "reissue-pending" &&
+          !String(e?.step ?? "").startsWith("dispatch-refused:") &&
+          !String(e?.step ?? "").startsWith("dispatch-route:"),
+      );
+      errors.push({ step: "reissue-pending", message: "failed" });
+      errors.push({
+        step: `dispatch-refused:${refusalCode}`,
+        message: detail.slice(0, 500),
+      });
+      errors.push({ step: `dispatch-route:${row.route}`, message: row.route });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = 'failed', setup_errors = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "failed", at);
+      return true;
+    })();
+  }
+
+  /** ADR-0049: ten consecutive metadata API outages fail the auditing
+   * release, while the dispatch-unknown delegation itself remains active
+   * and keeps the task's unique index until the exact search finishes. */
+  failReleaseMetadataScanExhausted(
+    id: number,
+    releaseError: string,
+    notice?: { kind: string; text: string },
+  ): { changed: boolean; releaseId: number | null } {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.level !== "release-audit") {
+        return { changed: false, releaseId: null };
+      }
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "metadata-api-outage-count" &&
+          e?.step !== "metadata-api-unavailable" &&
+          e?.step !== "retry-exhausted:metadata-api-unavailable" &&
+          e?.step !== "coordinator-cancel-pending",
+      );
+      errors.push({
+        step: "retry-exhausted:metadata-api-unavailable",
+        message: "metadata api unavailable for 10 consecutive reconcile passes",
+      });
+      errors.push({
+        step: "coordinator-cancel-pending",
+        message: "release-terminal metadata scan exhausted",
+      });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET setup_errors = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, id);
 
       const rootId = this.reissueChainRootId(row);
       const release = this.db

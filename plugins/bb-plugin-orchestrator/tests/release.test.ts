@@ -765,6 +765,7 @@ function makeDeps(repo: string, overrides: Partial<{
     } } as CmdRunner,
     stepsDeps: {
       store, bbCli,
+      serverCapabilities: async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" }),
       threads: {
         spawn: async (a: unknown) => {
           spawnCalls.push(a);
@@ -800,6 +801,7 @@ function makeDeps(repo: string, overrides: Partial<{
       },
       primaryHostId: async () => "host_test",
     },
+    serverCapabilities: async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" }),
     loadPolicy: async () => parsePolicy(overrides.policyText ?? POLICY),
     loadReleaseConfig: () =>
       parseReleaseConfig(overrides.releaseText ?? RELEASE_CFG),
@@ -8671,16 +8673,58 @@ test("PLUG-448 race matrix: queued pre-spawn audit row is cancelled without thre
   const { deps, store, db } = makeDeps(repo);
   const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
-  // Simulate the busy-route state before the spawn call: no thread id and
-  // a live queued_at claim. This is proven pre-spawn, not dispatch-unknown.
-  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching', queued_at = ? WHERE id = ?`)
-    .run(Date.now(), audit.id);
+  // Simulate the busy-route state before the spawn call: no thread id,
+  // a live queued_at claim AND the durable queue-waiting proof marker.
+  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching' WHERE id = ?`)
+    .run(audit.id);
+  store.setQueuedAt(audit.id, Date.now());
+  assert.match(store.get(audit.id)!.setup_errors, /queue-waiting/);
   store.updateRelease(res.releaseId, { status: "failed", error: "test terminal" });
   await pumpReleases(deps);
   const fresh = store.get(audit.id)!;
   assert.equal(fresh.status, "cancelled");
+  assert.equal(fresh.queued_at, null);
   assert.ok(!fresh.setup_errors.includes("thread-not-created"));
+  assert.ok(!fresh.setup_errors.includes("queue-waiting"));
   assert.match(fresh.setup_errors, /coordinator-cancel/);
+});
+
+test("PLUG-448 race matrix: after spawn-side queue CAS cancellation stays pending", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching' WHERE id = ?`)
+    .run(audit.id);
+  store.setQueuedAt(audit.id, Date.now());
+  assert.equal(store.clearQueueWaitingForSpawn(audit.id), true);
+  store.updateRelease(res.releaseId, { status: "failed", error: "test terminal" });
+  await pumpReleases(deps);
+  const fresh = store.get(audit.id)!;
+  assert.equal(fresh.status, "dispatching", "cancel loses once spawn-side CAS removed the marker");
+  assert.match(fresh.setup_errors, /coordinator-cancel-pending/);
+  assert.ok(!fresh.setup_errors.includes("queue-waiting"));
+  assert.equal(fresh.finished_at, null);
+});
+
+test("PLUG-448 race matrix: queued_at without durable queue-waiting is not pre-spawn proof", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // A bare timestamp is ordering state only. Without the durable marker the
+  // row may be a lost spawn and must keep the unique-index slot while the
+  // exact dispatch-unknown reconcile runs.
+  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching', queued_at = ? WHERE id = ?`)
+    .run(Date.now(), audit.id);
+  assert.ok(!store.get(audit.id)!.setup_errors.includes("queue-waiting"));
+  store.updateRelease(res.releaseId, { status: "failed", error: "test terminal" });
+  await pumpReleases(deps);
+  const fresh = store.get(audit.id)!;
+  assert.equal(fresh.status, "dispatching");
+  assert.equal(fresh.thread_id, null);
+  assert.match(fresh.setup_errors, /coordinator-cancel-pending/);
+  assert.ok(!fresh.setup_errors.includes("thread-not-created"));
 });
 
 test("PLUG-448 verdict matrix: APPROVE without findings is valid, REJECT requires findings", () => {
@@ -8756,4 +8800,62 @@ test("PLUG-448 verdict matrix: mixed source outage waits, then bounded unreadabl
   assert.match(fresh.setup_errors, /review-verdict-unreadable/);
   const failed = store.releasesByStatuses(["failed"])[0]!;
   assert.match(failed.error ?? "", /review-verdict-unreadable|вердикт аудита не читается/);
+});
+
+test("PLUG-448 race matrix: release step 1 fail-closed without atomic-spawn capability", async () => {
+  const { repo } = makeRepo();
+  const { deps, spawnCalls } = makeDeps(repo);
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, {
+      ...deps,
+      serverCapabilities: async () => ({
+        atomicThreadSpawnMetadata: false,
+        immutablePluginMetadata: true,
+        version: "0.49.0",
+      }),
+    }),
+    (e: unknown) => (e as OrchestratorError).code === "server-atomic-spawn-unsupported",
+  );
+  assert.equal(spawnCalls.length, 0);
+});
+
+test("PLUG-448 race matrix: release step 1 accepts explicit atomic-spawn capability", async () => {
+  const { repo } = makeRepo();
+  const { deps, spawnCalls } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, {
+    ...deps,
+    serverCapabilities: async () => ({
+      atomicThreadSpawnMetadata: true,
+      immutablePluginMetadata: true,
+      version: "0.49.0",
+    }),
+  });
+  assert.equal(res.status, "auditing");
+  assert.equal(spawnCalls.length, 1);
+});
+
+test("PLUG-448 race matrix: pump does not fail release for transient metadata outage marker", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  db.prepare(`UPDATE delegations SET thread_id = NULL, status = 'dispatching' WHERE id = ?`).run(audit.id);
+  store.addSetupError(audit.id, "metadata-api-unavailable", "temporary outage");
+  store.addSetupError(audit.id, "dispatch-unknown", "spawn answer lost");
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 0);
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1);
+  assert.equal(store.get(audit.id)!.status, "dispatching");
+});
+
+test("PLUG-448 race matrix: store.reissue rejects terminal release-audit row without reissue-pending", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "failed");
+  assert.equal(
+    store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" }),
+    undefined,
+  );
 });

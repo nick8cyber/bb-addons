@@ -15,6 +15,10 @@
  */
 import { accessSync, constants as fsConstants } from "node:fs";
 import { OrchestratorError } from "./errors.js";
+import {
+  atomicThreadSpawnMetadataSupported,
+  type ServerCapabilitiesProbe,
+} from "./server-capabilities.js";
 import { DEVIN_PRESET_CONTRACT } from "./devin-preset.js";
 import {
   BUILTIN_UNAVAILABLE_PATTERNS,
@@ -442,6 +446,8 @@ export interface WatchdogDeps {
     pending(threadId: string): Promise<unknown[]>;
     cancel(threadId: string): Promise<void>;
   };
+  /** ADR-0049: server proof for exact-negative thread-not-created. */
+  serverCapabilities?: ServerCapabilitiesProbe;
   /**
    * §4.1 round result at `done`: resolve the executor's environment and
    * run git inside it. Optional — tests without a git seam skip the
@@ -760,7 +766,13 @@ export function createWatchdog(deps: WatchdogDeps) {
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
   ) => {
-    if (row.level === RELEASE_AUDIT_LEVEL && isActive(row.status)) {
+    if (
+      row.level === RELEASE_AUDIT_LEVEL &&
+      hasSetupError(row, "reissue-pending")
+    ) {
+      // Active rows end the stop-wait hold; terminal pre-spawn rows already
+      // have their outcome and this same transactional write removes the
+      // marker while giving them the required finished_at terminal stamp.
       store.finishReissuePending(row.id, outcomeTerminalStatus(outcome));
     } else {
       store.clearSetupError(row.id, "reissue-pending");
@@ -1374,6 +1386,19 @@ export function createWatchdog(deps: WatchdogDeps) {
           ) {
             return;
           }
+          if (
+            code === "dispatch-failed" &&
+            fresh.level === RELEASE_AUDIT_LEVEL &&
+            hasSetupError(store.get(fresh.id) ?? fresh, "reissue-pending")
+          ) {
+            // A pre-spawn refusal that is not the removed-model case ends
+            // the chain: the atomic hold written by refuseDispatch is not a
+            // reason to keep the release auditing until timeout.
+            finishReleaseAuditWithoutSuccessor(
+              store.get(fresh.id) ?? fresh,
+              "failed",
+            );
+          }
           // §2.3 r34.17 (PLUG-438): a `devin-preset-contract` refusal is a
           // dispatch refusal by contract, not a failure — reported as
           // `wd.reissueRefused`, never held as an unavailable route.
@@ -1591,6 +1616,14 @@ export function createWatchdog(deps: WatchdogDeps) {
     const { policy: p4 } = await deps.loadPolicy();
     const holdMs =
       (p4?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
+    const curBefore = store.get(row.id) ?? row;
+    if (
+      curBefore.level === RELEASE_AUDIT_LEVEL &&
+      isActive(curBefore.status) &&
+      !hasSetupError(curBefore, "reissue-pending")
+    ) {
+      markReleaseAuditReissuePending(curBefore, "unavailable");
+    }
     store.setStatus(row.id, "stalled");
     store.hold(row.route, now() + holdMs, reason);
     store.addSetupError(row.id, "outcome-detail", reason);
@@ -4413,44 +4446,55 @@ export function createWatchdog(deps: WatchdogDeps) {
     // dispatch: a freed slot runs it, an expired `routeBusyWaitSeconds`
     // moves to the next chain route. This precedes the post-dispatch
     // grace — the queue is a live wait, not a lost dispatch.
-    if (row.queued_at != null && !row.thread_id) {
-      // Terminal-release/manual cancellation wins over the busy-route
-      // queue retry while the row is still provably pre-spawn. Never
-      // dispatch a new thread for a row whose cancellation is pending.
+    if (!row.thread_id && hasSetupError(row, "queue-waiting")) {
+      // ADR-0049: the durable marker — not `queued_at` alone — is the
+      // pre-spawn proof. Cancellation may finish immediately only while it
+      // wins the marker CAS; if the queue handler already removed it, this
+      // row falls through to the dispatch-unknown search below.
       if (hasSetupError(row, "coordinator-cancel-pending")) {
-        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+        const actor =
+          store.findSetupError(row, "coordinator-cancel")?.message ??
+          "release-terminal";
+        if (
+          store.cancelQueuedPreSpawn(row.id, actor, {
+            selfCancel: row.result_notice === "self-cancel",
+          })
+        ) {
+          s.cancelled++;
+          return;
+        }
+      } else {
+        try {
+          const coord = await getThread(row.coordinator_thread_id).catch(() => null);
+          let instructions: string | undefined;
+          if (row.level === RELEASE_AUDIT_LEVEL) {
+            const restored = releaseAuditInstructions(row);
+            if (restored == null) {
+              failAuditInputLost(row, "audit packet missing or unreadable");
+              return;
+            }
+            instructions = restored;
+          }
+          const res = await deps.dispatch(store.get(row.id) ?? row, {
+            onDispatchFailure: "fail",
+            coordinatorProjectId: coord?.projectId ?? null,
+            from: row.continue_from ?? undefined,
+            instructions,
+          });
+          if (res.status === "running") {
+            s.relinked++;
+            if (row.reissue_of != null) {
+              await reportReissueDone(store.get(row.id) ?? row);
+            }
+          }
+        } catch (e) {
+          const err = e as { code?: string };
+          if (err.code !== "dispatch-failed") {
+            s.errors.push(`delegation #${row.id}: queue retry failed`);
+          }
+        }
         return;
       }
-      try {
-        const coord = await getThread(row.coordinator_thread_id).catch(() => null);
-        let instructions: string | undefined;
-        if (row.level === RELEASE_AUDIT_LEVEL) {
-          const restored = releaseAuditInstructions(row);
-          if (restored == null) {
-            failAuditInputLost(row, "audit packet missing or unreadable");
-            return;
-          }
-          instructions = restored;
-        }
-        const res = await deps.dispatch(store.get(row.id) ?? row, {
-          onDispatchFailure: "fail",
-          coordinatorProjectId: coord?.projectId ?? null,
-          from: row.continue_from ?? undefined,
-          instructions,
-        });
-        if (res.status === "running") {
-          s.relinked++;
-          if (row.reissue_of != null) {
-            await reportReissueDone(store.get(row.id) ?? row);
-          }
-        }
-      } catch (e) {
-        const err = e as { code?: string };
-        if (err.code !== "dispatch-failed") {
-          s.errors.push(`delegation #${row.id}: queue retry failed`);
-        }
-      }
-      return;
     }
     const dispatchUnknownAudit =
       row.level === RELEASE_AUDIT_LEVEL &&
@@ -4495,7 +4539,35 @@ export function createWatchdog(deps: WatchdogDeps) {
           row.level === RELEASE_AUDIT_LEVEL &&
           (e as { code?: string }).code === "metadata-api-unavailable"
         ) {
-          store.addSetupError(row.id, "metadata-api-unavailable", message(e));
+          // ADR-0049: one transient outage is not a dispatch failure. Count
+          // consecutive unreadable reconcile passes durably; only the tenth
+          // consecutive pass escalates the auditing release while the
+          // dispatching row (and the unique index) stays behind for the scan.
+          const fresh = store.get(row.id) ?? row;
+          const previous = Number(
+            store.findSetupError(fresh, "metadata-api-outage-count")?.message ??
+              "0",
+          );
+          const count = (Number.isFinite(previous) ? previous : 0) + 1;
+          store.setSetupError(row.id, "metadata-api-unavailable", message(e));
+          store.setSetupError(row.id, "metadata-api-outage-count", String(count));
+          if (count >= 10) {
+            const outcome = store.failReleaseMetadataScanExhausted(
+              row.id,
+              t("rel.auditDispatchFailed"),
+              {
+                kind: "failed",
+                text: t("rel.auditFailClosedNotice", {
+                  taskKey: row.task_key,
+                  reason: "metadata api unavailable for 10 consecutive passes",
+                }),
+              },
+            );
+            if (outcome.changed && outcome.releaseId != null) {
+              const release = store.getRelease(outcome.releaseId);
+              if (release) await deliverReleaseNotice(deps, release);
+            }
+          }
           return;
         }
         if (row.reissue_of != null) {
@@ -4507,8 +4579,23 @@ export function createWatchdog(deps: WatchdogDeps) {
         // A successful exact scan supersedes an earlier transient metadata
         // outage; the marker is proof only while the API stays unreadable.
         store.clearSetupError(row.id, "metadata-api-unavailable");
+        store.clearSetupError(row.id, "metadata-api-outage-count");
+        store.clearSetupError(row.id, "retry-exhausted:metadata-api-unavailable");
       }
       if (!threadId && row.level === RELEASE_AUDIT_LEVEL) {
+        // ADR-0049: a negative exact scan is only a proof when the server
+        // confirms atomic thread-row + pluginMetadata creation. Without
+        // that confirmation the dispatch remains uncertain fail-closed:
+        // keep the row (and the partial unique index) for manual force.
+        if (!(await atomicThreadSpawnMetadataSupported(deps.serverCapabilities))) {
+          store.setSetupError(
+            row.id,
+            "server-atomic-spawn-unsupported",
+            "exact-negative thread-not-created requires atomic spawn metadata (BB >= 0.50.0)",
+          );
+          return;
+        }
+        store.clearSetupError(row.id, "server-atomic-spawn-unsupported");
         // The exact search and its control re-read both came back empty.
         // That is the only admissible `thread-not-created` proof; write
         // the delegation terminal state and the release failure in one
@@ -4576,6 +4663,16 @@ export function createWatchdog(deps: WatchdogDeps) {
                 ))
               ) {
                 return;
+              }
+              if (
+                err.code === "dispatch-failed" &&
+                row.level === RELEASE_AUDIT_LEVEL &&
+                hasSetupError(store.get(row.id) ?? row, "reissue-pending")
+              ) {
+                finishReleaseAuditWithoutSuccessor(
+                  store.get(row.id) ?? row,
+                  "failed",
+                );
               }
               s.errors.push(
                 `delegation #${row.id}: reissue dispatch failed`,
@@ -5128,6 +5225,47 @@ export function createWatchdog(deps: WatchdogDeps) {
         summary.errors.push(`delegation #${row.id}: ${message(e)}`);
       }
     }
+    // ADR-0049 §7: a release-audit row can legitimately be TERMINAL with
+    // `reissue-pending` (a proven pre-spawn refusal is atomic terminal +
+    // marker). Rebuild the in-flight decision from the durable refusal
+    // record after a restart; a legacy bare marker has no machine-readable
+    // cause, so end the hold fail-closed instead of inventing a reissue.
+    for (const row of store.listByStatuses(["stalled", "quota", "failed"])) {
+      if (row.level !== RELEASE_AUDIT_LEVEL) continue;
+      if (!hasSetupError(row, "reissue-pending")) continue;
+      if (hasSetupError(row, "watchdog-stop")) continue;
+      summary.scanned++;
+      try {
+        const cur = store.get(row.id) ?? row;
+        const refusal = cur.setup_errors
+          ? (JSON.parse(cur.setup_errors) as SetupError[]).find(
+              (e) => typeof e?.step === "string" && e.step.startsWith("dispatch-refused:"),
+            )
+          : undefined;
+        if (!refusal) {
+          finishReleaseAuditWithoutSuccessor(
+            cur,
+            cur.status as "stalled" | "quota" | "failed",
+          );
+          continue;
+        }
+        if (cur.status === "failed") {
+          const detail = refusal.message ?? "";
+          if (!(await dispatchRefusalIsUnavailable(cur, detail))) {
+            finishReleaseAuditWithoutSuccessor(cur, "failed");
+          }
+        } else {
+          await outcomeAndMaybeReissue(
+            cur,
+            cur.status as "stalled" | "quota",
+            store.findSetupError(cur, "outcome-detail")?.message ?? refusal.message ?? "",
+          );
+        }
+      } catch (e) {
+        summary.errors.push(`delegation #${row.id}: ${message(e)}`);
+      }
+    }
+
     // §5.4 rev 13/23: stalled/quota/failed rows whose stop never confirmed
     // get the stop retried; once confirmed, the reissue decision runs as
     // usual. §7: bounded by retry_count — exhausted rows stop retrying.

@@ -3,6 +3,7 @@ import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, chmodSync, realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
 import { writePushToken } from "../src/release.js";
@@ -1018,7 +1019,7 @@ test("§24.4 (6.6): нет projects.json, exclusions содержит <tmp>/excl
 });
 
 test("§24.4 (6.7): репозиторий под /tmp/ с ролью orchestrator и файлом вне docs/ — проходит", async () => {
-  const { base, env, store } = await setupHooksEnv("test-6-7-", { exclusions: "/tmp/\n" });
+  const { base, env, store } = await setupHooksEnv("test-6-7-", { exclusions: `${realpathSync(tmpdir())}/\n` });
   store.setThreadRole("thr_coord_7", "orchestrator", "owner");
   const repo = join(base, "repo");
   initTestRepo(repo, "main");
@@ -1087,7 +1088,7 @@ test("§24.4 (6.8): worktree управляемого репозитория п�
 });
 
 test("§24.4 (6.9): post-checkout и reference-transaction в исключённом репозитории вызывают только локальный хук", async () => {
-  const { base, hooksDir, env, store } = await setupHooksEnv("test-6-9-", { exclusions: "/tmp/\n" });
+  const { base, hooksDir, env, store } = await setupHooksEnv("test-6-9-", { exclusions: `${realpathSync(tmpdir())}/\n` });
   store.setThreadRole("thr_coord_9", "orchestrator", "owner");
   const repo = join(base, "repo");
   initTestRepo(repo, "main");

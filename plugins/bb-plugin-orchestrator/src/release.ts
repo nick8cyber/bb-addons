@@ -23,6 +23,10 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } fro
 import { hostname as osHostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import { OrchestratorError } from "./errors.js";
+import {
+  requireServerMetadataContracts,
+  type ServerCapabilitiesProbe,
+} from "./server-capabilities.js";
 import { runHooksDoctor, HOOK_NAMES, type DoctorOptions, type DoctorResult } from "./hooks.js";
 import {
   isLiveCheckoutMigrating,
@@ -211,6 +215,8 @@ export interface ReleaseDeps {
   threads: ReleaseThreads;
   /** The §4.3–4.6 dispatch steps deps (audit dispatch shares them). */
   stepsDeps: DispatchStepsDeps;
+  /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
+  serverCapabilities?: ServerCapabilitiesProbe;
   loadPolicy(): Promise<PolicyLoad>;
   loadReleaseConfig(): ReleaseConfigLoad;
   probes: ExecutorProbes;
@@ -2170,6 +2176,7 @@ export async function runRelease(
       "levels.release-audit.autoFallback: true required",
     );
   }
+  await requireServerMetadataContracts(deps.serverCapabilities);
 
   // §16.6 (PLUG-189): a stale installed hook would refuse the §5 push
   // («no marker» for the new token file names) — refuse early with a
@@ -4071,14 +4078,15 @@ async function cancelOrphanAuditChain(
       // The dispatch-unknown reconcile must first prove a negative by
       // the exact metadata search and stamp `thread-not-created`; only
       // then is a no-thread row safe to finalize here.
-      if (
-        d.setup_errors.includes('"step":"thread-not-created"') ||
-        d.queued_at != null
-      ) {
-        // `queued_at` is the durable pre-spawn proof: the busy-route gate
-        // has not yet reached `threads.spawn`, so no server-side orphan
-        // can exist. Do not confuse this with `thread-not-created`.
+      if (d.setup_errors.includes('"step":"thread-not-created"')) {
         deps.store.completeCoordinatorCancel(d.id);
+      } else if (d.setup_errors.includes('"step":"queue-waiting"')) {
+        // `queue-waiting` is the durable pre-spawn proof: winning this CAS
+        // means the busy-route queue handler cannot have entered spawn.
+        // `queued_at` alone is only ordering state and proves nothing after
+        // a restart. If the spawn-side CAS already won, cancellation loses
+        // here and the row remains in the dispatch-unknown reconcile below.
+        deps.store.cancelQueuedPreSpawn(d.id, "release-terminal");
       } else {
         deps.log?.warn?.(
           `orchestrator release: delegation #${d.id} cancellation waits for dispatch-unknown reconcile`,
@@ -4286,8 +4294,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         const dispatchFailed =
           setupSteps.has("spawn-schema-rejected") ||
           setupSteps.has("spawn_target_invalid") ||
-          setupSteps.has("dispatch-unknown") ||
-          setupSteps.has("metadata-api-unavailable") ||
+          setupSteps.has("retry-exhausted:metadata-api-unavailable") ||
           setupSteps.has("thread-not-created");
         const failClosed = setupSteps.has("audit-input-lost")
           ? { reason: t("rel.auditInputLost"), text: "audit input lost" }

@@ -19,6 +19,10 @@
  * and the reconcile stage (later) retries them.
  */
 import { OrchestratorError } from "./errors.js";
+import {
+  requireServerMetadataContracts,
+  type ServerCapabilitiesProbe,
+} from "./server-capabilities.js";
 import { DEVIN_PRESET_CONTRACT, devinPresetViolation } from "./devin-preset.js";
 import {
   mergeDispatchInstructions,
@@ -245,6 +249,8 @@ export interface DelegateDeps {
   /** §4 r30 (в): `system.config().primaryHostId` for `new-worktree`
    * presets without an explicit `machineId`. */
   primaryHostId(): Promise<string>;
+  /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
+  serverCapabilities?: ServerCapabilitiesProbe;
   dispatchTimeoutMs?: number;
   /** §17.3: git access for the continue-point ancestry check — without
    * it `continuePoint` falls back to the timestamp heuristic. */
@@ -291,6 +297,8 @@ export interface DispatchStepsDeps {
   /** §4 r30 (в): `system.config().primaryHostId` for `new-worktree`
    * presets without an explicit `machineId`. */
   primaryHostId(): Promise<string>;
+  /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
+  serverCapabilities?: ServerCapabilitiesProbe;
   dispatchTimeoutMs?: number;
   /** §22.2: git access for the published-base check (fetch +
    * origin/<base>); absent — the preset's base passes unchanged. */
@@ -331,6 +339,28 @@ export interface DispatchStepsResult {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** ADR-0049 queue/spawn CAS boundary. A live `queue-waiting` marker is
+ * removed atomically immediately before the network spawn; if that CAS is
+ * lost, cancellation/state ownership won and spawning is forbidden. Legacy
+ * rows can carry `queued_at` without the durable marker — clearing the
+ * legacy timestamp before spawn deliberately makes any later crash a
+ * dispatch-unknown reconcile case rather than false pre-spawn proof. */
+const leaveBusyQueueForSpawn = (
+  row: DelegationRow,
+  store: DelegationStore,
+): "clear" | "cancelled" | "lost" => {
+  const current = store.get(row.id) ?? row;
+  if (current.status === "cancelled") return "cancelled";
+  if (current.status !== "dispatching" || current.thread_id != null) return "lost";
+  const waiting = current.setup_errors.includes('"step":"queue-waiting"');
+  if (!waiting) {
+    if (current.queued_at != null) store.setQueuedAt(row.id, null);
+    return "clear";
+  }
+  if (store.clearQueueWaitingForSpawn(row.id)) return "clear";
+  return store.get(row.id)?.status === "cancelled" ? "cancelled" : "lost";
+};
 
 export { canonicalPresetName };
 
@@ -377,6 +407,8 @@ export async function runDelegate(
 ): Promise<DelegateResult> {
   const t = deps.t ?? T_RU;
   const { store, bbCli } = deps;
+
+  await requireServerMetadataContracts(deps.serverCapabilities);
 
   // Caller gate (§4): only a coordinator may delegate, even from a CLI shell
   // running inside an executor thread. §19.3: a thread with the explicit
@@ -1090,6 +1122,22 @@ export async function dispatchToRoute(
   deps: DispatchStepsDeps,
 ): Promise<DispatchStepsResult> {
   const t = deps.t ?? T_RU;
+  // ADR-0049: reissued rows bypass the step-1 delegate/release gates, so
+  // the spawn path itself is fail-closed too. Legacy unit doubles omit the
+  // probe; production always wires it.
+  try {
+    await requireServerMetadataContracts(deps.serverCapabilities);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (
+      row.level === "release-audit" &&
+      (code === "server-atomic-spawn-unsupported" ||
+        code === "server-immutable-metadata-unsupported")
+    ) {
+      deps.store.setSetupError(row.id, code, (e as Error).message);
+    }
+    throw e;
+  }
   const { store } = deps;
   const now = deps.now ?? Date.now;
   const policy = deps.policy?.() ?? null;
@@ -1715,7 +1763,20 @@ async function refuseDispatch(
     }
   }
   if (opts.onDispatchFailure === "fail") {
-    deps.store.setStatus(row.id, "failed");
+    // ADR-0049: a proven pre-spawn refusal of a REISSUE is terminal, but
+    // the reissue decision survives a process crash. The terminal status,
+    // `reissue-pending` and the machine-readable refusal state are one
+    // store transaction — never a bare `failed` row that the pump can
+    // mistake for an exhausted chain.
+    if (
+      row.level === "release-audit" &&
+      row.reissue_of != null &&
+      deps.store.failReleaseAuditDispatchRefused(row.id, detail, code)
+    ) {
+      // written atomically above
+    } else {
+      deps.store.setStatus(row.id, "failed");
+    }
   } else {
     deps.store.remove(row.id);
   }
@@ -1925,7 +1986,16 @@ async function dispatchViaSpawn(
   // this point must land in the §7 reconcile (postDispatchGrace + the
   // `delegationId` label search), not in the queue-retry branch, which
   // would spawn duplicates without either safeguard.
-  if (row.queued_at != null) store.setQueuedAt(row.id, null);
+  const queueExit = leaveBusyQueueForSpawn(row, store);
+  if (queueExit === "cancelled") {
+    return { threadId: null, status: "cancelled", setupErrors: [] };
+  }
+  if (queueExit === "lost") {
+    throw new OrchestratorError(
+      "internal-error",
+      "busy-route queue CAS lost while the delegation remained active",
+    );
+  }
 
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
   // `pluginMetadata.delegationId` is the §7 label; no
@@ -2074,7 +2144,16 @@ async function dispatchViaTasksCli(
   // §20.1 п.5: same release as the spawn path — a dispatch
   // timeout/unknown below goes to the §7 reconcile, not back to the
   // queue-retry branch.
-  if (row.queued_at != null) store.setQueuedAt(row.id, null);
+  const queueExit = leaveBusyQueueForSpawn(row, store);
+  if (queueExit === "cancelled") {
+    return { threadId: null, status: "cancelled", setupErrors: [] };
+  }
+  if (queueExit === "lost") {
+    throw new OrchestratorError(
+      "internal-error",
+      "busy-route queue CAS lost while the delegation remained active",
+    );
+  }
 
   const dispatchRes = await bbCli.run(
     [

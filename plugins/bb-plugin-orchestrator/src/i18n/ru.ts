@@ -628,6 +628,7 @@ export const RU: Record<string, string> = {
   "cli.note": "note: {note}",
   "cli.setupErrors": "setup errors: {list}",
   "cli.cancelled": "делегирование #{id} отменено",
+  "cli.cancelledQueued": "делегирование #{id} отменено (снято с очереди)",
   "cli.noDelegation": "нет делегирования {ref}",
   "cli.noDelegationHint": "смотрите `bb orchestrator status`",
   "cli.policyEmpty": "(policy пуста)",
