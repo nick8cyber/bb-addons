@@ -1820,6 +1820,23 @@ export async function createPlugin(
       resolveProject(config, projectId),
     );
   };
+  /** §6 r8 / PLUG-456: project settings for repository-bound workgraph
+   * artifacts resolve by the repository (main checkout path, then origin),
+   * not by the delegation project alone. */
+  const resolveProjectForRepo = async (
+    repoRoot: string,
+    delegationProjectId?: string | null,
+  ) => {
+    const config = releaseConfig.config;
+    if (!config) return null;
+    const settingsPid = await settingsProjectId(
+      { cmd: cmdRunner, bbCli, localHostId, t },
+      repoRoot,
+      delegationProjectId ?? "",
+      config,
+    );
+    return resolveProject(config, settingsPid);
+  };
   // PLUG-245 Б2 / §24.1: владелец замков копии postPublish и миграции
   // live-checkout — этот экземпляр плагина.
   const orchInstanceId = `orch-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
@@ -2693,6 +2710,7 @@ export async function createPlugin(
       trackerSyncMinIntervalMs: 60_000,
       trackerSyncLastChecked: shadowSyncLastChecked,
       resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+      resolveProjectForRepo,
       t,
       approvalMode: getApprovalMode() ?? undefined,
       requestOwnerGateInteraction,
@@ -5860,6 +5878,8 @@ abandoned: ${res.reported
               hasChecksCommands: hasChecks,
               approvalMode: getApprovalMode(),
               policy: policyLoad.policy ?? undefined,
+              resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+              resolveProjectForRepo,
             },
           );
           return json
@@ -6137,6 +6157,7 @@ abandoned: ${res.reported
             bbCli,
             t,
             resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+            resolveProjectForRepo,
             approvalMode: getApprovalMode() ?? undefined,
             requestOwnerGateInteraction,
             log: bb.log,

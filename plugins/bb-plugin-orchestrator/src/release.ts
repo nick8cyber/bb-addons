@@ -68,6 +68,7 @@ import {
   type ResolvedPostPublishCommand,
   type ResolvedTiming,
 } from "./release-config.js";
+export { DEFAULT_ACCEPTANCE_DIR, normalizeAcceptanceDir } from "./release-config.js";
 import {
   DEFAULT_KILL_GRACE_MS,
   defaultSpawner,
