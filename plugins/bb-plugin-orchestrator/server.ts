@@ -28,6 +28,7 @@ import {
   type CoordinatorWorktreeBind,
   type CoordinatorWorktreeRow,
   type DelegationRow,
+  type DelegationStatus,
   type TaskQueueRow,
 } from "./src/store.js";
 import {
@@ -4127,187 +4128,232 @@ export async function createPlugin(
     };
   };
 
-  const cancelDelegation = async (ref: string, callerThreadId?: string) =>
-    enqueue(async () => {
-      const row = findDelegation(ref);
-      if (!row) {
-        throw new OrchestratorError(
-          "not-found",
-          t("cli.noDelegation", { ref }),
-          t("cli.noDelegationHint"),
-        );
-      }
-      // §6: from a thread, only the coordinator that owns this delegation.
-      if (callerThreadId && callerThreadId !== row.coordinator_thread_id) {
-        throw new OrchestratorError(
-          "not-a-coordinator",
-          `thread ${callerThreadId} is not the coordinator of delegation ${row.id}`,
-          "only the delegating coordinator may cancel it",
-        );
-      }
-      if (
-        row.status !== "dispatching" &&
-        row.status !== "running" &&
-        row.status !== "failed" &&
-        row.status !== "stalled" &&
-        row.status !== "quota"
-      ) {
-        throw new OrchestratorError(
-          "not-active",
-          `delegation ${row.id} is already ${row.status}`,
-        );
-      }
-      const actor = callerThreadId ?? "cli";
-      // ADR-0049: a busy-route row that still carries `queue-waiting` is
-      // proven pre-spawn. Winning this CAS is the whole cancellation —
-      // no thread lookup, no dispatch-unknown search, and the self-cancel
-      // delivery marker is written in the same transaction.
-      if (
-        store.cancelQueuedPreSpawn(row.id, actor, {
-          selfCancel: true,
-        })
-      ) {
+  type CancelDelegationResult = {
+    ok: true;
+    delegationId: number;
+    status: DelegationStatus;
+    queueCancelled?: true;
+    warning?: string;
+  };
+
+  const cancelDelegationInner = async (
+    ref: string,
+    callerThreadId?: string,
+  ): Promise<CancelDelegationResult> => {
+    const row = findDelegation(ref);
+    if (!row) {
+      throw new OrchestratorError(
+        "not-found",
+        t("cli.noDelegation", { ref }),
+        t("cli.noDelegationHint"),
+      );
+    }
+    // §6: from a thread, only the coordinator that owns this delegation.
+    if (callerThreadId && callerThreadId !== row.coordinator_thread_id) {
+      throw new OrchestratorError(
+        "not-a-coordinator",
+        `thread ${callerThreadId} is not the coordinator of delegation ${row.id}`,
+        "only the delegating coordinator may cancel it",
+      );
+    }
+    // §5.4: if delegation is already reissued, forward cancellation to the chain leaf
+    if (row.status === "reissued") {
+      const rootId = store.reissueChainRootId(row);
+      const leaf = store.reissueChainLeaf(rootId);
+      if (leaf && leaf.id !== row.id) {
+        const res = await cancelDelegationInner(String(leaf.id), callerThreadId);
+        const fwdMsg = `делегирование #${row.id} уже перевыпущено в #${leaf.id}; отмена переадресована преемнику #${leaf.id}`;
         return {
-          ok: true as const,
-          delegationId: row.id,
-          status: "cancelled" as const,
-          queueCancelled: true as const,
-          warning: undefined as string | undefined,
+          ...res,
+          warning: res.warning ? `${res.warning}; ${fwdMsg}` : fwdMsg,
         };
       }
-      // §6: a `dispatching` record without `thread_id` — the thread may
-      // still exist (an uncertain spawn result); find it first so the
-      // stop below can reach it — §4 r30 (е 4) the label lookup.
-      let stopTarget = row.thread_id;
-      let warning: string | undefined;
-      if (!stopTarget && row.status === "dispatching") {
-        try {
-          stopTarget = await findDelegatedThreadId(row, {
-            bbCli,
-            threads: watchdogThreads,
-          });
-        } catch (e) {
-          warning = `task thread lookup failed: ${describeError(e)}`;
-        }
-        if (stopTarget) store.setThreadInfo(row.id, stopTarget);
+      throw new OrchestratorError(
+        "not-active",
+        `delegation ${row.id} is already ${row.status}`,
+      );
+    }
+    if (
+      row.status !== "dispatching" &&
+      row.status !== "running" &&
+      row.status !== "failed" &&
+      row.status !== "stalled" &&
+      row.status !== "quota"
+    ) {
+      throw new OrchestratorError(
+        "not-active",
+        `delegation ${row.id} is already ${row.status}`,
+      );
+    }
+    const actor = callerThreadId ?? "cli";
+    // ADR-0049: a busy-route row that still carries `queue-waiting` is
+    // proven pre-spawn. Winning this CAS is the whole cancellation —
+    // no thread lookup, no dispatch-unknown search, and the self-cancel
+    // delivery marker is written in the same transaction.
+    if (
+      store.cancelQueuedPreSpawn(row.id, actor, {
+        selfCancel: true,
+      })
+    ) {
+      return {
+        ok: true as const,
+        delegationId: row.id,
+        status: "cancelled" as const,
+        queueCancelled: true as const,
+        warning: undefined as string | undefined,
+      };
+    }
+    // §6: a `dispatching` record without `thread_id` — the thread may
+    // still exist (an uncertain spawn result); find it first so the
+    // stop below can reach it — §4 r30 (е 4) the label lookup.
+    let stopTarget = row.thread_id;
+    let warning: string | undefined;
+    if (!stopTarget && row.status === "dispatching") {
+      try {
+        stopTarget = await findDelegatedThreadId(row, {
+          bbCli,
+          threads: watchdogThreads,
+        });
+      } catch (e) {
+        warning = `task thread lookup failed: ${describeError(e)}`;
       }
+      if (stopTarget) store.setThreadInfo(row.id, stopTarget);
+    }
 
-      // ADR-0049 / §16.1 canonical cancel protocol:
-      // Keep record in dispatching/running with coordinator-cancel-pending
-      // to hold the partial unique index from split-brain until confirmed.
+    // ADR-0049 / §5.4 / §16.1 canonical cancel protocol:
+    // If the row carries reissue-pending, execute atomic CAS in SQLite:
+    // returns status to running/dispatching to hold partial unique index,
+    // strips reissue-pending, sets coordinator-cancel + coordinator-cancel-pending,
+    // and sets result_notice = 'self-cancel'.
+    const cancelledReissuePending = store.cancelReissuePending(row.id, actor);
+    if (!cancelledReissuePending) {
       store.addSetupError(row.id, "coordinator-cancel-pending", actor);
       if (stopTarget && row.status === "dispatching") {
         store.setStatus(row.id, "running");
       }
+    }
 
-      let stopFailure: string | null = null;
-      const noteFailure = (why: string) => {
-        stopFailure ??= why;
-        warning = warning ? `${warning}; ${why}` : why;
-      };
+    let stopFailure: string | null = null;
+    const noteFailure = (why: string) => {
+      stopFailure ??= why;
+      warning = warning ? `${warning}; ${why}` : why;
+    };
 
-      if (stopTarget) {
-        // 1) Cancel provider-retry
-        const retryCli = providerRetryCli(bbCli);
-        const cancelled = await cancelProviderRetries(retryCli, stopTarget);
-        if (cancelled !== true) {
-          noteFailure(`auto-retry cancel failed: ${cancelled}`);
+    if (stopTarget) {
+      // 1) Cancel provider-retry
+      const retryCli = providerRetryCli(bbCli);
+      const cancelled = await cancelProviderRetries(retryCli, stopTarget);
+      if (cancelled !== true) {
+        noteFailure(`auto-retry cancel failed: ${cancelled}`);
+      }
+
+      // 2) Delete queued messages
+      const queue = watchdogThreads.queuedMessages;
+      const isMissing = (e: unknown) =>
+        /not.?found|does not exist|deleted|archiv|not stubbed/i.test(describeError(e));
+      let queuedRows: unknown[] = [];
+      try {
+        queuedRows = (await queue?.list({ threadId: stopTarget })) ?? [];
+      } catch (e) {
+        if (!isMissing(e)) {
+          noteFailure(`queuedMessages.list: ${describeError(e)}`);
         }
-
-        // 2) Delete queued messages
-        const queue = watchdogThreads.queuedMessages;
-        const isMissing = (e: unknown) =>
-          /not.?found|does not exist|deleted|archiv|not stubbed/i.test(describeError(e));
-        let queuedRows: unknown[] = [];
-        try {
-          queuedRows = (await queue?.list({ threadId: stopTarget })) ?? [];
-        } catch (e) {
-          if (!isMissing(e)) {
-            noteFailure(`queuedMessages.list: ${describeError(e)}`);
-          }
-        }
-        if (queuedRows.length > 0) {
-          if (!queue?.delete) {
-            noteFailure("queuedMessages.delete unavailable");
-          } else {
-            for (const entry of queuedRows) {
-              const qid = (entry as { id?: unknown })?.id;
-              if (typeof qid === "string" && qid) {
-                try {
-                  await queue.delete({ threadId: stopTarget, queuedMessageId: qid });
-                } catch (e) {
-                  if (!isMissing(e)) {
-                    noteFailure(`queuedMessages.delete ${qid}: ${describeError(e)}`);
-                  }
+      }
+      if (queuedRows.length > 0) {
+        if (!queue?.delete) {
+          noteFailure("queuedMessages.delete unavailable");
+        } else {
+          for (const entry of queuedRows) {
+            const qid = (entry as { id?: unknown })?.id;
+            if (typeof qid === "string" && qid) {
+              try {
+                await queue.delete({ threadId: stopTarget, queuedMessageId: qid });
+              } catch (e) {
+                if (!isMissing(e)) {
+                  noteFailure(`queuedMessages.delete ${qid}: ${describeError(e)}`);
                 }
-              } else {
-                noteFailure("queuedMessages.list: row without id");
               }
+            } else {
+              noteFailure("queuedMessages.list: row without id");
             }
           }
         }
+      }
 
-        // 3) Call threads.stop
-        try {
-          await bb.sdk.threads.stop({ threadId: stopTarget });
-        } catch (e) {
-          if (!isMissing(e)) {
-            noteFailure(`thread stop failed: ${describeError(e)}`);
-            store.addSetupError(row.id, "cancel-stop", describeError(e));
-          }
-        }
-
-        // 4) Verify inactivity (status idle or error, or absent) and empty queues (§16.1)
-        let inactive = false;
-        try {
-          const thread = await watchdogThreads.get({ threadId: stopTarget }).catch((e) => {
-            if (isMissing(e)) return null;
-            throw e;
-          });
-          inactive =
-            thread == null ||
-            (thread as { deletedAt?: unknown }).deletedAt != null ||
-            (thread as { archivedAt?: unknown }).archivedAt != null ||
-            thread.status === "idle" ||
-            thread.status === "error" ||
-            thread.status == null;
-          if (!inactive) {
-            noteFailure(`thread status is ${thread?.status ?? "?"}, not stopped`);
-          }
-        } catch (e) {
-          noteFailure(`threads.get: ${describeError(e)}`);
-        }
-
-        const retriesAfter = await cancelProviderRetries(retryCli, stopTarget);
-        if (retriesAfter !== true) {
-          noteFailure(`auto-retry re-check failed: ${retriesAfter}`);
-        }
-
-        try {
-          const remainingQueued = (await queue?.list({ threadId: stopTarget })) ?? [];
-          if (remainingQueued.length > 0) {
-            noteFailure(`queuedMessages: queue still non-empty (${remainingQueued.length})`);
-          }
-        } catch (e) {
-          if (!isMissing(e)) {
-            noteFailure(`queuedMessages re-read: ${describeError(e)}`);
-          }
-        }
-
-        // 5) Only after simultaneous confirmation of all conditions, call completeCoordinatorCancel
-        if (!stopFailure && inactive) {
-          store.completeCoordinatorCancel(row.id, actor);
+      // 3) Call threads.stop
+      try {
+        await bb.sdk.threads.stop({ threadId: stopTarget });
+      } catch (e) {
+        if (!isMissing(e)) {
+          noteFailure(`thread stop failed: ${describeError(e)}`);
+          store.addSetupError(row.id, "cancel-stop", describeError(e));
         }
       }
 
-      const fresh = store.get(row.id) ?? row;
-      return {
-        ok: true as const,
-        delegationId: row.id,
-        status: fresh.status,
-        ...(warning ? { warning } : {}),
-      };
-    });
+      // 4) Verify inactivity (status idle or error, or absent) and empty queues (§16.1)
+      let inactive = false;
+      try {
+        const thread = await watchdogThreads.get({ threadId: stopTarget }).catch((e) => {
+          if (isMissing(e)) return null;
+          throw e;
+        });
+        inactive =
+          thread == null ||
+          (thread as { deletedAt?: unknown }).deletedAt != null ||
+          (thread as { archivedAt?: unknown }).archivedAt != null ||
+          thread.status === "idle" ||
+          thread.status === "error" ||
+          thread.status == null;
+        if (!inactive) {
+          noteFailure(`thread status is ${thread?.status ?? "?"}, not stopped`);
+        }
+      } catch (e) {
+        noteFailure(`threads.get: ${describeError(e)}`);
+      }
+
+      const retriesAfter = await cancelProviderRetries(retryCli, stopTarget);
+      if (retriesAfter !== true) {
+        noteFailure(`auto-retry re-check failed: ${retriesAfter}`);
+      }
+
+      try {
+        const remainingQueued = (await queue?.list({ threadId: stopTarget })) ?? [];
+        if (remainingQueued.length > 0) {
+          noteFailure(`queuedMessages: queue still non-empty (${remainingQueued.length})`);
+        }
+      } catch (e) {
+        if (!isMissing(e)) {
+          noteFailure(`queuedMessages re-read: ${describeError(e)}`);
+        }
+      }
+
+      // 5) Only after simultaneous confirmation of all conditions, call completeCoordinatorCancel
+      if (!stopFailure && inactive) {
+        store.completeCoordinatorCancel(row.id, actor);
+      }
+    } else if (
+      row.status === "failed" ||
+      row.status === "stalled" ||
+      row.status === "quota"
+    ) {
+      // Pre-spawn failure without a thread on the server: stop is already complete
+      store.completeCoordinatorCancel(row.id, actor);
+    }
+
+    const fresh = store.get(row.id) ?? row;
+    return {
+      ok: true as const,
+      delegationId: row.id,
+      status: fresh.status,
+      ...(warning ? { warning } : {}),
+    };
+  };
+
+  const cancelDelegation = async (
+    ref: string,
+    callerThreadId?: string,
+  ): Promise<CancelDelegationResult> =>
+    enqueue(() => cancelDelegationInner(ref, callerThreadId));
 
   // ── CLI (§6) ─────────────────────────────────────────────────────────
 

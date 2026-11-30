@@ -9072,3 +9072,48 @@ test("PLUG-448 verdict matrix: pumpReleases does not accept journal verdict when
   assert.equal(s.published, 0, "must not publish based on unreferenced journal verdict");
   assert.equal(store.releasesByStatuses(["published"]).length, 0);
 });
+
+test("PLUG-448: cancelReissuePending CAS wins against store.reissue: holds unique index in running, blocks re-release, and fails release with rel.auditCancelled", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+
+  // 1. Audit is put into quota with reissue-pending marker
+  store.setStatus(audit.id, "quota");
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+
+  // 2. Coordinator cancels with reissue-pending: atomic CAS wins
+  const won = store.cancelReissuePending(audit.id, "thr_coord");
+  assert.equal(won, true, "cancelReissuePending must win the CAS");
+
+  const cur = store.get(audit.id)!;
+  assert.equal(cur.status, "running", "status must atomically return to running to hold unique index");
+  assert.ok(!cur.setup_errors.includes('"step":"reissue-pending"'), "reissue-pending must be removed");
+  assert.match(cur.setup_errors, /"step":"coordinator-cancel"/, "coordinator-cancel recorded");
+  assert.match(cur.setup_errors, /"step":"coordinator-cancel-pending"/, "coordinator-cancel-pending recorded");
+  assert.equal(cur.result_notice, "self-cancel", "result_notice must be self-cancel");
+
+  // 3. Concurrent store.reissue loses the race
+  const reissued = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" });
+  assert.equal(reissued, undefined, "store.reissue must lose the race against cancelReissuePending");
+  assert.equal(store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!.id, audit.id, "no successor inserted");
+
+  // 4. Repeated release is blocked while unique index is held
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    /уже идёт выкладка|task-already-delegated/,
+    "repeated release must be refused while unique index is held",
+  );
+
+  // 5. Cleanup confirms stop and completes coordinator cancel
+  store.completeCoordinatorCancel(audit.id, "thr_coord");
+  assert.equal(store.get(audit.id)!.status, "cancelled");
+  assert.equal(store.activeByTaskKey("PLUG-1"), undefined, "index slot freed");
+
+  // 6. Release pump detects cancelled audit and marks release failed with rel.auditCancelled
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1, "release must transition to failed on cancelled audit");
+  const failedRel = store.releasesByStatuses(["failed"])[0]!;
+  assert.match(failedRel.error ?? "", /rel.auditCancelled|отмен|cancel/i);
+});

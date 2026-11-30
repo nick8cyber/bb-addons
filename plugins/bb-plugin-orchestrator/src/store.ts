@@ -2169,20 +2169,19 @@ export class DelegationStore {
       if (!row || (!terminalReissueSource && !activeReleaseAuditSource)) {
         return undefined;
       }
-      // ADR-0049: отмена, выигравшая CAS против перевыпуска, блокирует
-      // вставку преемника. Для аудита выкладки перевыпуск допустим только
-      // пока ЖИВАя выкладка этой же цепочки находится в auditing.
+      // ADR-0049 / §5.4: отмена, выигравшая CAS против перевыпуска, блокирует
+      // вставку преемника. Если стоит coordinator-cancel — перевыпуск невозможен.
+      if (row.setup_errors.includes('"step":"coordinator-cancel"')) {
+        return undefined;
+      }
       let auditRelease: ReleaseRow | undefined;
       if (isReleaseAudit) {
-        if (row.setup_errors.includes('"step":"coordinator-cancel"')) {
-          return undefined;
-        }
         const rootId = this.reissueChainRootId(row);
         auditRelease = this.auditingReleaseByAuditRoot(rootId);
         if (!auditRelease) return undefined;
       }
       const now = Date.now();
-      const oldUpdate = isReleaseAudit
+      const oldUpdate = (isReleaseAudit || reissuePending)
         ? this.db
             .prepare(
               `UPDATE delegations SET status = 'reissued', updated_at = ?
@@ -2193,7 +2192,8 @@ export class DelegationStore {
             .run(now, id)
         : this.db
             .prepare(
-              `UPDATE delegations SET status = 'reissued', updated_at = ? WHERE id = ?`,
+              `UPDATE delegations SET status = 'reissued', updated_at = ?
+               WHERE id = ? AND setup_errors NOT LIKE '%"step":"coordinator-cancel"%'`,
             )
             .run(now, id);
       if (oldUpdate.changes === 0) return undefined;
@@ -2425,6 +2425,65 @@ export class DelegationStore {
       .run(JSON.stringify(kept), Date.now(), id);
   }
 
+
+  /**
+   * §5.4 (r34.27, PLUG-448, ADR-0049): Atomic CAS cancellation of a
+   * delegation carrying `reissue-pending`. In a single SQLite transaction:
+   * a) checks presence of `reissue-pending` in setup_errors (and absence of coordinator-cancel);
+   * b) atomically sets status to 'running' (if thread_id != null) or 'dispatching';
+   * c) removes `reissue-pending` from setup_errors;
+   * d) records 'coordinator-cancel' and 'coordinator-cancel-pending' in setup_errors;
+   * e) sets result_notice = 'self-cancel' and result_notified_at = now.
+   *
+   * Holding running/dispatching preserves the partial unique index
+   * `delegations(task_key) WHERE status IN ('dispatching','running')`
+   * from split-brain until thread stopping is confirmed.
+   */
+  cancelReissuePending(id: number, actor: string = "cli"): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row) return false;
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      if (!errors.some((e) => e?.step === "reissue-pending")) return false;
+      if (errors.some((e) => e?.step === "coordinator-cancel")) return false;
+
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "reissue-pending" &&
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel",
+      );
+      errors.push({ step: "coordinator-cancel", message: actor });
+      errors.push({ step: "coordinator-cancel-pending", message: actor });
+
+      const at = Date.now();
+      const nextStatus = row.thread_id != null ? "running" : "dispatching";
+      const info = this.db
+        .prepare(
+          `UPDATE delegations
+           SET status = CASE WHEN thread_id IS NOT NULL THEN 'running' ELSE 'dispatching' END,
+               setup_errors = ?,
+               result_notified_at = ?,
+               result_notice = 'self-cancel',
+               updated_at = ?
+           WHERE id = ?
+             AND setup_errors LIKE '%"step":"reissue-pending"%'
+             AND setup_errors NOT LIKE '%"step":"coordinator-cancel"%'`,
+        )
+        .run(JSON.stringify(errors), at, at, id);
+
+      if (info.changes === 0) return false;
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, nextStatus, at);
+      return true;
+    })();
+  }
 
   /** Canonical audit-chain cancellation finalization: the terminal
    * `cancelled` state, the permanent `coordinator-cancel` marker and the

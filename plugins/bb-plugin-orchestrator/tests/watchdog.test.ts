@@ -7753,3 +7753,37 @@ test("PLUG-448: watchdog on release-audit unreadable delivers single release fai
     "notice must not be duplicated on subsequent tick",
   );
 });
+
+test("PLUG-448: cancelReissuePending prevents store.reissue and preserves unique index until stop confirmed", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({ taskKey: "PLUG-448-WD", threadId: "thr_wd" });
+  h.store.setStatus(row.id, "stalled");
+  h.store.addSetupError(row.id, "reissue-pending", "stalled");
+
+  // Atomic cancel wins
+  const won = h.store.cancelReissuePending(row.id, "thr_coord");
+  assert.equal(won, true);
+
+  const updated = h.store.get(row.id)!;
+  assert.equal(updated.status, "running", "restores to running to hold index");
+  assert.ok(!updated.setup_errors.includes('"step":"reissue-pending"'));
+  assert.match(updated.setup_errors, /"step":"coordinator-cancel"/);
+  assert.match(updated.setup_errors, /"step":"coordinator-cancel-pending"/);
+  assert.equal(updated.result_notice, "self-cancel");
+
+  // Reissue attempt fails
+  const re = h.store.reissue(row.id, {
+    route: "simple-alt",
+    preset: "p",
+    provider: "p",
+  });
+  assert.equal(re, undefined, "reissue must fail after cancelReissuePending");
+
+  // Unique index is still occupied
+  assert.ok(h.store.activeByTaskKey("PLUG-448-WD"));
+
+  // Once stop is confirmed, completeCoordinatorCancel frees index
+  h.store.completeCoordinatorCancel(row.id, "thr_coord");
+  assert.equal(h.store.get(row.id)!.status, "cancelled");
+  assert.equal(h.store.activeByTaskKey("PLUG-448-WD"), undefined, "index freed");
+});

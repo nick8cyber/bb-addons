@@ -995,6 +995,184 @@ test("PLUG-448: manual cancel failure keeps row running in coordinator-cancel-pe
   assert.equal(nextDelegated.exitCode, 0);
 });
 
+test("PLUG-448: cancel with reissue-pending executes atomic CAS, holds unique index, store.reissue loses race, repeat delegate blocked", async () => {
+  let stopFails = true;
+  let stopped = false;
+  const { cli } = fakeCli((args) => {
+    const key = args.join(" ");
+    if (key.startsWith("provider-retry")) return ok(JSON.stringify({ retries: [] }));
+    return undefined;
+  });
+  const host = await hostWith(
+    {
+      policy: JSON.stringify({
+        version: 1,
+        levels: {
+          simple: { chain: ["simple", "alt"], autoFallback: true },
+        },
+        routes: {
+          simple: { preset: "simple", provider: "acp-opencode" },
+          alt: { preset: "alt", provider: "acp-opencode" },
+        },
+      }),
+    },
+    cli,
+    {
+      system: {
+        version: async () => ({ currentVersion: "0.50.0" }),
+        config: async () => ({
+          serverCapabilities: {
+            atomicThreadSpawnMetadata: true,
+            immutablePluginMetadata: true,
+          },
+        }),
+      },
+      threads: {
+        ...COORDINATOR_SDK,
+        update: async () => ({}),
+        get: async ({ threadId }: { threadId: string }) =>
+          threadId === "thr_exec"
+            ? {
+                id: "thr_exec",
+                status: stopped ? "idle" : "active",
+                archivedAt: null,
+                deletedAt: null,
+              }
+            : COORDINATOR_SDK.get(),
+        stop: async ({ threadId }: { threadId: string }) => {
+          if (stopFails) throw new Error("network partition during stop");
+          stopped = true;
+          return {};
+        },
+        queuedMessages: {
+          list: async () => [],
+          delete: async () => ({}),
+        },
+      },
+    },
+  );
+
+  const delegated = await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(delegated.exitCode, 0);
+
+  const store = new DelegationStore(host.bb.storage.database());
+  // Delegation 1 gets quota status and reissue-pending marker
+  store.setStatus(1, "quota");
+  store.addSetupError(1, "reissue-pending", "quota");
+
+  // 1. Coordinator cancels: atomic CAS restores status to running and removes reissue-pending
+  const cancelRes = await host.harness.runCli(["cancel", "1", "--json"], {
+    threadId: "thr_coord",
+  });
+  assert.equal(cancelRes.exitCode, 0);
+  const cancelBody = JSON.parse(cancelRes.stdout) as {
+    ok: boolean;
+    status: string;
+    warning?: string;
+  };
+  assert.equal(cancelBody.ok, true);
+  assert.equal(cancelBody.status, "running", "must atomically stay running to hold index while stop unconfirmed");
+
+  const fresh = store.get(1)!;
+  assert.equal(fresh.status, "running");
+  assert.ok(!fresh.setup_errors.includes('"step":"reissue-pending"'));
+  assert.match(fresh.setup_errors, /"step":"coordinator-cancel"/);
+  assert.match(fresh.setup_errors, /"step":"coordinator-cancel-pending"/);
+  assert.equal(fresh.result_notice, "self-cancel");
+
+  // 2. Concurrent store.reissue loses the race
+  const re = store.reissue(1, { route: "alt", preset: "alt", provider: "acp-opencode" });
+  assert.equal(re, undefined, "reissue must lose against cancelReissuePending");
+
+  // 3. Repeated delegation is blocked
+  const reDel = await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(reDel.exitCode, 1);
+  assert.equal(
+    (JSON.parse(reDel.stdout) as { error: { code: string } }).error.code,
+    "task-already-delegated",
+  );
+
+  // 4. Confirm stop via reconcile
+  stopFails = false;
+  const reconcileRes = await host.harness.runCli(["reconcile", "--json"], {
+    threadId: "thr_coord",
+  });
+  assert.equal(reconcileRes.exitCode, 0);
+  assert.equal(store.get(1)!.status, "cancelled");
+  assert.equal(store.activeByTaskKey("PLUG-1"), undefined, "index freed");
+});
+
+test("PLUG-448: cancel forwards to successor leaf when store.reissue already won", async () => {
+  const { cli } = fakeCli();
+  const host = await hostWith(
+    {
+      policy: JSON.stringify({
+        version: 1,
+        levels: {
+          simple: { chain: ["simple", "alt"], autoFallback: true },
+        },
+        routes: {
+          simple: { preset: "simple", provider: "acp-opencode" },
+          alt: { preset: "alt", provider: "acp-opencode" },
+        },
+      }),
+    },
+    cli,
+    {
+      threads: {
+        ...COORDINATOR_SDK,
+        update: async () => ({}),
+        stop: async () => ({}),
+        get: async () => ({
+          id: "thr_exec2",
+          status: "idle",
+          archivedAt: null,
+          deletedAt: null,
+        }),
+        queuedMessages: {
+          list: async () => [],
+          delete: async () => ({}),
+        },
+      },
+    },
+  );
+
+  await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+
+  const store = new DelegationStore(host.bb.storage.database());
+  store.setStatus(1, "stalled");
+  const next = store.reissue(1, { route: "alt", preset: "alt", provider: "acp-opencode" })!;
+  assert.ok(next);
+  store.setStatus(next.id, "running");
+  store.setThreadInfo(next.id, "thr_exec2");
+
+  // Coordinator cancels the old delegation #1
+  const cancelRes = await host.harness.runCli(["cancel", "1", "--json"], {
+    threadId: "thr_coord",
+  });
+  assert.equal(cancelRes.exitCode, 0);
+  const body = JSON.parse(cancelRes.stdout) as {
+    ok: boolean;
+    delegationId: number;
+    status: string;
+    warning?: string;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.delegationId, next.id, "cancel must be forwarded to leaf delegation");
+  assert.equal(body.status, "cancelled");
+  assert.match(body.warning ?? "", /перевыпущено в #2/);
+  assert.equal(store.get(next.id)!.status, "cancelled");
+});
+
 test("a stopped watchdog service ignores thread events (dispose)", async () => {
   const eventLists: number[] = [];
   const { cli } = fakeCli();
