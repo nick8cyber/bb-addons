@@ -910,6 +910,23 @@ export function createWatchdog(deps: WatchdogDeps) {
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
   ) => {
+    // ADR-0049 п.4: a release-audit row entering the reissue decision
+    // carries `reissue-pending` BEFORE the first await — the release
+    // pump treats the marked terminal row as still active, so a crash
+    // or a failed successor insert never drops the release mid-chain.
+    // store.reissue strips the marker in the same transaction as the
+    // successor insert.
+    if (
+      row.level === RELEASE_AUDIT_LEVEL &&
+      (row.status === "stalled" ||
+        row.status === "quota" ||
+        row.status === "failed") &&
+      !hasSetupError(row, "reissue-pending") &&
+      !hasSetupError(row, "coordinator-cancel")
+    ) {
+      store.addSetupError(row.id, "reissue-pending", outcome);
+      row = store.get(row.id) ?? row;
+    }
     const info = await routeInfo(row);
     const outcomeText =
       outcome === "stalled"
@@ -1074,6 +1091,9 @@ export function createWatchdog(deps: WatchdogDeps) {
         });
       } catch (e) {
         const current = store.get(row.id) ?? row;
+        // ADR-0049: the insert itself failed — no successor is coming,
+        // the hold must end so the pump can finish the release.
+        store.clearSetupError(row.id, "reissue-pending");
         if (!hasSetupError(current, "reissue-conflict")) {
           store.addSetupError(row.id, "reissue-conflict", message(e));
           await report(
@@ -1141,6 +1161,9 @@ export function createWatchdog(deps: WatchdogDeps) {
       : nextName
         ? t("wd.rowGone")
         : t("wd.noRoute");
+    // ADR-0049: no successor will be inserted (refused, no route, row
+    // gone) — the hold ends here; the pump reads the terminal outcome.
+    store.clearSetupError(row.id, "reissue-pending");
     await report(
       row,
       t("wd.reissueCoordinator", {
@@ -2556,31 +2579,81 @@ export function createWatchdog(deps: WatchdogDeps) {
   }> => {
     const bg = await openBackgroundItem(row);
     if (bg !== false) return { state: "wait" };
-    if (role === "release-audit") {
-      const text = await auditorLastMessage(row);
-      if (text === undefined) return { state: "wait" };
-      if (text == null) return { state: "missing" };
-      return parseAuditVerdict(text).unparseable
-        ? { state: "missing" }
-        : { state: "verdict" };
+    // ADR-0049/§16.7: one role-aware source order for both audit roles —
+    // PRIMARY the thread output, FALLBACK the task comments of this
+    // thread. An unreadable primary source is "wait", never a miss.
+    if (row.thread_id) {
+      try {
+        const res = await deps.threads.output({ threadId: row.thread_id });
+        if (res?.output) {
+          if (role === "release-audit") {
+            if (!parseAuditVerdict(res.output).unparseable) {
+              return { state: "verdict" };
+            }
+          } else {
+            const d = verdictDetailsInBody(res.output);
+            if (d) {
+              return {
+                state: "verdict",
+                verdict: d.verdict,
+                blockers: d.blockers,
+              };
+            }
+          }
+        }
+      } catch (e) {
+        log.warn?.(
+          `orchestrator: verdict output ${row.thread_id}: ${message(e)}`,
+        );
+        return { state: "wait" };
+      }
     }
+    // Fallback: task comments of THIS thread, written since the turn
+    // started. Tie-break (ADR-0049): the LAST VALID comment by
+    // (created_at, id) decides — an invalid later comment never
+    // shadows a valid earlier verdict.
     try {
       const show = await runJson<{
         comments?: {
+          id?: string;
           kind?: string;
           threadId?: string | null;
           body?: string;
           createdAt?: string;
         }[];
       }>(deps.bbCli, ["tasks", "show", row.task_key, "--json"]);
-      const comments = (show.comments ?? [])
-        .filter((c) => c.kind === "agent" && c.threadId === row.thread_id)
-        .sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? ""));
-      const last = comments.at(-1);
-      if (last?.body) {
-        const d = verdictDetailsInBody(last.body);
-        if (d) {
-          return { state: "verdict", verdict: d.verdict, blockers: d.blockers };
+      const since = row.turn_started_at ?? 0;
+      const valid: { d: { verdict: "OK" | "CHANGES"; blockers: number | null } }[] = [];
+      let auditValid = false;
+      for (const c of (show.comments ?? [])
+        .filter(
+          (c) =>
+            c.kind === "agent" &&
+            c.threadId === row.thread_id &&
+            typeof c.body === "string" &&
+            Date.parse(c.createdAt ?? "") >= since,
+        )
+        .sort((a, b) =>
+          (a.createdAt ?? "").localeCompare(b.createdAt ?? "") ||
+          String(a.id ?? "").localeCompare(String(b.id ?? "")),
+        )) {
+        if (role === "release-audit") {
+          if (!parseAuditVerdict(c.body!).unparseable) auditValid = true;
+        } else {
+          const d = verdictDetailsInBody(c.body!);
+          if (d) valid.push({ d });
+        }
+      }
+      if (role === "release-audit") {
+        if (auditValid) return { state: "verdict" };
+      } else {
+        const last = valid.at(-1);
+        if (last) {
+          return {
+            state: "verdict",
+            verdict: last.d.verdict,
+            blockers: last.d.blockers,
+          };
         }
       }
     } catch (e) {
@@ -2589,24 +2662,13 @@ export function createWatchdog(deps: WatchdogDeps) {
       );
       return { state: "wait" };
     }
-    if (row.thread_id) {
-      try {
-        const res = await deps.threads.output({ threadId: row.thread_id });
-        if (res?.output) {
-          const d = verdictDetailsInBody(res.output);
-          if (d) {
-            return {
-              state: "verdict",
-              verdict: d.verdict,
-              blockers: d.blockers,
-            };
-          }
-        }
-      } catch (e) {
-        log.warn?.(
-          `orchestrator: verdict output ${row.thread_id}: ${message(e)}`,
-        );
-        return { state: "wait" };
+    // Release-audit legacy path: pre-migration threads may carry the
+    // verdict only in the journal's last agent message.
+    if (role === "release-audit") {
+      const text = await auditorLastMessage(row);
+      if (text === undefined) return { state: "wait" };
+      if (text != null && !parseAuditVerdict(text).unparseable) {
+        return { state: "verdict" };
       }
     }
     return { state: "missing" };

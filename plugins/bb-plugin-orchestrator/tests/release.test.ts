@@ -8470,3 +8470,117 @@ test("PLUG-452 review: ADR directory and indexes come from the headSha tree, not
     "docs/adr/ must be included when it exists in the headSha tree even if the working copy lacks it",
   );
 });
+
+// ── PLUG-448 / ADR-0049: split-brain release-audit guards ─────────────
+
+test("PLUG-448 п.0.3: step 1 refuses with task-already-delegated when any delegation is active", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  // The orphaned-audit shape from the incident: the first release row is
+  // terminal but its audit delegation still runs — a retry must refuse at
+  // step 1, not crash on the unique index after steps 2–4.
+  const first = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  store.updateRelease(first.releaseId, { status: "failed", error: "test" });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) => (e as OrchestratorError).code === "task-already-delegated",
+  );
+  // No second release ever reached the pipeline — nothing is active.
+  assert.equal(store.releasesByStatuses(["auditing", "publishing"]).length, 0);
+});
+
+test("PLUG-448 п.3: release persists audit root/packet/head before dispatch", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const row = store.getRelease(res.releaseId)!;
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  assert.equal(row.audit_delegation_id, audit.id);
+  assert.equal(row.audit_root_delegation_id, audit.id, "first row is its own chain root");
+  assert.ok(row.audit_packet_path && existsSync(row.audit_packet_path), "packet path persisted and file exists");
+  assert.ok(row.audit_head_sha && row.audit_head_sha.length === 40, "head sha persisted");
+});
+
+test("PLUG-448 п.4: reissue-pending terminal row does not drop the release", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Watchdog outcome path: row is terminal but the reissue hold marker stands.
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.setStatus(audit.id, "quota");
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 0, "marked terminal row must not drop the release");
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1, "release still auditing");
+});
+
+test("PLUG-448 п.4: pump follows the chain leaf, not the latest row of the task", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Atomic reissue: old row → reissued, successor inserted, pointer moved.
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.setStatus(audit.id, "quota");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+  assert.ok(next, "reissue of an auditing release chain succeeds");
+  const row = store.getRelease(res.releaseId)!;
+  assert.equal(row.audit_delegation_id, next.id, "pointer moved atomically to the successor");
+  assert.equal(row.audit_root_delegation_id, audit.id, "root unchanged");
+  // Marker stripped in the same transaction.
+  assert.ok(!store.get(audit.id)!.setup_errors.includes("reissue-pending"));
+  // The old reissued row is terminal, but the pump tracks the successor.
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 0);
+  assert.equal(store.releasesByStatuses(["auditing"]).length, 1);
+});
+
+test("PLUG-448 п.4: reissue refused once the release left auditing", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.updateRelease(res.releaseId, { status: "failed", error: "x" });
+  store.setStatus(audit.id, "quota");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" });
+  assert.equal(next, undefined, "no reissue against a terminal release");
+  assert.equal(store.get(audit.id)!.status, "quota", "old row keeps its outcome");
+});
+
+test("PLUG-448 п.4: coordinator-cancel blocks the reissue insert", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "quota");
+  store.addSetupError(audit.id, "coordinator-cancel", "thr_coord");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" });
+  assert.equal(next, undefined);
+});
+
+test("PLUG-448 п.4: timeout counts from the chain root, not the leaf", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.setStatus(audit.id, "quota");
+  const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+  // The successor is young; the ROOT is older than the 30-minute budget.
+  const old = Date.now() - 31 * 60_000;
+  db.prepare(`UPDATE delegations SET created_at = ? WHERE id = ?`).run(old, audit.id);
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1, "root-aged chain times out even with a young successor");
+  // Orphan cancellation: the active successor was cancelled and stopped.
+  assert.equal(store.get(next.id)!.status, "cancelled");
+});
+
+test("PLUG-448 п.4: missing audit row fails the release with audit-lost", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, db } = makeDeps(repo);
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  db.prepare(`DELETE FROM delegations WHERE id = ?`).run(audit.id);
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1);
+  assert.match(store.releasesByStatuses(["failed"])[0]!.error ?? "", /аудит|audit/i);
+});

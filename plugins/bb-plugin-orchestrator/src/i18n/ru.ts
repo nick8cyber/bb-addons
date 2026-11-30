@@ -386,10 +386,18 @@ export const RU: Record<string, string> = {
   "rel.stoppedBeforeAudit": "выкладка остановилась до раздачи аудита",
   "rel.stoppedBeforeAuditNotice":
     "выкладка {taskKey} остановлена до раздачи аудита — повторите release",
+  "rel.taskDelegated":
+    "у задачи уже есть активная раздача #{id} ({level}, {status})",
+  "rel.taskDelegatedHint":
+    "дождитесь завершения раздачи или отмените её: bb orchestrator cancel {id}",
   "rel.auditTimeout": "аудит не завершился за {min} мин",
   "rel.auditTimeoutNotice":
     "выкладка {taskKey} остановлена: аудит не завершился за {min} мин — " +
     "повторите release",
+  "rel.auditLost": "запись аудита выкладки потеряна",
+  "rel.auditLostNotice":
+    "выкладка {taskKey} остановлена: запись аудита потеряна — повторите release",
+  "rel.auditReissueLost": "перевыпуск аудита не состоялся",
   "rel.auditOutcome": "аудит завершился исходом {status}",
   "rel.auditOutcomeNotice":
     "выкладка {taskKey} остановлена: проверяющий агент завершился исходом " +

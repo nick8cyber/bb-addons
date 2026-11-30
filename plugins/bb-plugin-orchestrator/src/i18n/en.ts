@@ -388,10 +388,18 @@ export const EN: Record<string, string> = {
   "rel.stoppedBeforeAudit": "the release stopped before the audit dispatch",
   "rel.stoppedBeforeAuditNotice":
     "release {taskKey} stopped before the audit dispatch — retry release",
+  "rel.taskDelegated":
+    "task already has active delegation #{id} ({level}, {status})",
+  "rel.taskDelegatedHint":
+    "wait for the delegation to finish or cancel it: bb orchestrator cancel {id}",
   "rel.auditTimeout": "the audit did not finish within {min} min",
   "rel.auditTimeoutNotice":
     "release {taskKey} stopped: the audit did not finish within {min} " +
     "min — retry release",
+  "rel.auditLost": "the release audit record is lost",
+  "rel.auditLostNotice":
+    "release {taskKey} stopped: the audit record is lost — retry release",
+  "rel.auditReissueLost": "the audit reissue did not happen",
   "rel.auditOutcome": "the audit finished with outcome {status}",
   "rel.auditOutcomeNotice":
     "release {taskKey} stopped: the reviewing agent finished with " +
