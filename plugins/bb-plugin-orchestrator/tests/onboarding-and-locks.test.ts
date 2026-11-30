@@ -1201,6 +1201,217 @@ describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR g
     );
   });
 
+  it("Lock 2a: detectCoordinatorBypassCommand does not let conditional control flow erase exported git config", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; false && unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; true || unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; if false; then unset GIT_CONFIG_PARAMETERS; fi; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; test -f /missing && unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; if true; then unset GIT_CONFIG_PARAMETERS; fi; git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; false && eval 'unset GIT_CONFIG_PARAMETERS'; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; true && eval 'unset GIT_CONFIG_PARAMETERS'; git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { unset GIT_CONFIG_PARAMETERS; }; false && f; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { unset GIT_CONFIG_PARAMETERS; }; true && f; git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.hooksPath; export GIT_CONFIG_VALUE_0=/dev/null; test -f /missing && unset GIT_CONFIG_PARAMETERS; unset GIT_CONFIG_COUNT; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.hooksPath; export GIT_CONFIG_VALUE_0=/dev/null; test -f /missing && GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; unset GIT_CONFIG_COUNT; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; test -f /missing && f() { unset GIT_CONFIG_PARAMETERS; }; f; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand analyzes substitutions with shell state at their execution point", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; x=$(git push origin master)",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; x=`git push origin master`",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; cat <<EOF\n$(git push origin master)\nEOF",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "x=$(git push origin master); export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "x=$(export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"); git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; eval 'x=$(git push origin master)'",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { x=$(git push origin master); }; f",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS; GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" x=$(git push origin master)",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand does not treat arithmetic shifts as heredoc openers", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo $((1<<2))\ngit push --no-verify origin master"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo $[1<<2]\ngit push --no-verify origin master"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("((1<<2))\ngit push --no-verify origin master"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand("echo $((1+\n2<<3))\ngit push --no-verify origin master"),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand recognizes case as reserved only in command position", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(echo case)"; git push --no-verify origin master'),
+      { bypassed: true, rule: "git-no-verify" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(case x in x) gh pr merge 1;; esac)"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand('echo "$(if true; then case x in x) gh pr merge 1;; esac; fi)"'),
+      { bypassed: true, rule: "gh-pr-merge" },
+    );
+  });
+
+  it("Lock 2a: detectCoordinatorBypassCommand honors readonly and function-local shell variable scope", () => {
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; readonly GIT_CONFIG_PARAMETERS; unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "readonly GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; export GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { local GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; }; f; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { declare GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; }; f; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { local GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; git push origin master; }; f",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; function f { declare -g GIT_CONFIG_PARAMETERS=\"'user.name=release-bot'\"; }; f; git push origin master",
+      ),
+      { bypassed: false },
+    );
+    assert.deepEqual(
+      detectCoordinatorBypassCommand(
+        "declare -rx GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"; unset GIT_CONFIG_PARAMETERS; git push origin master",
+      ),
+      { bypassed: true, rule: "git-hooks-override" },
+    );
+  });
+
   it("Lock 2a: detectCoordinatorBypassCommand avoids false positives on negative examples", () => {
     // Heredoc body with bypass command must NOT trigger
     const heredocCmd = "cat << 'EOF'\ngh pr merge 1\nEOF";
