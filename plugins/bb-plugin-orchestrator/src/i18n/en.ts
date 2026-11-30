@@ -406,6 +406,7 @@ export const EN: Record<string, string> = {
     "outcome {status} — {why}",
   "rel.auditCancelled": "the audit was cancelled, no release",
   "rel.auditInputLost": "audit input lost (audit-input-lost)",
+  "rel.auditDispatchFailed": "could not start the release audit",
   "rel.auditUnreadable": "audit verdict unreadable (review-verdict-unreadable)",
   "rel.auditFailClosedNotice":
     "release {taskKey} failed closed: {reason}",

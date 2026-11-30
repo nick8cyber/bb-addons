@@ -312,6 +312,8 @@ export interface WatchdogThreadDto {
   titleFallback?: string | null;
   createdAt?: number | null;
   visibility?: string | null;
+  /** §4 r30: own-spawn rows are server-stamped with orchestrator. */
+  originPluginId?: string | null;
 }
 
 /** One stored event-stream row (subset of `ThreadEventRow`). */
@@ -338,6 +340,10 @@ export interface WatchdogThreads {
   };
   queuedMessages: {
     list(args: { threadId: string }): Promise<unknown[]>;
+    /** §16.1/ADR-0049: queued rows are deleted individually by id. Older
+     * test doubles may omit the method; a non-empty queue is then NOT
+     * confirmable as stopped. */
+    delete?(args: { threadId: string; queuedMessageId: string }): Promise<unknown>;
   };
   send(args: {
     threadId: string;
@@ -359,6 +365,8 @@ export interface WatchdogThreads {
     parentThreadId?: string;
     includeHidden?: boolean;
     limit?: number;
+    offset?: number;
+    originPluginId?: string;
   }): Promise<FindThreadCandidate[]>;
   /** §4 r30 (е 4): the `pluginMetadata.delegationId` read per candidate. */
   getPluginMetadata?(args: {
@@ -537,6 +545,8 @@ export interface DelegatedThreadFinder {
     parentThreadId?: string;
     includeHidden?: boolean;
     limit?: number;
+    offset?: number;
+    originPluginId?: string;
   }): Promise<FindThreadCandidate[]>;
   getPluginMetadata?(args: {
     threadId: string;
@@ -615,6 +625,94 @@ export async function findDelegatedThreadId(
   // An old row whose dispatch pre-dates the marker would otherwise lose
   // its executor (unsupervised, then double-dispatched on reissue).
   return findTaskThreadId(deps.bbCli, row.task_key, row.created_at);
+}
+
+/** ADR-0049 canonical dispatch-unknown search for release-audit rows:
+ * exact `pluginMetadata.delegationId` only — never title or task fallback.
+ * The scan is performed twice; only the same negative twice proves
+ * `thread-not-created`. Any list/metadata read failure or unstable answer
+ * is `metadata-api-unavailable`, so the row remains dispatching instead
+ * of being terminalized on a transport error. */
+export async function findExactDelegatedThreadId(
+  row: DelegationRow,
+  threads?: DelegatedThreadFinder,
+): Promise<string | null> {
+  const unavailable = () =>
+    new OrchestratorError(
+      "metadata-api-unavailable",
+      "metadata api unavailable",
+    );
+  if (!threads?.list || !threads.getPluginMetadata) throw unavailable();
+  const scan = async (): Promise<string[]> => {
+    const children: FindThreadCandidate[] = [];
+    const pageSize = 200;
+    for (let offset = 0; ; offset += pageSize) {
+      let page: FindThreadCandidate[];
+      try {
+        page = await threads.list!({
+          parentThreadId: row.coordinator_thread_id,
+          includeHidden: true,
+          limit: pageSize,
+          offset,
+          originPluginId: "orchestrator",
+        });
+      } catch (e) {
+        throw new OrchestratorError("metadata-api-unavailable", message(e));
+      }
+      // A test double or an incompatible server that silently ignores
+      // offset would otherwise loop forever on a full first page. Treat
+      // a repeated page as an unreadable metadata API, never as a
+      // negative proof.
+      if (
+        offset > 0 &&
+        page.length > 0 &&
+        page[0]?.id === children[0]?.id &&
+        page.length === Math.min(pageSize, children.length)
+      ) {
+        throw new OrchestratorError(
+          "metadata-api-unavailable",
+          "threads.list offset is not honored",
+        );
+      }
+      children.push(...page);
+      if (page.length < pageSize) break;
+    }
+    const matches: string[] = [];
+    for (const candidate of children) {
+      if (typeof candidate.id !== "string") continue;
+      let meta: Record<string, unknown> | null | undefined;
+      try {
+        meta = await threads.getPluginMetadata!({ threadId: candidate.id });
+      } catch (e) {
+        throw new OrchestratorError("metadata-api-unavailable", message(e));
+      }
+      const label = (meta as { delegationId?: unknown } | null)?.delegationId;
+      // Spawn writes a number; older/test doubles may carry the same
+      // delegation id as a string. Compare canonically, never by title.
+      if (label != null && String(label) === String(row.id)) {
+        matches.push(candidate.id);
+      }
+    }
+    return [...new Set(matches)].sort();
+  };
+  const first = await scan();
+  const second = await scan();
+  if (
+    first.length !== second.length ||
+    first.some((id, index) => id !== second[index])
+  ) {
+    throw new OrchestratorError(
+      "metadata-api-unavailable",
+      "metadata search changed between control reads",
+    );
+  }
+  if (first.length > 1) {
+    throw new OrchestratorError(
+      "metadata-api-unavailable",
+      `duplicate delegationId metadata matches: ${first.join(",")}`,
+    );
+  }
+  return first[0] ?? null;
 }
 
 export function createWatchdog(deps: WatchdogDeps) {
@@ -874,6 +972,52 @@ export function createWatchdog(deps: WatchdogDeps) {
     return res;
   };
 
+  /** ADR-0049/§16.1: drain the thread message queue row-by-row. BB has
+   * no bulk delete; every row is removed by its exact queuedMessageId and
+   * the queue is then re-read. An unreadable or still non-empty queue is
+   * never treated as empty. `missingMeansEmpty` lets an already deleted
+   * thread count as drained when BB answers not-found. */
+  const drainQueuedMessages = async (
+    threadId: string,
+    missingMeansEmpty = false,
+  ): Promise<true | string> => {
+    const queue = deps.threads.queuedMessages;
+    const isMissing = (e: unknown) =>
+      /not.?found|does not exist|deleted|archiv/i.test(message(e));
+    let rows: unknown[];
+    try {
+      rows = await queue.list({ threadId });
+    } catch (e) {
+      if (missingMeansEmpty && isMissing(e)) return true;
+      return `queuedMessages.list: ${message(e)}`;
+    }
+    if (rows.length > 0 && !queue.delete) {
+      return "queuedMessages.delete unavailable";
+    }
+    for (const entry of rows) {
+      const id = (entry as { id?: unknown })?.id;
+      if (typeof id !== "string" || !id) {
+        return "queuedMessages.list: row without id";
+      }
+      try {
+        await queue.delete!({ threadId, queuedMessageId: id });
+      } catch (e) {
+        if (!(missingMeansEmpty && isMissing(e))) {
+          return `queuedMessages.delete ${id}: ${message(e)}`;
+        }
+      }
+    }
+    try {
+      rows = await queue.list({ threadId });
+    } catch (e) {
+      if (missingMeansEmpty && isMissing(e)) return true;
+      return `queuedMessages re-read: ${message(e)}`;
+    }
+    return rows.length === 0
+      ? true
+      : `queuedMessages: queue still non-empty (${rows.length})`;
+  };
+
   /**
    * §16.1 — the FIRST check of every outcome entry point: a pending BB
    * provider-retry row means the thread's "failure" is a queued automatic
@@ -946,30 +1090,52 @@ export function createWatchdog(deps: WatchdogDeps) {
       return false;
     };
     if (!row.thread_id) return true;
-    // §16.1: BB's own auto-retry row is cancelled BEFORE our stop —
-    // a failed cancel means the stop is not confirmed either.
+    // §16.1 unified automaton: drain the user/agent message queue and
+    // BB's provider-retry queue BEFORE the stop request. Either failure
+    // means the stop is not confirmed and the §7 pass retries the whole
+    // sequence — no successor may be inserted on partial cleanup.
     const cancelled = await ensureRetryCancelled(row);
     if (cancelled !== true) return fail(cancelled);
+    const drained = await drainQueuedMessages(row.thread_id);
+    if (drained !== true) return fail(drained);
     try {
       await deps.threads.stop({ threadId: row.thread_id });
     } catch (e) {
-      // A thread that no longer exists counts as stopped.
-      if (/not.?found|does not exist|deleted|archiv/i.test(message(e))) {
-        return true;
+      // A thread that no longer exists may be confirmed by the control
+      // read below; every other stop failure is retried.
+      if (!/not.?found|does not exist|deleted|archiv/i.test(message(e))) {
+        return fail(`threads.stop: ${message(e)}`);
       }
-      return fail(`threads.stop: ${message(e)}`);
     }
     let thread: WatchdogThreadDto | null;
     try {
       thread = await getThread(row.thread_id);
     } catch (e) {
-      return fail(`threads.get: ${message(e)}`);
+      if (!/not.?found|does not exist|deleted|archiv/i.test(message(e))) {
+        return fail(`threads.get: ${message(e)}`);
+      }
+      thread = null;
     }
     // §16.5: only `idle`/`error` (or a gone thread) confirms the stop —
     // `stopping`/`active`/anything else is retried by the §7 pass.
-    if (!thread || thread.deletedAt || thread.archivedAt) return true;
-    if (thread.status === "idle" || thread.status === "error") return true;
-    return fail(`thread status is ${thread.status ?? "?"}, not stopped`);
+    const inactive =
+      !thread ||
+      thread.deletedAt != null ||
+      thread.archivedAt != null ||
+      thread.status === "idle" ||
+      thread.status === "error";
+    if (!inactive) {
+      return fail(`thread status is ${thread?.status ?? "?"}, not stopped`);
+    }
+    // Post-stop control read: provider retry and message queue must both
+    // be empty at the same confirmation point. Anything unreadable or
+    // non-empty leaves watchdog-stop pending; no reissue successor is
+    // inserted on an unconfirmed stop.
+    const retriesAfter = await ensureRetryCancelled(row);
+    if (retriesAfter !== true) return fail(retriesAfter);
+    const queueAfter = await drainQueuedMessages(row.thread_id, true);
+    if (queueAfter !== true) return fail(queueAfter);
+    return true;
   };
 
   // ── Outcomes (§5.3, §5.4) ────────────────────────────────────────────
@@ -4248,6 +4414,13 @@ export function createWatchdog(deps: WatchdogDeps) {
     // moves to the next chain route. This precedes the post-dispatch
     // grace — the queue is a live wait, not a lost dispatch.
     if (row.queued_at != null && !row.thread_id) {
+      // Terminal-release/manual cancellation wins over the busy-route
+      // queue retry while the row is still provably pre-spawn. Never
+      // dispatch a new thread for a row whose cancellation is pending.
+      if (hasSetupError(row, "coordinator-cancel-pending")) {
+        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+        return;
+      }
       try {
         const coord = await getThread(row.coordinator_thread_id).catch(() => null);
         let instructions: string | undefined;
@@ -4279,22 +4452,86 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       return;
     }
-    if (now() - row.created_at < dispatchGrace) return;
+    const dispatchUnknownAudit =
+      row.level === RELEASE_AUDIT_LEVEL &&
+      hasSetupError(row, "coordinator-cancel-pending");
+    if (
+      now() - row.created_at < dispatchGrace &&
+      !dispatchUnknownAudit
+    ) {
+      return;
+    }
+    // ADR-0049: once a release-audit row is marked for cancellation,
+    // finding/persisting its thread is only cleanup input — never a
+    // reason to finish dispatch and start supervising it as a live audit.
+    // The row keeps the unique-index slot until §16.1 confirms stop,
+    // empty provider-retry and empty queued messages together.
+    if (
+      row.level === RELEASE_AUDIT_LEVEL &&
+      row.thread_id &&
+      hasSetupError(row, "coordinator-cancel-pending")
+    ) {
+      if (row.status === "dispatching") store.setStatus(row.id, "running");
+      if (await confirmStop(store.get(row.id) ?? row)) {
+        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+      }
+      return;
+    }
     if (!row.thread_id) {
-      // «Результат раздачи неизвестен»: r30 е 4 — an own-spawn thread is
-      // found by its `delegationId` label under the coordinator;
-      // `bb tasks threads` is the last resort for every row.
+      // «Результат раздачи неизвестен»: release-audit uses the canonical
+      // exact metadata search only (ADR-0049); other/legacy rows keep the
+      // title/tasks fallback that predates own-spawn metadata.
       let threadId: string | null;
       try {
-        threadId = await findDelegatedThreadId(row, {
-          bbCli: deps.bbCli,
-          threads: deps.threads,
-        });
+        threadId =
+          row.level === RELEASE_AUDIT_LEVEL
+            ? await findExactDelegatedThreadId(row, deps.threads)
+            : await findDelegatedThreadId(row, {
+                bbCli: deps.bbCli,
+                threads: deps.threads,
+              });
       } catch (e) {
+        if (
+          row.level === RELEASE_AUDIT_LEVEL &&
+          (e as { code?: string }).code === "metadata-api-unavailable"
+        ) {
+          store.addSetupError(row.id, "metadata-api-unavailable", message(e));
+          return;
+        }
         if (row.reissue_of != null) {
           await trackRetry(row, t("wd.finishReissue"), message(e));
         }
         throw new OrchestratorError("bb-cli-failed", message(e));
+      }
+      if (row.level === RELEASE_AUDIT_LEVEL) {
+        // A successful exact scan supersedes an earlier transient metadata
+        // outage; the marker is proof only while the API stays unreadable.
+        store.clearSetupError(row.id, "metadata-api-unavailable");
+      }
+      if (!threadId && row.level === RELEASE_AUDIT_LEVEL) {
+        // The exact search and its control re-read both came back empty.
+        // That is the only admissible `thread-not-created` proof; write
+        // the delegation terminal state and the release failure in one
+        // store transaction, then use the normal release-notice delivery.
+        const outcome = store.failAuditThreadNotCreated(
+          row.id,
+          t("rel.auditDispatchFailed"),
+          {
+            kind: "failed",
+            text: t("rel.auditFailClosedNotice", {
+              taskKey: row.task_key,
+              reason: "thread not created",
+            }),
+          },
+        );
+        if (outcome.changed) {
+          s.cancelled++;
+          if (outcome.releaseId != null) {
+            const release = store.getRelease(outcome.releaseId);
+            if (release) await deliverReleaseNotice(deps, release);
+          }
+        }
+        return;
       }
       if (!threadId) {
         if (row.reissue_of != null) {
@@ -4369,6 +4606,17 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       store.setThreadInfo(row.id, threadId);
       s.relinked++;
+      if (
+        row.level === RELEASE_AUDIT_LEVEL &&
+        hasSetupError(row, "coordinator-cancel-pending")
+      ) {
+        store.setStatus(row.id, "running");
+        const linked = store.get(row.id) ?? row;
+        if (await confirmStop(linked)) {
+          if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+        }
+        return;
+      }
     }
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "dispatching") return;
@@ -4384,6 +4632,18 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const reconcileRunning = async (row: DelegationRow, s: ReconcileSummary) => {
+    // A release-audit row whose dispatch-unknown search already linked the
+    // partial thread is running ONLY as a cancellation holder. Do not
+    // evaluate it as a live audit; retry §16.1 until the stop is proven.
+    if (
+      row.level === RELEASE_AUDIT_LEVEL &&
+      hasSetupError(row, "coordinator-cancel-pending")
+    ) {
+      if (await confirmStop(row)) {
+        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+      }
+      return;
+    }
     const thread = await getThread(row.thread_id);
     if (!thread) {
       await toCancelled(row, t("wd.threadNotFound"));

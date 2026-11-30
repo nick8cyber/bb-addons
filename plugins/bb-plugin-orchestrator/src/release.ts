@@ -140,6 +140,10 @@ export interface ReleaseThreadDto {
   title?: string | null;
   titleFallback?: string | null;
   originPluginId?: string | null;
+  /** §16.1 confirmation: tombstones count as inactive without another
+   * status interpretation. */
+  deletedAt?: number | null;
+  archivedAt?: number | null;
 }
 
 export interface ReleaseThreads {
@@ -1496,8 +1500,8 @@ export function validRoleVerdictInText(
     const audit = parseAuditVerdict(text, tr);
     if (audit.unparseable) return null;
     // parseAuditVerdict is intentionally forgiving for legacy callers;
-    // the role validator requires the findings array to be present and
-    // array-shaped in the source payload.
+    // the role validator requires an array-shaped findings payload only
+    // when the field is present — and always for REJECT.
     let source = text.trim();
     const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(source);
     if (fence) source = fence[1]!.trim();
@@ -1514,7 +1518,11 @@ export function validRoleVerdictInText(
         return null;
       }
     }
-    if (!Array.isArray((parsed as { findings?: unknown })?.findings)) return null;
+    const findings = (parsed as { findings?: unknown })?.findings;
+    // `findings` is mandatory only for REJECT. APPROVE may omit it or
+    // carry an empty array; a present non-array is malformed for both.
+    if (findings !== undefined && !Array.isArray(findings)) return null;
+    if (audit.verdict === "REJECT" && !Array.isArray(findings)) return null;
     return { verdict: audit.verdict, blockers: null, audit };
   }
   const d = verdictDetailsInBody(text);
@@ -1578,13 +1586,16 @@ export function immutableReviewVerdict(
     if (payload.delegationId !== delegation.id) continue;
     if (role === "release-audit") {
       if (payload.verdict !== "APPROVE" && payload.verdict !== "REJECT") return null;
-      if (!Array.isArray(payload.findings)) return null;
+      if (payload.findings !== undefined && !Array.isArray(payload.findings)) return null;
+      if (payload.verdict === "REJECT" && !Array.isArray(payload.findings)) return null;
       return {
         verdict: payload.verdict,
         blockers: null,
         audit: {
           verdict: payload.verdict,
-          findings: payload.findings as AuditVerdict["findings"],
+          findings: Array.isArray(payload.findings)
+            ? (payload.findings as AuditVerdict["findings"])
+            : [],
           unparseable: false,
         },
       };
@@ -3728,11 +3739,16 @@ async function runReleaseSteps(
     }
     // Any post-insert failure — sync conflict, a check, the scan, a
     // dispatch refusal — ends the release; the row still carries the
-    // recorded `pipeline_shas` for the next run's gate.
-    deps.store.updateRelease(release.id, {
-      status: "failed",
-      error: message(e).slice(0, 400),
-    });
+    // recorded `pipeline_shas` for the next run's gate. A transport/server
+    // `dispatch-unknown` is the exception: the audit thread may exist on
+    // the server, so the release stays `auditing` and the §7 exact
+    // metadata reconcile owns the terminal decision.
+    if ((e as { code?: string }).code !== "dispatch-unknown") {
+      deps.store.updateRelease(release.id, {
+        status: "failed",
+        error: message(e).slice(0, 400),
+      });
+    }
     throw e;
   }
 }
@@ -3920,11 +3936,102 @@ export async function deliverReleaseNotice(
   return true;
 }
 
+/** ADR-0049 п.6/§16.1: drain a thread's BB provider-retry queue for the
+ * orphan-cancellation pass. Returns true only after a post-cancel re-read
+ * proves the queue empty; `no_pending_retry` means the row already fired
+ * and is therefore drained, not a failure. */
+async function drainAuditProviderRetries(
+  deps: ReleaseDeps,
+  threadId: string,
+): Promise<true | string> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let pending: unknown[];
+    try {
+      const status = await runJson<{ retries?: unknown[] }>(deps.bbCli, [
+        "provider-retry",
+        "status",
+        threadId,
+        "--json",
+      ]);
+      pending = status.retries ?? [];
+    } catch (e) {
+      return `provider-retry status: ${message(e)}`;
+    }
+    if (pending.length === 0) return true;
+    let res;
+    try {
+      res = await deps.bbCli.run([
+        "provider-retry",
+        "cancel",
+        threadId,
+        "--json",
+      ]);
+    } catch (e) {
+      return `provider-retry cancel: ${message(e)}`;
+    }
+    if (
+      res.exitCode !== 0 &&
+      !/no_pending_retry/i.test(`${res.stdout}
+${res.stderr}`)
+    ) {
+      return `provider-retry cancel: ${res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`}`;
+    }
+  }
+  return "provider-retry: queue still non-empty after cancels";
+}
+
+/** §16.1: BB exposes no bulk queue delete — list the rows, delete each
+ * by exact `{threadId, queuedMessageId}`, then re-read. Any failure means
+ * unconfirmed, never “probably empty”. */
+async function drainAuditQueuedMessages(
+  deps: ReleaseDeps,
+  threadId: string,
+  missingMeansEmpty = false,
+): Promise<true | string> {
+  const queue = deps.stepsDeps.threads.queuedMessages;
+  const isMissing = (e: unknown) =>
+    /not.?found|does not exist|deleted|archiv/i.test(message(e));
+  let rows: unknown[];
+  try {
+    rows = (await queue?.list({ threadId })) ?? [];
+  } catch (e) {
+    if (missingMeansEmpty && isMissing(e)) return true;
+    return `queuedMessages.list: ${message(e)}`;
+  }
+  if (rows.length > 0 && !queue?.delete) {
+    return "queuedMessages.delete unavailable";
+  }
+  for (const entry of rows) {
+    const id = (entry as { id?: unknown })?.id;
+    if (typeof id !== "string" || !id) {
+      return "queuedMessages.list: row without id";
+    }
+    try {
+      await queue!.delete!({ threadId, queuedMessageId: id });
+    } catch (e) {
+      if (!(missingMeansEmpty && isMissing(e))) {
+        return `queuedMessages.delete ${id}: ${message(e)}`;
+      }
+    }
+  }
+  try {
+    rows = (await queue?.list({ threadId })) ?? [];
+  } catch (e) {
+    if (missingMeansEmpty && isMissing(e)) return true;
+    return `queuedMessages re-read: ${message(e)}`;
+  }
+  return rows.length === 0
+    ? true
+    : `queuedMessages: queue still non-empty (${rows.length})`;
+}
+
 /** ADR-0049 п.6: a terminal release must not leave its audit chain
  * running — walk the `reissue_of` chain from the stored root and stop
- * every still-active member's thread; the delegation rows move to
- * `cancelled` with the same-transaction marker the reissue path honors
- * (`coordinator-cancel` blocks a later store.reissue). */
+ * every still-active member's thread. Cancellation completes only when
+ * three facts are confirmed together after the stop: the thread is
+ * inactive/gone, the provider-retry queue is empty, and the message
+ * queue is empty. Any failure leaves `coordinator-cancel-pending` in
+ * place, so the next terminal-release sweep repeats the reconcile. */
 async function cancelOrphanAuditChain(
   deps: ReleaseDeps,
   row: ReleaseRow,
@@ -3951,67 +4058,93 @@ async function cancelOrphanAuditChain(
   for (const d of members) {
     if (d.status !== "dispatching" && d.status !== "running") continue;
     // Canonical cancellation protocol: the pending marker exists BEFORE
-    // the first stop/cleanup await; only after provider retries are
-    // drained and the stop request has been issued does the row become
-    // terminal `cancelled` under the permanent CAS-blocking marker.
+    // the first cleanup await. It is removed only by the atomic
+    // completion write after all three confirmations below.
     deps.store.addSetupError(
       d.id,
       "coordinator-cancel-pending",
       "release-terminal",
     );
-    if (d.thread_id) {
-      // BB's provider auto-retry queue can resurrect a stopped thread.
-      // Drain it first; `no_pending_retry` is a successful empty queue.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const status = await runJson<{ retries?: unknown[] }>(deps.bbCli, [
-            "provider-retry",
-            "status",
-            d.thread_id,
-            "--json",
-          ]);
-          if (!(status.retries ?? []).length) break;
-          const res = await deps.bbCli.run([
-            "provider-retry",
-            "cancel",
-            d.thread_id,
-            "--json",
-          ]);
-          if (res.exitCode !== 0 && !/no_pending_retry/i.test(`${res.stdout}
-${res.stderr}`)) {
-            deps.log?.warn?.(
-              `orchestrator release: provider retry cancel: ${res.stderr.trim() || res.stdout.trim()}`,
-            );
-            break;
-          }
-        } catch (e) {
-          deps.log?.warn?.(
-            `orchestrator release: provider retry drain: ${message(e)}`,
-          );
-          break;
+    if (!d.thread_id) {
+      // No recorded id is not proof that BB never created the thread.
+      // The dispatch-unknown reconcile must first prove a negative by
+      // the exact metadata search and stamp `thread-not-created`; only
+      // then is a no-thread row safe to finalize here.
+      if (
+        d.setup_errors.includes('"step":"thread-not-created"') ||
+        d.queued_at != null
+      ) {
+        // `queued_at` is the durable pre-spawn proof: the busy-route gate
+        // has not yet reached `threads.spawn`, so no server-side orphan
+        // can exist. Do not confuse this with `thread-not-created`.
+        deps.store.completeCoordinatorCancel(d.id);
+      } else {
+        deps.log?.warn?.(
+          `orchestrator release: delegation #${d.id} cancellation waits for dispatch-unknown reconcile`,
+        );
+      }
+      continue;
+    }
+
+    // Once the partial thread is linked, `running` is only the index-holding
+    // cancellation state — never permission to treat the audit as live.
+    if (d.status === "dispatching") deps.store.setStatus(d.id, "running");
+
+    let failure: string | null = null;
+    const noteFailure = (why: string) => {
+      failure ??= why;
+      deps.log?.warn?.(
+        `orchestrator release: delegation #${d.id} cancel unconfirmed: ${why}`,
+      );
+    };
+
+    // Pre-stop cleanup order is part of the protocol: queued input must
+    // not fire while/after the stop, and BB's provider retry must not
+    // resurrect the thread.
+    const retriesBefore = await drainAuditProviderRetries(deps, d.thread_id);
+    if (retriesBefore !== true) noteFailure(retriesBefore);
+    const queueBefore = await drainAuditQueuedMessages(deps, d.thread_id);
+    if (queueBefore !== true) noteFailure(queueBefore);
+
+    if (!failure) {
+      try {
+        await deps.stepsDeps.threads.stop({ threadId: d.thread_id });
+      } catch (e) {
+        if (!/not.?found|does not exist|deleted|archiv/i.test(message(e))) {
+          noteFailure(`threads.stop: ${message(e)}`);
         }
       }
-      const queued = (deps.stepsDeps.threads as unknown as {
-        queuedMessages?: {
-          delete?: (args: { threadId: string }) => Promise<unknown>;
-        };
-      }).queuedMessages;
-      if (queued?.delete) {
-        await queued.delete({ threadId: d.thread_id }).catch((e) =>
-          deps.log?.warn?.(
-            `orchestrator release: queued message delete: ${message(e)}`,
-          ),
-        );
-      }
-      await deps.stepsDeps.threads
-        .stop({ threadId: d.thread_id })
-        .catch((e) =>
-          deps.log?.warn?.(
-            `orchestrator release: orphan auditor stop: ${message(e)}`,
-          ),
-        );
     }
-    deps.store.completeCoordinatorCancel(d.id);
+
+    // Post-stop control reads. Even when an earlier cleanup failed, run
+    // the reads we can: the row remains pending either way, but a later
+    // sweep starts from the freshest state rather than a cached assumption.
+    let inactive = false;
+    try {
+      const thread = await deps.threads.get({ threadId: d.thread_id }).catch((e) => {
+        if (/not.?found|does not exist|deleted|archiv/i.test(message(e))) return null;
+        throw e;
+      });
+      inactive =
+        thread == null ||
+        thread.deletedAt != null ||
+        thread.archivedAt != null ||
+        thread.status === "idle" ||
+        thread.status === "error";
+      if (!inactive) {
+        noteFailure(`thread status is ${thread?.status ?? "?"}, not stopped`);
+      }
+    } catch (e) {
+      noteFailure(`threads.get: ${message(e)}`);
+    }
+    const retriesAfter = await drainAuditProviderRetries(deps, d.thread_id);
+    if (retriesAfter !== true) noteFailure(retriesAfter);
+    const queueAfter = await drainAuditQueuedMessages(deps, d.thread_id, true);
+    if (queueAfter !== true) noteFailure(queueAfter);
+
+    if (!failure && inactive) {
+      deps.store.completeCoordinatorCancel(d.id);
+    }
   }
 }
 
@@ -4149,17 +4282,19 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         const reissuePending = delegation.setup_errors.includes(
           '"step":"reissue-pending"',
         );
+        const dispatchFailed =
+          setupSteps.has("spawn-schema-rejected") ||
+          setupSteps.has("spawn_target_invalid") ||
+          setupSteps.has("dispatch-unknown") ||
+          setupSteps.has("metadata-api-unavailable") ||
+          setupSteps.has("thread-not-created");
         const failClosed = setupSteps.has("audit-input-lost")
           ? { reason: t("rel.auditInputLost"), text: "audit input lost" }
-          : setupSteps.has("review-verdict-unreadable")
-            ? { reason: t("rel.auditUnreadable"), text: "review verdict unreadable" }
-            : setupSteps.has("spawn-schema-rejected")
-              ? { reason: "spawn-schema-rejected", text: "spawn schema rejected" }
-              : setupSteps.has("spawn_target_invalid")
-                ? { reason: "spawn_target_invalid", text: "spawn target invalid" }
-                : setupSteps.has("metadata-api-unavailable")
-                  ? { reason: "metadata-api-unavailable", text: "metadata api unavailable" }
-                  : null;
+          : dispatchFailed
+            ? { reason: t("rel.auditDispatchFailed"), text: "audit dispatch failed" }
+            : setupSteps.has("review-verdict-unreadable")
+              ? { reason: t("rel.auditUnreadable"), text: "review verdict unreadable" }
+              : null;
         if (failClosed) {
           if (
             deps.store.transitionReleaseStatus(
@@ -4199,34 +4334,6 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         const timedOut =
           (deps.now?.() ?? Date.now()) - rootRow.created_at >
           auditT.auditTimeoutMinutes * 60_000;
-        if (
-          delegation.status === "dispatching" &&
-          !delegation.thread_id &&
-          !reissuePending &&
-          (deps.now?.() ?? Date.now()) - delegation.created_at >
-            ((await deps.loadPolicy()).policy?.timing?.postDispatchGraceMinutes ?? 5) * 60_000
-        ) {
-          if (
-            deps.store.transitionReleaseStatus(
-              row.id,
-              ["auditing"],
-              "failed",
-              "thread-not-created",
-              {
-                kind: "failed",
-                text: t("rel.auditFailClosedNotice", {
-                  taskKey: row.task_key,
-                  reason: "thread not created",
-                }),
-              },
-            )
-          ) {
-            s.failed++;
-            await cancelOrphanAuditChain(deps, row);
-            await deliverReleaseNotice(deps, row);
-          }
-          continue;
-        }
         if (activeLike) {
           if (timedOut) {
             if (
@@ -4326,17 +4433,62 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           }
         }
         if (!normalized && delegation.thread_id) {
-          const legacy = await lastAgentMessage(deps, delegation.thread_id).catch(
-            () => null,
-          );
+          let legacy: string | null = null;
+          try {
+            legacy = await lastAgentMessage(deps, delegation.thread_id);
+          } catch {
+            sourceUnreadable = true;
+          }
           if (legacy) {
             normalized = validRoleVerdictInText(legacy, "release-audit", t);
           }
         }
-        if (!normalized && sourceUnreadable && text == null) {
-          // The watchdog owns the bounded review-verdict-unreadable end;
-          // the pump neither guesses nor rejects on transport failure.
+        if (!normalized && sourceUnreadable) {
+          // ADR-0049 п.7: ANY unreadable verdict source is a wait — never
+          // a fallback parse of another payload into a fabricated REJECT.
+          // The pump owns the durable bound for rows already `done` (the
+          // watchdog no longer re-evaluates them); the terminal marker and
+          // the release failure are written only after the configured
+          // number of consecutive unreadable passes.
+          const curRead = deps.store.get(delegation.id) ?? delegation;
+          const prev = Number.parseInt(
+            deps.store.findSetupError(curRead, "verdict-read-failure")?.message ?? "0",
+            10,
+          );
+          const count = (Number.isFinite(prev) ? prev : 0) + 1;
+          deps.store.setSetupError(delegation.id, "verdict-read-failure", String(count));
+          const { policy: timingPolicy } = await deps.loadPolicy();
+          const maxAttempts = timingPolicy?.timing?.reviewVerdictMaxAttempts ?? 10;
+          if (count > maxAttempts) {
+            deps.store.addSetupError(
+              delegation.id,
+              "review-verdict-unreadable",
+              `verdict unreadable after ${count} pump passes`,
+            );
+            if (
+              deps.store.transitionReleaseStatus(
+                row.id,
+                ["auditing"],
+                "failed",
+                t("rel.auditUnreadable"),
+                {
+                  kind: "failed",
+                  text: t("rel.auditFailClosedNotice", {
+                    taskKey: row.task_key,
+                    reason: "review verdict unreadable",
+                  }),
+                },
+              )
+            ) {
+              s.failed++;
+              await cancelOrphanAuditChain(deps, row);
+              await deliverReleaseNotice(deps, row);
+            }
+          }
           continue;
+        }
+        if (normalized) {
+          deps.store.clearSetupError(delegation.id, "verdict-read-failure");
         }
         const verdict =
           normalized?.audit ?? parseAuditVerdict(text ?? "", t);

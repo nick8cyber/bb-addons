@@ -2304,6 +2304,77 @@ export class DelegationStore {
     })();
   }
 
+  /** ADR-0049 canonical dispatch-unknown negative: after the exact
+   * metadata search and its control re-read both prove that BB created no
+   * thread, the delegation terminal state and the release failure are one
+   * transaction. `thread-not-created` is machine-readable; the unique-index
+   * holder never remains active after the negative proof. */
+  failAuditThreadNotCreated(
+    id: number,
+    releaseError: string,
+    notice?: { kind: string; text: string },
+  ): { changed: boolean; releaseId: number | null } {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || (row.status !== "dispatching" && row.status !== "running")) {
+        return { changed: false, releaseId: null };
+      }
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        // corrupt setup_errors are replaced below
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel" &&
+          e?.step !== "reissue-pending" &&
+          e?.step !== "thread-not-created" &&
+          e?.step !== "metadata-api-unavailable",
+      );
+      errors.push({ step: "thread-not-created", message: "exact metadata search negative" });
+      errors.push({ step: "coordinator-cancel", message: "thread-not-created" });
+      const at = Date.now();
+      this.db
+        .prepare(
+          `UPDATE delegations SET status = 'cancelled', setup_errors = ?, updated_at = ?,
+           finished_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(errors), at, at, id);
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+
+      const rootId = this.reissueChainRootId(row);
+      const release = this.db
+        .prepare(
+          `SELECT * FROM releases
+           WHERE status = 'auditing'
+             AND (audit_delegation_id = ?
+                  OR COALESCE(audit_root_delegation_id, audit_delegation_id) = ?)
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(id, rootId) as ReleaseRow | undefined;
+      if (!release) return { changed: true, releaseId: null };
+      const noticeSet = notice
+        ? ", notice_text = ?, notice_kind = ?, notified_at = NULL"
+        : "";
+      const args: unknown[] = [releaseError, at, at];
+      if (notice) args.push(notice.text, notice.kind);
+      this.db
+        .prepare(
+          `UPDATE releases SET status = 'failed', error = ?, updated_at = ?,
+             terminal_at = COALESCE(terminal_at, ?)${noticeSet}
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(...args, release.id);
+      const freshRelease = this.getRelease(release.id);
+      if (freshRelease) this.emitReleaseTransition(freshRelease, "failed", at);
+      return { changed: true, releaseId: release.id };
+    })();
+  }
+
   /** ADR-0049 fail-closed: the durable audit input is gone. The terminal
    * `failed` status, the machine-readable `audit-input-lost` marker and
    * the removal of `reissue-pending` are one SQLite transaction. */

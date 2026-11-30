@@ -404,6 +404,7 @@ export const RU: Record<string, string> = {
     "{status} — {why}",
   "rel.auditCancelled": "аудит отменён, выкладки нет",
   "rel.auditInputLost": "вход аудита утрачен (audit-input-lost)",
+  "rel.auditDispatchFailed": "не удалось запустить аудит выкладки",
   "rel.auditUnreadable": "вердикт аудита не читается (review-verdict-unreadable)",
   "rel.auditFailClosedNotice":
     "выкладка {taskKey} отклонена fail-closed: {reason}",
