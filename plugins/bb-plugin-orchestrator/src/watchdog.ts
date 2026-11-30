@@ -3458,7 +3458,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     return hit.status === "done" || hit.status === "canceled";
   };
 
-  /** §5.6 п. 1.1 (PLUG-453, r34.26): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
+  /** §5.6 п. 1.1 (PLUG-453, r34.27): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
   const trackerTaskStatus = async (
     taskKey: string,
   ): Promise<string | null> => {

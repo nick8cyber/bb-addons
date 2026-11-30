@@ -75,6 +75,23 @@ test("readLocalTrackerTaskStatus: читает статус по основно�
     assert.equal(readLocalTrackerTaskStatus("INVALID", dbPath), null);
     assert.equal(readLocalTrackerTaskStatus("", dbPath), null);
     assert.equal(readLocalTrackerTaskStatus("PLUG-ABC", dbPath), null);
+
+    // Негативные тесты на пробелы/табуляцию вокруг дефиса (task_not_found)
+    assert.equal(readLocalTrackerTaskStatus("PLUG- 1", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG -1", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG - 1", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG\t-1", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-\t1", dbPath), null);
+
+    // Строгий разбор чисел: шестнадцатеричные, экспоненциальные, нецелые, знаковые
+    assert.equal(readLocalTrackerTaskStatus("PLUG-1e3", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-0x3e8", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-1E3", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-1000.0", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG- +1000", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-0000", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("PLUG-0", dbPath), null);
   } finally {
     cleanup();
   }

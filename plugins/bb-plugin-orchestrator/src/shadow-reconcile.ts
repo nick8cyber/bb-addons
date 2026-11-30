@@ -1234,7 +1234,7 @@ export async function syncShadowTerminalStatuses(
 }
 
 /**
- * §5.6 п. 1.1 (PLUG-453, r34.26): каноническая цепочка разрешения пути к SQLite базе трекера.
+ * §5.6 п. 1.1 (PLUG-453, r34.27): каноническая цепочка разрешения пути к SQLite базе трекера.
  * 1) tasksDbPath (явный параметр, приоритет для модульных тестов);
  * 2) process.env.BB_TASKS_DB_PATH (если задана и не пуста);
  * 3) experimental_dataDir / bb.server.experimental_dataDir -> plugins/tasks/data.db;
@@ -1271,7 +1271,7 @@ export function resolveTasksDbPath(
 }
 
 /**
- * §5.6 п. 1.1 (PLUG-453, r34.26): прямое чтение статуса задачи трекера из SQLite (read-only).
+ * §5.6 п. 1.1 (PLUG-453, r34.27): прямое чтение статуса задачи трекера из SQLite (read-only).
  * Запрос по PREFIX-NUMBER через tasks JOIN projects с фоллбэком на task_key_aliases.
  * Гарантированное закрытие соединения в finally.
  */
@@ -1289,11 +1289,12 @@ export function readLocalTrackerTaskStatus(
   if (lastDash <= 0 || lastDash === normKey.length - 1) {
     return null;
   }
-  const prefix = normKey.slice(0, lastDash).trim();
-  const numberText = normKey.slice(lastDash + 1).trim();
-  // Строгий разбор: только десятичные цифры. Number() пропускает "1e3", "0x3E8",
-  // "1000.0", "+5" и " 5", из-за чего ключ вида PLUG-1e3 дал бы чужой статус PLUG-1000.
-  if (!prefix || !/^[0-9]+$/.test(numberText)) {
+  const prefix = normKey.slice(0, lastDash);
+  const numberText = normKey.slice(lastDash + 1);
+  // Строгий разбор: только десятичные цифры и отсутствие пробелов/табуляции вокруг дефиса.
+  // normalizeTaskKey снаружи обрезает края, но не внутри: "PLUG- 453" или "PLUG -453" дают null.
+  // Number() пропускает "1e3", "0x3E8", "1000.0", "+5" и " 5", из-за чего ключ вида PLUG-1e3 дал бы чужой статус PLUG-1000.
+  if (!prefix || /\s/.test(prefix) || !/^[0-9]+$/.test(numberText)) {
     return null;
   }
   const num = Number(numberText);

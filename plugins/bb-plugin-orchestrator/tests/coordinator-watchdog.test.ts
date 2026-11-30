@@ -17,6 +17,7 @@ import {
 import {
   readLocalTrackerTaskStatus,
   resolveTasksDbPath,
+  trackerStatusViaCli,
 } from "../src/shadow-reconcile.js";
 import { makeTempDir } from "./helpers/temp.js";
 
@@ -58,11 +59,11 @@ function makeHarness(
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
-  const cliCalls: string[][] = [];
+  const cliCalls: (string[] & { opts?: { timeoutMs?: number } })[] = [];
   const taskStatuses = new Map<string, string>();
   const cli: BbCli = {
-    run: async (args) => {
-      cliCalls.push(args);
+    run: async (args, opts) => {
+      cliCalls.push(Object.assign([...args], { opts }));
       const key = args.join(" ");
       if (key.startsWith("tasks project list")) {
         return ok(
@@ -1172,7 +1173,7 @@ test("§5.6 (r34.1): an owner message after 24h inactivity un-gates the thread",
   assert.equal(h.sends.length, 1, "nudge fires after un-gating");
 });
 
-test("§5.6 (r34.26, PLUG-453) test 19: прямое чтение статуса трекера из SQLite и цепочка путей", async () => {
+test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса трекера из SQLite и цепочка путей", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bb-test19-tasks-"));
   const dbPath = join(dir, "tasks.db");
   const db = new DatabaseSync(dbPath);
@@ -1207,11 +1208,16 @@ test("§5.6 (r34.26, PLUG-453) test 19: прямое чтение статуса
       "PLUG- +1000",
       "PLUG-",
       "PLUG-0000",
+      "PLUG- 1",
+      "PLUG -1",
+      "PLUG - 1",
+      "PLUG\t-1",
+      "PLUG-\t1",
     ]) {
       assert.equal(
         readLocalTrackerTaskStatus(bogus, dbPath),
         null,
-        `нечисловой номер ${JSON.stringify(bogus)} не должен совпадать с задачей`,
+        `невалидный ключ ${JSON.stringify(bogus)} должен давать null`,
       );
     }
 
@@ -1283,7 +1289,7 @@ test("§5.6 (r34.26, PLUG-453) test 19: прямое чтение статуса
   }
 });
 
-test("§5.6 (r34.26, PLUG-453) test 20: фоллбэк на CLI при отсутствии или ошибке БД трекера", async () => {
+test("§5.6 (r34.27, PLUG-453) test 20: фоллбэк на CLI при отсутствии или ошибке БД трекера", async () => {
   // 1. Отсутствие файла БД -> прозрачный фоллбэк на CLI с сохранением таймаута 15 с в watchdog
   const hMissing = makeHarness({
     tasksDbPath: join(tmpdir(), "nonexistent-tasks-db-" + Date.now() + ".db"),
@@ -1296,6 +1302,11 @@ test("§5.6 (r34.26, PLUG-453) test 20: фоллбэк на CLI при отсу�
     (c) => c[0] === "tasks" && c[1] === "show" && c[2] === "PLUG-1",
   );
   assert.ok(showMissing, "CLI called on missing SQLite db");
+  assert.equal(
+    showMissing.opts?.timeoutMs,
+    15_000,
+    "Timeout in watchdog CLI fallback must be 15 000 ms",
+  );
 
   // 2. Сбой/ошибка чтения БД -> прозрачный фоллбэк на CLI без прерывания сторожа
   const dir = mkdtempSync(join(tmpdir(), "bb-corrupt-watchdog-"));
@@ -1311,24 +1322,58 @@ test("§5.6 (r34.26, PLUG-453) test 20: фоллбэк на CLI при отсу�
       (c) => c[0] === "tasks" && c[1] === "show" && c[2] === "PLUG-1",
     );
     assert.ok(showCorrupt, "CLI called on corrupted SQLite db");
+    assert.equal(
+      showCorrupt.opts?.timeoutMs,
+      15_000,
+      "Timeout in watchdog CLI fallback must be 15 000 ms",
+    );
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {}
   }
+
+  // 3. Таймаут 10 с в shadow-reconcile
+  const srCalls: { args: string[]; opts?: { timeoutMs?: number } }[] = [];
+  const srCli = {
+    run: async (args: string[], opts?: { timeoutMs?: number }) => {
+      srCalls.push({ args, opts });
+      return { exitCode: 0, stdout: JSON.stringify({ task: { status: "sr_ok" } }) };
+    },
+  };
+  const srFn = trackerStatusViaCli(srCli as any, {
+    tasksDbPath: join(tmpdir(), "nonexistent-sr-" + Date.now() + ".db"),
+  });
+  const srStatus = await srFn("PLUG-1");
+  assert.equal(srStatus, "sr_ok");
+  assert.equal(
+    srCalls[0]?.opts?.timeoutMs,
+    10_000,
+    "Timeout in shadow-reconcile CLI fallback must be 10 000 ms",
+  );
 });
 
-test("§5.6 (r34.26, PLUG-453) test 21: дедупликация, TTL терминальных и backoff в reconcileUpstreamPass", async () => {
+test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терминальных и backoff в reconcileUpstreamPass", async () => {
   const h = makeHarness();
   const c = h.coordinator("thr_c");
 
-  // 1. Дедупликация seenTaskKeys: три делегирования с одинаковым task_key
-  h.doneDelegation("thr_c", "PLUG-DEDUP", "failed");
-  h.doneDelegation("thr_c", "PLUG-DEDUP", "failed");
+  // 1. Дедупликация seenTaskKeys: мокаем coordinatorPendingDelegations, чтобы проход
+  // реально видел несколько строк с одинаковым task_key (в БД coordinatorPendingSelect
+  // фильтрует d.id = MAX(id), но несколько координаторов или разные строки с одним ключом
+  // должны дедуплицироваться по seenTaskKeys в рамках одного такта reconcileUpstreamPass).
   h.doneDelegation("thr_c", "PLUG-DEDUP", "failed");
   h.taskStatuses.set("PLUG-DEDUP", "in_progress");
 
-  await h.watchdog.reconcileUpstream();
+  h.store.coordinatorPendingDelegations = (threadId: string, installedAt = 0) => {
+    return [
+      { id: 101, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 102, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 103, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
+    ];
+  };
+
+  const passRes = await h.watchdog.reconcileUpstream();
+  assert.equal(passRes.trackerChecked, 3, "All 3 pending rows were seen in the pass");
   const dedupCalls = h.cliCalls.filter(
     (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-DEDUP",
   );
