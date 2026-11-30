@@ -1729,6 +1729,9 @@ async function refuseDispatch(
   detail: string,
   code = "dispatch-failed",
 ): Promise<never> {
+  const machineCode =
+    (/^([a-z0-9_:-]+):/i.exec(detail)?.[1]) ??
+    (code !== "dispatch-failed" ? code : "dispatch-failed");
   const t = deps.t ?? T_RU;
   // §17.2 (e2e 6 + PLUG-211 С4): an undispatchable route (bad reasoning
   // level, removed model) leaves its reason as a task comment — once.
@@ -1759,11 +1762,16 @@ async function refuseDispatch(
     if (
       row.level === "release-audit" &&
       row.reissue_of != null &&
-      deps.store.failReleaseAuditDispatchRefused(row.id, detail, code)
+      deps.store.failReleaseAuditDispatchRefused(row.id, detail, machineCode)
     ) {
       // written atomically above
     } else {
-      deps.store.setStatus(row.id, "failed");
+      deps.store.inTransaction(() => {
+        deps.store.setStatus(row.id, "failed");
+        if (row.level === "release-audit") {
+          deps.store.addSetupError(row.id, machineCode, detail);
+        }
+      });
     }
   } else {
     deps.store.remove(row.id);

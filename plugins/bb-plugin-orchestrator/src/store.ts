@@ -1347,6 +1347,12 @@ export class DelegationStore {
     },
   ): boolean {
     const moved = this.db.transaction(() => {
+      if (to === "done") {
+        const cur = this.get(id);
+        if (!cur || cur.setup_errors.includes('"step":"coordinator-cancel-pending"')) {
+          return false;
+        }
+      }
       const at = Date.now();
       const info = this.db
         .prepare(
@@ -2424,7 +2430,7 @@ export class DelegationStore {
    * `cancelled` state, the permanent `coordinator-cancel` marker and the
    * removal of `coordinator-cancel-pending` are one transaction — the
    * reissue CAS never races a half-written cancellation. */
-  completeCoordinatorCancel(id: number): boolean {
+  completeCoordinatorCancel(id: number, actor: string = "release-terminal"): boolean {
     return this.db.transaction(() => {
       const row = this.get(id);
       if (!row) return false;
@@ -2442,7 +2448,7 @@ export class DelegationStore {
           e?.step !== "reissue-pending" &&
           e?.step !== "queue-waiting",
       );
-      errors.push({ step: "coordinator-cancel", message: "release-terminal" });
+      errors.push({ step: "coordinator-cancel", message: actor });
       const at = Date.now();
       this.db
         .prepare(

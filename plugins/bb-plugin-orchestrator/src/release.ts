@@ -3753,9 +3753,19 @@ async function runReleaseSteps(
     // the server, so the release stays `auditing` and the §7 exact
     // metadata reconcile owns the terminal decision.
     if ((e as { code?: string }).code !== "dispatch-unknown") {
+      const curRel = deps.store.getRelease(release.id) ?? release;
+      const auditDelId = curRel.audit_delegation_id ?? release.audit_delegation_id;
+      const isAuditDispatchFail =
+        auditDelId != null &&
+        (deps.store.get(auditDelId)?.status === "failed" ||
+          (e as { code?: string }).code === "spawn_target_invalid" ||
+          (e as { code?: string }).code === "spawn-schema-rejected" ||
+          (e as { code?: string }).code === "dispatch-failed");
       deps.store.updateRelease(release.id, {
         status: "failed",
-        error: message(e).slice(0, 400),
+        error: isAuditDispatchFail
+          ? t("rel.auditDispatchFailed")
+          : message(e).slice(0, 400),
       });
     }
     throw e;

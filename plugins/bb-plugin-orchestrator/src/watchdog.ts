@@ -1773,7 +1773,7 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   const toCancelled = async (row: DelegationRow, reason: string) => {
     const fresh = store.get(row.id);
-    if (!fresh || !isActive(fresh.status)) return;
+    if (!fresh || !isActive(fresh.status) || hasSetupError(fresh, "coordinator-cancel-pending")) return;
     store.setStatus(fresh.id, "cancelled");
     clearMarks(fresh.id);
     // §16.1/PLUG-184: a cancelled row's queued auto-retry would lift the
@@ -4631,7 +4631,6 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
     }
     const dispatchUnknownAudit =
-      row.level === RELEASE_AUDIT_LEVEL &&
       hasSetupError(row, "coordinator-cancel-pending");
     if (
       now() - row.created_at < dispatchGrace &&
@@ -4639,19 +4638,21 @@ export function createWatchdog(deps: WatchdogDeps) {
     ) {
       return;
     }
-    // ADR-0049: once a release-audit row is marked for cancellation,
+    // ADR-0049 / §16.1: once a row is marked for cancellation,
     // finding/persisting its thread is only cleanup input — never a
-    // reason to finish dispatch and start supervising it as a live audit.
+    // reason to finish dispatch and start supervising it as a live task.
     // The row keeps the unique-index slot until §16.1 confirms stop,
     // empty provider-retry and empty queued messages together.
     if (
-      row.level === RELEASE_AUDIT_LEVEL &&
       row.thread_id &&
       hasSetupError(row, "coordinator-cancel-pending")
     ) {
       if (row.status === "dispatching") store.setStatus(row.id, "running");
       if (await confirmStop(store.get(row.id) ?? row)) {
-        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+        const actor =
+          store.findSetupError(row, "coordinator-cancel-pending")?.message ??
+          "cli";
+        if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
       }
       return;
     }
@@ -4839,13 +4840,15 @@ export function createWatchdog(deps: WatchdogDeps) {
       store.setThreadInfo(row.id, threadId);
       s.relinked++;
       if (
-        row.level === RELEASE_AUDIT_LEVEL &&
         hasSetupError(row, "coordinator-cancel-pending")
       ) {
         store.setStatus(row.id, "running");
         const linked = store.get(row.id) ?? row;
         if (await confirmStop(linked)) {
-          if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+          const actor =
+            store.findSetupError(row, "coordinator-cancel-pending")?.message ??
+            "cli";
+          if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
         }
         return;
       }
@@ -4864,15 +4867,17 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const reconcileRunning = async (row: DelegationRow, s: ReconcileSummary) => {
-    // A release-audit row whose dispatch-unknown search already linked the
+    // A delegation row whose dispatch-unknown search already linked the
     // partial thread is running ONLY as a cancellation holder. Do not
-    // evaluate it as a live audit; retry §16.1 until the stop is proven.
+    // evaluate it as a live task; retry §16.1 until the stop is proven.
     if (
-      row.level === RELEASE_AUDIT_LEVEL &&
       hasSetupError(row, "coordinator-cancel-pending")
     ) {
       if (await confirmStop(row)) {
-        if (store.completeCoordinatorCancel(row.id)) s.cancelled++;
+        const actor =
+          store.findSetupError(row, "coordinator-cancel-pending")?.message ??
+          "cli";
+        if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
       }
       return;
     }

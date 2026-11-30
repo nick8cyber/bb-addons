@@ -873,9 +873,126 @@ test("cancel surfaces the thread-lookup failure as a warning", async () => {
     threadId: "thr_coord",
   });
   const body = JSON.parse(res.stdout) as { status: string; warning?: string };
-  assert.equal(body.status, "cancelled");
+  assert.equal(body.status, "dispatching");
   assert.match(body.warning ?? "", /task thread lookup failed/);
   assert.deepEqual(stops, []);
+});
+
+test("PLUG-448: manual cancel failure keeps row running in coordinator-cancel-pending, blocks new delegation with task-already-delegated, frees on reconcile", async () => {
+  let stopFails = true;
+  let stopped = false;
+  const { cli } = fakeCli((args) => {
+    const key = args.join(" ");
+    if (key.startsWith("provider-retry")) return ok(JSON.stringify({ retries: [] }));
+    return undefined;
+  });
+  const host = await hostWith(
+    {
+      policy: JSON.stringify({
+        version: 1,
+        levels: {
+          simple: { chain: ["simple"] },
+          "release-audit": { chain: ["simple"], autoFallback: true },
+        },
+        routes: { simple: { preset: "simple", provider: "acp-opencode" } },
+      }),
+      release: JSON.stringify({
+        defaults: { target: { action: "push", branch: "main" } },
+      }),
+    },
+    cli,
+    {
+      system: {
+        version: async () => ({ currentVersion: "0.50.0" }),
+        config: async () => ({
+          serverCapabilities: {
+            atomicThreadSpawnMetadata: true,
+            immutablePluginMetadata: true,
+          },
+        }),
+      },
+      threads: {
+        ...COORDINATOR_SDK,
+        update: async () => ({}),
+        get: async ({ threadId }: { threadId: string }) =>
+          threadId === "thr_exec"
+            ? {
+                id: "thr_exec",
+                status: stopped ? "idle" : "active",
+                archivedAt: null,
+                deletedAt: null,
+              }
+            : COORDINATOR_SDK.get(),
+        stop: async ({ threadId }: { threadId: string }) => {
+          if (stopFails) throw new Error("network partition during stop");
+          stopped = true;
+          return {};
+        },
+        queuedMessages: {
+          list: async () => [],
+          delete: async () => ({}),
+        },
+      },
+    },
+  );
+
+  const delegated = await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(delegated.exitCode, 0);
+
+  // 1. Manual cancel while threads.stop fails
+  const cancelRes = await host.harness.runCli(["cancel", "1", "--json"], {
+    threadId: "thr_coord",
+  });
+  assert.equal(cancelRes.exitCode, 0);
+  const cancelBody = JSON.parse(cancelRes.stdout) as {
+    ok: boolean;
+    status: string;
+    warning?: string;
+  };
+  assert.equal(cancelBody.ok, true);
+  assert.equal(cancelBody.status, "running", "row status must stay running when stop unconfirmed");
+  assert.match(cancelBody.warning ?? "", /network partition during stop/);
+
+  const store = new DelegationStore(host.bb.storage.database());
+  const freshDel = store.get(1)!;
+  assert.equal(freshDel.status, "running");
+  assert.match(freshDel.setup_errors, /coordinator-cancel-pending/);
+
+  // 2. A repeated delegation during unconfirmed stop is rejected with task-already-delegated
+  const reDelegateRes = await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(reDelegateRes.exitCode, 1);
+  const reDelegateBody = JSON.parse(reDelegateRes.stdout) as {
+    error: { code: string };
+  };
+  assert.equal(reDelegateBody.error.code, "task-already-delegated");
+
+  // 3. Stop conditions succeed on next reconcile (§16.1)
+  stopFails = false;
+  const reconcileRes = await host.harness.runCli(["reconcile", "--json"], {
+    threadId: "thr_coord",
+  });
+  assert.equal(reconcileRes.exitCode, 0);
+
+  const finalDel = store.get(1)!;
+  assert.equal(finalDel.status, "cancelled", "confirmed stop transitions to cancelled");
+  assert.match(finalDel.setup_errors, /coordinator-cancel/);
+  assert.ok(!finalDel.setup_errors.includes("coordinator-cancel-pending"));
+
+  // 4. Index is freed: activeByTaskKey is null/undefined
+  assert.equal(store.activeByTaskKey("PLUG-1"), undefined, "index slot is freed");
+
+  // 5. Subsequent delegation can now claim the slot
+  const nextDelegated = await host.harness.runCli(
+    ["delegate", "PLUG-1", "--level", "simple", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(nextDelegated.exitCode, 0);
 });
 
 test("a stopped watchdog service ignores thread events (dispose)", async () => {

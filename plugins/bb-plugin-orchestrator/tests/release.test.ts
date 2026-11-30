@@ -41,6 +41,7 @@ import {
   type ReleaseDeps,
   type ReleaseThreads,
 } from "../src/release.js";
+import { T_RU } from "../src/i18n/index.js";
 import {
   GLUED_PATH_LINE,
   LEAK_GHP_SECRET,
@@ -544,6 +545,7 @@ function makeDeps(repo: string, overrides: Partial<{
   sendError?: () => Error;
   /** r10 п.5: тред координатора удалён — send всегда «not found». */
   sendThreadGone?: boolean;
+  presetEnvironmentKind?: string;
 }> = {}) {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
@@ -643,7 +645,7 @@ function makeDeps(repo: string, overrides: Partial<{
               modelId: "m1",
               reasoningLevel: "medium",
               permissionMode: "auto",
-              environmentKind: "project-default",
+              environmentKind: overrides.presetEnvironmentKind ?? "project-default",
             },
           }),
         );
@@ -8997,4 +8999,40 @@ test("PLUG-448 regression: terminal release cleans up reissued/failed audit dele
   assert.equal(auditFresh.status, "reissued", "delegation status remained reissued, not overwritten");
   // 5) Revive is strictly rejected
   assert.equal(store.revive(audit.id), false, "revive must be forbidden on release-audit row");
+});
+
+test("PLUG-448: primary local pre-spawn refusal marks delegation failed, release rel.auditDispatchFailed, frees index, no spawn", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, spawnCalls } = makeDeps(repo, { presetEnvironmentKind: "new-worktree" });
+  // Simulate pre-spawn refusal by returning empty primaryHostId:
+  deps.stepsDeps.primaryHostId = async () => "";
+
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) =>
+      (e as { code?: string }).code === "dispatch-failed" &&
+      /spawn_target_invalid/.test((e as { message: string }).message),
+  );
+
+  // 1. threads.spawn was NOT called
+  assert.equal(spawnCalls.length, 0, "threads.spawn was NOT called");
+
+  // 2. Audit delegation record is in status 'failed' with machine refusal code in setup_errors
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  assert.ok(audit, "audit delegation was created");
+  assert.equal(audit.status, "failed", "delegation status must be failed");
+  assert.match(audit.setup_errors, /spawn_target_invalid/);
+
+  // 3. Release status is 'failed' with error strictly equal to rel.auditDispatchFailed (not raw exception text!)
+  const releases = store.releasesByStatuses(["failed"]);
+  assert.equal(releases.length, 1);
+  assert.equal(
+    releases[0]!.error,
+    T_RU("rel.auditDispatchFailed"),
+    "release error must be deterministic rel.auditDispatchFailed",
+  );
+
+  // 4. Partial unique index delegations(task_key) is freed: no active delegations for PLUG-1
+  const active = store.activeByTaskKey("PLUG-1");
+  assert.equal(active, undefined, "unique index slot must be freed immediately");
 });

@@ -4157,12 +4157,13 @@ export async function createPlugin(
           `delegation ${row.id} is already ${row.status}`,
         );
       }
+      const actor = callerThreadId ?? "cli";
       // ADR-0049: a busy-route row that still carries `queue-waiting` is
       // proven pre-spawn. Winning this CAS is the whole cancellation —
       // no thread lookup, no dispatch-unknown search, and the self-cancel
       // delivery marker is written in the same transaction.
       if (
-        store.cancelQueuedPreSpawn(row.id, callerThreadId ?? "cli", {
+        store.cancelQueuedPreSpawn(row.id, actor, {
           selfCancel: true,
         })
       ) {
@@ -4190,38 +4191,120 @@ export async function createPlugin(
         }
         if (stopTarget) store.setThreadInfo(row.id, stopTarget);
       }
-      // Status first, stop second — otherwise our own stop can read as external.
-      store.setStatus(row.id, "cancelled");
-      // PLUG-224: the coordinator cancelled it — the §16.5 delivery
-      // must not tail «исполнитель закончил без отчёта».
-      store.addSetupError(
-        row.id,
-        "coordinator-cancel",
-        callerThreadId ?? "cli",
-      );
+
+      // ADR-0049 / §16.1 canonical cancel protocol:
+      // Keep record in dispatching/running with coordinator-cancel-pending
+      // to hold the partial unique index from split-brain until confirmed.
+      store.addSetupError(row.id, "coordinator-cancel-pending", actor);
+      if (stopTarget && row.status === "dispatching") {
+        store.setStatus(row.id, "running");
+      }
+
+      let stopFailure: string | null = null;
+      const noteFailure = (why: string) => {
+        stopFailure ??= why;
+        warning = warning ? `${warning}; ${why}` : why;
+      };
+
       if (stopTarget) {
-        // §16.1/PLUG-184: the thread's queued BB auto-retry is cancelled
-        // BEFORE our stop — otherwise it lifts the cancelled executor
-        // back minutes later. A cancel failure does not block the user's
-        // cancel; it surfaces as the warning.
-        const cancelled = await cancelProviderRetries(
-          providerRetryCli(bbCli),
-          stopTarget,
-        );
+        // 1) Cancel provider-retry
+        const retryCli = providerRetryCli(bbCli);
+        const cancelled = await cancelProviderRetries(retryCli, stopTarget);
         if (cancelled !== true) {
-          warning = `auto-retry cancel failed: ${cancelled}`;
+          noteFailure(`auto-retry cancel failed: ${cancelled}`);
         }
+
+        // 2) Delete queued messages
+        const queue = watchdogThreads.queuedMessages;
+        const isMissing = (e: unknown) =>
+          /not.?found|does not exist|deleted|archiv|not stubbed/i.test(describeError(e));
+        let queuedRows: unknown[] = [];
+        try {
+          queuedRows = (await queue?.list({ threadId: stopTarget })) ?? [];
+        } catch (e) {
+          if (!isMissing(e)) {
+            noteFailure(`queuedMessages.list: ${describeError(e)}`);
+          }
+        }
+        if (queuedRows.length > 0) {
+          if (!queue?.delete) {
+            noteFailure("queuedMessages.delete unavailable");
+          } else {
+            for (const entry of queuedRows) {
+              const qid = (entry as { id?: unknown })?.id;
+              if (typeof qid === "string" && qid) {
+                try {
+                  await queue.delete({ threadId: stopTarget, queuedMessageId: qid });
+                } catch (e) {
+                  if (!isMissing(e)) {
+                    noteFailure(`queuedMessages.delete ${qid}: ${describeError(e)}`);
+                  }
+                }
+              } else {
+                noteFailure("queuedMessages.list: row without id");
+              }
+            }
+          }
+        }
+
+        // 3) Call threads.stop
         try {
           await bb.sdk.threads.stop({ threadId: stopTarget });
         } catch (e) {
-          warning = `thread stop failed: ${describeError(e)}`;
-          store.addSetupError(row.id, "cancel-stop", warning);
+          if (!isMissing(e)) {
+            noteFailure(`thread stop failed: ${describeError(e)}`);
+            store.addSetupError(row.id, "cancel-stop", describeError(e));
+          }
+        }
+
+        // 4) Verify inactivity (status idle or error, or absent) and empty queues (§16.1)
+        let inactive = false;
+        try {
+          const thread = await watchdogThreads.get({ threadId: stopTarget }).catch((e) => {
+            if (isMissing(e)) return null;
+            throw e;
+          });
+          inactive =
+            thread == null ||
+            (thread as { deletedAt?: unknown }).deletedAt != null ||
+            (thread as { archivedAt?: unknown }).archivedAt != null ||
+            thread.status === "idle" ||
+            thread.status === "error" ||
+            thread.status == null;
+          if (!inactive) {
+            noteFailure(`thread status is ${thread?.status ?? "?"}, not stopped`);
+          }
+        } catch (e) {
+          noteFailure(`threads.get: ${describeError(e)}`);
+        }
+
+        const retriesAfter = await cancelProviderRetries(retryCli, stopTarget);
+        if (retriesAfter !== true) {
+          noteFailure(`auto-retry re-check failed: ${retriesAfter}`);
+        }
+
+        try {
+          const remainingQueued = (await queue?.list({ threadId: stopTarget })) ?? [];
+          if (remainingQueued.length > 0) {
+            noteFailure(`queuedMessages: queue still non-empty (${remainingQueued.length})`);
+          }
+        } catch (e) {
+          if (!isMissing(e)) {
+            noteFailure(`queuedMessages re-read: ${describeError(e)}`);
+          }
+        }
+
+        // 5) Only after simultaneous confirmation of all conditions, call completeCoordinatorCancel
+        if (!stopFailure && inactive) {
+          store.completeCoordinatorCancel(row.id, actor);
         }
       }
+
+      const fresh = store.get(row.id) ?? row;
       return {
         ok: true as const,
         delegationId: row.id,
-        status: "cancelled" as const,
+        status: fresh.status,
         ...(warning ? { warning } : {}),
       };
     });
