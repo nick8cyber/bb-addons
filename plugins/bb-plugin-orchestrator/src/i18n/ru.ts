@@ -403,6 +403,10 @@ export const RU: Record<string, string> = {
     "выкладка {taskKey} остановлена: проверяющий агент завершился исходом " +
     "{status} — {why}",
   "rel.auditCancelled": "аудит отменён, выкладки нет",
+  "rel.auditInputLost": "вход аудита утрачен (audit-input-lost)",
+  "rel.auditUnreadable": "вердикт аудита не читается (review-verdict-unreadable)",
+  "rel.auditFailClosedNotice":
+    "выкладка {taskKey} отклонена fail-closed: {reason}",
   "rel.auditExhausted": "цепочка {level} исчерпана, выкладки нет",
   "rel.rejectReasonUnparsable": "ответ аудитора не парсится",
   "rel.rejectUnparsableSuffix": " (ответ не парсится)",
@@ -659,6 +663,7 @@ export const RU: Record<string, string> = {
   "pol.levelsReq": "нужен объект описаний уровней",
   "pol.levelObject": "уровень должен быть объектом",
   "pol.isString": "должна быть строка",
+  "pol.releaseAuditAutoFallbackRequired": "true required",
   "pol.isBool": "должен быть boolean",
   "pol.roleEnum": 'должно быть "auditor", "researcher", "architect" или "executor"',
   // §20.2 (r34.4): устаревшие поля маршрута — предупреждения, не ошибки.

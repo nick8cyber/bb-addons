@@ -405,6 +405,10 @@ export const EN: Record<string, string> = {
     "release {taskKey} stopped: the reviewing agent finished with " +
     "outcome {status} — {why}",
   "rel.auditCancelled": "the audit was cancelled, no release",
+  "rel.auditInputLost": "audit input lost (audit-input-lost)",
+  "rel.auditUnreadable": "audit verdict unreadable (review-verdict-unreadable)",
+  "rel.auditFailClosedNotice":
+    "release {taskKey} failed closed: {reason}",
   "rel.auditExhausted": "the {level} chain is exhausted, no release",
   "rel.rejectReasonUnparsable": "the auditor's reply does not parse",
   "rel.rejectUnparsableSuffix": " (unparsable reply)",
@@ -661,6 +665,7 @@ export const EN: Record<string, string> = {
   "pol.levelsReq": "required object of level definitions",
   "pol.levelObject": "level must be an object",
   "pol.isString": "must be a string",
+  "pol.releaseAuditAutoFallbackRequired": "true required",
   "pol.isBool": "must be a boolean",
   "pol.roleEnum": 'must be "auditor", "researcher", "architect" or "executor"',
   "pol.toolsDeprecated":

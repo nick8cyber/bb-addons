@@ -8506,11 +8506,12 @@ test("PLUG-448 п.4: reissue-pending terminal row does not drop the release", as
   const { deps, store } = makeDeps(repo);
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
-  // Watchdog outcome path: row is terminal but the reissue hold marker stands.
+  // Real watchdog crash-window shape: the row is still ACTIVE and owns
+  // the unique index; only the reissue hold marker has been written.
   store.addSetupError(audit.id, "reissue-pending", "quota");
-  store.setStatus(audit.id, "quota");
+  assert.equal(store.get(audit.id)!.status, "running");
   const s = await pumpReleases(deps);
-  assert.equal(s.failed, 0, "marked terminal row must not drop the release");
+  assert.equal(s.failed, 0, "marked active row must not drop the release");
   assert.equal(store.releasesByStatuses(["auditing"]).length, 1, "release still auditing");
 });
 
@@ -8521,7 +8522,7 @@ test("PLUG-448 п.4: pump follows the chain leaf, not the latest row of the task
   const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
   // Atomic reissue: old row → reissued, successor inserted, pointer moved.
   store.addSetupError(audit.id, "reissue-pending", "quota");
-  store.setStatus(audit.id, "quota");
+  assert.equal(store.get(audit.id)!.status, "running", "hold written before terminal status");
   const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
   assert.ok(next, "reissue of an auditing release chain succeeds");
   const row = store.getRelease(res.releaseId)!;
@@ -8563,7 +8564,7 @@ test("PLUG-448 п.4: timeout counts from the chain root, not the leaf", async ()
   const { deps, store, db } = makeDeps(repo);
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
-  store.setStatus(audit.id, "quota");
+  store.addSetupError(audit.id, "reissue-pending", "quota");
   const next = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
   // The successor is young; the ROOT is older than the 30-minute budget.
   const old = Date.now() - 31 * 60_000;

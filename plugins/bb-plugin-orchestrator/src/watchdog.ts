@@ -13,6 +13,7 @@
  * through the shared `enqueue` chain with `delegate`, so the watchdog,
  * `delegate` and `cancel` cannot interleave.
  */
+import { accessSync, constants as fsConstants } from "node:fs";
 import { OrchestratorError } from "./errors.js";
 import { DEVIN_PRESET_CONTRACT } from "./devin-preset.js";
 import {
@@ -47,7 +48,10 @@ import {
   deliverReleaseNotice,
   parseAuditVerdict,
   settingsProjectId,
+  validRoleVerdictInComments,
+  validRoleVerdictInText,
   verdictDetailsInBody,
+  type AuditVerdict,
 } from "./release.js";
 import {
   resolveProject,
@@ -406,6 +410,8 @@ export interface WatchdogDeps {
       onDispatchFailure?: "remove" | "fail";
       coordinatorProjectId?: string | null;
       from?: string;
+      /** ADR-0049: restored durable input for a release-audit launch. */
+      instructions?: string;
     },
   ): Promise<DispatchStepsResult>;
   /** §4 steps 4–6 on a `dispatching` row that already has `thread_id`. */
@@ -624,6 +630,70 @@ export function createWatchdog(deps: WatchdogDeps) {
   const clearMarks = (id: number) => {
     interrupted.delete(id);
     lastErrorText.delete(id);
+  };
+
+
+  /** ADR-0049 п.4: the release-audit reissue hold is written synchronously
+   * while the row still owns the active unique-index slot. Terminal outcome
+   * is written only after the stop is confirmed (or no successor exists). */
+  const markReleaseAuditReissuePending = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "unavailable" | "failed",
+  ): DelegationRow => {
+    if (
+      row.level === RELEASE_AUDIT_LEVEL &&
+      isActive(row.status) &&
+      !hasSetupError(row, "coordinator-cancel") &&
+      !hasSetupError(row, "audit-input-lost") &&
+      !hasSetupError(row, "review-verdict-unreadable") &&
+      !hasSetupError(row, "reissue-pending")
+    ) {
+      store.addSetupError(row.id, "reissue-pending", outcome);
+    }
+    return store.get(row.id) ?? row;
+  };
+
+  const outcomeTerminalStatus = (
+    outcome: "stalled" | "quota" | "unavailable" | "failed",
+  ): "stalled" | "quota" | "failed" =>
+    outcome === "unavailable" ? "stalled" : outcome;
+
+  const finishReleaseAuditWithoutSuccessor = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "unavailable" | "failed",
+  ) => {
+    if (row.level === RELEASE_AUDIT_LEVEL && isActive(row.status)) {
+      store.finishReissuePending(row.id, outcomeTerminalStatus(outcome));
+    } else {
+      store.clearSetupError(row.id, "reissue-pending");
+    }
+  };
+
+
+  /** ADR-0049 п.2: every release-audit launch gets the SAME durable audit
+   * input — the packet path and head SHA stored on the release row. NULL,
+   * an unreadable packet or a missing release binding are fail-closed. */
+  const releaseAuditInstructions = (row: DelegationRow): string | null => {
+    const rootId = store.reissueChainRootId(row);
+    const release = store.auditingReleaseByAuditRoot(rootId);
+    const packet = release?.audit_packet_path;
+    const sha = release?.audit_head_sha ?? release?.head_sha;
+    if (!release || !packet || !sha) return null;
+    try {
+      accessSync(packet, fsConstants.R_OK);
+    } catch {
+      return null;
+    }
+    return t("rel.auditInstr", {
+      taskKey: row.task_key,
+      packet,
+      repo: release.repo_path,
+      sha,
+    });
+  };
+
+  const failAuditInputLost = (row: DelegationRow, detail: string) => {
+    store.failAuditInputLost(row.id, detail);
   };
 
   const matchesQuota = (text: string, patterns: readonly string[]) => {
@@ -916,17 +986,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     // or a failed successor insert never drops the release mid-chain.
     // store.reissue strips the marker in the same transaction as the
     // successor insert.
-    if (
-      row.level === RELEASE_AUDIT_LEVEL &&
-      (row.status === "stalled" ||
-        row.status === "quota" ||
-        row.status === "failed") &&
-      !hasSetupError(row, "reissue-pending") &&
-      !hasSetupError(row, "coordinator-cancel")
-    ) {
-      store.addSetupError(row.id, "reissue-pending", outcome);
-      row = store.get(row.id) ?? row;
-    }
+    row = markReleaseAuditReissuePending(row, outcome);
     const info = await routeInfo(row);
     const outcomeText =
       outcome === "stalled"
@@ -972,7 +1032,12 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     let nextName: string | undefined;
     let nextRoute: PolicyRoute | undefined;
-    if (info.level?.autoFallback && info.policy) {
+    if (
+      info.level?.autoFallback &&
+      info.policy &&
+      !hasSetupError(row, "audit-input-lost") &&
+      !hasSetupError(row, "review-verdict-unreadable")
+    ) {
       // §5.4 rev 13 + §16.8/§2.3 (PLUG-182): for a natural chain route the
       // candidates are the routes AFTER the current one (only routes an
       // auto-reissue already used are excluded — `reissue_of IS NOT
@@ -1077,6 +1142,15 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       }
 
+      let auditInstructions: string | undefined;
+      if (row.level === RELEASE_AUDIT_LEVEL) {
+        const restored = releaseAuditInstructions(row);
+        if (restored == null) {
+          failAuditInputLost(row, "audit packet missing or unreadable");
+          return;
+        }
+        auditInstructions = restored;
+      }
       // §5.4 rev 15: the task may already carry an active delegation (the
       // coordinator re-delegated manually while the stop retried) — the
       // unique index then refuses the insert; the row keeps its outcome
@@ -1093,7 +1167,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         const current = store.get(row.id) ?? row;
         // ADR-0049: the insert itself failed — no successor is coming,
         // the hold must end so the pump can finish the release.
-        store.clearSetupError(row.id, "reissue-pending");
+        finishReleaseAuditWithoutSuccessor(row, outcome);
         if (!hasSetupError(current, "reissue-conflict")) {
           store.addSetupError(row.id, "reissue-conflict", message(e));
           await report(
@@ -1114,6 +1188,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             onDispatchFailure: "fail",
             coordinatorProjectId: coord?.projectId ?? null,
             from: fresh.continue_from ?? undefined,
+            instructions: auditInstructions,
           });
           await report(
             row,
@@ -1163,7 +1238,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         : t("wd.noRoute");
     // ADR-0049: no successor will be inserted (refused, no route, row
     // gone) — the hold ends here; the pump reads the terminal outcome.
-    store.clearSetupError(row.id, "reissue-pending");
+    finishReleaseAuditWithoutSuccessor(row, outcome);
     await report(
       row,
       t("wd.reissueCoordinator", {
@@ -1198,11 +1273,15 @@ export function createWatchdog(deps: WatchdogDeps) {
           : detail
             ? t("wd.quotaDetail", { detail: detail.slice(0, 120) })
             : t("wd.quota");
+    row = markReleaseAuditReissuePending(row, outcome);
     if (await confirmStop(row)) {
       await outcomeAndMaybeReissue(row, outcome, detail);
       return;
     }
-    // Message the coordinator once; the reconcile retry is silent.
+    // Message the coordinator once; the reconcile retry is silent. For
+    // release-audit the active row keeps the unique index under
+    // reissue-pending and the stop failure stays in the plugin log only.
+    if (row.level === RELEASE_AUDIT_LEVEL) return;
     const current = store.get(row.id) ?? row;
     if (!hasSetupError(current, "watchdog-stop-reported")) {
       store.addSetupError(row.id, "watchdog-stop-reported", "coordinator notified");
@@ -1265,9 +1344,13 @@ export function createWatchdog(deps: WatchdogDeps) {
   const toStalled = async (row: DelegationRow, detail: string) => {
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
-    store.setStatus(fresh.id, "stalled"); // status first, stop second (§5.3)
+    if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
+      markReleaseAuditReissuePending(fresh, "stalled");
+    } else {
+      store.setStatus(fresh.id, "stalled"); // status first, stop second (§5.3)
+    }
     clearMarks(fresh.id);
-    await afterOutcomeStatus(fresh, "stalled", detail);
+    await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "stalled", detail);
   };
 
   const toQuota = async (row: DelegationRow, detail: string) => {
@@ -1276,7 +1359,11 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (!fresh || !(isActive(fresh.status) || fresh.status === "failed")) {
       return;
     }
-    store.setStatus(fresh.id, "quota"); // status first, stop second (§5.3)
+    if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
+      markReleaseAuditReissuePending(fresh, "quota");
+    } else {
+      store.setStatus(fresh.id, "quota"); // status first, stop second (§5.3)
+    }
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
     const { policy: p2 } = await deps.loadPolicy();
@@ -1301,7 +1388,11 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (!fresh || !(isActive(fresh.status) || fresh.status === "failed")) {
       return;
     }
-    store.setStatus(fresh.id, "stalled"); // §5.3: unavailable lands as stalled
+    if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
+      markReleaseAuditReissuePending(fresh, "unavailable");
+    } else {
+      store.setStatus(fresh.id, "stalled"); // §5.3: unavailable lands as stalled
+    }
     clearMarks(fresh.id);
     const reason = t("wd.unavailableReason", { detail: detail.slice(0, 180) });
     const { policy: p3 } = await deps.loadPolicy();
@@ -1344,7 +1435,11 @@ export function createWatchdog(deps: WatchdogDeps) {
   const toFailed = async (row: DelegationRow, errorText: string) => {
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status)) return;
-    store.setStatus(fresh.id, "failed"); // status first, stop second (§5.3)
+    if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
+      markReleaseAuditReissuePending(fresh, "failed");
+    } else {
+      store.setStatus(fresh.id, "failed"); // status first, stop second (§5.3)
+    }
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
     // §5.4 r23: `failed` reissues through the same confirmed-stop gate —
@@ -2573,45 +2668,39 @@ export function createWatchdog(deps: WatchdogDeps) {
     role: "auditor" | "release-audit",
   ): Promise<{
     state: "verdict" | "missing" | "wait";
-    /** §18.5: у вердикта ревьюера — значения для review.verdict. */
     verdict?: "OK" | "CHANGES";
     blockers?: number | null;
+    audit?: AuditVerdict;
+    readFailure?: boolean;
   }> => {
     const bg = await openBackgroundItem(row);
     if (bg !== false) return { state: "wait" };
-    // ADR-0049/§16.7: one role-aware source order for both audit roles —
-    // PRIMARY the thread output, FALLBACK the task comments of this
-    // thread. An unreadable primary source is "wait", never a miss.
+    // ADR-0049 п.7: primary threads.output, fallback valid task comments
+    // of THIS thread. An API failure never fabricates a miss and never
+    // blocks the fallback; it feeds the bounded verdict-read counter.
+    let outputFailure = false;
+    let commentsFailure = false;
     if (row.thread_id) {
       try {
         const res = await deps.threads.output({ threadId: row.thread_id });
         if (res?.output) {
-          if (role === "release-audit") {
-            if (!parseAuditVerdict(res.output).unparseable) {
-              return { state: "verdict" };
-            }
-          } else {
-            const d = verdictDetailsInBody(res.output);
-            if (d) {
-              return {
-                state: "verdict",
-                verdict: d.verdict,
-                blockers: d.blockers,
-              };
-            }
+          const v = validRoleVerdictInText(res.output, role, t);
+          if (v) {
+            return {
+              state: "verdict",
+              verdict: v.verdict as "OK" | "CHANGES",
+              blockers: v.blockers,
+              audit: v.audit,
+            };
           }
         }
       } catch (e) {
+        outputFailure = true;
         log.warn?.(
           `orchestrator: verdict output ${row.thread_id}: ${message(e)}`,
         );
-        return { state: "wait" };
       }
     }
-    // Fallback: task comments of THIS thread, written since the turn
-    // started. Tie-break (ADR-0049): the LAST VALID comment by
-    // (created_at, id) decides — an invalid later comment never
-    // shadows a valid earlier verdict.
     try {
       const show = await runJson<{
         comments?: {
@@ -2622,54 +2711,40 @@ export function createWatchdog(deps: WatchdogDeps) {
           createdAt?: string;
         }[];
       }>(deps.bbCli, ["tasks", "show", row.task_key, "--json"]);
-      const since = row.turn_started_at ?? 0;
-      const valid: { d: { verdict: "OK" | "CHANGES"; blockers: number | null } }[] = [];
-      let auditValid = false;
-      for (const c of (show.comments ?? [])
-        .filter(
-          (c) =>
-            c.kind === "agent" &&
-            c.threadId === row.thread_id &&
-            typeof c.body === "string" &&
-            Date.parse(c.createdAt ?? "") >= since,
-        )
-        .sort((a, b) =>
-          (a.createdAt ?? "").localeCompare(b.createdAt ?? "") ||
-          String(a.id ?? "").localeCompare(String(b.id ?? "")),
-        )) {
-        if (role === "release-audit") {
-          if (!parseAuditVerdict(c.body!).unparseable) auditValid = true;
-        } else {
-          const d = verdictDetailsInBody(c.body!);
-          if (d) valid.push({ d });
-        }
-      }
-      if (role === "release-audit") {
-        if (auditValid) return { state: "verdict" };
-      } else {
-        const last = valid.at(-1);
-        if (last) {
-          return {
-            state: "verdict",
-            verdict: last.d.verdict,
-            blockers: last.d.blockers,
-          };
-        }
+      const v = validRoleVerdictInComments(
+        show.comments ?? [],
+        row,
+        role,
+        t,
+      );
+      if (v) {
+        return {
+          state: "verdict",
+          verdict: v.verdict as "OK" | "CHANGES",
+          blockers: v.blockers,
+          audit: v.audit,
+        };
       }
     } catch (e) {
+      commentsFailure = true;
       log.warn?.(
         `orchestrator: verdict comments ${row.task_key}: ${message(e)}`,
       );
-      return { state: "wait" };
     }
     // Release-audit legacy path: pre-migration threads may carry the
     // verdict only in the journal's last agent message.
     if (role === "release-audit") {
       const text = await auditorLastMessage(row);
-      if (text === undefined) return { state: "wait" };
-      if (text != null && !parseAuditVerdict(text).unparseable) {
-        return { state: "verdict" };
+      if (text === undefined) {
+        return { state: "wait", readFailure: true };
       }
+      if (text != null) {
+        const v = validRoleVerdictInText(text, role, t);
+        if (v) return { state: "verdict", audit: v.audit };
+      }
+    }
+    if (outputFailure || commentsFailure) {
+      return { state: "wait", readFailure: true };
     }
     return { state: "missing" };
   };
@@ -2809,11 +2884,35 @@ export function createWatchdog(deps: WatchdogDeps) {
       // транзакцией, что и переход в done (у release-audit исход —
       // события выкладки).
       let reviewVerdict:
-        | { verdict: string; blockers: number | null }
+        | { verdict: string; blockers: number | null; findings?: unknown }
         | undefined;
       if (r31Role === "auditor" || r31Role === "release-audit") {
         const verdictCheck = await reviewerVerdict(row, r31Role);
-        if (verdictCheck.state === "wait") return;
+        if (verdictCheck.state === "wait") {
+          if (!verdictCheck.readFailure) return;
+          const curRead = store.get(row.id) ?? row;
+          const prev = Number.parseInt(
+            store.findSetupError(curRead, "verdict-read-failure")?.message ?? "0",
+            10,
+          );
+          const count = (Number.isFinite(prev) ? prev : 0) + 1;
+          store.setSetupError(row.id, "verdict-read-failure", String(count));
+          const { policy: timingPolicy } = await deps.loadPolicy();
+          const maxAttempts =
+            timingPolicy?.timing?.reviewVerdictMaxAttempts ?? 10;
+          if (count > maxAttempts) {
+            store.inTransaction(() => {
+              store.addSetupError(
+                row.id,
+                "review-verdict-unreadable",
+                `verdict unreadable after ${count} ticks`,
+              );
+              store.setStatusIf(row.id, "running", "failed");
+            });
+          }
+          return;
+        }
+        store.clearSetupError(row.id, "verdict-read-failure");
         if (verdictCheck.state === "missing") {
           const cur = store.get(row.id) ?? row;
           if (cur.verdict_nudged_at == null) {
@@ -2891,6 +2990,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           reviewVerdict = {
             verdict: verdictCheck.verdict,
             blockers: verdictCheck.blockers ?? null,
+          };
+        } else if (r31Role === "release-audit" && verdictCheck.audit) {
+          reviewVerdict = {
+            verdict: verdictCheck.audit.verdict,
+            blockers: null,
+            findings: verdictCheck.audit.findings,
           };
         }
         // verdict present — the ordinary done path below
@@ -4145,10 +4250,20 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (row.queued_at != null && !row.thread_id) {
       try {
         const coord = await getThread(row.coordinator_thread_id).catch(() => null);
+        let instructions: string | undefined;
+        if (row.level === RELEASE_AUDIT_LEVEL) {
+          const restored = releaseAuditInstructions(row);
+          if (restored == null) {
+            failAuditInputLost(row, "audit packet missing or unreadable");
+            return;
+          }
+          instructions = restored;
+        }
         const res = await deps.dispatch(store.get(row.id) ?? row, {
           onDispatchFailure: "fail",
           coordinatorProjectId: coord?.projectId ?? null,
           from: row.continue_from ?? undefined,
+          instructions,
         });
         if (res.status === "running") {
           s.relinked++;
@@ -4188,10 +4303,20 @@ export function createWatchdog(deps: WatchdogDeps) {
           // dispatch runs here; a refusal marks the row `failed`.
           try {
             const coord = await getThread(row.coordinator_thread_id).catch(() => null);
+            let instructions: string | undefined;
+            if (row.level === RELEASE_AUDIT_LEVEL) {
+              const restored = releaseAuditInstructions(row);
+              if (restored == null) {
+                failAuditInputLost(row, "audit packet missing or unreadable");
+                return;
+              }
+              instructions = restored;
+            }
             const res = await deps.dispatch(store.get(row.id) ?? row, {
               onDispatchFailure: "fail",
               coordinatorProjectId: coord?.projectId ?? null,
               from: row.continue_from ?? undefined,
+              instructions,
             });
             store.resetRetry(row.id); // resolved — the streak is over
             if (res.status === "running") {
@@ -4714,7 +4839,27 @@ export function createWatchdog(deps: WatchdogDeps) {
       )) {
       summary.scanned++;
       try {
-        if (row.status === "dispatching") {
+        if (
+          row.level === RELEASE_AUDIT_LEVEL &&
+          hasSetupError(row, "reissue-pending")
+        ) {
+          // ADR-0049: the row is intentionally ACTIVE while its old thread
+          // is being stopped. The reconcile pass resumes exactly that stop
+          // confirmation; it must not treat the row as a lost dispatch.
+          if (await confirmStop(row)) {
+            const marker = store.findSetupError(row, "reissue-pending")?.message;
+            const outcome =
+              marker === "quota" || marker === "failed" || marker === "unavailable"
+                ? marker
+                : "stalled";
+            const detail =
+              store.findSetupError(row, "outcome-detail")?.message ?? "";
+            store.clearSetupError(row.id, "watchdog-stop");
+            store.clearSetupError(row.id, "watchdog-stop-reported");
+            store.resetRetry(row.id);
+            await outcomeAndMaybeReissue(store.get(row.id) ?? row, outcome, detail);
+          }
+        } else if (row.status === "dispatching") {
           await reconcileDispatching(row, summary);
         } else {
           await reconcileRunning(row, summary);
