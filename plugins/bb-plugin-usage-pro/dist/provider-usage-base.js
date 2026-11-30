@@ -15713,6 +15713,9 @@ function providerUsagePlugin(bb, options = {}) {
   };
 
   const AGY_DIRECT_CACHE_KEY = "__direct__";
+  // Minimum spacing between non-forced direct agy polls so rapid thread.idle
+  // bursts do not flood ~/.gemini/antigravity-cli/log/ with per-poll cli logs.
+  const AGY_DIRECT_MIN_INTERVAL_MS = 60000;
   const agyAccountsCache = new Map();
   const agyInFlight = new Map();
   const agyAccountLabels = (baseDir) => {
@@ -15749,7 +15752,7 @@ function providerUsagePlugin(bb, options = {}) {
       const logPath = path.join(home, ".gemini", "antigravity-cli", "cli.log");
       const fd = fs.openSync(logPath, "r");
       try {
-        const buf = Buffer.alloc(16384);
+        const buf = Buffer.alloc(65536);
         const n = fs.readSync(fd, buf, 0, buf.length, 0);
         const text = buf.subarray(0, n).toString("utf8");
         const m =
@@ -16041,22 +16044,47 @@ function providerUsagePlugin(bb, options = {}) {
     const p = (async () => {
       try {
         const prev = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+        const isPosix = nodeProcess.platform !== "win32";
         const res = await new Promise((resolve) => {
           // Direct launch on the user's own HOME leaves keyring/SSH env untouched.
+          // Detached + ignored stdin prevents agy from inheriting a controlling
+          // terminal or blocking on interactive OAuth when silent auth fails.
           const env = {
             ...(nodeProcess.env || {}),
             HOME: home,
-            PATH: __bbToolPath
+            ...(isPosix ? { PATH: __bbToolPath } : {})
           };
-          const proc = runSpawn(agyBin, ["--output-format", "json", "-p", "/usage"], {
+          const spawnOpts = {
             env,
-            timeout: 15000
-          });
+            stdio: ["ignore", "pipe", "pipe"],
+            ...(isPosix ? { detached: true } : {})
+          };
+          const proc = runSpawn(agyBin, ["--output-format", "json", "-p", "/usage"], spawnOpts);
           let stdout = "";
           let stderr = "";
+          let settled = false;
+          const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(killTimer);
+            resolve(value);
+          };
+          const killTimer = setTimeout(() => {
+            try {
+              if (isPosix && typeof proc.pid === "number" && proc.pid > 0) {
+                nodeProcess.kill(-proc.pid, "SIGKILL");
+              } else {
+                proc.kill?.("SIGKILL");
+              }
+            } catch {
+              try { proc.kill?.("SIGKILL"); } catch {}
+            }
+            finish({ ok: false, enoent: false, error: "Timed out fetching agy usage" });
+          }, 15000);
+          killTimer.unref?.();
           proc.stdout?.on("data", d => stdout += d.toString());
           proc.stderr?.on("data", d => stderr += d.toString());
-          proc.on("error", err => resolve({
+          proc.on("error", err => finish({
             ok: false,
             enoent: err?.code === "ENOENT",
             error: err?.message || "Spawn error"
@@ -16065,21 +16093,24 @@ function providerUsagePlugin(bb, options = {}) {
             if (code === 0) {
               try {
                 const parsed = JSON.parse(stdout);
-                resolve({ ok: true, data: parsed });
+                finish({ ok: true, data: parsed });
               } catch {
-                resolve({ ok: false, enoent: false, error: "Invalid JSON" });
+                finish({ ok: false, enoent: false, error: "Invalid JSON" });
               }
             } else {
-              resolve({ ok: false, enoent: false, error: (stderr || stdout).trim() || ("Exit code " + code) });
+              const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+              finish({ ok: false, enoent: false, error: combined || ("Exit code " + code) });
             }
           });
         });
 
+        const nowMs = getNow();
         const email = readDirectAgyEmail(home) ?? prev?.email ?? null;
         if (res.ok && res.data?.command?.data?.groups) {
           const windows = parseAgyUsageGroups(res.data.command.data.groups);
           const item = {
-            loadedAt: getNow(),
+            loadedAt: nowMs,
+            fetchedAt: nowMs,
             email,
             usage: {
               status: "ok",
@@ -16100,18 +16131,19 @@ function providerUsagePlugin(bb, options = {}) {
         ].filter(Boolean).join(" ").trim();
 
         if (/session expired|token expired|invalid_grant/i.test(errText)) {
-          const item = { loadedAt: getNow(), email, usage: { status: "expired" }, warning: null };
+          const item = { loadedAt: nowMs, fetchedAt: nowMs, email, usage: { status: "expired" }, warning: null };
           agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
           return item;
         }
-        if (/not authenticated|please sign in|run [`']?agy[`']?|unauthenticated|login required|no credentials/i.test(errText)) {
-          const item = { loadedAt: getNow(), email, usage: { status: "unauthenticated" }, warning: null };
+        if (/not authenticated|not logged in|not logged into|authentication failed|cannot complete interactive login|please sign in|run [`']?agy[`']?|unauthenticated|login required|no credentials/i.test(errText)) {
+          const item = { loadedAt: nowMs, fetchedAt: nowMs, email, usage: { status: "unauthenticated" }, warning: null };
           agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
           return item;
         }
         if (prev?.usage?.status === "ok") {
           const item = {
-            loadedAt: getNow(),
+            loadedAt: nowMs,
+            fetchedAt: nowMs,
             email,
             usage: prev.usage,
             warning: "Usage could not be refreshed. Showing last known data."
@@ -16120,12 +16152,12 @@ function providerUsagePlugin(bb, options = {}) {
           return item;
         }
         if (res.enoent) {
-          const item = { loadedAt: getNow(), email, usage: { status: "not_installed" }, warning: null };
+          const item = { loadedAt: nowMs, fetchedAt: nowMs, email, usage: { status: "not_installed" }, warning: null };
           agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
           return item;
         }
         const message = (errText || "Failed to fetch agy usage").slice(0, 300);
-        const item = { loadedAt: getNow(), email, usage: { status: "error", message }, warning: null };
+        const item = { loadedAt: nowMs, fetchedAt: nowMs, email, usage: { status: "error", message }, warning: null };
         agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
         return item;
       } catch (err) {
@@ -16175,7 +16207,7 @@ function providerUsagePlugin(bb, options = {}) {
             ...installEnv,
             ...fileTokenEnv,
             HOME: accDir,
-            PATH: __bbToolPath,
+            ...(nodeProcess.platform !== "win32" ? { PATH: __bbToolPath } : {}),
             ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl } : {})
           };
           const proc = runSpawn(agyBin, ["--output-format", "json", "-p", "/usage"], {
@@ -16258,8 +16290,10 @@ function providerUsagePlugin(bb, options = {}) {
       const ttl = Math.max(maxAgeMs || 0, 180000);
       if (labels.length === 0) {
         if (!hasDirectAgy(home)) return [];
+        const nowMs = getNow();
         const cached = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
-        const needsFetch = force || !cached || (getNow() - cached.loadedAt >= ttl);
+        const tooSoonAfterPoll = cached && typeof cached.fetchedAt === "number" && (nowMs - cached.fetchedAt < AGY_DIRECT_MIN_INTERVAL_MS);
+        const needsFetch = force || !cached || (!tooSoonAfterPoll && (nowMs - cached.loadedAt >= ttl));
         if (needsFetch) {
           await runAgyDirectAccount(home, agyBin);
         }

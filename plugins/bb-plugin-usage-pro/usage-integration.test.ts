@@ -2406,6 +2406,10 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
       expect(h.mockSpawn.mock.calls[0][1]).toEqual(["--output-format", "json", "-p", "/usage"]);
       expect(h.mockSpawn.mock.calls[0][2]?.env?.HOME).toBe(tmpUserHome);
       expect(h.mockSpawn.mock.calls[0][2]?.env?.SSH_CONNECTION).toBeUndefined();
+      expect(h.mockSpawn.mock.calls[0][2]?.stdio).toEqual(["ignore", "pipe", "pipe"]);
+      if (process.platform !== "win32") {
+        expect(h.mockSpawn.mock.calls[0][2]?.detached).toBe(true);
+      }
 
       const primary = snap.machines.find((m: any) => m.id === "host-primary");
       const remote = snap.machines.find((m: any) => m.id === "host-remote");
@@ -2445,12 +2449,25 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
           .filter((p: any) => p.providerId === "agy"),
       ).toHaveLength(1);
 
-      // thread.idle invalidates direct cache so the next agy read respawns.
+      // Rapid thread.idle within 60 s min-spacing does not churn direct agy polls.
       await h.fakeHost.harness.behavior.emitThreadEvent("thread.idle", {} as any);
       await h.registeredRpc.getUsage({
         force: false, machineIds: null, providerId: "agy", maxAgeMs: 60_000,
       });
+      expect(h.mockSpawn).not.toHaveBeenCalled();
+
+      // Once 60 s have elapsed, the dirty direct cache respawns on next agy read.
+      currentTime += 60_000;
+      await h.registeredRpc.getUsage({
+        force: false, machineIds: null, providerId: "agy", maxAgeMs: 60_000,
+      });
       expect(h.mockSpawn).toHaveBeenCalledTimes(1);
+
+      // Explicit force refresh bypasses the 60 s minimum spacing immediately.
+      await h.registeredRpc.getUsage({
+        force: true, machineIds: null, providerId: "agy", maxAgeMs: 60_000,
+      });
+      expect(h.mockSpawn).toHaveBeenCalledTimes(2);
     } finally {
       try { fs.chmodSync(tokenPath, 0o600); } catch {}
       if (prevSsh !== undefined) process.env.SSH_CONNECTION = prevSsh;
@@ -2528,9 +2545,9 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(card3.warning ?? null).toBeNull();
   });
 
-  it("Spec 6.2a: direct-mode agy classifies cold-start ENOENT, unauthenticated, expired, and generic errors locally", async () => {
+  it("Spec 6.2a: direct-mode agy classifies cold-start and post-ok ENOENT, real agy unauthenticated, expired, and generic errors locally", async () => {
     fs.mkdirSync(path.join(tmpUserHome, ".gemini", "antigravity-cli"), { recursive: true });
-    let mode: "enoent" | "unauth" | "expired" | "error" = "enoent";
+    let mode: "enoent" | "unauth" | "unauth-stdout" | "ok" | "expired" | "error" = "enoent";
     const h = setupHarness({
       hosts: [{ id: "host-primary", name: "MacBook", status: "connected" }],
       primaryHostId: "host-primary",
@@ -2547,8 +2564,27 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
             err.code = "ENOENT";
             proc.emit("error", err);
           } else if (mode === "unauth") {
-            proc.stderr.emit("data", Buffer.from("Not authenticated. Please sign in by running agy."));
+            proc.stderr.emit("data", Buffer.from("Print mode: not logged in and no controlling terminal; cannot complete interactive login"));
             proc.emit("close", 1);
+          } else if (mode === "unauth-stdout") {
+            // Both stderr and stdout must be inspected when stderr carries only a warning.
+            proc.stderr.emit("data", Buffer.from("warning: silent auth skipped"));
+            proc.stdout.emit("data", Buffer.from("You are not logged into Antigravity."));
+            proc.emit("close", 1);
+          } else if (mode === "ok") {
+            proc.stdout.emit("data", Buffer.from(JSON.stringify({
+              status: "SUCCESS",
+              command: {
+                name: "usage",
+                data: {
+                  groups: [{
+                    name: "Gemini Models",
+                    buckets: [{ id: "gemini-5h", name: "Five Hour", window: "5h", remaining_fraction: 0.9, reset_time: null }],
+                  }],
+                },
+              },
+            })));
+            proc.emit("close", 0);
           } else if (mode === "expired") {
             proc.stderr.emit("data", Buffer.from("OAuth token expired (invalid_grant)"));
             proc.emit("close", 1);
@@ -2570,6 +2606,15 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     mode = "unauth";
     const s2 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
     expect(s2.machines[0].providers[0].usage).toEqual({ status: "unauthenticated" });
+
+    // Logout after a prior ok must surface unauthenticated (not hide behind stale ok windows).
+    mode = "ok";
+    const sOk = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(sOk.machines[0].providers[0].usage.status).toBe("ok");
+
+    mode = "unauth-stdout";
+    const sLogout = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(sLogout.machines[0].providers[0].usage).toEqual({ status: "unauthenticated" });
 
     mode = "expired";
     const s3 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
