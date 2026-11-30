@@ -7031,7 +7031,7 @@ test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls bac
   );
 });
 
-test("PLUG-448: valid verdict in threads.output finalizes delegation despite open background item", async () => {
+test("PLUG-448: open background item waits and does not finalize delegation despite verdict in threads.output", async () => {
   const h = makeHarness({});
   const row = reviewerRow(h, {
     level: "review",
@@ -7042,6 +7042,52 @@ test("PLUG-448: valid verdict in threads.output finalizes delegation despite ope
       ev(1.5 as never, "item/started", T0 + 5, {
         item: { type: "backgroundTask", id: "bt-1" },
       }),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  await idleOnce(h, "thr_r", 2);
+  let fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "running", "delegation remains running while background item is open");
+  assert.equal(h.store.listEvents("review.verdict").length, 0, "no verdict emitted while background work is open");
+
+  // After the background item completes, next idle cycle finalizes to done
+  h.eventLog.set("thr_r", [
+    ev(1, "turn/started", T0),
+    ev(1.5 as never, "item/started", T0 + 5, {
+      item: { type: "backgroundTask", id: "bt-1" },
+    }),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ev(3, "item/backgroundTask/completed", T0 + 15, {
+      item: { type: "backgroundTask", id: "bt-1" },
+    }),
+  ]);
+  await idleOnce(h, "thr_r", 3);
+  fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  const event = h.store.listEvents("review.verdict")[0];
+  assert.ok(event, "review.verdict event emitted");
+  const doc = JSON.parse(event.payload) as Record<string, unknown>;
+  assert.equal(doc.verdict, "OK");
+  assert.equal(doc.blockers, 0);
+});
+
+test("PLUG-448: valid verdict in threads.output finalizes delegation despite openBackgroundItem events.list failure", async () => {
+  let bgCalls = 0;
+  const h = makeHarness({
+    eventsListFail: (args) => {
+      if (args.order === "desc" && args.limit === "100" && !args.types) {
+        bgCalls++;
+        return bgCalls > 1;
+      }
+      return false;
+    },
+  });
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_r",
+    output: 'итог\n{"verdict":"OK","blockers":0}',
+    events: [
+      ev(1, "turn/started", T0),
       ev(2, "turn/completed", T0 + 10, { status: "completed" }),
     ],
   });

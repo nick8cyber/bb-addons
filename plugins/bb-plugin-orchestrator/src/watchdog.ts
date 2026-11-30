@@ -2893,11 +2893,20 @@ export function createWatchdog(deps: WatchdogDeps) {
     audit?: AuditVerdict;
     readFailure?: boolean;
   }> => {
-    // ADR-0049 п.7: primary threads.output FIRST. If a valid verdict is present,
-    // open background work or events.list failures do not block finalization.
     let outputFailure = false;
     let commentsFailure = false;
     let eventsFailure = false;
+
+    // §16.7 / §17.3: open background items must complete before verdict
+    // evaluation. If events.list fails (bg === null), mark eventsFailure
+    // and continue reading verdict (API error does not block readable verdict).
+    const bg = await openBackgroundItem(row);
+    if (bg === true) {
+      return { state: "wait" };
+    } else if (bg === null) {
+      eventsFailure = true;
+    }
+
     if (row.thread_id) {
       try {
         const res = await deps.threads.output({ threadId: row.thread_id });
@@ -2918,12 +2927,6 @@ export function createWatchdog(deps: WatchdogDeps) {
           `orchestrator: verdict output ${row.thread_id}: ${message(e)}`,
         );
       }
-    }
-    const bg = await openBackgroundItem(row);
-    if (bg === null) {
-      eventsFailure = true;
-    } else if (bg === true) {
-      return { state: "wait" };
     }
     try {
       const show = await runJson<{
