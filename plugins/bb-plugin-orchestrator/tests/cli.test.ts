@@ -853,14 +853,10 @@ test("cancel surfaces the thread-lookup failure as a warning", async () => {
   const host = await hostWith({}, cli, {
     threads: {
       ...COORDINATOR_SDK,
-      // §4 r30 е 3: a schema refusal on the own-spawn fields falls back
-      // to `bb tasks dispatch` (which times out here) — the row gets the
-      // `own-spawn` marker, so cancel searches `bb tasks threads`.
+      // A spawn timeout keeps the row dispatching without thread_id;
+      // cancel searches bb tasks threads as a last resort.
       spawn: async () => {
-        throw Object.assign(
-          new Error("HTTP 400: unrecognized field parentNotifications"),
-          { code: "invalid_params", status: 400 },
-        );
+        throw new Error("spawn timeout");
       },
       update: async () => ({}),
       stop: async ({ threadId }: { threadId: string }) => {

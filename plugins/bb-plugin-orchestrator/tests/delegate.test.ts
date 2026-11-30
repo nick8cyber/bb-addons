@@ -354,8 +354,8 @@ test("§4 r30 (а): a task project without a linked bb project is refused", asyn
   assert.equal(spawnArgs.length, 0);
 });
 
-test("§4 r30 (е 3): a schema refusal on the parent fields falls back to tasks dispatch", async () => {
-  const { deps, store, calls, updates } = makeDeps({
+test("§4 r30 (е 3): a schema refusal on the parent fields fails closed without tasks dispatch", async () => {
+  const { deps, store, calls } = makeDeps({
     spawn: async () => {
       const e = new Error(
         'HTTP 400: unrecognized field "parentNotifications" in createThread',
@@ -364,44 +364,20 @@ test("§4 r30 (е 3): a schema refusal on the parent fields falls back to tasks 
       e.status = 400;
       throw e;
     },
-    cli: (args) => {
-      const key = args.join(" ");
-      if (key.startsWith("thread show"))
-        // the fallback's dispatch thread is NOT bound at creation
-        return ok(
-          JSON.stringify({
-            thread: {
-              parentThreadId: null,
-              parentNotifications: "stuck",
-              visibility: "visible",
-            },
-          }),
-        );
-      return defaultCli(args);
-    },
   });
-  const res = await runDelegate(
-    { taskKey: "PLUG-1", level: "simple", caller: COORDINATOR },
-    deps,
+  await assert.rejects(
+    runDelegate(
+      { taskKey: "PLUG-1", level: "simple", caller: COORDINATOR },
+      deps,
+    ),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "dispatch-failed" &&
+      /spawn-schema-rejected/.test((e as OrchestratorError).message),
   );
-  assert.equal(res.status, "running");
-  assert.equal(res.threadId, "thr_exec"); // the fallback's dispatch id
-  const row = store.get(res.delegationId)!;
-  assert.match(row.setup_errors, /свой запуск недоступен/);
-  const cmds = calls.map((c) => c.args.join(" "));
+  assert.equal(store.list().length, 0);
   assert.ok(
-    cmds.some((c) => c === "tasks dispatch PLUG-1 --preset simple --json"),
-  );
-  // the dispatch thread has no binding → the verify re-applies it
-  assert.deepEqual(updates, [
-    {
-      threadId: "thr_exec",
-      parentThreadId: "thr_coord",
-      visibility: "hidden",
-    },
-  ]);
-  assert.ok(
-    cmds.some((c) => c === "thread update thr_exec --parent-notifications auto"),
+    !calls.some((c) => c.args.join(" ").startsWith("tasks dispatch")),
+    "schema refusal → no tasks dispatch fallback",
   );
 });
 

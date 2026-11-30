@@ -1481,31 +1481,17 @@ export async function dispatchToRoute(
         t("del.dispatchUnknownHint"),
       );
     }
-    store.addSetupError(
-      row.id,
-      "own-spawn",
-      t("del.ownSpawnUnavailable", { error: message(e) }),
+    // §30.9 and ADR-0049: fallback to `bb tasks dispatch` is completely
+    // banned for all r30+ delegations because it cannot propagate
+    // `pluginMetadata.delegationId`. A schema refusal is an explicit refusal.
+    store.addSetupError(row.id, "spawn-schema-rejected", message(e));
+    return await refuseDispatch(
+      row,
+      opts,
+      deps,
+      `spawn-schema-rejected: ${message(e)}`,
+      "dispatch-failed",
     );
-    try {
-      const res = await dispatchViaTasksCli(row, instructions, innerOpts, deps);
-      if (opts._skipped?.length) res.skipped = opts._skipped;
-      return res;
-    } catch (e2) {
-      // The fallback path surfaces the same outcomes as the primary
-      // one — a burned route advances (r33 ревью 2).
-      if (e2 instanceof RouteBusyExpired) {
-        const advanced = await advanceRoute("route-busy");
-        if (advanced) return advanced;
-        await refuseDispatch(
-          row,
-          opts,
-          deps,
-          t("del.routeBusyExhausted", { route: row.route }),
-          "route-busy-timeout",
-        );
-      }
-      throw e2;
-    }
   }
 }
 
@@ -2120,89 +2106,6 @@ async function dispatchViaSpawn(
   }
 }
 
-/** §4 п.3 fallback (r30 е 3): `bb tasks dispatch --json` — reachable
- * only when the own-spawn path hit a schema refusal on the
- * parent/visibility fields; the tasks plugin attaches the thread itself
- * and `finishDispatchSteps` repairs the parent binding after. */
-async function dispatchViaTasksCli(
-  row: DelegationRow,
-  instructions: string | undefined,
-  opts: DispatchOpts,
-  deps: DispatchStepsDeps,
-): Promise<DispatchStepsResult> {
-  const { store, bbCli } = deps;
-  const cliInstructions = instructions;
-
-  // §20.1 п.5 «маршрут занят»: the fallback honors the same busy gate
-  // (r33 ревью 2: a schema refusal on a busy route must queue/advance
-  // exactly like the primary path).
-  const gate = await opts.busyGate?.();
-  if (gate === "queued") {
-    return { threadId: null, status: "queued", setupErrors: [] };
-  }
-  if (gate === "busy-expired") throw new RouteBusyExpired();
-  // §20.1 п.5: same release as the spawn path — a dispatch
-  // timeout/unknown below goes to the §7 reconcile, not back to the
-  // queue-retry branch.
-  const queueExit = leaveBusyQueueForSpawn(row, store);
-  if (queueExit === "cancelled") {
-    return { threadId: null, status: "cancelled", setupErrors: [] };
-  }
-  if (queueExit === "lost") {
-    throw new OrchestratorError(
-      "internal-error",
-      "busy-route queue CAS lost while the delegation remained active",
-    );
-  }
-
-  const dispatchRes = await bbCli.run(
-    [
-      "tasks",
-      "dispatch",
-      row.task_key,
-      "--preset",
-      row.preset,
-      ...(cliInstructions ? ["--instructions", cliInstructions] : []),
-      "--json",
-    ],
-    { timeoutMs: deps.dispatchTimeoutMs ?? 120_000 },
-  );
-  const t = deps.t ?? T_RU;
-  const unknownDispatch = () =>
-    new OrchestratorError(
-      "dispatch-unknown",
-      t("del.dispatchUnknown", {
-        detail: t("del.dispatchUnclean", { code: dispatchRes.exitCode }),
-      }),
-      t("del.dispatchUnknownHint"),
-    );
-  if (dispatchRes.exitCode !== 0 && !dispatchRes.timedOut) {
-    const detail =
-      dispatchRes.stderr.trim() || dispatchRes.stdout.trim() || "no output";
-    await refuseDispatch(
-      row,
-      opts,
-      deps,
-      `bb tasks dispatch failed (exit ${dispatchRes.exitCode}): ${detail}`,
-    );
-  }
-  if (dispatchRes.timedOut) throw unknownDispatch();
-  let dispatch: DispatchResponse;
-  try {
-    dispatch = JSON.parse(dispatchRes.stdout.trim()) as DispatchResponse;
-  } catch {
-    throw unknownDispatch();
-  }
-  const threadId = dispatch.threadId;
-  if (!threadId) throw unknownDispatch();
-  store.setThreadInfo(row.id, threadId, dispatch.task?.id);
-  const linked = store.get(row.id) ?? row;
-
-  const done = await finishDispatchSteps(linked, deps, {
-    levelNote: opts.levelNote,
-  });
-  return { threadId, status: done.status, setupErrors: done.setupErrors };
-}
 
 /** §4 r30 (г): `bb tasks attach` + the conditional `in_progress` move —
  * the FIRST finish substep so both the dispatch and a

@@ -7030,3 +7030,129 @@ test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls bac
     "original and refused simple-alt predecessors are reissued",
   );
 });
+
+test("PLUG-448: valid verdict in threads.output finalizes delegation despite open background item", async () => {
+  const h = makeHarness({});
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_r",
+    output: 'итог\n{"verdict":"OK","blockers":0}',
+    events: [
+      ev(1, "turn/started", T0),
+      ev(1.5 as never, "item/started", T0 + 5, {
+        item: { type: "backgroundTask", id: "bt-1" },
+      }),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  await idleOnce(h, "thr_r", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  const event = h.store.listEvents("review.verdict")[0];
+  assert.ok(event, "review.verdict event emitted");
+  const doc = JSON.parse(event.payload) as Record<string, unknown>;
+  assert.equal(doc.verdict, "OK");
+  assert.equal(doc.blockers, 0);
+});
+
+test("PLUG-448: valid verdict in task comments finalizes delegation despite openBackgroundItem events.list failure", async () => {
+  let bgCalls = 0;
+  const h = makeHarness({
+    cli: (args) =>
+      args.join(" ").startsWith("tasks show")
+        ? ok(
+            JSON.stringify({
+              comments: [
+                {
+                  kind: "agent",
+                  threadId: "thr_r",
+                  body: 'итог\n{"verdict":"OK","blockers":0}',
+                  createdAt: "2026-01-01",
+                },
+              ],
+            }),
+          )
+        : undefined,
+    eventsListFail: (args) => {
+      if (args.order === "desc" && args.limit === "100" && !args.types) {
+        bgCalls++;
+        return bgCalls > 1;
+      }
+      return false;
+    },
+  });
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_r",
+    output: "сообщение без вердикта",
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  await idleOnce(h, "thr_r", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  const event = h.store.listEvents("review.verdict")[0];
+  assert.ok(event, "review.verdict event emitted");
+  const doc = JSON.parse(event.payload) as Record<string, unknown>;
+  assert.equal(doc.verdict, "OK");
+  assert.equal(doc.blockers, 0);
+});
+
+test("PLUG-448: missing verdict with openBackgroundItem events.list failure sets readFailure and records verdict-read-failure", async () => {
+  let bgCalls = 0;
+  const h = makeHarness({
+    eventsListFail: (args) => {
+      if (args.order === "desc" && args.limit === "100" && !args.types) {
+        bgCalls++;
+        return bgCalls > 1;
+      }
+      return false;
+    },
+  });
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_r",
+    output: "сообщение без вердикта",
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  await idleOnce(h, "thr_r", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "running");
+  assert.match(fresh.setup_errors, /verdict-read-failure/);
+});
+
+test("PLUG-448: findExactDelegatedThreadId throws metadata-api-unavailable when candidate list mutates during control scan", async () => {
+  const h = makeHarness();
+  const row = h.insertActive({
+    level: "release-audit",
+    threadId: null,
+    status: "dispatching",
+    createdAt: T0,
+  });
+  let callCount = 0;
+  await assert.rejects(
+    findExactDelegatedThreadId(row, {
+      list: async () => {
+        callCount++;
+        if (callCount === 1) {
+          return [{ id: "thr_1", createdAt: T0 }];
+        }
+        return [
+          { id: "thr_1", createdAt: T0 },
+          { id: "thr_2", createdAt: T0 },
+        ];
+      },
+      getPluginMetadata: async () => null,
+    }),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "metadata-api-unavailable" &&
+      /metadata search candidate list changed between control reads/.test(
+        (e as OrchestratorError).message,
+      ),
+  );
+});

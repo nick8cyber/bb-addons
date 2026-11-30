@@ -649,7 +649,7 @@ export async function findExactDelegatedThreadId(
       "metadata api unavailable",
     );
   if (!threads?.list || !threads.getPluginMetadata) throw unavailable();
-  const scan = async (): Promise<string[]> => {
+  const scan = async (): Promise<{ candidateIds: string[]; matches: string[] }> => {
     const children: FindThreadCandidate[] = [];
     const pageSize = 200;
     for (let offset = 0; ; offset += pageSize) {
@@ -683,6 +683,13 @@ export async function findExactDelegatedThreadId(
       children.push(...page);
       if (page.length < pageSize) break;
     }
+    const candidateIds = [
+      ...new Set(
+        children
+          .map((c) => c.id)
+          .filter((id): id is string => typeof id === "string"),
+      ),
+    ].sort();
     const matches: string[] = [];
     for (const candidate of children) {
       if (typeof candidate.id !== "string") continue;
@@ -699,26 +706,38 @@ export async function findExactDelegatedThreadId(
         matches.push(candidate.id);
       }
     }
-    return [...new Set(matches)].sort();
+    return {
+      candidateIds,
+      matches: [...new Set(matches)].sort(),
+    };
   };
   const first = await scan();
   const second = await scan();
   if (
-    first.length !== second.length ||
-    first.some((id, index) => id !== second[index])
+    first.candidateIds.length !== second.candidateIds.length ||
+    first.candidateIds.some((id, index) => id !== second.candidateIds[index])
+  ) {
+    throw new OrchestratorError(
+      "metadata-api-unavailable",
+      "metadata search candidate list changed between control reads",
+    );
+  }
+  if (
+    first.matches.length !== second.matches.length ||
+    first.matches.some((id, index) => id !== second.matches[index])
   ) {
     throw new OrchestratorError(
       "metadata-api-unavailable",
       "metadata search changed between control reads",
     );
   }
-  if (first.length > 1) {
+  if (first.matches.length > 1) {
     throw new OrchestratorError(
       "metadata-api-unavailable",
-      `duplicate delegationId metadata matches: ${first.join(",")}`,
+      `duplicate delegationId metadata matches: ${first.matches.join(",")}`,
     );
   }
-  return first[0] ?? null;
+  return first.matches[0] ?? null;
 }
 
 export function createWatchdog(deps: WatchdogDeps) {
@@ -2872,13 +2891,11 @@ export function createWatchdog(deps: WatchdogDeps) {
     audit?: AuditVerdict;
     readFailure?: boolean;
   }> => {
-    const bg = await openBackgroundItem(row);
-    if (bg !== false) return { state: "wait" };
-    // ADR-0049 п.7: primary threads.output, fallback valid task comments
-    // of THIS thread. An API failure never fabricates a miss and never
-    // blocks the fallback; it feeds the bounded verdict-read counter.
+    // ADR-0049 п.7: primary threads.output FIRST. If a valid verdict is present,
+    // open background work or events.list failures do not block finalization.
     let outputFailure = false;
     let commentsFailure = false;
+    let eventsFailure = false;
     if (row.thread_id) {
       try {
         const res = await deps.threads.output({ threadId: row.thread_id });
@@ -2899,6 +2916,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           `orchestrator: verdict output ${row.thread_id}: ${message(e)}`,
         );
       }
+    }
+    const bg = await openBackgroundItem(row);
+    if (bg === null) {
+      eventsFailure = true;
+    } else if (bg === true) {
+      return { state: "wait" };
     }
     try {
       const show = await runJson<{
@@ -2935,14 +2958,13 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (role === "release-audit") {
       const text = await auditorLastMessage(row);
       if (text === undefined) {
-        return { state: "wait", readFailure: true };
-      }
-      if (text != null) {
+        eventsFailure = true;
+      } else if (text != null) {
         const v = validRoleVerdictInText(text, role, t);
         if (v) return { state: "verdict", audit: v.audit };
       }
     }
-    if (outputFailure || commentsFailure) {
+    if (outputFailure || commentsFailure || eventsFailure) {
       return { state: "wait", readFailure: true };
     }
     return { state: "missing" };
