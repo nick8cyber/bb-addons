@@ -5892,7 +5892,7 @@ test("§18.5 (ревью Н7): review.verdict порождается на пут
   assert.equal(doc.task, "PLUG-1");
 });
 
-test("§17 r31: вердикт аудитора только в комментарии — считается отсутствующим", async () => {
+test("§17 r31 + ADR-0049: вердикт аудитора в валидном комментарии — единый fallback, считается вердиктом", async () => {
   const h = makeHarness({
     cli: (args) =>
       args.join(" ").startsWith("tasks show")
@@ -5919,12 +5919,12 @@ test("§17 r31: вердикт аудитора только в коммента
     ],
   });
   await idleOnce(h, "thr_a", 2);
+  // ADR-0049: the unified fallback reads valid reviewer comments — a
+  // comment-only verdict counts (tie-break by created_at,id), no nudge.
   const fresh = h.store.get(row.id)!;
-  assert.equal(fresh.status, "running");
-  assert.ok(fresh.verdict_nudged_at != null);
+  assert.equal(fresh.status, "done");
   const nudges = h.sends.filter((m) => m.threadId === "thr_a");
-  assert.equal(nudges.length, 1);
-  assert.match(JSON.stringify(nudges[0]!.input), /APPROVE/);
+  assert.equal(nudges.length, 0);
 });
 
 test("§17 r31: аудитор второй раз без вердикта — выкладка rejected «аудит без вердикта»", async () => {

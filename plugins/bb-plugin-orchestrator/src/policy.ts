@@ -132,6 +132,8 @@ export interface PolicyTiming {
   coordinatorMaxThreadAgeHours?: number;
   /** §34.4 (ADR-0037): будильник очереди для задач в queued (default 30 мин). */
   queueStallMinutes?: number;
+  /** ADR-0049: bounded verdict-read failure ticks before review-verdict-unreadable. */
+  reviewVerdictMaxAttempts?: number;
 }
 
 export interface PolicyChecksConfig {
@@ -385,6 +387,9 @@ export function parsePolicy(
       if (value.autoFallback !== undefined && typeof value.autoFallback !== "boolean") {
         err(`${path}.autoFallback`, t("pol.isBool"));
       }
+      if (name === "release-audit" && value.autoFallback !== true) {
+        err(`${path}.autoFallback`, t("pol.releaseAuditAutoFallbackRequired"));
+      }
       // §2.3/§30: the level's role — `auditor` (review), `executor`,
       // `researcher` (§21), or `architect` (§30).
       if (
@@ -627,6 +632,7 @@ export function parsePolicy(
         coordinatorMaxNudges: [1, 100],
         coordinatorMaxThreadAgeHours: [1, 720],
         queueStallMinutes: [1, 1440],
+        reviewVerdictMaxAttempts: [1, 100],
       };
       for (const [key, [min, max]] of Object.entries(bounds) as [
         keyof PolicyTiming,

@@ -18,7 +18,6 @@ import {
   chmodSync,
   renameSync,
 } from "node:fs";
-import { appendFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { hostname as osHostname } from "node:os";
@@ -1477,6 +1476,130 @@ export interface AuditVerdict {
 
 /** §3: the auditor answers strict JSON; fences or prose around it are
  * tolerated on extraction, an unparseable verdict is a REJECT. */
+export type ReviewVerdictRole = "auditor" | "release-audit";
+
+export interface NormalizedReviewVerdict {
+  verdict: string;
+  blockers: number | null;
+  audit?: AuditVerdict;
+}
+
+/** ADR-0049 п.7: strict role-aware verdict validation. An invalid enum,
+ * a missing/non-numeric `blockers` for an ordinary reviewer or invalid
+ * `findings` for the release auditor mean "no verdict", never a REJECT. */
+export function validRoleVerdictInText(
+  text: string,
+  role: ReviewVerdictRole,
+  tr: T = T_RU,
+): NormalizedReviewVerdict | null {
+  if (role === "release-audit") {
+    const audit = parseAuditVerdict(text, tr);
+    if (audit.unparseable) return null;
+    // parseAuditVerdict is intentionally forgiving for legacy callers;
+    // the role validator requires the findings array to be present and
+    // array-shaped in the source payload.
+    let source = text.trim();
+    const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(source);
+    if (fence) source = fence[1]!.trim();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(source);
+    } catch {
+      const start = source.indexOf("{");
+      const end = source.lastIndexOf("}");
+      if (start < 0 || end <= start) return null;
+      try {
+        parsed = JSON.parse(source.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    if (!Array.isArray((parsed as { findings?: unknown })?.findings)) return null;
+    return { verdict: audit.verdict, blockers: null, audit };
+  }
+  const d = verdictDetailsInBody(text);
+  if (!d || typeof d.blockers !== "number") return null;
+  return { verdict: d.verdict, blockers: d.blockers };
+}
+
+export interface VerdictCommentLike {
+  id?: string;
+  kind?: string;
+  threadId?: string | null;
+  body?: string;
+  createdAt?: string;
+}
+
+/** Comments fallback with the ADR tie-break: the LAST VALID comment of
+ * the same thread and current turn by `(createdAt, id)` decides. */
+export function validRoleVerdictInComments(
+  comments: readonly VerdictCommentLike[],
+  delegation: DelegationRow,
+  role: ReviewVerdictRole,
+  tr: T = T_RU,
+): NormalizedReviewVerdict | null {
+  const since = delegation.turn_started_at ?? 0;
+  const valid: { c: VerdictCommentLike; v: NormalizedReviewVerdict }[] = [];
+  for (const c of comments) {
+    if (
+      c.kind !== "agent" ||
+      c.threadId !== delegation.thread_id ||
+      typeof c.body !== "string" ||
+      Date.parse(c.createdAt ?? "") < since
+    ) {
+      continue;
+    }
+    const v = validRoleVerdictInText(c.body, role, tr);
+    if (v) valid.push({ c, v });
+  }
+  valid.sort(
+    (a, b) =>
+      (a.c.createdAt ?? "").localeCompare(b.c.createdAt ?? "") ||
+      String(a.c.id ?? "").localeCompare(String(b.c.id ?? "")),
+  );
+  return valid.at(-1)?.v ?? null;
+}
+
+/** Immutable review.verdict emitted atomically with the delegation's
+ * transition to done. The pump consumes it without network reads. */
+export function immutableReviewVerdict(
+  store: DelegationStore,
+  delegation: DelegationRow,
+  role: ReviewVerdictRole,
+  tr: T = T_RU,
+): NormalizedReviewVerdict | null {
+  for (const ev of store.listEvents("review.verdict").reverse()) {
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(ev.payload) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (payload.delegationId !== delegation.id) continue;
+    if (role === "release-audit") {
+      if (payload.verdict !== "APPROVE" && payload.verdict !== "REJECT") return null;
+      if (!Array.isArray(payload.findings)) return null;
+      return {
+        verdict: payload.verdict,
+        blockers: null,
+        audit: {
+          verdict: payload.verdict,
+          findings: payload.findings as AuditVerdict["findings"],
+          unparseable: false,
+        },
+      };
+    }
+    if (
+      (payload.verdict === "OK" || payload.verdict === "CHANGES") &&
+      typeof payload.blockers === "number"
+    ) {
+      return { verdict: payload.verdict, blockers: payload.blockers };
+    }
+    return null;
+  }
+  return null;
+}
+
 export function parseAuditVerdict(text: string, tr: T = T_RU): AuditVerdict {
   const fail = (): AuditVerdict => ({
     verdict: "REJECT",
@@ -2029,6 +2152,12 @@ export async function runRelease(
       t("rel.auditLevelMissingHint"),
     );
   }
+  if (policyLoad.policy.levels[AUDIT_LEVEL].autoFallback !== true) {
+    throw new OrchestratorError(
+      "policy.releaseAuditAutoFallbackRequired",
+      "levels.release-audit.autoFallback: true required",
+    );
+  }
 
   // §16.6 (PLUG-189): a stale installed hook would refuse the §5 push
   // («no marker» for the new token file names) — refuse early with a
@@ -2041,6 +2170,22 @@ export async function runRelease(
     throw new OrchestratorError(
       "release-in-progress",
       t("rel.inProgress", { taskKey }),
+    );
+  }
+  // §2 п.0.3 (r11.16, ADR-0049): any live delegation of the task owns the
+  // partial unique index — starting the pipeline here would run steps 2–4
+  // and only then crash on the audit insert. Refuse before git/checks and
+  // before the merged-upstream fork; no releases row is created.
+  const activeDelegation = deps.store.activeByTaskKey(taskKey);
+  if (activeDelegation) {
+    throw new OrchestratorError(
+      "task-already-delegated",
+      t("rel.taskDelegated", {
+        id: activeDelegation.id,
+        level: activeDelegation.level,
+        status: activeDelegation.status,
+      }),
+      t("rel.taskDelegatedHint", { id: activeDelegation.id }),
     );
   }
   // §2 п.0.2 (r11.9) + orchestrator §5.6 (r34.1): the result is already
@@ -3516,15 +3661,22 @@ async function runReleaseSteps(
     // queue leaves a `dispatching` row the watchdog's 5-minute sweep
     // could claim before it was ever dispatched.
     const { auditRow, res } = await deps.enqueue(async () => {
-      const auditRow = deps.store.insert({
-        taskKey,
-        projectId: executor.project_id ?? input.caller.projectId,
-        coordinatorThreadId: input.caller.threadId,
-        level: AUDIT_LEVEL,
-        route: route.name,
-        preset: route.route.preset,
-        provider: route.route.provider,
-      });
+      // ADR-0049 п.2/п.3: the first audit row, current/root ids and the
+      // durable packet input are one SQLite transaction — no crash window
+      // can expose an audit row without its release binding.
+      const auditRow = deps.store.insertReleaseAuditBinding(
+        release.id,
+        {
+          taskKey,
+          projectId: executor.project_id ?? input.caller.projectId,
+          coordinatorThreadId: input.caller.threadId,
+          level: AUDIT_LEVEL,
+          route: route.name,
+          preset: route.route.preset,
+          provider: route.route.provider,
+        },
+        { auditPacketPath: packetPath, auditHeadSha: headSha },
+      );
       const res = await dispatchToRoute(
         auditRow,
         {
@@ -3532,13 +3684,14 @@ async function runReleaseSteps(
           // §17.2 (PLUG-211 С4): a caller-initiated dispatch owns the
           // refusal comment.
           commentOnRefusal: true,
+          // ADR-0049 п.4: a failed audit dispatch must not silently
+          // remove the delegation row — the pump reads the terminal
+          // failure and ends the release with a diagnostic notice.
+          onDispatchFailure: "fail",
         },
         deps.stepsDeps,
       );
       return { auditRow, res };
-    });
-    deps.store.updateRelease(release.id, {
-      auditDelegationId: auditRow.id,
     });
     release = deps.store.getRelease(release.id) ?? release;
     return {
@@ -3552,6 +3705,27 @@ async function runReleaseSteps(
       delegationProjectId: ctx.delegationProjectId,
     };
   } catch (e) {
+    // ADR-0049 п.0.3 вторая линия: a concurrent first dispatch won the
+    // partial unique index at the step-5 audit insert — map the raw
+    // sqlite error to the step-1 refusal instead of leaking it.
+    if (/UNIQUE constraint/.test(message(e))) {
+      const winner = deps.store.activeByTaskKey(taskKey);
+      deps.store.updateRelease(release.id, {
+        status: "failed",
+        error: "task-already-delegated",
+      });
+      throw new OrchestratorError(
+        "task-already-delegated",
+        winner
+          ? t("rel.taskDelegated", {
+              id: winner.id,
+              level: winner.level,
+              status: winner.status,
+            })
+          : t("rel.inProgress", { taskKey }),
+        winner ? t("rel.taskDelegatedHint", { id: winner.id }) : undefined,
+      );
+    }
     // Any post-insert failure — sync conflict, a check, the scan, a
     // dispatch refusal — ends the release; the row still carries the
     // recorded `pipeline_shas` for the next run's gate.
@@ -3655,7 +3829,12 @@ async function writeAuditPacket(
   ]
     .filter((l) => l !== null)
     .join("\n");
-  appendFileSync(path, body, { encoding: "utf8", mode: 0o600 });
+  // ADR-0049 п.3: the packet is the audit chain's ONLY input — write it
+  // atomically (tmp + rename) so a redispatch never reads half a file or
+  // duplicated content from a retried run appending again.
+  const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, path);
   return path;
 }
 
@@ -3741,6 +3920,101 @@ export async function deliverReleaseNotice(
   return true;
 }
 
+/** ADR-0049 п.6: a terminal release must not leave its audit chain
+ * running — walk the `reissue_of` chain from the stored root and stop
+ * every still-active member's thread; the delegation rows move to
+ * `cancelled` with the same-transaction marker the reissue path honors
+ * (`coordinator-cancel` blocks a later store.reissue). */
+async function cancelOrphanAuditChain(
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+): Promise<void> {
+  const rootId = row.audit_root_delegation_id ?? row.audit_delegation_id;
+  if (rootId == null) return;
+  const root = deps.store.get(rootId);
+  if (!root) return;
+  const members = deps.store
+    .delegationsByTask(row.task_key)
+    .filter((d) => d.level === AUDIT_LEVEL)
+    .filter((d) => {
+      // chain membership: the root itself or a descendant of it
+      let cur: typeof d | undefined = d;
+      const seen = new Set<number>();
+      while (cur) {
+        if (cur.id === root.id) return true;
+        if (cur.reissue_of == null || seen.has(cur.id)) return false;
+        seen.add(cur.id);
+        cur = deps.store.get(cur.reissue_of);
+      }
+      return false;
+    });
+  for (const d of members) {
+    if (d.status !== "dispatching" && d.status !== "running") continue;
+    // Canonical cancellation protocol: the pending marker exists BEFORE
+    // the first stop/cleanup await; only after provider retries are
+    // drained and the stop request has been issued does the row become
+    // terminal `cancelled` under the permanent CAS-blocking marker.
+    deps.store.addSetupError(
+      d.id,
+      "coordinator-cancel-pending",
+      "release-terminal",
+    );
+    if (d.thread_id) {
+      // BB's provider auto-retry queue can resurrect a stopped thread.
+      // Drain it first; `no_pending_retry` is a successful empty queue.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const status = await runJson<{ retries?: unknown[] }>(deps.bbCli, [
+            "provider-retry",
+            "status",
+            d.thread_id,
+            "--json",
+          ]);
+          if (!(status.retries ?? []).length) break;
+          const res = await deps.bbCli.run([
+            "provider-retry",
+            "cancel",
+            d.thread_id,
+            "--json",
+          ]);
+          if (res.exitCode !== 0 && !/no_pending_retry/i.test(`${res.stdout}
+${res.stderr}`)) {
+            deps.log?.warn?.(
+              `orchestrator release: provider retry cancel: ${res.stderr.trim() || res.stdout.trim()}`,
+            );
+            break;
+          }
+        } catch (e) {
+          deps.log?.warn?.(
+            `orchestrator release: provider retry drain: ${message(e)}`,
+          );
+          break;
+        }
+      }
+      const queued = (deps.stepsDeps.threads as unknown as {
+        queuedMessages?: {
+          delete?: (args: { threadId: string }) => Promise<unknown>;
+        };
+      }).queuedMessages;
+      if (queued?.delete) {
+        await queued.delete({ threadId: d.thread_id }).catch((e) =>
+          deps.log?.warn?.(
+            `orchestrator release: queued message delete: ${message(e)}`,
+          ),
+        );
+      }
+      await deps.stepsDeps.threads
+        .stop({ threadId: d.thread_id })
+        .catch((e) =>
+          deps.log?.warn?.(
+            `orchestrator release: orphan auditor stop: ${message(e)}`,
+          ),
+        );
+    }
+    deps.store.completeCoordinatorCancel(d.id);
+  }
+}
+
 /**
  * Driven from the watchdog beats: for every `auditing` release, look at
  * the latest `release-audit` delegation — `done` means the verdict is in
@@ -3750,6 +4024,20 @@ export async function deliverReleaseNotice(
 export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   const t = deps.t ?? T_RU;
   const s: PumpSummary = { scanning: 0, published: 0, rejected: 0, failed: 0 };
+  // ADR-0049 recovery sweep: every terminal release re-proves that no
+  // member of its audit chain survived as an active orphan. The cleanup
+  // is idempotent and bounded to rows still active.
+  for (const terminal of deps.store.releasesByStatuses([
+    "failed",
+    "rejected",
+    "published",
+  ])) {
+    await cancelOrphanAuditChain(deps, terminal).catch((e) =>
+      deps.log?.warn?.(
+        `orchestrator release: orphan audit sweep ${terminal.task_key}: ${message(e)}`,
+      ),
+    );
+  }
   // §2 r10 п.5: rows with a saved but undelivered outcome line — the
   // досмотр resends ONLY the stored text (no post-check, no postPublish,
   // no automation create — a send failure must not rerun the work every
@@ -3821,25 +4109,126 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           }
           continue;
         }
-        const delegation = deps.store.latestDelegationByTaskAndLevel(
-          row.task_key,
-          AUDIT_LEVEL,
-        );
-        if (!delegation || delegation.status === "dispatching" || delegation.status === "running") {
-          // §2 r10 п.4: 30 min from the FIRST audit dispatch — the root
-          // of the reissue chain (audit_delegation_id names it), not the
-          // latest row.
-          const root =
-            (row.audit_delegation_id
-              ? deps.store.get(row.audit_delegation_id)
-              : null) ??
-            delegation ??
-            row;
-          const auditT = await releaseTiming(deps, row);
+        // ADR-0049 п.4: the pump follows the CURRENT chain leaf
+        // (`audit_delegation_id` moves atomically with every reissue) —
+        // never the latest-by-task row, which split-brained the release
+        // against the watchdog's successor chain.
+        const delegation = deps.store.get(row.audit_delegation_id);
+        if (!delegation) {
           if (
-            (deps.now?.() ?? Date.now()) - root.created_at >
-            auditT.auditTimeoutMinutes * 60_000
+            deps.store.transitionReleaseStatus(
+              row.id,
+              ["auditing"],
+              "failed",
+              t("rel.auditLost"),
+              {
+                kind: "failed",
+                text: t("rel.auditLostNotice", { taskKey: row.task_key }),
+              },
+            )
           ) {
+            s.failed++;
+            await deliverReleaseNotice(deps, row);
+          }
+          continue;
+        }
+        // ADR-0049 strict fail-closed branches, evaluated BEFORE the
+        // reissue-pending/timeout ladder. These machine markers are
+        // per-record exclusions from automatic reissue.
+        const setupSteps = (() => {
+          try {
+            return new Set(
+              (JSON.parse(delegation.setup_errors) as { step?: string }[])
+                .map((e) => e?.step)
+                .filter((x): x is string => typeof x === "string"),
+            );
+          } catch {
+            return new Set<string>();
+          }
+        })();
+        const reissuePending = delegation.setup_errors.includes(
+          '"step":"reissue-pending"',
+        );
+        const failClosed = setupSteps.has("audit-input-lost")
+          ? { reason: t("rel.auditInputLost"), text: "audit input lost" }
+          : setupSteps.has("review-verdict-unreadable")
+            ? { reason: t("rel.auditUnreadable"), text: "review verdict unreadable" }
+            : setupSteps.has("spawn-schema-rejected")
+              ? { reason: "spawn-schema-rejected", text: "spawn schema rejected" }
+              : setupSteps.has("spawn_target_invalid")
+                ? { reason: "spawn_target_invalid", text: "spawn target invalid" }
+                : setupSteps.has("metadata-api-unavailable")
+                  ? { reason: "metadata-api-unavailable", text: "metadata api unavailable" }
+                  : null;
+        if (failClosed) {
+          if (
+            deps.store.transitionReleaseStatus(
+              row.id,
+              ["auditing"],
+              "failed",
+              failClosed.reason,
+              {
+                kind: "failed",
+                text: t("rel.auditFailClosedNotice", {
+                  taskKey: row.task_key,
+                  reason: failClosed.text,
+                }),
+              },
+            )
+          ) {
+            s.failed++;
+            await cancelOrphanAuditChain(deps, row);
+            await deliverReleaseNotice(deps, row);
+          }
+          continue;
+        }
+        // reissue-pending: the watchdog marked the row before the stop
+        // confirmation — the release must NOT fall over while the
+        // successor insert is still pending. Timeout still applies.
+        const activeLike =
+          delegation.status === "dispatching" ||
+          delegation.status === "running" ||
+          reissuePending;
+        // §2 r10 п.4 / ADR-0049: the timeout counts from the chain ROOT
+        // (audit_root_delegation_id) — reissues share the budget.
+        const rootRow =
+          (row.audit_root_delegation_id != null
+            ? deps.store.get(row.audit_root_delegation_id)
+            : undefined) ?? delegation;
+        const auditT = await releaseTiming(deps, row);
+        const timedOut =
+          (deps.now?.() ?? Date.now()) - rootRow.created_at >
+          auditT.auditTimeoutMinutes * 60_000;
+        if (
+          delegation.status === "dispatching" &&
+          !delegation.thread_id &&
+          !reissuePending &&
+          (deps.now?.() ?? Date.now()) - delegation.created_at >
+            ((await deps.loadPolicy()).policy?.timing?.postDispatchGraceMinutes ?? 5) * 60_000
+        ) {
+          if (
+            deps.store.transitionReleaseStatus(
+              row.id,
+              ["auditing"],
+              "failed",
+              "thread-not-created",
+              {
+                kind: "failed",
+                text: t("rel.auditFailClosedNotice", {
+                  taskKey: row.task_key,
+                  reason: "thread not created",
+                }),
+              },
+            )
+          ) {
+            s.failed++;
+            await cancelOrphanAuditChain(deps, row);
+            await deliverReleaseNotice(deps, row);
+          }
+          continue;
+        }
+        if (activeLike) {
+          if (timedOut) {
             if (
               deps.store.transitionReleaseStatus(
                 row.id,
@@ -3856,49 +4245,101 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
               )
             ) {
               s.failed++;
-              if (delegation?.thread_id) {
-                await deps.stepsDeps.threads
-                  .stop({ threadId: delegation.thread_id })
-                  .catch((e) =>
-                    deps.log?.warn?.(
-                      `orchestrator release: auditor stop: ${message(e)}`,
-                    ),
-                  );
-              }
+              await cancelOrphanAuditChain(deps, row);
               await deliverReleaseNotice(deps, row);
             }
           }
           continue;
         }
         if (delegation.status !== "done") {
+          // ADR-0049 п.4: `reissued` at the current leaf means the
+          // successor insert never happened — the chain is exhausted;
+          // `cancelled` is its own terminal outcome.
+          const why =
+            delegation.status === "cancelled"
+              ? t("rel.auditCancelled")
+              : t("rel.auditExhausted", { level: AUDIT_LEVEL });
           if (
             deps.store.transitionReleaseStatus(
               row.id,
               ["auditing"],
               "failed",
-              t("rel.auditOutcome", { status: delegation.status }),
+              delegation.status === "reissued"
+                ? t("rel.auditReissueLost")
+                : t("rel.auditOutcome", { status: delegation.status }),
               {
                 kind: "failed",
                 text: t("rel.auditOutcomeNotice", {
                   taskKey: row.task_key,
                   status: delegation.status,
-                  why:
-                    delegation.status === "cancelled"
-                      ? t("rel.auditCancelled")
-                      : t("rel.auditExhausted", { level: AUDIT_LEVEL }),
+                  why,
                 }),
               },
             )
           ) {
             s.failed++;
+            await cancelOrphanAuditChain(deps, row);
             await deliverReleaseNotice(deps, row);
           }
           continue;
         }
-        const text = delegation.thread_id
-          ? await lastAgentMessage(deps, delegation.thread_id)
-          : null;
-        const verdict = parseAuditVerdict(text ?? "", t);
+        // ADR-0049/§16.7 unified source order: immutable review.verdict,
+        // then threads.output, then valid task comments of THIS thread,
+        // then the legacy journal tail. An unreadable source is a wait —
+        // never a fabricated REJECT — and a comment-only APPROVE wins
+        // over unparseable output.
+        let normalized = immutableReviewVerdict(
+          deps.store,
+          delegation,
+          "release-audit",
+          t,
+        );
+        let text: string | null = null;
+        let sourceUnreadable = false;
+        if (!normalized && delegation.thread_id) {
+          try {
+            const res = await deps.threads.output({
+              threadId: delegation.thread_id,
+            });
+            text = res?.output ?? null;
+            if (text) {
+              normalized = validRoleVerdictInText(text, "release-audit", t);
+            }
+          } catch {
+            sourceUnreadable = true;
+          }
+        }
+        if (!normalized) {
+          try {
+            const show = await runJson<{ comments?: VerdictCommentLike[] }>(
+              deps.bbCli,
+              ["tasks", "show", row.task_key, "--json"],
+            );
+            normalized = validRoleVerdictInComments(
+              show.comments ?? [],
+              delegation,
+              "release-audit",
+              t,
+            );
+          } catch {
+            sourceUnreadable = true;
+          }
+        }
+        if (!normalized && delegation.thread_id) {
+          const legacy = await lastAgentMessage(deps, delegation.thread_id).catch(
+            () => null,
+          );
+          if (legacy) {
+            normalized = validRoleVerdictInText(legacy, "release-audit", t);
+          }
+        }
+        if (!normalized && sourceUnreadable && text == null) {
+          // The watchdog owns the bounded review-verdict-unreadable end;
+          // the pump neither guesses nor rejects on transport failure.
+          continue;
+        }
+        const verdict =
+          normalized?.audit ?? parseAuditVerdict(text ?? "", t);
         if (verdict.verdict === "REJECT") {
           const list = verdict.findings
             .slice(0, 15)

@@ -1408,6 +1408,19 @@ export async function dispatchToRoute(
     }
     if (!(e instanceof SpawnSchemaRefusal)) throw e;
     const t = deps.t ?? T_RU;
+    // ADR-0049: the release auditor never falls back to `bb tasks
+    // dispatch` after a schema refusal — the fallback would lose the
+    // strict release binding and silently continue under another owner.
+    if (row.level === "release-audit") {
+      store.addSetupError(row.id, "spawn-schema-rejected", message(e));
+      await refuseDispatch(
+        row,
+        opts,
+        deps,
+        `spawn-schema-rejected: ${message(e)}`,
+        "spawn-schema-rejected",
+      );
+    }
     store.addSetupError(
       row.id,
       "own-spawn",
@@ -1934,6 +1947,9 @@ async function dispatchViaSpawn(
     ) {
       const reason =
         mapped.details?.reason ?? mapped.details?.message ?? mapped.message;
+      if (mapped.code === "spawn_target_invalid" && row.level === "release-audit") {
+        store.addSetupError(row.id, "spawn_target_invalid", String(reason));
+      }
       await refuse(
         `spawn refused${mapped.code ? ` (${mapped.code})` : ""}: ${reason}`,
       );

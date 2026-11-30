@@ -593,3 +593,60 @@ test("§7 coordinator_worktrees: schema + live/env uniqueness (PLUG-392)", () =>
   assert.ok(indexes.includes("coordinator_worktrees_env_idx"));
   assert.ok(indexes.includes("coordinator_worktrees_branch_idx"));
 });
+
+test("PLUG-448 / ADR-0049: audit chain columns exist and backfill root/leaf", () => {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const cols = (db
+    .prepare(`PRAGMA table_info(releases)`)
+    .all() as { name: string }[]).map((c) => c.name);
+  for (const col of [
+    "audit_root_delegation_id",
+    "audit_packet_path",
+    "audit_head_sha",
+    "terminal_at",
+  ]) {
+    assert.ok(cols.includes(col), `missing releases column ${col}`);
+  }
+
+  // Backfill logic: root chain A→B→C, release pointing at the ROOT (the
+  // pre-migration shape) — the leaf migration must land on C.
+  const store = new DelegationStore(db);
+  const a = store.insert({
+    taskKey: "PLUG-9",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.setStatus(a.id, "quota");
+  const b = store.reissue(a.id, { route: "ra", preset: "ra", provider: "p" });
+  // No auditing release yet — PLUG-448 guard refuses; bypass with raw SQL
+  // to shape the chain the backfill must repair.
+  db.prepare(`UPDATE delegations SET status='reissued' WHERE id=?`).run(a.id);
+  const bId = b?.id ?? Number(
+    db.prepare(`INSERT INTO delegations (task_key, coordinator_thread_id, level, route, preset, provider, status, reissue_of, created_at, updated_at)
+      VALUES ('PLUG-9','thr_c','release-audit','ra','ra','p','reissued',?,1,1)`).run(a.id).lastInsertRowid,
+  );
+  const cId = Number(
+    db.prepare(`INSERT INTO delegations (task_key, coordinator_thread_id, level, route, preset, provider, status, reissue_of, created_at, updated_at)
+      VALUES ('PLUG-9','thr_c','release-audit','ra','ra','p','running',?,1,1)`).run(bId).lastInsertRowid,
+  );
+  db.prepare(
+    `INSERT INTO releases (task_key, project_id, coordinator_thread_id, repo_path, branch, target_action, target_branch, status, audit_delegation_id, created_at, updated_at)
+     VALUES ('PLUG-9','proj','thr_c','/r','br','push','main','auditing',?,1,1)`,
+  ).run(a.id);
+  // Re-run the two backfill migrations (last-but-one CTE pair before terminal_at).
+  const rootCte = MIGRATIONS.find((m) => m.includes("WITH RECURSIVE up"));
+  const leafCte = MIGRATIONS.find((m) => m.includes("WITH RECURSIVE down"));
+  assert.ok(rootCte && leafCte, "backfill migrations present");
+  db.exec(rootCte!);
+  db.exec(leafCte!);
+  const rel = db.prepare(`SELECT * FROM releases WHERE task_key='PLUG-9'`).get() as {
+    audit_delegation_id: number;
+    audit_root_delegation_id: number;
+  };
+  assert.equal(rel.audit_root_delegation_id, a.id, "root is the chain start");
+  assert.equal(rel.audit_delegation_id, cId, "leaf is the chain end");
+});
