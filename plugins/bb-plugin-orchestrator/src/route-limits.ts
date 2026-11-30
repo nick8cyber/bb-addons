@@ -6,6 +6,7 @@ import type { CmdRunner } from "./cmd.js";
 import type { TaskQueueRow } from "./store.js";
 import type { RouteLimitsConfig } from "./policy.js";
 import { globMatch } from "./commands.js";
+import { normalizeAcceptanceDir } from "./release-config.js";
 
 export const DEFAULT_SPEC_PATHS = ["docs/specs/**", "docs/adr/**"];
 export const DEFAULT_MIGRATION_PATHS = ["migrations/**", "schema.sql", "**/*.sql"];
@@ -22,8 +23,32 @@ export const TEST_PATTERNS = [
   "**/__tests__/**",
 ];
 
-export function isTestFile(filePath: string): boolean {
+/**
+ * §31.9 (PLUG-456): Helper to recognize acceptance contract files.
+ * Checks default docs/specs/acceptance/, BB default .bb/acceptance/,
+ * and custom project acceptanceDir (normalized with trailing /).
+ */
+export function isAcceptanceContractPath(
+  filePath: string,
+  acceptanceDir?: string,
+): boolean {
   if (filePath.startsWith("docs/specs/acceptance/")) {
+    return true;
+  }
+  if (filePath.startsWith(".bb/acceptance/")) {
+    return true;
+  }
+  if (acceptanceDir) {
+    const norm = normalizeAcceptanceDir(acceptanceDir);
+    if (norm && filePath.startsWith(`${norm}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isTestFile(filePath: string, acceptanceDir?: string): boolean {
+  if (isAcceptanceContractPath(filePath, acceptanceDir)) {
     return true;
   }
   return TEST_PATTERNS.some((pat) => globMatch(pat, filePath));
@@ -42,6 +67,7 @@ export async function checkRouteLimits(
   task: TaskQueueRow,
   resultSha: string,
   routeLimits?: RouteLimitsConfig,
+  acceptanceDir?: string,
 ): Promise<RouteLimitsCheckResult> {
   if (task.route !== "fix" && task.route !== "simple") {
     return { violated: false };
@@ -52,6 +78,8 @@ export async function checkRouteLimits(
 
   const baseRef =
     task.acceptance_sha ||
+    ((task as any).prepared_base_sha as string | undefined) ||
+    ((task as any).base_sha as string | undefined) ||
     (task.branch ? `refs/heads/${task.branch}` : "HEAD");
 
   let diffRes = await deps.cmd.run(
@@ -86,6 +114,7 @@ export async function checkRouteLimits(
     return { violated: false };
   }
 
+  const effectiveAcceptanceDir = acceptanceDir ?? routeLimits?.acceptanceDir;
   const specPatterns = routeLimits?.specPaths ?? DEFAULT_SPEC_PATHS;
   const migrationPatterns = routeLimits?.migrationPaths ?? DEFAULT_MIGRATION_PATHS;
   const apiPatterns = routeLimits?.apiPaths ?? DEFAULT_API_PATHS;
@@ -95,8 +124,8 @@ export async function checkRouteLimits(
   const touchedProtected: string[] = [];
 
   for (const f of files) {
-    // Acceptance contract itself is excluded from protected path check
-    if (f.startsWith("docs/specs/acceptance/")) {
+    // Acceptance contract itself is excluded from protected path check (§31.7, §31.9)
+    if (isAcceptanceContractPath(f, effectiveAcceptanceDir)) {
       continue;
     }
     if (specPatterns.some((pat) => globMatch(pat, f))) {
@@ -116,8 +145,8 @@ export async function checkRouteLimits(
     };
   }
 
-  // Filter out test files from volume calculation (§31.7)
-  const codeFiles = files.filter((f) => !isTestFile(f));
+  // Filter out test files from volume calculation (§31.7, §31.9)
+  const codeFiles = files.filter((f) => !isTestFile(f, effectiveAcceptanceDir));
   if (codeFiles.length > maxFiles) {
     return {
       violated: true,

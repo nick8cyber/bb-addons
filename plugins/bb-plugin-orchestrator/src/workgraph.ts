@@ -49,7 +49,11 @@ import {
 import { normalizeMergeBaseBranchName } from "./delegate-base.js";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import type { T } from "./i18n/index.js";
-import type { ResolvedProject } from "./release-config.js";
+import {
+  DEFAULT_ACCEPTANCE_DIR,
+  normalizeAcceptanceDir,
+  type ResolvedProject,
+} from "./release-config.js";
 import {
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
@@ -147,6 +151,54 @@ export function assertOwnerOnly(
   if (!isOwnerCalling(ctx)) {
     throw new OrchestratorError("permission-denied", message);
   }
+}
+
+type WorkgraphProjectResolutionDeps = {
+  project?: ResolvedProject | null;
+  resolveProject?: (
+    projectId: string,
+  ) => Promise<ResolvedProject | null> | ResolvedProject | null;
+  resolveProjectForRepo?: (
+    repoRoot: string,
+    delegationProjectId?: string | null,
+  ) => Promise<ResolvedProject | null> | ResolvedProject | null;
+};
+
+async function resolveWorkgraphProject(
+  task: Pick<TaskQueueRow, "project_id">,
+  deps: WorkgraphProjectResolutionDeps,
+  repoRoot?: string | null,
+): Promise<ResolvedProject | null> {
+  if (repoRoot && deps.resolveProjectForRepo) {
+    try {
+      return (
+        (await Promise.resolve(
+          deps.resolveProjectForRepo(repoRoot, task.project_id ?? null),
+        )) ??
+        deps.project ??
+        null
+      );
+    } catch {
+      return deps.project ?? null;
+    }
+  }
+  if (task.project_id && deps.resolveProject) {
+    try {
+      return await Promise.resolve(deps.resolveProject(task.project_id));
+    } catch {
+      return null;
+    }
+  }
+  return deps.project ?? null;
+}
+
+function resolveWorkgraphAcceptanceDir(
+  project?: ResolvedProject | null,
+  acceptanceDir?: string | null,
+): string {
+  return normalizeAcceptanceDir(
+    acceptanceDir ?? project?.acceptanceDir ?? DEFAULT_ACCEPTANCE_DIR,
+  );
 }
 
 /** Resolves the effective role for a level against policy or conventions (§2.3 / §27.3). */
@@ -956,6 +1008,15 @@ export async function runEnqueue(
     hasChecksCommands?: boolean;
     approvalMode?: "auto" | "manual" | null;
     policy?: Policy;
+    project?: ResolvedProject | null;
+    resolveProject?: (
+      projectId: string,
+    ) => Promise<ResolvedProject | null> | ResolvedProject | null;
+    resolveProjectForRepo?: (
+      repoRoot: string,
+      delegationProjectId?: string | null,
+    ) => Promise<ResolvedProject | null> | ResolvedProject | null;
+    acceptanceDir?: string;
     log?: { warn?: (msg: string) => void };
     runTddCheck?: (
       task: TaskQueueRow,
@@ -1107,7 +1168,8 @@ export async function runEnqueue(
     confirmationMode = route === "feature" ? "manual" : "auto";
   }
 
-  const repoRoot = deps.ctx?.cwd ?? process.cwd();
+  const repoRoot = deps.repoRoot ?? deps.ctx?.cwd ?? process.cwd();
+  const acceptanceInputCwd = deps.ctx?.cwd ?? process.cwd();
 
   // Acceptance contract reading
   let acceptanceText: string | null = null;
@@ -1121,7 +1183,7 @@ export async function runEnqueue(
         raw.startsWith("~/") ||
         /\.(md|txt|markdown|rst)$/i.test(raw));
 
-    const candidatePath = path.resolve(repoRoot, raw);
+    const candidatePath = path.resolve(acceptanceInputCwd, raw);
     if (existsSync(candidatePath)) {
       try {
         acceptanceText = readFileSync(candidatePath, "utf8");
@@ -1173,6 +1235,11 @@ export async function runEnqueue(
         existingPayload.acceptance_text = acceptanceText;
         delete existingPayload.previous_status;
 
+        const taskProject = await resolveWorkgraphProject(existing, deps, repoRoot);
+        const acceptanceDir = resolveWorkgraphAcceptanceDir(
+          taskProject,
+          deps.acceptanceDir,
+        );
         let accSha = existing.acceptance_sha;
         if (existing.branch && deps.cmd) {
           try {
@@ -1182,6 +1249,7 @@ export async function runEnqueue(
               existing.branch,
               taskKey,
               acceptanceText,
+              acceptanceDir,
             );
             deps.store.updateTask(taskKey, {
               acceptance_sha: accSha,
@@ -1200,7 +1268,7 @@ export async function runEnqueue(
           const tdd = deps.runTddCheck
             ? await deps.runTddCheck(existing, accSha)
             : await runTddFailFirstVerification(
-                { cmd: deps.cmd, repoRoot },
+                { cmd: deps.cmd, repoRoot, acceptanceDir },
                 { ...existing, acceptance_sha: accSha, payload: JSON.stringify(existingPayload) },
                 accSha,
                 DEFAULT_ALLOWED_RUNNERS,
@@ -1394,7 +1462,7 @@ export async function runEnqueue(
       if (deps.cmd) {
         await checkAndPrepareTaskBranch(
           deps.cmd,
-          deps.repoRoot ?? process.cwd(),
+          repoRoot,
           branch,
           taskKey,
           deps.mergeBaseBranch ?? "main",
@@ -3042,7 +3110,12 @@ export function buildChecksEnvironment(
 }
 
 export async function executeChecks(
-  deps: { cmd?: CmdRunner; repoRoot?: string; worktreeDir?: string },
+  deps: {
+    cmd?: CmdRunner;
+    repoRoot?: string;
+    worktreeDir?: string;
+    acceptanceDir?: string;
+  },
   task: TaskQueueRow,
   allowedRunners: readonly string[] = DEFAULT_ALLOWED_RUNNERS,
   checksConfig?: PolicyChecksConfig,
@@ -3090,11 +3163,14 @@ export async function executeChecks(
     } else if (task.acceptance_sha && deps.cmd && deps.repoRoot) {
       try {
         const normKey = normalizeTaskKey(task.task_key).toUpperCase();
+        const acceptanceDir = normalizeAcceptanceDir(
+          deps.acceptanceDir ?? DEFAULT_ACCEPTANCE_DIR,
+        );
         const showRes = await deps.cmd.run("git", [
           "-C",
           deps.repoRoot,
           "show",
-          `${task.acceptance_sha}:docs/specs/acceptance/${normKey}.md`,
+          `${task.acceptance_sha}:${acceptanceDir}/${normKey}.md`,
         ]);
         if (showRes.exitCode === 0 && showRes.stdout) {
           contractCommands = extractAcceptanceCommands(showRes.stdout, allowedRunners);
@@ -3607,7 +3683,7 @@ export interface TddVerificationResult {
 }
 
 export async function runTddFailFirstVerification(
-  deps: { cmd?: CmdRunner; repoRoot?: string },
+  deps: { cmd?: CmdRunner; repoRoot?: string; acceptanceDir?: string },
   task: TaskQueueRow,
   acceptanceSha: string | null,
   allowedRunners: readonly string[] = DEFAULT_ALLOWED_RUNNERS,
@@ -3665,11 +3741,14 @@ export async function runTddFailFirstVerification(
   if (!commands && deps.cmd && deps.repoRoot) {
     try {
       const normKey = normalizeTaskKey(task.task_key).toUpperCase();
+      const acceptanceDir = normalizeAcceptanceDir(
+        deps.acceptanceDir ?? DEFAULT_ACCEPTANCE_DIR,
+      );
       const showRes = await deps.cmd.run("git", [
         "-C",
         deps.repoRoot,
         "show",
-        `${acceptanceSha}:docs/specs/acceptance/${normKey}.md`,
+        `${acceptanceSha}:${acceptanceDir}/${normKey}.md`,
       ]);
       if (showRes.exitCode === 0 && showRes.stdout) {
         const extracted = extractAcceptanceCommands(showRes.stdout, allowedRunners);
@@ -3831,7 +3910,12 @@ export async function runTddFailFirstVerification(
       const { binary } = splitRunnerPrefix(cmdStr.trim().split(/\s+/));
       const isPytest = binary === "pytest" || binary === "python" || binary === "python3";
       const singleRes = await executeChecks(
-        { cmd: deps.cmd, repoRoot: tmpDir, worktreeDir: tmpDir },
+        {
+          cmd: deps.cmd,
+          repoRoot: tmpDir,
+          worktreeDir: tmpDir,
+          acceptanceDir: deps.acceptanceDir,
+        },
         task,
         allowedRunners,
         checksConfig,
@@ -3964,7 +4048,7 @@ export function formatDesignCheckPacket(params: {
 }
 
 export async function checkAcceptanceTampered(
-  deps: { cmd?: CmdRunner; repoRoot?: string },
+  deps: { cmd?: CmdRunner; repoRoot?: string; acceptanceDir?: string },
   task: TaskQueueRow,
   resultSha: string,
 ): Promise<boolean> {
@@ -3982,6 +4066,9 @@ export async function checkAcceptanceTampered(
   }
   if (deps.cmd && deps.repoRoot) {
     const normKey = normalizeTaskKey(task.task_key).toUpperCase();
+    const acceptanceDir = normalizeAcceptanceDir(
+      deps.acceptanceDir ?? DEFAULT_ACCEPTANCE_DIR,
+    );
     const res = await deps.cmd.run(
       "git",
       [
@@ -3989,7 +4076,7 @@ export async function checkAcceptanceTampered(
         "--name-only",
         `${task.acceptance_sha}..${resultSha}`,
         "--",
-        `docs/specs/acceptance/${normKey}.md`,
+        `${acceptanceDir}/${normKey}.md`,
       ],
       { cwd: deps.repoRoot },
     );
@@ -4010,9 +4097,13 @@ export async function commitAcceptanceContract(
   branch: string,
   taskKey: string,
   content: string,
+  acceptanceDir?: string,
 ): Promise<string> {
   const normKey = normalizeTaskKey(taskKey).toUpperCase();
-  const relPath = `docs/specs/acceptance/${normKey}.md`;
+  const effectiveAcceptanceDir = normalizeAcceptanceDir(
+    acceptanceDir ?? DEFAULT_ACCEPTANCE_DIR,
+  );
+  const relPath = `${effectiveAcceptanceDir}/${normKey}.md`;
 
   const hashRes = await cmd.run("git", ["hash-object", "-w", "--stdin"], {
     cwd: repoRoot,
@@ -4157,6 +4248,10 @@ export interface RunQueueDeps {
   project?: ResolvedProject | null;
   resolveProject?: (
     projectId: string,
+  ) => Promise<ResolvedProject | null> | ResolvedProject | null;
+  resolveProjectForRepo?: (
+    repoRoot: string,
+    delegationProjectId?: string | null,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
   approvalMode?: "auto" | "manual" | null;
   getThread?: (threadId: string) => Promise<{ status?: string } | null>;
@@ -4359,11 +4454,8 @@ async function evaluateShadowSpecGate(opts: {
     const tRepo = deps.resolveTaskRepoContext
       ? await Promise.resolve(deps.resolveTaskRepoContext(t)).catch(() => null)
       : null;
-    const proj =
-      t.project_id && deps.resolveProject
-        ? await Promise.resolve(deps.resolveProject(t.project_id)).catch(() => null)
-        : (deps.project ?? null);
     const effectiveRepo = tRepo?.repoRoot ?? defaultRepoRoot;
+    const proj = await resolveWorkgraphProject(t, deps, effectiveRepo);
 
     if (!deps.cmd || !effectiveRepo) {
       writeShadowEval(t.task_key, {
@@ -4568,6 +4660,25 @@ async function evaluateShadowSpecGate(opts: {
 export async function runRunQueue(
   deps: RunQueueDeps,
 ): Promise<RunQueueResult> {
+  if (deps.resolveProjectForRepo) {
+    const resolveUncached = deps.resolveProjectForRepo;
+    const cache = new Map<string, Promise<ResolvedProject | null>>();
+    deps = {
+      ...deps,
+      resolveProjectForRepo: (repoRoot, delegationProjectId) => {
+        const key = `${repoRoot}\0${delegationProjectId ?? ""}`;
+        let cached = cache.get(key);
+        if (!cached) {
+          cached = Promise.resolve(
+            resolveUncached(repoRoot, delegationProjectId),
+          );
+          cache.set(key, cached);
+        }
+        return cached;
+      },
+    };
+  }
+
   const getTaskMode = (projectId?: string | null): WorkGraphMode => {
     if (deps.getWorkGraphMode) return deps.getWorkGraphMode(projectId);
     return resolveWorkGraphMode(
@@ -5113,9 +5224,7 @@ async function verifySpecGateForCodeDispatch(
       deps.workGraphMode,
       deps.workGraphProjects,
     );
-  const proj = task.project_id && deps.resolveProject
-    ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
-    : (deps.project ?? null);
+  const proj = await resolveWorkgraphProject(task, deps, repoRoot);
   // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
   const gateBase = await resolveSpecGateBase({
     cmd: deps.cmd,
@@ -5219,6 +5328,8 @@ async function startQueuedTask(
   const normKey = normalizeTaskKey(task.task_key);
   const payload = parsePayload(task.payload);
   const now = deps.now ? deps.now() : Date.now();
+  const taskProject = await resolveWorkgraphProject(task, deps, repoRoot);
+  const acceptanceDir = resolveWorkgraphAcceptanceDir(taskProject);
   const effectiveMode =
     resolveEffectiveApprovalMode({
       taskConfirmationMode: task.confirmation_mode,
@@ -5391,6 +5502,7 @@ async function startQueuedTask(
           branch,
           task.task_key,
           String(accText),
+          acceptanceDir,
         );
       } catch (e: any) {
         const reason = `git-failed: ${e?.message ?? e}`;
@@ -5437,7 +5549,7 @@ async function startQueuedTask(
     const tdd = deps.runTddCheck
       ? await deps.runTddCheck(task, acceptanceSha)
       : await runTddFailFirstVerification(
-          { cmd: deps.cmd, repoRoot },
+          { cmd: deps.cmd, repoRoot, acceptanceDir },
           task,
           acceptanceSha,
           DEFAULT_ALLOWED_RUNNERS,
@@ -5617,9 +5729,7 @@ async function startQueuedTask(
         deps.workGraphMode,
         deps.workGraphProjects,
       );
-    const proj = task.project_id && deps.resolveProject
-      ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
-      : (deps.project ?? null);
+    const proj = await resolveWorkgraphProject(task, deps, repoRoot);
     // §32.5.7 (PLUG-398): те же входы гейта, что и на прямом delegate
     const gateBase = await resolveSpecGateBase({
       cmd: deps.cmd,
@@ -5949,6 +6059,8 @@ async function advanceActiveTask(
 ): Promise<boolean> {
   const normKey = normalizeTaskKey(task.task_key);
   const payload = parsePayload(task.payload);
+  const taskProject = await resolveWorkgraphProject(task, deps, repoRoot);
+  const acceptanceDir = resolveWorkgraphAcceptanceDir(taskProject);
   const delegations = deps.store.delegationsByTask(task.task_key);
   const latestDelegation = getActiveDelegationForTask(task, delegations, deps.store);
   const now = deps.now ? deps.now() : Date.now();
@@ -6328,6 +6440,7 @@ async function advanceActiveTask(
               task.branch,
               task.task_key,
               contractText,
+              acceptanceDir,
             );
           } catch (e: any) {
             const reason = `git-failed: ${e?.message ?? e}`;
@@ -6464,7 +6577,7 @@ async function advanceActiveTask(
               "thread",
               "tell",
               latestDelegation.thread_id,
-              `Сдай архитектурное решение и текст договора приёмки для docs/specs/acceptance/${task.task_key}.md`,
+              `Сдай архитектурное решение и текст договора приёмки для ${acceptanceDir}/${normKey}.md`,
             ])
             .catch(() => {});
         }
@@ -6593,7 +6706,7 @@ async function advanceActiveTask(
           tampered = deps.checkAcceptanceTampered
             ? await deps.checkAcceptanceTampered(task, specSha)
             : await checkAcceptanceTampered(
-                { cmd: deps.cmd, repoRoot },
+                { cmd: deps.cmd, repoRoot, acceptanceDir },
                 task,
                 specSha,
               );
@@ -6909,7 +7022,7 @@ async function advanceActiveTask(
           const tdd = deps.runTddCheck
             ? await deps.runTddCheck(task, task.acceptance_sha)
             : await runTddFailFirstVerification(
-                { cmd: deps.cmd, repoRoot },
+                { cmd: deps.cmd, repoRoot, acceptanceDir },
                 task,
                 task.acceptance_sha,
                 DEFAULT_ALLOWED_RUNNERS,
@@ -7227,7 +7340,7 @@ async function advanceActiveTask(
         const tampered = deps.checkAcceptanceTampered
           ? await deps.checkAcceptanceTampered(task, resultSha)
           : await checkAcceptanceTampered(
-              { cmd: deps.cmd, repoRoot },
+              { cmd: deps.cmd, repoRoot, acceptanceDir },
               task,
               resultSha,
             );
@@ -7247,6 +7360,7 @@ async function advanceActiveTask(
               task,
               resultSha,
               deps.policy?.routeLimits,
+              acceptanceDir,
             );
           } catch {}
         }
@@ -7360,7 +7474,7 @@ async function advanceActiveTask(
       const checkResult = deps.runChecks
         ? await deps.runChecks(task)
         : await executeChecks(
-            { cmd: deps.cmd, repoRoot },
+            { cmd: deps.cmd, repoRoot, acceptanceDir },
             task,
             DEFAULT_ALLOWED_RUNNERS,
             deps.policy?.checks,
@@ -7559,7 +7673,7 @@ async function advanceActiveTask(
                 "-C",
                 repoRoot,
                 "show",
-                `${task.acceptance_sha}:docs/specs/acceptance/${task.task_key}.md`,
+                `${task.acceptance_sha}:${acceptanceDir}/${normKey}.md`,
               ]);
               if (showRes.exitCode === 0 && showRes.stdout) {
                 acceptanceText = showRes.stdout;

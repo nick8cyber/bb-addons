@@ -28,6 +28,54 @@ export interface ReleaseTarget {
   branch: string;
 }
 
+export const DEFAULT_ACCEPTANCE_DIR = "docs/specs/acceptance";
+
+/**
+ * §31.9 (PLUG-456): Pure normalization function for acceptanceDir.
+ * Must be a relative repository path.
+ * Strictly rejects (falling back to "docs/specs/acceptance"):
+ * - empty strings, non-strings, or whitespace-only
+ * - leading "/" (absolute paths)
+ * - backslashes "\"
+ * - any ".." traversal segment
+ * Strips repeating leading "./" and trailing slashes "/".
+ */
+export function normalizeAcceptanceDir(raw?: string | null): string {
+  if (typeof raw !== "string") {
+    return DEFAULT_ACCEPTANCE_DIR;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return DEFAULT_ACCEPTANCE_DIR;
+  }
+  if (trimmed.includes("\\") || trimmed.startsWith("/")) {
+    return DEFAULT_ACCEPTANCE_DIR;
+  }
+  const segments = trimmed.split("/");
+  for (const seg of segments) {
+    if (seg === "..") {
+      return DEFAULT_ACCEPTANCE_DIR;
+    }
+  }
+  let normalized = trimmed;
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  while (normalized.endsWith("/")) {
+    normalized = normalized.slice(0, -1);
+  }
+  normalized = normalized.trim();
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized.startsWith("/") ||
+    normalized.split("/").includes("..")
+  ) {
+    return DEFAULT_ACCEPTANCE_DIR;
+  }
+  return normalized;
+}
+
 export interface ReleaseLeaks {
   machine?: LeakStrictness;
   bbIds?: LeakStrictness;
@@ -72,6 +120,8 @@ export interface ReleaseProjectLayer {
   requireNote?: boolean;
   /** §31.9: гейт «спека до кода» перед запуском кода и выкладкой */
   specBeforeCode?: boolean;
+  /** §31.9 (PLUG-456): относительный каталог контрактов приёмки (default "docs/specs/acceptance") */
+  acceptanceDir?: string;
 }
 
 export type PostPublishOn = "published" | "merged";
@@ -215,6 +265,8 @@ export interface ResolvedProject {
   requireNote: boolean;
   /** §31.9: гейт «спека до кода» перед запуском кода и выкладкой */
   specBeforeCode?: boolean;
+  /** §31.9 (PLUG-456): относительный каталог контрактов приёмки (default "docs/specs/acceptance") */
+  acceptanceDir: string;
 }
 
 export interface ResolvedPostPublishCommand {
@@ -384,6 +436,13 @@ function parseLayer(
       err(`${path}.specBeforeCode`, t("rc.isBool"));
     } else {
       layer.specBeforeCode = value.specBeforeCode;
+    }
+  }
+  if (value.acceptanceDir !== undefined) {
+    if (typeof value.acceptanceDir !== "string") {
+      layer.acceptanceDir = DEFAULT_ACCEPTANCE_DIR;
+    } else {
+      layer.acceptanceDir = normalizeAcceptanceDir(value.acceptanceDir);
     }
   }
   for (const key of ["allowedTrailers", "allowedEmails"] as const) {
@@ -855,6 +914,7 @@ export function resolveProject(
     prBody: layer.prBody ?? DEFAULT_PR_BODY,
     requireNote: layer.requireNote === true,
     specBeforeCode: typeof layer.specBeforeCode === "boolean" ? layer.specBeforeCode : undefined,
+    acceptanceDir: normalizeAcceptanceDir(layer.acceptanceDir ?? config.defaults.acceptanceDir),
   };
 }
 

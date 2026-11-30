@@ -19,7 +19,10 @@ import type {
 import { normalizeTaskKey } from "./store.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import type { Policy } from "./policy.js";
-import type { ResolvedProject } from "./release-config.js";
+import {
+  normalizeAcceptanceDir,
+  type ResolvedProject,
+} from "./release-config.js";
 
 export type SpecWorkKind = "behavior_change" | "bugfix" | "mechanical";
 
@@ -528,6 +531,8 @@ export interface VerifySpecGateInput {
   approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
   /** §32.5.9 (r34.24, PLUG-447): shadow-mode observer pass — validate without mutating task_spec_contracts or task_queue. */
   readOnly?: boolean;
+  /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
+  acceptanceDir?: string;
 }
 
 export interface VerifyReleaseDocumentsInput {
@@ -541,6 +546,8 @@ export interface VerifyReleaseDocumentsInput {
   policy?: Policy | null;
   workGraphMode?: WorkGraphMode;
   task?: any;
+  /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
+  acceptanceDir?: string;
 }
 
 /** Check if spec-before-code enforcement is active for this invocation */
@@ -570,6 +577,7 @@ export function resolveTaskSpecContract(
   store: DelegationStore,
   payload?: any,
   params?: any,
+  acceptanceDir?: string,
 ): SpecContract | null {
   // 1. Explicit in params
   if (params?.contract && typeof params.contract === "object") {
@@ -577,6 +585,9 @@ export function resolveTaskSpecContract(
   }
 
   const normKey = normalizeTaskKey(taskKey);
+  const effectiveAcceptanceDir = normalizeAcceptanceDir(
+    acceptanceDir ?? params?.acceptanceDir ?? params?.project?.acceptanceDir
+  );
 
   // 2. Persisted in task_spec_contracts table
   const row = store.getSpecContract(taskKey);
@@ -651,7 +662,7 @@ export function resolveTaskSpecContract(
       if (taskRow.route === "fix") {
         return {
           kind: "bugfix",
-          specPath: (pl?.spec_path ?? pl?.specPath) || `docs/specs/acceptance/${normKey}.md`,
+          specPath: (pl?.spec_path ?? pl?.specPath) || `${effectiveAcceptanceDir}/${normKey}.md`,
           specSection: (pl?.spec_section ?? pl?.specSection) || undefined,
           specSha: accSha,
           altersContract: false,
@@ -661,7 +672,7 @@ export function resolveTaskSpecContract(
       if (taskRow.route === "feature" || !taskRow.route) {
         return {
           kind: "behavior_change",
-          specPath: (pl?.spec_path ?? pl?.specPath) || `docs/specs/acceptance/${normKey}.md`,
+          specPath: (pl?.spec_path ?? pl?.specPath) || `${effectiveAcceptanceDir}/${normKey}.md`,
           specSha: accSha,
           adrPath: (pl?.adr_path ?? pl?.adrPath),
           isArchitectural: Boolean(pl?.is_architectural || pl?.isArchitectural || pl?.adr_path || pl?.adrPath),
@@ -737,7 +748,7 @@ export function resolveTaskSpecContract(
       const adr = (pl.adr_path ?? pl.adrPath) as string | undefined;
       return {
         kind: "behavior_change",
-        specPath: `docs/specs/acceptance/${normKey}.md`,
+        specPath: `${effectiveAcceptanceDir}/${normKey}.md`,
         specSha: sha,
         adrPath: adr,
         isArchitectural: Boolean(pl.is_architectural ?? pl.isArchitectural ?? adr),
@@ -1326,6 +1337,7 @@ export async function verifySpecBeforeCodeGate(
       input.store,
       input.payload,
       input,
+      input.acceptanceDir ?? input.project?.acceptanceDir,
     );
 
   let pendingContractToSave: SpecContract | null = null;
@@ -2343,7 +2355,7 @@ export async function verifyReleaseDocumentsGate(
       ...input,
       targetSha: input.publishedSha,
       forRelease: true,
-    });
+    }, input.acceptanceDir ?? input.project?.acceptanceDir);
 
   const enforced = isSpecBeforeCodeEnforced({
     workGraphMode: input.workGraphMode,
