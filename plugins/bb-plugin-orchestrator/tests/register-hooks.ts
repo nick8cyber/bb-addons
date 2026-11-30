@@ -11,6 +11,8 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach } from "node:test";
 
+process.env.NODE_ENV = "test";
+
 // §24.1 (PLUG-410, аудит р.3 п.5): тесты не трогают домашний каталог и
 // глобальный git-конфиг машины — HOME (замки, токены, ~/.bb/git-hooks)
 // и GIT_CONFIG_GLOBAL изолированы для каждого процесса тестов. Исходный

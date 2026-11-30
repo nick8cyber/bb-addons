@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 process.env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL ?? "/dev/null";
 import { execFileSync, spawn } from "node:child_process";
@@ -124,7 +125,7 @@ function task(text, dictionary, { ref, paths, tracker = false, instructions = ""
   ].join("\n\n");
 }
 
-async function waitFor(predicate, seconds = 7) {
+async function waitFor(predicate, seconds = 25) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     const value = predicate();
@@ -135,17 +136,30 @@ async function waitFor(predicate, seconds = 7) {
 }
 
 function rpcProcess(t, args, env) {
-  const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+  // detached: фикстура — лидер своей группы процессов. Внуки (вызовы bb CLI
+  // из server-fixture) наследуют pgid и stdio-пайпы: SIGKILL одного ребёнка
+  // их не трогал, а унаследованный пайп держал event loop тестового процесса
+  // ~100+ секунд после последнего сабтеста (флак по --test-timeout).
+  const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   const messages = [];
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   createInterface({ input: child.stdout }).on("line", (line) => messages.push(JSON.parse(line)));
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.stdin.end();
+    // Фикстура обязана умереть: живой child держит stdio-пайпы и вешает
+    // весь node --test процесс навсегда (зависшие деревья чеков). Сначала
+    // graceful (stdin end + SIGTERM), потом гарантированный SIGKILL группы.
+    try { child.stdin.end(); } catch {}
+    for (const sig of ["SIGTERM", "SIGKILL"]) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      try { process.kill(-child.pid, sig); }
+      catch { try { child.kill(sig); } catch {} }
       await Promise.race([once(child, "exit"), delay(1000, null, { ref: false })]);
-      if (child.exitCode === null && child.signalCode === null) child.kill();
     }
+    // Пайп мог унаследовать внук, переживший ребёнка, — рвём явно.
+    try { child.stdout.destroy(); } catch {}
+    try { child.stderr.destroy(); } catch {}
+    try { child.stdin.destroy(); } catch {}
   });
   let id = 0;
   function notify(method, params, id) {
@@ -231,7 +245,18 @@ startServer({ webDriver: { async sendPrompt(options) {
     child, messages, send, notify, state, cliLog,
     kill: () => child.kill("SIGKILL"),
     loadSession: (sessionId, cwd = repo.repo) => send("session/load", { sessionId, cwd }),
-    requests: () => existsSync(requests) ? readFileSync(requests, "utf8").trimEnd().split("\n").map(JSON.parse) : [],
+    requests: () => {
+      if (!existsSync(requests)) return [];
+      // Хвостовая строка может быть прочитана в середине append — под
+      // нагрузкой полного прогона это давало 'Unexpected end of JSON input'.
+      const lines = readFileSync(requests, "utf8").split("\n").filter((l) => l.trim());
+      return lines
+        .map((l, i) => {
+          try { return JSON.parse(l); }
+          catch (e) { if (i === lines.length - 1) return null; throw e; }
+        })
+        .filter(Boolean);
+    },
     newSession: async (cwd = repo.repo) => {
       const response = await send("session/new", { cwd });
       assert.deepEqual(response.result.modes.availableModes.map((mode) => mode.id), ["read-only"]);

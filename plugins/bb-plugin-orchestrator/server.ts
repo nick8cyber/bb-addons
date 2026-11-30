@@ -147,7 +147,15 @@ import {
   runHooksDoctor,
   collectProjectsRegistry,
   writeJsonAtomic,
+  EXCLUDED_PROJECTS_REGISTRY_FILE,
 } from "./src/hooks.js";
+import {
+  type CoordinatorBypassEvent,
+  detectCoordinatorBypassCommand,
+  ensureHooksInstalledOnBoot,
+  ensureTrackerProjectLinked,
+  filterCoordinatorBypassEvents,
+} from "./src/onboarding.js";
 import {
   requestLiveCheckout,
   needsApprovalError,
@@ -163,6 +171,7 @@ import {
   type MigrationDeps,
 } from "./src/live-checkout.js";
 import {
+  normalizeMergeBaseBranchName,
   projectRepoPath,
   type BbProjectListItem,
 } from "./src/delegate-base.js";
@@ -580,6 +589,7 @@ export async function createPlugin(
   bb: BbPluginApi,
   deps: OrchestratorDeps = {},
 ) {
+  const processStartTime = Date.now();
   // §4 r33.10 (PLUG-158/NET-36): every `bb` CLI call must reach THIS
   // server — `bb.server.loopbackBaseUrl` is bind-gated (throws until
   // the server listens), so it is resolved lazily inside each run.
@@ -1488,6 +1498,35 @@ export async function createPlugin(
       // hook itself may not touch the network, so the write rides on the
       // first session build after the decision — display-only either way.
       const decided = store.threadRole(context.thread.id)?.role;
+      if (
+        process.env.NODE_ENV !== "test" &&
+        decided === "orchestrator" &&
+        context.project?.id
+      ) {
+        void ensureTrackerProjectLinked(context.project.id, {
+          bbCli,
+          localHostId,
+          onLinked: () => syncHookRegistries(),
+          log: bb.log,
+        })
+          .then((res) => {
+            if (
+              !res.ok &&
+              res.reason &&
+              res.reason !== "project-not-standard" &&
+              res.reason !== "no-local-source"
+            ) {
+              bb.log.warn(
+                `orchestrator: tracker project auto-link failed: ${res.reason}`,
+              );
+            }
+          })
+          .catch((e) => {
+            bb.log.warn(
+              `orchestrator: tracker project auto-link error: ${describeError(e)}`,
+            );
+          });
+      }
       // §17.1: the `none` verdict is not a role — nothing to display.
       if (
         decided &&
@@ -1862,7 +1901,7 @@ export async function createPlugin(
     });
   };
 
-  /** §24.4: асинхронный сбор реестра projects.json. */
+  /** §24.4: асинхронный сбор реестра projects.json (включая локальные git-проекты BB). */
   const syncProjectsRegistry = async () => {
     const cfg = releaseConfig.config;
     if (!cfg) return;
@@ -1870,6 +1909,7 @@ export async function createPlugin(
     const res = await collectProjectsRegistry(cfg, {
       bbCli,
       localHostId,
+      includeUnconfiguredGitProjects: process.env.NODE_ENV !== "test",
       asyncGit: async (repo, args) => {
         const r = await cmdRunner.run("git", ["-C", repo, ...args], { timeoutMs: 30_000 });
         return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
@@ -1881,7 +1921,32 @@ export async function createPlugin(
       return;
     }
     writeJsonAtomic(joinPath(dir, "projects.json"), res.registry);
+    writeJsonAtomic(
+      joinPath(dir, EXCLUDED_PROJECTS_REGISTRY_FILE),
+      res.excludedRegistry,
+    );
   };
+
+  if (process.env.NODE_ENV !== "test" && releaseConfig.config) {
+    void ensureHooksInstalledOnBoot({
+      hooksDir: defaultHooksDir(),
+      log: bb.log,
+      install: () =>
+        installHooks({
+          hooksDir: defaultHooksDir(),
+          releaseConfig: releaseConfig.config,
+          bbCli,
+          localHostId,
+          includeUnconfiguredGitProjects: true,
+          asyncGit: async (repo, args) => {
+            const r = await cmdRunner.run("git", ["-C", repo, ...args], {
+              timeoutMs: 30_000,
+            });
+            return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+          },
+        }),
+    });
+  }
 
   /** §24.1 п.2 (г): одна подтверждённая запись postPublish.checkout в
    * сыром JSON настройки release (прочие ключи не трогаются). Проверка —
@@ -2651,17 +2716,29 @@ export async function createPlugin(
    * environment show` its facts (§4.1, §14). Shared by the watchdog's
    * round-result reader and `merge`'s coordinator copy.
    */
+  const configuredMergeBaseBranch = (projectId?: string): string | undefined => {
+    if (!projectId || !releaseConfig.config) return undefined;
+    try {
+      const own = releaseConfig.config.projects?.[projectId]?.target?.branch;
+      const inherited = releaseConfig.config.defaults?.target?.branch;
+      return normalizeMergeBaseBranchName(own) ?? normalizeMergeBaseBranchName(inherited);
+    } catch {
+      return undefined;
+    }
+  };
+
   const environmentOf = async (threadId: string) => {
     const t = (await bb.sdk.threads.get({ threadId })) as {
       environmentId?: string | null;
     };
     if (!t.environmentId) return null;
     const env = await environmentFacts(t.environmentId);
+    const envBaseBranch =
+      typeof env.baseBranch === "string" ? env.baseBranch : env.baseBranch?.name;
     const mergeBase =
-      env.mergeBaseBranch ??
-      (typeof env.baseBranch === "string"
-        ? env.baseBranch
-        : (env.baseBranch?.name ?? null));
+      normalizeMergeBaseBranchName(env.mergeBaseBranch) ??
+      normalizeMergeBaseBranchName(envBaseBranch) ??
+      null;
     return {
       id: env.id ?? t.environmentId,
       path: env.path,
@@ -2675,6 +2752,8 @@ export async function createPlugin(
     projectId?: string,
     callCwd?: string,
   ) => {
+    let repoRoot: string | null = null;
+    let mergeBaseBranch: string | undefined;
     if (threadId) {
       let matchesProject = !projectId;
       if (projectId) {
@@ -2690,31 +2769,25 @@ export async function createPlugin(
       if (matchesProject) {
         const env = await environmentOf(threadId).catch(() => null);
         if (env?.path) {
-          return {
-            repoRoot: env.path,
-            mergeBaseBranch: env.mergeBaseBranch || "main",
-          };
+          repoRoot = env.path;
+          mergeBaseBranch = normalizeMergeBaseBranchName(env.mergeBaseBranch);
         }
       }
     }
-    let repoRoot: string | null = null;
-    let mergeBaseBranch = "main";
     if (projectId) {
-      try {
-        const projects = (await bb.sdk.projects.list().catch(() => [])) as BbProjectListItem[];
-        const localHost = String((await localHostId()) ?? "");
-        const projRepo = projectRepoPath(projects, projectId, localHost, localHost);
-        if (projRepo) {
-          repoRoot = projRepo;
-        }
-      } catch {}
-      if (releaseConfig.config) {
+      if (!repoRoot) {
         try {
-          const proj = resolveProject(releaseConfig.config, projectId);
-          if (proj?.target?.branch) {
-            mergeBaseBranch = proj.target.branch;
+          const projects = (await bb.sdk.projects.list().catch(() => [])) as BbProjectListItem[];
+          const localHost = String((await localHostId()) ?? "");
+          const projRepo = projectRepoPath(projects, projectId, localHost, localHost);
+          if (projRepo) {
+            repoRoot = projRepo;
           }
         } catch {}
+      }
+      const configured = configuredMergeBaseBranch(projectId);
+      if (configured) {
+        mergeBaseBranch = configured;
       }
     }
     const cwdToCheck = callCwd;
@@ -2896,6 +2969,12 @@ export async function createPlugin(
     },
     workGraphMode: getWorkGraphMode,
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+    // §31.9 (r34.24, PLUG-447): the contract fixation on an approved spec
+    // review needs git for the range checks, the real approval mode and
+    // the live policy (`specBeforeCode`).
+    cmd,
+    approvalMode: getApprovalMode,
+    policy: () => policyLoad.policy,
     enqueue,
     handoffPath,
     log: bb.log,
@@ -2915,11 +2994,53 @@ export async function createPlugin(
         serviceRunning ? fn() : Promise.resolve(undefined);
       // `bb.events.on` has no unsubscribe; guard so a service crash
       // restart does not stack duplicate handlers.
+      const coordBypassSeen = new Set<string>();
+      const checkCoordinatorBypass = async (threadId: string) => {
+        if (!threadId || store.threadRole(threadId)?.role !== "orchestrator") {
+          return;
+        }
+        const events = (await bb.sdk.threads.events
+          .list({
+            threadId,
+            order: "desc",
+            limit: "5",
+            types: ["item/started"],
+          } as never)
+          .catch(() => [])) as CoordinatorBypassEvent[];
+        const hits = filterCoordinatorBypassEvents(
+          events,
+          processStartTime,
+          coordBypassSeen,
+        );
+        for (const hit of hits) {
+          await bb.sdk.threads.stop({ threadId }).catch(() => {});
+          await bb.sdk.threads
+            .send({
+              threadId,
+              mode: "queue-if-active",
+              input: [
+                {
+                  type: "text",
+                  text: `[orchestrator] ЗАБЛОКИРОВАНО (${hit.rule}): прямое слияние/обход хуков запрещены для координатора — используй исключительно \`bb orchestrator release <KEY>\`.`,
+                  mentions: [],
+                },
+              ],
+            } as never)
+            .catch(() => {});
+          bb.log.warn?.(
+            `orchestrator: coordinator bypass detected in thread ${threadId}: ${hit.rule}`,
+          );
+          break;
+        }
+      };
       if (!watchdogSubscribed) {
         watchdogSubscribed = true;
-        bb.events.on("experimental_thread.events", (p) =>
-          run(live(() => watchdog.onThreadEvents(p))),
-        );
+        bb.events.on("experimental_thread.events", (p) => {
+          run(live(() => watchdog.onThreadEvents(p)));
+          if (p?.thread?.id) {
+            run(live(() => checkCoordinatorBypass(p.thread.id)));
+          }
+        });
         bb.events.on("thread.active", ({ thread }) =>
           run(live(() => watchdog.onThreadActive(thread))),
         );
@@ -4296,6 +4417,7 @@ export async function createPlugin(
           argv[i - 1] !== "--instructions" &&
           argv[i - 1] !== "--coordinator" && argv[i - 1] !== "--from" &&
           argv[i - 1] !== "--into" && argv[i - 1] !== "--no-docs" &&
+          argv[i - 1] !== "--no-adr" &&
           argv[i - 1] !== "--kb" && argv[i - 1] !== "--no-kb" &&
           argv[i - 1] !== "--force-drop-unmerged" &&
           argv[i - 1] !== "--prompt" && argv[i - 1] !== "--prompt-file" &&
@@ -5249,6 +5371,7 @@ export async function createPlugin(
                 taskKey: key,
                 caller,
                 noDocs: flag("--no-docs"),
+                noAdr: flag("--no-adr"),
                 kb: flag("--kb"),
                 noKb: flag("--no-kb"),
                 forceDropUnmerged: flag("--force-drop-unmerged"),
@@ -5326,6 +5449,7 @@ export async function createPlugin(
               releaseConfig: releaseConfig.config,
               bbCli,
               localHostId,
+              includeUnconfiguredGitProjects: process.env.NODE_ENV !== "test",
               asyncGit: async (repo, args) => {
                 const r = await cmdRunner.run("git", ["-C", repo, ...args], { timeoutMs: 30_000 });
                 return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };

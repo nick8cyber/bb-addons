@@ -252,10 +252,13 @@ test("§31.9 Favorite Models: run-queue in shadow mode rejects with spec-gate-vi
     route: "simple",
     level: "simple",
     confirmationMode: "auto",
+    // §32.5.9 п. 3 случай 2: ветка задана, но не создана, база — mergeBaseBranch проекта задачи
+    branch: "bb/favorite-1",
   });
 
   const repoDir = makeTempDir("orch-spec-rq-");
-  const { cmd } = initGitRepo(repoDir);
+  const { cmd, run } = initGitRepo(repoDir);
+  run(["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
   const dispatchedNodes: string[] = [];
   const runQueueDeps = {
@@ -264,6 +267,7 @@ test("§31.9 Favorite Models: run-queue in shadow mode rejects with spec-gate-vi
     repoRoot: repoDir,
     workGraphMode: "shadow" as const,
     policy: parsePolicy(POLICY_TEXT).policy,
+    resolveTaskRepoContext: () => ({ repoRoot: repoDir, mergeBaseBranch: "main" }),
     dispatchNode: async (task: any, node: any) => {
       dispatchedNodes.push(node);
       return { ok: true };
@@ -807,11 +811,14 @@ test("§31.9 Blocker 2: simple route with arbitrary text or single SHA without c
     route: "simple",
     level: "simple",
     confirmationMode: "auto",
+    // §32.5.9 п. 3 случай 2: ветка задана, но не создана, база — mergeBaseBranch проекта задачи
+    branch: "bb/simple-arb-1",
     payload: JSON.stringify({ acceptance_text: "Arbitrary text without any kind or spec specification" }),
   });
 
   const repoDir = makeTempDir("orch-simple-arb-");
-  const { cmd } = initGitRepo(repoDir);
+  const { cmd, run } = initGitRepo(repoDir);
+  run(["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
   await assert.rejects(
     async () => {
@@ -837,6 +844,7 @@ test("§31.9 Blocker 2: simple route with arbitrary text or single SHA without c
     repoRoot: repoDir,
     workGraphMode: "shadow",
     policy: parsePolicy(POLICY_TEXT).policy,
+    resolveTaskRepoContext: () => ({ repoRoot: repoDir, mergeBaseBranch: "main" }),
   });
   const t1 = store.getTask("SIMPLE-ARB-1")!;
   const p1 = JSON.parse(t1.payload ?? "{}");
@@ -851,6 +859,7 @@ test("§31.9 Blocker 2: simple route with arbitrary text or single SHA without c
     route: "simple",
     level: "simple",
     confirmationMode: "auto",
+    branch: "bb/simple-sha-1",
     payload: JSON.stringify({}),
   });
   store.updateTask("SIMPLE-SHA-1", {
@@ -881,6 +890,7 @@ test("§31.9 Blocker 2: simple route with arbitrary text or single SHA without c
     repoRoot: repoDir,
     workGraphMode: "shadow",
     policy: parsePolicy(POLICY_TEXT).policy,
+    resolveTaskRepoContext: () => ({ repoRoot: repoDir, mergeBaseBranch: "main" }),
   });
   const t2 = store.getTask("SIMPLE-SHA-1")!;
   const p2 = JSON.parse(t2.payload ?? "{}");
@@ -5863,7 +5873,7 @@ function finishPlug441Review(
   return row;
 }
 
-async function capturePlug441Error(runCheck: () => Promise<void>): Promise<any> {
+async function capturePlug441Error(runCheck: () => Promise<unknown>): Promise<any> {
   try {
     await runCheck();
   } catch (err: any) {

@@ -72,8 +72,13 @@ interface TrackerTask {
   project?: string | null;
 }
 
-/** Окружения: id окружения → путь рабочей копии (`environment show`). */
-type EnvPaths = Map<string, string>;
+type EnvFacts = {
+  path: string;
+  mergeBaseBranch?: string | null;
+  baseBranch?: string | { name?: string } | null;
+};
+/** Окружения: id окружения → путь рабочей копии или полные факты (`environment show`). */
+type EnvPaths = Map<string, string | EnvFacts>;
 /** Хук на любой внешний вызов (bb CLI / git) — для регрессий гонок. */
 type CallHook = { fn: (() => void) | null };
 
@@ -91,10 +96,12 @@ function fakeCli(
         hook.fn?.();
         const key = args.join(" ");
         if (key.startsWith("environment show")) {
-          const path = envPaths.get(args[2] ?? "");
-          return path
-            ? ok(JSON.stringify({ id: args[2], path, mergeBaseBranch: "main" }))
-            : { exitCode: 1, stdout: "", stderr: "not found" };
+          const facts = envPaths.get(args[2] ?? "");
+          if (!facts) return { exitCode: 1, stdout: "", stderr: "not found" };
+          const env = typeof facts === "string"
+            ? { path: facts, mergeBaseBranch: "main" }
+            : facts;
+          return ok(JSON.stringify({ id: args[2], ...env }));
         }
         if (key.startsWith("tasks preset list"))
           return ok(JSON.stringify({ presets: [{ name: "simple", id: "p1" }] }));
@@ -310,6 +317,27 @@ function setupMergeCopies(c: Ctx, key: string, opts: { conflict?: boolean } = {}
   c.envPaths.set("env_coord", coord);
   c.envPaths.set(`env_exec_${key}`, exec);
   return { coord, exec, branch, sha: gitR(exec, ["rev-parse", "HEAD"]) };
+}
+
+function setupOriginRepo(extraBranches: string[] = []) {
+  const base = makeTempDir("orch-shadow-base-");
+  const remote = join(base, "remote.git");
+  const repo = join(base, "repo");
+  execFileSync("git", ["init", "-q", "--bare", remote]);
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  gitR(repo, ["config", "user.name", "Agent"]);
+  gitR(repo, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(repo, "a.txt"), "one\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-q", "-m", "base"]);
+  gitR(repo, ["remote", "add", "origin", remote]);
+  gitR(repo, ["push", "-q", "-u", "origin", "main"]);
+  for (const branch of extraBranches) {
+    gitR(repo, ["branch", branch, "main"]);
+    gitR(repo, ["push", "-q", "origin", branch]);
+  }
+  if (extraBranches.length) gitR(repo, ["fetch", "-q", "origin"]);
+  return repo;
 }
 
 /** Итог круга исполнителя — штатная запись watchdog (setRoundResult). */
@@ -895,6 +923,10 @@ test("§32.5.2: run-queue пишет shadow_eval поверх свежего pay
   const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
   await delegate(c, "SMK-34", "complex");
   await delegate(c, "SMK-35", "complex");
+  // §32.5.9 п. 3: с пустой веткой теневой гейт не вызывается и внешних вызовов нет —
+  // задаём ветку задачи, чтобы выбор базы шёл через git (await между задачами).
+  c.store.updateTask("SMK-34", { branch: "bb/smk-34" });
+  c.store.updateTask("SMK-35", { branch: "bb/smk-35" });
   let fired = false;
   c.hook.fn = () => {
     if (fired) return;
@@ -914,6 +946,86 @@ test("§32.5.2: run-queue пишет shadow_eval поверх свежего pay
   const p = JSON.parse(c.store.getTask("SMK-35")!.payload ?? "{}");
   assert.ok(p.shadow_eval, "shadow_eval записан");
   assert.equal(p.mirror.last_verdict.review, "OK", "свежий payload.mirror не затёрт");
+});
+
+test("§32.5.9 п. 3: production resolveTaskRepoContext не подставляет main; явная база берётся из release-конфигурации", async () => {
+  const insertAndRun = async (
+    c: Ctx,
+    key: string,
+    repo: string,
+    env: Omit<EnvFacts, "path"> = {},
+  ) => {
+    c.envPaths.set("env_coord", { path: repo, ...env });
+    c.store.insertTask({
+      taskKey: key,
+      projectId: PROJECT,
+      coordinatorThreadId: "thr_coord",
+      route: "simple",
+      level: "simple",
+      confirmationMode: "auto",
+      branch: `bb/${key.toLowerCase()}`,
+    });
+    const rq = await cli(c, ["run-queue", "--once"], null);
+    assert.equal(rq.exitCode, 0, rq.stdout);
+    return JSON.parse(c.store.getTask(key)!.payload ?? "{}").shadow_eval?.spec_gate;
+  };
+
+  for (const [key, settings] of [
+    ["SMB-50", { approvalMode: "auto" }],
+    ["SMB-51", { approvalMode: "auto", release: JSON.stringify({ defaults: {}, projects: {} }) }],
+  ] as const) {
+    const c = (await makeHost(settings)) as Ctx;
+    const gate = await insertAndRun(c, key, setupOriginRepo());
+    assert.equal(gate?.outcome, "not_run", `${key}: ${JSON.stringify(gate)}`);
+    assert.equal(gate?.detail, "task-branch-unresolved");
+    assert.equal(gate?.base, undefined, `${key}: без явной базы synthetic origin/main не выбирается`);
+  }
+
+  const releaseDev = () => JSON.stringify({
+    defaults: {},
+    projects: {
+      [PROJECT]: { target: { action: "push", branch: "dev" } },
+    },
+  });
+  const configured = (await makeHost({
+    approvalMode: "auto",
+    release: releaseDev(),
+  })) as Ctx;
+  const configuredGate = await insertAndRun(configured, "SMB-52", setupOriginRepo(["dev"]));
+  assert.equal(configuredGate?.outcome, "pass", JSON.stringify(configuredGate));
+  assert.equal(configuredGate?.base?.ref, "origin/dev");
+  assert.equal(configuredGate?.base?.source, "merge-base-branch");
+
+  for (const [key, mergeBaseBranch] of [
+    ["SMB-53", "origin/main"],
+    ["SMB-54", "refs/remotes/origin/main"],
+  ] as const) {
+    const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+    const gate = await insertAndRun(c, key, setupOriginRepo(), { mergeBaseBranch });
+    assert.equal(gate?.outcome, "pass", `${key}: ${JSON.stringify(gate)}`);
+    assert.equal(gate?.base?.ref, "origin/main");
+    assert.equal(gate?.base?.source, "merge-base-branch");
+  }
+
+  const envSha = "f".repeat(40);
+  for (const [key, mergeBaseBranch] of [
+    ["SMB-55", "origin/main"],
+    ["SMB-56", envSha],
+  ] as const) {
+    const c = (await makeHost({ approvalMode: "auto", release: releaseDev() })) as Ctx;
+    const gate = await insertAndRun(c, key, setupOriginRepo(["dev"]), { mergeBaseBranch });
+    assert.equal(gate?.outcome, "pass", `${key}: ${JSON.stringify(gate)}`);
+    assert.equal(gate?.base?.ref, "origin/dev");
+    assert.equal(gate?.base?.source, "merge-base-branch");
+  }
+
+  const shaOnly = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const shaOnlyGate = await insertAndRun(shaOnly, "SMB-57", setupOriginRepo([envSha]), {
+    mergeBaseBranch: envSha,
+  });
+  assert.equal(shaOnlyGate?.outcome, "not_run", JSON.stringify(shaOnlyGate));
+  assert.equal(shaOnlyGate?.detail, "task-branch-unresolved");
+  assert.equal(shaOnlyGate?.base, undefined);
 });
 
 // ── регрессии ревью PLUG-398 (заход 2) и уточнение спеки r34.10 ─────────

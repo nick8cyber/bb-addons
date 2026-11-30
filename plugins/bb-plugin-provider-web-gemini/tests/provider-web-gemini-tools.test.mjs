@@ -1,3 +1,4 @@
+import "./fixtures/test-watchdog.mjs";
 import test from "node:test";
 process.env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL ?? "/dev/null";
 import assert from "node:assert/strict";

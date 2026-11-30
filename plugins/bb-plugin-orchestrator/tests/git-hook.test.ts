@@ -180,6 +180,43 @@ test("hook: exclusions file skips the gate", () => {
   assert.equal(r.status, 0);
 });
 
+test("hook: release excluded-projects registry skips the gate", async () => {
+  const { repo, hooksDir } = makeEnv();
+  const common = execFileSync("git", ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+  writeFileSync(
+    join(hooksDir, "excluded-projects.json"),
+    JSON.stringify([realpathSync(common)]),
+  );
+  const r = runHook(repo, hooksDir, LINE + "\n");
+  assert.equal(r.status, 0);
+});
+
+test("hook: installHooks carries release excluded projects to pre-push", async () => {
+  const { base, repo, hooksDir } = makeEnv();
+  const prevGcfg = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = join(base, "gitconfig");
+  try {
+    const res = await installHooks({
+      hooksDir,
+      releaseConfig: {
+        projects: {
+          proj_ex: { excluded: true },
+        },
+      },
+      projectsList: [
+        { id: "proj_ex", sources: [{ type: "local_path", path: repo, isDefault: true }] },
+      ],
+    });
+    assert.equal(res.ok, true);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = prevGcfg;
+  }
+  const excluded = JSON.parse(readFileSync(join(hooksDir, "excluded-projects.json"), "utf8"));
+  assert.ok(excluded.includes(realpathSync(join(repo, ".git"))));
+  const r = runHook(repo, hooksDir, LINE + "\n");
+  assert.equal(r.status, 0, r.stderr);
+});
+
 test("f4/f6: installer inventory sees .bb worktrees, real --self-test run", () => {
   const root = makeTempDir("inv-");
   const wtRoot = join(root, ".bb", "plugins", "environment-git-worktree", "host-data", "worktrees", "x");
