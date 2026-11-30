@@ -274,7 +274,7 @@ function scanHeredocOpenerAt(
   let delimiterQuoted = false;
   while (j < s.length) {
     const ch = s[j]!;
-    if (/\s/.test(ch) || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
       break;
     }
     if (ch === "\\" && j + 1 < s.length) {
@@ -1151,6 +1151,97 @@ function collectExecutableSubstitutions(input: string): string[] {
   return substitutions;
 }
 
+function maskExecutableSubstitutions(input: string): string {
+  let out = "";
+  let quote: ShellQuoteState | null = null;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    const next = input[i + 1];
+    if (quote?.char === "'") {
+      out += ch;
+      if (quote.ansi && ch === "\\" && next !== undefined) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") quote = null;
+      i++;
+      continue;
+    }
+    if (quote?.char === '"') {
+      if (
+        ch === "\\" &&
+        (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n")
+      ) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        quote = null;
+        i++;
+        continue;
+      }
+      if (ch === "$" && next === "(") {
+        const scanned = scanDollarParenSubstitution(input, i);
+        out += "\0";
+        i = scanned.end;
+        continue;
+      }
+      if (ch === "`") {
+        const scanned = scanBacktickSubstitution(input, i);
+        out += "\0";
+        i = scanned.end;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "\\") {
+      out += ch;
+      if (next !== undefined) {
+        out += next;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === "$" && (next === "'" || next === '"')) {
+      quote = { char: next, ansi: next === "'" };
+      out += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = { char: ch, ansi: false };
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      const scanned = scanDollarParenSubstitution(input, i);
+      out += "\0";
+      i = scanned.end;
+      continue;
+    }
+    if (ch === "`") {
+      const scanned = scanBacktickSubstitution(input, i);
+      out += "\0";
+      i = scanned.end;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 
 /** Collect substitution sources in unquoted heredoc bodies, where expansions execute. */
 function collectExecutableSubstitutionsInHeredoc(input: string): string[] {
@@ -1528,6 +1619,10 @@ type BypassDetection = { bypassed: true; rule: string } | { bypassed: false };
 
 const NO_BYPASS: BypassDetection = { bypassed: false };
 const MAX_SHELL_ANALYSIS_DEPTH = 8;
+const DEPTH_LIMIT_BYPASS: BypassDetection = {
+  bypassed: true,
+  rule: "shell-analysis-depth",
+};
 
 function isGitNoVerifyLongOption(arg: string): boolean {
   // git parse-options accepts unambiguous long-option abbreviations. For
@@ -1867,6 +1962,281 @@ function scanShellAssignmentPrefix(raw: string): ShellAssignmentPrefix | null {
   return { name, append, valueRaw: raw.slice(i), isArray };
 }
 
+type ShellFunctionDefinition = { bodyTokens: string[] };
+
+type ShellExecutionState = {
+  shellVars: Map<string, EnvVarState>;
+  exported: Set<string>;
+  exportOperations: EnvOperation[];
+  functions: Map<string, ShellFunctionDefinition>;
+};
+
+function createShellExecutionState(): ShellExecutionState {
+  return {
+    shellVars: new Map(),
+    exported: new Set(),
+    exportOperations: [],
+    functions: new Map(),
+  };
+}
+
+function cloneShellExecutionState(state: ShellExecutionState): ShellExecutionState {
+  return {
+    shellVars: new Map(state.shellVars),
+    exported: new Set(state.exported),
+    exportOperations: [...state.exportOperations],
+    functions: new Map(state.functions),
+  };
+}
+
+type MutableEnvOperation = Exclude<EnvOperation, { type: "clear" }>;
+
+function pushShellExportOperation(
+  state: ShellExecutionState,
+  op: MutableEnvOperation,
+): void {
+  if (isGitConfigEnvName(op.name)) state.exportOperations.push(op);
+}
+
+function applyShellAssignmentToState(
+  state: ShellExecutionState,
+  assignment: ShellAssignmentPrefix,
+): void {
+  if (assignment.isArray || !isGitConfigEnvName(assignment.name)) return;
+  const value = unquote(assignment.valueRaw);
+  let next: EnvVarState;
+  if (!assignment.append) {
+    next = { kind: "exact", value };
+  } else {
+    const current: EnvVarState = state.shellVars.get(assignment.name) ?? {
+      kind: "unknown",
+      suffix: "",
+    };
+    if (current.kind === "exact") {
+      next = { kind: "exact", value: current.value + value };
+    } else if (current.kind === "absent") {
+      next = { kind: "exact", value };
+    } else {
+      next = { kind: "unknown", suffix: current.suffix + value };
+    }
+  }
+  state.shellVars.set(assignment.name, next);
+  if (state.exported.has(assignment.name)) {
+    pushShellExportOperation(state, {
+      type: assignment.append ? "append" : "set",
+      name: assignment.name,
+      value,
+    });
+  }
+}
+
+function exportShellVariable(state: ShellExecutionState, name: string): void {
+  if (!isGitConfigEnvName(name)) return;
+  for (const scope of shellInvocationScopeStack) {
+    if (scope.names.has(name)) scope.globalized.add(name);
+  }
+  state.exported.add(name);
+  const variable = state.shellVars.get(name);
+  if (variable?.kind === "exact") {
+    pushShellExportOperation(state, { type: "set", name, value: variable.value });
+  } else if (variable?.kind === "unknown" && variable.suffix) {
+    pushShellExportOperation(state, { type: "append", name, value: variable.suffix });
+  }
+}
+
+function unexportShellVariable(state: ShellExecutionState, name: string): void {
+  if (!isGitConfigEnvName(name)) return;
+  state.exported.delete(name);
+  pushShellExportOperation(state, { type: "unset", name });
+}
+
+function unsetShellVariable(state: ShellExecutionState, name: string): void {
+  if (!isGitConfigEnvName(name)) return;
+  state.shellVars.set(name, { kind: "absent" });
+  state.exported.delete(name);
+  pushShellExportOperation(state, { type: "unset", name });
+}
+
+function isShellVariableName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
+function applyExportBuiltin(
+  words: readonly ShellWord[],
+  state: ShellExecutionState,
+): void {
+  let unexportMode = false;
+  let optionsOpen = true;
+  for (const word of words) {
+    const value = word.value;
+    if (optionsOpen && value === "--") {
+      optionsOpen = false;
+      continue;
+    }
+    if (optionsOpen && value.startsWith("-") && value.length > 1) {
+      if (value.includes("n")) unexportMode = true;
+      continue;
+    }
+    optionsOpen = false;
+    const assignment = scanShellAssignmentPrefix(word.raw);
+    if (assignment && !assignment.isArray) {
+      applyShellAssignmentToState(state, assignment);
+      if (unexportMode) unexportShellVariable(state, assignment.name);
+      else exportShellVariable(state, assignment.name);
+      continue;
+    }
+    if (!isShellVariableName(value)) continue;
+    if (unexportMode) unexportShellVariable(state, value);
+    else exportShellVariable(state, value);
+  }
+}
+
+function applyDeclareLikeBuiltin(
+  words: readonly ShellWord[],
+  state: ShellExecutionState,
+): void {
+  let exportAttr = false;
+  let unexportAttr = false;
+  let idx = 0;
+  while (idx < words.length) {
+    const value = words[idx]!.value;
+    if (value === "--") {
+      idx++;
+      break;
+    }
+    if (!/^[-+]/.test(value)) break;
+    if (value.startsWith("-") && value.includes("x")) exportAttr = true;
+    if (value.startsWith("+") && value.includes("x")) unexportAttr = true;
+    idx++;
+  }
+  for (; idx < words.length; idx++) {
+    const word = words[idx]!;
+    const assignment = scanShellAssignmentPrefix(word.raw);
+    if (assignment && !assignment.isArray) {
+      applyShellAssignmentToState(state, assignment);
+      if (unexportAttr) unexportShellVariable(state, assignment.name);
+      else if (exportAttr) exportShellVariable(state, assignment.name);
+      continue;
+    }
+    if (!isShellVariableName(word.value)) continue;
+    if (unexportAttr) unexportShellVariable(state, word.value);
+    else if (exportAttr) exportShellVariable(state, word.value);
+  }
+}
+
+function applyUnsetBuiltin(
+  words: readonly ShellWord[],
+  state: ShellExecutionState,
+): void {
+  for (const word of words) {
+    if (isShellVariableName(word.value)) unsetShellVariable(state, word.value);
+  }
+}
+
+type ShellInvocationScope = {
+  names: Set<string>;
+  globalized: Set<string>;
+  snapshots: Map<string, { hadValue: boolean; value?: EnvVarState; exported: boolean }>;
+  operationStart: number;
+};
+
+const shellInvocationScopeStack: ShellInvocationScope[] = [];
+
+function rememberInvocationVariable(
+  state: ShellExecutionState,
+  scope: ShellInvocationScope,
+  name: string,
+): void {
+  if (!isGitConfigEnvName(name) || scope.snapshots.has(name)) return;
+  scope.snapshots.set(name, {
+    hadValue: state.shellVars.has(name),
+    value: state.shellVars.get(name),
+    exported: state.exported.has(name),
+  });
+  scope.names.add(name);
+}
+
+function appendShellValue(current: EnvVarState | undefined, value: string): EnvVarState {
+  if (current?.kind === "exact") return { kind: "exact", value: current.value + value };
+  if (current?.kind === "absent") return { kind: "exact", value };
+  return { kind: "unknown", suffix: (current?.kind === "unknown" ? current.suffix : "") + value };
+}
+
+function beginShellInvocationScope(
+  state: ShellExecutionState,
+  operations: readonly EnvOperation[],
+): ShellInvocationScope {
+  const scope: ShellInvocationScope = {
+    names: new Set(),
+    globalized: new Set(),
+    snapshots: new Map(),
+    operationStart: state.exportOperations.length,
+  };
+  for (const op of operations) {
+    if (op.type !== "clear") rememberInvocationVariable(state, scope, op.name);
+  }
+  for (const op of operations) {
+    if (op.type === "clear") {
+      for (const name of new Set([...state.shellVars.keys(), ...state.exported])) {
+        rememberInvocationVariable(state, scope, name);
+        state.shellVars.set(name, { kind: "absent" });
+        state.exported.delete(name);
+      }
+      state.exportOperations.push(op);
+      continue;
+    }
+    if (!isGitConfigEnvName(op.name)) continue;
+    if (op.type === "unset") {
+      state.shellVars.set(op.name, { kind: "absent" });
+      state.exported.delete(op.name);
+    } else if (op.type === "set") {
+      state.shellVars.set(op.name, { kind: "exact", value: op.value });
+      state.exported.add(op.name);
+    } else {
+      state.shellVars.set(op.name, appendShellValue(state.shellVars.get(op.name), op.value));
+      state.exported.add(op.name);
+    }
+    pushShellExportOperation(state, op);
+  }
+  return scope;
+}
+
+function endShellInvocationScope(state: ShellExecutionState, scope: ShellInvocationScope): void {
+  const scopedOperations = state.exportOperations.slice(scope.operationStart);
+  const persistentOperations = scopedOperations.filter(
+    (op) =>
+      op.type !== "clear" &&
+      (!scope.names.has(op.name) || scope.globalized.has(op.name)),
+  );
+  state.exportOperations.splice(
+    scope.operationStart,
+    scopedOperations.length,
+    ...persistentOperations,
+  );
+  for (const [name, snapshot] of scope.snapshots) {
+    if (scope.globalized.has(name)) continue;
+    if (snapshot.hadValue) state.shellVars.set(name, snapshot.value!);
+    else state.shellVars.delete(name);
+    if (snapshot.exported) state.exported.add(name);
+    else state.exported.delete(name);
+  }
+}
+
+function analyzeWithShellInvocationScope(
+  state: ShellExecutionState,
+  operations: readonly EnvOperation[],
+  analyze: () => BypassDetection,
+): BypassDetection {
+  const scope = beginShellInvocationScope(state, operations);
+  shellInvocationScopeStack.push(scope);
+  try {
+    return analyze();
+  } finally {
+    shellInvocationScopeStack.pop();
+    endShellInvocationScope(state, scope);
+  }
+}
+
 function analyzeGitOrGhWords(
   cmd: string,
   commandWords: readonly string[],
@@ -2196,16 +2566,43 @@ function analyzeEnvWords(
   words: readonly ShellWord[],
   depth: number,
   inheritedOperations: readonly EnvOperation[],
+  shellState?: ShellExecutionState,
 ): BypassDetection {
-  const parsed = parseEnvArguments(words.map((word) => word.value));
-  if (!parsed.valid || parsed.commandIdx >= parsed.argv.length) return NO_BYPASS;
-  const commandArgv = parsed.argv.slice(parsed.commandIdx).map(shellWordFromArgv);
-  return analyzeCommandWords(
-    commandArgv,
-    depth + 1,
-    false,
-    [...inheritedOperations, ...parsed.operations],
-  );
+  let argvWords = words.map((word) => word.value);
+  const envOperations = [...inheritedOperations];
+  for (;;) {
+    const parsed = parseEnvArguments(argvWords);
+    if (!parsed.valid || parsed.commandIdx >= parsed.argv.length) return NO_BYPASS;
+    envOperations.push(...parsed.operations);
+    const commandArgv = parsed.argv.slice(parsed.commandIdx).map(shellWordFromArgv);
+    if (shellCommandBasename(commandArgv[0]!.value) !== "env") {
+      return analyzeCommandWords(
+        commandArgv,
+        depth + 1,
+        false,
+        envOperations,
+        shellState,
+      );
+    }
+    argvWords = commandArgv.slice(1).map((word) => word.value);
+  }
+}
+
+function flattenSimpleEvalChain(source: string): string {
+  let current = source;
+  for (;;) {
+    const tokens = tokenizeShell(current);
+    if (
+      tokens.length < 2 ||
+      tokens.some(
+        (token) => isShellProgramSeparator(token) || SHELL_REDIRECTION_TOKEN_RE.test(token),
+      ) ||
+      unquote(tokens[0]!) !== "eval"
+    ) {
+      return current;
+    }
+    current = tokens.slice(1).map((token) => unquote(token)).join(" ");
+  }
 }
 
 function analyzeCommandWords(
@@ -2213,10 +2610,14 @@ function analyzeCommandWords(
   depth: number,
   shellSyntax: boolean,
   inheritedOperations: readonly EnvOperation[] = [],
+  shellState?: ShellExecutionState,
 ): BypassDetection {
-  if (depth > MAX_SHELL_ANALYSIS_DEPTH) return NO_BYPASS;
+  if (depth > MAX_SHELL_ANALYSIS_DEPTH) return DEPTH_LIMIT_BYPASS;
   let idx = 0;
   const envOperations = [...inheritedOperations];
+  const assignmentPrefixes: ShellAssignmentPrefix[] = [];
+  let functionLookupAllowed = shellSyntax;
+  let shellBuiltinAllowed = shellSyntax;
 
   while (idx < words.length) {
     const shellWord = words[idx]!;
@@ -2225,6 +2626,7 @@ function analyzeCommandWords(
       const assignment = scanShellAssignmentPrefix(shellWord.raw);
       if (assignment) {
         if (!assignment.isArray && isGitConfigEnvName(assignment.name)) {
+          assignmentPrefixes.push(assignment);
           envOperations.push({
             type: assignment.append ? "append" : "set",
             name: assignment.name,
@@ -2266,9 +2668,10 @@ function analyzeCommandWords(
 
     const prefixCmd = shellCommandBasename(word);
     if (prefixCmd === "env") {
-      return analyzeEnvWords(words.slice(idx + 1), depth + 1, envOperations);
+      return analyzeEnvWords(words.slice(idx + 1), depth + 1, envOperations, shellState);
     }
     if (shellSyntax && prefixCmd === "command") {
+      functionLookupAllowed = false;
       let next = idx + 1;
       let lookupOnly = false;
       while (next < words.length) {
@@ -2293,10 +2696,14 @@ function analyzeCommandWords(
       continue;
     }
     if (prefixCmd === "nice") {
+      functionLookupAllowed = false;
+      shellBuiltinAllowed = false;
       idx = skipNiceArguments(words, idx);
       continue;
     }
     if (prefixCmd === "nohup") {
+      functionLookupAllowed = false;
+      shellBuiltinAllowed = false;
       idx++;
       if (words[idx]?.value === "--") idx++;
       continue;
@@ -2306,12 +2713,25 @@ function analyzeCommandWords(
       continue;
     }
     if (shellSyntax && prefixCmd === "exec") {
+      functionLookupAllowed = false;
+      shellBuiltinAllowed = false;
       idx = skipExecArguments(words, idx);
       continue;
     }
     if (shellSyntax && prefixCmd === "builtin") {
       const target = idx + 1 < words.length ? shellCommandBasename(words[idx + 1]!.value) : "";
-      if (target !== "eval" && target !== "command" && target !== "exec" && target !== "builtin") {
+      if (
+        target !== "eval" &&
+        target !== "command" &&
+        target !== "exec" &&
+        target !== "builtin" &&
+        target !== "export" &&
+        target !== "declare" &&
+        target !== "typeset" &&
+        target !== "local" &&
+        target !== "readonly" &&
+        target !== "unset"
+      ) {
         return NO_BYPASS;
       }
       idx++;
@@ -2320,22 +2740,314 @@ function analyzeCommandWords(
     break;
   }
 
-  if (idx >= words.length) return NO_BYPASS;
-  const cmd = shellCommandBasename(words[idx]!.value);
+  if (idx >= words.length) {
+    if (shellSyntax && shellState) {
+      for (const assignment of assignmentPrefixes) {
+        applyShellAssignmentToState(shellState, assignment);
+      }
+    }
+    return NO_BYPASS;
+  }
+  const invokedName = words[idx]!.value;
+  const cmd = shellCommandBasename(invokedName);
   const args = words.slice(idx + 1).map((word) => word.value);
+
+  if (shellSyntax && shellState && shellBuiltinAllowed && invokedName === cmd) {
+    if (
+      cmd === "export" ||
+      cmd === "declare" ||
+      cmd === "typeset" ||
+      cmd === "local" ||
+      cmd === "readonly"
+    ) {
+      for (const assignment of assignmentPrefixes) {
+        applyShellAssignmentToState(shellState, assignment);
+      }
+      if (cmd === "export") applyExportBuiltin(words.slice(idx + 1), shellState);
+      else applyDeclareLikeBuiltin(words.slice(idx + 1), shellState);
+      return NO_BYPASS;
+    }
+    if (cmd === "unset") {
+      applyUnsetBuiltin(words.slice(idx + 1), shellState);
+      return NO_BYPASS;
+    }
+  }
+
+  if (shellSyntax && shellState && functionLookupAllowed) {
+    const definition = shellState.functions.get(invokedName);
+    if (definition) {
+      return analyzeWithShellInvocationScope(shellState, envOperations, () =>
+        analyzeShellTokenProgram(definition.bodyTokens, depth + 1, [], shellState),
+      );
+    }
+  }
 
   if (shellSyntax && cmd === "eval") {
     if (args.length === 0) return NO_BYPASS;
-    return analyzeShellSource(args.join(" "), depth + 1, envOperations);
+    if (!shellState) {
+      return analyzeShellSource(
+        flattenSimpleEvalChain(args.join(" ")),
+        depth + 1,
+        envOperations,
+        shellState,
+      );
+    }
+    return analyzeWithShellInvocationScope(shellState, envOperations, () =>
+      analyzeShellSource(flattenSimpleEvalChain(args.join(" ")), depth + 1, [], shellState),
+    );
   }
 
-  return analyzeGitOrGhWords(cmd, args, envOperations);
+  const effectiveEnvOperations = shellState
+    ? [...shellState.exportOperations, ...envOperations]
+    : envOperations;
+  return analyzeGitOrGhWords(cmd, args, effectiveEnvOperations);
+}
+
+function isShellProgramSeparator(token: string): boolean {
+  return (
+    token === ";" ||
+    token === "&&" ||
+    token === "||" ||
+    token === "|" ||
+    token === "&" ||
+    token === "\n" ||
+    token === "(" ||
+    token === ")" ||
+    token === "$("
+  );
+}
+
+function shellFunctionName(raw: string): string | null {
+  const value = unquote(raw);
+  if (!value || /\s/.test(value) || /[;|&()<>]/.test(value)) return null;
+  if (
+    value === "if" ||
+    value === "then" ||
+    value === "elif" ||
+    value === "else" ||
+    value === "fi" ||
+    value === "time" ||
+    value === "for" ||
+    value === "in" ||
+    value === "until" ||
+    value === "while" ||
+    value === "do" ||
+    value === "done" ||
+    value === "case" ||
+    value === "esac" ||
+    value === "coproc" ||
+    value === "select" ||
+    value === "function" ||
+    value === "{" ||
+    value === "}" ||
+    value === "!"
+  ) {
+    return null;
+  }
+  return value;
+}
+
+function parseShellFunctionDefinition(
+  tokens: readonly string[],
+  startIdx: number,
+): { name: string; bodyTokens: string[]; endIdx: number } | null {
+  let idx = startIdx;
+  let name: string | null = null;
+  if (tokens[idx] === "function") {
+    idx++;
+    if (idx >= tokens.length) return null;
+    name = shellFunctionName(tokens[idx]!);
+    if (!name) return null;
+    idx++;
+    if (tokens[idx] === "(" && tokens[idx + 1] === ")") idx += 2;
+  } else {
+    name = shellFunctionName(tokens[idx] ?? "");
+    if (!name) return null;
+    if (tokens[idx + 1] !== "(" || tokens[idx + 2] !== ")") return null;
+    idx += 3;
+  }
+
+  while (tokens[idx] === "\n") idx++;
+  if (tokens[idx] === "(") {
+    let parenDepth = 0;
+    const caseDepths: number[] = [];
+    for (let j = idx; j < tokens.length; j++) {
+      const token = tokens[j]!;
+      if (token === "case") {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (token === "esac") {
+        caseDepths.pop();
+        continue;
+      }
+      if (token === "(" || token === "$(") {
+        parenDepth++;
+        continue;
+      }
+      if (token !== ")") continue;
+      if (caseDepths[caseDepths.length - 1] !== parenDepth) parenDepth--;
+      if (parenDepth === 0) {
+        return {
+          name,
+          bodyTokens: tokens.slice(idx, j + 1),
+          endIdx: j + 1,
+        };
+      }
+    }
+    return null;
+  }
+  if (tokens[idx] !== "{") return null;
+  let braceDepth = 0;
+  for (let j = idx; j < tokens.length; j++) {
+    if (tokens[j] === "{") braceDepth++;
+    if (tokens[j] !== "}") continue;
+    braceDepth--;
+    if (braceDepth === 0) {
+      return {
+        name,
+        bodyTokens: tokens.slice(idx + 1, j),
+        endIdx: j + 1,
+      };
+    }
+  }
+  return null;
+}
+
+function shellTokensAllowCommandStart(tokens: readonly string[]): boolean {
+  return tokens.every((raw) => {
+    const value = unquote(raw);
+    return (
+      raw === "!" ||
+      raw === "{" ||
+      raw === "}" ||
+      SHELL_CONTROL_PREFIX_WORDS.has(value)
+    );
+  });
+}
+
+function skipCommandSubstitutionTokens(
+  tokens: readonly string[],
+  startIdx: number,
+): number {
+  let depth = 1;
+  const caseDepths: number[] = [];
+  for (let idx = startIdx + 1; idx < tokens.length; idx++) {
+    const token = tokens[idx]!;
+    if (token === "case") {
+      caseDepths.push(depth);
+      continue;
+    }
+    if (token === "esac") {
+      caseDepths.pop();
+      continue;
+    }
+    if (token === "$(" || token === "(") {
+      depth++;
+      continue;
+    }
+    if (token === ")") {
+      if (caseDepths[caseDepths.length - 1] !== depth) depth--;
+      if (depth === 0) return idx + 1;
+    }
+  }
+  return tokens.length;
+}
+
+function analyzeShellTokenProgram(
+  tokens: readonly string[],
+  depth: number,
+  inheritedOperations: readonly EnvOperation[],
+  shellState: ShellExecutionState,
+): BypassDetection {
+  if (depth > MAX_SHELL_ANALYSIS_DEPTH) return DEPTH_LIMIT_BYPASS;
+  let idx = 0;
+  let curr: string[] = [];
+  let previousSeparator = "";
+  let activeState = shellState;
+  const subshellStates: ShellExecutionState[] = [];
+  const caseDepths: number[] = [];
+
+  const flushSegment = (isolateState: boolean): BypassDetection => {
+    if (curr.length === 0) return NO_BYPASS;
+    const segmentState = isolateState ? cloneShellExecutionState(activeState) : activeState;
+    const hit = analyzeShellSegment(curr, depth, inheritedOperations, segmentState);
+    curr = [];
+    return hit;
+  };
+
+  while (idx < tokens.length) {
+    const token = tokens[idx]!;
+    if (token === "$(") {
+      curr = [];
+      idx = skipCommandSubstitutionTokens(tokens, idx);
+      previousSeparator = "";
+      continue;
+    }
+    if (token === "(") {
+      const hit = flushSegment(false);
+      if (hit.bypassed) return hit;
+      subshellStates.push(activeState);
+      activeState = cloneShellExecutionState(activeState);
+      previousSeparator = token;
+      idx++;
+      continue;
+    }
+    if (token === ")") {
+      const closesCasePattern = caseDepths[caseDepths.length - 1] === subshellStates.length;
+      const hit = flushSegment(previousSeparator === "|");
+      if (hit.bypassed) return hit;
+      if (!closesCasePattern && subshellStates.length > 0) {
+        activeState = subshellStates.pop()!;
+      }
+      previousSeparator = token;
+      idx++;
+      continue;
+    }
+    if (isShellProgramSeparator(token)) {
+      const isolateState =
+        token === "|" || token === "&" || previousSeparator === "|";
+      const hit = flushSegment(isolateState);
+      if (hit.bypassed) return hit;
+      previousSeparator = token;
+      idx++;
+      continue;
+    }
+
+    const definition = parseShellFunctionDefinition(tokens, idx);
+    if (definition && shellTokensAllowCommandStart(curr)) {
+      curr = [];
+      activeState.functions.set(definition.name, {
+        bodyTokens: definition.bodyTokens,
+      });
+      const definitionHit = analyzeShellTokenProgram(
+        definition.bodyTokens,
+        depth + 1,
+        inheritedOperations,
+        cloneShellExecutionState(activeState),
+      );
+      if (definitionHit.bypassed) return definitionHit;
+      idx = definition.endIdx;
+      previousSeparator = "";
+      continue;
+    }
+
+    if (shellTokensAllowCommandStart(curr)) {
+      if (token === "case") caseDepths.push(subshellStates.length);
+      if (token === "esac") caseDepths.pop();
+    }
+    curr.push(token);
+    idx++;
+  }
+
+  return flushSegment(previousSeparator === "|");
 }
 
 function analyzeShellSegment(
   seg: readonly string[],
   depth: number,
   inheritedOperations: readonly EnvOperation[],
+  shellState?: ShellExecutionState,
 ): BypassDetection {
   const words: ShellWord[] = [];
   let idx = 0;
@@ -2349,19 +3061,27 @@ function analyzeShellSegment(
     words.push({ raw, value: unquote(raw) });
     idx++;
   }
-  return analyzeCommandWords(words, depth, true, inheritedOperations);
+  return analyzeCommandWords(words, depth, true, inheritedOperations, shellState);
 }
 
 function analyzeShellSource(
   rawCommand: string,
   depth: number,
   inheritedOperations: readonly EnvOperation[] = [],
+  shellState?: ShellExecutionState,
 ): BypassDetection {
-  if (!rawCommand || depth > MAX_SHELL_ANALYSIS_DEPTH) return NO_BYPASS;
+  if (!rawCommand) return NO_BYPASS;
+  if (depth > MAX_SHELL_ANALYSIS_DEPTH) return DEPTH_LIMIT_BYPASS;
+  const state = shellState ?? createShellExecutionState();
 
   for (const body of collectUnquotedHeredocBodies(rawCommand)) {
     for (const substitution of collectExecutableSubstitutionsInHeredoc(body)) {
-      const heredocHit = analyzeShellSource(substitution, depth + 1, inheritedOperations);
+      const heredocHit = analyzeShellSource(
+        substitution,
+        depth + 1,
+        inheritedOperations,
+        cloneShellExecutionState(state),
+      );
       if (heredocHit.bypassed) return heredocHit;
     }
   }
@@ -2370,42 +3090,17 @@ function analyzeShellSource(
   const collapsed = collapseShellContinuations(stripped);
 
   for (const substitution of collectExecutableSubstitutions(collapsed)) {
-    const substitutionHit = analyzeShellSource(substitution, depth + 1, inheritedOperations);
+    const substitutionHit = analyzeShellSource(
+      substitution,
+      depth + 1,
+      inheritedOperations,
+      cloneShellExecutionState(state),
+    );
     if (substitutionHit.bypassed) return substitutionHit;
   }
 
-  const tokens = tokenizeShell(collapsed);
-  const segments: string[][] = [];
-  let curr: string[] = [];
-  for (const t of tokens) {
-    if (
-      t === ";" ||
-      t === "&&" ||
-      t === "||" ||
-      t === "|" ||
-      t === "&" ||
-      t === "\n" ||
-      t === "(" ||
-      t === ")" ||
-      t === "$("
-    ) {
-      if (curr.length > 0) {
-        segments.push(curr);
-        curr = [];
-      }
-    } else {
-      curr.push(t);
-    }
-  }
-  if (curr.length > 0) {
-    segments.push(curr);
-  }
-
-  for (const seg of segments) {
-    const hit = analyzeShellSegment(seg, depth, inheritedOperations);
-    if (hit.bypassed) return hit;
-  }
-  return NO_BYPASS;
+  const tokens = tokenizeShell(maskExecutableSubstitutions(collapsed));
+  return analyzeShellTokenProgram(tokens, depth, inheritedOperations, state);
 }
 
 export function detectCoordinatorBypassCommand(
