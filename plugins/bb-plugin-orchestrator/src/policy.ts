@@ -98,6 +98,7 @@ export interface RouteLimitsConfig {
   specPaths?: string[];
   migrationPaths?: string[];
   apiPaths?: string[];
+  acceptanceDir?: string;
 }
 
 /** §28.2 п. 3: Конфигурация узлов (node_policy): таймаут, попытки, уровень. */

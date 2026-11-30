@@ -112,6 +112,37 @@ if (managed) {
   }
 }
 
+// ── §24.1 п.4: Разрешённые документные пути роли orchestrator ────────
+const COORDINATOR_ROOT_DOC_FILES = new Set([
+  "README.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
+  ".bb/AGENTS.md",
+]);
+
+/**
+ * Чистый предикат проверки разрешённых документных путей роли orchestrator
+ * (§24.1 п.4, PLUG-454):
+ * - docs/**
+ * - .bb/acceptance/**
+ * - корневые документные файлы: README.md, AGENTS.md, CLAUDE.md, GEMINI.md, .bb/AGENTS.md
+ */
+export function isCoordinatorDocPath(p) {
+  if (typeof p !== "string" || p.length === 0) return false;
+  let clean = p;
+  while (clean.startsWith("./")) {
+    clean = clean.slice(2);
+  }
+  if (clean.length === 0 || clean.startsWith("/") || clean.includes("\\")) return false;
+  const segments = clean.split("/");
+  if (segments.includes("..")) return false;
+  if (COORDINATOR_ROOT_DOC_FILES.has(clean)) return true;
+  if (clean.startsWith("docs/") && clean.length > "docs/".length) return true;
+  if (clean.startsWith(".bb/acceptance/") && clean.length > ".bb/acceptance/".length) return true;
+  return false;
+}
+
 // ── §24 п.2 (б) & §24.1 п.4–5: Роли агентов ──────────────────────────
 // The plugin database is opened read-only. Unavailable or unreadable —
 // a warning and rule (а) only; "no role" is a different, normal state.
@@ -130,8 +161,8 @@ if (threadId && lib) {
       const paths = lib.repoPaths();
       const here = paths.top || lib.real(process.cwd());
       if (role === "orchestrator") {
-        // §24.1 п.4: only docs/ — both sides of a rename/copy count.
-        const stagedRes = git(["diff", "--cached", "--name-status", "-z"]);
+        // §24.1 п.4: allowed doc paths only — both sides of a rename/copy count.
+        const stagedRes = git(["diff", "--cached", "--name-status", "-C", "--find-copies-harder", "-z"]);
         const tokens = (stagedRes.stdout ?? "").split("\0").filter((t) => t.length > 0);
         const stagedPaths = [];
         for (let i = 0; i < tokens.length; i++) {
@@ -143,7 +174,7 @@ if (threadId && lib) {
             stagedPaths.push(tokens[++i]);
           }
         }
-        const nonDocs = [...new Set(stagedPaths.filter((p) => !p.startsWith("docs/")))];
+        const nonDocs = [...new Set(stagedPaths.filter((p) => !isCoordinatorDocPath(p)))];
         if (nonDocs.length > 0) {
           if (nonDocs.length === new Set(stagedPaths).size) refuse("coordinatorNoCode");
           refuse("coordinatorMixed", { paths: nonDocs.join(", ") });
