@@ -437,6 +437,136 @@ test("§24.1 п.6: координатор — docs/ проходит, plugins/ �
   assert.match(m.stderr, /пути вне docs: plugins\/x\/a\.ts, plugins\/x\/c\.ts|пути вне docs: .*plugins\/x\/c\.ts/);
 });
 
+test("§24.1 п.4: координатор — разрешённые корневые документы, каталог acceptance, запрет кода, rename/copy и пограничные пути", async () => {
+  const { tmp, store, env, db } = await roleEnv("orch-role-coord-docs-");
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  initBbDb(join(tmp, "bb.db"), [], []);
+  db.close();
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const e = { ...env, BB_THREAD_ID: "thr_coord" };
+  git(repo, ["checkout", "-q", "-b", "docs-work"], e);
+
+  // 1. Разрешённые корневые документы и каталог acceptance
+  for (const doc of [
+    "AGENTS.md",
+    "README.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".bb/AGENTS.md",
+    ".bb/acceptance/TEST-1.md",
+  ]) {
+    const res = commit(repo, e, doc, `content of ${doc}\n`);
+    assert.equal(res.status, 0, `ожидался успешный коммит ${doc}: ${res.stderr}`);
+  }
+
+  // 2. Координатор коммитит только код -> отказ coordinatorNoCode
+  const rApp = commit(repo, e, "app/main.py", "print('code')\n");
+  assert.notEqual(rApp.status, 0);
+  assert.match(rApp.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD", "--", "app/main.py"], e);
+  rmSync(join(repo, "app", "main.py"), { force: true });
+
+  const rPlugin = commit(repo, e, "plugins/a.ts", "export const a = 1;\n");
+  assert.notEqual(rPlugin.status, 0);
+  assert.match(rPlugin.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD", "--", "plugins/a.ts"], e);
+  rmSync(join(repo, "plugins", "a.ts"), { force: true });
+
+  // 3. Смешанный коммит (AGENTS.md + app/main.py) -> отказ coordinatorMixed с перечнем
+  writeFileSync(join(repo, "AGENTS.md"), "updated agents\n");
+  git(repo, ["add", "AGENTS.md"], e);
+  const rMixed = commit(repo, e, "app/main.py", "print('code')\n");
+  assert.notEqual(rMixed.status, 0);
+  assert.match(rMixed.stderr, /координатор код не пишет: delegate \(пути вне docs: app\/main\.py\)/);
+  git(repo, ["reset", "-q", "HEAD"], e);
+  git(repo, ["checkout", "-q", "HEAD", "--", "AGENTS.md"], e);
+  rmSync(join(repo, "app", "main.py"), { force: true });
+
+  // 4. Переименования/копирования
+  // 4a. AGENTS.md -> src/AGENTS.md -> отказ
+  mkdirSync(join(repo, "src"), { recursive: true });
+  git(repo, ["mv", "AGENTS.md", "src/AGENTS.md"], e);
+  const rMv1 = git(repo, ["commit", "-q", "-m", "rename AGENTS.md to src/AGENTS.md"], e);
+  assert.notEqual(rMv1.status, 0);
+  assert.match(rMv1.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD"], e);
+  git(repo, ["checkout", "-q", "HEAD", "--", "AGENTS.md"], e);
+  rmSync(join(repo, "src", "AGENTS.md"), { force: true });
+
+  // 4b. src/a.ts -> AGENTS.md -> отказ
+  // Создаём и коммитим src/a.ts без роли (как человек)
+  writeFileSync(join(repo, "src", "a.ts"), "const a = 1;\n");
+  git(repo, ["add", "src/a.ts"], env);
+  const rCommitSrc = git(repo, ["commit", "-q", "-m", "commit src/a.ts"], env);
+  assert.equal(rCommitSrc.status, 0);
+  // Координатор пытается переименовать src/a.ts -> AGENTS.md
+  git(repo, ["mv", "-f", "src/a.ts", "AGENTS.md"], e);
+  const rMv2 = git(repo, ["commit", "-q", "-m", "rename src/a.ts to AGENTS.md"], e);
+  assert.notEqual(rMv2.status, 0);
+  assert.match(rMv2.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD"], e);
+  git(repo, ["checkout", "-q", "HEAD", "--", "src/a.ts", "AGENTS.md"], e);
+
+  // 5. Пограничные пути: docs-extra/a.md, .bb/acceptance-tmp/a.md, docs/../src/a.ts -> отказ
+  const rEdge1 = commit(repo, e, "docs-extra/a.md", "extra doc\n");
+  assert.notEqual(rEdge1.status, 0);
+  assert.match(rEdge1.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD", "--", "docs-extra/a.md"], e);
+  rmSync(join(repo, "docs-extra"), { recursive: true, force: true });
+
+  const rEdge2 = commit(repo, e, ".bb/acceptance-tmp/a.md", "tmp acceptance\n");
+  assert.notEqual(rEdge2.status, 0);
+  assert.match(rEdge2.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD", "--", ".bb/acceptance-tmp/a.md"], e);
+  rmSync(join(repo, ".bb", "acceptance-tmp"), { recursive: true, force: true });
+
+  writeFileSync(join(repo, "src", "a.ts"), "const modified = 2;\n");
+  git(repo, ["add", "docs/../src/a.ts"], e);
+  const rEdge3 = git(repo, ["commit", "-q", "-m", "commit docs/../src/a.ts"], e);
+  assert.notEqual(rEdge3.status, 0);
+  assert.match(rEdge3.stderr, /координатор код не пишет: delegate/);
+  git(repo, ["reset", "-q", "HEAD"], e);
+  git(repo, ["checkout", "-q", "HEAD", "--", "src/a.ts"], e);
+});
+
+test("§24.1 п.4: точная копия кода в корневой документ без изменения источника — отказ coordinatorMixed", async () => {
+  const { tmp, store, env, db } = await roleEnv("orch-role-coord-copy-");
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  initBbDb(join(tmp, "bb.db"), [], []);
+  db.close();
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const e = { ...env, BB_THREAD_ID: "thr_coord" };
+  git(repo, ["checkout", "-q", "-b", "docs-work"], e);
+
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(
+    join(repo, "src", "a.ts"),
+    [
+      "export function alpha() {",
+      "  return \"alpha\";",
+      "}",
+      "export function beta() {",
+      "  return \"beta\";",
+      "}",
+      "export function gamma() {",
+      "  return \"gamma\";",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  git(repo, ["add", "src/a.ts"], env);
+  const rCommitSrc = git(repo, ["commit", "-q", "-m", "commit src/a.ts"], env);
+  assert.equal(rCommitSrc.status, 0);
+
+  writeFileSync(join(repo, "AGENTS.md"), readFileSync(join(repo, "src", "a.ts")));
+  git(repo, ["add", "AGENTS.md"], e);
+  const rCopy = git(repo, ["commit", "-q", "-m", "copy src/a.ts to AGENTS.md"], e);
+  assert.notEqual(rCopy.status, 0);
+  assert.match(rCopy.stderr, /координатор код не пишет: delegate \(пути вне docs: src\/a\.ts\)/);
+});
+
 test("§24.1 п.6: человек на рабочей ветке проходит, в main — отказ; цель проекта из targets.json — отказ", async () => {
   const { tmp, hooksDir, env } = await hookEnv("orch-role-human-");
   const repo = join(tmp, "repo");
