@@ -1197,6 +1197,24 @@ test("§5.6 (r34.26, PLUG-453) test 19: прямое чтение статуса
     assert.equal(readLocalTrackerTaskStatus("PLUG-999", dbPath), null);
     assert.equal(readLocalTrackerTaskStatus("UNKNOWN-1", dbPath), null);
 
+    // 1.1. Строгий разбор номера: Number() принимал бы "1e3"/"0x3e8"/"1000.0"
+    // за 1000 чужих задач — такие формы номера должны давать null.
+    for (const bogus of [
+      "PLUG-1e3",
+      "PLUG-0x3e8",
+      "PLUG-1000.0",
+      "PLUG-1E3",
+      "PLUG- +1000",
+      "PLUG-",
+      "PLUG-0000",
+    ]) {
+      assert.equal(
+        readLocalTrackerTaskStatus(bogus, dbPath),
+        null,
+        `нечисловой номер ${JSON.stringify(bogus)} не должен совпадать с задачей`,
+      );
+    }
+
     // 2. Дескриптор базы закрывается в finally (повторные чтения не блокируют файл)
     for (let i = 0; i < 10; i++) {
       assert.equal(readLocalTrackerTaskStatus("PLUG-1", dbPath), "done");
@@ -1240,8 +1258,16 @@ test("§5.6 (r34.26, PLUG-453) test 19: прямое чтение статуса
 
     // 4. Негативная проверка: 0 вызовов bb tasks show при существующей читаемой SQLite базе
     const h = makeHarness({ tasksDbPath: dbPath });
+    h.coordinator("thr_c");
     h.doneDelegation("thr_c", "PLUG-1");
     await h.warm();
+    // предусловие: координатор и его строка реально участвуют в проходе,
+    // иначе проверка «0 вызовов» ниже была бы пустой
+    assert.equal(
+      h.store.orchestratorThreadIds().length,
+      1,
+      "в проходе должен быть ровно один координатор thr_c",
+    );
     const tasksShowCalls = h.cliCalls.filter(
       (c) => c[0] === "tasks" && c[1] === "show",
     );
@@ -1413,4 +1439,3 @@ test("§5.6 (r34.26, PLUG-453) test 21: дедупликация, TTL терми
     "stale-on-error: cached done still closes task despite failed refresh",
   );
 });
-

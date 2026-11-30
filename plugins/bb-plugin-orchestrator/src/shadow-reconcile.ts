@@ -1290,8 +1290,14 @@ export function readLocalTrackerTaskStatus(
     return null;
   }
   const prefix = normKey.slice(0, lastDash).trim();
-  const num = Number(normKey.slice(lastDash + 1).trim());
-  if (!prefix || !Number.isInteger(num) || num < 1) {
+  const numberText = normKey.slice(lastDash + 1).trim();
+  // Строгий разбор: только десятичные цифры. Number() пропускает "1e3", "0x3E8",
+  // "1000.0", "+5" и " 5", из-за чего ключ вида PLUG-1e3 дал бы чужой статус PLUG-1000.
+  if (!prefix || !/^[0-9]+$/.test(numberText)) {
+    return null;
+  }
+  const num = Number(numberText);
+  if (!Number.isSafeInteger(num) || num < 1) {
     return null;
   }
 

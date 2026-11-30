@@ -314,6 +314,16 @@ Key capabilities:
 Details in
 [plugins/bb-plugin-orchestrator/README.md](plugins/bb-plugin-orchestrator/README.md).
 
+### `housekeeping`
+
+Scheduled cleanup of archived threads, worktrees, disk artifacts, and temporary directories with strict protection invariants (fail-closed check against active orchestrator tasks and rescue work).
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
+```
+
+[Spec](docs/specs/housekeeping.md), [ADR 0046](docs/adr/0046-housekeeping-policy-layer-over-native-retention.md), [plugin README](plugins/bb-plugin-housekeeping/README.md).
+
 ## Themes
 
 ### `arctic-ledger`
@@ -352,16 +362,6 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 [Spec](docs/specs/remote-pills.md), [ADR 0045](docs/adr/0045-remote-thread-pills.md), [plugin README](plugins/bb-plugin-remote-pills/README.md).
-
-### `housekeeping`
-
-Scheduled cleanup of archived threads, worktrees, disk artifacts, and temporary directories with strict protection invariants (fail-closed check against active orchestrator tasks and rescue work).
-
-```bash
-bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
-```
-
-[Spec](docs/specs/housekeeping.md), [ADR 0046](docs/adr/0046-housekeeping-policy-layer-over-native-retention.md), [plugin README](plugins/bb-plugin-housekeeping/README.md).
 
 ## Development
 
