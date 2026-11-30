@@ -15346,8 +15346,17 @@ function providerUsagePlugin(bb, options = {}) {
   const getAgyPath = () => {
     if (typeof options.agyPath === "function") return options.agyPath();
     if (typeof options.agyPath === "string") return options.agyPath;
+    if (nodeProcess.env?.AGY_PATH) return nodeProcess.env.AGY_PATH;
     const fs = require("node:fs");
-    if (fs.existsSync(`${__bbUserHome}/.local/bin/agy`)) return `${__bbUserHome}/.local/bin/agy`;
+    const path = require("node:path");
+    const home = getUserHome();
+    const binName = nodeProcess.platform === "win32" ? "agy.exe" : "agy";
+    const homeBin = path.join(home, ".local", "bin", binName);
+    if (fs.existsSync(homeBin)) return homeBin;
+    if (nodeProcess.platform === "win32" && nodeProcess.env?.LOCALAPPDATA) {
+      const winBin = path.join(nodeProcess.env.LOCALAPPDATA, "agy", "bin", "agy.exe");
+      if (fs.existsSync(winBin)) return winBin;
+    }
     return "agy";
   };
   const customFetch = (url, init) => {
@@ -15703,6 +15712,7 @@ function providerUsagePlugin(bb, options = {}) {
     return null;
   };
 
+  const AGY_DIRECT_CACHE_KEY = "__direct__";
   const agyAccountsCache = new Map();
   const agyInFlight = new Map();
   const agyAccountLabels = (baseDir) => {
@@ -15715,6 +15725,76 @@ function providerUsagePlugin(bb, options = {}) {
       .filter(label => fs.existsSync(
         path.join(baseDir, label, ".gemini", "antigravity-cli", "antigravity-oauth-token")))
       .sort();
+  };
+
+  // Direct-mode fallback (spec §6 п.2а, ADR-0029): when no pool accounts exist
+  // under bridge-data/accounts, detect a local direct agy profile via the
+  // ~/.gemini/antigravity-cli directory (never reading OAuth token files — on
+  // macOS the token lives in Keychain).
+  const hasDirectAgy = (home) => {
+    try {
+      const fs = require("node:fs");
+      const path = require("node:path");
+      return fs.statSync(path.join(home, ".gemini", "antigravity-cli")).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  // Read the authenticated email from agy's plain CLI log (not an OAuth file).
+  const readDirectAgyEmail = (home) => {
+    try {
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const logPath = path.join(home, ".gemini", "antigravity-cli", "cli.log");
+      const fd = fs.openSync(logPath, "r");
+      try {
+        const buf = Buffer.alloc(16384);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        const text = buf.subarray(0, n).toString("utf8");
+        const m =
+          text.match(/OAuth:\s+authenticated successfully as\s+([^\s,]+)/) ||
+          text.match(/applyAuthResult:\s+email=([^\s,]+)/);
+        const email = m?.[1]?.trim() ?? "";
+        return email.includes("@") ? email : null;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return null;
+    }
+  };
+
+  const parseAgyUsageGroups = (groups) => {
+    const windows = [];
+    for (const group of groups) {
+      const groupName = typeof group?.name === "string" ? group.name : "";
+      const isGemini = groupName.includes("Gemini");
+      const is3p = groupName.includes("Claude") || groupName.includes("GPT");
+      for (const bucket of (group?.buckets || [])) {
+        let labelText = bucket.name;
+        if (isGemini) {
+          labelText = bucket.window === "5h" ? "Gemini 5h" : "Gemini Weekly";
+        } else if (is3p) {
+          labelText = bucket.window === "5h" ? "Claude 5h" : "Claude Weekly";
+        }
+        const usedPct = Math.max(0, Math.min(100, Math.round((1 - (bucket.remaining_fraction ?? 1)) * 100)));
+        windows.push({
+          label: labelText,
+          usedPercent: usedPct,
+          resetsAt: bucket.reset_time || null,
+          cost: null
+        });
+      }
+    }
+    const windowOrder = {
+      "Gemini 5h": 0,
+      "Claude 5h": 1,
+      "Gemini Weekly": 2,
+      "Claude Weekly": 3
+    };
+    windows.sort((a, b) => (windowOrder[a.label] ?? 99) - (windowOrder[b.label] ?? 99));
+    return windows;
   };
 
   const agyOutOfRotation = (baseDir) => {
@@ -15925,11 +16005,23 @@ function providerUsagePlugin(bb, options = {}) {
 
   const getCachedAgyAccounts = () => {
     try {
-      const fs = require("node:fs");
       const path = require("node:path");
       const home = getUserHome();
       const baseDir = path.join(home, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
       const labels = agyAccountLabels(baseDir);
+      if (labels.length === 0) {
+        if (!hasDirectAgy(home)) return [];
+        const cached = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+        const email = cached?.email ?? readDirectAgyEmail(home);
+        return [{
+          id: "agy:direct",
+          cacheKey: AGY_DIRECT_CACHE_KEY,
+          label: "direct",
+          accountLabel: email,
+          usage: cached?.usage ?? null,
+          warning: cached?.warning ?? null
+        }];
+      }
       const parked = agyOutOfRotation(baseDir);
       const parkedReasons = agyParkedReasons(baseDir);
       const installs = agyInstallsFor(baseDir);
@@ -15940,6 +16032,111 @@ function providerUsagePlugin(bb, options = {}) {
     } catch {
       return [];
     }
+  };
+
+  const runAgyDirectAccount = async (home, agyBin) => {
+    if (agyInFlight.has(AGY_DIRECT_CACHE_KEY)) {
+      return agyInFlight.get(AGY_DIRECT_CACHE_KEY);
+    }
+    const p = (async () => {
+      try {
+        const prev = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+        const res = await new Promise((resolve) => {
+          // Direct launch on the user's own HOME leaves keyring/SSH env untouched.
+          const env = {
+            ...(nodeProcess.env || {}),
+            HOME: home,
+            PATH: __bbToolPath
+          };
+          const proc = runSpawn(agyBin, ["--output-format", "json", "-p", "/usage"], {
+            env,
+            timeout: 15000
+          });
+          let stdout = "";
+          let stderr = "";
+          proc.stdout?.on("data", d => stdout += d.toString());
+          proc.stderr?.on("data", d => stderr += d.toString());
+          proc.on("error", err => resolve({
+            ok: false,
+            enoent: err?.code === "ENOENT",
+            error: err?.message || "Spawn error"
+          }));
+          proc.on("close", code => {
+            if (code === 0) {
+              try {
+                const parsed = JSON.parse(stdout);
+                resolve({ ok: true, data: parsed });
+              } catch {
+                resolve({ ok: false, enoent: false, error: "Invalid JSON" });
+              }
+            } else {
+              resolve({ ok: false, enoent: false, error: (stderr || stdout).trim() || ("Exit code " + code) });
+            }
+          });
+        });
+
+        const email = readDirectAgyEmail(home) ?? prev?.email ?? null;
+        if (res.ok && res.data?.command?.data?.groups) {
+          const windows = parseAgyUsageGroups(res.data.command.data.groups);
+          const item = {
+            loadedAt: getNow(),
+            email,
+            usage: {
+              status: "ok",
+              accountEmail: email,
+              planLabel: "Direct",
+              windows
+            },
+            warning: null
+          };
+          agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+          return item;
+        }
+
+        const errText = [
+          typeof res.error === "string" ? res.error : "",
+          typeof res.data?.error === "string" ? res.data.error : "",
+          typeof res.data?.response === "string" ? res.data.response : ""
+        ].filter(Boolean).join(" ").trim();
+
+        if (/session expired|token expired|invalid_grant/i.test(errText)) {
+          const item = { loadedAt: getNow(), email, usage: { status: "expired" }, warning: null };
+          agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+          return item;
+        }
+        if (/not authenticated|please sign in|run [`']?agy[`']?|unauthenticated|login required|no credentials/i.test(errText)) {
+          const item = { loadedAt: getNow(), email, usage: { status: "unauthenticated" }, warning: null };
+          agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+          return item;
+        }
+        if (prev?.usage?.status === "ok") {
+          const item = {
+            loadedAt: getNow(),
+            email,
+            usage: prev.usage,
+            warning: "Usage could not be refreshed. Showing last known data."
+          };
+          agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+          return item;
+        }
+        if (res.enoent) {
+          const item = { loadedAt: getNow(), email, usage: { status: "not_installed" }, warning: null };
+          agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+          return item;
+        }
+        const message = (errText || "Failed to fetch agy usage").slice(0, 300);
+        const item = { loadedAt: getNow(), email, usage: { status: "error", message }, warning: null };
+        agyAccountsCache.set(AGY_DIRECT_CACHE_KEY, item);
+        return item;
+      } catch (err) {
+        console.error("[usage-pro] agy direct fetch error:", err);
+        return null;
+      } finally {
+        agyInFlight.delete(AGY_DIRECT_CACHE_KEY);
+      }
+    })();
+    agyInFlight.set(AGY_DIRECT_CACHE_KEY, p);
+    return p;
   };
 
   const runAgySingleAccount = async (baseDir, label, agyBin, statePath, installEnv = {}) => {
@@ -15967,9 +16164,16 @@ function providerUsagePlugin(bb, options = {}) {
         } catch {}
 
         const res = await new Promise((resolve) => {
+          // Pool accounts always use file-based token storage (matching provider-agy):
+          // passing SSH_CONNECTION prevents agy on macOS/desktop from reading the
+          // shared OS keyring instead of <accDir>/.gemini/antigravity-cli/antigravity-oauth-token.
+          const fileTokenEnv = nodeProcess.env?.AGY_KEYRING === "1"
+            ? {}
+            : { SSH_CONNECTION: nodeProcess.env?.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" };
           const env = {
             ...(nodeProcess.env || {}),
             ...installEnv,
+            ...fileTokenEnv,
             HOME: accDir,
             PATH: __bbToolPath,
             ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl } : {})
@@ -15998,33 +16202,7 @@ function providerUsagePlugin(bb, options = {}) {
         });
 
         if (res.ok && res.data?.command?.data?.groups) {
-          const windows = [];
-          for (const group of res.data.command.data.groups) {
-            const isGemini = group.name.includes("Gemini");
-            const is3p = group.name.includes("Claude") || group.name.includes("GPT");
-            for (const bucket of (group.buckets || [])) {
-              let labelText = bucket.name;
-              if (isGemini) {
-                labelText = bucket.window === "5h" ? "Gemini 5h" : "Gemini Weekly";
-              } else if (is3p) {
-                labelText = bucket.window === "5h" ? "Claude 5h" : "Claude Weekly";
-              }
-              const usedPct = Math.max(0, Math.min(100, Math.round((1 - (bucket.remaining_fraction ?? 1)) * 100)));
-              windows.push({
-                label: labelText,
-                usedPercent: usedPct,
-                resetsAt: bucket.reset_time || null,
-                cost: null
-              });
-            }
-          }
-          const windowOrder = {
-            "Gemini 5h": 0,
-            "Claude 5h": 1,
-            "Gemini Weekly": 2,
-            "Claude Weekly": 3
-          };
-          windows.sort((a, b) => (windowOrder[a.label] ?? 99) - (windowOrder[b.label] ?? 99));
+          const windows = parseAgyUsageGroups(res.data.command.data.groups);
           const item = {
             loadedAt: getNow(),
             usage: {
@@ -16071,13 +16249,31 @@ function providerUsagePlugin(bb, options = {}) {
 
   const fetchAgyAccountsUsage = async (force, maxAgeMs) => {
     try {
-      const fs = require("node:fs");
       const path = require("node:path");
       const home = getUserHome();
       const agyBin = getAgyPath();
       const baseDir = path.join(home, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
       const statePath = path.join(home, ".bb", "plugins", "provider-agy", "bridge-data", "accounts-state.json");
       const labels = agyAccountLabels(baseDir);
+      const ttl = Math.max(maxAgeMs || 0, 180000);
+      if (labels.length === 0) {
+        if (!hasDirectAgy(home)) return [];
+        const cached = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+        const needsFetch = force || !cached || (getNow() - cached.loadedAt >= ttl);
+        if (needsFetch) {
+          await runAgyDirectAccount(home, agyBin);
+        }
+        const latest = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+        const email = latest?.email ?? readDirectAgyEmail(home);
+        return [{
+          id: "agy:direct",
+          cacheKey: AGY_DIRECT_CACHE_KEY,
+          label: "direct",
+          accountLabel: email,
+          usage: latest?.usage ?? null,
+          warning: latest?.warning ?? null
+        }];
+      }
       const parked = agyOutOfRotation(baseDir);
       const parkedReasons = agyParkedReasons(baseDir);
       // §6 п.13 / §9 п.3: per-label install binary; an install that cannot
@@ -16088,7 +16284,6 @@ function providerUsagePlugin(bb, options = {}) {
       const pollable = (label) =>
         !parkedReasons.has(label) && installs.get(label)?.unavailable == null;
 
-      const ttl = Math.max(maxAgeMs || 0, 180000);
       const staleLabels = [];
       const missingLabels = [];
 
@@ -16429,8 +16624,9 @@ function providerUsagePlugin(bb, options = {}) {
       agyAccounts = await fetchAgyAccountsUsage(request.force, request.maxAgeMs);
       if (primaryHostId && agyAccounts.some((a) => a.usage?.status === "ok")) {
         const hasFreshAgy = agyAccounts.some((a) => {
-          const c = agyAccountsCache.get(a.label);
-          return c && c.loadedAt !== prevAgyLoaded.get(a.label) && a.usage?.status === "ok" && !a.warning;
+          const cacheKey = a.cacheKey ?? a.label;
+          const c = agyAccountsCache.get(cacheKey);
+          return c && c.loadedAt !== prevAgyLoaded.get(cacheKey) && a.usage?.status === "ok" && !a.warning;
         });
         if (hasFreshAgy) freshSuccessHosts.add(primaryHostId);
       }
@@ -16597,16 +16793,17 @@ function providerUsagePlugin(bb, options = {}) {
           const agyMeta = providers.find((p) => p.id === "agy");
           for (const acc of agyAccounts) {
             machine.providers.push({
-              id: "agy:" + acc.label,
+              id: acc.id ?? ("agy:" + acc.label),
               providerId: "agy",
               displayName: agyMeta?.displayName ?? "Antigravity",
-              accountLabel: acc.label,
+              accountLabel: acc.accountLabel !== undefined ? acc.accountLabel : acc.label,
               logoUrl: agyMeta?.logoUrl ?? "/api/v1/system/providers/agy/logo",
               icon: agyMeta?.icon ?? { glyph: "Zap" },
               strings: { iconTint: null },
               signInHint: "Run agy on the machine to sign in.",
               expiredHint: "Session expired. Run agy to sign in again.",
               usage: acc.usage ?? null,
+              ...(acc.warning ? { warning: acc.warning } : {}),
               accountKey: null,
               observedAt: null
             });

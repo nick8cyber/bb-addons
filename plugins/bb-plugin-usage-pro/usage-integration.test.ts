@@ -59,7 +59,7 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     piAuth?: any;
     piUsageResponse?: { status: number; body: any } | (() => { status: number; body: any });
     piRunner?: (cmd: string, args: string[]) => string;
-    spawnRunner?: (bin: string, args: string[]) => any;
+    spawnRunner?: (bin: string, args: string[], opts?: any) => any;
     now?: () => number;
     antigravityProfile?: any;
   };
@@ -147,9 +147,9 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
       throw new Error(`Unexpected command in test: ${file} ${args.join(" ")}`);
     });
 
-    const mockSpawn = vi.fn((bin: string, args: string[]) => {
+    const mockSpawn = vi.fn((bin: string, args: string[], opts?: any) => {
       if (cfg.spawnRunner) {
-        return cfg.spawnRunner(bin, args);
+        return cfg.spawnRunner(bin, args, opts);
       }
       const stdout = new EventEmitter();
       const stderr = new EventEmitter();
@@ -2331,6 +2331,294 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(primaryRow.observedAt).toBe(currentTime - 1234);
     expect(remoteRow.accountKey).toBeNull();
     expect(remoteRow.observedAt).toBe(currentTime - 5678);
+  });
+
+  // Spec §6 п.2а: direct-mode Antigravity fallback when no pool accounts exist
+  // (e.g. macOS Keychain installs with ~/.gemini/antigravity-cli and no
+  // bridge-data/accounts directory).
+  it("Spec 6.2a: direct-mode agy collects usage via native CLI on HOME without pool or oauth token file", async () => {
+    const cliDir = path.join(tmpUserHome, ".gemini", "antigravity-cli");
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliDir, "cli.log"),
+      "I1130 04:50:37.255603 1 server_oauth.go:226] OAuth: authenticated successfully as direct@example.com\n",
+    );
+    // Even if an oauth token file exists, ADR-0029 forbids reading it.
+    const tokenPath = path.join(cliDir, "antigravity-oauth-token");
+    fs.writeFileSync(tokenPath, '{"access_token":"secret-must-not-read"}', { mode: 0o000 });
+
+    const agyUsagePayload = {
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.64, reset_time: "2026-12-05T18:06:37Z" },
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.96, reset_time: "2026-11-30T05:06:37Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.78, reset_time: "2026-12-05T20:11:50Z" },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const prevSsh = process.env.SSH_CONNECTION;
+    delete process.env.SSH_CONNECTION;
+    try {
+      const h = setupHarness({
+        hosts: [
+          { id: "host-primary", name: "MacBook", status: "connected" },
+          { id: "host-remote", name: "Remote", status: "connected" },
+        ],
+        primaryHostId: "host-primary",
+        sources: [],
+        inventories: {},
+        providers: [{ id: "agy", displayName: "Antigravity (agy)", logoUrl: null }],
+        spawnRunner: () => {
+          const proc = new EventEmitter() as any;
+          proc.stdout = new EventEmitter();
+          proc.stderr = new EventEmitter();
+          setTimeout(() => {
+            proc.stdout.emit("data", Buffer.from(JSON.stringify(agyUsagePayload)));
+            proc.emit("close", 0);
+          }, 5);
+          return proc;
+        },
+      });
+
+      await providerUsagePlugin(h.bb, h.collectorOpts);
+      const snap = await h.registeredRpc.getUsage({
+        force: false, machineIds: null, providerId: null, maxAgeMs: 0,
+      });
+
+      expect(h.mockFetch).not.toHaveBeenCalled();
+      expect(h.mockSpawn).toHaveBeenCalledTimes(1);
+      expect(h.mockSpawn.mock.calls[0][1]).toEqual(["--output-format", "json", "-p", "/usage"]);
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.HOME).toBe(tmpUserHome);
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.SSH_CONNECTION).toBeUndefined();
+
+      const primary = snap.machines.find((m: any) => m.id === "host-primary");
+      const remote = snap.machines.find((m: any) => m.id === "host-remote");
+      const primaryAgy = primary.providers.filter((p: any) => p.providerId === "agy");
+      const remoteAgy = remote.providers.filter((p: any) => p.providerId === "agy");
+
+      expect(remoteAgy).toHaveLength(0);
+      expect(primaryAgy).toHaveLength(1);
+      expect(primaryAgy[0]).toMatchObject({
+        id: "agy:direct",
+        providerId: "agy",
+        accountLabel: "direct@example.com",
+        accountKey: null,
+        observedAt: null,
+        usage: {
+          status: "ok",
+          accountEmail: "direct@example.com",
+          planLabel: "Direct",
+          windows: [
+            { label: "Gemini 5h", usedPercent: 4, resetsAt: "2026-11-30T05:06:37Z", cost: null },
+            { label: "Claude 5h", usedPercent: 0, resetsAt: "1970-01-01T00:00:00Z", cost: null },
+            { label: "Gemini Weekly", usedPercent: 36, resetsAt: "2026-12-05T18:06:37Z", cost: null },
+            { label: "Claude Weekly", usedPercent: 22, resetsAt: "2026-12-05T20:11:50Z", cost: null },
+          ],
+        },
+      });
+      expect(primaryAgy[0].warning ?? null).toBeNull();
+
+      // Within TTL: served from cache without respawning; scoped codex refresh preserves card.
+      h.mockSpawn.mockClear();
+      const snapCached = await h.registeredRpc.getUsage({
+        force: false, machineIds: null, providerId: "codex", maxAgeMs: 60_000,
+      });
+      expect(h.mockSpawn).not.toHaveBeenCalled();
+      expect(
+        snapCached.machines.find((m: any) => m.id === "host-primary").providers
+          .filter((p: any) => p.providerId === "agy"),
+      ).toHaveLength(1);
+
+      // thread.idle invalidates direct cache so the next agy read respawns.
+      await h.fakeHost.harness.behavior.emitThreadEvent("thread.idle", {} as any);
+      await h.registeredRpc.getUsage({
+        force: false, machineIds: null, providerId: "agy", maxAgeMs: 60_000,
+      });
+      expect(h.mockSpawn).toHaveBeenCalledTimes(1);
+    } finally {
+      try { fs.chmodSync(tokenPath, 0o600); } catch {}
+      if (prevSsh !== undefined) process.env.SSH_CONNECTION = prevSsh;
+    }
+  });
+
+  it("Spec 6.2a: direct-mode agy without cli.log emits null accountLabel/accountEmail and preserves stale warning on transient failure", async () => {
+    fs.mkdirSync(path.join(tmpUserHome, ".gemini", "antigravity-cli"), { recursive: true });
+    let failNext = false;
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "MacBook", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity (agy)", logoUrl: null }],
+      spawnRunner: () => {
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          if (failNext) {
+            proc.stderr.emit("data", Buffer.from("temporary network timeout"));
+            proc.emit("close", 1);
+          } else {
+            proc.stdout.emit("data", Buffer.from(JSON.stringify({
+              status: "SUCCESS",
+              command: {
+                name: "usage",
+                data: {
+                  groups: [{
+                    name: "Gemini Models",
+                    buckets: [{ id: "gemini-5h", name: "Five Hour", window: "5h", remaining_fraction: 0.8, reset_time: null }],
+                  }],
+                },
+              },
+            })));
+            proc.emit("close", 0);
+          }
+        }, 5);
+        return proc;
+      },
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snap1 = await h.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const card1 = snap1.machines[0].providers.find((p: any) => p.providerId === "agy");
+    expect(card1.id).toBe("agy:direct");
+    expect(card1.accountLabel).toBeNull();
+    expect(card1.usage).toEqual({
+      status: "ok",
+      accountEmail: null,
+      planLabel: "Direct",
+      windows: [{ label: "Gemini 5h", usedPercent: 20, resetsAt: null, cost: null }],
+    });
+
+    // Transient failure preserves last-known ok windows with honest stale warning.
+    failNext = true;
+    const snap2 = await h.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const card2 = snap2.machines[0].providers.find((p: any) => p.providerId === "agy");
+    expect(card2.usage.status).toBe("ok");
+    expect(card2.usage.windows).toEqual([{ label: "Gemini 5h", usedPercent: 20, resetsAt: null, cost: null }]);
+    expect(card2.warning).toBe("Usage could not be refreshed. Showing last known data.");
+
+    // Recovery clears the warning.
+    failNext = false;
+    const snap3 = await h.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const card3 = snap3.machines[0].providers.find((p: any) => p.providerId === "agy");
+    expect(card3.usage.status).toBe("ok");
+    expect(card3.warning ?? null).toBeNull();
+  });
+
+  it("Spec 6.2a: direct-mode agy classifies cold-start ENOENT, unauthenticated, expired, and generic errors locally", async () => {
+    fs.mkdirSync(path.join(tmpUserHome, ".gemini", "antigravity-cli"), { recursive: true });
+    let mode: "enoent" | "unauth" | "expired" | "error" = "enoent";
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "MacBook", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity (agy)", logoUrl: null }],
+      spawnRunner: () => {
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          if (mode === "enoent") {
+            const err: any = new Error("spawn agy ENOENT");
+            err.code = "ENOENT";
+            proc.emit("error", err);
+          } else if (mode === "unauth") {
+            proc.stderr.emit("data", Buffer.from("Not authenticated. Please sign in by running agy."));
+            proc.emit("close", 1);
+          } else if (mode === "expired") {
+            proc.stderr.emit("data", Buffer.from("OAuth token expired (invalid_grant)"));
+            proc.emit("close", 1);
+          } else {
+            proc.stderr.emit("data", Buffer.from("HTTP 503 backend unavailable"));
+            proc.emit("close", 1);
+          }
+        }, 5);
+        return proc;
+      },
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+
+    const s1 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(s1.machines[0].error).toBeNull();
+    expect(s1.machines[0].providers[0].usage).toEqual({ status: "not_installed" });
+
+    mode = "unauth";
+    const s2 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(s2.machines[0].providers[0].usage).toEqual({ status: "unauthenticated" });
+
+    mode = "expired";
+    const s3 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(s3.machines[0].providers[0].usage).toEqual({ status: "expired" });
+
+    mode = "error";
+    const s4 = await h.registeredRpc.getUsage({ force: true, machineIds: null, providerId: "agy", maxAgeMs: 0 });
+    expect(s4.machines[0].providers[0].usage).toEqual({
+      status: "error",
+      message: "HTTP 503 backend unavailable",
+    });
+  });
+
+  it("Spec 6.2a: pool mode takes precedence over direct ~/.gemini/antigravity-cli and sets SSH_CONNECTION for file-token isolation", async () => {
+    // Both direct ~/.gemini/antigravity-cli AND a pool account exist.
+    fs.mkdirSync(path.join(tmpUserHome, ".gemini", "antigravity-cli"), { recursive: true });
+    const poolDir = path.join(
+      tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts",
+      "pool@example.com", ".gemini", "antigravity-cli",
+    );
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.writeFileSync(path.join(poolDir, "antigravity-oauth-token"), "mock-token");
+
+    const prevSsh = process.env.SSH_CONNECTION;
+    delete process.env.SSH_CONNECTION;
+    try {
+      const h = setupHarness({
+        hosts: [{ id: "host-primary", name: "Server", status: "connected" }],
+        primaryHostId: "host-primary",
+        sources: [],
+        inventories: {},
+        providers: [{ id: "agy", displayName: "Antigravity (agy)", logoUrl: null }],
+      });
+
+      await providerUsagePlugin(h.bb, h.collectorOpts);
+      const snap = await h.registeredRpc.getUsage({
+        force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+      });
+
+      const agyCards = snap.machines[0].providers.filter((p: any) => p.providerId === "agy");
+      expect(agyCards.map((p: any) => p.id)).toEqual(["agy:pool@example.com"]);
+      expect(h.mockSpawn).toHaveBeenCalledTimes(1);
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.HOME).toBe(
+        path.join(tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts", "pool@example.com"),
+      );
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+    } finally {
+      if (prevSsh !== undefined) process.env.SSH_CONNECTION = prevSsh;
+    }
   });
 
 });
