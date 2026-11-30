@@ -9,7 +9,7 @@
 import "./app.css";
 import {
   definePluginApp,
-  useComposerView,
+  useComposer,
   useRpc,
   useSettings,
   type PluginPendingInteractionProps,
@@ -60,12 +60,12 @@ const PICKABLE = new Set<string>(ROLE_OPTIONS.map((o) => o.id));
  * Выбор в одной части не сбрасывает режим в другой, и наоборот.
  */
 function RoleApprovalMenu() {
-  const view = useComposerView();
+  const composer = useComposer();
   const rpc = useRpc<Contract>();
   const { values } = useSettings();
   const t = createT(resolveLang(values?.language));
 
-  const scope = view?.scope;
+  const scope = composer?.scope;
   const isThread = scope?.kind === "thread";
   const projectId = scope?.kind === "new-thread" ? scope.projectId : null;
   const threadId = scope?.kind === "thread" ? scope.threadId : null;
