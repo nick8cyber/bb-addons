@@ -55,6 +55,7 @@ import { parsePolicy } from "../src/policy.js";
 import { createT, type T } from "../src/i18n/index.js";
 import { renderPrePush } from "../src/release.js";
 import { OrchestratorError } from "../src/errors.js";
+import { dispatchToRoute } from "../src/delegate.js";
 import {
   isPluginUiFile,
   pluginNameForPaths,
@@ -8858,4 +8859,142 @@ test("PLUG-448 race matrix: store.reissue rejects terminal release-audit row wit
     store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" }),
     undefined,
   );
+});
+
+test("PLUG-448 regression: done audit delegation with reissue-pending marker reads verdict", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Mark reissue-pending on the audit delegation, but it is done with APPROVE verdict
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.setStatusIf(audit.id, "running", "done", {
+    reviewVerdict: { verdict: "APPROVE", findings: [], blockers: null },
+  });
+  const s = await pumpReleases(deps);
+  assert.equal(s.published, 1, "release publishes because done reads verdict despite reissue-pending");
+  assert.equal(store.getRelease(res.releaseId)!.status, "published");
+});
+
+test("PLUG-448 regression: cancelled audit delegation with reissue-pending marker immediately fails with rel.auditCancelled", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.setStatus(audit.id, "cancelled");
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1, "immediately fails without waiting for timeout");
+  const rel = store.getRelease(res.releaseId)!;
+  assert.equal(rel.status, "failed");
+  assert.match(rel.error ?? "", /cancelled/i);
+});
+
+test("PLUG-448 regression: leaf reissued audit delegation with reissue-pending marker immediately fails with rel.auditExhausted", async () => {
+  const { repo } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  // Old/legacy marker left on reissued leaf (no successor in chain)
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.setStatus(audit.id, "reissued");
+  const s = await pumpReleases(deps);
+  assert.equal(s.failed, 1, "immediately fails without waiting for timeout");
+  const rel = store.getRelease(res.releaseId)!;
+  assert.equal(rel.status, "failed");
+  assert.match(rel.error ?? "", /перевыпуск|reissue/i);
+});
+
+test("PLUG-448 race matrix: terminal release between queue-waiting exit and threads.spawn skips spawn", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, spawnCalls } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  spawnCalls.length = 0; // reset initial spawn call
+
+  // Create a successor audit delegation in dispatching with queue-waiting (simulated reissue)
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  const successor = store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+  store.setQueuedAt(successor.id, Date.now());
+  assert.match(store.get(successor.id)!.setup_errors, /queue-waiting/);
+
+  // Now, exit the queue (as busy queue processor does)
+  assert.equal(store.clearQueueWaitingForSpawn(successor.id), true);
+
+  // Simulate release transitioning to terminal status before spawn runs!
+  store.updateRelease(res.releaseId, { status: "failed", error: "aborted by coordinator" });
+
+  // Now run dispatchToRoute on the successor delegation
+  const dispatchRes = await dispatchToRoute(
+    store.get(successor.id)!,
+    {
+      instructions: "test instructions",
+      onDispatchFailure: "fail",
+      auditRootDelegationId: audit.id,
+    },
+    deps.stepsDeps,
+  );
+
+  assert.equal(dispatchRes.status, "cancelled");
+  assert.equal(dispatchRes.threadId, null);
+  assert.equal(spawnCalls.length, 0, "threads.spawn was NOT called!");
+  const fresh = store.get(successor.id)!;
+  assert.equal(fresh.status, "cancelled");
+  assert.match(fresh.setup_errors, /coordinator-cancel/);
+});
+
+test("PLUG-448 regression: terminal release cleans up reissued/failed audit delegation with live thread and queued retry without reviving", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, stoppedThreads, queuedRows } = makeDeps(repo);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+  assert.equal(audit.thread_id, "thr_audit");
+
+  // Reissue the audit delegation: audit becomes reissued (terminal) with thread_id = thr_audit
+  store.addSetupError(audit.id, "reissue-pending", "quota");
+  store.reissue(audit.id, { route: "ra", preset: "ra", provider: "p" })!;
+
+  // The old delegation is now in 'reissued' status with thread_id 'thr_audit'.
+  assert.equal(store.get(audit.id)!.status, "reissued");
+
+  // Queue a provider-retry and a queued message on the old thread 'thr_audit'
+  queuedRows.set("thr_audit", [{ id: "qm_old_1", threadId: "thr_audit" }]);
+  const pendingRetries = new Map<string, unknown[]>([["thr_audit", [{ id: "pr_1" }]]]);
+
+  // Intercept bbCli to track provider-retry cancel calls
+  const oldRun = deps.bbCli.run.bind(deps.bbCli);
+  let providerRetryCancelled = false;
+  deps.bbCli.run = async (args, opts) => {
+    if (args[0] === "provider-retry" && args[1] === "status") {
+      const tid = args[2];
+      const retries = pendingRetries.get(tid) ?? [];
+      return { exitCode: 0, stdout: JSON.stringify({ retries }), stderr: "" };
+    }
+    if (args[0] === "provider-retry" && args[1] === "cancel") {
+      const tid = args[2];
+      providerRetryCancelled = true;
+      pendingRetries.delete(tid);
+      return { exitCode: 0, stdout: '{"ok":true}', stderr: "" };
+    }
+    return oldRun(args, opts);
+  };
+
+  // Mark release as terminal
+  store.updateRelease(res.releaseId, { status: "failed", error: "terminal test" });
+
+  // Run pumpReleases (which executes cancelOrphanAuditChain)
+  await pumpReleases(deps);
+
+  // Verify:
+  // 1) Provider retry was cancelled
+  assert.ok(providerRetryCancelled, "provider-retry cancel was called");
+  // 2) Queued messages were deleted
+  assert.equal((queuedRows.get("thr_audit") ?? []).length, 0, "queued messages were drained");
+  // 3) Thread was stopped
+  assert.ok(stoppedThreads.has("thr_audit"), "thread thr_audit was stopped");
+  // 4) Old delegation preserves its terminal status 'reissued' (does NOT revive and does NOT become cancelled)
+  const auditFresh = store.get(audit.id)!;
+  assert.equal(auditFresh.status, "reissued", "delegation status remained reissued, not overwritten");
+  // 5) Revive is strictly rejected
+  assert.equal(store.revive(audit.id), false, "revive must be forbidden on release-audit row");
 });

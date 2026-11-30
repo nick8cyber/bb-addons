@@ -3707,6 +3707,7 @@ async function runReleaseSteps(
           // remove the delegation row — the pump reads the terminal
           // failure and ends the release with a diagnostic notice.
           onDispatchFailure: "fail",
+          auditRootDelegationId: auditRow.id,
         },
         deps.stepsDeps,
       );
@@ -4040,7 +4041,7 @@ async function drainAuditQueuedMessages(
  * inactive/gone, the provider-retry queue is empty, and the message
  * queue is empty. Any failure leaves `coordinator-cancel-pending` in
  * place, so the next terminal-release sweep repeats the reconcile. */
-async function cancelOrphanAuditChain(
+export async function cancelOrphanAuditChain(
   deps: ReleaseDeps,
   row: ReleaseRow,
 ): Promise<void> {
@@ -4064,20 +4065,17 @@ async function cancelOrphanAuditChain(
       return false;
     });
   for (const d of members) {
-    if (d.status !== "dispatching" && d.status !== "running") continue;
-    // Canonical cancellation protocol: the pending marker exists BEFORE
-    // the first cleanup await. It is removed only by the atomic
-    // completion write after all three confirmations below.
-    deps.store.addSetupError(
-      d.id,
-      "coordinator-cancel-pending",
-      "release-terminal",
-    );
+    const isLive = d.status === "dispatching" || d.status === "running";
     if (!d.thread_id) {
-      // No recorded id is not proof that BB never created the thread.
-      // The dispatch-unknown reconcile must first prove a negative by
-      // the exact metadata search and stamp `thread-not-created`; only
-      // then is a no-thread row safe to finalize here.
+      if (!isLive) continue;
+      // Canonical cancellation protocol: the pending marker exists BEFORE
+      // the first cleanup await. It is removed only by the atomic
+      // completion write after all three confirmations below.
+      deps.store.addSetupError(
+        d.id,
+        "coordinator-cancel-pending",
+        "release-terminal",
+      );
       if (d.setup_errors.includes('"step":"thread-not-created"')) {
         deps.store.completeCoordinatorCancel(d.id);
       } else if (d.setup_errors.includes('"step":"queue-waiting"')) {
@@ -4095,9 +4093,23 @@ async function cancelOrphanAuditChain(
       continue;
     }
 
+    // Member has d.thread_id: whether active (dispatching/running) or terminal
+    // (cancelled, reissued, stalled, quota, failed, done), check if stop was already confirmed.
+    const alreadyConfirmed =
+      d.setup_errors.includes('"step":"stop-confirmed"') ||
+      (d.status === "cancelled" && d.setup_errors.includes('"step":"coordinator-cancel"'));
+    if (alreadyConfirmed) continue;
+
     // Once the partial thread is linked, `running` is only the index-holding
     // cancellation state — never permission to treat the audit as live.
-    if (d.status === "dispatching") deps.store.setStatus(d.id, "running");
+    if (isLive) {
+      deps.store.addSetupError(
+        d.id,
+        "coordinator-cancel-pending",
+        "release-terminal",
+      );
+      if (d.status === "dispatching") deps.store.setStatus(d.id, "running");
+    }
 
     let failure: string | null = null;
     const noteFailure = (why: string) => {
@@ -4152,10 +4164,20 @@ async function cancelOrphanAuditChain(
     if (queueAfter !== true) noteFailure(queueAfter);
 
     if (!failure && inactive) {
-      deps.store.completeCoordinatorCancel(d.id);
+      if (isLive) {
+        deps.store.completeCoordinatorCancel(d.id);
+      } else {
+        // ADR-0049: keep the original terminal status for already-terminal rows.
+        // Record stop confirmation so subsequent passes do not repeat work.
+        deps.store.addSetupError(d.id, "stop-confirmed", "release-terminal");
+        deps.store.clearSetupError(d.id, "coordinator-cancel-pending");
+        deps.store.clearSetupError(d.id, "watchdog-stop");
+      }
     }
   }
 }
+
+export { cancelOrphanAuditChain as cleanupOrphanAuditChain };
 
 /**
  * Driven from the watchdog beats: for every `auditing` release, look at
@@ -4325,69 +4347,119 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           }
           continue;
         }
-        // reissue-pending: the watchdog marked the row before the stop
-        // confirmation — the release must NOT fall over while the
-        // successor insert is still pending. Timeout still applies.
-        const activeLike =
-          delegation.status === "dispatching" ||
-          delegation.status === "running" ||
-          reissuePending;
-        // §2 r10 п.4 / ADR-0049: the timeout counts from the chain ROOT
-        // (audit_root_delegation_id) — reissues share the budget.
-        const rootRow =
-          (row.audit_root_delegation_id != null
-            ? deps.store.get(row.audit_root_delegation_id)
-            : undefined) ?? delegation;
-        const auditT = await releaseTiming(deps, row);
-        const timedOut =
-          (deps.now?.() ?? Date.now()) - rootRow.created_at >
-          auditT.auditTimeoutMinutes * 60_000;
-        if (activeLike) {
-          if (timedOut) {
-            if (
-              deps.store.transitionReleaseStatus(
-                row.id,
-                ["auditing"],
-                "failed",
-                t("rel.auditTimeout", { min: auditT.auditTimeoutMinutes }),
-                {
-                  kind: "failed",
-                  text: t("rel.auditTimeoutNotice", {
-                    taskKey: row.task_key,
-                    min: auditT.auditTimeoutMinutes,
-                  }),
-                },
-              )
-            ) {
-              s.failed++;
-              await cancelOrphanAuditChain(deps, row);
-              await deliverReleaseNotice(deps, row);
-            }
-          }
-          continue;
-        }
-        if (delegation.status !== "done") {
-          // ADR-0049 п.4: `reissued` at the current leaf means the
-          // successor insert never happened — the chain is exhausted;
-          // `cancelled` is its own terminal outcome.
-          const why =
-            delegation.status === "cancelled"
-              ? t("rel.auditCancelled")
-              : t("rel.auditExhausted", { level: AUDIT_LEVEL });
+        // ADR-0049 §3: strict order of pump checks.
+        // Step 4: cancelled — release failed rel.auditCancelled immediately.
+        // setup_errors markers are ignored (thread-not-created handled in failClosed).
+        if (delegation.status === "cancelled") {
           if (
             deps.store.transitionReleaseStatus(
               row.id,
               ["auditing"],
               "failed",
-              delegation.status === "reissued"
-                ? t("rel.auditReissueLost")
-                : t("rel.auditOutcome", { status: delegation.status }),
+              t("rel.auditOutcome", { status: "cancelled" }),
+              {
+                kind: "failed",
+                text: t("rel.auditOutcomeNotice", {
+                  taskKey: row.task_key,
+                  status: "cancelled",
+                  why: t("rel.auditCancelled"),
+                }),
+              },
+            )
+          ) {
+            s.failed++;
+            await cancelOrphanAuditChain(deps, row);
+            await deliverReleaseNotice(deps, row);
+          }
+          continue;
+        }
+
+        // Step 5: reissued at the leaf — successor lost, release failed rel.auditExhausted immediately.
+        if (delegation.status === "reissued") {
+          if (
+            deps.store.transitionReleaseStatus(
+              row.id,
+              ["auditing"],
+              "failed",
+              t("rel.auditReissueLost"),
+              {
+                kind: "failed",
+                text: t("rel.auditOutcomeNotice", {
+                  taskKey: row.task_key,
+                  status: "reissued",
+                  why: t("rel.auditExhausted", { level: AUDIT_LEVEL }),
+                }),
+              },
+            )
+          ) {
+            s.failed++;
+            await cancelOrphanAuditChain(deps, row);
+            await deliverReleaseNotice(deps, row);
+          }
+          continue;
+        }
+
+        // Step 6-8: for non-terminal / in-flight delegations, check root timeout and active hold.
+        // If the delegation is already done (Step 3), skip activeLike and evaluate the verdict below.
+        if (delegation.status !== "done") {
+          // §2 r10 п.4 / ADR-0049: the timeout counts from the chain ROOT
+          // (audit_root_delegation_id) — reissues share the budget.
+          const rootRow =
+            (row.audit_root_delegation_id != null
+              ? deps.store.get(row.audit_root_delegation_id)
+              : undefined) ?? delegation;
+          const auditT = await releaseTiming(deps, row);
+          const timedOut =
+            (deps.now?.() ?? Date.now()) - rootRow.created_at >
+            auditT.auditTimeoutMinutes * 60_000;
+
+          // Step 7: dispatching / running, or Step 8: in-flight reissue (stalled/quota/failed + reissue-pending)
+          const activeLike =
+            delegation.status === "dispatching" ||
+            delegation.status === "running" ||
+            (reissuePending &&
+              (delegation.status === "stalled" ||
+                delegation.status === "quota" ||
+                delegation.status === "failed"));
+
+          if (activeLike) {
+            if (timedOut) {
+              if (
+                deps.store.transitionReleaseStatus(
+                  row.id,
+                  ["auditing"],
+                  "failed",
+                  t("rel.auditTimeout", { min: auditT.auditTimeoutMinutes }),
+                  {
+                    kind: "failed",
+                    text: t("rel.auditTimeoutNotice", {
+                      taskKey: row.task_key,
+                      min: auditT.auditTimeoutMinutes,
+                    }),
+                  },
+                )
+              ) {
+                s.failed++;
+                await cancelOrphanAuditChain(deps, row);
+                await deliverReleaseNotice(deps, row);
+              }
+            }
+            continue;
+          }
+
+          // Step 9: stalled/quota/failed without reissue-pending — chain exhausted
+          if (
+            deps.store.transitionReleaseStatus(
+              row.id,
+              ["auditing"],
+              "failed",
+              t("rel.auditOutcome", { status: delegation.status }),
               {
                 kind: "failed",
                 text: t("rel.auditOutcomeNotice", {
                   taskKey: row.task_key,
                   status: delegation.status,
-                  why,
+                  why: t("rel.auditExhausted", { level: AUDIT_LEVEL }),
                 }),
               },
             )

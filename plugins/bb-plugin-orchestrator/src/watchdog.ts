@@ -424,6 +424,7 @@ export interface WatchdogDeps {
       from?: string;
       /** ADR-0049: restored durable input for a release-audit launch. */
       instructions?: string;
+      auditRootDelegationId?: number;
     },
   ): Promise<DispatchStepsResult>;
   /** §4 steps 4–6 on a `dispatching` row that already has `thread_id`. */
@@ -1386,6 +1387,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             coordinatorProjectId: coord?.projectId ?? null,
             from: fresh.continue_from ?? undefined,
             instructions: auditInstructions,
+            auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(fresh) : undefined,
           });
           await report(
             row,
@@ -4502,6 +4504,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             coordinatorProjectId: coord?.projectId ?? null,
             from: row.continue_from ?? undefined,
             instructions,
+            auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
           });
           if (res.status === "running") {
             s.relinked++;
@@ -4663,6 +4666,7 @@ export function createWatchdog(deps: WatchdogDeps) {
               coordinatorProjectId: coord?.projectId ?? null,
               from: row.continue_from ?? undefined,
               instructions,
+              auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
             });
             store.resetRetry(row.id); // resolved — the streak is over
             if (res.status === "running") {

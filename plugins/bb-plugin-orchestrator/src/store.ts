@@ -1481,6 +1481,61 @@ export class DelegationStore {
     })();
   }
 
+  /**
+   * ADR-0049 / release §2 п.4: atomically verify that the release associated
+   * with this audit chain root is still in status 'auditing' before spawning.
+   * If the release is terminal (failed/rejected/publishing/published) or missing,
+   * cancel the pre-spawn delegation immediately and return false to forbid spawn.
+   */
+  verifyAuditingReleaseForSpawn(delegationId: number, rootId: number): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(delegationId);
+      if (!row || row.status === "cancelled") return false;
+      if (row.status !== "dispatching" || row.thread_id != null) return false;
+
+      const release = this.db
+        .prepare(
+          `SELECT status FROM releases
+           WHERE COALESCE(audit_root_delegation_id, audit_delegation_id) = ?
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(rootId) as { status: string } | undefined;
+
+      if (release && release.status === "auditing") {
+        return true;
+      }
+
+      let errors: SetupError[] = [];
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        if (Array.isArray(parsed)) errors = parsed as SetupError[];
+      } catch {
+        errors = [];
+      }
+      errors = errors.filter(
+        (e) =>
+          e?.step !== "coordinator-cancel-pending" &&
+          e?.step !== "coordinator-cancel" &&
+          e?.step !== "queue-waiting",
+      );
+      errors.push({ step: "coordinator-cancel", message: "release-terminal" });
+      const at = Date.now();
+      const info = this.db
+        .prepare(
+          `UPDATE delegations SET status = 'cancelled', queued_at = NULL,
+             setup_errors = ?, updated_at = ?, finished_at = ?
+           WHERE id = ? AND status = 'dispatching' AND thread_id IS NULL`,
+        )
+        .run(JSON.stringify(errors), at, at, delegationId);
+
+      if (info.changes > 0) {
+        const fresh = this.get(delegationId);
+        if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
+      }
+      return false;
+    })();
+  }
+
   setContinueFrom(id: number, sha: string | null): void {
     this.db
       .prepare(
@@ -1681,12 +1736,8 @@ export class DelegationStore {
       if (!row) return false;
       // ADR-0049: release-audit rows are strictly one-shot. A late turn,
       // provider retry or tracker wake must never revive them — neither a
-      // reissued ancestor nor the current leaf awaiting its successor.
-      if (
-        row.level === "release-audit" &&
-        ((row.status !== "dispatching" && row.status !== "running") ||
-          row.setup_errors.includes('"step":"reissue-pending"'))
-      ) {
+      // reissued ancestor nor any terminal or in-flight audit delegation.
+      if (row.level === "release-audit") {
         return false;
       }
       const other = this.db

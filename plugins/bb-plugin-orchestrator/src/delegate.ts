@@ -1076,6 +1076,8 @@ interface DispatchOpts {
   immutableBaseSha?: string;
   /** Coordinator's bb project ID — passed to delegateBase for legacy merge exemption. */
   coordinatorProjectId?: string | null;
+  /** ADR-0049: root delegation ID of the release-audit chain. */
+  auditRootDelegationId?: number;
 }
 
 /**
@@ -1981,6 +1983,17 @@ async function dispatchViaSpawn(
       "internal-error",
       "busy-route queue CAS lost while the delegation remained active",
     );
+  }
+
+  // ADR-0049 & release §2 п.4: before threads.spawn, atomically verify that
+  // the release associated with this audit chain is still in status 'auditing'.
+  // If the release is terminal (failed/rejected/publishing/published) or deleted,
+  // forbidden to spawn an orphan audit thread — cancel the delegation without spawn.
+  if (row.level === "release-audit") {
+    const rootId = opts.auditRootDelegationId ?? store.reissueChainRootId(row);
+    if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
+      return { threadId: null, status: "cancelled", setupErrors: [] };
+    }
   }
 
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
