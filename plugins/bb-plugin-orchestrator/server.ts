@@ -1191,6 +1191,7 @@ export async function createPlugin(
       handoffPath: handoffPath(),
       reviewLevel: reviewLevelName(policyLoad.policy),
       t,
+      approvalMode: getApprovalMode(),
     });
   let roleTextsLoad = parseRoleTextsNow();
   for (const e of roleTextsLoad.errors) {
@@ -1202,11 +1203,12 @@ export async function createPlugin(
     const opts = {
       handoffPath: handoffPath(),
       reviewLevel: reviewLevelName(policyLoad.policy),
+      approvalMode: getApprovalMode(),
     };
     const extra =
-      id === "release-auditor" || id === "helper" || id === "researcher" || id === "architect"
+      id === "release-auditor" || id === "helper" || id === "researcher"
         ? undefined
-        : roleTextsLoad.texts[id];
+        : (roleTextsLoad.texts as Record<string, string | undefined>)[id];
     const text = roleInstructions(id, { extra, ...opts, t });
     // Подстановки могли вырасти уже после разбора (смена политики,
     // handoffPath) — текст за пределом 2500 теряет дополнение, чтобы

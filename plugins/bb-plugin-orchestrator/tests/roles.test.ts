@@ -646,6 +646,55 @@ test("§35.5: all role instructions stay within 2500 chars in RU and EN catalogs
   }
 });
 
+test("§35.6 (PLUG-455, ADR-0050): approvalMode=auto injects autonomous rules for orchestrator and architect within 2500 chars", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+
+    // 1. auto mode injects autonomous rule into orchestrator
+    const orchAuto = roleInstructions("orchestrator", { approvalMode: "auto", t });
+    assert.match(orchAuto, /approvalMode=auto/, `${lang}: orchestrator mentions approvalMode=auto`);
+    assert.match(orchAuto, /bb orchestrator release/, `${lang}: orchestrator mentions bb orchestrator release`);
+    assert.match(orchAuto, /published/, `${lang}: orchestrator requires published status`);
+    assert.ok(
+      orchAuto.length <= ROLE_INSTRUCTIONS_MAX,
+      `${lang}: orchestrator auto length ${orchAuto.length} <= ${ROLE_INSTRUCTIONS_MAX}`,
+    );
+
+    // 2. auto mode injects autonomous rule into architect
+    const archAuto = roleInstructions("architect", { approvalMode: "auto", t });
+    assert.match(archAuto, /approvalMode=auto/, `${lang}: architect mentions approvalMode=auto`);
+    assert.match(archAuto, /bb orchestrator approve/, `${lang}: architect mentions bb orchestrator approve`);
+    if (lang === "ru") {
+      assert.match(archAuto, /без карточек ручных терминальных команд/, "RU architect forbids manual terminal cards");
+      assert.match(orchAuto, /запрещено спрашивать «что делаем с готовой веткой \/ запушить или оставить локально»/, "RU orchestrator forbids pause before release");
+    } else {
+      assert.match(archAuto, /without manual terminal command cards/, "EN architect forbids manual terminal cards");
+      assert.match(orchAuto, /forbidden to ask "what to do with the finished branch \/ push or keep local"/, "EN orchestrator forbids pause before release");
+    }
+    assert.ok(
+      archAuto.length <= ROLE_INSTRUCTIONS_MAX,
+      `${lang}: architect auto length ${archAuto.length} <= ${ROLE_INSTRUCTIONS_MAX}`,
+    );
+
+    // 3. all roles with approvalMode="auto" stay within 2500 chars limit
+    for (const id of ROLE_IDS) {
+      const text = roleInstructions(id, { approvalMode: "auto", t });
+      assert.ok(
+        text.length <= ROLE_INSTRUCTIONS_MAX,
+        `${lang}:${id} with approvalMode=auto length ${text.length} exceeds ${ROLE_INSTRUCTIONS_MAX}`,
+      );
+    }
+
+    // 4. absence of auto injection for approvalMode="manual", null, undefined
+    for (const mode of ["manual", null, undefined] as const) {
+      const orchNoAuto = roleInstructions("orchestrator", { approvalMode: mode, t });
+      assert.doesNotMatch(orchNoAuto, /approvalMode=auto/, `${lang}: orchestrator should not have auto rule with mode ${mode}`);
+      const archNoAuto = roleInstructions("architect", { approvalMode: mode, t });
+      assert.doesNotMatch(archNoAuto, /approvalMode=auto/, `${lang}: architect should not have auto rule with mode ${mode}`);
+    }
+  }
+});
+
 test("§17.1: orchestrator and executor instructions forbid host changes", () => {
   for (const id of ["orchestrator", "executor"] as const) {
     const text = ROLES[id].instructions;

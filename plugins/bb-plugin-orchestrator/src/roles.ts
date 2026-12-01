@@ -148,6 +148,8 @@ export function roleInstructions(
     reviewLevel?: string | undefined;
     /** §18.1: the language catalog (defaults to T_RU). */
     t?: T | undefined;
+    /** §35.6 (PLUG-455): approval mode from plugin settings ("auto" | "manual" | null). */
+    approvalMode?: "auto" | "manual" | null | undefined;
   },
 ): string {
   const t = opts?.t ?? T_RU;
@@ -166,8 +168,14 @@ export function roleInstructions(
   const ownerLine = t("role.mand.roleOwner");
   const mandatoryKey = ROLE_MANDATORY_KEYS[id];
   const mandatory = mandatoryKey ? t(mandatoryKey) : undefined;
+  const autoKey =
+    opts?.approvalMode === "auto" && (id === "orchestrator" || id === "architect")
+      ? `role.auto.${id}`
+      : undefined;
+  const autoText = autoKey ? t(autoKey) : undefined;
   return (
     body +
+    (autoText ? `\n${autoText}` : "") +
     (extra ? `\n${extra}` : "") +
     `\n${ownerLine}` +
     (mandatory ? `\n${mandatory}` : "")
@@ -224,6 +232,8 @@ export function parseRoleTexts(
     reviewLevel?: string | undefined;
     /** §18.1: parse errors — the language catalog. */
     t?: T;
+    /** §35.6 (PLUG-455): approval mode */
+    approvalMode?: "auto" | "manual" | null | undefined;
   },
 ): RoleTextsLoad {
   const t = opts?.t ?? T_RU;
@@ -268,6 +278,7 @@ export function parseRoleTexts(
         handoffPath: opts?.handoffPath,
         reviewLevel: opts?.reviewLevel,
         t,
+        approvalMode: opts?.approvalMode,
       }).length > ROLE_INSTRUCTIONS_MAX
     ) {
       errors.push({
