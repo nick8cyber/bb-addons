@@ -777,6 +777,9 @@ reloadPlugins: true`, `prBody: "Источник: bb тред {thread}\n\nЗад
 `commandTimeoutSec` (300), `postPublishWaitMinutes` (30 — the limit
 covers only waiting: the copy lock, the command queue, the reload
 postponement; a running command is bounded by its `timeoutSec`).
+Check commands (`checks`) run in their own process group, which is
+killed on refusal or timeout — so they must not daemonize (`setsid`,
+double fork): a process that leaves its group escapes cleanup.
 Watchdog timeouts — `policy.timing`: `quotaHoldMinutes` (15),
 `approvalRepeatMinutes` (10), `postDispatchGraceMinutes` (5),
 `bbNotifyWaitSeconds` (120), `coordinatorWatchdogEnabled` (true),

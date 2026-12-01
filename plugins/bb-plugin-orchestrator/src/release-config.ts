@@ -803,6 +803,23 @@ export function parseReleaseConfig(
     contexts.push([`projects.${id}`, { ...defaults, ...layer }]);
   }
   for (const [ctx, layer] of contexts) {
+    // §2 r11.18 (PLUG-443): нижняя граница prepareMinutes ≥ checksMinutes + 5
+    const rawTiming: ResolvedTiming = {
+      ...DEFAULT_TIMING,
+      ...(defaults.timing ?? {}),
+      ...(layer.timing ?? {}),
+    };
+    const minPrepare = rawTiming.checksMinutes + 5;
+    if (rawTiming.prepareMinutes < minPrepare) {
+      warn(
+        `${ctx}.timing.prepareMinutes`,
+        t("rel.prepareFloor", {
+          prepare: rawTiming.prepareMinutes,
+          checks: rawTiming.checksMinutes,
+          effective: minPrepare,
+        }),
+      );
+    }
     const pp = layer.postPublish;
     if (!pp) continue;
     const target = layer.target ?? { action: "push" as const, branch: "main" };
@@ -852,11 +869,15 @@ export function resolveProject(
   // §18.5: `leaks` и `timing` сливаются по ключам — проектный ключ
   // заменяет defaults-ключ, остальные наследуются.
   const leaks = { ...(config.defaults.leaks ?? {}), ...(own.leaks ?? {}) };
-  const timing: ResolvedTiming = {
+  const rawTiming: ResolvedTiming = {
     ...DEFAULT_TIMING,
     ...(config.defaults.timing ?? {}),
     ...(own.timing ?? {}),
   };
+  // §2 r11.18 (PLUG-443): настроенное prepareMinutes сохраняется для
+  // известных шагов; floor max(prepareMinutes, checksMinutes + 5) применяет
+  // сторож только к старым записям со stage IS NULL.
+  const timing: ResolvedTiming = rawTiming;
   const isPublic = layer.public === true;
   const defaultStrictness: LeakStrictness = isPublic ? "block" : "warn";
   const target = layer.target ?? { action: "push" as const, branch: "main" };

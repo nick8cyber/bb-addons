@@ -1171,10 +1171,14 @@ export async function createPlugin(
   store.setNodeTimeoutResolver((node) =>
     getNodeTimeoutSeconds(policyLoad.policy, node),
   );
-  let releaseConfig: ReleaseConfigLoad = parseReleaseConfig(
-    currentSettings.release ?? "",
-    t,
-  );
+  const loadReleaseSettings = (): ReleaseConfigLoad => {
+    const release = parseReleaseConfig(currentSettings.release ?? "", t);
+    for (const w of release.warnings) {
+      bb.log.warn(`orchestrator release config: ${w.path}: ${w.message}`);
+    }
+    return release;
+  };
+  let releaseConfig = loadReleaseSettings();
   // §18.6 (PLUG-249): roleTexts — дополнение к текстам ролей; битый
   // документ игнорируется целиком и виден в status/needs-configuration.
   // §18.6: handoffPath — одна строка ≤ 256 символов; невалидное
@@ -1425,10 +1429,7 @@ export async function createPlugin(
     store.setNodeTimeoutResolver((node) =>
       getNodeTimeoutSeconds(policyLoad.policy, node),
     );
-    releaseConfig = parseReleaseConfig(currentSettings.release ?? "", t);
-    for (const w of releaseConfig.warnings) {
-      bb.log.warn(`orchestrator release config: ${w.path}: ${w.message}`);
-    }
+    releaseConfig = loadReleaseSettings();
     currentKb = parseKbConfig(currentSettings.kb, t);
     for (const w of currentKb.errors) {
       bb.log.warn(`orchestrator kb config: ${w.path}: ${w.message}`);
@@ -4118,6 +4119,8 @@ export async function createPlugin(
         limit: 50,
       }),
       helpersErrors: helpersLoad.errors,
+      releaseWarnings: releaseConfig.warnings,
+      releases: store.releasesForStatus(filter.coordinatorThreadId),
       // §18.4: изменённые исполняемые настройки — имена и хеши,
       // без значений.
       execSettingsChanges: execSettingsChanges(store),
@@ -5264,6 +5267,18 @@ export async function createPlugin(
             (res.commitIdentityMissing
               ? t("status.noIdentity") + "\n"
               : "");
+          for (const warning of res.releaseWarnings) {
+            out += `${warning.path}: ${warning.message}\n`;
+          }
+          for (const release of res.releases) {
+            out +=
+              `release#${release.id} ${release.task_key} status=${release.status}` +
+              (release.stage ? ` stage=${release.stage}` : "") + "\n";
+            if (release.last_output_line) {
+              out += `  last_output_line: ${release.last_output_line}\n`;
+            }
+            if (release.error) out += `  error: ${release.error}\n`;
+          }
           for (const d of res.delegations) out += renderDelegation(d) + "\n";
           if (!res.delegations.length)
             out += t("status.noDelegations") + "\n";

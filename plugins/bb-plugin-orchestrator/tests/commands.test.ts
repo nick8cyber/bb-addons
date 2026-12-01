@@ -241,6 +241,7 @@ test("§18.2: timeout — SIGTERM → grace → SIGKILL → статус timeout
 test("§18.2: recover — живая группа убивается, запись interrupted; чужой pid не трогаем", async () => {
   const { store } = makeStore();
   const kills: [number, string][] = [];
+  const livingGroups = new Set([42, 43]);
   const a = store.enqueueCommandRun(spec({ runKey: "pp:1:a" }), 1);
   store.claimCommandRun(a.id, 2);
   store.attachCommandProcess(a.id, 42, 42, "777");
@@ -253,8 +254,11 @@ test("§18.2: recover — живая группа убивается, запис
     maxConcurrent: () => 1,
     killGraceMs: 1,
     procStart: (pid) => (pid === 42 ? "777" : "000"),
-    alive: () => true,
-    killGroup: (pgid, sig) => kills.push([pgid, sig]),
+    alive: (pgid) => livingGroups.has(pgid),
+    killGroup: (pgid, sig) => {
+      kills.push([pgid, sig]);
+      if (sig === "SIGKILL") livingGroups.delete(pgid);
+    },
     [SLE]: async () => {},
   });
   await runner.recover();
@@ -278,7 +282,8 @@ test("§18.5 (Б5): recover — лидер мёртв, а группа жива:
     killGraceMs: 1,
     // лидера 42 в /proc нет (null), но группа жива (дети-внучата)
     procStart: () => null,
-    alive: () => true,
+    groupBelongsToCwd: (pgid, cwd) => pgid === 42 && cwd === a.cwd,
+    alive: () => !kills.some(([, signal]) => signal === "SIGKILL"),
     killGroup: (pgid, sig) => kills.push([pgid, sig]),
     [SLE]: async () => {},
   });

@@ -277,6 +277,10 @@ export const EN: Record<string, string> = {
     "landed on {branch} (tip {head})",
   "rel.checkFailed":
     "project check failed: {check} (exit {code})",
+  "rel.checkTimeout":
+    "check \"{command}\" did not finish within {min} min — check processes stopped",
+  "rel.procLeftoverWarn":
+    "check \"{command}\" left processes ({count}) — stopped",
   "rel.checkStdout":
     "stdout (last {lines} lines):\n{tail}",
   "rel.checkStderr":
@@ -385,13 +389,31 @@ export const EN: Record<string, string> = {
     "Result — ONE message of strict JSON " +
     '{\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]} with no ' +
     "commentary; findings — with no secret values (mask them).",
-  "rel.stoppedBeforeAudit": "the release stopped before the audit dispatch",
+  "rel.stoppedBeforeAudit":
+    "release stopped before audit dispatch: stage \"{stage}\", {duration}; {output}",
   "rel.stoppedBeforeAuditNotice":
-    "release {taskKey} stopped before the audit dispatch — retry release",
+    "release {taskKey} stopped before audit dispatch at stage \"{stage}\" ({duration}); {output} — retry release",
   "rel.taskDelegated":
     "task already has active delegation #{id} ({level}, {status})",
   "rel.taskDelegatedHint":
     "wait for the delegation to finish or cancel it: bb orchestrator cancel {id}",
+  "rel.outputLinePart": "last output line: \"{line}\"",
+  "rel.idleMin": "{min} min without progress",
+  "rel.idleMinNotice": "{min} min without progress",
+  "rel.restartInterrupted": "interrupted by plugin restart",
+  "rel.worktreeBusy": "worktree {path} is already in use by release {busyKey}",
+  "rel.checksPending":
+    "checks for release {taskKey} are still finishing in {target}",
+  "rel.prepareFloor":
+    "timing.prepareMinutes ({prepare}) is less than checksMinutes ({checks}) + 5 — using {effective}",
+  "rel.stage.precheck": "pre-release checks",
+  "rel.stage.sync": "sync with {target}",
+  "rel.stage.docsGate": "accepted documents gate",
+  "rel.stage.checks": "project check {detail}",
+  "rel.stage.docsTrailer": "Docs-not-needed trailer",
+  "rel.stage.scan": "machine scan",
+  "rel.stage.auditDispatch": "audit dispatch",
+  "rel.stage.unknown": "unknown (pre-PLUG-443 release)",
   "rel.auditTimeout": "the audit did not finish within {min} min",
   "rel.auditTimeoutNotice":
     "release {taskKey} stopped: the audit did not finish within {min} " +

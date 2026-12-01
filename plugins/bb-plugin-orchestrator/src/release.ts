@@ -14,6 +14,7 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   chmodSync,
   renameSync,
@@ -22,6 +23,7 @@ import { realpath } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { hostname as osHostname } from "node:os";
 import { fileURLToPath } from "node:url";
+import { TextDecoder } from "node:util";
 import { OrchestratorError } from "./errors.js";
 import {
   requireServerMetadataContracts,
@@ -43,7 +45,8 @@ import { verifyReleaseDocumentsGate } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
   acquireCopyLock,
-  restoreCopy,
+  restoreReleaseCopyLock,
+  RELEASE_COPY_LOCK_PREFIX,
   recordLockState,
   COPY_BUSY_MARKERS,
   MERGE_LOCK_NAME,
@@ -77,6 +80,17 @@ import {
   defaultSpawner,
   globMatch,
   maskCommandOutput,
+  cleanCommandDetail,
+  cleanOutputLine,
+  confirmGroupStopped,
+  confirmGroupStoppedOnce,
+  formatStageName,
+  formatOutputPart,
+  groupAlive,
+  groupBelongsToCwd,
+  killGroupOf,
+  liveGroupMembers,
+  procStartTime,
   type CommandRunner,
   type CommandSpawner,
   type SpawnedCommand,
@@ -90,6 +104,7 @@ import {
 import { ACTIVE_STATUSES, normalizeTaskKey } from "./store.js";
 import type {
   CommandRunRow,
+  CommandRunStatus,
   DelegationRow,
   DelegationStore,
   ReleaseRow,
@@ -129,6 +144,90 @@ const PACKET_DIFF_CAP = 200_000;
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * r11.18 п.0: canonical key for a path that may not exist yet — realpath
+ * of the nearest existing parent plus the untouched relative tail.
+ */
+export async function canonicalizeFuturePath(input: string): Promise<string> {
+  const absolute = resolve(input);
+  const tail: string[] = [];
+  let cur = absolute;
+  for (;;) {
+    try {
+      const real = await realpath(cur);
+      return tail.length ? join(real, ...tail) : real;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return absolute;
+      const parent = dirname(cur);
+      if (parent === cur) return absolute;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Saved watchdog/restart reason first; a fully formatted fallback second —
+ * never a raw i18n template with empty placeholders. */
+function stoppedBeforeAuditText(t: T, row: ReleaseRow | null | undefined): string {
+  if (row?.error) return row.error;
+  return t("rel.stoppedBeforeAudit", {
+    stage: row ? formatStageName(t, row) : t("rel.stage.unknown"),
+    duration: t("rel.restartInterrupted"),
+    output: row ? formatOutputPart(t, row) : t("rel.noOutput"),
+  });
+}
+
+async function assertReleaseStartClear(
+  deps: ReleaseDeps,
+  repo: string,
+  targetBranch: string,
+  canonicalWorktreePath: string,
+  t: T,
+): Promise<void> {
+  const mainDir =
+    mainWorktreeDir(
+      await git(deps, repo, ["worktree", "list", "--porcelain"], {
+        allowFail: true,
+      }),
+    ) ?? repo;
+  const repoRoot = await realpath(mainDir).catch(() => mainDir);
+  const candidates = [...new Set([repo, canonicalWorktreePath])];
+  for (const worktreePath of candidates) {
+    const conflict = deps.store.releaseStartConflict({
+      targetBranch,
+      repoRoot,
+      worktreePath,
+    });
+    if (!conflict) continue;
+    if (conflict.kind === "target") {
+      throw new OrchestratorError(
+        "release-target-busy",
+        t("store.busyTarget", {
+          target: targetBranch,
+          busyKey: conflict.taskKey,
+        }),
+      );
+    }
+    if (conflict.kind === "checks") {
+      throw new OrchestratorError(
+        "release-target-busy",
+        t("rel.checksPending", {
+          target: targetBranch,
+          taskKey: conflict.taskKey,
+        }),
+      );
+    }
+    throw new OrchestratorError(
+      "release-worktree-busy",
+      t("rel.worktreeBusy", {
+        path: worktreePath,
+        busyKey: conflict.taskKey,
+      }),
+    );
+  }
+}
 
 // ── Deps & small types ────────────────────────────────────────────────
 
@@ -236,6 +335,16 @@ export interface ReleaseDeps {
   /** Срок SIGTERM→SIGKILL у команд провайдера (умолчание
    * DEFAULT_KILL_GRACE_MS); в тестах — короткий. */
   killGraceMs?: number;
+  alive?: (pgid: number) => boolean;
+  killGroup?: (pgid: number, signal: "SIGTERM" | "SIGKILL") => void;
+  procStart?: (pid: number, pgid?: number) => string | null;
+  groupBelongsToCwd?: (
+    pgid: number,
+    targetCwd: string,
+  ) => boolean | null | Promise<boolean | null>;
+  sleep?: (ms: number) => Promise<void>;
+  /** §2 r11.18: срок таймаута проверок напрямую в мс для тестов. */
+  checkTimeoutMs?: number;
   /** §18.2: срок хранения записей журнала, дни (default 30). */
   commandRetentionDays?: () => number;
   /** §18.1 (PLUG-247a): catalog lookup — default the historical (ru)
@@ -1250,23 +1359,88 @@ function checkStreamTail(
 function formatCheckFailure(
   t: T,
   check: string,
-  res: BbCliResult,
+  res: { stdout?: string; stderr?: string; exitCode: number | null },
+  customHeader?: string,
 ): string {
+  const stdout = res.stdout ?? "";
+  const stderr = res.stderr ?? "";
   const failed = [
     ...new Set(
-      `${res.stderr}\n${res.stdout}`
+      `${stderr}\n${stdout}`
         .split("\n")
         .map((line) => line.trim())
         .filter((line) => CHECK_FAILED_LINE.test(line)),
     ),
   ];
-  const parts = [t("rel.checkFailed", { check, code: res.exitCode })];
+  const parts = [
+    customHeader ?? t("rel.checkFailed", { check, code: res.exitCode }),
+  ];
   parts.push(...failed);
   for (const stream of ["stdout", "stderr"] as const) {
-    const block = checkStreamTail(t, stream, res[stream]);
+    const block = checkStreamTail(
+      t,
+      stream,
+      stream === "stdout" ? stdout : stderr,
+    );
     if (block !== "") parts.push(block);
   }
   return parts.join("\n");
+}
+
+interface ReleaseCopyRestore {
+  branch: string;
+  head: string | null;
+  lockPath: string;
+  owner: string;
+}
+
+// These track live work and deduplicate async attempts. SQLite owns the
+// recovery state and keeps the copy reserved across plugin reloads.
+const activeReleaseCopies = new Set<string>();
+const restoringReleaseCopies = new Map<string, Promise<string | null>>();
+
+function restorePendingReleaseCopy(
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+): Promise<string | null> {
+  const { restore_owner: owner, restore_branch: branch, restore_lock_path: lockPath } = row;
+  if (owner === null || branch === null || lockPath === null) {
+    return Promise.resolve(null);
+  }
+  const inFlight = restoringReleaseCopies.get(owner);
+  if (inFlight) return inFlight;
+  const restore = async () => {
+    const git: MergeGit = (args, opts) =>
+      deps.cmd.run("git", ["-C", row.repo_path, ...args], {
+        timeoutMs: opts?.timeoutMs ?? 120_000,
+      });
+    const error = await restoreReleaseCopyLock(
+      git, lockPath, owner, branch, row.restore_head, deps.t ?? T_RU,
+    );
+    if (!error) deps.store.completeReleaseCopyRestore(row.id, owner);
+    return error;
+  };
+  const attempt = restore()
+    .catch(message)
+    .finally(() => restoringReleaseCopies.delete(owner));
+  restoringReleaseCopies.set(owner, attempt);
+  return attempt;
+}
+
+async function clearReleaseWorktreeAfterChecks(
+  deps: ReleaseDeps,
+  releaseId: number,
+): Promise<void> {
+  const row = deps.store.getRelease(releaseId);
+  if (!row || deps.store.releaseHasRunningChecks(releaseId)) return;
+  if (row.restore_owner === null) {
+    deps.store.clearReleaseWorktreePath(releaseId);
+  } else if (!activeReleaseCopies.has(row.restore_owner)) {
+    const error = await restorePendingReleaseCopy(deps, row);
+    if (error) {
+      deps.log?.warn?.(`orchestrator release: restore copy ${row.repo_path}: ${error}`);
+    }
+  }
 }
 
 async function runProjectChecks(
@@ -1274,18 +1448,355 @@ async function runProjectChecks(
   repo: string,
   checks: readonly string[],
   checksMinutes: number,
+  releaseId: number,
 ): Promise<void> {
   const t = deps.t ?? T_RU;
-  for (const check of checks) {
-    const res = await deps.cmd.run("sh", ["-c", check], {
-      cwd: repo,
-      timeoutMs: checksMinutes * 60_000,
+  const now = deps.now ?? (() => Date.now());
+  const spawner = deps.spawn ?? defaultSpawner;
+  const killGrace = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const aliveFn = deps.alive ?? groupAlive;
+  const killGroupFn = deps.killGroup ?? killGroupOf;
+  const belongsToCwdFn = deps.groupBelongsToCwd ?? groupBelongsToCwd;
+  const procStartFn = deps.procStart ?? procStartTime;
+  const sleepFn =
+    deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const outputCap = 16 * 1024 * 1024;
+  const checkCwd = await canonicalizeFuturePath(repo);
+  const confirmCleanup = (
+    active: SpawnedCommand,
+    procStart: string | null,
+  ): Promise<boolean> =>
+    confirmGroupStopped(active.pgid, active.pid, procStart, checkCwd, {
+      alive: deps.alive,
+      killGroup: killGroupFn,
+      procStart: procStartFn,
+      groupBelongsToCwd: belongsToCwdFn,
+      sleep: sleepFn,
+      killGraceMs: killGrace,
+      sameProcess: true,
     });
-    if (res.exitCode !== 0) {
+  const countGroupMembers = async (
+    pgid: number,
+    excludePid: number,
+  ): Promise<number> => {
+    const { pids } = await liveGroupMembers(pgid);
+    return pids.filter((pid) => pid !== String(excludePid)).length;
+  };
+  const stoppedError = (): OrchestratorError => {
+    const cur = deps.store.getRelease(releaseId);
+    return new OrchestratorError(
+      "release-refused",
+      stoppedBeforeAuditText(t, cur),
+    );
+  };
+
+  for (let i = 0; i < checks.length; i++) {
+    // r11.18 п.3: штатная остановка сначала запрещает новые запуски.
+    if (deps.commandRunner?.isStopped?.()) throw stoppedError();
+
+    const check = checks[i];
+    const detail = `${i + 1}/${checks.length} ${cleanCommandDetail(check)}`;
+    const trans = deps.store.transitionReleaseStage(
+      releaseId,
+      "checks",
+      detail,
+      now(),
+    );
+    if (!trans.ok) throw stoppedError();
+
+    const runKey = `${releaseId}:check:${i + 1}`;
+    const argv = ["/bin/sh", "-c", check];
+    const runRow = deps.store.startCheckCommandRun(
+      releaseId,
+      trans.stageVersion,
+      {
+        source: "check",
+        runKey,
+        name: `check ${i + 1}/${checks.length}`,
+        argv,
+        cwd: checkCwd,
+        timeoutSec: checksMinutes * 60,
+      },
+      now(),
+    );
+    if (!runRow) throw stoppedError();
+
+    let collectedOutput = "";
+    let stdout = "";
+    let stderr = "";
+    let lastOutputWrite = 0;
+    let lastOutputLine = "";
+    const outputDecoders = {
+      stdout: new TextDecoder("utf-8"),
+      stderr: new TextDecoder("utf-8"),
+    };
+    const partialLine = { stdout: "", stderr: "" };
+    const cap = (v: string) =>
+      v.length > outputCap ? v.slice(-outputCap) : v;
+    const capPartial = (v: string) =>
+      v.length > 4096 ? v.slice(-4096) : v;
+    const noteOutputLine = (
+      text: string,
+      stream: "stdout" | "stderr",
+    ): void => {
+      const parts = (partialLine[stream] + text).split(/\r?\n/);
+      partialLine[stream] = capPartial(parts.pop() ?? "");
+      for (const part of parts) {
+        const line = part.trim();
+        if (line) lastOutputLine = line;
+      }
+      // До первого перевода строки и между ними последняя строка — текущий
+      // незавершённый хвост; он же нужен сторожу у зависшей проверки.
+      const current = partialLine[stream].trim();
+      if (current) lastOutputLine = current;
+    };
+    const handleOutput = (
+      text: string,
+      stream: "stdout" | "stderr",
+    ): void => {
+      if (!text) return;
+      collectedOutput = cap(collectedOutput + text);
+      if (stream === "stdout") stdout = cap(stdout + text);
+      else stderr = cap(stderr + text);
+      noteOutputLine(text, stream);
+    };
+
+    let leaderExited = false;
+    let leftoverAtExit = 0;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let spawned: SpawnedCommand | undefined;
+    const runningProc: {
+      cmd?: SpawnedCommand;
+      procStart: string | null;
+    } = { procStart: null };
+    let cleanupPromise: Promise<boolean> | null = null;
+    const beginCleanup = (): Promise<boolean> | null => {
+      const cmd = runningProc.cmd;
+      if (!cmd) return null;
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          // Снимок группы до первого сигнала сохраняет факт оставшихся
+          // потомков даже если они умрут до позднего обхода; обход /proc
+          // занимает миллисекунды и не является окном closeOutputDelayMs.
+          leftoverAtExit = await countGroupMembers(cmd.pgid, cmd.pid);
+          return await confirmGroupStoppedOnce(deps.store, runRow.id, () =>
+            confirmCleanup(cmd, runningProc.procStart),
+          );
+        })().catch((e) => {
+          deps.log?.warn?.(
+            `orchestrator: check cleanup ${runKey}: ${message(e)}`,
+          );
+          return false;
+        });
+      }
+      return cleanupPromise;
+    };
+    try {
+      spawned = spawner({
+        argv,
+        cwd: checkCwd,
+        env: {},
+        resolveOnExit: true,
+        closeOutputDelayMs: 5_000,
+        outputCap,
+        onExit: () => {
+          leaderExited = true;
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+          // Уборка оставшейся группы идёт параллельно с добором вывода:
+          // потомок, удерживающий stdout, не откладывает SIGTERM на срок
+          // closeOutputDelayMs.
+          beginCleanup();
+        },
+        onOutput: (chunk, stream) => {
+          const text = outputDecoders[stream].decode(chunk, { stream: true });
+          handleOutput(text, stream);
+
+          if (lastOutputLine) {
+            const lastLine = cleanOutputLine(lastOutputLine);
+            const nowMs = now();
+            if (nowMs - lastOutputWrite >= 5000) {
+              lastOutputWrite = nowMs;
+              const ok = deps.store.updateReleaseOutputLine(
+                releaseId,
+                lastLine,
+                trans.stageVersion,
+              );
+              if (!ok) spawned?.killGroup("SIGTERM");
+            }
+          }
+        },
+      });
+    } catch (e) {
+      const tail = maskCommandOutput((e as Error).message);
+      deps.store.finishCommandRun(runRow.id, "failed", 127, tail, now());
+      deps.store.failReleaseIfAuditing(releaseId, tail);
+      const cur = deps.store.getRelease(releaseId);
+      throw new OrchestratorError("release-refused", cur?.error ?? tail);
+    }
+
+    const active = spawned;
+    const pStart = active.pid > 0 ? procStartFn(active.pid) : null;
+    runningProc.cmd = active;
+    runningProc.procStart = pStart;
+    deps.commandRunner?.markCheckLaunched?.(runRow.id);
+    if (leaderExited) beginCleanup();
+    const attached = deps.store.attachCheckProcess(
+      releaseId,
+      trans.stageVersion,
+      runRow.id,
+      active.pid,
+      active.pgid,
+      pStart,
+    );
+    if (!attached) {
+      active.killGroup("SIGTERM");
+      const stopped = await (beginCleanup() ?? confirmCleanup(active, pStart));
+      if (stopped) {
+        if (deps.store.interruptCommandRun(runRow.id, now())) {
+          deps.commandRunner?.markCheckFinished?.(runRow.id);
+        }
+        await clearReleaseWorktreeAfterChecks(deps, releaseId);
+      }
+      throw stoppedError();
+    }
+
+    let timedOut = false;
+    const timeoutMs = deps.checkTimeoutMs ?? checksMinutes * 60_000;
+    timeoutTimer = setTimeout(() => {
+      if (leaderExited) return;
+      timedOut = true;
+      // SIGKILL делегирован confirmGroupStopped: он перед сигналом заново
+      // доказывает, что pgid всё ещё принадлежит этой проверке.
+      beginCleanup();
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    let res: {
+      code: number | null;
+      signal: string | null;
+      output: string;
+      stdout?: string;
+      stderr?: string;
+    };
+    try {
+      res = await active.done;
+    } finally {
+      clearTimeout(timeoutTimer);
+    }
+    for (const stream of ["stdout", "stderr"] as const) {
+      handleOutput(outputDecoders[stream].decode(), stream);
+    }
+
+    const finalRaw = collectedOutput || res.output;
+    let finalLastLine = lastOutputLine;
+    if (!finalLastLine) {
+      const finalLines = finalRaw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (finalLines.length > 0) finalLastLine = finalLines[finalLines.length - 1];
+    }
+    if (finalLastLine) {
+      deps.store.updateReleaseOutputLine(
+        releaseId,
+        cleanOutputLine(finalLastLine),
+        trans.stageVersion,
+      );
+    }
+
+    const stopped = await (beginCleanup() ?? confirmCleanup(active, pStart));
+
+    let leftoverCount = leftoverAtExit;
+    if (!stopped && active.pgid > 0 && aliveFn(active.pgid)) {
+      const currentLeftover = await countGroupMembers(active.pgid, active.pid);
+      if (currentLeftover > 0) {
+        leftoverCount = Math.max(leftoverCount, currentLeftover);
+      } else if (leftoverCount === 0) {
+        leftoverCount = 1;
+      }
+    }
+
+    const timeoutError = (): string => {
+      const header = t("rel.checkTimeout", {
+        command: check,
+        min: checksMinutes,
+      });
+      return formatCheckFailure(
+        t,
+        check,
+        {
+          stdout: stdout !== "" ? stdout : (res.stdout ?? stdout),
+          stderr: stderr !== "" ? stderr : (res.stderr ?? stderr),
+          exitCode: res.code,
+        },
+        header,
+      );
+    };
+    const failureError = (): string =>
+      formatCheckFailure(t, check, {
+        stdout: stdout !== "" ? stdout : (res.stdout ?? stdout),
+        stderr: stderr !== "" ? stderr : (res.stderr ?? stderr),
+        exitCode: res.code,
+      });
+
+    if (!stopped) {
+      // Без доказанной остановки группы запись остаётся running, а путь
+      // копии — зарезервированным: повтор и уборка ждут recover/сторож.
+      const errMsg = timedOut
+        ? timeoutError()
+        : res.code !== 0
+          ? failureError()
+          : t("rel.procLeftoverWarn", { command: check, count: leftoverCount });
+      if (timedOut || res.code !== 0) {
+        deps.store.failReleaseIfAuditing(releaseId, errMsg);
+      }
+      throw new OrchestratorError("release-refused", errMsg);
+    }
+
+    if (res.code === 0 && leftoverCount > 0 && !timedOut) {
+      deps.log?.warn?.(
+        t("rel.procLeftoverWarn", { command: check, count: leftoverCount }),
+      );
+    }
+
+    const status: CommandRunStatus = timedOut
+      ? "timeout"
+      : res.code === 0
+        ? "ok"
+        : "failed";
+    const tail = maskCommandOutput(finalRaw);
+    // Выбор between the command's own outcome and interrupted is atomic
+    // with the release state: a watchdog/stop failure that lands in this
+    // window cannot be overwritten by a late exit code.
+    deps.store.finishCheckCommandRun(
+      releaseId,
+      runRow.id,
+      status,
+      res.code,
+      tail,
+      now(),
+    );
+    deps.commandRunner?.markCheckFinished?.(runRow.id);
+
+    const relAfter = deps.store.getRelease(releaseId);
+    if (relAfter?.status !== "auditing") {
+      await clearReleaseWorktreeAfterChecks(deps, releaseId);
       throw new OrchestratorError(
         "release-refused",
-        formatCheckFailure(t, check, res),
+        stoppedBeforeAuditText(t, relAfter),
       );
+    }
+
+    if (timedOut) {
+      const errMsg = timeoutError();
+      deps.store.failReleaseIfAuditing(releaseId, errMsg);
+      throw new OrchestratorError("release-refused", errMsg);
+    }
+
+    if (res.code !== 0) {
+      const errMsg = failureError();
+      deps.store.failReleaseIfAuditing(releaseId, errMsg);
+      throw new OrchestratorError("release-refused", errMsg);
     }
   }
 }
@@ -2318,10 +2829,30 @@ export async function runRelease(
     });
   const gitDir = await git(deps, repo, ["rev-parse", "--absolute-git-dir"]);
   const lockPath = join(gitDir, MERGE_LOCK_NAME);
-  const releaseLock = await acquireCopyLock(mgit, repo, lockPath, { t });
-  let copyToRestore: { branch: string; head: string | null } | null = null;
+  const canonicalWorktreePath = await canonicalizeFuturePath(repo);
+  await assertReleaseStartClear(
+    deps,
+    repo,
+    project.target.branch,
+    canonicalWorktreePath,
+    t,
+  );
+  const owner = coordinatorCopy
+    ? `${RELEASE_COPY_LOCK_PREFIX}${deps.instanceId ?? `postPublish:${process.pid}`}:${randomBytes(12).toString("hex")}`
+    : undefined;
+  const releaseLock = await acquireCopyLock(mgit, repo, lockPath, { owner, t });
+  if (owner) activeReleaseCopies.add(owner);
+  const releaseRef: { id?: number } = {};
+  let copyRestore: ReleaseCopyRestore | undefined;
   try {
-    if (coordinatorCopy) {
+    await assertReleaseStartClear(
+      deps,
+      repo,
+      project.target.branch,
+      canonicalWorktreePath,
+      t,
+    );
+    if (owner) {
       const busy = COPY_BUSY_MARKERS.filter((n) =>
         existsSync(join(gitDir, n)),
       );
@@ -2362,22 +2893,12 @@ export async function runRelease(
       // stale-lock breaker check branch+clean only. A recorded HEAD the
       // copy can never return to would wedge the lock forever.
       const restoreHead = currentBranch === branch ? null : originalHead;
-      recordLockState(lockPath, currentBranch, restoreHead);
-      copyToRestore = { branch: currentBranch, head: restoreHead };
-      if (currentBranch !== branch) {
-        await git(deps, repo, ["switch", branch]);
-      }
-    } else {
-      const onBranch = await git(
-        deps,
-        repo,
-        ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        { allowFail: true },
-      );
-      if (onBranch !== branch) {
-        await git(deps, repo, ["switch", branch]);
-      }
+      recordLockState(lockPath, currentBranch, restoreHead, { owner });
+      copyRestore = { branch: currentBranch, head: restoreHead, lockPath, owner };
     }
+    // Переключение ветки выполняет runReleaseSteps только после
+    // атомарной вставки резерва releases: отклонённая гонка не имеет
+    // права менять HEAD или файлы своей копии.
     return await runReleaseSteps(
       {
         taskKey,
@@ -2389,23 +2910,37 @@ export async function runRelease(
         policyLoad: policyLoad as PolicyLoad & { policy: Policy },
         settingsProjectId: settingsProject,
         delegationProjectId,
+        copyRestore,
       },
       input,
       deps,
+      releaseRef,
     );
   } finally {
-    // §16.6: after the run (success or refusal) the coordinator copy
-    // returns to its original branch with a clean status.
-    const restoreError = copyToRestore
-      ? await restoreCopy(mgit, copyToRestore.branch, copyToRestore.head, t)
-      : null;
-    releaseLock();
-    if (restoreError) {
-      throw new OrchestratorError(
-        "copy-not-restored",
-        t("rel.copyNotRestored", { error: restoreError }),
-        t("rel.copyNotRestoredHint", { repo }),
-      );
+    try {
+      const row = releaseRef.id === undefined
+        ? undefined
+        : deps.store.getRelease(releaseRef.id);
+      if (!row?.restore_owner) {
+        releaseLock();
+      } else if (deps.store.releaseHasRunningChecks(row.id)) {
+        deps.log?.warn?.(
+          `orchestrator release: copy restore deferred while checks finish in ${repo}`,
+        );
+      } else {
+        const error = await restorePendingReleaseCopy(deps, row);
+        if (error && row.status === "failed") {
+          deps.log?.warn?.(`orchestrator release: restore copy ${repo}: ${error}`);
+        } else if (error) {
+          throw new OrchestratorError(
+            "copy-not-restored",
+            t("rel.copyNotRestored", { error }),
+            t("rel.copyNotRestoredHint", { repo }),
+          );
+        }
+      }
+    } finally {
+      if (owner) activeReleaseCopies.delete(owner);
     }
   }
 }
@@ -3231,11 +3766,14 @@ async function runReleaseSteps(
     /** §6 (r7): the resolved settings project — reported in the result. */
     settingsProjectId: string;
     delegationProjectId: string;
+    copyRestore?: ReleaseCopyRestore;
   },
   input: ReleaseInput,
   deps: ReleaseDeps,
+  releaseRef: { id?: number },
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
+  const now = deps.now ?? (() => Date.now());
   const { taskKey, title, executor, project, repo, branch, policyLoad } = ctx;
 
   // Step 1 (продолжение приёмки) — гейт ревью по публикуемым SHA до
@@ -3243,7 +3781,7 @@ async function runReleaseSteps(
   // нужны для сверки «опубликовано», а отказ обходится секундами, а не
   // полным прогоном sync + проверок.
   await git(deps, repo, ["fetch", "origin"], { timeoutMs: 180_000 });
-  const preSyncSha = await git(deps, repo, ["rev-parse", "HEAD"]);
+  const preSyncSha = await git(deps, repo, ["rev-parse", branch]);
 
   // §17.3 (ревью PLUG-214): the fast-forward gate against the task's
   // previous published tip belongs to step 1 — refusing here costs
@@ -3333,7 +3871,11 @@ async function runReleaseSteps(
       noKbReason: input.noKb ?? null,
       settingsProjectId: ctx.settingsProjectId,
       repoRoot,
+      worktreePath: await canonicalizeFuturePath(repo),
+      copyRestore: ctx.copyRestore,
+      now: now(),
     }, t);
+    releaseRef.id = release.id;
   } catch (e) {
     if (e instanceof OrchestratorError) throw e;
     if (/UNIQUE constraint/.test(message(e))) {
@@ -3346,6 +3888,25 @@ async function runReleaseSteps(
   }
 
   try {
+    // Резерв цели и копии уже записан атомарно. Только теперь конвейеру
+    // разрешено менять HEAD/файлы рабочей копии.
+    const restore = ctx.copyRestore;
+    if (restore) {
+      recordLockState(restore.lockPath, restore.branch, restore.head, {
+        owner: restore.owner,
+        restoreReserved: true,
+      });
+    }
+    const onBranch = await git(
+      deps,
+      repo,
+      ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      { allowFail: true },
+    );
+    if (onBranch !== branch) {
+      await git(deps, repo, ["switch", branch]);
+    }
+
     // §2 шаг 0.1 (r11.4) / orchestrator §24.2 (r33.5): в том же плагине
     // нет незамерженных задач `in_review` с `ui_touched = 1`, чьи
     // коммиты отсутствуют в выкладываемой ветке — иначе публикация
@@ -3384,6 +3945,19 @@ async function runReleaseSteps(
     // §16.6 (PLUG-194): a §14-merged result is synced by MERGE only —
     // `git rebase` flattens merge commits, silently dropping the
     // conflict-resolution edits that exist only in them.
+    const syncTrans = deps.store.transitionReleaseStage(
+      release.id,
+      "sync",
+      project.target.branch,
+      now(),
+    );
+    if (!syncTrans.ok) {
+      const cur = deps.store.getRelease(release.id);
+      throw new OrchestratorError(
+        "release-refused",
+        stoppedBeforeAuditText(t, cur),
+      );
+    }
     const { baseSha, remoteBaseSha, postSyncSha, pipelineShas } =
       await syncBranch(
         deps,
@@ -3407,6 +3981,20 @@ async function runReleaseSteps(
               : deps.stepsDeps.workGraphMode
             : undefined);
 
+    const gateTrans = deps.store.transitionReleaseStage(
+      release.id,
+      "docs-gate",
+      null,
+      now(),
+    );
+    if (!gateTrans.ok) {
+      const cur = deps.store.getRelease(release.id);
+      throw new OrchestratorError(
+        "release-refused",
+        stoppedBeforeAuditText(t, cur),
+      );
+    }
+
     await verifyReleaseDocumentsGate({
       taskKey,
       store: deps.store,
@@ -3423,7 +4011,27 @@ async function runReleaseSteps(
     // when the checks finish.
 
     // Step 3 — проверки проекта.
-    await runProjectChecks(deps, repo, project.checks, project.timing.checksMinutes);
+    await runProjectChecks(
+      deps,
+      repo,
+      project.checks,
+      project.timing.checksMinutes,
+      release.id,
+    );
+
+    const trailerTrans = deps.store.transitionReleaseStage(
+      release.id,
+      "docs-trailer",
+      null,
+      now(),
+    );
+    if (!trailerTrans.ok) {
+      const cur = deps.store.getRelease(release.id);
+      throw new OrchestratorError(
+        "release-refused",
+        stoppedBeforeAuditText(t, cur),
+      );
+    }
 
     const afterChecksSha = await git(deps, repo, ["rev-parse", "HEAD"]);
     if (afterChecksSha !== postSyncSha) {
@@ -3536,6 +4144,19 @@ async function runReleaseSteps(
     deps.store.updateRelease(release.id, { headSha, remoteBaseSha });
 
     // Step 4 — машинный скан категорий 1–4.
+    const scanTrans = deps.store.transitionReleaseStage(
+      release.id,
+      "scan",
+      null,
+      now(),
+    );
+    if (!scanTrans.ok) {
+      const cur = deps.store.getRelease(release.id);
+      throw new OrchestratorError(
+        "release-refused",
+        stoppedBeforeAuditText(t, cur),
+      );
+    }
     // §16.6 (PLUG-189): --no-color/--no-ext-diff — a `color.ui=always`
     // config or an external diff driver would silently break the parser.
     const commits = await commitRange(deps, repo, baseSha, headSha);
@@ -3640,6 +4261,20 @@ async function runReleaseSteps(
       headSha,
     });
 
+    const dispatchTrans = deps.store.transitionReleaseStage(
+      release.id,
+      "audit-dispatch",
+      null,
+      now(),
+    );
+    if (!dispatchTrans.ok) {
+      const cur = deps.store.getRelease(release.id);
+      throw new OrchestratorError(
+        "release-refused",
+        stoppedBeforeAuditText(t, cur),
+      );
+    }
+
     const route = pickRoute(policyLoad.policy, AUDIT_LEVEL, {
       unavailableRoutes: new Set(policyLoad.unavailableRoutes),
       heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
@@ -3708,10 +4343,7 @@ async function runReleaseSteps(
     // sqlite error to the step-1 refusal instead of leaking it.
     if (/UNIQUE constraint/.test(message(e))) {
       const winner = deps.store.activeByTaskKey(taskKey);
-      deps.store.updateRelease(release.id, {
-        status: "failed",
-        error: "task-already-delegated",
-      });
+      deps.store.failReleaseIfAuditing(release.id, "task-already-delegated");
       throw new OrchestratorError(
         "task-already-delegated",
         winner
@@ -3730,21 +4362,39 @@ async function runReleaseSteps(
     // `dispatch-unknown` is the exception: the audit thread may exist on
     // the server, so the release stays `auditing` and the §7 exact
     // metadata reconcile owns the terminal decision.
-    if ((e as { code?: string }).code !== "dispatch-unknown") {
-      const curRel = deps.store.getRelease(release.id) ?? release;
-      const auditDelId = curRel.audit_delegation_id ?? release.audit_delegation_id;
-      const isAuditDispatchFail =
-        auditDelId != null &&
-        (deps.store.get(auditDelId)?.status === "failed" ||
-          (e as { code?: string }).code === "spawn_target_invalid" ||
-          (e as { code?: string }).code === "spawn-schema-rejected" ||
-          (e as { code?: string }).code === "dispatch-failed");
-      deps.store.updateRelease(release.id, {
-        status: "failed",
-        error: isAuditDispatchFail
-          ? t("rel.auditDispatchFailed")
-          : message(e).slice(0, 400),
-      });
+    if ((e as { code?: string }).code === "dispatch-unknown") {
+      throw e;
+    }
+    const curRel = deps.store.getRelease(release.id) ?? release;
+    const auditDelId = curRel.audit_delegation_id ?? release.audit_delegation_id;
+    const isAuditDispatchFail =
+      auditDelId != null &&
+      (deps.store.get(auditDelId)?.status === "failed" ||
+        (e as { code?: string }).code === "spawn_target_invalid" ||
+        (e as { code?: string }).code === "spawn-schema-rejected" ||
+        (e as { code?: string }).code === "dispatch-failed");
+    const failure = isAuditDispatchFail
+      ? t("rel.auditDispatchFailed")
+      : message(e).slice(0, 400);
+    const transitioned = deps.store.failReleaseIfAuditing(release.id, failure);
+    if (
+      executor.merge_status !== "merged" &&
+      !deps.store.releaseHasRunningChecks(release.id)
+    ) {
+      deps.store.clearReleaseWorktreePath(release.id);
+    }
+    // Если отказ уже записан (сторож/рестарт либо условный отказ самого
+    // шага проверки), вызывающий получает именно сохранённую причину.
+    // Если же этот catch только что записал первичный сбой, сохраняем
+    // прежний контракт ошибки запуска/конвейера — в частности код и
+    // машинную причину pre-spawn отказа раздачи аудита (PLUG-448).
+    if (!transitioned) {
+      const cur = deps.store.getRelease(release.id);
+      const finalErr = cur?.error ?? failure;
+      if (e instanceof OrchestratorError) {
+        throw new OrchestratorError(e.code, finalErr, e.hint);
+      }
+      throw new OrchestratorError("release-refused", finalErr);
     }
     throw e;
   }
@@ -4167,6 +4817,64 @@ export async function cancelOrphanAuditChain(
 
 export { cancelOrphanAuditChain as cleanupOrphanAuditChain };
 
+const checkCleanupInFlight = new WeakMap<object, Map<number, Promise<void>>>();
+
+/** r11.18: завершение группы проверки после зафиксированного отказа —
+ * вне такта сторожа. interrupted и освобождение копии возможны только
+ * после подтверждения остановки. */
+async function terminateCheckRunAfterReleaseFailure(
+  deps: ReleaseDeps,
+  releaseId: number,
+  cr: CommandRunRow,
+): Promise<void> {
+  const killGrace = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const stopped = await confirmGroupStoppedOnce(deps.store, cr.id, () =>
+    confirmGroupStopped(
+      cr.pgid ?? -1,
+      cr.pid,
+      cr.proc_start,
+      cr.cwd ?? "/",
+      {
+        alive: deps.alive,
+        killGroup: deps.killGroup ?? killGroupOf,
+        procStart: deps.procStart ?? procStartTime,
+        groupBelongsToCwd: deps.groupBelongsToCwd ?? groupBelongsToCwd,
+        sleep:
+          deps.sleep ??
+          ((ms: number) => new Promise((r) => setTimeout(r, ms))),
+        killGraceMs: killGrace,
+        sameProcess: false,
+      },
+    ),
+  );
+  if (!stopped) return;
+  deps.store.interruptCommandRun(cr.id, deps.now?.() ?? Date.now());
+  await clearReleaseWorktreeAfterChecks(deps, releaseId);
+}
+
+function scheduleCheckRunCleanup(
+  deps: ReleaseDeps,
+  releaseId: number,
+  cr: CommandRunRow,
+): void {
+  let byStore = checkCleanupInFlight.get(deps.store);
+  if (!byStore) {
+    byStore = new Map();
+    checkCleanupInFlight.set(deps.store, byStore);
+  }
+  if (byStore.has(cr.id)) return;
+  const run = terminateCheckRunAfterReleaseFailure(deps, releaseId, cr).catch(
+    (err) =>
+      deps.log?.warn?.(
+        `orchestrator: check cleanup ${cr.run_key}: ${message(err)}`,
+      ),
+  );
+  byStore.set(cr.id, run);
+  void run.finally(() => {
+    if (byStore.get(cr.id) === run) byStore.delete(cr.id);
+  });
+}
+
 /**
  * Driven from the watchdog beats: for every `auditing` release, look at
  * the latest `release-audit` delegation — `done` means the verdict is in
@@ -4176,6 +4884,12 @@ export { cancelOrphanAuditChain as cleanupOrphanAuditChain };
 export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   const t = deps.t ?? T_RU;
   const s: PumpSummary = { scanning: 0, published: 0, rejected: 0, failed: 0 };
+  for (const row of deps.store.pendingReleaseCopyRestores()) {
+    // Checks recovered at startup first record the refusal. Before then,
+    // the previous pipeline can still be between commands in this copy.
+    if (row.status === "auditing" && row.audit_delegation_id === null) continue;
+    await clearReleaseWorktreeAfterChecks(deps, row.id);
+  }
   // ADR-0049 recovery sweep: every terminal release re-proves that no
   // member of its audit chain survived as an active orphan. The cleanup
   // is idempotent and bounded to rows still active.
@@ -4189,6 +4903,9 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         `orchestrator release: orphan audit sweep ${terminal.task_key}: ${message(e)}`,
       ),
     );
+    for (const cr of deps.store.runningChecksForRelease(terminal.id)) {
+      scheduleCheckRunCleanup(deps, terminal.id, cr);
+    }
   }
   // §2 r10 п.5: rows with a saved but undelivered outcome line — the
   // досмотр resends ONLY the stored text (no post-check, no postPublish,
@@ -4229,6 +4946,8 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
     }
   }
   for (const row of deps.store.releasesByStatuses(["auditing", "publishing"])) {
+    if (row.restore_owner !== null &&
+        (row.status === "publishing" || row.audit_delegation_id !== null)) continue;
     s.scanning++;
     try {
       if (row.status === "auditing") {
@@ -4239,24 +4958,63 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         // audit after the pipeline's own timeout means the run died —
         // mark it failed so a retry is not blocked forever.
         if (!row.audit_delegation_id) {
-          const age = (deps.now?.() ?? Date.now()) - row.created_at;
-          if (age > (await releaseTiming(deps, row)).prepareMinutes * 60_000) {
-            if (
-              deps.store.transitionReleaseStatus(
-                row.id,
-                ["auditing"],
-                "failed",
-                t("rel.stoppedBeforeAudit"),
-                {
-                  kind: "failed",
-                  text: t("rel.stoppedBeforeAuditNotice", {
-                    taskKey: row.task_key,
-                  }),
-                },
-              )
-            ) {
+          const timing = await releaseTiming(deps, row);
+          const nowMs = deps.now?.() ?? Date.now();
+          let timeoutMs: number;
+          let stageStartTime: number;
+
+          if (row.stage === "checks") {
+            timeoutMs = (timing.checksMinutes + 5) * 60_000;
+            stageStartTime = row.stage_at ?? row.created_at;
+          } else if (row.stage !== null && row.stage !== undefined) {
+            timeoutMs = timing.prepareMinutes * 60_000;
+            stageStartTime = row.stage_at ?? row.created_at;
+          } else {
+            timeoutMs =
+              Math.max(timing.prepareMinutes, timing.checksMinutes + 5) *
+              60_000;
+            stageStartTime = row.created_at;
+          }
+
+          const age = nowMs - stageStartTime;
+          if (age > timeoutMs) {
+            const idleMin = Math.max(1, Math.round(age / 60_000));
+            const watchdogRes = deps.store.transitionReleaseWatchdog(
+              row.id,
+              row.stage_version ?? null,
+              (r) => {
+                const stageName = formatStageName(t, r);
+                const outPart = formatOutputPart(t, r);
+                const durationErr = t("rel.idleMin", { min: idleMin });
+                const durationNotice = t("rel.idleMinNotice", { min: idleMin });
+                const error = t("rel.stoppedBeforeAudit", {
+                  stage: stageName,
+                  duration: durationErr,
+                  output: outPart,
+                });
+                const noticeText = t("rel.stoppedBeforeAuditNotice", {
+                  taskKey: r.task_key,
+                  stage: stageName,
+                  duration: durationNotice,
+                  output: outPart,
+                });
+                return {
+                  error,
+                  notice: { kind: "failed", text: noticeText },
+                };
+              },
+            );
+
+            if (watchdogRes.ok) {
               s.failed++;
-              await deliverReleaseNotice(deps, row);
+              const runningChecks = deps.store.runningChecksForRelease(row.id);
+              for (const cr of runningChecks) {
+                scheduleCheckRunCleanup(deps, row.id, cr);
+              }
+              if (runningChecks.length === 0) {
+                await clearReleaseWorktreeAfterChecks(deps, row.id);
+              }
+              await deliverReleaseNotice(deps, watchdogRes.row ?? row);
             }
           }
           continue;
@@ -6823,7 +7581,11 @@ export async function runPostPublish(
         }
         if (id === "orchestrator") {
           // §6 r11: самоперезагрузка — когда в журнале нет running.
-          if (deps.store.runningCommandRuns().length > 0) {
+          if (
+            deps.store
+              .runningCommandRuns()
+              .some((r) => r.source === "postPublish" || r.source === "hook")
+          ) {
             skipped.push(
               t("pp.cmdsRunning"),
             );

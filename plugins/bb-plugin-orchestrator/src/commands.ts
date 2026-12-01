@@ -12,6 +12,7 @@
  */
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { maskSecrets } from "./scan.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type {
@@ -19,6 +20,7 @@ import type {
   CommandRunSpec,
   CommandRunStatus,
   DelegationStore,
+  ReleaseRow,
 } from "./store.js";
 
 /** §18.2: вывод в журнале — хвост до 300 символов в одну строку. */
@@ -54,6 +56,47 @@ export function maskCommandOutput(text: string): string {
   return out;
 }
 
+/** §2 r11.18 (PLUG-443): очистка команды проверки для stage_detail (до 120 символов). */
+export function cleanCommandDetail(cmd: string): string {
+  let out = maskCommandOutput(cmd);
+  if (out.length > 120) out = out.slice(0, 120);
+  return out;
+}
+
+export function formatStageName(t: T, row: ReleaseRow): string {
+  const stage = row.stage;
+  if (!stage) return t("rel.stage.unknown");
+  if (stage === "precheck") return t("rel.stage.precheck");
+  if (stage === "sync")
+    return t("rel.stage.sync", { target: row.target_branch ?? "target" });
+  if (stage === "docs-gate") return t("rel.stage.docsGate");
+  if (stage === "checks") {
+    const detail = row.stage_detail
+      ? row.stage_detail.replace(/^(\d+\/\d+)\s+/, "$1: ")
+      : "";
+    return t("rel.stage.checks", { detail });
+  }
+  if (stage === "docs-trailer") return t("rel.stage.docsTrailer");
+  if (stage === "scan") return t("rel.stage.scan");
+  if (stage === "audit-dispatch") return t("rel.stage.auditDispatch");
+  return t("rel.stage.unknown");
+}
+
+export function cleanOutputLine(line: string): string {
+  let out = maskCommandOutput(line);
+  if (out.length > 200) out = out.slice(0, 200);
+  return out;
+}
+
+export function formatOutputPart(t: T, row: ReleaseRow): string {
+  if (row.last_output_line && row.last_output_line.trim()) {
+    return t("rel.outputLinePart", {
+      line: cleanOutputLine(row.last_output_line),
+    });
+  }
+  return t("rel.noOutput");
+}
+
 export interface SpawnResult {
   code: number | null;
   signal: string | null;
@@ -77,6 +120,13 @@ export type CommandSpawner = (spec: {
   cwd: string;
   env: Record<string, string>;
   stdin?: string;
+  onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void;
+  onExit?: () => void;
+  /** Проверки выкладки завершаются по выходу лидера, не по закрытию
+   * каналов, которые могут держать потомки. */
+  resolveOnExit?: boolean;
+  closeOutputDelayMs?: number;
+  outputCap?: number;
 }) => SpawnedCommand;
 
 /**
@@ -85,7 +135,8 @@ export type CommandSpawner = (spec: {
  * не остались сиротами.
  */
 export const defaultSpawner: CommandSpawner = (spec) => {
-  const child = spawn(spec.argv[0], spec.argv.slice(1), {
+  const argv = spec.argv;
+  const child = spawn(argv[0], argv.slice(1), {
     cwd: spec.cwd,
     env: { ...process.env, ...spec.env },
     detached: true,
@@ -94,31 +145,67 @@ export const defaultSpawner: CommandSpawner = (spec) => {
   let output = "";
   let stdout = "";
   let stderr = "";
+  const capLimit = spec.outputCap ?? RAW_OUTPUT_CAP;
   const cap = (s: string) =>
-    s.length > RAW_OUTPUT_CAP ? s.slice(-RAW_OUTPUT_CAP) : s;
+    s.length > capLimit ? s.slice(-capLimit) : s;
   child.stdout?.on("data", (chunk: Buffer) => {
+    spec.onOutput?.(chunk, "stdout");
     const t = chunk.toString("utf8");
     output = cap(output + t);
     stdout = cap(stdout + t);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
+    spec.onOutput?.(chunk, "stderr");
     const t = chunk.toString("utf8");
     output = cap(output + t);
     stderr = cap(stderr + t);
   });
   const done = new Promise<SpawnResult>((resolve) => {
-    child.once("error", (e) => {
+    let settled = false;
+    const finish = (
+      code: number | null,
+      signal: string | null,
+      error?: Error,
+    ) => {
+      if (settled) return;
+      settled = true;
+      const err = error ? `\n${error.message}` : "";
       resolve({
-        code: null,
-        signal: null,
-        output: output + "\n" + e.message,
+        code,
+        signal,
+        output: output + err,
         stdout,
-        stderr: stderr + "\n" + e.message,
+        stderr: stderr + err,
       });
-    });
-    child.once("close", (code, signal) =>
-      resolve({ code, signal, output, stdout, stderr }),
-    );
+    };
+    child.once("error", (e) => finish(null, null, e));
+    if (spec.resolveOnExit) {
+      let closeTimer: NodeJS.Timeout | undefined;
+      child.once("exit", (code, signal) => {
+        try {
+          spec.onExit?.();
+        } catch {}
+        // Потомок может держать унаследованные stdout/stderr после выхода
+        // лидера. Результат ждёт close с верхней границей: финальные чанки
+        // не теряются, а ушедший из группы держатель каналов не вешает шаг.
+        closeTimer = setTimeout(() => {
+          try {
+            child.stdout?.destroy();
+          } catch {}
+          try {
+            child.stderr?.destroy();
+          } catch {}
+          finish(code, signal);
+        }, spec.closeOutputDelayMs ?? 5_000);
+        closeTimer.unref?.();
+      });
+      child.once("close", (code, signal) => {
+        if (closeTimer) clearTimeout(closeTimer);
+        finish(code, signal);
+      });
+    } else {
+      child.once("close", (code, signal) => finish(code, signal));
+    }
   });
   if (spec.stdin !== undefined) {
     // §18.5 (ревью Б3): хук, не читающий stdin, завершается раньше
@@ -145,10 +232,11 @@ export const defaultSpawner: CommandSpawner = (spec) => {
 };
 
 /** starttime (поле 22) из /proc/<pid>/stat — идентификатор воплощения pid. */
-export function procStartTime(pid: number): string | null {
+export function procStartTime(pid: number, pgid?: number): string | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const after = stat.slice(stat.lastIndexOf(")") + 1).trim().split(" ");
+    if (pgid !== undefined && Number(after[2]) !== pgid) return null;
     return after[19] ?? null;
   } catch {
     return null;
@@ -174,14 +262,194 @@ export function killGroupOf(pgid: number, signal: "SIGTERM" | "SIGKILL") {
   }
 }
 
+function procEntryGone(error: unknown): boolean {
+  const { code } = error as NodeJS.ErrnoException;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
+export async function liveGroupMembers(pgid: number): Promise<{
+  pids: string[];
+  complete: boolean;
+}> {
+  const pids: string[] = [];
+  if (pgid <= 0) return { pids, complete: true };
+  let complete = true;
+  try {
+    const entries = (await readdir("/proc")).filter((entry) =>
+      /^\d+$/.test(entry),
+    );
+    // Bound file reads on hosts with thousands of processes.
+    for (let offset = 0; offset < entries.length; offset += 64) {
+      await Promise.all(entries.slice(offset, offset + 64).map(async (pid) => {
+        try {
+          const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+          const [state, , pgrp] = stat
+            .slice(stat.lastIndexOf(")") + 1)
+            .trim()
+            .split(" ");
+          if (Number(pgrp) === pgid && state !== "Z" && state !== "X") {
+            pids.push(pid);
+          }
+        } catch (error) {
+          if (!procEntryGone(error)) complete = false;
+        }
+      }));
+    }
+  } catch {
+    complete = false;
+  }
+  return { pids, complete };
+}
+
+async function groupHasLiveMembers(pgid: number): Promise<boolean> {
+  if (!groupAlive(pgid)) return false;
+  if (process.platform !== "linux") return true;
+  // kill(-pgid, 0) also succeeds for a group of unreaped zombies.
+  const { pids, complete } = await liveGroupMembers(pgid);
+  return pids.length > 0 || !complete;
+}
+
+/**
+ * §2 r11.18 (PLUG-443): принадлежность группы процессов рабочему каталогу выкладки.
+ * Если лидер вышел (pid мёртв), но процессы с pgid живы, проверяем /proc/<p>/cwd
+ * и /proc/<p>/fd/* на совпадение с targetCwd.
+ */
+export async function groupBelongsToCwd(
+  pgid: number,
+  targetCwd: string,
+): Promise<boolean | null> {
+  if (pgid <= 0 || !targetCwd || process.platform !== "linux") return null;
+  let normTarget = targetCwd;
+  try {
+    normTarget = await realpath(targetCwd);
+  } catch {}
+  const targetPrefix = normTarget.endsWith("/") ? normTarget : normTarget + "/";
+
+  const members = await liveGroupMembers(pgid);
+  let complete = members.complete;
+  const matches = async (path: string): Promise<boolean> => {
+    try {
+      const target = await readlink(path);
+      const normalized = await realpath(target).catch(() => target);
+      return normalized === normTarget || normalized.startsWith(targetPrefix);
+    } catch (error) {
+      if (!procEntryGone(error)) complete = false;
+      return false;
+    }
+  };
+  for (const pid of members.pids) {
+    if (await matches(`/proc/${pid}/cwd`)) return true;
+    try {
+      for (const fd of await readdir(`/proc/${pid}/fd`)) {
+        if (await matches(`/proc/${pid}/fd/${fd}`)) return true;
+      }
+    } catch (error) {
+      if (!procEntryGone(error)) complete = false;
+    }
+  }
+  // An unreadable member cannot establish that the group is unrelated.
+  return complete ? false : null;
+}
+
+/** Одна check-группа завершается одним общим подтверждением независимо
+ * от того, кто пришёл первым — конвейер выкладки, сторож или stopAll.
+ * Ключом служит запись command_runs в конкретном store: повторный вызов
+ * получает тот же promise и не шлёт вторую серию сигналов. */
+const groupCleanupInFlight = new WeakMap<object, Map<number, Promise<boolean>>>();
+
+export function confirmGroupStoppedOnce(
+  store: object,
+  runId: number,
+  start: () => Promise<boolean>,
+): Promise<boolean> {
+  let byStore = groupCleanupInFlight.get(store);
+  if (!byStore) {
+    byStore = new Map();
+    groupCleanupInFlight.set(store, byStore);
+  }
+  const existing = byStore.get(runId);
+  if (existing) return existing;
+  let promise: Promise<boolean>;
+  try {
+    promise = start();
+  } catch (e) {
+    promise = Promise.reject(e);
+  }
+  byStore.set(runId, promise);
+  void promise
+    .finally(() => {
+      if (byStore.get(runId) === promise) byStore.delete(runId);
+    })
+    .catch(() => {});
+  return promise;
+}
+
+/** §2 r11.18: повторное доказательство принадлежности перед SIGKILL. */
+export async function confirmGroupStopped(
+  pgid: number,
+  pid: number | null,
+  procStartVal: string | null,
+  targetCwd: string,
+  deps: {
+    alive?: (pgid: number) => boolean;
+    killGroup: (pgid: number, signal: "SIGTERM" | "SIGKILL") => void;
+    procStart: (pid: number, pgid?: number) => string | null;
+    groupBelongsToCwd: (
+      pgid: number,
+      targetCwd: string,
+    ) => boolean | null | Promise<boolean | null>;
+    sleep: (ms: number) => Promise<void>;
+    killGraceMs: number;
+    sameProcess?: boolean;
+    source?: CommandRunRow["source"];
+  },
+): Promise<boolean> {
+  const alive = deps.alive ?? groupHasLiveMembers;
+  const source = deps.source ?? "check";
+  const groupState = async (): Promise<"stopped" | "ours" | "unknown"> => {
+    if (pgid <= 0 || !(await alive(pgid))) return "stopped";
+    if (pid !== null && pid > 0) {
+      const currentStart = deps.procStart(pid, pgid);
+      if (currentStart !== null && procStartVal !== null) {
+        if (currentStart === procStartVal) return "ours";
+        // A new leader already in its own group proves PGID reuse.
+        return pid === pgid ? "stopped" : "unknown";
+      }
+      if (currentStart !== null && !deps.sameProcess) return "unknown";
+    }
+    if (deps.sameProcess) return "ours";
+    if (!targetCwd) return "unknown";
+    const matchesCwd = await deps.groupBelongsToCwd(pgid, targetCwd);
+    if (matchesCwd === true) return "ours";
+    // Checks must stay tied to the reserved copy. Hooks and postPublish
+    // can change directories, so a mismatch leaves those rows pending.
+    if (matchesCwd === false && source === "check") return "stopped";
+    return "unknown";
+  };
+
+  const beforeTerm = await groupState();
+  if (beforeTerm !== "ours") return beforeTerm === "stopped";
+  deps.killGroup(pgid, "SIGTERM");
+  await deps.sleep(deps.killGraceMs);
+  const beforeKill = await groupState();
+  if (beforeKill !== "ours") return beforeKill === "stopped";
+  deps.killGroup(pgid, "SIGKILL");
+  await deps.sleep(50);
+  return (await groupState()) === "stopped";
+}
+
 export interface CommandRunnerDeps {
   store: DelegationStore;
   /** §18.1: итоги записей журнала — из каталога строк. */
   t?: T;
   spawn?: CommandSpawner;
-  procStart?: (pid: number) => string | null;
+  procStart?: (pid: number, pgid?: number) => string | null;
   alive?: (pgid: number) => boolean;
   killGroup?: (pgid: number, signal: "SIGTERM" | "SIGKILL") => void;
+  groupBelongsToCwd?: (
+    pgid: number,
+    targetCwd: string,
+  ) => boolean | null | Promise<boolean | null>;
   /** Лимит одновременно running (настройка maxConcurrentCommands). */
   maxConcurrent: () => number;
   /** §18.5: итог терминального статуса записи — для notifyOnFail
@@ -209,6 +477,10 @@ export interface CommandRunner {
   recover(): Promise<void>;
   /** Остановка плагина: живым группам SIGTERM, записи → interrupted. */
   stopAll(): Promise<void>;
+  /** Проверки выкладки запускает конвейер вне очереди команд: раннер
+   * запоминает только те группы, которые появились в этом экземпляре. */
+  markCheckLaunched?(id: number): void;
+  markCheckFinished?(id: number): void;
   /** Самоперезагрузка поставлена — новые queued не стартуют в этом
    * процессе, пока не истечёт ttlMs (умолчание 5 мин — PLUG-245 Б3:
    * не сработавшая перезагрузка не держит очередь вечно). */
@@ -233,12 +505,14 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
   const procStart = deps.procStart ?? procStartTime;
   const alive = deps.alive ?? groupAlive;
   const killGroup = deps.killGroup ?? killGroupOf;
+  const belongsToCwd = deps.groupBelongsToCwd ?? groupBelongsToCwd;
   const killGrace = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const warn = deps.warn ?? (() => {});
   const live = new Map<
     number,
     { cmd: SpawnedCommand; row: CommandRunRow }
   >();
+  const launchedCheckIds = new Set<number>();
   /** §18.5: уведомление об итоге записи — ошибки колбэка не роняют
    * запускатель (ревью Б4/Н6). */
   const finished = (
@@ -305,6 +579,7 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
       spawned.pid > 0 ? procStart(spawned.pid) : null,
     );
     live.set(row.id, { cmd: spawned, row });
+    if (row.source === "check") launchedCheckIds.add(row.id);
     let timedOut = false;
     let termTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
@@ -324,6 +599,7 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
       clearTimeout(timeoutTimer);
       clearTimeout(termTimer);
       live.delete(row.id);
+      launchedCheckIds.delete(row.id);
       const status = timedOut
         ? "timeout"
         : res.code === 0
@@ -340,12 +616,88 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
     return true;
   };
 
+  const checkReleaseId = (row: CommandRunRow): number | null => {
+    if (row.source !== "check") return null;
+    const match = row.run_key.match(/^(\d+):check:/);
+    return match ? Number(match[1]) : null;
+  };
+
+  const failCheckReleaseOnRestart = (id: number) => {
+    const rel = deps.store.getRelease(id);
+    if (!rel || rel.status !== "auditing" || rel.audit_delegation_id !== null) {
+      return;
+    }
+    deps.store.transitionReleaseWatchdog(id, rel.stage_version ?? null, (r) => {
+      const details = {
+        stage: formatStageName(t, r),
+        duration: t("rel.restartInterrupted"),
+        output: formatOutputPart(t, r),
+      };
+      return {
+        error: t("rel.stoppedBeforeAudit", details),
+        notice: {
+          kind: "failed",
+          text: t("rel.stoppedBeforeAuditNotice", {
+            taskKey: r.task_key,
+            ...details,
+          }),
+        },
+      };
+    });
+  };
+
+  const stopStoredRun = async (
+    row: CommandRunRow,
+    releaseId: number | null,
+    reason: string,
+    sameProcess: boolean,
+  ): Promise<void> => {
+    const pgid = row.pgid ?? -1;
+    const groupStopped = await confirmGroupStoppedOnce(deps.store, row.id, () =>
+      confirmGroupStopped(pgid, row.pid, row.proc_start, row.cwd ?? "", {
+        alive: deps.alive,
+        killGroup,
+        procStart,
+        groupBelongsToCwd: belongsToCwd,
+        sleep,
+        killGraceMs: killGrace,
+        sameProcess,
+        source: row.source,
+      }),
+    );
+    if (!groupStopped) return;
+    if (deps.store.interruptCommandRun(row.id, now())) {
+      launchedCheckIds.delete(row.id);
+      finished(row, "interrupted", null, reason);
+    }
+    if (releaseId !== null) deps.store.clearReleaseWorktreePath(releaseId);
+  };
+
+  const recoveringOrdinary = new Map<number, Promise<void>>();
+  const recoverOrdinary = (row: CommandRunRow): Promise<void> => {
+    const existing = recoveringOrdinary.get(row.id);
+    if (existing) return existing;
+    const run = stopStoredRun(row, null, t("cmd.interruptedRestart"), false)
+      .finally(() => recoveringOrdinary.delete(row.id));
+    recoveringOrdinary.set(row.id, run);
+    return run;
+  };
+
   return {
     async pump() {
       if (stopped) return; // §18.5: остановлен — новых запусков нет
       if (heldUntil !== null && now() < heldUntil) return;
       heldUntil = null;
-      const running = deps.store.runningCommandRuns();
+      const running = deps.store
+        .runningCommandRuns()
+        .filter((r) => r.source !== "check");
+      for (const row of running) {
+        if (!live.has(row.id)) {
+          void recoverOrdinary(row).catch((e) =>
+            warn(`orchestrator command recovery ${row.run_key}: ${(e as Error).message}`),
+          );
+        }
+      }
       let slots = Math.max(0, deps.maxConcurrent()) - running.length;
       if (slots <= 0) return;
       const busyGroups = new Set(
@@ -362,62 +714,62 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
     },
 
     async recover() {
-      for (const row of deps.store.runningCommandRuns()) {
-        const pgid = row.pgid ?? -1;
-        let kill = false;
-        if (pgid > 0) {
-          const start =
-            row.pid != null && row.pid > 0 ? procStart(row.pid) : null;
-          // §18.5: живость смотрим по ГРУППЕ — мёртвый лидер не мешает
-          // добить живых детей (pgid не переиспользуется, пока группа
-          // жива — alive(pgid) при мёртвом лидере = наши сироты). А вот
-          // pid, занятый ЧУЖИМ процессом (proc_start не сошёлся),
-          // группу не убивает — защита от переиспользования pid.
-          kill =
-            start === null ? alive(pgid) : row.proc_start === start;
-        }
-        if (kill) {
-          killGroup(pgid, "SIGTERM");
-          await sleep(killGrace);
-          if (alive(pgid)) killGroup(pgid, "SIGKILL");
-        }
-        // §18.5 (ревью Б4): interrupted после рестарта — итог для
-        // notifyOnFail, строка «прервана перезапуском».
-        if (deps.store.interruptCommandRun(row.id, now())) {
-          finished(row, "interrupted", null, t("cmd.interruptedRestart"));
-        }
+      const rows = deps.store.runningCommandRuns();
+      for (const row of rows) {
+        const releaseId = checkReleaseId(row);
+        if (releaseId !== null) failCheckReleaseOnRestart(releaseId);
       }
+      await Promise.all(rows.map((row) =>
+        row.source === "check"
+          ? stopStoredRun(row, checkReleaseId(row), t("cmd.interruptedRestart"), false)
+          : recoverOrdinary(row),
+      ));
     },
 
     async stopAll() {
-      // §18.5: флаг «остановлен» ставится до убийства групп — идущий
-      // такт, дождавшийся своего await, уже не запустит queued и не
-      // возьмёт замок копии.
+      // Запрет запуска и причины остановки записываются до первого сигнала.
       stopped = true;
-      for (const [id, ent] of live) {
+      const rows = deps.store.runningCommandRuns();
+      for (const row of rows) {
+        const releaseId = checkReleaseId(row);
+        if (releaseId !== null) failCheckReleaseOnRestart(releaseId);
+      }
+
+      const liveAtStop = new Map(live);
+      for (const [id, ent] of liveAtStop) {
         ent.cmd.killGroup("SIGTERM");
         if (deps.store.interruptCommandRun(id, now())) {
           finished(ent.row, "interrupted", null, t("cmd.interruptedStop"));
         }
       }
-      const rows = deps.store.runningCommandRuns();
-      for (const row of rows) {
-        if (row.pgid != null && row.pgid > 0) killGroup(row.pgid, "SIGTERM");
-        if (deps.store.interruptCommandRun(row.id, now())) {
-          finished(row, "interrupted", null, t("cmd.interruptedStop"));
-        }
-      }
-      if (live.size || rows.length) {
+      const stopLive = async () => {
+        if (!liveAtStop.size) return;
         await sleep(killGrace);
-        for (const ent of live.values()) ent.cmd.killGroup("SIGKILL");
-        for (const row of deps.store.runningCommandRuns()) {
-          if (row.pgid != null && row.pgid > 0 && alive(row.pgid)) {
-            killGroup(row.pgid, "SIGKILL");
-          }
+        for (const { cmd } of liveAtStop.values()) {
+          if (alive(cmd.pgid)) cmd.killGroup("SIGKILL");
         }
-      }
+      };
+      await Promise.all([
+        stopLive(),
+        ...rows.filter((row) => !liveAtStop.has(row.id)).map((row) =>
+          stopStoredRun(
+            row,
+            checkReleaseId(row),
+            t("cmd.interruptedStop"),
+            launchedCheckIds.has(row.id),
+          ),
+        ),
+      ]);
       live.clear();
       warn("command runner stopped");
+    },
+
+    markCheckLaunched(id: number) {
+      launchedCheckIds.add(id);
+    },
+
+    markCheckFinished(id: number) {
+      launchedCheckIds.delete(id);
     },
 
     holdForSelfReload(ttlMs = SELF_RELOAD_HOLD_MS) {

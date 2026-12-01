@@ -124,6 +124,74 @@ test("empty policy reports needs-configuration at load", async () => {
   );
 });
 
+test("release timing warnings are logged at startup and appear in both status formats", async () => {
+  const host = await hostWith({
+    release: JSON.stringify({
+      defaults: { timing: { prepareMinutes: 20, checksMinutes: 25 } },
+    }),
+  });
+  const path = "defaults.timing.prepareMinutes";
+  const warnings = host.harness.logEntries.filter(
+    (entry) => entry.level === "warn" && entry.message.includes(path),
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!.message, /20.*25.*30/);
+  const text = await host.harness.runCli(["status"]);
+  assert.equal(text.exitCode, 0);
+  assert.match(text.stdout, /defaults\.timing\.prepareMinutes: .*20.*25.*30/);
+  const json = await host.harness.runCli(["status", "--json"]);
+  assert.equal(json.exitCode, 0);
+  const { releaseWarnings } = JSON.parse(json.stdout);
+  assert.equal(releaseWarnings.length, 1);
+  assert.equal(releaseWarnings[0].path, path);
+  assert.match(releaseWarnings[0].message, /20.*25.*30/);
+});
+
+test("status shows active and recent release diagnostics for the selected coordinator", async () => {
+  const host = await hostWith();
+  const store = new DelegationStore(host.bb.storage.database());
+  const insert = (taskKey: string, coordinatorThreadId: string) => store.insertRelease({
+    taskKey,
+    projectId: "proj_main",
+    coordinatorThreadId,
+    repoPath: "/repo",
+    branch: "work",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  const active = insert("PLUG-1", "thr_a");
+  const failed = insert("PLUG-2", "thr_a");
+  const other = insert("PLUG-3", "thr_b");
+  store.updateRelease(active.id, { stage: "checks", lastOutputLine: "tests running" });
+  const error = "выкладка остановилась на шаге проверки проекта; последняя строка: «test hung»";
+  store.updateRelease(failed.id, {
+    status: "failed",
+    stage: "checks",
+    lastOutputLine: "test hung",
+    error,
+  });
+  const caller = { threadId: "thr_a" };
+
+  const text = await host.harness.runCli(["status"], caller);
+  assert.equal(text.exitCode, 0);
+  assert.ok(text.stdout.includes("PLUG-1 status=auditing stage=checks"));
+  assert.ok(text.stdout.includes("PLUG-2 status=failed stage=checks"));
+  assert.ok(text.stdout.includes("last_output_line: test hung"));
+  assert.ok(text.stdout.includes(`error: ${error}`));
+  assert.ok(!text.stdout.includes("PLUG-3"));
+
+  const json = await host.harness.runCli(["status", "--json"], caller);
+  assert.equal(json.exitCode, 0);
+  assert.deepEqual(JSON.parse(json.stdout).releases, [
+    { id: failed.id, task_key: "PLUG-2", status: "failed", stage: "checks", last_output_line: "test hung", error },
+    { id: active.id, task_key: "PLUG-1", status: "auditing", stage: "checks", last_output_line: "tests running", error: null },
+  ]);
+  const explicit = await host.harness.runCli(["status", "--coordinator", "thr_b", "--json"], caller);
+  assert.deepEqual(JSON.parse(explicit.stdout).releases.map((row: { id: number }) => row.id), [other.id]);
+  const all = await host.harness.runCli(["status", "--all", "--json"], caller);
+  assert.deepEqual(JSON.parse(all.stdout).releases.map((row: { id: number }) => row.id), [other.id, failed.id, active.id]);
+});
+
 test("configure wires the registered tools for a coordinator thread", async () => {
   const host = await hostWith();
   const resolved = await host.harness.resolveAgentConfiguration(

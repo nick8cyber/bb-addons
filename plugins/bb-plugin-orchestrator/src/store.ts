@@ -578,6 +578,19 @@ export const MIGRATIONS: readonly string[] = [
    WHERE audit_root_delegation_id IS NOT NULL`,
   `UPDATE releases SET terminal_at = COALESCE(updated_at, created_at)
    WHERE status IN ('published','failed','rejected') AND terminal_at IS NULL`,
+  // §2 / §18.5 (r11.18, PLUG-443): releases worktree_path for atomic reservation
+  `ALTER TABLE releases ADD COLUMN worktree_path TEXT;
+   CREATE UNIQUE INDEX IF NOT EXISTS releases_worktree_path_idx ON releases(worktree_path) WHERE worktree_path IS NOT NULL`,
+  // §2 / §18.5 (r11.18, PLUG-443): releases stage tracking fields
+  `ALTER TABLE releases ADD COLUMN stage TEXT;
+   ALTER TABLE releases ADD COLUMN stage_detail TEXT;
+   ALTER TABLE releases ADD COLUMN stage_at INTEGER;
+   ALTER TABLE releases ADD COLUMN stage_version INTEGER;
+   ALTER TABLE releases ADD COLUMN last_output_line TEXT`,
+  `ALTER TABLE releases ADD COLUMN restore_branch TEXT;
+   ALTER TABLE releases ADD COLUMN restore_head TEXT;
+   ALTER TABLE releases ADD COLUMN restore_lock_path TEXT;
+   ALTER TABLE releases ADD COLUMN restore_owner TEXT`,
 ];
 
 export type CommandRunStatus =
@@ -793,10 +806,26 @@ export interface ReleaseRow {
   /** §24.2 (r33.5): причина `--force-drop-unmerged` — выкладка прошла
    * поверх незамерженных UI-фич того же плагина. */
   dropped_unmerged_reason: string | null;
+  /** §2 / §18.5 (r11.18, PLUG-443): путь рабочей копии, атомарно удерживаемый выкладкой. */
+  worktree_path: string | null;
+  restore_branch: string | null;
+  restore_head: string | null;
+  restore_lock_path: string | null;
+  restore_owner: string | null;
+  /** §2 / §18.5 (r11.18, PLUG-443): текущий шаг конвейера. */
+  stage: string | null;
+  stage_detail: string | null;
+  stage_at: number | null;
+  stage_version: number | null;
+  last_output_line: string | null;
   error: string | null;
   created_at: number;
   updated_at: number;
 }
+
+type ReleaseStatusSummary = Pick<ReleaseRow,
+  "id" | "task_key" | "status" | "stage" | "last_output_line" | "error"
+>;
 
 export type ThreadRoleSource = "hook" | "delegate" | "owner";
 
@@ -3537,6 +3566,55 @@ export class DelegationStore {
 
   // ── Releases (orchestrator-release §2/§7) ─────────────────────────
 
+  releaseStartConflict(input: {
+    targetBranch: string;
+    repoRoot?: string | null;
+    worktreePath?: string | null;
+  }): { kind: "target" | "checks" | "worktree"; taskKey: string } | null {
+    if (input.repoRoot) {
+      const busy = this.db
+        .prepare(
+          `SELECT id, task_key FROM releases
+           WHERE status IN ('auditing','publishing')
+             AND target_branch = ? AND repo_root = ? LIMIT 1`,
+        )
+        .get(input.targetBranch, input.repoRoot) as
+        | { id: number; task_key: string }
+        | undefined;
+      if (busy) return { kind: "target", taskKey: busy.task_key };
+    }
+    const checkBusy = this.db
+      .prepare(
+        `SELECT r.task_key, r.target_branch FROM command_runs cr
+         JOIN releases r ON cr.run_key LIKE r.id || ':check:%'
+         WHERE cr.source = 'check' AND cr.status = 'running'
+           AND (
+             (r.target_branch = ? AND (? IS NOT NULL AND r.repo_root = ?))
+             OR (? IS NOT NULL AND (r.worktree_path = ? OR cr.cwd = ?))
+           )
+         LIMIT 1`,
+      )
+      .get(
+        input.targetBranch,
+        input.repoRoot ?? null,
+        input.repoRoot ?? null,
+        input.worktreePath ?? null,
+        input.worktreePath ?? null,
+        input.worktreePath ?? null,
+      ) as { task_key: string; target_branch: string } | undefined;
+    if (checkBusy) return { kind: "checks", taskKey: checkBusy.task_key };
+    if (input.worktreePath) {
+      const wtBusy = this.db
+        .prepare(
+          `SELECT id, task_key FROM releases
+           WHERE worktree_path = ? LIMIT 1`,
+        )
+        .get(input.worktreePath) as { id: number; task_key: string } | undefined;
+      if (wtBusy) return { kind: "worktree", taskKey: wtBusy.task_key };
+    }
+    return null;
+  }
+
   insertRelease(input: {
     taskKey: string;
     projectId: string;
@@ -3555,55 +3633,93 @@ export class DelegationStore {
      * вставка атомарно отказывает, когда в ту же цель (repo_root +
      * target_branch) уже идёт auditing/publishing выкладка. */
     repoRoot?: string | null;
+    /** §2 / §18.5 (r11.18, PLUG-443): путь рабочей копии wt/release/<KEY>, резервируемый на шаге 1. */
+    worktreePath?: string | null;
+    copyRestore?: { branch: string; head: string | null; lockPath: string; owner: string };
+    now?: number;
   }, t: T = T_RU): ReleaseRow {
-    const now = Date.now();
+    const now = input.now ?? Date.now();
     const insert = this.db.transaction((): ReleaseRow => {
-      if (input.repoRoot) {
-        const busy = this.db
+      // §2 r11.18: сначала более точный отказ о завершающихся проверках;
+      // резервирование пути проверяется после него.
+      const conflict = this.releaseStartConflict(input);
+      if (conflict?.kind === "target") {
+        throw new OrchestratorError(
+          "release-target-busy",
+          t("store.busyTarget", {
+            target: input.targetBranch,
+            busyKey: conflict.taskKey,
+          }),
+        );
+      }
+      if (conflict?.kind === "checks") {
+        throw new OrchestratorError(
+          "release-target-busy",
+          t("rel.checksPending", {
+            target: input.targetBranch,
+            taskKey: conflict.taskKey,
+          }),
+        );
+      }
+      if (conflict?.kind === "worktree") {
+        throw new OrchestratorError(
+          "release-worktree-busy",
+          t("rel.worktreeBusy", {
+            path: input.worktreePath ?? "",
+            busyKey: conflict.taskKey,
+          }),
+        );
+      }
+      let info;
+      try {
+        info = this.db
           .prepare(
-            `SELECT id, task_key FROM releases
-             WHERE status IN ('auditing','publishing')
-               AND target_branch = ? AND repo_root = ? LIMIT 1`,
+            `INSERT INTO releases (
+              task_key, project_id, coordinator_thread_id, repo_path, branch,
+              target_action, target_branch, status, no_docs_reason, no_adr_reason, kb_note,
+              no_kb_reason, settings_project_id, repo_root, worktree_path, stage, stage_at,
+              stage_version, created_at, updated_at,
+              restore_branch, restore_head, restore_lock_path, restore_owner
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?, 'precheck', ?, 1, ?, ?, ?, ?, ?, ?)`,
           )
-          .get(input.targetBranch, input.repoRoot) as
-          | { id: number; task_key: string }
-          | undefined;
-        if (busy) {
+          .run(
+            normalizeTaskKey(input.taskKey),
+            input.projectId,
+            input.coordinatorThreadId,
+            input.repoPath,
+            input.branch,
+            input.targetAction,
+            input.targetBranch,
+            input.noDocsReason ?? null,
+            input.noAdrReason ?? null,
+            input.kbNote ?? null,
+            input.noKbReason ?? null,
+            input.settingsProjectId ?? null,
+            input.repoRoot ?? null,
+            input.worktreePath ?? null,
+            now,
+            now,
+            now,
+            input.copyRestore?.branch ?? null,
+            input.copyRestore?.head ?? null,
+            input.copyRestore?.lockPath ?? null,
+            input.copyRestore?.owner ?? null,
+          );
+      } catch (err) {
+        if (/UNIQUE constraint failed.*worktree_path/.test((err as Error).message)) {
+          const wtBusy = this.db
+            .prepare(`SELECT task_key FROM releases WHERE worktree_path = ? LIMIT 1`)
+            .get(input.worktreePath) as { task_key: string } | undefined;
           throw new OrchestratorError(
-            "release-target-busy",
-            t("store.busyTarget", {
-              target: input.targetBranch,
-              busyKey: busy.task_key,
+            "release-worktree-busy",
+            t("rel.worktreeBusy", {
+              path: input.worktreePath,
+              busyKey: wtBusy?.task_key ?? "unknown",
             }),
           );
         }
+        throw err;
       }
-      const info = this.db
-        .prepare(
-          `INSERT INTO releases (
-            task_key, project_id, coordinator_thread_id, repo_path, branch,
-            target_action, target_branch, status, no_docs_reason, no_adr_reason, kb_note,
-            no_kb_reason, settings_project_id, repo_root, created_at,
-            updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          normalizeTaskKey(input.taskKey),
-          input.projectId,
-          input.coordinatorThreadId,
-          input.repoPath,
-          input.branch,
-          input.targetAction,
-          input.targetBranch,
-          input.noDocsReason ?? null,
-          input.noAdrReason ?? null,
-          input.kbNote ?? null,
-          input.noKbReason ?? null,
-          input.settingsProjectId ?? null,
-          input.repoRoot ?? null,
-          now,
-          now,
-        );
       return this.getRelease(Number(info.lastInsertRowid))!;
     });
     return insert();
@@ -3895,6 +4011,23 @@ export class DelegationStore {
       .all(...statuses) as ReleaseRow[];
   }
 
+  releasesForStatus(coordinatorThreadId?: string): ReleaseStatusSummary[] {
+    const active = "'auditing', 'publishing'";
+    return this.db.prepare(
+      `WITH recent AS (
+         SELECT id FROM releases
+         WHERE status NOT IN (${active})
+           AND (@coordinator IS NULL OR coordinator_thread_id = @coordinator)
+         ORDER BY id DESC LIMIT 50
+       )
+       SELECT id, task_key, status, stage, last_output_line, error
+       FROM releases
+       WHERE (@coordinator IS NULL OR coordinator_thread_id = @coordinator)
+         AND (status IN (${active}) OR id IN (SELECT id FROM recent))
+       ORDER BY id DESC`,
+    ).all({ coordinator: coordinatorThreadId ?? null }) as ReleaseStatusSummary[];
+  }
+
   updateRelease(
     id: number,
     fields: {
@@ -3909,6 +4042,12 @@ export class DelegationStore {
       prUrl?: string | null;
       publishBranch?: string | null;
       droppedUnmergedReason?: string | null;
+      worktreePath?: string | null;
+      stage?: string | null;
+      stageDetail?: string | null;
+      stageAt?: number | null;
+      stageVersion?: number | null;
+      lastOutputLine?: string | null;
       error?: string | null;
     },
   ): void {
@@ -3926,12 +4065,29 @@ export class DelegationStore {
       prUrl: "pr_url",
       publishBranch: "publish_branch",
       droppedUnmergedReason: "dropped_unmerged_reason",
+      worktreePath: "worktree_path",
+      stage: "stage",
+      stageDetail: "stage_detail",
+      stageAt: "stage_at",
+      stageVersion: "stage_version",
+      lastOutputLine: "last_output_line",
       error: "error",
     };
     for (const [key, col] of Object.entries(map)) {
       if (key in fields) {
         sets.push(`${col} = ?`);
         args.push((fields as Record<string, unknown>)[key]);
+      }
+    }
+    // §2 r11.18: терминальный статус освобождает worktree_path, если нет активных проверок
+    if (
+      (fields.status === "published" ||
+        fields.status === "rejected" ||
+        fields.status === "failed") &&
+      !("worktreePath" in fields)
+    ) {
+      if (!this.releaseHasRunningChecks(id)) {
+        sets.push("worktree_path = CASE WHEN restore_owner IS NULL THEN NULL ELSE worktree_path END");
       }
     }
     if (!sets.length) return;
@@ -3963,6 +4119,186 @@ export class DelegationStore {
     })();
   }
 
+  /** §2 r11.18: снятие резервирования worktree_path после завершения и подтверждения остановки групп. */
+  clearReleaseWorktreePath(id: number): void {
+    this.db
+      .prepare(`UPDATE releases SET worktree_path = NULL, updated_at = ?
+                WHERE id = ? AND restore_owner IS NULL AND NOT EXISTS (
+                  SELECT 1 FROM command_runs
+                  WHERE source = 'check' AND status = 'running'
+                    AND run_key LIKE releases.id || ':check:%'
+                )`)
+      .run(Date.now(), id);
+  }
+
+  pendingReleaseCopyRestores(): ReleaseRow[] {
+    return this.db
+      .prepare(`SELECT * FROM releases WHERE restore_owner IS NOT NULL`)
+      .all() as ReleaseRow[];
+  }
+
+  completeReleaseCopyRestore(id: number, owner: string): void {
+    this.db.transaction(() => {
+      if (this.releaseHasRunningChecks(id)) return;
+      this.db.prepare(`UPDATE releases SET
+         restore_owner = NULL, restore_branch = NULL, restore_head = NULL,
+         restore_lock_path = NULL, updated_at = ?,
+         worktree_path = CASE WHEN status IN ('failed', 'rejected', 'published')
+                              THEN NULL ELSE worktree_path END
+         WHERE id = ? AND restore_owner = ?`).run(Date.now(), id, owner);
+    })();
+  }
+
+  hasPendingReleaseCopyRestore(cwd: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM releases
+      WHERE worktree_path = ? AND restore_owner IS NOT NULL`).get(cwd) !== undefined;
+  }
+
+  /** §2 r11.18: проверка наличия активных running проверок для выкладки. */
+  releaseHasRunningChecks(id: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM command_runs
+         WHERE run_key LIKE ? AND source = 'check' AND status = 'running' LIMIT 1`,
+      )
+      .get(`${id}:check:%`);
+    return row !== undefined;
+  }
+
+  runningChecksForRelease(id: number): CommandRunRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM command_runs
+         WHERE run_key LIKE ? AND source = 'check' AND status = 'running'
+         ORDER BY id`,
+      )
+      .all(`${id}:check:%`) as CommandRunRow[];
+  }
+
+  /** §2 r11.18: условный переход шага выкладки (WHERE status = 'auditing'). */
+  transitionReleaseStage(
+    id: number,
+    stage: string,
+    stageDetail?: string | null,
+    stageAt?: number,
+  ): { ok: boolean; stageVersion: number } {
+    const at = stageAt ?? Date.now();
+    return this.db.transaction(() => {
+      const cur = this.getRelease(id);
+      if (!cur || cur.status !== "auditing") return { ok: false, stageVersion: 0 };
+      const nextVersion = (cur.stage_version ?? 0) + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE releases
+           SET stage = ?, stage_detail = ?, stage_at = ?,
+               stage_version = ?, last_output_line = NULL, updated_at = ?
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(stage, stageDetail ?? null, at, nextVersion, at, id);
+      return { ok: res.changes > 0, stageVersion: nextVersion };
+    })();
+  }
+
+  /** §2 r11.18: условная запись последней строки вывода текущей команды проверки. */
+  updateReleaseOutputLine(
+    id: number,
+    line: string,
+    stageVersion: number,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE releases
+         SET last_output_line = ?, updated_at = ?
+         WHERE id = ? AND status = 'auditing' AND stage_version = ?`,
+      )
+      .run(line, Date.now(), id, stageVersion);
+    return res.changes > 0;
+  }
+
+  /** §2 r11.18: условный отказ конвейера (WHERE status = 'auditing'). */
+  failReleaseIfAuditing(id: number, error: string): boolean {
+    return this.db.transaction(() => {
+      const at = Date.now();
+      const res = this.db
+        .prepare(
+          `UPDATE releases
+           SET status = 'failed', error = ?, updated_at = ?,
+               terminal_at = COALESCE(terminal_at, ?)
+           WHERE id = ? AND status = 'auditing'`,
+        )
+        .run(error, at, at, id);
+      if (res.changes === 0) return false;
+      if (!this.releaseHasRunningChecks(id)) {
+        this.clearReleaseWorktreePath(id);
+      }
+      const row = this.getRelease(id);
+      if (row) this.emitReleaseTransition(row, "failed", at);
+      return true;
+    })();
+  }
+
+  /** §2 r11.18: условная запись audit_delegation_id (WHERE status = 'auditing'). */
+  setReleaseAuditDelegationIfAuditing(
+    id: number,
+    auditDelegationId: number,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE releases
+         SET audit_delegation_id = ?, updated_at = ?
+         WHERE id = ? AND status = 'auditing'`,
+      )
+      .run(auditDelegationId, Date.now(), id);
+    return res.changes > 0;
+  }
+
+  /** §2 r11.18: атомарный переход сторожа в failed со свежим чтением last_output_line. */
+  transitionReleaseWatchdog(
+    id: number,
+    stageVersion: number | null,
+    buildNoticeAndError: (row: ReleaseRow) => {
+      error: string;
+      notice: { kind: string; text: string };
+    },
+  ): {
+    ok: boolean;
+    row?: ReleaseRow;
+    error?: string;
+    notice?: { kind: string; text: string };
+  } {
+    return this.db.transaction(() => {
+      const row = this.getRelease(id);
+      if (!row || row.status !== "auditing" || row.audit_delegation_id !== null) {
+        return { ok: false };
+      }
+      if (stageVersion === null) {
+        if (row.stage_version !== null && row.stage_version !== undefined) {
+          return { ok: false };
+        }
+      } else {
+        if (row.stage_version !== stageVersion) return { ok: false };
+      }
+      const { error, notice } = buildNoticeAndError(row);
+      const at = Date.now();
+      const res = this.db
+        .prepare(
+          `UPDATE releases
+           SET status = 'failed', error = ?, notice_text = ?, notice_kind = ?,
+               notified_at = NULL, updated_at = ?,
+               terminal_at = COALESCE(terminal_at, ?)
+           WHERE id = ? AND status = 'auditing' AND audit_delegation_id IS NULL AND stage_version IS ?`,
+        )
+        .run(error, notice.text, notice.kind, at, at, id, stageVersion);
+      if (res.changes === 0) return { ok: false };
+      if (!this.releaseHasRunningChecks(id)) {
+        this.clearReleaseWorktreePath(id);
+      }
+      const updated = this.getRelease(id);
+      if (updated) this.emitReleaseTransition(updated, "failed", at);
+      return { ok: true, row: updated, error, notice };
+    })();
+  }
+
   /** Условный перевод статуса выкладки — тот же приём, что setStatusIf:
    * кто первый перевёл, тот и владеет строкой об исходе (r31: сторож
    * отклоняет «аудит без вердикта» до done делегирования, чтобы насос
@@ -3979,12 +4315,16 @@ export class DelegationStore {
     return this.db.transaction(() => {
       const at = Date.now();
       const marks = from.map(() => "?").join(",");
-      const terminalSet = ["published", "failed", "rejected"].includes(to)
-        ? ", terminal_at = COALESCE(terminal_at, ?)"
-        : "";
-      const sets = "status = ?, error = ?, updated_at = ?" + terminalSet;
+      const terminal = ["published", "failed", "rejected"].includes(to);
+      let sets = "status = ?, error = ?, updated_at = ?";
       const args: unknown[] = [to, error ?? null, at];
-      if (terminalSet) args.push(at);
+      if (terminal) {
+        sets += ", terminal_at = COALESCE(terminal_at, ?)";
+        args.push(at);
+        if (!this.releaseHasRunningChecks(id)) {
+          sets += ", worktree_path = CASE WHEN restore_owner IS NULL THEN NULL ELSE worktree_path END";
+        }
+      }
       const noticeSet = notice
         ? ", notice_text = ?, notice_kind = ?, notified_at = NULL"
         : "";
@@ -4744,6 +5084,18 @@ export class DelegationStore {
       .all() as CommandRunRow[];
   }
 
+  /** r11.18: есть ли незавершённая project-check группа в этой копии. */
+  hasRunningCheckForCwd(cwd: string, canonicalCwd?: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM command_runs
+         WHERE source = 'check' AND status = 'running' AND cwd IN (?, ?)
+         LIMIT 1`,
+      )
+      .get(cwd, canonicalCwd ?? cwd);
+    return row !== undefined;
+  }
+
   /** Охрана «запущена один раз» (§18.2): queued → running один раз. */
   claimCommandRun(id: number, at: number): boolean {
     return (
@@ -4754,6 +5106,82 @@ export class DelegationStore {
         )
         .run(at, id).changes > 0
     );
+  }
+
+  /** §2 r11.18 (PLUG-443): атомарный запуск команды проверки в running */
+  startCheckCommandRun(
+    releaseId: number,
+    stageVersion: number,
+    spec: CommandRunSpec,
+    at: number,
+  ): CommandRunRow | null {
+    return this.db.transaction(() => {
+      const rel = this.getRelease(releaseId);
+      if (
+        !rel ||
+        rel.status !== "auditing" ||
+        rel.audit_delegation_id !== null ||
+        rel.stage_version !== stageVersion
+      ) {
+        return null;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO command_runs (
+            source, run_key, group_key, name, status, argv, cwd, env,
+            stdin, timeout_sec, notify_on_fail, queued_at, started_at
+          ) VALUES ('check', ?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, ?, ?)
+          ON CONFLICT(run_key) DO UPDATE SET
+            status = 'running',
+            started_at = excluded.started_at,
+            cwd = excluded.cwd,
+            argv = excluded.argv,
+            env = excluded.env`,
+        )
+        .run(
+          spec.runKey,
+          spec.groupKey ?? null,
+          spec.name,
+          JSON.stringify(spec.argv),
+          spec.cwd,
+          spec.env ? JSON.stringify(spec.env) : null,
+          spec.stdin ?? null,
+          spec.timeoutSec ?? null,
+          at,
+          at,
+        );
+      return this.commandRunByKey(spec.runKey) ?? null;
+    })();
+  }
+
+  /** §2 r11.18 (PLUG-443): атомарное сохранение pid/pgid/proc_start с проверкой auditing */
+  attachCheckProcess(
+    releaseId: number,
+    stageVersion: number,
+    runId: number,
+    pid: number,
+    pgid: number,
+    procStart: string | null,
+  ): boolean {
+    return this.db.transaction(() => {
+      const rel = this.getRelease(releaseId);
+      if (
+        !rel ||
+        rel.status !== "auditing" ||
+        rel.audit_delegation_id !== null ||
+        rel.stage_version !== stageVersion
+      ) {
+        return false;
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE command_runs
+           SET pid = ?, pgid = ?, proc_start = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(pid, pgid, procStart, runId);
+      return res.changes > 0;
+    })();
   }
 
   attachCommandProcess(
@@ -4790,6 +5218,36 @@ export class DelegationStore {
 
   interruptCommandRun(id: number, at: number): boolean {
     return this.finishCommandRun(id, "interrupted", null, null, at);
+  }
+
+  /** r11.18: терминал project-check выбирается атомарно с состоянием
+   * выкладки. Если сторож/рестарт уже записал отказ, даже успешно
+   * вышедший во время уборки лидер получает `interrupted`, а не свой
+   * код завершения. */
+  finishCheckCommandRun(
+    releaseId: number,
+    runId: number,
+    status: CommandRunStatus,
+    exitCode: number | null,
+    outputTail: string | null,
+    at: number,
+  ): "finished" | "interrupted" | "lost" {
+    return this.db.transaction(() => {
+      const rel = this.getRelease(releaseId);
+      const interrupted = rel?.status !== "auditing";
+      const finalStatus: CommandRunStatus = interrupted ? "interrupted" : status;
+      const finalExit = interrupted ? null : exitCode;
+      const finalTail = interrupted ? null : outputTail;
+      const changes = this.db
+        .prepare(
+          `UPDATE command_runs
+           SET status = ?, exit_code = ?, output_tail = ?, finished_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(finalStatus, finalExit, finalTail, at, runId).changes;
+      if (changes === 0) return "lost";
+      return interrupted ? "interrupted" : "finished";
+    })();
   }
 
   /** §18.2: чистка журнала старше retentionDays. */

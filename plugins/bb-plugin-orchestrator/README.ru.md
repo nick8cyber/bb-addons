@@ -788,6 +788,10 @@ reloadPlugins: true`, `prBody: "Источник: bb тред {thread}\n\nЗад
 `commandTimeoutSec` (300), `postPublishWaitMinutes` (30 — срок
 только на ожидание: замок копии, очередь команд, удержание
 перезагрузки; запущенную команду ограничивает её `timeoutSec`).
+Команды проверок (`checks`) идут в своей группе процессов, которую
+убивают при отказе и по таймауту, — поэтому демонизироваться они не
+должны (`setsid`, двойной fork): ушедший из группы процесс уборку
+переживёт.
 Таймауты сторожа — `policy.timing`:
 `quotaHoldMinutes` (15), `approvalRepeatMinutes` (10),
 `postDispatchGraceMinutes` (5), `bbNotifyWaitSeconds` (120),

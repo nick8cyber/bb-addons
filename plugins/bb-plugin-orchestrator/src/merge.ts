@@ -1030,16 +1030,14 @@ interface LockInfo {
   pid: number;
   branch: string | null;
   head: string | null;
-  /** PLUG-245 заход 2 (Б2): токен владельца-экземпляра (postPublish).
-   * Замки merge/release его не пишут — они живут один вызов и привязаны
-   * к pid. */
+  /** Токен экземпляра postPublish или конкретной выкладки координатора. */
   owner: string | null;
+  restoreReserved: boolean;
 }
 
-/** `pid\ntime\nbranch\nhead\n[owner]` — branch/head/owner are empty
- * until recorded. */
+/** `pid\ntime\nbranch\nhead\n[owner]\n[reserved]`. */
 function parseLock(content: string): LockInfo | null {
-  const [pidText, , branch, head, owner] = content.split("\n");
+  const [pidText, , branch, head, owner, reservation] = content.split("\n");
   const pid = Number(pidText);
   if (!Number.isInteger(pid) || pid <= 0) return null;
   return {
@@ -1047,6 +1045,7 @@ function parseLock(content: string): LockInfo | null {
     branch: branch || null,
     head: head || null,
     owner: owner || null,
+    restoreReserved: reservation === "reserved",
   };
 }
 
@@ -1058,15 +1057,63 @@ export function recordLockState(
   lockPath: string,
   branch: string,
   head: string | null,
+  opts?: { owner: string; restoreReserved?: boolean },
 ): void {
+  const owner = opts?.owner;
+  const reservation = opts?.restoreReserved ? "reserved\n" : "";
+  const content = `${process.pid}\n${new Date().toISOString()}\n${branch}\n${head ?? ""}\n${owner ?? ""}\n${reservation}`;
+  if (owner) {
+    if (parseLock(readFileSync(lockPath, "utf8"))?.owner !== owner) {
+      throw new Error(`copy lock changed: ${lockPath}`);
+    }
+    const pending = `${lockPath}.state-${owner.slice(owner.lastIndexOf(":") + 1)}`;
+    writeFileSync(pending, content, { flag: "wx" });
+    try {
+      renameSync(pending, lockPath);
+    } finally {
+      rmSync(pending, { force: true });
+    }
+    return;
+  }
   try {
-    writeFileSync(
-      lockPath,
-      `${process.pid}\n${new Date().toISOString()}\n${branch}\n${head ?? ""}\n`,
-    );
+    writeFileSync(lockPath, content);
   } catch {
     /* the lock exists; recording state is best-effort */
   }
+}
+
+export const RELEASE_COPY_LOCK_PREFIX = "release:";
+
+/** Restore under the durable release lock, even after a plugin reload. */
+export async function restoreReleaseCopyLock(
+  git: Git,
+  lockPath: string,
+  owner: string,
+  branch: string,
+  head: string | null,
+  t: T,
+): Promise<string | null> {
+  let content: string;
+  try {
+    content = readFileSync(lockPath, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    // The previous attempt can have verified the copy and removed the
+    // lock just before BB exited. Recheck under a fresh exclusive lock.
+    content = `${process.pid}\n${new Date().toISOString()}\n${branch}\n${head ?? ""}\n${owner}\nreserved\n`;
+    writeFileSync(lockPath, content, { flag: "wx" });
+  }
+  const lock = parseLock(content);
+  if (lock?.owner !== owner || (lock.pid !== process.pid && pidAlive(lock.pid))) {
+    return `copy lock is held by another owner: ${lockPath}`;
+  }
+  const error = await restoreCopy(git, branch, head, t);
+  if (error) return error;
+  if (readFileSync(lockPath, "utf8") !== content) {
+    return `copy lock changed: ${lockPath}`;
+  }
+  rmSync(lockPath);
+  return null;
 }
 
 /**
@@ -1102,7 +1149,10 @@ export async function acquireCopyLock(
   // том же процессе украл бы замок работающего postPublish.
   const isAlive = (info: LockInfo): boolean => {
     if (info.owner !== null && opts?.owner != null) {
-      if (info.owner === opts.owner) return true;
+      const instance = (owner: string) => owner.startsWith(RELEASE_COPY_LOCK_PREFIX)
+        ? owner.slice(RELEASE_COPY_LOCK_PREFIX.length, owner.lastIndexOf(":"))
+        : owner;
+      if (instance(info.owner) === instance(opts.owner)) return true;
       return info.pid !== process.pid && pidAlive(info.pid);
     }
     return pidAlive(info.pid);
@@ -1118,6 +1168,7 @@ export async function acquireCopyLock(
       );
       return () => {
         try {
+          if (opts?.owner && parseLock(readFileSync(lockPath, "utf8"))?.owner !== opts.owner) return;
           rmSync(lockPath, { force: true });
         } catch {
           /* releasing the lock is best-effort */
@@ -1139,6 +1190,11 @@ export async function acquireCopyLock(
     }
     const info = parseLock(content);
     if (!info || isAlive(info)) {
+      throw inProgress();
+    }
+    // A coordinator release owns restoration until its journal confirms
+    // that every check group has stopped. Generic lock breakers must wait.
+    if (info.restoreReserved) {
       throw inProgress();
     }
     // §14: a dead owner's lock breaks only after the copy is restored

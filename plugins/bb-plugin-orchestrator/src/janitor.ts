@@ -516,6 +516,23 @@ export async function evaluateServiceWorktreePrunable(
   }
   const now = deps.now ? deps.now() : Date.now();
 
+  // r11.18: a running project check keeps the release copy occupied even
+  // after the release row itself became terminal (the SIGTERM→SIGKILL
+  // window and recovery cleanup). Removing the cwd from under that group
+  // is forbidden until the journal row leaves `running`.
+  if (deps.store) {
+    let canonical = wtPath;
+    try {
+      canonical = realpathSync(wtPath);
+    } catch {}
+    if (deps.store.hasRunningCheckForCwd(wtPath, canonical)) {
+      return { prunable: false, reason: "check-running", taskKey: check.taskKey };
+    }
+    if (deps.store.hasPendingReleaseCopyRestore(canonical)) {
+      return { prunable: false, reason: "copy-restore-pending", taskKey: check.taskKey };
+    }
+  }
+
   // If associated task exists in store:
   if (check.taskKey && deps.store) {
     const task = deps.store.getTask(check.taskKey);

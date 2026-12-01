@@ -215,7 +215,7 @@ export const RU: Record<string, string> = {
 
   // ── release.ts ──────────────────────────────────────────────────────
   "rel.gitFailed": "git {cmd} failed (exit {code}): {out}",
-  "rel.noOutput": "no output",
+  "rel.noOutput": "вывода не было",
   "rel.settingsUnknown":
     "проект настройки не определён ({why}); проект делегирования {delegation}",
   "rel.settingsUnknownHint":
@@ -278,6 +278,10 @@ export const RU: Record<string, string> = {
     "легли чужие коммиты (вершина {head})",
   "rel.checkFailed":
     "проверка проекта упала: {check} (exit {code})",
+  "rel.checkTimeout":
+    "проверка «{command}» не уложилась в {min} мин — процессы проверки остановлены",
+  "rel.procLeftoverWarn":
+    "проверка «{command}» оставила процессы ({count}) — остановлены",
   "rel.checkStdout":
     "stdout (последние {lines} строк):\n{tail}",
   "rel.checkStderr":
@@ -383,13 +387,31 @@ export const RU: Record<string, string> = {
     "Итог — ОДНО сообщение строгим JSON " +
     '{\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]} без пояснений; ' +
     "находки — без значений секретов (маскируй).",
-  "rel.stoppedBeforeAudit": "выкладка остановилась до раздачи аудита",
+  "rel.stoppedBeforeAudit":
+    "выкладка остановилась до раздачи аудита: шаг «{stage}», {duration}; {output}",
   "rel.stoppedBeforeAuditNotice":
-    "выкладка {taskKey} остановлена до раздачи аудита — повторите release",
+    "выкладка {taskKey} остановлена до раздачи аудита на шаге «{stage}» ({duration}); {output} — повторите release",
   "rel.taskDelegated":
     "у задачи уже есть активная раздача #{id} ({level}, {status})",
   "rel.taskDelegatedHint":
     "дождитесь завершения раздачи или отмените её: bb orchestrator cancel {id}",
+  "rel.outputLinePart": "последняя строка вывода: «{line}»",
+  "rel.idleMin": "без движения {min} мин",
+  "rel.idleMinNotice": "{min} мин без движения",
+  "rel.restartInterrupted": "прервана перезапуском плагина",
+  "rel.worktreeBusy": "рабочая копия {path} уже занята выкладкой {busyKey}",
+  "rel.checksPending":
+    "в {target} ещё завершаются проверки выкладки {taskKey}",
+  "rel.prepareFloor":
+    "timing.prepareMinutes ({prepare}) меньше checksMinutes ({checks}) + 5 — действует {effective}",
+  "rel.stage.precheck": "проверки перед выкладкой",
+  "rel.stage.sync": "сведение с {target}",
+  "rel.stage.docsGate": "проверка принятых документов",
+  "rel.stage.checks": "проверка проекта {detail}",
+  "rel.stage.docsTrailer": "подпись Docs-not-needed",
+  "rel.stage.scan": "машинный скан",
+  "rel.stage.auditDispatch": "раздача аудита",
+  "rel.stage.unknown": "неизвестен (выкладка до PLUG-443)",
   "rel.auditTimeout": "аудит не завершился за {min} мин",
   "rel.auditTimeoutNotice":
     "выкладка {taskKey} остановлена: аудит не завершился за {min} мин — " +

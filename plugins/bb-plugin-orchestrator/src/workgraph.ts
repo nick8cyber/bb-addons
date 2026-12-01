@@ -26,7 +26,7 @@ import {
   PASSIVE_ALARM_STATUSES,
   normalizeTaskKey,
 } from "./store.js";
-import { verdictDetailsInBody } from "./release.js";
+import { canonicalizeFuturePath, verdictDetailsInBody } from "./release.js";
 import {
   verifySpecBeforeCodeGate,
   resolveExecutorBaseSha,
@@ -873,6 +873,7 @@ export async function archiveAndCleanupTaskBranch(
   repoRoot: string,
   branch: string | null,
   taskKey: string,
+  store?: DelegationStore,
 ): Promise<void> {
   if (!branch) return;
   const normKey = normalizeTaskKey(taskKey).toUpperCase();
@@ -966,11 +967,18 @@ export async function archiveAndCleanupTaskBranch(
     }
   }
 
-  await cmd
-    .run("git", ["worktree", "remove", "--force", `wt/release/${taskKey}`], {
-      cwd: repoRoot,
-    })
-    .catch(() => {});
+  const releaseWtPath = path.join(repoRoot, `wt/release/${taskKey}`);
+  const canonicalReleaseWtPath = await canonicalizeFuturePath(releaseWtPath);
+  if (
+    !store?.hasRunningCheckForCwd(releaseWtPath, canonicalReleaseWtPath) &&
+    !store?.hasPendingReleaseCopyRestore(canonicalReleaseWtPath)
+  ) {
+    await cmd
+      .run("git", ["worktree", "remove", "--force", `wt/release/${taskKey}`], {
+        cwd: repoRoot,
+      })
+      .catch(() => {});
+  }
   await cmd
     .run("git", ["worktree", "remove", "--force", `wt/sync/${taskKey}`], {
       cwd: repoRoot,
@@ -1585,7 +1593,7 @@ export async function runDequeue(
   }
 
   if (resolution.action?.archiveBranch) {
-    await archiveAndCleanupTaskBranch(deps.cmd, deps.repoRoot, task.branch, key);
+    await archiveAndCleanupTaskBranch(deps.cmd, deps.repoRoot, task.branch, key, deps.store);
   }
 
   let payloadObj: Record<string, unknown> = {};
