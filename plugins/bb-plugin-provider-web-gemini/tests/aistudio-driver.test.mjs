@@ -175,10 +175,48 @@ test("failure classes map onto the pool's rotation rules", async () => {
   assert.equal(blocked.category, "unknown-dialog");
 });
 
+test("AI Studio exposes the file mode session option", async () => {
+  const { configOptionsFor } = await import("../acp-server.mjs");
+  const oldSite = process.env.WEB_GEMINI_SITE;
+  const oldMode = process.env.WEB_GEMINI_AISTUDIO_FILES;
+  process.env.WEB_GEMINI_SITE = "aistudio";
+  process.env.WEB_GEMINI_AISTUDIO_FILES = "inline";
+  try {
+    const option = configOptionsFor({ model: "neon", thinking: "low", account: "auto" }, [], { accounts: {} })
+      .find((x) => x.id === "aistudio_files");
+    assert.equal(option.currentValue, "inline");
+    assert.deepEqual(option.options.map((x) => x.value), ["inline", "upload"]);
+  } finally {
+    if (oldSite == null) delete process.env.WEB_GEMINI_SITE; else process.env.WEB_GEMINI_SITE = oldSite;
+    if (oldMode == null) delete process.env.WEB_GEMINI_AISTUDIO_FILES; else process.env.WEB_GEMINI_AISTUDIO_FILES = oldMode;
+  }
+});
+
 test("unknown model has no AI Studio id", { skip: !haveChrome && "no Chrome" }, async () => {
   assert.equal(ctx.driver.resolveModelId("neon"), "gemini-4-neon");
   assert.equal(ctx.driver.resolveModelId("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite");
   assert.throws(() => ctx.driver.resolveModelId("nonsense"), (e) => e.code === "ARGON_MODEL_UNAVAILABLE");
+});
+
+test("inline delivery has an explicit size limit", { skip: !haveChrome && "no Chrome" }, async () => {
+  const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-inline-limit-")), "large.md");
+  fs.writeFileSync(tmp, "1234567890");
+  const old = process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS;
+  process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS = "5";
+  try {
+    await assert.rejects(() => run({ files: [tmp] }), (e) => e.code === "WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE" && /включите upload/.test(e.message));
+  } finally {
+    if (old == null) delete process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS;
+    else process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS = old;
+    fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
+  }
+});
+
+test("a missing conversation gives the user a recovery message", { skip: !haveChrome && "no Chrome" }, async () => {
+  await assert.rejects(
+    () => run({ convId: "aist-missing-conversation", isNewChat: false }),
+    (e) => e.code === "WEB_GEMINI_CONVERSATION_LOST" && /следующее сообщение начнёт новый чат/.test(e.message),
+  );
 });
 
 // mock mode travels in a cookie set on the mock origin before the driver opens its own tab

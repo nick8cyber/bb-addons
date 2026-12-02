@@ -74,15 +74,16 @@ function envFlag(name, dflt) {
   return !/^(0|false|no|off)$/i.test(v);
 }
 
-async function readState(page) {
-  return page.evaluate(() => {
+async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}) {
+  return page.evaluate(({ afterModelTurns, baselineAlerts }) => {
     const run = document.querySelector('button.ctrl-enter-submits');
     const runTxt = run ? run.innerText.replace(/\s+/g, ' ').trim() : null;
     const turns = [...document.querySelectorAll('ms-chat-turn')];
     const model = turns.filter((t) => t.querySelector('.chat-turn-container.model'));
-    const last = model[model.length - 1];
-    const thoughtNodes = [...document.querySelectorAll('.thought-activity-host .thought-detail-text')];
-    if (!thoughtNodes.length) thoughtNodes.push(...document.querySelectorAll('ms-thought-chunk'));
+    const newModel = model.slice(afterModelTurns);
+    const last = newModel[newModel.length - 1];
+    const thoughtNodes = newModel.flatMap((turn) => [...turn.querySelectorAll('.thought-activity-host .thought-detail-text')]);
+    if (!thoughtNodes.length) thoughtNodes.push(...newModel.flatMap((turn) => [...turn.querySelectorAll('ms-thought-chunk')]));
     const thought = thoughtNodes.map((x) => x.innerText).join('\n');
     const answerLen = last
       ? [...last.querySelectorAll('ms-text-chunk')].filter((x) => !x.closest('ms-thought-chunk')).reduce((n, x) => n + (x.innerText || '').trim().length, 0)
@@ -93,7 +94,8 @@ async function readState(page) {
     const loading = last ? last.querySelector('ms-chat-loading-indicator') : null;
     const errEl = last ? last.querySelector('.model-error') : null;
     const alerts = [...document.querySelectorAll('[role=alert], ms-callout, .error-container, .error-message, snack-bar-container, mat-snack-bar-container, .v4-toast-error, simple-snack-bar')]
-      .map((x) => (x.innerText || '').trim()).filter(Boolean).map((s) => s.slice(0, 300));
+      .map((x) => (x.innerText || '').trim()).filter(Boolean).map((s) => s.slice(0, 300))
+      .filter((s) => !baselineAlerts.includes(s));
     return {
       runTxt,
       stopVisible: /stop/i.test(runTxt || ''),
@@ -101,6 +103,7 @@ async function readState(page) {
       phase: loading ? loading.innerText.replace(/\s+/g, ' ').trim().slice(0, 60) : '',
       turns: turns.length,
       modelTurns: model.length,
+      newModelTurns: newModel.length,
       answerLen,
       answerText,
       thought,
@@ -110,7 +113,7 @@ async function readState(page) {
       temporary: /won.?t be saved automatically/i.test(document.body.innerText),
       url: location.href,
     };
-  });
+  }, { afterModelTurns, baselineAlerts });
 }
 
 async function switchState(page, label) {
@@ -223,21 +226,16 @@ async function ensureGrounding(page, wanted, log) {
 }
 
 async function copyLastAsMarkdown(page, ctx, log) {
-  try {
-    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl() });
-  } catch (e) { log(`grantPermissions: ${String(e.message).slice(0, 80)}`); }
   const turn = page.locator('ms-chat-turn').filter({ has: page.locator('.chat-turn-container.model') }).last();
   await turn.scrollIntoViewIfNeeded().catch(() => {});
   await turn.hover();
   await turn.locator('button[aria-label="Open options"]').click({ force: true });
   const item = page.locator('[role=menuitem]', { hasText: /Copy as markdown/i }).first();
   await item.waitFor({ timeout: 8000 });
+  await page.evaluate(() => { window.__aistudioCopiedText = ''; });
   await item.click();
   await sleep(700);
-  return page.evaluate(async () => {
-    if (window.__aistudioCopiedText) return window.__aistudioCopiedText;
-    try { return await navigator.clipboard.readText(); } catch { return ''; }
-  });
+  return page.evaluate(() => window.__aistudioCopiedText || '');
 }
 
 async function lastModelTurnText(page) {
@@ -313,10 +311,11 @@ function wordsSimilar(a, b) {
   return common / Math.max(wa.size, wb.size) >= 0.35;
 }
 
-async function uploadFilesViaUi(page, files, accountId, log, meta, required = false) {
+async function uploadFilesViaUi(page, files, accountId, log, meta, required = false, beforeAlerts = []) {
   const paths = files.map((raw) => typeof raw === 'string' ? raw : raw.path).filter(Boolean);
   if (!paths.length) return;
-  meta.driveWarning = `Файлы будут сохранены в Google Drive аккаунта ${accountId || 'AI Studio'} и могут использоваться для улучшения продуктов Google.`;
+  const names = paths.map((p) => path.basename(p));
+  meta.driveWarning = `AI Studio: файлы ${names.join(', ')} загружаются в Google Drive аккаунта ${accountId || 'AI Studio'}. Они могут использоваться для улучшения продуктов Google.`;
   log(meta.driveWarning);
   const consentError = () => {
     const e = new AiStudioError('blocked', `на аккаунте ${accountId || 'AI Studio'} не подтверждено согласие AI Studio на загрузку медиа; владелец должен один раз нажать Acknowledge`);
@@ -347,14 +346,27 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, required = fa
   await sleep(1200);
   if (await page.locator('#copyright-acknowledgement-dialog').isVisible().catch(() => false)) throw consentError();
   const deadline = Date.now() + 90_000;
+  const missingSince = new Map(paths.map((p) => [path.basename(p), Date.now()]));
   while (Date.now() < deadline) {
-    const errors = await page.locator('.model-error, mat-snack-bar-container, .v4-toast-error').allInnerTexts().catch(() => []);
+    const errors = (await page.locator('mat-snack-bar-container, .v4-toast-error').allInnerTexts().catch(() => []))
+      .map((x) => x.trim()).filter((x) => x && !beforeAlerts.includes(x));
     if (errors.length) throw deliveryError(`AI Studio upload failed: ${errors.join(' | ').slice(0, 300)}`);
     const missing = [];
     for (const p of paths) {
       const name = path.basename(p);
-      const chip = page.locator('div.multi-media-row.composer-attachments-shelf, ms-file-chip, .file-chip, [data-test-id*="file"]', { hasText: name }).first();
-      if (!(await chip.count())) missing.push(name);
+      const chip = page.locator('ms-prompt-media, ms-file-chip, .file-chip, [data-test-id*="file"]', { hasText: name }).first();
+      const text = await chip.innerText().catch(() => '');
+      const hasName = text.includes(name);
+      const ready = hasName && !/loading\.\.\./i.test(text) && /[\d,.]+\s*tokens?/i.test(text);
+      if (!ready) {
+        missing.push(name);
+        if (hasName && /token count failed|unsupported file/i.test(text)) {
+          throw deliveryError(`AI Studio не смог обработать файл ${name}: ${text.replace(/\s+/g, ' ').trim()}`);
+        }
+        if (!hasName && Date.now() - missingSince.get(name) > 8_000) {
+          throw deliveryError(`AI Studio не принял файл ${name}`);
+        }
+      }
     }
     if (!missing.length) {
       meta.uploaded = paths.map((p) => ({ name: path.basename(p), mode: 'upload' }));
@@ -362,7 +374,7 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, required = fa
     }
     await sleep(500);
   }
-  throw deliveryError(`AI Studio upload did not finish: ${paths.map(path.basename).join(', ')}`);
+  throw deliveryError(`AI Studio upload did not finish: ${paths.map((p) => path.basename(p)).join(', ')}`);
 }
 
 /**
@@ -403,6 +415,8 @@ async function sendPrompt({
   const requestedFiles = [...(Array.isArray(files) ? files : []), ...(file ? [file] : [])].filter(Boolean);
   const selectedFileMode = String(fileMode || process.env.WEB_GEMINI_AISTUDIO_FILES || 'inline').toLowerCase();
   if (!['inline', 'upload'].includes(selectedFileMode)) throw new AiStudioError('unsupported', `unknown AI Studio file mode: ${selectedFileMode}`);
+  const maxInlineChars = Number(process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS) > 0
+    ? Number(process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS) : 600_000;
   const modelId = resolveModelId(model);
   const useTemporary = temporary == null ? envFlag('WEB_GEMINI_AISTUDIO_TEMPORARY', true) : Boolean(temporary);
   const stallLimit = Number(stallMs) > 0 ? Number(stallMs) : Number(process.env.WEB_GEMINI_AISTUDIO_STALL_MS) || 30 * 60_000;
@@ -419,6 +433,7 @@ async function sendPrompt({
   const pw = gemini.getPlaywright();
   const browser = await pw.chromium.connectOverCDP(`http://127.0.0.1:${port || process.env.GEMINI_CDP_PORT || '9222'}`);
   let page = null;
+  let preservePage = Boolean(convId && !isNewChat);
   const meta = { site: 'aistudio', model: modelId, thinking, grounding: Boolean(grounding), temporary: useTemporary, promptChars: prompt.length, account: accountId, resumed: Boolean(convId && !isNewChat), fileMode: selectedFileMode };
   const cancelReason = () => {
     try {
@@ -436,7 +451,7 @@ async function sendPrompt({
         if (marker.name === convId && candidate.url().startsWith(baseUrl())) { page = candidate; break; }
       }
       if (!page) {
-        const lost = new AiStudioError('failed', `AI Studio conversation lost: ${convId}`);
+        const lost = new AiStudioError('failed', 'Разговор в AI Studio потерян (вкладка закрыта или Chrome перезапущен); следующее сообщение начнёт новый чат без прежнего контекста');
         lost.code = 'WEB_GEMINI_CONVERSATION_LOST';
         lost.convId = convId;
         throw lost;
@@ -486,9 +501,10 @@ async function sendPrompt({
     }
     meta.switches = {};
     for (const l of SWITCHES) meta.switches[l] = await switchState(page, l);
+    const uploadBase = await readState(page);
 
     if (selectedFileMode === 'upload' && requestedFiles.length) {
-      await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery));
+      await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery), uploadBase.alerts);
     }
 
     let text = String(prompt).replace(/\r\n/g, '\n');
@@ -511,10 +527,16 @@ async function sendPrompt({
       }
       if (blocks.length) text += `\n\n${blocks.join('\n\n')}`;
     }
+    if (selectedFileMode === 'inline' && text.length > maxInlineChars) {
+      const e = new AiStudioError('unsupported', `слишком большой текст для AI Studio (${text.length} знаков); включите upload или уменьшите материалы`);
+      e.code = 'WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE';
+      e.rotatable = false;
+      throw e;
+    }
     if (convId && !isNewChat) {
       const current = await readState(page);
       if (current.turns < 1) {
-        const lost = new AiStudioError('failed', `AI Studio conversation ${convId} has no history`);
+        const lost = new AiStudioError('failed', 'Разговор в AI Studio потерян (вкладка закрыта или Chrome перезапущен); следующее сообщение начнёт новый чат без прежнего контекста');
         lost.code = 'WEB_GEMINI_CONVERSATION_LOST';
         throw lost;
       }
@@ -565,7 +587,7 @@ async function sendPrompt({
         });
         throw new AiStudioError('cancelled', `prompt cancelled (${why})`);
       }
-      try { st = await readState(page); errStreak = 0; } catch (e) {
+      try { st = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts }); errStreak = 0; } catch (e) {
         if (++errStreak >= 8) throw new AiStudioError('failed', `AI Studio page unreadable: ${String(e.message).slice(0, 160)}`);
         continue;
       }
@@ -676,6 +698,7 @@ async function sendPrompt({
     if (typeof onChunk === 'function' && !sentAnswer) { try { onChunk(answer); } catch {} }
 
     const finalAnswer = meta.copyMismatch ? domText : answer;
+    preservePage = true;
     const res = new String(finalAnswer);
     res.text = finalAnswer;
     res.rawText = finalAnswer;
@@ -702,7 +725,8 @@ async function sendPrompt({
     }
     throw e;
   } finally {
-    if (page) await page.evaluate(() => { window.__aistudioLastUsedAt = Date.now(); }).catch(() => {});
+    if (page && preservePage) await page.evaluate(() => { window.__aistudioLastUsedAt = Date.now(); }).catch(() => {});
+    if (page && !preservePage) await page.close().catch(() => {});
     await browser.close().catch(() => {}); // only disconnects from the shared Chrome
   }
 }

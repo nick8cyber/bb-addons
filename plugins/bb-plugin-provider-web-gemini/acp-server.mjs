@@ -915,13 +915,17 @@ export function appendThoughtLog(filePath, eventType, payload) {
 export function classifyFailure(err, authHint = null) {
   const message = (err?.message || String(err || "")).trim();
 
+  if (err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
+    return { category: "conversation-lost", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+
   if (err?.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT" || /согласие AI Studio на загрузку|copyright acknowledgement|media upload consent/i.test(message)) {
     return { category: "upload-consent", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
-  if (err?.code === "WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED" || /safety block|blocked for safety|безопасност/i.test(message)) {
+  if (err?.code === "WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED" || /AI Studio (?:safety block|заблокировал ответ по безопасности)/i.test(message)) {
     return { category: "safety-blocked", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
-  if (err?.code === "WEB_GEMINI_AISTUDIO_PERMISSION" || err?.code === "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" || /Permission denied.*AI Studio|unusual account activity|Verify your account|suspended/i.test(message)) {
+  if (err?.code === "WEB_GEMINI_AISTUDIO_PERMISSION" || err?.code === "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" || /AI Studio Permission denied|AI Studio.*(?:unusual account activity|Verify your account|suspended)/i.test(message)) {
     return { category: "human-action", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
 
@@ -972,7 +976,7 @@ export function classifyFailure(err, authHint = null) {
 
   // 3. rate-limit
   const parsedReset = parseResetTimeMs(message);
-  if (err?.code === "WEB_GEMINI_AISTUDIO_QUOTA" || /quota exceeded.*tomorrow|daily limit of (?:requests|tokens)/i.test(message)) {
+  if (err?.code === "WEB_GEMINI_AISTUDIO_QUOTA" || /AI Studio quota exceeded.*(?:tomorrow|resets in)/i.test(message)) {
     const now = Date.now();
     const untilMs = now + 24 * 3600_000;
     return { category: "rate-limit", cooldownMs: untilMs - now, untilMs, rotatable: true, parkedReason: "quota" };
@@ -2566,6 +2570,25 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   if (task?.signal?.aborted && task?.signal?.reason === "deadline exceeded") return "deadline";
                   if (abortCtrl.signal.aborted || task?.signal?.aborted || s.activeGen !== gen) return "cancelled";
                   return false;
+                },
+                onEvent: (event) => {
+                  const message = typeof event?.msg === "string" ? event.msg : "";
+                  if (!message.startsWith("AI Studio: файлы ")) return;
+                  const toolCallId = `aistudio-upload-${gen}`;
+                  upd({
+                    sessionUpdate: "tool_call",
+                    toolCallId,
+                    kind: "other",
+                    title: message.split(". Они")[0],
+                    status: "in_progress",
+                  });
+                  upd({
+                    sessionUpdate: "tool_call_update",
+                    toolCallId,
+                    status: "completed",
+                    content: [{ type: "content", content: { type: "text", text: message } }],
+                  });
+                  slog("aistudio:drive-warning", { sessionId, account: backend.id, message });
                 },
                 attempt: attempts + 1,
                 maskText: (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb,
