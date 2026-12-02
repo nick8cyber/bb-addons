@@ -18,6 +18,7 @@ const { values: a } = parseArgs({
     text: { type: "string", default: "Reply with the single word: OK" }, headless: { type: "string", default: "xvfb" },
     pool: { type: "string", default: path.join(os.homedir(), ".bb/plugins/provider-web-gemini/pool.json") },
     "timeout-min": { type: "string", default: "20" },
+    cwd: { type: "string", default: "/tmp" },
   },
 });
 if (!a.account) { console.error("usage: node scripts/aistudio-acp-smoke.mjs --account ID [--model flash-lite] [--thinking low] [--text ...]"); process.exit(2); }
@@ -42,7 +43,7 @@ let code = 0;
 try {
   send({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
   await waitFor((l) => l.id === 1, 15000);
-  send({ id: 2, method: "session/new", params: { cwd: "/tmp" } });
+  send({ id: 2, method: "session/new", params: { cwd: a.cwd } });
   const sid = (await waitFor((l) => l.id === 2, 15000)).result.sessionId;
   send({ id: 3, method: "session/set_model", params: { sessionId: sid, modelId: a.model } });
   await waitFor((l) => l.id === 3, 15000);

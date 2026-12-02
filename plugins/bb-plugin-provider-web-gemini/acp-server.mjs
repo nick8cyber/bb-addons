@@ -2044,6 +2044,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const upd = (update) =>
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
   const { task, context } = attachments;
+  // После отменённого обычного хода следующий prompt — новая генерация.
+  // Старый AbortController уже остановит прежнюю попытку, поэтому флаг
+  // сессии можно сбросить до входа в общую очередь.
+  if (!task && s.cancelled) {
+    s.cancelled = false;
+    s._cancelRequested = false;
+  }
   const tj = task?.journal;
   const profile = tj?.turn.profile ?? s;
   if (profile?.model) {
