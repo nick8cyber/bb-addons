@@ -38,15 +38,17 @@ export default function plugin(bb) {
     // при исключении переменную не задавать (дальше шаги 2–3)
   }
   const launchEnv = orchestratorDataDir ? { WEB_GEMINI_ORCHESTRATOR_DATA_DIR: orchestratorDataDir } : {};
-  for (const [id, displayName, badgeLabel] of [
-    ["acp-web-gemini", "Gemini (Web)", "Gemini"],
-    ["acp-argon", "Gemini (Argon)", "Argon"],
+  for (const [id, displayName, badgeLabel, siteEnv] of [
+    ["acp-web-gemini", "Gemini (Web)", "Gemini", {}],
+    ["acp-argon", "Gemini (Argon)", "Argon", {}],
+    // Same server, same account pool and leases; requests go through aistudio.google.com.
+    ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", { WEB_GEMINI_SITE: "aistudio" }],
   ]) {
     const acpLaunchSpec = {
       displayName,
       command: process.execPath,
       args: [scriptPath],
-      env: { ...launchEnv },
+      env: { ...launchEnv, ...siteEnv },
       permissionCli: {
         insertAfterArgs: 1,
         full: ["--session-access=read-only"],

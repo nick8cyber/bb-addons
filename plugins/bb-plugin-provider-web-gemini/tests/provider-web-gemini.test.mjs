@@ -1838,7 +1838,7 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
       },
     },
   });
-  assert.equal(registered.length, 2);
+  assert.equal(registered.length, 3);
   const primary = registered.find((p) => p.id === "acp-web-gemini");
   assert.ok(primary, "Primary provider acp-web-gemini must be registered");
   assert.equal(primary.displayName, "Gemini (Web)");
@@ -1847,6 +1847,19 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
   const legacy = registered.find((p) => p.id === "acp-argon");
   assert.ok(legacy, "Legacy provider acp-argon must be registered for backward compatibility");
   assert.equal(legacy.displayName, "Gemini (Argon)");
+
+  // AI Studio provider: same server and pool, only the site differs
+  const aistudio = registered.find((p) => p.id === "acp-web-gemini-aistudio");
+  assert.ok(aistudio, "provider acp-web-gemini-aistudio must be registered");
+  assert.equal(aistudio.displayName, "Gemini (AI Studio)");
+  assert.equal(aistudio.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, "aistudio");
+  assert.equal(primary.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, undefined, "ordinary providers keep gemini.google.com");
+  assert.equal(legacy.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, undefined);
+  assert.equal(
+    aistudio.deriveProviderOptions({ threadId: "thr_x" }).acpLaunchSpec.env.WEB_GEMINI_SITE,
+    "aistudio",
+    "thread-bound launches keep the site too",
+  );
 
   // Test resolveServerScript with WEB_GEMINI_USE_BUNDLED
   const prevUse = process.env.WEB_GEMINI_USE_BUNDLED;

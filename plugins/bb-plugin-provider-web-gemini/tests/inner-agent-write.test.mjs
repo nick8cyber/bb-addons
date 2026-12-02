@@ -192,7 +192,7 @@ test("both provider ids launch a write-capable server for BB threads even with a
   try {
     const registrations = [];
     plugin({ providers: { register: (provider) => registrations.push(provider) } });
-    assert.equal(registrations.length, 2);
+    assert.equal(registrations.length, 3);
     assert.equal(resolveServerScript(), old);
     for (const provider of registrations) {
       assert.deepEqual(provider.capabilities.permissionModes, ["full", "accept-edits"]);

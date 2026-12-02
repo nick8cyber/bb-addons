@@ -3677,7 +3677,7 @@ test("Точка входа (PLUG-423): index.mjs передаёт WEB_GEMINI_OR
   try {
     delete process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR;
     plugin(fakeBb);
-    assert.equal(registered.length, 2);
+    assert.equal(registered.length, 3);
     for (const reg of registered) {
       assert.equal(reg.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR, "/custom/fictitious/bb-data/plugins/orchestrator");
       const derived = reg.deriveProviderOptions({ threadId });

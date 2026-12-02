@@ -478,7 +478,7 @@ export function pickBackendFromState(state, excludeId, owner, now, requestedMode
   return { backend: eligibleTier[0] };
 }
 
-function acquireInState(state, b, owner, now) {
+export function acquireInState(state, b, owner, now) {
   const e = accEnsure(state, b.id);
   e.lastUsedMs = now;
   e.inUseUntilMs = now + LEASE_TTL_MS;
@@ -948,7 +948,7 @@ export function classifyFailure(err, authHint = null) {
     /generation still running after (?:540|900|\d+)s cap|generation did not complete within (?:540|900|\d+)s cap|stream_timeout|argon_stream_timeout|web_gemini_stream_timeout|hung page|stalled generation|generation stalled/i.test(
       message
     ) ||
-    (err && (err.code === "WEB_GEMINI_STREAM_TIMEOUT" || err.code === "ARGON_STREAM_TIMEOUT" || err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || err.name === "TimeoutError")) ||
+    (err && (err.code === "WEB_GEMINI_STREAM_TIMEOUT" || err.code === "ARGON_STREAM_TIMEOUT" || err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || err.code === "WEB_GEMINI_AISTUDIO_UNAVAILABLE" || err.name === "TimeoutError")) ||
     DRIVER_TRANSIENT_RE.test(message)
   ) {
     return {
@@ -1081,7 +1081,14 @@ function getDriver() {
     // injected instead of the real CDP driver so failure/rotation paths run
     // without a browser. Unset in production launches.
     const override = process.env.WEB_GEMINI_DRIVER_MODULE || process.env.ARGON_DRIVER_MODULE;
-    driver = override ? require(override) : require("./src/gemini-driver.js");
+    // WEB_GEMINI_SITE=aistudio (set by the "Gemini (AI Studio)" provider) sends the same requests through
+    // aistudio.google.com instead of gemini.google.com; account pool and leases are shared either way.
+    const site = String(process.env.WEB_GEMINI_SITE || "gemini").toLowerCase();
+    driver = override
+      ? require(override)
+      : site === "aistudio"
+        ? require("./src/aistudio-driver.js")
+        : require("./src/gemini-driver.js");
   }
   return driver;
 }
