@@ -1860,6 +1860,9 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
     "aistudio",
     "thread-bound launches keep the site too",
   );
+  // windowed Chrome is the verified mode for AI Studio; an explicit server-level choice still wins
+  assert.ok(aistudio.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_HEADLESS, "AI Studio provider always carries a browser mode");
+  assert.equal(primary.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_HEADLESS, undefined, "ordinary providers are not touched");
 
   // Test resolveServerScript with WEB_GEMINI_USE_BUNDLED
   const prevUse = process.env.WEB_GEMINI_USE_BUNDLED;

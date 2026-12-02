@@ -42,7 +42,12 @@ export default function plugin(bb) {
     ["acp-web-gemini", "Gemini (Web)", "Gemini", {}],
     ["acp-argon", "Gemini (Argon)", "Argon", {}],
     // Same server, same account pool and leases; requests go through aistudio.google.com.
-    ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", { WEB_GEMINI_SITE: "aistudio" }],
+    // Only the windowed (xvfb) Chrome has been verified against AI Studio, so that is the default here
+    // unless the bb server environment already chose a mode.
+    ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", {
+      WEB_GEMINI_SITE: "aistudio",
+      WEB_GEMINI_HEADLESS: process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || "xvfb",
+    }],
   ]) {
     const acpLaunchSpec = {
       displayName,
