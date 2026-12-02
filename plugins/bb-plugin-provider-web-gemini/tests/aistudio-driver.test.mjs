@@ -30,6 +30,10 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 <main id="chat"></main>
 <textarea aria-label="Enter a prompt" id="tb"></textarea>
 <button class="ctrl-enter-submits" id="run">Run Ctrl keyboard_return</button>
+<button data-test-id="add-media-button" aria-label="Insert images, videos, audio, or files" id="plus">+</button>
+<div id="upload-menu" class="hidden"><button role="menuitem" class="upload-file-menu-item">Upload files</button></div>
+<input class="file-input" type="file" multiple>
+<mat-dialog-container id="copyright-acknowledgement-dialog" class="hidden"><button aria-label="Agree to the copyright acknowledgement">Acknowledge</button></mat-dialog-container>
 <script>
 const Q = new URLSearchParams(location.search);
 const MODE = (document.cookie.match(/mockmode=(\\w+)/) || [])[1] || 'ok';
@@ -40,6 +44,8 @@ $('temp').onclick = () => { temporary = true; $('menu').classList.add('hidden');
 $('think').onclick = () => $('opts').classList.toggle('hidden');
 document.querySelectorAll('mat-option').forEach((o) => o.onclick = () => { $('think').textContent = o.textContent; $('opts').classList.add('hidden'); });
 $('grounding').onclick = (e) => e.target.setAttribute('aria-checked', e.target.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+$('plus').onclick = () => $('upload-menu').classList.remove('hidden');
+document.querySelector('.upload-file-menu-item').onclick = () => { $('copyright-acknowledgement-dialog').classList.remove('hidden'); };
 function turn(role, inner) {
   const t = document.createElement('ms-chat-turn');
   t.innerHTML = '<div class="chat-turn-container ' + role + '">' + inner + '</div>';
@@ -117,7 +123,7 @@ test("happy path: settings are applied and the Markdown answer is returned", { s
   assert.equal(res.meta.groundingState, false, "grounding switched off");
   assert.equal(res.meta.thinkingShown, "High");
   assert.equal(res.meta.insertedChars, "audit this\nline two".length);
-  assert.equal(res.convId, null);
+  assert.match(res.convId, /^aist-/);
   assert.equal(submitted, 1);
   assert.ok(thoughts.join("").includes("thinking about it"));
   assert.ok(events.some((m) => m.includes("grounding: true -> false")));
@@ -144,9 +150,17 @@ test("a chat that vanishes after submit is reported, not waited on forever", { s
   await assert.rejects(() => runWithCookie("reset"), (e) => e.kind === "failed" && /chat was reset/.test(e.message));
 });
 
-test("follow-ups and files are refused up front", { skip: !haveChrome && "no Chrome" }, async () => {
-  await assert.rejects(() => run({ convId: "abc", isNewChat: false }), (e) => e.kind === "unsupported");
-  await assert.rejects(() => run({ files: ["/tmp/x"] }), (e) => e.kind === "unsupported");
+test("follow-ups reuse the marked AI Studio tab; files are explicit until upload consent", { skip: !haveChrome && "no Chrome" }, async () => {
+  const first = await run();
+  const second = await run({ convId: first.convId, isNewChat: false });
+  assert.equal(second.meta.resumed, true);
+  const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-file-")), "pkg.md");
+  fs.writeFileSync(tmp, "CODEWORD_INLINE");
+  const inline = await run({ files: [tmp] });
+  assert.equal(inline.meta.fileMode, "inline");
+  assert.equal(inline.meta.files[0].name, "pkg.md");
+  await assert.rejects(() => run({ files: [tmp], fileMode: "upload" }), (e) => e.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT");
+  fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
 });
 
 test("failure classes map onto the pool's rotation rules", async () => {

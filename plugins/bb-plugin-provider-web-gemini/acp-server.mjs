@@ -915,6 +915,16 @@ export function appendThoughtLog(filePath, eventType, payload) {
 export function classifyFailure(err, authHint = null) {
   const message = (err?.message || String(err || "")).trim();
 
+  if (err?.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT" || /согласие AI Studio на загрузку|copyright acknowledgement|media upload consent/i.test(message)) {
+    return { category: "upload-consent", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === "WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED" || /safety block|blocked for safety|безопасност/i.test(message)) {
+    return { category: "safety-blocked", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === "WEB_GEMINI_AISTUDIO_PERMISSION" || err?.code === "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" || /Permission denied.*AI Studio|unusual account activity|Verify your account|suspended/i.test(message)) {
+    return { category: "human-action", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+
   // 0. unknown-dialog
   if (
     (err && (err.code === "WEB_GEMINI_UNKNOWN_DIALOG" || err.code === "ARGON_UNKNOWN_DIALOG" || err.code === "WEB_GEMINI_DIALOG_UNCLOSED")) ||
@@ -962,6 +972,11 @@ export function classifyFailure(err, authHint = null) {
 
   // 3. rate-limit
   const parsedReset = parseResetTimeMs(message);
+  if (err?.code === "WEB_GEMINI_AISTUDIO_QUOTA" || /quota exceeded.*tomorrow|daily limit of (?:requests|tokens)/i.test(message)) {
+    const now = Date.now();
+    const untilMs = now + 24 * 3600_000;
+    return { category: "rate-limit", cooldownMs: untilMs - now, untilMs, rotatable: true, parkedReason: "quota" };
+  }
   if (
     parsedReset !== null ||
     /rate-limit|rate limit|quota|limit resets|thinking level unavailable|thinking level is rate-limited|try again later|too many requests|лимит|повторите попытку позже/i.test(
@@ -1649,6 +1664,18 @@ export function configOptionsFor(s, backends = BACKENDS, state = null) {
       ],
     },
   ];
+  if (String(process.env.WEB_GEMINI_SITE || "").toLowerCase() === "aistudio") {
+    opts.push({
+      id: "aistudio_files",
+      category: "files",
+      type: "select",
+      currentValue: s.aistudioFiles || (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
+      options: [
+        { value: "inline", name: "Вставлять текст в сообщение" },
+        { value: "upload", name: "Загружать в AI Studio (сохранится в Google Drive)" },
+      ],
+    });
+  }
   if (backends.length > 1) {
     const capable = backends.filter((b) => modelSupportedOnAccount(s.model, b, st));
     let currentAccount = "auto";
@@ -2528,6 +2555,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 strictModel: true,
                 signal: abortCtrl.signal,
                 files: filesPending,
+                fileMode: s.aistudioFiles || process.env.WEB_GEMINI_AISTUDIO_FILES || "inline",
                 sessionId,
                 downloadsDir: task ? null : DOWNLOADS_DIR,
                 requireFullDelivery: Boolean(task),
@@ -2977,6 +3005,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activePromptSessionId = null;
           return r;
         } catch (err) {
+          if (!task && err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
+            // Синтетический convId привязан к вкладке AI Studio. После её
+            // потери следующий ход должен открыть новый временный чат.
+            s.convId = null;
+            s.backend = null;
+          }
           if (err?.stallEvidence) {
             recordStallEvidence(err.stallEvidence);
           }
@@ -3232,9 +3266,6 @@ async function cleanShutdown() {
   process.exit(0);
 }
 
-process.on("SIGTERM", () => { void cleanShutdown(); });
-process.on("SIGINT", () => { void cleanShutdown(); });
-
 /* ---------- JSON-RPC request dispatcher ---------- */
 async function sendSession(id, sessionId, session) {
   if (BB_THREAD_ARG) {
@@ -3465,6 +3496,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
       model: session.model,
       thinking: session.thinking,
       account: session.account,
+      aistudioFiles: session.aistudioFiles,
       research: context.research,
     });
   }
@@ -3638,6 +3670,7 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     thinking: entry.record.thinking ?? "medium",
     convId: entry.record.convId ?? null,
     account: entry.record.account ?? "auto",
+    aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
     backend: BACKENDS.find((b) => b.id === entry.record.backendId) ?? null,
     geminiTurnCount: entry.record.geminiTurnCount ?? (entry.record.lastTurnNo ?? 0),
     journal: entry,
@@ -3683,7 +3716,7 @@ async function validateSessionRecord(entry, cwd) {
 function persistSessionProfile(s) {
   if (!s?.journal) return;
   try {
-    journal.saveSessionRecord(STATE_DIR, s.journal, { model: s.model, thinking: s.thinking, account: s.account });
+    journal.saveSessionRecord(STATE_DIR, s.journal, { model: s.model, thinking: s.thinking, account: s.account, aistudioFiles: s.aistudioFiles });
   } catch {}
 }
 
@@ -3723,6 +3756,7 @@ async function handleSessionNew(msg, p) {
     convId: null,
     account: "auto",
     backend: null,
+    aistudioFiles: process.env.WEB_GEMINI_AISTUDIO_FILES || "inline",
   };
   sessions.set(sessionId, s);
   sessions.set(`argon-${uniq}`, s);
@@ -3764,6 +3798,7 @@ async function handleSessionLoad(msg, p) {
     convId: null,
     account: "auto",
     backend: null,
+    aistudioFiles: process.env.WEB_GEMINI_AISTUDIO_FILES || "inline",
   };
   sessions.set(newId, s);
   sessions.set(`argon-${newId.slice("web-gemini-".length)}`, s);
@@ -3863,6 +3898,12 @@ export function dispatch(msg) {
           s.convId = null;
           resetModelForAccount(s);
         }
+      } else if (cid === "aistudio_files") {
+        if (String(process.env.WEB_GEMINI_SITE || "").toLowerCase() !== "aistudio" || !["inline", "upload"].includes(val)) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `unknown AI Studio file mode "${val}"` } });
+          return;
+        }
+        s.aistudioFiles = val;
       } else {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `unknown config option "${cid}"` } });
         return;
@@ -3986,6 +4027,10 @@ function dispatchPrompt(msg, sess) {
 /* ---------- CLI entrypoint ---------- */
 export function startServer({ webDriver } = {}) {
   if (webDriver) driver = webDriver;
+  // Сигналы принадлежат только реально запущенному ACP-серверу. Импорт
+  // модуля в smoke-тест или утилиту не должен перехватывать SIGTERM.
+  process.on("SIGTERM", () => { void cleanShutdown(); });
+  process.on("SIGINT", () => { void cleanShutdown(); });
   reapOrphanAcpServers();
   void reapOrphanBrowserGroups().catch((e) => slog("reaper:browser-groups-error", { error: String(e) }));
   // §7.2/§9: чистка журнала (TTL/лимит записей) до чистки вложений — файлы,
