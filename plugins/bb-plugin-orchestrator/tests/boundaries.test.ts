@@ -686,6 +686,28 @@ test("§24.1 п.6: post-checkout из треда с ролью в чужой к�
   assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, 1);
 });
 
+test("§24.1 п.6: post-checkout не теряется из-за remote/removed coordinator_worktrees с тем же путём", async () => {
+  const { tmp, store, env, db, bbDb, bbCalls: calls } = await roleEnv("orch-postco-host-");
+  store.setThreadRole("thr_coord", "orchestrator", "owner");
+  const repo = join(tmp, "owner-copy");
+  initRepo(repo);
+  const insert = db.prepare(
+    `INSERT INTO coordinator_worktrees (
+       project_id, coordinator_thread_id, env_id, host_id, repo_root,
+       worktree_path, state, created_at, updated_at
+     ) VALUES ('p', 'thr_coord', ?, ?, ?, ?, ?, 0, 0)`,
+  );
+  insert.run("env_r1", "h2", repo, repo, "active");
+  insert.run("env_r2", "h1", repo, repo, "removed");
+  db.close();
+  initBbDb(bbDb, [], []);
+  const e = { ...env, BB_THREAD_ID: "thr_coord" };
+  assert.equal(git(repo, ["checkout", "-q", "-b", "feature"], e).status, 0);
+  const lines = readFileSync(calls, "utf8").trim().split("\n");
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /^orchestrator checkout-notice --copy .*owner-copy --branch feature/);
+});
+
 // ────────────────────────────────────────────────────────────────────────
 // §24.1 п.3: живая копия — только чтение + reference-transaction
 // ────────────────────────────────────────────────────────────────────────

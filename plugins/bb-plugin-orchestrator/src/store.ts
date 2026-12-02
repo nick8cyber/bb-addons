@@ -4,6 +4,12 @@
  * `thread_roles` are added by the roles task (PLUG-141), after these.
  */
 import type { Database } from "better-sqlite3";
+import {
+  dirname as dirnamePath,
+  normalize as normalizePath,
+  resolve as resolvePath,
+  sep,
+} from "node:path";
 import { OrchestratorError } from "./errors.js";
 import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
@@ -591,6 +597,8 @@ export const MIGRATIONS: readonly string[] = [
    ALTER TABLE releases ADD COLUMN restore_head TEXT;
    ALTER TABLE releases ADD COLUMN restore_lock_path TEXT;
    ALTER TABLE releases ADD COLUMN restore_owner TEXT`,
+  `ALTER TABLE releases ADD COLUMN host_id TEXT`,
+  `ALTER TABLE releases ADD COLUMN common_dir TEXT`,
 ];
 
 export type CommandRunStatus =
@@ -793,6 +801,10 @@ export interface ReleaseRow {
   /** §2 r10 п.0: realpath основного каталога репозитория — идентичность
    * цели вместе с target_branch. */
   repo_root: string | null;
+  host_id: string | null;
+  /** PLUG-457/#668: realpath `--git-common-dir` — идентичность цели для
+   * копий с вынесенными метаданными (`separate-git-dir`). */
+  common_dir: string | null;
   /** §2 r10 п.3: open | closed | merged | error | legacy |
    * superseded | closed_final — «72 ч» это флаг pr_stale_notified,
    * не состояние (опрос до MERGED/CLOSED продолжается молча). */
@@ -825,6 +837,10 @@ export interface ReleaseRow {
 
 type ReleaseStatusSummary = Pick<ReleaseRow,
   "id" | "task_key" | "status" | "stage" | "last_output_line" | "error"
+>;
+type ReleaseRepoBinding = Pick<
+  ReleaseRow,
+  "host_id" | "coordinator_thread_id" | "project_id" | "settings_project_id" | "repo_root"
 >;
 
 export type ThreadRoleSource = "hook" | "delegate" | "owner";
@@ -1067,6 +1083,126 @@ export interface TransitionTaskResult {
   conflict?: boolean;
   task?: TaskQueueRow;
   transitionId?: number;
+}
+
+export function normalizeRepoRoot(raw: string): string {
+  // PLUG-457: НЕ вызывать trim() на пути. В ФС Linux пробелы в конце имени
+  // каталога значимы: `/tmp/repo` и `/tmp/repo ` — два разных каталога.
+  // Убираем только завершающие слэши `/` и суффикс `/.git`.
+  //
+  // §24.1 п.7 / §35.7: функция ЧИСТО строковая — никаких синхронных
+  // обращений к ФС. Симлинки разрешает server.ts асинхронно один раз за
+  // уведомление и передаёт карту канонических путей в `canonicalPaths`.
+  if (raw.length === 0) return raw;
+  const stripGitSuffix = (value: string): string => {
+    const normalized = normalizePath(value);
+    return normalized.endsWith(`${sep}.git`)
+      ? dirnamePath(normalized)
+      : normalized;
+  };
+  let out = stripGitSuffix(raw);
+  try {
+    out = resolvePath(out);
+  } catch {}
+  return stripGitSuffix(out);
+}
+
+/** PLUG-457: нормализация подтверждённого рабочего дерева.
+ *
+ * В отличие от `normalizeRepoRoot` суффикс `/.git` НЕ снимается: рабочий
+ * каталог сам может называться `.git` (например репозиторий внутри
+ * `<parent>/.git`). Снятие суффикса склеивало его с родительским
+ * репозиторием и будило чужого координатора. Только `normalizePath` +
+ * `resolvePath`, без `trim()`: пробелы в конце имени каталога значимы. */
+export function normalizeWorktreePath(raw: string): string {
+  if (raw.length === 0) return raw;
+  let out = normalizePath(raw);
+  try {
+    out = resolvePath(out);
+  } catch {}
+  return out;
+}
+
+/** §35.7: карта `normalizeRepoRoot(сырой путь)` → канонический realpath.
+ * Готовит `server.ts` асинхронно ровно один раз за уведомление, чтобы
+ * хранилище сравнивало пути без синхронных вызовов ФС. */
+export type CanonicalRepoPathMap = ReadonlyMap<string, string>;
+
+export interface RepoHostScope {
+  hostId?: string | null;
+  localHostId?: string | null;
+  canonicalPaths?: CanonicalRepoPathMap | null;
+  /** PLUG-457 (аудит выкладки #660): отдельная карта для СТАРЫХ записей
+   * `coordinator_worktrees.repo_root`, где `/.git` исторически обозначал
+   * каталог метаданных. Точные пути (`releases.repo_root` с подтверждённым
+   * `host_id`, рабочие копии) в неё не попадают и канонизируются без снятия
+   * суффикса `/.git`. */
+  legacyMetaCanonicalPaths?: CanonicalRepoPathMap | null;
+}
+
+/** §35.7 (PLUG-457, аудит выкладки #660): канонизация ТОЧНОГО пути рабочего
+ * корня/копии. Суффикс `/.git` НИКОГДА не снимается: репозиторий может сам
+ * называться `.git` (вложенный `<parent>/.git`), и снятие суффикса склеивало
+ * его с родительским репозиторием. */
+export function canonicalExactRepoRoot(
+  raw: string,
+  scope: RepoHostScope = {},
+): string {
+  const exact = normalizeWorktreePath(raw);
+  return scope.canonicalPaths?.get(exact) ?? exact;
+}
+
+/** §35.7: сравнение сырого пути из БД с каноническим корнем. */
+export function canonicalStoredRepoRoot(
+  raw: string,
+  scope: RepoHostScope = {},
+): string {
+  // PLUG-457 (#660): старые записи `coordinator_worktrees.repo_root` снимали
+  // `/.git` как суффикс каталога метаданных. Точный путь проверяем первым; но
+  // снятие суффикса разрешено только когда сервер сам подтвердил, что это
+  // каталог метаданных (`legacyMetaCanonicalPaths`), а не рабочее дерево
+  // `<parent>/.git`, у которого удалили внутренние метаданные.
+  const exact = normalizeWorktreePath(raw);
+  if (scope.legacyMetaCanonicalPaths?.has(exact)) {
+    return scope.legacyMetaCanonicalPaths.get(exact)!;
+  }
+  if (scope.canonicalPaths?.has(exact)) return scope.canonicalPaths.get(exact)!;
+  if (scope.legacyMetaCanonicalPaths != null) return exact;
+  const legacy = normalizeRepoRoot(raw);
+  return scope.canonicalPaths?.get(legacy) ?? legacy;
+}
+
+/** #660: `releases.repo_root` с подтверждённым `host_id` — всегда точный
+ * рабочий корень (снятие `/.git` запрещено); старые записи без хоста могли
+ * хранить каталог метаданных и сравниваются legacy-правилом. */
+function canonicalReleaseRepoRoot(
+  raw: string,
+  hostId: string | null | undefined,
+  scope: RepoHostScope = {},
+): string {
+  return hostId != null
+    ? canonicalExactRepoRoot(raw, scope)
+    : canonicalStoredRepoRoot(raw, scope);
+}
+
+const normalizedHostId = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value : null;
+
+export function hostScopeIncludesHost(
+  rowHostId: string | null | undefined,
+  scope: RepoHostScope = {},
+): boolean {
+  const targetHost = normalizedHostId(scope.hostId);
+  if (!targetHost) return false;
+  const rowHost = normalizedHostId(rowHostId);
+  if (rowHost) return rowHost === targetHost;
+  return targetHost === normalizedHostId(scope.localHostId);
+}
+
+export function hostScopeIsLocal(scope: RepoHostScope = {}): boolean {
+  const targetHost = normalizedHostId(scope.hostId);
+  const localHost = normalizedHostId(scope.localHostId);
+  return targetHost !== null && localHost !== null && targetHost === localHost;
 }
 
 /** Task keys are case-insensitive in bb; store them uppercased so the
@@ -1928,6 +2064,554 @@ export class DelegationStore {
       )
       .all() as { t: string }[];
     return rows.map((r) => r.t);
+  }
+
+  private alertCoordinatorWorktrees(
+    projectId: string | null,
+    repoRoot: string | null,
+    hostScope: RepoHostScope,
+  ): Array<{ t: string; u: number; p: string | null }> {
+    if (!repoRoot) {
+      if (!projectId || hostScope.hostId != null) return [];
+      return this.db
+        .prepare(
+          `SELECT coordinator_thread_id AS t, updated_at AS u, project_id AS p
+           FROM coordinator_worktrees
+           WHERE state = 'active' AND project_id = ?`,
+        )
+        .all(projectId) as { t: string; u: number; p: string | null }[];
+    }
+    // §7/§35.7: маршрутизируют только ДЕЙСТВУЮЩИЕ привязки. Недействующие
+    // `remove_pending`, `env-removed` и `removed` остаются в журнале, но не
+    // выбирают адресата (аудит выкладки PLUG-457: запись `env-removed` от
+    // чужого проекта больше не пробуждает координатора).
+    const worktrees = this.db
+      .prepare(
+        `SELECT coordinator_thread_id AS t, updated_at AS u, repo_root AS root,
+                host_id AS h, project_id AS p
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND repo_root IS NOT NULL`,
+      )
+      .all() as { t: string; u: number; root: string; h: string | null; p: string | null }[];
+    return worktrees.filter(
+      (row) =>
+        hostScopeIncludesHost(row.h, hostScope) &&
+        canonicalStoredRepoRoot(row.root, hostScope) === repoRoot,
+    );
+  }
+
+  private releaseHostMatches(
+    hostId: string | null,
+    hostScope: RepoHostScope,
+  ): boolean {
+    return Boolean(hostId) && hostId === hostScope.hostId && hostScopeIsLocal(hostScope);
+  }
+
+  alertActiveCoordinatorThreadIds(
+    opts: {
+      projectId?: string | null;
+      repoRoot?: string | null;
+    } & RepoHostScope = {},
+  ): string[] {
+    type Activity = {
+      at: number;
+      projectHit: boolean;
+      repoHit: boolean;
+      /** §35.7: проекты, в которых у координатора ЕСТЬ активная работа
+       * (раздача, задача очереди, локальная выкладка). Привязка
+       * `coordinator_worktrees` к проекту A действует, только если работа
+       * идёт в этом же проекте (или в проекте проверки) — иначе запись от
+       * чужого проекта пробуждала бы завершённого координатора. */
+      activeProjects: Set<string>;
+    };
+    const projectId = opts.projectId || null;
+    const repoRoot = opts.repoRoot ? normalizeWorktreePath(opts.repoRoot) : null;
+    const activity = new Map<string, Activity>();
+    const touch = (threadId: string, at: number): Activity | undefined => {
+      if (!threadId) return undefined;
+      const cur = activity.get(threadId) ?? {
+        at: 0,
+        projectHit: false,
+        repoHit: false,
+        activeProjects: new Set<string>(),
+      };
+      cur.at = Math.max(cur.at, at || 0);
+      activity.set(threadId, cur);
+      return cur;
+    };
+
+    const delegations = this.db
+      .prepare(
+        `SELECT coordinator_thread_id AS t, project_id AS p, updated_at AS u
+         FROM delegations WHERE status IN ('dispatching','running')`,
+      )
+      .all() as { t: string; p: string | null; u: number }[];
+    for (const row of delegations) {
+      const cur = touch(row.t, row.u);
+      if (!cur) continue;
+      if (row.p) cur.activeProjects.add(row.p);
+      if (projectId && row.p === projectId) cur.projectHit = true;
+    }
+
+    const queue = this.db
+      .prepare(
+        `SELECT coordinator_thread_id AS t, project_id AS p, updated_at AS u
+         FROM task_queue WHERE status IN ('running','queued')`,
+      )
+      .all() as { t: string; p: string | null; u: number }[];
+    for (const row of queue) {
+      const cur = touch(row.t, row.u);
+      if (!cur) continue;
+      if (row.p) cur.activeProjects.add(row.p);
+      if (projectId && row.p === projectId) cur.projectHit = true;
+    }
+
+    const releases = this.db
+      .prepare(
+        `SELECT coordinator_thread_id, project_id, settings_project_id, repo_root, host_id, updated_at
+         FROM releases WHERE status IN ('auditing','publishing')`,
+      )
+      .all() as Array<ReleaseRepoBinding & Pick<ReleaseRow, "updated_at">>;
+    const checkoutNoticeScoped = repoRoot !== null || opts.hostId != null;
+    for (const row of releases) {
+      if (checkoutNoticeScoped && !this.releaseHostMatches(row.host_id, opts)) continue;
+      const cur = touch(row.coordinator_thread_id, row.updated_at);
+      if (!cur) continue;
+      // §35.7: активность выкладки — тоже связь с проектом привязки: сама
+      // выкладка идёт под `project_id`, а в режиме `checkout-notice` ещё и
+      // под проектом настройки (родительский проект → вложенный репозиторий).
+      if (row.project_id) cur.activeProjects.add(row.project_id);
+      if (checkoutNoticeScoped && row.settings_project_id) {
+        cur.activeProjects.add(row.settings_project_id);
+      }
+      // §35.7: a `live-checkout` notice knows only the project — the
+      // recorded `project_id` is the exact one (a parent project's
+      // release into a nested repo keeps `settings_project_id` of the
+      // nested repo, and the `||` fallback would hide the parent's own
+      // active coordinator behind an idle reserve). The checkout-notice
+      // path, scoped by a copy/repo root, still keys on the settings
+      // project first (the release runs under it).
+      const releaseProjectMatches = checkoutNoticeScoped
+        ? (row.settings_project_id || row.project_id) === projectId
+        : row.project_id === projectId;
+      if (projectId && releaseProjectMatches) {
+        cur.projectHit = true;
+      }
+      // #660: новая выкладка с подтверждённым `host_id` хранит ТОЧНЫЙ
+      // рабочий корень — `/.git` не снимаем. Старые записи без `host_id`
+      // могли хранить каталог метаданных, для них действует legacy-правило.
+      if (
+        repoRoot &&
+        row.repo_root &&
+        canonicalReleaseRepoRoot(row.repo_root, row.host_id, opts) === repoRoot
+      ) {
+        cur.repoHit = true;
+      }
+    }
+
+    // §35.7: привязка `coordinator_worktrees` маршрутизирует только вместе с
+    // активностью в том же проекте. Запись от чужого проекта (даже действующая)
+    // или недействующая (`env-removed`) не пробуждает завершённого координатора.
+    const worktreeRows = this.alertCoordinatorWorktrees(projectId, repoRoot, opts);
+    const worktreeProjectsByThread = new Map<string, Set<string>>();
+    for (const row of worktreeRows) {
+      if (!row.t) continue;
+      const projects = worktreeProjectsByThread.get(row.t) ?? new Set<string>();
+      if (row.p) projects.add(row.p);
+      worktreeProjectsByThread.set(row.t, projects);
+    }
+
+    return [...activity.entries()]
+      .filter(([threadId, row]) => {
+        if (!projectId && !repoRoot) return true;
+        const worktreeLinkedToActivity = [
+          ...(worktreeProjectsByThread.get(threadId) ?? []),
+        ].some((p) => row.activeProjects.has(p));
+        return row.projectHit || row.repoHit || worktreeLinkedToActivity;
+      })
+      .sort((a, b) => b[1].at - a[1].at || a[0].localeCompare(b[0]))
+      .map(([threadId]) => threadId);
+  }
+
+  projectCoordinatorThreadIds(
+    opts: {
+      projectId?: string | null;
+      repoRoot?: string | null;
+    } & RepoHostScope,
+  ): string[] {
+    const projectId = opts.projectId || null;
+    const repoRoot = opts.repoRoot ? normalizeWorktreePath(opts.repoRoot) : null;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const appendGroup = (rows: Array<{ t: string; u: number }>) => {
+      rows.sort((a, b) => b.u - a.u || a.t.localeCompare(b.t));
+      for (const row of rows) {
+        if (!row.t || seen.has(row.t)) continue;
+        seen.add(row.t);
+        out.push(row.t);
+      }
+    };
+
+    appendGroup(this.alertCoordinatorWorktrees(projectId, repoRoot, opts));
+
+    const releases = this.db
+      .prepare(
+        `SELECT coordinator_thread_id, project_id, settings_project_id, repo_root, host_id, updated_at
+         FROM releases`,
+      )
+      .all() as Array<ReleaseRepoBinding & Pick<ReleaseRow, "updated_at">>;
+    const checkoutNoticeScoped = repoRoot !== null || opts.hostId != null;
+    const scopedReleases = releases.filter((row) => {
+      if (checkoutNoticeScoped && !this.releaseHostMatches(row.host_id, opts)) return false;
+      // §35.7: a `live-checkout` fallback call knows only the project, and
+      // the recorded `project_id` is the exact one. A parent project's
+      // release into a nested repo keeps `settings_project_id` of the
+      // nested repo, and matching on it would wake the parent's coordinator
+      // for a project with no active coordinators of its own (ADR-0051).
+      // The checkout-notice path, scoped by a copy/repo root, still keys
+      // on the settings project as well.
+      const projectHit =
+        projectId !== null &&
+        (checkoutNoticeScoped
+          ? row.settings_project_id === projectId || row.project_id === projectId
+          : row.project_id === projectId);
+      const repoHit =
+        repoRoot !== null &&
+        row.repo_root !== null &&
+        canonicalReleaseRepoRoot(row.repo_root, row.host_id, opts) === repoRoot;
+      return projectHit || repoHit;
+    });
+    appendGroup(scopedReleases.map((row) => ({ t: row.coordinator_thread_id, u: row.updated_at })));
+
+    const delegations = (
+      this.db
+        .prepare(
+          `SELECT coordinator_thread_id AS t, project_id AS p, updated_at AS u
+           FROM delegations`,
+        )
+        .all() as { t: string; p: string | null; u: number }[]
+    ).filter((row) => projectId !== null && row.p === projectId);
+    appendGroup(delegations);
+
+    return out;
+  }
+
+  /** §35.7 п.2 (PLUG-457): тред — координатор истории, даже без строки
+   * в `thread_roles`. Старый координатор по §3 создаёт делегацию/
+   * очередь/выкладку/ворктри, не пописывая роль `orchestrator`; такой
+   * тред в `extraThreads` `notifyOwnerLine` обязан пройти проверку
+   * активной привязки к проекту, а не пропуститься как «обычный тред».
+   * Один `SELECT 1 ... LIMIT 1` на таблицу, независимо от статуса. */
+  isKnownCoordinatorThread(threadId: string): boolean {
+    if (!threadId) return false;
+    const hit = (
+      table: "delegations" | "releases" | "task_queue" | "coordinator_worktrees",
+    ): boolean =>
+      this.db
+        .prepare(`SELECT 1 FROM ${table} WHERE coordinator_thread_id = ? LIMIT 1`)
+        .get(threadId) !== undefined;
+    return (
+      hit("delegations") ||
+      hit("releases") ||
+      hit("task_queue") ||
+      hit("coordinator_worktrees")
+    );
+  }
+
+  coordinatorThreadIdsByRecency(): string[] {
+    const freshness = new Map<string, number>();
+    const consider = (threadId: string | null | undefined, at: number) => {
+      if (!threadId) return;
+      freshness.set(threadId, Math.max(freshness.get(threadId) ?? 0, at || 0));
+    };
+    const queue = this.db
+      .prepare(
+        `SELECT coordinator_thread_id AS t, updated_at AS u FROM task_queue
+         WHERE coordinator_thread_id IS NOT NULL AND coordinator_thread_id != ''`,
+      )
+      .all() as { t: string; u: number }[];
+    for (const row of queue) consider(row.t, row.u);
+    const delegations = this.db
+      .prepare(
+        `SELECT coordinator_thread_id AS t, updated_at AS u, id FROM delegations
+         WHERE coordinator_thread_id IS NOT NULL AND coordinator_thread_id != ''`,
+      )
+      .all() as { t: string; u: number; id: number }[];
+    for (const row of delegations) consider(row.t, Math.max(row.u, row.id));
+    return [...freshness.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([threadId]) => threadId);
+  }
+
+  /** §35.7: уникальные сырые `repo_root` кандидатов (действующие
+   * `coordinator_worktrees` по §7 и локальные `releases`), уже
+   * отфильтрованные по хосту.
+   * `server.ts` канонизирует каждый уникальный путь асинхронно ровно один
+   * раз за уведомление и передаёт карту в `canonicalPaths` — хранилище не
+   * обращается к ФС синхронно. */
+  repoRootCandidatesForHostScope(hostScope: RepoHostScope = {}): string[] {
+    const out = new Set<string>();
+    const worktrees = this.db
+      .prepare(
+        `SELECT repo_root AS root, host_id AS h
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND repo_root IS NOT NULL AND repo_root != ''`,
+      )
+      .all() as { root: string; h: string | null }[];
+    for (const row of worktrees) {
+      if (row.root && hostScopeIncludesHost(row.h, hostScope)) out.add(row.root);
+    }
+    const releases = this.db
+      .prepare(
+        `SELECT repo_root, host_id FROM releases
+         WHERE repo_root IS NOT NULL AND repo_root != ''`,
+      )
+      .all() as { repo_root: string; host_id: string | null }[];
+    for (const row of releases) {
+      if (row.repo_root && this.releaseHostMatches(row.host_id, hostScope)) {
+        out.add(row.repo_root);
+      }
+    }
+    // §35.7 п.3: `repo_path` активных локальных выкладок тоже канонизируется —
+    // иначе симлинк на основную копию владельца не совпадёт со сравнением при
+    // ошибке зонда Git.
+    const activeReleases = this.db
+      .prepare(
+        `SELECT repo_path, host_id FROM releases
+         WHERE status IN ('auditing','publishing')
+           AND repo_path IS NOT NULL AND repo_path != ''`,
+      )
+      .all() as { repo_path: string; host_id: string | null }[];
+    for (const row of activeReleases) {
+      if (row.repo_path && this.releaseHostMatches(row.host_id, hostScope)) {
+        out.add(row.repo_path);
+      }
+    }
+    return [...out];
+  }
+
+  /** §35.7 п.3 (аудит выкладки PLUG-457): уникальные сырые `worktree_path`
+   * действующих `coordinator_worktrees`, отфильтрованные по хосту.
+   * Отдельно от `repoRootCandidatesForHostScope`: `worktree_path` — рабочая
+   * копия, а не `repo_root` (legacy-записи каталога метаданных `/repo/.git`),
+   * поэтому канонизируется без снятия суффикса `/.git` и обязана выставлять
+   * ошибку доступа так же, как `repo_root`. */
+  worktreePathCandidatesForHostScope(hostScope: RepoHostScope = {}): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT worktree_path AS p, host_id AS h
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND worktree_path IS NOT NULL AND worktree_path != ''`,
+      )
+      .all() as { p: string; h: string | null }[];
+    const out = new Set<string>();
+    for (const row of rows) {
+      if (row.p && hostScopeIncludesHost(row.h, hostScope)) out.add(row.p);
+    }
+    return [...out];
+  }
+
+  /** §35.7 / #660: уникальные ТОЧНЫЕ сохранённые пути, которые НЕЛЬЗЯ
+   * канонизировать со снятием `/.git`: `releases.repo_root` (все записи;
+   * новая выкладка с `host_id` хранит рабочий корень), `releases.repo_path`
+   * активных выкладок и `worktree_path` действующих `coordinator_worktrees`.
+   * `server.ts` канонизирует их в `canonicalPaths` без снятия суффикса. */
+  exactStoredPathsForHostScope(hostScope: RepoHostScope = {}): string[] {
+    const out = new Set<string>();
+    const releases = this.db
+      .prepare(
+        `SELECT repo_root, host_id FROM releases
+         WHERE repo_root IS NOT NULL AND repo_root != ''`,
+      )
+      .all() as { repo_root: string; host_id: string | null }[];
+    for (const row of releases) {
+      if (row.repo_root && this.releaseHostMatches(row.host_id, hostScope)) {
+        out.add(row.repo_root);
+      }
+    }
+    const activeReleases = this.db
+      .prepare(
+        `SELECT repo_path, host_id FROM releases
+         WHERE status IN ('auditing','publishing')
+           AND repo_path IS NOT NULL AND repo_path != ''`,
+      )
+      .all() as { repo_path: string; host_id: string | null }[];
+    for (const row of activeReleases) {
+      if (row.repo_path && this.releaseHostMatches(row.host_id, hostScope)) {
+        out.add(row.repo_path);
+      }
+    }
+    const worktrees = this.db
+      .prepare(
+        `SELECT worktree_path AS p, host_id AS h
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND worktree_path IS NOT NULL AND worktree_path != ''`,
+      )
+      .all() as { p: string; h: string | null }[];
+    for (const row of worktrees) {
+      if (row.p && hostScopeIncludesHost(row.h, hostScope)) out.add(row.p);
+    }
+    return [...out];
+  }
+
+  /** §35.7 / #660: уникальные `repo_root` действующих
+   * `coordinator_worktrees` — единственные записи, где `/.git` исторически
+   * мог обозначать каталог метаданных. `server.ts` канонизирует их отдельно
+   * (`legacyMetaCanonicalPaths`) и снимает суффикс только у подтверждённого
+   * каталога метаданных, а не у рабочего дерева `<parent>/.git`. */
+  legacyMetaRepoRootCandidatesForHostScope(hostScope: RepoHostScope = {}): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT repo_root AS root, host_id AS h
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND repo_root IS NOT NULL AND repo_root != ''`,
+      )
+      .all() as { root: string; h: string | null }[];
+    const out = new Set<string>();
+    for (const row of rows) {
+      if (row.root && hostScopeIncludesHost(row.h, hostScope)) out.add(row.root);
+    }
+    return [...out];
+  }
+
+  projectIdsForNormalizedRepoRoot(
+    canonicalRepoRoot: string,
+    hostScope: RepoHostScope = {},
+  ): string[] {
+    const repoRoot = normalizeWorktreePath(canonicalRepoRoot);
+    const ids = new Set<string>();
+    const worktrees = this.db
+      .prepare(
+        `SELECT project_id AS p, repo_root AS root, host_id AS h
+         FROM coordinator_worktrees
+         WHERE state IN ('active', 'archive_pending', 'held')
+           AND repo_root IS NOT NULL`,
+      )
+      .all() as { p: string | null; root: string | null; h: string | null }[];
+    for (const row of worktrees) {
+      if (
+        row.p &&
+        row.root &&
+        hostScopeIncludesHost(row.h, hostScope) &&
+        canonicalStoredRepoRoot(row.root, hostScope) === repoRoot
+      ) {
+        ids.add(row.p);
+      }
+    }
+    const releases = this.db
+      .prepare(
+        `SELECT project_id, settings_project_id, repo_root, host_id
+         FROM releases WHERE repo_root IS NOT NULL`,
+      )
+      .all() as Array<Omit<ReleaseRepoBinding, "coordinator_thread_id">>;
+    for (const row of releases) {
+      const projectId = row.settings_project_id || row.project_id;
+      if (
+        projectId &&
+        row.repo_root &&
+        canonicalReleaseRepoRoot(row.repo_root, row.host_id, hostScope) === repoRoot &&
+        this.releaseHostMatches(row.host_id, hostScope)
+      ) {
+        ids.add(projectId);
+      }
+    }
+    return [...ids].sort();
+  }
+
+  projectIdForNormalizedRepoRoot(
+    canonicalRepoRoot: string,
+    hostScope: RepoHostScope = {},
+  ): { projectId?: string; ambiguous: boolean } {
+    const ids = this.projectIdsForNormalizedRepoRoot(canonicalRepoRoot, hostScope);
+    if (ids.length === 1) return { projectId: ids[0], ambiguous: false };
+    return { ambiguous: ids.length > 1 };
+  }
+
+  coordinatorWorktreeAndReleasePaths(
+    coordinatorThreadId: string,
+    hostScope: RepoHostScope = {},
+  ): {
+    /** §35.7: `repo_root` собственных записей `coordinator_worktrees` —
+     * основной корень репозитория (owner-copy) не подавляется. */
+    worktreeRepoRoots: string[];
+    worktreePaths: string[];
+    activeReleaseServicePaths: string[];
+    /** §35.7 п.3: `repo_root` активных локальных выкладок координатора —
+     * защищают основную копию владельца даже при ошибке зонда Git. */
+    activeReleaseRepoRoots: string[];
+    delegationRefs: Array<{ threadId: string | null; envId: string | null }>;
+  } {
+    const worktrees = this.db
+      .prepare(
+        `SELECT worktree_path AS p, repo_root AS r, host_id AS h FROM coordinator_worktrees
+         WHERE coordinator_thread_id = ?
+           AND state IN ('active', 'archive_pending', 'held')
+           AND worktree_path IS NOT NULL AND worktree_path != ''
+         ORDER BY id`,
+      )
+      .all(coordinatorThreadId) as { p: string; h: string | null; r: string | null }[];
+    const releases = this.db
+      .prepare(
+        `SELECT repo_path, repo_root, host_id
+         FROM releases
+         WHERE coordinator_thread_id = ? AND status IN ('auditing','publishing')
+           AND repo_root IS NOT NULL
+         ORDER BY id`,
+      )
+      .all(coordinatorThreadId) as Array<{ repo_root: string; repo_path: string; host_id: string | null }>;
+    const servicePaths = releases
+      .filter(
+        (row) =>
+          row.repo_path && row.repo_root.trim() &&
+          this.releaseHostMatches(row.host_id, hostScope) &&
+          // §35.7 п.3: сравниваем оба КАНОНИЗИРОВАННЫХ пути — `repo_path`
+          // может быть симлинком на основную копию владельца (`repo_root`).
+          // #660: `repo_path` — рабочая копия, а `repo_root` подтверждённой
+          // выкладки — точный корень; `/.git` у обоих не снимается.
+          canonicalExactRepoRoot(row.repo_path, hostScope) !==
+            canonicalReleaseRepoRoot(row.repo_root, row.host_id, hostScope),
+      )
+      .map((row) => row.repo_path);
+    const activeReleaseRepoRoots = releases
+      .filter(
+        (row) =>
+          row.repo_root.trim() &&
+          this.releaseHostMatches(row.host_id, hostScope),
+      )
+      .map((row) => row.repo_root);
+    const delegationRefs = this.db
+      .prepare(
+        `SELECT thread_id AS t, result_env_id AS e FROM delegations
+         WHERE coordinator_thread_id = ?
+           AND (thread_id IS NOT NULL OR result_env_id IS NOT NULL)
+         ORDER BY id DESC`,
+      )
+      .all(coordinatorThreadId) as { t: string | null; e: string | null }[];
+    return {
+      worktreeRepoRoots: [
+        ...new Set(
+          worktrees
+            .filter((row) => hostScopeIncludesHost(row.h, hostScope))
+            .map((row) => row.r)
+            .filter((r): r is string => Boolean(r)),
+        ),
+      ],
+      worktreePaths: [
+        ...new Set(
+          worktrees
+            .filter((row) => hostScopeIncludesHost(row.h, hostScope))
+            .map((row) => row.p),
+        ),
+      ],
+      activeReleaseServicePaths: [...new Set(servicePaths)],
+      activeReleaseRepoRoots: [...new Set(activeReleaseRepoRoots)],
+      delegationRefs: delegationRefs.map((row) => ({ threadId: row.t, envId: row.e })),
+    };
   }
 
   /** §17.2 (мелко 6): status counts of ONE coordinator's delegations —
@@ -3569,40 +4253,163 @@ export class DelegationStore {
   releaseStartConflict(input: {
     targetBranch: string;
     repoRoot?: string | null;
+    /** PLUG-457/#668: realpath `--git-common-dir` цели — блокирует вторую
+     * копию с вынесенными метаданными (`separate-git-dir`) атомарно. */
+    commonDir?: string | null;
+    /** PLUG-457: legacy-ключи того же репозитория (каталог метаданных
+     * `separate-git-dir`, первая запись `worktree list`). */
+    repoRootAliases?: string[];
     worktreePath?: string | null;
+    /** PLUG-457: fail-closed для активных legacy-строк со старой схемы. */
+    enforceLegacyTargetCheck?: boolean;
+    /** PLUG-457: legacy-строки, принадлежность которых другому репозиторию
+     * доказана вызывающим; такие не блокируют цель. */
+    confirmedForeignLegacyIds?: number[];
   }): { kind: "target" | "checks" | "worktree"; taskKey: string } | null {
-    if (input.repoRoot) {
+    // PLUG-457/#666: точный рабочий корень отделён от старых ключей каталогов
+    // метаданных (`separate-git-dir`). Точный корень сопоставляется со всеми
+    // записями; alias-ключи — только с переходными (host_id IS NULL), иначе
+    // самостоятельный репозиторий, инициализированный в каталоге метаданных
+    // другого репозитория, ложно блокирует цель по одноимённой ветке.
+    const exactRoot = input.repoRoot || null;
+    const exactCommonDir = input.commonDir || null;
+    const aliasKeys = [
+      ...new Set(
+        (input.repoRootAliases ?? []).filter(
+          (v): v is string => Boolean(v) && v !== exactRoot,
+        ),
+      ),
+    ];
+    const foreignLegacyIds = input.confirmedForeignLegacyIds ?? [];
+    // PLUG-457: подтверждённо чужая legacy-выкладка не занимает нашу цель,
+    // даже если её сохранённый (обрезанный старой версией) `repo_root`
+    // совпал с нашим корнем.
+    const notForeign = foreignLegacyIds.length
+      ? ` AND id NOT IN (${foreignLegacyIds.map(() => "?").join(",")})`
+      : "";
+    if (exactRoot) {
       const busy = this.db
         .prepare(
           `SELECT id, task_key FROM releases
            WHERE status IN ('auditing','publishing')
-             AND target_branch = ? AND repo_root = ? LIMIT 1`,
+             AND target_branch = ? AND repo_root = ?${notForeign} LIMIT 1`,
         )
-        .get(input.targetBranch, input.repoRoot) as
+        .get(input.targetBranch, exactRoot, ...foreignLegacyIds) as
         | { id: number; task_key: string }
         | undefined;
       if (busy) return { kind: "target", taskKey: busy.task_key };
     }
-    const checkBusy = this.db
-      .prepare(
-        `SELECT r.task_key, r.target_branch FROM command_runs cr
-         JOIN releases r ON cr.run_key LIKE r.id || ':check:%'
-         WHERE cr.source = 'check' AND cr.status = 'running'
-           AND (
-             (r.target_branch = ? AND (? IS NOT NULL AND r.repo_root = ?))
-             OR (? IS NOT NULL AND (r.worktree_path = ? OR cr.cwd = ?))
-           )
-         LIMIT 1`,
-      )
-      .get(
-        input.targetBranch,
-        input.repoRoot ?? null,
-        input.repoRoot ?? null,
-        input.worktreePath ?? null,
-        input.worktreePath ?? null,
-        input.worktreePath ?? null,
-      ) as { task_key: string; target_branch: string } | undefined;
-    if (checkBusy) return { kind: "checks", taskKey: checkBusy.task_key };
+    if (exactCommonDir) {
+      // PLUG-457/#668: общий каталог метаданных — две копии с разными
+      // `repo_root` и одним `common_dir` не идут в одну ветку одновременно.
+      // Самостоятельный репозиторий внутри каталога метаданных имеет другой
+      // `common_dir` и здесь не ловится.
+      const busy = this.db
+        .prepare(
+          `SELECT id, task_key FROM releases
+           WHERE status IN ('auditing','publishing')
+             AND target_branch = ? AND common_dir = ?${notForeign} LIMIT 1`,
+        )
+        .get(input.targetBranch, exactCommonDir, ...foreignLegacyIds) as
+        | { id: number; task_key: string }
+        | undefined;
+      if (busy) return { kind: "target", taskKey: busy.task_key };
+    }
+    if (aliasKeys.length) {
+      const aliasSlot = aliasKeys.map(() => "?").join(",");
+      const busy = this.db
+        .prepare(
+          `SELECT id, task_key FROM releases
+           WHERE status IN ('auditing','publishing')
+             AND target_branch = ? AND host_id IS NULL AND common_dir IS NULL
+             AND repo_root IN (${aliasSlot})${notForeign} LIMIT 1`,
+        )
+        .get(input.targetBranch, ...aliasKeys, ...foreignLegacyIds) as
+        | { id: number; task_key: string }
+        | undefined;
+      if (busy) return { kind: "target", taskKey: busy.task_key };
+    }
+    if (input.enforceLegacyTargetCheck) {
+      // PLUG-457: активная выкладка до PLUG-457 не несёт repo_root/host_id
+      // (или несёт только repo_root каталога метаданных). Пока её
+      // принадлежность не доказана как чужая, запуск второй выкладки в ту
+      // же ветку отклоняется fail-closed.
+      const legacyBusy = this.db
+        .prepare(
+          `SELECT id, task_key FROM releases
+           WHERE status IN ('auditing','publishing')
+             AND target_branch = ?
+             AND (repo_root IS NULL OR host_id IS NULL OR common_dir IS NULL)${notForeign}
+           LIMIT 1`,
+        )
+        .get(input.targetBranch, ...foreignLegacyIds) as
+        | { id: number; task_key: string }
+        | undefined;
+      if (legacyBusy) {
+        return { kind: "target", taskKey: legacyBusy.task_key };
+      }
+    }
+    const checkConditions: string[] = [];
+    const checkParams: unknown[] = [];
+    if (exactRoot) {
+      // PLUG-457/#666: точный рабочий корень — со всеми записями.
+      checkConditions.push(`r.repo_root = ?`);
+      checkParams.push(exactRoot);
+    }
+    if (exactCommonDir) {
+      // PLUG-457/#668: общий каталог метаданных — тоже со всеми записями.
+      checkConditions.push(`r.common_dir = ?`);
+      checkParams.push(exactCommonDir);
+    }
+    if (aliasKeys.length) {
+      // PLUG-457/#666: старые ключи каталогов метаданных — только с
+      // переходными записями (host_id IS NULL).
+      checkConditions.push(
+        `r.host_id IS NULL AND r.common_dir IS NULL AND r.repo_root IN (${aliasKeys.map(() => "?").join(",")})`,
+      );
+      checkParams.push(...aliasKeys);
+    }
+    if (input.enforceLegacyTargetCheck) {
+      checkConditions.push(
+        `(r.repo_root IS NULL OR r.host_id IS NULL OR r.common_dir IS NULL)`,
+      );
+    }
+    if (checkConditions.length) {
+      // PLUG-457: незавершённая проверка подтверждённо чужой legacy-выкладки
+      // не блокирует нашу цель.
+      const notForeignCheck = foreignLegacyIds.length
+        ? ` AND r.id NOT IN (${foreignLegacyIds.map(() => "?").join(",")})`
+        : "";
+      const checkBusy = this.db
+        .prepare(
+          `SELECT r.task_key, r.target_branch FROM command_runs cr
+           JOIN releases r ON cr.run_key LIKE r.id || ':check:%'
+           WHERE cr.source = 'check' AND cr.status = 'running'
+             AND r.target_branch = ?${notForeignCheck}
+             AND (${checkConditions.map((c) => `(${c})`).join(" OR ")})
+           LIMIT 1`,
+        )
+        .get(input.targetBranch, ...foreignLegacyIds, ...checkParams) as
+        | { task_key: string; target_branch: string }
+        | undefined;
+      if (checkBusy) return { kind: "checks", taskKey: checkBusy.task_key };
+    }
+    if (input.worktreePath) {
+      const checkWtBusy = this.db
+        .prepare(
+          `SELECT r.task_key FROM command_runs cr
+           JOIN releases r ON cr.run_key LIKE r.id || ':check:%'
+           WHERE cr.source = 'check' AND cr.status = 'running'
+             AND (r.worktree_path = ? OR cr.cwd = ?)
+           LIMIT 1`,
+        )
+        .get(input.worktreePath, input.worktreePath) as
+        | { task_key: string }
+        | undefined;
+      if (checkWtBusy) {
+        return { kind: "checks", taskKey: checkWtBusy.task_key };
+      }
+    }
     if (input.worktreePath) {
       const wtBusy = this.db
         .prepare(
@@ -3633,10 +4440,20 @@ export class DelegationStore {
      * вставка атомарно отказывает, когда в ту же цель (repo_root +
      * target_branch) уже идёт auditing/publishing выкладка. */
     repoRoot?: string | null;
+    /** PLUG-457/#668: realpath `--git-common-dir` цели. Вторая копия с тем
+     * же каталогом метаданных блокируется независимо от `repo_root`. */
+    commonDir?: string | null;
+    /** PLUG-457: legacy-ключи того же репозитория (см. `GitWorktreeRoot`). */
+    repoRootAliases?: string[];
+    /** PLUG-457: fail-closed для неразрешённых активных legacy-выкладок. */
+    enforceLegacyTargetCheck?: boolean;
+    /** PLUG-457: legacy-строки, принадлежность другому репозиторию доказана. */
+    confirmedForeignLegacyIds?: number[];
     /** §2 / §18.5 (r11.18, PLUG-443): путь рабочей копии wt/release/<KEY>, резервируемый на шаге 1. */
     worktreePath?: string | null;
     copyRestore?: { branch: string; head: string | null; lockPath: string; owner: string };
     now?: number;
+    hostId?: string | null;
   }, t: T = T_RU): ReleaseRow {
     const now = input.now ?? Date.now();
     const insert = this.db.transaction((): ReleaseRow => {
@@ -3679,8 +4496,9 @@ export class DelegationStore {
               target_action, target_branch, status, no_docs_reason, no_adr_reason, kb_note,
               no_kb_reason, settings_project_id, repo_root, worktree_path, stage, stage_at,
               stage_version, created_at, updated_at,
-              restore_branch, restore_head, restore_lock_path, restore_owner
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?, 'precheck', ?, 1, ?, ?, ?, ?, ?, ?)`,
+              restore_branch, restore_head, restore_lock_path, restore_owner, host_id,
+              common_dir
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'auditing', ?, ?, ?, ?, ?, ?, ?, 'precheck', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             normalizeTaskKey(input.taskKey),
@@ -3704,7 +4522,10 @@ export class DelegationStore {
             input.copyRestore?.head ?? null,
             input.copyRestore?.lockPath ?? null,
             input.copyRestore?.owner ?? null,
+            normalizedHostId(input.hostId),
+            input.commonDir ?? null,
           );
+        return this.getRelease(Number(info.lastInsertRowid))!;
       } catch (err) {
         if (/UNIQUE constraint failed.*worktree_path/.test((err as Error).message)) {
           const wtBusy = this.db
@@ -3720,9 +4541,26 @@ export class DelegationStore {
         }
         throw err;
       }
-      return this.getRelease(Number(info.lastInsertRowid))!;
     });
     return insert();
+  }
+
+  /** PLUG-457: активные выкладки в ту же `target_branch` — для проверки
+   * принадлежности legacy-строк (`repo_root`/`host_id` до PLUG-457) ДО
+   * захвата цели. Включает выкладки с незавершённой проверкой в
+   * `command_runs`, чтобы гонка вставки legacy-строки не прошла мимо. */
+  activeTargetReleases(targetBranch: string): ReleaseRow[] {
+    return this.db
+      .prepare(
+        `SELECT DISTINCT r.* FROM releases r
+         LEFT JOIN command_runs cr
+           ON cr.run_key LIKE r.id || ':check:%'
+          AND cr.source = 'check' AND cr.status = 'running'
+         WHERE r.target_branch = ?
+           AND (r.status IN ('auditing','publishing') OR cr.id IS NOT NULL)
+         ORDER BY r.id`,
+      )
+      .all(targetBranch) as ReleaseRow[];
   }
 
   /** §2 r10 п.0: активные выкладки без записанного repo_root — строки

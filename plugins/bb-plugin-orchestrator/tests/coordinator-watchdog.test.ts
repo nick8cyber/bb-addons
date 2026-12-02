@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
@@ -624,6 +626,10 @@ function fakeUpstream(opts: {
 }) {
   const projectId = opts.projectId ?? "proj_bb";
   const hostId = opts.hostId ?? "h1";
+  // Аудит выкладки #670: быстрый путь проверки корня копии требует
+  // настоящего каталога `.git` (`lstat` + `realpath`); без него проверка
+  // fail-closed и уведомления не доходят.
+  mkdirSync(join(opts.repo, ".git"), { recursive: true });
   const tip = opts.targetTip ?? "f".repeat(40);
   const tree = "e".repeat(40);
   const ancestors = new Set(opts.ancestors ?? []);

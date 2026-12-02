@@ -706,6 +706,8 @@ afterEach(async () => {
   }
 });
 
+const flushSettingsAlert = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 async function createTestHost(
   settings: Record<string, string | boolean> = {},
 ) {
@@ -718,6 +720,15 @@ async function createTestHost(
       language: "ru",
       ...settings,
     },
+    sdk: {
+      threads: {
+        get: async (args: { threadId: string }) => ({
+          id: args.threadId,
+          archivedAt: null,
+          deletedAt: null,
+        }),
+      },
+    } as never,
   });
   testHosts.push(host);
 
@@ -773,6 +784,7 @@ test("§32.3 п.5 (2): Тест смены вне меню - изменение 
 
   // Outside menu change (e.g. platform/CLI settings write without menu intent)
   await host.harness.setSettings({ workGraph: "strict" });
+  await flushSettingsAlert();
 
   // Event recorded with source: 'outside_menu'
   const db = host.bb.storage.database();
@@ -854,6 +866,7 @@ test("§32.3 п.5 (4): Тест кнопки возврата - [ Вернуть
 
   // Outside menu change
   await host.harness.setSettings({ approvalMode: "auto" });
+  await flushSettingsAlert();
   assert.equal(host.harness.pendingInteractions.length, 1);
   const card = host.harness.pendingInteractions[0]!;
 
@@ -885,6 +898,7 @@ test("§32.3 п.5 (5): Тест кнопки подтверждения - [ Ос
 
   // Outside menu change
   await host.harness.setSettings({ workGraph: "strict" });
+  await flushSettingsAlert();
   assert.equal(host.harness.pendingInteractions.length, 1);
   const card = host.harness.pendingInteractions[0]!;
 

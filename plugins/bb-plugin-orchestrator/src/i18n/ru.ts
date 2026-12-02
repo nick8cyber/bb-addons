@@ -224,6 +224,8 @@ export const RU: Record<string, string> = {
   "rel.projectListFailed": "bb project list завершился с кодом {code}",
   "rel.projectListJson": "bb project list вернул JSON неожиданной формы",
   "rel.realpathFailed": "realpath основного каталога копии не удался",
+  "rel.repoRootUnconfirmed":
+    "рабочий корень репозитория копии не подтверждён ({path}); выкладка отклонена",
   "rel.remoteUrlFailed": "git remote get-url завершился с кодом {code}",
   "rel.settingsAmbiguous":
     "репозиторий копии совпадает с несколькими bb-проектами ({list}), " +

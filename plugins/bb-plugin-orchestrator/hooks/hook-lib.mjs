@@ -47,7 +47,13 @@ export function real(p) {
 
 function gitOut(args) {
   const r = spawnSync("git", args, { encoding: "utf8" });
-  return r.status === 0 ? (r.stdout ?? "").trim() : "";
+  // PLUG-457 (§35.7): путь копии может оканчиваться пробелом, `\r` или `\n` —
+  // `/repo`, `/repo ` и `/repo\r` это разные каталоги на Linux. Снимаем ровно
+  // один разделитель, добавленный Git, с учётом платформы: на Windows Git
+  // может печатать CRLF, на Linux — только LF. Иначе хук передаёт серверу
+  // чужой путь и будит координатора другого проекта.
+  const eol = process.platform === "win32" ? /\r?\n$/ : /\n$/;
+  return r.status === 0 ? (r.stdout ?? "").replace(eol, "") : "";
 }
 
 /** Real paths of the current copy: top level (empty for a bare repo),

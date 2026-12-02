@@ -7,10 +7,19 @@
  * the §7 reconcile pass behind `bb orchestrator reconcile`.
  */
 import { z } from "zod";
-import { join as joinPath, dirname as dirnamePath } from "node:path";
+import {
+  join as joinPath,
+  dirname as dirnamePath,
+  sep as sepPath,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { readFileSync, existsSync } from "node:fs";
+import {
+  lstat as lstatFs,
+  realpath as realpathFs,
+  stat as statFs,
+} from "node:fs/promises";
 import {
   defineRpcContract,
   type BbPluginApi,
@@ -24,8 +33,12 @@ import {
   DelegationStore,
   JanitorStore,
   MIGRATIONS,
+  hostScopeIncludesHost,
+  normalizeRepoRoot,
+  normalizeWorktreePath,
   normalizeTaskKey,
   type CoordinatorWorktreeBind,
+  type RepoHostScope,
   type CoordinatorWorktreeRow,
   type DelegationRow,
   type DelegationStatus,
@@ -142,6 +155,7 @@ import {
   syncInstalledGateHooks,
   writeLeaksSnapshot,
 } from "./src/release.js";
+import { resolveGitWorktreeRoot } from "./src/repo-root.js";
 import {
   defaultHooksDir,
   installHooks,
@@ -837,12 +851,78 @@ export async function createPlugin(
     return "outside_menu";
   }
 
-  async function resolveAlertThreadId(): Promise<string | undefined> {
-    const orchIds = store.orchestratorThreadIds();
-    if (orchIds.length > 0) return orchIds[0]!;
-    const latest = store.latestCoordinatorThreadId();
-    if (latest) return latest;
+  type AlertThreadOpts = {
+    projectId?: string | null;
+    repoRoot?: string | null;
+    activeOnly?: boolean;
+    excludeThreadIds?: Iterable<string>;
+    /** PLUG-457: готовый снимок активных координаторов — чтобы вызывающий
+     * (`runCheckoutNotice`) не запрашивал его дважды за одно уведомление. */
+    activeCandidates?: readonly string[];
+    /** PLUG-457: проверка живости с кэшем вызывающего — один `threads.get`
+     * на тред за уведомление, даже если тред встретился в обоих путях. */
+    isLive?: (threadId: string) => Promise<boolean>;
+  } & RepoHostScope;
+
+  const threadIsLive = async (threadId: string): Promise<boolean> => {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      const tombstones = thread as {
+        archivedAt?: number | null;
+        deletedAt?: number | null;
+      } | null;
+      return Boolean(
+        tombstones && tombstones.archivedAt == null && tombstones.deletedAt == null,
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const firstLiveThreadId = async (
+    candidates: readonly string[],
+    isLive: (threadId: string) => Promise<boolean> = threadIsLive,
+  ): Promise<string | undefined> => {
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (await isLive(candidate)) return candidate;
+    }
     return undefined;
+  };
+
+  async function resolveAlertThreadId(
+    opts: AlertThreadOpts = {},
+  ): Promise<string | undefined> {
+    const projectId = opts.projectId || null;
+    const repoRoot = opts.repoRoot || null;
+    const scoped = Boolean(projectId || repoRoot);
+    const hostScope = {
+      hostId: opts.hostId ?? null,
+      localHostId: opts.localHostId ?? null,
+      canonicalPaths: opts.canonicalPaths ?? null,
+      legacyMetaCanonicalPaths: opts.legacyMetaCanonicalPaths ?? null,
+    };
+    const excluded = new Set(opts.excludeThreadIds ?? []);
+    const eligible = (candidates: readonly string[]): string[] =>
+      excluded.size ? candidates.filter((candidate) => !excluded.has(candidate)) : [...candidates];
+    const checkLive = opts.isLive ?? threadIsLive;
+    const activeCandidates =
+      opts.activeCandidates ??
+      store.alertActiveCoordinatorThreadIds({ projectId, repoRoot, ...hostScope });
+    const active = await firstLiveThreadId(eligible(activeCandidates), checkLive);
+    if (active) return active;
+    if (opts.activeOnly === true) return undefined;
+    if (scoped) {
+      return firstLiveThreadId(
+        eligible(store.projectCoordinatorThreadIds({ projectId, repoRoot, ...hostScope })),
+        checkLive,
+      );
+    }
+    const byRole = await firstLiveThreadId(eligible(store.orchestratorThreadIds()), checkLive);
+    if (byRole) return byRole;
+    return firstLiveThreadId(eligible(store.coordinatorThreadIdsByRecency()), checkLive);
   }
 
   async function createCriticalSettingAlertCard(
@@ -1845,17 +1925,71 @@ export async function createPlugin(
   // live-checkout — этот экземпляр плагина.
   const orchInstanceId = `orch-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 
-  /** §24.1: строка владельцу — в тред владельца (первый тред с ролью
-   * orchestrator, иначе последний координатор) и в дополнительные треды,
-   * без повторов. true — хотя бы одна доставка; сбой — в журнал. */
+  /** §24.1: строка владельцу — через resolveAlertThreadId и в подходящие
+   * дополнительные треды, без повторов. true — хотя бы одна доставка. */
   const notifyOwnerLine = async (
     line: string,
     extraThreads: string[] = [],
+    opts: { projectId?: string | null } = {},
   ): Promise<boolean> => {
     const targets = new Set<string>();
-    const ownerThread = await resolveAlertThreadId().catch(() => undefined);
+    // §35.7 п.2: копия треда (живость + `projectId`) читается один раз
+    // на адресата — из неё проверяются и архив/удаление, и привязка к
+    // проекту заявки.
+    const threadFact = async (
+      threadId: string,
+    ): Promise<{ archivedAt?: number | null; deletedAt?: number | null; projectId?: string | null } | undefined> => {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId });
+        const fact = thread as {
+          archivedAt?: number | null;
+          deletedAt?: number | null;
+          projectId?: string | null;
+        } | null;
+        return fact && fact.archivedAt == null && fact.deletedAt == null
+          ? fact
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    // resolveAlertThreadId уже отдаёт только живой неархивный тред —
+    // повторный threads.get не нужен (§35.7 п.2, живой select).
+    const ownerThread = await resolveAlertThreadId(opts).catch(() => undefined);
     if (ownerThread) targets.add(ownerThread);
-    for (const t2 of extraThreads) if (t2) targets.add(t2);
+    // §35.7 п.2 (1)-(2): при заданном проекте заявки каждый дополнительный
+    // адресат сверяется с `opts.projectId`. Координатор (роль `orchestrator`
+    // ИЛИ история `coordinator_thread_id` в delegations/releases/task_queue/
+    // coordinator_worktrees — даже без строки роли) допускается только при
+    // подтверждённой активной привязке к проекту; обычный тред — только
+    // своего проекта. Иначе завершённый/чужой координатор из
+    // `req.requestedBy` проходил по одной проверке живости.
+    let projectCoordinators: Set<string> | undefined;
+    for (const threadId of new Set(extraThreads)) {
+      if (!threadId || targets.has(threadId)) continue;
+      const fact = await threadFact(threadId);
+      if (!fact) continue;
+      const projectId = opts.projectId;
+      if (projectId == null) {
+        // без проекта заявки — как раньше, достаточно живости треда
+        targets.add(threadId);
+        continue;
+      }
+      const isCoordinator =
+        store.threadRole(threadId)?.role === "orchestrator" ||
+        store.isKnownCoordinatorThread(threadId);
+      if (isCoordinator) {
+        if (fact.projectId != null && fact.projectId !== projectId) continue;
+        projectCoordinators ??= new Set(
+          store.alertActiveCoordinatorThreadIds({ projectId }),
+        );
+        if (!projectCoordinators.has(threadId)) continue;
+      } else if (fact.projectId !== projectId) {
+        // обычный тред чужого проекта или без проекта — не адресат
+        continue;
+      }
+      targets.add(threadId);
+    }
     if (!targets.size) {
       bb.log.warn(`orchestrator: строка владельцу не доставлена (нет треда владельца): ${line}`);
       return false;
@@ -2037,7 +2171,7 @@ export async function createPlugin(
     selfRoot: selfPluginRoot(),
     bbCli,
     writeCheckout: writeReleaseCheckout,
-    notifyOwner: (line, extra) => notifyOwnerLine(line, extra),
+    notifyOwner: (line, extra, opts) => notifyOwnerLine(line, extra, opts),
     hooksDir: defaultHooksDir(),
   });
 
@@ -2054,12 +2188,19 @@ export async function createPlugin(
     if (decision === "reject") {
       const next = { ...cur, status: "rejected" as const, decidedAt: Date.now(), result: `отклонена (${source})` };
       saveLiveCheckoutRequest(store, next);
-      await notifyOwnerLine(`live-checkout ${cur.id} отклонена владельцем`, cur.requestedBy ? [cur.requestedBy] : []);
+      await notifyOwnerLine(
+        `live-checkout ${cur.id} отклонена владельцем`,
+        cur.requestedBy ? [cur.requestedBy] : [],
+        { projectId: cur.projectId },
+      );
       return { ok: true, message: `заявка ${cur.id} отклонена`, request: next };
     }
     const approved = { ...cur, status: "approved" as const, decidedAt: Date.now(), result: `одобрена (${source})` };
     saveLiveCheckoutRequest(store, approved);
-    const res = await runLiveCheckoutMigration(migrationDeps(), approved);
+    const deps = migrationDeps();
+    deps.notifyOwner = (line, extra) =>
+      notifyOwnerLine(line, extra, { projectId: approved.projectId });
+    const res = await runLiveCheckoutMigration(deps, approved);
     return { ok: res.ok, message: res.message, request: getLiveCheckoutRequest(store, cur.id) ?? approved };
   };
 
@@ -2068,8 +2209,12 @@ export async function createPlugin(
     const line =
       `заявка live-checkout ${req.id}: перевести живые плагины проекта ${req.projectId} на служебную копию ${req.liveDir} (ветка ${req.targetBranch}); ` +
       `применить — кнопка или \`bb orchestrator live-checkout approve ${req.id}\`, отклонить — \`… reject ${req.id}\``;
-    await notifyOwnerLine(line, req.requestedBy ? [req.requestedBy] : []);
-    const threadId = await resolveAlertThreadId().catch(() => undefined);
+    await notifyOwnerLine(line, req.requestedBy ? [req.requestedBy] : [], {
+      projectId: req.projectId,
+    });
+    const threadId = await resolveAlertThreadId({ projectId: req.projectId }).catch(
+      () => undefined,
+    );
     if (!threadId) return;
     try {
       const result = await bb.ui.requestInput({
@@ -2093,11 +2238,362 @@ export async function createPlugin(
 
   /** §24 п.3: строка владельцу и вызвавшему о чужом checkout. */
   const checkoutNoticeSeen = new Map<string, number>();
-  const checkoutNotice = async (
+  type CheckoutNoticeResult = {
+    delivered: boolean;
+    line: string;
+    targets: string[];
+    duplicate?: boolean;
+    reason?: string;
+    suppressed?: boolean;
+  };
+  const checkoutNoticeInFlight = new Map<string, Promise<CheckoutNoticeResult>>();
+
+  // §35.7 п.3 (аудит выкладки PLUG-457 #655): единый однозначный ключ
+  // дедупликации для обоих кэшей. Строковая склейка через `|` неоднозначна:
+  // пара «копия `/example/work`, ветка `topic|ready`» и пара «копия
+  // `/example/work|topic`, ветка `ready`» давала один и тот же ключ, и второй
+  // checkout получал `duplicate: true` без фактической доставки.
+  const checkoutNoticeKey = (
     threadId: string,
     copy: string,
     branch: string,
-  ): Promise<{ delivered: boolean; line: string; targets: string[]; duplicate?: boolean; reason?: string }> => {
+    hostId?: string | null,
+  ): string => JSON.stringify([threadId, copy, branch, hostIdOrNull(hostId)]);
+
+  // §35.7 п.3 (аудит выкладки PLUG-457 #648): один кэш `realpath` на одно
+  // уведомление. Хранит и успешный результат, и ошибку, поэтому повторное
+  // обращение к тому же пути (в том числе уже каноническому) не делает второго
+  // системного вызова.
+  type RealpathOutcome = { ok: true; value: string } | { ok: false; error: unknown };
+  type RealpathCache = Map<string, Promise<RealpathOutcome>>;
+
+  // §35.7 п.3 / аудит выкладки PLUG-457 #649: кэшируем ТОЛЬКО по исходному
+  // пути `raw` и подтверждённому алиасу ФС `resolved` (результат `realpathFs`).
+  // Ключ `normalizeRepoRoot(raw)`/`normalizeRepoRoot(resolved)` здесь запрещён:
+  // рабочий каталог `/repo` и путь `/repo/.git` дают один и тот же
+  // нормализованный ключ. Если `.git` — внешний симлинк на каталог метаданных,
+  // сохранённая привязка `repo_root = /repo/.git` заполняла бы кэш до зонда Git
+  // и подменяла корень `/repo` путём `/external-meta`, уводя уведомление
+  // чужому проекту.
+  const cachedRealpath = (
+    cache: RealpathCache,
+    raw: string,
+  ): Promise<RealpathOutcome> => {
+    const hit = cache.get(raw);
+    if (hit) return hit;
+    const execution = realpathFs(raw).then(
+      (resolved): RealpathOutcome => {
+        const outcome: RealpathOutcome = { ok: true, value: resolved };
+        const stored = Promise.resolve(outcome);
+        if (!cache.has(resolved)) cache.set(resolved, stored);
+        return outcome;
+      },
+      (error): RealpathOutcome => ({ ok: false, error }),
+    );
+    cache.set(raw, execution);
+    return execution;
+  };
+
+  const canonicalExistingPath = async (
+    raw: string,
+    realpathCache: RealpathCache,
+  ): Promise<string | undefined> => {
+    try {
+      await statFs(raw);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+      throw e;
+    }
+    const outcome = await cachedRealpath(realpathCache, raw);
+    if (!outcome.ok) throw outcome.error;
+    return normalizeWorktreePath(outcome.value);
+  };
+
+  // §35.7 / ADR-0051: единая проверка рабочего корня (src/repo-root.ts).
+  // Сервер передаёт per-notice кэш `cachedRealpath`, чтобы каждая точка
+  // проверки разрешала симлинки один раз за уведомление.
+  const resolveCopyRepoRoot = async (
+    copy: string,
+    realpathCache: RealpathCache,
+  ): Promise<{ repoRoot?: string; notRepo: boolean; failed: boolean }> => {
+    const resolved = await resolveGitWorktreeRoot(cmdRunner, copy, {
+      realpath: (raw) => cachedRealpath(realpathCache, raw),
+    });
+    return {
+      ...resolved,
+      repoRoot: resolved.repoRoot
+        ? normalizeWorktreePath(resolved.repoRoot)
+        : undefined,
+    };
+  };
+
+  const hostIdOrNull = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value : null;
+
+  /** §35.7 / §24.1 п.7: канонизация путей один раз за уведомление.
+   * Хранилище отдаёт сырые пути, уже отфильтрованные по хосту; сервер
+   * разрешает симлинки асинхронно и передаёт карты обратно в store, чтобы
+   * там не было синхронных `realpathSync`/`existsSync`. */
+  const canonicalRepoPathMap = async (
+    hostScope: RepoHostScope,
+    realpathCache: RealpathCache,
+  ): Promise<{
+    map: Map<string, string>;
+    legacyMetaMap: Map<string, string>;
+    failed: boolean;
+  }> => {
+    const map = new Map<string, string>();
+    const legacyMetaMap = new Map<string, string>();
+    const seenExact = new Set<string>();
+    const seenLegacy = new Set<string>();
+    let failed = false;
+    const canonicalize = async (
+      target: string,
+      key: string,
+      dest: Map<string, string>,
+      fallbackValue: string,
+    ): Promise<void> => {
+      const outcome = await cachedRealpath(realpathCache, target);
+      if (outcome.ok) {
+        dest.set(key, normalizeWorktreePath(outcome.value));
+        return;
+      }
+      // §35.7 п.3 / ADR-0051: исчезнувший путь (`ENOENT`/`ENOTDIR`) — не сбой
+      // доступа, сравниваем нормализованную строку. #660: ключ обязан попасть
+      // в карту, иначе `canonicalExactRepoRoot`/`canonicalStoredRepoRoot`
+      // свалятся на другой путь и склеят вложенный репозиторий с родительским.
+      // Любая другая ошибка ФС (`EACCES`, `EIO`, `ELOOP`, …) скрывает
+      // симлинк-конфликт проектов: маршрутизацию координаторов надо
+      // заблокировать, а не оставлять сравнение по строке.
+      const code = (outcome.error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        dest.set(key, fallbackValue);
+        return;
+      }
+      bb.log.warn(
+        `orchestrator: checkout-notice canonical repo path ${key}: ${describeError(outcome.error)}`,
+      );
+      failed = true;
+    };
+    // Цикл 1 (#660): точные сохранённые пути — `releases.repo_root`,
+    // `repo_path` активных выкладок и `worktree_path`. Суффикс `/.git`
+    // НИКОГДА не снимаем: репозиторий может сам называться `.git`.
+    for (const raw of store.exactStoredPathsForHostScope(hostScope)) {
+      const exactKey = normalizeWorktreePath(raw);
+      if (seenExact.has(exactKey)) continue;
+      seenExact.add(exactKey);
+      await canonicalize(exactKey, exactKey, map, exactKey);
+    }
+    // Цикл 2 (#660): старые `coordinator_worktrees.repo_root`, где `/.git`
+    // исторически мог обозначать каталог метаданных. Суффикс снимаем ТОЛЬКО
+    // у подтверждённого каталога метаданных, а не у рабочего дерева
+    // `<parent>/.git`, которому удалили внутренние метаданные.
+    for (const raw of store.legacyMetaRepoRootCandidatesForHostScope(hostScope)) {
+      const exactKey = normalizeWorktreePath(raw);
+      if (seenLegacy.has(exactKey)) continue;
+      seenLegacy.add(exactKey);
+      if (!exactKey.endsWith(`${sepPath}.git`)) {
+        if (!map.has(exactKey)) {
+          await canonicalize(exactKey, exactKey, map, exactKey);
+        }
+        continue;
+      }
+      // `<key>/.git` существует → самостоятельное рабочее дерево с именем
+      // `.git` (#649): остаётся точным путём.
+      let hasInnerGit = false;
+      try {
+        await lstatFs(joinPath(exactKey, ".git"));
+        hasInnerGit = true;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          bb.log.warn(
+            `orchestrator: checkout-notice canonical repo path ${exactKey}/.git: ${describeError(e)}`,
+          );
+          failed = true;
+          continue;
+        }
+      }
+      if (hasInnerGit) {
+        await canonicalize(exactKey, exactKey, map, exactKey);
+        continue;
+      }
+      let st: Awaited<ReturnType<typeof lstatFs>>;
+      try {
+        st = await lstatFs(exactKey);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          bb.log.warn(
+            `orchestrator: checkout-notice canonical repo path ${exactKey}: ${describeError(e)}`,
+          );
+          failed = true;
+          continue;
+        }
+        // Путь исчез — метаданные не подтверждены: сравниваем строкой.
+        map.set(exactKey, exactKey);
+        continue;
+      }
+      if (st.isFile() || st.isSymbolicLink()) {
+        // Файл `gitdir:` или внешний симлинк `.git` (#649) — подтверждённая
+        // запись метаданных: сравниваем с родительским рабочим деревом.
+        const parent = dirnamePath(exactKey);
+        await canonicalize(parent, exactKey, legacyMetaMap, parent);
+        continue;
+      }
+      if (st.isDirectory()) {
+        let headStat: Awaited<ReturnType<typeof statFs>> | undefined;
+        let objectsStat: Awaited<ReturnType<typeof statFs>> | undefined;
+        let statFailed = false;
+        try {
+          headStat = await statFs(joinPath(exactKey, "HEAD"));
+          objectsStat = await statFs(joinPath(exactKey, "objects"));
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            bb.log.warn(
+              `orchestrator: checkout-notice canonical repo path ${exactKey}: ${describeError(e)}`,
+            );
+            failed = true;
+            statFailed = true;
+          }
+        }
+        if (statFailed) continue;
+        if (headStat?.isFile() && objectsStat?.isDirectory()) {
+          // Подтверждённый каталог метаданных `/repo/.git`.
+          const parent = dirnamePath(exactKey);
+          await canonicalize(parent, exactKey, legacyMetaMap, parent);
+        } else {
+          // Обычный каталог без `.git` и без `HEAD`+`objects` — не метаданные.
+          await canonicalize(exactKey, exactKey, map, exactKey);
+        }
+      }
+    }
+    return { map, legacyMetaMap, failed };
+  };
+
+  const canonicalPath = async (
+    raw: string,
+    hostScope: RepoHostScope,
+    realpathCache: RealpathCache,
+    allowLegacyMeta = false,
+  ): Promise<{ path: string; failed: boolean }> => {
+    const normalized = normalizeWorktreePath(raw);
+    // §35.7 п.3 (#661): старые `coordinator_worktrees.repo_root = "/repo/.git"`
+    // лежат в `legacyMetaCanonicalPaths` под ключом с суффиксом `.git`.
+    // Без этой ветки `canonicalPath` снова зондировал бы `/repo/.git`
+    // (или внешний симлинк `.git -> /external-meta`) и ослаблял owner-copy.
+    const legacyMapped = allowLegacyMeta
+      ? hostScope.legacyMetaCanonicalPaths?.get(normalized)
+      : undefined;
+    if (legacyMapped) return { path: legacyMapped, failed: false };
+    const mapped = hostScope.canonicalPaths?.get(normalized);
+    if (mapped) return { path: mapped, failed: false };
+    // #649: и зонд Git, и привязки резолвятся по нормализованному рабочему
+    // каталогу (без `/.git`), чтобы внешний симлинк `.git` не подменял корень.
+    const outcome = await cachedRealpath(realpathCache, normalized);
+    if (outcome.ok) {
+      return { path: normalizeWorktreePath(outcome.value), failed: false };
+    }
+    // §35.7 п.3 / ADR-0051: `ENOENT`/`ENOTDIR` — исчезнувший путь, сравниваем
+    // нормализованную строку. Любая другая ошибка ФС скрывает симлинк-конфликт
+    // проектов, поэтому её нельзя проглатывать: возвращаем `failed`, чтобы
+    // вызывающий отключил подавление и оба пути доставки координаторам.
+    const code = (outcome.error as NodeJS.ErrnoException | undefined)?.code;
+    const isFsError = code !== "ENOENT" && code !== "ENOTDIR";
+    if (isFsError) {
+      bb.log.warn(
+        `orchestrator: checkout-notice canonical path ${normalized}: ${describeError(outcome.error)}`,
+      );
+    }
+    return { path: normalized, failed: isFsError };
+  };
+
+  const defaultLocalPathOnHost = (
+    project: BbProjectListItem,
+    hostId: string | null,
+    localHost: string | null,
+  ): string | null => {
+    const sources = (project.sources ?? []).filter(
+      (source) =>
+        source.type === "local_path" &&
+        source.path &&
+        source.isDefault === true,
+    );
+    const onHost = sources.filter((source) => {
+      const sourceHost = hostIdOrNull(source.hostId);
+      if (sourceHost) return hostId !== null && sourceHost === hostId;
+      return hostId !== null && hostId === localHost;
+    });
+    const exact = onHost.find((source) => hostIdOrNull(source.hostId));
+    if (exact?.path) return exact.path;
+    return onHost[0]?.path ?? null;
+  };
+
+  const resolveCopyProject = async (
+    copyRepoRoot: string,
+    hostScope: RepoHostScope,
+    realpathCache: RealpathCache,
+    loadProjectsList: () => Promise<BbProjectListItem[]>,
+  ): Promise<{
+    projectId?: string;
+    routingRepoRoot?: string;
+    resolutionBlocked?: boolean;
+  }> => {
+    let projects: BbProjectListItem[];
+    try {
+      projects = await loadProjectsList();
+    } catch (e) {
+      bb.log.warn(`orchestrator: checkout-notice projects.list: ${describeError(e)}`);
+      return { resolutionBlocked: true };
+    }
+
+    const copyHost = hostIdOrNull(hostScope.hostId);
+    const localHost = hostIdOrNull(hostScope.localHostId);
+    const matches = new Set<string>();
+    let resolutionFailed = false;
+    for (const project of projects) {
+      if (!project.id) continue;
+      const rawPath = defaultLocalPathOnHost(project, copyHost, localHost);
+      if (!rawPath) continue;
+      try {
+        const canonical = await canonicalExistingPath(rawPath, realpathCache);
+        if (canonical === copyRepoRoot) matches.add(project.id);
+      } catch (e) {
+        bb.log.warn(
+          `orchestrator: checkout-notice project path ${project.id}: ${describeError(e)}`,
+        );
+        resolutionFailed = true;
+      }
+    }
+    if (resolutionFailed) return { resolutionBlocked: true };
+    if (matches.size > 1) return { resolutionBlocked: true };
+    if (matches.size === 1) {
+      return { projectId: [...matches][0], routingRepoRoot: copyRepoRoot };
+    }
+
+    const fallback = store.projectIdForNormalizedRepoRoot(copyRepoRoot, hostScope);
+    if (fallback.ambiguous) return { resolutionBlocked: true };
+    if (fallback.projectId) {
+      return { projectId: fallback.projectId, routingRepoRoot: copyRepoRoot };
+    }
+    return { routingRepoRoot: copyRepoRoot };
+  };
+
+  /** §24 п.3: вложенность с учётом границ каталогов — `/a/wt` не матчит
+   * `/a/wt2` и `/a/wt `, но матчит `/a/wt` и `/a/wt/sub`. Прежний хук
+   * подавлял собственные копии по вложенности; сервер обязан делать так же. */
+  const pathInside = (child: string, parent: string): boolean =>
+    child === parent ||
+    child.startsWith(parent.endsWith(sepPath) ? parent : `${parent}${sepPath}`);
+
+  const runCheckoutNotice = async (
+    threadId: string,
+    copy: string,
+    branch: string,
+    opts?: { hostId?: string | null },
+  ): Promise<CheckoutNoticeResult> => {
     const line = `тред ${threadId} переключил копию ${copy} на ${branch}`;
     // §24 п.3 (PLUG-439): тред-источник не существует в BB (тест, чужой
     // BB_THREAD_ID) — строка не доставляется никому.
@@ -2109,26 +2605,572 @@ export async function createPlugin(
       bb.log.warn(`orchestrator: checkout-notice не доставлена: ${reason}`);
       return { delivered: false, line, targets: [], reason };
     }
-    const key = `${threadId}|${copy}|${branch}`;
+    const key = checkoutNoticeKey(threadId, copy, branch, opts?.hostId);
     const seen = checkoutNoticeSeen.get(key);
     if (seen !== undefined && Date.now() - seen < 60_000) {
       return { delivered: true, line, targets: [], duplicate: true };
     }
-    checkoutNoticeSeen.set(key, Date.now());
-    const callers = new Set<string>();
+
+    const realpathCache: RealpathCache = new Map();
+    let projectsListPromise: Promise<BbProjectListItem[]> | undefined;
+    const loadProjectsListOnce = (): Promise<BbProjectListItem[]> => {
+      if (!projectsListPromise) {
+        projectsListPromise = (async () => {
+          const listed = await bb.sdk.projects.list();
+          if (!Array.isArray(listed)) {
+            throw new Error("projects.list returned a non-array");
+          }
+          return listed as BbProjectListItem[];
+        })();
+      }
+      return projectsListPromise;
+    };
+    // §35.7 / ADR-0051: сервер проверяет копию только на своём хосте.
+    // Хук `post-checkout` передаёт свой хост через `--host`; тред-источник
+    // знает хост через свою среду. Пока хост источника не подтверждён
+    // (неизвестен, конфликтует с `--host` или отличается от хоста сервера),
+    // локальный Git-зонд по пути копии запрещён: на этом хосте по тому же
+    // пути может лежать другой репозиторий. Координаторы в таком случае не
+    // маршрутизируются и не подавляются — живые обычные `callers` получают
+    // уведомление.
+    const serverHostId = hostIdOrNull(await localHostId());
+    const srcFacts = thr as {
+      environmentId?: string | null;
+      hostId?: string | null;
+      environmentHostId?: string | null;
+      environment?: { id?: string | null; hostId?: string | null } | null;
+    };
+    const directSourceHost =
+      hostIdOrNull(srcFacts.environment?.hostId) ??
+      hostIdOrNull(srcFacts.environmentHostId) ??
+      hostIdOrNull(srcFacts.hostId);
+    const sourceEnvId =
+      srcFacts.environmentId ??
+      srcFacts.environment?.id ??
+      store.byThreadId(threadId)?.result_env_id ??
+      null;
+    let envSourceHost: string | null = null;
+    let sourceEnvFailed = false;
+    if (sourceEnvId) {
+      try {
+        const env = await bb.sdk.environments.get({ environmentId: sourceEnvId });
+        envSourceHost = hostIdOrNull(
+          (env as { hostId?: string | null } | null)?.hostId,
+        );
+      } catch {
+        // PLUG-457 / аудит #670: среда задана, но прочитать её не удалось —
+        // это сбой проверки, а не подтверждение: устаревший локальный хост
+        // треда не авторитетен, координаторы не маршрутизируются.
+        envSourceHost = null;
+        sourceEnvFailed = true;
+      }
+    }
+    const threadSourceHost = directSourceHost ?? envSourceHost;
+    // PLUG-457/#668: устаревший локальный хост треда не авторитетен, когда
+    // его же среда живёт на другом хосте — такой источник не подтверждён.
+    const staleSourceHostConflict = Boolean(
+      directSourceHost && envSourceHost && directSourceHost !== envSourceHost,
+    );
+    const explicitSourceHost = hostIdOrNull(opts?.hostId);
+    const sourceHostConflict =
+      sourceEnvFailed ||
+      staleSourceHostConflict ||
+      (explicitSourceHost !== null &&
+        threadSourceHost !== null &&
+        explicitSourceHost !== threadSourceHost);
+    const sourceHostId = sourceHostConflict
+      ? null
+      : (explicitSourceHost ?? threadSourceHost);
+    const hostVerified =
+      serverHostId !== null &&
+      sourceHostId !== null &&
+      sourceHostId === serverHostId;
+
+    let checkedCopyHostId: string | null = null;
+    let copyHostScope: RepoHostScope = { hostId: null, localHostId: null };
+    let copyProjectId: string | undefined;
+    let routingRepoRoot: string | undefined;
+    let resolutionBlocked = true;
+
+    if (!hostVerified) {
+      bb.log.warn(
+        `orchestrator: checkout-notice ${copy}: хост источника не подтверждён` +
+          ` (сервер ${serverHostId ?? "неизвестен"}, источник ${sourceHostId ?? "неизвестен"}` +
+          `${sourceHostConflict ? ", конфликт с --host" : ""}); координаторы не маршрутизируются`,
+      );
+    } else {
+    checkedCopyHostId = serverHostId;
+    const baseCopyHostScope: RepoHostScope = {
+      hostId: checkedCopyHostId,
+      localHostId: checkedCopyHostId,
+    };
+    // PLUG-457 (заход 50, блокер #1): ровно ОДИН `realpath(copy)` на
+    // уведомление. Результат сразу кладём под оба ключа (`copy` и
+    // подтверждённый алиас ФС), поэтому ни Git-зонд, ни карты сохранённых
+    // путей, ни `delegationRefs`/`ownerCopyRoots` не канонизируют копию
+    // повторно — даже если `copy` зарегистрированный симлинк.
+    const copyOutcome: RealpathOutcome = await realpathFs(copy).then(
+      (value): RealpathOutcome => ({ ok: true, value }),
+      (error): RealpathOutcome => ({ ok: false, error }),
+    );
+    const storedCopy = Promise.resolve(copyOutcome);
+    realpathCache.set(copy, storedCopy);
+    if (copyOutcome.ok && !realpathCache.has(copyOutcome.value)) {
+      realpathCache.set(copyOutcome.value, storedCopy);
+    }
+    let rootResolution: {
+      repoRoot?: string;
+      notRepo: boolean;
+      failed: boolean;
+      failureReason?: string;
+    };
+    if (copyOutcome.ok) {
+      rootResolution = await resolveCopyRepoRoot(
+        copyOutcome.value,
+        realpathCache,
+      );
+    } else {
+      // `realpath` копии не удался: зонд Git по неизвестному пути не нужен.
+      // `ENOENT`/`ENOTDIR` — исчезнувший путь, иначе — сбой проверки.
+      const copyCode = (copyOutcome.error as NodeJS.ErrnoException | undefined)
+        ?.code;
+      rootResolution =
+        copyCode === "ENOENT" || copyCode === "ENOTDIR"
+          ? { notRepo: true, failed: false }
+          : { notRepo: false, failed: true, failureReason: "git-error" };
+    }
+    const canonicalRepoPaths = await canonicalRepoPathMap(
+      baseCopyHostScope,
+      realpathCache,
+    );
+    copyHostScope = {
+      ...baseCopyHostScope,
+      canonicalPaths: canonicalRepoPaths.map,
+      legacyMetaCanonicalPaths: canonicalRepoPaths.legacyMetaMap,
+    };
+    if (rootResolution.failed) {
+      bb.log.warn(`orchestrator: checkout-notice git probe failed for ${copy}`);
+    }
+    // PLUG-457 (правка 2): ошибка `realpath` самой копии при подтверждённом
+    // корне Git так же скрывает симлинк-конфликт проектов, как и ошибка
+    // канонизации сохранённых путей. Считаем её ДО отбора обоих путей
+    // доставки координаторам (owner-copy и `callers`).
+    const copyRealpathFailed =
+      !copyOutcome.ok &&
+      (copyOutcome.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT" &&
+      (copyOutcome.error as NodeJS.ErrnoException | undefined)?.code !== "ENOTDIR";
+    if (copyRealpathFailed) {
+      bb.log.warn(
+        `orchestrator: checkout-notice realpath copy ${copy}: ${describeError(
+          copyOutcome.ok ? undefined : copyOutcome.error,
+        )}`,
+      );
+    }
+    // §35.7 п.3 / ADR-0051: ошибка канонизации сохранённых путей или самой
+    // копии (`EACCES`/`EIO`/`ELOOP`, не `ENOENT`/`ENOTDIR`) скрывает возможный
+    // симлинк-конфликт проектов. Любая ошибка `realpath` копии, включая
+    // исчезнувшую, исключает координаторов из обоих путей доставки.
+    resolutionBlocked = rootResolution.failed || canonicalRepoPaths.failed || !copyOutcome.ok;
+    if (rootResolution.repoRoot) {
+      const projectResolution = await resolveCopyProject(
+        rootResolution.repoRoot,
+        copyHostScope,
+        realpathCache,
+        loadProjectsListOnce,
+      );
+      resolutionBlocked = resolutionBlocked || projectResolution.resolutionBlocked === true;
+      copyProjectId = projectResolution.projectId;
+      routingRepoRoot = projectResolution.routingRepoRoot;
+    }
+    // §35.7 п.3 / ADR-0051: при любом неподтверждённом репозитории
+    // (`notRepo`, исчезнувший/недоступный путь, `bare`, `git-error`)
+    // фоллбэк на `thr.projectId` запрещён — `copyProjectId`/`routingRepoRoot`
+    // остаются пустыми, поэтому координаторы исключаются из обоих путей
+    // доставки, а живые не-координаторские `callers` сохраняются.
+    if (resolutionBlocked) {
+      copyProjectId = undefined;
+      routingRepoRoot = undefined;
+    }
+
+    const canonicalCopy = copyOutcome.ok
+      ? normalizeWorktreePath(copyOutcome.value)
+      : normalizeWorktreePath(copy);
+    const sourceIsOrchestrator = store.threadRole(threadId)?.role === "orchestrator";
+    if (sourceIsOrchestrator) {
+      const owned = store.coordinatorWorktreeAndReleasePaths(threadId, copyHostScope);
+      // §35.7 п.3 / ADR-0051 (аудит выкладки PLUG-457): ошибка канонизации
+      // любого сохранённого пути (`EACCES`/`EIO`/`ELOOP`, не `ENOENT`/`ENOTDIR`)
+      // скрывает возможный симлинк-конфликт. Она должна отключать подавление и
+      // оба пути доставки координаторам ДО их выбора, сохраняя живых обычных
+      // `callers`. Флаг собираем со всех вызовов `canonicalPath` ниже.
+      let canonicalizationFailed = false;
+      // §24 п.3 / §35.7 (аудит выкладки PLUG-457): собственные ворктри
+      // координатора канонизируются ДО расчёта owner-copy. Вложенный
+      // самостоятельный репозиторий `<coord-wt>/subrepo` не должен считаться
+      // основной копией владельца только потому, что Git вернул его корень.
+      const ownedWorktreeEntries = await Promise.all(
+        owned.worktreePaths.map((p) =>
+          canonicalPath(p, copyHostScope, realpathCache),
+        ),
+      );
+      if (ownedWorktreeEntries.some((entry) => entry.failed)) {
+        canonicalizationFailed = true;
+      }
+      const ownedWorktreePaths = new Set<string>(
+        ownedWorktreeEntries.map((entry) => entry.path),
+      );
+      const insideOwnedWorktree = [...ownedWorktreePaths].some((wt) =>
+        pathInside(canonicalCopy, wt),
+      );
+      // §35.7: основная копия владельца (owner-copy) никогда не подавляется.
+      // Это `repo_root` собственных `coordinator_worktrees` координатора,
+      // `repo_root` активных локальных выкладок и основной локальный путь
+      // проекта на текущем хосте из `projects.list()`.
+      const ownerCopyEntries = await Promise.all([
+        // §35.7 п.3 (#661): старые записи `coordinator_worktrees.repo_root`
+        // с суффиксом `/repo/.git` — подтверждённый каталог метаданных;
+        // канонизируем через `legacyMetaCanonicalPaths` (снятие `/.git`).
+        ...owned.worktreeRepoRoots
+          .filter((root): root is string => Boolean(root))
+          .map((root) =>
+            canonicalPath(root, copyHostScope, realpathCache, true),
+          ),
+        // §35.7 п.3: `repo_root` активных локальных выкладок координатора
+        // тоже защищает owner-copy — даже при ошибке зонда Git и доступе
+        // к основной копии через симлинк. Новые выкладки с `host_id` хранят
+        // точный рабочий корень, поэтому `/.git` здесь не снимаем.
+        ...owned.activeReleaseRepoRoots
+          .filter((root): root is string => Boolean(root))
+          .map((root) =>
+            canonicalPath(root, copyHostScope, realpathCache, false),
+          ),
+      ]);
+      if (ownerCopyEntries.some((entry) => entry.failed)) {
+        canonicalizationFailed = true;
+      }
+      const ownerCopyRoots = new Set<string>(
+        ownerCopyEntries.map((entry) => entry.path),
+      );
+      // §35.7 п.3 (аудит выкладки PLUG-457): канонический основной путь проекта
+      // на локальном хосте подсказывает только `projects.list()`. Загружается
+      // всегда при проверке `sourceIsOrchestrator`, не только на сбое зонда Git.
+      // Не удалось подтвердить список путей (ошибка или неизвестный хост) —
+      // fail-closed: не подавляем вообще, чтобы не скрыть неизвестную owner-copy.
+      // §35.7 п.3 (аудит выкладки PLUG-457 #655): ошибка доступа/ФС при
+      // канонизации сохранённых путей (`canonicalRepoPaths.failed`) или самой
+      // проверяемой копии (`EACCES`/`EIO`/`ELOOP`, не `ENOENT`/`ENOTDIR`)
+      // скрывает возможный симлинк-конфликт owner-copy — подавление запрещено.
+      let suppressionBlocked = canonicalRepoPaths.failed || copyRealpathFailed;
+      const localHost = hostIdOrNull(copyHostScope.localHostId);
+      if (!localHost) {
+        suppressionBlocked = true;
+      } else {
+        try {
+          const listed = await loadProjectsListOnce();
+          for (const project of listed) {
+            const rawPath = defaultLocalPathOnHost(project, localHost, localHost);
+            if (!rawPath) continue;
+            // §35.7 п.3 (#655): `canonicalPath` проглатывал ошибку доступа и
+            // возвращал исходную строку. `canonicalExistingPath` игнорирует
+            // только `ENOENT`/`ENOTDIR`, а `EACCES`/`EIO`/`ELOOP` пробрасывает
+            // наружу — внешний `catch` заблокирует подавление.
+            const canonical = await canonicalExistingPath(rawPath, realpathCache);
+            if (canonical) ownerCopyRoots.add(canonical);
+          }
+        } catch (e) {
+          bb.log.warn(
+            `orchestrator: checkout-notice projects.list: ${describeError(e)}`,
+          );
+          suppressionBlocked = true;
+        }
+      }
+      // §35.7 п.3 (аудит выкладки PLUG-457 #648): `ownerCopyRoots` — только
+      // ПОДТВЕРЖДЁННЫЕ основные пути: зарегистрированные корни ворктри/выкладок
+      // координатора и основной локальный путь проекта из `projects.list()`.
+      // Корень проверяемой копии сюда не добавляется: локальная среда делегации
+      // может сама быть отдельным Git-репозиторием, и её корень не делает копию
+      // основной — такую копию подавляет проверка `delegationRefs` ниже.
+      const isConfirmedOwnerCopy = ownerCopyRoots.has(canonicalCopy);
+      const releaseServiceEntries = await Promise.all(
+        owned.activeReleaseServicePaths.map((p) =>
+          canonicalPath(p, copyHostScope, realpathCache),
+        ),
+      );
+      if (releaseServiceEntries.some((entry) => entry.failed)) {
+        canonicalizationFailed = true;
+      }
+      const ownedReleaseServicePaths = new Set<string>(
+        releaseServiceEntries
+          .map((entry) => entry.path)
+          .filter((p) => !ownerCopyRoots.has(p)),
+      );
+      // §24 п.3: собственные копии координатора подавляются и по вложенности
+      // (например `<coord-wt>/nested-wt` до записи среды делегации) — так же,
+      // как это делал прежний хук. `ownedWorktreePaths` уже отфильтрованы по
+      // хосту проверки; исключение для основной копии владельца сохраняется.
+      // §35.7 п.3 (аудит выкладки PLUG-457 #659): обход `delegationRefs`
+      // выполняется ПОЛНОСТЬЮ, без остановки на первом совпадении. Иначе
+      // совпавшая делегация, стоящая перед недоступной (`EACCES`), скрывала
+      // ошибку канонизации — и живой обычный `caller` терял уведомление.
+      let matchedDelegationCopy = false;
+      {
+        // PLUG-457/#668: одна среда запрашивается один раз на уведомление —
+        // её хост сверяется с `environmentHostId` дочернего треда.
+        const envCache = new Map<
+          string,
+          Promise<
+            | { ok: true; hostId: string | null; path: string | null }
+            | { ok: false }
+          >
+        >();
+        const loadEnvironment = (envId: string) => {
+          const hit = envCache.get(envId);
+          if (hit) return hit;
+          const p = bb.sdk.environments.get({ environmentId: envId }).then(
+            (env) => ({
+              ok: true as const,
+              hostId: hostIdOrNull(
+                (env as { hostId?: string | null } | null)?.hostId,
+              ),
+              path: typeof env?.path === "string" ? env.path : null,
+            }),
+            () => ({ ok: false as const }),
+          );
+          envCache.set(envId, p);
+          return p;
+        };
+        for (const ref of owned.delegationRefs) {
+          const candidates = new Set<string>();
+          if (ref.threadId) {
+            try {
+              // PLUG-457: карточку дочернего треда читаем ДО среды — её
+              // актуальный `environmentId` авторитетен, и устаревший
+              // `result_env_id` (`ref.envId`) не должен запрашиваться вовсе,
+              // если тред уже переехал на другую среду.
+              const child = await bb.sdk.threads.get({ threadId: ref.threadId });
+              const facts = child as {
+                environmentId?: string | null;
+                environmentPath?: string | null;
+                hostId?: string | null;
+                environmentHostId?: string | null;
+                environment?: {
+                  id?: string | null;
+                  path?: string | null;
+                  hostId?: string | null;
+                } | null;
+              };
+              const childEnvId = facts.environmentId ?? facts.environment?.id ?? null;
+              const directHost =
+                hostIdOrNull(facts.environment?.hostId) ??
+                hostIdOrNull(facts.environmentHostId) ??
+                hostIdOrNull(facts.hostId);
+              const boundEnvId = childEnvId ?? ref.envId ?? null;
+              // Аудит выкладки PLUG-457 (#672): актуальный `childEnvId`
+              // авторитетен — прежняя среда из `result_env_id` (`ref.envId`)
+              // не подмешивается, когда тред уже переехал. `ref.envId` остаётся
+              // резервом только при отсутствии актуального идентификатора.
+              const boundEnv = boundEnvId !== null ? await loadEnvironment(boundEnvId) : null;
+              const boundEnvHost = boundEnv?.ok ? boundEnv.hostId : null;
+              // §35.7 п.3 / ADR-0051 (аудит #670): если идентификатор среды
+              // известен, ошибка её чтения — сбой проверки, а не подтверждение
+              // локальности: устаревший локальный `environmentHostId` не должен
+              // подавлять уведомление. Такая привязка целиком исключается.
+              const envReadFailed = boundEnvId !== null && !boundEnv?.ok;
+              // §35.7 п.3 / ADR-0051 (аудит #668): устаревший локальный
+              // `environmentHostId` дочернего треда не должен подавлять
+              // уведомление, когда среда той же копии живёт на другом хосте.
+              const hostConflict = Boolean(
+                directHost && boundEnvHost && directHost !== boundEnvHost,
+              );
+              if (!envReadFailed && !hostConflict) {
+                // PLUG-457 (аудит выкладки #673): `hostId = null` у среды не
+                // значит «локальный хост». Если дочерний тред указывает на
+                // удалённый хост, подтверждение берётся от него, иначе путь
+                // среды удалённого треда подавил бы локальный checkout.
+                const effectiveHost =
+                  boundEnv?.ok && boundEnv.hostId ? boundEnv.hostId : directHost;
+                if (
+                  boundEnv?.ok &&
+                  boundEnv.path &&
+                  hostScopeIncludesHost(effectiveHost, copyHostScope)
+                ) {
+                  candidates.add(boundEnv.path);
+                }
+                // Аудит #670: старая запись БЕЗ идентификатора среды
+                // (`boundEnvId === null`) сохраняет прежнюю обработку
+                // `directPaths`; при известной среде подтверждение берётся
+                // только с хоста среды (или подтверждённого `directHost`).
+                // Аудит выкладки PLUG-457 (#671): подтверждённый путь среды
+                // из SDK (`boundEnv.path`) авторитетнее устаревшего пути из
+                // карточки дочернего треда. Пути карточки добавляем только при
+                // отсутствии подтверждённого пути среды.
+                const hasConfirmedEnvPath = Boolean(boundEnv?.ok && boundEnv.path);
+                const useDirectPaths =
+                  !hasConfirmedEnvPath &&
+                  (boundEnvId !== null
+                    ? Boolean(
+                        effectiveHost &&
+                          hostScopeIncludesHost(effectiveHost, copyHostScope),
+                      )
+                    : directHost
+                      ? hostScopeIncludesHost(directHost, copyHostScope)
+                      : hostScopeIncludesHost(null, copyHostScope));
+                if (useDirectPaths) {
+                  if (typeof facts.environmentPath === "string") {
+                    candidates.add(facts.environmentPath);
+                  }
+                  if (typeof facts.environment?.path === "string") {
+                    candidates.add(facts.environment.path);
+                  }
+                }
+              }
+            } catch {
+              // Если карточку дочернего треда прочитать не удалось, прежнее
+              // поведение для среды делегации сохраняется (§35.7 п.3).
+              const refEnv = ref.envId ? await loadEnvironment(ref.envId) : null;
+              if (
+                refEnv?.ok &&
+                refEnv.path &&
+                hostScopeIncludesHost(refEnv.hostId, copyHostScope)
+              ) {
+                candidates.add(refEnv.path);
+              }
+            }
+          } else if (ref.envId) {
+            const refEnv = await loadEnvironment(ref.envId);
+            if (
+              refEnv.ok &&
+              refEnv.path &&
+              hostScopeIncludesHost(refEnv.hostId, copyHostScope)
+            ) {
+              candidates.add(refEnv.path);
+            }
+          }
+          const canonicalCandidates = await Promise.all(
+            [...candidates].map((candidate) =>
+              canonicalPath(candidate, copyHostScope, realpathCache),
+            ),
+          );
+          if (canonicalCandidates.some((entry) => entry.failed)) {
+            canonicalizationFailed = true;
+          }
+          if (canonicalCandidates.some((entry) => entry.path === canonicalCopy)) {
+            matchedDelegationCopy = true;
+          }
+        }
+      }
+      // §35.7 п.3 / ADR-0051: неподтверждённая канонизация сохранённого пути
+      // отключает подавление и оба пути доставки координаторам ДО возврата.
+      // Обычные живые `callers` при этом сохраняются.
+      if (canonicalizationFailed) {
+        suppressionBlocked = true;
+        resolutionBlocked = true;
+        copyProjectId = undefined;
+        routingRepoRoot = undefined;
+      }
+      const suppressed =
+        !suppressionBlocked &&
+        !isConfirmedOwnerCopy &&
+        (insideOwnedWorktree ||
+          ownedReleaseServicePaths.has(canonicalCopy) ||
+          matchedDelegationCopy);
+      if (suppressed) {
+        return { delivered: false, line, targets: [], suppressed: true };
+      }
+    }
+    }
+
+    const callerCandidates = new Set<string>();
+    // PLUG-457 (правка 1): кандидатов из `coordinator_thread_id` делегации/помощника
+    // отмечаем отдельно — координаторство не обязано иметь строку в `thread_roles`,
+    // а значит фильтр активности и проекта надо применять и к ним.
+    const coordinatorCallers = new Set<string>();
     const helper = store.helperByThreadId(threadId);
     if (helper) {
-      if (helper.caller_thread_id) callers.add(helper.caller_thread_id);
-      if (helper.coordinator_thread_id) callers.add(helper.coordinator_thread_id);
+      if (helper.caller_thread_id) callerCandidates.add(helper.caller_thread_id);
+      if (helper.coordinator_thread_id) {
+        callerCandidates.add(helper.coordinator_thread_id);
+        coordinatorCallers.add(helper.coordinator_thread_id);
+      }
     }
     const del = store.byThreadId(threadId);
-    if (del?.coordinator_thread_id) callers.add(del.coordinator_thread_id);
-    if (thr.parentThreadId) callers.add(thr.parentThreadId);
-    callers.delete(threadId);
-    const ownerThread = await resolveAlertThreadId().catch(() => undefined);
+    if (del?.coordinator_thread_id) {
+      callerCandidates.add(del.coordinator_thread_id);
+      coordinatorCallers.add(del.coordinator_thread_id);
+    }
+    if (thr.parentThreadId) callerCandidates.add(thr.parentThreadId);
+    callerCandidates.delete(threadId);
+    coordinatorCallers.delete(threadId);
+    const coordinatorRoutingConfirmed =
+      !resolutionBlocked &&
+      checkedCopyHostId !== null &&
+      Boolean(copyProjectId || routingRepoRoot);
+    // PLUG-457: один снимок активных координаторов и одна проверка живости на
+    // тред за уведомление — `callers` и `ownerThread` делят их, поэтому
+    // `threads.get` для треда-координатора вызывается ровно один раз.
+    const liveThreadCache = new Map<string, Promise<boolean>>();
+    const threadIsLiveOnce = (id: string): Promise<boolean> => {
+      const hit = liveThreadCache.get(id);
+      if (hit) return hit;
+      const p = threadIsLive(id);
+      liveThreadCache.set(id, p);
+      return p;
+    };
+    const activeCoordinatorList = coordinatorRoutingConfirmed
+      ? store.alertActiveCoordinatorThreadIds({
+          projectId: copyProjectId ?? null,
+          repoRoot: routingRepoRoot ?? null,
+          hostId: copyHostScope.hostId,
+          localHostId: copyHostScope.localHostId,
+          canonicalPaths: copyHostScope.canonicalPaths ?? null,
+          legacyMetaCanonicalPaths: copyHostScope.legacyMetaCanonicalPaths ?? null,
+        })
+      : [];
+    const activeCoordinatorIds = new Set(activeCoordinatorList);
+    const isCoordinatorThread = (id: string): boolean =>
+      store.threadRole(id)?.role === "orchestrator" ||
+      coordinatorCallers.has(id) ||
+      store.isKnownCoordinatorThread(id);
+    const callers = new Set<string>();
+    for (const caller of callerCandidates) {
+      // PLUG-457 (правка 2): координатор определяется строкой роли, отметкой
+      // из `del/helper.coordinator_thread_id` ИЛИ историей `store` —
+      // `isKnownCoordinatorThread` ловит случай, когда кандидат попал в
+      // `callers` только через `parentThreadId`, а координаторство видно
+      // лишь по другой делегации/выкладке/очереди без строки в
+      // `thread_roles`; без этого такой завершённый координатор обходил бы
+      // проверку активности и проекта (§35.7 п.3).
+      if (
+        isCoordinatorThread(caller) &&
+        (!coordinatorRoutingConfirmed || !activeCoordinatorIds.has(caller))
+      ) {
+        continue;
+      }
+      if (!(await threadIsLiveOnce(caller))) continue;
+      callers.add(caller);
+    }
+
+    const ownerThread = coordinatorRoutingConfirmed
+      ? await resolveAlertThreadId({
+          projectId: copyProjectId ?? null,
+          repoRoot: routingRepoRoot ?? null,
+          activeOnly: true,
+          excludeThreadIds: [threadId],
+          activeCandidates: activeCoordinatorList,
+          isLive: threadIsLiveOnce,
+          hostId: copyHostScope.hostId,
+          localHostId: copyHostScope.localHostId,
+          canonicalPaths: copyHostScope.canonicalPaths ?? null,
+          legacyMetaCanonicalPaths: copyHostScope.legacyMetaCanonicalPaths ?? null,
+        }).catch(() => undefined)
+      : undefined;
     const targets = [...new Set([...(ownerThread ? [ownerThread] : []), ...callers])].filter(
       (x) => x !== threadId,
     );
+    if (!targets.length) {
+      bb.log.warn(`orchestrator: checkout-notice не доставлена без живых адресатов: ${line}`);
+      return { delivered: false, line, targets: [] };
+    }
     let delivered = false;
     for (const target of targets) {
       try {
@@ -2142,8 +3184,34 @@ export async function createPlugin(
         bb.log.warn(`orchestrator: checkout-notice → ${target}: ${describeError(e)}`);
       }
     }
+    if (delivered) checkoutNoticeSeen.set(key, Date.now());
     if (!delivered) bb.log.warn(`orchestrator: checkout-notice не доставлена: ${line}`);
     return { delivered, line, targets };
+  };
+
+  const checkoutNotice = (
+    threadId: string,
+    copy: string,
+    branch: string,
+    opts?: { hostId?: string | null },
+  ): Promise<CheckoutNoticeResult> => {
+    const key = checkoutNoticeKey(threadId, copy, branch, opts?.hostId);
+    const line = `тред ${threadId} переключил копию ${copy} на ${branch}`;
+    const running = checkoutNoticeInFlight.get(key);
+    if (running) {
+      return running.then(
+        (first) =>
+          first.delivered
+            ? { delivered: true, line, targets: [], duplicate: true }
+            : checkoutNotice(threadId, copy, branch, opts),
+        () => checkoutNotice(threadId, copy, branch, opts),
+      );
+    }
+    const execution = runCheckoutNotice(threadId, copy, branch, opts).finally(() => {
+      checkoutNoticeInFlight.delete(key);
+    });
+    checkoutNoticeInFlight.set(key, execution);
+    return execution;
   };
 
   /** §22.1 (ревью): write the leaks snapshot for EVERY configured
@@ -4502,7 +5570,7 @@ export async function createPlugin(
       {
         name: "checkout-notice",
         summary: t("cli.helpCheckoutNoticeS"),
-        usage: "bb orchestrator checkout-notice --copy <path> --branch <branch> [--json]",
+        usage: "bb orchestrator checkout-notice --copy <path> --branch <branch> [--host <hostId>] [--json]",
       },
       {
         name: "janitor",
@@ -5709,16 +6777,20 @@ export async function createPlugin(
           const threadId = ctx.threadId ?? process.env.BB_THREAD_ID;
           const copy = flag("--copy");
           const branch = flag("--branch");
+          const hostId = flag("--host");
           if (!threadId || !copy || !branch) {
             throw new OrchestratorError(
               "invalid-arguments",
               "checkout-notice: нужны тред (BB_THREAD_ID), --copy и --branch",
             );
           }
-          const res = await checkoutNotice(threadId, copy, branch);
+          const res = await checkoutNotice(threadId, copy, branch, { hostId });
           return json
             ? jsonOk(res)
-            : { exitCode: res.delivered ? 0 : 1, stdout: res.line + "\n" };
+            : {
+                exitCode: res.delivered || res.suppressed ? 0 : 1,
+                stdout: res.line + "\n",
+              };
         }
 
         if (cmd === "live-checkout") {

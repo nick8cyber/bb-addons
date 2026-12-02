@@ -42,6 +42,7 @@ import {
   LIVE_TIMEOUTS,
 } from "./live-checkout.js";
 import { verifyReleaseDocumentsGate } from "./spec-gate.js";
+import { resolveGitWorktreeRoot, type GitWorktreeRoot } from "./repo-root.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
   acquireCopyLock,
@@ -186,18 +187,16 @@ async function assertReleaseStartClear(
   canonicalWorktreePath: string,
   t: T,
 ): Promise<void> {
-  const mainDir =
-    mainWorktreeDir(
-      await git(deps, repo, ["worktree", "list", "--porcelain"], {
-        allowFail: true,
-      }),
-    ) ?? repo;
-  const repoRoot = await realpath(mainDir).catch(() => mainDir);
+  const lock = await resolveReleaseTargetLock(deps, repo, targetBranch, t);
   const candidates = [...new Set([repo, canonicalWorktreePath])];
   for (const worktreePath of candidates) {
     const conflict = deps.store.releaseStartConflict({
       targetBranch,
-      repoRoot,
+      repoRoot: lock.repoRoot,
+      commonDir: lock.commonDir,
+      repoRootAliases: lock.repoRootAliases,
+      enforceLegacyTargetCheck: lock.enforceLegacyTargetCheck,
+      confirmedForeignLegacyIds: lock.confirmedForeignLegacyIds,
       worktreePath,
     });
     if (!conflict) continue;
@@ -518,14 +517,170 @@ interface BbProjectListItem {
   }[];
 }
 
-/** §6 (r8) п.1: the main checkout dir is the `worktree` line of the
- * FIRST record of `git worktree list --porcelain`; a record with the
- * `bare` marker is not a match (null). */
-function mainWorktreeDir(porcelain: string): string | null {
-  const first = porcelain.split(/\r?\n\r?\n/)[0] ?? "";
-  if (first.split("\n").some((l) => l.trim() === "bare")) return null;
-  const wt = first.split("\n").find((l) => l.startsWith("worktree "));
-  return wt ? wt.slice("worktree ".length).trim() || null : null;
+/** §18.3/§2 п.0: the repo's MAIN worktree dir of a copy (realpath of the
+ * confirmed work root). §35.7: единая проверка рабочего корня
+ * (`resolveGitWorktreeRoot`) — при `separate-git-dir`, внешнем `.git` и
+ * подмодуле корень берётся у `rev-parse --show-toplevel`, а не из первой
+ * записи `worktree list` (она указывает на каталог метаданных). Если корень
+ * подтвердить невозможно (`bare`, связанный worktree с вынесенными
+ * метаданными, сбой git/realpath) — отказ `release-refused`: собственный
+ * путь копии НЕ подставляется, иначе две выкладки из разных копий одного
+ * репозитория могли бы одновременно занять одну цель (§2 п.0). */
+export async function repoMainDir(
+  deps: Pick<ReleaseDeps, "cmd"> & { t?: T },
+  repo: string,
+): Promise<string> {
+  const root = await resolveGitWorktreeRoot(deps.cmd, repo);
+  if (root.repoRoot) return root.repoRoot;
+  throw new OrchestratorError(
+    "release-refused",
+    (deps.t ?? T_RU)("rel.repoRootUnconfirmed", { path: repo }),
+  );
+}
+
+// §18.3 / PLUG-457 (#678): у переходных записей, начатых до обновления
+// (`host_id == null || common_dir == null`), сохранённый `repo_root` мог
+// указывать на каталог метаданных (`separate-git-dir`), а не на рабочий
+// корень. Для таких записей подтверждаем рабочий корень по `repo_path`.
+const isLegacyReleaseRow = (row: ReleaseRow): boolean =>
+  row.host_id == null || row.common_dir == null;
+
+const releaseProviderWorkDir = async (
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+  repoPath: string,
+): Promise<string> => {
+  if (row.repo_root && !isLegacyReleaseRow(row)) {
+    return row.repo_root;
+  }
+  return repoMainDir(deps, repoPath);
+};
+
+/** §18.3 / PLUG-457 (#678): подтверждённый рабочий корень переходной записи;
+ * `null`, если копия уже удалена или корень не подтверждён. */
+const legacyReleaseWorkRoot = async (
+  deps: Pick<ReleaseDeps, "cmd">,
+  row: ReleaseRow,
+): Promise<string | null> => {
+  if (!isLegacyReleaseRow(row)) return null;
+  const root = await resolveGitWorktreeRoot(deps.cmd, row.repo_path).catch(
+    () => null,
+  );
+  return root?.repoRoot ?? null;
+};
+
+/** §2 п.0 / PLUG-457: итог проверки принадлежности активной выкладки к цели
+ * (repo_root + target_branch) новой версии плагина. */
+interface ReleaseTargetLock {
+  repoRoot: string;
+  /** PLUG-457/#668: realpath `--git-common-dir` — идентичность цели для
+   * копий с вынесенными метаданными (`separate-git-dir`). Подтверждается
+   * обязательно: без него резервирование цели fail-closed (§2 п.0). */
+  commonDir: string;
+  repoRootAliases: string[];
+  enforceLegacyTargetCheck: true;
+  /** Активные legacy-строки, принадлежность которых ДРУГОМУ репозиторию
+   * доказана; остальные legacy-строки блокируют цель fail-closed. */
+  confirmedForeignLegacyIds: number[];
+}
+
+/** PLUG-457: безопасно определить корень репозитория активной legacy-строки
+ * (до PLUG-457 `repo_root`/`host_id` могли быть пустыми). Путь удалён,
+ * недоступен или корень не подтверждён → `null` — принадлежность НЕ доказана. */
+async function resolveLegacyReleaseRoot(
+  deps: Pick<ReleaseDeps, "cmd">,
+  row: ReleaseRow,
+): Promise<GitWorktreeRoot | null> {
+  const attempt = async (
+    path: string | null | undefined,
+  ): Promise<GitWorktreeRoot | null> => {
+    if (!path) return null;
+    try {
+      const root = await resolveGitWorktreeRoot(deps.cmd, path);
+      return root.repoRoot ? root : null;
+    } catch {
+      return null;
+    }
+  };
+  const fromPath = await attempt(row.repo_path);
+  // §2 п.0 (аудит выкладки PLUG-457): `repo_root` старого формата НЕ служит
+  // доказательством принадлежности другому репозиторию. Старая версия
+  // обрезала пробелы (`trim()`), поэтому значение могло совпасть с соседним
+  // каталогом без завершающего пробела, и активная legacy-запись ошибочно
+  // исключалась из блокировки цели. Подтвердить принадлежность можно только
+  // по доступной рабочей копии `repo_path`; иначе — `null` (fail-closed).
+  return fromPath;
+}
+
+/** §2 п.0 / PLUG-457: единая проверка цели выкладки перед захватом.
+ *
+ * Возвращает ключ цели новой версии (`repoRoot`) и legacy-ключи того же
+ * репозитория, чтобы захват видел активную выкладку, начатую ДО обновления
+ * плагина (`separate-git-dir`: старая версия писала каталог метаданных).
+ * Активная legacy-строка, чью принадлежность нельзя безопасно определить,
+ * остаётся блокирующей: транзакция `releaseStartConflict`/`insertRelease`
+ * отклоняет вторую выкладку в ту же ветку fail-closed. */
+async function resolveReleaseTargetLock(
+  deps: Pick<ReleaseDeps, "cmd" | "store">,
+  repo: string,
+  targetBranch: string,
+  t: T,
+): Promise<ReleaseTargetLock> {
+  const root = await resolveGitWorktreeRoot(deps.cmd, repo);
+  // §2 п.0 / аудит выкладки #669: оба ключа цели (`repoRoot` и `commonDir`)
+  // обязательны. Резервировать цель с неполным ключом нельзя: иначе вторая
+  // выкладка с неподтверждённым `common_dir` пройдёт мимо блокировки.
+  if (!root.repoRoot || !root.commonDir) {
+    throw new OrchestratorError(
+      "release-refused",
+      t("rel.repoRootUnconfirmed", { path: repo }),
+    );
+  }
+  const repoRoot = root.repoRoot;
+  const commonDir = root.commonDir;
+  const repoRootAliases = root.legacyRepoRoots ?? [];
+  const confirmedForeignLegacyIds: number[] = [];
+  for (const row of deps.store.activeTargetReleases(targetBranch)) {
+    if (
+      row.repo_root !== null &&
+      row.host_id !== null &&
+      row.common_dir !== null
+    ) {
+      continue;
+    }
+    // §2 п.0: сохранённый `repo_root` legacy-строки НЕ доказывает
+    // принадлежность — старая версия обрезала пробелы, и значение могло
+    // совпасть с нашим корнем. Принадлежность подтверждается только
+    // доступной рабочей копией `repo_path`.
+    const other = await resolveLegacyReleaseRoot(deps, row);
+    // §2 п.0 / аудит выкладки #669: принадлежность чужому репозиторию
+    // доказывается только при подтверждении ОБОИХ ключей. Если `.git`
+    // переходной записи не удалось разрешить (`other.commonDir` не
+    // подтверждён) — запись остаётся блокирующей (fail-closed).
+    if (!other?.repoRoot || !other.commonDir) continue;
+    // §2 п.0 / #667: `repoRootAliases` — это исторические пути метаданных
+    // (`separate-git-dir`), по которым новая версия лишь СОПОСТАВЛЯЕТ старый
+    // `releases.repo_root` при SQL-проверке. Для доказательства чужой
+    // принадлежности они не годятся: самостоятельный репозиторий 2 внутри
+    // каталога метаданных `meta` репозитория 1 даёт `other.repoRoot = meta`,
+    // совпадающий с legacy-ключом репозитория 1. Сравниваем ТОЛЬКО
+    // подтверждённую идентичность Git-репозитория: рабочее дерево
+    // (`repoRoot`) либо общий каталог метаданных (`commonDir`).
+    const sameRepo =
+      other.repoRoot === repoRoot || other.commonDir === commonDir;
+    if (sameRepo) continue;
+    confirmedForeignLegacyIds.push(row.id);
+    if (row.repo_root === null) {
+      deps.store.setReleaseRepoRoot(row.id, other.repoRoot!);
+    }
+  }
+  return {
+    repoRoot,
+    commonDir,
+    repoRootAliases,
+    enforceLegacyTargetCheck: true,
+    confirmedForeignLegacyIds,
+  };
 }
 
 /** §6 (r8) п.3: a remote url reduced to `host/path` — the scheme and
@@ -588,16 +743,24 @@ export async function settingsProjectId(
       t("rel.settingsUnknownHint"),
     );
 
-  const wt = await deps.cmd.run(
-    "git",
-    ["-C", repo, "worktree", "list", "--porcelain"],
-    { timeoutMs: 30_000 },
-  );
-  if (wt.exitCode !== 0) {
-    throw unknown(t("rel.worktreeListFailed", { code: wt.exitCode }));
+  // §6 п.1 / §35.7: единая проверка рабочего корня (`resolveGitWorktreeRoot`).
+  // При `separate-git-dir` это истинный `show-toplevel`, а не каталог
+  // метаданных из первой записи `worktree list`. Сбой проверки (ошибка
+  // `worktree list`, `rev-parse` или realpath) — немедленный отказ §6 п.5 до
+  // `bb project list` и поиска по `origin`: проект настройки неизвестен.
+  // `bare`/связанный worktree с вынесенными метаданными (`noMainWorktree`) —
+  // не сбой, а отсутствие пути: `mainDir = null`, дальше штатный §6 п.3.
+  const rootResolution = await resolveGitWorktreeRoot(deps.cmd, repo);
+  if (!rootResolution.repoRoot && !rootResolution.noMainWorktree) {
+    throw unknown(
+      rootResolution.failureReason === "realpath-failed"
+        ? t("rel.realpathFailed")
+        : t("rel.worktreeListFailed", {
+            code: rootResolution.gitExitCode ?? 1,
+          }),
+    );
   }
-  // §6 п.1: a bare first record is no match — the main dir is unset.
-  const mainDir = mainWorktreeDir(wt.stdout);
+  const mainDir = rootResolution.repoRoot ?? null;
 
   const listRes = await deps.bbCli.run(["project", "list", "--json"], {
     timeoutMs: 15_000,
@@ -3543,13 +3706,7 @@ async function runReleaseMergedUpstream(
     });
 
   // Шаг 0 — захват цели: одна выкладка на (repo_root, target_branch).
-  const mainDir =
-    mainWorktreeDir(
-      await git(deps, repo, ["worktree", "list", "--porcelain"], {
-        allowFail: true,
-      }),
-    ) ?? repo;
-  const repoRoot = await realpath(mainDir).catch(() => mainDir);
+  const targetLock = await resolveReleaseTargetLock(deps, repo, targetBranch, t);
   let release: ReleaseRow;
   try {
     release = deps.store.insertRelease(
@@ -3569,7 +3726,12 @@ async function runReleaseMergedUpstream(
         kbNote: input.kb ?? null,
         noKbReason: input.noKb ?? null,
         settingsProjectId: settingsProject,
-        repoRoot,
+        repoRoot: targetLock.repoRoot,
+        commonDir: targetLock.commonDir,
+        repoRootAliases: targetLock.repoRootAliases,
+        enforceLegacyTargetCheck: targetLock.enforceLegacyTargetCheck,
+        confirmedForeignLegacyIds: targetLock.confirmedForeignLegacyIds,
+        hostId: localHost,
       },
       t,
     );
@@ -3825,36 +3987,14 @@ async function runReleaseSteps(
   // (realpath of the first `git worktree list` record) + target branch —
   // different tasks share the repo via different executor copies, so
   // `repo_path` cannot be the key. The guarded insert below checks and
-  // writes in one transaction.
-  const mainDir =
-    mainWorktreeDir(
-      await git(deps, repo, ["worktree", "list", "--porcelain"], {
-        allowFail: true,
-      }),
-    ) ?? repo;
-  const repoRoot = await realpath(mainDir).catch(() => mainDir);
-  // Pre-r10 rows lack repo_root — backfill so the same-target gate
-  // sees them (a gone copy simply stays NULL).
-  for (const r of deps.store.releasesMissingRepoRoot()) {
-    try {
-      const md =
-        mainWorktreeDir(
-          await git(deps, r.repo_path, ["worktree", "list", "--porcelain"], {
-            allowFail: true,
-          }),
-        ) ?? r.repo_path;
-      deps.store.setReleaseRepoRoot(
-        r.id,
-        await realpath(md).catch(() => md),
-      );
-    } catch {
-      // copy is gone — leave NULL, the row is not a same-target match
-    }
-  }
+  // writes in one transaction. PLUG-457: legacy-ключи `separate-git-dir`
+  // и fail-closed для неразрешённых активных legacy-выкладок в ту же ветку.
+  const targetLock = await resolveReleaseTargetLock(deps, repo, project.target.branch, t);
 
   // The release row exists BEFORE the pipeline mutates the branch — its
   // `pipeline_shas` record survives a mid-run refusal, so the next run's
   // gate does not call the pipeline's own commits foreign.
+  const hostId = await deps.localHostId?.();
   let release: ReleaseRow;
   try {
     release = deps.store.insertRelease({
@@ -3870,10 +4010,15 @@ async function runReleaseSteps(
       kbNote: input.kb ?? null,
       noKbReason: input.noKb ?? null,
       settingsProjectId: ctx.settingsProjectId,
-      repoRoot,
+      repoRoot: targetLock.repoRoot,
+      commonDir: targetLock.commonDir,
+      repoRootAliases: targetLock.repoRootAliases,
+      enforceLegacyTargetCheck: targetLock.enforceLegacyTargetCheck,
+      confirmedForeignLegacyIds: targetLock.confirmedForeignLegacyIds,
       worktreePath: await canonicalizeFuturePath(repo),
       copyRestore: ctx.copyRestore,
       now: now(),
+      hostId,
     }, t);
     releaseRef.id = release.id;
   } catch (e) {
@@ -5518,12 +5663,17 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
       // §18.3: состояние — через провайдера проекта выкладки; любой
       // сбой/несоответствие контракту — ошибка провайдера, счётчик
       // до prErrorLimit тактов подряд.
-      const mainDir =
-        row.repo_root ??
-        (await realpath(row.repo_path).catch(() => row.repo_path));
       let view: PrView;
       try {
+        // §2 п.3: `gh pr view <url>` идёт по URL вне копии выкладки —
+        // рабочий каталог нужен только провайдеру `command`. Опрос GitHub
+        // обязан работать и после удаления рабочей копии переходной записи.
         const project = await releaseProject(deps, row);
+        const provType = project?.prProvider?.type ?? "github";
+        const mainDir =
+          provType === "command"
+            ? await releaseProviderWorkDir(deps, row, row.repo_path)
+            : "";
         view = await providerView(deps, prUrl, project, mainDir);
       } catch (e) {
         deps.store.recordPrCheck(row.id, true, now);
@@ -5892,18 +6042,6 @@ async function releaseProject(
   return resolveProject(cfg.config, id);
 }
 
-/** §18.3/§2 п.0: основной каталог репозитория копии — каталог запуска
- * команд провайдера PR (realpath первой записи `git worktree list`). */
-async function repoMainDir(deps: ReleaseDeps, repo: string): Promise<string> {
-  const md =
-    mainWorktreeDir(
-      await git(deps, repo, ["worktree", "list", "--porcelain"], {
-        allowFail: true,
-      }),
-    ) ?? repo;
-  return realpath(md).catch(() => md);
-}
-
 /** §18.3: исполняемый файл — абсолютный путь, относительный (от
  * каталога запуска) или имя, ищущееся по PATH. */
 function executableExists(file: string, cwd: string): boolean {
@@ -6112,8 +6250,12 @@ async function publishReleaseLocked(
         src: src ?? t("rel.noSrc"),
       }),
     );
+  // §2 п.3: `command` работает в подтверждённом рабочем каталоге выкладки;
+  // `github` получает исходный `repo` — он всегда используется в `ghJson`.
   const mainDir =
-    row.repo_root ?? (await repoMainDir(deps, repo));
+    prov.type === "command"
+      ? await releaseProviderWorkDir(deps, row, repo)
+      : repo;
   let existingUrl: string | null = null;
   if (prov.type === "github") {
     const prs = await ghJson<GhPr[]>(
@@ -6395,11 +6537,26 @@ async function runTaskCleanup(
   const publishedSha =
     row.pr_merge_sha ?? row.published_sha ?? row.head_sha;
   if (!publishedSha) return null;
+  // §2 п.2: у переходной записи подтверждаем рабочий корень по доступной
+  // копии `repo_path`; не подтвердили — прежний `repo_root` (мог указывать
+  // на каталог метаданных) в уборщик НЕ передаём, очистка fail-closed.
+  let cleanupRepoPath: string;
+  if (isLegacyReleaseRow(row)) {
+    const verified = await legacyReleaseWorkRoot(deps, row);
+    if (!verified) {
+      return t("rel.taskCleanupBlocked", {
+        reason: t("rel.repoRootUnconfirmed", { path: row.repo_path }),
+      });
+    }
+    cleanupRepoPath = verified;
+  } else {
+    cleanupRepoPath = row.repo_root ?? row.repo_path;
+  }
   let s: TaskCleanupSummary;
   try {
     s = await deps.taskCleanup({
       taskKey: row.task_key,
-      repoPath: row.repo_root ?? row.repo_path,
+      repoPath: cleanupRepoPath,
       publishedSha,
       targetBranch: row.target_branch,
     });
@@ -6958,9 +7115,22 @@ export async function runPostPublish(
   const pp = project.postPublish;
   const want = event === "pr.merged" ? "merged" : "published";
   if (!pp || (pp.on !== want && !opts?.force)) return await earlyDone();
-  const mainDir =
-    row.repo_root ??
-    (await realpath(row.repo_path).catch(() => row.repo_path));
+  // §2 п.2: у переходной записи рабочий корень подтверждаем по доступной
+  // копии `repo_path`; не вышло — отказ `rel.repoRootUnconfirmed`, прежний
+  // `repo_root` не попадает ни в `ORCH_REPO_DIR`, ни в `cwd`, копия не
+  // трогается.
+  let mainDir: string;
+  if (isLegacyReleaseRow(row)) {
+    const verified = await legacyReleaseWorkRoot(deps, row);
+    if (!verified) {
+      return await fail(t("rel.repoRootUnconfirmed", { path: row.repo_path }));
+    }
+    mainDir = verified;
+  } else {
+    mainDir =
+      row.repo_root ??
+      (await realpath(row.repo_path).catch(() => row.repo_path));
+  }
   const pushedBranch =
     row.target_action === "push"
       ? row.target_branch

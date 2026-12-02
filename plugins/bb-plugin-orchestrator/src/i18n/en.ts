@@ -223,6 +223,8 @@ export const EN: Record<string, string> = {
   "rel.projectListFailed": "bb project list exited with code {code}",
   "rel.projectListJson": "bb project list returned an unexpected JSON shape",
   "rel.realpathFailed": "realpath of the copy's main directory failed",
+  "rel.repoRootUnconfirmed":
+    "the copy repository's work root is not confirmed ({path}); release refused",
   "rel.remoteUrlFailed": "git remote get-url exited with code {code}",
   "rel.settingsAmbiguous":
     "the copy repository matches several bb projects ({list}); " +

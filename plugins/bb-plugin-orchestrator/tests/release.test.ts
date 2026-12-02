@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cpSync, existsSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
+import { cpSync, chmodSync, existsSync, realpathSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
@@ -25,6 +27,7 @@ import {
 import { setLiveCheckoutMigrating } from "../src/live-checkout.js";
 import { createCommandRunner, type SpawnedCommand } from "../src/commands.js";
 import { acquireCopyLock } from "../src/merge.js";
+import { resolveGitWorktreeRoot } from "../src/repo-root.js";
 import {
   parseAuditVerdict,
   validRoleVerdictInText,
@@ -34,10 +37,12 @@ import {
   releaseThreadsGet,
   runRelease,
   pumpReleases,
+  runPostPublish,
   releaseAllPostPublishLocks,
   POSTPUBLISH_MAX_MS,
   writePushToken,
   settingsProjectId,
+  repoMainDir,
   type ReleaseDeps,
   type ReleaseThreads,
 } from "../src/release.js";
@@ -475,6 +480,42 @@ function makeRepo(): { repo: string; remote: string; seed: string } {
   // Give the feature branch a real merge-base with main.
   gitR(repo, ["rebase", "origin/main"]);
   return { repo, remote, seed };
+}
+
+/** §18.3 / PLUG-457 (#678): копия с вынесенными метаданными
+ * (`separate-git-dir`) — `repo_root` старой версии указывал на `meta`,
+ * хотя рабочий корень — `repo`. */
+function makeSeparateGitDirRepo(): {
+  repo: string;
+  meta: string;
+  remote: string;
+} {
+  const base = makeTempDir("rel-sep-");
+  const remote = join(base, "remote.git");
+  const meta = join(base, "meta");
+  const repo = join(base, "wt");
+  execFileSync("git", ["init", "--bare", remote]);
+  execFileSync("git", ["init", "--separate-git-dir", meta, repo]);
+  gitR(repo, ["config", "user.name", "Agent"]);
+  gitR(repo, ["config", "user.email", "agent@x.io"]);
+  gitR(repo, ["checkout", "-b", "feat-x"]);
+  writeFileSync(join(repo, "f.txt"), "hello\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "feat: x"]);
+  gitR(repo, ["remote", "add", "origin", remote]);
+  const seed = join(base, "seed");
+  execFileSync("git", ["init", seed]);
+  gitR(seed, ["config", "user.name", "Agent"]);
+  gitR(seed, ["config", "user.email", "agent@x.io"]);
+  gitR(seed, ["checkout", "-b", "main"]);
+  writeFileSync(join(seed, "base.txt"), "base\n");
+  gitR(seed, ["add", "."]);
+  gitR(seed, ["commit", "-m", "chore: base"]);
+  gitR(seed, ["remote", "add", "origin", remote]);
+  gitR(seed, ["push", "origin", "main"]);
+  gitR(repo, ["fetch", "origin"]);
+  gitR(repo, ["rebase", "origin/main"]);
+  return { repo, meta, remote };
 }
 
 function makeDeps(repo: string, overrides: Partial<{
@@ -1366,6 +1407,141 @@ test("settingsProjectId: worktree → проект основного катал
   assert.equal(
     await settingsProjectId({ cmd, bbCli }, repo, "proj_main", null),
     "proj_repo",
+  );
+});
+
+test("§2 п.0/§6 п.5: separate-git-dir — выкладка из связанной копии отклоняется, корень основной копии один", async () => {
+  const base = makeTempDir("rel-sgd-");
+  const main = join(base, "main");
+  const meta = join(base, "meta.git");
+  mkdirSync(main, { recursive: true });
+  execFileSync("git", [
+    "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, main,
+  ]);
+  gitR(main, ["config", "user.name", "Agent"]);
+  gitR(main, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(main, "base.txt"), "base\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "chore: base"]);
+  // §6 п.3: совпадающий origin — проект настройки разрешим по нему, чтобы
+  // проверка дошла именно до блокировки цели §2 п.0.
+  gitR(main, ["remote", "add", "origin", "https://github.com/acme/sg.git"]);
+  const wt = join(base, "copy");
+  gitR(main, ["worktree", "add", "-b", "exec-copy", wt, "HEAD"]);
+
+  const runReal: CmdRunner = {
+    run: async (file, args, o) => {
+      try {
+        const out = execFileSync(file, args, {
+          cwd: o?.cwd, encoding: "utf8", input: o?.stdin,
+        });
+        return { exitCode: 0, stdout: out, stderr: "" };
+      } catch (e: unknown) {
+        const x = e as { status?: number; stdout?: string; stderr?: string };
+        return {
+          exitCode: x.status ?? 1,
+          stdout: x.stdout ?? "",
+          stderr: x.stderr ?? "",
+        };
+      }
+    },
+  };
+
+  // (а) основная копия даёт единый корень, связанная — fail-closed.
+  assert.equal(await repoMainDir({ cmd: runReal }, main), realpathSync(main));
+  await assert.rejects(
+    repoMainDir({ cmd: runReal }, wt),
+    (e: unknown) => (e as OrchestratorError).code === "release-refused",
+  );
+
+  // (б) выкладка из связанной копии отклоняется до захвата цели: её
+  // собственный путь не становится `repo_root`.
+  const { deps } = makeDeps(main, {
+    execPath: wt,
+    execBranch: "exec-copy",
+    projects: [
+      {
+        id: "proj_sg",
+        gitRemoteUrl: "https://github.com/acme/sg.git",
+        sources: [{ type: "local_path", path: main, isDefault: true }],
+      },
+    ],
+    releaseText: JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: { target: { action: "push", branch: "main" }, checks: [] },
+      projects: { proj_sg: {} },
+    }),
+  });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) => (e as OrchestratorError).code === "release-refused",
+  );
+});
+
+test("settingsProjectId §6 п.5: ошибка git worktree list (128) — отказ до bb project list и origin", async () => {
+  const { repo } = makeRepo();
+  gitR(repo, ["remote", "set-url", "origin", "https://github.com/acme/two.git"]);
+  const calls: string[][] = [];
+  const cmd: CmdRunner = {
+    run: async (file, args, o) => {
+      calls.push([file, ...args]);
+      if (
+        file === "git" &&
+        args.includes("worktree") &&
+        args.includes("list")
+      ) {
+        return {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: worktree list failed (test)",
+        };
+      }
+      try {
+        const out = execFileSync(file, args, {
+          cwd: o?.cwd, encoding: "utf8", input: o?.stdin,
+        });
+        return { exitCode: 0, stdout: out, stderr: "" };
+      } catch (e: unknown) {
+        const x = e as { status?: number; stdout?: string; stderr?: string };
+        return {
+          exitCode: x.status ?? 1,
+          stdout: x.stdout ?? "",
+          stderr: x.stderr ?? "",
+        };
+      }
+    },
+  };
+  const bbCalls: string[][] = [];
+  const bbCli: BbCli = {
+    run: async (args) => {
+      bbCalls.push(args);
+      return ok(JSON.stringify([
+        {
+          id: "proj_t",
+          gitRemoteUrl: "https://github.com/acme/two.git",
+          sources: [{ type: "local_path", path: repo, isDefault: true }],
+        },
+      ]));
+    },
+  };
+  const cfg = parseReleaseConfig(JSON.stringify({
+    commitIdentity: "Agent <agent@x.io>",
+    defaults: { target: { action: "push", branch: "main" }, checks: [] },
+    projects: { proj_t: {} },
+  })).config!;
+  await assert.rejects(
+    settingsProjectId({ cmd, bbCli }, repo, "proj_main", cfg),
+    (e: unknown) => {
+      const x = e as OrchestratorError;
+      assert.equal(x.code, "release-settings-unknown");
+      assert.match(x.message, /128/);
+      return true;
+    },
+  );
+  assert.deepEqual(bbCalls, []);
+  assert.ok(
+    !calls.some((c) => c.join(" ").includes("remote get-url origin")),
+    "origin must not be queried after a worktree-list failure",
   );
 });
 
@@ -5066,6 +5242,82 @@ test("§18.3 command: find вернул чужой PR — release в него н
   const rel = store.releasesByStatuses(["failed"])[0]!;
   assert.match(rel.error ?? "", /создан не этим release/);
   assert.ok(sent.some((m) => /упала на публикации/.test(m)));
+});
+
+test("§18.3 #678: публикация переходной записи separate-git-dir — cwd рабочий корень", async () => {
+  const { repo, meta } = makeSeparateGitDirRepo();
+  const dir = makeTempDir("prtool-");
+  const create = writePrTool(
+    dir,
+    "pr-create",
+    `pwd > "$DIR/create-cwd.txt"; echo "https://example.test/pr/678"`,
+  );
+  const view = writePrTool(dir, "pr-view", `cat "$DIR/view.json"`);
+  const find = writePrTool(dir, "pr-find", `pwd > "$DIR/find-cwd.txt"`);
+  writeFileSync(
+    join(dir, "view.json"),
+    JSON.stringify({ state: "OPEN", mergeCommit: null }),
+  );
+  const { deps, store, db } = makeDeps(repo, {
+    releaseText: PR_CMD_CFG(create, view, find),
+  });
+  deps.now = () => Date.now();
+  const r = store.insertRelease({
+    taskKey: "PLUG-1", projectId: "proj_main",
+    coordinatorThreadId: "thr_coord", repoPath: repo, branch: "feat-x",
+    targetAction: "pr", targetBranch: "main",
+  });
+  db.prepare(
+    `UPDATE releases SET status='publishing', head_sha=?, repo_root=?,
+       host_id=NULL, common_dir=NULL, settings_project_id='proj_main'
+     WHERE id=?`,
+  ).run(gitR(repo, ["rev-parse", "HEAD"]), realpathSync(meta), r.id);
+  await pumpReleases(deps);
+  const root = realpathSync(repo);
+  assert.equal(readFileSync(join(dir, "find-cwd.txt"), "utf8").trim(), root);
+  assert.equal(readFileSync(join(dir, "create-cwd.txt"), "utf8").trim(), root);
+  assert.equal(
+    store.getRelease(r.id)!.pr_url,
+    "https://example.test/pr/678",
+  );
+});
+
+test("§18.3 #678: опрос PR переходной записи separate-git-dir — view в рабочем корне", async () => {
+  const { repo, meta } = makeSeparateGitDirRepo();
+  const dir = makeTempDir("prtool-");
+  const create = writePrTool(
+    dir,
+    "pr-create",
+    `echo "https://example.test/pr/678"`,
+  );
+  const view = writePrTool(
+    dir,
+    "pr-view",
+    `pwd > "$DIR/view-cwd.txt"; echo '{"state":"OPEN","mergeCommit":null}'`,
+  );
+  const { deps, store, db } = makeDeps(repo, {
+    releaseText: PR_CMD_CFG(create, view),
+  });
+  const now = Date.now();
+  deps.now = () => now;
+  const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+  const r = store.insertRelease({
+    taskKey: "PLUG-1", projectId: "proj_main",
+    coordinatorThreadId: "thr_coord", repoPath: repo, branch: "feat-x",
+    targetAction: "pr", targetBranch: "main",
+  });
+  db.prepare(
+    `UPDATE releases SET status='published', notified_at=?, head_sha=?,
+       published_sha=?, pr_url='https://example.test/pr/678',
+       pr_state='open', pr_checked_at=NULL, repo_root=?, host_id=NULL,
+       common_dir=NULL, settings_project_id='proj_main'
+     WHERE id=?`,
+  ).run(now, headSha, headSha, realpathSync(meta), r.id);
+  await pumpReleases(deps);
+  assert.equal(
+    readFileSync(join(dir, "view-cwd.txt"), "utf8").trim(),
+    realpathSync(repo),
+  );
 });
 
 test("§18.3 command без find: view OPEN → переиспользование pr_url", async () => {
@@ -9073,6 +9325,158 @@ test("PLUG-448 verdict matrix: pumpReleases does not accept journal verdict when
   assert.equal(store.releasesByStatuses(["published"]).length, 0);
 });
 
+test("PLUG-457: обновление плагина — активная выкладка со старым ненулевым repo_root (separate-git-dir) блокирует цель", async () => {
+  const base = makeTempDir("rel-sgd-");
+  const main = join(base, "main");
+  const meta = join(base, "meta.git");
+  mkdirSync(main, { recursive: true });
+  execFileSync("git", [
+    "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, main,
+  ]);
+  gitR(main, ["config", "user.name", "Agent"]);
+  gitR(main, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(main, "base.txt"), "base\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "chore: base"]);
+  gitR(main, ["checkout", "-b", "feat-x"]);
+  writeFileSync(join(main, "f.txt"), "hello\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "feat: x"]);
+  const wt = join(base, "copy");
+  gitR(main, ["worktree", "add", "-b", "exec-copy", wt, "HEAD"]);
+
+  const { deps, store } = makeDeps(main, {
+    projects: [
+      {
+        id: "proj_sg",
+        sources: [{ type: "local_path", path: main, isDefault: true }],
+      },
+    ],
+    releaseText: JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: { target: { action: "push", branch: "main" }, checks: [] },
+      projects: { proj_sg: {} },
+    }),
+  });
+  // Старая версия плагина при `separate-git-dir` писала в `repo_root`
+  // каталог метаданных, а не `show-toplevel`; переходная запись не несёт
+  // подтверждённого `host_id` (аудит #666: такие сверяются по старым ключам).
+  store.insertRelease({
+    taskKey: "PLUG-F",
+    projectId: "proj_sg",
+    coordinatorThreadId: "thr_sg",
+    repoPath: wt,
+    branch: "exec-copy",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: realpathSync(meta),
+    hostId: null,
+  });
+
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    /уже идёт выкладка|release-target-busy/,
+    "активная legacy-выкладка с repo_root каталога метаданных должна блокировать цель",
+  );
+});
+
+test("PLUG-457: неразрешённая активная legacy-выкладка блокирует цель fail-closed, чужая подтверждённая — нет", async () => {
+  // (а) legacy-строка старой схемы без host_id, чей путь недоступен:
+  // принадлежность не доказана → launch отклоняется до её завершения.
+  {
+    const { repo } = makeRepo();
+    const { deps, store } = makeDeps(repo);
+    store.insertRelease({
+      taskKey: "PLUG-G",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_g",
+      repoPath: "/gone/legacy-copy",
+      branch: "legacy",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: "/gone/legacy-copy",
+      hostId: null,
+    });
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+      /уже идёт выкладка|release-target-busy/,
+    );
+  }
+
+  // (б) legacy-строка ДРУГОГО подтверждённого реального репозитория не
+  // блокирует `main` нашего репозитория.
+  {
+    const a = makeRepo().repo;
+    const b = makeRepo().repo;
+    const { deps, store } = makeDeps(a);
+    store.insertRelease({
+      taskKey: "PLUG-H",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_h",
+      repoPath: realpathSync(b),
+      branch: "other",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: realpathSync(b),
+      hostId: null,
+    });
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(res.releaseId > 0, "чужая legacy-выкладка не блокирует нашу цель");
+  }
+});
+
+test("PLUG-457: EACCES на основном .git linked worktree — release-settings-unknown до bb project list и origin", async () => {
+  const { repo } = makeRepo();
+  const wt = join(makeTempDir("exec-"), "copy");
+  gitR(repo, ["worktree", "add", "--detach", wt, "HEAD"]);
+  const calls: string[][] = [];
+  const cmd: CmdRunner = {
+    run: async (file, args, o) => {
+      calls.push([file, ...args]);
+      try {
+        const out = execFileSync(file, args, {
+          cwd: o?.cwd, encoding: "utf8", input: o?.stdin,
+        });
+        return { exitCode: 0, stdout: out, stderr: "" };
+      } catch (e: unknown) {
+        const x = e as { status?: number; stdout?: string; stderr?: string };
+        return {
+          exitCode: x.status ?? 1,
+          stdout: x.stdout ?? "",
+          stderr: x.stderr ?? "",
+        };
+      }
+    },
+  };
+  let bbCalls = 0;
+  const bbCli: BbCli = {
+    run: async () => {
+      bbCalls++;
+      return ok("[]");
+    },
+  };
+  // При запуске без прав root это настоящий EACCES на `lstat(main/.git)`.
+  chmodSync(repo, 0o000);
+  try {
+    await assert.rejects(
+      settingsProjectId({ cmd, bbCli }, wt, "proj_main", null),
+      (e: unknown) =>
+        (e as OrchestratorError).code === "release-settings-unknown",
+    );
+  } finally {
+    chmodSync(repo, 0o700);
+  }
+  assert.equal(bbCalls, 0, "bb project list не должен вызываться");
+  const originCalls = calls.filter(
+    (c) =>
+      c[0] === "git" &&
+      c.includes("remote") &&
+      c.includes("get-url") &&
+      c.includes("origin"),
+  );
+  assert.equal(originCalls.length, 0, "git remote get-url origin не должен вызываться");
+});
+
 test("PLUG-448: cancelReissuePending CAS wins against store.reissue: holds unique index in running, blocks re-release, and fails release with rel.auditCancelled", async () => {
   const { repo } = makeRepo();
   const { deps, store } = makeDeps(repo);
@@ -9116,4 +9520,898 @@ test("PLUG-448: cancelReissuePending CAS wins against store.reissue: holds uniqu
   assert.equal(s.failed, 1, "release must transition to failed on cancelled audit");
   const failedRel = store.releasesByStatuses(["failed"])[0]!;
   assert.match(failedRel.error ?? "", /rel.auditCancelled|отмен|cancel/i);
+});
+
+test("PLUG-457: обрезанный repo_root соседнего репозитория не снимает блокировку цели", async () => {
+  // Аудит выкладки #658: если старая рабочая копия недоступна, код принимал
+  // `repo_root` старого формата за доказательство принадлежности другому
+  // репозиторию. Старая версия обрезала пробелы, поэтому `repo ` превращался
+  // в `repo` — путь соседнего репозитория. Активная legacy-запись ошибочно
+  // признавалась чужой и вторая выкладка в ту же цель проходила. §2 п.0
+  // требует отказа, когда принадлежность старой записи подтвердить нельзя.
+  const tmp = makeTempDir("rel-legacy-space-");
+  const makeRepoAt = (name: string): string => {
+    const remote = join(tmp, `${name}-remote.git`);
+    const repo = join(tmp, name);
+    execFileSync("git", ["init", "--bare", remote]);
+    execFileSync("git", ["init", repo]);
+    gitR(repo, ["config", "user.name", "Agent"]);
+    gitR(repo, ["config", "user.email", "agent@x.io"]);
+    gitR(repo, ["checkout", "-b", "feat-x"]);
+    writeFileSync(join(repo, "f.txt"), "hello\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-m", "feat: x"]);
+    gitR(repo, ["remote", "add", "origin", remote]);
+    const seed = join(tmp, `${name}-seed`);
+    execFileSync("git", ["init", seed]);
+    gitR(seed, ["config", "user.name", "Agent"]);
+    gitR(seed, ["config", "user.email", "agent@x.io"]);
+    gitR(seed, ["checkout", "-b", "main"]);
+    writeFileSync(join(seed, "base.txt"), "base\n");
+    gitR(seed, ["add", "."]);
+    gitR(seed, ["commit", "-m", "chore: base"]);
+    gitR(seed, ["remote", "add", "origin", remote]);
+    gitR(seed, ["push", "origin", "main"]);
+    gitR(repo, ["fetch", "origin"]);
+    gitR(repo, ["rebase", "origin/main"]);
+    return repo;
+  };
+  const repoNoSpace = makeRepoAt("repo");
+  const repoWithSpace = makeRepoAt("repo ");
+  const { deps, store } = makeDeps(repoWithSpace, {
+    projects: [
+      {
+        id: "proj_main",
+        sources: [{ type: "local_path", path: repoWithSpace, isDefault: true }],
+      },
+    ],
+  });
+  // Legacy-выкладка старой версии: рабочая копия от `repo ` уже удалена, а
+  // `repo_root` записан без завершающего пробела — как `realpath(repo)`.
+  store.insertRelease({
+    taskKey: "PLUG-SP",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_sp1",
+    repoPath: join(tmp, "gone-wt"),
+    branch: "legacy",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: realpathSync(repoNoSpace),
+    hostId: null,
+  });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    /уже идёт выкладка|release-target-busy/,
+    "недоступная legacy-копия с обрезанным repo_root должна блокировать цель fail-closed",
+  );
+});
+
+test("PLUG-457: доступная legacy-выкладка соседнего репозитория с обрезанным repo_root не блокирует цель", async () => {
+  // Аудит выкладки #659: сохранённый `repo_root` legacy-строки не доказывает
+  // принадлежность — старая версия обрезала пробелы, и `repo ` превращался в
+  // `repo`. Если `repo_path` доступен и подтверждает ДРУГОЙ репозиторий, такая
+  // запись подтверждённо чужая и не занимает нашу цель, даже при совпадении
+  // обрезанного `repo_root` с нашим корнем. Также не блокирует незавершённая
+  // проверка (`command_runs`) этой чужой записи.
+  const tmp = makeTempDir("rel-legacy-neighbor-");
+  const makeRepoAt = (name: string): string => {
+    const remote = join(tmp, `${name}-remote.git`);
+    const repo = join(tmp, name);
+    execFileSync("git", ["init", "--bare", remote]);
+    execFileSync("git", ["init", repo]);
+    gitR(repo, ["config", "user.name", "Agent"]);
+    gitR(repo, ["config", "user.email", "agent@x.io"]);
+    gitR(repo, ["checkout", "-b", "feat-x"]);
+    writeFileSync(join(repo, "f.txt"), "hello\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-m", "feat: x"]);
+    gitR(repo, ["remote", "add", "origin", remote]);
+    const seed = join(tmp, `${name}-seed`);
+    execFileSync("git", ["init", seed]);
+    gitR(seed, ["config", "user.name", "Agent"]);
+    gitR(seed, ["config", "user.email", "agent@x.io"]);
+    gitR(seed, ["checkout", "-b", "main"]);
+    writeFileSync(join(seed, "base.txt"), "base\n");
+    gitR(seed, ["add", "."]);
+    gitR(seed, ["commit", "-m", "chore: base"]);
+    gitR(seed, ["remote", "add", "origin", remote]);
+    gitR(seed, ["push", "origin", "main"]);
+    gitR(repo, ["fetch", "origin"]);
+    gitR(repo, ["rebase", "origin/main"]);
+    return repo;
+  };
+  const repoNoSpace = makeRepoAt("repo");
+  const repoWithSpace = makeRepoAt("repo ");
+
+  // (а) Без незавершённой проверки: чужая legacy-выкладка не блокирует цель.
+  {
+    const { deps, store } = makeDeps(repoNoSpace);
+    store.insertRelease({
+      taskKey: "PLUG-NB",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_nb",
+      repoPath: repoWithSpace,
+      branch: "legacy",
+      targetAction: "push",
+      targetBranch: "main",
+      // Обрезанный старой версией путь совпал с соседним `repo`.
+      repoRoot: realpathSync(repoNoSpace),
+      hostId: null,
+    });
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(
+      res.releaseId > 0,
+      "доступная legacy-выкладка соседнего репозитория не блокирует нашу цель",
+    );
+  }
+
+  // (б) С незавершённой проверкой этой же подтверждённо чужой записи:
+  // `command_runs` чужой legacy-выкладки не блокирует нашу цель.
+  {
+    const { deps, store } = makeDeps(repoNoSpace);
+    const legacy = store.insertRelease({
+      taskKey: "PLUG-NB",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_nb",
+      repoPath: repoWithSpace,
+      branch: "legacy",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: realpathSync(repoNoSpace),
+      hostId: null,
+    });
+    (store as unknown as { db: Database.Database }).db
+      .prepare(
+        `INSERT INTO command_runs (source, run_key, name, status)
+         VALUES ('check', ?, 'test', 'running')`,
+      )
+      .run(`${legacy.id}:check:test`);
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(
+      res.releaseId > 0,
+      "незавершённая проверка чужой legacy-выкладки не блокирует нашу цель",
+    );
+  }
+});
+
+test("PLUG-457/#666: самостоятельный репозиторий в каталоге метаданных не блокирует separate-git-dir копию", async () => {
+  const base = makeTempDir("rel-sgd666-");
+  const remote = join(base, "remote.git");
+  const main = join(base, "main");
+  const meta = join(base, "meta.git");
+  execFileSync("git", ["init", "--bare", "-q", remote]);
+  mkdirSync(main, { recursive: true });
+  execFileSync("git", [
+    "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, main,
+  ]);
+  gitR(main, ["config", "user.name", "Agent"]);
+  gitR(main, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(main, "base.txt"), "base\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "chore: base"]);
+  gitR(main, ["remote", "add", "origin", remote]);
+  gitR(main, ["push", "origin", "main"]);
+  gitR(main, ["checkout", "-b", "feat-x"]);
+  writeFileSync(join(main, "f.txt"), "hello\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "feat: x"]);
+  gitR(main, ["fetch", "origin"]);
+  gitR(main, ["rebase", "origin/main"]);
+
+  // Аудит #666: каталог метаданных репозитория 1 (`separate-git-dir`)
+  // становится рабочим корнем самостоятельного репозитория 2.
+  execFileSync("git", ["init", "-q", "-b", "main", meta]);
+  const metaRoot = realpathSync(meta);
+  const mainRoot = realpathSync(main);
+
+  // (1) Новая активная выкладка репозитория 2 не блокирует цель
+  // репозитория 1 по одноимённой ветке.
+  {
+    const { deps, store } = makeDeps(main);
+    store.insertRelease({
+      taskKey: "PLUG-R2A",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2a",
+      repoPath: meta,
+      branch: "main",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      commonDir: realpathSync(join(meta, ".git")),
+      hostId: "host_test",
+    });
+    assert.equal(
+      store.releaseStartConflict({
+        targetBranch: "main",
+        repoRoot: mainRoot,
+        repoRootAliases: [metaRoot],
+        enforceLegacyTargetCheck: true,
+      }),
+      null,
+      "новая выкладка репозитория 2 не занимает цель репозитория 1",
+    );
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(
+      res.releaseId > 0,
+      "выкладка репозитория 1 проходит, release-target-busy не поднимается",
+    );
+  }
+
+  // (2) Незавершённая проверка новой выкладки репозитория 2 не блокирует
+  // цель репозитория 1.
+  {
+    const { store } = makeDeps(main);
+    const r2 = store.insertRelease({
+      taskKey: "PLUG-R2B",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2b",
+      repoPath: meta,
+      branch: "main",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      commonDir: realpathSync(join(meta, ".git")),
+      hostId: "host_test",
+    });
+    (store as unknown as { db: Database.Database }).db
+      .prepare(
+        `INSERT INTO command_runs (source, run_key, name, status)
+         VALUES ('check', ?, 'test', 'running')`,
+      )
+      .run(`${r2.id}:check:test`);
+    assert.equal(
+      store.releaseStartConflict({
+        targetBranch: "main",
+        repoRoot: mainRoot,
+        repoRootAliases: [metaRoot],
+        enforceLegacyTargetCheck: true,
+      }),
+      null,
+      "незавершённая проверка репозитория 2 не занимает цель репозитория 1",
+    );
+  }
+
+  // (3) Переходная (legacy) выкладка с repo_root каталога метаданных
+  // по-прежнему блокирует цель и по активной выкладке, и по проверке.
+  {
+    const { store } = makeDeps(main);
+    const legacy = store.insertRelease({
+      taskKey: "PLUG-R2C",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2c",
+      repoPath: main,
+      branch: "feat-x",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      hostId: null,
+    });
+    const target = store.releaseStartConflict({
+      targetBranch: "main",
+      repoRoot: mainRoot,
+      repoRootAliases: [metaRoot],
+      enforceLegacyTargetCheck: true,
+    });
+    assert.equal(target?.kind, "target");
+    (store as unknown as { db: Database.Database }).db
+      .prepare(
+        `INSERT INTO command_runs (source, run_key, name, status)
+         VALUES ('check', ?, 'test', 'running')`,
+      )
+      .run(`${legacy.id}:check:test`);
+    (store as unknown as { db: Database.Database }).db
+      .prepare(`UPDATE releases SET status = 'published' WHERE id = ?`)
+      .run(legacy.id);
+    const checks = store.releaseStartConflict({
+      targetBranch: "main",
+      repoRoot: mainRoot,
+      repoRootAliases: [metaRoot],
+      enforceLegacyTargetCheck: true,
+    });
+    assert.equal(checks?.kind, "checks");
+  }
+});
+
+test("PLUG-457/#668: две копии с общим каталогом метаданных не идут в одну ветку", async () => {
+  const base = makeTempDir("rel-668-");
+  const meta = join(base, "meta");
+  const workA = join(base, "workA");
+  const workB = join(base, "workB");
+  execFileSync("git", [
+    "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, workA,
+  ]);
+  gitR(workA, ["config", "user.name", "Agent"]);
+  gitR(workA, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(workA, "base.txt"), "base\n");
+  gitR(workA, ["add", "."]);
+  gitR(workA, ["commit", "-m", "chore: base"]);
+  // Вторая рабочая копия: другой рабочий корень, тот же каталог метаданных.
+  mkdirSync(workB, { recursive: true });
+  writeFileSync(join(workB, ".git"), `gitdir: ${meta}\n`);
+  gitR(workB, ["reset", "--hard", "HEAD"]);
+
+  const cmd: CmdRunner = {
+    run: async (file, args, o) => {
+      try {
+        const out = execFileSync(file, args, {
+          cwd: o?.cwd, encoding: "utf8", input: o?.stdin,
+        });
+        return { exitCode: 0, stdout: out, stderr: "" };
+      } catch (e: unknown) {
+        const x = e as { status?: number; stdout?: string; stderr?: string };
+        return { exitCode: x.status ?? 1, stdout: x.stdout ?? "", stderr: x.stderr ?? "" };
+      }
+    },
+  };
+  const [rootA, rootB] = await Promise.all([
+    resolveGitWorktreeRoot(cmd, workA),
+    resolveGitWorktreeRoot(cmd, workB),
+  ]);
+  assert.equal(rootA.repoRoot, realpathSync(workA));
+  assert.equal(rootA.commonDir, realpathSync(meta));
+  assert.equal(rootB.repoRoot, realpathSync(workB));
+  assert.equal(rootB.commonDir, realpathSync(meta));
+
+  const { store } = makeDeps(workA);
+  store.insertRelease({
+    taskKey: "PLUG-668A",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_668a",
+    repoPath: workA,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: realpathSync(workA),
+    commonDir: realpathSync(meta),
+    hostId: "host_test",
+  });
+
+  // Прямая вставка второй копии с тем же каталогом метаданных отклоняется.
+  assert.throws(
+    () =>
+      store.insertRelease({
+        taskKey: "PLUG-668B",
+        projectId: "proj_main",
+        coordinatorThreadId: "thr_668b",
+        repoPath: workB,
+        branch: "main",
+        targetAction: "push",
+        targetBranch: "main",
+        repoRoot: realpathSync(workB),
+        commonDir: realpathSync(meta),
+        hostId: "host_test",
+      }),
+    (e: unknown) => (e as OrchestratorError).code === "release-target-busy",
+  );
+
+  // Настоящий запуск выкладки из workB получает тот же отказ.
+  const { deps: depsB } = makeDeps(workB);
+  depsB.store = store;
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, depsB),
+    (e: unknown) => (e as OrchestratorError).code === "release-target-busy",
+  );
+
+  // Самостоятельный репозиторий, инициализированный в каталоге метаданных,
+  // имеет свой `common_dir` и по-прежнему не блокируется.
+  execFileSync("git", ["init", "-q", "-b", "main", meta]);
+  const standaloneRoot = await resolveGitWorktreeRoot(cmd, meta);
+  assert.equal(standaloneRoot.repoRoot, realpathSync(meta));
+  assert.equal(standaloneRoot.commonDir, realpathSync(join(meta, ".git")));
+  assert.equal(
+    store.releaseStartConflict({
+      targetBranch: "main",
+      repoRoot: realpathSync(meta),
+      commonDir: realpathSync(join(meta, ".git")),
+      enforceLegacyTargetCheck: true,
+    }),
+    null,
+    "самостоятельный репозиторий в каталоге метаданных не занимает цель",
+  );
+});
+
+test("PLUG-457/#667: переходная запись самостоятельного репозитория в каталоге метаданных не блокирует separate-git-dir копию", async () => {
+  // Аудит выкладки #667: доступная legacy-строка (`host_id = NULL`) второго
+  // репозитория, инициализированного в каталоге метаданных `meta` репозитория 1
+  // (`separate-git-dir`), не должна блокировать цель репозитория 1. Раньше
+  // `other.repoRoot = meta` совпадал с историческим legacy-ключом репозитория 1
+  // (`repoRootAliases`), и такая запись ошибочно оставалась блокирующей.
+  // Принадлежность доказывается только идентичностью Git-репозитория:
+  // `repoRoot` (рабочее дерево) либо `commonDir` (общий каталог метаданных).
+  const base = makeTempDir("rel-sgd667-");
+  const remote = join(base, "remote.git");
+  const main = join(base, "main");
+  const meta = join(base, "meta.git");
+  execFileSync("git", ["init", "--bare", "-q", remote]);
+  mkdirSync(main, { recursive: true });
+  execFileSync("git", [
+    "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, main,
+  ]);
+  gitR(main, ["config", "user.name", "Agent"]);
+  gitR(main, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(main, "base.txt"), "base\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "chore: base"]);
+  gitR(main, ["remote", "add", "origin", remote]);
+  gitR(main, ["push", "origin", "main"]);
+  gitR(main, ["checkout", "-b", "feat-x"]);
+  writeFileSync(join(main, "f.txt"), "hello\n");
+  gitR(main, ["add", "."]);
+  gitR(main, ["commit", "-m", "feat: x"]);
+  gitR(main, ["fetch", "origin"]);
+  gitR(main, ["rebase", "origin/main"]);
+
+  // Самостоятельный репозиторий 2 в каталоге метаданных репозитория 1.
+  execFileSync("git", ["init", "-q", "-b", "main", meta]);
+  const metaRoot = realpathSync(meta);
+  const mainRoot = realpathSync(main);
+
+  // Случай А: активная (auditing) переходная запись второго репозитория
+  // (`host_id = NULL`, `repo_path = meta`, `repo_root = realpath(meta)`) не
+  // занимает цель репозитория 1.
+  {
+    const { deps, store } = makeDeps(main);
+    store.insertRelease({
+      taskKey: "PLUG-R2L-A",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2la",
+      repoPath: meta,
+      branch: "main",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      hostId: null,
+    });
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(
+      res.releaseId > 0,
+      "активная переходная запись репозитория 2 не блокирует цель репозитория 1",
+    );
+  }
+
+  // Случай Б: незавершённая проверка (`command_runs`) переходной записи
+  // второго репозитория тоже не блокирует цель репозитория 1.
+  {
+    const { deps, store } = makeDeps(main);
+    const legacy = store.insertRelease({
+      taskKey: "PLUG-R2L-B",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2lb",
+      repoPath: meta,
+      branch: "main",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      hostId: null,
+    });
+    (store as unknown as { db: Database.Database }).db
+      .prepare(`UPDATE releases SET status = 'failed' WHERE id = ?`)
+      .run(legacy.id);
+    (store as unknown as { db: Database.Database }).db
+      .prepare(
+        `INSERT INTO command_runs (source, run_key, name, status)
+         VALUES ('check', ?, 'test', 'running')`,
+      )
+      .run(`${legacy.id}:check:test`);
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.ok(
+      res.releaseId > 0,
+      "незавершённая проверка переходной записи репозитория 2 не блокирует цель",
+    );
+  }
+
+  // Случай В (1): переходная запись самого репозитория 1 (`repo_path = main`)
+  // по-прежнему блокирует цель — принадлежность подтверждена как наша.
+  {
+    const { deps, store } = makeDeps(main);
+    store.insertRelease({
+      taskKey: "PLUG-R2L-C1",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2lc1",
+      repoPath: main,
+      branch: "feat-x",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      hostId: null,
+    });
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+      /уже идёт выкладка|release-target-busy/,
+      "переходная запись самого репозитория 1 должна блокировать цель",
+    );
+  }
+
+  // Случай В (2): переходная запись с недоступным `repo_path` — принадлежность
+  // не доказана, блокировка сохраняется (fail-closed).
+  {
+    const { deps, store } = makeDeps(main);
+    store.insertRelease({
+      taskKey: "PLUG-R2L-C2",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_r2lc2",
+      repoPath: join(base, "gone-wt"),
+      branch: "feat-x",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: metaRoot,
+      hostId: null,
+    });
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+      /уже идёт выкладка|release-target-busy/,
+      "недоступная переходная запись должна блокировать цель fail-closed",
+    );
+  }
+});
+
+// ── PLUG-457/#669: цель выкладки резервируется только с ОБОИМИ ключами ──
+
+const realCmd: CmdRunner = {
+  run: async (file, args, o) => {
+    try {
+      const out = execFileSync(file, args, {
+        cwd: o?.cwd, encoding: "utf8", input: o?.stdin,
+      });
+      return { exitCode: 0, stdout: out, stderr: "" };
+    } catch (e: unknown) {
+      const x = e as { status?: number; stdout?: string; stderr?: string };
+      return { exitCode: x.status ?? 1, stdout: x.stdout ?? "", stderr: x.stderr ?? "" };
+    }
+  },
+};
+
+function failOnDotGit(dotGit: string) {
+  const mutable = fsp as unknown as {
+    realpath: (path: string, ...rest: unknown[]) => Promise<string>;
+  };
+  const original = mutable.realpath;
+  mutable.realpath = async (path, ...rest) => {
+    if (path === dotGit) {
+      const error = new Error("EIO: i/o error") as NodeJS.ErrnoException;
+      error.code = "EIO";
+      throw error;
+    }
+    return original(path, ...rest);
+  };
+  syncBuiltinESMExports();
+  return () => {
+    mutable.realpath = original;
+    syncBuiltinESMExports();
+  };
+}
+
+test("PLUG-457/#669: ошибка realpath .git — корень не подтверждён, выкладка не стартует", async () => {
+  const { repo } = makeRepo();
+  const dotGit = join(realpathSync(repo), ".git");
+
+  // (1) Быстрый путь обычного репозитория: если realpath `.git` не удался,
+  // корень НЕ подтверждён — возвращается отказ, а не успех без commonDir.
+  const root = await resolveGitWorktreeRoot(realCmd, repo, {
+    realpath: async (path) => {
+      if (path === dotGit) return { ok: false as const };
+      return { ok: true as const, value: realpathSync(path) };
+    },
+  });
+  assert.equal(root.notRepo, false);
+  assert.equal(root.failed, true);
+  assert.equal(root.failureReason, "realpath-failed");
+  assert.equal(root.repoRoot, undefined);
+  assert.equal(root.commonDir, undefined);
+
+  // (2) `runRelease` при уже занятой цели падает закрыто и не оставляет
+  // вторую запись `auditing` с неподтверждённым `common_dir`.
+  const { deps, store } = makeDeps(repo);
+  const busy = store.insertRelease({
+    taskKey: "PLUG-669A",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_669a",
+    repoPath: repo,
+    branch: "feat-x",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: realpathSync(repo),
+    commonDir: dotGit,
+    hostId: "host_test",
+  });
+  assert.equal(busy.status, "auditing");
+
+  const restore = failOnDotGit(dotGit);
+  try {
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+      (e: unknown) => {
+        const code = (e as OrchestratorError).code;
+        return code === "release-settings-unknown" || code === "release-refused";
+      },
+      "неподтверждённый commonDir должен отклонять выкладку fail-closed",
+    );
+  } finally {
+    restore();
+  }
+  const rows = store.releasesByStatuses(["auditing"]);
+  assert.equal(rows.length, 1, "вторая активная выкладка не создана");
+  assert.equal(rows[0].common_dir, dotGit);
+});
+
+test("PLUG-457/#669: переходная запись без подтверждённого commonDir остаётся блокирующей", async () => {
+  const a = makeRepo().repo;
+  const bRoot = realpathSync(makeRepo().repo);
+  const bDotGit = join(bRoot, ".git");
+  const { deps, store } = makeDeps(a);
+  store.insertRelease({
+    taskKey: "PLUG-669B",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_669b",
+    repoPath: bRoot,
+    branch: "other",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: bRoot,
+    hostId: null,
+  });
+
+  // Доступная копия переходной записи есть, но её `.git` не разрешается:
+  // `commonDir` не подтверждён, значит чужую принадлежность доказать нельзя.
+  const restore = failOnDotGit(bDotGit);
+  try {
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+      (e: unknown) => (e as OrchestratorError).code === "release-target-busy",
+      "переходная запись с неподтверждённым commonDir блокирует цель",
+    );
+  } finally {
+    restore();
+  }
+});
+
+// ── PLUG-457/#679: переходные записи — опрос PR без копии, fail-closed
+//    уборка и postPublish при неподтверждённом рабочем корне ───────────
+
+test("PLUG-457/#679: опрос GitHub PR работает после удаления копии переходной записи", async () => {
+  const { repo } = makeRepo();
+  const metaDir = makeTempDir("meta-");
+  const deletedCopy = join(makeTempDir("gone-"), "wt");
+  await fsp.rm(deletedCopy, { recursive: true, force: true });
+  const oid = "a".repeat(40);
+  const ghCalls: string[][] = [];
+  const { deps, store, db } = makeDeps(repo, {
+    ghCalls,
+    ghFallback: (args) =>
+      args[0] === "pr" && args[1] === "view"
+        ? {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              state: "MERGED",
+              mergeCommit: { oid },
+            }),
+            stderr: "",
+          }
+        : undefined,
+  });
+  const r = store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: deletedCopy,
+    branch: "feat-x",
+    targetAction: "pr",
+    targetBranch: "main",
+    settingsProjectId: "proj_main",
+    repoRoot: metaDir,
+    hostId: null,
+  });
+  store.updateRelease(r.id, {
+    status: "published",
+    prUrl: "https://example.test/pr/99",
+    publishedSha: "b".repeat(40),
+  });
+  store.initPrTracking(r.id);
+  // Итоговая строка уже доставлена — насос не пересобирает публикацию.
+  db.prepare("UPDATE releases SET notified_at = ? WHERE id = ?").run(
+    Date.now(),
+    r.id,
+  );
+
+  await pumpReleases(deps);
+
+  const fresh = store.getRelease(r.id)!;
+  assert.equal(fresh.pr_state, "merged", "влитие PR зафиксировано");
+  assert.equal(fresh.pr_merge_sha, oid);
+  assert.equal(fresh.pr_error_count, 0, "опрос не спотыкается об удалённую копию");
+  assert.ok(
+    ghCalls.some((c) => c[0] === "pr" && c[1] === "view"),
+    "gh pr view выполнен по URL без рабочего каталога",
+  );
+});
+
+test("PLUG-457/#679: уборка и postPublish переходной записи без копии — fail-closed", async () => {
+  const { repo } = makeRepo();
+  const metaDir = makeTempDir("meta-");
+  const deletedCopy = join(makeTempDir("gone-"), "wt");
+  await fsp.rm(deletedCopy, { recursive: true, force: true });
+  const cfg = (postPublish?: unknown) =>
+    JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: { target: { action: "pr", branch: "main" }, checks: [] },
+      projects: { proj_main: postPublish ? { postPublish } : {} },
+    });
+
+  // 1) runTaskCleanup: подтвердить корень нельзя — уборщик не вызывается,
+  //    итог содержит taskCleanupBlocked; прежний repo_root (metaDir) не уходит.
+  {
+    const { deps, store, sent, db } = makeDeps(repo, {
+      releaseText: cfg(),
+    });
+    const cleanupCalls: string[] = [];
+    const deps2 = {
+      ...deps,
+      taskCleanup: async (a: { repoPath: string }) => {
+        cleanupCalls.push(a.repoPath);
+        return {
+          blocked: undefined,
+          envsRemoved: 0,
+          branchesRemoved: 0,
+          threadsArchived: 0,
+          rescued: 0,
+          kept: [],
+        };
+      },
+    };
+    const r = store.insertRelease({
+      taskKey: "PLUG-1",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      repoPath: deletedCopy,
+      branch: "feat-x",
+      targetAction: "pr",
+      targetBranch: "main",
+      settingsProjectId: "proj_main",
+      repoRoot: metaDir,
+      hostId: null,
+    });
+    store.updateRelease(r.id, {
+      status: "published",
+      prUrl: "https://example.test/pr/98",
+      publishedSha: "c".repeat(40),
+    });
+    store.initPrTracking(r.id);
+    store.setPrMergeSha(r.id, "c".repeat(40));
+    store.transitionPrState(r.id, ["open"], "merging");
+    db.prepare("UPDATE releases SET notified_at = ? WHERE id = ?").run(
+      Date.now(),
+      r.id,
+    );
+
+    await pumpReleases(deps2);
+
+    assert.deepEqual(
+      cleanupCalls,
+      [],
+      "уборщик не получил неподтверждённый рабочий корень",
+    );
+    const line = sent.find((m) => /влит/.test(m));
+    assert.ok(line, `итог влития отправлен: ${JSON.stringify(sent)}`);
+    assert.match(line!, /очистка задачи пропущена/);
+    assert.ok(
+      !line!.includes(metaDir),
+      "каталог метаданных переходной записи не попал в итог",
+    );
+  }
+
+  // 2) runPostPublish: команды не запускаются, итог — repoRootUnconfirmed.
+  {
+    const { deps, store } = makeDeps(repo, {
+      releaseText: cfg({
+        on: "published",
+        commands: [{ name: "deploy", argv: ["/bin/true"] }],
+      }),
+    });
+    const r = store.insertRelease({
+      taskKey: "PLUG-1",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      repoPath: deletedCopy,
+      branch: "feat-x",
+      targetAction: "pr",
+      targetBranch: "main",
+      settingsProjectId: "proj_main",
+      repoRoot: metaDir,
+      hostId: null,
+    });
+    store.updateRelease(r.id, {
+      status: "published",
+      prUrl: "https://example.test/pr/97",
+      publishedSha: "d".repeat(40),
+    });
+    const row = store.getRelease(r.id)!;
+
+    const pp = await runPostPublish(deps, row, "release.published");
+
+    assert.equal(pp.done, true);
+    assert.match(
+      pp.summary ?? "",
+      /рабочий корень репозитория копии не подтверждён/,
+    );
+    assert.equal(
+      store.commandRunsByGroup(`pp:${r.id}`).length,
+      0,
+      "команды postPublish не запускаются до подтверждения корня",
+    );
+  }
+});
+
+// ── PLUG-457/#680: переходная запись без settings_project_id и удалённой
+//    копией — проект настройки не определяется, счётчик ошибок растёт
+//    без вызова `gh` до `prErrorLimit` ─────────────────────────────────
+
+test("PLUG-457/#680: переходная запись без settings_project_id и с удалённой копией — gh не вызывается до лимита", async () => {
+  const { repo } = makeRepo();
+  const deletedCopy = join(makeTempDir("gone-"), "wt");
+  await fsp.rm(deletedCopy, { recursive: true, force: true });
+  const ghCalls: string[][] = [];
+  const { deps, store, sent, db } = makeDeps(repo, {
+    ghCalls,
+    releaseText: JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: { target: { action: "pr", branch: "main" }, checks: [] },
+      projects: { proj_main: {} },
+    }),
+  });
+  let now = Date.now();
+  deps.now = () => now;
+  const r = store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    repoPath: deletedCopy,
+    branch: "feat-x",
+    targetAction: "pr",
+    targetBranch: "main",
+    repoRoot: null,
+    hostId: null,
+  });
+  assert.equal(
+    store.getRelease(r.id)!.settings_project_id,
+    null,
+    "переходная запись без settings_project_id",
+  );
+  store.updateRelease(r.id, {
+    status: "published",
+    prUrl: "https://example.test/pr/100",
+    publishedSha: "b".repeat(40),
+  });
+  store.initPrTracking(r.id);
+  db.prepare("UPDATE releases SET notified_at = ? WHERE id = ?").run(now, r.id);
+
+  // Такт 1: удалённая копия не даёт определить проект настройки — ошибка
+  // счётчика, `gh` не вызывается, слежение продолжается.
+  await pumpReleases(deps);
+  let row = store.getRelease(r.id)!;
+  assert.equal(ghCalls.length, 0, "gh не вызывался без проекта настройки");
+  assert.equal(row.pr_error_count, 1);
+  assert.equal(row.pr_state, "open");
+
+  // Проект настройки не определился, поэтому действуют дефолтные
+  // таймауты §18.5: опрос раз в 5 минут, лимит ошибок 3. Такт 2 — вторая
+  // ошибка, слежение продолжается.
+  now += 6 * 60_000;
+  await pumpReleases(deps);
+  row = store.getRelease(r.id)!;
+  assert.equal(ghCalls.length, 0, "gh не вызывался и на такте 2");
+  assert.equal(row.pr_error_count, 2);
+  assert.equal(row.pr_state, "open");
+
+  // Такт 3: лимит достигнут — слежение остановлено и отправлена одна
+  // строка «слежение за PR невозможно».
+  now += 6 * 60_000;
+  await pumpReleases(deps);
+  row = store.getRelease(r.id)!;
+  assert.equal(ghCalls.length, 0, "gh не вызывался и на такте 3");
+  assert.equal(row.pr_error_count, 3);
+  assert.equal(row.pr_state, "error");
+  assert.ok(
+    sent.some((m) => /слежение за PR .* невозможно:/.test(m)),
+    `уведомление отправлено: ${JSON.stringify(sent)}`,
+  );
 });

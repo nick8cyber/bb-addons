@@ -194,6 +194,15 @@ async function hostWith(
       "orchestrator-setup-ru",
       "orchestrator-coordinator-ru",
     ],
+    sdk: {
+      threads: {
+        get: async (args: { threadId: string }) => ({
+          id: args.threadId,
+          archivedAt: null,
+          deletedAt: null,
+        }),
+      },
+    } as never,
   });
   await createPlugin(host.bb, {
     bbCli: cli,

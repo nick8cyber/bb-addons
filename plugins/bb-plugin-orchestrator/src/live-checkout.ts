@@ -1047,7 +1047,11 @@ export interface MigrationDeps {
   /** Одна подтверждённая запись postPublish.checkout; бросает при сбое
    * записи или проверки (и сама возвращает прежнее значение). */
   writeCheckout: (projectId: string, liveDir: string) => Promise<void>;
-  notifyOwner: (line: string, extraThreads?: string[]) => Promise<boolean>;
+  notifyOwner: (
+    line: string,
+    extraThreads?: string[],
+    opts?: { projectId?: string | null },
+  ) => Promise<boolean>;
   hooksDir?: string;
   /** Сколько ждать статуса running после перевода (мс). */
   settleMs?: number;
@@ -1413,13 +1417,19 @@ export async function runLiveCheckoutMigration(
     }
     const msg = `live-checkout ${req.id}: служебная копия ${liveDir} (${liveSha.slice(0, 7)}), переведены: ${switched.map((s) => s.id).join(", ") || "нет"}; postPublish.checkout проекта ${req.projectId} → ${liveDir}`;
     finishRequest(store, req, "done", msg);
-    await deps.notifyOwner(msg, req.requestedBy ? [req.requestedBy] : []).catch(() => false);
+    await deps
+      .notifyOwner(msg, req.requestedBy ? [req.requestedBy] : [], { projectId: req.projectId })
+      .catch(() => false);
     return { ok: true, liveDir, headSha: liveSha, switchedPlugins: switched.map((s) => s.id), message: msg };
   } catch (e) {
     const reason = (e as Error).message ?? String(e);
     finishRequest(store, req, "failed", reason);
     await deps
-      .notifyOwner(`live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`, req.requestedBy ? [req.requestedBy] : [])
+      .notifyOwner(
+        `live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`,
+        req.requestedBy ? [req.requestedBy] : [],
+        { projectId: req.projectId },
+      )
       .catch(() => false);
     throw e instanceof OrchestratorError ? e : new OrchestratorError("live-checkout-failed", reason);
   } finally {
@@ -1495,14 +1505,22 @@ export async function resumeLiveCheckout(
         const msg = `live-checkout ${req.id}: переведены ${switchedAll.map((s) => s.id).join(", ")}; postPublish.checkout проекта ${inf.projectId} → ${inf.liveDir} (${inf.liveSha.slice(0, 7)})`;
         finishRequest(store, req, "done", msg);
         done();
-        await deps.notifyOwner(msg, req.requestedBy ? [req.requestedBy] : []).catch(() => false);
+        await deps
+          .notifyOwner(msg, req.requestedBy ? [req.requestedBy] : [], { projectId: req.projectId })
+          .catch(() => false);
         out.push({ ok: true, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: switchedAll.map((s) => s.id), message: msg });
       } catch (e) {
         const errs = await rollback(deps, switchedAll);
         const reason = `сбой записи postPublish.checkout: ${(e as Error).message ?? String(e)}; ${rollbackText(errs)}`;
         finishRequest(store, req, "failed", reason);
         done();
-        await deps.notifyOwner(`live-checkout ${req.id} не выполнен: ${reason}`, req.requestedBy ? [req.requestedBy] : []).catch(() => false);
+        await deps
+          .notifyOwner(
+            `live-checkout ${req.id} не выполнен: ${reason}`,
+            req.requestedBy ? [req.requestedBy] : [],
+            { projectId: req.projectId },
+          )
+          .catch(() => false);
         out.push({ ok: false, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: [], message: reason });
       }
       continue;
@@ -1515,7 +1533,13 @@ export async function resumeLiveCheckout(
         : `перевод orchestrator не завершился за ${Math.round(age / 60000)} мин; ${rollbackText(errs)}`;
       finishRequest(store, req, "failed", reason);
       done();
-      await deps.notifyOwner(`live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`, req.requestedBy ? [req.requestedBy] : []).catch(() => false);
+      await deps
+        .notifyOwner(
+          `live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`,
+          req.requestedBy ? [req.requestedBy] : [],
+          { projectId: req.projectId },
+        )
+        .catch(() => false);
       out.push({ ok: false, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: [], message: reason });
     }
   }
