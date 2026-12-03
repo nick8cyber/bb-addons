@@ -350,6 +350,12 @@ test("copies the verified answer, counts duplicate names and clears a cancelled 
       if (await page.evaluate(() => window.name) === "bb-aistudio:" + first.convId) tab = page;
     }
     await tab.evaluate(() => { document.body.dataset.upload = "ready"; });
+    await tab.locator("ms-chat-turn").first().evaluate((turn) => {
+      const quote = document.createElement("span");
+      quote.setAttribute("role", "alert");
+      quote.textContent = "The documentation mentions unusual traffic";
+      turn.append(quote);
+    });
     const opts = { files, fileMode: "upload", isNewChat: false, convId: first.convId };
     const delivered = await run(opts);
     assert.equal(delivered.meta.uploaded.length, 2);

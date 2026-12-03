@@ -131,12 +131,17 @@ async function assertUsable(page, log) {
   try {
     await page.locator(SEL.prompt).waitFor({ timeout: 45_000 });
   } catch {
-    const t = await page.evaluate(() => document.body.innerText.slice(0, 400)).catch(() => '');
+    const notices = page.locator('[role="dialog"], [role="alert"], mat-dialog-container, h1, iframe[title*="captcha" i], a[href*="accounts.google.com"]');
+    const t = await notices.evaluateAll((elements) => elements
+      .filter((element) => !element.closest('ms-chat-turn'))
+      .map((element) => element.innerText || element.title || '').join(' ').slice(0, 400)).catch(() => '');
     if (/sign in|войти/i.test(t)) throw new AiStudioError('login', 'AI Studio session is not authenticated (sign in required)');
     if (/verify|captcha|unusual|terms|условия/i.test(t)) throw new AiStudioError('blocked', `unknown dialog on AI Studio page: ${t.replace(/\s+/g, ' ').slice(0, 160)}`);
     throw new AiStudioError('layout', `AI Studio prompt box not found; url=${page.url().slice(0, 100)}`);
   }
-  const txt = (await page.locator('[role="dialog"], mat-dialog-container, [role="alert"]').allInnerTexts()).join(' ');
+  const notices = page.locator('[role="dialog"], mat-dialog-container, [role="alert"]');
+  const txt = await notices.evaluateAll((elements) => elements.filter((element) => !element.closest('ms-chat-turn'))
+    .map((element) => element.innerText).join(' '));
   const consent = await page.locator('mat-dialog-container#copyright-acknowledgement-dialog').isVisible().catch(() => false);
   if (consent) {
     const e = new AiStudioError('blocked', `на аккаунте не подтверждено согласие AI Studio на загрузку медиа; владелец должен один раз нажать Acknowledge`);
@@ -484,6 +489,7 @@ async function sendAttempt({
       });
       await page.bringToFront().catch(() => {});
     }
+    page.setDefaultTimeout(10_000);
     const activeConvId = convId || `aist-${accountId || port || 'default'}-${crypto.randomUUID()}`;
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
