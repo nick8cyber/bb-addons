@@ -21,6 +21,7 @@ import { runDelegate } from "../src/delegate.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off", "proj_par"],
   specBeforeCode: true,
   limits: { maxActive: 5 },
   levels: {

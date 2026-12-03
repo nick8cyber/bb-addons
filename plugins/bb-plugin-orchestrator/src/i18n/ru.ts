@@ -382,12 +382,18 @@ export const RU: Record<string, string> = {
   "rel.scanBlockers":
     "release {taskKey}: машинный скан нашёл {n} блокирующих находок:\n{list}",
   "rel.auditInstr":
-    "Выкладка задачи {taskKey}: аудит релиза (шаг 5 конвейера). " +
+    "Аудит релиза (шаг 5 конвейера). " +
     "Вход аудита — файл {packet}, прочитай его целиком. " +
-    "Репозиторий для проверки: {repo} (коммит {sha} — проверяй его, " +
-    "ветка копии после выкладки может отличаться). " +
+    "Проверяемый диапазон: {base}..{sha}; проверяй коммит {sha} " +
+    "в текущей копии репозитория. " +
     "Итог — ОДНО сообщение строгим JSON " +
     '{\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]} без пояснений; ' +
+    "находки — без значений секретов (маскируй).",
+  "rel.auditInstrPublic":
+    "Аудит релиза (шаг 5 конвейера). Прочитай пакет аудита ниже целиком. " +
+    "Проверяемый диапазон: {base}..{sha}; проверяй коммит {sha} в текущей копии репозитория. " +
+    "Итог — ОДНО сообщение строгим JSON " +
+    '{"verdict":"APPROVE"|"REJECT","findings":[…]} без пояснений; ' +
     "находки — без значений секретов (маскируй).",
   "rel.stoppedBeforeAudit":
     "выкладка остановилась до раздачи аудита: шаг «{stage}», {duration}; {output}",
@@ -509,7 +515,7 @@ export const RU: Record<string, string> = {
   "rel.rescanFound":
     "повторный скан удалённого диапазона нашёл находки:\n{list}",
   "rel.rescanFailed": "повторный скан не удался: {error}",
-  "packet.title": "# Аудит выкладки {taskKey}",
+  "packet.title": "# Аудит выкладки",
   "packet.task": "- Задача: {taskKey} — {title}",
   "packet.repo": "- Репозиторий (рабочая копия с итогом задачи): {repo}",
   "packet.branch": "- Ветка: {branch} → {action} в {target}",
@@ -1193,4 +1199,16 @@ export const RU: Record<string, string> = {
   "cli.helpHooksS": "Установка и диагностика git-хуков",
   "cli.helpLiveCheckoutS": "Служебная копия для живых плагинов: setup — заявка, approve/reject — решение владельца",
   "cli.helpCheckoutNoticeS": "Строка владельцу и вызвавшему о переключении чужой копии (вызывает общий хук post-checkout)",
+
+  // ── zero-leak gate / §33.0 (PLUG-449) ─────────────────────────────
+  "zl.sandboxMessage": "маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: проект конфиденциальный ({reasons}), а песочница Zero-Leak Sandbox не реализована (§33.0)",
+  "zl.sandboxHint": "добавьте в цепочку уровня маршрут trusted-cloud/trusted-local; публичный репозиторий владелец вносит в publicProjects политики",
+  "zl.visibility": "zero-leak: песочница не реализована; public-маршруты закрыты для конфиденциальных проектов (§33.0)",
+  "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",
+  "zl.needsPreset": "needs-configuration: маршрут {route} объявляет провайдера {expected}, а пресет {preset} даёт {actual}",
+  "zl.presetMissingProvider": "needs-configuration: пресет {preset} не содержит providerId для маршрута {route}",
+  "zl.presetChanged": "needs-configuration: пресет {preset} изменился между допуском и запуском маршрута {route}",
+  "pol.trustEnum": "trust должен быть trusted-local, trusted-cloud или public",
+  "pol.trustElevated": "route-trust-elevated: маршрут {route} (провайдер {provider}) явно помечен {trust}; без песочницы он получит рабочую копию приватного проекта целиком",
+  "pol.stringArrayTop": "ожидается массив непустых строк",
 };

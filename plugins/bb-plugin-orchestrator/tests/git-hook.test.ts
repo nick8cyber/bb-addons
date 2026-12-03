@@ -640,7 +640,8 @@ test("§22.1: thr_ id при threadIds:false — отказ «id треда»", 
   const { repo, hooksDir } = makePcEnv();
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, threadIds: false }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], threadIds: false }),
   );
   stage(repo, "a.ts", `const t = "${LEAK_THREAD_ID}";\n`);
   const r = runPreCommit(repo, hooksDir);
@@ -659,7 +660,8 @@ test("§22.1 (ревью): thr_ в ФАЙЛЕ — отказ даже при thr
   execFileSync("git", ["-C", repo, "reset", "-q"]);
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, threadIds: true }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], threadIds: true }),
   );
   stage(repo, "a.ts", `const t = "${LEAK_THREAD_ID}";\n`);
   const anon = runPreCommit(repo, hooksDir);
@@ -707,6 +709,7 @@ test("§22.1: настройки проекта из снапшота общег
     join(repo, ".git", "orchestrator-leaks.json"),
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       allow: ["gen/**"],
       threadIds: false,
     }),
@@ -723,7 +726,8 @@ test("§22.1: настройки проекта из снапшота общег
   // excluded:true — скан пропущен целиком
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, excluded: true }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], excluded: true }),
   );
   const r3 = runPreCommit(wt, hooksDir);
   assert.equal(r3.status, 0);
@@ -733,7 +737,8 @@ test("§22.1: warn-строгость — предупреждение, комм
   const { repo, hooksDir } = makePcEnv();
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, machine: "warn" }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], machine: "warn" }),
   );
   stage(repo, "a.ts", `const x = '${LEAK_MACHINE_PATH}';\n`);
   const r = runPreCommit(repo, hooksDir);
@@ -931,7 +936,8 @@ test("§24.4 (6.4): репозиторий со слепком orchestrator-leak
   initTestRepo(repo, "main");
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, threadIds: true }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], threadIds: true }),
   );
   const r = doCommit(repo, env, "a.txt");
   assert.equal(r.status, 1);
@@ -946,7 +952,8 @@ test("§24.4 (6.5): проект с excluded: true не входит в projects
   // Слепок со снапшотом excluded: true
   writeFileSync(
     join(repo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, excluded: true }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], excluded: true }),
   );
   const r = doCommit(repo, env, "a.txt");
   assert.equal(r.status, 0, `excluded project commit on main failed: ${r.stderr}`);
@@ -997,7 +1004,8 @@ test("§24.4 (6.6): нет projects.json, exclusions содержит <tmp>/excl
   initTestRepo(managedRepo, "main");
   writeFileSync(
     join(managedRepo, ".git", "orchestrator-leaks.json"),
-    JSON.stringify({ version: 1, threadIds: true }),
+    JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], threadIds: true }),
   );
   const rManaged = doCommit(managedRepo, env, "a.txt");
   assert.equal(rManaged.status, 1);

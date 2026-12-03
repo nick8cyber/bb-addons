@@ -28,6 +28,7 @@ const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 // names; the busy-route queue contract no longer needs `tools: false`.
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   firstResponseSeconds: 30,
   limits: { maxActive: 10 },
   levels: {
@@ -101,8 +102,15 @@ function defaultCli(args: string[]): BbCliResult {
     return ok(
       JSON.stringify({ task: { id: "task-1" }, preset: {}, threadId: "thr_exec" }),
     );
-  if (key.startsWith("tasks preset show"))
-    return ok(JSON.stringify({ preset: FULL_PRESET }));
+  if (key.startsWith("tasks preset show")) {
+    const name = args.find((a) => PRESETS.has(a)) ?? "";
+    const providerId = name === "w-r" || name === "w-r2"
+      ? "prov-x"
+      : name === "simple"
+        ? "acp-opencode"
+        : "acp-devin";
+    return ok(JSON.stringify({ preset: { ...FULL_PRESET, providerId } }));
+  }
   if (key.startsWith("thread show")) return ok(boundThreadJson);
   if (key.startsWith("thread options") && key.includes("--json"))
     return ok(
@@ -420,8 +428,15 @@ function makeWatchdog(policyText = POLICY_TEXT, presets = PRESETS) {
       const key = args.join(" ");
       if (key.startsWith("tasks show"))
         return ok(taskShowJson(args[2] ?? "PLUG-1"));
-      if (key.startsWith("tasks preset show"))
-        return ok(JSON.stringify({ preset: FULL_PRESET }));
+      if (key.startsWith("tasks preset show")) {
+        const name = args.find((a) => PRESETS.has(a)) ?? "";
+        const providerId = name === "w-r" || name === "w-r2"
+          ? "prov-x"
+          : name === "simple"
+            ? "acp-opencode"
+            : "acp-devin";
+        return ok(JSON.stringify({ preset: { ...FULL_PRESET, providerId } }));
+      }
       if (key.startsWith("tasks threads"))
         return ok(JSON.stringify({ taskThreads: [] }));
       if (args[0] === "thread" && args[1] === "show") {

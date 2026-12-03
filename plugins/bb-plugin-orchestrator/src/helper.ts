@@ -21,7 +21,7 @@ import {
   findRoute,
   resolvePolicyRoute,
   levelRole,
-  pickRoute,
+  pickVerifiedRoute,
   quotaGroupOf,
   routeNameChain,
   samePreset,
@@ -38,6 +38,7 @@ import type {
   HelperRow,
 } from "./store.js";
 import type { T } from "./i18n/index.js";
+import { zeroLeakGate } from "./zero-leak-gate.js";
 
 /** §19.1: active helper statuses (dispatching counts — a spawn in
  * flight occupies its slot). */
@@ -226,6 +227,9 @@ export interface HelperDeps {
     reasoningLevel?: string | null;
     serviceTier?: string | null;
     permissionMode?: string;
+    environmentKind?: string | null;
+    baseBranch?: string | null;
+    machineId?: string | null;
     instructions?: string;
   } | undefined>;
   /** §19.1 pre-r33 compatibility: a thread WITHOUT a role row may still
@@ -362,17 +366,20 @@ async function authorizeCaller(
  * no `--preset` is given (an explicit preset is never overridden), and
  * a defaultLevel outside the policy is `needs-configuration`, not a
  * silent fallback. Held quota groups count for both paths. */
-function resolveRoute(
+async function resolveRoute(
   input: HelperInput,
   policy: NonNullable<PolicyLoad["policy"]>,
   load: PolicyLoad,
   deps: HelperDeps,
-): {
+  readPreset: (name: string) => Promise<VerifiedHelperPreset>,
+  projectId?: string,
+): Promise<{
   level: string;
   routeName: string;
   preset: string;
   route: PolicyRoute;
-} {
+  snapshot: VerifiedHelperPreset;
+}> {
   const cfg = deps.helpers();
   const held = deps.store.heldGroups(deps.now?.() ?? Date.now());
   const canonHeld = new Set(
@@ -412,11 +419,16 @@ function resolveRoute(
         `levels: ${Object.keys(policy.levels).join(", ")}`,
       );
     }
+    const snapshot = await readPreset(route.preset);
+    verifyHelperRoute(name, route, snapshot, deps.t);
+    const gate = zeroLeakGate({ route, routeName: name, projectId, policy }, deps.t);
+    if (!gate.allowed) throw gate.error;
     return {
       level: input.level ?? name,
       routeName: name,
       preset: route.preset,
       route,
+      snapshot,
     };
   }
   if (input.level !== undefined) {
@@ -443,16 +455,83 @@ function resolveRoute(
     );
   }
   const level = input.level ?? cfg.defaultLevel!;
-  const picked = pickRoute(policy, level, {
+  const picked = await pickVerifiedRoute(policy, level, {
     unavailableRoutes: new Set(load.unavailableRoutes),
     heldGroups: held,
-  });
+    zeroLeak: { projectId },
+  }, readPreset);
   return {
     level,
     routeName: picked.name,
     preset: picked.route.preset,
     route: picked.route,
+    snapshot: picked.snapshot,
   };
+}
+
+type HelperPreset = Awaited<ReturnType<HelperDeps["presetShow"]>>;
+type VerifiedHelperPreset = NonNullable<HelperPreset> & { name: string };
+
+function verifyHelperRoute(
+  name: string,
+  route: PolicyRoute | undefined,
+  preset: VerifiedHelperPreset,
+  t: T,
+): asserts route is PolicyRoute {
+  if (!route || route.preset !== preset.name || route.provider !== preset.providerId) {
+    throw new OrchestratorError(
+      "needs-configuration",
+      t("zl.presetChanged", { preset: preset.name, route: name }),
+    );
+  }
+}
+
+async function readHelperPreset(deps: HelperDeps, name: string): Promise<VerifiedHelperPreset> {
+  let preset: HelperPreset;
+  try {
+    if (!deps.presetShow) throw new Error("presetShow is not available");
+    preset = await deps.presetShow(name);
+  } catch (e) {
+    throw new OrchestratorError(
+      DEVIN_PRESET_CONTRACT,
+      deps.t("devin.helperPresetUnreadable", { preset: name, error: describeErr(e) }),
+    );
+  }
+  if (!preset) {
+    throw new OrchestratorError(
+      DEVIN_PRESET_CONTRACT,
+      deps.t("devin.helperPresetUnreadable", { preset: name, error: deps.t("devin.emptyResponse") }),
+    );
+  }
+  if (!preset.providerId) {
+    throw new OrchestratorError("needs-configuration", `bb tasks preset show ${name}: missing providerId`);
+  }
+  return { ...preset, name };
+}
+
+const helperPresetField = (v: string | null | undefined): string | null =>
+  typeof v === "string" && v.length > 0 ? v : null;
+
+/** §33.0 п.5: the helper launch uses the preset verified at admission.
+ * Every launch-affecting field is compared exactly after the mandatory
+ * re-read; absent/null/empty are the same canonical absence. */
+function sameHelperPreset(a: HelperPreset, b: HelperPreset): boolean {
+  if (!a || !b) return false;
+  const keys = [
+    "providerId",
+    "modelId",
+    "reasoningLevel",
+    "serviceTier",
+    "permissionMode",
+    "environmentKind",
+    "baseBranch",
+    "machineId",
+    "instructions",
+  ] as const;
+  return keys.every(
+    (k) => helperPresetField(a[k] as string | null | undefined) ===
+      helperPresetField(b[k] as string | null | undefined),
+  );
 }
 
 /** §19.1: the whole admission — gate, policy, route, the atomic
@@ -473,7 +552,15 @@ export async function runHelper(
         "setup — the orchestrator-setup skill, then `bb orchestrator policy validate`",
       );
     }
-    const route = resolveRoute(input, load.policy, load, deps);
+    const snapshots = new Map<string, Promise<VerifiedHelperPreset>>();
+    const readPreset = (name: string) => {
+      const existing = snapshots.get(name);
+      if (existing) return existing;
+      const read = readHelperPreset(deps, name);
+      snapshots.set(name, read);
+      return read;
+    };
+    const route = await resolveRoute(input, load.policy, load, deps, readPreset, caller.projectId);
     // §20.1 п.5 (r34.4): a route's `maxActive` counts the whole
     // `quotaGroup` — active delegations AND helpers. A level pick
     // walks the rest of the chain for a usable non-busy route —
@@ -514,12 +601,11 @@ export async function runHelper(
       [...held].map((h) => canonicalQuotaGroup(h, load.policy)),
     );
     const unavailable = new Set(load.unavailableRoutes);
+    let zeroLeakSkip: { name: string; error: OrchestratorError } | undefined;
     /** §20.1 п.5: the next usable chain route after `fromRoute` —
      * same filters for the busy walk (unavailable, held group, busy
      * quotaGroup). */
-    const advanceChain = (
-      fromRoute: string,
-    ): { name: string; route: PolicyRoute } | undefined => {
+    const advanceChain = async (fromRoute: string) => {
       const chain = load.policy!.levels[route.level]?.chain ?? [];
       const matchRoute = (a: string, b: string) =>
         a === b ||
@@ -534,6 +620,16 @@ export async function runHelper(
         if (fromIdx === -1 && matchRoute(name, fromRoute)) continue;
         const r = findRoute(load.policy, name);
         if (!r || isUnavailable(name)) continue;
+        const snapshot = await readPreset(r.preset);
+        verifyHelperRoute(name, r, snapshot, deps.t);
+        const zl = zeroLeakGate(
+          { route: r, routeName: name, projectId: caller.projectId, policy: load.policy },
+          deps.t,
+        );
+        if (!zl.allowed) {
+          zeroLeakSkip ??= { name, error: zl.error! };
+          continue;
+        }
         const qg = quotaGroupOf(r, name, load.policy);
         if (
           namesOf(name).some((n) => held.has(n)) ||
@@ -544,7 +640,7 @@ export async function runHelper(
           continue;
         }
         const resolved = resolvePolicyRoute(load.policy, name);
-        return resolved ?? { name, route: r };
+        return { name: resolved?.name ?? name, route: r, snapshot };
       }
       return undefined;
     };
@@ -555,11 +651,15 @@ export async function runHelper(
           deps.t("cli.helperRouteBusy", { route: route.routeName }),
         );
       if (input.preset !== undefined) throw busyError();
-      const next = advanceChain(route.routeName);
-      if (!next) throw busyError();
+      const next = await advanceChain(route.routeName);
+      if (!next) {
+        if (zeroLeakSkip) throw zeroLeakSkip.error;
+        throw busyError();
+      }
       route.routeName = next.name;
       route.preset = next.route.preset;
       route.route = next.route;
+      route.snapshot = next.snapshot;
     }
     if (caller.environmentId === null || caller.environmentId === undefined) {
       throw new OrchestratorError(
@@ -596,65 +696,45 @@ export async function runHelper(
       row.id,
       input.title ?? firstPromptWords(input.prompt) ?? "helper",
     );
-    // §19.1: the spawn carries the route's preset RESOLVED — the server
-    // spawn schema has no `preset` field; provider/model/etc. carry it
-    // (same mechanism as the delegate dispatch, §4 r30).
-    // §2.3 r34.17–r34.18 (PLUG-438): reading the preset is mandatory.
-    // A missing dependency, a throw or an empty answer refuses fail-closed
-    // with a neutral text (the provider is unknown before the read) — for
-    // a helper preset of ANY provider.
-    let p: Awaited<ReturnType<HelperDeps["presetShow"]>>;
+    // Recheck the caller's environment and the complete route/preset
+    // identity after the async reads, before entering the spawn call.
+    const verifiedPreset = route.snapshot;
     try {
-      if (typeof deps.presetShow !== "function") {
-        throw new Error("presetShow is not available");
+      const fresh = await readHelperPreset(deps, route.preset);
+      const liveCaller = await deps.callerFacts(input.threadId!);
+      const livePolicy = (await deps.loadPolicy()).policy;
+      const liveRoute = livePolicy?.routes[route.routeName];
+      verifyHelperRoute(route.routeName, liveRoute, fresh, deps.t);
+      if (!sameHelperPreset(verifiedPreset, fresh)) {
+        throw new OrchestratorError("needs-configuration",
+          deps.t("zl.presetChanged", { preset: route.preset, route: route.routeName }));
       }
-      p = await deps.presetShow(route.preset);
-    } catch (e) {
-      deps.store.setHelperTerminal(row.id, "failed");
-      throw new OrchestratorError(
-        DEVIN_PRESET_CONTRACT,
-        deps.t("devin.helperPresetUnreadable", {
-          preset: route.preset,
-          error: describeErr(e),
-        }),
-      );
-    }
-    if (p === undefined || p === null) {
-      deps.store.setHelperTerminal(row.id, "failed");
-      throw new OrchestratorError(
-        DEVIN_PRESET_CONTRACT,
-        deps.t("devin.helperPresetUnreadable", {
-          preset: route.preset,
-          error: deps.t("devin.emptyResponse"),
-        }),
-      );
-    }
-    if (!p.providerId) {
-      deps.store.setHelperTerminal(row.id, "failed");
-      throw new OrchestratorError(
-        "dispatch-failed",
-        `bb tasks preset show ${route.preset}: missing providerId`,
-      );
-    }
-    try {
-      assertDevinPreset(route.preset, p, deps.t);
+      const gate = zeroLeakGate({
+        route: liveRoute, routeName: route.routeName,
+        projectId: liveCaller.projectId, policy: livePolicy,
+      }, deps.t);
+      if (!gate.allowed) throw gate.error;
+      if (liveCaller.projectId !== caller.projectId || liveCaller.environmentId !== caller.environmentId) {
+        throw new OrchestratorError("needs-configuration", "helper caller environment changed during admission");
+      }
+      assertDevinPreset(route.preset, verifiedPreset, deps.t);
     } catch (e) {
       deps.store.setHelperTerminal(row.id, "failed");
       throw e;
     }
-    const prompt = p?.instructions
-      ? `${input.prompt}\n\n${p.instructions}`
+    const prompt = verifiedPreset?.instructions
+      ? `${input.prompt}\n\n${verifiedPreset.instructions}`
       : input.prompt;
     let spawned: { id?: string } | undefined;
     try {
       spawned = await deps.threads.spawn({
         projectId: caller.projectId,
         environment: { type: "reuse", environmentId: caller.environmentId },
-        ...(p?.providerId ? { providerId: p.providerId } : {}),
-        ...(p?.modelId ? { model: p.modelId } : {}),
-        ...(p?.reasoningLevel ? { reasoningLevel: p.reasoningLevel } : {}),
-        ...(p?.serviceTier ? { serviceTier: p.serviceTier } : {}),
-        ...(p?.permissionMode ? { permissionMode: p.permissionMode } : {}),
+        ...(verifiedPreset?.providerId ? { providerId: verifiedPreset.providerId } : {}),
+        ...(verifiedPreset?.modelId ? { model: verifiedPreset.modelId } : {}),
+        ...(verifiedPreset?.reasoningLevel ? { reasoningLevel: verifiedPreset.reasoningLevel } : {}),
+        ...(verifiedPreset?.serviceTier ? { serviceTier: verifiedPreset.serviceTier } : {}),
+        ...(verifiedPreset?.permissionMode ? { permissionMode: verifiedPreset.permissionMode } : {}),
         title,
         prompt,
         parentThreadId: input.threadId,

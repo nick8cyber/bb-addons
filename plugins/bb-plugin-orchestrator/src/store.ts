@@ -14,6 +14,7 @@ import { OrchestratorError } from "./errors.js";
 import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
+import { attachReleaseRepoBinding, withoutPresetSnapshot, withPresetSnapshot, type PresetSnapshot } from "./zero-leak-gate.js";
 
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS delegations (
@@ -1548,7 +1549,8 @@ export class DelegationStore {
   setQueuedAt(id: number, at: number | null): void {
     this.db.transaction(() => {
       const row = this.get(id);
-      if (!row) return;
+      if (!row || row.status !== "dispatching" || row.thread_id != null ||
+          this.findSetupError(row, "coordinator-cancel-pending")) return;
       let errors: SetupError[] = [];
       try {
         const parsed = JSON.parse(row.setup_errors) as unknown;
@@ -1572,6 +1574,10 @@ export class DelegationStore {
     })();
   }
 
+  hasQueueClaim(row: DelegationRow): boolean {
+    return row.queued_at != null || Boolean(this.findSetupError(row, "queue-waiting"));
+  }
+
   /** ADR-0049: leaving the busy-route queue is the exact CAS boundary
    * between proven pre-spawn and a possible server-side spawn. The marker
    * and `queued_at` are removed together only while the row is still an
@@ -1588,13 +1594,14 @@ export class DelegationStore {
       } catch {
         errors = [];
       }
-      if (!errors.some((e) => e?.step === "queue-waiting")) return false;
+      if (errors.some((e) => e?.step === "coordinator-cancel-pending" || e?.step === "dispatch-unknown")) return false;
+      if (row.queued_at == null && !errors.some((e) => e?.step === "queue-waiting")) return false;
       const kept = errors.filter((e) => e?.step !== "queue-waiting");
       const info = this.db
         .prepare(
           `UPDATE delegations SET queued_at = NULL, setup_errors = ?, updated_at = ?
            WHERE id = ? AND status = 'dispatching' AND thread_id IS NULL
-             AND setup_errors LIKE '%"step":"queue-waiting"%'`,
+             AND (queued_at IS NOT NULL OR setup_errors LIKE '%"step":"queue-waiting"%')`,
         )
         .run(JSON.stringify(kept), Date.now(), id);
       return info.changes > 0;
@@ -1725,16 +1732,58 @@ export class DelegationStore {
    */
   updateRoute(
     id: number,
-    next: { route: string; preset: string; provider: string },
+    next: { route: string; preset: string; provider: string; presetSnapshot?: PresetSnapshot },
+    expected?: DelegationRow,
   ): boolean {
-    const info = this.db
-      .prepare(
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.status !== "dispatching" || row.thread_id != null ||
+          this.findSetupError(row, "coordinator-cancel-pending") ||
+          this.findSetupError(row, "dispatch-unknown")) return false;
+      if (expected && (row.route !== expected.route ||
+          (this.hasQueueClaim(expected) && !this.hasQueueClaim(row)))) return false;
+      if (row.queued_at != null && !this.findSetupError(row, "queue-waiting")) {
+        this.setQueuedAt(id, row.queued_at);
+      }
+      const attach = next.presetSnapshot
+        ? withPresetSnapshot(row.attach, next.presetSnapshot, "policy")
+        : withoutPresetSnapshot(row.attach);
+      return this.db.prepare(
         `UPDATE delegations SET route = ?, preset = ?, provider = ?,
-           queued_at = NULL, explicit_route = 0, updated_at = ?
-         WHERE id = ? AND status = 'dispatching' AND thread_id IS NULL`,
-      )
-      .run(next.route, next.preset, next.provider, Date.now(), id);
-    return info.changes > 0;
+           queued_at = NULL, explicit_route = 0, attach = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(next.route, next.preset, next.provider, attach, Date.now(), id).changes > 0;
+    })();
+  }
+
+  /** Persist a proven pre-spawn refusal before releasing the task slot. */
+  failUnspawnedDelegation(expected: DelegationRow, error: OrchestratorError): boolean {
+    const { id } = expected;
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.status !== "dispatching" || row.thread_id != null ||
+          row.route !== expected.route || row.preset !== expected.preset ||
+          row.provider !== expected.provider ||
+          (this.hasQueueClaim(expected) && !this.hasQueueClaim(row)) ||
+          this.findSetupError(row, "coordinator-cancel-pending") ||
+          this.findSetupError(row, "dispatch-unknown")) return false;
+      this.setQueuedAt(id, null);
+      if (error.code === "audit-input-lost") this.clearSetupError(id, "reissue-pending");
+      this.setSetupError(id, error.code, JSON.stringify({
+        message: error.message,
+        hint: error.hint,
+        details: error.details,
+      }));
+      return this.setStatusIf(id, "dispatching", "failed");
+    })();
+  }
+
+  /** §33.0/§7: persist the verified preset snapshot (and any other
+   * immutable attach metadata) on this delegation row. */
+  setAttach(id: number, attach: string | null): void {
+    this.db
+      .prepare(`UPDATE delegations SET attach = ?, updated_at = ? WHERE id = ?`)
+      .run(attach, Date.now(), id);
   }
 
   addSetupError(id: number, step: string, message: string): void {
@@ -2862,7 +2911,13 @@ export class DelegationStore {
    */
   reissue(
     id: number,
-    next: { route: string; preset: string; provider: string; projectId?: string | null },
+    next: {
+      route: string;
+      preset: string;
+      provider: string;
+      projectId?: string | null;
+      presetSnapshot?: PresetSnapshot;
+    },
   ): DelegationRow | undefined {
     const next_ = this.db.transaction(() => {
       const row = this.get(id);
@@ -2910,6 +2965,10 @@ export class DelegationStore {
             )
             .run(now, id);
       if (oldUpdate.changes === 0) return undefined;
+      const projectId = auditRelease
+        ? attachReleaseRepoBinding(row.attach)?.project_id ??
+          auditRelease.settings_project_id ?? auditRelease.project_id ?? row.project_id
+        : next.projectId ?? row.project_id;
       const info = this.db
         .prepare(
           `INSERT INTO delegations (
@@ -2921,7 +2980,7 @@ export class DelegationStore {
         .run(
           row.task_key,
           row.task_id,
-          next.projectId ?? row.project_id,
+          projectId,
           row.coordinator_thread_id,
           row.level,
           next.route,
@@ -2938,8 +2997,12 @@ export class DelegationStore {
           // mark inherits with the round fields.
           row.no_code,
           // §20.1 п.4: the attach spec survives the reissue — the same
-          // path list goes into the reissued seed prompt.
-          row.attach,
+          // path list goes into the reissued seed prompt. §33.0/§7:
+          // preset_snapshot does NOT survive a route change; the release
+          // repository binding and the other immutable keys do.
+          next.presetSnapshot
+            ? withPresetSnapshot(row.attach, next.presetSnapshot, "policy")
+            : withoutPresetSnapshot(row.attach),
           now,
           now,
         );
@@ -3421,37 +3484,6 @@ export class DelegationStore {
       const freshRelease = this.getRelease(release.id);
       if (freshRelease) this.emitReleaseTransition(freshRelease, "failed", at);
       return { changed: true, releaseId: release.id };
-    })();
-  }
-
-  /** ADR-0049 fail-closed: the durable audit input is gone. The terminal
-   * `failed` status, the machine-readable `audit-input-lost` marker and
-   * the removal of `reissue-pending` are one SQLite transaction. */
-  failAuditInputLost(id: number, detail: string): boolean {
-    return this.db.transaction(() => {
-      const row = this.get(id);
-      if (!row) return false;
-      let errors: SetupError[] = [];
-      try {
-        const parsed = JSON.parse(row.setup_errors) as unknown;
-        if (Array.isArray(parsed)) errors = parsed as SetupError[];
-      } catch {
-        // corrupt setup_errors are replaced below
-      }
-      errors = errors.filter(
-        (e) => e?.step !== "reissue-pending" && e?.step !== "audit-input-lost",
-      );
-      errors.push({ step: "audit-input-lost", message: detail });
-      const at = Date.now();
-      this.db
-        .prepare(
-          `UPDATE delegations SET status = 'failed', setup_errors = ?, updated_at = ?,
-           finished_at = ? WHERE id = ?`,
-        )
-        .run(JSON.stringify(errors), at, at, id);
-      const fresh = this.get(id);
-      if (fresh) this.emitDelegationTransition(fresh, "failed", at);
-      return true;
     })();
   }
 
@@ -7315,7 +7347,8 @@ export class DelegationStore {
     const key = normalizeTaskKey(taskKey);
     this.db
       .prepare(
-        `UPDATE delegations SET project_id = ? WHERE task_key = ? AND status IN ('done', 'failed', 'cancelled', 'reissued', 'stalled', 'quota')`,
+        `UPDATE delegations SET project_id = ? WHERE task_key = ? AND level <> 'release-audit'
+           AND status IN ('done', 'failed', 'cancelled', 'reissued', 'stalled', 'quota')`,
       )
       .run(projectId, key);
   }

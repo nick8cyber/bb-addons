@@ -40,9 +40,10 @@ const T0 = 1_700_000_000_000;
 
 const POLICY_JSON = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   levels: { simple: { chain: ["s"] } },
   routes: {
-    s: { preset: "opus", provider: "p", firstResponseSeconds: 30 },
+    s: { preset: "opus", provider: "claude-code", firstResponseSeconds: 30 },
   },
 });
 const POLICY = parsePolicy(POLICY_JSON).policy!;
@@ -224,7 +225,7 @@ function executorCaller(h: ReturnType<typeof makeDeps>) {
     level: "simple",
     route: "s",
     preset: "opus",
-    provider: "p",
+    provider: "claude-code",
   });
   h.store.setThreadInfo(row.id, "thr_caller");
   h.store.setStatus(row.id, "running");
@@ -546,8 +547,9 @@ test("§19.7.3: another caller's helper occupies the shared limits.maxActive slo
   const tight = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { simple: { chain: ["s"] } },
-      routes: { s: { preset: "opus", provider: "p" } },
+      routes: { s: { preset: "opus", provider: "claude-code" } },
       limits: { maxActive: 1 },
     }),
   ).policy!;
@@ -577,8 +579,9 @@ test("§19.7.3: helpers count against the shared policy limit", async () => {
   const tight = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { simple: { chain: ["s"] } },
-      routes: { s: { preset: "opus", provider: "p" } },
+      routes: { s: { preset: "opus", provider: "claude-code" } },
       limits: { maxActive: 1 },
     }),
   ).policy!;
@@ -594,7 +597,7 @@ test("§19.7.3: helpers count against the shared policy limit", async () => {
     level: "simple",
     route: "s",
     preset: "opus",
-    provider: "p",
+    provider: "claude-code",
   });
   h.store.setStatus(row.id, "running");
   const code = await errCode(() =>
@@ -817,7 +820,7 @@ test("§19.7.4: role set allows ONLY none — every other target refuses", async
     level: "simple",
     route: "s",
     preset: "opus",
-    provider: "p",
+    provider: "claude-code",
   });
   h.store.setThreadInfo(row.id, "thr_busy");
   h.store.setStatus(row.id, "running");
@@ -1004,7 +1007,7 @@ test("review: the route's preset resolves into the spawn arguments", async () =>
   h.deps.presetShow = async (name) => {
     assert.equal(name, "opus");
     return {
-      providerId: "prov_1",
+      providerId: "claude-code",
       modelId: "model_1",
       reasoningLevel: "high",
       permissionMode: "yolo",
@@ -1012,7 +1015,7 @@ test("review: the route's preset resolves into the spawn arguments", async () =>
   };
   await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
   const call = h.spawnCalls[0]!;
-  assert.equal(call.providerId, "prov_1");
+  assert.equal(call.providerId, "claude-code");
   assert.equal(call.model, "model_1");
   assert.equal(call.reasoningLevel, "high");
   assert.equal(call.permissionMode, "yolo");
@@ -1273,7 +1276,7 @@ test("review: the finished hook fires on reissue too", async () => {
   const next = h.store.reissue(delegation.id, {
     route: "s",
     preset: "opus",
-    provider: "p",
+    provider: "claude-code",
   });
   assert.ok(next);
   assert.deepEqual(fired, [
@@ -1407,7 +1410,7 @@ test("review: `HLP-1 · …` from tasks is an executor, not a helper", () => {
     level: "simple",
     route: "s",
     preset: "opus",
-    provider: "p",
+    provider: "claude-code",
   });
   const probes: RoleDecisionProbes = {
     threadRole: (id) => store.threadRole(id),
@@ -1474,6 +1477,16 @@ test("review: archived helper lifts the executor's wait within the window", asyn
 
 // ── §2.3 r34.15–r34.18 (PLUG-438): the helper preset is read and checked ──
 
+const acpDevinLoad = (): PolicyLoad => ({
+  ...goodLoad,
+  policy: parsePolicy(JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb", "proj_main"],
+    levels: { simple: { chain: ["s"] } },
+    routes: { s: { preset: "opus", provider: "acp-devin", firstResponseSeconds: 30 } },
+  })).policy!,
+});
+
 const helperErr = async (fn: () => Promise<unknown>): Promise<OrchestratorError> => {
   try {
     await fn();
@@ -1487,6 +1500,7 @@ const helperErr = async (fn: () => Promise<unknown>): Promise<OrchestratorError>
 test("§2.3 PLUG-438: an acp-devin swe-2-1-medium/max helper preset spawns with the pair", async () => {
   const h = makeDeps();
   executorCaller(h);
+  h.deps.loadPolicy = async () => acpDevinLoad();
   h.deps.presetShow = async () => ({
     providerId: "acp-devin",
     modelId: "swe-2-1-medium",
@@ -1510,6 +1524,7 @@ for (const [name, fields] of [
   test(`§2.3 PLUG-438: acp-devin helper preset ${name} → devin-preset-contract, failed, no spawn`, async () => {
     const h = makeDeps();
     executorCaller(h);
+    h.deps.loadPolicy = async () => acpDevinLoad();
     h.deps.presetShow = async () => ({ providerId: "acp-devin", ...fields });
     const err = await helperErr(() =>
       runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
@@ -1539,7 +1554,7 @@ for (const [name, presetShow, errorText] of [
     assert.match(err.message, /provider and model are unchecked — the helper was not started$/);
     assert.doesNotMatch(err.message, /acp-devin/);
     assert.equal(h.spawnCalls.length, 0);
-    assert.equal(h.store.helper(1)!.status, "failed");
+    assert.equal(h.store.helper(1), undefined);
   });
 }
 
@@ -1547,6 +1562,7 @@ test("§2.3 PLUG-438: an unreadable preset named claude is refused the same neut
   const claudePolicy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { simple: { chain: ["c"] } },
       routes: { c: { preset: "claude", provider: "claude-code" } },
     }),
@@ -1562,17 +1578,18 @@ test("§2.3 PLUG-438: an unreadable preset named claude is refused the same neut
   assert.equal(err.code, "devin-preset-contract");
   assert.match(err.message, /^preset claude: cannot read the helper preset \(preset claude not found\)/);
   assert.equal(h.spawnCalls.length, 0);
-  assert.equal(h.store.helper(1)!.status, "failed");
+  assert.equal(h.store.helper(1), undefined);
 });
 
-test("§2.3 PLUG-438: a read preset without providerId still refuses dispatch-failed", async () => {
+test("§2.3 PLUG-438/PLUG-449: a read preset without providerId refuses needs-configuration before the row", async () => {
   const h = makeDeps();
   executorCaller(h);
   h.deps.presetShow = async () => ({ modelId: "m" });
   const err = await helperErr(() =>
     runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
   );
-  assert.equal(err.code, "dispatch-failed");
+  assert.equal(err.code, "needs-configuration");
   assert.match(err.message, /missing providerId/);
   assert.equal(h.spawnCalls.length, 0);
+  assert.equal(h.store.helper(1), undefined);
 });

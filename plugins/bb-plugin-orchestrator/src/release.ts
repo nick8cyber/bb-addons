@@ -6,7 +6,7 @@
  * `pumpReleases` — driven from the watchdog beats — reads the auditor's
  * strict JSON verdict and runs steps 6–7 after APPROVE.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
   constants as fsConstants,
@@ -98,10 +98,15 @@ import {
 } from "./commands.js";
 import {
   levelRole,
-  pickRoute,
+  pickVerifiedRoute,
   type Policy,
   type PolicyLoad,
 } from "./policy.js";
+import {
+  normalizeGitOrigin,
+  withPresetSnapshot,
+  withReleaseRepoBinding,
+} from "./zero-leak-gate.js";
 import { ACTIVE_STATUSES, normalizeTaskKey } from "./store.js";
 import type {
   CommandRunRow,
@@ -128,7 +133,7 @@ import { recordReleaseNote, type KbConfig } from "./kb.js";
 import type { TaskCleanupArgs, TaskCleanupSummary } from "./janitor.js";
 import type { CmdRunner } from "./cmd.js";
 import { isCoordinator, type ExecutorProbes, type ThreadFacts } from "./agent-config.js";
-import { dispatchToRoute, type DispatchStepsDeps } from "./delegate.js";
+import { dispatchToRoute, readPresetSnapshotForAdmission, type DispatchStepsDeps } from "./delegate.js";
 import type { WatchdogThreadEvent } from "./watchdog.js";
 
 const AUDIT_LEVEL = "release-audit";
@@ -455,10 +460,10 @@ async function gitTreePathExists(
   sha: string,
   path: string,
 ): Promise<boolean> {
-  const out = await git(deps, repo, ["ls-tree", "--full-tree", sha, "--", path], {
+  const out = await git(deps, repo, ["ls-tree", "--full-tree", sha, "--", `:(literal)${path}`], {
     timeoutMs: 30_000,
   });
-  return out.length > 0;
+  return /^(040000|100644|100755) /.test(out);
 }
 
 /** §17.3 (ревью PLUG-216 Б1): the stable patch-id of one commit — a
@@ -1034,7 +1039,6 @@ async function acceptTask(
   deps: ReleaseDeps,
 ): Promise<{
   taskKey: string;
-  title: string;
   executor: DelegationRow;
 }> {
   const t = deps.t ?? T_RU;
@@ -1230,7 +1234,6 @@ async function acceptTask(
   }
   return {
     taskKey: key,
-    title: show.task?.title ?? key,
     executor: executor!,
   };
 }
@@ -2836,7 +2839,7 @@ export async function runRelease(
   assertInstalledHookFresh(deps);
 
   // Step 1 — приёмка.
-  const { taskKey, title, executor } = await acceptTask(input, deps);
+  const { taskKey, executor } = await acceptTask(input, deps);
   if (deps.store.activeReleaseByTask(taskKey)) {
     throw new OrchestratorError(
       "release-in-progress",
@@ -3065,7 +3068,6 @@ export async function runRelease(
     return await runReleaseSteps(
       {
         taskKey,
-        title,
         executor,
         project,
         repo,
@@ -3918,7 +3920,6 @@ async function finishMergedUpstream(
 async function runReleaseSteps(
   ctx: {
     taskKey: string;
-    title: string;
     executor: DelegationRow;
     project: ResolvedProject;
     repo: string;
@@ -3936,7 +3937,7 @@ async function runReleaseSteps(
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
   const now = deps.now ?? (() => Date.now());
-  const { taskKey, title, executor, project, repo, branch, policyLoad } = ctx;
+  const { taskKey, executor, project, repo, branch, policyLoad } = ctx;
 
   // Step 1 (продолжение приёмки) — гейт ревью по публикуемым SHA до
   // действий конвейера (§17.3, ревью PLUG-210 Б1/Б4): свежие refs origin
@@ -4377,13 +4378,26 @@ async function runReleaseSteps(
         existingAdrIndexes.push(p);
       }
     }
-    const packetPath = await writeAuditPacket(deps, {
+    const mappedDocs = docsForChanges(changedFiles, project.docsMap, { hasAdrDir });
+    const verifiedDocs = [];
+    let hasUnconfirmedDocsMap = false;
+    for (const path of mappedDocs ?? []) {
+      const treePath = path.replace(/\/+$/, "");
+      const safe = treePath && !isAbsolute(treePath) &&
+        !/^[a-z]:|[\\\x00-\x1f\x7f]/i.test(treePath) &&
+        !treePath.split("/").includes("..");
+      if (safe && await gitTreePathExists(deps, repo, headSha, treePath)) {
+        verifiedDocs.push(path);
+      } else {
+        hasUnconfirmedDocsMap = true;
+      }
+    }
+    const auditPacket = await writeAuditPacket(deps, {
       release,
-      taskTitle: title,
       commits,
       changed: changedFiles,
       diff: await git(deps, repo, ["diff", baseSha, headSha]),
-      docs: docsForChanges(changedFiles, project.docsMap, { hasAdrDir }),
+      docs: mappedDocs === null ? null : verifiedDocs,
       findings,
       noDocs: input.noDocs,
       noAdr: input.noAdr,
@@ -4405,6 +4419,7 @@ async function runReleaseSteps(
       baseSha,
       headSha,
     });
+    const packetPath = auditPacket.path;
 
     const dispatchTrans = deps.store.transitionReleaseStage(
       release.id,
@@ -4420,16 +4435,45 @@ async function runReleaseSteps(
       );
     }
 
-    const route = pickRoute(policyLoad.policy, AUDIT_LEVEL, {
+    // §33.0 r11.20: operator bypasses are untrusted metadata — both the
+    // current invocation flags and trailers already present in the range
+    // (a repeat release without the flag inherits the fact).
+    const hasUntrustedOperatorMetadata =
+      Boolean(input.forceDropUnmerged || input.noDocs || input.noAdr || input.kb || input.noKb) ||
+      commits.some((c) => DOCS_TRAILER_RE.test(c.body) || ADR_TRAILER_RE.test(c.body));
+    const auditProjectId =
+      ctx.settingsProjectId ?? ctx.delegationProjectId ?? input.caller.projectId;
+    const route = await pickVerifiedRoute(policyLoad.policy, AUDIT_LEVEL, {
       unavailableRoutes: new Set(policyLoad.unavailableRoutes),
       heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
-    });
-    const auditInstructions = t("rel.auditInstr", {
-      taskKey,
-      packet: packetPath,
-      repo,
-      sha: headSha,
-    });
+      zeroLeak: {
+        projectId: auditProjectId,
+        hasUntrustedOperatorMetadata,
+        unconfirmedRepository: hasUnconfirmedDocsMap,
+      },
+    }, (name) => readPresetSnapshotForAdmission(deps.stepsDeps.bbCli, name, t).catch(() => null));
+    if (route.warning) deps.log?.warn?.(`orchestrator: ${route.warning}`);
+    const releaseOrigin = normalizeGitOrigin(
+      await git(deps, repo, ["remote", "get-url", "origin"]),
+    );
+    const rawCommonDir = await git(deps, repo, ["rev-parse", "--git-common-dir"]);
+    const releaseCommonDir = await realpath(
+      isAbsolute(rawCommonDir) ? rawCommonDir : resolve(repo, rawCommonDir),
+    );
+    const releaseRepoBinding = {
+      project_id: auditProjectId,
+      origin: releaseOrigin,
+      git_common_dir: releaseCommonDir,
+      has_untrusted_operator_metadata: hasUntrustedOperatorMetadata,
+      has_unconfirmed_docs_map: hasUnconfirmedDocsMap,
+      release_id: release.id,
+      audit_base_sha: baseSha,
+      audit_packet_sha256: auditPacket.sha256,
+    };
+    const auditAttach = withReleaseRepoBinding(
+      withPresetSnapshot(null, route.snapshot),
+      releaseRepoBinding,
+    );
     // §17.3 (С1): only the audit dispatch is serialized on the delegate
     // queue — release itself runs outside it (the `bb orchestrator
     // release` CLI does not enqueue), so a release invoked while a
@@ -4445,19 +4489,19 @@ async function runReleaseSteps(
         release.id,
         {
           taskKey,
-          projectId: executor.project_id ?? input.caller.projectId,
+          projectId: auditProjectId,
           coordinatorThreadId: input.caller.threadId,
           level: AUDIT_LEVEL,
           route: route.name,
           preset: route.route.preset,
           provider: route.route.provider,
+          attach: auditAttach,
         },
         { auditPacketPath: packetPath, auditHeadSha: headSha },
       );
       const res = await dispatchToRoute(
         auditRow,
         {
-          instructions: auditInstructions,
           // §17.2 (PLUG-211 С4): a caller-initiated dispatch owns the
           // refusal comment.
           commentOnRefusal: true,
@@ -4507,7 +4551,8 @@ async function runReleaseSteps(
     // `dispatch-unknown` is the exception: the audit thread may exist on
     // the server, so the release stays `auditing` and the §7 exact
     // metadata reconcile owns the terminal decision.
-    if ((e as { code?: string }).code === "dispatch-unknown") {
+    const dispatchCode = (e as { code?: string }).code;
+    if (dispatchCode === "dispatch-unknown" || dispatchCode === "spawn-schema-rejected") {
       throw e;
     }
     const curRel = deps.store.getRelease(release.id) ?? release;
@@ -4518,9 +4563,11 @@ async function runReleaseSteps(
         (e as { code?: string }).code === "spawn_target_invalid" ||
         (e as { code?: string }).code === "spawn-schema-rejected" ||
         (e as { code?: string }).code === "dispatch-failed");
-    const failure = isAuditDispatchFail
-      ? t("rel.auditDispatchFailed")
-      : message(e).slice(0, 400);
+    const failure = dispatchCode === "sandbox-not-implemented"
+      ? `sandbox-not-implemented: ${message(e)}`
+      : isAuditDispatchFail
+        ? t("rel.auditDispatchFailed")
+        : message(e).slice(0, 400);
     const transitioned = deps.store.failReleaseIfAuditing(release.id, failure);
     if (
       executor.merge_status !== "merged" &&
@@ -4537,7 +4584,7 @@ async function runReleaseSteps(
       const cur = deps.store.getRelease(release.id);
       const finalErr = cur?.error ?? failure;
       if (e instanceof OrchestratorError) {
-        throw new OrchestratorError(e.code, finalErr, e.hint);
+        throw new OrchestratorError(e.code, finalErr, e.hint, e.details);
       }
       throw new OrchestratorError("release-refused", finalErr);
     }
@@ -4551,7 +4598,6 @@ async function writeAuditPacket(
   deps: ReleaseDeps,
   input: {
     release: ReleaseRow;
-    taskTitle: string;
     commits: CommitMeta[];
     changed: string[];
     diff: string;
@@ -4567,27 +4613,19 @@ async function writeAuditPacket(
     baseSha: string;
     headSha: string;
   },
-): Promise<string> {
+): Promise<{ path: string; sha256: string }> {
   const t = deps.t ?? T_RU;
   const dir = deps.packetDir();
   mkdirSync(dir, { recursive: true });
   const path = join(dir, `release-${input.release.id}-audit.md`);
-  const r = input.release;
   const truncated =
     input.diff.length > PACKET_DIFF_CAP
       ? input.diff.slice(0, PACKET_DIFF_CAP) +
         `\n\n[… diff truncated at ${PACKET_DIFF_CAP} chars …]`
       : input.diff;
   const body = [
-    t("packet.title", { taskKey: r.task_key }),
+    t("packet.title"),
     "",
-    t("packet.task", { taskKey: r.task_key, title: input.taskTitle }),
-    t("packet.repo", { repo: r.repo_path }),
-    t("packet.branch", {
-      branch: r.branch,
-      action: r.target_action,
-      target: r.target_branch,
-    }),
     t("packet.range", { base: input.baseSha, head: input.headSha }),
     input.noDocs ? t("packet.noDocs", { text: input.noDocs }) : null,
     input.adrNote ? `- ${input.adrNote}` : null,
@@ -4643,7 +4681,7 @@ async function writeAuditPacket(
   const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, path);
-  return path;
+  return { path, sha256: createHash("sha256").update(body, "utf8").digest("hex") };
 }
 
 // ── pump: verdict → publish → post-check (steps 5–7, фон) ─────────────
@@ -5209,13 +5247,25 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           setupSteps.has("spawn_target_invalid") ||
           setupSteps.has("retry-exhausted:metadata-api-unavailable") ||
           setupSteps.has("thread-not-created");
+        const sandbox = deps.store.findSetupError(delegation, "sandbox-not-implemented");
+        let sandboxMessage = "sandbox-not-implemented";
+        if (sandbox) {
+          try {
+            const error = JSON.parse(sandbox.message) as { message?: string };
+            if (error.message) sandboxMessage += `: ${error.message}`;
+          } catch {
+            // The marker alone is sufficient to stop the audit chain.
+          }
+        }
         const failClosed = setupSteps.has("audit-input-lost")
           ? { reason: t("rel.auditInputLost"), text: "audit input lost" }
           : dispatchFailed
             ? { reason: t("rel.auditDispatchFailed"), text: "audit dispatch failed" }
             : setupSteps.has("review-verdict-unreadable")
               ? { reason: t("rel.auditUnreadable"), text: "review verdict unreadable" }
-              : null;
+              : sandbox
+                ? { reason: sandboxMessage, text: sandboxMessage }
+                : null;
         if (failClosed) {
           if (
             deps.store.transitionReleaseStatus(

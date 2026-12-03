@@ -384,12 +384,18 @@ export const EN: Record<string, string> = {
   "rel.scanBlockers":
     "release {taskKey}: the machine scan found {n} blocking findings:\n{list}",
   "rel.auditInstr":
-    "Release of task {taskKey}: release audit (pipeline step 5). " +
+    "Release audit (pipeline step 5). " +
     "The audit input is file {packet} — read it in full. " +
-    "Repository to check: {repo} (commit {sha} — check that one; the " +
-    "copy's branch may differ after the release). " +
+    "Audited range: {base}..{sha}; check commit {sha} in the current " +
+    "repository copy. " +
     "Result — ONE message of strict JSON " +
     '{\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]} with no ' +
+    "commentary; findings — with no secret values (mask them).",
+  "rel.auditInstrPublic":
+    "Release audit (pipeline step 5). Read the audit packet below in full. " +
+    "Audited range: {base}..{sha}; check commit {sha} in the current repository copy. " +
+    "Result — ONE message of strict JSON " +
+    '{"verdict":"APPROVE"|"REJECT","findings":[…]} with no ' +
     "commentary; findings — with no secret values (mask them).",
   "rel.stoppedBeforeAudit":
     "release stopped before audit dispatch: stage \"{stage}\", {duration}; {output}",
@@ -510,7 +516,7 @@ export const EN: Record<string, string> = {
   "rel.rescanFound":
     "the remote-range rescan found findings:\n{list}",
   "rel.rescanFailed": "the rescan failed: {error}",
-  "packet.title": "# Release audit {taskKey}",
+  "packet.title": "# Release audit",
   "packet.task": "- Task: {taskKey} — {title}",
   "packet.repo": "- Repository (working copy with the task result): {repo}",
   "packet.branch": "- Branch: {branch} → {action} into {target}",
@@ -1181,4 +1187,16 @@ export const EN: Record<string, string> = {
   "cli.helpHooksS": "Install and check git hooks",
   "cli.helpLiveCheckoutS": "Live checkout for plugins: setup files a request, the owner approves or rejects it",
   "cli.helpCheckoutNoticeS": "Line to the owner and the caller when a role thread switched a foreign copy (called by the shared post-checkout hook)",
+
+  // ── zero-leak gate / §33.0 (PLUG-449) ─────────────────────────────
+  "zl.sandboxMessage": "route {route} (trust: {trust}) is not admitted to project {projectId}: the project is confidential ({reasons}) and Zero-Leak Sandbox is not implemented (§33.0)",
+  "zl.sandboxHint": "add a trusted-cloud/trusted-local route to the level chain; the owner lists public repositories in the policy publicProjects field",
+  "zl.visibility": "zero-leak: песочница не реализована; public-маршруты закрыты для конфиденциальных проектов (§33.0)",
+  "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",
+  "zl.needsPreset": "needs-configuration: route {route} declares provider {expected}, but preset {preset} provides {actual}",
+  "zl.presetMissingProvider": "needs-configuration: preset {preset} has no providerId for route {route}",
+  "zl.presetChanged": "needs-configuration: preset {preset} changed between admission and launch of route {route}",
+  "pol.trustEnum": "trust must be trusted-local, trusted-cloud or public",
+  "pol.trustElevated": "route-trust-elevated: маршрут {route} (провайдер {provider}) явно помечен {trust}; без песочницы он получит рабочую копию приватного проекта целиком",
+  "pol.stringArrayTop": "expected an array of non-empty strings",
 };

@@ -46,9 +46,10 @@ import {
   verifySpecReferences,
   type SpecReferenceCheckResult,
 } from "./spec-check.js";
+import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
 import { normalizeMergeBaseBranchName } from "./delegate-base.js";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
-import type { T } from "./i18n/index.js";
+import { T_RU, type T } from "./i18n/index.js";
 import {
   DEFAULT_ACCEPTANCE_DIR,
   normalizeAcceptanceDir,
@@ -57,6 +58,8 @@ import {
 import {
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
+  pickVerifiedRoute,
+  type PolicyLoad,
   type Policy,
   type PolicyChecksConfig,
 } from "./policy.js";
@@ -4253,6 +4256,7 @@ export interface RunQueueDeps {
   t?: T;
   now?: () => number;
   policy?: Policy | null;
+  routePolicy?: () => PolicyLoad;
   project?: ResolvedProject | null;
   resolveProject?: (
     projectId: string,
@@ -5314,16 +5318,108 @@ async function recordSpecGateRefusal(opts: {
   }
 }
 
+function workgraphLevelForNode(
+  policy: Policy | null | undefined,
+  task: TaskQueueRow,
+  node: TaskNode,
+): string {
+  return node === "code" ? task.level
+    : node === "review" || node === "spec_review"
+      ? policy?.reviewByLevel?.[node === "spec_review" ? "spec" : task.level] ?? "review"
+      : node === "design" || node === "design_check" ? "architect"
+      : node;
+}
+
+/** §33.0: admission of the exact node whose prompt/materials would leave
+ * the local trust boundary. Returns the deterministic refusal instead of
+ * throwing it so run-queue can block the row before any side effect. */
+async function checkWorkgraphZeroLeakAdmission(
+  task: TaskQueueRow,
+  targetNode: TaskNode,
+  deps: RunQueueDeps,
+): Promise<OrchestratorError | null> {
+  if (!deps.routePolicy || !deps.bbCli) return null;
+  const load = deps.routePolicy();
+  const level = workgraphLevelForNode(load.policy, task, targetNode);
+  if (!load.policy?.levels[level]) return null;
+  try {
+    const projectId = await readLinkedTaskProjectId(deps.bbCli, task.task_key);
+    const bbCli = deps.bbCli;
+    const picked = await pickVerifiedRoute(load.policy, level, {
+      unavailableRoutes: new Set(load.unavailableRoutes),
+      heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
+      zeroLeak: { projectId },
+    }, (name) => readPresetSnapshotForAdmission(bbCli, name, deps.t ?? T_RU).catch(() => null));
+    if (picked.warning) deps.log?.warn?.(`orchestrator: ${task.task_key}: ${picked.warning}`);
+    return null;
+  } catch (e) {
+    if ((e as { code?: string })?.code === "sandbox-not-implemented") {
+      return e as OrchestratorError;
+    }
+    throw e;
+  }
+}
+
+async function blockWorkgraphTaskForZeroLeak(
+  deps: RunQueueDeps,
+  task: TaskQueueRow,
+  transitions?: TaskTransitionRow[],
+): Promise<void> {
+  const now = deps.now ? deps.now() : Date.now();
+  const blocked = deps.store.transitionTask(
+    {
+      taskKey: task.task_key,
+      expectedNode: task.node,
+      expectedStatus: task.status,
+      toNode: task.node,
+      toStatus: "blocked",
+      actor: "run-queue",
+      reason: "sandbox-not-implemented",
+    },
+    now,
+  );
+  if (blocked.ok) {
+    if (transitions) {
+      const logged = deps.store.listTransitions(task.task_key).at(-1);
+      if (logged) transitions.push(logged);
+    }
+    if (task.coordinator_thread_id && deps.bbCli) {
+      deps.bbCli.run([
+        "thread",
+        "tell",
+        task.coordinator_thread_id,
+        `[orchestrator] Задача ${task.task_key} заблокирована: sandbox-not-implemented`,
+      ]).catch(() => {});
+    }
+  }
+}
+
 async function dispatchTaskNode(
   deps: RunQueueDeps,
   task: TaskQueueRow,
   node: TaskNode,
   repoRoot: string,
 ): Promise<void> {
+  const zeroLeakRefusal = await checkWorkgraphZeroLeakAdmission(task, node, deps);
+  if (zeroLeakRefusal) {
+    await blockWorkgraphTaskForZeroLeak(deps, task);
+    return;
+  }
   if (node === "code") {
     await verifySpecGateForCodeDispatch(deps, task, repoRoot);
   }
-  await deps.dispatchNode?.(task, node);
+  try {
+    await deps.dispatchNode?.(task, node);
+  } catch (e) {
+    // §33.0: the zero-leak temporary refusal is not a retryable dispatch
+    // failure. The queue row is terminally blocked with the machine
+    // reason; only the owner's explicit resume can take it out.
+    if ((e as { code?: string })?.code === "sandbox-not-implemented") {
+      await blockWorkgraphTaskForZeroLeak(deps, task);
+      return;
+    }
+    throw e;
+  }
 }
 
 async function startQueuedTask(
@@ -5344,6 +5440,23 @@ async function startQueuedTask(
       approvalMode: deps.approvalMode,
       route: task.route,
     }) ?? (task.route === "feature" ? "manual" : "auto");
+
+  const resolution = resolveTransition({
+    route: task.route,
+    node: "start",
+    status: "queued",
+    event: { type: "queue_take" },
+    mode: effectiveMode,
+    counters: extractCounters(task),
+  });
+  if (resolution.allowed) {
+    const targetNode = resolution.action?.dispatchNode ?? resolution.toNode;
+    const zeroLeakRefusal = await checkWorkgraphZeroLeakAdmission(task, targetNode, deps);
+    if (zeroLeakRefusal) {
+      await blockWorkgraphTaskForZeroLeak(deps, task, transitions);
+      return true;
+    }
+  }
 
   let branch = task.branch;
   if (task.route !== "research") {
@@ -5458,15 +5571,6 @@ async function startQueuedTask(
       }
     }
   }
-
-  const resolution = resolveTransition({
-    route: task.route,
-    node: "start",
-    status: "queued",
-    event: { type: "queue_take" },
-    mode: effectiveMode,
-    counters: extractCounters(task),
-  });
 
   if (!resolution.allowed) {
     return false;

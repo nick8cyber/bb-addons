@@ -130,6 +130,7 @@ function fakeCmd(
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_" + "rehearsal"],
   limits: { maxActive: 5 },
   reviewByLevel: {
     complex: "review",
@@ -232,7 +233,7 @@ test("5в Shadow (§32.5.2, PLUG-398): direct delegate on an enqueued task is ev
         return ok(JSON.stringify({ presets: [{ name: "simple-preset", id: "p1" }, { name: "spec-preset", id: "p2" }] }));
       }
       if (key.startsWith("tasks preset show")) {
-        return ok(JSON.stringify({ preset: { providerId: "p", modelId: "m", permissionMode: "auto", environmentKind: "project-default" } }));
+        return ok(JSON.stringify({ preset: { providerId: "acp-opencode", modelId: "m", permissionMode: "auto", environmentKind: "project-default" } }));
       }
       if (key.startsWith("tasks show")) {
         return ok(JSON.stringify({ task: { id: "t1", key: args[2], title: "t", status: "in_progress" }, project: { name: "p", linkedBbProjectId: "proj_rehearsal" } }));

@@ -52,6 +52,7 @@ function fakeCli(): { cli: BbCli; calls: string[][] } {
 
 const POLICY_WITH_NODE_POLICY: Policy = {
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   limits: { maxActive: 2 },
   levels: {
     simple: { chain: ["simple"] },

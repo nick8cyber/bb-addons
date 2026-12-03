@@ -42,6 +42,7 @@ const PROJECT = "proj_shadow";
 
 const POLICY = {
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", PROJECT],
   limits: { maxActive: 9 },
   specBeforeCode: false,
   reviewByLevel: {
@@ -109,7 +110,7 @@ function fakeCli(
           return ok(
             JSON.stringify({
               preset: {
-                providerId: "p",
+                providerId: "acp-opencode",
                 modelId: "m1",
                 reasoningLevel: "medium",
                 permissionMode: "auto",
@@ -1219,6 +1220,7 @@ test("§32.6 п. 5: reverseReviewLevel chooses senior level on multiple matches"
   // complex > high > medium > simple
   const polAll = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", PROJECT],
     reviewByLevel: {
       complex: "review",
       high: "review",
@@ -1230,6 +1232,7 @@ test("§32.6 п. 5: reverseReviewLevel chooses senior level on multiple matches"
 
   const polHigh = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", PROJECT],
     reviewByLevel: {
       high: "review",
       medium: "review",
@@ -1240,6 +1243,7 @@ test("§32.6 п. 5: reverseReviewLevel chooses senior level on multiple matches"
 
   const polMedium = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", PROJECT],
     reviewByLevel: {
       medium: "review",
       simple: "review",
@@ -1249,6 +1253,7 @@ test("§32.6 п. 5: reverseReviewLevel chooses senior level on multiple matches"
 
   const polSimple = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", PROJECT],
     reviewByLevel: {
       simple: "review",
     },

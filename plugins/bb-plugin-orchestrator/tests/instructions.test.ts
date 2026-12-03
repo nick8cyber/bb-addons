@@ -12,6 +12,7 @@ import { LEAK_HOME_PATH } from "./fixtures/leak-samples.js";
 
 const POLICY: Policy = {
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 5, perLevel: { complex: 3 } },
   levels: {
     complex: {

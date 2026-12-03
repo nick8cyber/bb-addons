@@ -27,6 +27,7 @@ import { createPlugin } from "../server.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   levels: {
     simple: { chain: ["simple"] },
     review: { chain: ["simple"] },
@@ -80,7 +81,7 @@ function makeDeps(overrides: {
         return ok(
           JSON.stringify({
             preset: {
-              providerId: "p",
+              providerId: "acp-opencode",
               modelId: "m1",
               reasoningLevel: "medium",
               permissionMode: "auto",
@@ -115,6 +116,7 @@ function makeDeps(overrides: {
     },
     primaryHostId: async () => "host_test",
     loadPolicy: async () => parsePolicy(POLICY_TEXT, PRESETS),
+    policy: () => parsePolicy(POLICY_TEXT, PRESETS).policy,
     probes: {
       delegationByThreadId: (id) => store.byThreadId(id),
       hasFreshDispatching: (s, scope) => store.hasFreshDispatching(s, scope),
@@ -144,7 +146,7 @@ function insertRow(store: DelegationStore) {
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
   });
 }
 
@@ -302,7 +304,7 @@ function fakeCli(respond?: (args: string[]) => BbCliResult | undefined) {
           return ok(
             JSON.stringify({
               preset: {
-                providerId: "p",
+                providerId: "acp-opencode",
                 modelId: "m1",
                 reasoningLevel: "medium",
                 permissionMode: "auto",
@@ -475,7 +477,7 @@ test("a reissue inherits round and continue_from — the same «Заход N»",
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
     round: 1,
     continueFrom: "abc123def",
   });
@@ -483,7 +485,7 @@ test("a reissue inherits round and continue_from — the same «Заход N»",
   const fresh = store.reissue(row.id, {
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
   })!;
   // §4.1 r23: a reissue retries the same round, not round + 1
   assert.equal(fresh.round, 1);
@@ -505,7 +507,7 @@ test("reissue accepts a failed row (§5.4 r23)", async () => {
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
   });
   store.setStatus(row.id, "failed");
   const fresh = store.reissue(row.id, {
@@ -637,7 +639,7 @@ test("§4.1 r28: dispatchToRoute adds the no-code line for a marked row", async 
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
     noCode: true,
   });
   await dispatchToRoute(row, {}, deps);
@@ -659,14 +661,14 @@ test("§4.1 r28: a reissue of a no_code row dispatches the line too", async () =
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
     noCode: true,
   });
   store.setStatus(row.id, "stalled");
   const fresh = store.reissue(row.id, {
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-opencode",
   })!;
   assert.equal(fresh.no_code, 1);
   await dispatchToRoute(fresh, {}, deps);

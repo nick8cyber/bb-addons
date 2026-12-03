@@ -506,6 +506,7 @@ test("§18.5: policy.timing — пределы → warning, значения в 
   const load = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { s: { chain: ["r"] } },
       routes: { r: { preset: "r", provider: "p" } },
       timing: { quotaHoldMinutes: 30, bbNotifyWaitSeconds: 1 },

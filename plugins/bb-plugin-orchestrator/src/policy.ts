@@ -10,6 +10,11 @@
 import { OrchestratorError } from "./errors.js";
 import { RU } from "./i18n/ru.js";
 import { T_RU, type T } from "./i18n/index.js";
+import {
+  effectiveRouteTrust,
+  zeroLeakGate,
+  type ZeroLeakPrivacy,
+} from "./zero-leak-gate.js";
 
 /** §20.1 п.5: the queue wait when the route sets no
  * `routeBusyWaitSeconds`. */
@@ -36,6 +41,11 @@ export interface PolicyRoute {
   routeBusyWaitSeconds?: number;
   /** §34.1 (ADR-0037): explicit model name for route matching / reviewer ≠ executor. */
   model?: string;
+  /** §33.0: explicit route trust. Without it the provider table decides. */
+  trust?: "trusted-local" | "trusted-cloud" | "public";
+  /** §33.0: read for forward compatibility only — it does NOT weaken
+   * the temporary zero-leak block. */
+  confidentialPathsAllowed?: boolean;
 }
 
 /** §2.3: what a level's delegation does — executes, only checks, or
@@ -86,6 +96,12 @@ export interface Policy {
   routeLimits?: RouteLimitsConfig;
   /** §31.9 (ADR-0032): spec-before-code gate enforcement flag */
   specBeforeCode?: boolean;
+  /** §33.0: bb projects whose repositories are public. Absent/empty —
+   * every project is private by default (fail-closed). */
+  publicProjects?: string[];
+  /** §33.0: confidential path globs; while the sandbox is absent any
+   * non-empty list makes every project confidential for public routes. */
+  confidentialPaths?: string[];
   /** Presets facts and base branches */
   presets?: Record<string, { baseBranch?: string | null; environmentKind?: string | null }>;
   presetDetails?: ReadonlyMap<string, { environmentKind?: string | null; baseBranch?: string | null }>;
@@ -312,6 +328,26 @@ export function parsePolicy(
       };
       const routeMaxActive = numField("maxActive");
       const routeBusyWait = numField("routeBusyWaitSeconds");
+      let trust: PolicyRoute["trust"];
+      if (value.trust !== undefined) {
+        if (
+          value.trust === "trusted-local" ||
+          value.trust === "trusted-cloud" ||
+          value.trust === "public"
+        ) {
+          trust = value.trust;
+        } else {
+          err(`${path}.trust`, t("pol.trustEnum"));
+        }
+      }
+      let confidentialPathsAllowed: boolean | undefined;
+      if (value.confidentialPathsAllowed !== undefined) {
+        if (typeof value.confidentialPathsAllowed === "boolean") {
+          confidentialPathsAllowed = value.confidentialPathsAllowed;
+        } else {
+          err(`${path}.confidentialPathsAllowed`, t("pol.isBool"));
+        }
+      }
       if (isNonEmptyString(value.preset) && isNonEmptyString(value.provider)) {
         routes[name] = {
           preset: value.preset,
@@ -333,8 +369,32 @@ export function parsePolicy(
             ? { routeBusyWaitSeconds: routeBusyWait }
             : {}),
           ...(isNonEmptyString(value.model) ? { model: value.model } : {}),
+          ...(trust !== undefined ? { trust } : {}),
+          ...(confidentialPathsAllowed !== undefined
+            ? { confidentialPathsAllowed }
+            : {}),
         };
       }
+    }
+  }
+
+  // §33.0 п.2: explicit elevation of a provider whose table default is
+  // public is allowed (owner policy), but the validator must say what it
+  // means while the sandbox is absent.
+  for (const [name, route] of Object.entries(routes)) {
+    if (
+      route.trust !== undefined &&
+      route.trust !== "public" &&
+      effectiveRouteTrust({ provider: route.provider }).trust === "public"
+    ) {
+      warn(
+        `routes.${name}.trust`,
+        t("pol.trustElevated", {
+          route: name,
+          provider: route.provider,
+          trust: route.trust,
+        }),
+      );
     }
   }
 
@@ -793,6 +853,28 @@ export function parsePolicy(
     }
   }
 
+  const stringArrayTop = (
+    key: "publicProjects" | "confidentialPaths",
+  ): string[] | undefined => {
+    const v = raw[key];
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v)) {
+      err(key, t("pol.stringArrayTop"));
+      return undefined;
+    }
+    const out: string[] = [];
+    for (let i = 0; i < v.length; i++) {
+      if (!isNonEmptyString(v[i])) {
+        err(`${key}[${i}]`, t("pol.nonEmptyString"));
+        continue;
+      }
+      out.push((v[i] as string).trim());
+    }
+    return out;
+  };
+  const publicProjects = stringArrayTop("publicProjects");
+  const confidentialPaths = stringArrayTop("confidentialPaths");
+
   if (errors.length > 0) return done();
   return {
     policy: {
@@ -820,6 +902,8 @@ export function parsePolicy(
       ...(checks && Object.keys(checks).length > 0 ? { checks } : {}),
       ...(routeLimits && Object.keys(routeLimits).length > 0 ? { routeLimits } : {}),
       ...(typeof raw.specBeforeCode === "boolean" ? { specBeforeCode: raw.specBeforeCode } : {}),
+      ...(publicProjects !== undefined ? { publicProjects } : {}),
+      ...(confidentialPaths !== undefined ? { confidentialPaths } : {}),
       ...(raw.presets && typeof raw.presets === "object" ? { presets: raw.presets as any } : {}),
       ...(presetDetails ? { presetDetails } : {}),
       levels,
@@ -1049,6 +1133,70 @@ export const BUILTIN_UNAVAILABLE_PATTERNS = [
  * quota group is not on hold (§2, §4 step 1). `undefined` when the whole
  * chain is unavailable.
  */
+export interface PickRouteZeroLeak {
+  /** §33.0 п.3а: project whose working copy/materials the route receives. */
+  projectId: string | null | undefined;
+  privacy?: ZeroLeakPrivacy;
+  hasUntrustedOperatorMetadata?: boolean;
+  unconfirmedRepository?: boolean;
+  /** Optional verified-preset lookup. When supplied, a missing providerId
+   * or a provider mismatch is a hard `needs-configuration` — explicit
+   * trust and publicProjects never lift it. */
+  presetForRoute?: (
+    routeName: string,
+    route: PolicyRoute,
+  ) => { name: string; providerId?: string | null } | null | undefined;
+}
+
+type RoutePickOptions = NonNullable<Parameters<typeof pickRoute>[2]>;
+
+class PresetReadRequired extends Error {
+  readonly preset: string;
+
+  constructor(preset: string) {
+    super(preset);
+    this.preset = preset;
+  }
+}
+
+/** Read a preset when the ordered picker first visits its route. Held
+ * candidates and candidates after the winner need no CLI read. */
+export async function pickVerifiedRoute<P extends { name: string; providerId?: string | null }>(
+  policy: Policy,
+  level: string,
+  opts: RoutePickOptions & { zeroLeak: PickRouteZeroLeak },
+  readPreset: (name: string) => Promise<P | null>,
+) {
+  const snapshots = new Map<string, P | null>();
+  while (true) {
+    try {
+      const picked = pickRoute(policy, level, {
+        ...opts,
+        zeroLeak: {
+          ...opts.zeroLeak,
+          presetForRoute: (_name, route) => {
+            if (!snapshots.has(route.preset)) throw new PresetReadRequired(route.preset);
+            return snapshots.get(route.preset);
+          },
+        },
+      });
+      return { ...picked, snapshot: snapshots.get(picked.route.preset)! };
+    } catch (e) {
+      if (!(e instanceof PresetReadRequired)) throw e;
+      snapshots.set(e.preset, await readPreset(e.preset));
+    }
+  }
+}
+
+/**
+ * First usable route of a level chain: one whose preset exists and whose
+ * quota group is not on hold (§2, §4 step 1). `undefined` when the whole
+ * chain is unavailable.
+ *
+ * §33.0: with `zeroLeak` a forbidden public route is treated like a held
+ * route in chain order; an explicitly requested forbidden route refuses
+ * immediately, regardless of `autoFallback`.
+ */
 export function pickRoute(
   policy: Policy,
   levelName: string,
@@ -1060,6 +1208,7 @@ export function pickRoute(
     lastExecutorRoute?: string;
     lastExecutorProvider?: string;
     lastExecutorModel?: string;
+    zeroLeak?: PickRouteZeroLeak;
   } = {},
 ): { name: string; route: PolicyRoute; warning?: string } {
   const level = policy.levels[levelName];
@@ -1075,7 +1224,51 @@ export function pickRoute(
   const canonHeld = new Set(
     [...held].map((h) => canonicalQuotaGroup(h, policy)),
   );
-  const usable = (name: string) => {
+
+  const zeroLeakErrors = new Map<string, OrchestratorError>();
+  const zeroLeakSkipped: string[] = [];
+  const zeroLeakErrorFor = (name: string): OrchestratorError | null => {
+    if (!opts.zeroLeak) return null;
+    const resolved = resolvePolicyRoute(policy, name);
+    if (!resolved) return null;
+    if (opts.zeroLeak.presetForRoute) {
+      const preset = opts.zeroLeak.presetForRoute(resolved.name, resolved.route);
+      if (!preset?.providerId) {
+        throw new OrchestratorError(
+          "needs-configuration",
+          `needs-configuration: preset ${resolved.route.preset} has no providerId for route ${resolved.name}`,
+        );
+      }
+      if (preset.name !== resolved.route.preset || preset.providerId !== resolved.route.provider) {
+        throw new OrchestratorError(
+          "needs-configuration",
+          `needs-configuration: route ${resolved.name} declares provider ${resolved.route.provider}, but preset ${resolved.route.preset} provides ${preset.providerId}`,
+        );
+      }
+    }
+    const gate = zeroLeakGate({
+      route: resolved.route,
+      routeName: resolved.name,
+      projectId: opts.zeroLeak.projectId,
+      policy,
+      privacy: opts.zeroLeak.privacy,
+      hasUntrustedOperatorMetadata:
+        opts.zeroLeak.hasUntrustedOperatorMetadata,
+      unconfirmedRepository: opts.zeroLeak.unconfirmedRepository,
+    });
+    return gate.allowed ? null : gate.error;
+  };
+  const zeroLeakDenied = (name: string): boolean => {
+    const error = zeroLeakErrorFor(name);
+    if (!error) return false;
+    const resolved = resolvePolicyRoute(policy, name);
+    const canonical = resolved?.name ?? name;
+    zeroLeakErrors.set(canonical, error);
+    if (!zeroLeakSkipped.includes(canonical)) zeroLeakSkipped.push(canonical);
+    return true;
+  };
+
+  const baseUsable = (name: string) => {
     const resolved = resolvePolicyRoute(policy, name);
     const route = resolved?.route;
     if (!route) return false;
@@ -1093,6 +1286,7 @@ export function pickRoute(
       !canonHeld.has(qg)
     );
   };
+  const usable = (name: string) => baseUsable(name) && !zeroLeakDenied(name);
 
   const matchesExecutor = (name: string): boolean => {
     const resolved = resolvePolicyRoute(policy, name);
@@ -1133,7 +1327,9 @@ export function pickRoute(
         `routes: ${Object.keys(policy.routes).join(", ")}`,
       );
     }
-    if (!usable(resolved.name) && !usable(opts.requested)) {
+    const zeroError = zeroLeakErrorFor(resolved.name);
+    if (zeroError) throw zeroError;
+    if (!baseUsable(resolved.name) && !baseUsable(opts.requested)) {
       throw new OrchestratorError(
         "route-unavailable",
         `route "${opts.requested}" is unavailable (missing preset or route/quota hold)`,
@@ -1169,6 +1365,16 @@ export function pickRoute(
   }
 
   if (!name) {
+    if (zeroLeakSkipped.length) {
+      const first = zeroLeakErrors.get(zeroLeakSkipped[0]!) ??
+        [...zeroLeakErrors.values()][0];
+      if (first) {
+        throw new OrchestratorError(first.code, first.message, first.hint, {
+          ...(first.details ?? {}),
+          skippedRoutes: [...zeroLeakSkipped],
+        });
+      }
+    }
     throw new OrchestratorError(
       "route-unavailable",
       `level "${levelName}" has no available route`,
@@ -1183,9 +1389,15 @@ export function pickRoute(
       `routes: ${Object.keys(policy.routes).join(", ")}`,
     );
   }
+  const zeroWarning = zeroLeakSkipped.length
+    ? `zero-leak: пропущены public-маршруты ${zeroLeakSkipped.join(", ")} (§33.0)`
+    : undefined;
+  const warning = [reviewerSameModelWarning, zeroWarning]
+    .filter((x): x is string => Boolean(x))
+    .join("\n") || undefined;
   return {
     ...resolved,
-    ...(reviewerSameModelWarning ? { warning: reviewerSameModelWarning } : {}),
+    ...(warning ? { warning } : {}),
   };
 }
 

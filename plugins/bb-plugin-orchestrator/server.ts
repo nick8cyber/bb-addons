@@ -28,6 +28,7 @@ import {
 } from "@get-bb/plugin-sdk";
 import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
 import { parsePolicy, getNodeTimeoutSeconds, type PolicyLoad } from "./src/policy.js";
+import { effectiveRouteTrust, ZERO_LEAK_SANDBOX_AVAILABLE } from "./src/zero-leak-gate.js";
 import {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -1196,9 +1197,10 @@ export async function createPlugin(
    * preset list degrades to a warning so a CLI hiccup cannot make a good
    * policy look invalid (§2).
    */
+  const currentRoutePolicy = () =>
+    parsePolicy(currentSettings.policy ?? "", undefined, undefined, t);
   const loadPolicy = async (checkPresets = false): Promise<PolicyLoad> => {
-    const text = currentSettings.policy ?? "";
-    if (!checkPresets) return parsePolicy(text, undefined, undefined, t);
+    if (!checkPresets) return currentRoutePolicy();
     let knownPresets: Set<string> | undefined;
     let presetDetails:
       | Map<string, { environmentKind?: string | null }>
@@ -1234,7 +1236,7 @@ export async function createPlugin(
     } catch (e) {
       presetWarning = `preset check skipped: ${describeError(e)}`;
     }
-    const load = parsePolicy(text, knownPresets, presetDetails, t);
+    const load = parsePolicy(currentSettings.policy ?? "", knownPresets, presetDetails, t);
     if (presetWarning) {
       load.warnings.push({ path: "policy", message: presetWarning });
     }
@@ -3287,7 +3289,7 @@ export async function createPlugin(
     leaksSnapshot,
     gitInstructions: () =>
         effectiveGitInstructions(currentSettings.gitInstructions, t),
-    policy: () => policyLoad.policy,
+    policy: () => currentRoutePolicy().policy,
     t,
     now: () => Date.now(),
     unavailableRoutes: () => new Set(policyLoad.unavailableRoutes),
@@ -3790,6 +3792,7 @@ export async function createPlugin(
     return runRunQueue({
       store,
       policy: policyLoad.policy,
+      routePolicy: currentRoutePolicy,
       getThread: async (threadId) => {
         try {
           const t = (await bb.sdk.threads.get({ threadId })) as {
@@ -5170,8 +5173,43 @@ export async function createPlugin(
     },
   });
 
+  const delegationStatus = (row: DelegationRow) => ({
+    id: row.id,
+    task_key: row.task_key,
+    task_id: row.task_id,
+    project_id: row.project_id,
+    coordinator_thread_id: row.coordinator_thread_id,
+    thread_id: row.thread_id,
+    level: row.level,
+    route: row.route,
+    preset: row.preset,
+    provider: row.provider,
+    status: row.status,
+    round: row.round,
+    reissue_of: row.reissue_of,
+    continue_from: row.continue_from,
+    no_code: row.no_code,
+    setup_errors: row.setup_errors,
+    result_branch: row.result_branch,
+    result_sha: row.result_sha,
+    result_commits: row.result_commits,
+    result_dirty: row.result_dirty,
+    result_env_id: row.result_env_id,
+    merge_status: row.merge_status,
+    merged_into: row.merged_into,
+    merged_sha: row.merged_sha,
+    merged_at: row.merged_at,
+    queued_at: row.queued_at,
+    turn_started_at: row.turn_started_at,
+    first_response_at: row.first_response_at,
+    last_response_at: row.last_response_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    finished_at: row.finished_at,
+  });
+
   const statusReport = (filter: { coordinatorThreadId?: string }) => {
-    const delegations = store.list(filter);
+    const delegations = store.list(filter).map(delegationStatus);
     const counts = store.countsByStatus();
     return {
       // §19.1 (r33): helpers occupy the same limits.maxActive pool —
@@ -5494,7 +5532,7 @@ export async function createPlugin(
       return ` setup_errors=${raw}`;
     }
   };
-  const renderDelegation = (d: DelegationRow) =>
+  const renderDelegation = (d: ReturnType<typeof delegationStatus>) =>
     `#${d.id} ${d.task_key} level=${d.level} route=${d.route} status=${d.status}` +
     `${d.no_code ? " no-code" : ""}` +
     `${d.thread_id ? ` thread=${d.thread_id}` : ""} ` +
@@ -6377,7 +6415,7 @@ export async function createPlugin(
             );
           }
           return json
-            ? jsonOk({ ok: true, delegation: row })
+            ? jsonOk({ ok: true, delegation: delegationStatus(row) })
             : { exitCode: 0, stdout: renderDelegation(row) + "\n" };
         }
 
@@ -6526,6 +6564,19 @@ export async function createPlugin(
 
         if (cmd === "policy") {
           const sub = positional[1] ?? "show";
+          if (sub === "validate") policyLoad = await loadPolicy(true);
+          const zeroLeakRoutes = Object.entries(policyLoad.policy?.routes ?? {}).map(
+            ([name, route]) => ({ name, ...effectiveRouteTrust(route) }),
+          );
+          const zeroLeak = {
+            sandboxAvailable: ZERO_LEAK_SANDBOX_AVAILABLE,
+            routes: zeroLeakRoutes,
+            status: t("zl.visibility"),
+          };
+          const zeroLeakText =
+            zeroLeakRoutes
+              .map((r) => `route ${r.name}: trust=${r.trust} source=${r.trustSource}\n`)
+              .join("") + zeroLeak.status + "\n";
           if (sub === "show") {
             const text = currentSettings.policy ?? "";
             if (json) {
@@ -6534,6 +6585,7 @@ export async function createPlugin(
                 policy: policyLoad.policy,
                 errors: policyLoad.errors,
                 warnings: policyLoad.warnings,
+                zeroLeak,
                 raw: text,
               });
             }
@@ -6543,10 +6595,9 @@ export async function createPlugin(
               out += `error ${e.path}: ${e.message}\n`;
             for (const w of policyLoad.warnings)
               out += `warning ${w.path}: ${w.message}\n`;
-            return { exitCode: 0, stdout: out };
+            return { exitCode: 0, stdout: out + zeroLeakText };
           }
           if (sub === "validate") {
-            policyLoad = await loadPolicy(true);
             if (policyLoad.errors.length) {
               const e = policyLoad.errors[0]!;
               if (json) {
@@ -6563,6 +6614,7 @@ export async function createPlugin(
                         },
                         errors: policyLoad.errors,
                         warnings: policyLoad.warnings,
+                        zeroLeak,
                       },
                       null,
                       2,
@@ -6576,7 +6628,7 @@ export async function createPlugin(
                   policyLoad.errors
                     .slice(1)
                     .map((x) => `  ${x.path}: ${x.message}\n`)
-                    .join(""),
+                    .join("") + zeroLeakText,
               };
             }
             return json
@@ -6584,6 +6636,7 @@ export async function createPlugin(
                   ok: true,
                   warnings: policyLoad.warnings,
                   unavailableRoutes: policyLoad.unavailableRoutes,
+                  zeroLeak,
                 })
               : {
                   exitCode: 0,
@@ -6591,7 +6644,7 @@ export async function createPlugin(
                     t("cli.policyValid") + "\n" +
                     policyLoad.warnings
                       .map((w) => `warning ${w.path}: ${w.message}\n`)
-                      .join(""),
+                      .join("") + zeroLeakText,
                 };
           }
           throw new OrchestratorError(
@@ -7407,6 +7460,7 @@ abandoned: ${res.reported
           const res = await runRunQueue({
             store,
             policy: policyLoad.policy,
+            routePolicy: currentRoutePolicy,
             getThread: async (threadId) => {
               try {
                 const t = (await bb.sdk.threads.get({ threadId })) as {

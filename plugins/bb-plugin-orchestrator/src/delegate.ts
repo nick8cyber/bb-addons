@@ -7,9 +7,8 @@
  *   3. own spawn (§4 r30): `bb tasks show` + `bb tasks preset show` → the
  *      BB seed prompt → `threads.spawn` with the parent, `hidden`,
  *      `parentNotifications=auto` and `pluginMetadata.delegationId` set at
- *      creation → record `thread_id` at once. `bb tasks dispatch` stays
- *      the fallback for a spawn schema refusal on the parent/visibility
- *      fields only (r30 е 3);
+ *      creation → record `thread_id` at once. A spawn schema refusal
+ *      ends dispatch (§33.0).
  *   4. attach: `bb tasks attach` + conditional `in_progress` (r30 г),
  *      then a binding VERIFY — read the thread, update only on mismatch;
  *   5. best-effort `mode=bypass` for `permissionMode=full` presets;
@@ -18,6 +17,9 @@
  * Steps 4–6 errors land in `setup_errors`; the delegation stays `running`
  * and the reconcile stage (later) retries them.
  */
+import { realpathSync } from "node:fs";
+import { readReleaseAuditInput } from "./release-audit-input.js";
+import { isAbsolute as pathIsAbsolute, resolve as resolvePath } from "node:path";
 import { OrchestratorError } from "./errors.js";
 import {
   requireServerMetadataContracts,
@@ -36,7 +38,7 @@ import {
   canonicalQuotaGroup,
   canonicalRouteName,
   findRoute,
-  pickRoute,
+  pickVerifiedRoute,
   quotaGroupOf,
   quotaGroupsForOneOff,
   resolvePolicyRoute,
@@ -58,7 +60,7 @@ import {
   type ThreadFacts,
 } from "./agent-config.js";
 import { NO_ROLE, roleForLevel } from "./roles.js";
-import { delegateBase } from "./delegate-base.js";
+import { delegateBase, projectRepoPath, type BbProjectListItem } from "./delegate-base.js";
 import {
   presetModelMap,
   runChecked,
@@ -80,6 +82,18 @@ import {
   type SpecContract,
 } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph.js";
+import {
+  attachPresetSnapshot,
+  attachReleaseRepoBinding,
+  parseDelegateAttach,
+  presetSnapshotFrom,
+  samePresetSnapshot,
+  withPresetSnapshot,
+  normalizeGitOrigin,
+  zeroLeakGate,
+  type PresetSnapshot,
+  type ZeroLeakReleaseRepoBinding,
+} from "./zero-leak-gate.js";
 
 export interface SetupError {
   step: string;
@@ -218,7 +232,19 @@ export interface DelegateThreads {
   }): Promise<Record<string, unknown> | null | undefined>;
   get?(args: {
     threadId: string;
-  }): Promise<{ id?: string; projectId?: string | null } | null | undefined>;
+    include?: string;
+  }): Promise<{
+    id?: string;
+    projectId?: string | null;
+    environment?: {
+      id?: string;
+      projectId?: string | null;
+      hostId?: string | null;
+      path?: string | null;
+      isGitRepo?: boolean | null;
+      status?: string | null;
+    } | null;
+  } | null | undefined>;
   update(args: {
     threadId: string;
     parentThreadId?: string | null;
@@ -311,6 +337,7 @@ export interface DispatchStepsDeps {
   now?: () => number;
   /** §2.3 r24: parsed policy for the level→role map; absent = name rule. */
   policy?: () => Policy | null;
+  loadCurrentPolicy?: () => Promise<Policy | null>;
   /** routes the policy load marked unavailable — the skip/advance
    * step needs the same filter as `pickRoute`. */
   unavailableRoutes?: () => ReadonlySet<string>;
@@ -350,14 +377,14 @@ const leaveBusyQueueForSpawn = (
   row: DelegationRow,
   store: DelegationStore,
 ): "clear" | "cancelled" | "lost" => {
-  const current = store.get(row.id) ?? row;
-  if (current.status === "cancelled") return "cancelled";
+  const current = store.get(row.id);
+  if (!current || current.status === "cancelled" ||
+      store.findSetupError(current, "coordinator-cancel-pending")) return "cancelled";
   if (current.status !== "dispatching" || current.thread_id != null) return "lost";
-  const waiting = current.setup_errors.includes('"step":"queue-waiting"');
-  if (!waiting) {
-    if (current.queued_at != null) store.setQueuedAt(row.id, null);
-    return "clear";
-  }
+  if (current.route !== row.route || current.preset !== row.preset ||
+      current.provider !== row.provider) return "lost";
+  const wasQueued = store.hasQueueClaim(row);
+  if (!wasQueued && !store.hasQueueClaim(current)) return "clear";
   if (store.clearQueueWaitingForSpawn(row.id)) return "clear";
   return store.get(row.id)?.status === "cancelled" ? "cancelled" : "lost";
 };
@@ -389,6 +416,86 @@ function parseAttachSpec(attach: string | null | undefined): AttachSpec {
   } catch {
     return EMPTY_SPEC;
   }
+}
+
+/** §33.0: read and canonicalize the preset BEFORE admission. A missing
+ * or provider-mismatched preset is a configuration refusal — it must
+ * happen before a delegation row/thread/materials exist. */
+export async function readPresetSnapshotForAdmission(
+  bbCli: BbCli,
+  presetName: string,
+  t: T,
+): Promise<PresetSnapshot> {
+  const res = await bbCli.run(
+    ["tasks", "preset", "show", presetName, "--json"],
+    { timeoutMs: 15_000 },
+  ).catch((e) => {
+    throw new OrchestratorError(
+      "needs-configuration",
+      t("zl.presetMissingProvider", { preset: presetName, route: presetName }) +
+        `: ${message(e)}`,
+    );
+  });
+  if (res.exitCode !== 0 || res.timedOut) {
+    throw new OrchestratorError(
+      "needs-configuration",
+      t("zl.presetMissingProvider", { preset: presetName, route: presetName }),
+    );
+  }
+  let parsed: PresetShowResponse | undefined;
+  try {
+    parsed = JSON.parse(res.stdout.trim()) as PresetShowResponse;
+  } catch {
+    parsed = undefined;
+  }
+  const snapshot = presetSnapshotFrom(presetName, parsed?.preset);
+  if (!snapshot) {
+    throw new OrchestratorError(
+      "needs-configuration",
+      t("zl.presetMissingProvider", { preset: presetName, route: presetName }),
+    );
+  }
+  return snapshot;
+}
+
+export function assertVerifiedPresetForRoute(
+  routeName: string,
+  route: PolicyRoute,
+  snapshot: PresetSnapshot,
+  t: T,
+): void {
+  if (snapshot.name !== route.preset || snapshot.providerId !== route.provider) {
+    throw new OrchestratorError(
+      "needs-configuration",
+      t("zl.needsPreset", {
+        route: routeName,
+        expected: route.provider,
+        preset: route.preset,
+        actual: snapshot.providerId,
+      }),
+    );
+  }
+}
+
+function throwIfZeroLeakDenied(args: {
+  routeName: string;
+  route: PolicyRoute;
+  projectId: string | null | undefined;
+  policy: Policy;
+  hasUntrustedOperatorMetadata?: boolean;
+  t: T;
+}): void {
+  const gate = zeroLeakGate(
+    {
+      route: args.route,
+      routeName: args.routeName,
+      projectId: args.projectId,
+      policy: args.policy,
+      hasUntrustedOperatorMetadata: args.hasUntrustedOperatorMetadata,
+    },
+    args.t,
+  );
+  if (!gate.allowed) throw gate.error;
 }
 
 /** orchestrator-release §2 r10 п.4: the release-auditor thread is
@@ -469,6 +576,12 @@ export async function runDelegate(
       t("del.policyInvalidHint"),
     );
   }
+
+  // §33.0 п.3а: the admission project is the task's linked bb project,
+  // resolved BEFORE pickRoute/store.insert. A failed/unlinked read is
+  // fail-closed for public routes (`projectId = ""`) and is never
+  // replaced by the coordinator's project.
+  const linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
 
   // §2.3: --route and --preset pick different kinds of destinations —
   // together the call is ambiguous.
@@ -554,6 +667,7 @@ export async function runDelegate(
   const taskProjectId = params.projectId ?? taskRow?.project_id ?? params.caller.projectId;
   let routeName: string;
   let route: PolicyRoute;
+  let presetSnapshot: PresetSnapshot;
   let reviewerWarning: string | undefined;
   if (params.preset) {
     // §17.3 (мелко 3): even outside the policy routes the LEVEL still
@@ -586,11 +700,29 @@ export async function runDelegate(
     const provider = show.preset?.providerId;
     if (!provider) {
       throw new OrchestratorError(
-        "unknown-preset",
+        "needs-configuration",
         t("del.presetNoProvider", { preset: params.preset! }),
       );
     }
+    const snapshot = presetSnapshotFrom(params.preset, show.preset);
+    if (!snapshot) {
+      throw new OrchestratorError(
+        "needs-configuration",
+        t("zl.presetMissingProvider", {
+          preset: params.preset,
+          route: `preset:${params.preset}`,
+        }),
+      );
+    }
+    presetSnapshot = snapshot;
     routeName = `preset:${params.preset}`;
+    throwIfZeroLeakDenied({
+      routeName,
+      route: { preset: params.preset, provider },
+      projectId: linkedTaskProjectId,
+      policy,
+      t,
+    });
     const presetModels = await presetModelMap(bbCli);
     const groups = quotaGroupsForOneOff(
       policy,
@@ -654,7 +786,7 @@ export async function runDelegate(
         } catch {}
       }
     }
-    const picked = pickRoute(policy, level, {
+    const picked = await pickVerifiedRoute(policy, level, {
       requested: params.route,
       unavailableRoutes: new Set(load.unavailableRoutes),
       heldGroups: held,
@@ -662,9 +794,11 @@ export async function runDelegate(
       lastExecutorRoute: lastExecRoute,
       lastExecutorProvider: lastExecProvider,
       lastExecutorModel: lastExecModel,
-    });
+      zeroLeak: { projectId: linkedTaskProjectId },
+    }, (name) => readPresetSnapshotForAdmission(bbCli, name, t).catch(() => null));
     routeName = picked.name;
     route = picked.route;
+    presetSnapshot = picked.snapshot;
     reviewerWarning = picked.warning;
     if (picked.warning) {
       if (deps.log?.warn) {
@@ -889,6 +1023,25 @@ export async function runDelegate(
     isPureSpecReview
       ? specHeadSha
       : continueFrom;
+  const attachSpec: Record<string, unknown> = isPureSpecReview
+    ? {
+        kind: "spec_review",
+        taskKey,
+        projectId: taskProjectId,
+        repo: repoIdentity,
+        baseSha: specBaseSha,
+        headSha: specHeadSha,
+        specPaths: specPaths,
+        paths: params.attach ?? [],
+        from: specHeadSha,
+      }
+    : params.attach?.length || params.from
+      ? {
+          kind: isReview ? "review" : params.kind,
+          paths: params.attach ?? [],
+          from: params.from ?? null,
+        }
+      : {};
   try {
     row = store.insert({
       taskKey,
@@ -903,28 +1056,12 @@ export async function runDelegate(
       explicitRoute: params.route !== undefined || params.preset !== undefined,
       noCode: effectiveNoCode,
       // §20.1 п.4: the attach spec survives onto the row — a reissue
-      // lists the same `--attach` paths in the seed prompt.
-      // §31.9: Strict spec review binding persists kind, baseSha, headSha, specPaths, paths, repo, and project.
-      attach:
-        isPureSpecReview
-          ? JSON.stringify({
-              kind: "spec_review",
-              taskKey,
-              projectId: taskProjectId,
-              repo: repoIdentity,
-              baseSha: specBaseSha,
-              headSha: specHeadSha,
-              specPaths: specPaths,
-              paths: params.attach ?? [],
-              from: specHeadSha,
-            })
-          : params.attach?.length || params.from
-            ? JSON.stringify({
-                kind: isReview ? "review" : params.kind,
-                paths: params.attach ?? [],
-                from: params.from ?? null,
-              })
-            : null,
+      // lists the same `--attach` paths in the seed prompt. §33.0/§7:
+      // the verified preset snapshot rides beside it for the deferred
+      // queue and the final pre-spawn comparison.
+      attach: withPresetSnapshot(
+        JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+      ),
     });
   } catch (e) {
     if (
@@ -975,7 +1112,7 @@ export async function runDelegate(
       },
       {
         ...deps,
-        policy: () => policy,
+        loadCurrentPolicy: deps.policy ? undefined : async () => (await deps.loadPolicy()).policy,
         unavailableRoutes: load.unavailableRoutes?.length
           ? () => new Set(load.unavailableRoutes)
           : deps.unavailableRoutes,
@@ -1069,7 +1206,7 @@ interface DispatchOpts {
    * dispatch path so dispatch refusals land before the row ever
    * parks. "queued" while the wait holds, "busy-expired" past
    * `routeBusyWaitSeconds`, null on a free slot. */
-  busyGate?: () => Promise<"queued" | "busy-expired" | null>;
+  busyGate?: () => "queued" | "busy-expired" | null;
   /** §20.1 п.5: routes already skipped in this dispatch. */
   _skipped?: { route: string; reason: string }[];
   specBeforeCode?: boolean;
@@ -1142,7 +1279,7 @@ export async function dispatchToRoute(
   }
   const { store } = deps;
   const now = deps.now ?? Date.now;
-  const policy = deps.policy?.() ?? null;
+  const policy = deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.() ?? null;
   const role = roleForLevel(row.level, policy);
   const policyRoute = row.route.startsWith("preset:")
     ? undefined
@@ -1265,12 +1402,18 @@ export async function dispatchToRoute(
       namesOf(name).some((n) => skipped.has(n));
     const isUnavailable = (name: string) =>
       namesOf(name).some((n) => unavailable.has(n));
+    const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+    let sandboxError: OrchestratorError | undefined;
+    const deniedRoutes: string[] = [];
     const candidates =
       idx === -1 ? level.chain : level.chain.slice(idx + 1);
     for (const name of candidates) {
       if (isSkipped(name) || isUnavailable(name)) continue;
       const next = findRoute(policy, name);
       if (!next) continue;
+      // §33.0: a forbidden public route is skipped in chain order like a
+      // quota-held route; the zero-leak refusal is terminal only when the
+      // chain offers no trusted successor.
       const qg = quotaGroupOf(next, name, policy);
       if (
         namesOf(name).some((n) => held.has(n)) ||
@@ -1282,18 +1425,40 @@ export async function dispatchToRoute(
       const resolved = resolvePolicyRoute(policy, name);
       const targetName = resolved?.name ?? name;
       const targetRoute = resolved?.route ?? next;
+      let snapshot: PresetSnapshot;
+      try {
+        snapshot = await readPresetSnapshotForAdmission(deps.bbCli, targetRoute.preset, t);
+        assertVerifiedPresetForRoute(targetName, targetRoute, snapshot, t);
+      } catch (e) {
+        if (e instanceof OrchestratorError) return refuseDispatch(row, opts, deps, e);
+        throw e;
+      }
+      const gate = zeroLeakGate({ route: targetRoute, routeName: targetName, policy, ...context }, t);
+      if (!gate.allowed) {
+        sandboxError = gate.error;
+        deniedRoutes.push(targetName);
+        continue;
+      }
       if (
         !store.updateRoute(row.id, {
           route: targetName,
           preset: targetRoute.preset,
           provider: targetRoute.provider,
-        })
+          presetSnapshot: snapshot,
+        }, row)
       ) {
         return null; // left `dispatching` meanwhile — another path owns it
       }
       (opts._skipped ??= []).push({ route: row.route, reason });
+      opts._skipped.push(...deniedRoutes.map((route) => ({ route, reason: "sandbox-not-implemented" })));
       const nextOpts: DispatchOpts = { ...opts, immutableBaseSha: undefined };
       return dispatchToRoute(store.get(row.id) ?? row, nextOpts, deps);
+    }
+    if (sandboxError) {
+      return refuseDispatch(row, opts, deps, new OrchestratorError(
+        sandboxError.code, sandboxError.message, sandboxError.hint,
+        { ...sandboxError.details, skippedRoutes: deniedRoutes },
+      ));
     }
     return null;
   };
@@ -1306,7 +1471,7 @@ export async function dispatchToRoute(
   const routeCap = policyRoute?.maxActive;
   const busyGate =
     policyRoute !== undefined && routeCap !== undefined
-      ? async (): Promise<"queued" | "busy-expired" | null> => {
+      ? (): "queued" | "busy-expired" | null => {
           const group = quotaGroupOf(policyRoute, row.route, policy);
           // A freed slot goes to the first parked row: rows ahead of
           // this one are the dispatched ones (no queued_at) plus the
@@ -1366,86 +1531,83 @@ export async function dispatchToRoute(
         }
       : undefined;
 
-  // §2.2: the «Работа с git» section leads --instructions; a continuation
-  // round then adds «Заход N» (§4.1) — or, for auditor levels, the
-  // «Проверяемый итог» line instead (§4.1 r23: a read-only role gets no
-  // merge commands) — a `no_code` row drops the git memo entirely (§4.1
-  // r28.1: its commit requirements would contradict the «задача без кода»
-  // line) — then this call's extra instructions. In this shared step they
-  // cover the §5.4 reissue path too.
-  // §21.2: a researcher level's row gets neither the git memo nor the
-  // round lines — its contract is the report, not commits.
-  const resultRef =
-    row.continue_from && role !== "researcher"
-      ? store.resultRefForSha(row.task_key, row.continue_from)
-      : null;
-  const spec = parseAttachSpec(row.attach);
-  // §20.1 п.4: the `--attach` paths ride in the instructions as a
-  // list — the agent opens them in its own working copy.
-  const attachLine = spec.paths.length
-    ? t("instr.attachList", { list: spec.paths.join(", ") })
-    : undefined;
-  const contractForTask = resolveTaskSpecContract(row.task_key, store, null);
-  let specReviewPrompt: string | undefined;
-  if (role === "auditor" && row.attach) {
-    try {
-      const att = JSON.parse(row.attach);
-      if (att && att.kind === "spec_review" && att.baseSha && att.headSha) {
-        const docsList =
-          att.specPaths && att.specPaths.length > 0
-            ? att.specPaths.join(", ")
-            : "спецификации задачи";
-        specReviewPrompt = `Диапазон проверки спецификации: ${att.baseSha}..${att.headSha}, документы: ${docsList}.\nУбедись, что проверяются исключительно изменения спецификации/документации в указанном диапазоне и нет изменений кода.`;
-      }
-    } catch {}
-  }
-  const mechanicalPrompt =
-    role === "auditor" &&
-    contractForTask?.kind === "mechanical" &&
-    contractForTask.mechanicalBasis
-      ? `Внимание: задача заявлена как механическая работа без изменения поведения (§31.9).\nЗаявленное основание: "${contractForTask.mechanicalBasis}".\nПроверь по фактическому диффу, что изменения действительно носят исключительно механический характер и не изменяют поведение системы.`
+  let instructions: string | undefined;
+  if (row.level !== "release-audit") {
+    // §2.2: the «Работа с git» section leads --instructions; a continuation
+    // round then adds «Заход N» (§4.1) — or, for auditor levels, the
+    // «Проверяемый итог» line instead (§4.1 r23: a read-only role gets no
+    // merge commands) — a `no_code` row drops the git memo entirely (§4.1
+    // r28.1: its commit requirements would contradict the «задача без кода»
+    // line) — then this call's extra instructions. In this shared step they
+    // cover the §5.4 reissue path too.
+    // §21.2: a researcher level's row gets neither the git memo nor the
+    // round lines — its contract is the report, not commits.
+    const resultRef =
+      row.continue_from && role !== "researcher"
+        ? store.resultRefForSha(row.task_key, row.continue_from)
+        : null;
+    const spec = parseAttachSpec(row.attach);
+    // §20.1 п.4: the `--attach` paths ride in the instructions as a
+    // list — the agent opens them in its own working copy.
+    const attachLine = spec.paths.length
+      ? t("instr.attachList", { list: spec.paths.join(", ") })
       : undefined;
-  const extra =
-    [
-      opts.instructions?.trim(),
-      attachLine?.trim(),
-      specReviewPrompt?.trim(),
-      mechanicalPrompt?.trim(),
-    ]
-      .filter(Boolean)
-      .join("\n\n") || undefined;
-  const instructions = mergeDispatchInstructions(
-    role === "researcher" || role === "architect" ? undefined : deps.gitInstructions?.(),
-    extra,
-    row.continue_from && role !== "researcher"
-      ? role === "auditor" || role === "architect"
-        ? reviewRoundLine(
-            row.continue_from,
-            resultRef?.branch,
-            resultRef?.round,
-            t,
-          )
-        : roundSection(
-            row.round,
-            row.continue_from,
-            resultRef?.branch,
-            t,
-          )
-      : undefined,
-    row.no_code === 1,
-    t,
-  );
+    const contractForTask = resolveTaskSpecContract(row.task_key, store, null);
+    let specReviewPrompt: string | undefined;
+    if (role === "auditor" && row.attach) {
+      try {
+        const att = JSON.parse(row.attach);
+        if (att && att.kind === "spec_review" && att.baseSha && att.headSha) {
+          const docsList =
+            att.specPaths && att.specPaths.length > 0
+              ? att.specPaths.join(", ")
+              : "спецификации задачи";
+          specReviewPrompt = `Диапазон проверки спецификации: ${att.baseSha}..${att.headSha}, документы: ${docsList}.\nУбедись, что проверяются исключительно изменения спецификации/документации в указанном диапазоне и нет изменений кода.`;
+        }
+      } catch {}
+    }
+    const mechanicalPrompt =
+      role === "auditor" &&
+      contractForTask?.kind === "mechanical" &&
+      contractForTask.mechanicalBasis
+        ? `Внимание: задача заявлена как механическая работа без изменения поведения (§31.9).\nЗаявленное основание: "${contractForTask.mechanicalBasis}".\nПроверь по фактическому диффу, что изменения действительно носят исключительно механический характер и не изменяют поведение системы.`
+        : undefined;
+    const extra =
+      [
+        opts.instructions?.trim(),
+        attachLine?.trim(),
+        specReviewPrompt?.trim(),
+        mechanicalPrompt?.trim(),
+      ]
+        .filter(Boolean)
+        .join("\n\n") || undefined;
+    instructions = mergeDispatchInstructions(
+      role === "researcher" || role === "architect" ? undefined : deps.gitInstructions?.(),
+      extra,
+      row.continue_from && role !== "researcher"
+        ? role === "auditor" || role === "architect"
+          ? reviewRoundLine(
+              row.continue_from,
+              resultRef?.branch,
+              resultRef?.round,
+              t,
+            )
+          : roundSection(
+              row.round,
+              row.continue_from,
+              resultRef?.branch,
+              t,
+            )
+        : undefined,
+      row.no_code === 1,
+      t,
+    );
+  }
   const innerOpts: DispatchOpts = {
     ...opts,
     busyGate,
   };
-  // §4 r30: the plugin spawns the executor itself — the parent,
-  // `hidden`, `parentNotifications=auto` and the
-  // `pluginMetadata.delegationId` label are set at creation, so no
-  // `ownership-assigned` wakes the coordinator and an uncertain result
-  // stays findable by the label. The `bb tasks dispatch` fallback
-  // survives for a schema refusal on the parent/visibility fields only
-  // (r30 е 3); every other refusal is final — no fallback.
+  // §33.0 uses only own spawn, including after a schema refusal.
   try {
     const res = await dispatchViaSpawn(row, instructions, innerOpts, deps);
     if (opts._skipped?.length) res.skipped = opts._skipped;
@@ -1463,25 +1625,16 @@ export async function dispatchToRoute(
       );
     }
     if (!(e instanceof SpawnSchemaRefusal)) throw e;
-    const t = deps.t ?? T_RU;
     // ADR-0049: the release auditor never falls back to `bb tasks
     // dispatch` after a schema refusal — the fallback would lose the
     // strict release binding and silently continue under another owner.
     if (row.level === "release-audit") {
-      store.addSetupError(row.id, "spawn-schema-rejected", message(e));
-      store.addSetupError(row.id, "dispatch-unknown", message(e));
-      store.addSetupError(
-        row.id,
-        "coordinator-cancel-pending",
-        "spawn-schema-rejected outcome unknown",
-      );
-      throw new OrchestratorError(
-        "dispatch-unknown",
-        t("del.dispatchUnknown", {
-          detail: `spawn-schema-rejected: ${message(e)}`,
-        }),
-        t("del.dispatchUnknownHint"),
-      );
+      store.inTransaction(() => {
+        store.addSetupError(row.id, "spawn-schema-rejected", message(e));
+        store.addSetupError(row.id, "dispatch-unknown", message(e));
+        store.addSetupError(row.id, "coordinator-cancel-pending", "spawn-schema-rejected outcome unknown");
+      });
+      throw new OrchestratorError("spawn-schema-rejected", message(e));
     }
     // §30.9 and ADR-0049: fallback to `bb tasks dispatch` is completely
     // banned for all r30+ delegations because it cannot propagate
@@ -1507,12 +1660,181 @@ class RouteBusyExpired extends Error {
 }
 
 /** Thrown inside `dispatchViaSpawn` when the server refuses the spawn at
- * the schema level over the parent/visibility fields (r30 е 3) — the
- * only outcome that falls back to `bb tasks dispatch`. */
+ * the schema level over the parent/visibility fields (r30 е 3). */
 class SpawnSchemaRefusal extends Error {
   constructor(message_: string) {
     super(message_);
     this.name = "SpawnSchemaRefusal";
+  }
+}
+
+/** The tracker is the only source of a normal task's current project. */
+export async function readLinkedTaskProjectId(bbCli: BbCli, taskKey: string): Promise<string> {
+  const shown = await runJson<TaskShowResponse>(
+    bbCli, ["tasks", "show", taskKey, "--json"], { timeoutMs: 15_000 },
+  ).catch(() => null);
+  return linkedProjectId(shown);
+}
+
+function linkedProjectId(shown: TaskShowResponse | null | undefined): string {
+  return typeof shown?.project?.linkedBbProjectId === "string"
+    ? shown.project.linkedBbProjectId
+    : "";
+}
+
+export async function delegationAdmissionContext(
+  row: DelegationRow,
+  deps: Pick<DispatchStepsDeps, "store" | "bbCli">,
+  auditRootId?: number,
+) {
+  if (row.level !== "release-audit") {
+    return { projectId: await readLinkedTaskProjectId(deps.bbCli, row.task_key) };
+  }
+  const release = deps.store.auditingReleaseByAuditRoot(
+    auditRootId ?? deps.store.reissueChainRootId(row),
+  );
+  const stored = attachReleaseRepoBinding(row.attach);
+  const binding = stored?.release_id === release?.id ? stored : null;
+  return {
+    projectId: binding?.project_id ?? release?.settings_project_id ?? release?.project_id ?? row.project_id ?? "",
+    hasUntrustedOperatorMetadata: binding?.has_untrusted_operator_metadata,
+    unconfirmedRepository: binding?.has_unconfirmed_docs_map !== false,
+    binding,
+    release,
+  };
+}
+
+/** Legacy Git recovery serves trusted routes only. It never writes a
+ * verified binding onto the old delegation. */
+async function recoverLegacyReleaseBinding(
+  context: Awaited<ReturnType<typeof delegationAdmissionContext>>,
+  deps: DispatchStepsDeps,
+): Promise<ZeroLeakReleaseRepoBinding | null> {
+  const { release, projectId } = context;
+  const repoPath = release?.repo_path || release?.repo_root || "";
+  if (!release || !projectId || !repoPath || !deps.cmd) return null;
+  try {
+    if (release.host_id && release.host_id !== await deps.localHostId?.()) return null;
+    const [originRes, commonRes] = await Promise.all([
+      deps.cmd.run("git", ["-C", repoPath, "remote", "get-url", "origin"], {
+        timeoutMs: 15_000,
+      }),
+      deps.cmd.run("git", ["-C", repoPath, "rev-parse", "--git-common-dir"], {
+        timeoutMs: 15_000,
+      }),
+    ]);
+    if (originRes.exitCode !== 0 || commonRes.exitCode !== 0) {
+      return null;
+    }
+    const rawCommon = commonRes.stdout.trim();
+    const commonPath = pathIsAbsolute(rawCommon)
+      ? rawCommon
+      : resolvePath(repoPath, rawCommon);
+    return {
+      project_id: projectId,
+      origin: normalizeGitOrigin(originRes.stdout.trim()),
+      git_common_dir: realpathSync(commonPath),
+      has_untrusted_operator_metadata: true,
+      release_id: release.id,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function releaseGitIdentity(
+  deps: DispatchStepsDeps,
+  repoPath: string,
+): Promise<{ origin: string; gitCommonDir: string } | null> {
+  if (!deps.cmd) return null;
+  try {
+    const [origin, commonDir] = await Promise.all([
+      deps.cmd.run("git", ["-C", repoPath, "remote", "get-url", "origin"], { timeoutMs: 15_000 }),
+      deps.cmd.run("git", ["-C", repoPath, "rev-parse", "--git-common-dir"], { timeoutMs: 15_000 }),
+    ]);
+    if (origin.exitCode !== 0 || origin.timedOut || commonDir.exitCode !== 0 || commonDir.timedOut) return null;
+    const dir = commonDir.stdout.trim();
+    if (!dir) return null;
+    return {
+      origin: normalizeGitOrigin(origin.stdout.trim()),
+      gitCommonDir: realpathSync(pathIsAbsolute(dir) ? dir : resolvePath(repoPath, dir)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameReleaseGitIdentity(
+  identity: { origin: string; gitCommonDir: string } | null,
+  binding: ZeroLeakReleaseRepoBinding,
+): boolean {
+  return Boolean(identity?.origin && identity.origin === binding.origin &&
+    identity.gitCommonDir === binding.git_common_dir);
+}
+
+async function confirmReleaseEnvironment(
+  deps: DispatchStepsDeps,
+  binding: ZeroLeakReleaseRepoBinding,
+  environment: { type: string; hostId?: string },
+  coordinatorThreadId?: string | null,
+): Promise<boolean> {
+  if (!deps.cmd) return false;
+  try {
+    const localHost = await deps.localHostId?.() ?? "";
+    if (!localHost) return false;
+    const targetHost = environment.hostId ?? localHost;
+    if (targetHost !== localHost) return false;
+    const projects = await runJson<BbProjectListItem[]>(
+      deps.bbCli, ["project", "list", "--json"], { timeoutMs: 30_000 },
+    );
+    const sources = projects.find((project) => project.id === binding.project_id)?.sources ?? [];
+    if (environment.type === "project-default") {
+      // BB resolves `project-default` dynamically: a same-project parent
+      // supplies either its environment or at least its host, and the
+      // project may have several sources. Every possible resolution must
+      // therefore be proven local and bound to the audited repository.
+      if (sources.length === 0) return false;
+      for (const source of sources) {
+        if (
+          source.type !== "local_path" ||
+          !source.path ||
+          (source.hostId && source.hostId !== localHost)
+        ) {
+          return false;
+        }
+        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, source.path), binding)) {
+          return false;
+        }
+      }
+      if (!coordinatorThreadId || !deps.threads?.get) return false;
+      const parentThread = await deps.threads.get({
+        threadId: coordinatorThreadId,
+        include: "environment",
+      }).catch(() => null);
+      if (!parentThread || typeof parentThread.projectId !== "string") return false;
+      if (parentThread.projectId === binding.project_id) {
+        const parentEnv = parentThread.environment;
+        if (
+          !parentEnv ||
+          parentEnv.hostId !== localHost ||
+          parentEnv.isGitRepo !== true ||
+          !parentEnv.path ||
+          (parentEnv.projectId && parentEnv.projectId !== binding.project_id) ||
+          (parentEnv.status && parentEnv.status !== "ready")
+        ) {
+          return false;
+        }
+        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, parentEnv.path), binding)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const repoPath = projectRepoPath(projects, binding.project_id, targetHost, localHost);
+    if (!repoPath) return false;
+    return sameReleaseGitIdentity(await releaseGitIdentity(deps, repoPath), binding);
+  } catch {
+    return false;
   }
 }
 
@@ -1726,9 +2048,24 @@ async function refuseDispatch(
   row: DelegationRow,
   opts: DispatchOpts,
   deps: DispatchStepsDeps,
-  detail: string,
+  refusal: string | OrchestratorError,
   code = "dispatch-failed",
 ): Promise<never> {
+  const error = typeof refusal === "string" ? new OrchestratorError(code, refusal) : refusal;
+  const detail = error.message;
+  code = error.code;
+  const queueRefusal = deps.store.hasQueueClaim(row) &&
+    (code === "needs-configuration" || code === "route-busy-timeout");
+  if (code === "sandbox-not-implemented" || code === "audit-input-lost" || queueRefusal) {
+    const recorded = deps.store.failUnspawnedDelegation(row, error);
+    // The release pump delivers queued and reissued audit refusals.
+    if (recorded && (row.level !== "release-audit" || opts.commentOnRefusal)) {
+      await runChecked(deps.bbCli, [
+        "thread", "tell", row.coordinator_thread_id, `${error.code}: ${detail}`,
+      ]).catch(() => {});
+    }
+    throw error;
+  }
   const machineCode =
     (/^([a-z0-9_:-]+):/i.exec(detail)?.[1]) ??
     (code !== "dispatch-failed" ? code : "dispatch-failed");
@@ -1753,6 +2090,9 @@ async function refuseDispatch(
       // A failed comment must not hide the dispatch refusal itself.
     }
   }
+  const current = deps.store.get(row.id);
+  if (!current || current.status === "cancelled" ||
+      deps.store.findSetupError(current, "coordinator-cancel-pending")) throw error;
   if (opts.onDispatchFailure === "fail") {
     // ADR-0049: a proven pre-spawn refusal of a REISSUE is terminal, but
     // the reissue decision survives a process crash. The terminal status,
@@ -1776,7 +2116,7 @@ async function refuseDispatch(
   } else {
     deps.store.remove(row.id);
   }
-  throw new OrchestratorError(code, detail);
+  throw error;
 }
 
 type UnknownDispatch = (detail: string) => OrchestratorError;
@@ -1811,8 +2151,7 @@ async function runJsonStep<T>(
  * `thread_id` at once → the shared finish steps.
  *
  * Outcomes (r30 е): a schema refusal on the parent/visibility fields
- * throws `SpawnSchemaRefusal` → `dispatchToRoute` falls back to
- * `bb tasks dispatch`; another 4xx is an explicit refusal (`code` +
+ * throws `SpawnSchemaRefusal` and ends dispatch; another 4xx is an explicit refusal (`code` +
  * `details.reason` to the caller, `onDispatchFailure` honoured, NO
  * fallback); a timeout/disconnect/5xx/unreadable result is
  * `dispatch-unknown` — the row stays `dispatching` without `thread_id`
@@ -1827,6 +2166,15 @@ async function dispatchViaSpawn(
 ): Promise<DispatchStepsResult> {
   const t = deps.t ?? T_RU;
   const { store, bbCli } = deps;
+  const isReleaseAudit = row.level === "release-audit";
+  const storedBinding = isReleaseAudit ? attachReleaseRepoBinding(row.attach) : null;
+  const boundRelease = storedBinding && store.getRelease(storedBinding.release_id);
+  if (boundRelease && boundRelease.status !== "auditing") {
+    const rootId = opts.auditRootDelegationId ?? store.reissueChainRootId(row);
+    if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
+      return { threadId: null, status: "cancelled", setupErrors: [] };
+    }
+  }
   const unknownDispatch: UnknownDispatch = (detail) =>
     new OrchestratorError(
       "dispatch-unknown",
@@ -1835,52 +2183,77 @@ async function dispatchViaSpawn(
     );
   const refuse = (detail: string) => refuseDispatch(row, opts, deps, detail);
 
-  // (а) The task row: linked bb project, title, description, sub-tasks,
-  // attachments, comments.
-  const shown = await runJsonStep<TaskShowResponse>(
-    bbCli,
-    ["tasks", "show", row.task_key, "--json"],
-    deps.dispatchTimeoutMs,
-    unknownDispatch,
-    refuse,
-  );
-  const task = shown.task;
-  if (!task?.id || !task.key || typeof task.title !== "string") {
-    await refuse(`bb tasks show ${row.task_key}: task payload incomplete`);
-  }
-  const linkedBbProjectId = shown.project?.linkedBbProjectId;
-  if (!linkedBbProjectId) {
-    await refuse(
-      `bb tasks show ${row.task_key}: project is not linked to a bb project`,
+  const readPreset = async () => {
+    const { preset } = await runJsonStep<PresetShowResponse>(
+      bbCli,
+      ["tasks", "preset", "show", row.preset, "--json"],
+      deps.dispatchTimeoutMs,
+      unknownDispatch,
+      refuse,
     );
-  }
+    const snapshot = presetSnapshotFrom(row.preset, preset);
+    if (!snapshot) {
+      return refuseDispatch(row, opts, deps,
+        t("zl.presetMissingProvider", { preset: row.preset, route: row.route }),
+        "needs-configuration",
+      );
+    }
+    return snapshot;
+  };
 
-  // (а) The preset: provider, model, reasoning, tier, permission,
-  // environment.
-  const presetShow = await runJsonStep<PresetShowResponse>(
-    bbCli,
-    ["tasks", "preset", "show", row.preset, "--json"],
-    deps.dispatchTimeoutMs,
-    unknownDispatch,
-    refuse,
-  );
-  const p = presetShow.preset;
-  // A preset without modelId/reasoningLevel is NOT refused — the field is
-  // left out of the spawn args and BB applies its default, exactly like
-  // `bb tasks dispatch` does (r30 review: builtin dispatch never requires
-  // them).
-  const missing = (
-    ["providerId", "permissionMode", "environmentKind"] as const
-  ).filter((k) => !p?.[k]);
-  if (!p || missing.length) {
-    await refuse(
-      `bb tasks preset show ${row.preset}: missing ${missing.join(", ")}`,
-    );
+  const storedSnapshot = attachPresetSnapshot(row.attach);
+  const currentSnapshot = await readPreset();
+  const admittedSnapshot = storedSnapshot ?? currentSnapshot;
+  const p = {
+    ...admittedSnapshot,
+    modelId: admittedSnapshot.model,
+    instructions: admittedSnapshot.instructions ?? undefined,
+  };
+  const presetSource = parseDelegateAttach(row.attach).preset_source;
+  const checkRoute = async (current: PresetSnapshot) => {
+    const policy = deps.loadCurrentPolicy
+      ? await deps.loadCurrentPolicy()
+      : deps.policy?.();
+    const declared = policy && Object.hasOwn(policy.routes, row.route) ? policy.routes[row.route] : undefined;
+    const oneOff = !isReleaseAudit && row.route === `preset:${current.name}` &&
+      (presetSource === "one-off" || (presetSource === undefined && !declared));
+    const policyRoute = oneOff ? undefined : declared;
+    if (
+      current.providerId !== row.provider ||
+      !samePresetSnapshot(admittedSnapshot, current) ||
+      (policy === null) ||
+      (policyRoute && (policyRoute.preset !== current.name || policyRoute.provider !== current.providerId)) ||
+      (policy && !policyRoute && !oneOff)
+    ) {
+      return refuseDispatch(row, opts, deps,
+        t("zl.presetChanged", { preset: row.preset, route: row.route }),
+        "needs-configuration",
+      );
+    }
+    return { policy, route: policyRoute ?? { provider: current.providerId } };
+  };
+  const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+  const checkGate = async (
+    current: PresetSnapshot,
+    unconfirmedRepository = context.unconfirmedRepository,
+  ) => {
+    const { policy, route } = await checkRoute(current);
+    const gate = zeroLeakGate({ ...context, unconfirmedRepository, policy, route, routeName: row.route }, t);
+    if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
+    return gate.trust;
+  };
+  const trust = await checkGate(currentSnapshot);
+  let releaseBinding = context.binding;
+  if (isReleaseAudit && !releaseBinding && trust !== "public") {
+    releaseBinding = await recoverLegacyReleaseBinding(context, deps);
   }
-  // §2.3 (PLUG-438): an `acp-devin` preset must carry exactly
-  // `swe-2-1-medium` + `max` — the r30 «no modelId/reasoningLevel is
-  // fine» rule above does not apply to it. A configuration error, not
-  // an exhausted route: own code, no hold, no next route of the chain.
+  const spawnProjectId = context.projectId;
+  if (!spawnProjectId) {
+    await refuse(`bb tasks show ${row.task_key}: project is not linked to a bb project`);
+  }
+  if (!storedSnapshot) {
+    store.setAttach(row.id, withPresetSnapshot(row.attach, admittedSnapshot));
+  }
   const devinViolation = devinPresetViolation(row.preset, p, t);
   if (devinViolation !== null) {
     await refuseDispatch(row, opts, deps, devinViolation, DEVIN_PRESET_CONTRACT);
@@ -1923,7 +2296,7 @@ async function dispatchViaSpawn(
         : null);
 
     const base = await delegateBase(deps, {
-      projectId: linkedBbProjectId!,
+      projectId: spawnProjectId!,
       hostId,
       baseBranchName: p!.baseBranch ?? null,
       from: opts.from ?? row.continue_from ?? undefined,
@@ -1956,22 +2329,81 @@ async function dispatchViaSpawn(
     }
   }
 
-  // (б) The BB seed prompt and the `KEY · title` width-120 title.
-  const title = delegatedThreadTitle(task!.key!, task!.title!);
-  const prompt = buildSeedPrompt({
+  let auditInput: ReturnType<typeof readReleaseAuditInput> = null;
+  if (isReleaseAudit) {
+    const confirmed = releaseBinding && await confirmReleaseEnvironment(
+      deps, releaseBinding, environment as { type: string; hostId?: string },
+      row.coordinator_thread_id,
+    );
+    auditInput = readReleaseAuditInput(store, row, t, trust);
+    if (!auditInput) {
+      return refuseDispatch(row, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
+    }
+    if (!confirmed) {
+      await checkGate(admittedSnapshot, true);
+      return refuseDispatch(row, opts, deps, "release-repository-unconfirmed: audit environment cannot be verified");
+    }
+  }
+
+  // Environment resolution can await other services.
+  // Re-read the launch identities and project after those awaits.
+  const finalPreset = await readPreset();
+  const liveRow = store.get(row.id);
+  if (!liveRow || liveRow.status === "cancelled" ||
+      store.findSetupError(liveRow, "coordinator-cancel-pending")) {
+    return { threadId: null, status: "cancelled", setupErrors: [] };
+  }
+  // The card that supplies the seed also supplies the linked project.
+  // Never gate one response and build the prompt from a different one.
+  let shown: TaskShowResponse | undefined;
+  let taskReadError: unknown;
+  if (!isReleaseAudit) {
+    try {
+      shown = await runJsonStep<TaskShowResponse>(
+        bbCli, ["tasks", "show", row.task_key, "--json"],
+        deps.dispatchTimeoutMs, unknownDispatch,
+        async (detail) => { throw new OrchestratorError("dispatch-failed", detail); },
+      );
+    } catch (e) {
+      taskReadError = e;
+    }
+  }
+  const liveContext = isReleaseAudit
+    ? await delegationAdmissionContext(liveRow, deps, opts.auditRootDelegationId)
+    : { projectId: linkedProjectId(shown) };
+  const { route: finalRoute, policy: finalPolicy } = await checkRoute(finalPreset);
+  const finalGate = zeroLeakGate({
+    ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
+  }, t);
+  if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
+  if (taskReadError instanceof OrchestratorError && taskReadError.code === "dispatch-failed") {
+    return refuseDispatch(row, opts, deps, taskReadError);
+  }
+  if (taskReadError) throw taskReadError;
+  const task = shown?.task;
+  if (!isReleaseAudit && (!task?.id || !task.key || typeof task.title !== "string")) {
+    await refuse(`bb tasks show ${row.task_key}: task payload incomplete`);
+  }
+  if (liveContext.projectId !== spawnProjectId ||
+      JSON.stringify(liveContext.binding) !== JSON.stringify(context.binding)) {
+    return refuseDispatch(row, opts, deps, "launch project changed during admission", "needs-configuration");
+  }
+
+  const title = auditInput?.title ?? delegatedThreadTitle(task!.key!, task!.title!);
+  let prompt = auditInput?.prompt ?? buildSeedPrompt({
     task: { key: task!.key!, title: task!.title!, description: task!.description },
-    project: shown.project ?? {},
-    subtasks: shown.subtasks ?? [],
-    attachments: shown.attachments ?? [],
-    recentComments: (shown.comments ?? []).slice(-5),
-    presetInstructions: p!.instructions,
+    project: shown?.project ?? {},
+    subtasks: shown?.subtasks ?? [],
+    attachments: shown?.attachments ?? [],
+    recentComments: (shown?.comments ?? []).slice(-5),
+    presetInstructions: p.instructions,
     extraInstructions: instructions,
   });
 
   // §20.1 п.5 «маршрут занят»: the busy gate sits before the spawn —
   // a refusal lands at once instead of parking the row behind a route
   // it would never reach.
-  const gate = await opts.busyGate?.();
+  const gate = opts.busyGate?.();
   if (gate === "queued") {
     return { threadId: null, status: "queued", setupErrors: [] };
   }
@@ -2002,6 +2434,12 @@ async function dispatchViaSpawn(
     if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
       return { threadId: null, status: "cancelled", setupErrors: [] };
     }
+    const preSpawnRow = store.get(row.id);
+    const preSpawnAuditInput = preSpawnRow && readReleaseAuditInput(store, preSpawnRow, t, finalGate.trust);
+    if (!preSpawnAuditInput) {
+      return refuseDispatch(preSpawnRow ?? row, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
+    }
+    prompt = preSpawnAuditInput.prompt;
   }
 
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
@@ -2010,7 +2448,7 @@ async function dispatchViaSpawn(
   let spawned: { id?: string };
   try {
     spawned = await deps.threads.spawn({
-      projectId: linkedBbProjectId!,
+      projectId: spawnProjectId!,
       environment,
       providerId: p!.providerId,
       model: p!.modelId || undefined,
@@ -2026,13 +2464,6 @@ async function dispatchViaSpawn(
     });
   } catch (e) {
     if (isSpawnSchemaRefusal(e)) {
-      if (row.level === "release-audit") {
-        store.addSetupError(
-          row.id,
-          "coordinator-cancel-pending",
-          "spawn-schema-refusal outcome unknown",
-        );
-      }
       throw new SpawnSchemaRefusal(message(e));
     }
     const mapped = mapSpawnTargetError(e, p);
@@ -2093,11 +2524,12 @@ async function dispatchViaSpawn(
   // fatal failure before `running` stops the created thread so it is not
   // left without supervision (r30 е 2).
   try {
-    store.setThreadInfo(row.id, threadId, task!.id);
+    store.setThreadInfo(row.id, threadId, task?.id);
     const linked = store.get(row.id) ?? row;
     const done = await finishDispatchSteps(linked, deps, {
       levelNote: opts.levelNote,
-      taskStatus: task!.status,
+      taskStatus: task?.status,
+      role: roleForLevel(row.level, finalPolicy),
     });
     return {
       threadId,
@@ -2226,7 +2658,7 @@ async function verifyParentBinding(
 export async function finishDispatchSteps(
   row: DelegationRow,
   deps: DispatchStepsDeps,
-  opts: { levelNote?: string; taskStatus?: string } = {},
+  opts: { levelNote?: string; taskStatus?: string; role?: ReturnType<typeof roleForLevel> } = {},
 ): Promise<{ status: "running" | "cancelled"; setupErrors: SetupError[] }> {
   const t = deps.t ?? T_RU;
   const { store, bbCli } = deps;
@@ -2262,7 +2694,7 @@ export async function finishDispatchSteps(
   // may already have guessed from the title alone; a corrected role
   // applies from the next session build. Display metadata mirrors it
   // (§13.2 п.4) — `thread_roles` stays the source of truth.
-  const role = roleForLevel(row.level, deps.policy?.());
+  const role = opts.role ?? roleForLevel(row.level, deps.policy?.());
   try {
     store.setThreadRole(threadId, role, "delegate");
   } catch (e) {

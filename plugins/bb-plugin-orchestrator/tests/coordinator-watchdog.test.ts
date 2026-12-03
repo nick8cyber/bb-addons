@@ -150,6 +150,7 @@ function makeHarness(
   let nowMs = T0;
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {},
     routes: {},
     ...(opts.timing ? { timing: opts.timing } : {}),

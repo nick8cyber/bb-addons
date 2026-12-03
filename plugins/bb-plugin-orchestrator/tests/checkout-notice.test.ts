@@ -27,6 +27,7 @@ import {
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 5 },
   levels: { simple: { chain: ["simple"] } },
   routes: { simple: { preset: "simple", provider: "acp-opencode" } },

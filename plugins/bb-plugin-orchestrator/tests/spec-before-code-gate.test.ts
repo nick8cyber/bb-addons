@@ -36,6 +36,7 @@ import { OrchestratorError } from "../src/errors.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   specBeforeCode: true,
   limits: { maxActive: 5 },
   levels: {
@@ -85,9 +86,17 @@ function fakeCli(respond?: (args: string[]) => BbCliResult | undefined): {
           return ok(
             JSON.stringify({
               preset: {
-                providerId: "p",
-                modelId: "m1",
-                reasoningLevel: "medium",
+                ...((): { providerId: string; modelId: string | null; reasoningLevel: string | null } => {
+                  const pn = args.find((a) => ["simple", "simple-fallback", "complex", "reserve-1", "reserve-2", "auditor"].includes(a)) ?? "";
+                  const providerId = pn.includes("auditor") || pn === "complex" || pn === "reserve-1" || pn === "strict"
+                    ? "acp-devin"
+                    : pn.includes("fallback") || pn === "reserve-2" || pn.includes("alt")
+                      ? "agy"
+                      : "acp-opencode";
+                  return providerId === "acp-devin"
+                    ? { providerId, modelId: "swe-2-1-medium", reasoningLevel: "max" }
+                    : { providerId, modelId: "m1", reasoningLevel: "medium" };
+                })(),
                 permissionMode: "auto",
                 environmentKind: "project-default",
               },
@@ -2135,7 +2144,7 @@ test("§31.9 Opus Audit Non-blocker 6: runDelegate and runRunQueue pass resolveP
         },
       } as any,
       unavailableRoutes: new Set(),
-      policy: fakePolicy,
+      policy: () => fakePolicy.policy,
     } as any,
   );
 
@@ -2453,13 +2462,14 @@ test("§31.9 Opus Audit Round 7 Blocker 2 / R7-2: watchdog reissue checks contra
 
   const policyLoad = parsePolicy(JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     limits: { maxActive: 5 },
     levels: {
       complex: { chain: ["c1", "c2"], autoFallback: true },
     },
     routes: {
       c1: { preset: "p1", provider: "pv1" },
-      c2: { preset: "p2", provider: "pv2" },
+      c2: { preset: "p2", provider: "pv2", trust: "trusted-cloud" },
     },
   }));
 
@@ -2486,8 +2496,18 @@ test("§31.9 Opus Audit Round 7 Blocker 2 / R7-2: watchdog reissue checks contra
   db.prepare("UPDATE delegations SET thread_id = ? WHERE id = ?").run("thr_fake", row.id);
 
   let dispatched = false;
+  const presetCli: BbCli = {
+    run: async (args) => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: args[1] === "preset"
+        ? JSON.stringify({ preset: { providerId: "pv2", permissionMode: "auto", environmentKind: "project-default" } })
+        : JSON.stringify({ project: { linkedBbProjectId: "p1" } }),
+    }),
+  };
   const wd = createWatchdog({
     store,
+    bbCli: presetCli,
     loadPolicy: async () => policyLoad,
     dispatch: async () => { dispatched = true; return { ok: true } as any; },
     threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {}, queuedMessages: { list: async () => [], delete: async () => ({}) } } as any,
@@ -2633,13 +2653,14 @@ test("§31.9 Opus Audit Round 9 Blocker 2: watchdog respects specBeforeCode: fal
 
   const policyLoad = parsePolicy(JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     limits: { maxActive: 5 },
     levels: {
       complex: { chain: ["c1", "c2"], autoFallback: true },
     },
     routes: {
       c1: { preset: "p1", provider: "pv1" },
-      c2: { preset: "p2", provider: "pv2" },
+      c2: { preset: "p2", provider: "pv2", trust: "trusted-cloud" },
     },
     specBeforeCode: false,
   }));
@@ -2666,8 +2687,18 @@ test("§31.9 Opus Audit Round 9 Blocker 2: watchdog respects specBeforeCode: fal
   db.prepare("UPDATE delegations SET thread_id = ? WHERE id = ?").run("thr_fake", row.id);
 
   let dispatched = false;
+  const presetCli: BbCli = {
+    run: async (args) => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: args[1] === "preset"
+        ? JSON.stringify({ preset: { providerId: "pv2", permissionMode: "auto", environmentKind: "project-default" } })
+        : JSON.stringify({ project: { linkedBbProjectId: "p1" } }),
+    }),
+  };
   const wd = createWatchdog({
     store,
+    bbCli: presetCli,
     loadPolicy: async () => policyLoad,
     dispatch: async () => { dispatched = true; return { threadId: "thr_new", status: "running", setupErrors: [] } as any; },
     threads: { get: async () => ({ id: "thr_fake", status: "idle" }), output: async () => ({ output: "" }), stop: async () => {}, queuedMessages: { list: async () => [], delete: async () => ({}) } } as any,
@@ -3042,6 +3073,7 @@ test("§31.9 Alignment: gate and spawn share exact immutable SHA when origin/HEA
   const policy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       specBeforeCode: true,
       routes: {
         "dev-route": { preset: "dev-preset", provider: "mock" },
@@ -3062,7 +3094,7 @@ test("§31.9 Alignment: gate and spawn share exact immutable SHA when origin/HEA
           exitCode: 0,
           stdout: JSON.stringify({
             task: { id: "task_div_1", key: "DIV-1", title: "Task DIV-1", description: "desc", status: "in_progress" },
-            project: { id: "proj_div", linkedBbProjectId: "proj_div_bb" },
+            project: { id: "proj_div", linkedBbProjectId: "proj_divbb" },
             comments: [],
             subtasks: [],
             attachments: [],
@@ -3075,7 +3107,7 @@ test("§31.9 Alignment: gate and spawn share exact immutable SHA when origin/HEA
           exitCode: 0,
           stdout: JSON.stringify({
             preset: {
-              providerId: "mock-prov",
+              providerId: "mock",
               permissionMode: "full",
               environmentKind: "host",
               baseBranch: "dev",
@@ -3154,6 +3186,7 @@ test("§31.9 Round 11: round 2 delegation preserves continue_from from round 1",
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         simple: {
           provider: "provider",
@@ -3196,7 +3229,7 @@ test("§31.9 Round 11: round 2 delegation preserves continue_from from round 1",
           if (args[0] === "tasks" && args[1] === "preset") {
             return {
               exitCode: 0,
-              stdout: JSON.stringify({ preset: { providerId: "p", permissionMode: "read", environmentKind: "project-default" } }),
+              stdout: JSON.stringify({ preset: { providerId: "provider", permissionMode: "read", environmentKind: "project-default" } }),
               stderr: "",
             };
           }
@@ -3290,6 +3323,7 @@ test("§31.9 Round 11: NET-46 auto-acceptance preserves altersContract and isArc
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         devin: {
           provider: "acp-devin",
@@ -3440,6 +3474,7 @@ test("§31.9 Round 12: project specBeforeCode with workGraph off leaves 0 delega
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         simple: { provider: "p" },
       },
@@ -3467,6 +3502,13 @@ test("§31.9 Round 12: project specBeforeCode with workGraph off leaves 0 delega
     probes: { roleByThreadId: () => "orchestrator" },
     bbCli: {
       run: async (args: string[]) => {
+        if (args[0] === "tasks" && args[1] === "preset") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ preset: { providerId: "p", permissionMode: "auto", environmentKind: "project-default" } }),
+            stderr: "",
+          };
+        }
         if (args[0] === "tasks" && args[1] === "show") {
           return {
             exitCode: 0,
@@ -3543,6 +3585,7 @@ test("§31.9 Round 12: shadow mode without repoRoot leaves 0 delegations and doe
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         simple: { provider: "p" },
       },
@@ -3569,6 +3612,13 @@ test("§31.9 Round 12: shadow mode without repoRoot leaves 0 delegations and doe
     probes: { roleByThreadId: () => "orchestrator" },
     bbCli: {
       run: async (args: string[]) => {
+        if (args[0] === "tasks" && args[1] === "preset") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ preset: { providerId: "p", permissionMode: "auto", environmentKind: "project-default" } }),
+            stderr: "",
+          };
+        }
         if (args[0] === "tasks" && args[1] === "show") {
           return {
             exitCode: 0,
@@ -3891,6 +3941,7 @@ test("§31.9 Acceptance Scenario 3: missing recorded baseSha in old review requi
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         devin: { provider: "acp-devin", baseBranch: "main" },
         "opus55-review": { provider: "claude-code", baseBranch: "main" },
@@ -3912,15 +3963,22 @@ test("§31.9 Acceptance Scenario 3: missing recorded baseSha in old review requi
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            preset: {
-              providerId: "acp-devin",
-              // §2.3 (PLUG-438): the Devin-subagent pair.
-              modelId: "swe-2-1-medium",
-              reasoningLevel: "max",
-              permissionMode: "full",
-              environmentKind: "host",
-              baseBranch: "main",
-            },
+            preset: args.includes("opus55-review")
+              ? {
+                  providerId: "claude-code",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                }
+              : {
+                  providerId: "acp-devin",
+                  // §2.3 (PLUG-438): the Devin-subagent pair.
+                  modelId: "swe-2-1-medium",
+                  reasoningLevel: "max",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                },
           }),
           stderr: "",
         };
@@ -4085,6 +4143,7 @@ test("§31.9 Acceptance Scenario 2: ordinary review of multi-commit branch with 
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         devin: { provider: "acp-devin", baseBranch: "main" },
         "opus55-review": { provider: "claude-code", baseBranch: "main" },
@@ -4106,15 +4165,22 @@ test("§31.9 Acceptance Scenario 2: ordinary review of multi-commit branch with 
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            preset: {
-              providerId: "acp-devin",
-              // §2.3 (PLUG-438): the Devin-subagent pair.
-              modelId: "swe-2-1-medium",
-              reasoningLevel: "max",
-              permissionMode: "full",
-              environmentKind: "host",
-              baseBranch: "main",
-            },
+            preset: args.includes("opus55-review")
+              ? {
+                  providerId: "claude-code",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                }
+              : {
+                  providerId: "acp-devin",
+                  // §2.3 (PLUG-438): the Devin-subagent pair.
+                  modelId: "swe-2-1-medium",
+                  reasoningLevel: "max",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                },
           }),
           stderr: "",
         };
@@ -4245,6 +4311,7 @@ test("§31.9 spec review dispatch without confirmed baseSha does not record spec
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       presets: {
         devin: { provider: "acp-devin", baseBranch: "main" },
         "opus55-review": { provider: "claude-code", baseBranch: "main" },
@@ -5184,15 +5251,22 @@ test("§31.9 GH-684 Acceptance: global auto+shadow, NO task_queue, two OK review
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            preset: {
-              providerId: "acp-devin",
-              // §2.3 (PLUG-438): the Devin-subagent pair.
-              modelId: "swe-2-1-medium",
-              reasoningLevel: "max",
-              permissionMode: "full",
-              environmentKind: "host",
-              baseBranch: "main",
-            },
+            preset: args.includes("opus55-review")
+              ? {
+                  providerId: "claude-code",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                }
+              : {
+                  providerId: "acp-devin",
+                  // §2.3 (PLUG-438): the Devin-subagent pair.
+                  modelId: "swe-2-1-medium",
+                  reasoningLevel: "max",
+                  permissionMode: "full",
+                  environmentKind: "host",
+                  baseBranch: "main",
+                },
           }),
           stderr: "",
         };
@@ -5646,7 +5720,7 @@ test("§31.9 approvalMode forwarding via dispatchToRoute and runRunQueue", async
     level: "simple",
     route: "simple",
     preset: "simple",
-    provider: "claude-code",
+    provider: "acp-opencode",
   });
 
   // Since FWD-1 has no spec contract and simple level is mechanical, let's set mechanical basis and approvalId
@@ -5830,6 +5904,33 @@ function createPlug441Store(): DelegationStore {
   for (const m of MIGRATIONS) db.exec(m);
   return new DelegationStore(db);
 }
+
+const plug441BbCli: BbCli = {
+  run: async (args: string[]) => {
+    const key = args.join(" ");
+    if (key.startsWith("tasks preset show")) {
+      return ok(JSON.stringify({
+        preset: {
+          providerId: "acp-devin",
+          modelId: "swe-2-1-medium",
+          reasoningLevel: "max",
+          permissionMode: "full",
+          environmentKind: "project-default",
+        },
+      }));
+    }
+    if (key.startsWith("tasks show")) {
+      return ok(JSON.stringify({
+        task: { id: "t_1", key: args[2] ?? "PLUG-1", title: "Task", status: "in_progress" },
+        project: { linkedBbProjectId: "proj_1_bb" },
+        subtasks: [],
+        attachments: [],
+        comments: [],
+      }));
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  },
+};
 
 function insertPlug441Task(
   store: DelegationStore,
@@ -6252,6 +6353,7 @@ test("§31.9 PLUG-441 auto: runDelegate at owner_gate uses the unified gate diag
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       specBeforeCode: true,
       routes: {
         complex: { preset: "complex", provider: "acp-devin" },
@@ -6283,7 +6385,7 @@ test("§31.9 PLUG-441 auto: runDelegate at owner_gate uses the unified gate diag
         store,
         policy: () => pol.policy,
         loadPolicy: async () => pol,
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        bbCli: plug441BbCli,
         threads: {
           spawn: async () => {
             spawnCount += 1;
@@ -6316,6 +6418,7 @@ test("§31.9 PLUG-441 auto: dispatchToRoute without continuation uses the task b
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       specBeforeCode: true,
       routes: {
         complex: { preset: "complex", provider: "acp-devin" },
@@ -6345,7 +6448,7 @@ test("§31.9 PLUG-441 auto: dispatchToRoute without continuation uses the task b
       {},
       {
         store,
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        bbCli: plug441BbCli,
         threads: {
           spawn: async () => ({ id: "thr_exec" }),
           update: async () => ({}),
@@ -6375,6 +6478,7 @@ test("§31.9 PLUG-441 audit 1: owner_gate blocks direct manual delegate even whe
   const pol = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       specBeforeCode: true,
       routes: {
         complex: { preset: "complex", provider: "acp-devin" },
@@ -6407,7 +6511,7 @@ test("§31.9 PLUG-441 audit 1: owner_gate blocks direct manual delegate even whe
         store,
         policy: () => pol.policy,
         loadPolicy: async () => pol,
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        bbCli: plug441BbCli,
         threads: {
           spawn: async () => {
             spawnCount += 1;

@@ -27,6 +27,7 @@ import { createT } from "../src/i18n/index.js";
 
 const POLICY = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   firstResponseSeconds: 30,
   maxRunSeconds: 300,
   levels: {
@@ -127,9 +128,20 @@ function makeHarness(
         return ok(
           JSON.stringify({
             preset: {
-              providerId: "p",
-              modelId: "m1",
-              reasoningLevel: "medium",
+              ...((): { providerId: string; modelId: string | null; reasoningLevel: string | null } => {
+                const pn = args.find((a) => ["simple", "simple-alt", "strict", "poof"].includes(a)) ?? "";
+                if (opts.policyText === POLICY_THREE_ROUTES) {
+                  return { providerId: "p", modelId: "m1", reasoningLevel: "medium" };
+                }
+                if (opts.policyText === POLICY_OC) {
+                  const ocProvider = pn === "strict" ? "agy" : "acp-opencode";
+                  return { providerId: ocProvider, modelId: pn === "simple-alt" ? "m2" : "m1", reasoningLevel: "medium" };
+                }
+                const providerId = pn === "strict" ? "acp-devin" : pn === "simple-alt" ? "agy" : "acp-opencode";
+                return providerId === "acp-devin"
+                  ? { providerId, modelId: "swe-2-1-medium", reasoningLevel: "max" }
+                  : { providerId, modelId: "m1", reasoningLevel: "medium" };
+              })(),
               permissionMode: "auto",
               environmentKind: "project-default",
             },
@@ -362,6 +374,7 @@ function makeHarness(
       stop: threads.stop,
     },
     primaryHostId: async () => "host_1",
+    policy: () => parsePolicy(opts.policyText ?? POLICY, PRESETS).policy,
   };
   const warns: string[] = [];
   const wd = createWatchdog({
@@ -1419,14 +1432,7 @@ test("reissue conflict with a manual active delegation → one message, no retri
 
 test("instant reissue dispatch refused → new row failed + lost-reissue report", async () => {
   const h = makeHarness({
-    cli: (args) => {
-      const key = args.join(" ");
-      if (key.startsWith("tasks preset show"))
-        return { exitCode: 1, stdout: "", stderr: "provider off" };
-      if (key.startsWith("tasks threads"))
-        return ok(JSON.stringify({ taskThreads: [] }));
-      return undefined;
-    },
+    spawnThrow: () => Object.assign(new Error("provider off"), { status: 400, code: "invalid_params" }),
   });
   const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
   h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
@@ -1977,6 +1983,7 @@ test("start-failure text after a begun turn is not unavailable → failed", asyn
 test("unavailablePatterns from the policy extend the built-in list", async () => {
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     levels: {
       simple: { chain: ["simple", "simple-alt"], autoFallback: true },
     },
@@ -2018,6 +2025,7 @@ test("quota is checked before unavailable: both signals → quota path", async (
 
 const POLICY_THREE_ROUTES = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   firstResponseSeconds: 30,
   levels: { lvl: { chain: ["a", "b", "c"], autoFallback: true } },
   routes: {
@@ -2051,11 +2059,11 @@ test("reissue skips a name-held route sitting after the current one", async () =
 });
 
 test("reissue dispatch refused with a removed model → hold + chain continues", async () => {
+  let presetReads = 0;
   const h = makeHarness({
     policyText: POLICY_THREE_ROUTES,
     cli: (args) => {
-      const key = args.join(" ");
-      if (key.startsWith("tasks preset show simple-alt"))
+      if (args.slice(0, 4).join(" ") === "tasks preset show simple-alt" && ++presetReads > 1)
         return { exitCode: 1, stdout: "", stderr: "model not found: b-9" };
       return undefined;
     },
@@ -2198,6 +2206,7 @@ test("§2 rule 4: routes.*.firstResponseSeconds overrides the global window", as
   const h = makeHarness({
     policyText: JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
       firstResponseSeconds: 30,
       levels: { simple: { chain: ["simple"], autoFallback: true } },
       routes: {
@@ -2999,6 +3008,7 @@ test("§2.3 (PLUG-186): preset quota groups are lazy off the quota path", async 
 
 const POLICY_OC = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   firstResponseSeconds: 30,
   levels: { lvl: { chain: ["oc-a", "oc-b", "oc-c"], autoFallback: true } },
   routes: {
@@ -4031,6 +4041,7 @@ test("§16.5: only idle|error confirm a stop — 'stopping' retries via watchdog
 
 const TIMER_POLICY = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   firstResponseSeconds: 30,
   maxRunSeconds: 300,
   levels: {
@@ -5191,6 +5202,7 @@ test("§17.2 (e2e 7): item/completed contextCompaction fires the §3 reminder", 
 test("§17.2 (e2e 8): --preset first-response window resolves per provider", async () => {
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     firstResponseSeconds: 30,
     maxRunSeconds: 6000,
     firstResponseSecondsByProvider: { agy: 45 },
@@ -6273,6 +6285,7 @@ test("§18.6: the compaction memo defaults to $BB_THREAD_STORAGE/HANDOFF.md", as
 test("PLUG-298: reissue matches chain index and used routes across aliases", async () => {
   const customPolicy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     firstResponseSeconds: 30,
     levels: {
       review: {
@@ -6445,7 +6458,18 @@ test("PLUG-158: an unreadable journal defers the revive-on-active check", async 
 
 // §2.3 r34.17 (PLUG-438): the reissue refused by the Devin preset contract.
 test("PLUG-438: reissue refused by devin-preset-contract → one wd.reissueRefused, no hold, new row failed", async () => {
+  const devinFallbackPolicy = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb", "proj_main"],
+    firstResponseSeconds: 30,
+    levels: { simple: { chain: ["simple", "simple-alt"], autoFallback: true } },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+      "simple-alt": { preset: "simple-alt", provider: "acp-devin" },
+    },
+  });
   const h = makeHarness({
+    policyText: devinFallbackPolicy,
     cli: (args) => {
       const key = args.join(" ");
       if (key.startsWith("tasks preset show simple-alt"))
@@ -6488,15 +6512,22 @@ test("PLUG-438: reissue refused by devin-preset-contract → one wd.reissueRefus
     "dispatchRefusalIsUnavailable did not hold the route",
   );
   assert.equal(h.spawnCalls.length, 0);
-  assert.equal(
-    h.calls.filter((c) => c.join(" ").startsWith("tasks preset show")).length,
-    1,
-    "no dispatch onto a further route",
+  assert.deepEqual(
+    new Set(h.calls.filter((c) => c.slice(0, 3).join(" ") === "tasks preset show").map((c) => c[3])),
+    new Set(["simple-alt"]),
+    "read only the selected substitute preset",
   );
 });
 
 test("PLUG-438: reconcile drives reissue_of row whose preset violates Devin contract → wd.reissueDispatchLost, no hold, row failed", async () => {
   const h = makeHarness({
+    policyText: JSON.stringify({
+      ...JSON.parse(POLICY),
+      routes: {
+        ...JSON.parse(POLICY).routes,
+        "simple-alt": { preset: "simple-alt", provider: "acp-devin" },
+      },
+    }),
     cli: (args) => {
       const key = args.join(" ");
       if (key.startsWith("tasks preset show simple-alt"))
@@ -6864,15 +6895,45 @@ test("PLUG-448 race matrix: tenth consecutive metadata outage fails release but 
 test("PLUG-448 race matrix: terminal release-audit reissue-pending recovery resumes pre-spawn unavailable refusal on fallback route", async () => {
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     levels: {
       "release-audit": { chain: ["simple", "simple-alt"], autoFallback: true },
     },
     routes: {
-      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
-      "simple-alt": { preset: "simple-alt", provider: "agy" },
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen", trust: "trusted-cloud" },
+      "simple-alt": { preset: "simple-alt", provider: "agy", trust: "trusted-cloud" },
     },
   });
-  const h = makeHarness({ policyText });
+  const releaseRepo = join(makeTempDir("wd-rel-"), "repo");
+  mkdirSync(join(releaseRepo, ".git"), { recursive: true });
+  const releaseOrigin = "https://example.test/repo.git";
+  const h = makeHarness({
+    policyText,
+    cli: (args) => args.join(" ").startsWith("project list")
+      ? ok(JSON.stringify([{ id: "proj_main", sources: [{ type: "local_path", path: releaseRepo, isDefault: true }] }]))
+      : undefined,
+  });
+  (h.stepsDeps as { cmd?: unknown; localHostId?: unknown }).cmd = {
+    run: async (_file: string, args: string[]) => {
+      const key = args.join(" ");
+      if (key.includes("remote get-url origin")) return ok(releaseOrigin);
+      if (key.includes("rev-parse --git-common-dir")) return ok(".git");
+      return { exitCode: 1, stdout: "", stderr: "unexpected git call" };
+    },
+  };
+  (h.stepsDeps.threads as { get?: unknown }).get = async () => ({
+    id: "thr_coord",
+    projectId: "proj_main",
+    environment: {
+      id: "env_coord",
+      projectId: "proj_main",
+      hostId: "host_1",
+      path: releaseRepo,
+      isGitRepo: true,
+      status: "ready",
+    },
+  });
+  (h.stepsDeps as { cmd?: unknown; localHostId?: unknown }).localHostId = async () => "host_1";
   const row = h.insertActive({
     level: "release-audit",
     route: "simple",
@@ -6885,7 +6946,7 @@ test("PLUG-448 race matrix: terminal release-audit reissue-pending recovery resu
     taskKey: "PLUG-1",
     projectId: "proj_main",
     coordinatorThreadId: "thr_coord",
-    repoPath: "/nonexistent-copy",
+    repoPath: releaseRepo,
     branch: "feat",
     targetAction: "push",
     targetBranch: "main",
@@ -6960,24 +7021,33 @@ test("PLUG-448 race matrix: crash after thread_id write resumes dispatch finaliz
 test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls back without spawn", async () => {
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     firstResponseSeconds: 30,
     levels: {
       "release-audit": { chain: ["simple", "simple-alt", "strict"], autoFallback: true },
     },
     routes: {
-      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen", trust: "trusted-cloud" },
       "simple-alt": {
         preset: "simple-alt",
         provider: "agy",
         unavailablePatterns: ["no default machine"],
+        trust: "trusted-cloud",
       },
-      strict: { preset: "strict", provider: "acp-devin" },
+      strict: { preset: "strict", provider: "acp-devin", trust: "trusted-cloud" },
     },
   });
+  const releaseRepo2 = join(makeTempDir("wd-rel-"), "repo");
+  mkdirSync(join(releaseRepo2, ".git"), { recursive: true });
+  const releaseOrigin2 = "https://example.test/repo.git";
   const h = makeHarness({
     policyText,
     cli: (args) => {
-      if (args.join(" ").startsWith("tasks preset show simple-alt")) {
+      const key = args.join(" ");
+      if (key.startsWith("project list")) {
+        return ok(JSON.stringify([{ id: "proj_main", sources: [{ type: "local_path", path: releaseRepo2, isDefault: true }] }]));
+      }
+      if (key.startsWith("tasks preset show simple-alt")) {
         return ok(JSON.stringify({
           preset: {
             providerId: "agy",
@@ -6991,6 +7061,27 @@ test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls bac
       return undefined;
     },
   });
+  (h.stepsDeps as { cmd?: unknown; localHostId?: unknown }).cmd = {
+    run: async (_file: string, args: string[]) => {
+      const key = args.join(" ");
+      if (key.includes("remote get-url origin")) return ok(releaseOrigin2);
+      if (key.includes("rev-parse --git-common-dir")) return ok(".git");
+      return { exitCode: 1, stdout: "", stderr: "unexpected git call" };
+    },
+  };
+  (h.stepsDeps.threads as { get?: unknown }).get = async () => ({
+    id: "thr_coord",
+    projectId: "proj_main",
+    environment: {
+      id: "env_coord",
+      projectId: "proj_main",
+      hostId: "host_1",
+      path: releaseRepo2,
+      isGitRepo: true,
+      status: "ready",
+    },
+  });
+  (h.stepsDeps as { cmd?: unknown; localHostId?: unknown }).localHostId = async () => "host_1";
   const row = h.insertActive({
     level: "release-audit",
     route: "simple",
@@ -7002,7 +7093,7 @@ test("PLUG-448 race matrix: live reissue pre-spawn unavailable refusal falls bac
     taskKey: "PLUG-1",
     projectId: "proj_main",
     coordinatorThreadId: "thr_coord",
-    repoPath: "/nonexistent-copy",
+    repoPath: releaseRepo2,
     branch: "feat",
     targetAction: "push",
     targetBranch: "main",
@@ -7479,6 +7570,7 @@ test("PLUG-448: findExactDelegatedThreadId uses batch RPC (experimental_listPlug
 test("PLUG-448: outcomeAndMaybeReissue silently clears reissue-pending when release is already terminal", async () => {
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     levels: {
       "release-audit": { chain: ["simple", "simple-alt"], autoFallback: true },
     },
@@ -7628,6 +7720,7 @@ test("PLUG-448: reviewerVerdict does not accept legacy journal verdict after out
 test("PLUG-448: watchdog sends single coordinator notification on review-verdict-unreadable without duplicates", async () => {
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     timing: { reviewVerdictMaxAttempts: 1 },
     levels: { review: { chain: ["simple"], autoFallback: false } },
     routes: { simple: { preset: "simple", provider: "p" } },
@@ -7684,6 +7777,7 @@ test("PLUG-448: watchdog sends single coordinator notification on review-verdict
 test("PLUG-448: watchdog on release-audit unreadable delivers single release fail-closed notice without duplicate reviewVerdictUnreadable", async () => {
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     timing: { reviewVerdictMaxAttempts: 1 },
     levels: { "release-audit": { chain: ["simple"], autoFallback: true } },
     routes: { simple: { preset: "simple", provider: "p" } },

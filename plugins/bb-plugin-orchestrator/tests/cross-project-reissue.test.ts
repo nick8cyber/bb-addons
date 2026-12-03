@@ -96,6 +96,7 @@ test("connected cross-project scenario: coordinator in proj_coord, task in proj_
 
   const POLICY_TEXT = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_task"],
     approvalMode: "auto",
     levels: {
       medium: { chain: ["route-primary", "route-fallback"], autoFallback: true },
@@ -158,7 +159,7 @@ test("connected cross-project scenario: coordinator in proj_coord, task in proj_
         return ok(
           JSON.stringify({
             preset: {
-              providerId: "fake-provider",
+              providerId: args[3] === "p-fallback" ? "acp-fallback" : "acp-primary",
               modelId: "m1",
               reasoningLevel: "medium",
               permissionMode: "auto",
@@ -351,6 +352,7 @@ test("watchdog reissue: heals historical delegations and resolves task projectId
 
   const POLICY_TEXT = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_task"],
     approvalMode: "auto",
     levels: {
       medium: { chain: ["route-primary", "route-fallback"], autoFallback: true },
@@ -410,7 +412,7 @@ test("watchdog reissue: heals historical delegations and resolves task projectId
         return ok(
           JSON.stringify({
             preset: {
-              providerId: "fake-provider",
+              providerId: "acp-fallback",
               modelId: "m1",
               reasoningLevel: "medium",
               permissionMode: "auto",

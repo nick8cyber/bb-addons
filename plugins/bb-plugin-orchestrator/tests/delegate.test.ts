@@ -28,6 +28,7 @@ import { makePluginAgentConfigurationContext } from "@get-bb/plugin-sdk/testing"
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 2, perLevel: { complex: 1 } },
   levels: {
     complex: { chain: ["complex", "complex-alt"] },
@@ -35,8 +36,8 @@ const POLICY_TEXT = JSON.stringify({
   },
   routes: {
     complex: { preset: "complex", provider: "acp-devin" },
-    "complex-alt": { preset: "complex-alt", provider: "agy" },
-    simple: { preset: "simple", provider: "acp-opencode" },
+    "complex-alt": { preset: "complex-alt", provider: "agy", trust: "trusted-cloud" },
+    simple: { preset: "simple", provider: "acp-devin" },
   },
 });
 
@@ -107,8 +108,14 @@ function defaultCli(args: string[]): BbCliResult {
     return ok(
       JSON.stringify({ task: { id: "task-1" }, preset: {}, threadId: "thr_exec" }),
     );
-  if (key.startsWith("tasks preset show"))
-    return ok(JSON.stringify({ preset: FULL_PRESET }));
+  if (key.startsWith("tasks preset show")) {
+    const presetName = args[3] ?? "";
+    const providerId =
+      presetName === "complex-alt"
+          ? "agy"
+          : "acp-devin";
+    return ok(JSON.stringify({ preset: { ...FULL_PRESET, providerId } }));
+  }
   if (key.startsWith("thread show")) return ok(boundThreadJson);
   if (key.startsWith("thread options") && key.includes("--json"))
     return ok(
@@ -595,7 +602,10 @@ test("all routes held → route-unavailable, nothing dispatched", async () => {
     runDelegate({ taskKey: "PLUG-1", level: "complex", caller: COORDINATOR }, deps),
     (e: unknown) => (e as OrchestratorError).code === "route-unavailable",
   );
-  assert.equal(calls.length, 0);
+  assert.ok(
+    !calls.some((c) => c.args.join(" ").startsWith("tasks preset show")),
+    "held routes refuse before the preset/dispatch path",
+  );
 });
 
 test("invalid policy refuses before touching the store", async () => {
@@ -745,9 +755,8 @@ test("bypass step failure lands in setup_errors", async () => {
   const { deps, store } = makeDeps({
     cli: (args) => {
       const key = args.join(" ");
-      // the dispatch's own preset read succeeds; the bypass check's
-      // second read fails
-      if (key.startsWith("tasks preset show") && ++presetShows > 1)
+      // Admission and both pre-spawn reads succeed; the bypass read fails.
+      if (key.startsWith("tasks preset show") && ++presetShows > 3)
         return { exitCode: 1, stdout: "", stderr: "preset gone" };
       return defaultCli(args);
     },
@@ -869,8 +878,9 @@ test("step 4: review level delegates an auditor, correcting a hook guess", async
   const { deps, store, metadata } = makeDeps({
     policyText: JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { review: { chain: ["simple"] } },
-      routes: { simple: { preset: "simple", provider: "p" } },
+      routes: { simple: { preset: "simple", provider: "acp-devin" } },
     }),
   });
   // The hook may already have written `executor` from the bare title.
@@ -1111,7 +1121,7 @@ test("§2.3 --preset: held group of a same-provider+model route refuses it", asy
       if (key.startsWith("tasks preset show"))
         return ok(
           JSON.stringify({
-            preset: { providerId: "acp-devin", modelId: "m1" },
+            preset: { ...FULL_PRESET, providerId: "acp-devin", modelId: "m1" },
           }),
         );
       if (key.startsWith("tasks preset list"))
@@ -1161,7 +1171,7 @@ test("§2.3 --preset: a legacy-spelled held group refuses an aliased one-off", a
       if (key.startsWith("tasks preset show"))
         return ok(
           JSON.stringify({
-            preset: { providerId: "prov-x", modelId: "m1" },
+            preset: { ...FULL_PRESET, providerId: "prov-x", modelId: "m1" },
           }),
         );
       if (key.startsWith("tasks preset list"))
@@ -1177,7 +1187,7 @@ test("§2.3 --preset: a legacy-spelled held group refuses an aliased one-off", a
             ],
           }),
         );
-      return ok();
+      return defaultCli(args);
     },
   });
   await assert.rejects(
@@ -1587,7 +1597,7 @@ test("§17.2 r26 (PLUG-211 С2/мелко 2): the reissue reserve counts one rei
   const re2 = store.reissue(review.id, {
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-devin",
   })!;
   store.setStatus(re2.id, "stalled");
 
@@ -1715,7 +1725,7 @@ test("§4.1 r28: a reissue inherits no_code, a second hop keeps it", async () =>
   const re1 = store.reissue(row.id, {
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-devin",
   })!;
   assert.equal(re1.no_code, 1, "reissue inherits the mark");
   // the reissued dispatch also carries the instruction line
@@ -1726,7 +1736,7 @@ test("§4.1 r28: a reissue inherits no_code, a second hop keeps it", async () =>
   const re2 = store.reissue(re1.id, {
     route: "simple",
     preset: "simple",
-    provider: "p",
+    provider: "acp-devin",
   })!;
   assert.equal(re2.no_code, 1);
 });
@@ -1810,7 +1820,10 @@ test("§4 r30 (б): truncateToWidth clips by display width — CJK and emoji cou
 });
 
 test("§4 r30 (а): a non-Devin preset without modelId/reasoningLevel still spawns — BB defaults apply (§2.3 test 5)", async () => {
+  const policy = JSON.parse(POLICY_TEXT);
+  policy.routes.simple.provider = "acp-opencode";
   const { deps, spawnArgs } = makeDeps({
+    policyText: JSON.stringify(policy),
     cli: (args) => {
       const key = args.join(" ");
       if (key.startsWith("tasks preset show"))
@@ -1998,7 +2011,10 @@ test("§4 r30 (е 2): a record gone mid-dispatch still stops the spawned thread"
 });
 
 test("§4 r30 (в): empty modelId/reasoningLevel in the preset are not passed to spawn", async () => {
+  const policy = JSON.parse(POLICY_TEXT);
+  policy.routes.simple.provider = "acp-opencode";
   const h = makeDeps({
+    policyText: JSON.stringify(policy),
     cli: (args) => {
       if (args.join(" ").startsWith("tasks preset show")) {
         return ok(
@@ -2591,13 +2607,14 @@ test("§22.1 (ревью): раздача обновляет снимок leaks 
 test("§34.6 (ADR-0037): architect level enforces noCode: true and records no_code: 1", async () => {
   const policyWithArchitect = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       architect: { role: "architect", chain: ["arch-route"] },
       simple: { chain: ["simple"] },
     },
     routes: {
-      "arch-route": { preset: "simple", provider: "acp-opencode" },
-      simple: { preset: "simple", provider: "acp-opencode" },
+      "arch-route": { preset: "simple", provider: "acp-devin" },
+      simple: { preset: "simple", provider: "acp-devin" },
     },
   });
   const { deps, store } = makeDeps({
@@ -2615,12 +2632,13 @@ test("§34.6 (ADR-0037): architect level enforces noCode: true and records no_co
 test("§34.6 (ADR-0037): design_check appends design_check_packet and applies isReview", async () => {
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       architect: { role: "architect", chain: ["r1", "r2"] },
     },
     routes: {
-      r1: { preset: "simple", provider: "p1", model: "m1" },
-      r2: { preset: "simple", provider: "p2", model: "m2" },
+      r1: { preset: "simple", provider: "acp-devin", model: "m1" },
+      r2: { preset: "simple", provider: "acp-devin", model: "m2" },
     },
   });
   const { deps, store, spawnArgs } = makeDeps({
@@ -2820,7 +2838,10 @@ test("§2.3 PLUG-438 (3): --route onto an acp-devin route with a bad preset is r
 });
 
 test("§2.3 PLUG-438 (5): another provider's preset without modelId/reasoningLevel still dispatches", async () => {
+  const policy = JSON.parse(POLICY_TEXT);
+  policy.routes.simple.provider = "acp-opencode";
   const { deps, spawnArgs } = makeDeps({
+    policyText: JSON.stringify(policy),
     cli: devinPresetCli({
       simple: {
         ...FULL_PRESET,

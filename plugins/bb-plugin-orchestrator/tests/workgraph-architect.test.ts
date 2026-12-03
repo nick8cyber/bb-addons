@@ -103,6 +103,7 @@ function fakeCmd(
 test("§30.1: resolveLevelRoleForWorkGraph and matchesNodeLevel for architect and spec", () => {
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       architect: { chain: ["arch"] },
       spec: { chain: ["sp"] },

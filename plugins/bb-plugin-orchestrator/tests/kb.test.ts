@@ -1178,6 +1178,7 @@ test("release Step 1 gate: rejects when KB is dirty", async () => {
     loadPolicy: async () => ({
       policy: {
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           complex: { chain: ["c"] },
           "release-audit": { autoFallback: true, chain: ["c"] },
@@ -1334,6 +1335,7 @@ test("release Step 1 gate: rejects when KB git status check fails", async () => 
     loadPolicy: async () => ({
       policy: {
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           complex: { chain: ["c"] },
           "release-audit": { autoFallback: true, chain: ["c"] },
@@ -1481,6 +1483,7 @@ test("release Step 1 gate: rejects when KB directory does not exist on disk", as
     loadPolicy: async () => ({
       policy: {
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           complex: { chain: ["c"] },
           "release-audit": { autoFallback: true, chain: ["c"] },

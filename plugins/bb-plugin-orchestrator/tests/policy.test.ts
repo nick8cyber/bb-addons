@@ -19,6 +19,7 @@ import {
 
 const VALID = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 5, perLevel: { complex: 3 } },
   firstResponseSeconds: 90,
   maxRunSeconds: 7200,
@@ -197,6 +198,7 @@ test("pickRoute: a route NAME on hold is skipped, not just its quota group", () 
 
 const ROLE_POLICY = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   reviewByLevel: { complex: "review-complex", medium: "review-mid" },
   levels: {
     complex: { chain: ["r1"] },
@@ -268,6 +270,7 @@ test("§2.3 pickRoute: --route names any policy route, not only the chain", () =
 test("§16.8: executor-level preset without a worktree warns; auditor exempt", () => {
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       simple: { chain: ["nowt"] },
       review: { role: "auditor", chain: ["nowt2"] },
@@ -330,6 +333,7 @@ test("§2.3 quotaGroupsForOneOff: same provider AND model, plus the one-off name
   const policy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { x: { chain: ["a", "b", "c"] } },
       routes: {
         a: { preset: "pa", provider: "acp-opencode", quotaGroup: "g-a" },
@@ -388,6 +392,7 @@ test("§2.3 quotaGroupsForOneOff: bracketed model variant shares the quota", () 
   const policy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { x: { chain: ["a", "b"] } },
       routes: {
         a: { preset: "pa", provider: "claude-code" },
@@ -426,6 +431,7 @@ test("§2.3 quotaGroupsForOneOff: bracketed model variant shares the quota", () 
 test("§20.3 (r34.4): canonicalQuotaGroup follows quotaGroupAliases", () => {
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {},
     routes: {},
     quotaGroupAliases: { tabA: "shared-tab", tabB: "tabA" },
@@ -449,6 +455,7 @@ test("§20.3 (r34.4): canonicalQuotaGroup follows quotaGroupAliases", () => {
 test("§20.3 (r34.4): pickRoute resolves routeAliases to a canonical route", () => {
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       review: { role: "auditor", chain: ["review-b"] },
     },
@@ -474,6 +481,7 @@ test("§20.3 (r34.4): pickRoute resolves routeAliases to a canonical route", () 
   // Chain names the alias, routes carry the canonical: still resolves.
   const policyChainAlias: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       review: { role: "auditor", chain: ["review-a"] },
     },
@@ -495,6 +503,7 @@ test("§20.2 (r34.4): deprecated route fields warn, never error (errors: [])", (
   const parsed = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { review: { role: "auditor", chain: ["r1"] } },
       routes: {
         r1: {
@@ -530,6 +539,7 @@ test("§20.2 (r34.4): deprecated route fields warn, never error (errors: [])", (
 test("§20.3 (r34.4): alias dictionaries validate shape and cycles", () => {
   const base = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: { review: { role: "auditor", chain: ["r1"] } },
     routes: { r1: { preset: "p1", provider: "prov-x" } },
   };
@@ -580,6 +590,7 @@ test("§20.3 (r34.4): routeAliases applies to level-chain validation", () => {
   const parsed = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { review: { role: "auditor", chain: ["legacy-route"] } },
       routes: {
         "target-route": { preset: "p1", provider: "prov-x" },
@@ -596,6 +607,7 @@ test("§20.3 (r34.4): routeAliases applies to level-chain validation", () => {
   const missing = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { review: { role: "auditor", chain: ["ghost-route"] } },
       routes: {
         "target-route": { preset: "p1", provider: "prov-x" },
@@ -612,6 +624,7 @@ test("§20.3 (r34.4): routeAliases applies to level-chain validation", () => {
 test("§20.3 (r34.4): canonicalPresetName/canonicalQuotaGroup follow preset aliases", () => {
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {},
     routes: {},
     presetAliases: { "p-old": "p-new" },
@@ -634,6 +647,7 @@ test("§20.3 (r34.4): canonicalPresetName/canonicalQuotaGroup follow preset alia
 test("§20.3 (r34.4): quotaGroupsForOneOff produces canonical and alias groups", () => {
   const policy: Policy = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {},
     routes: {
       "review-b": {
@@ -672,6 +686,7 @@ test("§20.3 (r34.4): quotaGroupsForOneOff produces canonical and alias groups",
 test("§28.2 п. 3: node_policy parses correctly and helpers return configured and default values", () => {
   const policyJson = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       complex: { chain: ["complex"] },
       simple: { chain: ["simple"] },
@@ -712,6 +727,7 @@ test("§28.2 п. 3: node_policy parses correctly and helpers return configured a
 test("§28.2 п. 3: node_policy validation catches errors", () => {
   const base = {
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       complex: { chain: ["complex"] },
     },
@@ -753,6 +769,7 @@ test("§28.2 п. 3: node_policy validation catches errors", () => {
 test("§30.1: policy supports role 'architect' and level 'spec'", () => {
   const pol = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       architect: { role: "architect", chain: ["r-arch"] },
       spec: { chain: ["r-spec"] },
@@ -774,6 +791,7 @@ test("§30.1: policy supports role 'architect' and level 'spec'", () => {
 test("§34.1 (ADR-0037): pickRoute with skipSameModelAsExecutor skips matching reviewer and warns on fallback", () => {
   const pol = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       review: { role: "auditor", chain: ["rev-claude", "rev-gemini"] },
       "review-single": { role: "auditor", chain: ["rev-claude"] },

@@ -28,6 +28,7 @@ const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 5 },
   levels: {
     simple: { chain: ["simple"] },

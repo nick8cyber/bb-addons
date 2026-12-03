@@ -13,9 +13,11 @@
  * through the shared `enqueue` chain with `delegate`, so the watchdog,
  * `delegate` and `cancel` cannot interleave.
  */
-import { accessSync, constants as fsConstants } from "node:fs";
+import { delegationAdmissionContext, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
 import { unlink } from "node:fs/promises";
 import { OrchestratorError } from "./errors.js";
+import { readReleaseAuditInput } from "./release-audit-input.js";
+import { zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
 import {
   atomicThreadSpawnMetadataSupported,
   type ServerCapabilitiesProbe,
@@ -425,8 +427,6 @@ export interface WatchdogDeps {
       onDispatchFailure?: "remove" | "fail";
       coordinatorProjectId?: string | null;
       from?: string;
-      /** ADR-0049: restored durable input for a release-audit launch. */
-      instructions?: string;
       auditRootDelegationId?: number;
     },
   ): Promise<DispatchStepsResult>;
@@ -859,32 +859,6 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
 
-  /** ADR-0049 п.2: every release-audit launch gets the SAME durable audit
-   * input — the packet path and head SHA stored on the release row. NULL,
-   * an unreadable packet or a missing release binding are fail-closed. */
-  const releaseAuditInstructions = (row: DelegationRow): string | null => {
-    const rootId = store.reissueChainRootId(row);
-    const release = store.auditingReleaseByAuditRoot(rootId);
-    const packet = release?.audit_packet_path;
-    const sha = release?.audit_head_sha ?? release?.head_sha;
-    if (!release || !packet || !sha) return null;
-    try {
-      accessSync(packet, fsConstants.R_OK);
-    } catch {
-      return null;
-    }
-    return t("rel.auditInstr", {
-      taskKey: row.task_key,
-      packet,
-      repo: release.repo_path,
-      sha,
-    });
-  };
-
-  const failAuditInputLost = (row: DelegationRow, detail: string) => {
-    store.failAuditInputLost(row.id, detail);
-  };
-
   const matchesQuota = (text: string, patterns: readonly string[]) => {
     const hay = text.toLowerCase();
     return patterns.some((p) => hay.includes(p.toLowerCase()));
@@ -1237,6 +1211,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
   ) => {
+    if (hasSetupError(store.get(row.id) ?? row, "sandbox-not-implemented")) return;
     // ADR-0049 п.4: a release-audit row entering the reissue decision
     // carries `reissue-pending` BEFORE the first await — the release
     // pump treats the marked terminal row as still active, so a crash
@@ -1287,8 +1262,11 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       return;
     }
+    const context = await delegationAdmissionContext(row, deps);
     let nextName: string | undefined;
     let nextRoute: PolicyRoute | undefined;
+    let nextSnapshot: PresetSnapshot | undefined;
+    let admissionError: OrchestratorError | undefined;
     if (
       info.level?.autoFallback &&
       info.policy &&
@@ -1345,16 +1323,32 @@ export function createWatchdog(deps: WatchdogDeps) {
           continue;
         }
         const resolved = resolvePolicyRoute(info.policy, name);
-        nextName = resolved?.name ?? name;
-        nextRoute = resolved?.route ?? r;
+        const target = resolved ?? { name, route: r };
+        try {
+          const snapshot = await readPresetSnapshotForAdmission(deps.bbCli, target.route.preset, t);
+          assertVerifiedPresetForRoute(target.name, target.route, snapshot, t);
+          const gate = zeroLeakGate({
+            ...context, route: target.route, routeName: target.name, policy: info.policy,
+          }, t);
+          if (!gate.allowed) {
+            admissionError = gate.error;
+            continue;
+          }
+          nextName = target.name;
+          nextRoute = target.route;
+          nextSnapshot = snapshot;
+        } catch (e) {
+          if (!(e instanceof OrchestratorError)) throw e;
+          admissionError ??= e;
+        }
         break;
       }
     }
     if (nextName && nextRoute) {
       const role = levelRole(info.policy, row.level);
       const taskRow = store.getTask(row.task_key);
-      let effectivePid = taskRow?.project_id || null;
-      if (!effectivePid && deps.bbCli) {
+      let effectivePid = row.level === RELEASE_AUDIT_LEVEL ? context.projectId : taskRow?.project_id || null;
+      if (!effectivePid && row.level !== RELEASE_AUDIT_LEVEL) {
         effectivePid = await resolveTaskProjectId(store, row.task_key, {
           bbCli: deps.bbCli,
           cmd: deps.cmd,
@@ -1399,7 +1393,6 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       }
 
-      let auditInstructions: string | undefined;
       if (row.level === RELEASE_AUDIT_LEVEL) {
         const rootId = store.reissueChainRootId(row);
         const auditRelease = store.auditingReleaseByAuditRoot(rootId);
@@ -1412,12 +1405,17 @@ export function createWatchdog(deps: WatchdogDeps) {
           finishReleaseAuditWithoutSuccessor(row, outcome);
           return;
         }
-        const restored = releaseAuditInstructions(row);
-        if (restored == null) {
-          failAuditInputLost(row, "audit packet missing or unreadable");
+        const current = store.get(row.id);
+        if (!current || !hasSetupError(current, "reissue-pending") ||
+            hasSetupError(current, "coordinator-cancel") ||
+            hasSetupError(current, "coordinator-cancel-pending")) return;
+        if (!readReleaseAuditInput(store, current, t)) {
+          store.inTransaction(() => {
+            store.setSetupError(current.id, "audit-input-lost", t("rel.auditInputLost"));
+            store.finishReissuePending(current.id, "failed");
+          });
           return;
         }
-        auditInstructions = restored;
       }
       // §5.4 rev 15: the task may already carry an active delegation (the
       // coordinator re-delegated manually while the stop retried) — the
@@ -1429,7 +1427,8 @@ export function createWatchdog(deps: WatchdogDeps) {
           route: nextName,
           preset: nextRoute.preset,
           provider: nextRoute.provider,
-          projectId: effectivePid || row.project_id,
+          projectId: effectivePid,
+          presetSnapshot: nextSnapshot,
         });
       } catch (e) {
         const current = store.get(row.id) ?? row;
@@ -1456,7 +1455,6 @@ export function createWatchdog(deps: WatchdogDeps) {
             onDispatchFailure: "fail",
             coordinatorProjectId: coord?.projectId ?? null,
             from: fresh.continue_from ?? undefined,
-            instructions: auditInstructions,
             auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(fresh) : undefined,
           });
           await report(
@@ -1471,6 +1469,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           );
         } catch (e) {
           const code = (e as { code?: string }).code;
+          if (code === "sandbox-not-implemented" || code === "spawn-schema-rejected" || code === "audit-input-lost") return;
           if (
             code === "dispatch-failed" &&
             (await dispatchRefusalIsUnavailable(fresh, message(e)))
@@ -1525,6 +1524,24 @@ export function createWatchdog(deps: WatchdogDeps) {
         finishReleaseAuditWithoutSuccessor(row, outcome);
         return;
       }
+    }
+    if (admissionError) {
+      const error = admissionError;
+      const recorded = store.inTransaction(() => {
+        const current = store.get(row.id);
+        if (!current || hasSetupError(current, error.code) ||
+            hasSetupError(current, "coordinator-cancel") ||
+            hasSetupError(current, "coordinator-cancel-pending")) return false;
+        store.setSetupError(row.id, error.code, JSON.stringify({
+          message: error.message, hint: error.hint, details: error.details,
+        }));
+        finishReleaseAuditWithoutSuccessor(current, outcome);
+        return true;
+      });
+      if (recorded && (row.level !== RELEASE_AUDIT_LEVEL || error.code !== "sandbox-not-implemented")) {
+        await report(row, `${error.code}: ${error.message}`);
+      }
+      return;
     }
     const reason = !info.level?.autoFallback
       ? t("wd.noAutoFallback")
@@ -4585,7 +4602,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     // dispatch: a freed slot runs it, an expired `routeBusyWaitSeconds`
     // moves to the next chain route. This precedes the post-dispatch
     // grace — the queue is a live wait, not a lost dispatch.
-    if (!row.thread_id && hasSetupError(row, "queue-waiting")) {
+    if (!row.thread_id && !hasSetupError(row, "dispatch-unknown") &&
+        store.hasQueueClaim(row)) {
       // ADR-0049: the durable marker — not `queued_at` alone — is the
       // pre-spawn proof. Cancellation may finish immediately only while it
       // wins the marker CAS; if the queue handler already removed it, this
@@ -4605,20 +4623,10 @@ export function createWatchdog(deps: WatchdogDeps) {
       } else {
         try {
           const coord = await getThread(row.coordinator_thread_id).catch(() => null);
-          let instructions: string | undefined;
-          if (row.level === RELEASE_AUDIT_LEVEL) {
-            const restored = releaseAuditInstructions(row);
-            if (restored == null) {
-              failAuditInputLost(row, "audit packet missing or unreadable");
-              return;
-            }
-            instructions = restored;
-          }
           const res = await deps.dispatch(store.get(row.id) ?? row, {
             onDispatchFailure: "fail",
             coordinatorProjectId: coord?.projectId ?? null,
             from: row.continue_from ?? undefined,
-            instructions,
             auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
           });
           if (res.status === "running") {
@@ -4629,7 +4637,8 @@ export function createWatchdog(deps: WatchdogDeps) {
           }
         } catch (e) {
           const err = e as { code?: string };
-          if (err.code !== "dispatch-failed") {
+          if (err.code !== "dispatch-failed" && err.code !== "sandbox-not-implemented" &&
+              err.code !== "spawn-schema-rejected" && err.code !== "audit-input-lost") {
             s.errors.push(`delegation #${row.id}: queue retry failed`);
           }
         }
@@ -4768,20 +4777,10 @@ export function createWatchdog(deps: WatchdogDeps) {
           // dispatch runs here; a refusal marks the row `failed`.
           try {
             const coord = await getThread(row.coordinator_thread_id).catch(() => null);
-            let instructions: string | undefined;
-            if (row.level === RELEASE_AUDIT_LEVEL) {
-              const restored = releaseAuditInstructions(row);
-              if (restored == null) {
-                failAuditInputLost(row, "audit packet missing or unreadable");
-                return;
-              }
-              instructions = restored;
-            }
             const res = await deps.dispatch(store.get(row.id) ?? row, {
               onDispatchFailure: "fail",
               coordinatorProjectId: coord?.projectId ?? null,
               from: row.continue_from ?? undefined,
-              instructions,
               auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
             });
             store.resetRetry(row.id); // resolved — the streak is over
@@ -4793,6 +4792,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             }
           } catch (e) {
             const err = e as { code?: string };
+            if (err.code === "sandbox-not-implemented" || err.code === "spawn-schema-rejected" || err.code === "audit-input-lost") return;
             if (
               err.code === "dispatch-failed" ||
               err.code === DEVIN_PRESET_CONTRACT

@@ -88,8 +88,9 @@ const RELEASE_CFG = JSON.stringify({
 
 const POLICY = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   levels: { "release-audit": { chain: ["ra"], autoFallback: true } },
-  routes: { ra: { preset: "ra", provider: "p" } },
+  routes: { ra: { preset: "ra", provider: "p", trust: "trusted-cloud" } },
 });
 
 // ── release-config ─────────────────────────────────────────────────────
@@ -725,12 +726,21 @@ function makeDeps(repo: string, overrides: Partial<{
   let sendFailsLeft = overrides.sendFails ?? 0;
   const stoppedThreads = new Set<string>();
   const queuedRows = new Map<string, { id: string; threadId: string }[]>();
+  const coordEnvironment = (path: string, branchName: string | null) => ({
+    id: "env_coord",
+    projectId: "proj_main",
+    hostId: overrides.localHostId ?? "host_test",
+    path,
+    isGitRepo: true,
+    status: "ready",
+    branchName,
+  });
   const threads = {
     get: async ({ threadId }: { threadId: string }) =>
       threadId === "thr_exec"
         ? { id: threadId, status: overrides.execStatus ?? undefined, environmentPath: overrides.execPath ?? repo, environmentBranchName: overrides.execBranch ?? "feat-x", parentThreadId: null }
         : threadId === "thr_coord" && overrides.coordPath
-          ? { id: threadId, environmentPath: overrides.coordPath, environmentBranchName: null, parentThreadId: null }
+          ? { id: threadId, environmentPath: overrides.coordPath, environmentBranchName: null, parentThreadId: null, projectId: "proj_main", environment: coordEnvironment(overrides.coordPath, null) }
           : {
               id: threadId,
               status: stoppedThreads.has(threadId) ? "idle" : "active",
@@ -738,6 +748,9 @@ function makeDeps(repo: string, overrides: Partial<{
               title: null,
               originPluginId: null,
               projectId: "proj_main",
+              environment: threadId === "thr_coord" || threadId === "thr_other"
+                ? coordEnvironment(repo, "feat-x")
+                : null,
             },
     send: async (a: { threadId: string; input: unknown[] }) => {
       if (overrides.sendThreadGone) {
@@ -811,8 +824,10 @@ function makeDeps(repo: string, overrides: Partial<{
     } } as CmdRunner,
     stepsDeps: {
       store, bbCli,
+      policy: () => parsePolicy(overrides.policyText ?? POLICY).policy,
       serverCapabilities: async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" }),
       threads: {
+        get: threads.get,
         spawn: async (a: unknown) => {
           spawnCalls.push(a);
           if (overrides.dispatchFail) {
@@ -868,6 +883,8 @@ function makeDeps(repo: string, overrides: Partial<{
     killGraceMs: undefined as ReleaseDeps["killGraceMs"],
     log: {},
   } satisfies ReleaseDeps;
+  (deps.stepsDeps as { cmd?: unknown; localHostId?: unknown }).cmd = deps.cmd;
+  (deps.stepsDeps as { cmd?: unknown; localHostId?: unknown }).localHostId = deps.localHostId;
   return { deps, store, calls, spawnCalls, comments, sent, tmp, exec, rev, bindReview, db, stoppedThreads, queuedRows };
 }
 
@@ -881,7 +898,8 @@ test("release: refuses without release config / level / coordinator", async () =
     runRelease({ taskKey: "PLUG-1", caller: COORD }, {
       ...deps,
       loadPolicy: async () =>
-        parsePolicy(JSON.stringify({ version: 1, levels: { simple: { chain: ["s"] } }, routes: { s: { preset: "s", provider: "p" } } })),
+        parsePolicy(JSON.stringify({ version: 1,
+  publicProjects: ["proj_bb", "proj_main"], levels: { simple: { chain: ["s"] } }, routes: { s: { preset: "s", provider: "p" } } })),
     }),
     (e: unknown) => (e as OrchestratorError).code === "release-level-missing",
   );
@@ -1826,12 +1844,13 @@ test("release step 1: a review on an arbitrary auditor level counts", async () =
   const { repo } = makeRepo();
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       "release-audit": { chain: ["ra"], autoFallback: true },
       "review-mid": { role: "auditor", chain: ["ra"] },
       complex: { chain: ["ra"] },
     },
-    routes: { ra: { preset: "ra", provider: "p" } },
+    routes: { ra: { preset: "ra", provider: "p", trust: "trusted-cloud" } },
   });
   const { deps } = makeDeps(repo, {
     policyText: policy,
@@ -1847,11 +1866,12 @@ test("release step 1: auditor-level rows never count as executor work", async ()
   // the executor requirement.
   const policy = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: {
       "release-audit": { chain: ["ra"], autoFallback: true },
       complex: { role: "auditor", chain: ["ra"] },
     },
-    routes: { ra: { preset: "ra", provider: "p" } },
+    routes: { ra: { preset: "ra", provider: "p", trust: "trusted-cloud" } },
   });
   const { deps } = makeDeps(repo, { policyText: policy });
   await assert.rejects(
@@ -9029,9 +9049,10 @@ test("PLUG-448 verdict matrix: mixed source outage waits, then bounded unreadabl
   const { repo } = makeRepo();
   const policyText = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     timing: { reviewVerdictMaxAttempts: 1 },
     levels: { "release-audit": { chain: ["ra"], autoFallback: true } },
-    routes: { ra: { preset: "ra", provider: "p" } },
+    routes: { ra: { preset: "ra", provider: "p", trust: "trusted-cloud" } },
   });
   const { deps, store } = makeDeps(repo, { policyText });
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);

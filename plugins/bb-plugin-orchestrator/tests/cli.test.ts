@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,6 +16,7 @@ import { createPlugin } from "../server.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   limits: { maxActive: 5 },
   levels: { simple: { chain: ["simple"] } },
   routes: { simple: { preset: "simple", provider: "acp-opencode" } },
@@ -42,7 +43,7 @@ function fakeCli(respond?: (args: string[]) => BbCliResult | undefined): {
           return ok(
             JSON.stringify({
               preset: {
-                providerId: "p",
+                providerId: "acp-opencode",
                 modelId: "m1",
                 reasoningLevel: "medium",
                 permissionMode: "auto",
@@ -190,6 +191,35 @@ test("status shows active and recent release diagnostics for the selected coordi
   assert.deepEqual(JSON.parse(explicit.stdout).releases.map((row: { id: number }) => row.id), [other.id]);
   const all = await host.harness.runCli(["status", "--all", "--json"], caller);
   assert.deepEqual(JSON.parse(all.stdout).releases.map((row: { id: number }) => row.id), [other.id, failed.id, active.id]);
+});
+
+test("delegation status and show keep preset instructions and repository binding internal", async () => {
+  const host = await hostWith();
+  const store = new DelegationStore(host.bb.storage.database());
+  const caller = { threadId: "thr_c" };
+  const row = store.insert({
+    taskKey: "PLUG-1", coordinatorThreadId: caller.threadId, level: "release-audit",
+    route: "simple", preset: "simple", provider: "acp-opencode",
+    attach: JSON.stringify({
+      preset_snapshot: { instructions: "PRIVATE_PRESET_FIXTURE" },
+      release_repo_binding: { origin: "https://fixture:PRIVATE_ORIGIN_FIXTURE@example.test/repo" },
+    }),
+  });
+  const tool = await host.harness.callAgentTool("orchestrator_status", {}, caller);
+  assert.equal(typeof tool, "string");
+  const cli = await host.harness.runCli(["status", "--json"], caller);
+  const detail = await host.harness.runCli(["show", String(row.id), "--json"], caller);
+  assert.equal(cli.exitCode, 0);
+  assert.equal(detail.exitCode, 0);
+  for (const raw of [String(tool), cli.stdout, detail.stdout]) {
+    const report = JSON.parse(raw);
+    assert.equal(report.ok, true);
+    const entry = report.delegation ?? report.delegations[0];
+    assert.equal(entry.id, row.id);
+    assert.equal(entry.status, row.status);
+    assert.ok(!Object.hasOwn(entry, "attach"));
+    assert.doesNotMatch(raw, /preset_snapshot|release_repo_binding|PRIVATE_PRESET_FIXTURE|PRIVATE_ORIGIN_FIXTURE|example\.test/);
+  }
 });
 
 test("configure wires the registered tools for a coordinator thread", async () => {
@@ -607,6 +637,7 @@ test("PLUG-294: CLI delegate with --from forwards stepsDeps and succeeds", async
     {
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         limits: { maxActive: 5 },
         levels: { review: { chain: ["r1"], role: "auditor" } },
         routes: {
@@ -958,6 +989,7 @@ test("PLUG-448: manual cancel failure keeps row running in coordinator-cancel-pe
     {
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           simple: { chain: ["simple"] },
           "release-audit": { chain: ["simple"], autoFallback: true },
@@ -1075,6 +1107,7 @@ test("PLUG-448: cancel with reissue-pending executes atomic CAS, holds unique in
     {
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           simple: { chain: ["simple", "alt"], autoFallback: true },
         },
@@ -1182,6 +1215,7 @@ test("PLUG-448: cancel forwards to successor leaf when store.reissue already won
     {
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           simple: { chain: ["simple", "alt"], autoFallback: true },
         },
@@ -1301,6 +1335,7 @@ test("preset check: throttled to 10 min and gated on change/activity", async () 
 
   const POLICY2 = JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
     levels: { simple: { chain: ["simple"] } },
     routes: { simple: { preset: "simple", provider: "agy" } },
   });
@@ -1449,6 +1484,7 @@ test("release CLI: --no-docs/--kb/--no-kb values are not positional (§17.3 м7)
       // config and the release-audit level, so only приёмка refuses.
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         levels: {
           "release-audit": { autoFallback: true, chain: ["ra"] },
           complex: { chain: ["ra"] },
@@ -1781,6 +1817,7 @@ test("§31.9: CLI delegate forwards --kind, --base-sha, and --head-sha", async (
     {
       policy: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         limits: { maxActive: 5 },
         levels: {
           simple: { chain: ["simple"] },
@@ -1828,12 +1865,9 @@ test("§31.9: CLI delegate forwards --kind, --base-sha, and --head-sha", async (
   assert.equal(res.exitCode, 0);
   const body = JSON.parse(res.stdout);
   assert.equal(body.ok, true);
-  const shown = await host.harness.runCli(
-    ["show", String(body.delegationId), "--json"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(shown.exitCode, 0);
-  const delegation = (JSON.parse(shown.stdout) as { delegation: any }).delegation;
+  const store = new DelegationStore(host.bb.storage.database());
+  const delegation = store.get(body.delegationId);
+  assert.ok(delegation?.attach);
   const attach = JSON.parse(delegation.attach);
   assert.equal(attach.kind, "spec_review");
   assert.equal(attach.baseSha, baseSha);
@@ -1896,4 +1930,74 @@ test("§24 п.3 (PLUG-439): checkout-notice — тред существует �
   );
   assert.equal(res.exitCode, 0);
   assert.deepEqual(sent, ["thr_parent"]);
+});
+
+test("§33.0 policy show and validate report the temporary block and route trust", async () => {
+  const host = await hostWith();
+  for (const command of ["show", "validate"]) {
+    const text = await host.harness.runCli(["policy", command]);
+    assert.equal(text.exitCode, 0);
+    assert.match(text.stdout, /route simple: trust=public source=provider-default/);
+    assert.match(text.stdout, /zero-leak: песочница не реализована/);
+    const json = await host.harness.runCli(["policy", command, "--json"]);
+    assert.equal(json.exitCode, 0);
+    const { zeroLeak } = JSON.parse(json.stdout);
+    assert.equal(zeroLeak.sandboxAvailable, false);
+    assert.match(zeroLeak.status, /zero-leak:/);
+    assert.deepEqual(zeroLeak.routes, [
+      { name: "simple", trust: "public", trustSource: "provider-default" },
+    ]);
+  }
+});
+
+test("§33.0 run-queue CLI blocks a private task before provider dispatch and git side effects", async () => {
+  const policy = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_stor"],
+    levels: { simple: { chain: ["simple"] } },
+    routes: { simple: { preset: "simple", provider: "acp-opencode" } },
+  });
+  let spawnCount = 0;
+  const repo = makeTempDir("queue-simple-");
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  execFileSync("git", ["-C", repo, "config", "user.name", "Agent"]);
+  execFileSync("git", ["-C", repo, "config", "user.email", "agent@example.test"]);
+  writeFileSync(join(repo, "f.txt"), "base\n");
+  execFileSync("git", ["-C", repo, "add", "."]);
+  execFileSync("git", ["-C", repo, "commit", "-q", "-m", "base"]);
+  const host = await hostWith({ workGraph: "strict", policy }, fakeCli().cli, {
+    projects: {
+      list: async () => ([{
+        id: "proj_stor",
+        sources: [{ type: "local_path", path: repo, isDefault: true }],
+      }]) as never,
+    },
+    threads: {
+      spawn: async () => {
+        spawnCount++;
+        throw new Error("provider should not be called");
+      },
+    },
+  });
+  const store = new DelegationStore(host.bb.storage.database());
+  store.insertTask({
+    taskKey: "SYN-1",
+    projectId: "proj_stor",
+    coordinatorThreadId: "thr_coord",
+    route: "simple",
+    level: "simple",
+    confirmationMode: "auto",
+  });
+  const result = await host.harness.runCli(["run-queue", "--once", "--json"]);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(store.getTask("SYN-1")!.status, "blocked");
+  assert.equal(store.getTask("SYN-1")!.node, "start");
+  assert.equal(store.listTransitions("SYN-1").at(-1)?.reason, "sandbox-not-implemented");
+  assert.equal(spawnCount, 0);
+  const branch = spawnSync(
+    "git",
+    ["-C", repo, "rev-parse", "--verify", "refs/heads/bb/syn-1-simple"],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(branch.status, 0, "task branch must not exist after the pre-dispatch refusal");
 });

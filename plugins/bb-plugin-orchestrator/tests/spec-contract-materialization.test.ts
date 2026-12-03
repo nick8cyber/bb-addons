@@ -30,6 +30,7 @@ import { runRunQueue } from "../src/workgraph.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   specBeforeCode: true,
   limits: { maxActive: 5 },
   levels: {

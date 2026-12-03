@@ -400,6 +400,7 @@ test("§18.5: notifyOnFail — одна строка на серию сбоев,
         cwd: "/tmp",
         stdin: JSON.stringify({
           version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
           event: "delegation.done",
           coordinatorThreadId: coordinator,
         }),
@@ -775,6 +776,7 @@ test("§18.5 (ревью Б4): notifyOnFail — interrupted после рест�
       cwd: "/tmp",
       stdin: JSON.stringify({
         version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
         event: "delegation.done",
         coordinatorThreadId: "thr_c",
       }),

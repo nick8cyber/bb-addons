@@ -779,6 +779,7 @@ test("§2.3 roleForLevel: policy-aware — auditor levels map to auditor", () =>
   const policy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: {
         "review-mid": { role: "auditor", chain: ["r"] },
         exec: { chain: ["r"] },
@@ -820,6 +821,7 @@ test("§19.3 (r33): invalid policy — the hook still records the role", () => {
   const good = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: { simple: { chain: ["s"] } },
       routes: { s: { preset: "p", provider: "x" } },
     }),
@@ -1221,6 +1223,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
   const policy = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: {
         simple: { chain: ["s"] },
         review: { chain: ["r"] },
@@ -1239,6 +1242,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
   const renamed = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: {
         simple: { chain: ["s"] },
         audit: { chain: ["a"], role: "auditor" },
@@ -1256,6 +1260,7 @@ test("§18.6: reviewLevelName — the auditor level's name from the policy", () 
   const execOnly = parsePolicy(
     JSON.stringify({
       version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
       levels: {
         simple: { chain: ["s"] },
         "release-audit": { autoFallback: true, chain: ["ra"] },

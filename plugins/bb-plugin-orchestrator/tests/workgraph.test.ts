@@ -55,6 +55,7 @@ const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   limits: { maxActive: 5 },
   levels: {
     simple: { chain: ["simple"] },
@@ -84,9 +85,17 @@ function fakeCli(respond?: (args: string[]) => BbCliResult | undefined): {
           return ok(
             JSON.stringify({
               preset: {
-                providerId: "p",
-                modelId: "m1",
-                reasoningLevel: "medium",
+                ...((): { providerId: string; modelId: string | null; reasoningLevel: string | null } => {
+                  const pn = args.find((a) => ["simple"].includes(a)) ?? "";
+                  const providerId = pn.includes("auditor") || pn === "complex" || pn === "reserve-1" || pn === "strict"
+                    ? "acp-devin"
+                    : pn.includes("fallback") || pn === "reserve-2" || pn.includes("alt")
+                      ? "agy"
+                      : "acp-opencode";
+                  return providerId === "acp-devin"
+                    ? { providerId, modelId: "swe-2-1-medium", reasoningLevel: "max" }
+                    : { providerId, modelId: "m1", reasoningLevel: "medium" };
+                })(),
                 permissionMode: "auto",
                 environmentKind: "project-default",
               },
@@ -2377,6 +2386,7 @@ test("§34.5 (ADR-0037): Rule 82 end-to-end via runRunQueue on fix route and own
 test("§34.3 & §34.4 (ADR-0037): parsePolicy parses checks config and queueStallMinutes bounds", () => {
   const pValid = parsePolicy(JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     timing: { queueStallMinutes: 120 },
     checks: {
       timeout_seconds: 900,
@@ -2395,6 +2405,7 @@ test("§34.3 & §34.4 (ADR-0037): parsePolicy parses checks config and queueStal
 
   const pOutOfBounds = parsePolicy(JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     timing: { queueStallMinutes: 0 },
     checks: { timeout_seconds: 10 },
     levels: { dev: { role: "executor", chain: ["r1"] } },
@@ -2465,6 +2476,7 @@ test("§34.3 (ADR-0037): buildChecksEnvironment and parsePolicy reject secret to
 
   const parsed = parsePolicy(JSON.stringify({
     version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
     checks: {
       allowedEnvVars: ["PATH", "GITHUB_TOKEN"],
       extraEnvVars: ["AWS_SECRET_KEY"],
@@ -3760,6 +3772,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
 
 const POLICY_WITH_SPEC = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
   limits: { maxActive: 5 },
   levels: {
     simple: { chain: ["simple"] },

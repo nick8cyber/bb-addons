@@ -88,8 +88,9 @@ function makeRepo(): { repo: string; cleanup: () => void } {
 
 const POLICY = JSON.stringify({
   version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
   levels: { "release-audit": { chain: ["ra"], autoFallback: true } },
-  routes: { ra: { preset: "ra", provider: "p" } },
+  routes: { ra: { preset: "ra", provider: "p", trust: "trusted-cloud" } },
 });
 
 const RELEASE_CFG = JSON.stringify({
@@ -210,7 +211,7 @@ function setupHarness(repo: string, overrides: Partial<{
           exitCode: 0,
           stdout: JSON.stringify({
             preset: {
-              providerId: "stub",
+              providerId: "p",
               modelId: "m1",
               reasoningLevel: "medium",
               permissionMode: "auto",
@@ -238,6 +239,26 @@ function setupHarness(repo: string, overrides: Partial<{
     },
   };
 
+  const threadGet = async ({ threadId }: { threadId: string; include?: string }) => ({
+    id: threadId,
+    environmentPath: repo,
+    environmentBranchName: "feat-x",
+    parentThreadId: null,
+    ...(threadId === "thr_coord"
+      ? {
+          projectId: "proj_main",
+          environment: {
+            id: "env_coord",
+            projectId: "proj_main",
+            hostId: "host_test",
+            path: repo,
+            isGitRepo: true,
+            status: "ready",
+            branchName: "feat-x",
+          },
+        }
+      : {}),
+  });
   const deps: ReleaseDeps = {
     store,
     bbCli,
@@ -252,12 +273,7 @@ function setupHarness(repo: string, overrides: Partial<{
       },
     },
     threads: {
-      get: async ({ threadId }) => ({
-        id: threadId,
-        environmentPath: repo,
-        environmentBranchName: "feat-x",
-        parentThreadId: null,
-      }),
+      get: threadGet,
       send: async (a: any) => {
         sent.push((a.input[0] as { text: string }).text);
         return {};
@@ -268,7 +284,9 @@ function setupHarness(repo: string, overrides: Partial<{
     stepsDeps: {
       store,
       bbCli: bbCli as any,
+      policy: () => parsePolicy(POLICY).policy,
       threads: {
+        get: threadGet,
         spawn: async () => ({ id: "thr_audit" }),
         list: async () => [],
         update: async () => ({}),
@@ -277,6 +295,7 @@ function setupHarness(repo: string, overrides: Partial<{
       },
       primaryHostId: async () => "host_test",
     },
+    localHostId: async () => "host_test",
     loadPolicy: async () => parsePolicy(POLICY),
     loadReleaseConfig: () =>
       parseReleaseConfig(overrides.releaseText ?? RELEASE_CFG),
@@ -293,6 +312,8 @@ function setupHarness(repo: string, overrides: Partial<{
     spawn: overrides.spawn,
     killGraceMs: overrides.killGraceMs ?? 100,
   };
+  (deps.stepsDeps as { cmd?: unknown; localHostId?: unknown }).cmd = deps.cmd;
+  (deps.stepsDeps as { cmd?: unknown; localHostId?: unknown }).localHostId = deps.localHostId;
 
   return { deps, store, sent, db, exec, rev, setNow: (t: number) => { nowMs = t; } };
 }
