@@ -16,6 +16,8 @@ const runFile = promisify(execFile);
 const DEFAULT_TOTAL = 25_000_000;
 const REVIEW_LINE = /^(?:Проверяемый итог: коммит|Result under review: commit)[ \t]+(\S+)(?:[ \t]+\([^)]*\))?[ \t]*$/;
 const REVIEW_PREFIX = /^(?:Проверяемый итог: коммит|Result under review: commit)(?:\s|$)/;
+// The spec reviewer receives a prose line; release packet headers use the bullet form.
+const REVIEW_RANGE = /^(?:Диапазон проверки спецификации|(?:Specification|Spec) review range|- (?:Диапазон|Range)):[ \t]+([^\s,]+)\.\.([^\s,]+)(?=,|[ \t]*$)/i;
 const ATTACHED_PATHS = /^(?:Приложенные файлы \(прочитай в репозитории\)|Attached files \(read them in the repo\)):[ \t]*(.+)$/;
 const AUDITOR = /(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:Заканчивай отчёт строкой JSON|End the report with the JSON line)[ \t]+\{"verdict":"OK"\|"CHANGES","blockers":<[^>\n]+>\}/;
 // PLUG-384: явные признаки публичного research — строка оркестратора
@@ -269,7 +271,7 @@ function buildSkippedAttachmentsBlock(omittedOptional, mask = (t) => t) {
   return "=== Вложения задачи, не вошедшие в пакет ===\n" + lines.join("\n");
 }
 
-export async function prepareTask({ text, system, session, thread, stateDir, signal, onSettings, savedTurn }) {
+export async function prepareTask({ text, system, session, thread, stateDir, signal, onSettings, savedTurn, onRangeFallback }) {
   if (!text.trim()) throw new Error("task text is empty");
   if (!session.cwd || !isAbsolute(session.cwd)) throw new Error("task requires an absolute session working directory");
   let cwd;
@@ -287,17 +289,20 @@ export async function prepareTask({ text, system, session, thread, stateDir, sig
   const attachmentSearchText = extractAttachmentSearchText(additional);
   const refs = [];
   const repoFiles = [];
+  const ranges = new Set();
   for (const line of additional) {
     if (REVIEW_PREFIX.test(line)) {
       const ref = REVIEW_LINE.exec(line)?.[1];
       if (!ref) throw new Error("malformed review commit instruction");
       refs.push(ref);
     }
+    const range = REVIEW_RANGE.exec(line);
+    if (range) ranges.add(range[1] + ".." + range[2]);
     const listed = ATTACHED_PATHS.exec(line)?.[1];
     if (listed) repoFiles.push(...listed.split(", ").map((item) => item.replace(/^\x60|\x60$/g, "")));
   }
   const root = await repoRoot(cwd, signal);
-  const pin = savedTurn ? savedTurn.pin : await pinReview(root, refs, thread.environment ?? {}, signal);
+  const pin = savedTurn ? savedTurn.pin : await pinReview(root, refs, thread.environment ?? {}, signal, { ranges, onRangeFallback });
   const verdict = savedTurn ? deserializeVerdict(savedTurn.verdict) : parseVerdict(text, system, pin);
   const key = /^# ([A-Z][A-Z0-9]{1,9}-\d+) · /m.exec(text)?.[1];
   // PLUG-384: признак на первом ходу или сохранённый в записи сессии —
@@ -1093,7 +1098,7 @@ function renderTaskPackage(context, collected, options, supplements, agentOmissi
 
   const header = [
     tools.toolSystemHeader(undefined, { pinned: Boolean(pin), repo }),
-    pin ? "All repository tools use the pinned review tree: " + pin.sha : "",
+    pin ? "All repository tools use the pinned review tree: " + pin.sha + "\nReview range: " + pin.base + ".." + pin.sha : "",
     taskInstruction(context),
   ].filter(Boolean).join("\n\n");
   const tables = (delivery) => {

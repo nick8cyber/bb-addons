@@ -4128,3 +4128,49 @@ test("Вложения задачи (PLUG-423): повтор входа посл
     else delete process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR;
   }
 });
+
+test("package and stat use the validated task range on top of a code PR", async (t) => {
+  const { collectTask, packTask, prepareTask } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, sha, head, base } = setup(t);
+  git("switch", "review");
+  for (const name of ["first.js", "second.js"]) {
+    write(name, "module.exports = 1;\n");
+    git("add", name);
+    git("commit", "-m", "PR code");
+  }
+  const pr = git("rev-parse", "HEAD");
+  write("docs/result.md", "Reviewed contract\n");
+  git("add", "docs/result.md");
+  git("commit", "-m", "Document writer result");
+  const writer = git("rev-parse", "HEAD");
+  git("switch", "main");
+  for (const [from, to, expected, reason] of [
+    [pr.slice(0, 10), writer.slice(0, 12), pr, null],
+    [head, writer, base, "range base is not an ancestor"],
+    ["missing-base", writer, base, "range base cannot be resolved"],
+    [pr, sha, base, "range head differs from review commit"],
+  ]) {
+    const reasons = [];
+    const context = await prepareTask({
+      text: task("Review documentation", EN, { ref: writer, instructions: "Диапазон проверки спецификации: " + from + ".." + to + ", документы: docs/result.md." }),
+      session: { cwd: repo }, thread: { thread: { projectId }, environment: { path: repo } },
+      stateDir: tmp, onRangeFallback: (message) => reasons.push(message),
+    });
+    assert.equal(context.pin.base, expected);
+    assert.deepEqual(reasons, reason ? [reason] : []);
+    const options = { limit: 500_000, spillDir: tmp, ownedFiles: [], signal: new AbortController().signal };
+    const collected = await collectTask(context, [], [], options);
+    assert.match(collected.reviewDiff.stat, /docs\/result.md/);
+    const packed = packTask(context, collected, options);
+    assert.ok(packed.message.includes(expected + ".." + writer));
+    if (!reason) {
+      const { executePinned } = await import("../src/review-git.mjs");
+      const call = { name: "git", args: { args: "diff --stat " + base + "..HEAD" } };
+      await assert.rejects(executePinned(call, repo, context.pin, null, 500_000, options.signal, true), /outside the explicit review range/);
+    }
+    const delivered = [packed.message, ...packed.files.map((file) => readFileSync(file, "utf8"))].join("\n");
+    for (const value of [collected.reviewDiff.stat, collected.reviewDiff.patch, delivered]) {
+      assert.equal(value.includes("first.js"), Boolean(reason));
+    }
+  }
+});

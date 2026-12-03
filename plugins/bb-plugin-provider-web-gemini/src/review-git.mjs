@@ -65,7 +65,7 @@ export async function repoRoot(cwd, signal) {
   return (await git(cwd, ["rev-parse", "--show-toplevel"], { allow: [128], signal }))?.trimEnd() ?? null;
 }
 
-export async function pinReview(root, refs, environment, signal) {
+export async function pinReview(root, refs, environment, signal, { ranges = new Set(), onRangeFallback } = {}) {
   if (!refs.length) return null;
   if (!root) throw new Error("review commit requires a Git worktree");
   let sha;
@@ -73,6 +73,29 @@ export async function pinReview(root, refs, environment, signal) {
     const resolved = await commit(root, ref, signal);
     if (sha && sha !== resolved) throw new Error("conflicting review commits");
     sha = resolved;
+  }
+  if (ranges.size) {
+    let reason = "conflicting review ranges";
+    if (ranges.size === 1) {
+      const [from, to] = [...ranges][0].split("..");
+      try {
+        const end = await commit(root, to, signal, [128]);
+        reason = "range head differs from review commit";
+        if (end === sha) {
+          const start = await commit(root, from, signal, [128]);
+          reason = "range base cannot be resolved";
+          if (start) {
+            const ancestor = await git(root, ["merge-base", "--is-ancestor", start, sha], { allow: [1], signal });
+            if (ancestor !== null) return Object.freeze({ sha, base: start, explicitRange: true });
+            reason = "range base is not an ancestor";
+          }
+        }
+      } catch {
+        signal?.throwIfAborted();
+        reason = "range could not be verified";
+      }
+    }
+    onRangeFallback?.(reason);
   }
   const base = environment.mergeBaseBranch || environment.baseBranch || "refs/remotes/origin/HEAD";
   const candidates = base.startsWith("refs/") || SHA.test(base)
@@ -303,6 +326,9 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     if (ref !== pin.base && await git(root, ["merge-base", "--is-ancestor", ref, sha], {
       allow: [1], signal, isolated: true,
     }) === null) throw new Error("revision is outside the pinned history");
+    if (pin.explicitRange && ref !== pin.base && await git(root, ["merge-base", "--is-ancestor", pin.base, ref], {
+      allow: [1], signal, isolated: true,
+    }) === null) throw new Error("revision is outside the explicit review range");
     return ref;
   };
   if (sub === "show" && !files.length && opts.length === 1 && opts[0].includes(":")) {

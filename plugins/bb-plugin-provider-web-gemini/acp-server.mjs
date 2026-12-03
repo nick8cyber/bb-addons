@@ -3642,6 +3642,7 @@ async function runBoundPrompt(msg, session) {
       const context = await prepareTask({
         text, system, session, thread, stateDir: STATE_DIR, signal: task.signal,
         onSettings: (settings) => task.heartbeat(settings.progressIntervalMs), savedTurn,
+        onRangeFallback: (reason) => slog("task:review-range-fallback", { sessionId, reason }),
       });
       if (context && !Array.isArray(context.attachmentOmissions)) {
         context.attachmentOmissions = [];
