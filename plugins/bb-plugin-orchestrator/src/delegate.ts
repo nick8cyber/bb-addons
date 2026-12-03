@@ -1682,17 +1682,21 @@ function linkedProjectId(shown: TaskShowResponse | null | undefined): string {
     : "";
 }
 
+type DelegationAdmissionContext = { projectId: string } & Partial<ReturnType<typeof releaseAuditAdmissionContext>>;
+
 export async function delegationAdmissionContext(
   row: DelegationRow,
   deps: Pick<DispatchStepsDeps, "store" | "bbCli">,
   auditRootId?: number,
-) {
+): Promise<DelegationAdmissionContext> {
   if (row.level !== "release-audit") {
     return { projectId: await readLinkedTaskProjectId(deps.bbCli, row.task_key) };
   }
-  const release = deps.store.auditingReleaseByAuditRoot(
-    auditRootId ?? deps.store.reissueChainRootId(row),
-  );
+  return releaseAuditAdmissionContext(deps.store, row, auditRootId);
+}
+
+function releaseAuditAdmissionContext(store: DelegationStore, row: DelegationRow, auditRootId?: number) {
+  const release = store.auditingReleaseByAuditRoot(auditRootId ?? store.reissueChainRootId(row));
   const stored = attachReleaseRepoBinding(row.attach);
   const binding = stored?.release_id === release?.id ? stored : null;
   return {
@@ -1707,7 +1711,7 @@ export async function delegationAdmissionContext(
 /** Legacy Git recovery serves trusted routes only. It never writes a
  * verified binding onto the old delegation. */
 async function recoverLegacyReleaseBinding(
-  context: Awaited<ReturnType<typeof delegationAdmissionContext>>,
+  context: DelegationAdmissionContext,
   deps: DispatchStepsDeps,
 ): Promise<ZeroLeakReleaseRepoBinding | null> {
   const { release, projectId } = context;
@@ -1772,15 +1776,17 @@ async function confirmReleaseEnvironment(
     if (!localHost) return null;
     const targetHost = environment.hostId ?? localHost;
     if (targetHost !== localHost) return null;
-    const projects = await runJson<BbProjectListItem[]>(
+    const readProjects = () => runJson<BbProjectListItem[]>(
       deps.bbCli, ["project", "list", "--json"], { timeoutMs: 30_000 },
     );
-    const sources = projects.find((project) => project.id === binding.project_id)?.sources ?? [];
+    const projects = await readProjects();
     if (environment.type === "project-default") {
       // BB resolves `project-default` dynamically: a same-project parent
       // supplies either its environment or at least its host, and the
       // project may have several sources. Every possible resolution must
       // therefore be proven local and bound to the audited repository.
+      const sources = projects.find((project) => project.id === binding.project_id)?.sources ?? [];
+      const verifiedPaths: string[] = [];
       let repoPath: string | null = null;
       for (const source of sources) {
         if (
@@ -1794,6 +1800,7 @@ async function confirmReleaseEnvironment(
         if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, path), binding)) {
           return null;
         }
+        verifiedPaths.push(path);
         if (!repoPath || source.isDefault) repoPath = path;
       }
       if (!repoPath || !coordinatorThreadId || !deps.threads?.get) return null;
@@ -1820,14 +1827,23 @@ async function confirmReleaseEnvironment(
         }
         repoPath = parentPath;
       }
+      const freshProjects = await readProjects();
+      const freshSources = freshProjects.find((project) => project.id === binding.project_id)?.sources ?? [];
+      if (freshSources.length !== sources.length || freshSources.some((source, index) => {
+        const verified = sources[index]!;
+        return source.type !== verified.type || !source.path || source.path !== verified.path ||
+          source.hostId !== verified.hostId || source.isDefault !== verified.isDefault ||
+          realpathSync(source.path) !== verifiedPaths[index];
+      })) return null;
       return { hostId: targetHost, repoPath };
     }
     const sourcePath = projectRepoPath(projects, binding.project_id, targetHost, localHost);
     if (!sourcePath) return null;
     const repoPath = realpathSync(sourcePath);
-    return sameReleaseGitIdentity(await releaseGitIdentity(deps, repoPath), binding)
-      ? { hostId: targetHost, repoPath }
-      : null;
+    if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, repoPath), binding)) return null;
+    const freshSourcePath = projectRepoPath(await readProjects(), binding.project_id, targetHost, localHost);
+    if (freshSourcePath !== sourcePath || realpathSync(freshSourcePath) !== repoPath) return null;
+    return { hostId: targetHost, repoPath };
   } catch {
     return null;
   }
@@ -2205,10 +2221,11 @@ async function dispatchViaSpawn(
     instructions: admittedSnapshot.instructions ?? undefined,
   };
   const presetSource = parseDelegateAttach(row.attach).preset_source;
-  const checkRoute = async (current: PresetSnapshot) => {
-    const policy = deps.loadCurrentPolicy
-      ? await deps.loadCurrentPolicy()
-      : deps.policy?.();
+  const refusePresetChange = () => refuseDispatch(row, opts, deps,
+    t("zl.presetChanged", { preset: row.preset, route: row.route }),
+    "needs-configuration",
+  );
+  const checkRoute = (current: PresetSnapshot, policy: Policy | null | undefined) => {
     const declared = policy && Object.hasOwn(policy.routes, row.route) ? policy.routes[row.route] : undefined;
     const oneOff = !isReleaseAudit && row.route === `preset:${current.name}` &&
       (presetSource === "one-off" || (presetSource === undefined && !declared));
@@ -2220,10 +2237,7 @@ async function dispatchViaSpawn(
       (policyRoute && (policyRoute.preset !== current.name || policyRoute.provider !== current.providerId)) ||
       (policy && !policyRoute && !oneOff)
     ) {
-      return refuseDispatch(row, opts, deps,
-        t("zl.presetChanged", { preset: row.preset, route: row.route }),
-        "needs-configuration",
-      );
+      return null;
     }
     return { policy, route: policyRoute ?? { provider: current.providerId } };
   };
@@ -2232,7 +2246,9 @@ async function dispatchViaSpawn(
     current: PresetSnapshot,
     unconfirmedRepository = context.unconfirmedRepository,
   ) => {
-    const { policy, route } = await checkRoute(current);
+    const checked = checkRoute(current, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
+    if (!checked) return refusePresetChange();
+    const { policy, route } = checked;
     const gate = zeroLeakGate({ ...context, unconfirmedRepository, policy, route, routeName: row.route }, t);
     if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
     return gate.trust;
@@ -2369,10 +2385,12 @@ async function dispatchViaSpawn(
       taskReadError = e;
     }
   }
-  const liveContext = isReleaseAudit
-    ? await delegationAdmissionContext(liveRow, deps, opts.auditRootDelegationId)
+  const liveContext: DelegationAdmissionContext = isReleaseAudit
+    ? releaseAuditAdmissionContext(store, liveRow, opts.auditRootDelegationId)
     : { projectId: linkedProjectId(shown) };
-  const { route: finalRoute, policy: finalPolicy } = await checkRoute(finalPreset);
+  const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
+  if (!finalCheck) return refusePresetChange();
+  const { route: finalRoute, policy: finalPolicy } = finalCheck;
   const finalGate = zeroLeakGate({
     ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
   }, t);
@@ -2438,9 +2456,13 @@ async function dispatchViaSpawn(
     const preSpawnConfirmed = releaseBinding && await confirmReleaseEnvironment(
       deps, releaseBinding, environment, row.coordinator_thread_id,
     );
-    // The environment check awaits local Git and BB. Read the policy again,
-    // then verify the release still owns this launch before passing its input.
-    const { policy: preSpawnPolicy, route: preSpawnRoute } = await checkRoute(finalPreset);
+    // Keep the final policy check, release verification, and spawn in the
+    // same turn. Only an asynchronous policy loader needs a final await.
+    const preSpawnCheck = checkRoute(
+      finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.(),
+    );
+    if (!preSpawnCheck) return refusePresetChange();
+    const { policy: preSpawnPolicy, route: preSpawnRoute } = preSpawnCheck;
     if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
       return { threadId: null, status: "cancelled", setupErrors: [] };
     }
@@ -2451,7 +2473,7 @@ async function dispatchViaSpawn(
     if (preSpawnRow.route !== row.route || preSpawnRow.preset !== row.preset || preSpawnRow.provider !== row.provider) {
       return refuseDispatch(preSpawnRow, opts, deps, "launch route changed during admission", "needs-configuration");
     }
-    const preSpawnContext = await delegationAdmissionContext(preSpawnRow, deps, rootId);
+    const preSpawnContext = releaseAuditAdmissionContext(store, preSpawnRow, rootId);
     const bindingChanged = preSpawnContext.projectId !== spawnProjectId ||
       JSON.stringify(preSpawnContext.binding) !== JSON.stringify(context.binding);
     const preSpawnGate = zeroLeakGate({

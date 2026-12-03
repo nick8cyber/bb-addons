@@ -975,6 +975,62 @@ test("public release-audit refuses policy revocation during final environment co
   assert.equal(h.spawnCalls.length, 0);
 });
 
+test("public release-audit records a late policy refusal in the same turn as the policy read", async () => {
+  const { repo } = zlMakeRepo();
+  const h = zlMakeDeps(repo, { policyText: auditPolicy() });
+  const stepsDeps: DispatchStepsDeps = h.deps.stepsDeps;
+  const publicPolicy = stepsDeps.policy!()!;
+  let confirmations = 0;
+  let policyReadYielded = false;
+  stepsDeps.localHostId = async () => {
+    confirmations++;
+    return "host_test";
+  };
+  stepsDeps.policy = () => {
+    if (confirmations < 2) return publicPolicy;
+    queueMicrotask(() => { policyReadYielded = true; });
+    return { ...publicPolicy, publicProjects: [] };
+  };
+  const fail = h.store.failUnspawnedDelegation.bind(h.store);
+  let refusalAfterYield: boolean | undefined;
+  h.store.failUnspawnedDelegation = (...args) => {
+    refusalAfterYield = policyReadYielded;
+    return fail(...args);
+  };
+
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps), expectPrivateRefusal);
+  assert.equal(confirmations, 2);
+  assert.equal(h.spawnCalls.length, 0);
+  assert.equal(refusalAfterYield, false);
+});
+
+test("public managed-worktree audit refuses a source changed during final Git confirmation", async () => {
+  const { repo, seed } = zlMakeRepo();
+  const source = { type: "local_path", path: repo, isDefault: true };
+  const h = zlMakeDeps(repo, {
+    policyText: auditPolicy(),
+    presetEnvironmentKind: "new-worktree",
+    projects: [{ id: "proj_main", sources: [source] }],
+  });
+  const stepsDeps: DispatchStepsDeps = h.deps.stepsDeps;
+  const cmd = stepsDeps.cmd!;
+  let originReads = 0;
+  stepsDeps.cmd = {
+    run: async (file, args, opts) => {
+      const result = await cmd.run(file, args, opts);
+      if (file === "git" && args.slice(2).join(" ") === "remote get-url origin" && ++originReads === 2) {
+        source.path = seed;
+      }
+      return result;
+    },
+  };
+
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps), expectPrivateRefusal);
+  assert.equal(originReads, 2);
+  assert.equal(source.path, seed);
+  assert.equal(h.spawnCalls.length, 0);
+});
+
 for (const trusted of [false, true]) {
   test(`${trusted ? "trusted" : "public"} managed-worktree audit refuses a changed source in final confirmation`, async () => {
     const { repo, seed } = zlMakeRepo();
