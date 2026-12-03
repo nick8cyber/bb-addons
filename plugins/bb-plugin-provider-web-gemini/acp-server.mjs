@@ -638,7 +638,12 @@ export function pruneDir(dir, { maxAgeMs = FILES_MAX_AGE_MS, keep = FILES_KEEP_C
 function uploadRootsFor(s) {
   const roots = [];
   const extra = s && Array.isArray(s.roots) ? s.roots : [];
-  for (const r of [s && s.cwd, ...extra]) {
+  // Files the user attaches to a message in BB are copied into the thread's own
+  // storage (`$BB_THREAD_STORAGE/Attachments/attach-…`), outside the workspace.
+  // Only this thread's attachment folder is added; sensitive-file checks still apply.
+  const threadStorage = process.env.BB_THREAD_STORAGE;
+  const attachments = typeof threadStorage === "string" && threadStorage.trim() ? join(threadStorage, "Attachments") : null;
+  for (const r of [s && s.cwd, ...extra, attachments]) {
     if (typeof r !== "string" || !r.trim()) continue;
     try {
       roots.push(realpathSync(r));

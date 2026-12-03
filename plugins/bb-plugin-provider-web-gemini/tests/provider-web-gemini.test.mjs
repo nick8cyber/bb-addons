@@ -3363,6 +3363,39 @@ test("19. PLUG-291: uploads/downloads — collectUploadFiles, pruneDir, spill ho
   );
   assert.ok(errRoots.error && /outside session roots/.test(errRoots.error));
 
+  // Вложения сообщения BB лежат в хранилище треда ($BB_THREAD_STORAGE/Attachments):
+  // принимаются только они, остальное хранилище треда и чужие треды — нет.
+  const storage = path.join(tmpDir, "thread-storage", "thr_a");
+  fs.mkdirSync(path.join(storage, "Attachments"), { recursive: true });
+  const att = path.join(storage, "Attachments", "attach-1-x.md");
+  fs.writeFileSync(att, "# attached\n");
+  const notAtt = path.join(storage, "other.md");
+  fs.writeFileSync(notAtt, "x\n");
+  const otherThread = path.join(tmpDir, "thread-storage", "thr_b", "Attachments");
+  fs.mkdirSync(otherThread, { recursive: true });
+  const foreign = path.join(otherThread, "attach-2-y.md");
+  fs.writeFileSync(foreign, "x\n");
+  const attEnv = path.join(storage, "Attachments", ".e" + "nv");
+  fs.writeFileSync(attEnv, "SECRET=1\n");
+  const prevStorage = process.env.BB_THREAD_STORAGE;
+  try {
+    const errNoEnv = collectUploadFiles([{ type: "resource_link", uri: `file://${att}` }], sess);
+    assert.ok(errNoEnv.error && /outside session roots/.test(errNoEnv.error));
+    process.env.BB_THREAD_STORAGE = storage;
+    const okAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${att}` }], sess);
+    assert.ok(!okAtt.error, `unexpected error: ${okAtt.error}`);
+    assert.deepEqual(okAtt.files, [fs.realpathSync(att)]);
+    const errNotAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${notAtt}` }], sess);
+    assert.ok(errNotAtt.error && /outside session roots/.test(errNotAtt.error));
+    const errForeign = collectUploadFiles([{ type: "resource_link", uri: `file://${foreign}` }], sess);
+    assert.ok(errForeign.error && /outside session roots/.test(errForeign.error));
+    const errAttSens = collectUploadFiles([{ type: "resource_link", uri: `file://${attEnv}` }], sess);
+    assert.ok(errAttSens.error && /sensitive/.test(errAttSens.error), `expected sensitive error, got ${errAttSens.error}`);
+  } finally {
+    if (prevStorage === undefined) delete process.env.BB_THREAD_STORAGE;
+    else process.env.BB_THREAD_STORAGE = prevStorage;
+  }
+
   // Файл за пределами корней → отказ.
   const outside = path.join(tmpDir, "outside.md");
   fs.writeFileSync(outside, "x");

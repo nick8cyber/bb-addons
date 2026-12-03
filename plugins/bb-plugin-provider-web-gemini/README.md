@@ -62,6 +62,10 @@ ACP-провайдер «Gemini Web» (`acp-web-gemini`, обратная сов
 
 Если `scripts/glogin.mjs` упирается в `signin/rejected` (антибот Google на холодном профиле), вход делает владелец через web-VNC: headed-хром под Xvfb на CDP-порту аккаунта + VNC-мост наружу через `bb connect expose`. Процедура и правила (гейт `/app` открывается только реальным кликом владельца; `Continue` на speedbump пароля пропускает смену; не закрывать окно Chrome) — в спецификации `docs/specs/provider-argon.md` §7 и `infra/provider-argon.md` в KB.
 
+## Файлы, приложенные к сообщению
+
+Файлы из сообщения (`resource_link` с `file://`, `localFile`, `image`) принимаются, если лежат в рабочей папке сессии, в её `additionalDirectories` или в папке вложений своего BB-треда — `$BB_THREAD_STORAGE/Attachments` (туда BB копирует файлы, приложенные к сообщению). Чувствительные файлы (`.env` и т. п.) отклоняются в любой из этих папок.
+
 ## Работа через AI Studio
 
 Второй путь к тем же моделям: обычный веб-интерфейс `aistudio.google.com` под тем же вошедшим Google-аккаунтом из пула. Нужен, когда `gemini.google.com` отказывает, сбрасывает чат или молчит на долгих запросах (Neon, High).
