@@ -32,6 +32,7 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 <button class="ctrl-enter-submits" id="run">Run Ctrl keyboard_return</button>
 <button data-test-id="add-media-button" aria-label="Insert images, videos, audio, or files" id="plus">+</button>
 <div id="upload-menu" class="hidden"><button role="menuitem" class="upload-file-menu-item">Upload files</button></div>
+<div class="composer-attachments-shelf" id="shelf"></div>
 <input class="file-input" type="file" multiple>
 <mat-dialog-container id="copyright-acknowledgement-dialog" class="hidden"><button aria-label="Agree to the copyright acknowledgement">Acknowledge</button></mat-dialog-container>
 <script>
@@ -45,31 +46,59 @@ $('think').onclick = () => $('opts').classList.toggle('hidden');
 document.querySelectorAll('mat-option').forEach((o) => o.onclick = () => { $('think').textContent = o.textContent; $('opts').classList.add('hidden'); });
 $('grounding').onclick = (e) => e.target.setAttribute('aria-checked', e.target.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
 $('plus').onclick = () => $('upload-menu').classList.remove('hidden');
-document.querySelector('.upload-file-menu-item').onclick = () => { $('copyright-acknowledgement-dialog').classList.remove('hidden'); };
+document.querySelector('.upload-file-menu-item').onclick = () => {
+  $('upload-menu').classList.add('hidden');
+  if (document.body.dataset.upload) document.querySelector('.file-input').click();
+  else $('copyright-acknowledgement-dialog').classList.remove('hidden');
+};
+document.querySelector('.file-input').onchange = (event) => {
+  for (const file of event.target.files) {
+    const chip = document.createElement('ms-prompt-media');
+    chip.innerHTML = '<span class="name"></span><span data-test-id="token-count"></span><button aria-label="Remove media">Remove</button>';
+    chip.querySelector('.name').textContent = file.name;
+    chip.querySelector('button').onclick = () => chip.remove();
+    if (document.body.dataset.upload !== 'slow') chip.querySelector('[data-test-id]').textContent = '20 tokens';
+    $('shelf').append(chip);
+  }
+  event.target.value = '';
+};
 function turn(role, inner) {
   const t = document.createElement('ms-chat-turn');
+  t.id = "turn-" + crypto.randomUUID();
   t.innerHTML = '<div class="chat-turn-container ' + role + '">' + inner + '</div>';
   $('chat').appendChild(t); return t;
 }
-function send() {
-  if (generating || !$('tb').value) return;
-  const text = $('tb').value; $('tb').value = '';
-  turn('user', '<ms-text-chunk>' + text.slice(0, 40).replace(/</g, '') + '</ms-text-chunk>');
+function send(rerun = false) {
+  if (generating || (!rerun && !$('tb').value)) return;
+  const text = rerun ? document.body.dataset.received : $('tb').value;
+  document.body.dataset.received = text; $('tb').value = '';
+  $('shelf').replaceChildren();
+  if (!rerun) turn('user', '<ms-text-chunk>' + text.slice(0, 40).replace(/</g, '') + '</ms-text-chunk>');
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
-  if (MODE === 'error') {
+  const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
+  if (MODE === 'error' || errorOnce) {
+    localStorage.setItem('tried', 'yes');
+    const rerunButton = document.createElement('button');
+    rerunButton.setAttribute('aria-label', 'Rerun this turn');
+    m.append(rerunButton);
+    rerunButton.onclick = () => { m.remove(); send(true); };
     setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="model-error">error Model isn\\'t available right now. Please wait a minute and try again.</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 700);
     return;
   }
-  setTimeout(() => { m.querySelector('.model').innerHTML = '<ms-thought-chunk><ms-text-chunk>thinking about it</ms-text-chunk></ms-thought-chunk>'; }, 500);
+  setTimeout(() => { m.className = 'thought-activity-host'; m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking about it</div>'; }, 500);
   setTimeout(() => {
     lastAnswer = '# Verdict\\n\\n* finding one\\n* finding two with **bold**';
     const a = turn('model', '<ms-text-chunk># Verdict\\nfinding one\\nfinding two with bold</ms-text-chunk><button aria-label="Open options">more_vert</button>');
-    m.remove(); generating = false; $('run').textContent = 'Run Ctrl keyboard_return';
+    if (text.startsWith('follow up')) {
+      lastAnswer = text;
+      a.querySelector('ms-text-chunk').textContent = text;
+    }
+    generating = false; $('run').textContent = 'Run Ctrl keyboard_return';
     a.querySelector('[aria-label="Open options"]').onclick = () => {
       const mi = document.createElement('button'); mi.setAttribute('role', 'menuitem'); mi.textContent = 'markdown_copy Copy as markdown';
-      mi.onclick = () => { navigator.clipboard.writeText(lastAnswer); mi.remove(); };
+      mi.onclick = () => { const copy = document.createElement('textarea'); copy.value = text === 'copy mismatch' ? 'unrelated response' : lastAnswer; document.body.append(copy); copy.select(); document.execCommand('copy'); copy.remove(); mi.remove(); };
       document.body.appendChild(mi);
     };
   }, 2200);
@@ -101,11 +130,12 @@ async function startChrome() {
 
 const ctx = { mock: null, chrome: null, driver: null };
 test("setup", { skip: !haveChrome && "Chrome binary not found" }, async () => {
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = '0';
   ctx.mock = await startMock();
   ctx.chrome = await startChrome();
   process.env.WEB_GEMINI_AISTUDIO_URL = ctx.mock.url;
   ctx.driver = require("../src/aistudio-driver.js");
-  ctx.driver._setHooks({ ensureChrome: async () => {} }); // Chrome is already running on the test port
+  ctx.driver._setHooks({ ensureChrome: async ({ headless }) => assert.equal(headless, 'xvfb') }); // Chrome is already running on the test port
 });
 
 const run = (extra = {}) => ctx.driver.sendPrompt({
@@ -116,7 +146,8 @@ test("happy path: settings are applied and the Markdown answer is returned", { s
   const events = [];
   const thoughts = [];
   let submitted = 0;
-  const res = await run({ onEvent: (e) => events.push(e.msg), onThoughtChunk: (c) => thoughts.push(c), onSubmitted: () => submitted++ });
+  const diagnostics = fs.mkdtempSync(path.join(os.tmpdir(), "studio-evidence-"));
+  const res = await run({ screenshotDir: diagnostics, onEvent: (e) => events.push(e.msg), onThoughtChunk: (c) => thoughts.push(c), onSubmitted: () => submitted++ });
   assert.equal(res.text, "# Verdict\n\n* finding one\n* finding two with **bold**");
   assert.equal(res.textSource, "aistudio-copy-markdown");
   assert.equal(res.meta.temporary, true, "temporary chat on");
@@ -124,6 +155,8 @@ test("happy path: settings are applied and the Markdown answer is returned", { s
   assert.equal(res.meta.thinkingShown, "High");
   assert.equal(res.meta.insertedChars, "audit this\nline two".length);
   assert.match(res.convId, /^aist-/);
+  assert.deepEqual(fs.readdirSync(diagnostics), []);
+  fs.rmdirSync(diagnostics);
   assert.equal(submitted, 1);
   assert.ok(thoughts.join("").includes("thinking about it"));
   assert.ok(events.some((m) => m.includes("grounding: true -> false")));
@@ -140,10 +173,17 @@ test("temporary chat can be declined", { skip: !haveChrome && "no Chrome", timeo
 });
 
 test("capacity refusal in the model turn becomes a rotatable 'unavailable' error", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const evidence = fs.mkdtempSync(path.join(os.tmpdir(), "studio-failure-"));
   await assert.rejects(
-    () => runWithCookie("error"),
-    (e) => e.kind === "unavailable" && e.code === "WEB_GEMINI_AISTUDIO_UNAVAILABLE" && /isn.t available/.test(e.message),
+    () => runWithCookie("error", { screenshotDir: evidence, maskText: () => "masked error" }),
+    (e) => {
+      const record = JSON.parse(fs.readFileSync(path.join(evidence, e.stallEvidence.path)));
+      assert.equal(record.message, "masked error");
+      assert.ok(fs.existsSync(path.join(evidence, record.snapshot)));
+      return e.kind === "unavailable" && e.code === "WEB_GEMINI_AISTUDIO_UNAVAILABLE";
+    },
   );
+  fs.rmSync(evidence, { recursive: true });
 });
 
 test("a chat that vanishes after submit is reported, not waited on forever", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
@@ -152,11 +192,20 @@ test("a chat that vanishes after submit is reported, not waited on forever", { s
 
 test("follow-ups reuse the marked AI Studio tab; files are explicit until upload consent", { skip: !haveChrome && "no Chrome" }, async () => {
   const first = await run();
-  const second = await run({ convId: first.convId, isNewChat: false });
+  const second = await run({ convId: first.convId, isNewChat: false, thinking: 'low', prompt: 'follow up answer' });
+  assert.equal(second.text, 'follow up answer');
+  assert.equal(second.meta.thinkingShown, 'Low');
+  assert.equal(second.meta.beforeModelTurns, 2);
   assert.equal(second.meta.resumed, true);
   const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-file-")), "pkg.md");
   fs.writeFileSync(tmp, "CODEWORD_INLINE");
   const inline = await run({ files: [tmp] });
+  const browser = await ctx.driver.getPlaywright().chromium.connectOverCDP('http://127.0.0.1:' + ctx.chrome.port);
+  try {
+    const pages = browser.contexts()[0].pages();
+    const bodies = await Promise.all(pages.map((page) => page.evaluate(() => document.body.dataset.received)));
+    assert.ok(bodies.some((body) => body?.includes('CODEWORD_INLINE')));
+  } finally { await browser.close(); }
   assert.equal(inline.meta.fileMode, "inline");
   assert.equal(inline.meta.files[0].name, "pkg.md");
   await assert.rejects(() => run({ files: [tmp], fileMode: "upload" }), (e) => e.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT");
@@ -169,6 +218,14 @@ test("failure classes map onto the pool's rotation rules", async () => {
   assert.equal(unavailable.category, "transient");
   assert.equal(unavailable.rotatable, true);
   assert.equal(unavailable.cooldownMs, 0, "a capacity refusal must not park the account for 30 minutes");
+  for (const [message, duration] of [
+    ["Quota exceeded, resets in 2 hours 3 minutes", 7_380_000],
+    ["Quota exceeded, try again tomorrow", 86_400_000],
+    ["Quota exceeded, try again later", 60_000],
+  ]) {
+    const quota = classifyFailure(Object.assign(new Error(message), { code: "WEB_GEMINI_AISTUDIO_QUOTA" }));
+    assert.equal(quota.cooldownMs, duration);
+  }
   const login = classifyFailure(new Error("AI Studio session is not authenticated (sign in required)"));
   assert.equal(login.category, "auth-dead");
   const blocked = classifyFailure(Object.assign(new Error("unknown dialog on AI Studio page: terms"), { code: "WEB_GEMINI_UNKNOWN_DIALOG" }));
@@ -220,17 +277,89 @@ test("a missing conversation gives the user a recovery message", { skip: !haveCh
 });
 
 // mock mode travels in a cookie set on the mock origin before the driver opens its own tab
-async function runWithCookie(mode) {
+async function runWithCookie(mode, options) {
   const { chromium } = ctx.driver.getPlaywright();
   const b = await chromium.connectOverCDP(`http://127.0.0.1:${ctx.chrome.port}`);
   try {
     await b.contexts()[0].addCookies([{ name: "mockmode", value: mode, url: ctx.mock.url }]);
-    return await run();
+    return await run(options);
   } finally {
     await b.contexts()[0].clearCookies().catch(() => {});
     await b.close().catch(() => {});
   }
 }
+
+test("capacity retry reopens a fresh chat and reruns the failed follow-up", { skip: !haveChrome }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  const notices = [];
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
+  try {
+    const foreign = await b.contexts()[0].newPage();
+    await foreign.goto(ctx.mock.url);
+    await foreign.evaluate(() => { window.name = "user-dashboard"; window.__aistudioLastUsedAt = 1; });
+    const seed = await run();
+    assert.equal(foreign.isClosed(), false);
+    await foreign.close();
+    const pageFor = async (id) => {
+      for (const page of b.contexts()[0].pages()) {
+        if (await page.evaluate(() => window.name) === "bb-aistudio:" + id) return page;
+      }
+    };
+    const seedPage = await pageFor(seed.convId);
+    await seedPage.evaluate(() => localStorage.removeItem("tried"));
+    const opts = { prompt: "capacity retry", onEvent: (e) => { if (e.kind) notices.push(e); } };
+    const fresh = await run(opts);
+    assert.equal(fresh.meta.retries, 1);
+    const page = await pageFor(fresh.convId);
+    await page.evaluate(() => localStorage.removeItem("tried"));
+    const continued = await run({ ...opts, convId: fresh.convId, isNewChat: false });
+    assert.equal(continued.meta.retries, 1);
+    assert.equal(await page.locator(".chat-turn-container.user").count(), 2);
+    assert.equal(notices.length, 2);
+    const ctl = new AbortController();
+    await page.evaluate(() => localStorage.removeItem("tried"));
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "60000";
+    await assert.rejects(run({ ...opts, signal: ctl.signal, onEvent(e) { if (e.kind) ctl.abort(); } }), { code: "ARGON_CANCELLED" });
+  } finally {
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
+    delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
+    await b.close();
+  }
+});
+
+test("copies the verified answer, counts duplicate names and clears a cancelled upload", { skip: !haveChrome }, async () => {
+  const chunks = [];
+  const first = await run({ prompt: "copy mismatch", onChunk: (chunk) => chunks.push(chunk) });
+  assert.equal(first.textSource, "aistudio-dom");
+  assert.deepEqual(chunks, [first.text]);
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-chips-"));
+  try {
+    const files = ["one", "two"].map((value) => {
+      fs.mkdirSync(path.join(dir, value));
+      const file = path.join(dir, value, "sample.txt");
+      fs.writeFileSync(file, value);
+      return file;
+    });
+    let tab;
+    for (const page of b.contexts()[0].pages()) {
+      if (await page.evaluate(() => window.name) === "bb-aistudio:" + first.convId) tab = page;
+    }
+    await tab.evaluate(() => { document.body.dataset.upload = "ready"; });
+    const opts = { files, fileMode: "upload", isNewChat: false, convId: first.convId };
+    const delivered = await run(opts);
+    assert.equal(delivered.meta.uploaded.length, 2);
+    await tab.evaluate(() => { document.body.dataset.upload = "slow"; });
+    const controller = new AbortController();
+    const observed = tab.locator(".composer-attachments-shelf button").first().waitFor().then(() => controller.abort());
+    await Promise.all([observed, assert.rejects(run({ ...opts, signal: controller.signal }), { code: "ARGON_CANCELLED" })]);
+    assert.equal(await tab.locator("ms-prompt-media").count(), 0);
+  } finally {
+    await b.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("teardown", async () => {
   try { ctx.mock?.srv.close(); } catch {}

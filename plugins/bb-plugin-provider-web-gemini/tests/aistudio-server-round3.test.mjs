@@ -35,6 +35,16 @@ function rpc(proc) {
   return { send, wait, lines };
 }
 
+test("journal conversation IDs belong to one transport", async () => {
+  const { conversationForSite } = await import("../src/turn-journal.mjs");
+  const old = { convId: "old-web" };
+  const saved = { convId: "temporary-conversation", site: "aistudio" };
+  assert.equal(conversationForSite(old, "aistudio"), null);
+  assert.equal(conversationForSite(old, "gemini"), old.convId);
+  assert.equal(conversationForSite(saved, "gemini"), null);
+  assert.equal(conversationForSite(saved, "aistudio"), saved.convId);
+});
+
 test("AI Studio server tool round keeps conversation, files and Drive warning separate", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-server-round3-"));
   const notes = path.join(dir, "notes");
@@ -63,6 +73,8 @@ test("AI Studio server tool round keeps conversation, files and Drive warning se
     await r.wait(1);
     r.send({ id: 2, method: "session/new", params: { cwd: dir } });
     const sessionId = (await r.wait(2)).result.sessionId;
+    r.send({ id: 7, method: "session/set_mode", params: { sessionId, modeId: "write" } });
+    assert.match(JSON.stringify((await r.wait(7)).error), /AI Studio provider is read-only/);
     r.send({ id: 3, method: "session/set_config_option", params: { sessionId, configId: "aistudio_files", value: "upload" } });
     const configured = await r.wait(3);
     assert.ok(configured.result.configOptions.some((x) => x.id === "aistudio_files" && x.currentValue === "upload"));
@@ -90,7 +102,7 @@ test("AI Studio server tool round keeps conversation, files and Drive warning se
     assert.equal(logged[0].convId, null);
     assert.equal(logged[1].convId, "mock-aistudio-conv");
     assert.ok(logged[0].files?.some((x) => String(x).endsWith("secret.txt")));
-    assert.match(response.result?.stopReason || "", /end_turn/);
+    assert.ok(updates.some((x) => x.content?.text?.includes("FINAL_SECRET READ_OK")));
   } finally {
     proc.stdin.end();
     await new Promise((resolve) => proc.once("exit", resolve));
@@ -104,7 +116,7 @@ test("server accepts the next ordinary prompt after cancellation", async () => {
   fs.writeFileSync(pool, JSON.stringify({ accounts: [{ id: "mock", cdpPort: 9232, profileDir: dir }] }));
   const proc = spawn(process.execPath, [path.join(root, "acp-server.mjs")], {
     cwd: root,
-    env: { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_STATE_DIR: dir, WEB_GEMINI_POOL_FILE: pool, WEB_GEMINI_DRIVER_MODULE: driver, WEB_GEMINI_TEST_DRIVER_MODE: "slow_cancel" },
+    env: { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_STATE_DIR: dir, WEB_GEMINI_POOL_FILE: pool, WEB_GEMINI_DRIVER_MODULE: driver, WEB_GEMINI_TEST_DRIVER_MODE: "slow_cancel", WEB_GEMINI_TEST_CLEANUP_MS: "15500" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const r = rpc(proc);
@@ -115,7 +127,11 @@ test("server accepts the next ordinary prompt after cancellation", async () => {
     r.send({ id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "long" }] } });
     await new Promise((resolve) => setTimeout(resolve, 100));
     r.send({ method: "session/cancel", params: { sessionId } });
+    await new Promise((resolve) => setTimeout(resolve, 15100));
+    const ledger = JSON.parse(fs.readFileSync(path.join(dir, "accounts-state.json"), "utf8"));
+    assert.equal(ledger.leases.mock?.pid, proc.pid);
     const cancelled = await r.wait(3);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "accounts-state.json"), "utf8")).leases, {});
     assert.equal(cancelled.result?.stopReason, "cancelled");
     r.send({ id: 4, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "next" }] } });
     const next = await r.wait(4, 10_000);

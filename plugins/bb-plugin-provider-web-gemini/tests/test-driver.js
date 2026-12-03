@@ -93,12 +93,13 @@ if (require.main === module) {
         if (opts.fileMode === 'upload' && opts.files?.length && typeof opts.onEvent === 'function') {
           opts.onEvent({ msg: `AI Studio: файлы ${opts.files.map((p) => String(p).split(/[\\/]/).pop()).join(', ')} загружаются в Google Drive аккаунта ${opts.accountId || 'test'}. Они могут использоваться для улучшения продуктов Google.` });
         }
-        const answer = opts.convId ? `FINAL_SECRET ${opts.prompt.includes('ROUND2') ? 'ROUND2' : 'OK'}` : '<tool name="read_file" path="notes/secret.txt"/>';
+        const answer = opts.convId ? `FINAL_SECRET ${opts.prompt.includes('SERVER_ROUND3_SECRET') ? 'READ_OK' : 'MISSING'}` : '<tool name="read_file" path="notes/secret.txt"/>';
         if (typeof opts.onChunk === 'function') opts.onChunk(answer);
         return { convId: opts.convId || 'mock-aistudio-conv', text: answer, rawText: answer };
       }
       if (mode === 'slow_cancel' && !opts.convId && !cancelledOnce) {
         while (!(opts.shouldCancel && opts.shouldCancel())) await new Promise((resolve) => setTimeout(resolve, 20));
+        if (process.env.WEB_GEMINI_TEST_CLEANUP_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.WEB_GEMINI_TEST_CLEANUP_MS)));
         cancelledOnce = true;
         const e = new Error('prompt cancelled');
         e.code = 'ARGON_CANCELLED';

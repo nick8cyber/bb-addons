@@ -1127,7 +1127,7 @@ test("5. Full JSON-RPC cycle of acp-server.mjs in ARGON_FAKE=1 mode with lease r
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "300",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1441,7 +1441,7 @@ test("6. Automatic lease release upon SIGTERM during prompt execution", async ()
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "1200",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1552,7 +1552,7 @@ test("7. Close stdin during active prompt with ARGON_FAKE_DELAY_MS=10000 release
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "10000",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1701,7 +1701,7 @@ test("8. PLUG-281/PLUG-303 prompt-size guard and spill (r22): driver boundary, p
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_MAX_PROMPT_BYTES: "300",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -2137,8 +2137,13 @@ test("10b. legacy accounts-state.json with lockedModels:['argon'] normalizes to 
 test("11. acp-server slog and lifecycle guards, driver :visible and RU selectors", async () => {
   // 1. slog writes to acp-server.log under STATE_DIR
   const tmpDir = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "argon-slog-test-")));
-  process.env.ARGON_STATE_DIR = tmpDir;
-  slog("test:stage", { foo: "bar" });
+  const previous = process.env.WEB_GEMINI_STATE_DIR;
+  process.env.WEB_GEMINI_STATE_DIR = tmpDir;
+  try { slog("test:stage", { foo: "bar" }); }
+  finally {
+    if (previous === undefined) delete process.env.WEB_GEMINI_STATE_DIR;
+    else process.env.WEB_GEMINI_STATE_DIR = previous;
+  }
   const logFile = path.join(tmpDir, "acp-server.log");
   assert.ok(fs.existsSync(logFile), "acp-server.log must be created");
   const logContent = fs.readFileSync(logFile, "utf8");
@@ -2593,7 +2598,7 @@ test("16. PLUG-280 model↔account selector filtering and incompatibility resets
   const serverProc = spawnServer({
     ...process.env,
     ARGON_FAKE: "1",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -3072,7 +3077,7 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
         leases: {},
       }) + "\n"
     );
-  const unlockEnv = { ...process.env, ARGON_STATE_DIR: tmpDir, ARGON_BACKENDS: "[]" };
+  const unlockEnv = { ...process.env, WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir, ARGON_BACKENDS: "[]" };
   const runUnlock = (args) =>
     execSync(`node acp-server.mjs unlock ${args}`, { cwd: PLUGIN_ROOT, env: unlockEnv, stdio: "pipe" });
   const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -3148,7 +3153,7 @@ test("18. PLUG-285: bb <system_instructions> blocks stripped from session/prompt
   const serverProc = spawnServer({
     ...process.env,
     ARGON_FAKE: "1",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -3385,6 +3390,18 @@ test("19. PLUG-291: uploads/downloads — collectUploadFiles, pruneDir, spill ho
     const okAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${att}` }], sess);
     assert.ok(!okAtt.error, `unexpected error: ${okAtt.error}`);
     assert.deepEqual(okAtt.files, [fs.realpathSync(att)]);
+    for (const name of [".env", "id_rsa"]) {
+      const copied = path.join(storage, "Attachments", "attach-731-" + name);
+      fs.writeFileSync(copied, "fixture");
+      assert.match(collectUploadFiles([{ type: "resource_link", uri: "file://" + copied, name }], sess).error, /sensitive/);
+      assert.match(collectUploadFiles([{ type: "localFile", path: att, title: name }], sess).error, /sensitive/);
+    }
+    const linked = path.join(tmpDir, "linked-storage");
+    fs.mkdirSync(linked);
+    fs.symlinkSync(otherThread, path.join(linked, "Attachments"));
+    process.env.BB_THREAD_STORAGE = linked;
+    assert.match(collectUploadFiles([{ type: "localFile", path: foreign }], sess).error, /outside/);
+    process.env.BB_THREAD_STORAGE = storage;
     const errNotAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${notAtt}` }], sess);
     assert.ok(errNotAtt.error && /outside session roots/.test(errNotAtt.error));
     const errForeign = collectUploadFiles([{ type: "resource_link", uri: `file://${foreign}` }], sess);
@@ -9218,7 +9235,7 @@ test("38. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     const driverLog = path.join(tmpDir, "driver-calls.jsonl");
     const serverProc = spawnServer({
       ...process.env,
-      ARGON_STATE_DIR: tmpDir,
+      WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
       ARGON_POOL_FILE: poolFile,
       WEB_GEMINI_DRIVER_MODULE: mockDriver,
       WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout_once",
@@ -9263,7 +9280,7 @@ test("38. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     );
     const serverProc = spawnServer({
       ...process.env,
-      ARGON_STATE_DIR: tmpDir,
+      WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
       ARGON_POOL_FILE: poolFile,
       WEB_GEMINI_DRIVER_MODULE: mockDriver,
       WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout",
