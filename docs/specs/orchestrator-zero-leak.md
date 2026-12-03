@@ -1,14 +1,17 @@
 ---
 title: Изоляция данных и исполнение в песочнице (Zero-Leak Sandbox)
 status: approved
-updated: 2026-11-28
-revision: 34.7 (r34.7 / PLUG-438 — Б5 по уровню доверия, не по имени маршрута)
+updated: 2026-12-03
+revision: 34.8 (r34.8 / PLUG-449 — статус поэтапной реализации PLUG-449 → PLUG-459 → PLUG-460, временная блокировка orchestrator.md §33.0, умолчание trust по провайдеру PROVIDER_DEFAULT_TRUST; r34.7 / PLUG-438 — Б5 по уровню доверия, не по имени маршрута)
 ---
 
 # Изоляция данных и исполнение в песочнице (Zero-Leak Sandbox)
 
 > [!IMPORTANT] Нормативный статус
 > Документ развивает требования [ADR-0035](../adr/0035-orchestrator-zero-leak-sandbox.md), устраняет 5 критических блокеров независимого аудита безопасности (тред `thr_coordinator`) и регламентирует безопасное подключение публичных и бесплатных моделей (OpenCode free, веб-Gemini/Argon) в оркестратор.
+
+> [!WARNING] Статус реализации (`PLUG-449`, актуализировано 03.12.2026)
+> Реализация Zero-Leak Sandbox разбита на 3 последовательные задачи: `PLUG-449` (матрица доверия и временная блокировка [orchestrator.md §33.0](orchestrator.md#330-временная-блокировка-public-маршрутов-на-конфиденциальных-проектах-plug-449)), `PLUG-459` (DLP Redaction Engine, Egress Response Filter и санитизация stderr, §4) и `PLUG-460` (Snapshot Sandbox, запуск в `bwrap` + `prlimit`, возврат патчей и снятие заглушки `ZERO_LEAK_SANDBOX_AVAILABLE`, §3, §5–6). До выкладки `PLUG-460` public-маршруты на конфиденциальных проектах получают отказ `sandbox-not-implemented`.
 
 ---
 
@@ -419,7 +422,7 @@ export interface PolicyRoute {
   maxPromptBytes?: number;
 
   // --- Новые поля ревизии 34.3 (Zero-Leak Sandbox) ---
-  /** Уровень доверия маршрута (по умолчанию: 'trusted-cloud') */
+  /** Уровень доверия маршрута. Не задан — по провайдеру (orchestrator.md §33.0 п.1, PLUG-449): claude-code, codex, acp-devin → 'trusted-cloud', иначе 'public' */
   trust?: RouteTrustLevel;
   /** Разрешён ли доступ к путям из confidentialPaths (по умолчанию: true для trusted-local/trusted-cloud, false для public) */
   confidentialPathsAllowed?: boolean;
@@ -441,7 +444,8 @@ export interface PolicyRoute {
    - Полный строгий DLP-фильтр (RFC ASCII-маскирование хостов, IP, токенов).
    - Физическое исключение `confidentialPaths`.
    - Исполнение:
-     - для всех ролей (`executor`, `auditor`, `researcher`, `architect`): исполнение строго в Snapshot Sandbox на базе Bubblewrap с сетевым карантином (`--unshare-all`) при успешном Sandbox Preflight Probe. Для моделей без нативных инструментов файловую работу в изолированном снимке выполняет внутренний агент плагина провайдера ([ADR-0034](../adr/0034-provider-web-gemini-inner-agent.md)). Режим «маршрут без инструментов» (`tools: false`) и сборка пакета материалов первого сообщения оркестратором полностью удалены (ADR-0036, PLUG-316).
+     - **переходный этап `PLUG-449` / `PLUG-459` (`ZERO_LEAK_SANDBOX_AVAILABLE = false`):** до выкладки Snapshot Sandbox (`PLUG-460`) действует [orchestrator.md §33.0](orchestrator.md#330-временная-блокировка-public-маршрутов-на-конфиденциальных-проектах-plug-449) — `public`-маршруты полностью блокируются (`sandbox-not-implemented`) для всех конфиденциальных проектов и допускаются на штатном worktree только для проектов, явно внесённых владельцем в `publicProjects` при пустом `confidentialPaths`;
+     - **целевой режим с этапа `PLUG-460` (`ZERO_LEAK_SANDBOX_AVAILABLE = true`):** для всех ролей (`executor`, `auditor`, `researcher`, `architect`) исполнение строго в Snapshot Sandbox на базе Bubblewrap с сетевым карантином (`--unshare-all`) при успешном Sandbox Preflight Probe. Для моделей без нативных инструментов файловую работу в изолированном снимке выполняет внутренний агент плагина провайдера ([ADR-0034](../adr/0034-provider-web-gemini-inner-agent.md)). Режим «маршрут без инструментов» (`tools: false`) и сборка пакета материалов первого сообщения оркестратором полностью удалены (ADR-0036, PLUG-316).
 
 ### 5.2. Правило Fail-Closed (Вектор 5: Mosaic-эффект и защита от эксфильтрации через серию задач)
 
