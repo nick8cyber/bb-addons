@@ -1715,25 +1715,12 @@ async function recoverLegacyReleaseBinding(
   if (!release || !projectId || !repoPath || !deps.cmd) return null;
   try {
     if (release.host_id && release.host_id !== await deps.localHostId?.()) return null;
-    const [originRes, commonRes] = await Promise.all([
-      deps.cmd.run("git", ["-C", repoPath, "remote", "get-url", "origin"], {
-        timeoutMs: 15_000,
-      }),
-      deps.cmd.run("git", ["-C", repoPath, "rev-parse", "--git-common-dir"], {
-        timeoutMs: 15_000,
-      }),
-    ]);
-    if (originRes.exitCode !== 0 || commonRes.exitCode !== 0) {
-      return null;
-    }
-    const rawCommon = commonRes.stdout.trim();
-    const commonPath = pathIsAbsolute(rawCommon)
-      ? rawCommon
-      : resolvePath(repoPath, rawCommon);
+    const identity = await releaseGitIdentity(deps, repoPath);
+    if (!identity) return null;
     return {
       project_id: projectId,
-      origin: normalizeGitOrigin(originRes.stdout.trim()),
-      git_common_dir: realpathSync(commonPath),
+      origin: identity.origin,
+      git_common_dir: identity.gitCommonDir,
       has_untrusted_operator_metadata: true,
       release_id: release.id,
     };
@@ -1754,9 +1741,10 @@ async function releaseGitIdentity(
     ]);
     if (origin.exitCode !== 0 || origin.timedOut || commonDir.exitCode !== 0 || commonDir.timedOut) return null;
     const dir = commonDir.stdout.trim();
-    if (!dir) return null;
+    const normalizedOrigin = normalizeGitOrigin(origin.stdout);
+    if (!dir || !normalizedOrigin) return null;
     return {
-      origin: normalizeGitOrigin(origin.stdout.trim()),
+      origin: normalizedOrigin,
       gitCommonDir: realpathSync(pathIsAbsolute(dir) ? dir : resolvePath(repoPath, dir)),
     };
   } catch {
@@ -1777,13 +1765,13 @@ async function confirmReleaseEnvironment(
   binding: ZeroLeakReleaseRepoBinding,
   environment: { type: string; hostId?: string },
   coordinatorThreadId?: string | null,
-): Promise<boolean> {
-  if (!deps.cmd) return false;
+): Promise<{ hostId: string; repoPath: string } | null> {
+  if (!deps.cmd) return null;
   try {
     const localHost = await deps.localHostId?.() ?? "";
-    if (!localHost) return false;
+    if (!localHost) return null;
     const targetHost = environment.hostId ?? localHost;
-    if (targetHost !== localHost) return false;
+    if (targetHost !== localHost) return null;
     const projects = await runJson<BbProjectListItem[]>(
       deps.bbCli, ["project", "list", "--json"], { timeoutMs: 30_000 },
     );
@@ -1793,25 +1781,27 @@ async function confirmReleaseEnvironment(
       // supplies either its environment or at least its host, and the
       // project may have several sources. Every possible resolution must
       // therefore be proven local and bound to the audited repository.
-      if (sources.length === 0) return false;
+      let repoPath: string | null = null;
       for (const source of sources) {
         if (
           source.type !== "local_path" ||
           !source.path ||
           (source.hostId && source.hostId !== localHost)
         ) {
-          return false;
+          return null;
         }
-        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, source.path), binding)) {
-          return false;
+        const path = realpathSync(source.path);
+        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, path), binding)) {
+          return null;
         }
+        if (!repoPath || source.isDefault) repoPath = path;
       }
-      if (!coordinatorThreadId || !deps.threads?.get) return false;
+      if (!repoPath || !coordinatorThreadId || !deps.threads?.get) return null;
       const parentThread = await deps.threads.get({
         threadId: coordinatorThreadId,
         include: "environment",
       }).catch(() => null);
-      if (!parentThread || typeof parentThread.projectId !== "string") return false;
+      if (!parentThread || typeof parentThread.projectId !== "string") return null;
       if (parentThread.projectId === binding.project_id) {
         const parentEnv = parentThread.environment;
         if (
@@ -1822,19 +1812,24 @@ async function confirmReleaseEnvironment(
           (parentEnv.projectId && parentEnv.projectId !== binding.project_id) ||
           (parentEnv.status && parentEnv.status !== "ready")
         ) {
-          return false;
+          return null;
         }
-        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, parentEnv.path), binding)) {
-          return false;
+        const parentPath = realpathSync(parentEnv.path);
+        if (!sameReleaseGitIdentity(await releaseGitIdentity(deps, parentPath), binding)) {
+          return null;
         }
+        repoPath = parentPath;
       }
-      return true;
+      return { hostId: targetHost, repoPath };
     }
-    const repoPath = projectRepoPath(projects, binding.project_id, targetHost, localHost);
-    if (!repoPath) return false;
-    return sameReleaseGitIdentity(await releaseGitIdentity(deps, repoPath), binding);
+    const sourcePath = projectRepoPath(projects, binding.project_id, targetHost, localHost);
+    if (!sourcePath) return null;
+    const repoPath = realpathSync(sourcePath);
+    return sameReleaseGitIdentity(await releaseGitIdentity(deps, repoPath), binding)
+      ? { hostId: targetHost, repoPath }
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -2236,10 +2231,11 @@ async function dispatchViaSpawn(
   const checkGate = async (
     current: PresetSnapshot,
     unconfirmedRepository = context.unconfirmedRepository,
+    refusalRow = row,
   ) => {
     const { policy, route } = await checkRoute(current);
     const gate = zeroLeakGate({ ...context, unconfirmedRepository, policy, route, routeName: row.route }, t);
-    if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
+    if (!gate.allowed) return refuseDispatch(refusalRow, opts, deps, gate.error);
     return gate.trust;
   };
   const trust = await checkGate(currentSnapshot);
@@ -2260,13 +2256,19 @@ async function dispatchViaSpawn(
   }
 
   // (в) The environment from the preset — `presetSpawnEnvironment`.
-  let environment: unknown;
+  let environment:
+    | { type: "project-default" }
+    | {
+        type: "host";
+        hostId: string;
+        workspace:
+          | { type: "managed-worktree"; baseBranch: { kind: "default" } | { kind: "named"; name: string } }
+          | { type: "unmanaged"; path: string };
+      } = { type: "project-default" };
   // §22.2: set when the published-base check could not run — the
   // delegate response carries «база не проверена: <причина>».
   let baseUnchecked: string | undefined;
-  if (p!.environmentKind === "project-default") {
-    environment = { type: "project-default" };
-  } else {
+  if (p!.environmentKind !== "project-default") {
     let hostId = p!.machineId ?? "";
     if (!hostId) {
       try {
@@ -2332,7 +2334,7 @@ async function dispatchViaSpawn(
   let auditInput: ReturnType<typeof readReleaseAuditInput> = null;
   if (isReleaseAudit) {
     const confirmed = releaseBinding && await confirmReleaseEnvironment(
-      deps, releaseBinding, environment as { type: string; hostId?: string },
+      deps, releaseBinding, environment,
       row.coordinator_thread_id,
     );
     auditInput = readReleaseAuditInput(store, row, t, trust);
@@ -2429,17 +2431,43 @@ async function dispatchViaSpawn(
   // the release associated with this audit chain is still in status 'auditing'.
   // If the release is terminal (failed/rejected/publishing/published) or deleted,
   // forbidden to spawn an orphan audit thread — cancel the delegation without spawn.
-  if (row.level === "release-audit") {
+  if (isReleaseAudit) {
     const rootId = opts.auditRootDelegationId ?? store.reissueChainRootId(row);
     if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
       return { threadId: null, status: "cancelled", setupErrors: [] };
     }
+    const preSpawnConfirmed = releaseBinding && await confirmReleaseEnvironment(
+      deps, releaseBinding, environment, row.coordinator_thread_id,
+    );
+    // The environment check awaits local Git and BB. Check cancellation
+    // again before handing the verified input to the provider.
+    if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
+      return { threadId: null, status: "cancelled", setupErrors: [] };
+    }
     const preSpawnRow = store.get(row.id);
-    const preSpawnAuditInput = preSpawnRow && readReleaseAuditInput(store, preSpawnRow, t, finalGate.trust);
+    if (!preSpawnRow || store.findSetupError(preSpawnRow, "coordinator-cancel-pending")) {
+      return { threadId: null, status: "cancelled", setupErrors: [] };
+    }
+    if (!preSpawnConfirmed) {
+      if (finalGate.trust === "public") await checkGate(finalPreset, true, preSpawnRow);
+      return refuseDispatch(
+        preSpawnRow, opts, deps,
+        "audit environment cannot be verified",
+        "release-repository-unconfirmed",
+      );
+    }
+    const preSpawnAuditInput = readReleaseAuditInput(store, preSpawnRow, t, finalGate.trust);
     if (!preSpawnAuditInput) {
-      return refuseDispatch(preSpawnRow ?? row, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
+      return refuseDispatch(preSpawnRow, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
     }
     prompt = preSpawnAuditInput.prompt;
+    if (finalGate.trust === "public" && environment.type === "project-default") {
+      environment = {
+        type: "host",
+        hostId: preSpawnConfirmed.hostId,
+        workspace: { type: "unmanaged", path: preSpawnConfirmed.repoPath },
+      };
+    }
   }
 
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;

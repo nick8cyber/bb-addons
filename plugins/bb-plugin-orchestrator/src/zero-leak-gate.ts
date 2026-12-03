@@ -346,9 +346,11 @@ export function attachReleaseRepoBinding(
   ) {
     return null;
   }
+  const origin = normalizeGitOrigin(b.origin);
+  if (!origin) return null;
   return {
     project_id: b.project_id,
-    origin: normalizeGitOrigin(b.origin),
+    origin,
     git_common_dir: b.git_common_dir,
     has_untrusted_operator_metadata:
       b.has_untrusted_operator_metadata === true,
@@ -365,22 +367,46 @@ export function withReleaseRepoBinding(
   binding: ZeroLeakReleaseRepoBinding,
 ): string | null {
   const obj = parseDelegateAttach(attach);
-  obj.release_repo_binding = { ...binding, origin: normalizeGitOrigin(binding.origin) };
+  const origin = normalizeGitOrigin(binding.origin);
+  if (origin) {
+    obj.release_repo_binding = { ...binding, origin };
+  } else {
+    delete obj.release_repo_binding;
+  }
   return serializeDelegateAttach(obj);
 }
 
+const GIT_URL_TRANSPORTS = new Set(["http", "https", "ssh", "git", "ftp", "ftps"]);
+const GIT_REMOTE_HELPER = /^([a-z][a-z0-9+.-]*)::(.*)$/i;
+
 /** Normalize the remote identity and discard credentials before persistence. */
 export function normalizeGitOrigin(origin: string): string {
-  let v = origin.trim();
-  const url = /^[a-z][a-z0-9+.-]*:\/\//i;
-  if (!url.test(v)) {
-    const scp = /^[^/\s]+?@(\[[^\]]+\]|[^:/@\s]+):(.+)$/.exec(v);
-    if (scp) v = `ssh://${scp[1]}/${scp[2]}`;
+  let target = origin.trim();
+  if (/[\x00-\x1f\x7f]/.test(target)) return "";
+  let helper = GIT_REMOTE_HELPER.exec(target);
+  const wrapped = helper !== null;
+  while (helper) {
+    if (!GIT_URL_TRANSPORTS.has(helper[1]!.toLowerCase())) return "";
+    target = helper[2]!;
+    helper = GIT_REMOTE_HELPER.exec(target);
   }
-  v = v.replace(/\/+$/, "");
-  v = v.replace(/\.git$/i, "");
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(target)?.[1]?.toLowerCase();
+  if (scheme) {
+    if (!GIT_URL_TRANSPORTS.has(scheme) && (wrapped || scheme !== "file")) return "";
+    if (/[\\\s]/.test(target)) return "";
+    if (scheme !== "file" && !/^[^/?#]/.test(target.slice(scheme.length + 3))) return "";
+  } else {
+    const scp = /^(?:[^/@\s]+?@)?(\[[^\]\s]+\]|[^:/@\\\s]+):([^@]+)$/.exec(target);
+    if (scp && !target.includes("://") && !/^[a-z]:[\\/]/i.test(target)) {
+      target = `ssh://${scp[1]}/${scp[2]}`;
+    } else {
+      if (wrapped || /::|:\/\/|@/.test(target)) return "";
+      return target.replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+    }
+  }
   try {
-    const u = new URL(v);
+    const u = new URL(target);
+    if (u.protocol !== "file:" && !u.hostname) return "";
     u.username = "";
     u.password = "";
     u.search = "";
@@ -389,6 +415,6 @@ export function normalizeGitOrigin(origin: string): string {
     u.pathname = u.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
     return u.toString().replace(/\/+$/, "");
   } catch {
-    return url.test(v) ? "" : v.toLowerCase();
+    return "";
   }
 }

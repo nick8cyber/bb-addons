@@ -56,6 +56,8 @@ import { T_RU, type T } from "./i18n/index.js";
 import type { CmdRunner } from "./cmd.js";
 import type { ResolvedProject } from "./release-config.js";
 
+export const RELEASE_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color"] as const;
+
 export interface ScanFinding {
   category: LeakCategory;
   file: string | null;
@@ -394,7 +396,7 @@ async function gitleaksSyntheticOnly(
 }
 
 /**
- * `gitleaks git --log-opts "<base>..<head>"` over the release range.
+ * Gitleaks scans Git's own patches over the release range.
  * `--exit-code 7` separates "found leaks" from operational failures; the
  * report goes to stdout (`-r -`) and only RuleID/File/line are kept —
  * `Secret`/`Match` never leave gitleaks' output. Findings inside the
@@ -414,7 +416,7 @@ export async function runGitleaks(
     [
       "git",
       "--log-opts",
-      `${baseSha}..${headSha}`,
+      [...RELEASE_DIFF_FLAGS, `${baseSha}..${headSha}`].join(" "),
       "-f",
       "json",
       "-r",

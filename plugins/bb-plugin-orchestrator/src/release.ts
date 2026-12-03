@@ -58,6 +58,7 @@ import {
   parseAddedLines,
   hasBbIds,
   EMPTY_TREE_SHA,
+  RELEASE_DIFF_FLAGS,
   formatFinding,
   maskSecrets,
   type CommitMeta,
@@ -4246,7 +4247,7 @@ async function runReleaseSteps(
       const afterSha = await git(deps, repo, ["rev-parse", "HEAD"]);
       if (afterSha !== beforeSha) {
         const sameTree =
-          (await git(deps, repo, ["diff", beforeSha, afterSha])) === "";
+          (await git(deps, repo, ["diff", ...RELEASE_DIFF_FLAGS, beforeSha, afterSha])) === "";
         const count = Number(
           await git(deps, repo, [
             "rev-list",
@@ -4303,19 +4304,16 @@ async function runReleaseSteps(
         stoppedBeforeAuditText(t, cur),
       );
     }
-    // §16.6 (PLUG-189): --no-color/--no-ext-diff — a `color.ui=always`
-    // config or an external diff driver would silently break the parser.
+    // Scan the same Git patch the audit packet receives (§33.0).
     const commits = await commitRange(deps, repo, baseSha, headSha);
-    const added = parseAddedLines(
-      await git(deps, repo, [
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--unified=0",
-        baseSha,
-        headSha,
-      ]),
-    );
+    const diff = await git(deps, repo, [
+      "diff",
+      ...RELEASE_DIFF_FLAGS,
+      "--unified=0",
+      baseSha,
+      headSha,
+    ]);
+    const added = parseAddedLines(diff);
     // §16.6: scan the patch of EVERY commit in the range — a leak added
     // and removed inside it escapes the range diff. `--cc` gives merge
     // commits their conflict-resolution patch.
@@ -4324,8 +4322,7 @@ async function runReleaseSteps(
         "log",
         "-p",
         "--cc",
-        "--no-color",
-        "--no-ext-diff",
+        ...RELEASE_DIFF_FLAGS,
         "--unified=0",
         `${baseSha}..${headSha}`,
       ]),
@@ -4367,7 +4364,7 @@ async function runReleaseSteps(
     }
 
     const changedFiles = (
-      await git(deps, repo, ["diff", "--name-only", baseSha, headSha])
+      await git(deps, repo, ["diff", ...RELEASE_DIFF_FLAGS, "--name-only", baseSha, headSha])
     )
       .split("\n")
       .filter(Boolean);
@@ -4396,7 +4393,7 @@ async function runReleaseSteps(
       release,
       commits,
       changed: changedFiles,
-      diff: await git(deps, repo, ["diff", baseSha, headSha]),
+      diff,
       docs: mappedDocs === null ? null : verifiedDocs,
       findings,
       noDocs: input.noDocs,
@@ -4443,19 +4440,25 @@ async function runReleaseSteps(
       commits.some((c) => DOCS_TRAILER_RE.test(c.body) || ADR_TRAILER_RE.test(c.body));
     const auditProjectId =
       ctx.settingsProjectId ?? ctx.delegationProjectId ?? input.caller.projectId;
+    const releaseOrigin = normalizeGitOrigin(
+      await git(deps, repo, ["remote", "get-url", "origin"]).catch(() => ""),
+    );
     const route = await pickVerifiedRoute(policyLoad.policy, AUDIT_LEVEL, {
       unavailableRoutes: new Set(policyLoad.unavailableRoutes),
       heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
       zeroLeak: {
         projectId: auditProjectId,
         hasUntrustedOperatorMetadata,
-        unconfirmedRepository: hasUnconfirmedDocsMap,
+        unconfirmedRepository: hasUnconfirmedDocsMap || !releaseOrigin,
       },
     }, (name) => readPresetSnapshotForAdmission(deps.stepsDeps.bbCli, name, t).catch(() => null));
     if (route.warning) deps.log?.warn?.(`orchestrator: ${route.warning}`);
-    const releaseOrigin = normalizeGitOrigin(
-      await git(deps, repo, ["remote", "get-url", "origin"]),
-    );
+    if (!releaseOrigin) {
+      throw new OrchestratorError(
+        "release-repository-unconfirmed",
+        "release repository origin cannot be verified",
+      );
+    }
     const rawCommonDir = await git(deps, repo, ["rev-parse", "--git-common-dir"]);
     const releaseCommonDir = await realpath(
       isAbsolute(rawCommonDir) ? rawCommonDir : resolve(repo, rawCommonDir),
@@ -8096,8 +8099,7 @@ async function postCheck(
       const added = parseAddedLines(
         await git(deps, repo, [
           "diff",
-          "--no-color",
-          "--no-ext-diff",
+          ...RELEASE_DIFF_FLAGS,
           "--unified=0",
           scanBase,
           pushedSha,
@@ -8108,8 +8110,7 @@ async function postCheck(
           "log",
           "-p",
           "--cc",
-          "--no-color",
-          "--no-ext-diff",
+          ...RELEASE_DIFF_FLAGS,
           "--unified=0",
           `${scanBase}..${pushedSha}`,
         ]),

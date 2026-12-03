@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { dirname, join } from "node:path";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { parsePolicy, pickRoute } from "../src/policy.js";
@@ -27,6 +27,7 @@ import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { ThreadFacts } from "../src/agent-config.js";
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
+const opaqueOrigin = "ext::ssh -i /key user@example.com %S /repo";
 const caller: ThreadFacts = {
   threadId: "thr_c",
   parentThreadId: null,
@@ -156,6 +157,33 @@ test("release origin normalization removes userinfo from URL and SCP remotes", (
   assert.ok(attach);
   assert.doesNotMatch(attach, /fixture:password/);
   assert.equal(attachReleaseRepoBinding(attach)?.origin, "https://example.test/org/repo");
+});
+
+test("release origin normalization unwraps supported helpers and rejects opaque origins", () => {
+  const expected = "https://example.com/org/repo";
+  assert.equal(normalizeGitOrigin("https::https://user:secret@example.com/org/repo.git"), expected);
+  assert.equal(normalizeGitOrigin("git::https://tok@example.com/org/repo.git"), expected);
+  assert.equal(normalizeGitOrigin("git::ssh::fixture@example.com:org/repo.git"), "ssh://example.com/org/repo");
+  for (const origin of [
+    opaqueOrigin,
+    "git::local/path.git",
+    "custom::https://tok@example.com/org/repo.git",
+    "https::file:///tmp/repo.git",
+    "https::https://[invalid",
+    "https://user:secret@[invalid",
+    "invalid user@example.com",
+  ]) {
+    assert.equal(normalizeGitOrigin(origin), "", origin);
+  }
+  const binding = {
+    project_id: "proj_m",
+    origin: opaqueOrigin,
+    git_common_dir: "/repo/.git",
+    has_untrusted_operator_metadata: false,
+    release_id: 1,
+  };
+  assert.equal(withReleaseRepoBinding(null, binding), null);
+  assert.equal(attachReleaseRepoBinding(JSON.stringify({ release_repo_binding: binding })), null);
 });
 
 test("§33.0 п.3: private project, confidential paths and strict privacy are fail-closed", () => {
@@ -896,6 +924,89 @@ function auditDocsConfig(paths: string[]) {
   });
 }
 
+test("public release-audit receives only the canonical Git diff", async () => {
+  const { repo } = zlMakeRepo();
+  const externalMarker = "/fixture/local-diff-output";
+  const textconvMarker = "/fixture/local-textconv-output";
+  zlGitR(repo, ["config", "diff.external", "printf '" + externalMarker + "\\n'"]);
+  zlGitR(repo, ["config", "diff.fixture.textconv", "printf '" + textconvMarker + "\\n'"]);
+  writeFileSync(join(repo, ".git", "info", "attributes"), "f.txt diff=fixture\n");
+  const range = ["origin/main", "HEAD"];
+  assert.ok(zlGitR(repo, ["diff", "--ext-diff", "--no-textconv", ...range]).includes(externalMarker));
+  assert.ok(zlGitR(repo, ["diff", "--no-ext-diff", "--textconv", ...range]).includes(textconvMarker));
+
+  const h = zlMakeDeps(repo, { policyText: auditPolicy() });
+  const started = await runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps);
+  assert.equal(h.spawnCalls.length, 1);
+  const release = h.store.getRelease(started.releaseId)!;
+  const packet = readFileSync(release.audit_packet_path!, "utf8");
+  const diff = zlGitR(repo, [
+    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0",
+    release.remote_base_sha!, release.audit_head_sha!,
+  ]);
+  assert.match(diff, /^\+hello$/m);
+  assert.ok(packet.includes("\n" + diff + "\n"));
+  const { prompt, environment } = h.spawnCalls[0] as { prompt: string; environment: unknown };
+  assert.ok(prompt.endsWith(packet));
+  for (const marker of [externalMarker, textconvMarker]) {
+    assert.ok(!packet.includes(marker));
+    assert.ok(!prompt.includes(marker));
+  }
+  assert.deepEqual(environment, {
+    type: "host", hostId: "host_test", workspace: { type: "unmanaged", path: realpathSync(repo) },
+  });
+});
+
+for (const trusted of [false, true]) {
+  test((trusted ? "trusted" : "public") + " release-audit refuses a source changed during final preset read", async () => {
+    const { repo, seed } = zlMakeRepo();
+    const h = zlMakeDeps(repo, { policyText: auditPolicy({ trusted }) });
+    const threads: DispatchStepsDeps["threads"] = h.deps.stepsDeps.threads;
+    const coord = threads.get!;
+    let confirmedParent = false;
+    threads.get = async (args) => {
+      const thread = await coord(args);
+      if (args.include !== "environment" || args.threadId !== ZL_COORD.threadId) return thread;
+      confirmedParent = true;
+      return { ...thread, projectId: "proj_oth" };
+    };
+    let sourcePath = repo;
+    const run = h.deps.bbCli.run;
+    h.deps.bbCli.run = async (args, opts) => {
+      if (args.slice(0, 3).join(" ") === "tasks preset show" && confirmedParent) {
+        sourcePath = seed;
+      }
+      if (args.slice(0, 2).join(" ") === "project list") {
+        return ok(JSON.stringify([{
+          id: "proj_main",
+          sources: [{ type: "local_path", path: sourcePath, isDefault: true }],
+        }]));
+      }
+      return run(args, opts);
+    };
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps),
+      trusted ? { code: "release-repository-unconfirmed" } : expectPrivateRefusal,
+    );
+    assert.equal(sourcePath, seed);
+    assert.equal(h.spawnCalls.length, 0);
+  });
+}
+
+test("public release-audit rejects an opaque origin before binding or spawn", async () => {
+  const h = zlMakeDeps(zlMakeRepo().repo, { policyText: auditPolicy() });
+  const run = h.deps.cmd.run;
+  h.deps.cmd.run = async (file, args, opts) => {
+    if (file === "git" && args.slice(2).join(" ") === "remote get-url origin") {
+      return ok(opaqueOrigin);
+    }
+    return run(file, args, opts);
+  };
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps), expectPrivateRefusal);
+  assert.equal(h.spawnCalls.length, 0);
+  assert.ok(!h.store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit"));
+});
+
 for (const path of ["/etc/passwd", "../secret.md", "docs/missing.md", "base.*"]) {
   test("public release-audit rejects unconfirmed docsMap entry " + path, async () => {
     const { repo } = zlMakeRepo();
@@ -927,7 +1038,9 @@ test("trusted release-audit can start with an unconfirmed docsMap entry", async 
   const release = h.store.getRelease(started.releaseId)!;
   const row = h.store.get(release.audit_delegation_id!)!;
   assert.equal(attachReleaseRepoBinding(row.attach)?.has_unconfirmed_docs_map, true);
-  assert.ok((h.spawnCalls[0] as { prompt: string }).prompt.includes(release.audit_packet_path!));
+  const { environment, prompt } = h.spawnCalls[0] as { prompt: string; environment: unknown };
+  assert.ok(prompt.includes(release.audit_packet_path!));
+  assert.deepEqual(environment, { type: "project-default" });
 });
 
 function occupyAuditSlot(store: DelegationStore) {
