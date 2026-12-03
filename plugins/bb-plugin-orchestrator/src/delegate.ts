@@ -2231,11 +2231,10 @@ async function dispatchViaSpawn(
   const checkGate = async (
     current: PresetSnapshot,
     unconfirmedRepository = context.unconfirmedRepository,
-    refusalRow = row,
   ) => {
     const { policy, route } = await checkRoute(current);
     const gate = zeroLeakGate({ ...context, unconfirmedRepository, policy, route, routeName: row.route }, t);
-    if (!gate.allowed) return refuseDispatch(refusalRow, opts, deps, gate.error);
+    if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
     return gate.trust;
   };
   const trust = await checkGate(currentSnapshot);
@@ -2439,8 +2438,9 @@ async function dispatchViaSpawn(
     const preSpawnConfirmed = releaseBinding && await confirmReleaseEnvironment(
       deps, releaseBinding, environment, row.coordinator_thread_id,
     );
-    // The environment check awaits local Git and BB. Check cancellation
-    // again before handing the verified input to the provider.
+    // The environment check awaits local Git and BB. Read the policy again,
+    // then verify the release still owns this launch before passing its input.
+    const { policy: preSpawnPolicy, route: preSpawnRoute } = await checkRoute(finalPreset);
     if (!store.verifyAuditingReleaseForSpawn(row.id, rootId)) {
       return { threadId: null, status: "cancelled", setupErrors: [] };
     }
@@ -2448,20 +2448,36 @@ async function dispatchViaSpawn(
     if (!preSpawnRow || store.findSetupError(preSpawnRow, "coordinator-cancel-pending")) {
       return { threadId: null, status: "cancelled", setupErrors: [] };
     }
+    if (preSpawnRow.route !== row.route || preSpawnRow.preset !== row.preset || preSpawnRow.provider !== row.provider) {
+      return refuseDispatch(preSpawnRow, opts, deps, "launch route changed during admission", "needs-configuration");
+    }
+    const preSpawnContext = await delegationAdmissionContext(preSpawnRow, deps, rootId);
+    const bindingChanged = preSpawnContext.projectId !== spawnProjectId ||
+      JSON.stringify(preSpawnContext.binding) !== JSON.stringify(context.binding);
+    const preSpawnGate = zeroLeakGate({
+      ...preSpawnContext,
+      unconfirmedRepository: preSpawnContext.unconfirmedRepository || !preSpawnConfirmed || bindingChanged,
+      route: preSpawnRoute,
+      routeName: preSpawnRow.route,
+      policy: preSpawnPolicy,
+    }, t);
+    if (!preSpawnGate.allowed) return refuseDispatch(preSpawnRow, opts, deps, preSpawnGate.error);
     if (!preSpawnConfirmed) {
-      if (finalGate.trust === "public") await checkGate(finalPreset, true, preSpawnRow);
       return refuseDispatch(
         preSpawnRow, opts, deps,
         "audit environment cannot be verified",
         "release-repository-unconfirmed",
       );
     }
-    const preSpawnAuditInput = readReleaseAuditInput(store, preSpawnRow, t, finalGate.trust);
+    if (bindingChanged) {
+      return refuseDispatch(preSpawnRow, opts, deps, "launch project changed during admission", "needs-configuration");
+    }
+    const preSpawnAuditInput = readReleaseAuditInput(store, preSpawnRow, t, preSpawnGate.trust);
     if (!preSpawnAuditInput) {
       return refuseDispatch(preSpawnRow, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
     }
     prompt = preSpawnAuditInput.prompt;
-    if (finalGate.trust === "public" && environment.type === "project-default") {
+    if (preSpawnGate.trust === "public") {
       environment = {
         type: "host",
         hostId: preSpawnConfirmed.hostId,

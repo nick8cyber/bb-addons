@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { dirname, join } from "node:path";
-import { readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { parsePolicy, pickRoute } from "../src/policy.js";
@@ -952,6 +952,69 @@ test("public release-audit receives only the canonical Git diff", async () => {
     assert.ok(!packet.includes(marker));
     assert.ok(!prompt.includes(marker));
   }
+  assert.deepEqual(environment, {
+    type: "host", hostId: "host_test", workspace: { type: "unmanaged", path: realpathSync(repo) },
+  });
+});
+
+test("public release-audit refuses policy revocation during final environment confirmation", async () => {
+  const { repo } = zlMakeRepo();
+  const h = zlMakeDeps(repo, { policyText: auditPolicy() });
+  const stepsDeps: DispatchStepsDeps = h.deps.stepsDeps;
+  const policy = stepsDeps.policy!()!;
+  let currentPolicy = policy;
+  stepsDeps.policy = () => currentPolicy;
+  let confirmations = 0;
+  stepsDeps.localHostId = async () => {
+    if (++confirmations === 2) currentPolicy = { ...policy, publicProjects: [] };
+    return "host_test";
+  };
+
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps), expectPrivateRefusal);
+  assert.equal(confirmations, 2);
+  assert.equal(h.spawnCalls.length, 0);
+});
+
+for (const trusted of [false, true]) {
+  test(`${trusted ? "trusted" : "public"} managed-worktree audit refuses a changed source in final confirmation`, async () => {
+    const { repo, seed } = zlMakeRepo();
+    const source = { type: "local_path", path: repo, isDefault: true };
+    const h = zlMakeDeps(repo, {
+      policyText: auditPolicy({ trusted }),
+      presetEnvironmentKind: "new-worktree",
+      projects: [{ id: "proj_main", sources: [source] }],
+    });
+    const stepsDeps: DispatchStepsDeps = h.deps.stepsDeps;
+    let hostReads = 0;
+    stepsDeps.localHostId = async () => {
+      // The base check reads the host before the two environment confirmations.
+      if (++hostReads === 3) source.path = seed;
+      return "host_test";
+    };
+
+    await assert.rejects(
+      runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps),
+      trusted ? { code: "release-repository-unconfirmed" } : expectPrivateRefusal,
+    );
+    assert.equal(source.path, seed);
+    assert.equal(h.spawnCalls.length, 0);
+  });
+}
+
+test("public managed-worktree audit pins the canonical source and its local host", async () => {
+  const { repo } = zlMakeRepo();
+  const alias = join(dirname(repo), "repo-alias");
+  symlinkSync(repo, alias, "dir");
+  const h = zlMakeDeps(repo, {
+    policyText: auditPolicy(),
+    presetEnvironmentKind: "new-worktree",
+    projects: [{ id: "proj_main", sources: [{ type: "local_path", path: alias, isDefault: true }] }],
+  });
+
+  const started = await runRelease({ taskKey: "PLUG-1", caller: ZL_COORD }, h.deps);
+  assert.equal(started.status, "auditing");
+  assert.equal(h.spawnCalls.length, 1);
+  const { environment } = h.spawnCalls[0] as { environment: unknown };
   assert.deepEqual(environment, {
     type: "host", hostId: "host_test", workspace: { type: "unmanaged", path: realpathSync(repo) },
   });
