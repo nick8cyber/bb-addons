@@ -87,6 +87,22 @@ function send(rerun = false) {
     }
     generating = false; $('run').textContent = 'Run Ctrl'; return;
   }
+  if (text === 'internal retry' && !localStorage.getItem('tried')) {
+    localStorage.setItem('tried', 'yes');
+    const rerunButton = document.createElement('button');
+    rerunButton.setAttribute('aria-label', 'Rerun this turn');
+    m.append(rerunButton);
+    rerunButton.onclick = () => { m.remove(); send(true); };
+    setTimeout(() => {
+      m.querySelector('.model').innerHTML = '<div class="model-error">error An internal error has occurred.</div>';
+      const toast = document.createElement('mat-snack-bar-container');
+      toast.className = 'v4-toast-error';
+      toast.textContent = 'error Network error, try again. close';
+      document.body.append(toast);
+      generating = false; $('run').textContent = 'Run Ctrl';
+    }, 700);
+    return;
+  }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (MODE === 'error' || errorOnce) {
     localStorage.setItem('tried', 'yes');
@@ -351,6 +367,41 @@ test("capacity retry reopens a fresh chat and reruns the failed follow-up", { sk
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
     delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
     await b.close();
+  }
+});
+
+test("an internal error mid-conversation is retried in the same chat without losing turns", { skip: !haveChrome }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  const notices = [];
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
+  try {
+    const seed = await run();
+    let page;
+    for (const p of b.contexts()[0].pages()) {
+      if (await p.evaluate(() => window.name) === "bb-aistudio:" + seed.convId) page = p;
+    }
+    await page.evaluate(() => localStorage.removeItem("tried"));
+    const userTurnsBefore = await page.locator(".chat-turn-container.user").count();
+    const continued = await run({ attempt: 1, prompt: "internal retry", convId: seed.convId, isNewChat: false,
+      onEvent: (e) => { if (e.kind) notices.push(e); } });
+    assert.equal(continued.convId, seed.convId, "the retry stays in the same conversation");
+    assert.equal(continued.meta.retries, 1);
+    assert.equal(await page.locator(".chat-turn-container.user").count(), userTurnsBefore + 1, "rerun, not a duplicated user message");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].msg, /временный сбой/);
+  } finally {
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
+    delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
+    await b.close();
+  }
+});
+
+test("internal and network errors are transient for account rotation", async () => {
+  const { classifyFailure } = await import("../acp-server.mjs");
+  for (const text of ["An internal error has occurred.", "Network error, try again."]) {
+    const e = Object.assign(new Error("AI Studio model error: " + text), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
+    assert.equal(classifyFailure(e).rotatable, true, text);
   }
 });
 

@@ -676,8 +676,8 @@ async function sendAttempt({
           e.code = 'WEB_GEMINI_AISTUDIO_QUOTA';
           throw e;
         }
-        // "Model isn't available" и Rate limit exceeded — временный отказ.
-        if (/isn.t available|rate limit|overloaded|service is unavailable/i.test(errText)) {
+        // "Model isn't available", Rate limit exceeded, "An internal error has occurred" / "Network error" — временный отказ.
+        if (TRANSIENT_STUDIO_ERROR.test(errText)) {
           throw capacityError(errText, st.turnId, before.modelTurns);
         }
         throw new AiStudioError('failed', 'AI Studio model error: ' + errText);
@@ -686,7 +686,7 @@ async function sendAttempt({
         if (/quota exceeded/i.test(st.alerts.join(' '))) {
           throw new AiStudioError('unavailable', 'AI Studio quota exceeded: ' + st.alerts.join(' '), { code: 'WEB_GEMINI_AISTUDIO_QUOTA' });
         }
-        if (/service is unavailable|rate limit/i.test(st.alerts.join(' '))) {
+        if (TRANSIENT_STUDIO_ALERT.test(st.alerts.join(' '))) {
           throw capacityError(st.alerts.join(' '), st.turnId, before.modelTurns);
         }
         throw new AiStudioError('failed', `AI Studio error: ${st.alerts.join(' | ').slice(0, 300)}`);
@@ -787,10 +787,19 @@ async function interruptible(operation, check) {
   } finally { clearInterval(timer); }
 }
 
+// Temporary AI Studio failures worth waiting for and retrying in the same chat: capacity refusals,
+// rate limits, and the generic "An internal error has occurred." / "Network error, try again." pair
+// seen mid-conversation on long tool-round reviews.
+const TRANSIENT_STUDIO_ERROR = /isn.t available|rate limit|overloaded|service is unavailable|internal error has occurred|network error/i;
+const TRANSIENT_STUDIO_ALERT = /service is unavailable|rate limit|internal error has occurred|network error/i;
+
 function capacityError(message, id, baseline) {
+  const rateLimited = /rate limit/i.test(message);
+  const overloaded = /isn.t available|overloaded|service is unavailable/i.test(message);
   return new AiStudioError('unavailable', 'AI Studio model error: ' + message, {
     retryTurn: { id, baseline },
-    rateLimited: /rate limit/i.test(message),
+    rateLimited,
+    retryLabel: rateLimited ? 'предел запросов' : overloaded ? 'модель перегружена' : 'временный сбой',
   });
 }
 
@@ -837,7 +846,7 @@ async function sendPrompt(options = {}) {
       retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
       const delay = (Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000) * (error.rateLimited ? 3 : 1);
-      options.onEvent?.({ kind: 'capacity-retry', msg: 'AI Studio: модель перегружена, повтор через ' +
+      options.onEvent?.({ kind: 'capacity-retry', msg: 'AI Studio: ' + (error.retryLabel || 'модель перегружена') + ', повтор через ' +
         Math.ceil(delay / 1000) + ' с (попытка ' + (n + 1) + ' из ' + retries + ')' });
       const until = Date.now() + delay;
       while (Date.now() < until) {
