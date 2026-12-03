@@ -657,13 +657,16 @@ async function sendAttempt({
           throw e;
         }
         // "Model isn't available" и Rate limit exceeded — временный отказ.
-        if (/isn.t available|rate limit exceeded|overloaded|service is unavailable/i.test(errText)) {
+        if (/isn.t available|rate limit|overloaded|service is unavailable/i.test(errText)) {
           throw capacityError(errText, st.turnId, before.modelTurns);
         }
         throw new AiStudioError('failed', 'AI Studio model error: ' + errText);
       }
       if (st.alerts.length && !working && st.answerLen === 0 && /fail|error|quota|exceed|try again|unable|blocked|safety|limit/i.test(st.alerts.join(' '))) {
-        if (/service is unavailable|rate limit exceeded/i.test(st.alerts.join(' '))) {
+        if (/quota exceeded/i.test(st.alerts.join(' '))) {
+          throw new AiStudioError('unavailable', 'AI Studio quota exceeded: ' + st.alerts.join(' '), { code: 'WEB_GEMINI_AISTUDIO_QUOTA' });
+        }
+        if (/service is unavailable|rate limit/i.test(st.alerts.join(' '))) {
           throw capacityError(st.alerts.join(' '), st.turnId, before.modelTurns);
         }
         throw new AiStudioError('failed', `AI Studio error: ${st.alerts.join(' | ').slice(0, 300)}`);
@@ -795,7 +798,8 @@ async function rerunFailedTurn(page, turn, check) {
 
 async function sendPrompt(options = {}) {
   const configured = Number(process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES ?? 2);
-  const retries = Number.isSafeInteger(configured) && configured >= 0 ? configured : 2;
+  const firstAccountRetries = Number.isSafeInteger(configured) && configured >= 0 ? configured : 2;
+  const retries = (options.attempt ?? 1) === 1 ? firstAccountRetries : 0;
   const delays = (process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS || '60000,120000').split(',').map(Number);
   const check = () => checkCancelled(options.signal, options.shouldCancel);
   let retryTurn = null;

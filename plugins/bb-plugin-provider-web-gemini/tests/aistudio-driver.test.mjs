@@ -308,7 +308,7 @@ test("capacity retry reopens a fresh chat and reruns the failed follow-up", { sk
     };
     const seedPage = await pageFor(seed.convId);
     await seedPage.evaluate(() => localStorage.removeItem("tried"));
-    const opts = { prompt: "capacity retry", onEvent: (e) => { if (e.kind) notices.push(e); } };
+    const opts = { attempt: 1, prompt: "capacity retry", onEvent: (e) => { if (e.kind) notices.push(e); } };
     const fresh = await run(opts);
     assert.equal(fresh.meta.retries, 1);
     const page = await pageFor(fresh.convId);
@@ -317,6 +317,9 @@ test("capacity retry reopens a fresh chat and reruns the failed follow-up", { sk
     assert.equal(continued.meta.retries, 1);
     assert.equal(await page.locator(".chat-turn-container.user").count(), 2);
     assert.equal(notices.length, 2);
+    await page.evaluate(() => localStorage.removeItem("tried"));
+    await assert.rejects(run({ ...opts, attempt: 2 }), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
+    assert.equal(notices.length, 2, "rotated accounts must not enter the retry delay");
     const ctl = new AbortController();
     await page.evaluate(() => localStorage.removeItem("tried"));
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "60000";
