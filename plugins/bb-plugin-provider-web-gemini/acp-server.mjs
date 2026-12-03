@@ -54,6 +54,8 @@ const SESSION_ACCESS = process.argv.find((arg) => arg.startsWith("--session-acce
 const SITE = process.env.WEB_GEMINI_SITE?.toLowerCase() === "aistudio" ? "aistudio" : "gemini";
 const STUDIO = SITE === "aistudio";
 const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
+// Upper bound for waiting on an AI Studio attempt after cancel/deadline before the turn is closed anyway.
+const STUDIO_STOP_WAIT_MS = Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) : 120_000;
 const FILE_CAPTURE_MARKER_BYTES = 64;
 const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
@@ -3032,8 +3034,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (outcome === "cancelled") {
           abortCtrl.abort("cancelled");
           if (s.activeGen === gen) s.cancelled = true;
-          if (STUDIO) await attempt.catch(() => {});
-          else await Promise.race([attempt.catch(() => {}), sleep(15_000)]);
+          // AI Studio keeps the lease until the driver has left the page (upload/cleanup may be in flight),
+          // but a hung browser must not keep the turn open forever.
+          await Promise.race([attempt.catch(() => {}), sleep(STUDIO ? STUDIO_STOP_WAIT_MS : 15_000)]);
           await releaseLease(backend.id);
           activeBackendId = null;
           activeAbort = null;
@@ -3044,7 +3047,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (outcome === "deadline") {
           abortCtrl.abort("deadline");
           const stopped = attempt.then(() => null, (e) => e);
-          const attemptErr = STUDIO ? await stopped : await Promise.race([stopped, sleep(15_000)]);
+          const attemptErr = await Promise.race([stopped, sleep(STUDIO ? STUDIO_STOP_WAIT_MS : 15_000)]);
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
             recordStallEvidence(attemptErr.stallEvidence);
           }
@@ -3311,11 +3314,10 @@ async function cleanShutdown() {
       activeAbort.abort("cancelled");
     }
     const pending = [activeAttempt, ...tasks.map((task) => task.applying)].filter(Boolean);
-    if (STUDIO) await Promise.allSettled(pending);
-    else if (pending.length) {
+    if (pending.length) {
       await Promise.race([
         Promise.allSettled(pending),
-        sleep(12_000),
+        sleep(STUDIO ? 60_000 : 12_000),
       ]);
     }
     if (activeBackendId) {
