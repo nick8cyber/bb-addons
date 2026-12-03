@@ -51,12 +51,14 @@ const BB_THREAD_ARG = process.argv.find((arg) => arg.startsWith("--bb-thread-id=
   (process.env.BB_THREAD_ID ? "--bb-thread-id=" + process.env.BB_THREAD_ID : undefined);
 const BB_THREAD_ID = BB_THREAD_ARG?.slice("--bb-thread-id=".length);
 const SESSION_ACCESS = process.argv.find((arg) => arg.startsWith("--session-access="))?.split("=")[1];
-const WRITE_LAUNCH = SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
+const SITE = process.env.WEB_GEMINI_SITE?.toLowerCase() === "aistudio" ? "aistudio" : "gemini";
+const STUDIO = SITE === "aistudio";
+const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
 const FILE_CAPTURE_MARKER_BYTES = 64;
-const WRITE_REFUSED = "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
+const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
 
-function resolveDefaultStateDir() {
+export function resolveDefaultStateDir() {
   const geminiDir = join(homedir(), ".bb", "plugins", "provider-web-gemini");
   const argonDir = join(homedir(), ".bb", "plugins", "provider-argon");
   if (existsSync(geminiDir)) return geminiDir;
@@ -642,8 +644,14 @@ function uploadRootsFor(s) {
   // storage (`$BB_THREAD_STORAGE/Attachments/attach-…`), outside the workspace.
   // Only this thread's attachment folder is added; sensitive-file checks still apply.
   const threadStorage = process.env.BB_THREAD_STORAGE;
-  const attachments = typeof threadStorage === "string" && threadStorage.trim() ? join(threadStorage, "Attachments") : null;
-  for (const r of [s && s.cwd, ...extra, attachments]) {
+  if (threadStorage?.trim()) {
+    try {
+      const storage = realpathSync(threadStorage);
+      const attachments = realpathSync(join(storage, "Attachments"));
+      if (attachments.startsWith(storage + sep)) roots.push(attachments);
+    } catch {}
+  }
+  for (const r of [s && s.cwd, ...extra]) {
     if (typeof r !== "string" || !r.trim()) continue;
     try {
       roots.push(realpathSync(r));
@@ -698,13 +706,13 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
       } catch {
         continue;
       }
-      cands.push(p);
+      cands.push({ path: p, block: b });
     } else if (
       (b.type === "localFile" || b.type === "localImage" || b.type === "image") &&
       typeof b.path === "string" &&
       b.path.trim()
     ) {
-      cands.push(b.path);
+      cands.push({ path: b.path, block: b });
     }
   }
   const maxCount = argonMaxUploadCount();
@@ -715,7 +723,14 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
   const base = (s && typeof s.cwd === "string" && s.cwd.trim()) || ".";
   const out = [];
   const seen = new Set();
-  for (const raw of cands) {
+  for (const { path: raw, block } of cands) {
+    const names = [block.name, block.title, block.filename, block.fileName, block.resource?.name];
+    const storedName = basename(raw);
+    const originalNames = [storedName];
+    if (/^attach-/i.test(storedName)) originalNames.push(...storedName.split("-").map((_, i, parts) => parts.slice(i + 1).join("-")));
+    if ([...names, ...originalNames].some((name) => typeof name === "string" && webTools.isSensitivePath(name))) {
+      return { error: "upload denied to sensitive file" };
+    }
     const abs = resolve(base, raw);
     let st;
     try {
@@ -983,7 +998,12 @@ export function classifyFailure(err, authHint = null) {
   const parsedReset = parseResetTimeMs(message);
   if (err?.code === "WEB_GEMINI_AISTUDIO_QUOTA" || /AI Studio quota exceeded.*(?:tomorrow|resets in)/i.test(message)) {
     const now = Date.now();
-    const untilMs = now + 24 * 3600_000;
+    const reset = message.match(/resets? in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)/i);
+    let duration = 0;
+    for (const [, value, unit] of reset?.[1]?.matchAll(/(\d+(?:\.\d+)?)\s*([hms])\w*/gi) ?? []) {
+      duration += Number(value) * ({ h: 3600, m: 60, s: 1 }[unit.toLowerCase()]) * 1000;
+    }
+    const untilMs = now + Math.min(duration || (/daily|tomorrow/i.test(message) ? 86_400_000 : 60_000), 86_400_000);
     return { category: "rate-limit", cooldownMs: untilMs - now, untilMs, rotatable: true, parkedReason: "quota" };
   }
   if (
@@ -1879,6 +1899,7 @@ export function cancelSession(sessionId) {
 
 /* ---------- auth probe on error path ---------- */
 async function probeAuthHint(backend) {
+  if (STUDIO) return null;
   try {
     const pw = getDriver().getPlaywright();
     const browser = await pw.chromium.connectOverCDP(cdpUrlOf(backend));
@@ -2585,8 +2606,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 },
                 onEvent: (event) => {
                   const message = typeof event?.msg === "string" ? event.msg : "";
-                  if (!message.startsWith("AI Studio: файлы ")) return;
-                  const toolCallId = `aistudio-upload-${gen}`;
+                  if (event?.kind !== "capacity-retry" && !message.startsWith("AI Studio: файлы ")) return;
+                  const toolCallId = `aistudio-${gen}-${randomUUID()}`;
                   upd({
                     sessionUpdate: "tool_call",
                     toolCallId,
@@ -2600,7 +2621,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                     status: "completed",
                     content: [{ type: "content", content: { type: "text", text: message } }],
                   });
-                  slog("aistudio:drive-warning", { sessionId, account: backend.id, message });
+                  slog(event?.kind === "capacity-retry" ? "aistudio:retry" : "aistudio:drive-warning", { sessionId, account: backend.id });
                 },
                 attempt: attempts + 1,
                 maskText: (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb,
@@ -2808,11 +2829,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 }
                 tj.turn.delivered = true;
                 if (res.convId) {
+                  tj.turn.site = SITE;
                   tj.turn.convId = res.convId;
                   tj.turn.backendId = backend.id;
                 }
                 persistJournal();
-                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
+                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site: SITE, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
@@ -3009,7 +3031,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (outcome === "cancelled") {
           abortCtrl.abort("cancelled");
           if (s.activeGen === gen) s.cancelled = true;
-          await Promise.race([attempt.catch(() => {}), sleep(15_000)]);
+          if (STUDIO) await attempt.catch(() => {});
+          else await Promise.race([attempt.catch(() => {}), sleep(15_000)]);
           await releaseLease(backend.id);
           activeBackendId = null;
           activeAbort = null;
@@ -3019,7 +3042,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         }
         if (outcome === "deadline") {
           abortCtrl.abort("deadline");
-          const attemptErr = await Promise.race([attempt.then(() => null, (e) => e), sleep(15_000)]);
+          const stopped = attempt.then(() => null, (e) => e);
+          const attemptErr = STUDIO ? await stopped : await Promise.race([stopped, sleep(15_000)]);
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
             recordStallEvidence(attemptErr.stallEvidence);
           }
@@ -3531,6 +3555,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
       model: session.model,
       thinking: session.thinking,
       account: session.account,
+      site: SITE,
       aistudioFiles: session.aistudioFiles,
       research: context.research,
     });
@@ -3580,7 +3605,8 @@ async function runBoundPrompt(msg, session) {
     const system = isBbSystemInstructionsBlock(prompt[0]) ? prompt[0].text : null;
     const blocks = prompt.filter((block) => block && !isBbSystemInstructionsBlock(block));
     const text = blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("\n");
-    if (task.mode === "write" || session.journal?.record.accessCeiling === "write") {
+    if (STUDIO && (SESSION_ACCESS === "write" || resultPaths(text))) throw new TaskTurnError(WRITE_REFUSED);
+    if (!STUDIO && (task.mode === "write" || session.journal?.record.accessCeiling === "write")) {
       writer = new WorktreeWriter(realpathSync(session.cwd), STATE_DIR, thread.environment);
       await writer.lock(task.signal);
       // A transport may have opened before the previous writer created its
@@ -3666,7 +3692,7 @@ async function runBoundPrompt(msg, session) {
       task.setDeadline(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS);
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
-      const useConv = Boolean(plan.turn.convId) && convBackendUsable(plan.turn.backendId);
+      const useConv = (plan.turn.site ?? "gemini") === SITE && Boolean(plan.turn.convId) && convBackendUsable(plan.turn.backendId);
       const isLightResearch = context.research && !context.write;
       task.resume = {
         convId: useConv ? turn.convId : null, pkg: plan.pkg, exact: plan.exact,
@@ -3703,10 +3729,10 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     roots: Array.isArray(entry.record.roots) ? entry.record.roots : [],
     model: resolveModelId(entry.record.model) ?? "neon",
     thinking: entry.record.thinking ?? "medium",
-    convId: entry.record.convId ?? null,
+    convId: (entry.record.site ?? "gemini") === SITE ? entry.record.convId ?? null : null,
     account: entry.record.account ?? "auto",
     aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
-    backend: BACKENDS.find((b) => b.id === entry.record.backendId) ?? null,
+    backend: (entry.record.site ?? "gemini") === SITE ? BACKENDS.find((b) => b.id === entry.record.backendId) ?? null : null,
     geminiTurnCount: entry.record.geminiTurnCount ?? (entry.record.lastTurnNo ?? 0),
     journal: entry,
     mode: WRITE_LAUNCH && entry.record.accessMode === "write" ? "write" : "read-only",
@@ -4061,6 +4087,7 @@ function dispatchPrompt(msg, sess) {
 
 /* ---------- CLI entrypoint ---------- */
 export function startServer({ webDriver } = {}) {
+  if (STUDIO && !existsSync(join(HERE, "src", "aistudio-driver.js"))) throw new Error("AI Studio driver missing from the bundled server");
   if (webDriver) driver = webDriver;
   // Сигналы принадлежат только реально запущенному ACP-серверу. Импорт
   // модуля в smoke-тест или утилиту не должен перехватывать SIGTERM.

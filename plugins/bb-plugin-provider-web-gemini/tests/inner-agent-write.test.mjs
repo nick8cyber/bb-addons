@@ -195,17 +195,19 @@ test("both provider ids launch a write-capable server for BB threads even with a
     assert.equal(registrations.length, 3);
     assert.equal(resolveServerScript(), old);
     for (const provider of registrations) {
-      assert.deepEqual(provider.capabilities.permissionModes, ["full", "accept-edits"]);
+      const studio = provider.id === "acp-web-gemini-aistudio";
+      assert.deepEqual(provider.capabilities.permissionModes, studio ? ["full"] : ["full", "accept-edits"]);
       assert.equal(provider.capabilities.defaultPermissionMode, "full");
       const ordinary = provider.experimental_bridgeOptions.acpLaunchSpec;
-      assert.deepEqual(ordinary.args, [old]);
+      if (studio) assert.notEqual(ordinary.args[0], old);
+      else assert.deepEqual(ordinary.args, [old]);
       const accept = provider.deriveProviderOptions({ threadId: thread, permissionMode: "accept-edits" }).acpLaunchSpec;
       const full = provider.deriveProviderOptions({ threadId: thread, permissionMode: "full" }).acpLaunchSpec;
       assert.equal(accept.args[0], full.args[0]);
       assert.notEqual(accept.args[0], old);
       assert.match(accept.args[0], /acp-server\.mjs$/);
       assert.equal(accept.args[1], "--bb-thread-id=" + thread);
-      assert.deepEqual(accept.permissionCli.workspaceWrite, ["--session-access=write"]);
+      assert.deepEqual(accept.permissionCli.workspaceWrite, [studio ? "--session-access=read-only" : "--session-access=write"]);
       assert.deepEqual(full.permissionCli.full, ["--session-access=read-only"]);
     }
   } finally {

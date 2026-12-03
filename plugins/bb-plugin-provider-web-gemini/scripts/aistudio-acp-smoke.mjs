@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Start acp-server.mjs by hand (no bb, nothing installed) with WEB_GEMINI_SITE=aistudio and send one prompt
-// over the ACP stdio protocol, exactly as bb's provider would. Uses a throw-away state dir with a pool that
-// holds one account copied from the real pool file (read only); the real state dir is never written.
+// over ACP. The child acquires and renews the real account lease for its entire driver call.
 //
 //   node scripts/aistudio-acp-smoke.mjs --account g2 --model flash-lite --thinking low --text "2+2?"
 //        [--headless xvfb] [--pool ~/.bb/plugins/provider-web-gemini/pool.json] [--timeout-min 20]
 import fs from "node:fs";
-import os from "node:os";
+import { resolveDefaultStateDir } from "../acp-server.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { parseArgs } from "node:util";
@@ -16,7 +15,7 @@ const { values: a } = parseArgs({
   options: {
     account: { type: "string" }, model: { type: "string", default: "flash-lite" }, thinking: { type: "string", default: "low" },
     text: { type: "string", default: "Reply with the single word: OK" }, headless: { type: "string", default: "xvfb" },
-    pool: { type: "string", default: path.join(os.homedir(), ".bb/plugins/provider-web-gemini/pool.json") },
+    pool: { type: "string", default: path.join(resolveDefaultStateDir(), "pool.json") },
     "timeout-min": { type: "string", default: "20" },
     cwd: { type: "string", default: "/tmp" },
   },
@@ -26,10 +25,11 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pool = JSON.parse(fs.readFileSync(a.pool, "utf8"));
 const acc = (pool.accounts || []).find((x) => x.id === a.account);
 if (!acc) { console.error(`account ${a.account} not in ${a.pool}`); process.exit(2); }
-const state = fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-acp-smoke-"));
-fs.writeFileSync(path.join(state, "pool.json"), JSON.stringify({ accounts: [acc] }));
-
-const env = { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_STATE_DIR: state, WEB_GEMINI_POOL_FILE: path.join(state, "pool.json"), WEB_GEMINI_HEADLESS: a.headless };
+const state = resolveDefaultStateDir();
+if (fs.realpathSync(a.pool) !== fs.realpathSync(path.join(state, "pool.json"))) {
+  throw new Error("Smoke requires the shared pool and its lease ledger");
+}
+const env = { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_STATE_DIR: state, WEB_GEMINI_POOL_FILE: a.pool, WEB_GEMINI_HEADLESS: "xvfb" };
 delete env.BB_THREAD_ID;
 const proc = spawn(process.execPath, [path.join(root, "acp-server.mjs")], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
 const lines = [];
@@ -49,6 +49,9 @@ try {
   await waitFor((l) => l.id === 3, 15000);
   send({ id: 4, method: "session/set_config_option", params: { sessionId: sid, configId: "thought_level", value: a.thinking } });
   await waitFor((l) => l.id === 4, 15000);
+  send({ id: 6, method: "session/set_config_option", params: { sessionId: sid, configId: "account", value: a.account } });
+  const selected = await waitFor((l) => l.id === 6, 15000);
+  if (selected.error) throw new Error(selected.error.message);
   const t0 = Date.now();
   send({ id: 5, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: a.text }] } });
   const res = await waitFor((l) => l.id === 5, Number(a["timeout-min"]) * 60_000);
@@ -60,6 +63,6 @@ try {
   code = 1;
 } finally {
   try { proc.kill("SIGTERM"); } catch {}
-  console.error(`throw-away state dir: ${state}`);
+  if (proc.exitCode === null && proc.signalCode === null) await new Promise((resolve) => proc.once("exit", resolve));
 }
 process.exit(code);

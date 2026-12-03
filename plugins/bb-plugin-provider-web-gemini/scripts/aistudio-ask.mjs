@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
-import { loadBackends, withStateLock, pickBackendFromState, acquireInState, releaseLease, UPLOADS_DIR } from "../acp-server.mjs";
+import { loadBackends, withStateLock, pickBackendFromState, acquireInState, releaseLease, resolveDefaultStateDir } from "../acp-server.mjs";
 
 const require = createRequire(import.meta.url);
 const driver = require("../src/aistudio-driver.js");
@@ -35,7 +35,11 @@ const out = path.resolve(a.out);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 const log = (m) => { const l = `${new Date().toISOString()} ${m}\n`; fs.appendFileSync(out + ".log", l); process.stderr.write(l); };
 const stateDirNote = process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR || "(default plugin state dir)";
-void UPLOADS_DIR;
+const shared = fs.realpathSync(resolveDefaultStateDir());
+if (fs.realpathSync(process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR || shared) !== shared ||
+    fs.realpathSync(process.env.WEB_GEMINI_POOL_FILE || process.env.ARGON_POOL_FILE || path.join(shared, "pool.json")) !== fs.realpathSync(path.join(shared, "pool.json"))) {
+  throw new Error("Account commands require the shared pool and lease ledger");
+}
 
 const backends = loadBackends().filter((b) => !a.account || b.id === a.account);
 if (!backends.length) { log(`ERROR no pool account${a.account ? ` "${a.account}"` : ""} in ${stateDirNote}`); process.exit(1); }
@@ -67,7 +71,7 @@ try {
   const res = await driver.sendPrompt({
     prompt, model: a.model, thinking: a.thinking, isNewChat: true, headless: a.headless || process.env.WEB_GEMINI_HEADLESS || null,
     profile: backend.profileDir || backend.profile || backend.id, cdpPort: backend.cdp, accountId: backend.id,
-    stateDir: process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR || null,
+    stateDir: shared,
     temporary: !a["no-temporary"], grounding: a.grounding, snapshotPath: out + "-snapshot.png",
     stallMs: Number(a["stall-min"]) * 60_000, maxMs: Number(a["max-min"]) * 60_000,
     onEvent: (e) => log(`+${(e.t / 1000).toFixed(0)}s ${e.msg}`),

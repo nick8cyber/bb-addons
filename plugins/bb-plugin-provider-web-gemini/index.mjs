@@ -5,9 +5,13 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export function resolveServerScript({ requireWriteSupport = false } = {}) {
+function bundledServer() {
   const adjacent = path.join(__dirname, "acp-server.mjs");
-  const bundled = fs.existsSync(adjacent) ? adjacent : path.resolve(__dirname, "..", "acp-server.mjs");
+  return fs.existsSync(adjacent) ? adjacent : path.resolve(__dirname, "..", "acp-server.mjs");
+}
+
+export function resolveServerScript({ requireWriteSupport = false } = {}) {
+  const bundled = bundledServer();
   if (process.env.WEB_GEMINI_USE_BUNDLED === "1" || process.env.ARGON_USE_BUNDLED === "1") {
     return bundled;
   }
@@ -46,18 +50,19 @@ export default function plugin(bb) {
     // unless the bb server environment already chose a mode.
     ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", {
       WEB_GEMINI_SITE: "aistudio",
-      WEB_GEMINI_HEADLESS: process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || "xvfb",
+      WEB_GEMINI_HEADLESS: "xvfb",
     }],
   ]) {
+    const studio = siteEnv.WEB_GEMINI_SITE === "aistudio";
     const acpLaunchSpec = {
       displayName,
       command: process.execPath,
-      args: [scriptPath],
+      args: [studio ? bundledServer() : scriptPath],
       env: { ...launchEnv, ...siteEnv },
       permissionCli: {
         insertAfterArgs: 1,
         full: ["--session-access=read-only"],
-        workspaceWrite: ["--session-access=write"],
+        workspaceWrite: [studio ? "--session-access=read-only" : "--session-access=write"],
       },
     };
     bb.providers.register({
@@ -73,12 +78,12 @@ export default function plugin(bb) {
         supportsThreadRename: false,
         fork: "none",
         reasoningLevels: ["low", "medium", "high"],
-        permissionModes: ["full", "accept-edits"],
+        permissionModes: studio ? ["full"] : ["full", "accept-edits"],
         defaultPermissionMode: "full",
       },
       experimental_bridgeOptions: { acpDialect: "generic", acpLaunchSpec },
       deriveProviderOptions: ({ threadId }) => threadId ? {
-        acpLaunchSpec: { ...acpLaunchSpec, env: { ...acpLaunchSpec.env }, args: [boundScript, "--bb-thread-id=" + threadId] },
+        acpLaunchSpec: { ...acpLaunchSpec, env: { ...acpLaunchSpec.env }, args: [studio ? bundledServer() : boundScript, "--bb-thread-id=" + threadId] },
       } : {},
     });
   }
