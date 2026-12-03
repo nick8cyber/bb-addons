@@ -77,6 +77,16 @@ function send(rerun = false) {
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
+  if (MODE === 'overflow' || MODE === 'overflowtoast') {
+    if (MODE === 'overflow') m.querySelector('.model').innerHTML = '<div class="model-error">Input token count exceeds the maximum number of tokens allowed for this model.</div>';
+    else {
+      const toast = document.createElement('div');
+      toast.className = 'v4-toast-error';
+      toast.textContent = 'too many input tokens: 1,200,345 exceeds the limit of 1,048,576';
+      document.body.append(toast);
+    }
+    generating = false; $('run').textContent = 'Run Ctrl'; return;
+  }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (MODE === 'error' || errorOnce) {
     localStorage.setItem('tried', 'yes');
@@ -266,6 +276,19 @@ test("inline delivery has an explicit size limit", { skip: !haveChrome && "no Ch
     if (old == null) delete process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS;
     else process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS = old;
     fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
+  }
+});
+
+test("context overflow in a model turn or toast is a caller error", { skip: !haveChrome }, async () => {
+  const { classifyFailure } = await import("../acp-server.mjs");
+  for (const mode of ["overflow", "overflowtoast"]) {
+    await assert.rejects(runWithCookie(mode), (err) => {
+      assert.equal(err.code, "WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW");
+      assert.match(err.message, /Запрос больше контекста модели/);
+      if (mode === "overflowtoast") assert.match(err.message, /1,200,345 токенов при пределе 1,048,576/);
+      const failure = classifyFailure(err);
+      return !failure.rotatable && failure.cooldownMs === 0;
+    });
   }
 });
 

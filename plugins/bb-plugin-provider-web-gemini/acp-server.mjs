@@ -935,9 +935,16 @@ export function appendThoughtLog(filePath, eventType, payload) {
   } catch {}
 }
 
+function isStudioSizeError(err) {
+  return err?.code === "WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW" || err?.code === "WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE";
+}
+
 export function classifyFailure(err, authHint = null) {
   const message = (err?.message || String(err || "")).trim();
 
+  if (isStudioSizeError(err)) {
+    return { category: "request-size", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
   if (err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
     return { category: "conversation-lost", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
@@ -1758,10 +1765,10 @@ class TaskTurnError extends Error {}
 // updating the same item and drop a coalesced update when the item closes.
 const BB_PROGRESS_WINDOW_MS = 600;
 
-function turnError(id, outcome, reason, stage = "preflight") {
+function turnError(id, outcome, reason, stage = "preflight", driverCode) {
   slog("task:error", { outcome, reason, stage });
   out({ jsonrpc: "2.0", id, error: {
-    code: -32000, message: "[web-gemini:" + outcome + "] " + reason, data: { outcome, reason, stage },
+    code: -32000, message: "[web-gemini:" + outcome + "] " + reason, data: { outcome, reason, stage, ...(driverCode ? { driverCode } : {}) },
   } });
 }
 
@@ -3094,13 +3101,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           // PLUG-281: oversized prompt is the caller's error, not the
           // account's — release the lease, never probe/rotate/cool down.
-          if (err instanceof TaskTurnError || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED"].includes(err.code))) {
+          if (err instanceof TaskTurnError || isStudioSizeError(err) || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED"].includes(err.code))) {
             await releaseLease(backend.id);
             activeBackendId = null;
             activeAbort = null;
             activeAttempt = null;
             activePromptSessionId = null;
-            if (task && !(err instanceof TaskTurnError)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
+            if (task && !(err instanceof TaskTurnError) && !isStudioSizeError(err)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
             throw err;
           }
           const hint = await (task ? Promise.race([probeAuthHint(backend), task.aborted.then(() => null)]) : probeAuthHint(backend));
@@ -3283,11 +3290,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             reason = "deadline exceeded";
           }
         } else {
-          reason = err instanceof TaskTurnError ? err.message : "web model request failed at " + task.stage;
+          reason = err instanceof TaskTurnError || isStudioSizeError(err) ? err.message : "web model request failed at " + task.stage;
         }
         if (tj && reason.startsWith("recovery_required:")) tj.turn.recoveryRequired = true;
         await task.finish("failed", reason);
-        turnError(id, "failed", reason, task.stage);
+        turnError(id, "failed", reason, task.stage, isStudioSizeError(err) ? err.code : undefined);
+      } else if (isStudioSizeError(err)) {
+        out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message, data: { driverCode: err.code } } });
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {

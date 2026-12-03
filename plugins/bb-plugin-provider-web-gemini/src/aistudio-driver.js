@@ -117,6 +117,16 @@ async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}
   }, { afterModelTurns, baselineAlerts });
 }
 
+function checkContextSize(state) {
+  const message = [state.modelError, ...state.alerts].join(' ');
+  if (!/input token count exceeds the maximum|too many input tokens\b/i.test(message)) return;
+  const counts = /too many input tokens:\s*([\d,]+)\s+exceeds the limit of\s+([\d,]+)/i.exec(message);
+  const detail = counts ? ' (' + counts[1] + ' токенов при пределе ' + counts[2] + ')' : '';
+  throw new AiStudioError('unsupported', 'Запрос больше контекста модели' + detail + '. Уменьшите материалы или включите upload.', {
+    code: 'WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW', rotatable: false,
+  });
+}
+
 async function switchState(page, label) {
   const sw = page.locator(`button[role=switch][aria-label="${label}"]`);
   if (!(await sw.count())) return null;
@@ -422,7 +432,7 @@ async function sendAttempt({
   const selectedFileMode = String(fileMode || process.env.WEB_GEMINI_AISTUDIO_FILES || 'inline').toLowerCase();
   if (!['inline', 'upload'].includes(selectedFileMode)) throw new AiStudioError('unsupported', `unknown AI Studio file mode: ${selectedFileMode}`);
   const maxInlineChars = Number(process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS) > 0
-    ? Number(process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS) : 600_000;
+    ? Number(process.env.WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS) : 1_200_000;
   const modelId = resolveModelId(model);
   const useTemporary = temporary == null ? envFlag('WEB_GEMINI_AISTUDIO_TEMPORARY', true) : Boolean(temporary);
   const stallLimit = Number(stallMs) > 0 ? Number(stallMs) : Number(process.env.WEB_GEMINI_AISTUDIO_STALL_MS) || 30 * 60_000;
@@ -558,24 +568,27 @@ async function sendAttempt({
       if (selectedFileMode === 'upload' && requestedFiles.length) {
         await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery), uploadBase.alerts, check, draft);
       }
+      const insertStarted = Date.now();
       await tb.evaluate((el, value) => {
         el.focus();
         el.value = value;
         el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       }, text);
+      meta.insertMs = Date.now() - insertStarted;
       await sleep(250);
-      const got = await tb.inputValue();
-      meta.insertedChars = got.length;
-      log(`inserted ${got.length}/${text.length} chars`);
-      if (got.length !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got.length} of ${text.length} chars`);
+      const got = await tb.evaluate((el) => el.value.length);
+      meta.insertedChars = got;
+      log(`inserted ${got}/${text.length} chars`);
+      if (got !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got} of ${text.length} chars`);
       if (cancelReason()) throw new AiStudioError('cancelled', 'prompt cancelled before submit');
 
       await tb.press('Control+Enter');
       log('run pressed (Ctrl+Enter)');
       for (let i = 0; ; i++) {
         check();
-        const s = await readState(page);
+        const s = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts });
+        checkContextSize(s);
         if (s.turns > before.turns) break;
         if (before.turns === 0 && i >= 8 && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
         if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
@@ -606,6 +619,7 @@ async function sendAttempt({
         if (++errStreak >= 8) throw new AiStudioError('failed', `AI Studio page unreadable: ${String(e.message).slice(0, 160)}`);
         continue;
       }
+      checkContextSize(st);
       const working = st.stopVisible || st.busy;
       if (typeof onThoughtChunk === 'function' && st.thought.length > sentThought.length) {
         const delta = st.thought.startsWith(sentThought) ? st.thought.slice(sentThought.length) : st.thought;
