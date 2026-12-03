@@ -107,6 +107,11 @@ export async function headOf(cwd, signal) {
 
 /* ---------- Записи сессий ---------- */
 
+// Records from before the Studio transport always point to Gemini Web.
+export function conversationForSite(record, site) {
+  return (record.site ?? "gemini") === site ? record.convId ?? null : null;
+}
+
 export function createSessionRecord(stateDir, fields) {
   const key = sessionKey(fields.sessionId);
   const now = Date.now();
@@ -548,7 +553,15 @@ export function pruneJournal(stateDir, { retentionMs = DEFAULT_RETENTION_MS, max
   // §7.4.7: Каталог screenshots/evidence/ обычного чата чистится тем же проходом:
   // удаляются файлы старше state.retentionMs и всё сверх 50 самых новых пар.
   try {
-    const chatEvidenceDir = join(stateDir, "screenshots", "evidence");
+    const shots = join(stateDir, "screenshots");
+    if (existsSync(shots)) {
+      for (const name of readdirSync(shots)) {
+        if (!/^aistudio-(?:error-)?\d+\.png$/.test(name)) continue;
+        const file = join(shots, name);
+        if (now - statSync(file).mtimeMs > retentionMs) rmSync(file, { force: true });
+      }
+    }
+    const chatEvidenceDir = join(shots, "evidence");
     if (existsSync(chatEvidenceDir)) {
       const files = readdirSync(chatEvidenceDir);
       const pairs = new Map();

@@ -2,20 +2,22 @@
 // Start acp-server.mjs by hand (no bb, nothing installed) with WEB_GEMINI_SITE=aistudio and send one prompt
 // over ACP. The child acquires and renews the real account lease for its entire driver call.
 //
-//   node scripts/aistudio-acp-smoke.mjs --account g2 --model flash-lite --thinking low --text "2+2?"
+//   node scripts/aistudio-acp-smoke.mjs --account acc1 --model flash-lite --thinking low --text "2+2?"
 //        [--headless xvfb] [--pool ~/.bb/plugins/provider-web-gemini/pool.json] [--timeout-min 20]
 import fs from "node:fs";
-import { resolveDefaultStateDir } from "../acp-server.mjs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
+const shared = [ "provider-web-gemini", "provider-argon" ].map((id) => path.join(os.homedir(), ".bb", "plugins", id)).find((p) => fs.existsSync(p));
+if (!shared) throw new Error("Shared account state is missing");
 const { values: a } = parseArgs({
   options: {
     account: { type: "string" }, model: { type: "string", default: "flash-lite" }, thinking: { type: "string", default: "low" },
     text: { type: "string", default: "Reply with the single word: OK" }, headless: { type: "string", default: "xvfb" },
-    pool: { type: "string", default: path.join(resolveDefaultStateDir(), "pool.json") },
+    pool: { type: "string", default: path.join(shared, "pool.json") },
     "timeout-min": { type: "string", default: "20" },
     cwd: { type: "string", default: "/tmp" },
   },
@@ -25,7 +27,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pool = JSON.parse(fs.readFileSync(a.pool, "utf8"));
 const acc = (pool.accounts || []).find((x) => x.id === a.account);
 if (!acc) { console.error(`account ${a.account} not in ${a.pool}`); process.exit(2); }
-const state = resolveDefaultStateDir();
+const state = shared;
 if (fs.realpathSync(a.pool) !== fs.realpathSync(path.join(state, "pool.json"))) {
   throw new Error("Smoke requires the shared pool and its lease ledger");
 }

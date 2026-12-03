@@ -45,9 +45,7 @@ export default function plugin(bb) {
   for (const [id, displayName, badgeLabel, siteEnv] of [
     ["acp-web-gemini", "Gemini (Web)", "Gemini", {}],
     ["acp-argon", "Gemini (Argon)", "Argon", {}],
-    // Same server, same account pool and leases; requests go through aistudio.google.com.
-    // Only the windowed (xvfb) Chrome has been verified against AI Studio, so that is the default here
-    // unless the bb server environment already chose a mode.
+    // The Studio transport requires a windowed account browser.
     ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", {
       WEB_GEMINI_SITE: "aistudio",
       WEB_GEMINI_HEADLESS: "xvfb",

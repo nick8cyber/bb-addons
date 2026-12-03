@@ -726,9 +726,10 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
   for (const { path: raw, block } of cands) {
     const names = [block.name, block.title, block.filename, block.fileName, block.resource?.name];
     const storedName = basename(raw);
-    const originalNames = [storedName];
-    if (/^attach-/i.test(storedName)) originalNames.push(...storedName.split("-").map((_, i, parts) => parts.slice(i + 1).join("-")));
-    if ([...names, ...originalNames].some((name) => typeof name === "string" && webTools.isSensitivePath(name))) {
+    // A copied attachment can lack ACP name metadata. Keep the protected
+    // basename prefixes effective after BB prepends its attachment ID.
+    const protectedCopy = /^attach-.*-(?:\.env|id_(?:rsa|ed25519|dsa|ecdsa))/i.test(storedName);
+    if (protectedCopy || [...names, storedName].some((name) => typeof name === "string" && webTools.isSensitivePath(name))) {
       return { error: "upload denied to sensitive file" };
     }
     const abs = resolve(base, raw);
@@ -3310,7 +3311,8 @@ async function cleanShutdown() {
       activeAbort.abort("cancelled");
     }
     const pending = [activeAttempt, ...tasks.map((task) => task.applying)].filter(Boolean);
-    if (pending.length) {
+    if (STUDIO) await Promise.allSettled(pending);
+    else if (pending.length) {
       await Promise.race([
         Promise.allSettled(pending),
         sleep(12_000),
@@ -3517,7 +3519,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
     if (isContinue || exact || !candidate.taskSha256) {
       if (replay) return { kind: "committed", sessKey: saved.key, turn: replay, context };
       if (candidate.mode === "write" && task.mode !== "write") {
-        return { errorOutcome: "not_started", reason: "accept-edits is required to resume the saved file task" };
+        return { errorOutcome: "not_started", reason: STUDIO ? WRITE_REFUSED : "accept-edits is required to resume the saved file task" };
       }
       const pkg = journal.loadTurnPackage(stateDir, saved.key, candidate);
       if (!pkg.ok) {
@@ -3692,7 +3694,7 @@ async function runBoundPrompt(msg, session) {
       task.setDeadline(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS);
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
-      const useConv = (plan.turn.site ?? "gemini") === SITE && Boolean(plan.turn.convId) && convBackendUsable(plan.turn.backendId);
+      const useConv = Boolean(journal.conversationForSite(plan.turn, SITE)) && convBackendUsable(plan.turn.backendId);
       const isLightResearch = context.research && !context.write;
       task.resume = {
         convId: useConv ? turn.convId : null, pkg: plan.pkg, exact: plan.exact,
@@ -3729,7 +3731,7 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     roots: Array.isArray(entry.record.roots) ? entry.record.roots : [],
     model: resolveModelId(entry.record.model) ?? "neon",
     thinking: entry.record.thinking ?? "medium",
-    convId: (entry.record.site ?? "gemini") === SITE ? entry.record.convId ?? null : null,
+    convId: journal.conversationForSite(entry.record, SITE),
     account: entry.record.account ?? "auto",
     aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
     backend: (entry.record.site ?? "gemini") === SITE ? BACKENDS.find((b) => b.id === entry.record.backendId) ?? null : null,

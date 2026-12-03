@@ -1,6 +1,6 @@
 # Gemini (AI Studio)
 
-Провайдер `acp-web-gemini-aistudio` управляет обычной вкладкой `aistudio.google.com` через CDP и использует тот же пул аккаунтов, аренду и ACP-сервер, что и Gemini Web. Для генерации нужен оконный Chrome под Xvfb: HeadlessChrome получает `Permission denied`.
+Провайдер `acp-web-gemini-aistudio` управляет обычной вкладкой `aistudio.google.com` через CDP и использует тот же пул аккаунтов, аренду и ACP-сервер, что и Gemini Web. Провайдер запускает комплектный сервер в режиме чтения. Для генерации драйвер выбирает оконный Chrome под Xvfb: HeadlessChrome получает `Permission denied`.
 
 ## Разговоры
 
@@ -18,4 +18,4 @@
 
 «Copy as markdown» перехватывается capture-обработчиком `copy` в собственной вкладке, поэтому общий системный буфер не используется. При ошибке перехвата ответ читается из последнего хода DOM; расхождение отмечается в `meta`. Stop выполняется DOM-кликом с резервом `focus` + Enter, потому что cookie-плашка может перекрывать кнопку.
 
-Отказы `Model isn't available` и `Rate limit exceeded` считаются временными. Суточная quota охлаждает аккаунт до суток. `Permission denied` в HeadlessChrome, `unusual account activity`, `Verify your account`, `suspended` и блокировка безопасности требуют участия владельца и не ротируют аккаунт. Зависание, таймаут и ошибки сохраняют снимок и JSON-состояние в каталоге хода и прикрепляют `stallEvidence`.
+Отказы `Model isn't available` и `Rate limit exceeded` сначала повторяются на том же аккаунте по правилам README. Для нового чата открывается чистая вкладка, для продолжения используется Rerun. Суточная quota охлаждает аккаунт до суток. `Permission denied` в HeadlessChrome, `unusual account activity`, `Verify your account`, `suspended` и блокировка безопасности требуют участия владельца и не ротируют аккаунт. Зависание, таймаут и ошибки сохраняют снимок и JSON-состояние в каталоге хода и прикрепляют `stallEvidence`.

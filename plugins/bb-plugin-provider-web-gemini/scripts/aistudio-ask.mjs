@@ -3,15 +3,16 @@
 // and save the answer. Same pool, leases and Chrome handling as the provider.
 //
 //   node scripts/aistudio-ask.mjs --prompt-file spec-audit.md --out result-aistudio
-//        [--account g2] [--model neon] [--thinking high] [--headless xvfb|native|visible]
+//        [--account acc1] [--model neon] [--thinking high] [--headless xvfb]
 //        [--no-temporary] [--grounding] [--wait-min 0] [--stall-min 30] [--max-min 60]
 //
 // Writes <out>.md (answer, Markdown), <out>-meta.json (settings seen on the page, timings, account),
-// <out>.log (progress) and <out>-snapshot.png (page after the answer; <out>-snapshot-error.png on failure).
+// <out>.log (progress). Failure evidence follows shared state retention.
 // Exit code: 0 answer saved, 1 failed (kind in the log/meta), 3 no free account within --wait-min.
-// Set WEB_GEMINI_STATE_DIR / WEB_GEMINI_POOL_FILE to use a state dir other than the installed plugin's.
+// Real accounts use the installed plugin's lease ledger.
 import fs from "node:fs";
 import path from "node:path";
+import { maskForWeb } from "../src/web-tools.mjs";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
 import { loadBackends, withStateLock, pickBackendFromState, acquireInState, releaseLease, resolveDefaultStateDir } from "../acp-server.mjs";
@@ -72,16 +73,17 @@ try {
     prompt, model: a.model, thinking: a.thinking, isNewChat: true, headless: a.headless || process.env.WEB_GEMINI_HEADLESS || null,
     profile: backend.profileDir || backend.profile || backend.id, cdpPort: backend.cdp, accountId: backend.id,
     stateDir: shared,
-    temporary: !a["no-temporary"], grounding: a.grounding, snapshotPath: out + "-snapshot.png",
+    temporary: !a["no-temporary"], grounding: a.grounding, screenshotDir: path.join(shared, "screenshots"),
     stallMs: Number(a["stall-min"]) * 60_000, maxMs: Number(a["max-min"]) * 60_000,
-    onEvent: (e) => log(`+${(e.t / 1000).toFixed(0)}s ${e.msg}`),
+    maskText: maskForWeb,
+    onEvent: (e) => log(maskForWeb(e.msg)),
   });
   fs.writeFileSync(out + ".md", res.text);
   fs.writeFileSync(out + "-meta.json", JSON.stringify({ ...res.meta, account: backend.id, finishedAt: new Date().toISOString(), answerChars: res.text.length }, null, 2) + "\n");
   log(`saved ${out}.md (${res.text.length} chars)`);
 } catch (e) {
-  log(`ERROR ${e.kind || e.code || e.name}: ${String(e.message).slice(0, 400)}`);
-  fs.writeFileSync(out + "-meta.json", JSON.stringify({ ...(e.aistudioMeta || {}), account: backend.id, error: { kind: e.kind || null, code: e.code || null, message: String(e.message).slice(0, 400) }, finishedAt: new Date().toISOString() }, null, 2) + "\n");
+  log(`ERROR ${e.kind || e.code || e.name}: ${maskForWeb(String(e.message)).slice(0, 400)}`);
+  fs.writeFileSync(out + "-meta.json", JSON.stringify({ account: backend.id, error: { kind: e.kind || null, code: e.code || null, message: maskForWeb(String(e.message)).slice(0, 400) }, finishedAt: new Date().toISOString() }, null, 2) + "\n");
   code = 1;
 } finally {
   clearInterval(renew);

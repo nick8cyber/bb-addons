@@ -104,6 +104,7 @@ async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}
       turns: turns.length,
       modelTurns: model.length,
       newModelTurns: newModel.length,
+      turnId: last?.id || null,
       answerLen,
       answerText,
       thought,
@@ -135,7 +136,7 @@ async function assertUsable(page, log) {
     if (/verify|captcha|unusual|terms|условия/i.test(t)) throw new AiStudioError('blocked', `unknown dialog on AI Studio page: ${t.replace(/\s+/g, ' ').slice(0, 160)}`);
     throw new AiStudioError('layout', `AI Studio prompt box not found; url=${page.url().slice(0, 100)}`);
   }
-  const txt = await page.evaluate(() => document.body.innerText).catch(() => '');
+  const txt = (await page.locator('[role="dialog"], mat-dialog-container, [role="alert"]').allInnerTexts()).join(' ');
   const consent = await page.locator('mat-dialog-container#copyright-acknowledgement-dialog').isVisible().catch(() => false);
   if (consent) {
     const e = new AiStudioError('blocked', `на аккаунте не подтверждено согласие AI Studio на загрузку медиа; владелец должен один раз нажать Acknowledge`);
@@ -146,9 +147,9 @@ async function assertUsable(page, log) {
   if (/unusual traffic|verify (it'?s|you'?re) (you|human)|подтвердите, что вы не робот/i.test(txt)) {
     throw new AiStudioError('blocked', 'unknown dialog: captcha / unusual traffic page on AI Studio');
   }
-  const acct = await page.locator(SEL.account).first().getAttribute('aria-label').catch(() => null);
-  log(`account: ${acct}`);
-  return acct;
+  const acct = await page.locator(SEL.account).count();
+  log('AI Studio prompt ready');
+  return Boolean(acct);
 }
 
 async function ensureTemporary(page, want, log) {
@@ -225,8 +226,13 @@ async function ensureGrounding(page, wanted, log) {
   return after;
 }
 
-async function copyLastAsMarkdown(page, ctx, log) {
-  const turn = page.locator('ms-chat-turn').filter({ has: page.locator('.chat-turn-container.model') }).last();
+function turnById(page, id) {
+  if (!id || !/^[\w-]+$/.test(id)) throw new AiStudioError('layout', 'AI Studio turn identity missing');
+  return page.locator('ms-chat-turn[id="' + id + '"]');
+}
+
+async function copyLastAsMarkdown(page, id) {
+  const turn = turnById(page, id);
   await turn.scrollIntoViewIfNeeded().catch(() => {});
   await turn.hover();
   await turn.locator('button[aria-label="Open options"]').click({ force: true });
@@ -238,17 +244,13 @@ async function copyLastAsMarkdown(page, ctx, log) {
   return page.evaluate(() => window.__aistudioCopiedText || '');
 }
 
-async function lastModelTurnText(page) {
-  return page.evaluate(() => {
-    const t = [...document.querySelectorAll('ms-chat-turn')].filter((x) => x.querySelector('.chat-turn-container.model')).pop();
-    if (!t) return '';
-    return [...t.querySelectorAll('ms-text-chunk')].filter((x) => !x.closest('ms-thought-chunk')).map((x) => x.innerText).join('\n').trim();
-  });
+function sameOrigin(page) {
+  try { return new URL(page.url()).origin === new URL(baseUrl()).origin; } catch { return false; }
 }
 
 async function markPage(page, convId) {
   await page.evaluate((id) => {
-    window.name = id;
+    window.name = 'bb-aistudio:' + id;
     window.__aistudioConvId = id;
     window.__aistudioLastUsedAt = Date.now();
   }, convId).catch(() => {});
@@ -256,7 +258,7 @@ async function markPage(page, convId) {
 
 async function pageMarker(page) {
   return page.evaluate(() => ({
-    name: window.name || '',
+    name: window.name.startsWith('bb-aistudio:') ? window.name.slice('bb-aistudio:'.length) : '',
     lastUsedAt: Number(window.__aistudioLastUsedAt || 0),
   })).catch(() => ({ name: '', lastUsedAt: 0 }));
 }
@@ -265,7 +267,7 @@ async function cleanupTabs(ctx, activeId, idleMs) {
   const now = Date.now();
   const candidates = [];
   for (const p of ctx.pages()) {
-    if (!p.url().startsWith(baseUrl())) continue;
+    if (!sameOrigin(p)) continue;
     const m = await pageMarker(p);
     if (m.name && m.name !== activeId) candidates.push({ p, ...m });
   }
@@ -279,27 +281,25 @@ async function cleanupTabs(ctx, activeId, idleMs) {
   }
 }
 
-async function collectStallEvidence(page, screenshotDir, stateDir, branch, meta) {
+async function collectStallEvidence(page, screenshotDir, stateDir, branch, meta, maskText) {
   if (!screenshotDir || !page) return null;
   const dir = path.join(screenshotDir, 'evidence');
-  const stem = `a1-${branch}-${Date.now()}`;
+  const stem = `aistudio-${Date.now()}-${crypto.randomUUID()}`;
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const shot = path.join(dir, `${stem}.png`);
-    const json = path.join(dir, `${stem}.json`);
-    await page.screenshot({ path: shot, timeout: 3000 }).catch(() => {});
-    const record = {
-      branch,
-      site: 'aistudio',
-      capturedAt: new Date().toISOString(),
-      state: meta,
-      url: page.url(),
-    };
-    fs.writeFileSync(json, JSON.stringify(record, null, 2), { mode: 0o600 });
-    return { path: path.relative(stateDir || screenshotDir, json), record };
-  } catch {
-    return null;
-  }
+    const relativeTo = stateDir || screenshotDir;
+    const record = { site: 'aistudio', branch, at: Date.now(), generationSeconds: meta.generationSeconds };
+    if (typeof maskText === 'function' && meta.modelError) record.message = String(maskText(meta.modelError)).slice(0, 200);
+    const shot = path.join(dir, stem + '.png');
+    const pixels = await page.screenshot({ timeout: 3000 }).catch(() => null);
+    if (pixels) {
+      fs.writeFileSync(shot, pixels, { mode: 0o600 });
+      record.snapshot = path.relative(relativeTo, shot);
+    }
+    const json = path.join(dir, stem + '.json');
+    fs.writeFileSync(json, JSON.stringify(record), { mode: 0o600 });
+    return { path: path.relative(relativeTo, json), record };
+  } catch { return null; }
 }
 
 function wordsSimilar(a, b) {
@@ -311,7 +311,7 @@ function wordsSimilar(a, b) {
   return common / Math.max(wa.size, wb.size) >= 0.35;
 }
 
-async function uploadFilesViaUi(page, files, accountId, log, meta, required = false, beforeAlerts = []) {
+async function uploadFilesViaUi(page, files, accountId, log, meta, required = false, beforeAlerts = [], check, draft) {
   const paths = files.map((raw) => typeof raw === 'string' ? raw : raw.path).filter(Boolean);
   if (!paths.length) return;
   const names = paths.map((p) => path.basename(p));
@@ -328,51 +328,53 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, required = fa
     if (required) e.code = 'WEB_GEMINI_DELIVERY_FAILED';
     return e;
   };
-  if (await page.locator('#copyright-acknowledgement-dialog').isVisible().catch(() => false)) throw consentError();
+  const dialog = page.locator('#copyright-acknowledgement-dialog');
+  const chips = page.locator('.composer-attachments-shelf ms-prompt-media');
+  if (await chips.count()) throw deliveryError('AI Studio composer already contains attachments');
+  check();
+  if (await dialog.isVisible()) throw consentError();
   const plus = page.locator('button[data-test-id="add-media-button"]').first();
-  await plus.focus();
+  await plus.focus({ timeout: 3000 });
+  check();
   await page.keyboard.press('Enter');
   const item = page.locator('.upload-file-menu-item, [role="menuitem"]', { hasText: /Upload files/i }).first();
-  await item.waitFor({ timeout: 10_000 });
+  const chooserWait = page.waitForEvent('filechooser', { timeout: 10_000 });
+  const click = item.click({ timeout: 3000 });
   let chooser;
   try {
-    const waitChooser = page.waitForEvent('filechooser', { timeout: 10_000 });
-    await item.click();
-    chooser = await waitChooser;
-  } catch {
-    await page.locator('input.file-input[type=file]').setInputFiles(paths);
+    [chooser] = await interruptible(Promise.all([chooserWait, click]), check);
+  } catch (error) {
+    await click.catch(() => {});
+    check();
+    if (await dialog.isVisible()) throw consentError();
+    throw error;
   }
-  if (chooser) await chooser.setFiles(paths);
-  await sleep(1200);
-  if (await page.locator('#copyright-acknowledgement-dialog').isVisible().catch(() => false)) throw consentError();
+  check();
+  draft.pending = true;
+  const transfer = chooser.setFiles(paths, { timeout: 10_000 });
+  try { await interruptible(transfer, check); }
+  finally { await transfer.catch(() => {}); } // Drain in-flight CDP work before cleaning the composer.
+  check();
+  const expected = [...names].sort();
   const deadline = Date.now() + 90_000;
-  const missingSince = new Map(paths.map((p) => [path.basename(p), Date.now()]));
   while (Date.now() < deadline) {
-    const errors = (await page.locator('mat-snack-bar-container, .v4-toast-error').allInnerTexts().catch(() => []))
+    check();
+    if (await dialog.isVisible()) throw consentError();
+    const errors = (await page.locator('mat-snack-bar-container, .v4-toast-error').allInnerTexts())
       .map((x) => x.trim()).filter((x) => x && !beforeAlerts.includes(x));
-    if (errors.length) throw deliveryError(`AI Studio upload failed: ${errors.join(' | ').slice(0, 300)}`);
-    const missing = [];
-    for (const p of paths) {
-      const name = path.basename(p);
-      const chip = page.locator('ms-prompt-media, ms-file-chip, .file-chip, [data-test-id*="file"]', { hasText: name }).first();
-      const text = await chip.innerText().catch(() => '');
-      const hasName = text.includes(name);
-      const ready = hasName && !/loading\.\.\./i.test(text) && /[\d,.]+\s*tokens?/i.test(text);
-      if (!ready) {
-        missing.push(name);
-        if (hasName && /token count failed|unsupported file/i.test(text)) {
-          throw deliveryError(`AI Studio не смог обработать файл ${name}: ${text.replace(/\s+/g, ' ').trim()}`);
-        }
-        if (!hasName && Date.now() - missingSince.get(name) > 8_000) {
-          throw deliveryError(`AI Studio не принял файл ${name}`);
-        }
-      }
-    }
-    if (!missing.length) {
-      meta.uploaded = paths.map((p) => ({ name: path.basename(p), mode: 'upload' }));
+    if (errors.length) throw deliveryError('AI Studio upload failed: ' + errors.join(' | ').slice(0, 300));
+    const states = await chips.evaluateAll((elements) => elements.map((chip) => ({
+      name: chip.querySelector('.name')?.textContent.trim(),
+      ready: /[\d,.]+\s*tokens?/i.test(chip.querySelector('[data-test-id="token-count"]')?.textContent || ''),
+      failed: /token count failed|unsupported file/i.test(chip.innerText),
+    })));
+    if (states.some((chip) => chip.failed)) throw deliveryError('AI Studio could not process an attachment');
+    const received = states.map((chip) => chip.name).sort();
+    if (expected.length === received.length && expected.every((name, i) => name === received[i]) && states.every((chip) => chip.ready)) {
+      meta.uploaded = names.map((name) => ({ name, mode: 'upload' }));
       return;
     }
-    await sleep(500);
+    await sleep(Math.min(200, Math.max(0, deadline - Date.now())));
   }
   throw deliveryError(`AI Studio upload did not finish: ${paths.map((p) => path.basename(p)).join(', ')}`);
 }
@@ -381,7 +383,7 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, required = fa
  * Same call shape as gemini-driver.sendPrompt (the fields acp-server passes), AI Studio behind it.
  * Returns a String object with .text / .rawText / .convId / .meta like the Gemini driver does.
  */
-async function sendPrompt({
+async function sendAttempt({
   prompt,
   model = 'neon',
   thinking = 'high',
@@ -390,7 +392,6 @@ async function sendPrompt({
   signal = null,
   onChunk = null,
   onThoughtChunk = null,
-  headless = null,
   profile = null,
   restart = false,
   files = null,
@@ -402,7 +403,6 @@ async function sendPrompt({
   shouldCancel = null,
   stateDir = null,
   screenshotDir = null,
-  snapshotPath = null,
   accountId = null,
   stallMs = null,
   grounding = false,
@@ -410,7 +410,8 @@ async function sendPrompt({
   maxMs = null,
   pollMs = 3000,
   onEvent = null,
-  verifyConversation = false,
+  retryTurn = null,
+  maskText = null,
 } = {}) {
   const requestedFiles = [...(Array.isArray(files) ? files : []), ...(file ? [file] : [])].filter(Boolean);
   const selectedFileMode = String(fileMode || process.env.WEB_GEMINI_AISTUDIO_FILES || 'inline').toLowerCase();
@@ -427,11 +428,16 @@ async function sendPrompt({
   };
   const port = cdpPort != null ? String(cdpPort) : undefined;
 
-  // Shared account Chrome: reuse a running one, launch (windowed/xvfb/native) only when absent.
-  await hooks.ensureChrome({ headless, port, profile, stateDir, restart });
+  // The shared launcher checks profile and mode under the caller’s account lease.
+  const check = () => checkCancelled(signal, shouldCancel);
+  check();
+  try { await hooks.ensureChrome({ headless: 'xvfb', port, profile, stateDir, restart }); }
+  catch (error) { throw new AiStudioError('layout', 'AI Studio requires windowed Chrome (Xvfb): ' + error.message); }
+  check();
 
   const pw = gemini.getPlaywright();
   const browser = await pw.chromium.connectOverCDP(`http://127.0.0.1:${port || process.env.GEMINI_CDP_PORT || '9222'}`);
+  const draft = { pending: false };
   let page = null;
   let preservePage = Boolean(convId && !isNewChat);
   const meta = { site: 'aistudio', model: modelId, thinking, grounding: Boolean(grounding), temporary: useTemporary, promptChars: prompt.length, account: accountId, resumed: Boolean(convId && !isNewChat), fileMode: selectedFileMode };
@@ -447,8 +453,9 @@ async function sendPrompt({
     await cleanupTabs(ctx, convId, idleMs);
     if (convId && !isNewChat) {
       for (const candidate of ctx.pages()) {
+        if (!sameOrigin(candidate)) continue;
         const marker = await pageMarker(candidate);
-        if (marker.name === convId && candidate.url().startsWith(baseUrl())) { page = candidate; break; }
+        if (marker.name === convId) { page = candidate; break; }
       }
       if (!page) {
         const lost = new AiStudioError('failed', 'Разговор в AI Studio потерян (вкладка закрыта или Chrome перезапущен); следующее сообщение начнёт новый чат без прежнего контекста');
@@ -463,24 +470,17 @@ async function sendPrompt({
         window.__aistudioCopiedText = '';
         window.addEventListener('copy', (event) => {
           try {
+            event.preventDefault();
             const el = document.activeElement;
             if (el && typeof el.value === 'string') {
               const start = Number.isFinite(el.selectionStart) ? el.selectionStart : 0;
               const end = Number.isFinite(el.selectionEnd) ? el.selectionEnd : el.value.length;
               window.__aistudioCopiedText = el.value.slice(start, end);
-              event.preventDefault();
             } else {
               window.__aistudioCopiedText = getSelection()?.toString() || window.__aistudioCopiedText;
             }
           } catch {}
         }, true);
-        try {
-          const clip = navigator.clipboard;
-          if (clip?.writeText) {
-            const writeText = clip.writeText.bind(clip);
-            clip.writeText = async (value) => { window.__aistudioCopiedText = String(value); return writeText(value); };
-          }
-        } catch {}
       });
       await page.bringToFront().catch(() => {});
     }
@@ -488,24 +488,21 @@ async function sendPrompt({
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
     if (!convId || isNewChat) await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    if (!sameOrigin(page)) throw new AiStudioError('login', 'AI Studio session is not authenticated: unexpected navigation');
     await markPage(page, activeConvId);
 
-    meta.accountLabel = await assertUsable(page, log);
+    meta.accountButtonPresent = await assertUsable(page, log);
     await sleep(2500);
     if (!convId || isNewChat) {
       meta.temporary = await ensureTemporary(page, useTemporary, log);
       if (meta.temporary !== useTemporary) throw new AiStudioError('layout', `temporary chat is ${meta.temporary}, wanted ${useTemporary}`);
-      meta.modelCard = (await ensureModel(page, modelId, log)).slice(0, 160);
-      meta.thinkingShown = await ensureThinking(page, thinking, log);
-      meta.groundingState = await ensureGrounding(page, Boolean(grounding), log);
     }
+    meta.modelCard = (await ensureModel(page, modelId, log)).slice(0, 160);
+    meta.thinkingShown = await ensureThinking(page, thinking, log);
+    meta.groundingState = await ensureGrounding(page, Boolean(grounding), log);
     meta.switches = {};
     for (const l of SWITCHES) meta.switches[l] = await switchState(page, l);
     const uploadBase = await readState(page);
-
-    if (selectedFileMode === 'upload' && requestedFiles.length) {
-      await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery), uploadBase.alerts);
-    }
 
     let text = String(prompt).replace(/\r\n/g, '\n');
     if (selectedFileMode === 'inline' && requestedFiles.length) {
@@ -522,7 +519,7 @@ async function sendPrompt({
         }
         const name = path.basename(filePath);
         const id = crypto.randomBytes(12).toString('hex');
-        blocks.push(`<<<BB_FILE id=${id} name="${name}">>>\n${body}\n<<<BB_END_FILE id=${id}>>>`);
+        blocks.push(`<<<BB_FILE id=${id} name=${JSON.stringify(name)}>>>\n${body}\n<<<BB_END_FILE id=${id}>>>`);
         (meta.files ||= []).push({ name, mode: 'inline', bytes: Buffer.byteLength(body) });
       }
       if (blocks.length) text += `\n\n${blocks.join('\n\n')}`;
@@ -546,33 +543,45 @@ async function sendPrompt({
     const before = await readState(page);
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
-    await tb.evaluate((el, value) => {
-      el.focus();
-      el.value = value;
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    }, text);
-    await sleep(250);
-    const got = await tb.inputValue();
-    meta.insertedChars = got.length;
-    log(`inserted ${got.length}/${text.length} chars`);
-    if (got.length !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got.length} of ${text.length} chars`);
-    if (cancelReason()) throw new AiStudioError('cancelled', 'prompt cancelled before submit');
-
-    await tb.press('Control+Enter');
     const tSend = Date.now();
-    log('run pressed (Ctrl+Enter)');
-    for (let i = 0; ; i++) {
-      const s = await readState(page);
-      if (s.turns > before.turns) break;
-      if (before.turns === 0 && i >= 8 && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
-      if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
-      await sleep(1000);
+    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
+    if (reran) {
+      before.modelTurns = retryTurn.baseline;
+    } else {
+      if (retryTurn) meta.duplicatedUserMessage = true;
+      if (selectedFileMode === 'upload' && requestedFiles.length) {
+        await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery), uploadBase.alerts, check, draft);
+      }
+      await tb.evaluate((el, value) => {
+        el.focus();
+        el.value = value;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }, text);
+      await sleep(250);
+      const got = await tb.inputValue();
+      meta.insertedChars = got.length;
+      log(`inserted ${got.length}/${text.length} chars`);
+      if (got.length !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got.length} of ${text.length} chars`);
+      if (cancelReason()) throw new AiStudioError('cancelled', 'prompt cancelled before submit');
+
+      await tb.press('Control+Enter');
+      log('run pressed (Ctrl+Enter)');
+      for (let i = 0; ; i++) {
+        check();
+        const s = await readState(page);
+        if (s.turns > before.turns) break;
+        if (before.turns === 0 && i >= 8 && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
+        if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
+        await sleep(1000);
+      }
     }
+    draft.pending = false;
     log('submitted');
     if (typeof onSubmitted === 'function') { try { onSubmitted(); } catch {} }
 
-    let lastProgress = Date.now(), lastSig = '', lastLog = 0, doneStreak = 0, errStreak = 0, resetStreak = 0, st = null, sentThought = '', sentAnswer = '';
+    let stableSignature = null;
+    let lastProgress = Date.now(), lastSig = '', lastLog = 0, doneStreak = 0, errStreak = 0, resetStreak = 0, st = null, sentThought = '';
     for (;;) {
       await sleep(pollMs);
       const why = cancelReason();
@@ -580,7 +589,7 @@ async function sendPrompt({
         // stop generation the way a user would: press the Stop button
         await page.evaluate(() => {
           const b = document.querySelector('button.ctrl-enter-submits');
-          if (b) { b.focus(); b.click(); }
+          if (b && /stop/i.test(b.innerText)) { b.focus(); b.click(); }
         }).catch(async () => {
           await page.locator(SEL.run).focus().catch(() => {});
           await page.keyboard.press('Enter').catch(() => {});
@@ -597,11 +606,6 @@ async function sendPrompt({
         sentThought = st.thought;
         try { onThoughtChunk(delta); } catch {}
       }
-      if (process.env.WEB_GEMINI_AISTUDIO_STREAM === '1' && typeof onChunk === 'function' && st.answerText && st.answerText.length > sentAnswer.length) {
-        const delta = st.answerText.startsWith(sentAnswer) ? st.answerText.slice(sentAnswer.length) : st.answerText;
-        sentAnswer = st.answerText;
-        try { if (delta) onChunk(delta); } catch {}
-      }
       const sig = `${st.answerLen}/${st.thought.length}/${st.modelTurns}/${working}/${st.phase}`;
       const changed = sig !== lastSig;
       if (changed) { lastSig = sig; lastProgress = Date.now(); }
@@ -609,7 +613,7 @@ async function sendPrompt({
         lastLog = Date.now();
         log(`state run="${st.runTxt}" working=${working} phase="${st.phase}" answer=${st.answerLen} thought=${st.thought.length} tokens=${st.tokens}`);
       }
-      if (!baseUrl().startsWith('file:') && !/aistudio\.google\.com/.test(st.url) && !st.url.startsWith(baseUrl())) {
+      if (!sameOrigin(page)) {
         throw new AiStudioError('failed', `tab left AI Studio: ${st.url.slice(0, 100)}`);
       }
       if (st.alerts.length) meta.alerts = st.alerts;
@@ -653,13 +657,24 @@ async function sendPrompt({
           throw e;
         }
         // "Model isn't available" и Rate limit exceeded — временный отказ.
-        throw new AiStudioError(/isn.t available|rate limit|try again|overloaded|capacity|unavailable/i.test(errText) ? 'unavailable' : 'failed', `AI Studio model error: ${errText}`);
+        if (/isn.t available|rate limit exceeded|overloaded|service is unavailable/i.test(errText)) {
+          throw capacityError(errText, st.turnId, before.modelTurns);
+        }
+        throw new AiStudioError('failed', 'AI Studio model error: ' + errText);
       }
       if (st.alerts.length && !working && st.answerLen === 0 && /fail|error|quota|exceed|try again|unable|blocked|safety|limit/i.test(st.alerts.join(' '))) {
+        if (/service is unavailable|rate limit exceeded/i.test(st.alerts.join(' '))) {
+          throw capacityError(st.alerts.join(' '), st.turnId, before.modelTurns);
+        }
         throw new AiStudioError('failed', `AI Studio error: ${st.alerts.join(' | ').slice(0, 300)}`);
       }
       if (st.turns === 0) { if (++resetStreak >= 3) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit'); } else resetStreak = 0;
-      if (!working && st.modelTurns > before.modelTurns && st.answerLen > 0) { if (++doneStreak >= 3) break; } else doneStreak = 0;
+      if (!working && st.modelTurns > before.modelTurns && st.answerLen > 0) {
+        const signature = st.turnId + '/' + st.answerLen;
+        doneStreak = stableSignature === signature ? doneStreak + 1 : 1;
+        stableSignature = signature;
+        if (doneStreak >= 3) break;
+      } else doneStreak = 0;
       if (!working && st.modelTurns <= before.modelTurns && Date.now() - tSend > 60_000) throw new AiStudioError('failed', `no model turn 60s after submit; run="${st.runTxt}"`);
       if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > 90_000) throw new AiStudioError('failed', 'model turn finished with an empty answer');
       // while the Run button shows Stop the model is working: wait, do not cut on short silence
@@ -678,8 +693,8 @@ async function sendPrompt({
     log(`generation finished after ${meta.generationSeconds}s, answer=${st.answerLen} chars`);
 
     let markdown = null;
-    try { markdown = await copyLastAsMarkdown(page, ctx, log); } catch (e) { log(`copy-as-markdown failed: ${String(e.message).slice(0, 120)}`); }
-    const domText = await lastModelTurnText(page);
+    try { markdown = await copyLastAsMarkdown(page, st.turnId); } catch (e) { log(`copy-as-markdown failed: ${String(e.message).slice(0, 120)}`); }
+    const domText = st.answerText;
     const answer = markdown && markdown.trim() ? markdown : domText;
     meta.markdownFromClipboard = Boolean(markdown && markdown.trim());
     if (markdown && markdown.trim() && domText && !wordsSimilar(markdown, domText)) {
@@ -688,21 +703,14 @@ async function sendPrompt({
     }
     meta.markdownChars = markdown ? markdown.length : 0;
     meta.domTextChars = domText.length;
-    if (screenshotDir) {
-      try {
-        require('fs').mkdirSync(screenshotDir, { recursive: true, mode: 0o700 });
-        await page.screenshot({ path: require('path').join(screenshotDir, `aistudio-${Date.now()}.png`) });
-      } catch {}
-    }
-    if (snapshotPath) await page.screenshot({ path: snapshotPath }).catch(() => {});
-    if (typeof onChunk === 'function' && !sentAnswer) { try { onChunk(answer); } catch {} }
-
     const finalAnswer = meta.copyMismatch ? domText : answer;
+    check();
+    if (typeof onChunk === 'function') { try { onChunk(finalAnswer); } catch {} }
     preservePage = true;
     const res = new String(finalAnswer);
     res.text = finalAnswer;
     res.rawText = finalAnswer;
-    res.textSource = markdown ? 'aistudio-copy-markdown' : 'aistudio-dom';
+    res.textSource = markdown?.trim() && !meta.copyMismatch ? 'aistudio-copy-markdown' : 'aistudio-dom';
     res.thinking = null;
     res.meta = meta;
     res.convId = returnedConvId;
@@ -713,21 +721,106 @@ async function sendPrompt({
     return res;
   } catch (e) {
     if (e && ['stalled', 'timeout', 'cancelled', 'failed', 'unavailable', 'blocked', 'layout'].includes(e.kind)) {
-      e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta);
+      e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta, maskText);
     }
     if (e && typeof e === 'object') e.aistudioMeta = meta;
-    if (page && snapshotPath) await page.screenshot({ path: snapshotPath.replace(/\.png$/, '') + '-error.png' }).catch(() => {});
-    if (page && screenshotDir) {
+    if (draft.pending && page && preservePage) {
       try {
-        require('fs').mkdirSync(screenshotDir, { recursive: true, mode: 0o700 });
-        await page.screenshot({ path: require('path').join(screenshotDir, `aistudio-error-${Date.now()}.png`) });
-      } catch {}
+        const shelf = page.locator('.composer-attachments-shelf ms-prompt-media');
+        const until = Date.now() + 5000;
+        let emptySince = null;
+        while (Date.now() < until) {
+          const count = await shelf.evaluateAll((chips) => {
+            for (const chip of chips) chip.querySelector('button[aria-label="Remove media"]')?.click();
+            return chips.length;
+          });
+          if (count) emptySince = null;
+          else if (emptySince === null) emptySince = Date.now();
+          else if (Date.now() - emptySince >= 750) break;
+          await sleep(100);
+        }
+        if (await shelf.count()) preservePage = false;
+      } catch { preservePage = false; }
     }
     throw e;
   } finally {
     if (page && preservePage) await page.evaluate(() => { window.__aistudioLastUsedAt = Date.now(); }).catch(() => {});
     if (page && !preservePage) await page.close().catch(() => {});
     await browser.close().catch(() => {}); // only disconnects from the shared Chrome
+  }
+}
+
+function checkCancelled(signal, shouldCancel) {
+  const reason = signal?.aborted ? signal.reason || 'cancelled' : shouldCancel?.();
+  if (reason) throw new AiStudioError('cancelled', 'AI Studio request stopped: ' + reason, { cancelReason: reason });
+}
+
+async function interruptible(operation, check) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setInterval(() => { try { check(); } catch (error) { reject(error); } }, 100);
+    })]);
+  } finally { clearInterval(timer); }
+}
+
+function capacityError(message, id, baseline) {
+  return new AiStudioError('unavailable', 'AI Studio model error: ' + message, {
+    retryTurn: { id, baseline },
+    rateLimited: /rate limit/i.test(message),
+  });
+}
+
+async function rerunFailedTurn(page, turn, check) {
+  if (!turn.id) return false;
+  const target = turnById(page, turn.id);
+  if (!(await target.locator('.model-error').count())) return false;
+  check();
+  const clicked = await target.evaluate((element) => {
+    const button = element.querySelector('button[aria-label="Rerun this turn"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  }, undefined, { timeout: 2000 }).catch(() => false);
+  if (!clicked) return false;
+  const until = Date.now() + 5000;
+  do {
+    check();
+    const st = await readState(page, { afterModelTurns: turn.baseline });
+    if (st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError) return true;
+    await sleep(100);
+  } while (Date.now() < until);
+  return false;
+}
+
+async function sendPrompt(options = {}) {
+  const configured = Number(process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES ?? 2);
+  const retries = Number.isSafeInteger(configured) && configured >= 0 ? configured : 2;
+  const delays = (process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS || '60000,120000').split(',').map(Number);
+  const check = () => checkCancelled(options.signal, options.shouldCancel);
+  let retryTurn = null;
+  let duplicated = false;
+  for (let n = 0; ; n++) {
+    check();
+    try {
+      const result = await sendAttempt({ ...options, retryTurn });
+      result.meta.retries = n;
+      if (duplicated) result.meta.duplicatedUserMessage = true;
+      return result;
+    } catch (error) {
+      if (!error.retryTurn || n >= retries) throw error;
+      duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
+      retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
+      const configuredDelay = delays[Math.min(n, delays.length - 1)];
+      const delay = (Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000) * (error.rateLimited ? 3 : 1);
+      options.onEvent?.({ kind: 'capacity-retry', msg: 'AI Studio: модель перегружена, повтор через ' +
+        Math.ceil(delay / 1000) + ' с (попытка ' + (n + 1) + ' из ' + retries + ')' });
+      const until = Date.now() + delay;
+      while (Date.now() < until) {
+        check();
+        await sleep(Math.min(200, until - Date.now()));
+      }
+    }
   }
 }
 
