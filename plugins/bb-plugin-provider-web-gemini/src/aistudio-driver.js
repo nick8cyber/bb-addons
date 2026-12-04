@@ -1,5 +1,5 @@
 'use strict';
-// AI Studio driver for provider-web-gemini (selected with WEB_GEMINI_SITE=aistudio or by the
+// AI Studio driver for provider-web-gemini (selected by the ACP site setting or by the
 // "Gemini (AI Studio)" provider). It drives the ordinary aistudio.google.com web UI of an already
 // signed-in pool Chrome over CDP, in its own tab. It does the same things a person does with the
 // mouse and keyboard: no header spoofing, no calls to internal endpoints, no captcha handling.
@@ -135,7 +135,8 @@ async function switchState(page, label) {
 
 async function assertUsable(page, log) {
   const url = page.url();
-  if (/accounts\.google\.com|\/sorry\//.test(url)) {
+  if (/\/sorry\//.test(url)) throw new AiStudioError('blocked', 'AI Studio captcha page');
+  if (/accounts\.google\.com/.test(url)) {
     throw new AiStudioError('login', `AI Studio session is not authenticated: redirected to ${url.slice(0, 100)}`);
   }
   try {
@@ -147,6 +148,7 @@ async function assertUsable(page, log) {
       .map((element) => element.innerText || element.title || '').join(' ').slice(0, 400)).catch(() => '');
     if (/sign in|войти/i.test(t)) throw new AiStudioError('login', 'AI Studio session is not authenticated (sign in required)');
     if (/verify|captcha|unusual|terms|условия/i.test(t)) throw new AiStudioError('blocked', `unknown dialog on AI Studio page: ${t.replace(/\s+/g, ' ').slice(0, 160)}`);
+    if (/permission denied/i.test(t)) throw new AiStudioError('blocked', 'AI Studio Permission denied', { code: 'WEB_GEMINI_AISTUDIO_PERMISSION' });
     throw new AiStudioError('layout', `AI Studio prompt box not found; url=${page.url().slice(0, 100)}`);
   }
   const notices = page.locator('[role="dialog"], mat-dialog-container, [role="alert"]');
@@ -161,6 +163,9 @@ async function assertUsable(page, log) {
   }
   if (/unusual traffic|verify (it'?s|you'?re) (you|human)|подтвердите, что вы не робот/i.test(txt)) {
     throw new AiStudioError('blocked', 'unknown dialog: captcha / unusual traffic page on AI Studio');
+  }
+  if (/terms of service|accept the terms|условия использования/i.test(txt)) {
+    throw new AiStudioError('blocked', 'unknown dialog: AI Studio terms of service');
   }
   const acct = await page.locator(SEL.account).count();
   log('AI Studio prompt ready');
@@ -504,7 +509,10 @@ async function sendAttempt({
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
     if (!convId || isNewChat) await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    if (!sameOrigin(page)) throw new AiStudioError('login', 'AI Studio session is not authenticated: unexpected navigation');
+    if (!sameOrigin(page)) {
+      if (/\/sorry\//.test(page.url())) throw new AiStudioError('blocked', 'AI Studio captcha page');
+      throw new AiStudioError('login', 'AI Studio session is not authenticated: unexpected navigation');
+    }
     await markPage(page, activeConvId);
 
     meta.accountButtonPresent = await assertUsable(page, log);
@@ -637,59 +645,30 @@ async function sendAttempt({
         throw new AiStudioError('failed', `tab left AI Studio: ${st.url.slice(0, 100)}`);
       }
       if (st.alerts.length) meta.alerts = st.alerts;
-      if (st.alerts.length && !working) {
+      if (!st.stopVisible) {
         const alertText = st.alerts.join(' | ');
-        if (/permission denied/i.test(alertText)) {
-          const e = new AiStudioError('blocked', `AI Studio Permission denied: нужен оконный Chrome и доступ аккаунта`);
-          e.code = 'WEB_GEMINI_AISTUDIO_PERMISSION';
-          throw e;
+        const errorText = [st.modelError, alertText].filter(Boolean).join(' | ');
+        if (/unusual account activity|verify your account|suspended|captcha/i.test(errorText)) {
+          throw new AiStudioError('blocked', 'AI Studio остановил аккаунт: ' + errorText, { code: 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED' });
         }
-        if (/unusual account activity|verify your account|suspended/i.test(alertText)) {
-          const e = new AiStudioError('blocked', `AI Studio остановил аккаунт: ${alertText}`);
-          e.code = 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED';
-          throw e;
+        if (/safety|content blocked/i.test(errorText) || /blocked/i.test(st.modelError)) {
+          throw new AiStudioError('blocked', 'AI Studio заблокировал ответ по безопасности: ' + errorText, { code: 'WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED' });
         }
-      }
-      if (st.modelError && !working) {
-        meta.modelError = st.modelError;
-        const errText = st.modelError;
-        if (/permission denied/i.test(errText)) {
-          const e = new AiStudioError('blocked', `AI Studio Permission denied: нужен оконный Chrome и доступ аккаунта`);
-          e.code = 'WEB_GEMINI_AISTUDIO_PERMISSION';
-          e.rotatable = false;
-          throw e;
+        if (/permission denied/i.test(errorText)) {
+          throw new AiStudioError('blocked', 'AI Studio Permission denied: нужен оконный Chrome и доступ аккаунта', { code: 'WEB_GEMINI_AISTUDIO_PERMISSION' });
         }
-        if (/unusual account activity|verify your account|suspended/i.test(errText)) {
-          const e = new AiStudioError('blocked', `AI Studio остановил аккаунт: ${errText}`);
-          e.code = 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED';
-          e.rotatable = false;
-          throw e;
+        if (st.modelError) meta.modelError = st.modelError;
+        if (st.modelError || (st.answerLen === 0 && /fail|error|quota|exceed|try again|unable|limit|overloaded|isn.t available/i.test(alertText))) {
+          const message = st.modelError || alertText;
+          if (/quota exceeded/i.test(message)) {
+            throw new AiStudioError('unavailable', 'AI Studio quota exceeded: ' + message, { code: 'WEB_GEMINI_AISTUDIO_QUOTA' });
+          }
+          if (/rate limit/i.test(message)) {
+            throw new AiStudioError('unavailable', 'AI Studio rate limit: ' + message, { code: 'WEB_GEMINI_AISTUDIO_RATE_LIMIT' });
+          }
+          if (TRANSIENT_STUDIO_ERROR.test(message)) throw capacityError(message, st.turnId, before.modelTurns);
+          throw new AiStudioError('failed', 'AI Studio model error: ' + message);
         }
-        if (/safety|blocked/i.test(errText)) {
-          const e = new AiStudioError('blocked', `AI Studio заблокировал ответ по безопасности: ${errText}`);
-          e.code = 'WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED';
-          e.rotatable = false;
-          throw e;
-        }
-        if (/quota exceeded/i.test(errText)) {
-          const e = new AiStudioError('unavailable', `AI Studio quota exceeded: ${errText}`);
-          e.code = 'WEB_GEMINI_AISTUDIO_QUOTA';
-          throw e;
-        }
-        // "Model isn't available", Rate limit exceeded, "An internal error has occurred" / "Network error" — временный отказ.
-        if (TRANSIENT_STUDIO_ERROR.test(errText)) {
-          throw capacityError(errText, st.turnId, before.modelTurns);
-        }
-        throw new AiStudioError('failed', 'AI Studio model error: ' + errText);
-      }
-      if (st.alerts.length && !working && st.answerLen === 0 && /fail|error|quota|exceed|try again|unable|blocked|safety|limit/i.test(st.alerts.join(' '))) {
-        if (/quota exceeded/i.test(st.alerts.join(' '))) {
-          throw new AiStudioError('unavailable', 'AI Studio quota exceeded: ' + st.alerts.join(' '), { code: 'WEB_GEMINI_AISTUDIO_QUOTA' });
-        }
-        if (TRANSIENT_STUDIO_ALERT.test(st.alerts.join(' '))) {
-          throw capacityError(st.alerts.join(' '), st.turnId, before.modelTurns);
-        }
-        throw new AiStudioError('failed', `AI Studio error: ${st.alerts.join(' | ').slice(0, 300)}`);
       }
       if (st.turns === 0) { if (++resetStreak >= 3) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit'); } else resetStreak = 0;
       if (!working && st.modelTurns > before.modelTurns && st.answerLen > 0) {
@@ -787,19 +766,14 @@ async function interruptible(operation, check) {
   } finally { clearInterval(timer); }
 }
 
-// Temporary AI Studio failures worth waiting for and retrying in the same chat: capacity refusals,
-// rate limits, and the generic "An internal error has occurred." / "Network error, try again." pair
-// seen mid-conversation on long tool-round reviews.
-const TRANSIENT_STUDIO_ERROR = /isn.t available|rate limit|overloaded|service is unavailable|internal error has occurred|network error/i;
-const TRANSIENT_STUDIO_ALERT = /service is unavailable|rate limit|internal error has occurred|network error/i;
+// Capacity and server errors can clear between retries on the same site.
+const TRANSIENT_STUDIO_ERROR = /isn.t available|overloaded|service is unavailable|internal error has occurred|network error/i;
 
 function capacityError(message, id, baseline) {
-  const rateLimited = /rate limit/i.test(message);
   const overloaded = /isn.t available|overloaded|service is unavailable/i.test(message);
   return new AiStudioError('unavailable', 'AI Studio model error: ' + message, {
     retryTurn: { id, baseline },
-    rateLimited,
-    retryLabel: rateLimited ? 'предел запросов' : overloaded ? 'модель перегружена' : 'временный сбой',
+    retryLabel: overloaded ? 'модель перегружена' : 'временный сбой',
   });
 }
 
@@ -845,7 +819,7 @@ async function sendPrompt(options = {}) {
       duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
       retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
-      const delay = (Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000) * (error.rateLimited ? 3 : 1);
+      const delay = Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000;
       options.onEvent?.({ kind: 'capacity-retry', msg: 'AI Studio: ' + (error.retryLabel || 'модель перегружена') + ', повтор через ' +
         Math.ceil(delay / 1000) + ' с (попытка ' + (n + 1) + ' из ' + retries + ')' });
       const until = Date.now() + delay;

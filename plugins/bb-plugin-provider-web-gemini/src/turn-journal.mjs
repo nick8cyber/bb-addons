@@ -131,6 +131,7 @@ export function createSessionRecord(stateDir, fields) {
     convId: fields.convId ?? null,
     backendId: fields.backendId ?? null,
     site: fields.site ?? "gemini",
+    siteMode: fields.siteMode ?? null,
     aistudioFiles: fields.aistudioFiles ?? null,
     research: Boolean(fields.research),
     lastTurnNo: 0,

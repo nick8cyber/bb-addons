@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Start acp-server.mjs by hand (no bb, nothing installed) with WEB_GEMINI_SITE=aistudio and send one prompt
+// Start acp-server.mjs by hand (no bb, nothing installed) in AI Studio-only mode and send one prompt
 // over ACP. The child acquires and renews the real account lease for its entire driver call.
 //
 //   node scripts/aistudio-acp-smoke.mjs --account acc1 --model flash-lite --thinking low --text "2+2?"
@@ -31,7 +31,7 @@ const state = shared;
 if (fs.realpathSync(a.pool) !== fs.realpathSync(path.join(state, "pool.json"))) {
   throw new Error("Smoke requires the shared pool and its lease ledger");
 }
-const env = { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_STATE_DIR: state, WEB_GEMINI_POOL_FILE: a.pool, WEB_GEMINI_HEADLESS: "xvfb" };
+const env = { ...process.env, WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio", WEB_GEMINI_STATE_DIR: state, WEB_GEMINI_POOL_FILE: a.pool, WEB_GEMINI_HEADLESS: "xvfb" };
 delete env.BB_THREAD_ID;
 const proc = spawn(process.execPath, [path.join(root, "acp-server.mjs")], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
 const lines = [];

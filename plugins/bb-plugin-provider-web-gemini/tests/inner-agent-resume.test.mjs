@@ -138,27 +138,43 @@ if (area === "thread" && action === "show" && arg === threadId && extra[0] === "
 `);
   chmodSync(cli, 0o700);
   const entry = join(dir, "server-fixture.mjs");
-  writeFileSync(entry, `
-import { appendFileSync, readFileSync } from "node:fs";
-import { startServer } from ${quoted(server)};
+  const driverFixture = (site) => `
+const { appendFileSync, readFileSync } = require("node:fs");
 let count = 0;
-startServer({ webDriver: { async sendPrompt(options) {
+module.exports = { async sendPrompt(options) {
   const files = (options.files ?? []).map((path) => ({ path, text: readFileSync(path, "utf8"), data: readFileSync(path).toString("base64") }));
   const request = { prompt: options.prompt, files, convId: options.convId, strict: options.requireFullDelivery, verify: options.verifyConversation,
     model: options.model, thinking: options.thinking, account: options.accountId, count: ++count };
+  if (${quoted(site)}) {
+    const ledger = JSON.parse(readFileSync(${quoted(join(state, "accounts-state.json"))}, "utf8"));
+    Object.assign(request, { site: ${quoted(site)}, headless: options.headless, fileMode: options.fileMode,
+      lease: ledger.leases[options.accountId]?.acquiredMs });
+  }
   appendFileSync(${quoted(requests)}, JSON.stringify(request) + "\\n");
   options.onSubmitted?.();
   const response = await (${model})(request, options, ${quoted({ cwd: repo.repo, head: repo.head })});
   return { convId: options.convId || "fixture-conversation-" + count, ...response };
-} } });
-`);
+} };
+`;
+  const driverEnv = {};
+  if (options.splitDrivers) {
+    for (const [site, envKey] of [["aistudio", "WEB_GEMINI_AISTUDIO_DRIVER_MODULE"], ["gemini", "WEB_GEMINI_GEMINI_DRIVER_MODULE"]]) {
+      const file = join(dir, site + ".cjs");
+      writeFileSync(file, driverFixture(site));
+      driverEnv[envKey] = file;
+    }
+  } else {
+    writeFileSync(join(dir, "driver.cjs"), driverFixture(null));
+    driverEnv.WEB_GEMINI_DRIVER_MODULE = join(dir, "driver.cjs");
+  }
+  writeFileSync(entry, `import { startServer } from ${quoted(server)}; startServer();\n`);
   const args = [entry, "--session-access=read-only"];
   if (options.owner !== false) args.push("--bb-thread-id=" + (options.owner ?? threadId));
   const env = {
     BB_CLI: cli, WEB_GEMINI_FAKE: "0", ARGON_FAKE: "0",
     WEB_GEMINI_STATE_DIR: state, WEB_GEMINI_POOL_FILE: pool, WEB_GEMINI_BACKENDS: "[]",
     WEB_GEMINI_SESSION_CAP_MS: "120000",
-    ...options.env,
+    ...driverEnv, ...options.env,
   };
   const launch = { displayName: "Fixture", command: process.execPath, args, env };
   const bridgeOptions = {
@@ -722,4 +738,143 @@ test("pruneJournal removes expired records, keeps active turns, and bounds recor
   const left = records(state);
   assert.equal(left.length, 3);
   assert.ok(left.some((entry) => entry.key === active.key), "active record survives the limit");
+});
+
+test("auto tries both sites on each account, resends files and pins the restored conversation", async (t) => {
+  const repo = setup(t);
+  const backends = [
+    { id: "acc1", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
+    { id: "acc2", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
+  ];
+  const app = fixture(t, repo, (request) => {
+    if (request.site === "aistudio") {
+      const error = new Error("You've reached your rate limit. Please try again later.");
+      error.code = "WEB_GEMINI_AISTUDIO_RATE_LIMIT";
+      throw error;
+    }
+    if (request.account === "acc1") {
+      const error = new Error("model is unavailable");
+      error.code = "WEB_GEMINI_MODEL_UNAVAILABLE";
+      throw error;
+    }
+    return { text: 'Report body\n{"verdict":"OK","blockers":0}' };
+  }, {
+    backends, splitDrivers: true,
+    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500" },
+  });
+  const sessionId = await app.newSession();
+  const setOption = (configId, value) => app.send("session/set_config_option", { sessionId, configId, value });
+  assert.equal((await setOption("site", "bad")).error.code, -32602);
+  const siteOption = (await setOption("site", "auto")).result.configOptions.find((option) => option.id === "site");
+  assert.deepEqual(siteOption.options.map((option) => option.value), ["aistudio", "gemini", "auto"]);
+  assert.equal(siteOption.currentValue, "auto");
+  await setOption("aistudio_files", "upload");
+
+  const content = "SPILL-PACKAGE-MARKER\n" + "test line\n".repeat(1500);
+  const response = await app.prompt(sessionId, task("Review the attached notes.\n" + content, { ref: "review" }), [
+    { type: "resource_link", uri: pathToFileURL(join(repo.repo, "docs/notes.txt")).href, name: "notes.txt" },
+  ]);
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  const attempts = app.requests();
+  assert.deepEqual(attempts.map(({ account, site }) => [account, site]), [
+    ["acc1", "aistudio"], ["acc1", "gemini"], ["acc2", "aistudio"], ["acc2", "gemini"],
+  ]);
+  const [first, second, third, fourth] = attempts;
+  assert.equal(first.lease, second.lease);
+  assert.equal(third.lease, fourth.lease);
+  assert.ok(first.lease && third.lease);
+  assert.ok(attempts.every(({ headless, convId }) => headless === "xvfb" && convId === null));
+  assert.deepEqual(attempts.map(({ fileMode }) => fileMode), ["upload", undefined, "upload", undefined]);
+  assert.ok(first.files.some(({ text }) => text.includes("ZX12-marker")));
+  assert.ok(first.files.some(({ text }) => text.includes("SPILL-PACKAGE-MARKER")));
+  for (const { files } of attempts) assert.deepEqual(files, first.files);
+
+  const updates = app.messages.filter(({ method }) => method === "session/update").map(({ params }) => params.update);
+  const notices = updates.filter(({ sessionUpdate, title }) => sessionUpdate === "tool_call" && title?.includes("переключаюсь"));
+  assert.deepEqual(notices.map(({ title }) => title), [
+    "AI Studio: лимит аккаунта acc1, переключаюсь на Gemini Web",
+    "AI Studio: лимит аккаунта acc2, переключаюсь на Gemini Web",
+  ]);
+  assert.ok(updates.every(({ content }) => !content?.text?.includes("переключаюсь")));
+  const [{ key: recordKey, record }] = records(app.state);
+  assert.equal(record.site, "gemini");
+  assert.equal(record.siteMode, "auto");
+  assert.equal(turns(app.state, recordKey)[0].record.site, "gemini");
+  const ledger = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  assert.equal(ledger.accounts.acc1.parkedReason, "model-unavailable");
+  assert.ok(ledger.accounts.acc1.cooldownUntilMs > Date.now() + 5 * 3600_000);
+  assert.equal(ledger.accounts.acc2.cooldownUntilMs, 0);
+  assert.ok(ledger.accounts.acc2.aistudio.cooldownUntilMs > Date.now() + 3500_000);
+
+  await setOption("site", "aistudio");
+  const restarted = fixture(t, repo, () => {
+    const error = new Error("overloaded");
+    error.code = "WEB_GEMINI_STREAM_TIMEOUT";
+    throw error;
+  }, {
+    backends, splitDrivers: true, stateDir: app.state,
+    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "gemini" },
+  });
+  const loaded = await restarted.loadSession(sessionId);
+  assert.equal(loaded.result.configOptions.find(({ id }) => id === "site").currentValue, "aistudio");
+  const failure = await restarted.prompt(sessionId, task("Check this too.", { ref: "review" }));
+  assert.ok(failure.error);
+  assert.deepEqual(restarted.requests().map(({ site, account, convId }) => [site, account, convId]),
+    [["gemini", "acc2", record.convId]]);
+});
+
+test("Gemini Web defaults to Gemini; an environment default can enable either site", async (t) => {
+  const repo = setup(t);
+  const reply = () => ({ text: 'Report body\n{"verdict":"OK","blockers":0}' });
+  for (const [siteMode, expectedSite] of [["", "gemini"], ["aistudio", "aistudio"]]) {
+    const app = fixture(t, repo, reply, {
+      splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: siteMode, WEB_GEMINI_HEADLESS: "native" },
+    });
+    const newSession = await app.send("session/new", { cwd: repo.repo });
+    assert.equal(newSession.result.configOptions.find(({ id }) => id === "site").currentValue, expectedSite);
+    const response = await app.prompt(newSession.result.sessionId, task("Review", { ref: "review" }));
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    assert.deepEqual(app.requests().map(({ site, headless }) => [site, headless]),
+      [[expectedSite, expectedSite === "aistudio" ? "xvfb" : "native"]]);
+  }
+});
+
+test("auto keeps caller errors, safety blocks, security gates and deadline failures on one site", async (t) => {
+  const repo = setup(t);
+  for (const code of [
+    "WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE",
+    "WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW",
+    "WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED",
+    "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED",
+    "WEB_GEMINI_DEADLINE",
+    "WEB_GEMINI_DELIVERY_FAILED",
+  ]) {
+    const app = fixture(t, repo, `() => { throw Object.assign(new Error("failure"), { code: ${JSON.stringify(code)} }); }`, {
+      splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" },
+    });
+    const response = await app.prompt(await app.newSession(), task("Review", { ref: "review" }));
+    assert.ok(response.error, code);
+    assert.deepEqual(app.requests().map(({ site }) => site), ["aistudio"], code);
+  }
+});
+
+test("site cooldowns isolate both routes and legacy Gemini records remain readable", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, () => ({ text: "OK" }), {
+    owner: false, splitDrivers: true,
+    env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" },
+  });
+  const until = Date.now() + 3600_000;
+  const ledger = join(app.state, "accounts-state.json");
+  const accountId = "web-fixture";
+  for (const [cooldowns, expected] of [
+    [{ cooldownUntilMs: until, parkedReason: "model-unavailable" }, "aistudio"],
+    [{ aistudio: { cooldownUntilMs: until, failureCategory: "rate-limit" } }, "gemini"],
+  ]) {
+    writeFileSync(ledger, JSON.stringify({ accounts: { [accountId]: cooldowns }, leases: {} }));
+    const response = await app.prompt(await app.newSession(), "Say OK");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    assert.deepEqual(app.requests().at(-1)?.site, expected);
+  }
+  assert.equal(app.requests().length, 2);
 });

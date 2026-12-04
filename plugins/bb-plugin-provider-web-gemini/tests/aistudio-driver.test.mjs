@@ -77,6 +77,13 @@ function send(rerun = false) {
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
+  if (MODE === 'ratelimit' || MODE === 'ratelimittoast') {
+    const error = document.createElement('div');
+    error.className = MODE === 'ratelimit' ? 'model-error' : 'v4-toast-error';
+    error.textContent = "You've reached your rate limit. Please try again later.";
+    (MODE === 'ratelimit' ? m.querySelector('.model') : document.body).append(error);
+    generating = false; $('run').textContent = 'Run Ctrl'; return;
+  }
   if (MODE === 'overflow' || MODE === 'overflowtoast') {
     if (MODE === 'overflow') m.querySelector('.model').innerHTML = '<div class="model-error">Input token count exceeds the maximum number of tokens allowed for this model.</div>';
     else {
@@ -260,19 +267,10 @@ test("failure classes map onto the pool's rotation rules", async () => {
 
 test("AI Studio exposes the file mode session option", async () => {
   const { configOptionsFor } = await import("../acp-server.mjs");
-  const oldSite = process.env.WEB_GEMINI_SITE;
-  const oldMode = process.env.WEB_GEMINI_AISTUDIO_FILES;
-  process.env.WEB_GEMINI_SITE = "aistudio";
-  process.env.WEB_GEMINI_AISTUDIO_FILES = "inline";
-  try {
-    const option = configOptionsFor({ model: "neon", thinking: "low", account: "auto" }, [], { accounts: {} })
-      .find((x) => x.id === "aistudio_files");
-    assert.equal(option.currentValue, "inline");
-    assert.deepEqual(option.options.map((x) => x.value), ["inline", "upload"]);
-  } finally {
-    if (oldSite == null) delete process.env.WEB_GEMINI_SITE; else process.env.WEB_GEMINI_SITE = oldSite;
-    if (oldMode == null) delete process.env.WEB_GEMINI_AISTUDIO_FILES; else process.env.WEB_GEMINI_AISTUDIO_FILES = oldMode;
-  }
+  const option = configOptionsFor({ model: "neon", thinking: "low", account: "auto", siteMode: "auto" }, [], { accounts: {} })
+    .find((x) => x.id === "aistudio_files");
+  assert.equal(option.currentValue, "inline");
+  assert.deepEqual(option.options.map((x) => x.value), ["inline", "upload"]);
 });
 
 test("unknown model has no AI Studio id", { skip: !haveChrome && "no Chrome" }, async () => {
@@ -305,6 +303,23 @@ test("context overflow in a model turn or toast is a caller error", { skip: !hav
       const failure = classifyFailure(err);
       return !failure.rotatable && failure.cooldownMs === 0;
     });
+  }
+});
+
+test("AI Studio rate limit ends the attempt without a fast retry", { skip: !haveChrome }, async () => {
+  const { classifyFailure } = await import("../acp-server.mjs");
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "2";
+  try {
+    for (const mode of ["ratelimit", "ratelimittoast"]) {
+      await assert.rejects(runWithCookie(mode), (error) => {
+        assert.equal(error.code, "WEB_GEMINI_AISTUDIO_RATE_LIMIT");
+        assert.equal(error.retryTurn, undefined);
+        assert.equal(classifyFailure(error).cooldownMs, 3_600_000);
+        return true;
+      });
+    }
+  } finally {
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
   }
 });
 

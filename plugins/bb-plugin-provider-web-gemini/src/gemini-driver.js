@@ -516,6 +516,7 @@ async function checkRobotVerification(page, options = {}) {
     return { verified: true };
   }
 
+  if (options.stopOnAccountGate) throw new Error('Google Robot Verification (CAPTCHA) Required.');
   console.warn('[gemini] Google Robot Verification (CAPTCHA) detected on:', url);
 
   // 1. Attempt automatic click on standard checkbox if present
@@ -601,7 +602,7 @@ async function getGeminiPage(browser, options = {}) {
   const targetPage = geminiPage || blankPage;
   if (targetPage) {
     await checkRobotVerification(targetPage, options);
-    await dismissOverlays(targetPage);
+    await dismissOverlays(targetPage, options.stopOnAccountGate ? { ...options, isTurn: true } : undefined);
     return targetPage;
   }
 
@@ -610,7 +611,7 @@ async function getGeminiPage(browser, options = {}) {
   const page = await ctx.newPage();
   await page.goto(GEMINI_APP_URL, { waitUntil: 'domcontentloaded' });
   await checkRobotVerification(page, options);
-  await dismissOverlays(page);
+  await dismissOverlays(page, options.stopOnAccountGate ? { ...options, isTurn: true } : undefined);
   return page;
 }
 
@@ -1869,6 +1870,7 @@ async function sendPrompt({
   requireFullDelivery = false,
   onSubmitted = null,
   waitForVerification = false,
+  stopOnAccountGate = false,
   download = null,
   sessionId = null,
   downloadsDir = null,
@@ -1907,6 +1909,7 @@ async function sendPrompt({
       requireFullDelivery,
       onSubmitted,
       waitForVerification,
+      stopOnAccountGate,
       download,
       sessionId,
       downloadsDir,
@@ -2272,9 +2275,10 @@ async function sendPrompt({
   let submissionStartTime = 0;
   let lastThoughtText = '';
   try {
+    const pageOptions = { waitForVerification, port, stopOnAccountGate, account: accountId, stateDir, screenshotDir };
     page = driverHooks?.getGeminiPage
-      ? await driverHooks.getGeminiPage(browser, { waitForVerification, port })
-      : await getGeminiPage(browser, { waitForVerification, port });
+      ? await driverHooks.getGeminiPage(browser, pageOptions)
+      : await getGeminiPage(browser, pageOptions);
     await throwIfCancelled();
 
     onPageRequest = (req) => {
@@ -2386,6 +2390,7 @@ async function sendPrompt({
       isTurn: true,
       stateDir,
       screenshotDir,
+      stopOnAccountGate,
       reloadedBackdrop: false,
       loggedBackdropCoversInput: false,
     };
@@ -2398,7 +2403,7 @@ async function sendPrompt({
       await page.waitForSelector(textboxSelector, { timeout: 15000 });
     } catch (err) {
       await safeDismissOverlays(page, overlayOpts);
-      await checkRobotVerification(page, { waitForVerification, port });
+      await checkRobotVerification(page, pageOptions);
       await page.waitForSelector(textboxSelector, { timeout: 10000 });
     }
 
@@ -4043,7 +4048,7 @@ async function dismissOverlays(page, opts = {}) {
   for (let iter = 0; iter < 5; iter++) {
     let outcome = null;
     try {
-      outcome = await safeEval(page, () => {
+      outcome = await safeEval(page, (stopOnAccountGate) => {
         // 1. "Use Gemini" / "Использовать Gemini" banner anywhere on the page
         const useBtn = Array.from(document.querySelectorAll('button, [role="button"]'))
           .filter((el) => el.offsetParent !== null)
@@ -4110,6 +4115,7 @@ async function dismissOverlays(page, opts = {}) {
 
         // 1. Google consent wall: "Before you continue" / "До того как продолжить"
         if (/before you continue|до того как продолжить/i.test(text)) {
+          if (stopOnAccountGate) return { type: 'unclosed', text };
           const btns = Array.from(dlg.querySelectorAll('button, [role="button"], a'))
             .filter((b) => b.offsetParent !== null);
           const getBtnText = (b) => (b.innerText || '').trim();
@@ -4167,7 +4173,7 @@ async function dismissOverlays(page, opts = {}) {
 
         // 3. Unknown dialog
         return { type: 'unknown', text };
-      });
+      }, opts.stopOnAccountGate === true);
     } catch (e) {
       break;
     }
