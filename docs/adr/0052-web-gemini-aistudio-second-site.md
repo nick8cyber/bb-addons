@@ -6,7 +6,7 @@ date: 2026-12-04
 
 # ADR-0052: AI Studio как второй сайт одного пула web-Gemini
 
-- Связанные спеки: [provider-argon.md §1, §2.4, §3, §6, §7.4, §8.9](../specs/provider-argon.md) (ревизия 36), [provider-web-gemini-aistudio.md](../specs/provider-web-gemini-aistudio.md) (ревизия 3), [provider-web-gemini-inner-agent.md §4.1, §6, §7.2](../specs/provider-web-gemini-inner-agent.md) (ревизия 20).
+- Связанные спеки: [provider-argon.md §1, §2.4, §3, §6, §7.4, §8.9](../specs/provider-argon.md) (ревизия 36), [provider-web-gemini-aistudio.md](../specs/provider-web-gemini-aistudio.md) (ревизия 3), [provider-web-gemini-inner-agent.md §4.1, §4.4, §4.7 п. 7, §6, §7.2, §7.4.6, §7.4.7](../specs/provider-web-gemini-inner-agent.md) (ревизия 20).
 - Источник кода: внешний PR #34, вносится через конвейер после исправлений.
 
 Пути ниже даны от корня репозитория; `<plugin>` — `plugins/bb-plugin-provider-web-gemini`.
