@@ -147,7 +147,7 @@ async function assertUsable(page, log) {
       .filter((element) => !element.closest('ms-chat-turn'))
       .map((element) => element.innerText || element.title || '').join(' ').slice(0, 400)).catch(() => '');
     if (/sign in|войти/i.test(t)) throw new AiStudioError('login', 'AI Studio session is not authenticated (sign in required)');
-    if (/verify|captcha|unusual|terms|условия/i.test(t)) throw new AiStudioError('blocked', `unknown dialog on AI Studio page: ${t.replace(/\s+/g, ' ').slice(0, 160)}`);
+    if (/verify|captcha|unusual|terms|условия/i.test(t)) throw new AiStudioError('blocked', 'unknown dialog on AI Studio page', { dialogText: t });
     if (/permission denied/i.test(t)) throw new AiStudioError('blocked', 'AI Studio Permission denied', { code: 'WEB_GEMINI_AISTUDIO_PERMISSION' });
     throw new AiStudioError('layout', `AI Studio prompt box not found; url=${page.url().slice(0, 100)}`);
   }
@@ -162,10 +162,12 @@ async function assertUsable(page, log) {
     throw e;
   }
   if (/unusual traffic|verify (it'?s|you'?re) (you|human)|подтвердите, что вы не робот/i.test(txt)) {
-    throw new AiStudioError('blocked', 'unknown dialog: captcha / unusual traffic page on AI Studio');
+    throw new AiStudioError('blocked', 'unknown dialog: captcha / unusual traffic page on AI Studio', {
+      code: 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED', dialogText: txt,
+    });
   }
   if (/terms of service|accept the terms|условия использования/i.test(txt)) {
-    throw new AiStudioError('blocked', 'unknown dialog: AI Studio terms of service');
+    throw new AiStudioError('blocked', 'unknown dialog: AI Studio terms of service', { dialogText: txt });
   }
   const acct = await page.locator(SEL.account).count();
   log('AI Studio prompt ready');
@@ -535,7 +537,7 @@ async function sendAttempt({
         const filePath = typeof raw === 'string' ? raw : raw.path;
         if (!filePath) continue;
         let body;
-        try { body = fs.readFileSync(filePath).toString('utf8'); } catch (e) { throw new AiStudioError('failed', `cannot read attached text file: ${path.basename(filePath)} (${e.message})`); }
+        try { body = fs.readFileSync(filePath).toString('utf8'); } catch (e) { throw new AiStudioError('failed', `cannot read attached text file: ${path.basename(filePath)} (${e.message})`, { code: e.code }); }
         if (body.includes('\u0000') || body.includes('\ufffd')) {
           const e = new AiStudioError('unsupported', `AI Studio inline mode accepts UTF-8 text only: ${path.basename(filePath)}; use upload mode`);
           e.rotatable = false;
@@ -649,7 +651,9 @@ async function sendAttempt({
         const alertText = st.alerts.join(' | ');
         const errorText = [st.modelError, alertText].filter(Boolean).join(' | ');
         if (/unusual account activity|verify your account|suspended|captcha/i.test(errorText)) {
-          throw new AiStudioError('blocked', 'AI Studio остановил аккаунт: ' + errorText, { code: 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED' });
+          throw new AiStudioError('blocked', 'AI Studio остановил аккаунт', {
+            code: 'WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED', dialogText: errorText,
+          });
         }
         if (/safety|content blocked/i.test(errorText) || /blocked/i.test(st.modelError)) {
           throw new AiStudioError('blocked', 'AI Studio заблокировал ответ по безопасности: ' + errorText, { code: 'WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED' });

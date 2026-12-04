@@ -569,6 +569,35 @@ async function checkRobotVerification(page, options = {}) {
   );
 }
 
+const TEMP_CHAT_ID_PREFIX = 'web-temp-';
+const TEMP_CHAT_TOGGLE = 'button:is([aria-label="Enable temporary chat" i], [aria-label="Turn on temporary chat" i], [aria-label="Включить временный чат" i])';
+const TEMP_CHAT_ACTIVE = 'chat-window.is-temporary-chat, button:is([aria-label="Disable temporary chat" i], [aria-label="Turn off temporary chat" i], [aria-label="Отключить временный чат" i])';
+
+function temporaryChatError(continuation) {
+  const err = new Error(continuation ? 'temporary Gemini conversation is no longer available' : 'could not verify Gemini Temporary Chat before delivery');
+  err.code = continuation ? 'WEB_GEMINI_CONVERSATION_LOST' : 'WEB_GEMINI_TEMP_CHAT_UNAVAILABLE';
+  return err;
+}
+
+async function temporaryChatPage(browser, convId, isNewChat) {
+  const cutoff = Date.now() - 2 * 3600_000;
+  for (const context of browser.contexts()) {
+    for (const page of context.pages()) {
+      if (!page.url().startsWith('https://gemini.google.com/')) continue;
+      const marker = await page.evaluate(() => window.__bbGeminiTemporaryChat).catch(() => null);
+      if (marker?.id === convId && !isNewChat) return page;
+      if (marker?.lastUsed < cutoff) await page.close().catch(() => {});
+    }
+  }
+  if (!isNewChat) throw temporaryChatError(true);
+  return browser.contexts()[0].newPage();
+}
+
+async function verifyTemporaryChat(page, continuation) {
+  const url = new URL(page.url());
+  if (url.origin !== 'https://gemini.google.com' || url.pathname !== '/app' || !await page.locator(TEMP_CHAT_ACTIVE).first().isVisible()) throw temporaryChatError(continuation);
+}
+
 async function getGeminiPage(browser, options = {}) {
   let geminiPage = null;
   let blankPage = null;
@@ -579,6 +608,8 @@ async function getGeminiPage(browser, options = {}) {
     for (const page of pages) {
       const url = page.url();
       if (url.startsWith('https://gemini.google.com')) {
+        if (url === GEMINI_APP_URL && typeof page.evaluate === 'function' &&
+            await page.evaluate(() => Boolean(window.__bbGeminiTemporaryChat)).catch(() => false)) continue;
         if (!geminiPage) {
           geminiPage = page;
         } else {
@@ -784,7 +815,7 @@ function markVisibleDialogs(doc = globalThis.document) {
   return n;
 }
 
-async function selectModelAndThinking(page, model, thinking, strict = false) {
+async function selectModelAndThinking(page, model, thinking, strict = false, checkOverlays = null) {
   const isMenuOpen = async () => {
     const menu = await safeQuery(page, 'gem-menu[role="menu"]:visible, gem-menu-item[data-mode-id]:visible, [role="menuitem"]:visible');
     return menu !== null;
@@ -874,6 +905,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
             } else {
               if (strict) await safeEval(page, markVisibleDialogs);
               await item.click({ timeout: 5000 });
+              if (checkOverlays) await checkOverlays();
               clicked = true;
               if (strict) {
                 // Locked models are clickable: the click opens a paid-upgrade
@@ -898,7 +930,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
                     return false;
                   }
                 })();
-                const upsell = selectedNow ? false : await safeEval(page, upsellDialogConfirmsLock);
+                const upsell = !selectedNow && !checkOverlays && await safeEval(page, upsellDialogConfirmsLock);
                 if (upsell) {
                   const err = new ModelUnavailable('model', `${model} locked: paid upgrade required`);
                   err.isLocked = true;
@@ -1871,6 +1903,7 @@ async function sendPrompt({
   onSubmitted = null,
   waitForVerification = false,
   stopOnAccountGate = false,
+  temporary = false,
   download = null,
   sessionId = null,
   downloadsDir = null,
@@ -1910,6 +1943,7 @@ async function sendPrompt({
       onSubmitted,
       waitForVerification,
       stopOnAccountGate,
+      temporary,
       download,
       sessionId,
       downloadsDir,
@@ -1931,6 +1965,9 @@ async function sendPrompt({
     });
   }
   const isStrict = Boolean(strict || strictModel);
+  const temporaryId = temporary ? convId ?? TEMP_CHAT_ID_PREFIX + crypto.randomUUID() : null;
+  const newTemporary = temporary && !convId;
+  if (temporary) stopOnAccountGate = true;
   throwIfPromptTooLarge(prompt);
   const promptPrefix = prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
   // Port-local: never read the module-global CDP_PORT here. A cancelled send
@@ -2275,10 +2312,11 @@ async function sendPrompt({
   let submissionStartTime = 0;
   let lastThoughtText = '';
   try {
-    const pageOptions = { waitForVerification, port, stopOnAccountGate, account: accountId, stateDir, screenshotDir };
-    page = driverHooks?.getGeminiPage
-      ? await driverHooks.getGeminiPage(browser, pageOptions)
-      : await getGeminiPage(browser, pageOptions);
+    const pageOptions = { waitForVerification, port, stopOnAccountGate, account: accountId, stateDir, screenshotDir, maskText };
+    page = temporary ? await temporaryChatPage(browser, temporaryId, newTemporary) :
+      driverHooks?.getGeminiPage
+        ? await driverHooks.getGeminiPage(browser, pageOptions)
+        : await getGeminiPage(browser, pageOptions);
     await throwIfCancelled();
 
     onPageRequest = (req) => {
@@ -2290,7 +2328,7 @@ async function sendPrompt({
         }
       } catch {}
     };
-    if (page && typeof page.on === 'function') {
+    if (!temporary && page && typeof page.on === 'function') {
       page.on('request', onPageRequest);
     }
 
@@ -2323,7 +2361,7 @@ async function sendPrompt({
         }
       } catch {}
     };
-    if (page && typeof page.on === 'function') {
+    if (!temporary && page && typeof page.on === 'function') {
       page.on('response', onPageResponse);
     }
 
@@ -2370,16 +2408,18 @@ async function sendPrompt({
       if (turnRes.responseId) capturedResponseId = turnRes.responseId;
       if (turnRes.search) resObj = { search: turnRes.search };
     } else {
-    const atSavedConversation = () => new URL(page.url()).pathname === '/app/' + convId;
+    const atSavedConversation = () => temporary || new URL(page.url()).pathname === '/app/' + convId;
     const lostConversation = () => {
       const error = new Error('saved web conversation is not reachable');
       error.code = 'WEB_GEMINI_CONVERSATION_LOST';
       return error;
     };
-    if (page.url() === 'about:blank' || (convId && !atSavedConversation())) {
+    if (newTemporary) {
+      await page.goto(GEMINI_APP_URL, { timeout: 15000, waitUntil: 'domcontentloaded' });
+    } else if (!temporary && (page.url() === 'about:blank' || (convId && !atSavedConversation()))) {
       const targetUrl = convId ? `https://gemini.google.com/app/${convId}` : GEMINI_APP_URL;
       await page.goto(targetUrl, { timeout: 15000, waitUntil: 'domcontentloaded' });
-    } else if (isNewChat) {
+    } else if (!temporary && isNewChat) {
       // The side-nav "new chat" button is frequently covered by overlays and
       // stalls the click for its full timeout — a plain goto is reliable.
       await page.goto(GEMINI_APP_URL, { waitUntil: 'domcontentloaded' });
@@ -2391,6 +2431,7 @@ async function sendPrompt({
       stateDir,
       screenshotDir,
       stopOnAccountGate,
+      maskText,
       reloadedBackdrop: false,
       loggedBackdropCoversInput: false,
     };
@@ -2407,6 +2448,17 @@ async function sendPrompt({
       await page.waitForSelector(textboxSelector, { timeout: 10000 });
     }
 
+    if (temporary) {
+      if (newTemporary) {
+        try {
+          await page.locator(TEMP_CHAT_TOGGLE).first().click({ timeout: 5000 });
+          await page.locator(TEMP_CHAT_ACTIVE).first().waitFor({ state: 'visible', timeout: 5000 });
+        } catch { throw temporaryChatError(false); }
+      }
+      await verifyTemporaryChat(page, !newTemporary);
+      await page.evaluate((id) => { window.__bbGeminiTemporaryChat = { id, lastUsed: Date.now() }; }, temporaryId);
+    }
+
     // PLUG-281: if the web input exposes a real maxlength, it wins over env.
     const fieldMaxBytes = await page
       .evaluate((sel) => {
@@ -2419,13 +2471,16 @@ async function sendPrompt({
     if (fieldMaxBytes) throwIfPromptTooLarge(prompt, fieldMaxBytes);
 
     if (model || thinking) {
-      await selectModelAndThinking(page, model, thinking, isStrict);
+      await selectModelAndThinking(page, model, thinking, isStrict, stopOnAccountGate ? () => safeDismissOverlays(page, overlayOpts) : null);
     }
     await throwIfCancelled();
 
+    if (stopOnAccountGate) await safeDismissOverlays(page, overlayOpts);
+    if (temporary) await verifyTemporaryChat(page, !newTemporary);
     await upload();
 
     initialCount = await waitForHistoryStabilization(page, convId, { throwIfCancelled, requireHistory: verifyConversation });
+    if (temporary && !newTemporary && initialCount === 0) throw temporaryChatError(true);
 
     // §7.3: проверяемое восстановление — ненулевой convId сам по себе не
     // доказывает, что разговор доступен: после навигации и стабилизации
@@ -2509,6 +2564,9 @@ async function sendPrompt({
     }
     await throwIfCancelled();
 
+    if (stopOnAccountGate) await safeDismissOverlays(page, overlayOpts);
+    if (temporary) await verifyTemporaryChat(page, !newTemporary);
+    await throwIfCancelled();
     const sendBtnSelector =
       'button[aria-label*="Send message" i], button[aria-label*="Отправить" i], button.send-button, button[aria-label*="сообщение" i]';
     const sendBtn = await safeQuery(page, sendBtnSelector);
@@ -2535,7 +2593,7 @@ async function sendPrompt({
     for (;;) {
       await throwIfCancelled();
       await withinBudget(() => safeDismissOverlays(page, overlayOpts), genDeadline - Date.now()).catch((e) => {
-        if (e.code === 'WEB_GEMINI_UNKNOWN_DIALOG' || e.code === 'WEB_GEMINI_DIALOG_UNCLOSED') throw e;
+        if (stopOnAccountGate || e.code === 'WEB_GEMINI_UNKNOWN_DIALOG' || e.code === 'WEB_GEMINI_DIALOG_UNCLOSED') throw e;
       });
       const startedProbe = await withinBudget(
         () => safeEval(page,
@@ -3777,8 +3835,8 @@ async function sendPrompt({
       throw e;
     }
 
-    returnedConvId = convId;
-    if (isNewChat) {
+    returnedConvId = temporaryId ?? convId;
+    if (isNewChat && !temporary) {
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
         const u = page.url();
@@ -3809,7 +3867,7 @@ async function sendPrompt({
       fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled);
     }
 
-    if (ephemeral) {
+    if (ephemeral && !temporary) {
       try {
         const url = page.url();
         const match = url.match(/\/app\/([a-zA-Z0-9_-]+)/);
@@ -3971,7 +4029,7 @@ async function sendPrompt({
     resObj.textSource = lastSrc;
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.thinking = null;
-    resObj.meta = {};
+    resObj.meta = temporary ? { temporary: true } : {};
     resObj.convId = returnedConvId;
     resObj.downloaded = downloadedPath;
     resObj.files = generatedFiles;
@@ -3993,7 +4051,7 @@ async function sendPrompt({
     // Capture usage limits post-turn on every turn (including rate-limited / failed turns)
     // before parking tab on about:blank
     try {
-      if (page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
+      if (!temporary && page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
         const timeoutMs = Number(process.env.WEB_GEMINI_USAGE_TIMEOUT_MS || process.env.ARGON_USAGE_TIMEOUT_MS || 10_000);
         await withTimeout(
           usageLimits.captureUsageLimits(page, {
@@ -4012,7 +4070,7 @@ async function sendPrompt({
       }
     }
 
-    if (isNewChat && !returnedConvId && page && !page.isClosed?.() && typeof page.url === 'function') {
+    if (!temporary && isNewChat && !returnedConvId && page && !page.isClosed?.() && typeof page.url === 'function') {
       try {
         const deadline = Date.now() + 3000;
         while (Date.now() < deadline) {
@@ -4028,7 +4086,12 @@ async function sendPrompt({
       } catch {}
     }
 
-    if (page && process.env.GEMINI_PARK_IDLE !== '0') {
+    if (temporary) {
+      if (newTemporary && !resObj) await page?.close().catch(() => {});
+      else await page?.evaluate(() => {
+        if (window.__bbGeminiTemporaryChat) window.__bbGeminiTemporaryChat.lastUsed = Date.now();
+      }).catch(() => {});
+    } else if (page && process.env.GEMINI_PARK_IDLE !== '0') {
       await page.goto('about:blank', { timeout: 5000 }).catch(() => {});
     }
     await browser.close().catch(() => {});
@@ -4049,7 +4112,18 @@ async function dismissOverlays(page, opts = {}) {
     let outcome = null;
     try {
       outcome = await safeEval(page, (stopOnAccountGate) => {
-        // 1. "Use Gemini" / "Использовать Gemini" banner anywhere on the page
+        // The guarded route checks all account gates before any banner click.
+        if (stopOnAccountGate) {
+          const host = location.hostname;
+          if (host === 'accounts.google.com') return { type: 'login' };
+          const body = document.body?.innerText || '';
+          if (location.pathname.startsWith('/sorry/') ||
+              document.querySelector('#captcha-form, iframe[src*="recaptcha"], iframe[src*="challenge"]') ||
+              /unusual traffic from your computer network|systems have detected unusual traffic/i.test(body)) {
+            return { type: 'account-gate' };
+          }
+        }
+        // "Use Gemini" / "Использовать Gemini" banner anywhere on the page.
         const useBtn = Array.from(document.querySelectorAll('button, [role="button"]'))
           .filter((el) => el.offsetParent !== null)
           .find((el) => {
@@ -4057,11 +4131,12 @@ async function dismissOverlays(page, opts = {}) {
             const aria = (typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '').trim().toLowerCase();
             return text === 'использовать gemini' || text === 'use gemini' || aria === 'использовать gemini' || aria === 'use gemini';
           });
-        if (useBtn) {
+        const clickUseGemini = () => {
           const text = (useBtn.innerText || (typeof useBtn.getAttribute === 'function' ? useBtn.getAttribute('aria-label') : '') || '').trim();
           useBtn.click();
           return { type: 'dismissed', text, button: text };
-        }
+        };
+        if (useBtn && !stopOnAccountGate) return clickUseGemini();
 
         // 2. Visible dialog container: mat-dialog-container, [role="dialog"], .cdk-overlay-pane with text
         // Exclude menu and tooltip
@@ -4093,6 +4168,18 @@ async function dismissOverlays(page, opts = {}) {
           return text.length > 0;
         });
 
+        if (stopOnAccountGate) {
+          const texts = visibleDialogs.map((dialog) => (dialog.innerText || '').trim());
+          const review = texts.find((text) => /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|подтвердите личность/i.test(text));
+          if (review) return { type: 'account-gate', text: review };
+          const consent = texts.find((text) => /before you continue|до того как продолжить|terms of (?:service|use)|условия использования|(?:cookie|privacy|data|upload|file) consent|consent to/i.test(text));
+          if (consent) return { type: 'unclosed', text: consent };
+          const permission = texts.find((text) => /permission denied|access denied|доступ запрещ[её]н/i.test(text));
+          if (permission) return { type: 'permission', text: permission };
+          const login = texts.find((text) => /sign in to continue|войдите.{0,30}продолж/i.test(text));
+          if (login) return { type: 'login', text: login };
+          if (texts.length) return { type: 'unknown', text: texts[0] };
+        }
         if (!visibleDialogs.length) {
           const backdrop = document.querySelector('.cdk-overlay-backdrop');
           if (backdrop && backdrop.offsetParent !== null) {
@@ -4107,6 +4194,7 @@ async function dismissOverlays(page, opts = {}) {
               }
             }
           }
+          if (useBtn && stopOnAccountGate) return clickUseGemini();
           return { type: 'none' };
         }
 
@@ -4115,7 +4203,6 @@ async function dismissOverlays(page, opts = {}) {
 
         // 1. Google consent wall: "Before you continue" / "До того как продолжить"
         if (/before you continue|до того как продолжить/i.test(text)) {
-          if (stopOnAccountGate) return { type: 'unclosed', text };
           const btns = Array.from(dlg.querySelectorAll('button, [role="button"], a'))
             .filter((b) => b.offsetParent !== null);
           const getBtnText = (b) => (b.innerText || '').trim();
@@ -4175,6 +4262,7 @@ async function dismissOverlays(page, opts = {}) {
         return { type: 'unknown', text };
       }, opts.stopOnAccountGate === true);
     } catch (e) {
+      if (opts.stopOnAccountGate) throw e;
       break;
     }
 
@@ -4182,17 +4270,41 @@ async function dismissOverlays(page, opts = {}) {
       break;
     }
 
+    if (outcome.type === 'account-gate' || outcome.type === 'permission' || outcome.type === 'login') {
+      const accountError = {
+        'account-gate': ['WEB_GEMINI_ACCOUNT_GATE', 'Gemini Web requires account verification (CAPTCHA or identity check)'],
+        'permission': ['WEB_GEMINI_PERMISSION', 'Gemini Web Permission denied'],
+        'login': ['WEB_GEMINI_LOGIN_REQUIRED', 'Gemini Web session is not authenticated'],
+      };
+      const [code, message] = accountError[outcome.type];
+      const err = new Error(message);
+      err.code = code;
+      if (outcome.text) err.dialogText = outcome.text;
+      throw err;
+    }
+
+    const diagnostic = () => {
+      const raw = String(outcome.text || '');
+      const normalize = (text) => text.replace(/\s+/g, ' ').trim();
+      const masked = typeof opts.maskText === 'function' ? opts.maskText(raw) : '[dialog]';
+      return { site: 'gemini', hash: crypto.createHash('sha256').update(normalize(raw)).digest('hex'),
+        excerpt: normalize(masked).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, '[hidden: email]').slice(0, 120) };
+    };
     if (outcome.type === 'dismissed') {
       driverLog('driver:dialog', {
         account,
-        text: outcome.text.slice(0, 300),
-        button: outcome.button,
+        ...diagnostic(),
       });
       await page.waitForTimeout(500);
       continue;
     }
 
     if (outcome.type === 'backdrop-covers-input') {
+      if (opts.stopOnAccountGate) {
+        const err = new Error('unknown dialog: overlay covers the Gemini prompt');
+        err.code = 'WEB_GEMINI_UNKNOWN_DIALOG';
+        throw err;
+      }
       if (allowReload && !opts.reloadedBackdrop) {
         opts.reloadedBackdrop = true;
         if (typeof page.reload === 'function') {
@@ -4218,12 +4330,12 @@ async function dismissOverlays(page, opts = {}) {
       }
       driverLog('driver:dialog-unclosed', {
         account,
-        text: outcome.text.slice(0, 300),
+        ...diagnostic(),
       });
       if (!isTurn) {
         break;
       }
-      const err = new Error('WEB_GEMINI_DIALOG_UNCLOSED: ' + outcome.text.slice(0, 120));
+      const err = new Error('WEB_GEMINI_DIALOG_UNCLOSED: ' + diagnostic().excerpt);
       err.code = 'WEB_GEMINI_DIALOG_UNCLOSED';
       err.dialogText = outcome.text;
       err.screenshotPath = shotPath;
@@ -4241,11 +4353,11 @@ async function dismissOverlays(page, opts = {}) {
         driverLog('driver:dialog', {
           account,
           action: 'unknown',
-          text: outcome.text.slice(0, 300),
+          ...diagnostic(),
         });
         break;
       }
-      const err = new Error('unknown dialog: ' + outcome.text.slice(0, 120));
+      const err = new Error('unknown dialog: ' + diagnostic().excerpt);
       err.code = 'WEB_GEMINI_UNKNOWN_DIALOG';
       err.dialogText = outcome.text;
       err.screenshotPath = shotPath;

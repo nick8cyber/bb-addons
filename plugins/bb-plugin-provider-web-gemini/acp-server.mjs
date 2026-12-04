@@ -448,10 +448,11 @@ function siteReadyAt(account, site) {
   return siteEntry(account, site)?.cooldownUntilMs ?? 0;
 }
 
-function notifySiteSwitch(upd, sessionId, backend, from, to, category) {
-  const title = `${SITE_NAMES[from]}: ${SITE_FAILURE_LABELS[category]} ${backend.id}, переключаюсь на ${SITE_NAMES[to]}`;
+function notifySiteSwitch(upd, sessionId, backend, from, to, category, temporary) {
+  const storage = temporary ? "Временный чат, без записи в историю аккаунта." : "Переписка сохраняется в истории аккаунта.";
+  const title = `${SITE_NAMES[from]}: ${SITE_FAILURE_LABELS[category]} ${backend.id}, переключаюсь на ${SITE_NAMES[to]}. ${storage}`;
   upd({ sessionUpdate: "tool_call", toolCallId: "gemini-site-" + randomUUID(), kind: "other", title, status: "completed" });
-  slog("driver:site-fallback", { sessionId, account: backend.id, from, to, reason: category });
+  slog("driver:site-fallback", { sessionId, account: backend.id, from, to, reason: category, temporary });
 }
 
 function leasedUntil(state, b, owner, now) {
@@ -838,43 +839,39 @@ function withWaveLock(stateDir, fn) {
   }
 }
 
-export function checkDialogWave(dialogText, accountId, now = Date.now(), stateDir = STATE_DIR) {
-  const text120 = String(dialogText || "").slice(0, 120).trim();
+function dialogDiagnostic(dialogText, site, mask = webTools.maskForWeb) {
+  const raw = String(dialogText ?? "");
+  const normalize = (text) => text.replace(/\s+/g, " ").trim();
+  return {
+    site,
+    hash: sha256(normalize(raw)),
+    excerpt: normalize(webTools.maskForWeb(mask(raw))).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, "[скрыто: email]").slice(0, 120),
+  };
+}
+
+export function checkDialogWave(dialogText, accountId, now = Date.now(), stateDir = STATE_DIR, site = "gemini", mask) {
+  const diagnostic = dialogDiagnostic(dialogText, site, mask);
   const windowMs = 30 * 60_000;
   return withWaveLock(stateDir, () => {
     const waveFile = join(stateDir, "dialog-wave.json");
-    let state = { entries: [], warned: [] };
-    try {
-      if (existsSync(waveFile)) {
-        state = JSON.parse(readFileSync(waveFile, "utf8"));
-        if (!Array.isArray(state.entries)) state.entries = [];
-        if (!Array.isArray(state.warned)) state.warned = [];
-      }
-    } catch {}
+    let previous;
+    try { previous = JSON.parse(readFileSync(waveFile, "utf8")); } catch {}
+    const recent = (items) => (Array.isArray(items) ? items : []).filter((item) =>
+      item && typeof item.hash === "string" && now - item.ts <= windowMs);
+    const entries = recent(previous?.entries);
+    const warned = recent(previous?.warned);
+    entries.push({ ...diagnostic, accountId, ts: now });
 
-    state.entries = state.entries.filter((e) => now - e.ts <= windowMs);
-    state.entries.push({ text120, accountId, ts: now });
-
-    // Warned entries expire with the 30-minute window so subsequent waves trigger driver:dialog-wave again
-    state.warned = (state.warned || [])
-      .map((w) => (typeof w === "string" ? { text120: w, ts: 0 } : w))
-      .filter((w) => w && typeof w.text120 === "string" && now - w.ts <= windowMs);
-
-    const accounts = new Set(
-      state.entries
-        .filter((e) => e.text120 === text120 && e.accountId)
-        .map((e) => e.accountId)
-    );
+    const matches = (entry) => entry.site === site && entry.hash === diagnostic.hash;
+    const accounts = new Set(entries.filter((entry) => matches(entry) && entry.accountId).map((entry) => entry.accountId));
     const isWave = accounts.size >= 3;
-    const hasWarned = state.warned.some((w) => w.text120 === text120);
-    if (isWave && !hasWarned) {
-      state.warned.push({ text120, ts: now });
-      slog("driver:dialog-wave", { text120, accountCount: accounts.size, accounts: Array.from(accounts) });
-      console.warn(`[web-gemini] Dialog wave detected across ${accounts.size} accounts for: ${text120}`);
+    if (isWave && !warned.some(matches)) {
+      warned.push({ ...diagnostic, ts: now });
+      slog("driver:dialog-wave", { ...diagnostic, accountCount: accounts.size });
     }
     try {
       const tmp = `${waveFile}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+      writeFileSync(tmp, JSON.stringify({ entries, warned }, null, 2), { mode: 0o600 });
       renameSync(tmp, waveFile);
     } catch {}
     return isWave;
@@ -987,6 +984,10 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
   const message = (err?.message || String(err || "")).trim();
   const dialogText = err?.dialogText ?? message;
 
+  if (["EACCES", "EPERM", "EIO", "ENOENT", "EISDIR", "ENOTDIR", "EBADF", "EROFS"].includes(err?.code) ||
+      err?.code === "WEB_GEMINI_TEMP_CHAT_UNAVAILABLE") {
+    return { category: "caller", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
   if (err?.code === "WEB_GEMINI_AISTUDIO_RATE_LIMIT" || (site === "aistudio" && /reached your rate limit/i.test(message))) {
     const configured = Number(process.env.WEB_GEMINI_AISTUDIO_RATE_LIMIT_COOLDOWN_MS);
     const cooldownMs = Number.isFinite(configured) && configured > 0 ? configured : 3600_000;
@@ -1008,12 +1009,13 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
       /safety block|blocked (?:by|for|due to) safety|заблокировал ответ по безопасности/i.test(message)) {
     return { category: "safety-blocked", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
-  if (err?.code === "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" ||
+  if (["WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED", "WEB_GEMINI_ACCOUNT_GATE"].includes(err?.code) ||
       /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|account suspended/i.test(dialogText)) {
     return { category: "human-action", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
 
-  if (err?.code === "WEB_GEMINI_AISTUDIO_PERMISSION" || /permission denied/i.test(message)) {
+
+  if (["WEB_GEMINI_AISTUDIO_PERMISSION", "WEB_GEMINI_PERMISSION"].includes(err?.code)) {
     const cooldownMs = 900_000;
     return { category: "permission", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: false, parkedReason: null };
   }
@@ -1145,7 +1147,7 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
   };
 }
 
-export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE, { site = "gemini", alternateSite, model, auto = false, category } = {}) {
+export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE, { site = "gemini", alternateSite, model, category } = {}) {
   const owner = `${process.pid}:${sessionId}`;
   return withStateLock((state) => {
     const account = accEnsure(state, backendId);
@@ -1180,7 +1182,7 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
       ).length;
       if (enabled > 1 && parked >= enabled - 1) {
         state.breaker = { at: Date.now(), reason: parkedReason, account: backendId };
-        if (!auto) return "breaker";
+        return keepLease ? "retained" : "breaker";
       }
     }
     if (parkedReason) e.parkedReason = parkedReason;
@@ -2157,7 +2159,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const write = context?.write;
   const sites = sitesForSession(s);
   const autoSite = sites.length === 2;
-  const windowed = sites.includes("aistudio") || sitesForNewChat(s).includes("aistudio");
+  const studioTemporary = !/^(?:0|false|no|off)$/i.test(process.env.WEB_GEMINI_AISTUDIO_TEMPORARY ?? "");
+  const pinnedTemporaryWeb = s.convId?.startsWith("web-temp-") || task?.resume?.temporaryWeb;
+  const windowed = sites.includes("aistudio") || sitesForNewChat(s).includes("aistudio") || pinnedTemporaryWeb;
+  const guardAccounts = Boolean(windowed || (s.convId && s.guardAccountGate));
+  const maskText = context?.settings?.maskResponse ?? webTools.maskForWeb;
   const writer = context?.writer;
 
   const streamThoughtsEnv = process.env.WEB_GEMINI_STREAM_THOUGHTS ?? process.env.ARGON_STREAM_THOUGHTS ?? "1";
@@ -2216,7 +2222,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   };
 
   let currentAttempt = 0;
-  let lastSite = null;
   try {
     // PLUG-281: >~100KB prompts hang execCommand('insertText') in the driver
     // and used to surface as model-unavailable — fail fast BEFORE any
@@ -2551,9 +2556,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
         const { backend, site } = bound;
         activeBackendId = backend.id;
-        activeSite = lastSite = site;
+        activeSite = site;
+        const temporary = site === "aistudio" ? studioTemporary :
+          pinnedTemporaryWeb || (bound.switchedFrom === "aistudio" && studioTemporary);
         if (bound.switchedFrom) {
-          notifySiteSwitch(upd, sessionId, backend, bound.switchedFrom, site, bound.failureCategory);
+          notifySiteSwitch(upd, sessionId, backend, bound.switchedFrom, site, bound.failureCategory, temporary);
         }
         activePromptSessionId = sessionId;
         const abortCtrl = new AbortController();
@@ -2676,7 +2683,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 convId: s.convId,
                 isNewChat: !s.convId,
                 headless: windowed ? "xvfb" : HEADLESS,
-                stopOnAccountGate: windowed,
+                stopOnAccountGate: guardAccounts,
+                temporary: Boolean(temporary),
                 profile: backend.profileDir || backend.profile || backend.id,
                 cdpPort: backend.cdp,
                 strict: true,
@@ -2715,7 +2723,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   slog(event?.kind === "capacity-retry" ? "aistudio:retry" : "aistudio:drive-warning", { sessionId, account: backend.id });
                 },
                 attempt: attempts + 1,
-                maskText: (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb,
+                maskText,
                 backend: backend,
                 accountId: backend.id,
                 tier: backend.tier,
@@ -2913,6 +2921,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               if (res && res.convId) {
                 s.convId = res.convId;
                 s.site = site;
+                s.guardAccountGate = guardAccounts;
                 s.backend = backend;
               }
               if (tj && res) {
@@ -2923,11 +2932,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 tj.turn.delivered = true;
                 if (res.convId) {
                   tj.turn.site = site;
+                  tj.turn.guardAccountGate = guardAccounts;
                   tj.turn.convId = res.convId;
                   tj.turn.backendId = backend.id;
                 }
                 persistJournal();
-                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
+                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, guardAccountGate: guardAccounts, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
@@ -3168,11 +3178,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             recordStallEvidence(err.stallEvidence);
           }
           lastErr = err;
+          const dialogText = err?.dialogText ?? (/unknown dialog/i.test(err?.message ?? "") ? err.message : null);
+          const diagnostic = dialogText ? dialogDiagnostic(dialogText, site, maskText) : null;
+          const errorMessage = diagnostic?.excerpt ?? maskText(err?.message ?? String(err)).slice(0, 300);
           slog("driver:error", {
-            sessionId,
-            account: backend.id,
-            error: task ? "task request failed" : (err?.message ? String(err.message).slice(0, 300) : String(err)),
-            code: err && err.code,
+            sessionId, account: backend.id, site,
+            ...(diagnostic ? { dialog: diagnostic } : { error: task ? "task request failed" : errorMessage }),
+            code: err?.code,
           });
           if (err && (err.code === "WEB_GEMINI_CANCELLED" || err.code === "ARGON_CANCELLED" || err.code === "ABORT_ERR" || err.name === "AbortError")) {
             await releaseLease(backend.id);
@@ -3197,7 +3209,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           const hint = site === "gemini" && cls.category === "transient"
             ? await (task ? Promise.race([probeAuthHint(backend, site), task.aborted.then(() => null)]) : probeAuthHint(backend, site))
             : null;
-          if (hint) cls = classifyFailure(err, hint, site);
+          if (hint) {
+            err.authHint = hint;
+            cls = classifyFailure(err, hint, site);
+          }
           const deadlineReached = Date.now() >= (task?.deadline ?? turnDeadline);
           if (s.cancelled || task?.signal.aborted || deadlineReached) {
             await releaseLease(backend.id);
@@ -3210,8 +3225,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           if (cls.category === "unknown-dialog") {
             const isPinned = Boolean(s.convId || streamedAny);
-            const dialogText = err.dialogText || err.message || "";
-            const isWave = checkDialogWave(dialogText, backend.id);
+            const isWave = checkDialogWave(dialogText ?? err.message, backend.id, Date.now(), STATE_DIR, site, maskText);
             if (isWave) {
               cls.untilMs = 0;
               cls.parkedReason = null;
@@ -3220,7 +3234,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               cls.untilMs = 0;
               cls.parkedReason = null;
               cls.rotatable = false;
-              const text120 = String(dialogText).slice(0, 120);
+              const text120 = diagnostic?.excerpt ?? "account dialog";
               const next = new Error("unknown dialog: " + text120);
               next.code = "WEB_GEMINI_UNKNOWN_DIALOG";
               next.stallEvidence = err.stallEvidence;
@@ -3233,8 +3247,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
             (cls.rotatable || cls.category === "upload-consent" || cls.category === "permission");
           const alternateSite = canFallback && site === sites[0] ? sites[1] : undefined;
-          const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || err.message,
-            cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, auto: autoSite, category: cls.category });
+          const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
+            cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
           activeBackendId = cooled === "retained" ? backend.id : null;
           activeAbort = null;
           activeAttempt = null;
@@ -3425,7 +3439,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {
-        const hint = FAKE ? null : (err.authHint ?? (s.backend ? await probeAuthHint(s.backend, lastSite) : null));
+        const hint = err.authHint;
         const msg = hint ? `${hint}\n\n(driver error: ${err.message})` : `Gemini web driver error: ${err.message}`;
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: msg } });
       }
@@ -3840,12 +3854,14 @@ async function runBoundPrompt(msg, session) {
       const isLightResearch = context.research && !context.write;
       task.resume = {
         convId: useConv ? turn.convId : null, pkg: plan.pkg, exact: plan.exact,
+        temporaryWeb: savedSite === "gemini" && turn.convId?.startsWith("web-temp-"),
         instruction: plan.exact
           ? (isLightResearch ? "Продолжай выполнение задачи." : "Continue the original task from the saved package.")
           : (isLightResearch ? context.settings.maskResearch(filterServiceLines(text), context.key) : context.settings.mask(text)),
       };
       session.convId = task.resume.convId;
       session.site = useConv ? savedSite : null;
+      session.guardAccountGate = useConv && Boolean(turn.guardAccountGate);
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
     }
@@ -3876,6 +3892,7 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     thinking: entry.record.thinking ?? "medium",
     convId: entry.record.convId ?? null,
     site: entry.record.site ?? "gemini",
+    guardAccountGate: Boolean(entry.record.guardAccountGate),
     siteMode: entry.record.siteMode ?? defaultSiteMode(),
     account: entry.record.account ?? "auto",
     aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),

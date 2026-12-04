@@ -147,7 +147,7 @@ module.exports = { async sendPrompt(options) {
     model: options.model, thinking: options.thinking, account: options.accountId, count: ++count };
   if (${quoted(site)}) {
     const ledger = JSON.parse(readFileSync(${quoted(join(state, "accounts-state.json"))}, "utf8"));
-    Object.assign(request, { site: ${quoted(site)}, headless: options.headless, fileMode: options.fileMode,
+    Object.assign(request, { site: ${quoted(site)}, headless: options.headless, fileMode: options.fileMode, temporary: options.temporary,
       lease: ledger.leases[options.accountId]?.acquiredMs });
   }
   appendFileSync(${quoted(requests)}, JSON.stringify(request) + "\\n");
@@ -757,7 +757,7 @@ test("auto tries both sites on each account, resends files and pins the restored
       error.code = "WEB_GEMINI_MODEL_UNAVAILABLE";
       throw error;
     }
-    return { text: 'Report body\n{"verdict":"OK","blockers":0}' };
+    return { convId: "web-temp-fixture", text: 'Report body\n{"verdict":"OK","blockers":0}' };
   }, {
     backends, splitDrivers: true,
     env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500" },
@@ -783,7 +783,7 @@ test("auto tries both sites on each account, resends files and pins the restored
   assert.equal(first.lease, second.lease);
   assert.equal(third.lease, fourth.lease);
   assert.ok(first.lease && third.lease);
-  assert.ok(attempts.every(({ headless, convId }) => headless === "xvfb" && convId === null));
+  assert.ok(attempts.every(({ headless, convId, temporary }) => headless === "xvfb" && convId === null && temporary));
   assert.deepEqual(attempts.map(({ fileMode }) => fileMode), ["upload", undefined, "upload", undefined]);
   assert.ok(first.files.some(({ text }) => text.includes("ZX12-marker")));
   assert.ok(first.files.some(({ text }) => text.includes("SPILL-PACKAGE-MARKER")));
@@ -792,8 +792,8 @@ test("auto tries both sites on each account, resends files and pins the restored
   const updates = app.messages.filter(({ method }) => method === "session/update").map(({ params }) => params.update);
   const notices = updates.filter(({ sessionUpdate, title }) => sessionUpdate === "tool_call" && title?.includes("переключаюсь"));
   assert.deepEqual(notices.map(({ title }) => title), [
-    "AI Studio: лимит аккаунта acc1, переключаюсь на Gemini Web",
-    "AI Studio: лимит аккаунта acc2, переключаюсь на Gemini Web",
+    "AI Studio: лимит аккаунта acc1, переключаюсь на Gemini Web. Временный чат, без записи в историю аккаунта.",
+    "AI Studio: лимит аккаунта acc2, переключаюсь на Gemini Web. Временный чат, без записи в историю аккаунта.",
   ]);
   assert.ok(updates.every(({ content }) => !content?.text?.includes("переключаюсь")));
   const [{ key: recordKey, record }] = records(app.state);
@@ -819,8 +819,8 @@ test("auto tries both sites on each account, resends files and pins the restored
   assert.equal(loaded.result.configOptions.find(({ id }) => id === "site").currentValue, "aistudio");
   const failure = await restarted.prompt(sessionId, task("Check this too.", { ref: "review" }));
   assert.ok(failure.error);
-  assert.deepEqual(restarted.requests().map(({ site, account, convId }) => [site, account, convId]),
-    [["gemini", "acc2", record.convId]]);
+  assert.deepEqual(restarted.requests().map(({ site, account, convId, temporary }) => [site, account, convId, temporary]),
+    [["gemini", "acc2", record.convId, true]]);
 });
 
 test("Gemini Web defaults to Gemini; an environment default can enable either site", async (t) => {
@@ -877,4 +877,70 @@ test("site cooldowns isolate both routes and legacy Gemini records remain readab
     assert.deepEqual(app.requests().at(-1)?.site, expected);
   }
   assert.equal(app.requests().length, 2);
+});
+
+test("the Web breaker preserves a usable account for a second session while auto continues in Studio", async (t) => {
+  const repo = setup(t);
+  const backends = [
+    { id: "acc1", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
+    { id: "acc2", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
+  ];
+  const auto = fixture(t, repo, ({ site, account }) => {
+    if (site === "gemini") throw Object.assign(new Error("model not available"), { code: "WEB_GEMINI_MODEL_UNAVAILABLE" });
+    if (account === "acc1") throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+    return { text: "Studio works" };
+  }, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "auto" } });
+
+  assert.equal((await auto.prompt(await auto.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  assert.deepEqual(auto.requests().map(({ site, account }) => [site, account]), [
+    ["gemini", "acc1"], ["aistudio", "acc1"], ["gemini", "acc2"], ["aistudio", "acc2"],
+  ]);
+  const ledger = JSON.parse(readFileSync(join(auto.state, "accounts-state.json"), "utf8"));
+  assert.equal(ledger.breaker.account, "acc2");
+  assert.equal(ledger.accounts.acc1.parkedReason, "model-unavailable");
+  assert.equal(ledger.accounts.acc2.cooldownUntilMs, 0);
+
+  const web = fixture(t, repo, () => ({ text: "Web works" }), {
+    owner: false, backends, splitDrivers: true, stateDir: auto.state, env: { WEB_GEMINI_SITE_MODE: "gemini" },
+  });
+  assert.equal((await web.prompt(await web.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  assert.deepEqual(web.requests().map(({ site, account }) => [site, account]), [["gemini", "acc2"]]);
+});
+
+test("only a permission refusal confirmed by the site triggers fallback and cooldown", async (t) => {
+  const repo = setup(t);
+  for (const [code, fallback] of [["EACCES", false], ["EPERM", false], [null, false], ["WEB_GEMINI_AISTUDIO_PERMISSION", true]]) {
+    const app = fixture(t, repo, `({ site }) => {
+      if (site === "aistudio") throw Object.assign(new Error("permission denied"), { code: ${JSON.stringify(code)} });
+      return { text: "OK" };
+    }`, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio" } });
+    const result = await app.prompt(await app.newSession(), "Say OK");
+    assert.equal(result.result?.stopReason === "end_turn", fallback);
+    assert.deepEqual(app.requests().map(({ site }) => site), fallback ? ["aistudio", "gemini"] : ["aistudio"]);
+    const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+    assert.equal(Boolean(state.accounts["web-fixture"].aistudio?.cooldownUntilMs), fallback);
+  }
+});
+
+test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  const syntheticSecret = ["sk", "fixtureToken123456789"].join("-");
+  const shown = "Unknown beta dialog for operator@work.example with " + syntheticSecret;
+  const app = fixture(t, repo, `() => { throw Object.assign(new Error("unknown dialog"), {
+    code: "WEB_GEMINI_UNKNOWN_DIALOG", dialogText: ${JSON.stringify(shown)}
+  }); }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+  assert.ok((await app.prompt(await app.newSession(), "Say OK")).error);
+  assert.equal(app.requests().length, 3);
+
+  const wave = readFileSync(join(app.state, "dialog-wave.json"), "utf8");
+  const common = readFileSync(join(app.state, "acp-server.log"), "utf8");
+  for (const log of [wave, common]) {
+    assert.match(log, /Unknown beta dialog for \[скрыто: email\]/);
+    assert.ok(log.includes(digest(shown)));
+    assert.doesNotMatch(log, /operator@work\.example|text120/);
+    assert.ok(!log.includes(syntheticSecret));
+  }
+  assert.ok(JSON.parse(wave).entries.every(({ site }) => site === "gemini"));
+  assert.match(common, /driver:dialog-wave.*"site":"gemini"/);
 });
