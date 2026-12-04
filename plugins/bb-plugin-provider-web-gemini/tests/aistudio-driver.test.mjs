@@ -85,6 +85,21 @@ function send(rerun = false) {
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
+  if (/url context/i.test(text)) {
+    // модель думает, ответа нет, под чатом — подсказка включить URL Context
+    setTimeout(() => {
+      m.querySelector('.model').innerHTML = '<div class="thought-activity-host"><div class="thought-detail-text">open the linked 0075-adr.md</div></div>';
+      if (!$('url-callout')) {
+        const callout = document.createElement('div');
+        callout.id = 'url-callout';
+        callout.innerHTML = '<span>Enable URL Context</span><p>You provided URL(s), but the URL Context tool is required to access their content.</p><button>Enable URL Context</button>';
+        callout.querySelector('button').onclick = () => { document.body.dataset.urlContextEnabled = '1'; };
+        $('tb').before(callout);
+      }
+      generating = false; $('run').textContent = 'Run Ctrl';
+    }, 600);
+    return;
+  }
   if (text === 'hang') {
     // генерация молчит; без Stop через hangMs допишет устаревший ответ
     pending.push(setTimeout(() => {
@@ -382,6 +397,27 @@ test("an unconfirmed Rerun reserves the retried send once", { skip: !haveChrome 
     delete process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS;
     await b.close();
   }
+});
+
+test("a URL Context callout after thoughts keeps the conversation for a corrective message", { skip: !haveChrome && "no Chrome", timeout: 90000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  try {
+    let failure;
+    await assert.rejects(run({ prompt: "read [0075](0075-adr.md) with url context" }), (e) => { failure = e; return true; });
+    assert.equal(failure.code, "WEB_GEMINI_AISTUDIO_URL_CONTEXT");
+    assert.equal(failure.urlContext, true);
+    assert.match(failure.convId, /^aist-/);
+    const tab = await studioTab(b, failure.convId);
+    assert.ok(tab && !tab.isClosed(), "the tab stays open for the corrective message");
+    // поручение в том же чате получает ответ, хотя старая подсказка ещё видна
+    const corrected = await run({ convId: failure.convId, isNewChat: false, prompt: "follow up corrected" });
+    assert.equal(corrected.text, "follow up corrected");
+    assert.equal(corrected.convId, failure.convId);
+    // повторная подсказка снова даёт тот же код
+    await assert.rejects(run({ convId: failure.convId, isNewChat: false, prompt: "still url context" }),
+      (e) => e.code === "WEB_GEMINI_AISTUDIO_URL_CONTEXT" && e.convId === failure.convId);
+    assert.equal(await tab.evaluate(() => document.body.dataset.urlContextEnabled), undefined, "URL Context is never enabled");
+  } finally { await b.close(); }
 });
 
 test("tab preparation stops on cancellation", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {

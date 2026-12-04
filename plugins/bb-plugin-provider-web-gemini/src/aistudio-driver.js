@@ -41,6 +41,9 @@ const SEL = {
 };
 const SWITCHES = ['Structured outputs', 'Code execution', 'Function calling', 'Grounding with Google Search', 'Grounding with Google Maps', 'Browse the url context'];
 
+// Модель хотела открыть ссылку встроенным URL Context (или ответила одними мыслями).
+const URL_CONTEXT_CODE = 'WEB_GEMINI_AISTUDIO_URL_CONTEXT';
+
 // codes understood by classifyFailure() in acp-server.mjs
 const CODE = {
   login: undefined, // classified by message: "not authenticated"
@@ -112,6 +115,16 @@ async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}
       alerts,
       tokens: (document.body.innerText.match(/([\d,.]+)\s+tokens/) || [])[1] || null,
       temporary: /won.?t be saved automatically/i.test(document.body.innerText),
+      // Подсказка «Enable URL Context» под чатом: модель хотела открыть ссылку встроенным инструментом.
+      urlContext: (() => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!/URL Context tool is required|Enable URL Context/i.test(node.textContent)) continue;
+          const el = node.parentElement;
+          if (el && !el.closest('ms-chat-turn, textarea') && el.getClientRects().length) return true;
+        }
+        return false;
+      })(),
       url: location.href,
     };
   }, { afterModelTurns, baselineAlerts });
@@ -509,6 +522,7 @@ async function sendAttempt({
   const draft = { pending: false };
   let page = null;
   let submitAttempted = false; // Run/Rerun мог запустить генерацию в этой вкладке
+  let activeConvIdFor = () => convId;
   let preservePage = Boolean(convId && !isNewChat);
   const meta = { site: 'aistudio', model: modelId, thinking, grounding: Boolean(grounding), temporary: useTemporary, promptChars: prompt.length, account: accountId, resumed: Boolean(convId && !isNewChat), fileMode: selectedFileMode };
   const cancelReason = () => {
@@ -558,6 +572,12 @@ async function sendAttempt({
     page.setDefaultTimeout(10_000);
     check();
     const activeConvId = convId || `aist-${accountId || port || 'default'}-${crypto.randomUUID()}`;
+    // Временный чат опознаётся меткой вкладки, сохранённый — id из адреса /prompts/<id>.
+    activeConvIdFor = (current) => {
+      if (useTemporary) return activeConvId;
+      const m = current.url().match(/\/prompts\/([^/?#]+)/);
+      return m?.[1] && m[1] !== 'new_chat' ? m[1] : activeConvId;
+    };
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
     if (!convId || isNewChat) await interruptible(page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 }), check);
@@ -691,6 +711,10 @@ async function sendAttempt({
 
     let stableSignature = null;
     let lastProgress = Date.now(), lastSig = '', lastLog = 0, doneStreak = 0, errStreak = 0, resetStreak = 0, st = null, sentThought = '';
+    let urlContextStreak = 0;
+    const urlContextError = (message, state) => new AiStudioError('failed', message, {
+      code: URL_CONTEXT_CODE, urlContext: Boolean(state.urlContext), emptyAfterThought: !state.urlContext,
+    });
     for (;;) {
       await sleep(pollMs);
       const why = cancelReason();
@@ -756,7 +780,14 @@ async function sendAttempt({
         if (doneStreak >= 3) break;
       } else doneStreak = 0;
       if (!working && st.modelTurns <= before.modelTurns && Date.now() - tSend > 60_000) throw new AiStudioError('failed', `no model turn 60s after submit; run="${st.runTxt}"`);
-      if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > 90_000) throw new AiStudioError('failed', 'model turn finished with an empty answer');
+      // Ход без текста и подсказка URL Context: URL Context сам не включается, решение — за сервером.
+      if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && st.urlContext) {
+        if (++urlContextStreak >= 3) throw urlContextError('AI Studio: модель запросила URL Context, ответа нет', st);
+      } else urlContextStreak = 0;
+      if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > 90_000) {
+        if (st.thought) throw urlContextError('AI Studio: после хода мыслей ответа нет', st);
+        throw new AiStudioError('failed', 'model turn finished with an empty answer');
+      }
       // while the Run button shows Stop the model is working: wait, do not cut on short silence
       if (working && Date.now() - lastProgress > stallLimit) throw new AiStudioError('stalled', `generation stalled: still working but nothing changed for ${Math.round((Date.now() - lastProgress) / 1000)}s`);
       if (Date.now() - tSend > maxLimit) throw new AiStudioError('timeout', `stream_timeout: exceeded ${Math.round(maxLimit / 1000)}s`);
@@ -764,12 +795,8 @@ async function sendAttempt({
     meta.generationSeconds = Math.round((Date.now() - tSend) / 1000);
     meta.tokensShown = st.tokens;
     meta.temporaryAfter = st.temporary;
-    let returnedConvId = activeConvId;
-    if (!useTemporary) {
-      const m = page.url().match(/\/prompts\/([^/?#]+)/);
-      if (m?.[1] && m[1] !== 'new_chat') returnedConvId = m[1];
-      await markPage(page, returnedConvId);
-    }
+    const returnedConvId = activeConvIdFor(page);
+    if (!useTemporary) await markPage(page, returnedConvId);
     log(`generation finished after ${meta.generationSeconds}s, answer=${st.answerLen} chars`);
 
     let markdown = null;
@@ -806,6 +833,12 @@ async function sendAttempt({
       e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta, maskText);
     }
     if (e && typeof e === 'object') e.aistudioMeta = meta;
+    if (e?.code === URL_CONTEXT_CODE && page && !page.isClosed()) {
+      // Разговор цел: сервер продолжит его коротким поручением в этой же вкладке.
+      preservePage = true;
+      e.convId = activeConvIdFor(page);
+      if (e.convId !== convId) await markPage(page, e.convId);
+    }
     if (submitAttempted && page && !page.isClosed()) {
       // Генерация могла продолжиться после зависания, таймаута, ошибки или отмены. Вкладка разговора
       // остаётся для следующего хода только когда генерация действительно остановлена.
@@ -944,6 +977,7 @@ module.exports = {
   ...gemini,
   sendPrompt,
   AiStudioError,
+  URL_CONTEXT_CODE,
   resolveModelId,
   MODEL_IDS,
   isAiStudio: true,
