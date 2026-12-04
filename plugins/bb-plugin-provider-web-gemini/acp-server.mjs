@@ -1880,7 +1880,7 @@ function turnError(id, outcome, reason, stage = "preflight", driverCode) {
 export function createTaskTurn(sessionId) {
   const controller = new AbortController();
   const started = Date.now();
-  const sessionCapAt = started + SESSION_CAP_MS;
+  let sessionCapAt = started + SESSION_CAP_MS;
   let deadline = started + SEND_DEADLINE_MS;
   const toolCallId = "gemini-turn-" + randomUUID();
   const update = (fields) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { toolCallId, ...fields } } });
@@ -1928,6 +1928,10 @@ export function createTaskTurn(sessionId) {
     get deadline() { return deadline; },
     get started() { return started; },
     get sessionCapAt() { return sessionCapAt; },
+    restoreDeadline(turn) {
+      sessionCapAt = Math.min(sessionCapAt, turn.createdAt + SESSION_CAP_MS);
+      setDeadline(Math.min(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS, sessionCapAt));
+    },
     setDeadline, signal: controller.signal, aborted, stop, ownedFiles: [],
     pinnedSha: null,
     packageSha256: null,
@@ -3170,7 +3174,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               const response = await sendOnce(request);
               const summary = extractSummary(response, context.settings.mask);
               const fallback = () => summarizeExchanges(readExchanges(), context.settings.mask);
-              if (!checkpointReview(summary ?? fallback(), "threshold", Boolean(summary))) return toolResults;
+              if (!checkpointReview(summary ?? (previous?.fromModel ? previous.summary : fallback()),
+                "threshold", Boolean(summary || previous?.fromModel))) return toolResults;
               delivered = false;
               filesPending = [...packed.files];
               return packed.message;
@@ -4121,7 +4126,7 @@ async function runBoundPrompt(msg, session) {
     if (plan.kind === "resume") {
       // Earlier journal records have the starting timestamp and bytes spent,
       // before deadline and limit snapshots were added.
-      task.setDeadline(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS);
+      task.restoreDeadline(turn);
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
       const savedSite = turn.site ?? "gemini";
