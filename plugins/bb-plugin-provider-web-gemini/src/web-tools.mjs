@@ -120,7 +120,7 @@ export const BB_ID_RULES = [
   ["getbb-host", /\b[a-z0-9-]{1,63}\.getbb\.app\b/gi],
 ];
 
-export function maskFileText(text, extraRules = []) {
+export function maskFileText(text, extraRules = [], { protectedLines } = {}) {
   // Match against the intact file so overlapping rules and later windows
   // cannot expose fragments of a masked block.
   const spans = [];
@@ -138,18 +138,25 @@ export function maskFileText(text, extraRules = []) {
   }
   const parts = [];
   let offset = 0;
+  let line = 1;
   for (const { start, end, label } of merged) {
+    const before = text.slice(offset, start);
     const newlines = text.slice(start, end).match(/\r?\n/g) ?? [];
-    parts.push(text.slice(offset, start), `[скрыто: ${label}]`, newlines.join(""));
+    if (protectedLines) {
+      line += (before.match(/\n/g) ?? []).length;
+      if (newlines.length) protectedLines.push([line, line + newlines.length - Number(text[end - 1] === "\n")]);
+      line += newlines.length;
+    }
+    parts.push(before, `[скрыто: ${label}]`, newlines.join(""));
     offset = end;
   }
   parts.push(text.slice(offset));
   return parts.join("");
 }
 
-export function maskForWeb(text, { preserveLines = false } = {}) {
+export function maskForWeb(text, { preserveLines = false, protectedLines } = {}) {
   let out = String(text ?? "");
-  if (preserveLines) return maskFileText(out);
+  if (preserveLines) return maskFileText(out, [], { protectedLines });
   const apply = (rules) => {
     for (const [type, re] of rules) {
       out = out.replace(re, () => `[скрыто: ${type}]`);
@@ -434,8 +441,8 @@ function toolReadFile(args, ctx, outline = false) {
   return outline ? fileOutline(text, relStr, args, options) : readFileWindow(text, args, options);
 }
 
-function maskedFileLines(text, mask) {
-  const lines = mask(text, { preserveLines: true }).split("\n");
+function maskedFileLines(text, mask, protectedLines) {
+  const lines = mask(text, { preserveLines: true, protectedLines }).split("\n");
   if (text.endsWith("\n") || !text) lines.pop();
   return lines;
 }
@@ -593,26 +600,69 @@ const GIT_GREP_DENY_PATHSPECS = [
   ":(exclude)id_*",
 ];
 
-function capLines(text, max) {
-  const lines = String(text).replace(/\r\n/g, "\n").split("\n");
-  while (lines.length && lines[lines.length - 1] === "") lines.pop();
-  if (lines.length <= max) return lines.join("\n");
-  return lines.slice(0, max).join("\n") + TRUNC_SUFFIX;
+export function grepMatches(stdout) {
+  // Both engines delimit filenames with NUL. Git also uses NUL after the line number.
+  return stdout.matchAll(/([^\0]+)\0([1-9]\d*)(?:\0|:)([^\n\0]*)(?:\n|$)/gy);
 }
 
-function filterGrepOutput(stdout, deny = isSensitivePath) {
-  const lines = String(stdout ?? "").replace(/\r\n/g, "\n").split("\n");
-  const filtered = [];
-  for (const line of lines) {
-    if (!line) continue;
-    const colonIdx = line.indexOf(":");
-    if (colonIdx !== -1) {
-      const file = line.slice(0, colonIdx).trim();
-      if (deny(file)) continue;
+export function grepFileView(text, mask) {
+  const original = text.split("\n");
+  const protectedLines = [];
+  const masked = maskedFileLines(text, mask, protectedLines);
+  return (line, candidate) => {
+    const fromSource = original[line - 1]?.replace(/\r$/, "");
+    if (fromSource !== candidate.replace(/\r$/, "") || protectedLines.some(([first, last]) => line >= first && line <= last)) {
+      return null;
     }
-    filtered.push(line);
+    return masked[line - 1]?.replace(/\r$/, "") ?? null;
+  };
+}
+
+function readGrepFile(base, file, deny, maxBytes) {
+  const absolute = path.resolve(base, file);
+  const relative = path.relative(base, absolute);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) ||
+      deny(relative) || fs.realpathSync(absolute) !== absolute) return null;
+  const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > maxBytes) return null;
+    const data = Buffer.alloc(before.size + 1);
+    let size = 0;
+    while (size < data.length) {
+      const read = fs.readSync(fd, data, size, data.length - size, null);
+      if (!read) break;
+      size += read;
+    }
+    if (size !== before.size || fs.fstatSync(fd).mtimeMs !== before.mtimeMs) return null;
+    const content = data.subarray(0, size);
+    return content.includes(0) ? null : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+  } finally {
+    fs.closeSync(fd);
   }
-  return filtered.join("\n");
+}
+
+function filterGrepOutput(stdout, base, deny, ctx) {
+  const rows = [];
+  let currentFile, view;
+  for (const [, file, line, candidate] of grepMatches(stdout)) {
+    if (file !== currentFile) {
+      currentFile = file;
+      view = null;
+      try {
+        const text = readGrepFile(base, file, deny, ctx.maxSourceBytes ?? 25_000_000);
+        if (text !== null) view = grepFileView(text, ctx.mask ?? maskForWeb);
+      } catch {
+        // A missing, changed or unreadable file can't provide a verified match.
+      }
+    }
+    const text = view?.(Number(line), candidate);
+    if (text == null) continue;
+    if (rows.length === MAX_GREP_LINES) return rows.join("\n") + TRUNC_SUFFIX;
+    const name = /[\r\n]/.test(file) ? JSON.stringify(file) : file;
+    rows.push(`${name}:${line}:${text}`);
+  }
+  return rows.join("\n") || "(no matches)";
 }
 
 function toolGrep(args, ctx) {
@@ -626,15 +676,15 @@ function toolGrep(args, ctx) {
   if (ctx.rejectSensitive && (deny(relStr) || deny(path.relative(r.base, r.abs)))) return err(SENSITIVE_DENIED);
   if (isSensitivePath(path.relative(r.base, r.abs))) return err(SENSITIVE_DENIED);
   const res = runCmd("rg", [
-    "--line-number", "--no-heading", "--color=never",
-    ...(ctx.rejectSensitive ? ["--no-config", "-g", "!.git", "-g", "!**/.git/**"] : []),
+    "--no-config", "--line-number", "--with-filename", "--null", "--no-heading", "--color=never",
+    ...(ctx.rejectSensitive ? ["-g", "!.git", "-g", "!**/.git/**"] : []),
     ...GREP_DENY_GLOBS, "--", pattern, ctx.rejectSensitive ? path.relative(r.base, r.abs) || "." : r.abs,
   ], ctx.rejectSensitive ? { cwd: r.base } : {});
   if (res.error === "command not found: rg") {
     const rel = path.relative(r.base, r.abs) || ".";
     const g = runCmd(
       "git",
-      ["grep", "-n", "-I", "-e", pattern, "--", rel, ...GIT_GREP_DENY_PATHSPECS],
+      ["grep", "--no-textconv", "--no-color", "--no-heading", "-H", "-z", "-n", "-I", "-e", pattern, "--", rel, ...GIT_GREP_DENY_PATHSPECS],
       { cwd: r.base },
     );
     if (g.error) return err(g.error);
@@ -644,18 +694,14 @@ function toolGrep(args, ctx) {
       }
       return { output: "(no matches)" };
     }
-    const filtered = filterGrepOutput(g.stdout, deny);
-    if (!filtered) return { output: "(no matches)" };
-    return { output: capLines(filtered, MAX_GREP_LINES) };
+    return { output: filterGrepOutput(g.stdout, r.base, deny, ctx) };
   }
   if (res.error) return err(res.error);
   if (res.status === 1) return { output: "(no matches)" };
   if (res.status !== 0) {
     return err(`rg failed: ${String(res.stderr || "").split("\n")[0] || "exit " + res.status}`);
   }
-  const filtered = filterGrepOutput(res.stdout, deny);
-  if (!filtered) return { output: "(no matches)" };
-  return { output: capLines(filtered, MAX_GREP_LINES) };
+  return { output: filterGrepOutput(res.stdout, r.base, deny, ctx) };
 }
 
 export function extractGitPaths(argv) {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { executeTool, isSensitivePath, maskForWeb, MAX_GREP_LINES, MAX_LIST_ENTRIES, TOOL_TIMEOUT_MS } from "./web-tools.mjs";
+import { executeTool, grepFileView, grepMatches, isSensitivePath, maskForWeb, MAX_GREP_LINES, MAX_LIST_ENTRIES, TOOL_TIMEOUT_MS } from "./web-tools.mjs";
 
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const LOCK = /(?:\.lock|[-]lock\.(?:json|yaml)|(?:^|\/)(?:bun\.lockb|npm-shrinkwrap\.json|go\.sum))$/i;
@@ -362,7 +362,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
       const entry = await pinnedEntry(root, sha, rel, signal, isolated);
       if (entry.type !== "tree" && !normalFile(entry.mode)) throw new Error("expected a regular Git blob or tree");
     }
-    return grepTree(root, sha, args.pattern, rel, { maxBytes, signal, isolated }, scope);
+    return grepTree(root, sha, args.pattern, rel, { maxBytes, signal, isolated }, scope, mask);
   }
   const argv = gitArgs(args.args);
   const [sub, ...rest] = argv;
@@ -485,16 +485,29 @@ function gitScope(files, scope) {
   return !files.length || files.includes(scope) ? (scope === "." ? [] : [scope]) : files;
 }
 
-async function grepTree(root, sha, query, rel, options, scope) {
-  const data = await git(root, ["grep", "-E", "--no-recurse-submodules", "--no-textconv", "-z", "-n", "-I", "-e", query,
+async function grepTree(root, sha, query, rel, options, scope, mask) {
+  const { maxBytes, signal, isolated } = options;
+  const data = await git(root, ["grep", "-E", "--no-recurse-submodules", "--no-textconv", "--no-color", "--no-heading", "-H", "-z", "-n", "-I", "-e", query,
     ...(sha ? [sha] : ["--untracked"]), "--", ...gitScope([], rel).map(literal)],
   { ...options, allow: [1], attributes: sha }) ?? "";
   const rows = [];
   let total = 0;
-  const pattern = /([^\0]+)\0(\d+)\0([^\n]*)(?:\n|$)/gy;
-  for (const [, file, line, content] of data.matchAll(pattern)) {
+  let currentFile, view;
+  for (const [, file, line, candidate] of grepMatches(data)) {
+    if (sha && !file.startsWith(sha + ":")) continue;
     const name = sha ? file.slice(sha.length + 1) : file;
-    if (sensitive(name) || content.includes("\0")) continue;
+    if (name !== currentFile) {
+      currentFile = name;
+      view = null;
+      try {
+        const text = await readMaterial(root, sha ? { sha } : null, name, maxBytes, signal, isolated);
+        view = grepFileView(text, mask);
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }
+    const content = view?.(Number(line), candidate);
+    if (content == null) continue;
     total++;
     if (rows.length < MAX_GREP_LINES) rows.push(JSON.stringify(sessionPath(name, scope)) + ":" + line + ":" + content);
   }
@@ -665,7 +678,7 @@ async function executeWorkingSnapshot(call, root, scope, head, options, { skippe
     }
     if (resolved !== absolute) throw new Error("symlink paths are not allowed");
     if (call.name === "grep") {
-      const result = await grepTree(root, null, call.args.pattern, target, options, scope);
+      const result = await grepTree(root, null, call.args.pattern, target, options, scope, mask);
       return withSnapshotOmissions(result, skipped, paths);
     }
     const result = executeTool({ ...call, args: { path: rel } }, {

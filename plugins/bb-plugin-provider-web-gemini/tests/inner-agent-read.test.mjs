@@ -4236,6 +4236,36 @@ test("pinned and working file reads and outlines mask whole secrets before apply
   }
 });
 
+test("grep omits matches in multiline secrets from both the working and pinned trees", async (t) => {
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, base } = setup(t);
+  const file = "docs/search:fixture.md";
+  const content = (revision) => [
+    "# Search fixture", ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+    "NEEDLE PEM body", "-----END PRIVATE KEY-----", "NEEDLE in OPEN PRIVATE",
+    "NEEDLE project body", "CLOSE PRIVATE with NEEDLE", "NEEDLE public " + revision,
+  ].join("\r\n") + "\r\n";
+  write(file, content("pinned"));
+  git("add", file);
+  git("commit", "-m", "Search fixture");
+  const sha = git("rev-parse", "HEAD");
+  write(file, content("working"));
+  writeFileSync(join(tmp, "inner-agent.json"), JSON.stringify({ context: { maskPatterns: { [projectId]: [
+    { type: "private-block", pattern: "OPEN PRIVATE[\\s\\S]*?CLOSE PRIVATE" },
+  ] } } }));
+  const settings = loadSettings(tmp, projectId);
+  const signal = new AbortController().signal;
+  for (const [revision, pin] of [["working", null], ["pinned", { sha, base }]]) {
+    const context = { root: repo, pin, settings };
+    const call = (pattern) => taskTool(context, {}, { name: "grep", args: { path: file, pattern } }, 12_000, signal);
+    const result = await call("NEEDLE");
+    assert.ok(result.ok);
+    assert.match(result.output, new RegExp(`:8:NEEDLE public ${revision}$`));
+    assert.equal(result.output.split("\n").length, 1);
+    assert.equal((await call("NEEDLE project body")).output, "(no matches)");
+  }
+});
+
 test("explicit review range excludes the base and older history from log and blame traversal", async (t) => {
   const { executePinned } = await import("../src/review-git.mjs");
   const { repo, git, write } = setup(t);

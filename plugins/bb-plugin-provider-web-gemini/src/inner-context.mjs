@@ -126,9 +126,9 @@ export function loadSettings(stateDir, projectId) {
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
     progressIntervalMs: setting(input.progressIntervalMs, 15_000, 1, "progressIntervalMs"),
     stateRetentionMs: setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs"),
-    mask(text, { preserveLines = false } = {}) {
+    mask(text, { preserveLines = false, protectedLines } = {}) {
       let value = String(text);
-      if (preserveLines) return tools.maskFileText(value, fileMaskRules);
+      if (preserveLines) return tools.maskFileText(value, fileMaskRules, { protectedLines });
       for (const { type, re } of compiled) value = value.replace(re, () => "[скрыто: " + type + "]");
       return tools.maskForWeb(value)
         .replace(/(\b(?:https?|ftp):\/\/)[^\s/@]+(?=@)/gi, "$1[скрыто: credentials]")
@@ -1267,7 +1267,7 @@ export async function taskTool(context, collected, call, limit, signal) {
   if (context.research && !context.write && tools.REPOSITORY_TOOLS.has(call.name)) {
     return { ok: false, output: "error: repository tools are unavailable in a public research task" };
   }
-  const options = { cwd: context.root ?? context.cwd, mask, maxResultBytes: limit,
+  const options = { cwd: context.root ?? context.cwd, mask, maxResultBytes: limit, maxSourceBytes: context.settings.maxTotalBytes,
     windowLines: context.settings.readWindowLines, rejectSensitive: true };
   if (!context.pin || !tools.REPOSITORY_TOOLS.has(call.name)) {
     const result = await tools.executeTool(call, options);
@@ -1283,7 +1283,8 @@ export async function taskTool(context, collected, call, limit, signal) {
         ? tools.fileOutline(text, path, call.args, options)
         : tools.readFileWindow(text, call.args, options)) };
     }
-    const { output, range, partial, excluded } = await executePinned(call, context.root, context.pin, collected.reviewDiff, context.settings.maxTotalBytes, signal);
+    const { output, range, partial, excluded } = await executePinned(call, context.root, context.pin,
+      collected.reviewDiff, context.settings.maxTotalBytes, signal, false, ".", [], mask);
     return { ok: true, range, ...tools.limitToolOutput(mask(output), call.args, limit),
       ...(partial ? { partial } : {}),
       ...(excluded ? { excluded: excluded.map(({ source, reason }) => ({ source: mask(source), reason: mask(reason) })) } : {}),

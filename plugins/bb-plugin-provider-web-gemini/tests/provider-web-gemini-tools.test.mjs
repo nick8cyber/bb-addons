@@ -457,7 +457,10 @@ test("4. grep fallback git grep: чувствительные файлы иск�
   const repo = mkGitRepo();
   const git = (args) =>
     execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  fs.writeFileSync(path.join(repo, "tracked.txt"), "TARGET_TOKEN_SEARCH = public_value\n");
+  fs.writeFileSync(path.join(repo, "tracked.txt"), [
+    "TARGET_TOKEN_SEARCH = public_value", ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+    "TARGET_TOKEN_SEARCH = private_multiline_value", "-----END PRIVATE KEY-----", "",
+  ].join("\n"));
   fs.writeFileSync(path.join(repo, ".env"), "TARGET_TOKEN_SEARCH = config_secret_val\n");
   fs.mkdirSync(path.join(repo, "secrets"));
   fs.writeFileSync(path.join(repo, "secrets", "key.pem"), "TARGET_TOKEN_SEARCH = pem_secret_val\n");
@@ -479,6 +482,7 @@ test("4. grep fallback git grep: чувствительные файлы иск�
     assert.equal(res.ok, true);
     assert.match(res.output, /tracked\.txt/);
     assert.match(res.output, /public_value/);
+    assert.doesNotMatch(res.output, /private_multiline_value/);
     assert.doesNotMatch(res.output, /\.env/);
     assert.doesNotMatch(res.output, /secrets/);
     assert.doesNotMatch(res.output, /id_rsa/);
