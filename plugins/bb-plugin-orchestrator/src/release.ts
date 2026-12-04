@@ -68,7 +68,9 @@ import {
 import {
   DEFAULT_PR_BODY,
   DEFAULT_TIMING,
+  applyEffectiveReleasePublic,
   resolveProject,
+  type LeakStrictness,
   type PrProviderLayer,
   type ReleaseConfig,
   type ReleaseConfigLoad,
@@ -4305,6 +4307,26 @@ async function runReleaseSteps(
         stoppedBeforeAuditText(t, cur),
       );
     }
+    // release §6 r11.21 (PLUG-466): confirmed repository visibility —
+    // resolved ONCE per release before step 4 (fail-closed public) and
+    // reused by step 4, the step 5 packet and step 7.
+    const visibility = await resolveEffectiveReleasePublic({
+      project,
+      cmd: deps.cmd,
+      repoRoot: repo,
+    });
+    releaseVisibilityCache.set(
+      visibilityKey(release.id, repo, headSha),
+      visibility,
+    );
+    // A refused/failed release never reaches step 7 — keep the cache
+    // bounded (oldest first).
+    while (releaseVisibilityCache.size > 256) {
+      const oldest = releaseVisibilityCache.keys().next().value;
+      if (oldest === undefined) break;
+      releaseVisibilityCache.delete(oldest);
+    }
+    const effProject = applyEffectiveReleasePublic(project, visibility);
     // Scan the same Git patch the audit packet receives (§33.0).
     const commits = await commitRange(deps, repo, baseSha, headSha);
     const diff = await git(deps, repo, [
@@ -4340,7 +4362,7 @@ async function runReleaseSteps(
       commits,
       added,
       patches,
-      leaks: project.leaks,
+      leaks: effProject.leaks,
       identity,
       hostname: deps.hostname ?? osHostname(),
       threadIds: project.threadIds,
@@ -4416,6 +4438,12 @@ async function runReleaseSteps(
       droppedFeatures: input.forceDropUnmerged ? unmerged : [],
       baseSha,
       headSha,
+      effectivePublic: visibility.effectivePublic,
+      visibilitySource: visibility.source,
+      leaks: {
+        machine: effProject.leaks.machine,
+        bbIds: effProject.leaks.bbIds,
+      },
     });
     const packetPath = auditPacket.path;
 
@@ -4596,6 +4624,109 @@ async function runReleaseSteps(
   }
 }
 
+// ── Repository visibility (release §6 r11.21, PLUG-466) ────────────────
+
+export type ReleaseVisibilitySource = "config" | "github" | "fail-closed";
+
+export interface ReleaseVisibilityResult {
+  effectivePublic: boolean;
+  source: ReleaseVisibilitySource;
+  detail:
+    | "explicit-public"
+    | "explicit-private"
+    | "github-private"
+    | "github-public"
+    | "unconfirmed-default-public";
+}
+
+const UNCONFIRMED_PUBLIC: ReleaseVisibilityResult = {
+  effectivePublic: true,
+  source: "fail-closed",
+  detail: "unconfirmed-default-public",
+};
+
+/** `owner/repo` of a `github.com` origin (HTTPS, scp-like SSH or
+ * `ssh://`), else null. */
+export function parseGithubOrigin(
+  url: string | null | undefined,
+): { owner: string; repo: string } | null {
+  const u = (url ?? "").trim();
+  if (!u) return null;
+  const m =
+    /^https?:\/\/(?:[^@/]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(u) ??
+    /^(?:[^@/]+@)?github\.com:([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(u) ??
+    /^ssh:\/\/(?:[^@/]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(u);
+  if (!m) return null;
+  const owner = m[1]!;
+  const repo = m[2]!;
+  const safe = /^[A-Za-z0-9_.-]+$/;
+  if (!safe.test(owner) || !safe.test(repo)) return null;
+  return { owner, repo };
+}
+
+/**
+ * release §6 r11.21 (PLUG-466): the repository's confirmed visibility,
+ * fail-closed. The project's OWN `public` (never `defaults.public`)
+ * wins; otherwise only a confirmed `gh repo view --json isPrivate` →
+ * `true` makes it private. A public answer, a non-GitHub or missing
+ * origin, a `gh` error, a timeout or unreadable JSON all resolve to
+ * public. Async only (§24.1).
+ */
+export async function resolveEffectiveReleasePublic(opts: {
+  project: Pick<ResolvedProject, "ownPublic">;
+  cmd: CmdRunner;
+  repoRoot: string;
+  originUrl?: string | null;
+  timeoutMs?: number;
+}): Promise<ReleaseVisibilityResult> {
+  if (opts.project.ownPublic === true) {
+    return { effectivePublic: true, source: "config", detail: "explicit-public" };
+  }
+  if (opts.project.ownPublic === false) {
+    return { effectivePublic: false, source: "config", detail: "explicit-private" };
+  }
+  try {
+    let origin = opts.originUrl;
+    if (origin === undefined) {
+      const r = await opts.cmd.run(
+        "git",
+        ["-C", opts.repoRoot, "remote", "get-url", "origin"],
+        { timeoutMs: 15_000 },
+      );
+      origin = r.exitCode === 0 ? r.stdout.trim() : null;
+    }
+    const gh = parseGithubOrigin(origin);
+    if (!gh) return UNCONFIRMED_PUBLIC;
+    const r = await opts.cmd.run(
+      "gh",
+      ["repo", "view", `${gh.owner}/${gh.repo}`, "--json", "isPrivate"],
+      { cwd: opts.repoRoot, timeoutMs: opts.timeoutMs ?? 10_000 },
+    );
+    if (r.exitCode !== 0 || r.timedOut) return UNCONFIRMED_PUBLIC;
+    const parsed: unknown = JSON.parse(r.stdout);
+    if (typeof parsed === "object" && parsed !== null) {
+      const v = (parsed as { isPrivate?: unknown }).isPrivate;
+      if (v === true) {
+        return { effectivePublic: false, source: "github", detail: "github-private" };
+      }
+      if (v === false) {
+        return { effectivePublic: true, source: "github", detail: "github-public" };
+      }
+    }
+    return UNCONFIRMED_PUBLIC;
+  } catch {
+    return UNCONFIRMED_PUBLIC;
+  }
+}
+
+/** Step 4's visibility, reused by step 7 of the same process (a
+ * restarted pump without an entry resolves it anew — same rules). */
+const releaseVisibilityCache = new Map<string, ReleaseVisibilityResult>();
+/** Cache key: the release id alone is not unique across store instances
+ * (tests, a recreated DB) — the copy and the scanned head pin it. */
+const visibilityKey = (id: number, repo: string, headSha: string | null) =>
+  `${id}\0${repo}\0${headSha ?? ""}`;
+
 // ── Audit packet (§3 input) ────────────────────────────────────────────
 
 async function writeAuditPacket(
@@ -4616,6 +4747,12 @@ async function writeAuditPacket(
     droppedFeatures?: StagedFeatureRow[];
     baseSha: string;
     headSha: string;
+    /** release §3/§6 r11.21 (PLUG-466): confirmed visibility and the
+     * effective leak policy — the auditor calibrates `machine`,
+     * infrastructure `semantic` and `bbIds` by this header line. */
+    effectivePublic: boolean;
+    visibilitySource: ReleaseVisibilitySource;
+    leaks: { machine: LeakStrictness; bbIds: LeakStrictness };
   },
 ): Promise<{ path: string; sha256: string }> {
   const t = deps.t ?? T_RU;
@@ -4631,6 +4768,14 @@ async function writeAuditPacket(
     t("packet.title"),
     "",
     t("packet.range", { base: input.baseSha, head: input.headSha }),
+    t("packet.visibility", {
+      status: input.effectivePublic
+        ? t("packet.visibilityPublic")
+        : t("packet.visibilityPrivate"),
+      source: input.visibilitySource,
+      machine: input.leaks.machine,
+      bbIds: input.leaks.bbIds,
+    }),
     input.noDocs ? t("packet.noDocs", { text: input.noDocs }) : null,
     input.adrNote ? `- ${input.adrNote}` : null,
     input.kb ? t("packet.kb", { text: input.kb }) : null,
@@ -8122,14 +8267,7 @@ async function postCheck(
       // a release config the previous strict defaults apply — including
       // the signature check, which BLOCKS (`strict`) instead of the
       // §18.6 warn.
-      const proj: Pick<
-        ResolvedProject,
-        | "leaks"
-        | "commitIdentity"
-        | "threadIds"
-        | "allowedTrailers"
-        | "allowedEmails"
-      > = cfg
+      const resolved = cfg
         ? resolveProject(
             cfg,
             // §6 (r8) п.6: the recorded settings project wins; pre-r8
@@ -8142,6 +8280,29 @@ async function postCheck(
                 cfg,
               )),
           )
+        : null;
+      // release §6 r11.21 (PLUG-466): step 7 applies exactly step 4's
+      // fail-closed visibility — reused from step 4 of this process, or
+      // resolved anew (restart, old record) by the same rules.
+      const visKey = visibilityKey(row.id, repo, row.head_sha ?? null);
+      let visibility = resolved ? releaseVisibilityCache.get(visKey) : undefined;
+      if (resolved && !visibility) {
+        visibility = await resolveEffectiveReleasePublic({
+          project: resolved,
+          cmd: deps.cmd,
+          repoRoot: repo,
+        });
+      }
+      releaseVisibilityCache.delete(visKey);
+      const proj: Pick<
+        ResolvedProject,
+        | "leaks"
+        | "commitIdentity"
+        | "threadIds"
+        | "allowedTrailers"
+        | "allowedEmails"
+      > = resolved && visibility
+        ? applyEffectiveReleasePublic(resolved, visibility)
         : {
             leaks: {
               machine: "block",

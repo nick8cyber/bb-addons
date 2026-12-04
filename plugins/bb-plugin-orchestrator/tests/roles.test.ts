@@ -1402,3 +1402,58 @@ test("roles: DEFAULT_ROLE is executor (owner decision 15.11 & UI parity)", () =>
   assert.equal(DEFAULT_ROLE, "executor");
 });
 
+
+test("PLUG-466: release-auditor — two-tier leak rule by the packet header, RU+EN within the limit", () => {
+  const cases = {
+    ru: [
+      /REJECT всегда: secrets/,
+      /identity/,
+      /личные данные в semantic/,
+      /REJECT только при «публичный» или block/,
+      /machine \(/,
+      /инфраструктурная часть semantic .*leaks\.machine/,
+      /bbIds/,
+      /подтверждённо приватного репозитория при warn это не причина для REJECT/,
+      /Калибровка проверки документации:/,
+      /docs\/adr\/README\.md, decision-tree\.md/,
+      /ghp_…\*\*\*/,
+      /\{"verdict":"APPROVE"\|"REJECT","findings"/,
+    ],
+    en: [
+      /Always REJECT: secrets/,
+      /identity/,
+      /personal data in semantic/,
+      /REJECT only when the header says public or this category is block/,
+      /machine \(/,
+      /infrastructure part of semantic .*follows leaks\.machine/,
+      /bbIds/,
+      /confirmed private repository at warn these are no reason to REJECT/,
+      /Documentation check calibration:/,
+      /docs\/adr\/README\.md, decision-tree\.md/,
+      /ghp_…\*\*\*/,
+      /\{"verdict":"APPROVE"\|"REJECT","findings"/,
+    ],
+  } as const;
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const approvalMode of [undefined, "auto"] as const) {
+      const text = roleInstructions("release-auditor", { t, approvalMode });
+      assert.ok(text.length <= ROLE_INSTRUCTIONS_MAX, `${lang} ${text.length}`);
+      for (const re of cases[lang]) assert.match(text, re, `${lang}: ${re}`);
+    }
+  }
+});
+
+test("PLUG-466: architect in approvalMode=auto never asks the owner about runners or pipeline settings", () => {
+  const want = {
+    ru: /Запрещено выносить в «вопросы владельцу» тестовые раннеры, настройки конвейера и технические развилки/,
+    en: /Never raise test runners, pipeline settings or technical forks as "questions to the owner"/,
+  } as const;
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const auto = roleInstructions("architect", { t, approvalMode: "auto" });
+    assert.match(auto, want[lang]);
+    assert.ok(auto.length <= ROLE_INSTRUCTIONS_MAX, `${lang} ${auto.length}`);
+    assert.doesNotMatch(roleInstructions("architect", { t, approvalMode: "manual" }), want[lang]);
+  }
+});

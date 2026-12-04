@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cpSync, chmodSync, existsSync, realpathSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
+import { cpSync, chmodSync, existsSync, realpathSync, readdirSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import {
   parseReleaseConfig,
   resolveProject,
   isCommitIdentity,
+  applyEffectiveReleasePublic,
 } from "../src/release-config.js";
 import {
   isAllowed,
@@ -43,6 +44,8 @@ import {
   writePushToken,
   settingsProjectId,
   repoMainDir,
+  resolveEffectiveReleasePublic,
+  parseGithubOrigin,
   type ReleaseDeps,
   type ReleaseThreads,
 } from "../src/release.js";
@@ -2652,7 +2655,9 @@ test("pump: threadIds=false — HEAD subject with a task key → release <sha7> 
   const { repo } = makeRepo();
   const ghCalls: string[][] = [];
   // §16.6: the subject carries a tracker key — under bbIds=warn it is
-  // only a warning, yet the PR title must stay neutral.
+  // only a warning, yet the PR title must stay neutral. r11.21
+  // (PLUG-466): warn needs a confirmed private repo — an unconfirmed one
+  // is fail-closed public (bbIds=block).
   gitR(repo, ["commit", "--amend", "-m", "fix: rework (PLUG-1)"]);
   const { deps, store } = makeDeps(repo, {
     ghCalls,
@@ -2663,6 +2668,7 @@ test("pump: threadIds=false — HEAD subject with a task key → release <sha7> 
         target: { action: "pr", branch: "main" },
         threadIds: false,
       },
+      projects: { proj_main: { public: false } },
     }),
   });
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
@@ -10434,5 +10440,299 @@ test("PLUG-457/#680: переходная запись без settings_project_i
   assert.ok(
     sent.some((m) => /слежение за PR .* невозможно:/.test(m)),
     `уведомление отправлено: ${JSON.stringify(sent)}`,
+  );
+});
+
+
+// ── r11.21 (PLUG-466): fail-closed repository visibility ──────────────
+
+/** A cmd fake for `resolveEffectiveReleasePublic`: `origin` answer and
+ * the `gh repo view` answer; every call is recorded. */
+function visCmd(opts: {
+  origin?: { exitCode: number; stdout: string };
+  gh?: { exitCode: number; stdout: string; timedOut?: boolean } | "throw";
+}): { cmd: CmdRunner; calls: { file: string; args: string[]; timeoutMs?: number }[] } {
+  const calls: { file: string; args: string[]; timeoutMs?: number }[] = [];
+  const cmd: CmdRunner = {
+    run: async (file, args, o) => {
+      calls.push({ file, args, timeoutMs: o?.timeoutMs });
+      if (file === "git") {
+        return { stderr: "", ...(opts.origin ?? { exitCode: 2, stdout: "" }) };
+      }
+      if (file === "gh") {
+        if (opts.gh === "throw") throw new Error("spawn gh ENOENT");
+        return { stderr: "", ...(opts.gh ?? { exitCode: 1, stdout: "" }) };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    },
+  };
+  return { cmd, calls };
+}
+
+const GH_ORIGIN = { exitCode: 0, stdout: "git@github.com:example/infra.git\n" };
+
+test("PLUG-466: parseGithubOrigin — HTTPS, scp-SSH, ssh:// and non-GitHub", () => {
+  for (const url of [
+    "https://github.com/example/infra",
+    "https://github.com/example/infra.git",
+    "git@github.com:example/infra.git",
+    "ssh://git@github.com/example/infra.git",
+  ]) {
+    assert.deepEqual(parseGithubOrigin(url), { owner: "example", repo: "infra" }, url);
+  }
+  assert.equal(parseGithubOrigin("https://gitlab.com/example/infra.git"), null);
+  assert.equal(parseGithubOrigin("/srv/git/infra.git"), null);
+  assert.equal(parseGithubOrigin(""), null);
+  assert.equal(parseGithubOrigin(null), null);
+});
+
+test("PLUG-466: own.public true/false wins without probing origin or gh", async () => {
+  for (const [ownPublic, want] of [
+    [true, { effectivePublic: true, source: "config", detail: "explicit-public" }],
+    [false, { effectivePublic: false, source: "config", detail: "explicit-private" }],
+  ] as const) {
+    const { cmd, calls } = visCmd({ origin: GH_ORIGIN, gh: { exitCode: 0, stdout: '{"isPrivate":true}' } });
+    assert.deepEqual(
+      await resolveEffectiveReleasePublic({ project: { ownPublic }, cmd, repoRoot: "/r" }),
+      want,
+    );
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("PLUG-466: gh isPrivate true → confirmed private (github), gh args and 10 s timeout", async () => {
+  const { cmd, calls } = visCmd({ origin: GH_ORIGIN, gh: { exitCode: 0, stdout: '{"isPrivate":true}\n' } });
+  assert.deepEqual(
+    await resolveEffectiveReleasePublic({ project: {}, cmd, repoRoot: "/r" }),
+    { effectivePublic: false, source: "github", detail: "github-private" },
+  );
+  const gh = calls.find((c) => c.file === "gh")!;
+  assert.deepEqual(gh.args, ["repo", "view", "example/infra", "--json", "isPrivate"]);
+  assert.equal(gh.timeoutMs, 10_000);
+  // a given originUrl skips the git probe
+  const v = visCmd({ gh: { exitCode: 0, stdout: '{"isPrivate":true}' } });
+  assert.equal(
+    (await resolveEffectiveReleasePublic({
+      project: {}, cmd: v.cmd, repoRoot: "/r",
+      originUrl: "https://github.com/example/infra.git",
+    })).effectivePublic,
+    false,
+  );
+  assert.ok(!v.calls.some((c) => c.file === "git"));
+});
+
+test("PLUG-466: gh isPrivate false → public (github)", async () => {
+  const { cmd } = visCmd({ origin: GH_ORIGIN, gh: { exitCode: 0, stdout: '{"isPrivate":false}' } });
+  assert.deepEqual(
+    await resolveEffectiveReleasePublic({ project: {}, cmd, repoRoot: "/r" }),
+    { effectivePublic: true, source: "github", detail: "github-public" },
+  );
+});
+
+test("PLUG-466: gh error, timeout, bad JSON, no isPrivate, non-GitHub or no origin → fail-closed public", async () => {
+  const closed = { effectivePublic: true, source: "fail-closed", detail: "unconfirmed-default-public" };
+  const cases: Parameters<typeof visCmd>[0][] = [
+    { origin: GH_ORIGIN, gh: { exitCode: 1, stdout: "" } },
+    { origin: GH_ORIGIN, gh: { exitCode: 0, stdout: '{"isPrivate":true}', timedOut: true } },
+    { origin: GH_ORIGIN, gh: { exitCode: 0, stdout: "not json" } },
+    { origin: GH_ORIGIN, gh: { exitCode: 0, stdout: "{}" } },
+    { origin: GH_ORIGIN, gh: { exitCode: 0, stdout: '{"isPrivate":"true"}' } },
+    { origin: GH_ORIGIN, gh: "throw" },
+    { origin: { exitCode: 0, stdout: "https://gitlab.com/example/infra.git" }, gh: { exitCode: 0, stdout: '{"isPrivate":true}' } },
+    { origin: { exitCode: 2, stdout: "" }, gh: { exitCode: 0, stdout: '{"isPrivate":true}' } },
+  ];
+  for (const c of cases) {
+    const { cmd } = visCmd(c);
+    assert.deepEqual(
+      await resolveEffectiveReleasePublic({ project: {}, cmd, repoRoot: "/r" }),
+      closed,
+      JSON.stringify(c),
+    );
+  }
+});
+
+test("PLUG-466: ownPublic/ownLeaks come only from the project layer; effective leaks per visibility", () => {
+  const cfg = parseReleaseConfig(JSON.stringify({
+    defaults: { public: false, leaks: { machine: "warn", bbIds: "warn" } },
+    projects: {
+      proj_new: {},
+      proj_priv: { public: false },
+      proj_own: { leaks: { machine: "warn" } },
+    },
+  })).config!;
+  const fresh = resolveProject(cfg, "proj_new");
+  assert.equal(fresh.ownPublic, undefined, "defaults.public is not ownPublic");
+  assert.equal(fresh.ownLeaks, undefined, "defaults.leaks are not ownLeaks");
+  assert.equal(fresh.leaks.machine, "warn", "plain resolveProject stays compatible");
+  // fail-closed / github-public: defaults.leaks never weaken a public repo
+  const pub = applyEffectiveReleasePublic(fresh, { effectivePublic: true });
+  assert.equal(pub.leaks.machine, "block");
+  assert.equal(pub.leaks.bbIds, "block");
+  assert.equal(pub.public, true);
+  // confirmed private: own ?? defaults ?? warn
+  const priv = applyEffectiveReleasePublic(fresh, { effectivePublic: false });
+  assert.equal(priv.leaks.machine, "warn");
+  assert.equal(priv.leaks.bbIds, "warn");
+  assert.equal(resolveProject(cfg, "proj_priv").ownPublic, false);
+  // an explicit own leaks key wins even for a public repo
+  const own = resolveProject(cfg, "proj_own");
+  assert.deepEqual(own.ownLeaks, { machine: "warn" });
+  const ownPub = applyEffectiveReleasePublic(own, { effectivePublic: true });
+  assert.equal(ownPub.leaks.machine, "warn");
+  assert.equal(ownPub.leaks.bbIds, "block");
+  // defaults.public:true without leaks no longer bakes block into a
+  // github-confirmed private repo
+  const cfg2 = parseReleaseConfig(JSON.stringify({
+    defaults: { public: true }, projects: { proj_x: {} },
+  })).config!;
+  const x = applyEffectiveReleasePublic(resolveProject(cfg2, "proj_x"), { effectivePublic: false });
+  assert.equal(x.leaks.machine, "warn");
+  assert.equal(x.leaks.bbIds, "warn");
+});
+
+const PRIVATE_DEFAULTS_CFG = (own: Record<string, unknown>) => JSON.stringify({
+  commitIdentity: "repo",
+  defaults: {
+    target: { action: "push", branch: "main" },
+    checks: [],
+    public: false,
+    leaks: { machine: "warn", bbIds: "warn" },
+  },
+  projects: { proj_main: own },
+});
+
+function commitMachinePath(repo: string): void {
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src/leak.txt"), `build in ${LEAK_HOME_PATH}\n`);
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "chore: paths"]);
+}
+
+test("PLUG-466 step 4: unconfirmed repo without own.public → machine block despite defaults public:false/warn", async () => {
+  const { repo } = makeRepo();
+  commitMachinePath(repo);
+  const { deps } = makeDeps(repo, { releaseText: PRIVATE_DEFAULTS_CFG({}) });
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "release-refused" &&
+      (e as Error).message.includes("src/leak.txt"),
+  );
+});
+
+test("PLUG-466 step 4: own.leaks.machine warn or own.public false → machine stays a warning", async () => {
+  for (const own of [{ leaks: { machine: "warn" } }, { public: false }]) {
+    const { repo } = makeRepo();
+    commitMachinePath(repo);
+    const { deps } = makeDeps(repo, { releaseText: PRIVATE_DEFAULTS_CFG(own) });
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.equal(res.status, "auditing", JSON.stringify(own));
+  }
+});
+
+function seedPublishing(store: DelegationStore, repo: string): void {
+  const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+  const r = store.insertRelease({
+    taskKey: "PLUG-1", projectId: "proj_main",
+    coordinatorThreadId: "thr_coord", repoPath: repo, branch: "feat-x",
+    targetAction: "push", targetBranch: "main",
+  });
+  store.updateRelease(r.id, {
+    status: "publishing",
+    headSha,
+    remoteBaseSha: gitR(repo, ["rev-parse", "origin/main"]),
+  });
+}
+
+test("PLUG-466 step 7: post-check applies step 4's fail-closed rules (no stored visibility → resolved anew)", async () => {
+  const { repo } = makeRepo();
+  commitMachinePath(repo);
+  const { deps, store, sent } = makeDeps(repo, { releaseText: PRIVATE_DEFAULTS_CFG({}) });
+  seedPublishing(store, repo);
+  const s = await pumpReleases(deps);
+  assert.equal(s.published, 1);
+  const msg = sent.find((m) => m.includes("повторный скан"));
+  assert.ok(msg, `expected a fail-closed rescan finding, got: ${JSON.stringify(sent)}`);
+  assert.ok(msg.includes("src/leak.txt"));
+});
+
+test("PLUG-466 step 7: confirmed private (own.public false) keeps warn — no rescan blocker", async () => {
+  const { repo } = makeRepo();
+  commitMachinePath(repo);
+  const { deps, store, sent } = makeDeps(repo, {
+    releaseText: PRIVATE_DEFAULTS_CFG({ public: false }),
+  });
+  seedPublishing(store, repo);
+  const s = await pumpReleases(deps);
+  assert.equal(s.published, 1);
+  assert.ok(
+    !sent.some((m) => m.includes("повторный скан")),
+    `unexpected rescan finding: ${JSON.stringify(sent)}`,
+  );
+});
+
+async function packetHeader(
+  releaseText: string,
+  opts: { lang?: "ru" | "en"; ghPrivate?: boolean } = {},
+): Promise<string> {
+  const { repo } = makeRepo();
+  const { deps } = makeDeps(repo, { releaseText });
+  if (opts.lang) deps.t = createT(opts.lang);
+  if (opts.ghPrivate !== undefined) {
+    // the copy's origin as GitHub for the visibility probe only — the
+    // fetch/push paths keep the real local remote.
+    const inner = deps.cmd;
+    deps.cmd = {
+      run: async (file, args, o) => {
+        if (file === "git" && args.join(" ") === `-C ${repo} remote get-url origin` && o?.timeoutMs === 15_000) {
+          return { exitCode: 0, stdout: "https://github.com/example/infra.git\n", stderr: "" };
+        }
+        if (file === "gh" && args[0] === "repo" && args[1] === "view") {
+          return { exitCode: 0, stdout: JSON.stringify({ isPrivate: opts.ghPrivate }), stderr: "" };
+        }
+        return inner.run(file, args, o);
+      },
+    };
+    (deps.stepsDeps as { cmd?: unknown }).cmd = deps.cmd;
+  }
+  const pktDir = mkdtempSync(join(tmpdir(), "pkt-vis-"));
+  deps.packetDir = () => pktDir;
+  // the packet is written at step 5 before the audit dispatch — a
+  // dispatch refusal of the faked GitHub origin does not matter here.
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).catch(() => null);
+  const file = readdirSync(pktDir).find((f) => /^release-\d+-audit\.md$/.test(f));
+  assert.ok(file, "audit packet written");
+  const packet = readFileSync(join(pktDir, file), "utf8");
+  return packet.split("\n").find((l) => /^- (Видимость репозитория|Repository visibility):/.test(l)) ?? "";
+}
+
+test("PLUG-466 step 5: audit packet header — status, source and effective leaks", async () => {
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({})),
+    "- Видимость репозитория: публичный (источник: fail-closed); leaks.machine=block, leaks.bbIds=block",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({ public: true })),
+    "- Видимость репозитория: публичный (источник: config); leaks.machine=block, leaks.bbIds=block",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({ public: false, leaks: { bbIds: "block" } })),
+    "- Видимость репозитория: подтверждённо приватный (источник: config); leaks.machine=warn, leaks.bbIds=block",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({}), { ghPrivate: true }),
+    "- Видимость репозитория: подтверждённо приватный (источник: github); leaks.machine=warn, leaks.bbIds=warn",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({}), { ghPrivate: false }),
+    "- Видимость репозитория: публичный (источник: github); leaks.machine=block, leaks.bbIds=block",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({}), { lang: "en" }),
+    "- Repository visibility: public (source: fail-closed); leaks.machine=block, leaks.bbIds=block",
+  );
+  assert.equal(
+    await packetHeader(PRIVATE_DEFAULTS_CFG({ public: false }), { lang: "en" }),
+    "- Repository visibility: confirmed private (source: config); leaks.machine=warn, leaks.bbIds=warn",
   );
 });
