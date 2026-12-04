@@ -115,7 +115,8 @@ function send(rerun = false) {
     const rerunButton = document.createElement('button');
     rerunButton.setAttribute('aria-label', 'Rerun this turn');
     m.append(rerunButton);
-    rerunButton.onclick = () => { m.remove(); send(true); };
+    const rerunDelay = Number(document.body.dataset.rerunDelay || 0);
+    rerunButton.onclick = () => setTimeout(() => { if (generating) return; m.remove(); send(true); }, rerunDelay);
     setTimeout(() => {
       m.querySelector('.model').innerHTML = '<div class="model-error">error An internal error has occurred.</div>';
       const toast = document.createElement('mat-snack-bar-container');
@@ -333,6 +334,28 @@ test("a generation that cannot be stopped closes the conversation tab", { skip: 
     await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "follow up" }), { code: "WEB_GEMINI_CONVERSATION_LOST" });
   } finally {
     delete process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS;
+    await b.close();
+  }
+});
+
+test("an unconfirmed Rerun reserves the retried send once", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
+  process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS = "400";
+  try {
+    const seed = await run();
+    const tab = await studioTab(b, seed.convId);
+    await tab.evaluate(() => { localStorage.removeItem("tried"); document.body.dataset.rerunDelay = "1500"; });
+    let reservations = 0;
+    const res = await run({ attempt: 1, prompt: "internal retry", convId: seed.convId, isNewChat: false, beforeRetry: () => { reservations++; } });
+    assert.equal(res.meta.retries, 1);
+    assert.equal(res.meta.duplicatedUserMessage, true);
+    assert.equal(reservations, 1, "one retry, one reservation");
+  } finally {
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
+    delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
+    delete process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS;
     await b.close();
   }
 });

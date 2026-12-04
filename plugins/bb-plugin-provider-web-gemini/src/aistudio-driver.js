@@ -475,7 +475,6 @@ async function sendAttempt({
   pollMs = 3000,
   onEvent = null,
   retryTurn = null,
-  beforeRetry = null,
   maskText = null,
 } = {}) {
   const requestedFiles = [...(Array.isArray(files) ? files : []), ...(file ? [file] : [])].filter(Boolean);
@@ -625,7 +624,7 @@ async function sendAttempt({
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
     if (retryTurn) submitAttempted = true;
-    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check, beforeRetry);
+    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
     if (reran) {
       before.modelTurns = retryTurn.baseline;
     } else {
@@ -845,7 +844,7 @@ function capacityError(message, id, baseline) {
   });
 }
 
-async function rerunFailedTurn(page, turn, check, beforeRetry) {
+async function rerunFailedTurn(page, turn, check) {
   if (!turn.id) return false;
   const target = turnById(page, turn.id);
   if (!(await target.locator('.model-error').count())) return false;
@@ -857,18 +856,19 @@ async function rerunFailedTurn(page, turn, check, beforeRetry) {
     return true;
   }, undefined, { timeout: 2000 }).catch(() => false);
   if (!clicked) return false;
-  const until = Date.now() + 5000;
+  const started = (st) => st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError;
+  const confirmMs = Number(process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS) : 15_000;
+  const until = Date.now() + confirmMs;
   do {
     check();
-    const st = await readState(page, { afterModelTurns: turn.baseline });
-    if (st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError) return true;
+    if (started(await readState(page, { afterModelTurns: turn.baseline }))) return true;
     await sleep(100);
   } while (Date.now() < until);
-  // A click was delivered, even though its generation could not be verified.
-  // Reserve a second send before falling back to submitting the message again.
+  // Клик дошёл, но запуск не подтвердился. Отправка этого повтора уже учтена в бюджете (sendPrompt),
+  // второй раз её не резервируем. Перед повторной отправкой сообщения убеждаемся, что Rerun не идёт:
+  // запоздалый запуск считается выполненным Rerun, а не поводом отправить сообщение ещё раз.
   check();
-  beforeRetry?.();
-  return false;
+  return started(await readState(page, { afterModelTurns: turn.baseline }));
 }
 
 async function sendPrompt(options = {}) {
