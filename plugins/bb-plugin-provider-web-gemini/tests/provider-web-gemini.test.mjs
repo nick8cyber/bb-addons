@@ -2999,6 +2999,43 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
     delete globalThis.document;
   }
 
+  // Защищённый путь: окно upsell появляется после клика. Блокировка распознаётся после ожидания,
+  // окно не нажимается, и проверка неизвестных окон не превращает его в unknown dialog.
+  {
+    const guardedDialogs = [];
+    let notNow = 0;
+    let overlayChecks = 0;
+    const mockPageGuarded = {
+      ...mockPagePromo,
+      $$: async () => [
+        {
+          innerText: async () => "Код и анализ\n4 Argon",
+          evaluate: async (fn) => fn({ querySelectorAll: () => [], hasAttribute: () => false, getAttribute: () => null, classList: { contains: () => false } }),
+          click: async () => {
+            // окно появляется не сразу, как на живой странице
+            setTimeout(() => guardedDialogs.push(dlg([btn("Сменить план"), btn("Не сейчас", () => { notNow++; })])), 0);
+          },
+        },
+      ],
+      evaluate: async (fn, arg) => fn(arg),
+      waitForTimeout: async () => { await new Promise((resolve) => setTimeout(resolve, 5)); },
+    };
+    globalThis.document = doc(guardedDialogs);
+    try {
+      await assert.rejects(
+        () => selectModelAndThinking(mockPageGuarded, "neon", null, true, async () => {
+          overlayChecks++;
+          if (guardedDialogs.length) throw Object.assign(new Error("unknown dialog"), { code: "WEB_GEMINI_UNKNOWN_DIALOG" });
+        }),
+        (err) => err instanceof ModelUnavailable && err.isLocked === true && err.lockedModel === "neon",
+      );
+    } finally {
+      delete globalThis.document;
+    }
+    assert.equal(notNow, 0, "the guarded path never clicks a dialog button");
+    assert.equal(overlayChecks, 0, "the lock is recognised before generic overlay checks");
+  }
+
   // Promo dialog with a plan CTA that was ALREADY open before the click →
   // marked and skipped; not a click response, so no lock even though the
   // model did not get selected.

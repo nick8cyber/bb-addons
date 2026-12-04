@@ -821,7 +821,10 @@ function menuItemHasLockIcon(el) {
 // Playwright invokes fn() with no args, so the document comes from the
 // page's global — `globalThis.document` also resolves safely under Node
 // tests where `document` is not a declared identifier.
-function upsellDialogConfirmsLock(doc = globalThis.document) {
+function upsellDialogConfirmsLock(input = globalThis.document) {
+  // input — документ (тесты) или { readOnly: true } из page.evaluate на защищённом пути: там окно не закрывается.
+  const readOnly = Boolean(input && input.readOnly);
+  const doc = input && typeof input.querySelectorAll === 'function' ? input : (input?.doc ?? globalThis.document);
   const PLAN_CTA =
     /сменить (план|подписку)|сменить тариф|change (plan|subscription)|upgrade|перейти на (тариф|план|ultra|pro)|оформить подписку|перейти на платную/i;
   const DISMISS = /не сейчас|not now|no thanks|maybe later/i;
@@ -835,7 +838,7 @@ function upsellDialogConfirmsLock(doc = globalThis.document) {
     const actions = [...dlg.querySelectorAll('button,[role="button"],a')];
     if (!actions.some((x) => PLAN_CTA.test((x.innerText || '').trim()))) continue;
     const dismiss = actions.find((x) => DISMISS.test((x.innerText || '').trim()));
-    if (dismiss) dismiss.click();
+    if (dismiss && !readOnly) dismiss.click();
     return true;
   }
   return false;
@@ -946,7 +949,6 @@ async function selectModelAndThinking(page, model, thinking, strict = false, che
             } else {
               if (strict) await safeEval(page, markVisibleDialogs);
               await item.click({ timeout: 5000 });
-              if (checkOverlays) await checkOverlays();
               clicked = true;
               if (strict) {
                 // Locked models are clickable: the click opens a paid-upgrade
@@ -971,7 +973,9 @@ async function selectModelAndThinking(page, model, thinking, strict = false, che
                     return false;
                   }
                 })();
-                const upsell = !selectedNow && !checkOverlays && await safeEval(page, upsellDialogConfirmsLock);
+                // Защищённый путь окна не нажимает: проверка блокировки только читает страницу.
+                const upsell = !selectedNow &&
+                  await safeEval(page, upsellDialogConfirmsLock, checkOverlays ? { readOnly: true } : undefined);
                 if (upsell) {
                   const err = new ModelUnavailable('model', `${model} locked: paid upgrade required`);
                   err.isLocked = true;
@@ -979,6 +983,8 @@ async function selectModelAndThinking(page, model, thinking, strict = false, che
                   throw err;
                 }
               }
+              // Окна проверяются после ожидания: upsell к этому моменту уже распознан как блокировка модели.
+              if (checkOverlays) await checkOverlays();
             }
             break;
           }
