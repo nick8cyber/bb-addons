@@ -304,6 +304,7 @@ test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat w
   assert.equal(failed.convId, "studio-original");
   assert.equal(next.site, "gemini");
   assert.equal(next.temporary, true);
+  assert.equal(next.stopOnAccountGate, true);
   assert.equal(next.headless, "xvfb");
   assert.equal(next.account, first.account);
   assert.equal(next.lease, failed.lease);
@@ -314,28 +315,28 @@ test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat w
   const [turn] = turns(app.state, records(app.state)[0].key);
   assert.equal(turn.record.site, "gemini");
   assert.equal(turn.record.convId, "web-temp-replacement");
-  assert.equal(turn.record.compaction.temporaryWeb, true);
+  assert.deepEqual(turn.record.deliveryPolicy, { temporary: true, stopOnAccountGate: true });
   assert.equal(turn.record.compaction.number, 1);
   assert.equal(turn.record.metrics.requests, 3);
   assert.ok(turn.record.budgets.contextBytes > Buffer.byteLength(next.prompt));
 });
 
-test("a pending replacement from a temporary AI Studio chat stays temporary on Gemini Web after restart", async (t) => {
+test("a pending replacement with a model summary preserves guarded delivery after account loss", async (t) => {
   const repo = setup(t);
-  const first = fixture(t, repo, `({ site, count }) => {
-    if (site === "gemini") return new Promise(() => {});
-    if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
-    return { text: ${JSON.stringify(READ)}, convId: "studio-original" };
+  const first = fixture(t, repo, `({ count }) => {
+    if (count === 3) return new Promise(() => {});
+    return { text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)}, convId: "studio-original" };
   }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
-    settings: { context: { maxChatTransitions: 1 } } });
+    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } } });
   const sessionId = await first.newSession();
   first.notifyPrompt(sessionId, firstReview);
-  await waitFor(() => first.requests().some(({ site }) => site === "gemini"));
+  await waitFor(() => first.requests().length === 3);
   first.kill();
   await once(first.child, "exit");
   const next = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)}, convId: "web-temp-resumed" })`, {
     stateDir: first.state, splitDrivers: true,
-    env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "gemini" },
+    backends: [{ id: "replacement-account", cdp: 19224, profileDir: repo.tmp, tier: "pro" }],
+    env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "gemini", WEB_GEMINI_AISTUDIO_TEMPORARY: "0" },
   });
   assert.ok((await next.loadSession(sessionId)).result);
   assert.ok((await next.send("session/set_config_option", { sessionId, configId: "site", value: "gemini" })).result);
@@ -343,11 +344,42 @@ test("a pending replacement from a temporary AI Studio chat stays temporary on G
   assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
   const [request] = next.requests();
   assert.equal(request.site, "gemini");
+  assert.equal(request.account, "replacement-account");
   assert.equal(request.temporary, true);
+  assert.equal(request.stopOnAccountGate, true);
   assert.equal(request.isNewChat, true);
-  assert.match(request.prompt, /ZX12-marker/);
+  assert.match(request.prompt, /Review the change/);
+  assert.ok(request.prompt.includes(SUMMARY));
   const [turn] = turns(next.state, records(next.state)[0].key);
   assert.equal(turn.record.compaction.number, 1);
+});
+
+test("Neon retries a stock refusal on the replacement chat without losing its summary", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ site, count }) => {
+    if (site === "aistudio") {
+      if (count === 3) throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+      return { text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)} };
+    }
+    return { convId: "web-temp-review", text: count === 1 ? "Моя программа не рассчитана на такие задачи." : ${JSON.stringify(FINAL)} };
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } } });
+  const sessionId = await app.newSession();
+  assert.ok((await app.send("session/set_model", { sessionId, modelId: "neon" })).result);
+  const reply = await app.prompt(sessionId, firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const web = app.requests().filter(({ site }) => site === "gemini");
+  assert.equal(web.length, 2);
+  assert.ok(web.every(({ model, isNewChat, temporary, stopOnAccountGate }) =>
+    model === "neon" && isNewChat && temporary && stopOnAccountGate));
+  assert.equal(web[0].prompt, web[1].prompt);
+  assert.ok(web[1].prompt.includes(SUMMARY));
+  const [{ key }] = records(app.state);
+  const [turn] = turns(app.state, key);
+  assert.equal(turn.record.compaction.number, 1);
+  const dir = journalTurnsDir(app.state, key, turn.record.turnNo);
+  assert.equal(readFileSync(join(dir, "answer.txt"), "utf8"), FINAL);
+  assert.doesNotMatch(readFileSync(join(dir, "exchanges.jsonl"), "utf8"), /Моя программа/);
 });
 
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
@@ -676,6 +708,7 @@ test("Studio delivery policy survives account loss before and after the first re
       ? { text: '<tool name="read_file" path="docs/notes.txt"/>' }
       : new Promise(() => {})`, {
       splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+      settings: { context: { leanReview: false } },
     });
     const sessionId = await studio.newSession();
     studio.notifyPrompt(sessionId, task("Review the original change and notes", { ref: "review" }), [resource]);
@@ -709,6 +742,7 @@ test("Studio delivery policy survives account loss before and after the first re
     const completed = turns(studio.state, recordKey)[0].record;
     assert.equal(completed.packageSha256, prior.packageSha256);
     assert.deepEqual(completed.deliveryPolicy, requiredPolicy);
+    assert.equal(completed.compaction, undefined);
   }
 });
 
