@@ -198,7 +198,7 @@ async function diffNames(root, revision, options, scope) {
   return names;
 }
 
-async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped, lean, statOnly }) {
+async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped, lean }) {
   const options = { maxBytes, signal, attributes, isolated };
   const excluded = [];
   const names = await diffNames(root, revision, options, pathspec);
@@ -269,11 +269,9 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
       else textPaths.push(file);
     }
     stat += await git(root, [...displayArgs, "--stat", "--stat-width=4096", "--", ...batch.map(literal)], options);
-    if (!statOnly) {
-      if (lean) {
-        for (const file of textPaths) await appendLeanPatch(file);
-      } else await appendPatch(textPaths);
-    }
+    if (lean) {
+      for (const file of textPaths) await appendLeanPatch(file);
+    } else await appendPatch(textPaths);
     if (Buffer.byteLength(stat) + Buffer.byteLength(patch) > maxBytes) throw new Error("Git diff exceeds context budget");
     batch = [];
     batchBytes = 0;
@@ -431,7 +429,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     const statOnly = opts.includes("--stat");
     const details = diff && (!diff.lean || statOnly) && base === pin.base && target === sha && (!files.length || files.includes("."))
       ? diff
-      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope, statOnly });
+      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope });
     const output = statOnly ? details.stat : details.patch;
     return withDiffExclusions({ output, revision: target, revisionRange: [base, target] }, details);
   }

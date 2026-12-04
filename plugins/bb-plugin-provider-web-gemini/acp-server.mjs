@@ -4150,8 +4150,6 @@ async function runBoundPrompt(msg, session) {
       session.temporaryChat = useConv && turn.deliveryPolicy.temporary;
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
-    } else if (isLeanReview(context)) {
-      session.convId = null;
     }
     if (Date.now() >= task.deadline) task.stop("deadline exceeded");
     task.signal.throwIfAborted();
