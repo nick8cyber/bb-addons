@@ -282,6 +282,32 @@ test("lost review conversation moves to another account using a bounded journal 
   assert.equal(turn.record.compaction.fromModel, false);
 });
 
+test("auto routes a lost AI Studio conversation to Gemini Web with the review summary", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ site, count }) => {
+    if (site === "gemini") return { text: ${JSON.stringify(FINAL)}, convId: "gemini-replacement" };
+    if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+    return { text: ${JSON.stringify(READ)}, convId: "studio-original" };
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  const reply = await app.prompt(await app.newSession(), firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const [first, failed, next] = app.requests();
+  assert.equal(first.site, "aistudio");
+  assert.equal(failed.convId, "studio-original");
+  assert.equal(next.site, "gemini");
+  assert.equal(next.account, first.account);
+  assert.equal(next.lease, failed.lease);
+  assert.equal(next.convId, null);
+  assert.equal(next.isNewChat, true);
+  assert.match(next.prompt, /Сводка прерванного ревью/);
+  assert.match(next.prompt, /ZX12-marker/);
+  const [turn] = turns(app.state, records(app.state)[0].key);
+  assert.equal(turn.record.site, "gemini");
+  assert.equal(turn.record.compaction.number, 1);
+  assert.equal(turn.record.metrics.requests, 3);
+  assert.ok(turn.record.budgets.contextBytes > Buffer.byteLength(next.prompt));
+});
+
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, `({ count }) => {

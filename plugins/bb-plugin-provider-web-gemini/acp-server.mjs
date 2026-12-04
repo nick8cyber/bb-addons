@@ -2844,7 +2844,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               const request = {
                 prompt: message,
-                site,
                 model: profile.model,
                 thinking: mappedThinking,
                 convId: s.convId,
