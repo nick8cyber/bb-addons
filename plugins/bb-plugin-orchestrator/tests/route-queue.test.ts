@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
@@ -19,6 +21,7 @@ import {
 import { T_RU } from "../src/i18n/index.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { ThreadFacts } from "../src/agent-config.js";
+import { makeTempDir } from "./helpers/temp.js";
 
 const T0 = 1_700_000_000_000;
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
@@ -703,9 +706,23 @@ test("Б4 advanceRoute (snapshot-sandbox): an existing sandbox hold on the publi
       policy.routes["web-review"].trust = "trusted-cloud";
       policy.routes["web-research"].trust = "trusted-cloud";
       policy.routes["local-review"].trust = "public";
+      // Б4: a project-default snapshot-sandbox launch needs a confirmed host
+      // with a git source of the linked project (BB makes the managed
+      // worktree from it) and a same-project coordinator in a git work tree.
+      const source = join(makeTempDir("rq-src-"), "repo");
+      mkdirSync(join(source, ".git"), { recursive: true });
       const { stepsDeps, store, spawnArgs, setNow } = makeDelegateDeps({
         policyText: JSON.stringify(policy),
+        cli: (args) => args.join(" ") === "project list --json"
+          ? ok(JSON.stringify([{ id: "proj_bb", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
+          : defaultCli(args),
       });
+      (stepsDeps.threads as { get?: unknown }).get = async () => ({
+        id: "thr_coord",
+        projectId: "proj_bb",
+        environment: { projectId: "proj_bb", hostId: "host_1", path: source, isGitRepo: true, status: "ready" },
+      });
+      stepsDeps.localHostId = async () => "host_1";
       const blocker = store.insert(row("PLUG-9", { level: "research", route: "web-research", preset: "w-r2" }));
       store.setThreadInfo(blocker.id, "thr_r9");
       store.setStatus(blocker.id, "running");
@@ -725,6 +742,9 @@ test("Б4 advanceRoute (snapshot-sandbox): an existing sandbox hold on the publi
         assert.equal(res.status, "running");
         assert.equal(store.get(r1.id)!.route, "local-review", "the recovered public reserve is taken on this attempt");
         assert.equal(spawnArgs.length, 1);
+        assert.deepEqual(spawnArgs[0]!.environment, {
+          type: "host", hostId: "host_1", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+        }, "the public reserve runs in a managed worktree on the probed host");
         assert.equal(sandboxHolds().length, 0, "the old sandbox hold is lifted by the live probe");
       } else {
         await assert.rejects(

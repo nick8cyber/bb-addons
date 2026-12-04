@@ -7910,7 +7910,23 @@ test("Б4 reissue (snapshot-sandbox): an existing sandbox hold on the public res
         : { available: false, code: "sandbox-unavailable", reason: "userns restricted", stderr: "" };
     });
     try {
-      const h = makeHarness({ policyText: POLICY_SANDBOX_REISSUE });
+      // Б4: a project-default snapshot-sandbox launch needs a confirmed host
+      // with a git source of the linked project (BB makes the managed
+      // worktree from it) and a same-project coordinator in a git work tree.
+      const source = join(makeTempDir("wd-src-"), "repo");
+      mkdirSync(join(source, ".git"), { recursive: true });
+      const h = makeHarness({
+        policyText: POLICY_SANDBOX_REISSUE,
+        cli: (args) => args.join(" ") === "project list --json"
+          ? ok(JSON.stringify([{ id: "proj_bb", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
+          : undefined,
+      });
+      (h.stepsDeps.threads as { get?: unknown }).get = async () => ({
+        id: "thr_coord",
+        projectId: "proj_bb",
+        environment: { projectId: "proj_bb", hostId: "host_1", path: source, isGitRepo: true, status: "ready" },
+      });
+      (h.stepsDeps as { localHostId?: unknown }).localHostId = async () => "host_1";
       // A previous failed probe left a `sandbox` hold on the only reserve.
       h.store.hold(
         "simple-alt",
