@@ -666,3 +666,21 @@ test("a filesystem write failure restores earlier files in the same plan", { ski
     chmodSync(restricted, 0o755);
   }
 });
+
+test("conversations on the guarded Web route stay read-only", async (t) => {
+  const repo = repoFixture(t);
+  // В режиме auto Gemini Web идёт по защищённому маршруту: окна не нажимаются, история не читается.
+  const app = acp(repo, `(options) => {
+    if (!options.stopOnAccountGate) throw new Error("expected the guarded route");
+    return { text: "read-only answer" };
+  }`);
+  const { result: session } = await app.session();
+  assert.ok((await app.send("session/set_mode", { sessionId: session.sessionId, modeId: "read-only" })).result);
+  assert.ok((await app.send("session/set_config_option", { sessionId: session.sessionId, configId: "site", value: "auto" })).result);
+  const response = await app.prompt(session.sessionId, "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.equal(app.requests().length, 1);
+  const refused = await app.send("session/set_mode", { sessionId: session.sessionId, modeId: "write" });
+  assert.equal(refused.error?.data?.outcome, "not_started");
+  assert.match(refused.error.message + JSON.stringify(refused.error.data), /guarded Gemini Web conversations are read-only/);
+});

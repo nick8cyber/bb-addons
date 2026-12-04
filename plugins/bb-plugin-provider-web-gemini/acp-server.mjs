@@ -74,6 +74,16 @@ function defaultSiteMode() {
   const mode = process.env.WEB_GEMINI_SITE_MODE?.toLowerCase();
   return SITE_MODES.includes(mode) ? mode : STUDIO ? "auto" : "gemini";
 }
+// Запись проверяет файловый ответ по истории разговора. AI Studio и защищённый Web-маршрут
+// (временный чат, переход с AI Studio) историю не читают, поэтому такие разговоры только для чтения.
+function readOnlyConversation(s) {
+  if (!s.convId) return null;
+  if (s.site === "aistudio") return "AI Studio conversations are read-only";
+  if (s.guardAccountGate || s.temporaryChat || s.convId.startsWith("web-temp-")) {
+    return "guarded Gemini Web conversations are read-only";
+  }
+  return null;
+}
 function sitesForSession(s) {
   if (s.convId) return [s.site ?? "gemini"];
   return sitesForNewChat(s);
@@ -3833,8 +3843,8 @@ async function runBoundPrompt(msg, session) {
     const blocks = prompt.filter((block) => block && !isBbSystemInstructionsBlock(block));
     const text = blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("\n");
     if (STUDIO && (SESSION_ACCESS === "write" || resultPaths(text))) throw new TaskTurnError(WRITE_REFUSED);
-    if (task.mode === "write" && session.convId && session.site === "aistudio") {
-      throw new TaskTurnError("AI Studio conversations are read-only");
+    if (task.mode === "write" && readOnlyConversation(session)) {
+      throw new TaskTurnError(readOnlyConversation(session));
     }
     if (!STUDIO && (task.mode === "write" || session.journal?.record.accessCeiling === "write")) {
       writer = new WorktreeWriter(realpathSync(session.cwd), STATE_DIR, thread.environment);
@@ -4157,8 +4167,8 @@ export function dispatch(msg) {
       if (!s) turnError(msg.id, "not_started", "unknown session");
       else if (p.modeId !== "read-only" && (p.modeId !== "write" || !canWrite(s))) {
         turnError(msg.id, "not_started", WRITE_REFUSED);
-      } else if (p.modeId === "write" && s.convId && s.site === "aistudio") {
-        turnError(msg.id, "not_started", "AI Studio conversations are read-only");
+      } else if (p.modeId === "write" && readOnlyConversation(s)) {
+        turnError(msg.id, "not_started", readOnlyConversation(s));
       } else {
         if (p.modeId === "read-only" && s.activeTask?.mode === "write") cancelSession(p.sessionId);
         s.mode = p.modeId;
