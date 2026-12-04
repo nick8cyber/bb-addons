@@ -1543,6 +1543,12 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
 
     // Xm card renderer displays warning in amber styling above card content
     expect(bundleContent).toContain('text-2xs text-amber-500 mb-1 leading-tight');
+
+    // Popover must not duplicate the hideClaudeModels toggle at the bottom of the agy tab
+    // (the toggle lives in Settings only).
+    expect(bundleContent).not.toContain("Claude отображается");
+    expect(bundleContent).not.toContain("Claude скрыт");
+    expect(bundleContent).toContain('id:"hide-claude-chk"');
   });
 
   // PLUG-290: Gemini Web (Argon) section — quotas from accounts-usage.json
