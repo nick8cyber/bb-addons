@@ -346,6 +346,7 @@ async function runWithCookie(mode, options) {
 test("capacity retry reopens a fresh chat and reruns the failed follow-up", { skip: !haveChrome }, async () => {
   const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
   const notices = [];
+  let retryReservations = 0;
   process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
   process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
   try {
@@ -362,7 +363,11 @@ test("capacity retry reopens a fresh chat and reruns the failed follow-up", { sk
     };
     const seedPage = await pageFor(seed.convId);
     await seedPage.evaluate(() => localStorage.removeItem("tried"));
-    const opts = { attempt: 1, prompt: "capacity retry", onEvent: (e) => { if (e.kind) notices.push(e); } };
+    const opts = {
+      attempt: 1, prompt: "capacity retry",
+      onEvent: (e) => { if (e.kind) notices.push(e); },
+      beforeRetry: () => { retryReservations++; },
+    };
     const fresh = await run(opts);
     assert.equal(fresh.meta.retries, 1);
     const page = await pageFor(fresh.convId);
@@ -374,10 +379,12 @@ test("capacity retry reopens a fresh chat and reruns the failed follow-up", { sk
     await page.evaluate(() => localStorage.removeItem("tried"));
     await assert.rejects(run({ ...opts, attempt: 2 }), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
     assert.equal(notices.length, 2, "rotated accounts must not enter the retry delay");
+    assert.equal(retryReservations, 2, "reserve both retried sends, including Rerun");
     const ctl = new AbortController();
     await page.evaluate(() => localStorage.removeItem("tried"));
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "60000";
     await assert.rejects(run({ ...opts, signal: ctl.signal, onEvent(e) { if (e.kind) ctl.abort(); } }), { code: "ARGON_CANCELLED" });
+    assert.equal(retryReservations, 2, "cancellation during the backoff does not reserve a send");
   } finally {
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
     delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;

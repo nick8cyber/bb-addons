@@ -980,17 +980,110 @@ test("a refusal after a tool call redelivers the task and tool result into a new
   assert.doesNotMatch(requests[2].prompt, /Я просто языковая модель/);
 });
 
-test("a failed refusal retry preserves the prior chat for the next ordinary prompt", async (t) => {
+const replyChunks = (app) => app.messages
+  .filter(({ params }) => params?.update?.sessionUpdate === "agent_message_chunk")
+  .map(({ params }) => params.update.content.text);
+
+test("ordinary refusal retries the same message in the same conversation", async (t) => {
   const repo = setup(t);
-  const app = fixture(t, repo, ({ count }) => ({
-    text: count === 2 || count === 3 ? "Моя программа не рассчитана на такие задачи." : "OK",
-  }), { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+  const app = fixture(t, repo, ({ count, convId, prompt }, options) => {
+    if (count === 1) {
+      if (!prompt.includes("PINE-9287")) throw new Error("seed missing");
+      return { convId: "pine-chat", text: "Stored" };
+    }
+    if (count === 2) return { text: "Моя программа не рассчитана на такие задачи." };
+    const text = convId === "pine-chat" ? "PINE-9287" : "No history";
+    options.onChunk(text);
+    return { text };
+  }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+
+  const sessionId = await app.newSession();
+  assert.equal((await app.prompt(sessionId, "Remember the code PINE-9287.")).result?.stopReason, "end_turn");
+  assert.equal((await app.prompt(sessionId, "Repeat the code.")).result?.stopReason, "end_turn");
+  assert.equal((await app.prompt(sessionId, "Repeat the original code again.")).result?.stopReason, "end_turn");
+  const attempts = app.requests();
+  assert.deepEqual(attempts.map(({ convId }) => convId), [null, "pine-chat", "pine-chat", "pine-chat"]);
+  assert.equal(attempts[1].prompt, attempts[2].prompt);
+  assert.equal(attempts[2].verify, true);
+  assert.deepEqual(replyChunks(app), ["PINE-9287", "PINE-9287"]);
+});
+
+test("an unavailable refusal retry leaves the original conversation bound", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ count, verify }) => {
+    if (count === 2) return { text: "Моя программа не рассчитана на такие задачи." };
+    if (count === 3 && verify) {
+      throw Object.assign(new Error("saved web conversation is not reachable"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+    }
+    return { text: "OK" };
+  }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
 
   const sessionId = await app.newSession();
   assert.equal((await app.prompt(sessionId, "First prompt")).result?.stopReason, "end_turn");
-  assert.equal((await app.prompt(sessionId, "Second prompt")).error?.data?.driverCode, "WEB_GEMINI_MODEL_REFUSAL");
+  assert.match((await app.prompt(sessionId, "Second prompt")).error?.message, /saved web conversation/);
   assert.equal((await app.prompt(sessionId, "Third prompt")).result?.stopReason, "end_turn");
-  assert.deepEqual(app.requests().map(({ convId }) => convId), [null, "fixture-conversation-1", null, "fixture-conversation-1"]);
+  assert.deepEqual(app.requests().map(({ convId }) => convId),
+    [null, "fixture-conversation-1", "fixture-conversation-1", "fixture-conversation-1"]);
+});
+
+test("ordinary Studio auto holds streamed refusals until classification before retry and fallback", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ site }, options) => {
+    if (site === "aistudio") {
+      options.onChunk("Я просто языковая");
+      options.onChunk(" модель.");
+      return { text: "Я просто языковая модель." };
+    }
+    options.onChunk("Web reply");
+    return { text: "Web reply" };
+  }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+
+  const response = await app.prompt(await app.newSession(), "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.deepEqual(app.requests().map(({ site, convId }) => [site, convId]),
+    [["aistudio", null], ["aistudio", null], ["gemini", null]]);
+  assert.deepEqual(replyChunks(app), ["Web reply"]);
+});
+
+test("submitted refusal attempts consume the task budget before retry and site fallback", async (t) => {
+  for (const [maxTotalBytes, expectedSends] of [[16_000, 1], [27_000, 2]]) {
+    const repo = setup(t);
+    const app = fixture(t, repo, ({ site }) => ({ text: site === "gemini"
+      ? "Моя программа не рассчитана на такие задачи."
+      : 'Report body\n{"verdict":"OK","blockers":0}' }), {
+      splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" },
+      settings: { context: { maxTotalBytes } },
+    });
+    const text = task("Review. " + "x".repeat(9000), { ref: "review" });
+    const response = await app.prompt(await app.newSession(), text);
+    assert.equal(response.error?.data?.outcome, "failed");
+    assert.match(response.error?.message, /outgoing task context exceeds byte budget/);
+    const requests = app.requests();
+    assert.deepEqual(requests.map(({ site }) => site), Array(expectedSends).fill("gemini"));
+    const bytes = ({ prompt, files }) => Buffer.byteLength(prompt) +
+      files.reduce((total, { data }) => total + Buffer.from(data, "base64").length, 0);
+    const [{ key }] = records(app.state);
+    const turn = turns(app.state, key)[0].record;
+    assert.equal(turn.budgets.contextBytes, requests.reduce((total, request) => total + bytes(request), 0));
+    assert.equal(turn.sendCount, expectedSends);
+  }
+});
+
+test("Studio's internal retry reserves the same task budget before retrying", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, (_request, options) => {
+    options.beforeRetry();
+    throw new Error("unreachable: budget should reject the retry first");
+  }, {
+    splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio" },
+    settings: { context: { maxTotalBytes: 16_000 } },
+  });
+  const response = await app.prompt(await app.newSession(), task("Review. " + "x".repeat(9000), { ref: "review" }));
+  assert.match(response.error?.message, /outgoing task context exceeds byte budget/);
+  const [{ key }] = records(app.state);
+  const turn = turns(app.state, key)[0].record;
+  assert.equal(turn.sendCount, 1);
+  assert.equal(turn.budgets.contextBytes, Buffer.byteLength(app.requests()[0].prompt));
 });
 
 test("site cooldowns isolate both routes and legacy Gemini records remain readable", async (t) => {

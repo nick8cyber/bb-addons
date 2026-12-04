@@ -433,6 +433,7 @@ async function sendAttempt({
   pollMs = 3000,
   onEvent = null,
   retryTurn = null,
+  beforeRetry = null,
   maskText = null,
 } = {}) {
   const requestedFiles = [...(Array.isArray(files) ? files : []), ...(file ? [file] : [])].filter(Boolean);
@@ -570,7 +571,7 @@ async function sendAttempt({
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
     const tSend = Date.now();
-    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
+    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check, beforeRetry);
     if (reran) {
       before.modelTurns = retryTurn.baseline;
     } else {
@@ -781,7 +782,7 @@ function capacityError(message, id, baseline) {
   });
 }
 
-async function rerunFailedTurn(page, turn, check) {
+async function rerunFailedTurn(page, turn, check, beforeRetry) {
   if (!turn.id) return false;
   const target = turnById(page, turn.id);
   if (!(await target.locator('.model-error').count())) return false;
@@ -800,6 +801,10 @@ async function rerunFailedTurn(page, turn, check) {
     if (st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError) return true;
     await sleep(100);
   } while (Date.now() < until);
+  // A click was delivered, even though its generation could not be verified.
+  // Reserve a second send before falling back to submitting the message again.
+  check();
+  beforeRetry?.();
   return false;
 }
 
@@ -813,6 +818,7 @@ async function sendPrompt(options = {}) {
   let duplicated = false;
   for (let n = 0; ; n++) {
     check();
+    if (n > 0) options.beforeRetry?.();
     try {
       const result = await sendAttempt({ ...options, retryTurn });
       result.meta.retries = n;
