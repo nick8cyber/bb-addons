@@ -115,8 +115,13 @@ function send(rerun = false) {
     const rerunButton = document.createElement('button');
     rerunButton.setAttribute('aria-label', 'Rerun this turn');
     m.append(rerunButton);
-    const rerunDelay = Number(document.body.dataset.rerunDelay || 0);
-    rerunButton.onclick = () => setTimeout(() => { if (generating) return; m.remove(); send(true); }, rerunDelay);
+    const rerun = () => { if (generating) return; m.remove(); send(true); };
+    // rerun=never — клик не запускает генерацию; rerun=on-input — запуск ровно в момент вставки нового текста
+    rerunButton.onclick = () => {
+      if (document.body.dataset.rerun === 'never') return;
+      if (document.body.dataset.rerun === 'on-input') $('tb').addEventListener('input', rerun, { once: true });
+      else rerun();
+    };
     setTimeout(() => {
       m.querySelector('.model').innerHTML = '<div class="model-error">error An internal error has occurred.</div>';
       const toast = document.createElement('mat-snack-bar-container');
@@ -338,20 +343,28 @@ test("a generation that cannot be stopped closes the conversation tab", { skip: 
   }
 });
 
-test("an unconfirmed Rerun reserves the retried send once", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+test("an unconfirmed Rerun reserves the retried send once", { skip: !haveChrome && "no Chrome", timeout: 90000 }, async () => {
   const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
   process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
   process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
-  process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS = "400";
+  process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS = "300";
   try {
-    const seed = await run();
-    const tab = await studioTab(b, seed.convId);
-    await tab.evaluate(() => { localStorage.removeItem("tried"); document.body.dataset.rerunDelay = "1500"; });
-    let reservations = 0;
-    const res = await run({ attempt: 1, prompt: "internal retry", convId: seed.convId, isNewChat: false, beforeRetry: () => { reservations++; } });
-    assert.equal(res.meta.retries, 1);
-    assert.equal(res.meta.duplicatedUserMessage, true);
-    assert.equal(reservations, 1, "one retry, one reservation");
+    // never: Rerun не запустился — сообщение уходит заново в счёт того же резерва.
+    // on-input: Rerun запустился поздно, в момент вставки — сообщение второй раз не уходит.
+    for (const [mode, resent] of [["never", true], ["on-input", false]]) {
+      const seed = await run();
+      const tab = await studioTab(b, seed.convId);
+      await tab.evaluate((value) => { localStorage.removeItem("tried"); document.body.dataset.rerun = value; }, mode);
+      const userTurns = await tab.locator(".chat-turn-container.user").count();
+      let reservations = 0;
+      const res = await run({ attempt: 1, prompt: "internal retry", convId: seed.convId, isNewChat: false, beforeRetry: () => { reservations++; } });
+      assert.equal(res.meta.retries, 1, mode);
+      assert.equal(reservations, 1, mode + ": one retry, one reservation");
+      assert.equal(Boolean(res.meta.duplicatedUserMessage), resent, mode);
+      assert.equal(await tab.locator(".chat-turn-container.user").count(), userTurns + (resent ? 2 : 1), mode);
+      assert.equal(await tab.locator("#tb").inputValue(), "", mode + ": nothing is left in the prompt box");
+      assert.equal(res.text, "# Verdict\n\n* finding one\n* finding two with **bold**", mode);
+    }
   } finally {
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
     delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;

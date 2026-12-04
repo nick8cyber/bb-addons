@@ -624,14 +624,28 @@ async function sendAttempt({
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
     if (retryTurn) submitAttempted = true;
-    const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
-    if (reran) {
-      before.modelTurns = retryTurn.baseline;
-    } else {
-      if (retryTurn) meta.duplicatedUserMessage = true;
+    let reran = Boolean(retryTurn) && await rerunFailedTurn(page, retryTurn, check);
+    // Rerun мог запуститься после окна подтверждения. Перед вставкой, после неё и перед Ctrl+Enter
+    // драйвер проверяет это снова: запоздалый Rerun считается выполненным, сообщение второй раз не уходит.
+    const lateRerun = async () => {
+      if (!retryTurn || reran) return reran;
+      if (!rerunStarted(await readState(page, { afterModelTurns: retryTurn.baseline }), retryTurn)) return false;
+      log('late Rerun detected; the message is not sent again');
+      await tb.evaluate((el) => {
+        for (const button of document.querySelectorAll('.composer-attachments-shelf button[aria-label="Remove media"]')) button.click();
+        if (el.value) {
+          el.value = '';
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
+        }
+      }).catch(() => {});
+      reran = true;
+      return true;
+    };
+    if (!reran) await (async () => {
       if (selectedFileMode === 'upload' && requestedFiles.length) {
         await uploadFilesViaUi(page, requestedFiles, accountId, log, meta, Boolean(requireFullDelivery), uploadBase.alerts, check, draft);
       }
+      if (await lateRerun()) return;
       const insertStarted = Date.now();
       await tb.evaluate((el, value) => {
         el.focus();
@@ -644,9 +658,12 @@ async function sendAttempt({
       const got = await tb.evaluate((el) => el.value.length);
       meta.insertedChars = got;
       log(`inserted ${got}/${text.length} chars`);
+      if (await lateRerun()) return;
       if (got !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got} of ${text.length} chars`);
       if (cancelReason()) throw new AiStudioError('cancelled', 'prompt cancelled before submit');
+      if (await lateRerun()) return;
 
+      if (retryTurn) meta.duplicatedUserMessage = true;
       submitAttempted = true;
       await tb.press('Control+Enter');
       log('run pressed (Ctrl+Enter)');
@@ -659,7 +676,8 @@ async function sendAttempt({
         if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
         await sleep(1000);
       }
-    }
+    })();
+    if (reran) before.modelTurns = retryTurn.baseline;
     draft.pending = false;
     // Часы ответа идут от подтверждённой отправки: загрузка файлов и Rerun их не съедают.
     const tSend = Date.now();
@@ -858,7 +876,7 @@ async function rerunFailedTurn(page, turn, check) {
     return true;
   }, undefined, { timeout: 2000 }).catch(() => false);
   if (!clicked) return false;
-  const started = (st) => st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError;
+  const started = (st) => rerunStarted(st, turn);
   const confirmMs = Number(process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_RERUN_CONFIRM_MS) : 15_000;
   const until = Date.now() + confirmMs;
   do {
@@ -867,10 +885,13 @@ async function rerunFailedTurn(page, turn, check) {
     await sleep(100);
   } while (Date.now() < until);
   // Клик дошёл, но запуск не подтвердился. Отправка этого повтора уже учтена в бюджете (sendPrompt),
-  // второй раз её не резервируем. Перед повторной отправкой сообщения убеждаемся, что Rerun не идёт:
-  // запоздалый запуск считается выполненным Rerun, а не поводом отправить сообщение ещё раз.
-  check();
-  return started(await readState(page, { afterModelTurns: turn.baseline }));
+  // второй раз её не резервируем. Запоздалый запуск ловит lateRerun в sendAttempt.
+  return false;
+}
+
+// Rerun идёт или уже заменил ошибочный ход.
+function rerunStarted(st, turn) {
+  return st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError;
 }
 
 async function sendPrompt(options = {}) {
