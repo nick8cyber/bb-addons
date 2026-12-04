@@ -126,14 +126,30 @@ function cli(): BbCli {
   };
 }
 
+/** A checkout root on this machine: `git: true` — a git source (`.git`
+ * entry), `false` — a plain directory. */
+function checkoutDir(git = true): string {
+  const dir = join(makeTempDir("zl-src-"), "repo");
+  mkdirSync(git ? join(dir, ".git") : dir, { recursive: true });
+  return dir;
+}
+
 function delegateDeps(policy: string) {
   const s = store();
   const spawnArgs: Record<string, unknown>[] = [];
+  // Б4: a project-default snapshot-sandbox launch needs a git source of
+  // the project on the probed host (BB makes the managed worktree from it).
+  const source = checkoutDir();
+  const inner = cli();
   const deps = {
     store: s,
-    bbCli: cli(),
+    bbCli: {
+      run: async (args, o) => args.join(" ") === "project list --json"
+        ? ok(JSON.stringify([{ id: "proj_m", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
+        : inner.run(args, o),
+    } satisfies BbCli,
     threads: {
-      get: async () => ({ projectId: "proj_m", environment: { hostId: "host_1", path: "/workspace/repo" } }),
+      get: async () => ({ projectId: "proj_m", environment: { hostId: "host_1", path: "/workspace/repo", isGitRepo: true } }),
       spawn: async (args: Record<string, unknown>) => {
         spawnArgs.push(args);
         return { id: `thr_e${spawnArgs.length}` };
@@ -1417,18 +1433,27 @@ async function expectProjectDefaultRefused(made: ReturnType<typeof projectDefaul
   assert.ok(calls.local >= 1, "only the early admission ran the local probe");
 }
 
-test("Б4 runDelegate project-default (true): snapshot-sandbox spawns on the probed host and resolved path", async () => {
-  // (1) a same-project coordinator on the plugin host; (2) a coordinator of
-  // another project → the project's sources, all on the plugin host.
+/** Б4: the pinned launch keeps BB's own managed git worktree. */
+const PINNED_MANAGED_WORKTREE = {
+  type: "host", hostId: "host_1", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+};
+
+test("Б4 runDelegate project-default (true): snapshot-sandbox spawns a managed worktree on the probed host", async () => {
+  // (1) a same-project coordinator (git work tree) on the plugin host; (2) a
+  // coordinator of another project → the project's sources, all on the
+  // plugin host. Neither the coordinator copy nor the main checkout is
+  // handed to the executor as an unmanaged workspace.
+  const projects = [{ id: "proj_m", sources: [{ type: "local_path", path: checkoutDir(), isDefault: true, hostId: "host_1" }] }];
   const variants = [
     {
-      parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/parent-copy" } }),
-      path: "/parent-copy",
+      parent: async () => ({
+        id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/parent-copy", isGitRepo: true },
+      }),
+      projects,
     },
     {
       parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_2" } }),
-      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: "/r", isDefault: true, hostId: "host_1" }] }],
-      path: "/r",
+      projects,
     },
   ];
   for (const variant of variants) {
@@ -1437,16 +1462,14 @@ test("Б4 runDelegate project-default (true): snapshot-sandbox spawns on the pro
       const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
       assert.equal(res.executionMode, "snapshot-sandbox");
       assert.equal(made.spawnArgs.length, 1);
-      assert.deepEqual(made.spawnArgs[0]!.environment, {
-        type: "host", hostId: "host_1", workspace: { type: "unmanaged", path: variant.path },
-      });
+      assert.deepEqual(made.spawnArgs[0]!.environment, PINNED_MANAGED_WORKTREE);
       assert.ok(made.reads.get >= 1, "the coordinator thread was read before the probe");
     });
   }
 });
 
-test("Б4 runDelegate project-default (true): a source change after the probe cannot change the spawn host or path", async () => {
-  const source = { type: "local_path", path: "/local-copy", isDefault: true, hostId: "host_1" };
+test("Б4 runDelegate project-default (true): a source change after the probe cannot change the spawn host or workspace kind", async () => {
+  const source = { type: "local_path", path: checkoutDir(), isDefault: true, hostId: "host_1" };
   let boundProbes = 0;
   await withHostBoundSandbox(async () => {
     const made = projectDefaultDeps({
@@ -1458,9 +1481,7 @@ test("Б4 runDelegate project-default (true): a source change after the probe ca
     assert.equal(source.hostId, "host_2");
     assert.equal(res.executionMode, "snapshot-sandbox");
     assert.equal(made.spawnArgs.length, 1);
-    assert.deepEqual(made.spawnArgs[0]!.environment, {
-      type: "host", hostId: "host_1", workspace: { type: "unmanaged", path: "/local-copy" },
-    });
+    assert.deepEqual(made.spawnArgs[0]!.environment, PINNED_MANAGED_WORKTREE);
   }, (target) => {
     if (target.targetHostId === "host_1") {
       boundProbes++;
@@ -1472,11 +1493,16 @@ test("Б4 runDelegate project-default (true): a source change after the probe ca
 test("Б4 runDelegate project-default (true): another launch host → sandbox-unavailable, 0 provider calls, 0 sandbox holds", async () => {
   const variants = [
     // the same-project coordinator runs on another machine
-    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2", path: "/remote-copy" } }) },
+    {
+      parent: async () => ({
+        id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2", path: "/remote-copy", isGitRepo: true },
+      }),
+      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: checkoutDir(), isDefault: true, hostId: "host_2" }] }],
+    },
     // a foreign-project coordinator; the project lives on another machine
     {
       parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_1" } }),
-      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: "/r", isDefault: true, hostId: "host_2" }] }],
+      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: checkoutDir(), isDefault: true, hostId: "host_2" }] }],
     },
   ];
   for (const variant of variants) {
@@ -1524,6 +1550,41 @@ test("Б4 runDelegate project-default (true): a known local host with no resolva
       parent: async () => ({ projectId: "proj_other" }),
       projects: [{ id: "proj_m", sources: [{ type: "local_path", hostId: "host_1" }] }],
     },
+  ];
+  for (const variant of variants) {
+    await withHostBoundSandbox(async (calls) => {
+      await expectProjectDefaultRefused(projectDefaultDeps(variant), calls);
+    });
+  }
+});
+
+test("Б4 runDelegate project-default (true): no confirmed git source on the probed host refuses before spawn", async () => {
+  const source = (path: string, hostId = "host_1") =>
+    [{ id: "proj_m", sources: [{ type: "local_path", path, isDefault: true, hostId }] }];
+  const gitParent = async () => ({
+    id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/parent-copy", isGitRepo: true },
+  });
+  const variants: Parameters<typeof projectDefaultDeps>[0][] = [
+    // a same-project coordinator copy that is not a git repo (BB would reuse it)
+    {
+      parent: async () => ({
+        id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/plain-copy", isGitRepo: false },
+      }),
+      projects: source(checkoutDir()),
+    },
+    // a same-project coordinator without the isGitRepo flag — unconfirmed
+    {
+      parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/parent-copy" } }),
+      projects: source(checkoutDir()),
+    },
+    // a git coordinator on host_1, but the project source lives on another host
+    { parent: gitParent, projects: source(checkoutDir(), "host_2") },
+    // a git coordinator and an unreadable project list
+    { parent: gitParent },
+    // the project source on the probed host is not a git checkout
+    { parent: async () => ({ id: "thr_c", projectId: "proj_other" }), projects: source(checkoutDir(false)) },
+    // the project source path does not exist on the probed host
+    { parent: async () => ({ id: "thr_c", projectId: "proj_other" }), projects: source(join(checkoutDir(false), "missing")) },
   ];
   for (const variant of variants) {
     await withHostBoundSandbox(async (calls) => {

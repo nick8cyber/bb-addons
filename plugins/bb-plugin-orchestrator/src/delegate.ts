@@ -17,9 +17,9 @@
  * Steps 4–6 errors land in `setup_errors`; the delegation stays `running`
  * and the reconcile stage (later) retries them.
  */
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { readReleaseAuditInput } from "./release-audit-input.js";
-import { isAbsolute as pathIsAbsolute, resolve as resolvePath } from "node:path";
+import { isAbsolute as pathIsAbsolute, join as joinPath, resolve as resolvePath } from "node:path";
 import { OrchestratorError } from "./errors.js";
 import {
   requireServerMetadataContracts,
@@ -2173,27 +2173,46 @@ async function confirmReleaseEnvironment(
   }
 }
 
-/** Zero-Leak §3.2 п.1 / Б4: resolve the host and workspace together before
- * probing. A same-project parent supplies its environment. Otherwise all
- * project sources must agree on the host and identify a local checkout. */
+/** `true` when `path` is an absolute checkout root with a `.git` entry
+ * (directory or worktree file) on the plugin host — the git source BB
+ * makes a managed worktree from. Unreadable → false (fail-closed). */
+function isGitSourceRoot(path: string | null | undefined): boolean {
+  if (!path || !pathIsAbsolute(path)) return false;
+  try {
+    return existsSync(joinPath(path, ".git"));
+  } catch {
+    return false;
+  }
+}
+
+/** Zero-Leak §3.2 п.1 / Б4: resolve the launch host before probing. A
+ * same-project parent supplies its host; otherwise all project sources
+ * must agree on one host. The launch keeps BB's own workspace kind — a
+ * separate managed git worktree — so the host must carry a git source of
+ * the project (and a same-project parent must sit in a git work tree:
+ * BB would reuse a non-git parent copy instead). Anything unconfirmed is
+ * `null` → fail-closed `sandbox-unavailable` before spawn. */
 async function resolveProjectDefaultSandboxEnvironment(
   deps: Pick<DispatchStepsDeps, "bbCli" | "threads" | "localHostId">,
   projectId: string | null | undefined,
   coordinatorThreadId: string | null | undefined,
-): Promise<{ hostId: string; path: string } | null> {
+): Promise<{ hostId: string } | null> {
   if (!projectId) return null;
   try {
+    let hostId: string | undefined;
     if (coordinatorThreadId) {
       if (!deps.threads?.get) return null;
       const parent = await deps.threads.get({ threadId: coordinatorThreadId, include: "environment" });
       if (!parent || typeof parent.projectId !== "string") return null;
       if (parent.projectId === projectId) {
         const env = parent.environment;
-        const hostId = env?.hostId?.trim();
-        if (!hostId || !env?.path || !pathIsAbsolute(env.path) ||
+        const parentHost = env?.hostId?.trim();
+        if (!parentHost || !env?.path || !pathIsAbsolute(env.path) ||
             (env.projectId && env.projectId !== projectId) ||
             (env.status && env.status !== "ready")) return null;
-        return { hostId, path: env.path };
+        // BB reuses a non-git parent copy instead of a managed worktree.
+        if (env.isGitRepo !== true) return null;
+        hostId = parentHost;
       }
     }
     const localHost = (await deps.localHostId?.())?.trim() ?? "";
@@ -2203,12 +2222,16 @@ async function resolveProjectDefaultSandboxEnvironment(
     const sources = Array.isArray(projects)
       ? projects.find((project) => project.id === projectId)?.sources ?? []
       : [];
-    const hosts = new Set(sources.map((source) =>
-      source.hostId?.trim() || (source.type === "local_path" ? localHost : "")));
-    const [hostId] = hosts;
-    if (hosts.size !== 1 || !hostId) return null;
-    const path = projectLocalPath(sources, hostId, localHost);
-    return path && pathIsAbsolute(path) ? { hostId, path } : null;
+    if (!hostId) {
+      const hosts = new Set(sources.map((source) =>
+        source.hostId?.trim() || (source.type === "local_path" ? localHost : "")));
+      const [only] = hosts;
+      if (hosts.size !== 1 || !only) return null;
+      hostId = only;
+    }
+    const sourcePath = projectLocalPath(sources, hostId, localHost);
+    if (!isGitSourceRoot(sourcePath)) return null;
+    return { hostId };
   } catch {
     return null;
   }
@@ -2799,7 +2822,7 @@ async function dispatchViaSpawn(
     environment = {
       type: "host",
       hostId: projectDefaultBinding.hostId,
-      workspace: { type: "unmanaged", path: projectDefaultBinding.path },
+      workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
     };
   }
   // §33.0 п.4: the launch runs in the mode of the LAST admission.
