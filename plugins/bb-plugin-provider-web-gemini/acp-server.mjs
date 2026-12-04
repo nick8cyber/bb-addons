@@ -839,13 +839,16 @@ function withWaveLock(stateDir, fn) {
   }
 }
 
-function dialogDiagnostic(dialogText, site, mask = webTools.maskForWeb) {
+const maskLogText = (text, mask = webTools.maskForWeb) =>
+  webTools.maskForWeb(mask(String(text ?? ""))).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, "[скрыто: email]");
+
+function dialogDiagnostic(dialogText, site, mask) {
   const raw = String(dialogText ?? "");
   const normalize = (text) => text.replace(/\s+/g, " ").trim();
   return {
     site,
     hash: sha256(normalize(raw)),
-    excerpt: normalize(webTools.maskForWeb(mask(raw))).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, "[скрыто: email]").slice(0, 120),
+    excerpt: normalize(maskLogText(raw, mask)).slice(0, 120),
   };
 }
 
@@ -2340,12 +2343,15 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           isBusyOrThinking: page.isBusyOrThinking,
           hasFinishedContent: page.hasFinishedContent,
           hasActiveThinkingOrTool: page.hasActiveThinkingOrTool,
-          statusText: page.statusText,
+          statusText: page.statusText == null ? null : maskLogText(page.statusText, maskText).slice(0, 120),
           targetTextLength: page.targetTextLength,
           lastDomChangeAt: page.lastDomChangeAt,
           domIdleMs: page.domIdleMs,
           visibleTextTailChars: page.visibleTextTail ? page.visibleTextTail.length : 0,
-          dialogs: (page.dialogs || []).map((d) => ({ role: d.role, ariaLabel: d.ariaLabel })),
+          dialogs: (page.dialogs || []).map((d) => ({
+            role: d.role,
+            ariaLabel: d.ariaLabel == null ? null : maskLogText(d.ariaLabel, maskText).slice(0, 120),
+          })),
           stallMs: rec.stallMs,
           sinceProgressMs: rec.sinceProgressMs,
           highWindowMs: rec.highWindowMs,
@@ -3180,7 +3186,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           lastErr = err;
           const dialogText = err?.dialogText ?? (/unknown dialog/i.test(err?.message ?? "") ? err.message : null);
           const diagnostic = dialogText ? dialogDiagnostic(dialogText, site, maskText) : null;
-          const errorMessage = diagnostic?.excerpt ?? maskText(err?.message ?? String(err)).slice(0, 300);
+          const errorMessage = diagnostic?.excerpt ?? maskLogText(err?.message ?? String(err), maskText).slice(0, 300);
           slog("driver:error", {
             sessionId, account: backend.id, site,
             ...(diagnostic ? { dialog: diagnostic } : { error: task ? "task request failed" : errorMessage }),

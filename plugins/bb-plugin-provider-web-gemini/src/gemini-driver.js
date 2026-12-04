@@ -4116,6 +4116,7 @@ async function dismissOverlays(page, opts = {}) {
         if (stopOnAccountGate) {
           const host = location.hostname;
           if (host === 'accounts.google.com') return { type: 'login' };
+          if (host === 'consent.google.com') return { type: 'unclosed', text: 'Google consent page' };
           const body = document.body?.innerText || '';
           if (location.pathname.startsWith('/sorry/') ||
               document.querySelector('#captcha-form, iframe[src*="recaptcha"], iframe[src*="challenge"]') ||
