@@ -2487,6 +2487,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         s.convId = null;
         packed = next;
         continuingReview = true;
+        // The replacement chat may get its own URL Context notice.
+        urlContextNotice = null;
         waitDeadline = Math.min(Date.now() + 130_000, task.deadline);
         const title = `Контекст сжат, продолжаю в новом чате (переход ${checkpoint.number} из ${maxTransitions})`;
         upd({ sessionUpdate: "tool_call", toolCallId: "gemini-compact-" + randomUUID(), kind: "other", title, status: "completed" });
@@ -3518,7 +3520,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
             }
             if (!retryRefusal && !deadlineError && ["model-refusal", "transient", "conversation-lost", "rate-limit",
-              "model-locked", "model-unavailable"].includes(cls.category)) {
+              "model-locked", "model-unavailable", "url-context"].includes(cls.category)) {
               recoveredReview = recoverReview(cls.category);
             }
           } catch (replayError) {

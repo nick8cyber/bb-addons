@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import * as journal from "../src/turn-journal.mjs";
+import { STUDIO_TOOLS_LINE } from "../src/web-tools.mjs";
 
 const server = new URL("../acp-server.mjs", import.meta.url).href;
 const threadId = "t" + "hr_" + "fixture456";
@@ -1664,6 +1665,40 @@ test("a repeated URL Context callout mid-conversation ends the turn without swit
   assert.match(JSON.stringify(second.error), /URL Context/);
   assert.deepEqual(app.requests().map(({ site, convId }) => [site, convId ?? null]),
     [["aistudio", null], ["aistudio", "fixture-conversation-1"], ["aistudio", "fixture-conversation-1"]]);
+});
+
+test("a lean Studio review gets the Studio tool line and recovers a repeated URL Context callout in a new chat", async (t) => {
+  for (const mode of ["auto", "aistudio"]) await t.test(mode, async (t) => {
+    const repo = setup(t);
+    const app = fixture(t, repo, `({ site, count, convId }) => {
+      const fail = ${urlContextFailure};
+      // Each site driver counts its own requests.
+      if (site === "gemini") return { convId: "web-temp-review", text: ${JSON.stringify(FINAL)} };
+      if (count === 1) return { text: ${JSON.stringify(READ)} };
+      if (count === 2 || count === 3) throw fail(convId);
+      return { text: ${JSON.stringify(FINAL)} };
+    }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: mode, WEB_GEMINI_AISTUDIO_TEMPORARY: "1" } });
+    const reply = await app.prompt(await app.newSession(), firstReview);
+    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+    const requests = app.requests();
+    assert.ok(requests[0].prompt.includes(STUDIO_TOOLS_LINE));
+    assert.doesNotMatch(requests[0].prompt, /Для веб-поиска используй/);
+    assert.match(requests[0].prompt, /Git review diff -U3/);
+    assert.equal(requests.length, 4);
+    assert.deepEqual(requests.slice(0, 3).map(({ site, convId }) => [site, convId ?? null]),
+      [["aistudio", null], ["aistudio", "fixture-conversation-1"], ["aistudio", "fixture-conversation-1"]]);
+    assert.match(requests[2].prompt, /URL Context недоступен/);
+    const last = requests[3];
+    assert.equal(last.site, mode === "auto" ? "gemini" : "aistudio");
+    assert.equal(last.isNewChat, true);
+    assert.ok(last.temporary);
+    assert.match(last.prompt, /Сводка прерванного ревью/);
+    assert.ok(last.prompt.includes(STUDIO_TOOLS_LINE));
+    const [{ key }] = records(app.state);
+    const [turn] = turns(app.state, key);
+    assert.deepEqual([turn.record.compaction.number, turn.record.compaction.reason], [1, "url-context"]);
+    assert.equal(turn.record.outcome, "passed");
+  });
 });
 
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
