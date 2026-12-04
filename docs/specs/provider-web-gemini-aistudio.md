@@ -4,7 +4,7 @@ status: draft
 owner: coordinator
 date: 2026-12-04
 updated: 2026-12-04
-revision: '1 (r1 — второй сайт одного пула по ADR-0052: раздельное здоровье аккаунта, ответ из перехваченного Markdown, запрет upload и research в задачах, категория site-unavailable)'
+revision: '2 (r2 — ревью спеки: строка исхода из фиксированного словаря без текста сайта, свой код у каждой ошибки драйвера, категории capture-failed, layout и site-error, предел перебора и бюджет ожидания для site-unavailable, бюджет пакета задачи под предел сообщения, парковка PERMISSION, живая приёмка без маршрута оркестратора; r1 — второй сайт одного пула по ADR-0052: раздельное здоровье аккаунта, ответ из перехваченного Markdown, запрет upload и research в задачах, категория site-unavailable)'
 tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 ---
 
@@ -78,7 +78,7 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 Проверка путей, корней и чувствительных имён — общая (provider-argon.md §2.4).
 
 1. Режим `inline` (по умолчанию). Каждый файл читается как UTF-8 и добавляется к сообщению блоком с границами `<<<BB_FILE id=<24 hex> name=<JSON-строка имени>>>>` и `<<<BB_END_FILE id=<тот же id>>>>`; `id` случайный для каждого файла. Файл с нулевым байтом или символом замены отклоняется: `inline mode accepts UTF-8 text only`, без ротации.
-2. Предел сообщения вместе с файлами — `WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS` (1 200 000 единиц UTF-16). Превышение — `WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE` до обращения к странице. После вставки драйвер сверяет длину поля с длиной текста; расхождение — отказ, запрос не отправляется.
+2. Предел сообщения вместе с файлами — `WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS` (1 200 000 единиц UTF-16). Превышение — `WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE` до обращения к странице. **Бюджет пакета задачи подгоняется под этот предел:** при `SITE = "aistudio"` действующий `maxTotalBytes` внутреннего агента равен меньшему из настроенного значения и `WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS − 100 000` (inner-agent §4.4). Число единиц UTF-16 не превышает числа байтов UTF-8, поэтому пакет в пределах бюджета проходит предел сообщения; сборщик отрезает необязательные материалы по обычным правилам, а `request-size` остаётся только при переполнении обязательными. После вставки драйвер сверяет длину поля с длиной текста; расхождение — отказ, запрос не отправляется.
 3. Режим `upload`: меню «+», пункт «Upload files», настоящий выбор файлов. Перед загрузкой клиент получает отдельное ACP-обновление с предупреждением: файлы сохраняются в Google Drive аккаунта и могут использоваться для улучшения продуктов Google. Загрузка подтверждается по каждой плашке вложения. Диалог `#copyright-acknowledgement-dialog` драйвер не нажимает и возвращает `WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT`.
 4. Режим выбирается опцией сессии `aistudio_files` (`inline` / `upload`, возвращается в `configOptions` только при `SITE = "aistudio"`) или переменной `WEB_GEMINI_AISTUDIO_FILES`. Выбор сохраняется в записи сессии.
 5. **В ходе задачи BB режим всегда `inline`.** Если для сессии выбран `upload`, задача получает отказ `not_started` с причиной `AI Studio task turns do not upload files`; драйвер не вызывается. Пакет задачи и вложения в Google Drive не попадают.
@@ -104,30 +104,43 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 
 ## 8. Ошибки
 
-Все эффекты на аккаунт пишутся в состояние сайта `aistudio` (provider-argon.md §3.1) и не меняют состояние сайта `gemini`.
+Все эффекты на аккаунт пишутся в состояние сайта `aistudio` (provider-argon.md §3.1) и не меняют состояние сайта `gemini`, включая общее поле `tier`.
 
-| Признак | Код | Категория | Кулдаун и парковка | Ротация |
-|---|---|---|---|---|
-| «Model isn't available», «Rate limit exceeded», «overloaded», «service is unavailable», «An internal error has occurred», «Network error» | `WEB_GEMINI_AISTUDIO_UNAVAILABLE` | `site-unavailable` | нет | да, п. 1 ниже |
-| «quota exceeded» | `WEB_GEMINI_AISTUDIO_QUOTA` | `rate-limit` | до времени сброса из текста; «daily» / «tomorrow» — 24 ч; иначе 60 с; потолок 24 ч; `parkedReason: "quota"` | да |
-| Модели или уровня Thinking нет в списке | `WEB_GEMINI_MODEL_UNAVAILABLE` | `model-unavailable` | 6 ч, `parkedReason: "model-unavailable"` | да |
-| Переадресация на вход, «sign in» | — | `auth-dead` | 7 сут, `parkedReason: "auth-dead"` | да |
-| Капча, «unusual traffic», диалог условий | `WEB_GEMINI_UNKNOWN_DIALOG` | `unknown-dialog` | 15 мин, `parkedReason: "unknown-dialog"` | по правилу provider-argon.md §3.4 |
-| «unusual account activity», «Verify your account», «suspended» | `WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED` | `human-action` | 7 сут, `parkedReason: "human-action"` | нет |
-| «Permission denied» | `WEB_GEMINI_AISTUDIO_PERMISSION` | `human-action` | нет | нет |
-| Блокировка ответа по безопасности | `WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED` | `safety-blocked` | нет | нет |
-| Диалог согласия на загрузку | `WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT` | `upload-consent` | нет | нет |
-| Сообщение больше предела или контекста модели | `WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE`, `WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW` | `request-size` | нет | нет |
-| Вкладка разговора потеряна | `WEB_GEMINI_CONVERSATION_LOST` | `conversation-lost` | нет | нет |
-| Перехват Markdown не удался в задаче | `WEB_GEMINI_AISTUDIO_CAPTURE_FAILED` | `transient` | нет | нет |
-| Элемент страницы не найден, значение не выставилось | `WEB_GEMINI_AISTUDIO_LAYOUT` | `transient` | нет | нет |
-| Нет изменений дольше предела, превышен потолок | `WEB_GEMINI_STALLED`, `WEB_GEMINI_STREAM_TIMEOUT` | `transient` | нет | да |
+**Классификация только по коду.** Каждая ошибка драйвера AI Studio (`err.name === "AiStudioError"`) несёт код из таблицы. `classifyFailure` для такой ошибки смотрит только на код; текстовые правила матрицы provider-argon.md §3.4 к ней не применяются. `AiStudioError` без кода или с неизвестным кодом получает категорию `site-error`. Ошибки без этого имени (сбои playwright и CDP) классифицируются прежним правилом `transient` по `DRIVER_TRANSIENT_RE`, остальные — `transient` по умолчанию.
 
-1. **`site-unavailable`.** На первом аккаунте хода (ACP `attempt = 1`) драйвер повторяет запрос: по умолчанию 2 повтора через 60 и 120 с, для «Rate limit exceeded» задержки втрое длиннее (`WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES`, `WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS`). Новый чат повторяется с чистой вкладки, продолжение — кнопкой «Rerun this turn» на ходе с ошибкой; если кнопка недоступна, сообщение отправляется заново с пометкой `meta.duplicatedUserMessage`. Затем сервер берёт ещё один аккаунт с одной попыткой. После отказа на втором аккаунте ход завершается `failed` с причиной, начинающейся с `site-unavailable:` и содержащей текст отказа сайта. Третий аккаунт в одном ходу не берётся. Отмена и дедлайн прерывают ожидание.
-2. В причине исхода `site-unavailable` нет слова `stalled`: это отказ Google. `WEB_GEMINI_STALLED`, `WEB_GEMINI_STREAM_TIMEOUT`, `WEB_GEMINI_AISTUDIO_CAPTURE_FAILED` и `WEB_GEMINI_AISTUDIO_LAYOUT` — сбои нашего драйвера и в счёт отказов Gemini не идут.
-3. Коды `request-size`, `WEB_GEMINI_AISTUDIO_CAPTURE_FAILED` и `WEB_GEMINI_AISTUDIO_LAYOUT` передаются клиенту в `error.data.driverCode`.
-4. Проверка входа `probeAuthHint` для AI Studio не выполняется: признак входа драйвер получает сам.
-5. Доказательства обрыва собираются по inner-agent §7.4: то же расположение и имена файлов, схема `web-gemini-stall-evidence/1` с полем `site: "aistudio"`; неприменимые поля равны `null`. Видимый текст маскируется той же функцией `maskText`.
+| Признак | Код | Категория | Кулдаун и парковка | Ротация | Начало строки исхода |
+|---|---|---|---|---|---|
+| «Model isn't available», «overloaded», «service is unavailable» | `WEB_GEMINI_AISTUDIO_UNAVAILABLE`, `kind: "capacity"` | `site-unavailable` | нет | п. 1 | `site unavailable (capacity):` |
+| «Rate limit exceeded» | тот же код, `kind: "throttled"` | `site-unavailable` | нет | п. 1 | `site unavailable (throttled):` |
+| «An internal error has occurred», «Network error» | тот же код, `kind: "internal"` | `site-unavailable` | нет | п. 1 | `site unavailable (internal):` |
+| «quota exceeded» | `WEB_GEMINI_AISTUDIO_QUOTA` | `rate-limit` | до времени сброса из текста; «daily» / «tomorrow» — 24 ч; иначе 60 с; потолок 24 ч; `parkedReason: "quota"` | да | `site limit reached:` |
+| Модели или уровня Thinking нет в списке | `WEB_GEMINI_MODEL_UNAVAILABLE` | `model-unavailable` | 6 ч, `parkedReason: "model-unavailable"` | да | `model not offered:` |
+| Переадресация на вход, «sign in» | `WEB_GEMINI_AISTUDIO_AUTH` | `auth-dead` | 7 сут, `parkedReason: "auth-dead"` | да | `sign-in required:` |
+| Капча, «unusual traffic», диалог условий | `WEB_GEMINI_UNKNOWN_DIALOG` | `unknown-dialog` | 15 мин, `parkedReason: "unknown-dialog"` | по правилу provider-argon.md §3.4 | `unknown dialog:` |
+| «unusual account activity», «Verify your account», «suspended» | `WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED` | `human-action` | 7 сут, `parkedReason: "human-action"` | нет | `account blocked by site:` |
+| «Permission denied» | `WEB_GEMINI_AISTUDIO_PERMISSION` | `human-action` | 1 ч, `parkedReason: "human-action"` | да | `permission denied by site:` |
+| Блокировка ответа по безопасности | `WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED` | `safety-blocked` | нет | нет | `answer blocked by site safety:` |
+| Диалог согласия на загрузку | `WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT` | `upload-consent` | нет | нет | `upload consent required:` |
+| Сообщение больше предела или контекста модели | `WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE`, `WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW` | `request-size` | нет | нет | `request too large:` |
+| Вкладка разговора потеряна | `WEB_GEMINI_CONVERSATION_LOST` | `conversation-lost` | нет | нет | `conversation lost:` |
+| Перехват Markdown не удался в задаче | `WEB_GEMINI_AISTUDIO_CAPTURE_FAILED` | `capture-failed` | нет | нет | `capture failed:` |
+| Элемент страницы не найден, значение не выставилось | `WEB_GEMINI_AISTUDIO_LAYOUT` | `layout` | нет | нет | `page layout changed:` |
+| Прочая ошибка страницы: неизвестное сообщение в ходе модели или уведомлении, вкладка ушла с сайта, чат сброшен, пустой ответ, ход модели не появился | `WEB_GEMINI_AISTUDIO_PAGE_ERROR` | `site-error` | нет | нет | `site error:` |
+| Нет изменений дольше предела, превышен потолок | `WEB_GEMINI_STALLED`, `WEB_GEMINI_STREAM_TIMEOUT` | `transient` | нет | да | по inner-agent §7.4.6 |
+
+1. **`site-unavailable`: повторы и перебор.**
+   - Повтор с ожиданием выполняет драйвер: по умолчанию 2 повтора через 60 и 120 с, для `throttled` задержки втрое длиннее (`WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES`, `WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS`). Новый чат повторяется с чистой вкладки, продолжение — кнопкой «Rerun this turn» на ходе с ошибкой; если кнопка недоступна, сообщение отправляется заново с пометкой `meta.duplicatedUserMessage`.
+   - Повторы разрешены в любом раунде хода, но суммарное ожидание повторов за ход ограничено `WEB_GEMINI_AISTUDIO_UNAVAILABLE_BUDGET_MS` (360 000 мс). Сервер передаёт драйверу остаток бюджета; при исчерпании повторов нет.
+   - Ротация возможна только на первой отправке хода в новый чат. После первого `site-unavailable` в ходе сервер берёт **не более одного** нового аккаунта, какой бы ни была категория следующего отказа. Новый аккаунт получает одну попытку без повторов.
+   - В раунде инструментов и в продолженном разговоре ротации нет: после исчерпания повторов ход завершается.
+   - Исход хода — `failed`; строка исхода: `site unavailable (<kind>): accounts=<число> retries=<число> waited=<м>m<с>s`. Отмена и дедлайн прерывают ожидание.
+2. **Строка исхода хода задачи собирается из фиксированного словаря и чисел.** Сервер отдаёт её как `[web-gemini:failed] <начало из таблицы> <поля>`. Текст сайта в строку не входит; маскированный текст сайта лежит в записи доказательств и в журнале. Поэтому ни одна строка исхода AI Studio не содержит встроенных шаблонов сторожа оркестратора (`BUILTIN_QUOTA_PATTERNS` и `BUILTIN_UNAVAILABLE_PATTERNS`): сторож не ставит паузу `quota` и не помечает маршрут `unavailable`, задача получает `failed` и на уровне с `autoFallback` перевыпускается на следующий маршрут цепочки. Так AI Studio ведёт себя при любом отказе: это запасной путь, ждать на нём незачем; кулдауны аккаунтов работают внутри пула.
+   - Поля после начала строки: для `request-size` — `chars=<число> limit=<число>`, а при отказе модели по токенам — `tokens=<число> limit=<число>`, если страница их сообщила; для `site limit reached` — `accounts=<число>`; для остальных — `evidence=<короткий путь>`, если снимок собран.
+   - В обычном чате сообщение об ошибке дополняется маскированным текстом сайта: его читает человек, сторож в обычном чате не участвует.
+3. В сводках `site-unavailable`, `rate-limit`, `site-error`, `safety-blocked` и `human-action` — отказ сайта Google. `WEB_GEMINI_STALLED`, `WEB_GEMINI_STREAM_TIMEOUT`, `capture-failed` и `layout` — обрыв нашим драйвером.
+4. Код ошибки драйвера передаётся клиенту в `error.data.driverCode` для всех категорий таблицы.
+5. Проверка входа `probeAuthHint` для AI Studio не выполняется: признак входа драйвер получает сам.
+6. Доказательства обрыва собираются по inner-agent §7.4: то же расположение и имена файлов, схема `web-gemini-stall-evidence/1` с полем `site: "aistudio"`; неприменимые поля равны `null`. Видимый текст маскируется той же функцией `maskText`.
 
 ## 9. Переменные окружения
 
@@ -144,14 +157,17 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 | `WEB_GEMINI_AISTUDIO_STOP_WAIT_MS` | `30000` | Ожидание выхода драйвера после отмены |
 | `WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES` | `2` | Повторы на первом аккаунте |
 | `WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS` | `60000,120000` | Задержки повторов |
+| `WEB_GEMINI_AISTUDIO_UNAVAILABLE_BUDGET_MS` | `360000` | Суммарное ожидание повторов за ход |
 
 ## 10. Приёмка
 
-1. Офлайн-тесты перечислены в provider-argon.md §6 п. 26–30. Тесты драйвера идут на локальном макете страницы и на стенде не пропускаются.
-2. Живая приёмка на стенде выполняется куратором и сохраняет доказательства:
+1. Офлайн-тесты перечислены в provider-argon.md §6 п. 26–31. Тесты драйвера идут на локальном макете страницы и на стенде не пропускаются.
+2. Живая приёмка на стенде выполняется куратором на публичных материалах (репозиторий `bb-addons`) и сохраняет доказательства:
    - Flash-Lite: новый чат, второй ход в той же вкладке, раунд инструмента `read_file`, отмена и следующий ход;
    - двухканальная проба: три ответа (с тегом `<tool …/>`, с блоком кода, с таблицей), для каждого сохранены перехваченный Markdown и текст страницы; итог пробы записывается в эту спеку новой ревизией;
    - ход AI Studio и следом ход Gemini Web на том же аккаунте: идентификатор группы браузера тот же, вкладка разговора жива;
    - после отказа AI Studio по нагрузке поля сайта `gemini` в `accounts-state.json` не изменились; после следующего хода Gemini Web блок `sites.aistudio` на месте;
-   - Neon High через оркестратор: ревью спеки дошло до ответа и вердикта.
-3. Зеркало стенда обновляется до первого запуска AI Studio: рантайм-файлы скопированы, `cmp` чистый, включая `src/aistudio-driver.js`.
+   - Neon High прямым ходом ACP (`scripts/aistudio-acp-smoke.mjs`) с задачей ревью в форме оркестратора: пакет собран и закреплён на коммите, ответ и строка вердикта получены;
+   - замер: сколько BB ждёт процесс ACP после `SIGTERM` до принудительного завершения; по замеру подтверждается или меняется `WEB_GEMINI_AISTUDIO_STOP_WAIT_MS` и потолок §7 п. 3.
+3. Ход через маршрут оркестратора в приёмку не входит: провайдер получает доверие `public`, а orchestrator.md §33.0 запрещает public-маршруты на проектах вне `publicProjects`. Он проверяется после решения владельца о маршруте и о списке `publicProjects` либо после снятия блокировки (PLUG-460).
+4. Внешний каталог сервера на стенде обновляется вместе с плагином: рантайм-файлы скопированы, `cmp` чистый, включая `src/aistudio-driver.js`.
