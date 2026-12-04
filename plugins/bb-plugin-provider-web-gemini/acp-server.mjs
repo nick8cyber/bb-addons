@@ -2481,7 +2481,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             task.packageSha256 = task.resume.pkg.packageSha256;
             slog("task:package-resume", { sessionId, packageSha256: task.packageSha256, turnNo: tj.turn.turnNo });
           } else {
-            packageOptions = { ...taskAttachmentOptions(s, task), limit: messageLimit, reserveBytes: write ? FILE_CAPTURE_MARKER_BYTES : 0, isFirstTurn: !s.convId };
+            packageOptions = { ...taskAttachmentOptions(s, task), limit: messageLimit, reserveBytes: write ? FILE_CAPTURE_MARKER_BYTES : 0, isFirstTurn: !s.convId,
+              studio: sites.includes("aistudio") };
             const materials = attachments.materials ?? await collectTaskAttachments(context, attachments.blocks, packageOptions);
             if (materials.stats && !task.resume) {
               slog("task:attachments", materials.stats);
@@ -2546,6 +2547,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             spillDir: UPLOADS_DIR,
             spillId: sessionId,
             repo: Boolean(s.cwd),
+            studio: sites.includes("aistudio"),
           });
       }
       // Spill-пакет идёт сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки

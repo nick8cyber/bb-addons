@@ -888,6 +888,17 @@ test("8. toolSystemHeader: repo: false -> нет read_file/git в тексте, 
   assert.match(header, /bb_\* — по указанным аргументам\./);
 });
 
+test("8. toolSystemHeader: путь AI Studio предупреждает, что ссылки и браузинг недоступны, а *.md — пути репозитория", () => {
+  const header = toolSystemHeader(8, { studio: true });
+  const first = header.split("\n")[0];
+  assert.match(first, /встроенные инструменты браузинга \(URL Context, веб-поиск\) недоступны/);
+  assert.match(first, /\*\.md .*пути файлов репозитория/);
+  assert.doesNotMatch(header, /Для веб-поиска используй/);
+  assert.match(header, /<tool name="read_file"/);
+  const packed = packFirstMessage({ text: "Посмотри docs/notes.md", repo: true, studio: true });
+  assert.ok(packed.message.startsWith("[provider tools] Внешние ссылки"), packed.message.slice(0, 80));
+});
+
 /* ---------- Findings 1-4 аудита: неблокирующие замечания ---------- */
 
 test("Finding 1: packFirstMessage лимит ARGON_MAX_MESSAGE_BYTES соблюдается при переполнении", () => {

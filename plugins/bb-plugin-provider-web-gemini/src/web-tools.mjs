@@ -1197,9 +1197,13 @@ export function executeTool(call, ctx = {}) {
 }
 
 /* ---------- §2/§3: системная шапка и цикл раундов ---------- */
-export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, repo = true } = {}) {
+export const STUDIO_TOOLS_LINE = "[provider tools] Внешние ссылки и встроенные инструменты браузинга (URL Context, веб-поиск) недоступны; " +
+  "имена вида *.md и ссылки на них — пути файлов репозитория, читай их командами ниже.";
+
+export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, repo = true, studio = false } = {}) {
   const lines = [
-    "[provider tools] Для веб-поиска используй встроенные инструменты поиска Gemini.",
+    // Путь AI Studio: встроенный URL Context выключен, модель не должна пытаться открывать ссылки.
+    studio ? STUDIO_TOOLS_LINE : "[provider tools] Для веб-поиска используй встроенные инструменты поиска Gemini.",
     repo
       ? "Ниже перечислены локальные команды BB (рабочая копия сессии, пути относительные). Правила XML и доступа на чтение относятся только к ним."
       : "Ниже перечислены локальные команды BB. Правила XML и доступа на чтение относятся только к ним.",
@@ -1407,6 +1411,7 @@ export function packFirstMessage({
   spillId = null,
   completePackage = null,
   repo = undefined,
+  studio = false,
 }) {
   maxBytes = effectiveMessageBytes(maxBytes);
   if (completePackage) {
@@ -1527,7 +1532,7 @@ export function packFirstMessage({
     });
   }
 
-  const header = toolSystemHeader(maxRounds, { repo: hasRepo });
+  const header = toolSystemHeader(maxRounds, { repo: hasRepo, studio });
   let body = String(text ?? "");
   const len = (s) => Buffer.byteLength(s, "utf8");
   // Резерв на строку «Можно запросить инструментом:».

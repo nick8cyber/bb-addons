@@ -1097,7 +1097,7 @@ function renderTaskPackage(context, collected, options, supplements, agentOmissi
   }
 
   const header = [
-    tools.toolSystemHeader(undefined, { pinned: Boolean(pin), repo }),
+    tools.toolSystemHeader(undefined, { pinned: Boolean(pin), repo, studio: Boolean(options.studio) }),
     pin ? "All repository tools use the pinned review tree: " + pin.sha + "\nReview range: " + pin.base + ".." + pin.sha : "",
     taskInstruction(context),
   ].filter(Boolean).join("\n\n");
