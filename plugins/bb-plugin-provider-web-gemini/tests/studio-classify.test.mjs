@@ -35,6 +35,7 @@ const rows = [
 test("every studio error code maps to its table row", async (t) => {
   const mock = await studioServer(t, {
     task: true,
+    accounts: ["a", "b"],
     model: `({ count }) => {
       const [code, , , , , , kind] = ${JSON.stringify(rows)}[count - 1];
       throw new AiStudioError("failed", "Rate limit exceeded, quota exceeded", { code, kind, chars: 1429000, limit: 900000 });
@@ -42,11 +43,12 @@ test("every studio error code maps to its table row", async (t) => {
   });
   const sessionId = await mock.newSession();
   for (const [i, [code, category, cooldownMs, rotatable, parkedReason, prefix, kind]] of rows.entries()) {
-    // Clear the site's cooldown and locks between rows to exercise every error
-    // through the ACP boundary with a single enabled backend.
-    writeFileSync(mock.state + "/accounts-state.json", JSON.stringify({ accounts: {}, leases: {} }));
+    // Leave a second account eligible for request refusals to detect rotation.
+    const accounts = category === "request-unsupported" ? {} : { b: { priority: 0 } };
+    writeFileSync(mock.state + "/accounts-state.json", JSON.stringify({ accounts, leases: {} }));
     const cls = server.classifyFailure({ name: "AiStudioError", code, kind, message: "sign in required quota exceeded" });
     assert.deepEqual({ ...cls, untilMs: 0 }, { category, cooldownMs, rotatable, parkedReason, untilMs: 0 }, code);
+    const previousCalls = mock.requests().length;
     const result = await mock.prompt(sessionId, "verify code " + i);
     assert.ok(result.error?.message.startsWith("[web-gemini:failed] " + prefix), JSON.stringify(result));
     assert.deepEqual(Object.keys(result.error.data).sort(), ["driverCode", "outcome", "reason", "stage"]);
@@ -56,12 +58,41 @@ test("every studio error code maps to its table row", async (t) => {
     if (category === "request-unsupported") {
       const account = mock.ledger().accounts.a;
       assert.deepEqual(account.sites.aistudio, { cooldownUntilMs: 0, parkedReason: null, lockedModels: [], lastError: null });
+      assert.deepEqual(mock.requests().slice(previousCalls).map(({ accountId }) => accountId), ["a"], code);
+    }
+    if (["site-unavailable", "layout", "site-error"].includes(category)) {
+      const { accounts, leases } = mock.ledger();
+      assert.deepEqual(accounts.a.sites.aistudio, {
+        cooldownUntilMs: 0, parkedReason: null, lockedModels: [], lastError: "Rate limit exceeded, quota exceeded",
+      }, code);
+      assert.equal(accounts.a.lastError, undefined);
+      assert.deepEqual(leases, {});
     }
   }
   for (const error of [{}, { code: "unknown" }]) {
     assert.equal(server.classifyFailure({ ...error, name: "AiStudioError", message: "sign in required quota exceeded" }).category, "site-error");
   }
   assert.equal(server.classifyFailure({ code: studio + "SITE_LIMIT", message: "plain error" }).category, "transient");
+});
+
+test("server turn deadline reports a stream timeout", async (t) => {
+  const mock = await studioServer(t, {
+    task: true,
+    accounts: ["a", "b"],
+    env: { WEB_GEMINI_SESSION_CAP_MS: "4000" },
+    model: `async (_, { signal }) => { await delay(60_000, null, { signal }); }`,
+  });
+  const { error } = await mock.prompt(await mock.newSession(), "hit the session cap");
+  assert.equal(error.message, "[web-gemini:failed] stream timeout: evidence=none");
+  assert.deepEqual(error.data, {
+    outcome: "failed", reason: "stream timeout: evidence=none", stage: "generation", driverCode: "WEB_GEMINI_STREAM_TIMEOUT",
+  });
+  assert.deepEqual(mock.requests().map(({ accountId }) => accountId), ["a"]);
+  const { accounts, leases } = mock.ledger();
+  assert.match(accounts.a.sites.aistudio.lastError, /^turn exceeded .* session cap$/);
+  assert.equal(accounts.a.sites.aistudio.parkedReason, null);
+  assert.equal(accounts.a.sites.aistudio.cooldownUntilMs, 0);
+  assert.deepEqual(leases, {});
 });
 
 function patternsIn(file, constant) {

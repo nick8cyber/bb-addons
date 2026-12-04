@@ -1116,11 +1116,9 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
         const breaker = { at: Date.now(), reason: parkedReason, account: backendId };
         if (site === "gemini") {
           state.breaker = breaker;
-          return "breaker";
+        } else {
+          (state.breakers ??= {})[site] = breaker;
         }
-        (state.breakers ??= {})[site] = breaker;
-        e.parkedReason = parkedReason;
-        e.cooldownUntilMs = Math.max(e.cooldownUntilMs ?? 0, untilMs);
         return "breaker";
       }
       e.parkedReason = parkedReason;
@@ -3104,12 +3102,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
             recordStallEvidence(attemptErr.stallEvidence);
           }
-          await releaseLease(backend.id);
+          const error = new Error(`turn exceeded ${attemptDeadlineIsCap ? `${SESSION_CAP_MS / 3600000}h session cap` : `${SEND_DEADLINE_MS / 60000}min deadline`}`);
+          if (STUDIO) {
+            error.code = "WEB_GEMINI_STREAM_TIMEOUT";
+            error.stallEvidence = attemptErr?.stallEvidence;
+            await settleBackend(backend.id, sessionId, 0, error.message, null);
+          } else {
+            await releaseLease(backend.id);
+          }
           activeBackendId = null;
           activeAbort = null;
           activeAttempt = null;
           activePromptSessionId = null;
-          throw new Error(`turn exceeded ${attemptDeadlineIsCap ? `${SESSION_CAP_MS / 3600000}h session cap` : `${SEND_DEADLINE_MS / 60000}min deadline`}`);
+          throw error;
         }
 
         try {
@@ -3180,7 +3185,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           const studioError = STUDIO && err?.name === "AiStudioError";
           const lockedModel = cls.lockedModel ?? (studioError && cls.category === "model-locked" ? profile.model : null);
           let cooled;
-          if (studioError && !cls.untilMs && !cls.parkedReason && !lockedModel) {
+          if (studioError && cls.category === "request-unsupported") {
             await releaseLease(backend.id);
           } else {
             cooled = await settleBackend(backend.id, sessionId, cls.untilMs,
@@ -3336,8 +3341,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
         const maskFn = (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb;
         let reason;
+        let driverCode;
         if (STUDIO) {
-          reason = err instanceof TaskTurnError && !err.code ? err.message : studioOutcomeReason(err, stallRecord, studioStats);
+          driverCode = task.signal.reason === "deadline exceeded" || err?.cancelReason === "deadline"
+            ? "WEB_GEMINI_STREAM_TIMEOUT" : err?.code;
+          reason = err instanceof TaskTurnError && !driverCode ? err.message
+            : studioOutcomeReason(driverCode === err?.code ? err : { code: driverCode }, stallRecord, studioStats);
         } else if (err?.message?.startsWith("recovery_required:")) {
           reason = err.message;
         } else if (isStalled) {
@@ -3360,7 +3369,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         }
         if (tj && reason.startsWith("recovery_required:")) tj.turn.recoveryRequired = true;
         await task.finish("failed", reason);
-        turnError(id, "failed", reason, task.stage, STUDIO ? err.code : undefined);
+        turnError(id, "failed", reason, task.stage, driverCode);
       } else if (STUDIO) {
         const reason = studioOutcomeReason(err, err.stallEvidence && { ...err.stallEvidence.record, evidence: err.stallEvidence.path }, studioStats);
         const detail = webTools.maskForWeb(err.message ?? "");

@@ -159,13 +159,45 @@ async function startMock() {
   return { srv, url: `http://127.0.0.1:${srv.address().port}` };
 }
 
+async function stopChrome(proc, dir) {
+  const signalGroup = (signal) => {
+    if (!proc.pid) return false;
+    try { return process.kill(-proc.pid, signal); }
+    catch (error) {
+      if (error.code !== "ESRCH") throw error;
+      return false;
+    }
+  };
+  try {
+    if (signalGroup("SIGTERM")) {
+      const deadline = Date.now() + 2500;
+      while (signalGroup(0)) {
+        if (Date.now() >= deadline) {
+          const exited = proc.exitCode === null && proc.signalCode === null
+            ? new Promise((resolve) => proc.once("exit", resolve)) : null;
+          signalGroup("SIGKILL");
+          await exited;
+          break;
+        }
+        await delay(50);
+      }
+    }
+  } finally {
+    // Removing a temporary profile is best-effort, including after a failed launch.
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+    catch {}
+  }
+}
+
 async function startChrome() {
   const { chromium } = require("playwright");
   const browserPath = process.env.GEMINI_CHROME_BIN || process.env.CHROME_BIN || chromium.executablePath();
   fs.accessSync(browserPath, fs.constants.X_OK);
   const port = await freePort();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-test-chrome-"));
-  const proc = spawn(browserPath, ["--headless=new", "--no-sandbox", `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, "about:blank"], { stdio: "ignore" });
+  const proc = spawn(browserPath, ["--headless=new", "--no-sandbox", `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, "about:blank"], {
+    detached: true, stdio: "ignore",
+  });
   let spawnError;
   proc.on("error", (error) => { spawnError = error; });
   try {
@@ -180,8 +212,7 @@ async function startChrome() {
     }
     throw new Error("Browser did not open the CDP endpoint at " + browserPath);
   } catch (error) {
-    proc.kill();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await stopChrome(proc, dir);
     throw error;
   }
 }
@@ -204,18 +235,11 @@ export async function makeStudioPage() {
       isNewChat: true, cdpPort: chrome.port, pollMs: 200, ...options }),
     async close() {
       mock.srv.close();
-      if (chrome.proc.exitCode === null && chrome.proc.signalCode === null) {
-        const exited = new Promise((resolve) => chrome.proc.once("exit", resolve));
-        chrome.proc.kill("SIGTERM");
-        await Promise.race([exited, delay(2500, null, { ref: false })]);
-        if (chrome.proc.exitCode === null && chrome.proc.signalCode === null) {
-          chrome.proc.kill("SIGKILL");
-          await exited;
-        }
+      try { await stopChrome(chrome.proc, chrome.dir); }
+      finally {
+        if (oldUrl === undefined) delete process.env.WEB_GEMINI_AISTUDIO_URL;
+        else process.env.WEB_GEMINI_AISTUDIO_URL = oldUrl;
       }
-      fs.rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      if (oldUrl === undefined) delete process.env.WEB_GEMINI_AISTUDIO_URL;
-      else process.env.WEB_GEMINI_AISTUDIO_URL = oldUrl;
     },
   };
 }

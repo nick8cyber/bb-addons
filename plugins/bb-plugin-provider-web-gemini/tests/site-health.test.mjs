@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { server } from "./fixtures/isolated-server.mjs";
+import { studioServer } from "./fixtures/studio-server.mjs";
 import * as legacy from "./fixtures/legacy-state-io.mjs";
 
 const { classifyFailure, loadState, modelSupportedOnAccount, pickBackendFromState, settleBackend, withStateLock } = server;
@@ -57,6 +58,35 @@ test("pool picks by site health, lease stays shared", (t) => {
   state.accounts.b.inUseUntilMs = now + 20_000;
   state.accounts.b.owner = "studio-owner";
   assert.equal(pick("gemini").busyUntil, now + 20_000);
+});
+
+test("studio breaker leaves the last account available", async (t) => {
+  for (const [code, reason] of [["AUTH", "auth-dead"], ["PERMISSION", "human-action"]]) {
+    const driverCode = "WEB_GEMINI_AISTUDIO_" + code;
+    const mock = await studioServer(t, {
+      accounts: ["a", "b"],
+      model: `() => { throw new AiStudioError("failed", "site refused", { code: ${JSON.stringify(driverCode)} }); }`,
+    });
+    const before = Date.now();
+    const parked = { cooldownUntilMs: before + 60_000, parkedReason: "auth-dead", lockedModels: [], lastError: "first refusal" };
+    const webBreaker = { at: before, reason: "auth-dead", account: "a" };
+    writeFileSync(join(mock.state, "accounts-state.json"), JSON.stringify({
+      accounts: { a: { sites: { aistudio: parked } } }, breaker: webBreaker, leases: {},
+    }));
+    const { error } = await mock.prompt(await mock.newSession(), "use the last available account");
+    assert.equal(error.data.driverCode, driverCode);
+    assert.deepEqual(mock.requests().map(({ accountId }) => accountId), ["b"]);
+    const state = mock.ledger();
+    assert.deepEqual(state.accounts.a.sites.aistudio, parked);
+    assert.deepEqual(state.accounts.b.sites.aistudio, {
+      cooldownUntilMs: 0, parkedReason: null, lockedModels: [], lastError: "site refused",
+    });
+    const { at, ...breaker } = state.breakers.aistudio;
+    assert.ok(at >= before && at <= Date.now());
+    assert.deepEqual(breaker, { reason, account: "b" });
+    assert.deepEqual(state.breaker, webBreaker);
+    assert.deepEqual(state.leases, {});
+  }
 });
 
 test("state schema is backward compatible", (t) => {
