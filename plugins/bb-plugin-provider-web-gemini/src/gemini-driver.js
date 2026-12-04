@@ -600,12 +600,27 @@ function temporaryChatError(continuation) {
   return err;
 }
 
+const TEMP_CHAT_IDLE_MS = 2 * 3600_000;
+const HUNG_TAB = Symbol('hung-tab');
+
+// Метка временного чата. Вкладка с зависшим рендерером или открытым alert не отвечает на evaluate:
+// через 1,5 с она считается чужой и не трогается (HUNG_TAB).
+function temporaryChatMarker(page) {
+  if (typeof page.evaluate !== 'function') return Promise.resolve(null);
+  let timer;
+  return Promise.race([
+    page.evaluate(() => window.__bbGeminiTemporaryChat || null).catch(() => null),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(HUNG_TAB), 1500); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function temporaryChatPage(browser, convId, isNewChat) {
-  const cutoff = Date.now() - 2 * 3600_000;
+  const cutoff = Date.now() - TEMP_CHAT_IDLE_MS;
   for (const context of browser.contexts()) {
     for (const page of context.pages()) {
       if (!page.url().startsWith('https://gemini.google.com/')) continue;
-      const marker = await page.evaluate(() => window.__bbGeminiTemporaryChat).catch(() => null);
+      const marker = await temporaryChatMarker(page);
+      if (marker === HUNG_TAB) continue;
       if (marker?.id === convId && !isNewChat) return page;
       if (marker?.lastUsed < cutoff) await page.close().catch(() => {});
     }
@@ -629,8 +644,13 @@ async function getGeminiPage(browser, options = {}) {
     for (const page of pages) {
       const url = page.url();
       if (url.startsWith('https://gemini.google.com')) {
-        if (typeof page.evaluate === 'function' &&
-            await page.evaluate(() => Boolean(window.__bbGeminiTemporaryChat)).catch(() => false)) continue;
+        const marker = await temporaryChatMarker(page);
+        if (marker === HUNG_TAB) continue;
+        if (marker) {
+          // Временные вкладки защищённого пути не берём; простаивающие убираем и с обычного пути.
+          if (marker.lastUsed < Date.now() - TEMP_CHAT_IDLE_MS) pagesToClose.push(page);
+          continue;
+        }
         if (!geminiPage) {
           geminiPage = page;
         } else {

@@ -12474,3 +12474,28 @@ test("53. PLUG-381 audit4: service-only message-content is not an answer in live
     assert.equal(res.textSource, "mc");
   }
 });
+
+test("tab selection skips a Gemini tab that does not answer and cleans idle temporary tabs", async () => {
+  const closed = [];
+  const page = (url, evaluate) => ({ url: () => url, evaluate, close: async () => { closed.push(url); } });
+  const hung = page("https://gemini.google.com/app/hung", () => new Promise(() => {}));
+  const idleTemp = page("https://gemini.google.com/app/idle", async () => ({ id: "web-temp-old", lastUsed: Date.now() - 3 * 3600_000 }));
+  const freshTemp = page("https://gemini.google.com/app/fresh", async () => ({ id: "web-temp-new", lastUsed: Date.now() }));
+  const ordinary = page("https://gemini.google.com/app", async (fn) => {
+    // метка временного чата отсутствует; остальные вызовы — проверки страницы без окон
+    return String(fn).includes("__bbGeminiTemporaryChat") ? null : false;
+  });
+  Object.assign(ordinary, {
+    waitForTimeout: async () => {},
+    $: async () => null,
+    $$: async () => [],
+    keyboard: { press: async () => {} },
+    frames: () => [],
+  });
+  const browser = { contexts: () => [{ pages: () => [hung, idleTemp, freshTemp, ordinary] }] };
+  const started = Date.now();
+  const chosen = await driver.getGeminiPage(browser);
+  assert.equal(chosen, ordinary);
+  assert.ok(Date.now() - started < 5000, "a hung tab does not block selection");
+  assert.deepEqual(closed, ["https://gemini.google.com/app/idle"]);
+});
