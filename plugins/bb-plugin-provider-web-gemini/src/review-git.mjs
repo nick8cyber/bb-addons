@@ -23,7 +23,7 @@ function decodeText(bytes) {
   }
 }
 
-async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = false, binary = false, signal, attributes, isolated } = {}) {
+async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = false, binary = false, signal, attributes, isolated, input } = {}) {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "0" };
   if (isolated) {
     for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
@@ -38,9 +38,11 @@ async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = fals
   else delete env.GIT_ATTR_SOURCE;
   let result;
   try {
-    result = await runFile("git", ["--no-pager", "-c", "core.warnAmbiguousRefs=true", ...args], {
+    const running = runFile("git", ["--no-pager", "-c", "core.warnAmbiguousRefs=true", ...args], {
       cwd, env, maxBuffer: maxBytes, timeout: TOOL_TIMEOUT_MS, encoding: "buffer", ...(signal ? { signal } : {}),
     });
+    if (input != null) running.child.stdin.end(input);
+    result = await running;
   } catch (error) {
     signal?.throwIfAborted();
     if (allow.includes(error.code) && (!error.stderr?.length || args[0] === "rev-parse")) return null;
@@ -485,33 +487,95 @@ function gitScope(files, scope) {
   return !files.length || files.includes(scope) ? (scope === "." ? [] : [scope]) : files;
 }
 
+// Files whose full text is checked before the first MAX_GREP_LINES verified
+// rows are found. Later candidates are counted, not verified.
+const GREP_MAX_FILES = 400;
+
 async function grepTree(root, sha, query, rel, options, scope, mask) {
   const { maxBytes, signal, isolated } = options;
   const data = await git(root, ["grep", "-E", "--no-recurse-submodules", "--no-textconv", "--no-color", "--no-heading", "-H", "-z", "-n", "-I", "-e", query,
     ...(sha ? [sha] : ["--untracked"]), "--", ...gitScope([], rel).map(literal)],
   { ...options, allow: [1], attributes: sha }) ?? "";
-  const rows = [];
-  let total = 0;
-  let currentFile, view;
+  const candidates = [];
   for (const [, file, line, candidate] of grepMatches(data)) {
     if (sha && !file.startsWith(sha + ":")) continue;
-    const name = sha ? file.slice(sha.length + 1) : file;
-    if (name !== currentFile) {
-      currentFile = name;
-      view = null;
+    candidates.push({ name: sha ? file.slice(sha.length + 1) : file, line: Number(line), candidate });
+  }
+  const rows = [];
+  const views = new Map();
+  let index = 0;
+  while (index < candidates.length && rows.length < MAX_GREP_LINES && views.size < GREP_MAX_FILES) {
+    // Read only the files that can still contribute visible rows.
+    const wanted = [];
+    for (let i = index, budget = MAX_GREP_LINES - rows.length; i < candidates.length && budget > 0; i++, budget--) {
+      const { name } = candidates[i];
+      if (!views.has(name) && !wanted.includes(name)) wanted.push(name);
+      if (views.size + wanted.length >= GREP_MAX_FILES) break;
+    }
+    const texts = sha ? await pinnedTexts(root, sha, wanted, maxBytes, signal, isolated)
+      : new Map(await Promise.all(wanted.map(async (name) => [name,
+        await readMaterial(root, null, name, maxBytes, signal, isolated).catch(() => { signal?.throwIfAborted(); return null; })])));
+    for (const name of wanted) {
+      const text = texts.get(name);
+      views.set(name, text == null ? null : grepFileView(text, mask));
+    }
+    for (; index < candidates.length && rows.length < MAX_GREP_LINES; index++) {
+      const { name, line, candidate } = candidates[index];
+      if (!views.has(name)) break;
+      const content = views.get(name)?.(line, candidate);
+      if (content != null) rows.push(JSON.stringify(sessionPath(name, scope)) + ":" + line + ":" + content);
+    }
+  }
+  const unchecked = candidates.length - index;
+  const output = (rows.length ? rows : ["(no matches)"]).join("\n");
+  if (!unchecked) return { output, range: { included: rows.length, total: rows.length } };
+  return {
+    output: output + `\n[showing ${rows.length} results; ${unchecked} more candidate lines not checked, narrow the pattern or path]`,
+    range: { included: rows.length, total: rows.length + unchecked },
+  };
+}
+
+// Reads the regular blobs of a pinned tree with one ls-tree and one cat-file
+// process per batch. Paths that are not regular files, too large or not UTF-8
+// map to null, as readMaterial would reject them.
+async function pinnedTexts(root, sha, names, maxBytes, signal, isolated) {
+  const texts = new Map();
+  if (!names.length) return texts;
+  const listing = await git(root, ["ls-tree", "-z", "-l", sha, "--", ...names.map(literal)], { signal, isolated });
+  const blobs = [];
+  for (const row of listing.split("\0")) {
+    const tab = row.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, type, oid, size] = row.slice(0, tab).split(/ +/);
+    const name = row.slice(tab + 1);
+    if (type === "blob" && normalFile(mode) && Number(size) <= maxBytes && names.includes(name)) {
+      blobs.push({ name, oid, size: Number(size) });
+    }
+  }
+  for (let start = 0; start < blobs.length;) {
+    let end = start, bytes = 0;
+    while (end < blobs.length && (end === start || bytes + blobs[end].size <= maxBytes)) bytes += blobs[end++].size;
+    const batch = blobs.slice(start, end);
+    start = end;
+    const out = await git(root, ["cat-file", "--batch"], {
+      signal, isolated, binary: true, input: batch.map(({ oid }) => oid).join("\n") + "\n",
+      maxBytes: bytes + batch.length * 200,
+    });
+    let offset = 0;
+    for (const { name, oid } of batch) {
+      const header = out.indexOf(10, offset);
+      const [gotOid, type, size] = out.subarray(offset, header).toString("latin1").split(" ");
+      if (gotOid !== oid || type !== "blob") throw new Error("git cat-file: unexpected object");
+      const content = out.subarray(header + 1, header + 1 + Number(size));
+      offset = header + 2 + Number(size);
       try {
-        const text = await readMaterial(root, sha ? { sha } : null, name, maxBytes, signal, isolated);
-        view = grepFileView(text, mask);
+        texts.set(name, decodeText(content));
       } catch {
-        signal?.throwIfAborted();
+        texts.set(name, null);
       }
     }
-    const content = view?.(Number(line), candidate);
-    if (content == null) continue;
-    total++;
-    if (rows.length < MAX_GREP_LINES) rows.push(JSON.stringify(sessionPath(name, scope)) + ":" + line + ":" + content);
   }
-  return limited(rows.length ? rows : ["(no matches)"], total, MAX_GREP_LINES);
+  return texts;
 }
 
 function readLines(content, { from, to }) {

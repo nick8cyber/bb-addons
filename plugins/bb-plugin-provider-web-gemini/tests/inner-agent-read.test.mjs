@@ -4266,6 +4266,36 @@ test("grep omits matches in multiline secrets from both the working and pinned t
   }
 });
 
+test("pinned grep reads blobs in batches and stops verifying after the result limit", async (t) => {
+  const { executePinned } = await import("../src/review-git.mjs");
+  const { repo, git, write } = setup(t);
+  for (let i = 0; i < 600; i++) write(`many/f${String(i).padStart(3, "0")}.js`, `import a${i} from "x";\nimport b from "y";\n`);
+  write("many/secret.js", ["-----BEGIN", "PRIVATE KEY-----"].join(" ") + "\nimport hidden\n-----END PRIVATE KEY-----\n");
+  write("many/link-target.js", "import via link\n");
+  symlinkSync("import hidden link", join(repo, "many/link.js"));
+  git("add", "many");
+  git("commit", "-m", "Many imports");
+  const sha = git("rev-parse", "HEAD");
+  const signal = new AbortController().signal;
+  const grep = (pattern, path = "many") => executePinned({ name: "grep", args: { path, pattern } }, repo, { sha }, null, 25_000_000, signal);
+
+  const started = performance.now();
+  const wide = await grep("import");
+  const elapsed = performance.now() - started;
+  const rows = wide.output.split("\n");
+  assert.equal(rows.length, 101);
+  assert.match(rows[0], /^"many\/f000\.js":1:import a0 from "x";$/);
+  assert.match(rows.at(-1), /^\[showing 100 results; \d+ more candidate lines not checked/);
+  assert.equal(wide.range.included, 100);
+  assert.ok(wide.range.total >= 1202);
+  // The previous per-file verification spawned two Git processes for each of the 600 files.
+  assert.ok(elapsed < 3000, `pinned grep took ${Math.round(elapsed)} ms`);
+
+  const narrow = await grep("import (hidden|via)");
+  assert.equal(narrow.output, '"many/link-target.js":1:import via link');
+  assert.deepEqual(narrow.range, { included: 1, total: 1 });
+});
+
 test("explicit review range excludes the base and older history from log and blame traversal", async (t) => {
   const { executePinned } = await import("../src/review-git.mjs");
   const { repo, git, write } = setup(t);
