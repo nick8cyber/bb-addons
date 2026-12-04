@@ -1220,6 +1220,63 @@ test("an identity check on the guarded Web route leaves the account to ordinary 
   assert.deepEqual(web.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"]]);
 });
 
+const urlContextFailure = `(convId) => Object.assign(new Error("AI Studio: модель запросила URL Context, ответа нет"),
+  { code: "WEB_GEMINI_AISTUDIO_URL_CONTEXT", urlContext: true, convId })`;
+
+test("a URL Context callout gets one corrective message in the same AI Studio chat", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ site, count, convId, prompt }) => {
+    const fail = ${urlContextFailure};
+    if (count === 1) throw fail("aist-studio-chat");
+    return { text: ${JSON.stringify(FINAL)} };
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  const response = await app.prompt(await app.newSession(), task("Review [0075](0075-adr.md)", { ref: "review" }));
+  assert.ok(!response.error, JSON.stringify(response.error));
+  const requests = app.requests();
+  assert.deepEqual(requests.map(({ site, convId }) => [site, convId ?? null]), [["aistudio", null], ["aistudio", "aist-studio-chat"]]);
+  assert.match(requests[0].prompt, /^\[provider tools\] Внешние ссылки и встроенные инструменты браузинга/);
+  assert.match(requests[1].prompt, /URL Context недоступен\. Ссылки и имена вида \*\.md — это пути в репозитории/);
+  assert.ok(requests[1].prompt.length < 400, "the corrective message is short, the package is not resent");
+  assert.equal(requests[1].files.length, 0);
+});
+
+test("a repeated URL Context callout in a new chat falls back to temporary Gemini Web", async (t) => {
+  const repo = setup(t);
+  for (const asTask of [false, true]) {
+    const app = fixture(t, repo, `({ site, convId }) => {
+      const fail = ${urlContextFailure};
+      if (site === "aistudio") throw fail(convId || "aist-studio-chat");
+      return { text: ${JSON.stringify(FINAL)} };
+    }`, { owner: asTask ? undefined : false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+    const session = await app.newSession();
+    const response = await app.prompt(session, asTask ? task("Review the change", { ref: "review" }) : "Say OK");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    const requests = app.requests();
+    assert.deepEqual(requests.map(({ site, convId }) => [site, convId ?? null]),
+      [["aistudio", null], ["aistudio", "aist-studio-chat"], ["gemini", null]]);
+    assert.equal(requests[2].temporary, true);
+    assert.equal(requests[2].stopOnAccountGate, true);
+    assert.equal(requests[2].prompt, requests[0].prompt, "Gemini Web gets the original message, not the correction");
+    const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+    assert.ok(!(state.accounts["web-fixture"].aistudio?.cooldownUntilMs > Date.now()), "a site fault does not pause the account");
+  }
+});
+
+test("a repeated URL Context callout mid-conversation ends the turn without switching sites", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ site, count, convId }) => {
+    const fail = ${urlContextFailure};
+    if (count > 1) throw fail(convId);
+    return { text: "First answer" };
+  }`, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  const session = await app.newSession();
+  assert.equal((await app.prompt(session, "Say OK")).result?.stopReason, "end_turn");
+  const second = await app.prompt(session, "Continue");
+  assert.match(JSON.stringify(second.error), /URL Context/);
+  assert.deepEqual(app.requests().map(({ site, convId }) => [site, convId ?? null]),
+    [["aistudio", null], ["aistudio", "fixture-conversation-1"], ["aistudio", "fixture-conversation-1"]]);
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));

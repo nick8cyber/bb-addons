@@ -41,6 +41,10 @@ const require = createRequire(join(HERE, "package.json"));
 const browserGroups = require("./src/browser-groups.cjs");
 const { MODEL_REFUSAL_CODE, isModelRefusal, modelRefusalError } = modelRefusal;
 const MODEL_REFUSAL_RETRY_MS = 2_000;
+// AI Studio показал «Enable URL Context» (или ответ из одних мыслей): одно поручение в том же разговоре.
+const URL_CONTEXT_CODE = "WEB_GEMINI_AISTUDIO_URL_CONTEXT";
+export const URL_CONTEXT_NOTICE = "URL Context недоступен. Ссылки и имена вида *.md — это пути в репозитории; " +
+  "читай их только командами <tool .../> из описания инструментов. Продолжай задачу.";
 
 // Diagnostics must stay off stdout — it is the JSON-RPC channel.
 console.log = console.error;
@@ -67,6 +71,7 @@ const SITE_FAILURE_LABELS = {
   "upload-consent": "требуется согласие на загрузку файлов аккаунта",
   "permission": "отказ в доступе для аккаунта",
   "model-refusal": "шаблонный отказ модели на аккаунте",
+  "url-context": "нет ответа (запрос URL Context) на аккаунте",
   "unknown-dialog": "требуется подтверждение для аккаунта",
   "transient": "сбой запроса на аккаунте",
 };
@@ -1021,6 +1026,10 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
   }
   if (err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
     return { category: "conversation-lost", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === URL_CONTEXT_CODE) {
+    // Сбой сайта, а не аккаунта: без паузы и ротации; в auto новый чат переходит на другой сайт.
+    return { category: "url-context", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
 
   if (err?.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT" || /согласие AI Studio на загрузку|copyright acknowledgement|media upload consent/i.test(message)) {
@@ -2322,6 +2331,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let stallRetries = 0;
       let refusalRetried = false;
       let pinnedRefusalRetry = false;
+      let urlContextNotice = null; // { fresh, previous } после отправленного поручения про URL Context
       let refusalReplay = null;
       const refusalRetryFits = () => !refusalRetried &&
         Date.now() + MODEL_REFUSAL_RETRY_MS < (task?.deadline ?? turnDeadline);
@@ -2933,6 +2943,40 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
                 openSearchToolCalls.length = 0;
+                if (site === "aistudio" && error.code === URL_CONTEXT_CODE && error.convId && !urlContextNotice &&
+                    !emittedAnswer && !s.cancelled && !abortCtrl.signal.aborted && !task?.signal.aborted) {
+                  // Разговор цел: одно короткое поручение в той же вкладке (Rerun повторил бы тот же запрос).
+                  urlContextNotice = {
+                    fresh: !expectedConvId,
+                    previous: { convId: s.convId, backend: s.backend, delivered, turnConvId: tj?.turn.convId, turnDelivered: tj?.turn.delivered },
+                  };
+                  slog("aistudio:url-context", { sessionId, account: backend.id, fresh: urlContextNotice.fresh });
+                  s.convId = error.convId;
+                  s.site = site;
+                  s.backend = backend;
+                  s.guardAccountGate = stopOnAccountGate;
+                  s.temporaryChat = temporary;
+                  filesPending = null;
+                  if (task) {
+                    delivered = true;
+                    Object.assign(tj.turn, { delivered: true, site, convId: error.convId, backendId: backend.id, guardAccountGate: stopOnAccountGate });
+                    persistJournal();
+                  }
+                  return sendOnce(URL_CONTEXT_NOTICE, false);
+                }
+                if (error.code === URL_CONTEXT_CODE && urlContextNotice?.fresh) {
+                  // Повтор не помог в чате, который открыла эта же попытка: это сбой сайта. Разговор не
+                  // продолжаем, чтобы в auto сработал переход на другой сайт по обычным правилам.
+                  const { previous } = urlContextNotice;
+                  s.convId = previous.convId;
+                  s.backend = previous.backend;
+                  delivered = previous.delivered;
+                  if (task) {
+                    tj.turn.convId = previous.turnConvId ?? null;
+                    tj.turn.delivered = previous.turnDelivered;
+                    persistJournal();
+                  }
+                }
                 if (!task && expectedConvId && error.code === MODEL_REFUSAL_CODE && !emittedAnswer && refusalRetryFits()) {
                   pinnedRefusalRetry = true;
                   noteRefusalRetry(site);
@@ -3355,7 +3399,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
-            (cls.rotatable || refused || cls.category === "upload-consent" || cls.category === "permission");
+            (cls.rotatable || refused || ["upload-consent", "permission", "url-context"].includes(cls.category));
           const alternateSite = canFallback && site === sites[0] ? sites[1] : undefined;
           const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
             cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
