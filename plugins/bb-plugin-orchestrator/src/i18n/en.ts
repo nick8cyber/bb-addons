@@ -679,7 +679,7 @@ export const EN: Record<string, string> = {
   "cli.delegateUsage":
     "usage: bb orchestrator delegate <KEY> --level <level> " +
     "[--route <r>|--preset <p>] [--instructions <t>] " +
-    "[--from <sha|branch>] [--attach <p>]… [--fresh] [--no-code]",
+    "[--from <sha|branch>] [--attach <p>]… [--privacy normal|strict] [--fresh] [--no-code]",
 
   // ── policy.ts parse errors ──────────────────────────────────────────
   "pol.empty":
@@ -816,6 +816,7 @@ export const EN: Record<string, string> = {
   "tool.delAttach":
     "Repo file paths to list in the task instructions (§20.1 п.4)",
   "tool.delKind": "Delegation kind, e.g. 'spec_review' (§31.9)",
+  "tool.delPrivacy": "Task privacy: normal (default) or strict — strict runs only on trusted routes (§33.0, Zero-Leak §5.2)",
   "tool.delBaseSha": "Explicit base SHA for spec review range (§31.9)",
   "tool.delHeadSha": "Explicit head SHA for spec review range (§31.9)",
   "tool.status":
@@ -1195,6 +1196,14 @@ export const EN: Record<string, string> = {
   "zl.sandboxMessage": "route {route} (trust: {trust}) is not admitted to project {projectId}: the project is confidential ({reasons}) and Zero-Leak Sandbox is not implemented (§33.0)",
   "zl.sandboxHint": "add a trusted-cloud/trusted-local route to the level chain; the owner lists public repositories in the policy publicProjects field",
   "zl.visibility": "zero-leak: песочница не реализована; public-маршруты закрыты для конфиденциальных проектов (§33.0)",
+  "zl.strictMessage": "route-unavailable: route {route} (trust: {trust}) is not admitted to project {projectId}: the task touches confidentialPaths or is marked --privacy strict ({reasons}), and no trusted route is available; automatic fallback to public routes is forbidden by the security policy (§5.2)",
+  "zl.strictHint": "dispatch the task to a trusted-cloud/trusted-local route or wait until one is free",
+  "zl.untrustedMessage": "route {route} (trust: {trust}) is not admitted to project {projectId}: the binding or materials are unconfirmed ({reasons}); a public launch is forbidden even in the sandbox (§33.0)",
+  "zl.untrustedHint": "such materials are audited only on trusted-cloud/trusted-local routes",
+  "zl.unavailableMessage": "sandbox-unavailable: route {route} (trust: {trust}) is not admitted to project {projectId}: Snapshot Sandbox is unavailable (bwrap preflight failed or the route holds sandbox-unavailable); a public launch on a bare worktree is forbidden (§33.0)",
+  "zl.unavailableHint": "check bwrap and unprivileged user namespaces on the host; the hold lifts itself after a successful preflight",
+  "zl.preflight": "zero-leak: bwrap preflight: {status} (diagnostics; does not block publicProjects until the sandbox is active)",
+  "zl.visibilityActive": "zero-leak: Snapshot Sandbox active; public routes run only in the sandbox; preflight: {status} (§33.0)",
   "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",
   "zl.needsPreset": "needs-configuration: route {route} declares provider {expected}, but preset {preset} provides {actual}",
   "zl.presetMissingProvider": "needs-configuration: preset {preset} has no providerId for route {route}",

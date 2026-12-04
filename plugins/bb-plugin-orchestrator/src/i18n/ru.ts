@@ -677,7 +677,7 @@ export const RU: Record<string, string> = {
   "cli.delegateUsage":
     "usage: bb orchestrator delegate <KEY> --level <уровень> " +
     "[--route <м>|--preset <п>] [--instructions <т>] " +
-    "[--from <sha|branch>] [--attach <п>]… [--fresh] [--no-code]",
+    "[--from <sha|branch>] [--attach <п>]… [--privacy normal|strict] [--fresh] [--no-code]",
 
   // ── policy.ts parse errors ──────────────────────────────────────────
   "pol.empty":
@@ -825,6 +825,7 @@ export const RU: Record<string, string> = {
   "tool.delAttach":
     "Пути файлов из репозитория — списком в инструкции задачи (§20.1 п.4)",
   "tool.delKind": "Тип раздачи, например 'spec_review' (§31.9)",
+  "tool.delPrivacy": "Приватность задачи: normal (по умолчанию) или strict — strict только на доверенные маршруты (§33.0, Zero-Leak §5.2)",
   "tool.delBaseSha": "Явный базовый SHA диапазона ревью спецификации (§31.9)",
   "tool.delHeadSha": "Явный головной SHA диапазона ревью спецификации (§31.9)",
   "tool.status":
@@ -1207,6 +1208,14 @@ export const RU: Record<string, string> = {
   "zl.sandboxMessage": "маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: проект конфиденциальный ({reasons}), а песочница Zero-Leak Sandbox не реализована (§33.0)",
   "zl.sandboxHint": "добавьте в цепочку уровня маршрут trusted-cloud/trusted-local; публичный репозиторий владелец вносит в publicProjects политики",
   "zl.visibility": "zero-leak: песочница не реализована; public-маршруты закрыты для конфиденциальных проектов (§33.0)",
+  "zl.strictMessage": "route-unavailable: маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: задача затрагивает confidentialPaths или помечена --privacy strict ({reasons}), но доверенные маршруты недоступны; автоматический фоллбэк на public-маршруты запрещён политикой безопасности (§5.2)",
+  "zl.strictHint": "раздайте задачу на маршрут trusted-cloud/trusted-local или дождитесь его освобождения",
+  "zl.untrustedMessage": "маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: привязка или материалы не подтверждены ({reasons}); запуск на public запрещён даже в песочнице (§33.0)",
+  "zl.untrustedHint": "аудит таких материалов проводится только на маршрутах trusted-cloud/trusted-local",
+  "zl.unavailableMessage": "sandbox-unavailable: маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: Snapshot Sandbox недоступна (preflight bwrap не прошёл или маршрут на удержании sandbox-unavailable); запуск public на голом worktree запрещён (§33.0)",
+  "zl.unavailableHint": "проверьте bwrap и unprivileged userns на хосте; удержание снимется само при успешном preflight",
+  "zl.preflight": "zero-leak: проверка bwrap: {status} (диагностика; publicProjects не блокирует, пока песочница не включена)",
+  "zl.visibilityActive": "zero-leak: Snapshot Sandbox активна; public-маршруты работают только в песочнице; preflight: {status} (§33.0)",
   "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",
   "zl.needsPreset": "needs-configuration: маршрут {route} объявляет провайдера {expected}, а пресет {preset} даёт {actual}",
   "zl.presetMissingProvider": "needs-configuration: пресет {preset} не содержит providerId для маршрута {route}",

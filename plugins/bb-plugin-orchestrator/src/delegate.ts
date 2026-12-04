@@ -51,6 +51,7 @@ import {
   normalizeTaskKey,
   type DelegationRow,
   type DelegationStore,
+  type ReleaseRow,
 } from "./store.js";
 import type { ResolvedProject } from "./release-config.js";
 import {
@@ -89,10 +90,31 @@ import {
   samePresetSnapshot,
   withPresetSnapshot,
   normalizeGitOrigin,
+  attachZeroLeakLaunch,
+  effectiveRouteTrust,
+  isZeroLeakRefusal,
+  matchesConfidentialPaths,
+  parseZeroLeakPrivacy,
+  withExecutionMode,
+  withZeroLeakLaunch,
   zeroLeakGate,
   type PresetSnapshot,
+  type ZeroLeakExecutionMode,
+  type ZeroLeakPrivacy,
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
+import {
+  admissionHoldScope,
+  sandboxAdmission,
+  type SandboxAdmission,
+} from "./zero-leak-sandbox.js";
+import {
+  collectTaskDiffs,
+  resolveTouchesConfidentialPaths,
+  touchesFromCollected,
+  type CollectedTaskDiffs,
+  type TaskDiffSource,
+} from "./zero-leak-touch.js";
 
 export interface SetupError {
   step: string;
@@ -123,6 +145,8 @@ export interface DelegateParams {
   baseSha?: string;
   headSha?: string;
   projectId?: string;
+  /** §33.0 п.3 / Zero-Leak §5.2: `--privacy <normal|strict>` (default normal). */
+  privacy?: ZeroLeakPrivacy;
 }
 
 export interface DelegateResult {
@@ -144,6 +168,8 @@ export interface DelegateResult {
   baseUnchecked?: string;
   /** §20.1 п.5: routes skipped in this dispatch («пропущен X: причина»). */
   skipped?: { route: string; reason: string }[];
+  /** §33.0 п.4: how the admitted route runs (`snapshot-sandbox` for public). */
+  executionMode?: ZeroLeakExecutionMode;
 }
 
 interface DispatchResponse {
@@ -482,8 +508,11 @@ function throwIfZeroLeakDenied(args: {
   projectId: string | null | undefined;
   policy: Policy;
   hasUntrustedOperatorMetadata?: boolean;
+  privacy?: ZeroLeakPrivacy;
+  touchesConfidentialPaths?: boolean;
+  sandboxAvailable?: boolean;
   t: T;
-}): void {
+}): ZeroLeakExecutionMode {
   const gate = zeroLeakGate(
     {
       route: args.route,
@@ -491,10 +520,123 @@ function throwIfZeroLeakDenied(args: {
       projectId: args.projectId,
       policy: args.policy,
       hasUntrustedOperatorMetadata: args.hasUntrustedOperatorMetadata,
+      privacy: args.privacy,
+      touchesConfidentialPaths: args.touchesConfidentialPaths,
+      sandboxAvailable: args.sandboxAvailable,
     },
     args.t,
   );
   if (!gate.allowed) throw gate.error;
+  return gate.executionMode;
+}
+
+/** The asynchronous half of the fresh per-launch inputs, read BEFORE the
+ * final policy read: the task diff (when the policy known so far declares
+ * `confidentialPaths`) and, in `snapshot-sandbox` mode, a live probe. */
+export interface PreparedLaunchInputs {
+  privacy: ZeroLeakPrivacy;
+  storedTouch: boolean;
+  attachPaths: string[];
+  diffs: CollectedTaskDiffs;
+  sandbox: SandboxAdmission;
+}
+
+export async function prepareLaunchInputs(
+  context: Pick<
+    DelegationAdmissionContext,
+    "privacy" | "touchesConfidentialPaths" | "attachPaths" | "diffs"
+  >,
+  policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
+  deps: { store: DelegationStore; cmd?: CmdRunner; now?: () => number },
+): Promise<PreparedLaunchInputs> {
+  return {
+    privacy: context.privacy ?? "normal",
+    storedTouch: context.touchesConfidentialPaths === true,
+    attachPaths: context.attachPaths ?? [],
+    // Skipped only when the known policy declares no confidential path; a
+    // path declared by the final read then counts as a touch (fail-closed).
+    diffs: await collectTaskDiffs(deps.cmd, context.diffs ?? [], {
+      skip: policyHint != null && !(policyHint.confidentialPaths ?? []).length,
+    }),
+    sandbox: await sandboxAdmission(deps.store, policyHint, { now: deps.now }),
+  };
+}
+
+/** The synchronous half, evaluated on the policy read right before the
+ * gate (same turn as the refusal): the confidential touch under the
+ * CURRENT `confidentialPaths` and, for a public route, the live probe of
+ * this decision plus no `sandbox` hold on the route. */
+export function finishLaunchInputs(
+  prepared: PreparedLaunchInputs,
+  policy: Pick<Policy, "confidentialPaths"> | null | undefined,
+  routeName: string,
+  route?: Pick<PolicyRoute, "provider" | "trust"> | null,
+): { privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean; sandboxAvailable: boolean } {
+  const isPublic = !route || effectiveRouteTrust(route).trust === "public";
+  return {
+    privacy: prepared.privacy,
+    touchesConfidentialPaths: touchesFromCollected(prepared.diffs, {
+      confidentialPaths: policy?.confidentialPaths,
+      paths: prepared.attachPaths,
+      storedTouch: prepared.storedTouch,
+    }),
+    sandboxAvailable: isPublic && prepared.sandbox.available(routeName),
+  };
+}
+
+/** §33.0 п.3 / Zero-Leak §3.2 п.3: the FRESH per-launch zero-leak inputs
+ * of a stored delegation — privacy, the confidential touch recomputed
+ * under the CURRENT policy over the stored/declared paths AND the task
+ * diff (fail-closed when a declared diff cannot be read), and — only in
+ * `snapshot-sandbox` mode — a live `probeSandbox()` plus the absence of a
+ * `sandbox` hold on the route. */
+export async function launchZeroLeakInputs(
+  context: Pick<
+    DelegationAdmissionContext,
+    "privacy" | "touchesConfidentialPaths" | "attachPaths" | "diffs"
+  >,
+  policy: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
+  deps: { store: DelegationStore; cmd?: CmdRunner; now?: () => number },
+  routeName: string,
+  route?: Pick<PolicyRoute, "provider" | "trust"> | null,
+): Promise<{ privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean; sandboxAvailable: boolean }> {
+  const prepared = await prepareLaunchInputs(context, policy, deps);
+  return finishLaunchInputs(prepared, policy, routeName, route);
+}
+
+/** Privacy and the fresh confidential touch of a stored delegation row
+ * (its paths and task diff) — no sandbox probe. */
+export async function rowLaunchTouch(
+  row: DelegationRow | null | undefined,
+  policy: Pick<Policy, "confidentialPaths"> | null | undefined,
+  deps: TouchDeps,
+): Promise<{ privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean }> {
+  if (!row) return { privacy: "normal", touchesConfidentialPaths: false };
+  const stored = storedLaunchContext(row);
+  return {
+    privacy: stored.privacy,
+    touchesConfidentialPaths: await resolveTouchesConfidentialPaths({
+      confidentialPaths: policy?.confidentialPaths,
+      paths: stored.attachPaths,
+      storedTouch: stored.touchesConfidentialPaths,
+      diffs: await taskBranchDiffSources(row, deps),
+      cmd: deps.cmd,
+    }),
+  };
+}
+
+/** The asynchronous half for a launch tied to a stored delegation row
+ * (or none — a helper of a coordinator): the row's privacy, stored and
+ * declared paths, its task diff and (snapshot-sandbox) a live probe. */
+export async function rowPrepareLaunchInputs(
+  row: DelegationRow | null | undefined,
+  policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
+  deps: TouchDeps & { now?: () => number },
+): Promise<PreparedLaunchInputs> {
+  const context = row
+    ? { ...storedLaunchContext(row), diffs: await taskBranchDiffSources(row, deps) }
+    : {};
+  return prepareLaunchInputs(context, policyHint, deps);
 }
 
 /** orchestrator-release §2 r10 п.4: the release-auditor thread is
@@ -701,7 +843,43 @@ export async function runDelegate(
     }
   }
 
-  const held = store.heldGroups(Date.now());
+  // §17.3: the continuation point is read before admission — the task
+  // branch it names is part of the task's files (Zero-Leak §3.2 п.3).
+  const continueFrom = params.fresh
+    ? null
+    : (params.from ??
+      (await store.continuePoint(
+        taskKey,
+        // no git access (tests, odd embedders) → the timestamp heuristic
+        deps.cmd
+          ? async (repoPath, a, b) => {
+              const r = await deps.cmd!.run(
+                "git",
+                ["-C", repoPath, "merge-base", "--is-ancestor", a, b],
+                { timeoutMs: 30_000 },
+              );
+              return r.exitCode === 0;
+            }
+          : undefined,
+      )) ?? null);
+
+  // §33.0 п.3 / Zero-Leak §3.2 п.3: `--privacy` and the confidential touch
+  // of the `--attach` paths AND the files changed on the task branch
+  // (fail-closed when that diff cannot be read). In `snapshot-sandbox`
+  // mode a live preflight runs for this decision (no cache).
+  const privacy = parseZeroLeakPrivacy(params.privacy);
+  const touchesConfidentialPaths = await resolveTouchesConfidentialPaths({
+    confidentialPaths: policy.confidentialPaths,
+    paths: params.attach ?? [],
+    diffs: [{
+      repoRoot: deps.repoRoot ?? null,
+      head: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
+    }],
+    cmd: deps.cmd,
+  });
+  const sandbox = await sandboxAdmission(store, policy, { now: deps.now });
+
+  const held = store.heldGroups(Date.now(), sandbox.holdScope);
   const role = roleForLevel(level, policy);
   const taskRow = store.getTask?.(taskKey);
 
@@ -710,6 +888,7 @@ export async function runDelegate(
   let route: PolicyRoute;
   let presetSnapshot: PresetSnapshot;
   let reviewerWarning: string | undefined;
+  let executionMode: ZeroLeakExecutionMode;
   if (params.preset) {
     // §17.3 (мелко 3): even outside the policy routes the LEVEL still
     // comes from the policy — an undeclared level is a refusal, as
@@ -757,11 +936,14 @@ export async function runDelegate(
     }
     presetSnapshot = snapshot;
     routeName = `preset:${params.preset}`;
-    throwIfZeroLeakDenied({
+    executionMode = throwIfZeroLeakDenied({
       routeName,
       route: { preset: params.preset, provider },
       projectId: linkedTaskProjectId,
       policy,
+      privacy,
+      touchesConfidentialPaths,
+      sandboxAvailable: sandbox.available(routeName),
       t,
     });
     const presetModels = await presetModelMap(bbCli);
@@ -835,11 +1017,17 @@ export async function runDelegate(
       lastExecutorRoute: lastExecRoute,
       lastExecutorProvider: lastExecProvider,
       lastExecutorModel: lastExecModel,
-      zeroLeak: { projectId: linkedTaskProjectId },
+      zeroLeak: {
+        projectId: linkedTaskProjectId,
+        privacy,
+        touchesConfidentialPaths,
+        sandboxAvailable: sandbox.available,
+      },
     }, (name) => readPresetSnapshotForAdmission(bbCli, name, t).catch(() => null));
     routeName = picked.name;
     route = picked.route;
     presetSnapshot = picked.snapshot;
+    executionMode = picked.executionMode;
     reviewerWarning = picked.warning;
     if (picked.warning) {
       if (deps.log?.warn) {
@@ -890,24 +1078,6 @@ export async function runDelegate(
         .filter((r) => roleForLevel(r.level, policy) === "executor")
         .map((r) => r.round),
     ) + 1;
-  const continueFrom = params.fresh
-    ? null
-    : (params.from ??
-      (await store.continuePoint(
-        taskKey,
-        // no git access (tests, odd embedders) → the timestamp heuristic
-        deps.cmd
-          ? async (repoPath, a, b) => {
-              const r = await deps.cmd!.run(
-                "git",
-                ["-C", repoPath, "merge-base", "--is-ancestor", a, b],
-                { timeoutMs: 30_000 },
-              );
-              return r.exitCode === 0;
-            }
-          : undefined,
-      )) ?? null);
-
   // §34.6 (ADR-0037): Read-only environment on design and design_check for architect
   const isArchitectNode =
     role === "architect" ||
@@ -1101,8 +1271,11 @@ export async function runDelegate(
       // lists the same `--attach` paths in the seed prompt. §33.0/§7:
       // the verified preset snapshot rides beside it for the deferred
       // queue and the final pre-spawn comparison.
-      attach: withPresetSnapshot(
-        JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+      attach: withZeroLeakLaunch(
+        withPresetSnapshot(
+          JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+        ),
+        { privacy, touchesConfidentialPaths },
       ),
     });
   } catch (e) {
@@ -1208,7 +1381,22 @@ export async function runDelegate(
     status: res.status,
     setupErrors: res.setupErrors,
     baseUnchecked: res.baseUnchecked,
+    ...(launchedMode(store, row.id, res, executionMode) === "snapshot-sandbox"
+      ? { executionMode: "snapshot-sandbox" as const }
+      : {}),
   };
+}
+
+/** The mode the dispatched launch actually got (a busy-route advance may
+ * have changed the route); before a spawn — the admitted one. */
+function launchedMode(
+  store: DelegationStore,
+  id: number,
+  res: DispatchStepsResult,
+  admitted: ZeroLeakExecutionMode,
+): ZeroLeakExecutionMode {
+  if (!res.threadId) return admitted;
+  return attachZeroLeakLaunch(store.get(id)?.attach ?? null).executionMode;
 }
 
 /**
@@ -1422,7 +1610,7 @@ export async function dispatchToRoute(
   ): Promise<DispatchStepsResult | null> => {
     const level = policy?.levels[row.level];
     if (!policy || !level) return null;
-    const held = store.heldGroups(now());
+    const held = store.heldGroups(now(), admissionHoldScope());
     const canonHeld = new Set(
       [...held].map((h) => canonicalQuotaGroup(h, policy)),
     );
@@ -1475,7 +1663,10 @@ export async function dispatchToRoute(
         if (e instanceof OrchestratorError) return refuseDispatch(row, opts, deps, e);
         throw e;
       }
-      const gate = zeroLeakGate({ route: targetRoute, routeName: targetName, policy, ...context }, t);
+      const gate = zeroLeakGate({
+        route: targetRoute, routeName: targetName, policy, ...context,
+        ...(await launchZeroLeakInputs(context, policy, deps, targetName, targetRoute)),
+      }, t);
       if (!gate.allowed) {
         sandboxError = gate.error;
         deniedRoutes.push(targetName);
@@ -1492,7 +1683,7 @@ export async function dispatchToRoute(
         return null; // left `dispatching` meanwhile — another path owns it
       }
       (opts._skipped ??= []).push({ route: row.route, reason });
-      opts._skipped.push(...deniedRoutes.map((route) => ({ route, reason: "sandbox-not-implemented" })));
+      opts._skipped.push(...deniedRoutes.map((route) => ({ route, reason: sandboxError?.code ?? "sandbox-not-implemented" })));
       const nextOpts: DispatchOpts = { ...opts, immutableBaseSha: undefined };
       return dispatchToRoute(store.get(row.id) ?? row, nextOpts, deps);
     }
@@ -1724,17 +1915,82 @@ function linkedProjectId(shown: TaskShowResponse | null | undefined): string {
     : "";
 }
 
-type DelegationAdmissionContext = { projectId: string } & Partial<ReturnType<typeof releaseAuditAdmissionContext>>;
+type DelegationAdmissionContext = { projectId: string } &
+  Partial<ReturnType<typeof releaseAuditAdmissionContext>> & {
+    /** §33.0 п.3: `--privacy` stored with the delegation. */
+    privacy?: ZeroLeakPrivacy;
+    /** Stored confidential touch (re-matched with `attachPaths`). */
+    touchesConfidentialPaths?: boolean;
+    attachPaths?: string[];
+    /** Zero-Leak §3.2 п.3: the task diff(s) re-read on every admission. */
+    diffs?: TaskDiffSource[];
+  };
+
+type TouchDeps = Pick<DispatchStepsDeps, "store"> &
+  Partial<Pick<DispatchStepsDeps, "cmd" | "repoRoot" | "resolveRepoRoot">>;
+type AdmissionDeps = TouchDeps & Pick<DispatchStepsDeps, "bbCli">;
+
+/** The task's own diff: the branch tip the task continues from (or its
+ * latest result) against the exact task base — `merge-base
+ * origin/<default> <head>` when no explicit base is stored. */
+async function taskBranchDiffSources(
+  row: DelegationRow,
+  deps: TouchDeps,
+): Promise<TaskDiffSource[]> {
+  let from: string | undefined;
+  try {
+    const parsed = row.attach ? JSON.parse(row.attach) : null;
+    if (typeof parsed?.from === "string" && parsed.from.trim()) from = parsed.from.trim();
+  } catch {
+    // malformed legacy attach: no explicit --from
+  }
+  const head = row.continue_from ?? from ??
+    deps.store.latestResultByTask?.(row.task_key)?.result_sha ?? null;
+  if (!head) return [];
+  const repoRoot = deps.repoRoot ??
+    (deps.resolveRepoRoot ? await deps.resolveRepoRoot(row).catch(() => undefined) : undefined);
+  return [{ repoRoot: repoRoot ?? null, head }];
+}
+
+/** The `release-audit` range: `<audit base> <audit head>` in the release copy. */
+function releaseAuditDiffSources(
+  release: ReleaseRow | undefined | null,
+  binding: ZeroLeakReleaseRepoBinding | null | undefined,
+): TaskDiffSource[] {
+  if (!release) return [];
+  const head = release.audit_head_sha ?? release.head_sha ?? null;
+  if (!head) return [];
+  return [{
+    repoRoot: release.repo_path || release.repo_root || null,
+    base: binding?.audit_base_sha ?? release.remote_base_sha ?? null,
+    head,
+  }];
+}
+
+/** The stored zero-leak launch inputs of a row (attach), shared by the
+ * dispatch, the busy-route advance and the watchdog. */
+function storedLaunchContext(row: DelegationRow) {
+  const launch = attachZeroLeakLaunch(row.attach);
+  return {
+    privacy: launch.privacy,
+    touchesConfidentialPaths: launch.touchesConfidentialPaths,
+    attachPaths: parseAttachSpec(row.attach).paths,
+  };
+}
 
 export async function delegationAdmissionContext(
   row: DelegationRow,
-  deps: Pick<DispatchStepsDeps, "store" | "bbCli">,
+  deps: AdmissionDeps,
   auditRootId?: number,
 ): Promise<DelegationAdmissionContext> {
   if (row.level !== "release-audit") {
-    return { projectId: await readLinkedTaskProjectId(deps.bbCli, row.task_key) };
+    return {
+      projectId: await readLinkedTaskProjectId(deps.bbCli, row.task_key),
+      ...storedLaunchContext(row),
+      diffs: await taskBranchDiffSources(row, deps),
+    };
   }
-  return releaseAuditAdmissionContext(deps.store, row, auditRootId);
+  return { ...releaseAuditAdmissionContext(deps.store, row, auditRootId), ...storedLaunchContext(row) };
 }
 
 function releaseAuditAdmissionContext(store: DelegationStore, row: DelegationRow, auditRootId?: number) {
@@ -1747,6 +2003,8 @@ function releaseAuditAdmissionContext(store: DelegationStore, row: DelegationRow
     unconfirmedRepository: binding?.has_unconfirmed_docs_map !== false,
     binding,
     release,
+    ...storedLaunchContext(row),
+    diffs: releaseAuditDiffSources(release, binding),
   };
 }
 
@@ -2109,7 +2367,7 @@ async function refuseDispatch(
   code = error.code;
   const queueRefusal = deps.store.hasQueueClaim(row) &&
     (code === "needs-configuration" || code === "route-busy-timeout");
-  if (code === "sandbox-not-implemented" || code === "audit-input-lost" || queueRefusal) {
+  if (isZeroLeakRefusal(error) || code === "audit-input-lost" || queueRefusal) {
     const recorded = deps.store.failUnspawnedDelegation(row, error);
     // The release pump delivers queued and reissued audit refusals.
     if (recorded && (row.level !== "release-audit" || opts.commentOnRefusal)) {
@@ -2284,14 +2542,22 @@ async function dispatchViaSpawn(
     return { policy, route: policyRoute ?? { provider: current.providerId } };
   };
   const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+  // The latest policy this dispatch already read — the hint for reading
+  // the task diff ahead of the next (same-turn) policy read.
+  let knownPolicy: Policy | null | undefined = deps.policy?.() ?? null;
   const checkGate = async (
     current: PresetSnapshot,
     unconfirmedRepository = context.unconfirmedRepository,
   ) => {
+    const prepared = await prepareLaunchInputs(context, knownPolicy, deps);
     const checked = checkRoute(current, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
     if (!checked) return refusePresetChange();
     const { policy, route } = checked;
-    const gate = zeroLeakGate({ ...context, unconfirmedRepository, policy, route, routeName: row.route }, t);
+    knownPolicy = policy ?? knownPolicy;
+    const gate = zeroLeakGate({
+      ...context, unconfirmedRepository, policy, route, routeName: row.route,
+      ...finishLaunchInputs(prepared, policy, row.route, route),
+    }, t);
     if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
     return gate.trust;
   };
@@ -2427,16 +2693,28 @@ async function dispatchViaSpawn(
       taskReadError = e;
     }
   }
+  // Zero-Leak §3.2 п.3: the final gate never sees a truncated context —
+  // the live row's privacy, stored paths and task diff, re-read policy,
+  // operator-metadata/unconfirmed flags and (snapshot-sandbox) a live probe.
   const liveContext: DelegationAdmissionContext = isReleaseAudit
     ? releaseAuditAdmissionContext(store, liveRow, opts.auditRootDelegationId)
-    : { projectId: linkedProjectId(shown) };
+    : {
+        projectId: linkedProjectId(shown),
+        ...storedLaunchContext(liveRow),
+        diffs: await taskBranchDiffSources(liveRow, deps),
+      };
+  const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps);
   const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
   if (!finalCheck) return refusePresetChange();
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
+  knownPolicy = finalPolicy ?? knownPolicy;
   const finalGate = zeroLeakGate({
     ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
+    ...finishLaunchInputs(finalPrepared, finalPolicy, row.route, finalRoute),
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
+  // §33.0 п.4: the launch runs in the mode of the LAST admission.
+  let executionMode: ZeroLeakExecutionMode = finalGate.executionMode;
   if (taskReadError instanceof OrchestratorError && taskReadError.code === "dispatch-failed") {
     return refuseDispatch(row, opts, deps, taskReadError);
   }
@@ -2498,6 +2776,13 @@ async function dispatchViaSpawn(
     const preSpawnConfirmed = releaseBinding && await confirmReleaseEnvironment(
       deps, releaseBinding, environment, row.coordinator_thread_id,
     );
+    // Fresh inputs (task range diff, live probe) are read BEFORE the final
+    // policy read, so that read, the release verification, the gate and
+    // the spawn stay in one turn.
+    const preSpawnPrepared = await prepareLaunchInputs(
+      releaseAuditAdmissionContext(store, store.get(row.id) ?? row, rootId),
+      knownPolicy, deps,
+    );
     // Keep the final policy check, release verification, and spawn in the
     // same turn. Only an asynchronous policy loader needs a final await.
     const preSpawnCheck = checkRoute(
@@ -2520,12 +2805,17 @@ async function dispatchViaSpawn(
       JSON.stringify(preSpawnContext.binding) !== JSON.stringify(context.binding);
     const preSpawnGate = zeroLeakGate({
       ...preSpawnContext,
+      ...finishLaunchInputs(
+        { ...preSpawnPrepared, storedTouch: preSpawnPrepared.storedTouch || preSpawnContext.touchesConfidentialPaths === true },
+        preSpawnPolicy, preSpawnRow.route, preSpawnRoute,
+      ),
       unconfirmedRepository: preSpawnContext.unconfirmedRepository || !preSpawnConfirmed || bindingChanged,
       route: preSpawnRoute,
       routeName: preSpawnRow.route,
       policy: preSpawnPolicy,
     }, t);
     if (!preSpawnGate.allowed) return refuseDispatch(preSpawnRow, opts, deps, preSpawnGate.error);
+    executionMode = preSpawnGate.executionMode;
     if (!preSpawnConfirmed) {
       return refuseDispatch(
         preSpawnRow, opts, deps,
@@ -2553,6 +2843,11 @@ async function dispatchViaSpawn(
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
   // `pluginMetadata.delegationId` is the §7 label; no
   // `lifecycleOwnerThreadId` (as under dispatch).
+  // §33.0 п.4: the admitted mode rides with the launch — in the row's
+  // attach (reissues and the watchdog see it) and in the spawn metadata.
+  if (executionMode !== attachZeroLeakLaunch(store.get(row.id)?.attach ?? row.attach).executionMode) {
+    store.setAttach(row.id, withExecutionMode(store.get(row.id)?.attach ?? row.attach, executionMode));
+  }
   let spawned: { id?: string };
   try {
     spawned = await deps.threads.spawn({
@@ -2568,7 +2863,9 @@ async function dispatchViaSpawn(
       parentThreadId: row.coordinator_thread_id,
       parentNotifications: expectedParentNotify(row.level),
       visibility: "hidden",
-      pluginMetadata: { delegationId: row.id },
+      pluginMetadata: executionMode === "snapshot-sandbox"
+        ? { delegationId: row.id, executionMode }
+        : { delegationId: row.id },
     });
   } catch (e) {
     if (isSpawnSchemaRefusal(e)) {

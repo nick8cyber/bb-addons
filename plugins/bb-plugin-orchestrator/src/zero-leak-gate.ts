@@ -1,18 +1,50 @@
 /**
- * §33.0 (PLUG-449): temporary zero-leak admission gate.
+ * §33.0 (PLUG-449 → PLUG-460): zero-leak admission gate.
  *
- * The real sandbox arrives with PLUG-460. Until then a route whose
- * effective trust is `public` may receive only a project with no
- * confidentiality reasons. Every launch path re-evaluates this module;
- * no caller implements a trust rule of its own.
+ * Every launch path re-evaluates this module; no caller implements a
+ * trust rule of its own. Trusted routes run on the standard worktree.
+ * After the Snapshot Sandbox activation (PLUG-460) a `public` route runs
+ * only in `executionMode: "snapshot-sandbox"` — or is refused fail-closed.
  */
 import { OrchestratorError } from "./errors.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { Policy, PolicyRoute } from "./policy.js";
+import { matchesConfidentialPath, normalizeGlob } from "./zero-leak-glob.js";
 
 /** §33.0 п.8: there is intentionally no setting or policy key that
- * flips this constant. PLUG-460 changes it together with the sandbox. */
-export const ZERO_LEAK_SANDBOX_AVAILABLE = false;
+ * flips this constant. PLUG-460 ships the Snapshot Sandbox runtime
+ * (`src/zero-leak-sandbox.ts`, Б1–Б8) but keeps the constant `false`
+ * until the BB core and the providers carry the `snapshot-sandbox`
+ * transport (agent file/shell operations inside `bwrap`). */
+export const ZERO_LEAK_SANDBOX_AVAILABLE: boolean = false;
+
+let testSandboxImplemented: boolean | undefined;
+
+/** Test seam (§33.0 п.9): run the end-to-end launch paths in both states
+ * of the activation constant. Honoured only under `NODE_ENV === "test"`
+ * — no setting, policy key, CLI flag or production caller reaches it. */
+export function setSandboxImplementedOverrideForTests(value: boolean | undefined): void {
+  testSandboxImplemented = value;
+}
+
+/** The effective activation state: the constant, or the test override. */
+export function zeroLeakSandboxImplemented(): boolean {
+  if (testSandboxImplemented !== undefined && process.env.NODE_ENV === "test") {
+    return testSandboxImplemented;
+  }
+  return ZERO_LEAK_SANDBOX_AVAILABLE;
+}
+
+/** §33.0 п.4: how an admitted route runs. `public` never gets
+ * `standard` once the sandbox is active (`true`); before that only an
+ * owner-listed public project runs `standard`. */
+export type ZeroLeakExecutionMode = "standard" | "snapshot-sandbox";
+
+/** Fail-closed refusal codes of the gate (§33.0 п.4–5, Zero-Leak §5.2). */
+export type ZeroLeakRefusalCode =
+  | "sandbox-not-implemented"
+  | "sandbox-unavailable"
+  | "route-unavailable";
 
 export type RouteTrustLevel = "trusted-local" | "trusted-cloud" | "public";
 export type RouteTrustSource = "explicit" | "provider-default";
@@ -75,6 +107,22 @@ export function isConfidentialProject(
   return reasons;
 }
 
+/** Dialect §18.5 (shared with the sandbox exclusions): does any task
+ * path (or one of its ancestor directories) match a confidential glob? */
+export function matchesConfidentialPaths(
+  paths: readonly string[],
+  confidentialPaths: readonly string[] | null | undefined,
+): boolean {
+  const patterns = (confidentialPaths ?? []).filter(
+    (p) => typeof p === "string" && normalizeGlob(p).length > 0,
+  );
+  if (!patterns.length) return false;
+  return paths.some((raw) => {
+    const rel = normalizeGlob(String(raw ?? "").replace(/\\/g, "/"));
+    return rel.length > 0 && matchesConfidentialPath(rel, patterns);
+  });
+}
+
 export interface ZeroLeakGateInput {
   route: Pick<PolicyRoute, "provider" | "trust">;
   routeName: string;
@@ -83,6 +131,14 @@ export interface ZeroLeakGateInput {
   privacy?: ZeroLeakPrivacy;
   hasUntrustedOperatorMetadata?: boolean;
   unconfirmedRepository?: boolean;
+  /** Task files (`--attach`, diff, target paths) hit `confidentialPaths`. */
+  touchesConfidentialPaths?: boolean;
+  /** Live preflight result and no `sandbox-unavailable:` hold (fail-closed). */
+  sandboxAvailable?: boolean;
+  /** Test seam for §33.0 п.9: both states of the activation constant.
+   * Defaults to `zeroLeakSandboxImplemented()` (the constant outside
+   * tests); no setting reaches it. */
+  sandboxImplementedOverride?: boolean;
 }
 
 export interface ZeroLeakGateDetails extends Record<string, unknown> {
@@ -91,6 +147,8 @@ export interface ZeroLeakGateDetails extends Record<string, unknown> {
   trustSource: RouteTrustSource;
   projectId: string;
   reasons: ConfidentialReason[];
+  /** Marks a gate refusal (a plain `route-unavailable` has no marker). */
+  zeroLeak?: true;
   skippedRoutes?: string[];
 }
 
@@ -100,6 +158,7 @@ export type ZeroLeakGateResult =
       trust: RouteTrustLevel;
       trustSource: RouteTrustSource;
       reasons: ConfidentialReason[];
+      executionMode: ZeroLeakExecutionMode;
     }
   | {
       allowed: false;
@@ -110,9 +169,31 @@ export type ZeroLeakGateResult =
       error: OrchestratorError;
     };
 
-/** §33.0 п.4–5: admit a trusted route, or a public route only when the
- * project has no confidentiality reason. While the sandbox constant is
- * false a public route with any reason is a deterministic refusal. */
+/** A fail-closed refusal of the gate — `route-unavailable` only when it
+ * carries the gate marker, so an ordinary «no route» stays distinct. */
+export function isZeroLeakRefusal(error: unknown): boolean {
+  const e = error as { code?: unknown; details?: { zeroLeak?: unknown } } | null;
+  if (!e || typeof e.code !== "string") return false;
+  if (e.code === "sandbox-not-implemented" || e.code === "sandbox-unavailable") return true;
+  return e.code === "route-unavailable" && e.details?.zeroLeak === true;
+}
+
+/** The execution mode an admitted route of this trust gets. */
+export function executionModeForTrust(
+  trust: RouteTrustLevel,
+  sandboxImplemented: boolean = zeroLeakSandboxImplemented(),
+): ZeroLeakExecutionMode {
+  return trust === "public" && sandboxImplemented ? "snapshot-sandbox" : "standard";
+}
+
+/** §33.0 п.4–5: the decision table for both states of the activation
+ * constant. Trusted routes always run `standard`. A public route:
+ * - before activation: refused `sandbox-not-implemented` on any
+ *   confidentiality reason, else `standard`;
+ * - after activation: strict/confidential touch → `route-unavailable`;
+ *   untrusted metadata / unconfirmed repository → `sandbox-not-implemented`;
+ *   otherwise `sandbox-unavailable` without a live sandbox, else strictly
+ *   `snapshot-sandbox` (for any project, `publicProjects` included). */
 export function zeroLeakGate(
   input: ZeroLeakGateInput,
   t: T = T_RU,
@@ -127,33 +208,65 @@ export function zeroLeakGate(
     reasons.push("untrusted-operator-metadata");
   }
   const projectId = input.projectId ?? "";
-  if (
-    trust === "trusted-local" ||
-    trust === "trusted-cloud" ||
-    reasons.length === 0 ||
-    ZERO_LEAK_SANDBOX_AVAILABLE
-  ) {
-    return { allowed: true, trust, trustSource, reasons };
+  const implemented = input.sandboxImplementedOverride ?? zeroLeakSandboxImplemented();
+  if (trust === "trusted-local" || trust === "trusted-cloud") {
+    return { allowed: true, trust, trustSource, reasons, executionMode: "standard" };
   }
-  const details: ZeroLeakGateDetails = {
-    route: input.routeName,
-    trust,
-    trustSource,
-    projectId,
-    reasons,
-  };
-  const error = new OrchestratorError(
-    "sandbox-not-implemented",
-    t("zl.sandboxMessage", {
+  const refuse = (
+    code: ZeroLeakRefusalCode,
+    refusalReasons: ConfidentialReason[],
+    messageKey: string,
+    hintKey: string,
+  ): ZeroLeakGateResult => {
+    const details: ZeroLeakGateDetails = {
       route: input.routeName,
       trust,
+      trustSource,
       projectId,
-      reasons: reasons.join(", "),
-    }),
-    t("zl.sandboxHint"),
-    details,
-  );
-  return { allowed: false, trust, trustSource, reasons, details, error };
+      reasons: refusalReasons,
+      zeroLeak: true,
+    };
+    const error = new OrchestratorError(
+      code,
+      t(messageKey, {
+        route: input.routeName,
+        trust,
+        projectId,
+        reasons: refusalReasons.join(", "),
+      }),
+      t(hintKey),
+      details,
+    );
+    return { allowed: false, trust, trustSource, reasons: refusalReasons, details, error };
+  };
+  if (!implemented) {
+    // §33.0 п.4 (false): every confidentiality reason — a confidential
+    // touch included — refuses; `standard` is the transitional mode of an
+    // owner-listed public project only.
+    if (input.touchesConfidentialPaths === true && !reasons.includes("confidential-paths")) {
+      reasons.push("confidential-paths");
+    }
+    if (reasons.length === 0) {
+      return { allowed: true, trust, trustSource, reasons, executionMode: "standard" };
+    }
+    return refuse("sandbox-not-implemented", reasons, "zl.sandboxMessage", "zl.sandboxHint");
+  }
+  if (input.privacy === "strict" || input.touchesConfidentialPaths === true) {
+    const strictReasons: ConfidentialReason[] = [];
+    if (input.privacy === "strict") strictReasons.push("privacy-strict");
+    if (input.touchesConfidentialPaths === true) strictReasons.push("confidential-paths");
+    return refuse("route-unavailable", strictReasons, "zl.strictMessage", "zl.strictHint");
+  }
+  if (input.hasUntrustedOperatorMetadata === true || input.unconfirmedRepository === true) {
+    const untrusted: ConfidentialReason[] = [];
+    if (input.hasUntrustedOperatorMetadata === true) untrusted.push("untrusted-operator-metadata");
+    if (input.unconfirmedRepository === true) untrusted.push("private-project");
+    return refuse("sandbox-not-implemented", untrusted, "zl.untrustedMessage", "zl.untrustedHint");
+  }
+  if (input.sandboxAvailable !== true) {
+    return refuse("sandbox-unavailable", reasons, "zl.unavailableMessage", "zl.unavailableHint");
+  }
+  return { allowed: true, trust, trustSource, reasons, executionMode: "snapshot-sandbox" };
 }
 
 /** Boolean façade required by §33.0 п.4 for the launch checkpoints. */
@@ -329,6 +442,74 @@ export function withoutPresetSnapshot(
   delete obj.preset_snapshot;
   delete obj.preset_source;
   return serializeDelegateAttach(obj);
+}
+
+/** §33.0 п.3 / Zero-Leak §5.2: launch inputs that survive reissues,
+ * route changes and the deferred queue (`delegations.attach.zero_leak`). */
+export interface ZeroLeakLaunchAttach {
+  privacy: ZeroLeakPrivacy;
+  touchesConfidentialPaths: boolean;
+  /** The mode the last admitted launch ran in (`snapshot-sandbox` only). */
+  executionMode: ZeroLeakExecutionMode;
+}
+
+export function attachZeroLeakLaunch(
+  attach: string | null | undefined,
+): ZeroLeakLaunchAttach {
+  const obj = parseDelegateAttach(attach);
+  const raw = obj.zero_leak;
+  const zl = typeof raw === "object" && raw !== null && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : {};
+  return {
+    privacy: zl.privacy === "strict" ? "strict" : "normal",
+    touchesConfidentialPaths: zl.touches_confidential_paths === true,
+    executionMode: obj.execution_mode === "snapshot-sandbox" ? "snapshot-sandbox" : "standard",
+  };
+}
+
+/** Persist the launch inputs; normal privacy without a confidential
+ * touch adds no key, so ordinary rows keep their attach unchanged. */
+export function withZeroLeakLaunch(
+  attach: string | null | undefined,
+  launch: { privacy?: ZeroLeakPrivacy; touchesConfidentialPaths?: boolean },
+): string | null {
+  const obj = parseDelegateAttach(attach);
+  if (launch.privacy === "strict" || launch.touchesConfidentialPaths === true) {
+    obj.zero_leak = {
+      privacy: launch.privacy === "strict" ? "strict" : "normal",
+      touches_confidential_paths: launch.touchesConfidentialPaths === true,
+    };
+  } else {
+    delete obj.zero_leak;
+  }
+  return serializeDelegateAttach(obj);
+}
+
+/** Record the admitted execution mode; `standard` is the implicit default. */
+export function withExecutionMode(
+  attach: string | null | undefined,
+  mode: ZeroLeakExecutionMode,
+): string | null {
+  const obj = parseDelegateAttach(attach);
+  if (mode === "snapshot-sandbox") obj.execution_mode = mode;
+  else delete obj.execution_mode;
+  return serializeDelegateAttach(obj);
+}
+
+/** `--privacy` values (§33.0 п.3, Zero-Leak §3.2 п.3). */
+export const ZERO_LEAK_PRIVACY_VALUES: readonly ZeroLeakPrivacy[] = ["normal", "strict"];
+
+/** Validate a raw `--privacy` value: absent → `normal`, anything but
+ * `normal|strict` is an `invalid-arguments` refusal before any write. */
+export function parseZeroLeakPrivacy(raw: unknown): ZeroLeakPrivacy {
+  if (raw === undefined || raw === null) return "normal";
+  if (raw === "normal" || raw === "strict") return raw;
+  throw new OrchestratorError(
+    "invalid-arguments",
+    `privacy-invalid: --privacy must be normal or strict, got ${JSON.stringify(String(raw)).slice(0, 80)}`,
+    "--privacy <normal|strict>",
+  );
 }
 
 export function attachReleaseRepoBinding(

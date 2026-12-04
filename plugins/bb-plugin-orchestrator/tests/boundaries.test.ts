@@ -2077,6 +2077,19 @@ test("тест-страж: глобальный core.hooksPath реальной 
   assert.equal(realGlobalHooksPath(), REAL_BEFORE);
 });
 
+test("§24.1 (Zero-Leak §3.2): src/zero-leak-sandbox.ts — только асинхронные ФС/Git-вызовы", () => {
+  const src = readFileSync(new URL("../src/zero-leak-sandbox.ts", import.meta.url), "utf8");
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const syncCalls = code.match(/\b\w+Sync\b/g) ?? [];
+  assert.deepEqual(syncCalls, [], `синхронные вызовы: ${syncCalls.join(", ")}`);
+  // node:fs — только константы; вся работа с ФС через node:fs/promises.
+  for (const m of code.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+"node:fs"/g)) {
+    assert.deepEqual(m[1]!.split(",").map((s) => s.trim()).filter(Boolean), ["constants"]);
+  }
+  assert.ok(!/from\s+"fs"/.test(code));
+  assert.match(code, /from\s+"node:fs\/promises"/);
+});
+
 test("тест-страж (PLUG-439): за прогон файла настоящий bb не вызван ни разу", () => {
   const realBb = process.env.ORCH_TEST_REAL_BB_CLI ?? "";
   const stub = process.env.ORCH_TEST_BB_STUB ?? "";

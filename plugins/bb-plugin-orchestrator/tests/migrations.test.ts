@@ -40,7 +40,7 @@ test("migrations create the §7 schema", () => {
   const holdColumns = (db
     .prepare(`PRAGMA table_info(route_holds)`)
     .all() as { name: string }[]).map((c) => c.name);
-  assert.deepEqual(holdColumns.sort(), ["quota_group", "reason", "until"]);
+  assert.deepEqual(holdColumns.sort(), ["quota_group", "reason", "scope", "until"]);
 
   const itemColumns = (db
     .prepare(`PRAGMA table_info(janitor_items)`)
@@ -649,4 +649,28 @@ test("PLUG-448 / ADR-0049: audit chain columns exist and backfill root/leaf", ()
   };
   assert.equal(rel.audit_root_delegation_id, a.id, "root is the chain start");
   assert.equal(rel.audit_delegation_id, cId, "leaf is the chain end");
+});
+
+test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy sandbox rows move to `sandbox`", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) => m.includes("route_holds_scoped"));
+  assert.ok(idx > 0, "the scope migration is appended");
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
+  const until = Date.now() + 60_000;
+  db.prepare(`INSERT INTO route_holds (quota_group, until, reason) VALUES (?, ?, ?)`)
+    .run("pub", until, "sandbox-unavailable: unprivileged userns restricted");
+  db.prepare(`INSERT INTO route_holds (quota_group, until, reason) VALUES (?, ?, ?)`)
+    .run("zen", until, "quota: daily");
+  db.exec(MIGRATIONS[idx]!);
+  const rows = db.prepare(`SELECT quota_group, scope, until, reason FROM route_holds ORDER BY quota_group`).all();
+  assert.deepEqual(rows, [
+    { quota_group: "pub", scope: "sandbox", until, reason: "sandbox-unavailable: unprivileged userns restricted" },
+    { quota_group: "zen", scope: "quota", until, reason: "quota: daily" },
+  ]);
+  const store = new DelegationStore(db);
+  // One key, two independent scopes (composite primary key).
+  store.hold("pub", until + 1, "quota: weekly");
+  assert.equal(store.listHolds(Date.now()).filter((h) => h.quota_group === "pub").length, 2);
+  assert.equal(store.getHold("pub", Date.now(), "sandbox")?.until, until);
 });

@@ -28,7 +28,18 @@ import {
 } from "@get-bb/plugin-sdk";
 import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
 import { parsePolicy, getNodeTimeoutSeconds, type PolicyLoad } from "./src/policy.js";
-import { effectiveRouteTrust, ZERO_LEAK_SANDBOX_AVAILABLE } from "./src/zero-leak-gate.js";
+import {
+  effectiveRouteTrust,
+  parseZeroLeakPrivacy,
+  ZERO_LEAK_SANDBOX_AVAILABLE,
+} from "./src/zero-leak-gate.js";
+import {
+  probeSandbox,
+  registerSandboxProber,
+  runLiveSandboxProbe,
+  sandboxDiagnostics,
+  syncSandboxRouteHolds,
+} from "./src/zero-leak-sandbox.js";
 import {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -1733,6 +1744,12 @@ export async function createPlugin(
     loadPolicy: () => loadPolicy(true),
     helpers: (): HelpersSettings => helpersLoad.config,
     callerFacts: helperCallerFacts,
+    // Zero-Leak §3.2 п.3: the caller delegation's task diff joins the
+    // confidential touch (resolved lazily — both are declared below).
+    cmd: { run: (...a: Parameters<typeof cmdRunner.run>) => cmdRunner.run(...a) },
+    resolveRepoRoot: async (row: DelegationRow) =>
+      (await resolveWorktreeContext(row.coordinator_thread_id, row.project_id ?? undefined, undefined)
+        .catch(() => null))?.repoRoot,
     // §19.1: the route's preset resolves into the spawn's provider/model
     // fields through `bb tasks preset show` — the spawn schema carries
     // no `preset` field.
@@ -1807,8 +1824,11 @@ export async function createPlugin(
     kind?: string;
     baseSha?: string;
     headSha?: string;
+    privacy?: string;
   }) =>
     enqueue(async () => {
+      // §33.0 п.3: an invalid `--privacy` fails before any read or write.
+      const privacy = parseZeroLeakPrivacy(input.privacy);
       if (!input.threadId) {
         throw new OrchestratorError(
           "no-caller-thread",
@@ -1827,7 +1847,7 @@ export async function createPlugin(
       }
       const taskPid = (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ?? caller.projectId;
       const wtCtx = await resolveWorktreeContext(input.threadId, taskPid, undefined).catch(() => null);
-      return runDelegate({ ...input, caller, projectId: taskPid }, {
+      return runDelegate({ ...input, privacy, caller, projectId: taskPid }, {
         store,
         bbCli,
         threads: bb.sdk.threads as unknown as DelegateThreads,
@@ -4051,6 +4071,7 @@ export async function createPlugin(
     t,
     serverCapabilities,
     store,
+    resolveRepoRoot: stepsDeps.resolveRepoRoot,
     bbCli,
     threads: watchdogThreads,
     // The §2 schedule keeps `policyLoad` fresh; the watchdog must not run
@@ -4236,6 +4257,27 @@ export async function createPlugin(
           });
       };
       beat(async () => {
+        // Zero-Leak §3.2 п.1 / Б4: the boevoy Sandbox Preflight Probe runs
+        // at plugin start, BEFORE the first reconcile can relaunch a parked
+        // public row; a failure holds every public route in the `sandbox`
+        // scope (`sandbox-unavailable:`), a success lifts only those holds
+        // — quota holds are never touched. While the sandbox is not
+        // implemented the result is diagnostics only (`policy show`).
+        // Under `node --test` no real bwrap runs.
+        if (process.env.NODE_ENV !== "test") {
+          registerSandboxProber(() => probeSandbox());
+          const probe = await runLiveSandboxProbe().catch(() => null);
+          if (probe) {
+            try {
+              syncSandboxRouteHolds(store, policyLoad.policy, probe);
+            } catch {
+              // a failed hold sync is retried by the next live check
+            }
+            if (probe.available === false) {
+              bb.log.warn(`orchestrator: sandbox-unavailable: ${probe.reason}`);
+            }
+          }
+        }
         // ADR-0049: terminal-release safety cleanup strictly precedes
         // queue advancement, so a queued audit row is cancelled before the
         // watchdog can move it into spawn.
@@ -4841,6 +4883,10 @@ export async function createPlugin(
         .string()
         .optional()
         .describe(t("tool.delHeadSha")),
+      privacy: z
+        .enum(["normal", "strict"])
+        .optional()
+        .describe(t("tool.delPrivacy")),
     }),
     async execute(params, ctx) {
       // §5.6 (r33.11): a productive call resets the idle nudge schedule.
@@ -5547,7 +5593,7 @@ export async function createPlugin(
         name: "delegate",
         summary: t("cli.helpDelegateS"),
         usage:
-          "bb orchestrator delegate <KEY> --level <level> [--route <route>|--preset <preset>] [--instructions <text>] [--from <sha|branch>] [--attach <path>]… [--fresh] [--no-code] [--json]",
+          "bb orchestrator delegate <KEY> --level <level> [--route <route>|--preset <preset>] [--instructions <text>] [--from <sha|branch>] [--attach <path>]… [--privacy normal|strict] [--fresh] [--no-code] [--json]",
       },
       {
         name: "status",
@@ -5636,7 +5682,7 @@ export async function createPlugin(
         name: "enqueue",
         summary: t("cli.helpEnqueueS"),
         usage:
-          "bb orchestrator enqueue <KEY> [--priority N] [--mode auto|manual] [--route feature|fix|docs|simple|research] [--level complex|high|medium|simple|spec|research] [--acceptance <file|text>] [--release-note <text>] [--depends-on <k1,k2>] [--force-reset-branch] [--json]",
+          "bb orchestrator enqueue <KEY> [--priority N] [--mode auto|manual] [--route feature|fix|docs|simple|research] [--level complex|high|medium|simple|spec|research] [--acceptance <file|text>] [--release-note <text>] [--depends-on <k1,k2>] [--privacy normal|strict] [--attach <path>]… [--force-reset-branch] [--json]",
       },
       {
         name: "dequeue",
@@ -5744,8 +5790,24 @@ export async function createPlugin(
           argv[i - 1] !== "--acceptance" && argv[i - 1] !== "--release-note" &&
           argv[i - 1] !== "--depends-on" && argv[i - 1] !== "--reason" &&
           argv[i - 1] !== "--target" && argv[i - 1] !== "--comment" &&
-          argv[i - 1] !== "--project" && argv[i - 1] !== "--since",
+          argv[i - 1] !== "--project" && argv[i - 1] !== "--since" &&
+          argv[i - 1] !== "--privacy",
       );
+      /** §33.0 п.3: `--privacy` without a value is invalid, never «normal». */
+      const privacyFlag = (): string | undefined => {
+        const i = argv.indexOf("--privacy");
+        if (i < 0) return undefined;
+        const value = argv[i + 1];
+        if (value === undefined || value.startsWith("--")) {
+          throw new OrchestratorError(
+            "invalid-arguments",
+            "privacy-invalid: --privacy needs a value (normal or strict)",
+            "--privacy <normal|strict>",
+          );
+        }
+        parseZeroLeakPrivacy(value);
+        return value;
+      };
       const cmd = positional[0];
 
       try {
@@ -6292,6 +6354,7 @@ export async function createPlugin(
             bbCli,
           });
           const attach = flags("--attach");
+          const privacy = privacyFlag();
           const res = await delegate({
             taskKey,
             level,
@@ -6305,6 +6368,7 @@ export async function createPlugin(
             kind: flag("--kind"),
             baseSha: flag("--base-sha"),
             headSha: flag("--head-sha"),
+            ...(privacy !== undefined ? { privacy } : {}),
             threadId: ctx.threadId,
           });
           // §32.5.1–§32.5.2 (PLUG-398): приём/следование зеркала после раздачи
@@ -6568,10 +6632,30 @@ export async function createPlugin(
           const zeroLeakRoutes = Object.entries(policyLoad.policy?.routes ?? {}).map(
             ([name, route]) => ({ name, ...effectiveRouteTrust(route) }),
           );
+          // §33.0 п.7 / Zero-Leak §3.2 п.3: the status line of the current
+          // mode plus the live `bwrap` preflight (a fresh probe outside
+          // tests) and the routes held by `sandbox-unavailable:`. While
+          // the sandbox is not implemented this is diagnostics only.
+          const diag = await sandboxDiagnostics(store, policyLoad.policy, {
+            live: process.env.NODE_ENV !== "test",
+          }).catch(() => ({ probe: null, heldRoutes: [] as string[] }));
+          const probe = diag.probe;
+          const preflight = probe?.available === true ? "available" : "sandbox-unavailable";
+          const preflightStatus = probe && probe.available === false
+            ? `${preflight} (${probe.reason})`
+            : preflight;
           const zeroLeak = {
             sandboxAvailable: ZERO_LEAK_SANDBOX_AVAILABLE,
+            executionMode: ZERO_LEAK_SANDBOX_AVAILABLE
+              ? ("snapshot-sandbox" as const)
+              : ("standard" as const),
+            preflight,
+            ...(probe && probe.available === false ? { preflightReason: probe.reason } : {}),
+            sandboxHolds: diag.heldRoutes,
             routes: zeroLeakRoutes,
-            status: t("zl.visibility"),
+            status: ZERO_LEAK_SANDBOX_AVAILABLE
+              ? t("zl.visibilityActive", { status: preflightStatus })
+              : `${t("zl.visibility")}\n${t("zl.preflight", { status: preflightStatus })}`,
           };
           const zeroLeakText =
             zeroLeakRoutes
@@ -7190,6 +7274,8 @@ abandoned: ${res.reported
               releaseNote: flag("--release-note"),
               dependsOn: flag("--depends-on"),
               forceResetBranch: argv.includes("--force-reset-branch"),
+              ...(privacyFlag() !== undefined ? { privacy: privacyFlag() } : {}),
+              ...(flags("--attach").length ? { attach: flags("--attach") } : {}),
             },
             {
               store,

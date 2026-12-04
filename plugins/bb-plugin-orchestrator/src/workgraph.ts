@@ -47,6 +47,15 @@ import {
   type SpecReferenceCheckResult,
 } from "./spec-check.js";
 import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
+import {
+  isZeroLeakRefusal,
+  matchesConfidentialPaths,
+  parseZeroLeakPrivacy,
+  type ZeroLeakExecutionMode,
+  type ZeroLeakPrivacy,
+} from "./zero-leak-gate.js";
+import { sandboxAdmission } from "./zero-leak-sandbox.js";
+import { resolveTouchesConfidentialPaths } from "./zero-leak-touch.js";
 import { normalizeMergeBaseBranchName } from "./delegate-base.js";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { T_RU, type T } from "./i18n/index.js";
@@ -1001,6 +1010,10 @@ export interface EnqueueCommandInput {
   releaseNote?: string;
   dependsOn?: string;
   forceResetBranch?: boolean;
+  /** §33.0 п.3 / Zero-Leak §5.2: `--privacy <normal|strict>` → `payload.privacy`. */
+  privacy?: string;
+  /** Repo-relative task files (`--attach`) matched against `confidentialPaths`. */
+  attach?: string[];
 }
 
 export async function runEnqueue(
@@ -1071,6 +1084,18 @@ export async function runEnqueue(
   // §29.3 + §29.4: --acceptance restricted to owner
   if (!isOwner && input.acceptance !== undefined) {
     throw new OrchestratorError("permission-denied", "owner-only");
+  }
+
+  // §33.0 п.3: `--privacy` and `--attach` are validated before any write.
+  const privacy = parseZeroLeakPrivacy(input.privacy);
+  const attachPaths = input.attach ?? [];
+  for (const path of attachPaths) {
+    if (
+      typeof path !== "string" || !path || path.startsWith("/") ||
+      path.includes("..") || path.includes("\u0000") || path.endsWith("/")
+    ) {
+      throw new OrchestratorError("invalid-arguments", `attach-invalid: ${path}`);
+    }
   }
 
   const validRoutes = ["feature", "fix", "docs", "simple", "research"];
@@ -1488,7 +1513,13 @@ export async function runEnqueue(
     ? input.dependsOn.split(",").map((s) => s.trim()).filter(Boolean)
     : null;
 
-  const payload = acceptanceText ? JSON.stringify({ acceptance_text: acceptanceText }) : null;
+  const payloadObj: Record<string, unknown> = {};
+  if (acceptanceText) payloadObj.acceptance_text = acceptanceText;
+  // §33.0 п.3: the queue keeps the privacy and the task files, so every
+  // run-queue admission re-checks them; normal privacy adds no key.
+  if (privacy === "strict") payloadObj.privacy = privacy;
+  if (attachPaths.length) payloadObj.attach_paths = attachPaths;
+  const payload = Object.keys(payloadObj).length ? JSON.stringify(payloadObj) : null;
 
   const queueStallMinutes =
     deps.policy?.timing?.queueStallMinutes ?? 30;
@@ -4271,6 +4302,7 @@ export interface RunQueueDeps {
   dispatchNode?: (
     task: TaskQueueRow,
     node: TaskNode,
+    launch?: WorkgraphLaunch,
   ) => Promise<{ ok: boolean; delegationId?: number; error?: string } | void>;
   runChecks?: (
     task: TaskQueueRow,
@@ -5330,31 +5362,124 @@ function workgraphLevelForNode(
       : node;
 }
 
+/** §33.0 п.4: the launch inputs run-queue hands to the node dispatch. */
+export interface WorkgraphLaunch {
+  privacy: ZeroLeakPrivacy;
+  touchesConfidentialPaths: boolean;
+  executionMode: ZeroLeakExecutionMode;
+}
+
+/** §33.0 п.3: the stored privacy and task files of a queue row. */
+export function workgraphZeroLeakInputs(
+  task: Pick<TaskQueueRow, "payload">,
+  policy: Pick<Policy, "confidentialPaths"> | null | undefined,
+): { privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean } {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = task.payload ? JSON.parse(task.payload) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed;
+  } catch {}
+  const paths = Array.isArray(payload.attach_paths)
+    ? payload.attach_paths.filter((p): p is string => typeof p === "string")
+    : [];
+  return {
+    privacy: payload.privacy === "strict" ? "strict" : "normal",
+    touchesConfidentialPaths:
+      payload.touches_confidential_paths === true ||
+      matchesConfidentialPaths(paths, policy?.confidentialPaths),
+  };
+}
+
+/** Zero-Leak §3.2 п.3: the stored inputs of a queue row PLUS the files
+ * changed on the task branch (its `from` or latest result against
+ * `merge-base origin/<mergeBaseBranch>`), fail-closed on an unreadable
+ * diff — recomputed under the CURRENT policy on every admission. */
+export async function workgraphLaunchInputs(
+  task: Pick<TaskQueueRow, "payload" | "task_key">,
+  policy: Pick<Policy, "confidentialPaths"> | null | undefined,
+  deps: Pick<RunQueueDeps, "store" | "cmd" | "repoRoot" | "mergeBaseBranch" | "resolveTaskRepoContext">,
+): Promise<{ privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean }> {
+  const stored = workgraphZeroLeakInputs(task, policy);
+  if (stored.touchesConfidentialPaths || !(policy?.confidentialPaths ?? []).length) return stored;
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = task.payload ? JSON.parse(task.payload) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed;
+  } catch {}
+  const head = (typeof payload.from === "string" && payload.from) ||
+    deps.store.latestResultByTask?.(task.task_key)?.result_sha || null;
+  if (!head) return stored;
+  const ctx = deps.resolveTaskRepoContext
+    ? await Promise.resolve(deps.resolveTaskRepoContext(task as TaskQueueRow)).catch(() => null)
+    : null;
+  return {
+    privacy: stored.privacy,
+    touchesConfidentialPaths: await resolveTouchesConfidentialPaths({
+      confidentialPaths: policy?.confidentialPaths,
+      diffs: [{
+        repoRoot: ctx?.repoRoot ?? deps.repoRoot ?? null,
+        head,
+        defaultBranch: ctx?.mergeBaseBranch ?? deps.mergeBaseBranch ?? null,
+      }],
+      cmd: deps.cmd,
+    }),
+  };
+}
+
+type WorkgraphAdmission =
+  | { refusal: OrchestratorError; launch?: undefined }
+  | { refusal: null; launch: WorkgraphLaunch | null };
+
 /** §33.0: admission of the exact node whose prompt/materials would leave
  * the local trust boundary. Returns the deterministic refusal instead of
- * throwing it so run-queue can block the row before any side effect. */
+ * throwing it so run-queue can block the row before any side effect; an
+ * admitted node carries the execution mode of its route. */
 async function checkWorkgraphZeroLeakAdmission(
   task: TaskQueueRow,
   targetNode: TaskNode,
   deps: RunQueueDeps,
-): Promise<OrchestratorError | null> {
-  if (!deps.routePolicy || !deps.bbCli) return null;
+): Promise<WorkgraphAdmission> {
+  if (!deps.routePolicy || !deps.bbCli) return { refusal: null, launch: null };
   const load = deps.routePolicy();
   const level = workgraphLevelForNode(load.policy, task, targetNode);
-  if (!load.policy?.levels[level]) return null;
+  if (!load.policy?.levels[level]) return { refusal: null, launch: null };
+  const inputs = await workgraphLaunchInputs(task, load.policy, deps);
   try {
+    // Zero-Leak §3.2 п.1: a live preflight for this decision in
+    // snapshot-sandbox mode (no cache); otherwise only quota holds count.
+    const sandbox = await sandboxAdmission(deps.store, load.policy, { now: deps.now });
     const projectId = await readLinkedTaskProjectId(deps.bbCli, task.task_key);
     const bbCli = deps.bbCli;
     const picked = await pickVerifiedRoute(load.policy, level, {
       unavailableRoutes: new Set(load.unavailableRoutes),
-      heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
-      zeroLeak: { projectId },
+      heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now(), sandbox.holdScope),
+      zeroLeak: {
+        projectId,
+        privacy: inputs.privacy,
+        touchesConfidentialPaths: inputs.touchesConfidentialPaths,
+        sandboxAvailable: sandbox.available,
+      },
     }, (name) => readPresetSnapshotForAdmission(bbCli, name, deps.t ?? T_RU).catch(() => null));
     if (picked.warning) deps.log?.warn?.(`orchestrator: ${task.task_key}: ${picked.warning}`);
-    return null;
+    return { refusal: null, launch: { ...inputs, executionMode: picked.executionMode } };
   } catch (e) {
-    if ((e as { code?: string })?.code === "sandbox-not-implemented") {
-      return e as OrchestratorError;
+    if (isZeroLeakRefusal(e)) {
+      return { refusal: e as OrchestratorError };
+    }
+    // Б5: strict/confidential work with every trusted route out of reach
+    // is the fail-closed `route-unavailable` block, never a retry onto a
+    // public route.
+    if (
+      (e as { code?: string })?.code === "route-unavailable" &&
+      (inputs.privacy === "strict" || inputs.touchesConfidentialPaths)
+    ) {
+      const err = e as OrchestratorError;
+      return {
+        refusal: new OrchestratorError(
+          "route-unavailable", err.message, err.hint,
+          { ...(err.details ?? {}), zeroLeak: true },
+        ),
+      };
     }
     throw e;
   }
@@ -5363,9 +5488,11 @@ async function checkWorkgraphZeroLeakAdmission(
 async function blockWorkgraphTaskForZeroLeak(
   deps: RunQueueDeps,
   task: TaskQueueRow,
-  transitions?: TaskTransitionRow[],
+  transitions: TaskTransitionRow[] | undefined,
+  refusal: Pick<OrchestratorError, "code">,
 ): Promise<void> {
   const now = deps.now ? deps.now() : Date.now();
+  const reason = refusal.code;
   const blocked = deps.store.transitionTask(
     {
       taskKey: task.task_key,
@@ -5374,7 +5501,7 @@ async function blockWorkgraphTaskForZeroLeak(
       toNode: task.node,
       toStatus: "blocked",
       actor: "run-queue",
-      reason: "sandbox-not-implemented",
+      reason,
     },
     now,
   );
@@ -5388,7 +5515,7 @@ async function blockWorkgraphTaskForZeroLeak(
         "thread",
         "tell",
         task.coordinator_thread_id,
-        `[orchestrator] Задача ${task.task_key} заблокирована: sandbox-not-implemented`,
+        `[orchestrator] Задача ${task.task_key} заблокирована: ${reason}`,
       ]).catch(() => {});
     }
   }
@@ -5400,22 +5527,24 @@ async function dispatchTaskNode(
   node: TaskNode,
   repoRoot: string,
 ): Promise<void> {
-  const zeroLeakRefusal = await checkWorkgraphZeroLeakAdmission(task, node, deps);
-  if (zeroLeakRefusal) {
-    await blockWorkgraphTaskForZeroLeak(deps, task);
+  const admission = await checkWorkgraphZeroLeakAdmission(task, node, deps);
+  if (admission.refusal) {
+    await blockWorkgraphTaskForZeroLeak(deps, task, undefined, admission.refusal);
     return;
   }
   if (node === "code") {
     await verifySpecGateForCodeDispatch(deps, task, repoRoot);
   }
   try {
-    await deps.dispatchNode?.(task, node);
+    await (admission.launch
+      ? deps.dispatchNode?.(task, node, admission.launch)
+      : deps.dispatchNode?.(task, node));
   } catch (e) {
-    // §33.0: the zero-leak temporary refusal is not a retryable dispatch
-    // failure. The queue row is terminally blocked with the machine
-    // reason; only the owner's explicit resume can take it out.
-    if ((e as { code?: string })?.code === "sandbox-not-implemented") {
-      await blockWorkgraphTaskForZeroLeak(deps, task);
+    // §33.0: a zero-leak refusal is not a retryable dispatch failure. The
+    // queue row is terminally blocked with the machine reason; only the
+    // owner's explicit resume can take it out.
+    if (isZeroLeakRefusal(e)) {
+      await blockWorkgraphTaskForZeroLeak(deps, task, undefined, e as OrchestratorError);
       return;
     }
     throw e;
@@ -5451,9 +5580,9 @@ async function startQueuedTask(
   });
   if (resolution.allowed) {
     const targetNode = resolution.action?.dispatchNode ?? resolution.toNode;
-    const zeroLeakRefusal = await checkWorkgraphZeroLeakAdmission(task, targetNode, deps);
-    if (zeroLeakRefusal) {
-      await blockWorkgraphTaskForZeroLeak(deps, task, transitions);
+    const admission = await checkWorkgraphZeroLeakAdmission(task, targetNode, deps);
+    if (admission.refusal) {
+      await blockWorkgraphTaskForZeroLeak(deps, task, transitions, admission.refusal);
       return true;
     }
   }
