@@ -98,6 +98,7 @@ import {
   withExecutionMode,
   withZeroLeakLaunch,
   zeroLeakGate,
+  zeroLeakSandboxImplemented,
   type PresetSnapshot,
   type ZeroLeakExecutionMode,
   type ZeroLeakPrivacy,
@@ -2172,6 +2173,48 @@ async function confirmReleaseEnvironment(
   }
 }
 
+/** Zero-Leak §3.2 п.1 / Б4: the host a `project-default` launch will
+ * actually run on, resolved BEFORE the live probe the way BB resolves it
+ * (cf. `confirmReleaseEnvironment`): a same-project parent (the
+ * coordinator thread) supplies its environment's host; otherwise the
+ * project's sources must all sit on ONE host (a pre-hostfield source
+ * counts as the plugin host). Anything that cannot be confirmed — an
+ * unreadable parent or project list, a parent without a host, sources on
+ * several or unknown hosts — is `unresolved` (fail-closed probe). */
+export async function projectDefaultLaunchTarget(
+  deps: Pick<DispatchStepsDeps, "bbCli" | "threads" | "localHostId">,
+  projectId: string | null | undefined,
+  coordinatorThreadId: string | null | undefined,
+): Promise<SandboxProbeTarget> {
+  const unresolved: SandboxProbeTarget = { unresolved: true };
+  if (!projectId) return unresolved;
+  try {
+    if (coordinatorThreadId) {
+      if (!deps.threads?.get) return unresolved;
+      const parent = await deps.threads.get({ threadId: coordinatorThreadId, include: "environment" });
+      if (!parent || typeof parent.projectId !== "string") return unresolved;
+      if (parent.projectId === projectId) {
+        const host = parent.environment?.hostId?.trim();
+        return host ? { targetHostId: host } : unresolved;
+      }
+    }
+    const localHost = (await deps.localHostId?.())?.trim() ?? "";
+    const projects = await runJson<BbProjectListItem[]>(
+      deps.bbCli, ["project", "list", "--json"], { timeoutMs: 30_000 },
+    );
+    const sources = Array.isArray(projects)
+      ? projects.find((project) => project.id === projectId)?.sources ?? []
+      : [];
+    if (!sources.length) return unresolved;
+    const hosts = new Set(sources.map((source) =>
+      source.hostId?.trim() || (source.type === "local_path" ? localHost : "")));
+    if (hosts.size !== 1 || hosts.has("")) return unresolved;
+    return { targetHostId: [...hosts][0]! };
+  } catch {
+    return unresolved;
+  }
+}
+
 /** The plugin-sdk HTTP error shape: `Error` + `code: string|null` +
  * numeric `status` (+ optional `details`). */
 interface BbHttpError extends Error {
@@ -2678,11 +2721,13 @@ async function dispatchViaSpawn(
   }
 
   let auditInput: ReturnType<typeof readReleaseAuditInput> = null;
+  let auditConfirmedHost: string | null = null;
   if (isReleaseAudit) {
     const confirmed = releaseBinding && await confirmReleaseEnvironment(
       deps, releaseBinding, environment,
       row.coordinator_thread_id,
     );
+    auditConfirmedHost = confirmed ? confirmed.hostId : null;
     auditInput = readReleaseAuditInput(store, row, t, trust);
     if (!auditInput) {
       return refuseDispatch(row, opts, deps, t("rel.auditInputLost"), "audit-input-lost");
@@ -2727,10 +2772,18 @@ async function dispatchViaSpawn(
         diffs: await taskBranchDiffSources(liveRow, deps),
       };
   // Zero-Leak §3.2 п.1 / Б4: the live probe is bound to the host the
-  // executor will run on (preset `machineId` / primary host); a host the
-  // plugin cannot probe fails closed.
+  // executor will run on (preset `machineId` / primary host; for
+  // `project-default` the host BB will pick, resolved here before the
+  // probe — the confirmed audit host for a release auditor); a host the
+  // plugin cannot probe or confirm fails closed.
   const launchTarget: SandboxProbeTarget =
-    environment.type === "host" ? { targetHostId: environment.hostId } : {};
+    environment.type === "host"
+      ? { targetHostId: environment.hostId }
+      : !zeroLeakSandboxImplemented()
+        ? {}
+        : auditConfirmedHost
+          ? { targetHostId: auditConfirmedHost }
+          : await projectDefaultLaunchTarget(deps, spawnProjectId, row.coordinator_thread_id);
   const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
   const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
   if (!finalCheck) return refusePresetChange();

@@ -1500,15 +1500,17 @@ async function lstatOrNull(file: string) {
 
 export const SANDBOX_APPLY_LOCK_TTL_MS = 300_000;
 export const SANDBOX_APPLY_LOCK_NAME = "bb-sandbox-apply.lock";
-/** Short-lived cross-process control mutex `bb-sandbox-apply.lock.ctl`:
- * acquire (+ stale reclaim), heartbeat and release of the main lock all
- * run under it, so no `read → unlink/write` step is ever unprotected. */
-export const SANDBOX_APPLY_CONTROL_SUFFIX = ".ctl";
-/** A control mutex older than this (by mtime, real clock) is abandoned —
- * its sections last milliseconds. */
-export const SANDBOX_APPLY_CONTROL_STALE_MS = 10_000;
-/** How long one control-mutex wait may take before giving up. */
+/** Cross-process control mutex: a kernel `flock(LOCK_EX)` on the
+ * PERMANENT inode `bb-sandbox-apply.lock.reclaim` in the git dir (§3.2 п.2
+ * шаг 6). Acquire (+ stale reclaim), heartbeat and release of the main lock
+ * all run under it. The file is never unlinked; the kernel drops the lock
+ * when its holder exits — also on SIGKILL — so there is no abandoned-mutex
+ * recovery and no `read → unlink` race. */
+export const SANDBOX_APPLY_CONTROL_SUFFIX = ".reclaim";
+/** How long one control-mutex wait may take before giving up (`flock -w`). */
 export const SANDBOX_APPLY_CONTROL_WAIT_MS = 5_000;
+/** Grace for the `flock` helper to report or exit beyond its own wait. */
+const CONTROL_LOCK_GRACE_MS = 2_000;
 
 export interface TargetApplyLockOptions {
   ttlMs?: number;
@@ -1524,8 +1526,7 @@ export interface TargetApplyLockOptions {
   /** Test seam: runs inside the control mutex right before the release
    * re-reads the lock (forces release/acquire interleavings). */
   beforeRelease?: () => Promise<void>;
-  /** Control mutex tuning (tests). */
-  controlStaleMs?: number;
+  /** Control mutex wait (`flock -w`), tests. */
   controlWaitMs?: number;
 }
 
@@ -1625,9 +1626,9 @@ export async function resolveTargetGitDir(targetRepoRoot: string): Promise<strin
  * plus the cross-process `O_CREAT|O_EXCL` lock file in the git dir with a
  * nonce-checked heartbeat. Acquire (with reclaim of a stale lock: dead
  * owner on this host, expired TTL, or corrupted content older than the
- * TTL), heartbeat and release all run under the control mutex
- * `bb-sandbox-apply.lock.ctl`, so a racing process never removes or
- * overwrites another owner's fresh lock. */
+ * TTL), heartbeat and release all run under the kernel `flock` on the
+ * permanent `bb-sandbox-apply.lock.reclaim`, so a racing process never
+ * removes or overwrites another owner's fresh lock. */
 export async function withTargetApplyLock<T>(
   targetRepoRoot: string,
   fn: () => Promise<T>,
@@ -1672,47 +1673,84 @@ export async function withCrossProcessApplyLock<T>(
   return withCrossProcessLock(key, fn, opts);
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** Run `fn` under the short-lived cross-process control mutex `ctlPath`
- * (`O_CREAT|O_EXCL`, async retry with backoff, abandoned-mutex recovery by
- * age or dead same-host PID, unlinked in `finally` only while it is still
- * ours). Returns `{ ok: false }` when the mutex could not be taken in time. */
-async function withControlLock<T>(
-  ctlPath: string,
+/** Run `fn` while holding the kernel lock `flock -x` on the permanent
+ * inode `reclaimPath`. A helper `flock … sh -c "printf OK; read _"` takes
+ * `LOCK_EX` (waiting at most `waitMs`), reports `OK` and then blocks on its
+ * stdin; closing that stdin in `finally` ends the helper and the kernel
+ * releases the lock without touching the file. If this process dies, the
+ * pipe closes and the kernel releases the lock just the same. Returns
+ * `{ ok: false }` when the lock could not be taken in time. */
+export async function withControlLock<T>(
+  reclaimPath: string,
   fn: () => Promise<T>,
-  opts: { host: string; isAlive: (pid: number) => boolean; staleMs: number; waitMs: number },
+  opts: { waitMs?: number } = {},
 ): Promise<{ ok: true; value: T } | { ok: false }> {
-  const nonce = randomBytes(16).toString("hex");
-  const text = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), host: opts.host, nonce });
-  const deadline = Date.now() + opts.waitMs;
-  let delay = 2;
-  for (;;) {
-    if (await createExclusive(ctlPath, text)) break;
-    const observed = await readLockFile(ctlPath).catch(() => null);
-    if (observed) {
-      const rec = observed.record;
-      const abandoned =
-        Date.now() - observed.mtimeMs >= opts.staleMs ||
-        (rec !== null && rec.host === opts.host && rec.pid !== process.pid && !opts.isAlive(rec.pid));
-      if (abandoned) {
-        // Remove only the very content that was judged abandoned.
-        const again = await readLockFile(ctlPath).catch(() => null);
-        if (again && again.raw === observed.raw && again.mtimeMs === observed.mtimeMs) {
-          await unlinkQuiet(ctlPath);
-        }
-        continue;
+  const waitMs = Math.max(1, opts.waitMs ?? SANDBOX_APPLY_CONTROL_WAIT_MS);
+  // The permanent inode: created once, never truncated or unlinked; a
+  // symlink in its place is refused (O_NOFOLLOW → ELOOP).
+  try {
+    const handle = await open(reclaimPath, constants.O_RDONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    await handle.close();
+  } catch {
+    return { ok: false };
+  }
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(
+      "flock",
+      ["-x", "-w", (waitMs / 1000).toFixed(3), reclaimPath, "sh", "-c", "printf OK; read _"],
+      { env: safeEnv(), stdio: ["pipe", "pipe", "pipe"] },
+    );
+  } catch {
+    return { ok: false };
+  }
+  let exited = false;
+  const exit = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      exited = true;
+      resolve();
+    });
+    child.once("error", () => {
+      exited = true;
+      resolve();
+    });
+  });
+  child.stdin!.on("error", () => undefined);
+  child.stderr!.resume();
+  const stop = async () => {
+    if (!exited) child.stdin!.end();
+    const grace = setTimeout(() => {
+      if (!exited) child.kill("SIGKILL");
+    }, CONTROL_LOCK_GRACE_MS);
+    await exit;
+    clearTimeout(grace);
+  };
+  const acquired = await new Promise<boolean>((resolve) => {
+    let out = "";
+    const timer = setTimeout(() => resolve(false), waitMs + CONTROL_LOCK_GRACE_MS);
+    child.stdout!.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+      if (out === "OK") {
+        clearTimeout(timer);
+        resolve(true);
+      } else if (!"OK".startsWith(out)) {
+        clearTimeout(timer);
+        resolve(false);
       }
-    }
-    if (Date.now() >= deadline) return { ok: false };
-    await sleep(delay);
-    delay = Math.min(delay * 2, 50);
+    });
+    void exit.then(() => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+  if (!acquired || exited) {
+    await stop();
+    return { ok: false };
   }
   try {
     return { ok: true, value: await fn() };
   } finally {
-    const current = await readLockFile(ctlPath).catch(() => null);
-    if (current?.record?.nonce === nonce) await unlinkQuiet(ctlPath);
+    await stop();
   }
 }
 
@@ -1749,12 +1787,7 @@ async function withCrossProcessLock<T>(
   const isAlive = opts.isPidAlive ?? defaultPidAlive;
   const lockPath = path.join(gitDir, SANDBOX_APPLY_LOCK_NAME);
   const ctlPath = `${lockPath}${SANDBOX_APPLY_CONTROL_SUFFIX}`;
-  const ctlOpts = {
-    host,
-    isAlive,
-    staleMs: opts.controlStaleMs ?? SANDBOX_APPLY_CONTROL_STALE_MS,
-    waitMs: opts.controlWaitMs ?? SANDBOX_APPLY_CONTROL_WAIT_MS,
-  };
+  const ctlOpts = { waitMs: opts.controlWaitMs ?? SANDBOX_APPLY_CONTROL_WAIT_MS };
   const nonce = randomBytes(16).toString("hex");
   const recordText = (acquiredAt: number) =>
     JSON.stringify({ pid: process.pid, acquiredAt, host, nonce } satisfies ApplyLockRecord);

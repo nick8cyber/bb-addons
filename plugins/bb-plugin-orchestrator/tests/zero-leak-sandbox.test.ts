@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import {
   existsSync,
   lstatSync,
+  statSync,
   mkdirSync,
   readFileSync,
   symlinkSync,
@@ -48,6 +49,7 @@ import {
   SANDBOX_APPLY_LOCK_TTL_MS,
   resolveTargetGitDir,
   syncSandboxRouteHolds,
+  withControlLock,
   validateSandboxExtraEnv,
   withCrossProcessApplyLock,
   type SandboxHandle,
@@ -635,7 +637,7 @@ test("§3.2 п.2 шаг 6: on a real git worktree the lock lives in `rev-parse -
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(readFileSync(join(wt, "README.md"), "utf8"), "# Demo\n\nWorktree notes.\n");
   assert.equal(existsSync(lockPath), false, "the lock is removed in finally");
-  assert.equal(existsSync(`${lockPath}.reclaim`), false);
+  assert.ok(existsSync(`${lockPath}.reclaim`), "the flock inode is permanent and stays in the git dir");
   assert.equal(seenLock, null);
   assert.equal(existsSync(join(wt, SANDBOX_APPLY_LOCK_NAME)), false, "nothing written into the work tree");
 });
@@ -719,7 +721,7 @@ test("§3.2 п.2 шаг 6: two concurrent reclaims of one stale lock never delet
   assert.deepEqual(winner, { ok: true, value: "A" });
   assert.equal(maxInside, 1, "the critical sections never overlapped");
   assert.equal(existsSync(lockPath), false);
-  assert.equal(existsSync(`${lockPath}.reclaim`), false);
+  assert.ok(existsSync(`${lockPath}.reclaim`), "the flock inode is never unlinked");
   assert.equal(existsSync(`${lockPath}.ctl`), false);
 });
 
@@ -814,23 +816,121 @@ test("§3.2 п.2 шаг 6: a release never deletes a lock that a new owner re-ac
   assert.equal(existsSync(`${lockPath}.ctl`), false);
 });
 
-test("§3.2 п.2 шаг 6: an abandoned control mutex is recovered; a live one makes the acquire fail closed", async () => {
+/** A separate process tree that holds `flock -x` on `reclaimPath` (its
+ * own process group, so SIGKILL of the group = crash of the owner). */
+async function spawnFlockHolder(reclaimPath: string) {
+  const holder = spawn("flock", ["-x", reclaimPath, "sh", "-c", "printf OK; exec sleep 600"], {
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const exited = new Promise<void>((r) => holder.once("close", () => r()));
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    holder.stdout!.on("data", (c: Buffer) => {
+      out += c.toString("utf8");
+      if (out === "OK") resolve();
+    });
+    holder.once("close", () => reject(new Error("flock holder exited before taking the lock")));
+  });
+  return {
+    crash: async () => {
+      process.kill(-holder.pid!, "SIGKILL");
+      await exited;
+    },
+  };
+}
+
+test("§3.2 п.2 шаг 6: a live flock holder makes the acquire fail closed; the permanent .reclaim inode is never removed", async () => {
   const { wt } = worktreeTarget();
   const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
-  const ctlPath = `${lockPath}.ctl`;
-  const deadPid = spawnSync("true").pid!;
-  writeFileSync(ctlPath, JSON.stringify({ pid: deadPid, acquiredAt: Date.now(), host: hostname(), nonce: "crashed" }));
+  const reclaimPath = `${lockPath}.reclaim`;
+  writeFileSync(reclaimPath, "");
+  const ino = statSync(reclaimPath).ino;
+  const holder = await spawnFlockHolder(reclaimPath);
+  try {
+    let entered = false;
+    const busy = await withCrossProcessApplyLock(wt, async () => {
+      entered = true;
+      return "never";
+    }, { controlWaitMs: 40 });
+    assert.equal(busy.ok, false);
+    assert.equal(!busy.ok && busy.code, "sandbox-target-locked");
+    assert.equal(entered, false);
+    assert.equal(existsSync(lockPath), false, "no main lock was created without the control lock");
+    assert.equal(statSync(reclaimPath).ino, ino, "the held inode is never removed or replaced");
+  } finally {
+    await holder.crash();
+  }
   const ok = await withCrossProcessApplyLock(wt, async () => "ok");
   assert.deepEqual(ok, { ok: true, value: "ok" });
-  assert.equal(existsSync(ctlPath), false);
+  assert.equal(statSync(reclaimPath).ino, ino, "same permanent inode after a normal run");
+  assert.equal(existsSync(`${lockPath}.ctl`), false);
+});
 
-  const live = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), host: hostname(), nonce: "busy" });
-  writeFileSync(ctlPath, live);
-  const busy = await withCrossProcessApplyLock(wt, async () => "never", { controlWaitMs: 40 });
-  assert.equal(busy.ok, false);
-  assert.equal(!busy.ok && busy.code, "sandbox-target-locked");
-  assert.equal(readFileSync(ctlPath, "utf8"), live, "a live control mutex is never removed");
-  assert.equal(existsSync(lockPath), false);
+test("§3.2 п.2 шаг 6: an owner SIGKILLed inside the control section — the kernel frees flock; two concurrent contenders are serialized and the winner's fresh lock survives", async () => {
+  const { wt } = worktreeTarget();
+  const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
+  const reclaimPath = `${lockPath}.reclaim`;
+  writeFileSync(reclaimPath, "");
+  const ino = statSync(reclaimPath).ino;
+
+  // The crashed owner held the control lock and had just written its main
+  // lock; then the whole process tree died with SIGKILL.
+  const holder = await spawnFlockHolder(reclaimPath);
+  const deadPid = spawnSync("true").pid!;
+  writeFileSync(lockPath, JSON.stringify({ pid: deadPid, acquiredAt: Date.now(), host: hostname(), nonce: "crashed" }));
+  await holder.crash();
+  assert.equal(statSync(reclaimPath).ino, ino, "the crash left the permanent inode in place");
+
+  // (1) Raw control lock: two simultaneous contenders never overlap.
+  let inside = 0;
+  let maxInside = 0;
+  const section = async (name: string) => {
+    inside++;
+    maxInside = Math.max(maxInside, inside);
+    await new Promise((r) => setTimeout(r, 30));
+    inside--;
+    return name;
+  };
+  const raw = await Promise.all([
+    withControlLock(reclaimPath, () => section("A")),
+    withControlLock(reclaimPath, () => section("B")),
+  ]);
+  assert.deepEqual(raw.map((r) => r.ok && r.value).sort(), ["A", "B"], JSON.stringify(raw));
+  assert.equal(maxInside, 1, "the kernel serialized both control sections");
+
+  // (2) Main lock: both contenders race to reclaim the crashed owner's
+  // stale lock; exactly one wins and its fresh lock is never deleted.
+  const alive = (pid: number) => pid !== deadPid;
+  let winnerEntered!: () => void;
+  const winnerIn = new Promise<void>((r) => { winnerEntered = r; });
+  let winnerMayLeave!: () => void;
+  const winnerLeaves = new Promise<void>((r) => { winnerMayLeave = r; });
+  const seen: string[] = [];
+  let snapshot = "";
+  const contender = (name: string) => withCrossProcessApplyLock(wt, async () => {
+    snapshot = readFileSync(lockPath, "utf8");
+    seen.push(name);
+    winnerEntered();
+    await winnerLeaves;
+    assert.equal(readFileSync(lockPath, "utf8"), snapshot, `${name}: fresh lock untouched`);
+    return name;
+  }, { isPidAlive: alive, heartbeatMs: 60_000 });
+  const c1 = contender("C1");
+  const c2 = contender("C2");
+  await winnerIn;
+  assert.notEqual(JSON.parse(snapshot).nonce, "crashed", "the stale lock was reclaimed");
+  const loser = await Promise.race([c1, c2]);
+  assert.equal(loser.ok, false, JSON.stringify(loser));
+  assert.equal(!loser.ok && loser.code, "sandbox-target-locked");
+  assert.equal(readFileSync(lockPath, "utf8"), snapshot, "the losing contender left the fresh lock intact");
+  winnerMayLeave();
+  const results = await Promise.all([c1, c2]);
+  assert.equal(results.filter((r) => r.ok).length, 1, JSON.stringify(results));
+  assert.equal(seen.length, 1, "only one contender entered the section");
+  assert.equal(existsSync(lockPath), false, "the winner removed its own lock");
+  assert.equal(statSync(reclaimPath).ino, ino, "the permanent inode survived every step");
+  assert.equal(existsSync(`${lockPath}.ctl`), false);
 });
 
 test("§3.2 п.2 шаг 6: the heartbeat refreshes acquiredAt of its own lock during a long section", async () => {

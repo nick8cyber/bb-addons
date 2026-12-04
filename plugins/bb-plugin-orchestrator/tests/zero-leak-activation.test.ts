@@ -1351,6 +1351,144 @@ test("Б4 runDelegate: a preset on the plugin host runs snapshot-sandbox; on ano
   }
 });
 
+/** A `project-default` delegation whose launch host BB resolves from the
+ * coordinator thread (`get`) or the project's sources (`project list`). */
+function projectDefaultDeps(opts: {
+  parent: (() => Promise<unknown>) | null;
+  projects?: unknown;
+}) {
+  const made = delegateDeps(policyText());
+  const d = made.deps as {
+    bbCli: BbCli;
+    threads: Record<string, unknown>;
+    localHostId?: () => string;
+  };
+  const inner = d.bbCli;
+  const reads = { get: 0, projects: 0 };
+  d.bbCli = {
+    run: async (args, o) => {
+      if (args.join(" ") === "project list --json") {
+        reads.projects++;
+        return opts.projects === undefined
+          ? { exitCode: 1, stdout: "", stderr: "boom" }
+          : ok(JSON.stringify(opts.projects));
+      }
+      return inner.run(args, o);
+    },
+  };
+  if (opts.parent) {
+    const parent = opts.parent;
+    d.threads.get = async () => {
+      reads.get++;
+      return parent();
+    };
+  }
+  d.localHostId = () => "host_1";
+  return { ...made, reads };
+}
+
+async function expectProjectDefaultRefused(made: ReturnType<typeof projectDefaultDeps>, calls: { local: number }) {
+  await assert.rejects(
+    runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps),
+    (e: unknown) => {
+      const err = e as OrchestratorError;
+      assert.equal(err.code, "sandbox-unavailable", err.message);
+      return true;
+    },
+  );
+  assert.equal(made.spawnArgs.length, 0, "0 provider calls");
+  assert.equal(
+    made.store.holds().filter((h) => h.scope === "sandbox").length, 0,
+    "no route-wide sandbox hold for an unverifiable launch host",
+  );
+  assert.ok(calls.local >= 1, "only the early admission ran the local probe");
+}
+
+test("Б4 runDelegate project-default (true): the launch host is resolved before the probe — the plugin host runs snapshot-sandbox", async () => {
+  // (1) a same-project coordinator on the plugin host; (2) a coordinator of
+  // another project → the project's sources, all on the plugin host.
+  const variants = [
+    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1" } }) },
+    {
+      parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_2" } }),
+      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: "/r", isDefault: true, hostId: "host_1" }] }],
+    },
+  ];
+  for (const variant of variants) {
+    await withHostBoundSandbox(async () => {
+      const made = projectDefaultDeps(variant);
+      const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
+      assert.equal(res.executionMode, "snapshot-sandbox");
+      assert.equal(made.spawnArgs.length, 1);
+      assert.deepEqual(made.spawnArgs[0]!.environment, { type: "project-default" });
+      assert.ok(made.reads.get >= 1, "the coordinator thread was read before the probe");
+    });
+  }
+});
+
+test("Б4 runDelegate project-default (true): another launch host → sandbox-unavailable, 0 provider calls, 0 sandbox holds", async () => {
+  const variants = [
+    // the same-project coordinator runs on another machine
+    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2" } }) },
+    // a foreign-project coordinator; the project lives on another machine
+    {
+      parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_1" } }),
+      projects: [{ id: "proj_m", sources: [{ type: "local_path", path: "/r", isDefault: true, hostId: "host_2" }] }],
+    },
+  ];
+  for (const variant of variants) {
+    await withHostBoundSandbox(async (calls) => {
+      const made = projectDefaultDeps(variant);
+      await expectProjectDefaultRefused(made, calls);
+    });
+  }
+});
+
+test("Б4 runDelegate project-default (true): an unconfirmable launch host → sandbox-unavailable, 0 provider calls, 0 sandbox holds", async () => {
+  const variants: Parameters<typeof projectDefaultDeps>[0][] = [
+    // no way to read the coordinator thread
+    { parent: null },
+    // the coordinator read fails
+    { parent: async () => { throw new Error("thread read failed"); } },
+    // a same-project coordinator without an environment host
+    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: null }) },
+    // a foreign-project coordinator and an unreadable project list
+    { parent: async () => ({ id: "thr_c", projectId: "proj_other" }) },
+    // sources on two hosts — BB's pick cannot be confirmed
+    {
+      parent: async () => ({ id: "thr_c", projectId: "proj_other" }),
+      projects: [{
+        id: "proj_m",
+        sources: [
+          { type: "local_path", path: "/r1", isDefault: true, hostId: "host_1" },
+          { type: "local_path", path: "/r2", hostId: "host_2" },
+        ],
+      }],
+    },
+  ];
+  for (const variant of variants) {
+    await withHostBoundSandbox(async (calls) => {
+      const made = projectDefaultDeps(variant);
+      await expectProjectDefaultRefused(made, calls);
+    });
+  }
+});
+
+test("Б4 runDelegate project-default (false): the transitional mode resolves no launch host and is unaffected", async () => {
+  setSandboxImplementedOverrideForTests(false);
+  try {
+    const made = projectDefaultDeps({ parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2" } }) });
+    (made.deps as { loadPolicy: () => Promise<unknown> }).loadPolicy =
+      async () => parsePolicy(policyText({ publicProjects: ["proj_m"] }), presets);
+    const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
+    assert.equal(res.executionMode ?? "standard", "standard");
+    assert.equal(made.spawnArgs.length, 1);
+    assert.equal(made.reads.projects, 0, "no project list read for the launch host in the false mode");
+  } finally {
+    setSandboxImplementedOverrideForTests(undefined);
+  }
+});
+
 test("Б4 helper: the caller environment on the plugin host runs snapshot-sandbox; on another (or unreadable) host sandbox-unavailable with 0 provider calls", async () => {
   const providers = { pub: "acp-opencode", safe: "acp-devin" };
   for (const host of ["host_1", "host_2", null] as const) {
