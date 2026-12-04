@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { DatabaseSync } from "node:sqlite";
@@ -22,6 +21,7 @@ import {
   trackerStatusViaCli,
 } from "../src/shadow-reconcile.js";
 import { makeTempDir } from "./helpers/temp.js";
+import { INVALID_TASK_KEYS } from "./helpers/tracker-task-keys.js";
 
 /** §5.6 (r33.11): the coordinator watchdog — idle reminders at
  * cumulative N/3N/7N from the idle anchor, the owner escalation at
@@ -1180,7 +1180,7 @@ test("§5.6 (r34.1): an owner message after 24h inactivity un-gates the thread",
   assert.equal(h.sends.length, 1, "nudge fires after un-gating");
 });
 
-test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса трекера из SQLite и цепочка путей", async () => {
+test("§5.6 (r34.32, PLUG-453) test 19: прямое чтение статуса трекера из SQLite и цепочка путей", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bb-test19-tasks-"));
   const dbPath = join(dir, "tasks.db");
   const db = new DatabaseSync(dbPath);
@@ -1199,28 +1199,15 @@ test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса
   try {
     // 1. Статусы по основному префиксу и псевдонимам
     assert.equal(readLocalTrackerTaskStatus("PLUG-1", dbPath), "done");
+    assert.equal(readLocalTrackerTaskStatus("  PLUG-1\t", dbPath), "done");
     assert.equal(readLocalTrackerTaskStatus("PLUG-2", dbPath), "in_progress");
     assert.equal(readLocalTrackerTaskStatus("PLUG-3", dbPath), "canceled");
     assert.equal(readLocalTrackerTaskStatus("ALIASPLUG-1", dbPath), "done");
     assert.equal(readLocalTrackerTaskStatus("PLUG-999", dbPath), null);
     assert.equal(readLocalTrackerTaskStatus("UNKNOWN-1", dbPath), null);
 
-    // 1.1. Строгий разбор номера: Number() принимал бы "1e3"/"0x3e8"/"1000.0"
-    // за 1000 чужих задач — такие формы номера должны давать null.
-    for (const bogus of [
-      "PLUG-1e3",
-      "PLUG-0x3e8",
-      "PLUG-1000.0",
-      "PLUG-1E3",
-      "PLUG- +1000",
-      "PLUG-",
-      "PLUG-0000",
-      "PLUG- 1",
-      "PLUG -1",
-      "PLUG - 1",
-      "PLUG\t-1",
-      "PLUG-\t1",
-    ]) {
+    // 1.1. Канонический anchored-формат: невалидные ключи отсекаются на парсинге.
+    for (const bogus of INVALID_TASK_KEYS) {
       assert.equal(
         readLocalTrackerTaskStatus(bogus, dbPath),
         null,
@@ -1244,6 +1231,11 @@ test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса
       // BB_TASKS_DB_PATH
       process.env.BB_TASKS_DB_PATH = "/env/tasks.db";
       assert.equal(resolveTasksDbPath(), "/env/tasks.db");
+      assert.equal(
+        resolveTasksDbPath(undefined, "/exp/data"),
+        "/env/tasks.db",
+        "BB_TASKS_DB_PATH приоритетнее experimental_dataDir",
+      );
       delete process.env.BB_TASKS_DB_PATH;
       // experimental_dataDir
       assert.equal(
@@ -1252,6 +1244,11 @@ test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса
       );
       // BB_DATA_DIR
       process.env.BB_DATA_DIR = "/env/data-dir";
+      assert.equal(
+        resolveTasksDbPath(undefined, "/exp/data"),
+        join("/exp/data", "plugins", "tasks", "data.db"),
+        "experimental_dataDir приоритетнее BB_DATA_DIR",
+      );
       assert.equal(
         resolveTasksDbPath(),
         join("/env/data-dir", "plugins", "tasks", "data.db"),
@@ -1273,6 +1270,7 @@ test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса
     const h = makeHarness({ tasksDbPath: dbPath });
     h.coordinator("thr_c");
     h.doneDelegation("thr_c", "PLUG-1");
+    h.doneDelegation("thr_c", "PLUG-999");
     await h.warm();
     // предусловие: координатор и его строка реально участвуют в проходе,
     // иначе проверка «0 вызовов» ниже была бы пустой
@@ -1296,7 +1294,7 @@ test("§5.6 (r34.27, PLUG-453) test 19: прямое чтение статуса
   }
 });
 
-test("§5.6 (r34.27, PLUG-453) test 20: фоллбэк на CLI при отсутствии или ошибке БД трекера", async () => {
+test("§5.6 (r34.32, PLUG-453) test 20: фоллбэк на CLI при отсутствии или ошибке БД трекера", async () => {
   // 1. Отсутствие файла БД -> прозрачный фоллбэк на CLI с сохранением таймаута 15 с в watchdog
   const hMissing = makeHarness({
     tasksDbPath: join(tmpdir(), "nonexistent-tasks-db-" + Date.now() + ".db"),
@@ -1360,7 +1358,45 @@ test("§5.6 (r34.27, PLUG-453) test 20: фоллбэк на CLI при отсу�
   );
 });
 
-test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терминальных и backoff в reconcileUpstreamPass", async () => {
+test("§5.6 (r34.32, PLUG-453) test 20b: watchdog не вызывает CLI для невалидных ключей при missing/corrupt SQLite", async () => {
+  const rows = INVALID_TASK_KEYS.map((taskKey, index) => ({
+    id: 500 + index,
+    task_key: taskKey,
+    status: "failed",
+    coordinator_thread_id: "thr_c",
+    project_id: null,
+    result_sha: null,
+    result_commits: 0,
+  }) as any);
+
+  const missingDir = makeTempDir("trk-missing-");
+  const hMissing = makeHarness({
+    tasksDbPath: join(missingDir, "missing.db"),
+  });
+  hMissing.coordinator("thr_c");
+  hMissing.store.coordinatorPendingDelegations = () => rows;
+  await hMissing.watchdog.reconcileUpstream();
+  assert.equal(
+    hMissing.cliCalls.filter((c) => c[0] === "tasks" && c[1] === "show").length,
+    0,
+    "missing SQLite: invalid keys must stop at parsing before CLI fallback",
+  );
+
+  const corruptDir = makeTempDir("trk-corrupt-");
+  const corruptDb = join(corruptDir, "corrupt.db");
+  writeFileSync(corruptDb, "not sqlite");
+  const hCorrupt = makeHarness({ tasksDbPath: corruptDb });
+  hCorrupt.coordinator("thr_c");
+  hCorrupt.store.coordinatorPendingDelegations = () => rows;
+  await hCorrupt.watchdog.reconcileUpstream();
+  assert.equal(
+    hCorrupt.cliCalls.filter((c) => c[0] === "tasks" && c[1] === "show").length,
+    0,
+    "corrupt SQLite: invalid keys must stop at parsing before CLI fallback",
+  );
+});
+
+test("§5.6 (r34.32, PLUG-453) test 21: watchdog.reconcile-upstream-storm — дедупликация, TTL терминальных и backoff в reconcileUpstreamPass", async () => {
   const h = makeHarness();
   const c = h.coordinator("thr_c");
 
@@ -1368,21 +1404,21 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
   // реально видел несколько строк с одинаковым task_key (в БД coordinatorPendingSelect
   // фильтрует d.id = MAX(id), но несколько координаторов или разные строки с одним ключом
   // должны дедуплицироваться по seenTaskKeys в рамках одного такта reconcileUpstreamPass).
-  h.doneDelegation("thr_c", "PLUG-DEDUP", "failed");
-  h.taskStatuses.set("PLUG-DEDUP", "in_progress");
+  h.doneDelegation("thr_c", "PLUG-901", "failed");
+  h.taskStatuses.set("PLUG-901", "in_progress");
 
   h.store.coordinatorPendingDelegations = (threadId: string, installedAt = 0) => {
     return [
-      { id: 101, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
-      { id: 102, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
-      { id: 103, task_key: "PLUG-DEDUP", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 101, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 102, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 103, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
     ];
   };
 
   const passRes = await h.watchdog.reconcileUpstream();
   assert.equal(passRes.trackerChecked, 3, "All 3 pending rows were seen in the pass");
   const dedupCalls = h.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-DEDUP",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-901",
   );
   assert.equal(
     dedupCalls.length,
@@ -1393,32 +1429,41 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
   // 2. TTL только для терминальных статусов (done/canceled) vs перечитывание нетерминальных
   const h2 = makeHarness();
   h2.coordinator("thr_c");
-  h2.doneDelegation("thr_c", "PLUG-TERM", "done");
-  h2.doneDelegation("thr_c", "PLUG-ACTIVE", "failed");
-  h2.taskStatuses.set("PLUG-TERM", "done");
-  h2.taskStatuses.set("PLUG-ACTIVE", "in_progress");
+  h2.doneDelegation("thr_c", "PLUG-902", "done");
+  h2.doneDelegation("thr_c", "PLUG-903", "failed");
+  h2.doneDelegation("thr_c", "PLUG-907", "failed");
+  h2.taskStatuses.set("PLUG-902", "done");
+  h2.taskStatuses.set("PLUG-903", "in_progress");
+  h2.taskStatuses.set("PLUG-907", "canceled");
 
-  // Первый проход: опрашиваются оба ключа
+  // Первый проход: опрашиваются все три ключа
   await h2.watchdog.reconcileUpstream();
   const termCalls1 = h2.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-TERM",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-902",
   ).length;
   const activeCalls1 = h2.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-ACTIVE",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-903",
+  ).length;
+  const canceledCalls1 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-907",
   ).length;
   assert.equal(termCalls1, 1);
   assert.equal(activeCalls1, 1);
+  assert.equal(canceledCalls1, 1);
 
   // Второй проход через 60 с (моложе TTL 10 мин):
-  // PLUG-TERM (done, терминальный) пропускается;
-  // PLUG-ACTIVE (in_progress, нетерминальный) перечитывается на каждом проходе!
+  // PLUG-902/PLUG-907 (done/canceled, терминальные) пропускаются;
+  // PLUG-903 (in_progress, нетерминальный) перечитывается на каждом проходе!
   h2.advance(60_000);
   await h2.watchdog.reconcileUpstream();
   const termCalls2 = h2.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-TERM",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-902",
   ).length;
   const activeCalls2 = h2.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-ACTIVE",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-903",
+  ).length;
+  const canceledCalls2 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-907",
   ).length;
   assert.equal(termCalls2, 1, "terminal done status is skipped via TTL");
   assert.equal(
@@ -1426,19 +1471,20 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
     2,
     "non-terminal status (in_progress) is re-queried on every pass",
   );
+  assert.equal(canceledCalls2, 1, "terminal canceled status is skipped via TTL");
 
   // 3. Тест backoff при ошибке: ошибка опроса создает { status: null, error: true, at }
   // и свежая error-запись блокирует повторный опрос на следующем 60-секундном такте
   const h3 = makeHarness();
   h3.coordinator("thr_c");
-  h3.doneDelegation("thr_c", "PLUG-ERR", "failed");
-  h3.taskStatuses.set("PLUG-ERR", "in_progress");
+  h3.doneDelegation("thr_c", "PLUG-904", "failed");
+  h3.taskStatuses.set("PLUG-904", "in_progress");
   h3.trackerDown.v = true;
 
   // Такт 1: опрос падает с ошибкой, создаётся запись с error: true
   await h3.watchdog.reconcileUpstream();
   const errCalls1 = h3.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-ERR",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
   ).length;
   assert.equal(errCalls1, 1, "first poll fails with error");
 
@@ -1446,7 +1492,7 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
   h3.advance(60_000);
   await h3.watchdog.reconcileUpstream();
   const errCalls2 = h3.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-ERR",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
   ).length;
   assert.equal(
     errCalls2,
@@ -1458,7 +1504,7 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
   h3.advance(10 * 60_000 + 1000);
   await h3.watchdog.reconcileUpstream();
   const errCalls3 = h3.cliCalls.filter(
-    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-ERR",
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
   ).length;
   assert.equal(
     errCalls3,
@@ -1469,8 +1515,8 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
   // 4. Stale-on-error: предшествующий терминальный статус сохраняется при ошибке
   const h4 = makeHarness();
   const c4 = h4.coordinator("thr_c");
-  h4.doneDelegation("thr_c", "PLUG-STALE", "done");
-  h4.taskStatuses.set("PLUG-STALE", "done");
+  h4.doneDelegation("thr_c", "PLUG-905", "done");
+  h4.taskStatuses.set("PLUG-905", "done");
 
   // Шаг 1: успешный опрос кэширует терминальный "done"
   await h4.warm();
@@ -1489,5 +1535,45 @@ test("§5.6 (r34.27, PLUG-453) test 21: дедупликация, TTL терми
     h4.sends.length,
     0,
     "stale-on-error: cached done still closes task despite failed refresh",
+  );
+});
+
+test("§5.6 (r34.32, PLUG-453) test 22: backoff пропускает только опрос трекера, git-проверка merged-upstream продолжается", async () => {
+  const repo = makeTempDir("up-");
+  // Ни ancestor, ни tree-equal: строка остаётся невлитой и потому должна
+  // снова попасть в git-проверку на следующем такте.
+  const up = fakeUpstream({ repo });
+  const h = makeHarness({ upstream: up.dep });
+  h.bbProjects.push(up.projectItem);
+  h.coordinator("thr_c");
+  h.doneDelegation("thr_c", "PLUG-906", "done", {
+    projectId: "proj_bb",
+    resultSha: SHA_A,
+    commits: 1,
+  });
+  h.taskStatuses.set("PLUG-906", "in_progress");
+  h.trackerDown.v = true;
+
+  await h.watchdog.reconcileUpstream();
+  const trackerCallsAfterFirst = h.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-906",
+  ).length;
+  const gitCallsAfterFirst = up.gitCalls.length;
+  assert.equal(trackerCallsAfterFirst, 1, "first pass polls the tracker and fails into backoff");
+  assert.ok(gitCallsAfterFirst > 0, "first pass still reaches the git upstream check");
+
+  h.advance(60_000);
+  await h.watchdog.reconcileUpstream();
+  const trackerCallsAfterSecond = h.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-906",
+  ).length;
+  assert.equal(
+    trackerCallsAfterSecond,
+    trackerCallsAfterFirst,
+    "backoff skips only the tracker poll inside TTL",
+  );
+  assert.ok(
+    up.gitCalls.length > gitCallsAfterFirst,
+    "backoff must not block the merged-upstream git check of the same row",
   );
 });

@@ -139,7 +139,7 @@ bb plugin install ./plugins/bb-plugin-ru
 
 ### `housekeeping`
 
-Плановая уборка архивных тредов, рабочих копий и артефактов диска с проверкой защитных инвариантов активных задач оркестратора (fail-closed RPC protection).
+Плановая уборка архивных тредов, рабочих копий/worktree, дисковых артефактов и временных каталогов с fail-closed проверкой защиты активных задач оркестратора и rescue-работы.
 
 ```bash
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping

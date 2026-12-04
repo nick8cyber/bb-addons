@@ -89,6 +89,7 @@ import { resolveTaskProjectId } from "./workgraph.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import { existsSync } from "node:fs";
 import {
+  parseTrackerTaskKey,
   readLocalTrackerTaskStatus,
   resolveTasksDbPath,
 } from "./shadow-reconcile.js";
@@ -3949,14 +3950,15 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   const trackerTaskClosed = (taskKey: string): boolean => {
     const hit = trackerTaskStatusCache.get(taskKey);
-    if (!hit || now() - hit.at > TRACKER_CACHE_TTL_MS) return false;
+    if (!hit || now() - hit.at >= TRACKER_CACHE_TTL_MS) return false;
     return hit.status === "done" || hit.status === "canceled";
   };
 
-  /** §5.6 п. 1.1 (PLUG-453, r34.27): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
+  /** §5.6 п. 1.1 (PLUG-453, r34.32): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
   const trackerTaskStatus = async (
     taskKey: string,
   ): Promise<string | null> => {
+    if (!parseTrackerTaskKey(taskKey)) return null;
     const dbPath = resolveTasksDbPath(
       deps.tasksDbPath,
       deps.experimentalDataDir,
@@ -4160,7 +4162,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             seenTaskKeys.add(row.task_key);
             const cached = trackerTaskStatusCache.get(row.task_key);
             const isFresh =
-              cached != null && now() - cached.at <= TRACKER_CACHE_TTL_MS;
+              cached != null && now() - cached.at < TRACKER_CACHE_TTL_MS;
             const isTerminal =
               cached != null &&
               (cached.status === "done" || cached.status === "canceled");

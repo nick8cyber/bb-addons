@@ -316,7 +316,7 @@ Details in
 
 ### `housekeeping`
 
-Scheduled cleanup of archived threads, worktrees, disk artifacts, and temporary directories with strict protection invariants (fail-closed check against active orchestrator tasks and rescue work).
+Scheduled cleanup of archived threads, working copies/worktrees, disk artifacts, and temporary directories, with fail-closed protection checks for active orchestrator tasks and rescue work.
 
 ```bash
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping

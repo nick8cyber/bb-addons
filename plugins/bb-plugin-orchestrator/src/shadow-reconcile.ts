@@ -1234,7 +1234,7 @@ export async function syncShadowTerminalStatuses(
 }
 
 /**
- * §5.6 п. 1.1 (PLUG-453, r34.27): каноническая цепочка разрешения пути к SQLite базе трекера.
+ * §5.6 п. 1.1 (PLUG-453, r34.32): каноническая цепочка разрешения пути к SQLite базе трекера.
  * 1) tasksDbPath (явный параметр, приоритет для модульных тестов);
  * 2) process.env.BB_TASKS_DB_PATH (если задана и не пуста);
  * 3) experimental_dataDir / bb.server.experimental_dataDir -> plugins/tasks/data.db;
@@ -1271,7 +1271,24 @@ export function resolveTasksDbPath(
 }
 
 /**
- * §5.6 п. 1.1 (PLUG-453, r34.27): прямое чтение статуса задачи трекера из SQLite (read-only).
+ * §5.6 п. 1.1 (PLUG-453, r34.32): канонический разбор ключа BB Tasks.
+ * Выполняется до раскрытия пути к SQLite, открытия файла и любого решения
+ * о CLI-фоллбэке; невалидный синтаксис — обычный `null`, а не ошибка чтения.
+ */
+export function parseTrackerTaskKey(
+  taskKey: string,
+): { prefix: string; number: number } | null {
+  const normKey = taskKey.trim().toUpperCase();
+  const match = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d+)$/.exec(normKey);
+  if (!match) return null;
+  const prefix = match[1]!;
+  const num = Number(match[2]!);
+  if (!Number.isSafeInteger(num) || num < 1) return null;
+  return { prefix, number: num };
+}
+
+/**
+ * §5.6 п. 1.1 (PLUG-453, r34.32): прямое чтение статуса задачи трекера из SQLite (read-only).
  * Запрос по PREFIX-NUMBER через tasks JOIN projects с фоллбэком на task_key_aliases.
  * Гарантированное закрытие соединения в finally.
  */
@@ -1280,26 +1297,11 @@ export function readLocalTrackerTaskStatus(
   tasksDbPath?: string,
   experimentalDataDir?: string,
 ): string | null {
+  const parsed = parseTrackerTaskKey(taskKey);
+  if (!parsed) return null;
   const dbPath = resolveTasksDbPath(tasksDbPath, experimentalDataDir);
   if (!existsSync(dbPath)) {
     throw new Error(`Tasks database not found: ${dbPath}`);
-  }
-  const normKey = normalizeTaskKey(taskKey);
-  const lastDash = normKey.lastIndexOf("-");
-  if (lastDash <= 0 || lastDash === normKey.length - 1) {
-    return null;
-  }
-  const prefix = normKey.slice(0, lastDash);
-  const numberText = normKey.slice(lastDash + 1);
-  // Строгий разбор: только десятичные цифры и отсутствие пробелов/табуляции вокруг дефиса.
-  // normalizeTaskKey снаружи обрезает края, но не внутри: "PLUG- 453" или "PLUG -453" дают null.
-  // Number() пропускает "1e3", "0x3E8", "1000.0", "+5" и " 5", из-за чего ключ вида PLUG-1e3 дал бы чужой статус PLUG-1000.
-  if (!prefix || /\s/.test(prefix) || !/^[0-9]+$/.test(numberText)) {
-    return null;
-  }
-  const num = Number(numberText);
-  if (!Number.isSafeInteger(num) || num < 1) {
-    return null;
   }
 
   let db: DatabaseSync | null = null;
@@ -1308,7 +1310,7 @@ export function readLocalTrackerTaskStatus(
     const mainStmt = db.prepare(
       "SELECT t.status FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.prefix = ? COLLATE NOCASE AND t.number = ? LIMIT 1",
     );
-    const row = mainStmt.get(prefix, num) as { status?: string } | undefined;
+    const row = mainStmt.get(parsed.prefix, parsed.number) as { status?: string } | undefined;
     if (row && typeof row.status === "string") {
       return row.status;
     }
@@ -1316,7 +1318,7 @@ export function readLocalTrackerTaskStatus(
     const aliasStmt = db.prepare(
       "SELECT t.status FROM task_key_aliases a JOIN tasks t ON t.id = a.task_id WHERE a.prefix = ? COLLATE NOCASE AND a.number = ? LIMIT 1",
     );
-    const aliasRow = aliasStmt.get(prefix, num) as { status?: string } | undefined;
+    const aliasRow = aliasStmt.get(parsed.prefix, parsed.number) as { status?: string } | undefined;
     if (aliasRow && typeof aliasRow.status === "string") {
       return aliasRow.status;
     }
@@ -1339,6 +1341,7 @@ export function trackerStatusViaCli(
   opts?: { tasksDbPath?: string; experimentalDataDir?: string },
 ): TrackerStatusFn {
   return async (taskKey) => {
+    if (!parseTrackerTaskKey(taskKey)) return null;
     const dbPath = resolveTasksDbPath(opts?.tasksDbPath, opts?.experimentalDataDir);
     if (existsSync(dbPath)) {
       try {
