@@ -571,8 +571,8 @@ SHA256(полезные байты файла из RPC истории hNvQHb)
 | `context.leanReview` / `WEB_GEMINI_LEAN_REVIEW` | Лёгкий пакет закреплённого ревью включён по умолчанию. `false` или `0` в окружении возвращают прежний режим. |
 | `context.reviewDiffChars` / `WEB_GEMINI_REVIEW_DIFF_CHARS` | По умолчанию 40 000 знаков диффа в лёгком пакете. При нуле доступны манифест и инструменты. |
 | `context.reviewAgentBytes` / `WEB_GEMINI_REVIEW_AGENT_BYTES` | Быстрый агент по умолчанию выключен. При явном включении `innerAgent.enabled` ограничение добавок лёгкого ревью составляет 15 000 байт. Ноль отключает сбор этих добавок. |
-| `context.toolResultBytes` / `WEB_GEMINI_TOOL_RESULT_BYTES` | 12 000 байт UTF-8 на тело ответа инструмента. |
-| `context.readWindowLines` / `WEB_GEMINI_READ_WINDOW_LINES` | 120 строк при чтении файла без `to`. |
+| `context.toolResultBytes` / `WEB_GEMINI_TOOL_RESULT_BYTES` | 12 000 байт UTF-8 на тело ответа инструмента в задаче закреплённого ревью. Обычный чат и прочие задачи — 60 000 байт. |
+| `context.readWindowLines` / `WEB_GEMINI_READ_WINDOW_LINES` | 120 строк при чтении файла без `to` в задаче закреплённого ревью. Обычный чат и прочие задачи читают файл до конца. |
 | `context.compactAfterChars` / `WEB_GEMINI_COMPACT_AFTER_CHARS` | 250 000 знаков на текущий разговор. Ноль отключает порог объёма. |
 | `context.compactAfterRounds` / `WEB_GEMINI_COMPACT_AFTER_ROUNDS` | 5 раундов инструментов на текущий разговор. Ноль отключает порог раундов. |
 | `context.maxChatTransitions` / `WEB_GEMINI_MAX_CHAT_TRANSITIONS` | 3 перехода за ход. Ноль отключает переходы. |

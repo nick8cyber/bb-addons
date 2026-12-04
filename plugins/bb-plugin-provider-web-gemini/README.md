@@ -110,7 +110,7 @@ Gemini Web и AI Studio получают задачу, формат вердик
 
 После пяти раундов инструментов или 250 000 знаков в текущем чате провайдер запрашивает сводку и продолжает в новом чате. Лимит составляет три перехода за ход. Сводка сохраняется в журнале и используется при восстановлении. Число запросов и размер переписки доступны в событии `prompt:metrics`.
 
-Настройки `context` задаются в `inner-agent.json` в каталоге состояния. `leanReview: false` возвращает полный дифф `-U10`. Порог диффа меняет `reviewDiffChars`, размер ответа инструмента и окно чтения меняют `toolResultBytes` и `readWindowLines`. За сжатие отвечают `compactAfterChars`, `compactAfterRounds` и `maxChatTransitions`. Быстрый агент включается через `innerAgent.enabled`, а `context.reviewAgentBytes` ограничивает его добавки в лёгком ревью. [Все настройки и соответствующие переменные окружения](../../docs/specs/provider-web-gemini-inner-agent.md#9-настройки).
+Настройки `context` задаются в `inner-agent.json` в каталоге состояния. `leanReview: false` возвращает полный дифф `-U10`. Порог диффа меняет `reviewDiffChars`, размер ответа инструмента и окно чтения в ревью меняют `toolResultBytes` и `readWindowLines` (по умолчанию 12 000 байт и 120 строк; обычные чаты и прочие задачи читают файл целиком до 60 000 байт). За сжатие отвечают `compactAfterChars`, `compactAfterRounds` и `maxChatTransitions`. Быстрый агент включается через `innerAgent.enabled`, а `context.reviewAgentBytes` ограничивает его добавки в лёгком ревью. [Все настройки и соответствующие переменные окружения](../../docs/specs/provider-web-gemini-inner-agent.md#9-настройки).
 
 ## Переменные окружения
 

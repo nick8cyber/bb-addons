@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as webTools from "./src/web-tools.mjs";
-import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, isLeanReview, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
+import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, isLeanReview, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool, taskToolLimits } from "./src/inner-context.mjs";
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import { extractSummary, summarizeExchanges, summaryRequest } from "./src/review-continuation.mjs";
@@ -2747,7 +2747,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             // при ротации на новый чат файлы прикладываются заново.
             let filesPending = task ? (resumedConv ? null : [...packed.files]) : uploadFiles.length ? uploadFiles.slice() : null;
             let delivered = resumedConv;
-            const toolLimit = Math.min(context?.settings.toolResultBytes ?? webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
+            const toolLimit = Math.min(taskToolLimits(context).resultBytes, webTools.effectiveMessageBytes());
             const contract = task ? taskInstruction(context) : "";
             // §3 Tool Loop: все раунды — в том же convId на том же бэкенде,
             // лиз удерживается до конца хода.

@@ -20,7 +20,10 @@ const num = (name, legacyName, dflt) => {
 };
 
 export const TOOL_TIMEOUT_MS = num("WEB_GEMINI_TOOL_TIMEOUT_MS", "ARGON_TOOL_TIMEOUT_MS", 15_000);
-export const MAX_TOOL_RESULT_BYTES = num("WEB_GEMINI_TOOL_RESULT_BYTES", "ARGON_TOOL_RESULT_BYTES", 12_000);
+// Ordinary chats and non-review tasks keep the full-file read with a 60 KB
+// result. Pinned reviews use the tighter limits below (context settings).
+export const MAX_TOOL_RESULT_BYTES = 60_000;
+export const REVIEW_TOOL_RESULT_BYTES = 12_000;
 export const READ_WINDOW_LINES = 120;
 // outline parses only this prefix of each line.
 export const OUTLINE_LINE_CHARS = 1000;
@@ -449,7 +452,7 @@ function maskedFileLines(text, mask, protectedLines) {
   return lines;
 }
 
-export function readFileWindow(text, args, { mask, windowLines = READ_WINDOW_LINES, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+export function readFileWindow(text, args, { mask, windowLines = Infinity, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
   const lines = maskedFileLines(text, mask);
   const from = lineNo(args.from) ?? 1;
   const to = Math.min(lineNo(args.to) ?? from + windowLines - 1, lines.length);
@@ -457,7 +460,7 @@ export function readFileWindow(text, args, { mask, windowLines = READ_WINDOW_LIN
     from, to, lines.length, maxResultBytes, windowLines, lineNo(args.to) == null);
 }
 
-export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+export function fileOutline(text, file, args, { mask, windowLines = Infinity, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
   const ext = path.extname(file).toLowerCase();
   const patterns = {
     js: [
@@ -502,7 +505,7 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
       rows.push({ line, text: `${line}: ${name}` });
     }
   }
-  return formatFileRows(rows, from, to, lines.length, maxResultBytes);
+  return formatFileRows(rows, from, to, lines.length, maxResultBytes, windowLines);
 }
 
 // Markdown closing sequence: trailing "#"s preceded by a space or tab.
@@ -513,7 +516,7 @@ function stripClosingHashes(name) {
   return name.slice(0, end).trimEnd();
 }
 
-function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = READ_WINDOW_LINES, showNext = true) {
+function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = Infinity, showNext = true) {
   const content = rows.map(({ text }) => text).join("\n");
   const hint = (next) => next <= totalLines
     ? `[Ещё ${totalLines - next + 1} строк; запроси from="${next}" to="${Math.min(totalLines, next + windowLines - 1)}".]`
@@ -1337,9 +1340,9 @@ export function limitResult(text, maxBytes, marker = TRUNC_SUFFIX) {
   return { output: buf.subarray(0, end).toString("utf8") + suffix, truncated: { includedBytes: end, totalBytes } };
 }
 
-export function limitToolOutput(text, args, maxBytes) {
+export function limitToolOutput(text, args, maxBytes, windowLines = Infinity) {
   if (Buffer.byteLength(text) <= maxBytes && args.from == null && args.to == null) return { output: text };
-  return readFileWindow(text, args, { mask: String, maxResultBytes: maxBytes });
+  return readFileWindow(text, args, { mask: String, maxResultBytes: maxBytes, windowLines });
 }
 
 export function truncateUtf8(str, maxBytes) {
@@ -1375,7 +1378,7 @@ export function executeTool(call, ctx = {}) {
       ...(ctx.mask || ctx.includeRanges ? { range: out.range } : {}) };
   }
   if (ctx.material) return { ok: !out.error, ...limitResult(maskForWeb(text), MESSAGE_MATERIAL_BYTES) };
-  return { ok: !out.error, ...limitToolOutput((ctx.mask ?? maskForWeb)(text), call.args, ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES),
+  return { ok: !out.error, ...limitToolOutput((ctx.mask ?? maskForWeb)(text), call.args, ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES, ctx.windowLines),
     ...(ctx.includeRanges && out.range ? { range: out.range } : {}) };
 }
 

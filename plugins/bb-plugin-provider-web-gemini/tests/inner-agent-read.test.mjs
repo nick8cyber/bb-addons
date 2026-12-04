@@ -4201,6 +4201,43 @@ test("light review keeps complete file patches under budget and lists deferred f
   assert.equal(denied.ok, false);
 });
 
+test("review tasks use the review tool limits while chats and other tasks read whole files up to 60 KB", async (t) => {
+  const { collectTask, prepareTask, taskTool, taskToolLimits } = await import("../src/inner-context.mjs");
+  const { executeTool, MAX_TOOL_RESULT_BYTES } = await import("../src/web-tools.mjs");
+  const { tmp, repo, git, write } = setup(t);
+  const lines = Array.from({ length: 300 }, (_, i) => `row ${String(i + 1).padStart(3, "0")} ` + "y".repeat(140));
+  write("docs/wide.txt", lines.join("\n") + "\n");
+  git("add", "docs/wide.txt");
+  git("commit", "-m", "Wide file");
+  const sha = git("rev-parse", "HEAD");
+  assert.equal(MAX_TOOL_RESULT_BYTES, 60_000);
+
+  const chat = executeTool({ name: "read_file", args: { path: "docs/wide.txt" } }, { cwd: repo });
+  assert.equal(chat.output, lines.join("\n"));
+  assert.ok(Buffer.byteLength(chat.output) > 12_000);
+
+  const signal = new AbortController().signal;
+  const options = { limit: 900_000, spillDir: tmp, ownedFiles: [], signal };
+  const prepare = (ref) => prepareTask({
+    text: task("Explain the file", EN, ref ? { ref } : {}),
+    session: { cwd: repo }, thread: { thread: { projectId }, environment: { path: repo } }, stateDir: tmp,
+  });
+  const review = await prepare(sha);
+  assert.deepEqual(taskToolLimits(review), { resultBytes: 12_000, windowLines: 120 });
+  const reviewRead = await taskTool(review, await collectTask(review, [], [], options),
+    { name: "read_file", args: { path: "docs/wide.txt" } }, taskToolLimits(review).resultBytes, signal);
+  assert.ok(Buffer.byteLength(reviewRead.output) <= 12_000);
+  assert.ok(reviewRead.range.toLine < 120);
+  assert.match(reviewRead.output, /Ещё \d+ строк; запроси from="\d+" to="\d+"/);
+
+  const plain = await prepare(null);
+  assert.equal(plain.pin, null);
+  assert.deepEqual(taskToolLimits(plain), { resultBytes: 60_000, windowLines: Infinity });
+  const plainRead = await taskTool(plain, await collectTask(plain, [], [], options),
+    { name: "read_file", args: { path: "docs/wide.txt" } }, taskToolLimits(plain).resultBytes, signal);
+  assert.equal(plainRead.output, lines.join("\n"));
+});
+
 test("pinned and working file reads and outlines mask whole secrets before applying line ranges", async (t) => {
   const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
   const { tmp, repo, git, write, base } = setup(t);
@@ -4224,7 +4261,8 @@ test("pinned and working file reads and outlines mask whole secrets before apply
   for (const pin of [null, { sha, base }]) {
     const context = { root: repo, pin, settings };
     const call = (name, args = {}) => taskTool(context, {}, { name, args: { path: file, ...args } }, 12_000, signal);
-    const first = await call("read_file");
+    // Only a pinned review reads a 120-line window by default.
+    const first = await call("read_file", pin ? {} : { to: "120" });
     const second = await call("read_file", { from: "121", to: "126" });
     const outline = await call("outline", { from: "121" });
     assert.ok(first.ok && second.ok && outline.ok);

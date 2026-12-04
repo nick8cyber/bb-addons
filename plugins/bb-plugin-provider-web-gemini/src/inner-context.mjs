@@ -118,7 +118,8 @@ export function loadSettings(stateDir, projectId) {
     leanReview: leanReview ?? true,
     reviewDiffChars: contextLimit("reviewDiffChars", "WEB_GEMINI_REVIEW_DIFF_CHARS", 40_000, 0),
     reviewAgentBytes: contextLimit("reviewAgentBytes", "WEB_GEMINI_REVIEW_AGENT_BYTES", 15_000, 0),
-    toolResultBytes: contextLimit("toolResultBytes", "WEB_GEMINI_TOOL_RESULT_BYTES", tools.MAX_TOOL_RESULT_BYTES, 1),
+    // Review-only limits; other sessions keep the full-file defaults.
+    toolResultBytes: contextLimit("toolResultBytes", "WEB_GEMINI_TOOL_RESULT_BYTES", tools.REVIEW_TOOL_RESULT_BYTES, 1),
     readWindowLines: contextLimit("readWindowLines", "WEB_GEMINI_READ_WINDOW_LINES", tools.READ_WINDOW_LINES, 1),
     compactAfterChars: contextLimit("compactAfterChars", "WEB_GEMINI_COMPACT_AFTER_CHARS", 250_000, 0),
     compactAfterRounds: contextLimit("compactAfterRounds", "WEB_GEMINI_COMPACT_AFTER_ROUNDS", 5, 0),
@@ -381,6 +382,14 @@ export function taskInstruction(context) {
     "A reply requesting tools must contain only tool call lines. The final file response must contain only the envelope fence.",
     allowedPaths ? "Allowed paths: " + JSON.stringify(allowedPaths) : "",
   ].filter(Boolean).join("\n");
+}
+
+// Tool result limits of a task: pinned reviews use the review settings, other
+// tasks the same limits as an ordinary chat.
+export function taskToolLimits(context) {
+  return context?.pin && !context.write
+    ? { resultBytes: context.settings.toolResultBytes, windowLines: context.settings.readWindowLines }
+    : { resultBytes: tools.MAX_TOOL_RESULT_BYTES, windowLines: Infinity };
 }
 
 export function isLeanReview(context) {
@@ -1268,7 +1277,7 @@ export async function taskTool(context, collected, call, limit, signal) {
     return { ok: false, output: "error: repository tools are unavailable in a public research task" };
   }
   const options = { cwd: context.root ?? context.cwd, mask, maxResultBytes: limit, maxSourceBytes: context.settings.maxTotalBytes,
-    windowLines: context.settings.readWindowLines, rejectSensitive: true };
+    windowLines: taskToolLimits(context).windowLines, rejectSensitive: true };
   if (!context.pin || !tools.REPOSITORY_TOOLS.has(call.name)) {
     const result = await tools.executeTool(call, options);
     const base = result.ok && call.name === "read_file" ? await fileBaseInfo(context, call.args.path) : null;
@@ -1285,7 +1294,7 @@ export async function taskTool(context, collected, call, limit, signal) {
     }
     const { output, range, partial, excluded } = await executePinned(call, context.root, context.pin,
       collected.reviewDiff, context.settings.maxTotalBytes, signal, false, ".", [], mask);
-    return { ok: true, range, ...tools.limitToolOutput(mask(output), call.args, limit),
+    return { ok: true, range, ...tools.limitToolOutput(mask(output), call.args, limit, options.windowLines),
       ...(partial ? { partial } : {}),
       ...(excluded ? { excluded: excluded.map(({ source, reason }) => ({ source: mask(source), reason: mask(reason) })) } : {}),
     };
