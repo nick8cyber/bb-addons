@@ -227,6 +227,17 @@ export interface ResolvedProject {
   sync: SyncMode;
   checks: string[];
   public: boolean;
+  /** r11.21 (PLUG-466): `public` set in THIS project's own layer
+   * (`release.projects.<id>.public`), never from `defaults` — only it
+   * overrides the fail-closed visibility probe of the release step. */
+  ownPublic?: boolean;
+  /** r11.21 (PLUG-466): `leaks.machine` / `leaks.bbIds` set in this
+   * project's own layer only (not from `defaults`). */
+  ownLeaks?: { machine?: LeakStrictness; bbIds?: LeakStrictness };
+  /** r11.21 (PLUG-466): explicit `leaks.machine` / `leaks.bbIds` of the
+   * merged `defaults` ← project layers, before the public/private
+   * fallback — what a confirmed private repository inherits. */
+  layerLeaks?: { machine?: LeakStrictness; bbIds?: LeakStrictness };
   docsMap: Record<string, string[]>;
   leaks: {
     machine: LeakStrictness;
@@ -896,6 +907,23 @@ export function resolveProject(
     sync: layer.sync ?? "merge",
     checks: layer.checks ?? [],
     public: isPublic,
+    ...(typeof own.public === "boolean" ? { ownPublic: own.public } : {}),
+    ...(own.leaks?.machine !== undefined || own.leaks?.bbIds !== undefined
+      ? {
+          ownLeaks: {
+            ...(own.leaks?.machine !== undefined
+              ? { machine: own.leaks.machine }
+              : {}),
+            ...(own.leaks?.bbIds !== undefined
+              ? { bbIds: own.leaks.bbIds }
+              : {}),
+          },
+        }
+      : {}),
+    layerLeaks: {
+      ...(leaks.machine !== undefined ? { machine: leaks.machine } : {}),
+      ...(leaks.bbIds !== undefined ? { bbIds: leaks.bbIds } : {}),
+    },
     docsMap: layer.docsMap ?? {},
     leaks: {
       machine: leaks.machine ?? defaultStrictness,
@@ -936,6 +964,36 @@ export function resolveProject(
     requireNote: layer.requireNote === true,
     specBeforeCode: typeof layer.specBeforeCode === "boolean" ? layer.specBeforeCode : undefined,
     acceptanceDir: normalizeAcceptanceDir(layer.acceptanceDir ?? config.defaults.acceptanceDir),
+  };
+}
+
+/**
+ * r11.21 (PLUG-466): the release step's effective leak strictness for
+ * the confirmed visibility (`resolveEffectiveReleasePublic`, release
+ * §6). A public — or unconfirmed, fail-closed — repository gets
+ * `block` for `machine`/`bbIds` unless the project's OWN layer sets
+ * them (`defaults.leaks` never weaken it); a confirmed private one
+ * keeps `own ?? defaults ?? "warn"`. `trailers` and `allow` are
+ * untouched.
+ */
+export function applyEffectiveReleasePublic(
+  project: ResolvedProject,
+  visibility: { effectivePublic: boolean },
+): ResolvedProject {
+  const own = project.ownLeaks ?? {};
+  const layer = project.layerLeaks ?? project.leaks;
+  const pick = (k: "machine" | "bbIds"): LeakStrictness =>
+    visibility.effectivePublic
+      ? own[k] ?? "block"
+      : own[k] ?? layer[k] ?? "warn";
+  return {
+    ...project,
+    public: visibility.effectivePublic,
+    leaks: {
+      ...project.leaks,
+      machine: pick("machine"),
+      bbIds: pick("bbIds"),
+    },
   };
 }
 
