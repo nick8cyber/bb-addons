@@ -290,19 +290,21 @@ test("lost review conversation moves to another account using a bounded journal 
   assert.equal(turn.record.compaction.fromModel, false);
 });
 
-test("auto routes a lost AI Studio conversation to Gemini Web with the review summary", async (t) => {
+test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat with the review summary", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, `({ site, count }) => {
-    if (site === "gemini") return { text: ${JSON.stringify(FINAL)}, convId: "gemini-replacement" };
+    if (site === "gemini") return { text: ${JSON.stringify(FINAL)}, convId: "web-temp-replacement" };
     if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
     return { text: ${JSON.stringify(READ)}, convId: "studio-original" };
-  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" } });
   const reply = await app.prompt(await app.newSession(), firstReview);
   assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
   const [first, failed, next] = app.requests();
   assert.equal(first.site, "aistudio");
   assert.equal(failed.convId, "studio-original");
   assert.equal(next.site, "gemini");
+  assert.equal(next.temporary, true);
+  assert.equal(next.headless, "xvfb");
   assert.equal(next.account, first.account);
   assert.equal(next.lease, failed.lease);
   assert.equal(next.convId, null);
@@ -311,9 +313,41 @@ test("auto routes a lost AI Studio conversation to Gemini Web with the review su
   assert.match(next.prompt, /ZX12-marker/);
   const [turn] = turns(app.state, records(app.state)[0].key);
   assert.equal(turn.record.site, "gemini");
+  assert.equal(turn.record.convId, "web-temp-replacement");
+  assert.equal(turn.record.compaction.temporaryWeb, true);
   assert.equal(turn.record.compaction.number, 1);
   assert.equal(turn.record.metrics.requests, 3);
   assert.ok(turn.record.budgets.contextBytes > Buffer.byteLength(next.prompt));
+});
+
+test("a pending replacement from a temporary AI Studio chat stays temporary on Gemini Web after restart", async (t) => {
+  const repo = setup(t);
+  const first = fixture(t, repo, `({ site, count }) => {
+    if (site === "gemini") return new Promise(() => {});
+    if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+    return { text: ${JSON.stringify(READ)}, convId: "studio-original" };
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+    settings: { context: { maxChatTransitions: 1 } } });
+  const sessionId = await first.newSession();
+  first.notifyPrompt(sessionId, firstReview);
+  await waitFor(() => first.requests().some(({ site }) => site === "gemini"));
+  first.kill();
+  await once(first.child, "exit");
+  const next = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)}, convId: "web-temp-resumed" })`, {
+    stateDir: first.state, splitDrivers: true,
+    env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "gemini" },
+  });
+  assert.ok((await next.loadSession(sessionId)).result);
+  assert.ok((await next.send("session/set_config_option", { sessionId, configId: "site", value: "gemini" })).result);
+  const reply = await next.prompt(sessionId, "продолжай");
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const [request] = next.requests();
+  assert.equal(request.site, "gemini");
+  assert.equal(request.temporary, true);
+  assert.equal(request.isNewChat, true);
+  assert.match(request.prompt, /ZX12-marker/);
+  const [turn] = turns(next.state, records(next.state)[0].key);
+  assert.equal(turn.record.compaction.number, 1);
 });
 
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
