@@ -404,9 +404,9 @@ test("a Studio review whose stuck tab was closed continues in a new chat with th
   // fails as stalled or reports a lost conversation.
   for (const code of ["WEB_GEMINI_STALLED", "WEB_GEMINI_CONVERSATION_LOST"]) await t.test(code, async (t) => {
     const repo = setup(t);
-    const app = fixture(t, repo, `({ count }) => {
+    const app = fixture(t, repo, `({ count, convId }) => {
       if (count === 1) return { text: ${JSON.stringify(READ)} };
-      if (count === 2) throw Object.assign(new Error("tab closed"), { code: ${JSON.stringify(code)} });
+      if (count === 2) throw Object.assign(new Error("tab closed"), { code: ${JSON.stringify(code)}, conversationClosed: true, convId });
       return { text: ${JSON.stringify(FINAL)} };
     }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" } });
     const reply = await app.prompt(await app.newSession(), firstReview);
@@ -425,6 +425,35 @@ test("a Studio review whose stuck tab was closed continues in a new chat with th
     assert.equal(turn.record.compaction.fromModel, false);
     assert.equal(turn.record.outcome, "passed");
   });
+});
+
+test("a Studio tab closed after compaction continues from the saved model summary in the same turn", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ count, convId }) => {
+    if (count === 4) {
+      throw Object.assign(new Error("Генерацию не удалось остановить, вкладка закрыта"), {
+        code: "WEB_GEMINI_CONVERSATION_LOST", conversationClosed: true, convId });
+    }
+    return { text: [${JSON.stringify(READ)}, ${JSON.stringify(SUMMARY)}, ${JSON.stringify(READ)}, null, ${JSON.stringify(FINAL)}][count - 1] };
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 2 } } });
+  const reply = await app.prompt(await app.newSession(), firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const requests = app.requests();
+  assert.deepEqual(requests.map(({ isNewChat }) => Boolean(isNewChat)), [true, false, true, false, true]);
+  assert.equal(requests[3].convId, "fixture-conversation-3");
+  assert.equal(requests[4].convId, null);
+  assert.ok(requests.every(({ site, temporary }) => site === "aistudio" && temporary));
+  assert.ok(requests[4].prompt.includes(SUMMARY));
+  assert.match(requests[4].prompt, /Review the change/);
+  const [{ key }] = records(app.state);
+  const [turn] = turns(app.state, key);
+  assert.equal(turn.record.compaction.number, 2);
+  assert.equal(turn.record.compaction.fromModel, true);
+  assert.equal(turn.record.compaction.summary, SUMMARY);
+  assert.equal(turn.record.sendCount, 5);
+  assert.equal(turn.record.outcome, "passed");
+  assert.equal(readFileSync(join(journalTurnsDir(app.state, key, turn.record.turnNo), "answer.txt"), "utf8"), FINAL);
 });
 
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
