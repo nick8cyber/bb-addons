@@ -2206,8 +2206,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const autoSite = newChatSites.length === 2;
   const studioTemporary = !/^(?:0|false|no|off)$/i.test(process.env.WEB_GEMINI_AISTUDIO_TEMPORARY ?? "");
   const savedPolicy = tj?.turn.deliveryPolicy;
-  const pinnedTemporary = Boolean(tj?.turn.compaction?.temporaryWeb ||
-    (s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-"))));
+  // A saved summary keeps its private mode through deliveryPolicy.
+  const pinnedTemporary = Boolean(s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-")));
   const deliveryPolicy = {
     temporary: Boolean(savedPolicy?.temporary || pinnedTemporary),
     stopOnAccountGate: Boolean(savedPolicy?.stopOnAccountGate || pinnedTemporary ||
@@ -2791,7 +2791,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               const tooLargeMsg = promptTooLargeError(message);
               if (tooLargeMsg) throw tooLargeMsg;
               const countDelivery = () => {
-                const attachedChars = task ? (filesPending ?? []).reduce((total, file) => total + readFileSync(file, "utf8").length, 0) : 0;
+                // Attachment size from the file system: metrics must not read
+                // or fail on files before the driver reports their delivery.
+                const attachedChars = task ? (filesPending ?? []).reduce((total, file) => {
+                  try { return total + statSync(file).size; } catch { return total; }
+                }, 0) : 0;
                 if (!metrics.requests) metrics.firstMessageChars = payloadChars + (delivered ? 0 : attachedChars);
                 metrics.requests++;
                 metrics.sentChars += message.length + attachedChars;
