@@ -354,32 +354,49 @@ test("a pending replacement with a model summary preserves guarded delivery afte
   assert.equal(turn.record.compaction.number, 1);
 });
 
-test("Neon retries a stock refusal on the replacement chat without losing its summary", async (t) => {
-  const repo = setup(t);
-  const app = fixture(t, repo, `({ site, count }) => {
-    if (site === "aistudio") {
-      if (count === 3) throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
-      return { text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)} };
-    }
-    return { convId: "web-temp-review", text: count === 1 ? "Моя программа не рассчитана на такие задачи." : ${JSON.stringify(FINAL)} };
-  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
-    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } } });
-  const sessionId = await app.newSession();
-  assert.ok((await app.send("session/set_model", { sessionId, modelId: "neon" })).result);
-  const reply = await app.prompt(sessionId, firstReview);
-  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
-  const web = app.requests().filter(({ site }) => site === "gemini");
-  assert.equal(web.length, 2);
-  assert.ok(web.every(({ model, isNewChat, temporary, stopOnAccountGate }) =>
-    model === "neon" && isNewChat && temporary && stopOnAccountGate));
-  assert.equal(web[0].prompt, web[1].prompt);
-  assert.ok(web[1].prompt.includes(SUMMARY));
-  const [{ key }] = records(app.state);
-  const [turn] = turns(app.state, key);
-  assert.equal(turn.record.compaction.number, 1);
-  const dir = journalTurnsDir(app.state, key, turn.record.turnNo);
-  assert.equal(readFileSync(join(dir, "answer.txt"), "utf8"), FINAL);
-  assert.doesNotMatch(readFileSync(join(dir, "exchanges.jsonl"), "utf8"), /Моя программа/);
+test("Neon retries a replacement chat with its summary only when the byte budget permits", async (t) => {
+  for (const maxTotalBytes of [50_000, 32_000]) {
+    await t.test("byte budget " + maxTotalBytes, async (t) => {
+      const repo = setup(t);
+      const app = fixture(t, repo, `({ site, count }) => {
+        if (site === "aistudio") {
+          if (count === 3) throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+          return { text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)} };
+        }
+        return { convId: "web-temp-review", text: count === 1 ? "Моя программа не рассчитана на такие задачи." : ${JSON.stringify(FINAL)} };
+      }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+        settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1, maxTotalBytes } } });
+      const sessionId = await app.newSession();
+      assert.ok((await app.send("session/set_model", { sessionId, modelId: "neon" })).result);
+      const reply = await app.prompt(sessionId, task("Review the change.\n" + "Additional review detail.\n".repeat(210), { ref: "review" }));
+      const requests = app.requests();
+      const web = requests.filter(({ site }) => site === "gemini");
+      assert.ok(web.every(({ model, isNewChat, temporary, stopOnAccountGate }) =>
+        model === "neon" && isNewChat && temporary && stopOnAccountGate));
+      assert.ok(web[0]?.prompt.includes(SUMMARY));
+      const [{ key }] = records(app.state);
+      const [turn] = turns(app.state, key);
+      assert.equal(turn.record.compaction.number, 1);
+      assert.equal(turn.record.sendCount, requests.length);
+      assert.equal(turn.record.metrics.requests, requests.length);
+      const sentBytes = requests.reduce((sum, { prompt, files }) => sum + Buffer.byteLength(prompt) +
+        files.reduce((fileSum, { text }) => fileSum + Buffer.byteLength(text), 0), 0);
+      assert.equal(turn.record.budgets.contextBytes, sentBytes);
+      const dir = journalTurnsDir(app.state, key, turn.record.turnNo);
+      assert.doesNotMatch(readFileSync(join(dir, "exchanges.jsonl"), "utf8"), /Моя программа/);
+      if (maxTotalBytes === 50_000) {
+        assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+        assert.equal(web.length, 2);
+        assert.equal(web[0].prompt, web[1].prompt);
+        assert.equal(readFileSync(join(dir, "answer.txt"), "utf8"), FINAL);
+      } else {
+        assert.match(reply.error?.message, /outgoing task context exceeds byte budget/);
+        assert.equal(web.length, 1);
+        assert.ok(sentBytes + Buffer.byteLength(web[0].prompt) > maxTotalBytes);
+        assert.ok(!existsSync(join(dir, "answer.txt")));
+      }
+    });
+  }
 });
 
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
@@ -1262,27 +1279,33 @@ const replyChunks = (app) => app.messages
   .map(({ params }) => params.update.content.text);
 
 test("ordinary refusal retries the same message in the same conversation", async (t) => {
-  const repo = setup(t);
-  const app = fixture(t, repo, ({ count, convId, prompt }, options) => {
-    if (count === 1) {
-      if (!prompt.includes("PINE-9287")) throw new Error("seed missing");
-      return { convId: "pine-chat", text: "Stored" };
-    }
-    if (count === 2) return { text: "Моя программа не рассчитана на такие задачи." };
-    const text = convId === "pine-chat" ? "PINE-9287" : "No history";
-    options.onChunk(text);
-    return { text };
-  }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+  for (const site of ["gemini", "aistudio"]) await t.test(site, async (t) => {
+    const repo = setup(t);
+    const app = fixture(t, repo, ({ count, convId, prompt }, options) => {
+      if (count === 1) {
+        if (!prompt.includes("PINE-9287")) throw new Error("seed missing");
+        return { convId: "pine-chat", text: "Stored" };
+      }
+      if (count === 2) {
+        const refusal = "Моя программа не рассчитана на такие задачи.";
+        if (options.temporary) options.onChunk(refusal);
+        return { text: refusal };
+      }
+      const text = convId === "pine-chat" ? "PINE-9287" : "No history";
+      options.onChunk(text);
+      return { text };
+    }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: site } });
 
-  const sessionId = await app.newSession();
-  assert.equal((await app.prompt(sessionId, "Remember the code PINE-9287.")).result?.stopReason, "end_turn");
-  assert.equal((await app.prompt(sessionId, "Repeat the code.")).result?.stopReason, "end_turn");
-  assert.equal((await app.prompt(sessionId, "Repeat the original code again.")).result?.stopReason, "end_turn");
-  const attempts = app.requests();
-  assert.deepEqual(attempts.map(({ convId }) => convId), [null, "pine-chat", "pine-chat", "pine-chat"]);
-  assert.equal(attempts[1].prompt, attempts[2].prompt);
-  assert.equal(attempts[2].verify, true);
-  assert.deepEqual(replyChunks(app), ["PINE-9287", "PINE-9287"]);
+    const sessionId = await app.newSession();
+    assert.equal((await app.prompt(sessionId, "Remember the code PINE-9287.")).result?.stopReason, "end_turn");
+    assert.equal((await app.prompt(sessionId, "Repeat the code.")).result?.stopReason, "end_turn");
+    assert.equal((await app.prompt(sessionId, "Repeat the original code again.")).result?.stopReason, "end_turn");
+    const attempts = app.requests();
+    assert.deepEqual(attempts.map(({ convId }) => convId), [null, "pine-chat", "pine-chat", "pine-chat"]);
+    assert.equal(attempts[1].prompt, attempts[2].prompt);
+    assert.equal(attempts[2].verify, true);
+    assert.deepEqual(replyChunks(app), ["PINE-9287", "PINE-9287"]);
+  });
 });
 
 test("an unavailable refusal retry leaves the original conversation bound", async (t) => {
@@ -1323,7 +1346,7 @@ test("ordinary Studio auto holds streamed refusals until classification before r
 });
 
 test("submitted refusal attempts consume the task budget before retry and site fallback", async (t) => {
-  for (const [maxTotalBytes, expectedSends] of [[16_000, 1], [27_000, 2]]) {
+  for (const [maxTotalBytes, expectedSends] of [[16_000, 1], [33_000, 2]]) {
     const repo = setup(t);
     const app = fixture(t, repo, ({ site }) => ({ text: site === "gemini"
       ? "Моя программа не рассчитана на такие задачи."
@@ -1360,6 +1383,7 @@ test("Studio's internal retry reserves the same task budget before retrying", as
   const [{ key }] = records(app.state);
   const turn = turns(app.state, key)[0].record;
   assert.equal(turn.sendCount, 1);
+  assert.equal(turn.metrics.requests, 1);
   assert.equal(turn.budgets.contextBytes, Buffer.byteLength(app.requests()[0].prompt));
 });
 
