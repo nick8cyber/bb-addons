@@ -245,6 +245,8 @@ export function createTurn(stateDir, entry, fields) {
     mode: fields.mode ?? "read-only",
     profile: { model: entry.record.model, thinking: entry.record.thinking, account: entry.record.account, ...fields.profile },
     deadlineAt: fields.deadlineAt ?? null,
+    activeDeadlineAt: fields.deadlineAt ?? null,
+    sessionCapAt: fields.sessionCapAt ?? null,
     inputBlocksSha256: fields.inputSha256,
     taskSha256: null,
     mandatorySha256: fields.mandatorySha256 ?? null,

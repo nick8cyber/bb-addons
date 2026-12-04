@@ -224,12 +224,18 @@ const journalTurnsDir = (state, key, turnNo) => journal.turnDir(state, key, turn
 
 const SUMMARY = "## Проверено\nПакет ревью\n## Находки\nНет\n## Прочитанные файлы\ndocs/notes.txt:1\n" +
   "## Открытые вопросы\nПоследняя строка\n## План\nДочитать файл";
-const OUTLINE = '<tool name="outline" path="docs/notes.txt"/>';
+const OUTLINE = '<tool name="outline" path="docs/ledger.py"/>';
 const READ = '<tool name="read_file" path="docs/notes.txt" from="2" to="2"/>';
 const firstReview = task("Review the change", { ref: "review" });
 
 test("review compacts after a tool round, keeps the tool budget and logs a new conversation", async (t) => {
   const repo = setup(t);
+  repo.git("switch", "review");
+  repo.write("docs/ledger.py", "\ndef pinned_total():\n    return 1\n");
+  repo.git("add", "docs/ledger.py");
+  repo.git("commit", "-m", "Pinned Python declaration");
+  repo.git("switch", "main");
+  repo.write("docs/ledger.py", "def worktree_total():\n    return 2\n");
   const app = fixture(t, repo, `({ count }) => ({ text: [${JSON.stringify(OUTLINE)}, ${JSON.stringify(SUMMARY)},
     ${JSON.stringify(READ)}, ${JSON.stringify(FINAL)}][count - 1] })`, {
     settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } },
@@ -241,6 +247,8 @@ test("review compacts after a tool round, keeps the tool budget and logs a new c
   assert.match(first.prompt, /Git review diff -U3/);
   assert.match(summarize.prompt, /Сожми состояние ревью/);
   assert.match(summarize.prompt, /=== tool: outline/);
+  assert.match(summarize.prompt, /^2: pinned_total$/m);
+  assert.doesNotMatch(summarize.prompt, /worktree_total/);
   assert.equal(summarize.convId, "fixture-conversation-1");
   assert.equal(next.convId, null);
   assert.equal(next.isNewChat, true);
@@ -328,7 +336,7 @@ test("a restart before the replacement chat replies restores the saved summary",
   const repo = setup(t);
   const first = fixture(t, repo, `({ count }) => count === 3 ? new Promise(() => {}) : ({
     text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)}
-  })`, { settings: { context: { compactAfterChars: 1, compactAfterRounds: 0 } } });
+  })`, { settings: { context: { compactAfterChars: 1, compactAfterRounds: 0, maxChatTransitions: 1 } } });
   const sessionId = await first.newSession();
   first.notifyPrompt(sessionId, firstReview);
   await waitFor(() => first.requests().length === 3);
@@ -344,6 +352,44 @@ test("a restart before the replacement chat replies restores the saved summary",
   const [turn] = turns(next.state, records(next.state)[0].key);
   assert.equal(turn.record.compaction.number, 1);
   assert.equal(turn.record.budgets.toolRounds, 1);
+});
+
+test("restarting with a confirmed but unavailable chat consumes another transition", async (t) => {
+  for (const limit of [0, 1, 2]) {
+    await t.test("transition limit " + limit, async (t) => {
+      const repo = setup(t);
+      const answers = limit ? [READ, SUMMARY, READ] : [READ];
+      const first = fixture(t, repo, `({ count }) => count > ${answers.length}
+        ? new Promise(() => {}) : { text: ${JSON.stringify(answers)}[count - 1] }`, {
+        settings: { context: { compactAfterChars: 0, compactAfterRounds: 1, maxChatTransitions: limit } },
+      });
+      const sessionId = await first.newSession();
+      first.notifyPrompt(sessionId, firstReview);
+      await waitFor(() => first.requests().length > answers.length);
+      first.kill();
+      await once(first.child, "exit");
+      const [{ key }] = records(first.state);
+      const saved = turns(first.state, key)[0].record;
+      assert.equal(saved.convId, "fixture-conversation-" + answers.length);
+      assert.equal(saved.compaction?.number ?? 0, limit ? 1 : 0);
+      const next = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)} })`, {
+        stateDir: first.state,
+        backends: [{ id: "replacement-account", cdp: 19224, profileDir: repo.tmp, tier: "pro" }],
+      });
+      assert.ok((await next.loadSession(sessionId)).result);
+      const reply = await next.prompt(sessionId, "продолжай");
+      if (limit === 2) {
+        assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+        assert.equal(next.requests()[0].isNewChat, true);
+        assert.match(next.requests()[0].prompt, /Дочитать файл/);
+        assert.equal(turns(next.state, key)[0].record.compaction.number, 2);
+      } else {
+        assert.equal(reply.error?.data?.outcome, "failed");
+        assert.match(reply.error.message, /transition or context budget/);
+        assert.deepEqual(next.requests(), []);
+      }
+    });
+  }
 });
 
 test("fresh task turn writes session record, package, exchanges and outcome into the provider journal", async (t) => {
@@ -764,7 +810,7 @@ test("restart carries forward the absolute deadline and outgoing context budget"
       assert.equal(stored.budgets.contextBytes, used);
       assert.ok(used > 14_000 / 2);
       if (limit === "deadline") {
-        stored.deadlineAt = Date.now() - 1;
+        stored.activeDeadlineAt = Date.now() - 1;
         journal.saveTurn(first.state, sessKey, stored);
       }
       const app = fixture(t, repo, () => ({ text: "unreachable" }), {
@@ -781,6 +827,45 @@ test("restart carries forward the absolute deadline and outgoing context budget"
       assert.equal(done.deadlineAt, stored.deadlineAt);
       assert.equal(done.budgets.contextBytes, used);
       assert.equal(done.budgets.maxTotalBytes, 14_000);
+    });
+  }
+});
+
+test("restart honors the extended generation deadline and the original session cap", async (t) => {
+  for (const expired of [false, true]) {
+    await t.test(expired ? "after the absolute cap" : "after the initial deadline", async (t) => {
+      const repo = setup(t);
+      const first = fixture(t, repo, () => new Promise(() => {}), {
+        env: { WEB_GEMINI_SEND_DEADLINE_MS: "4000", WEB_GEMINI_SESSION_CAP_MS: expired ? "6500" : "20000" },
+      });
+      const sessionId = await first.newSession();
+      first.notifyPrompt(sessionId, firstReview);
+      const stored = await waitFor(() => {
+        const key = records(first.state)[0]?.key;
+        const record = key && turns(first.state, key)[0]?.record;
+        return record?.stage === "generation" && record;
+      });
+      assert.equal(stored.activeDeadlineAt, stored.sessionCapAt);
+      assert.ok(stored.sessionCapAt > stored.deadlineAt);
+      first.kill();
+      await once(first.child, "exit");
+      await delay(Math.max(0, (expired ? stored.sessionCapAt : stored.deadlineAt) - Date.now() + 10));
+      const next = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)} })`, {
+        stateDir: first.state,
+        env: { WEB_GEMINI_SEND_DEADLINE_MS: "60000", WEB_GEMINI_SESSION_CAP_MS: "120000" },
+      });
+      assert.ok((await next.loadSession(sessionId)).result);
+      const reply = await next.prompt(sessionId, "продолжай");
+      if (expired) {
+        assert.equal(reply.error?.data?.outcome, "failed");
+        assert.match(reply.error.message, /deadline exceeded/);
+        assert.deepEqual(next.requests(), []);
+      } else {
+        assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+        assert.equal(next.requests().length, 1);
+        const [turn] = turns(next.state, records(next.state)[0].key);
+        assert.equal(turn.record.sessionCapAt, stored.sessionCapAt);
+      }
     });
   }
 });

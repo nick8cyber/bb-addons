@@ -1929,8 +1929,10 @@ export function createTaskTurn(sessionId) {
     get started() { return started; },
     get sessionCapAt() { return sessionCapAt; },
     restoreDeadline(turn) {
-      sessionCapAt = Math.min(sessionCapAt, turn.createdAt + SESSION_CAP_MS);
-      setDeadline(Math.min(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS, sessionCapAt));
+      turn.sessionCapAt ??= turn.createdAt + SESSION_CAP_MS;
+      turn.activeDeadlineAt ??= turn.stage === "generation" ? turn.sessionCapAt : turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS;
+      sessionCapAt = turn.sessionCapAt;
+      setDeadline(Math.min(turn.activeDeadlineAt, sessionCapAt));
     },
     setDeadline, signal: controller.signal, aborted, stop, ownedFiles: [],
     pinnedSha: null,
@@ -1954,10 +1956,11 @@ export function createTaskTurn(sessionId) {
           setDeadline(Math.min(Date.now() + SEND_DEADLINE_MS, sessionCapAt));
         }
       }
-      if (turn.journal && turn.journal.turn.stage !== stage) {
-        turn.journal.turn.stage = stage;
+      const saved = turn.journal?.turn;
+      if (saved && (saved.stage !== stage || saved.activeDeadlineAt !== deadline || saved.sessionCapAt !== sessionCapAt)) {
+        Object.assign(saved, { stage, activeDeadlineAt: deadline, sessionCapAt });
         try {
-          journal.saveTurn(STATE_DIR, turn.journal.sessKey, turn.journal.turn);
+          journal.saveTurn(STATE_DIR, turn.journal.sessKey, saved, stage === "generation");
         } catch {}
       }
       progress("in_progress");
@@ -2491,11 +2494,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         return true;
       };
       const recoverReview = (reason) => {
-        if (!leanReview || (!s.convId && !tj.turn.convId && !tj.turn.compaction) || task.signal.aborted ||
+        if (!leanReview || (!s.convId && !tj.turn.convId) || task.signal.aborted ||
             (tj.turn.compaction?.number ?? 0) >= maxTransitions) return false;
         const previous = tj.turn.compaction;
         const summary = previous?.fromModel ? previous.summary : summarizeExchanges(readExchanges(), context.settings.mask);
         return checkpointReview(summary, reason, previous?.fromModel ?? false);
+      };
+      const resumeLostReview = (reason) => {
+        if (!recoverReview(reason)) throw new TaskTurnError("saved review chat could not be restored within the transition or context budget");
       };
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
@@ -2561,10 +2567,17 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               const diffs = await collectDiff(context.root, context.pin, context.settings.maxTotalBytes, task.signal);
               collected.reviewDiff = diffs.length ? Object.freeze({ stat: diffs[0].stat, patch: diffs[0].patch }) : null;
             }
-            if (!resumedConv && tj.turn.compaction) {
-              packed = reviewContinuation(tj.turn.compaction);
-              continuingReview = true;
-            } else if (!resumedConv && !recoverReview("resume-backend-unavailable")) packed = redeliveryPackage();
+            if (!resumedConv) {
+              if (leanReview && tj.turn.convId) {
+                resumeLostReview("resume-backend-unavailable");
+              } else if (leanReview && tj.turn.compaction) {
+                // This replacement was charged before sending, but never confirmed.
+                packed = reviewContinuation(tj.turn.compaction);
+                continuingReview = true;
+              } else {
+                packed = redeliveryPackage();
+              }
+            }
             task.packageSha256 = task.resume.pkg.packageSha256;
             slog("task:package-resume", { sessionId, packageSha256: task.packageSha256, turnNo: tj.turn.turnNo });
           } else {
@@ -2662,11 +2675,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (bound.error) {
           if (task?.resume?.convId && s.convId && !resumeFallbackDone) {
             // Прежний backend недоступен — повторная доставка в новый чат.
-            if (recoverReview("backend-unavailable")) {
+            if (leanReview) {
+              resumeLostReview("backend-unavailable");
               s.backend = null;
               recoveringReview = true;
-            } else if (leanReview && tj.turn.compaction) {
-              throw new Error(bound.error);
             } else switchToRedelivery("backend-unavailable");
             continue;
           }
@@ -3954,6 +3966,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
         journal.completeTurn(stateDir, saved.key, candidate, { outcome: "failed", reason: "recovery: " + pkg.reason });
         return { errorOutcome: "failed", reason: "recovery: " + pkg.reason };
       }
+      task.restoreDeadline(candidate);
       journal.addAttempt(stateDir, saved.key, candidate, fingerprint);
       session.journal = saved;
       return { kind: "resume", sessKey: saved.key, turn: candidate, pkg, exact, context };
@@ -4000,6 +4013,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
     mode: task.mode,
     profile: { model: session.model, thinking: session.thinking, account: session.account },
     deadlineAt: task.deadline,
+    sessionCapAt: task.sessionCapAt,
     budgetLimits: {
       maxTotalBytes: context.settings.maxTotalBytes,
       maxToolRounds: webTools.MAX_TOOL_ROUNDS,
@@ -4123,9 +4137,6 @@ async function runBoundPrompt(msg, session) {
     task.pinnedSha = context.pin?.sha ?? null;
     if (context.pin) slog("task:pinned-sha", { sessionId, sha: context.pin.sha, base: context.pin.base });
     if (plan.kind === "resume") {
-      // Earlier journal records have the starting timestamp and bytes spent,
-      // before deadline and limit snapshots were added.
-      task.restoreDeadline(turn);
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
       const savedSite = turn.site ?? "gemini";
