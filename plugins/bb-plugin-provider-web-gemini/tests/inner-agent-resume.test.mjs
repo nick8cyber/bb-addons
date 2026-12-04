@@ -1346,13 +1346,15 @@ test("ordinary Studio auto holds streamed refusals until classification before r
 });
 
 test("submitted refusal attempts consume the task budget before retry and site fallback", async (t) => {
-  for (const [maxTotalBytes, expectedSends] of [[16_000, 1], [33_000, 2]]) {
+  for (const [leanReview, maxTotalBytes, expectedSends] of [
+    [true, 16_000, 1], [true, 33_000, 2], [false, 16_000, 1], [false, 33_000, 2],
+  ]) {
     const repo = setup(t);
     const app = fixture(t, repo, ({ site }) => ({ text: site === "gemini"
       ? "Моя программа не рассчитана на такие задачи."
       : 'Report body\n{"verdict":"OK","blockers":0}' }), {
       splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" },
-      settings: { context: { maxTotalBytes } },
+      settings: { context: { maxTotalBytes, leanReview } },
     });
     const text = task("Review. " + "x".repeat(9000), { ref: "review" });
     const response = await app.prompt(await app.newSession(), text);
