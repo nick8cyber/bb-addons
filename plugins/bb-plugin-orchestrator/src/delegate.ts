@@ -76,10 +76,9 @@ import {
   resolveSpecGateBase,
   resolveTaskSpecContract,
   resolveRepoIdentity,
-  verifySpecReviewRange,
-  isDocOrSpecPath,
-  isCodePath,
+  inspectSpecReviewRange,
   type SpecContract,
+  type SpecReviewRangeResult,
 } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
@@ -508,6 +507,48 @@ export const expectedParentNotify = (level: string): "off" | "auto" =>
 /** bb task keys look like `PLUG-129`; anything else is resolved as a ULID. */
 const TASK_KEY_RE = /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/;
 
+function limitedSpecReviewPaths(paths: string[]): string {
+  const shown = paths.slice(0, 3).join(", ");
+  return `${shown}${paths.length > 3 ? ", …" : ""}`;
+}
+
+function specReviewInvalidRangeError(args: {
+  taskKey: string;
+  reason: string;
+  detail: string;
+  baseSha?: string;
+  headSha?: string;
+  rangeResult?: SpecReviewRangeResult;
+}): OrchestratorError {
+  const range = args.baseSha && args.headSha
+    ? ` диапазона ${args.baseSha}..${args.headSha}`
+    : "";
+  const orderedBlocking = args.rangeResult
+    ? [...new Set([...args.rangeResult.codePaths, ...args.rangeResult.blockingPaths])]
+    : [];
+  const hint = args.reason === "blocking-paths" || args.reason === "no-spec-files"
+    ? `подготовь чистый документационный диапазон только с нормативной спецификацией/ADR; при необходимости выпусти отдельный коммит спецификации: bb orchestrator delegate ${args.taskKey} --level spec`
+    : `передай существующие коммиты одного репозитория в --base-sha и --from; диапазон обязан содержать нормативные файлы спецификации/ADR и не содержать код`;
+  return new OrchestratorError(
+    "spec-review-invalid-range",
+    `spec-review-invalid-range: ревью спецификации по задаче ${args.taskKey} отклонено (${args.reason}) при проверке${range}: ${args.detail}`,
+    hint,
+    {
+      reason: args.reason,
+      ...(args.rangeResult
+        ? {
+            rangeReason: args.rangeResult.reason,
+            blockingPaths: args.rangeResult.blockingPaths,
+            codePaths: args.rangeResult.codePaths,
+            specPaths: args.rangeResult.specPaths,
+            companionDocPaths: args.rangeResult.companionDocPaths,
+            shownBlockingPaths: orderedBlocking.slice(0, 3),
+          }
+        : {}),
+    },
+  );
+}
+
 export async function runDelegate(
   params: DelegateParams,
   deps: DelegateDeps,
@@ -878,6 +919,104 @@ export async function runDelegate(
     role === "researcher";
   const effectiveNoCode = isArchitectNode || isVerificationRole ? true : (params.noCode ?? false);
 
+  // §31.9: At review delegation time, resolve and record spec review scope if this is a spec review
+  const isReview =
+    role === "auditor" ||
+    level.includes("review") ||
+    level === "audit";
+  // The task node marks a spec review only for a review dispatch: in auto mode
+  // the code dispatch leaves spec_review for code and carries no review range.
+  const isExplicitSpecReview =
+    params.kind === "spec_review" ||
+    level === "spec_review" ||
+    (isReview && taskRow?.node === "spec_review");
+
+  let specBaseSha: string | undefined;
+  let specHeadSha: string | undefined;
+  let specPaths: string[] = [];
+  let repoIdentity: string | undefined;
+
+  if (isReview || isExplicitSpecReview) {
+    const resolveReviewSha = async (ref?: string | null): Promise<string | undefined> => {
+      if (!deps.cmd || !deps.repoRoot || !ref) return undefined;
+      try {
+        const result = await deps.cmd.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], { cwd: deps.repoRoot });
+        const sha = result.stdout.trim();
+        if (result.exitCode === 0 && sha.length === 40) return sha;
+      } catch {}
+      return undefined;
+    };
+
+    const headCand = params.headSha ?? params.from ?? continueFrom;
+    specHeadSha = await resolveReviewSha(headCand);
+
+    if (isExplicitSpecReview) {
+      specBaseSha = await resolveReviewSha(params.baseSha);
+      repoIdentity = await resolveRepoIdentity(deps.cmd, deps.repoRoot);
+      const invalidInputs: string[] = [];
+      if (!deps.cmd) invalidInputs.push("git runner (cmd) недоступен");
+      if (!deps.repoRoot) invalidInputs.push("корень репозитория (repoRoot) недоступен");
+      if (!params.baseSha) {
+        invalidInputs.push("baseSha отсутствует");
+      } else if (!specBaseSha) {
+        invalidInputs.push(`baseSha ${params.baseSha} не разрешается в коммит`);
+      }
+      if (!headCand) {
+        invalidInputs.push("headSha отсутствует");
+      } else if (!specHeadSha) {
+        invalidInputs.push(`headSha ${headCand} не разрешается в коммит`);
+      }
+      if (deps.cmd && deps.repoRoot && !repoIdentity) {
+        invalidInputs.push("идентичность репозитория (repoIdentity) не разрешается");
+      }
+      if (invalidInputs.length > 0) {
+        throw specReviewInvalidRangeError({
+          taskKey,
+          reason: "missing-range-input",
+          detail: invalidInputs.join("; "),
+          baseSha: specBaseSha,
+          headSha: specHeadSha,
+        });
+      }
+    }
+
+    if (params.headSha && params.from) {
+      const resolvedFrom = (await resolveReviewSha(params.from)) ?? params.from;
+      if ((specHeadSha ?? params.headSha) !== resolvedFrom) {
+        throw new OrchestratorError(
+          "spec-head-mismatch",
+          `Конфликт параметров диапазона: headSha (${params.headSha}) не совпадает с from (${params.from}). Для ревью спеки должен быть передан один непротиворечивый конец диапазона.`,
+        );
+      }
+    }
+
+    if (isExplicitSpecReview) {
+      const rangeCheck = await inspectSpecReviewRange(deps.cmd!, deps.repoRoot!, specBaseSha!, specHeadSha!);
+      if (!rangeCheck.ok) {
+        const orderedBlocking = [...new Set([...rangeCheck.codePaths, ...rangeCheck.blockingPaths])];
+        const reason = rangeCheck.reason ?? "git-error";
+        const detail = reason === "blocking-paths"
+          ? `диапазон содержит изменения кода или посторонние файлы (${limitedSpecReviewPaths(orderedBlocking)})`
+          : reason === "no-spec-files"
+            ? "в диапазоне нет изменённых нормативных файлов спецификации или ADR"
+            : reason === "not-ancestor"
+              ? `baseSha ${specBaseSha} не является предком headSha ${specHeadSha}`
+              : reason === "empty-diff"
+                ? "диапазон не содержит изменений"
+                : "ошибка Git при проверке диапазона ревью спецификации";
+        throw specReviewInvalidRangeError({
+          taskKey,
+          reason,
+          detail,
+          baseSha: specBaseSha,
+          headSha: specHeadSha,
+          rangeResult: rangeCheck,
+        });
+      }
+      specPaths = [...rangeCheck.specPaths];
+    }
+  }
+
   let executorBaseSha: string | undefined;
 
   // §31.9 (ADR-0032): spec-before-code gate before creating delegation row
@@ -923,107 +1062,10 @@ export async function runDelegate(
     });
   }
 
-  // §31.9: At review delegation time, resolve and record spec review scope if this is a spec review
-  const isReview =
-    role === "auditor" ||
-    level.includes("review") ||
-    level === "audit" ||
-    level === "spec_review";
-
-  let isSpecReview = false;
-  let specBaseSha: string | undefined;
-  let specHeadSha: string | undefined;
-  let specPaths: string[] = [];
-  let repoIdentity: string | undefined;
-
-  if (isReview) {
-    repoIdentity = await resolveRepoIdentity(deps.cmd, deps.repoRoot);
-
-    if (params.headSha && params.from) {
-      let resolvedHead = params.headSha;
-      let resolvedFrom = params.from;
-      if (deps.cmd && deps.repoRoot) {
-        try {
-          const rH = await deps.cmd.run("git", ["rev-parse", "--verify", `${params.headSha}^{commit}`], { cwd: deps.repoRoot });
-          if (rH.exitCode === 0 && rH.stdout.trim().length === 40) resolvedHead = rH.stdout.trim();
-        } catch {}
-        try {
-          const rF = await deps.cmd.run("git", ["rev-parse", "--verify", `${params.from}^{commit}`], { cwd: deps.repoRoot });
-          if (rF.exitCode === 0 && rF.stdout.trim().length === 40) resolvedFrom = rF.stdout.trim();
-        } catch {}
-      }
-      if (resolvedHead !== resolvedFrom) {
-        throw new OrchestratorError(
-          "spec-head-mismatch",
-          `Конфликт параметров диапазона: headSha (${params.headSha}) не совпадает с from (${params.from}). Для ревью спеки должен быть передан один непротиворечивый конец диапазона.`,
-        );
-      }
-    }
-
-    const headCand = params.headSha ?? params.from ?? continueFrom;
-    if (deps.cmd && deps.repoRoot && headCand) {
-      try {
-        const revHead = await deps.cmd.run("git", ["rev-parse", "--verify", `${headCand}^{commit}`], { cwd: deps.repoRoot });
-        if (revHead.exitCode === 0 && revHead.stdout.trim().length === 40) {
-          specHeadSha = revHead.stdout.trim();
-        }
-      } catch {}
-    }
-    if (!specHeadSha && headCand && headCand.length === 40 && /^[0-9a-f]{40}$/i.test(headCand)) {
-      specHeadSha = headCand;
-    }
-
-    if (params.baseSha) {
-      if (deps.cmd && deps.repoRoot) {
-        try {
-          const revBase = await deps.cmd.run("git", ["rev-parse", "--verify", `${params.baseSha}^{commit}`], { cwd: deps.repoRoot });
-          if (revBase.exitCode === 0 && revBase.stdout.trim().length === 40) {
-            specBaseSha = revBase.stdout.trim();
-          }
-        } catch {}
-      } else if (params.baseSha.length === 40 && /^[0-9a-f]{40}$/i.test(params.baseSha)) {
-        specBaseSha = params.baseSha;
-      }
-    }
-
-    if (params.kind === "spec_review" || taskRow?.node === "spec_review" || level === "spec_review") {
-      isSpecReview = true;
-    }
-
-    if (isSpecReview && specBaseSha && specHeadSha && deps.cmd && deps.repoRoot) {
-      try {
-        const rangeCheck = await verifySpecReviewRange(deps.cmd, deps.repoRoot, specBaseSha, specHeadSha);
-        if (rangeCheck.ok) {
-          for (const p of rangeCheck.specPaths) {
-            if (!specPaths.includes(p)) specPaths.push(p);
-          }
-        } else {
-          isSpecReview = false;
-        }
-      } catch {
-        isSpecReview = false;
-      }
-    }
-
-    if (params.attach?.length) {
-      for (const p of params.attach) {
-        if (isDocOrSpecPath(p) && !specPaths.includes(p)) {
-          specPaths.push(p);
-        }
-      }
-    }
-  }
-
   // Step 2 — the unique index makes this atomic across processes.
   let row;
-  const isPureSpecReview = Boolean(
-    isSpecReview && specBaseSha && specHeadSha && repoIdentity && specPaths.length > 0
-  );
-  const effectiveContinueFrom =
-    isPureSpecReview
-      ? specHeadSha
-      : continueFrom;
-  const attachSpec: Record<string, unknown> = isPureSpecReview
+  const effectiveContinueFrom = isExplicitSpecReview ? specHeadSha! : continueFrom;
+  const attachSpec: Record<string, unknown> = isExplicitSpecReview
     ? {
         kind: "spec_review",
         taskKey,

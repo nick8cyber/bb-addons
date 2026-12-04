@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createCmd } from "../src/cmd.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
@@ -320,6 +320,32 @@ function setupMergeCopies(c: Ctx, key: string, opts: { conflict?: boolean } = {}
   return { coord, exec, branch, sha: gitR(exec, ["rev-parse", "HEAD"]) };
 }
 
+/**
+ * PLUG-461: явное ревью спецификации требует настоящего диапазона только
+ * с нормативными документами. Репозиторий координатора получает коммит спеки,
+ * флаги CLI передают его границы.
+ */
+function specReviewArgs(c: Ctx, key: string): string[] {
+  let repo = c.envPaths.get("env_coord");
+  let path = typeof repo === "string" ? repo : repo?.path;
+  if (!path) {
+    path = join(makeTempDir("orch-shadow-spec-"), "repo");
+    execFileSync("git", ["init", "-q", "-b", "main", path]);
+    gitR(path, ["config", "user.name", "Agent"]);
+    gitR(path, ["config", "user.email", "agent@x.io"]);
+    writeFileSync(join(path, "a.txt"), "one\n");
+    gitR(path, ["add", "."]);
+    gitR(path, ["commit", "-q", "-m", "base"]);
+    c.envPaths.set("env_coord", path);
+  }
+  const baseSha = gitR(path, ["rev-parse", "HEAD"]);
+  mkdirSync(join(path, "docs/specs"), { recursive: true });
+  writeFileSync(join(path, "docs/specs", `${key.toLowerCase()}.md`), `# ${key}\n`);
+  gitR(path, ["add", "docs/specs"]);
+  gitR(path, ["commit", "-q", "-m", `docs: spec ${key}`]);
+  return ["--kind", "spec_review", "--base-sha", baseSha, "--from", gitR(path, ["rev-parse", "HEAD"])];
+}
+
 function setupOriginRepo(extraBranches: string[] = []) {
   const base = makeTempDir("orch-shadow-base-");
   const remote = join(base, "remote.git");
@@ -442,7 +468,7 @@ test("§32.5.8 1: shadow, delegate medium вне очереди → приём �
 async function featureFlow(c: Ctx, key: string, manual: boolean) {
   const spec = await delegate(c, key, "spec");
   finish(c, spec);
-  const sr = await delegate(c, key, "review", ["--kind", "spec_review"]);
+  const sr = await delegate(c, key, "review", specReviewArgs(c, key));
   finish(c, sr, "OK");
   if (manual) await approve(c, key);
   const code = await delegate(c, key, "complex");
@@ -506,7 +532,7 @@ test("§32.5.8 2б: docs manual — approve ведёт в release, все шаг
   const spec = await delegate(c, "SMK-4", "spec");
   assert.equal(c.store.getTask("SMK-4")!.route, "docs");
   finish(c, spec);
-  const sr = await delegate(c, "SMK-4", "review", ["--kind", "spec_review"]);
+  const sr = await delegate(c, "SMK-4", "review", specReviewArgs(c, "SMK-4"));
   finish(c, sr, "OK");
   await approve(c, "SMK-4");
   assert.equal(c.store.getTask("SMK-4")!.node, "release");
@@ -521,7 +547,7 @@ test("§32.5.8 2в: feature manual, merge после ревью кода OK бе
   const c = (await makeHost({ approvalMode: "manual" })) as Ctx;
   const spec = await delegate(c, "SMK-5", "spec");
   finish(c, spec);
-  const sr = await delegate(c, "SMK-5", "review", ["--kind", "spec_review"]);
+  const sr = await delegate(c, "SMK-5", "review", specReviewArgs(c, "SMK-5"));
   finish(c, sr, "OK");
   await approve(c, "SMK-5");
   const code = await delegate(c, "SMK-5", "complex");
@@ -766,7 +792,7 @@ test("§32.5.8 7: проект off — сценарии 1–5 дают 0 стр�
   const d1 = await delegate(c, "OFF-1", "medium");
   finish(c, d1);
   recordRound(c, d1, setupMergeCopies(c, "OFF-1"), "OFF-1");
-  const sr = await delegate(c, "OFF-1", "review", ["--kind", "spec_review"]);
+  const sr = await delegate(c, "OFF-1", "review", specReviewArgs(c, "OFF-1"));
   finish(c, sr, "OK");
   const rv = await delegate(c, "OFF-1", "review");
   finish(c, rv, "CHANGES");

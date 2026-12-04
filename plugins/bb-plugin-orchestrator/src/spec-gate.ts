@@ -130,22 +130,49 @@ export function isCodePath(p: string): boolean {
     clean.startsWith("app/") ||
     clean.startsWith("packages/") ||
     clean.startsWith("plugins/") ||
-    clean.endsWith(".ts") ||
-    clean.endsWith(".js") ||
-    clean.endsWith(".mjs") ||
-    clean.endsWith(".cjs") ||
-    clean.endsWith(".jsx") ||
-    clean.endsWith(".tsx") ||
-    clean.endsWith(".py") ||
-    clean.endsWith(".go") ||
-    clean.endsWith(".rs") ||
-    clean.endsWith(".java") ||
-    clean.endsWith(".c") ||
-    clean.endsWith(".cpp") ||
-    clean.endsWith(".h") ||
-    clean.endsWith(".sh") ||
-    clean.endsWith(".bash")
+    hasCodeExtension(clean)
   );
+}
+
+const CODE_EXTENSIONS = [
+  ".ts",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".tsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".c",
+  ".cpp",
+  ".h",
+  ".sh",
+  ".bash",
+] as const;
+
+const COMPANION_DOC_EXTENSIONS = [".md", ".markdown", ".txt", ".rst", ".adoc"] as const;
+const COMPANION_DOC_BASENAMES = ["readme", "changelog", "contributing", "license"] as const;
+
+function hasCodeExtension(cleanPath: string): boolean {
+  return CODE_EXTENSIONS.some((ext) => cleanPath.endsWith(ext));
+}
+
+/** §31.9 (PLUG-461): non-normative companion documentation next to a spec/ADR. */
+export function isCompanionDocPath(p: string): boolean {
+  const clean = p.replace(/\\/g, "/").toLowerCase();
+  if (isDocOrSpecPath(clean) || isCodePath(clean) || hasCodeExtension(clean)) {
+    return false;
+  }
+  const baseName = clean.split("/").pop() ?? clean;
+  const hasDocExtension = COMPANION_DOC_EXTENSIONS.some((ext) => clean.endsWith(ext));
+  const companionBase = COMPANION_DOC_BASENAMES.some((prefix) => baseName.startsWith(prefix));
+  if (companionBase) {
+    if (!baseName.includes(".")) return true;
+    return COMPANION_DOC_EXTENSIONS.some((ext) => baseName.endsWith(ext));
+  }
+  return hasDocExtension;
 }
 
 export interface AcceptedSpecReview {
@@ -183,27 +210,91 @@ export async function resolveRepoIdentity(cmd?: CmdRunner, repoRoot?: string): P
   return undefined;
 }
 
+export type SpecReviewRangeReason =
+  | "not-ancestor"
+  | "blocking-paths"
+  | "no-spec-files"
+  | "empty-diff"
+  | "git-error";
+
+export interface SpecReviewRangeResult {
+  ok: boolean;
+  reason?: SpecReviewRangeReason;
+  specPaths: string[];
+  companionDocPaths: string[];
+  blockingPaths: string[];
+  codePaths: string[];
+}
+
+function emptySpecReviewRange(reason: SpecReviewRangeReason): SpecReviewRangeResult {
+  return {
+    ok: false,
+    reason,
+    specPaths: [],
+    companionDocPaths: [],
+    blockingPaths: [],
+    codePaths: [],
+  };
+}
+
+function isIgnoredSpecReviewMarker(path: string): boolean {
+  return path === ".orch-test-tmpdir" || path.endsWith("/.orch-test-tmpdir");
+}
+
 /**
- * §31.9: Verify that a git range `baseSha..headSha` contains ONLY doc/spec modifications:
+ * §31.9: inspect a git range `baseSha..headSha` for spec-review acceptance:
  * 1. `baseSha` is an ancestor of `headSha`.
- * 2. Non-merge commits (`git log --no-merges`) modify only docs/specs and no code.
- * 3. Merge commits (`git diff-tree --cc`) introduce only docs/specs changes (e.g. clean merge of base with code).
- * 4. Net diff (`git diff`) is non-empty, contains only docs/specs and no code.
+ * 2. Non-merge commits (`git log --no-merges`) modify no code or foreign files.
+ * 3. Merge commits (`git diff-tree --cc`) introduce no code or foreign files.
+ * 4. Net diff (`git diff`) is non-empty, contains at least one normative spec/ADR
+ *    and no blocking files. Companion non-code documents ride beside the spec
+ *    without becoming part of the normative contract.
  */
-async function inspectSpecReviewRange(
+export async function inspectSpecReviewRange(
   cmd: CmdRunner,
   repoRoot: string,
   baseSha: string,
   headSha: string,
-): Promise<{ ok: boolean; specPaths: string[]; blockingPaths: string[] }> {
-  const fail = (blockingPaths: string[] = []) => ({
-    ok: false,
-    specPaths: [] as string[],
-    blockingPaths,
-  });
+): Promise<SpecReviewRangeResult> {
+  const specSet = new Set<string>();
+  const companionSet = new Set<string>();
+  const blockingSet = new Set<string>();
+  const codeSet = new Set<string>();
+
+  const classify = (file: string, collectSpec: boolean): void => {
+    if (!file || isIgnoredSpecReviewMarker(file)) return;
+    if (isCodePath(file)) {
+      codeSet.add(file);
+      blockingSet.add(file);
+    } else if (isDocOrSpecPath(file)) {
+      if (collectSpec) specSet.add(file);
+    } else if (isCompanionDocPath(file)) {
+      companionSet.add(file);
+    } else {
+      blockingSet.add(file);
+    }
+  };
+
+  const result = (ok: boolean, reason?: SpecReviewRangeReason): SpecReviewRangeResult => {
+    const codePaths = [...codeSet];
+    const blockingPaths = [
+      ...codePaths,
+      ...[...blockingSet].filter((p) => !codeSet.has(p)),
+    ];
+    return {
+      ok,
+      ...(reason ? { reason } : {}),
+      specPaths: [...specSet],
+      companionDocPaths: [...companionSet],
+      blockingPaths,
+      codePaths,
+    };
+  };
+
   try {
     const ancRes = await cmd.run("git", ["merge-base", "--is-ancestor", baseSha, headSha], { cwd: repoRoot });
-    if (ancRes.exitCode !== 0) return fail();
+    if (ancRes.exitCode === 1) return result(false, "not-ancestor");
+    if (ancRes.exitCode !== 0) return result(false, "git-error");
 
     // 1) Non-merge commits in range
     const logRes = await cmd.run(
@@ -211,7 +302,7 @@ async function inspectSpecReviewRange(
       ["log", "--no-merges", "--format=", "--name-only", "--no-renames", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (logRes.exitCode !== 0) return fail();
+    if (logRes.exitCode !== 0) return result(false, "git-error");
 
     const allRangeFiles = logRes.stdout
       .split("\n")
@@ -224,7 +315,7 @@ async function inspectSpecReviewRange(
       ["log", "--merges", "--format=%H", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (mergesRes.exitCode !== 0) return fail();
+    if (mergesRes.exitCode !== 0) return result(false, "git-error");
     const mergeShas = mergesRes.stdout
       .split("\n")
       .map((s) => s.trim())
@@ -235,7 +326,7 @@ async function inspectSpecReviewRange(
         ["diff-tree", "--cc", "--name-only", "-r", "--no-commit-id", mSha],
         { cwd: repoRoot },
       );
-      if (diffTreeRes.exitCode !== 0) return fail();
+      if (diffTreeRes.exitCode !== 0) return result(false, "git-error");
       const mFiles = diffTreeRes.stdout
         .split("\n")
         .map((s) => s.trim())
@@ -243,41 +334,25 @@ async function inspectSpecReviewRange(
       allRangeFiles.push(...mFiles);
     }
 
-    const blockingPaths = new Set<string>();
-    for (const f of allRangeFiles) {
-      if (f === ".orch-test-tmpdir" || f.endsWith("/.orch-test-tmpdir")) continue;
-      if (!isDocOrSpecPath(f) || isCodePath(f)) {
-        blockingPaths.add(f);
-      }
-    }
-    if (blockingPaths.size > 0) return fail([...blockingPaths]);
+    for (const file of allRangeFiles) classify(file, false);
 
     // 3) Net diff between base and head
     const diffRes = await cmd.run("git", ["diff", "--name-only", baseSha, headSha], { cwd: repoRoot });
-    if (diffRes.exitCode !== 0) return fail();
+    if (diffRes.exitCode !== 0) return result(false, "git-error");
 
     const changedFiles = diffRes.stdout
       .split("\n")
       .map((s) => s.trim())
-      .filter(Boolean);
-    if (changedFiles.length === 0) return fail();
+      .filter((s) => Boolean(s) && !isIgnoredSpecReviewMarker(s));
+    for (const file of changedFiles) classify(file, true);
 
-    const specPaths: string[] = [];
-    blockingPaths.clear();
-    for (const f of changedFiles) {
-      if (f === ".orch-test-tmpdir" || f.endsWith("/.orch-test-tmpdir")) continue;
-      if (!isDocOrSpecPath(f) || isCodePath(f)) {
-        blockingPaths.add(f);
-        continue;
-      }
-      specPaths.push(f);
-    }
-    if (blockingPaths.size > 0) return fail([...blockingPaths]);
-    if (specPaths.length === 0) return fail();
+    if (blockingSet.size > 0) return result(false, "blocking-paths");
+    if (changedFiles.length === 0) return result(false, "empty-diff");
+    if (specSet.size === 0) return result(false, "no-spec-files");
 
-    return { ok: true, specPaths, blockingPaths: [] };
+    return result(true);
   } catch {
-    return fail();
+    return emptySpecReviewRange("git-error");
   }
 }
 
@@ -304,6 +379,7 @@ export async function findAcceptedSpecReview(opts: {
   projectId?: string;
   baseBranch?: string | null;
   targetSha?: string | null;
+  previousContract?: TaskSpecContractRow | null;
 }): Promise<AcceptedSpecReview | null> {
   const normKey = normalizeTaskKey(opts.taskKey);
   const delegations = opts.store.delegationsByTask(normKey);
@@ -440,45 +516,29 @@ export async function findAcceptedSpecReview(opts: {
     const rangeCheck = await verifySpecReviewRange(opts.cmd, opts.repoRoot, baseSha, headSha);
     if (!rangeCheck.ok) continue;
 
-    const specPaths = rangeCheck.specPaths;
-
-    const rawSpecPaths = Array.isArray(att.specPaths) && att.specPaths.length > 0
-      ? att.specPaths
-      : (Array.isArray(att.paths) && att.paths.length > 0 ? att.paths : []);
+    let previous = opts.previousContract;
+    if (previous?.spec_sha && previous.spec_sha !== headSha) {
+      const ancestor = await opts.cmd.run(
+        "git", ["merge-base", "--is-ancestor", previous.spec_sha, headSha], { cwd: opts.repoRoot },
+      ).catch(() => null);
+      // §31.9 п. 2: an unknown answer is not "not an ancestor" — fail closed.
+      if (!ancestor || gitCheckFailed(ancestor)) continue;
+      if (ancestor.exitCode !== 0) previous = null;
+    }
+    const reviewed = await reviewedContractPaths(
+      rangeCheck.specPaths, opts.cmd, opts.repoRoot, headSha, previous,
+    );
+    if (!reviewed.ok) continue;
+    const { specPath, adrPath } = reviewed;
 
     // 3) If targetSha is specified, verify this review covers targetSha
-    if (normalizedTargetSha) {
-      if (headSha !== normalizedTargetSha) {
-        if (!opts.cmd || !opts.repoRoot) {
-          continue;
-        }
-        // Must be ancestor of targetSha
-        const ancRes = await opts.cmd.run("git", ["merge-base", "--is-ancestor", headSha, normalizedTargetSha], { cwd: opts.repoRoot });
-        if (ancRes.exitCode !== 0) {
-          continue;
-        }
-        // Verify spec paths did not change between headSha and targetSha
-        const checkPaths = specPaths.length > 0 ? specPaths : rawSpecPaths;
-        if (checkPaths.length > 0) {
-          const diffRes = await opts.cmd.run("git", ["diff", "--quiet", headSha, normalizedTargetSha, "--", ...checkPaths], { cwd: opts.repoRoot });
-          if (diffRes.exitCode !== 0) {
-            continue;
-          }
-        }
-      }
+    if (normalizedTargetSha && headSha !== normalizedTargetSha) {
+      const ancRes = await opts.cmd.run("git", ["merge-base", "--is-ancestor", headSha, normalizedTargetSha], { cwd: opts.repoRoot });
+      if (ancRes.exitCode !== 0) continue;
+      const coveredPaths = new Set([...rangeCheck.specPaths, ...splitDocPaths(specPath), ...splitDocPaths(adrPath)]);
+      const diffRes = await opts.cmd.run("git", ["diff", "--quiet", headSha, normalizedTargetSha, "--", ...coveredPaths], { cwd: opts.repoRoot });
+      if (diffRes.exitCode !== 0) continue;
     }
-
-    const allFound = [...specPaths, ...rawSpecPaths];
-    const uniqueSpecs = Array.from(new Set(allFound.filter((p) => p.includes("specs/") || p.endsWith(".md"))));
-    const docSpecs = uniqueSpecs.filter((p) => !p.includes("/adr/") && !p.startsWith("docs/adr/"));
-    const adrSpecs = uniqueSpecs.filter((p) => p.includes("/adr/") || p.startsWith("docs/adr/"));
-    const specPath =
-      docSpecs.length > 0
-        ? docSpecs.join(",")
-        : (uniqueSpecs.length > 0
-          ? uniqueSpecs.join(",")
-          : (specPaths[0] ?? rawSpecPaths[0] ?? `docs/specs/${normKey}.md`));
-    const adrDocPath = adrSpecs.length > 0 ? adrSpecs.join(",") : undefined;
 
     const projId = rev.project_id ?? opts.projectId ?? "proj";
     const approvalId = `appr:${projId}:${normKey}:${headSha}:${rev.finished_at || rev.updated_at || Date.now()}`;
@@ -487,7 +547,7 @@ export async function findAcceptedSpecReview(opts: {
       delegation: rev,
       reviewedSha: headSha,
       specPath,
-      adrPath: adrDocPath,
+      adrPath,
       approvalId,
     };
   }
@@ -546,6 +606,7 @@ export interface VerifyReleaseDocumentsInput {
   policy?: Policy | null;
   workGraphMode?: WorkGraphMode;
   task?: any;
+  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
   acceptanceDir?: string;
 }
@@ -1398,6 +1459,7 @@ export async function verifySpecBeforeCodeGate(
         (input.project as any)?.baseBranch ??
         (input.policy as any)?.baseBranch,
       targetSha,
+      previousContract: storedContract,
     });
     if (specRev) {
       let isRevokedForSameRev = false;
@@ -1421,20 +1483,10 @@ export async function verifySpecBeforeCodeGate(
               plObj = JSON.parse(taskRow.payload);
             } catch {}
           }
-          const isArch =
-            contract?.isArchitectural ??
-            Boolean(
-              plObj.is_architectural ||
-                plObj.isArchitectural ||
-                specRev.adrPath ||
-                specRev.specPath.includes("/adr/"),
-            );
-          const adr =
-            specRev.adrPath ??
-            contract?.adrPath ??
-            plObj.adr_path ??
-            plObj.adrPath ??
-            (specRev.specPath.includes("/adr/") ? specRev.specPath : undefined);
+          const adr = specRev.adrPath ?? contract?.adrPath ?? plObj.adr_path ?? plObj.adrPath;
+          const isArch = Boolean(
+            specRev.adrPath || (contract?.isArchitectural ?? (plObj.is_architectural || plObj.isArchitectural)),
+          );
           const alters =
             contract?.altersContract ??
             Boolean(plObj.alters_contract || plObj.altersContract);
@@ -2223,53 +2275,42 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     return false;
   }
 
-  if (rangeCheck.specPaths.length > 0 && (!Array.isArray(att.specPaths) || att.specPaths.length === 0)) {
-    att.specPaths = rangeCheck.specPaths;
-  }
-
-  const rawPaths: string[] = Array.isArray(att.specPaths)
-    ? att.specPaths
-    : Array.isArray(att.paths)
-      ? att.paths
-      : [];
-  if (rawPaths.length === 0) {
-    log.warn?.(`orchestrator: materialize spec contract ${normKey}: spec review has no document paths`);
-    return false;
-  }
-
   // Check if replacing an older contract: git merge-base --is-ancestor.
   // The row can change while git runs; the transaction accepts only the exact
   // row fingerprint that passed this asynchronous check.
   let existingRow = store.getSpecContract(normKey);
   let existing = resolveTaskSpecContract(normKey, store);
 
-  const uniqueSpecs = Array.from(new Set(rawPaths.filter((p) => p.includes("specs/") || p.endsWith(".md"))));
-  const docSpecs = uniqueSpecs.filter((p) => !p.includes("/adr/") && !p.startsWith("docs/adr/"));
-  const adrSpecs = uniqueSpecs.filter((p) => p.includes("/adr/") || p.startsWith("docs/adr/"));
-  const specPath =
-    docSpecs.length > 0
-      ? docSpecs.join(",")
-      : uniqueSpecs.length > 0
-        ? uniqueSpecs.join(",")
-        : rawPaths[0]!;
-  const adrPath = adrSpecs.length > 0 ? adrSpecs.join(",") : undefined;
   const projId = delegation.project_id ?? att.projectId ?? (taskRow as any)?.project_id ?? "proj";
 
   while (true) {
-    if (existing?.specSha && existing.specSha !== att.headSha) {
+    const existingSha = existingRow?.spec_sha ?? existing?.specSha;
+    if (existingSha && existingSha !== att.headSha) {
       const anc = await opts.cmd.run(
         "git",
-        ["merge-base", "--is-ancestor", existing.specSha, att.headSha],
+        ["merge-base", "--is-ancestor", existingSha, att.headSha],
         { cwd: att.repo },
       ).catch(() => ({ exitCode: 1 }));
       if (anc.exitCode !== 0) {
         log.warn?.(
-          `orchestrator: materialize spec contract ${normKey}: git merge-base --is-ancestor could not verify ${existing.specSha} as an ancestor of ${att.headSha}`,
+          `orchestrator: materialize spec contract ${normKey}: git merge-base --is-ancestor could not verify ${existingSha} as an ancestor of ${att.headSha}`,
         );
         return false;
       }
     }
 
+    const reviewed = await reviewedContractPaths(
+      rangeCheck.specPaths, opts.cmd, att.repo, att.headSha, existingRow,
+    );
+    if (!reviewed.ok) {
+      log.warn?.(
+        reviewed.reason === "drift"
+          ? `orchestrator: materialize spec contract ${normKey}: accepted documents changed outside the reviewed range ${att.baseSha}..${att.headSha}: ${reviewed.paths.join(", ")}; the previous contract is kept`
+          : `orchestrator: materialize spec contract ${normKey}: git could not verify accepted documents ${reviewed.paths.join(", ")} at ${att.headSha}; the previous contract is kept`,
+      );
+      return false;
+    }
+    const { specPath, adrPath } = reviewed;
     const checkedFingerprint = specContractRowFingerprint(existingRow);
     let rowChanged = false;
 
@@ -2308,7 +2349,7 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
         specPath,
         specSha: att.headSha,
         preparedBaseSha: att.baseSha,
-        adrPath: adrPath ?? existing?.adrPath,
+        adrPath,
         isArchitectural: Boolean(adrPath || existing?.isArchitectural),
         approvalId,
       };
@@ -2340,6 +2381,217 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     existingRow = store.getSpecContract(normKey);
     existing = resolveTaskSpecContract(normKey, store);
   }
+}
+
+/** Timeouts and unexpected exit codes mean "unknown", never a negative answer (§31.4). */
+function gitCheckFailed(res: { exitCode: number; timedOut?: boolean }): boolean {
+  return Boolean(res.timedOut) || (res.exitCode !== 0 && res.exitCode !== 1);
+}
+
+type ContractPathState = "unchanged" | "missing" | "changed" | "error";
+
+/** Compares one accepted contract path between the accepted SHA and the reviewed head. */
+async function contractPathState(
+  cmd: CmdRunner,
+  cwd: string,
+  baseSha: string,
+  headSha: string,
+  path: string,
+): Promise<ContractPathState> {
+  const literal = `:(literal)${path}`;
+  const diff = await cmd.run(
+    "git", ["diff", "--name-only", "--no-renames", baseSha, headSha, "--", literal], { cwd },
+  ).catch(() => null);
+  if (!diff || diff.timedOut || diff.exitCode !== 0) return "error";
+  if (diff.stdout.trim()) return "changed";
+  const exists = await cmd.run(
+    "git", ["rev-parse", "--verify", "--quiet", `${headSha}:${path}`], { cwd },
+  ).catch(() => null);
+  if (!exists || gitCheckFailed(exists)) return "error";
+  // Absent at both SHAs: the path never carried accepted content.
+  return exists.exitCode === 0 ? "unchanged" : "missing";
+}
+
+type ReviewedContractPaths =
+  | { ok: true; specPath: string; adrPath?: string }
+  | { ok: false; reason: "drift" | "git-error"; paths: string[] };
+
+/**
+ * `previous`, when supplied, has a spec SHA at or before the reviewed head.
+ * Accepted paths outside the reviewed range are carried forward only when Git
+ * proves them unchanged; drift or an unknown answer keeps the previous contract
+ * (orchestrator-release.md §4.2, orchestrator-graph.md §31.9 п. 2).
+ */
+async function reviewedContractPaths(
+  paths: string[],
+  cmd: CmdRunner,
+  cwd: string,
+  headSha: string,
+  previous?: TaskSpecContractRow | null,
+): Promise<ReviewedContractPaths> {
+  const specs: string[] = [];
+  const adrs = new Set<string>();
+  for (const path of paths) {
+    if (/(^|\/)adr\//i.test(path)) adrs.add(path);
+    else specs.push(path);
+  }
+  if (previous?.spec_sha) {
+    const carried = [
+      ...(specs.length === 0 ? splitDocPaths(previous.spec_path).filter((path) => !adrs.has(path)) : []),
+      ...splitDocPaths(previous.adr_path).filter((path) => !adrs.has(path)),
+    ];
+    const drift: string[] = [];
+    const failed: string[] = [];
+    for (const path of new Set(carried)) {
+      const state = await contractPathState(cmd, cwd, previous.spec_sha, headSha, path);
+      if (state === "error") failed.push(path);
+      else if (state === "changed") drift.push(path);
+      else if (state === "unchanged") {
+        if (/(^|\/)adr\//i.test(path) || splitDocPaths(previous.adr_path).includes(path)) adrs.add(path);
+        else specs.push(path);
+      }
+    }
+    if (failed.length) return { ok: false, reason: "git-error", paths: failed };
+    if (drift.length) return { ok: false, reason: "drift", paths: drift };
+  }
+  return {
+    ok: true,
+    specPath: (specs.length ? specs : paths).join(","),
+    // An empty string clears an obsolete ADR list in the store's COALESCE upsert.
+    adrPath: adrs.size || previous?.adr_path ? [...adrs].join(",") : undefined,
+  };
+}
+
+function limitedReleaseDriftPaths(paths: string[]): string {
+  const shown = paths.slice(0, 3).join(", ");
+  return `${shown}${paths.length > 3 ? ", …" : ""}`;
+}
+
+async function findReleaseDocTailBase(args: {
+  cmd: CmdRunner;
+  repoRoot: string;
+  contractSha: string;
+  publishedSha: string;
+  trackedSpecAndAdrFiles: string[];
+}): Promise<string | null> {
+  const revList = await args.cmd.run(
+    "git",
+    ["rev-list", "--first-parent", "--reverse", `${args.contractSha}..${args.publishedSha}`],
+    { cwd: args.repoRoot },
+  ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+  if (revList.exitCode !== 0) return null;
+
+  const chain = [
+    args.contractSha,
+    ...revList.stdout.split("\n").map((s) => s.trim()).filter(Boolean),
+  ];
+  for (const candidate of chain) {
+    if (args.trackedSpecAndAdrFiles.length > 0) {
+      const specDiff = await args.cmd.run(
+        "git",
+        ["diff", "--quiet", args.contractSha, candidate, "--", ...args.trackedSpecAndAdrFiles],
+        { cwd: args.repoRoot },
+      ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+      if (specDiff.exitCode !== 0) continue;
+    }
+    const range = await inspectSpecReviewRange(
+      args.cmd,
+      args.repoRoot,
+      candidate,
+      args.publishedSha,
+    );
+    if (range.ok) return candidate;
+  }
+  return null;
+}
+
+async function releaseDriftCodePaths(args: {
+  cmd: CmdRunner;
+  repoRoot: string;
+  contractSha: string;
+  publishedSha: string;
+}): Promise<string[]> {
+  const range = await inspectSpecReviewRange(
+    args.cmd,
+    args.repoRoot,
+    args.contractSha,
+    args.publishedSha,
+  ).catch(() => null);
+  return range?.codePaths ?? [];
+}
+
+async function releaseSpecDriftHint(
+  input: VerifyReleaseDocumentsInput,
+  contract: SpecContract,
+): Promise<string | undefined> {
+  const taskRow = input.task ?? input.store.getTask(input.taskKey);
+  const effectiveMode = resolveEffectiveApprovalMode({
+    taskConfirmationMode:
+      (taskRow as any)?.confirmation_mode ??
+      (taskRow as any)?.confirmationMode ??
+      (input.task as any)?.confirmation_mode ??
+      (input.task as any)?.confirmationMode,
+    approvalMode: input.approvalMode ?? null,
+    route: (taskRow as any)?.route ?? (input.task as any)?.route,
+  });
+  if (effectiveMode === "manual") {
+    return `bb orchestrator approve ${input.taskKey}`;
+  }
+
+  const cmd = input.cmd;
+  if (!cmd) return undefined;
+  const codePaths = await releaseDriftCodePaths({
+    cmd,
+    repoRoot: input.repoRoot,
+    contractSha: contract.specSha!,
+    publishedSha: input.publishedSha,
+  });
+  const codeSuffix = codePaths.length > 0
+    ? `; смешанные файлы кода: ${limitedReleaseDriftPaths(codePaths)}`
+    : "";
+
+  if (input.workGraphMode === "strict") {
+    const route = ((taskRow as any)?.route ?? (input.task as any)?.route ?? "feature") as string;
+    if (route === "docs") {
+      return `конвейер вернёт задачу в spec/running по §28.1 для повторного согласования спецификации; продолжи штатный цикл spec → spec_review графа${codeSuffix}`;
+    }
+    if (route === "fix" || route === "simple") {
+      return `конвейер вернёт задачу в code/running по §28.1; откати несогласованные правки спецификации/ADR из ветки задачи${codeSuffix}`;
+    }
+    return `после возврата конвейером в code/running по §28.1 выполни: bb orchestrator reject ${input.taskKey} --target spec --reason spec-drift-after-acceptance${codeSuffix}`;
+  }
+
+  const trackedSpecAndAdrFiles = Array.from(new Set([
+    ...splitDocPaths(contract.specPath),
+    ...splitDocPaths(contract.adrPath),
+  ]));
+  const docBaseSha = await findReleaseDocTailBase({
+    cmd,
+    repoRoot: input.repoRoot,
+    contractSha: contract.specSha!,
+    publishedSha: input.publishedSha,
+    trackedSpecAndAdrFiles,
+  });
+  if (docBaseSha) {
+    return `bb orchestrator delegate ${input.taskKey} --level review --kind spec_review --base-sha ${docBaseSha} --from ${input.publishedSha}`;
+  }
+
+  const mixed = codePaths.length > 0
+    ? `; смешанные файлы кода: ${limitedReleaseDriftPaths(codePaths)}`
+    : "";
+  return `не найден чистый документационный хвост после принятой редакции${mixed}; выпусти отдельный коммит спецификации: bb orchestrator delegate ${input.taskKey} --level spec`;
+}
+
+async function releaseSpecDriftError(
+  input: VerifyReleaseDocumentsInput,
+  contract: SpecContract,
+  messagePrefix: string,
+): Promise<OrchestratorError> {
+  return new OrchestratorError(
+    "spec-gate-violation",
+    `${messagePrefix} (принятая редакция ${contract.specSha}, публикуемый коммит ${input.publishedSha})`,
+    await releaseSpecDriftHint(input, contract),
+  );
 }
 
 /**
@@ -2427,17 +2679,20 @@ export async function verifyReleaseDocumentsGate(
     }
   }
 
-  if (contract.kind === "behavior_change") {
-    if (!contract.specPath || !contract.specPath.trim()) {
+  if (contract.kind === "behavior_change" || contract.kind === "bugfix") {
+    const isBugfix = contract.kind === "bugfix";
+    const contractSubject = isBugfix ? "исправления" : "изменения нового поведения";
+    const specFiles = splitDocPaths(contract.specPath);
+    if (isBugfix ? specFiles.length === 0 : !contract.specPath?.trim()) {
       throw new OrchestratorError(
         "spec-gate-violation",
-        `spec-gate-violation: для изменения нового поведения в задаче ${input.taskKey} не указан путь к спецификации (specPath)`,
+        `spec-gate-violation: для ${contractSubject} в задаче ${input.taskKey} не указан путь к спецификации (specPath)`,
       );
     }
     if (!contract.specSha || contract.specSha === "base" || !contract.specSha.trim()) {
       throw new OrchestratorError(
         "spec-gate-violation",
-        `spec-gate-violation: для изменения нового поведения в задаче ${input.taskKey} отсутствует или недействителен коммит спецификации (${contract.specSha || "пусто"})`,
+        `spec-gate-violation: для ${contractSubject} в задаче ${input.taskKey} отсутствует или недействителен коммит спецификации (${contract.specSha || "пусто"})`,
       );
     }
 
@@ -2465,8 +2720,6 @@ export async function verifyReleaseDocumentsGate(
       );
     }
 
-    // 1. Verify specPaths exist in publishedSha and have not drifted
-    const specFiles = splitDocPaths(contract.specPath);
     for (const sp of specFiles) {
       const catRes = await cmd.run(
         "git",
@@ -2492,96 +2745,28 @@ export async function verifyReleaseDocumentsGate(
         { cwd },
       );
       if (diffRes.exitCode !== 0) {
-        throw new OrchestratorError(
-          "spec-gate-violation",
+        throw await releaseSpecDriftError(
+          input,
+          contract,
           `spec-gate-violation: спецификация ${sp} была изменена при сведении ветки релиза ${input.taskKey} без нового согласования`,
         );
       }
     }
 
     const adrFiles = splitDocPaths(contract.adrPath);
-    if (contract.isArchitectural || adrFiles.length > 0) {
-      for (const ap of adrFiles) {
-        const catAdr = await cmd.run(
-          "git",
-          ["cat-file", "-e", `${input.publishedSha}:${ap}`],
-          { cwd },
-        );
-        if (catAdr.exitCode !== 0) {
-          throw new OrchestratorError(
-            "spec-gate-violation",
-            `spec-gate-violation: файл ADR ${ap} был удален при сведении ветки релиза ${input.taskKey}`,
-          );
-        }
-        const diffAdr = await cmd.run(
-          "git",
-          [
-            "diff",
-            "--quiet",
-            contract.specSha,
-            input.publishedSha,
-            "--",
-            ap,
-          ],
-          { cwd },
-        );
-        if (diffAdr.exitCode !== 0) {
-          throw new OrchestratorError(
-            "spec-gate-violation",
-            `spec-gate-violation: файл ADR ${ap} был изменен при сведении ветки релиза ${input.taskKey} без нового согласования`,
-          );
-        }
-      }
-    }
-  } else if (contract.kind === "bugfix") {
-    const specFiles = splitDocPaths(contract.specPath);
-    if (specFiles.length === 0) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для исправления в задаче ${input.taskKey} не указан путь к спецификации (specPath)`,
-      );
-    }
-    if (!contract.specSha || contract.specSha === "base" || !contract.specSha.trim()) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для исправления в задаче ${input.taskKey} отсутствует или недействителен коммит спецификации (${contract.specSha || "пусто"})`,
-      );
-    }
-    const catCommit = await cmd.run(
-      "git",
-      ["cat-file", "-e", `${contract.specSha}^{commit}`],
-      { cwd },
-    );
-    if (catCommit.exitCode !== 0) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: коммит спецификации ${contract.specSha} не найден в репозитории (чужой или недоступный SHA)`,
-      );
-    }
-    const ancRes = await cmd.run(
-      "git",
-      ["merge-base", "--is-ancestor", contract.specSha, input.publishedSha],
-      { cwd },
-    );
-    if (ancRes.exitCode !== 0) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: коммит спецификации ${contract.specSha} не входит в историю публикуемого коммита ${input.publishedSha}`,
-      );
-    }
-    for (const sp of specFiles) {
-      const catRes = await cmd.run(
+    for (const ap of adrFiles) {
+      const catAdr = await cmd.run(
         "git",
-        ["cat-file", "-e", `${input.publishedSha}:${sp}`],
+        ["cat-file", "-e", `${input.publishedSha}:${ap}`],
         { cwd },
       );
-      if (catRes.exitCode !== 0) {
+      if (catAdr.exitCode !== 0) {
         throw new OrchestratorError(
           "spec-gate-violation",
-          `spec-gate-violation: спецификация ${sp} была удалена при сведении ветки релиза ${input.taskKey}`,
+          `spec-gate-violation: файл ADR ${ap} был удален при сведении ветки релиза ${input.taskKey}`,
         );
       }
-      const diffRes = await cmd.run(
+      const diffAdr = await cmd.run(
         "git",
         [
           "diff",
@@ -2589,18 +2774,19 @@ export async function verifyReleaseDocumentsGate(
           contract.specSha,
           input.publishedSha,
           "--",
-          sp,
+          ap,
         ],
         { cwd },
       );
-      if (diffRes.exitCode !== 0) {
-        throw new OrchestratorError(
-          "spec-gate-violation",
-          `spec-gate-violation: спецификация ${sp} была изменена при сведении ветки релиза ${input.taskKey} без нового согласования`,
+      if (diffAdr.exitCode !== 0) {
+        throw await releaseSpecDriftError(
+          input,
+          contract,
+          `spec-gate-violation: файл ADR ${ap} был изменен при сведении ветки релиза ${input.taskKey} без нового согласования`,
         );
       }
     }
-    if (contract.specSection) {
+    if (isBugfix && contract.specSection) {
       let foundSec = false;
       for (const sp of specFiles) {
         const showRes = await cmd.run(

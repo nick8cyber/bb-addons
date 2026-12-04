@@ -28,6 +28,9 @@ import {
   findAcceptedSpecReview,
   resolveRepoIdentity,
   verifySpecReviewRange,
+  inspectSpecReviewRange,
+  isCompanionDocPath,
+  materializeSpecReviewContractOnVerdict,
   type SpecContract,
 } from "../src/spec-gate.js";
 import { runRunQueue, runApprove, runReject, runReroute } from "../src/workgraph.js";
@@ -4285,7 +4288,7 @@ test("§31.9 Acceptance Scenario 2: ordinary review of multi-commit branch with 
   assert.equal(spawnCount, 1, "Only 1 spawn (the review thread), executor was blocked");
 });
 
-test("§31.9 spec review dispatch without confirmed baseSha does not record spec_review approval", async () => {
+test("§31.9 PLUG-461 spec review at simple level without baseSha rejects before insert and spawn", async () => {
   const dir = makeTempDir("r14-nobase-");
   const { run, cmd } = initGitRepo(dir);
 
@@ -4301,113 +4304,56 @@ test("§31.9 spec review dispatch without confirmed baseSha does not record spec
 
   store.insertTask({
     taskKey: "NOBASE-1",
-    projectId: "proj_nobase",
+    projectId: "proj_nb1",
     coordinatorThreadId: "thr_coord",
     route: "feature",
     level: "complex",
     confirmationMode: "auto",
   });
 
-  const pol = parsePolicy(
-    JSON.stringify({
-      version: 1,
-  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
-      presets: {
-        devin: { provider: "acp-devin", baseBranch: "main" },
-        "opus55-review": { provider: "claude-code", baseBranch: "main" },
+  const pol = parsePolicy(POLICY_TEXT);
+  let spawnCalls = 0;
+  const err = await plug461CaptureError(
+    runDelegate(
+      {
+        taskKey: "NOBASE-1",
+        level: "simple",
+        kind: "spec_review",
+        noCode: true,
+        from: headSha,
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_nb1",
+        },
       },
-      routes: {
-        devin: { preset: "devin", provider: "acp-devin" },
-        "review-opus": { preset: "opus55-review", provider: "claude-code" },
-      },
-      levels: {
-        complex: { chain: ["devin"] },
-        review: { chain: ["review-opus"] },
-      },
-    }),
+      {
+        store,
+        policy: () => pol.policy,
+        loadPolicy: async () => pol,
+        bbCli: fakeCli().cli,
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_mock_nobase" };
+          },
+        } as any,
+        probes: { roleByThreadId: () => "orchestrator" },
+        primaryHostId: async () => "host_1",
+        cmd,
+        repoRoot: dir,
+        workGraphMode: "shadow",
+        approvalMode: "auto",
+      } as any,
+    ),
   );
-
-  const fakeCli: BbCli = {
-    run: async (args: string[]) => {
-      if (args[0] === "tasks" && args[1] === "preset") {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            preset: {
-              providerId: "claude-code",
-              permissionMode: "full",
-              environmentKind: "host",
-              baseBranch: "main",
-            },
-          }),
-          stderr: "",
-        };
-      }
-      if (args[0] === "tasks" && args[1] === "show") {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            task: { id: "t_nobase", key: "NOBASE-1", title: "Task" },
-            project: { id: "proj_nobase", linkedBbProjectId: "proj_nobase_bb" },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 0, stdout: "{}", stderr: "" };
-    },
-  };
-
-  // Dispatch spec_review with missing / unconfirmed baseSha
-  const revDel = await runDelegate(
-    {
-      taskKey: "NOBASE-1",
-      level: "review",
-      kind: "spec_review",
-      // baseSha omitted!
-      from: headSha,
-      caller: {
-        threadId: "thr_coord",
-        parentThreadId: null,
-        title: "coordinator",
-        originPluginId: null,
-        projectId: "proj_nobase",
-      },
-    },
-    {
-      store,
-      policy: () => pol.policy,
-      loadPolicy: async () => pol,
-      bbCli: fakeCli,
-      threads: { spawn: async () => ({ id: "thr_mock_nobase" }) } as any,
-      probes: { roleByThreadId: () => "orchestrator" },
-      primaryHostId: async () => "host_1",
-      cmd,
-      repoRoot: dir,
-      workGraphMode: "shadow",
-    } as any,
-  );
-  assert.equal(revDel.ok, true);
-
-  const revRow = store.get(revDel.delegationId)!;
-  const parsedAttach = revRow.attach ? JSON.parse(revRow.attach) : null;
-  assert.notEqual(parsedAttach?.kind, "spec_review", "Spec review without confirmed base must NOT record kind: spec_review");
-  assert.equal(parsedAttach?.baseSha, undefined);
-
-  // Complete review OK/0
-  store.setStatus(revDel.delegationId, "running");
-  store.setStatusIf(revDel.delegationId, "running", "done", {
-    reviewVerdict: { verdict: "OK", blockers: 0 },
-  } as any);
-
-  // findAcceptedSpecReview must return null
-  const found = await findAcceptedSpecReview({
-    taskKey: "NOBASE-1",
-    store,
-    cmd,
-    repoRoot: dir,
-    projectId: "proj_nobase",
-  });
-  assert.equal(found, null);
+  assert.equal((err as any).code, "spec-review-invalid-range");
+  assert.match((err as any).message, /baseSha отсутствует/);
+  assert.doesNotMatch(`${(err as any).message}\n${(err as any).hint ?? ""}`, /approve|владелец/i);
+  assert.equal(store.list().length, 0, "no delegation row may be inserted");
+  assert.equal(spawnCalls, 0, "no review thread may be spawned");
 });
 
 // ── 33. Round 15 & Architect Feedback: Canonical Head & Common-Dir Repo Verification ──
@@ -4927,7 +4873,7 @@ test("§31.9 Spec review record without repo identity is strictly rejected", asy
   assert.equal(found, null, "Record without repo identity must be rejected");
 });
 
-test("§31.9: runDelegate rejects spec_review when range contains code modified and reverted", async () => {
+test("§31.9 PLUG-461: runDelegate rejects spec_review before insert when range contains code modified and reverted", async () => {
   const dir = makeTempDir("orch-del-code-revert-");
   const { run, cmd } = initGitRepo(dir);
   mkdirSync(join(dir, "src"), { recursive: true });
@@ -4935,15 +4881,11 @@ test("§31.9: runDelegate rejects spec_review when range contains code modified 
   run(["add", "."]); run(["commit", "-qm", "code base"]);
   const baseSha = run(["rev-parse", "HEAD"]).trim();
 
-  // Commit 1: modify code
   writeFileSync(join(dir, "src/code.ts"), "export const x = 2;\n");
   run(["commit", "-qam", "feat: code change"]);
-
-  // Commit 2: revert code back to original
   writeFileSync(join(dir, "src/code.ts"), "export const x = 1;\n");
   run(["commit", "-qam", "revert: revert code change"]);
 
-  // Commit 3: add spec
   mkdirSync(join(dir, "docs/specs"), { recursive: true });
   writeFileSync(join(dir, "docs/specs/feat.md"), "# Spec\n§1 Intro\n");
   run(["add", "."]); run(["commit", "-qm", "docs: add spec"]);
@@ -4953,47 +4895,51 @@ test("§31.9: runDelegate rejects spec_review when range contains code modified 
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
   const policy = parsePolicy(POLICY_TEXT);
+  let spawnCalls = 0;
 
-  const result = await runDelegate(
-    {
-      taskKey: "DEL-REVERT-1",
-      level: "review",
-      kind: "spec_review",
-      baseSha,
-      headSha,
-      caller: {
-        threadId: "thr_coord",
-        parentThreadId: null,
-        title: "coord",
-        originPluginId: null,
-        projectId: "proj_bb",
+  const err = await plug461CaptureError(
+    runDelegate(
+      {
+        taskKey: "DEL-REVERT-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha,
+        headSha,
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coord",
+          originPluginId: null,
+          projectId: "proj_bb",
+        },
       },
-    },
-    {
-      store,
-      bbCli: fakeCli().cli,
-      threads: {
-        spawn: async () => ({ id: "thr_auditor" }),
-        get: async () => ({ id: "thr_coord", projectId: "proj_bb" } as any),
-        list: async () => [],
-        update: async () => ({}),
-      },
-      probes: { roleByThreadId: () => "orchestrator" },
-      loadPolicy: () => policy,
-      repoRoot: dir,
-      cmd,
-    } as any,
+      {
+        store,
+        bbCli: fakeCli().cli,
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_aud1" };
+          },
+          get: async () => ({ id: "thr_coord", projectId: "proj_bb" } as any),
+          list: async () => [],
+          update: async () => ({}),
+        } as any,
+        probes: { roleByThreadId: () => "orchestrator" },
+        loadPolicy: async () => policy,
+        repoRoot: dir,
+        cmd,
+        approvalMode: "auto",
+      } as any,
+    ),
   );
 
-  const row = store.get(result.delegationId)!;
-  // Because intermediate code was touched, isPureSpecReview must be false:
-  // continue_from must NOT be overridden with headSha
-  assert.notEqual(row.continue_from, headSha);
-  // attach must NOT have kind: "spec_review"
-  if (row.attach) {
-    const parsed = JSON.parse(row.attach);
-    assert.notEqual(parsed.kind, "spec_review");
-  }
+  assert.equal((err as any).code, "spec-review-invalid-range");
+  assert.match((err as any).message, /blocking-paths/);
+  assert.match((err as any).message, /src\/code\.ts/);
+  assert.doesNotMatch(`${(err as any).message}\n${(err as any).hint ?? ""}`, /approve|владелец/i);
+  assert.equal(store.list().length, 0, "no delegation row may be inserted");
+  assert.equal(spawnCalls, 0, "no review thread may be spawned");
 });
 
 test("§31.9: Clean merge of fresh base with code does NOT disqualify spec review auto-approval", async () => {
@@ -7056,4 +7002,955 @@ test("§31.9 PLUG-441 regression: task with spec_path/spec_sha and ordinary revi
   assert.equal(contractAfter, null, "contract must not be saved to task_spec_contracts table");
   const payloadAfter = JSON.parse(taskAfter.payload ?? "{}");
   assert.match(String(payloadAfter.spec_gate_error ?? ""), /обычным ревью кода/);
+});
+
+// ── PLUG-461: companion docs, exact range diagnostics, hard spec_review refusal ──
+
+async function plug461CaptureError(promise: Promise<unknown>): Promise<OrchestratorError> {
+  try {
+    await promise;
+  } catch (e) {
+    return e as OrchestratorError;
+  }
+  assert.fail("expected operation to reject");
+}
+
+function plug461Store(): DelegationStore {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  return new DelegationStore(db);
+}
+
+function plug461Task(store: DelegationStore, key: string, route = "feature", confirmationMode: "auto" | "manual" = "auto"): void {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: route as any,
+    level: "complex",
+    confirmationMode,
+  });
+}
+
+function plug461DelegateDeps(store: DelegationStore, cmd: CmdRunner, dir: string, spawned: unknown[]): any {
+  const pol = parsePolicy(POLICY_TEXT);
+  return {
+    store,
+    policy: () => pol.policy,
+    loadPolicy: async () => pol,
+    bbCli: fakeCli().cli,
+    threads: {
+      spawn: async (args: unknown) => {
+        spawned.push(args);
+        return { id: `thr_spawn_${spawned.length}` };
+      },
+      update: async () => ({}),
+      stop: async () => ({}),
+      updatePluginMetadata: async () => ({}),
+    } as any,
+    probes: { roleByThreadId: () => "orchestrator" },
+    primaryHostId: async () => "host_1",
+    cmd,
+    repoRoot: dir,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  };
+}
+
+async function assertPlug461DelegateInvalid(args: {
+  key: string;
+  cmd: CmdRunner;
+  dir: string;
+  level?: "simple" | "review";
+  baseSha?: string;
+  headSha?: string;
+  from?: string;
+  messageRe: RegExp;
+}): Promise<OrchestratorError> {
+  const store = plug461Store();
+  const spawned: unknown[] = [];
+  const err = await plug461CaptureError(
+    runDelegate(
+      {
+        taskKey: args.key,
+        level: args.level ?? "review",
+        kind: "spec_review",
+        noCode: true,
+        baseSha: args.baseSha,
+        headSha: args.headSha,
+        from: args.from,
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_bb",
+        },
+      },
+      plug461DelegateDeps(store, args.cmd, args.dir, spawned),
+    ),
+  ) as unknown as OrchestratorError;
+  assert.equal(err.code, "spec-review-invalid-range");
+  assert.match(err.message, args.messageRe);
+  assert.doesNotMatch(`${err.message}\n${err.hint ?? ""}`, /approve|владелец/i);
+  assert.equal(store.list().length, 0, "invalid spec_review must not insert a delegation row");
+  assert.equal(spawned.length, 0, "invalid spec_review must not spawn a thread");
+  return err;
+}
+
+test("§31.9 PLUG-461: isCompanionDocPath recognizes companion docs and rejects normative/code paths", () => {
+  for (const p of [
+    "README.md",
+    "macos/README.md",
+    "win/README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs/adr/README.md",
+    "docs/specs/README.md",
+    "docs/spec/README.md",
+  ]) {
+    assert.equal(isCompanionDocPath(p), true, `${p} must be a companion document`);
+  }
+  for (const p of [
+    "README.ts",
+    "src/foo.ts",
+    "package.json",
+    "docs/SPEC.md",
+    "docs/adr/0012-example.md",
+  ]) {
+    assert.equal(isCompanionDocPath(p), false, `${p} must not be a companion document`);
+  }
+});
+
+test("§31.9 PLUG-461: inspectSpecReviewRange accepts normative spec plus companion READMEs", async () => {
+  const dir = makeTempDir("p461-inspect-ok-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v1\n");
+  run(["add", "."]); run(["commit", "-qm", "base spec"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v2\n");
+  mkdirSync(join(dir, "macos"), { recursive: true });
+  mkdirSync(join(dir, "win"), { recursive: true });
+  writeFileSync(join(dir, "macos/README.md"), "# macOS\n");
+  writeFileSync(join(dir, "win/README.md"), "# Windows\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: spec and readmes"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const range = await inspectSpecReviewRange(cmd, dir, baseSha, headSha);
+  assert.equal(range.ok, true);
+  assert.equal(range.reason, undefined);
+  assert.deepEqual(range.specPaths, ["docs/SPEC.md"]);
+  assert.deepEqual(range.blockingPaths, []);
+  assert.deepEqual(range.codePaths, []);
+  assert.deepEqual(range.companionDocPaths.sort(), ["macos/README.md", "win/README.md"].sort());
+});
+
+test("§31.9 PLUG-461: inspectSpecReviewRange reports no-spec-files, blocking-paths, not-ancestor and empty-diff", async () => {
+  const dir = makeTempDir("p461-inspect-fail-");
+  const { run, cmd } = initGitRepo(dir);
+  writeFileSync(join(dir, "seed.txt"), "seed\n");
+  run(["add", "."]); run(["commit", "-qm", "base"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "README.md"), "# readme only\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: readme only"]);
+  const readmeSha = run(["rev-parse", "HEAD"]).trim();
+  const readmeOnly = await inspectSpecReviewRange(cmd, dir, baseSha, readmeSha);
+  assert.equal(readmeOnly.ok, false);
+  assert.equal(readmeOnly.reason, "no-spec-files");
+  assert.deepEqual(readmeOnly.specPaths, []);
+  assert.deepEqual(readmeOnly.companionDocPaths, ["README.md"]);
+
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec\n");
+  writeFileSync(join(dir, "src/code.ts"), "export const x = 1;\n");
+  run(["add", "."]); run(["commit", "-qm", "mixed"]);
+  const mixedSha = run(["rev-parse", "HEAD"]).trim();
+  const mixed = await inspectSpecReviewRange(cmd, dir, readmeSha, mixedSha);
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.reason, "blocking-paths");
+  assert.deepEqual(mixed.codePaths, ["src/code.ts"]);
+  assert.ok(mixed.blockingPaths.includes("src/code.ts"));
+  assert.deepEqual(mixed.specPaths, ["docs/SPEC.md"]);
+
+  const empty = await inspectSpecReviewRange(cmd, dir, mixedSha, mixedSha);
+  assert.equal(empty.ok, false);
+  assert.equal(empty.reason, "empty-diff");
+
+  run(["checkout", "-qb", "side", baseSha]);
+  writeFileSync(join(dir, "side.txt"), "side\n");
+  run(["add", "."]); run(["commit", "-qm", "side"]);
+  const sideSha = run(["rev-parse", "HEAD"]).trim();
+  const foreign = await inspectSpecReviewRange(cmd, dir, sideSha, mixedSha);
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.reason, "not-ancestor");
+});
+
+test("§31.9 PLUG-461: explicit spec_review on code range refuses before insert and spawn", async () => {
+  const dir = makeTempDir("p461-delegate-code-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v1\n");
+  run(["add", "."]); run(["commit", "-qm", "base spec"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v2\n");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const x = 1;\n");
+  run(["add", "."]); run(["commit", "-qm", "mixed spec and code"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  for (const level of ["review", "simple"] as const) {
+    const err = await assertPlug461DelegateInvalid({
+      key: "P461-CODE1",
+      cmd,
+      dir,
+      level,
+      baseSha,
+      headSha,
+      messageRe: /blocking-paths[\s\S]*src\/code\.ts/,
+    });
+    assert.equal((err as any).details?.rangeReason, "blocking-paths");
+  }
+  await assertPlug461DelegateInvalid({
+    key: "P461-CODE1",
+    cmd,
+    dir,
+    level: "simple",
+    baseSha,
+    headSha: "missing-ref",
+    from: headSha,
+    messageRe: /headSha missing-ref не разрешается в коммит/,
+  });
+});
+
+test("§31.9 PLUG-461: explicit spec_review on README-only commits refuses before insert and spawn", async () => {
+  for (const fixture of [
+    { key: "P461-README1", path: "README.md", mkdir: "." },
+    { key: "P461-ADRREADME1", path: "docs/adr/README.md", mkdir: "docs/adr" },
+  ]) {
+    const dir = makeTempDir("p461-delegate-readme-");
+    const { run, cmd } = initGitRepo(dir);
+    writeFileSync(join(dir, "seed.txt"), "seed\n");
+    run(["add", "."]); run(["commit", "-qm", "base"]);
+    const baseSha = run(["rev-parse", "HEAD"]).trim();
+    if (fixture.mkdir !== ".") mkdirSync(join(dir, fixture.mkdir), { recursive: true });
+    writeFileSync(join(dir, fixture.path), "# companion\n");
+    run(["add", "."]); run(["commit", "-qm", "docs: companion only"]);
+    const headSha = run(["rev-parse", "HEAD"]).trim();
+
+    const err = await assertPlug461DelegateInvalid({
+      key: fixture.key,
+      cmd,
+      dir,
+      baseSha,
+      headSha,
+      messageRe: /no-spec-files|нет изменённых нормативных файлов/,
+    });
+    assert.equal((err as any).details?.rangeReason, "no-spec-files");
+  }
+});
+
+test("§31.9 PLUG-461: explicit spec_review on non-ancestor range refuses before insert and spawn", async () => {
+  const dir = makeTempDir("p461-delegate-nonancestor-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v1\n");
+  run(["add", "."]); run(["commit", "-qm", "base spec"]);
+  const rootSha = run(["rev-parse", "HEAD"]).trim();
+  run(["checkout", "-qb", "side"]);
+  writeFileSync(join(dir, "side.txt"), "side\n");
+  run(["add", "."]); run(["commit", "-qm", "side commit"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+  run(["checkout", "-q", "main"]);
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec v2\n");
+  run(["commit", "-qam", "docs: spec v2"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+  assert.notEqual(baseSha, rootSha);
+
+  const err = await assertPlug461DelegateInvalid({
+    key: "P461-NONANC1",
+    cmd,
+    dir,
+    baseSha,
+    headSha,
+    messageRe: /not-ancestor|не является предком/,
+  });
+  assert.equal((err as any).details?.rangeReason, "not-ancestor");
+});
+
+test("§31.9 PLUG-461 OpenSwitcher regression: clean doc tail hint, spec_review materializes contract, release gate passes", async () => {
+  const dir = makeTempDir("p461-openswitcher-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec accepted\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: accept spec"]);
+  const contractSha = run(["rev-parse", "HEAD"]).trim();
+
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const implementation = true;\n");
+  run(["add", "."]); run(["commit", "-qm", "feat: implementation"]);
+  const docBaseSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec corrected after audit\n");
+  mkdirSync(join(dir, "macos"), { recursive: true });
+  mkdirSync(join(dir, "win"), { recursive: true });
+  writeFileSync(join(dir, "macos/README.md"), "# macOS companion\n");
+  writeFileSync(join(dir, "win/README.md"), "# Windows companion\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: correct spec and companion readmes"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = plug461Store();
+  const key = "OSW-461";
+  plug461Task(store, key, "feature", "auto");
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/SPEC.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_bb:${key}:${contractSha}:1`,
+  });
+
+  const driftErr = await plug461CaptureError(
+    verifyReleaseDocumentsGate({
+      taskKey: key,
+      store,
+      cmd,
+      repoRoot: dir,
+      publishedSha: headSha,
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+    }),
+  ) as unknown as OrchestratorError;
+  assert.equal(driftErr.code, "spec-gate-violation");
+  assert.match(driftErr.message, new RegExp(contractSha));
+  assert.match(driftErr.message, new RegExp(headSha));
+  assert.equal(
+    driftErr.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${docBaseSha} --from ${headSha}`,
+  );
+  assert.doesNotMatch(`${driftErr.message}\n${driftErr.hint}`, /approve|владелец/i);
+
+  const spawned: unknown[] = [];
+  const delegated = await runDelegate(
+    {
+      taskKey: key,
+      level: "review",
+      kind: "spec_review",
+      baseSha: docBaseSha,
+      from: headSha,
+      caller: {
+        threadId: "thr_coord",
+        parentThreadId: null,
+        title: "coordinator",
+        originPluginId: null,
+        projectId: "proj_bb",
+      },
+    },
+    plug461DelegateDeps(store, cmd, dir, spawned),
+  );
+  assert.equal(delegated.ok, true);
+  assert.equal(spawned.length, 1);
+  const row = store.get(delegated.delegationId)!;
+  const attach = JSON.parse(row.attach!);
+  assert.equal(attach.kind, "spec_review");
+  assert.deepEqual(attach.specPaths, ["docs/SPEC.md"]);
+  assert.equal(attach.baseSha, docBaseSha);
+  assert.equal(attach.headSha, headSha);
+
+  store.setStatusIf(row.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(row.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+    workGraphMode: "shadow",
+  });
+  assert.equal(materialized, true);
+
+  const updated = store.getSpecContract(key)!;
+  assert.equal(updated.spec_sha, headSha);
+  assert.equal(updated.spec_path, "docs/SPEC.md");
+  assert.equal(updated.prepared_base_sha, docBaseSha);
+  assert.doesNotMatch(updated.spec_path ?? "", /README/i);
+  assert.doesNotMatch(updated.adr_path ?? "", /README/i);
+
+  await verifyReleaseDocumentsGate({
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    publishedSha: headSha,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  });
+});
+
+test("§31.9 PLUG-461 OmniFlow: accepted and materialized paths come only from the reviewed spec and ADR", async () => {
+  const dir = makeTempDir("p461-omniflow-");
+  const { run, cmd } = initGitRepo(dir);
+  const outsideAdr = "docs/adr/0099-outside.md";
+  mkdirSync(join(dir, "docs/adr"), { recursive: true });
+  writeFileSync(join(dir, outsideAdr), "# Outside ADR\n");
+  run(["add", "."]); run(["commit", "-qm", "base"]);
+  const baseSha = run(["rev-parse", "HEAD"]).trim();
+
+  mkdirSync(join(dir, "docs/spec"), { recursive: true });
+  writeFileSync(join(dir, "docs/adr/0012-example.md"), "# ADR 0012\n");
+  writeFileSync(join(dir, "docs/spec/example.md"), "# Example spec\n");
+  writeFileSync(join(dir, "docs/adr/README.md"), "# ADR index\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: adr spec and index"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const range = await inspectSpecReviewRange(cmd, dir, baseSha, headSha);
+  assert.equal(range.ok, true);
+  assert.deepEqual(range.companionDocPaths, ["docs/adr/README.md"]);
+  assert.ok(range.specPaths.includes("docs/adr/0012-example.md"));
+  assert.ok(range.specPaths.includes("docs/spec/example.md"));
+  assert.ok(!range.specPaths.includes("docs/adr/README.md"));
+
+  const store = plug461Store();
+  const key = "OMNI-461";
+  plug461Task(store, key, "feature", "auto");
+  const repo = (await resolveRepoIdentity(cmd, dir))!;
+  const delegation = store.insert({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "auditor",
+    provider: "acp-devin",
+    round: 1,
+    continueFrom: headSha,
+    explicitRoute: false,
+    noCode: true,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: key,
+      projectId: "proj_bb",
+      repo,
+      baseSha,
+      headSha,
+      specPaths: [...range.specPaths, "docs/adr/README.md", outsideAdr],
+      paths: [outsideAdr],
+    }),
+  });
+  store.setStatus(delegation.id, "running");
+  store.setStatusIf(delegation.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(delegation.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+    workGraphMode: "shadow",
+  });
+  assert.equal(materialized, true);
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.spec_sha, headSha);
+  assert.equal(contract.spec_path, "docs/spec/example.md");
+  assert.equal(contract.adr_path, "docs/adr/0012-example.md");
+  assert.doesNotMatch(contract.spec_path ?? "", /README/i);
+  assert.doesNotMatch(contract.adr_path ?? "", /README/i);
+
+  writeFileSync(join(dir, outsideAdr), "# Outside ADR changed after review\n");
+  run(["commit", "-qam", "docs: update outside ADR"]);
+  const targetSha = run(["rev-parse", "HEAD"]).trim();
+  const accepted = await findAcceptedSpecReview({
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    projectId: "proj_bb",
+    targetSha,
+  });
+  assert.equal(accepted?.specPath, "docs/spec/example.md");
+  assert.equal(accepted?.adrPath, "docs/adr/0012-example.md");
+});
+
+function bugfixAdrDriftFixture() {
+  const dir = makeTempDir("p461-bugfix-adr-");
+  const { run, cmd } = initGitRepo(dir);
+  const specPath = "docs/specs/foo.md";
+  const specSection = "4.2";
+  const adrPath = "docs/adr/0001-foo.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "docs/adr"), { recursive: true });
+  writeFileSync(join(dir, specPath), `# Spec\n\n## ${specSection} Expected behavior\n`);
+  writeFileSync(join(dir, adrPath), "# Accepted ADR\n");
+  run(["add", "."]);
+  run(["commit", "-qm", "docs: accepted spec and ADR"]);
+  const specSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "fix.ts"), "export const fixed = true;\n");
+  run(["add", "fix.ts"]);
+  run(["commit", "-qm", "fix: correct behavior"]);
+  const docBaseSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, adrPath), "# Updated ADR\n");
+  run(["commit", "-qam", "docs: update ADR"]);
+  const publishedSha = run(["rev-parse", "HEAD"]).trim();
+
+  const key = "FIX-461";
+  const store = plug461Store();
+  plug461Task(store, key, "fix");
+  const task = store.getTask(key)!;
+  const contract = {
+    kind: "bugfix" as const,
+    projectId: task.project_id,
+    specPath,
+    specSection,
+    adrPath,
+    specSha,
+    approvalId: `appr:${task.project_id}:${key}:${specSha}:1`,
+  };
+  store.saveSpecContract({ ...contract, taskKey: key });
+  const input = {
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    publishedSha,
+    workGraphMode: "shadow" as const,
+    approvalMode: "auto" as const,
+  };
+  return { input, task, contract, docBaseSha, run };
+}
+
+test("§31.9 PLUG-461: release of a bugfix checks ADR drift even when the spec is unchanged", async () => {
+  const { input, contract, docBaseSha, run } = bugfixAdrDriftFixture();
+  const { taskKey: key, repoRoot: dir, publishedSha } = input;
+  const { adrPath, specSha } = contract;
+  await verifyReleaseDocumentsGate({ ...input, publishedSha: docBaseSha });
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate(input));
+  assert.equal(err.code, "spec-gate-violation");
+  assert.ok(err.message.includes(adrPath));
+  assert.ok(err.message.includes(specSha));
+  assert.ok(err.message.includes(publishedSha));
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${docBaseSha} --from ${publishedSha}`,
+  );
+
+  writeFileSync(join(dir, "fix.ts"), "export const fixed = false;\n");
+  run(["commit", "-qam", "fix: additional code change"]);
+  writeFileSync(join(dir, "docs/guide.md"), "# Guide\n");
+  run(["add", "docs/guide.md"]);
+  run(["commit", "-qm", "docs: add guide"]);
+  const laterSha = run(["rev-parse", "HEAD"]).trim();
+  const mixed = await plug461CaptureError(verifyReleaseDocumentsGate({ ...input, publishedSha: laterSha }));
+  assert.equal(mixed.code, "spec-gate-violation");
+  assert.ok(mixed.hint?.includes("смешанные файлы кода: fix.ts"));
+  assert.ok(mixed.hint?.endsWith(`bb orchestrator delegate ${key} --level spec`));
+
+  fs.unlinkSync(join(dir, adrPath));
+  run(["commit", "-qam", "docs: delete ADR"]);
+  const deletedSha = run(["rev-parse", "HEAD"]).trim();
+  const deleted = await plug461CaptureError(verifyReleaseDocumentsGate({ ...input, publishedSha: deletedSha }));
+  assert.equal(deleted.code, "spec-gate-violation");
+  assert.ok(deleted.message.includes(adrPath));
+  assert.match(deleted.message, /был удален/);
+});
+
+test("§31.9: an accepted ADR-only review keeps the bugfix specification section and unblocks release", async () => {
+  const { input, task, contract, docBaseSha } = bugfixAdrDriftFixture();
+  const { taskKey: key, store, cmd, repoRoot: dir, publishedSha } = input;
+  const { specPath, specSection, adrPath, specSha } = contract;
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate(input));
+  assert.equal(err.code, "spec-gate-violation");
+  assert.ok(err.message.includes(specSha));
+  assert.ok(err.message.includes(publishedSha));
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${docBaseSha} --from ${publishedSha}`,
+  );
+
+  const policy = parsePolicy(POLICY_TEXT).policy;
+  const delegated = await runDelegate({
+    taskKey: key,
+    level: "review",
+    kind: "spec_review",
+    baseSha: docBaseSha,
+    from: publishedSha,
+    caller: {
+      threadId: task.coordinator_thread_id,
+      parentThreadId: null,
+      title: "coordinator",
+      originPluginId: null,
+      projectId: task.project_id,
+    },
+  }, plug461DelegateDeps(store, cmd, dir, []));
+  assert.equal(delegated.ok, true);
+  const reviewVerdict = { verdict: "OK", blockers: 0 };
+  assert.ok(store.setStatusIf(delegated.delegationId, "running", "done", { reviewVerdict }));
+
+  // The pre-code fallback must reconstruct the same contract from the stored verdict.
+  const beforeCode = await verifySpecBeforeCodeGate({
+    taskKey: key,
+    role: "executor",
+    level: "simple",
+    store,
+    cmd,
+    repoRoot: dir,
+    baseSha: publishedSha,
+    approvalMode: "auto",
+    workGraphMode: "shadow",
+    readOnly: true,
+  });
+  assert.ok(beforeCode?.contract);
+  assert.equal(beforeCode.contract.specPath, specPath);
+  assert.equal(beforeCode.contract.specSection, specSection);
+  assert.equal(beforeCode.contract.adrPath, adrPath);
+  assert.equal(beforeCode.contract.specSha, publishedSha);
+
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(delegated.delegationId)!,
+    cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+  });
+  assert.equal(materialized, true);
+
+  const updated = store.getSpecContract(key)!;
+  assert.equal(updated.kind, "bugfix");
+  assert.equal(updated.spec_path, specPath);
+  assert.equal(updated.spec_section, specSection);
+  assert.equal(updated.adr_path, adrPath);
+  assert.equal(updated.spec_sha, publishedSha);
+  assert.equal(updated.is_architectural, 1);
+  await verifyReleaseDocumentsGate(input);
+});
+
+function plug461Coordinator(task: any) {
+  return {
+    threadId: task.coordinator_thread_id,
+    parentThreadId: null,
+    title: "coordinator",
+    originPluginId: null,
+    projectId: task.project_id,
+  };
+}
+
+async function plug461AcceptedReview(
+  input: { taskKey: string; store: DelegationStore; cmd: CmdRunner; repoRoot: string },
+  task: any,
+  baseSha: string,
+  headSha: string,
+): Promise<number> {
+  const delegated = await runDelegate({
+    taskKey: input.taskKey,
+    level: "review",
+    kind: "spec_review",
+    baseSha,
+    from: headSha,
+    caller: plug461Coordinator(task),
+  }, plug461DelegateDeps(input.store, input.cmd, input.repoRoot, []));
+  assert.equal(delegated.ok, true);
+  assert.ok(input.store.setStatusIf(delegated.delegationId, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  }));
+  return delegated.delegationId;
+}
+
+test("§31.9 PLUG-461 delta 1: a spec-only review cannot hide ADR drift committed outside its range", async () => {
+  const { input, task, contract, docBaseSha, run } = bugfixAdrDriftFixture();
+  const { taskKey: key, store, cmd, repoRoot: dir } = input;
+  const { specPath, specSection, adrPath, specSha } = contract;
+  const adrSha = input.publishedSha;
+  writeFileSync(join(dir, specPath), `# Spec\n\n## ${specSection} Expected behavior\n\nClarified.\n`);
+  run(["commit", "-qam", "docs: clarify spec"]);
+  const publishedSha = run(["rev-parse", "HEAD"]).trim();
+  const release = { ...input, publishedSha };
+  const policy = parsePolicy(POLICY_TEXT).policy;
+
+  // The review covers only the spec commit; the ADR changed in the commit before it.
+  const specOnly = await plug461AcceptedReview(input, task, adrSha, publishedSha);
+  const warnings: string[] = [];
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(specOnly)!,
+    cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+    log: { warn: (m: string) => warnings.push(m) },
+  });
+  assert.equal(materialized, false);
+  assert.ok(warnings.some((m) => m.includes("changed outside the reviewed range") && m.includes(adrPath)));
+  const kept = store.getSpecContract(key)!;
+  assert.equal(kept.spec_sha, specSha);
+  assert.equal(kept.spec_path, specPath);
+  assert.equal(kept.adr_path, adrPath);
+  assert.equal(store.get(specOnly)!.spec_contract_at, null);
+
+  // The verdict fallback must not reconstruct the drifted contract either.
+  const fallback = await findAcceptedSpecReview({
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    targetSha: publishedSha,
+    previousContract: kept,
+  });
+  assert.equal(fallback, null);
+
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate(release));
+  assert.equal(err.code, "spec-gate-violation");
+  assert.ok(err.message.includes(specSha));
+  assert.ok(err.message.includes(publishedSha));
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${docBaseSha} --from ${publishedSha}`,
+  );
+  // At the ADR commit the spec is unchanged, so the gate names the drifted ADR.
+  const adrOnly = await plug461CaptureError(verifyReleaseDocumentsGate({ ...input, publishedSha: adrSha }));
+  assert.ok(adrOnly.message.includes(adrPath));
+
+  // A review over both documents is accepted and unblocks the release.
+  const both = await plug461AcceptedReview(input, task, docBaseSha, publishedSha);
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(both)!,
+    cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+  }), true);
+  const updated = store.getSpecContract(key)!;
+  assert.equal(updated.spec_sha, publishedSha);
+  assert.equal(updated.spec_path, specPath);
+  assert.equal(updated.spec_section, specSection);
+  assert.equal(updated.adr_path, adrPath);
+  await verifyReleaseDocumentsGate(release);
+});
+
+function plug461FlakyCmd(cmd: CmdRunner, fails: (args: string[]) => boolean): CmdRunner {
+  return {
+    run: async (file, args, opts) =>
+      file === "git" && fails(args)
+        ? { exitCode: 1, stdout: "", stderr: "git timed out", timedOut: true }
+        : cmd.run(file, args, opts),
+  };
+}
+
+test("§31.9 PLUG-461 delta 2: a Git timeout during an ADR-only review keeps the previous contract", async () => {
+  const { input, task, contract } = bugfixAdrDriftFixture();
+  const { taskKey: key, store, cmd, repoRoot: dir, publishedSha } = input;
+  const { specPath, specSection, adrPath, specSha } = contract;
+  const policy = parsePolicy(POLICY_TEXT).policy;
+
+  // ADR-only review: docBase..published changes only the ADR.
+  const docBaseSha = (await cmd.run("git", ["rev-parse", `${publishedSha}~1`], { cwd: dir })).stdout.trim();
+  const reviewId = await plug461AcceptedReview(input, task, docBaseSha, publishedSha);
+
+  const specCheck = (args: string[]) => args.includes(`:(literal)${specPath}`);
+  const flaky = plug461FlakyCmd(cmd, specCheck);
+  const warnings: string[] = [];
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(reviewId)!,
+    cmd: flaky,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+    log: { warn: (m: string) => warnings.push(m) },
+  });
+  assert.equal(materialized, false);
+  assert.ok(warnings.some((m) => m.includes("git could not verify") && m.includes(specPath)));
+  const kept = store.getSpecContract(key)!;
+  assert.equal(kept.spec_sha, specSha);
+  assert.equal(kept.spec_path, specPath);
+  assert.equal(kept.spec_section, specSection);
+  assert.equal(kept.adr_path, adrPath);
+  assert.equal(store.get(reviewId)!.spec_contract_at, null);
+
+  // Same rule for restoring the contract from the stored verdict.
+  assert.equal(await findAcceptedSpecReview({
+    taskKey: key, store, cmd: flaky, repoRoot: dir, targetSha: publishedSha, previousContract: kept,
+  }), null);
+  const ancestorTimeout = plug461FlakyCmd(cmd, (args) => args[0] === "merge-base" && args.includes(specSha));
+  assert.equal(await findAcceptedSpecReview({
+    taskKey: key, store, cmd: ancestorTimeout, repoRoot: dir, targetSha: publishedSha, previousContract: kept,
+  }), null);
+
+  // Once Git answers, the ADR-only review keeps the spec and section and unblocks the release.
+  const restored = await findAcceptedSpecReview({
+    taskKey: key, store, cmd, repoRoot: dir, targetSha: publishedSha, previousContract: kept,
+  });
+  assert.equal(restored?.specPath, specPath);
+  assert.equal(restored?.adrPath, adrPath);
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(reviewId)!,
+    cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+  }), true);
+  const updated = store.getSpecContract(key)!;
+  assert.equal(updated.spec_path, specPath);
+  assert.equal(updated.spec_section, specSection);
+  assert.equal(updated.adr_path, adrPath);
+  assert.equal(updated.spec_sha, publishedSha);
+  await verifyReleaseDocumentsGate(input);
+});
+
+test("§31.9 PLUG-461 mixed spec and code drift outside strict reports SHAs, code paths and level-spec hint", async () => {
+  const dir = makeTempDir("p461-mixed-drift-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec accepted\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: accept spec"]);
+  const contractSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec edited with code\n");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const mixed = true;\n");
+  run(["add", "."]); run(["commit", "-qm", "mixed spec and code"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = plug461Store();
+  const key = "MIXED-461";
+  plug461Task(store, key, "feature", "auto");
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/SPEC.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_bb:${key}:${contractSha}:1`,
+  });
+
+  const err = await plug461CaptureError(
+    verifyReleaseDocumentsGate({
+      taskKey: key,
+      store,
+      cmd,
+      repoRoot: dir,
+      publishedSha: headSha,
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+    }),
+  ) as unknown as OrchestratorError;
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, new RegExp(contractSha));
+  assert.match(err.message, new RegExp(headSha));
+  assert.match(err.hint ?? "", /src\/code\.ts/);
+  assert.match(err.hint ?? "", new RegExp(`bb orchestrator delegate ${key} --level spec`));
+  assert.doesNotMatch(err.hint ?? "", /--kind spec_review|approve|владелец/i);
+
+  store.updateTask(key, { confirmation_mode: "manual" } as any);
+  const manualErr = await plug461CaptureError(
+    verifyReleaseDocumentsGate({
+      taskKey: key,
+      store,
+      cmd,
+      repoRoot: dir,
+      publishedSha: headSha,
+      workGraphMode: "shadow",
+      approvalMode: "manual",
+    }),
+  );
+  assert.equal(manualErr.hint, `bb orchestrator approve ${key}`);
+});
+
+async function plug461StrictDrift(key: string, route: string): Promise<{
+  dir: string;
+  cmd: CmdRunner;
+  store: DelegationStore;
+  contractSha: string;
+  headSha: string;
+  err: OrchestratorError;
+}> {
+  const dir = makeTempDir(`p461-strict-${route}-`);
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec accepted\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: accept spec"]);
+  const contractSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "docs/SPEC.md"), "# Spec drifted\n");
+  run(["commit", "-qam", "docs: drift spec"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = plug461Store();
+  plug461Task(store, key, route, "auto");
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/SPEC.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_bb:${key}:${contractSha}:1`,
+  });
+  const err = await plug461CaptureError(
+    verifyReleaseDocumentsGate({
+      taskKey: key,
+      store,
+      cmd,
+      repoRoot: dir,
+      publishedSha: headSha,
+      workGraphMode: "strict",
+      approvalMode: "auto",
+    }),
+  ) as unknown as OrchestratorError;
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, new RegExp(contractSha));
+  assert.match(err.message, new RegExp(headSha));
+  return { dir, cmd, store, contractSha, headSha, err };
+}
+
+test("§31.9 PLUG-461 strict release drift hints: feature/docs/fix/simple and real feature reject recovery", async () => {
+  const feature = await plug461StrictDrift("P461-STFEATURE", "feature");
+  assert.equal(
+    feature.err.hint,
+    "после возврата конвейером в code/running по §28.1 выполни: bb orchestrator reject P461-STFEATURE --target spec --reason spec-drift-after-acceptance",
+  );
+  assert.doesNotMatch(feature.err.hint ?? "", /--kind spec_review|approve|владелец/i);
+
+  feature.store.updateTask("P461-STFEATURE", { node: "code", status: "running" } as any);
+  const recovered = await runReject(
+    "P461-STFEATURE",
+    "spec",
+    "spec-drift-after-acceptance",
+    {
+      store: feature.store,
+      ctx: { threadId: "thr_coord" } as any,
+      workGraphMode: "strict",
+    },
+  );
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.task.node, "spec");
+  assert.equal(recovered.task.status, "running");
+  assert.equal(recovered.nextCommand, "bb orchestrator delegate P461-STFEATURE --level spec");
+  const revoked = feature.store.getSpecContract("P461-STFEATURE")!;
+  assert.equal(revoked.approval_id, null);
+  assert.equal(revoked.spec_sha, null);
+
+  const docs = await plug461StrictDrift("P461-STDOCS", "docs");
+  assert.match(docs.err.hint ?? "", /spec\/running/);
+  assert.match(docs.err.hint ?? "", /повторного согласования спецификации/);
+  assert.doesNotMatch(docs.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
+
+  for (const [key, route] of [
+    ["P461-STFIX", "fix"],
+    ["P461-STSIMPLE", "simple"],
+  ] as const) {
+    const strict = await plug461StrictDrift(key, route);
+    assert.match(strict.err.hint ?? "", /code\/running/);
+    assert.match(strict.err.hint ?? "", /откати несогласованные правки спецификации\/ADR/);
+    assert.doesNotMatch(strict.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
+  }
 });
