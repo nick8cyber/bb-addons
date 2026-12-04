@@ -1,11 +1,23 @@
 const MODEL_REFUSAL_CODE = 'WEB_GEMINI_MODEL_REFUSAL';
 
+// Сравнение точное после нормализации: регистр, апострофы, кавычки и выделение Markdown,
+// пробелы (в том числе перед знаками) и завершающие знаки не влияют.
 function normalize(text) {
-  return text.toLowerCase().replace(/’/g, "'").replace(/\s+/g, ' ').trim().replace(/[.!?…]+$/, '');
+  return text.toLowerCase()
+    .replace(/[’ʼ‘`´]/g, "'")
+    .replace(/[*«»"“”„]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/ (?=[.,!?…:;])/g, '')
+    .trim()
+    .replace(/^'+|'+$/g, '')
+    .replace(/[.!?…]+$/, '')
+    .replace(/'+$/, '')
+    .trim();
 }
 
 const templates = [
   'Я просто языковая модель.',
+  'Я всего лишь языковая модель.',
   'Я просто языковая модель. К сожалению, с такими вопросами я помочь не могу.',
   'Моя программа не рассчитана на такие задачи.',
   'Я всего лишь искусственный интеллект, работающий с текстом. Эта задача не для меня.',
@@ -23,7 +35,7 @@ const templates = [
   "I'm only an AI that works with text. This task isn't for me.",
   "My programming isn't designed for such tasks.",
   "My programming doesn't have that capability. I just generate text.",
-].map(normalize);
+].flatMap((template) => template.startsWith("I'm ") ? [template, 'I am ' + template.slice(4)] : [template]).map(normalize);
 
 function isModelRefusal(text) {
   return typeof text === 'string' && text.length <= 240 && templates.includes(normalize(text));

@@ -15,6 +15,13 @@ test("matches complete Gemini refusal templates in Russian and English", () => {
     "Такие вопросы и задачи не для меня. Я всего лишь языковая модель.",
     "I’m just a language model, so I can’t help you with that.",
     "I'm just a language model. Unfortunately, I can't help with that.",
+    "«Я просто языковая модель.»",
+    "**Я просто языковая модель.**",
+    "Я просто языковая модель .",
+    "Я всего лишь языковая модель.",
+    "I am just a language model.",
+    "I\u02BCm just a language model, so I can\u02BCt help with that.",
+    "\"I'm just a language model.\"",
   ]) {
     assert.equal(isModelRefusal(text), true, text);
     for (let i = 0; i <= text.length; i++) {
