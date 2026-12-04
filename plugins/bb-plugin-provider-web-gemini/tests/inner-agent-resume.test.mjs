@@ -1769,6 +1769,24 @@ test("the request log marks a Studio driver retry, keeps the saturated counter a
   assert.equal(rows[2].convReceivedChars, "First answer".length);
 });
 
+test("review compaction by size defaults to 160 000 characters of the current chat", async (t) => {
+  const { loadSettings } = await import("../src/inner-context.mjs");
+  assert.equal(loadSettings(mkdtempSync(join(tmpdir(), "compact-default-")), "fixture").compactAfterChars, 160_000);
+  for (const [padding, compacted] of [[150_000, false], [165_000, true]]) await t.test(String(padding), async (t) => {
+    const repo = setup(t);
+    const app = fixture(t, repo, `({ count }) => ({ text: count === 1
+      ? ${JSON.stringify(READ)} + "\\n" + "x".repeat(${padding})
+      : count === 2 && ${compacted} ? ${JSON.stringify(SUMMARY)} : ${JSON.stringify(FINAL)} })`,
+    { settings: { context: { compactAfterRounds: 0 } } });
+    const reply = await app.prompt(await app.newSession(), firstReview);
+    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+    const [{ key }] = records(app.state);
+    const [turn] = turns(app.state, key);
+    assert.equal(turn.record.compaction?.reason, compacted ? "threshold" : undefined);
+    assert.equal(app.requests().length, compacted ? 3 : 2);
+  });
+});
+
 test("server start drops request log rows older than the metrics retention", async (t) => {
   const repo = setup(t);
   const first = fixture(t, repo, () => ({ text: "OK" }), { owner: false });

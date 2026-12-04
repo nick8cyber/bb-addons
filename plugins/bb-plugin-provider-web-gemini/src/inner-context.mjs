@@ -121,7 +121,7 @@ export function loadSettings(stateDir, projectId) {
     // Review-only limits; other sessions keep the full-file defaults.
     toolResultBytes: contextLimit("toolResultBytes", "WEB_GEMINI_TOOL_RESULT_BYTES", tools.REVIEW_TOOL_RESULT_BYTES, 1),
     readWindowLines: contextLimit("readWindowLines", "WEB_GEMINI_READ_WINDOW_LINES", tools.READ_WINDOW_LINES, 1),
-    compactAfterChars: contextLimit("compactAfterChars", "WEB_GEMINI_COMPACT_AFTER_CHARS", 250_000, 0),
+    compactAfterChars: contextLimit("compactAfterChars", "WEB_GEMINI_COMPACT_AFTER_CHARS", 160_000, 0),
     compactAfterRounds: contextLimit("compactAfterRounds", "WEB_GEMINI_COMPACT_AFTER_ROUNDS", 5, 0),
     maxChatTransitions: contextLimit("maxChatTransitions", "WEB_GEMINI_MAX_CHAT_TRANSITIONS", 3, 0),
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
