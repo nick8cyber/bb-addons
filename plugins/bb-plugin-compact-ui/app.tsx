@@ -44,6 +44,7 @@ import { bindGitHeader, type GitHeaderSnapshot } from "./lib/git-header";
 import { bindActivityHeader, mountCompactQueue, type ActivitySnapshot } from "./lib/chat-compact";
 import { mountComposerCap } from "./lib/composer-cap";
 import { mountNavTopRow } from "./lib/nav-top-row";
+import { mountSystemThemeSync } from "./lib/system-theme-sync";
 import { useSidebarRowActions, registerHeaderControl, type SidebarRowActions } from "./lib/host-compat";
 import {
   groupSidebarThreads,
@@ -1162,6 +1163,7 @@ export default definePluginApp((app) => {
   app.contentScripts.register({ id: "compact-queue", mount: ({signal}) => mountCompactQueue(signal) });
   app.contentScripts.register({ id: "composer-cap", mount: ({signal}) => mountComposerCap(signal) });
   app.contentScripts.register({ id: "nav-top-row", mount: ({signal}) => mountNavTopRow(signal) });
+  app.contentScripts.register({ id: "system-theme-sync", mount: ({ signal }) => mountSystemThemeSync(signal) });
   if (typeof app.slots.experimental_appOverlay === "function") {
     app.slots.experimental_appOverlay({ id: "nav-diag", component: NavDiagBridge });
   }
