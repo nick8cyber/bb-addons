@@ -3546,7 +3546,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
-          if (cooled === "breaker") throw err;
           if (autoSite) {
             if (!canFallback || (cooled !== "retained" && profile.account !== "auto")) throw err;
             if (cooled === "retained") {
@@ -3557,8 +3556,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             }
             continue;
           }
-          if (deadlineError) throw err;
-          if (recoveredReview && cooled !== "breaker") {
+          if (deadlineError || cooled === "breaker") throw err;
+          if (recoveredReview) {
             recoveringReview = true;
             excludeBackendId = backend.id;
             s.backend = null;

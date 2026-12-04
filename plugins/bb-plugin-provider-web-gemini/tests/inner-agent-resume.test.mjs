@@ -1438,6 +1438,29 @@ test("the Web breaker preserves a usable account for a second session while auto
   assert.deepEqual(web.requests().map(({ site, account }) => [site, account]), [["gemini", "acc2"]]);
 });
 
+test("an auto breaker without a usable second site moves on to the next account", async (t) => {
+  const repo = setup(t);
+  const backends = [
+    { id: "acc1", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
+    { id: "acc2", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
+  ];
+  const app = fixture(t, repo, ({ site }) => {
+    if (site === "gemini") throw Object.assign(new Error("model not available"), { code: "WEB_GEMINI_MODEL_UNAVAILABLE" });
+    return { text: "Studio works" };
+  }, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" } });
+  const until = Date.now() + 3600_000;
+  writeFileSync(join(app.state, "accounts-state.json"), JSON.stringify({ leases: {}, accounts: {
+    acc1: { aistudio: { cooldownUntilMs: until, failureCategory: "rate-limit" } },
+    acc2: { cooldownUntilMs: until, parkedReason: "model-unavailable" },
+  } }));
+
+  const response = await app.prompt(await app.newSession(), "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.deepEqual(app.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"], ["aistudio", "acc2"]]);
+  const ledger = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  assert.equal(ledger.breaker.account, "acc1");
+});
+
 test("only a permission refusal confirmed by the site triggers fallback and cooldown", async (t) => {
   const repo = setup(t);
   for (const [code, fallback] of [["EACCES", false], ["EPERM", false], [null, false], ["WEB_GEMINI_AISTUDIO_PERMISSION", true]]) {
