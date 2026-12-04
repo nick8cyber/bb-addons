@@ -45,6 +45,7 @@ import {
   syncSandboxRouteHolds,
   type CmdResult,
   type SandboxProbeResult,
+  type SandboxProbeTarget,
 } from "../src/zero-leak-sandbox.js";
 import { createCmd } from "../src/cmd.js";
 import { runDelegate, dispatchToRoute, finishDispatchSteps, retrySetupSteps } from "../src/delegate.js";
@@ -132,6 +133,7 @@ function delegateDeps(policy: string) {
     store: s,
     bbCli: cli(),
     threads: {
+      get: async () => ({ projectId: "proj_m", environment: { hostId: "host_1", path: "/workspace/repo" } }),
       spawn: async (args: Record<string, unknown>) => {
         spawnArgs.push(args);
         return { id: `thr_e${spawnArgs.length}` };
@@ -148,6 +150,7 @@ function delegateDeps(policy: string) {
       roleByThreadId: () => undefined,
     },
     primaryHostId: async () => "host_1",
+    localHostId: () => "host_1",
   };
   return { deps: deps as never, store: s, spawnArgs };
 }
@@ -677,7 +680,11 @@ for (const state of ["strict", "no-sandbox", "admitted"] as const) {
         levels: { simple: { chain: ["ra"] } },
         routes: { ra: { preset: "ra", provider: "p", trust: "public" } },
       });
-      const h = zlMakeDeps(zlMakeRepo().repo, { policyText: policyT });
+      const { repo } = zlMakeRepo();
+      const h = zlMakeDeps(repo, {
+        policyText: policyT,
+        projects: [{ id: "proj_bb", sources: [{ type: "local_path", path: repo, hostId: "host_test" }] }],
+      });
       const row = h.store.insert({
         taskKey: "SYN-30", coordinatorThreadId: "thr_coord", level: "simple",
         route: "ra", preset: "ra", provider: "p", projectId: "proj_bb",
@@ -1280,12 +1287,16 @@ test("Б5 (true): the final pre-spawn gate re-diffs the STORED range (also spec_
 
 /** The plugin host is `host_1`; its bwrap works. Any other launch host
  * cannot be probed from here. */
-function withHostBoundSandbox<T>(fn: (calls: { local: number }) => Promise<T>): Promise<T> {
+function withHostBoundSandbox<T>(
+  fn: (calls: { local: number }) => Promise<T>,
+  onLocalProbe?: (target: SandboxProbeTarget) => void,
+): Promise<T> {
   const calls = { local: 0 };
   setSandboxImplementedOverrideForTests(true);
   registerSandboxProber((target) =>
     probeSandboxForTarget(target, "host_1", async () => {
       calls.local++;
+      onLocalProbe?.(target);
       return { available: true };
     }));
   return fn(calls).finally(() => {
@@ -1382,6 +1393,8 @@ function projectDefaultDeps(opts: {
       reads.get++;
       return parent();
     };
+  } else {
+    delete d.threads.get;
   }
   d.localHostId = () => "host_1";
   return { ...made, reads };
@@ -1404,14 +1417,18 @@ async function expectProjectDefaultRefused(made: ReturnType<typeof projectDefaul
   assert.ok(calls.local >= 1, "only the early admission ran the local probe");
 }
 
-test("Б4 runDelegate project-default (true): the launch host is resolved before the probe — the plugin host runs snapshot-sandbox", async () => {
+test("Б4 runDelegate project-default (true): snapshot-sandbox spawns on the probed host and resolved path", async () => {
   // (1) a same-project coordinator on the plugin host; (2) a coordinator of
   // another project → the project's sources, all on the plugin host.
   const variants = [
-    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1" } }) },
+    {
+      parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_1", path: "/parent-copy" } }),
+      path: "/parent-copy",
+    },
     {
       parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_2" } }),
       projects: [{ id: "proj_m", sources: [{ type: "local_path", path: "/r", isDefault: true, hostId: "host_1" }] }],
+      path: "/r",
     },
   ];
   for (const variant of variants) {
@@ -1420,16 +1437,42 @@ test("Б4 runDelegate project-default (true): the launch host is resolved before
       const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
       assert.equal(res.executionMode, "snapshot-sandbox");
       assert.equal(made.spawnArgs.length, 1);
-      assert.deepEqual(made.spawnArgs[0]!.environment, { type: "project-default" });
+      assert.deepEqual(made.spawnArgs[0]!.environment, {
+        type: "host", hostId: "host_1", workspace: { type: "unmanaged", path: variant.path },
+      });
       assert.ok(made.reads.get >= 1, "the coordinator thread was read before the probe");
     });
   }
 });
 
+test("Б4 runDelegate project-default (true): a source change after the probe cannot change the spawn host or path", async () => {
+  const source = { type: "local_path", path: "/local-copy", isDefault: true, hostId: "host_1" };
+  let boundProbes = 0;
+  await withHostBoundSandbox(async () => {
+    const made = projectDefaultDeps({
+      parent: async () => ({ id: "thr_c", projectId: "proj_other" }),
+      projects: [{ id: "proj_m", sources: [source] }],
+    });
+    const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
+    assert.equal(boundProbes, 1);
+    assert.equal(source.hostId, "host_2");
+    assert.equal(res.executionMode, "snapshot-sandbox");
+    assert.equal(made.spawnArgs.length, 1);
+    assert.deepEqual(made.spawnArgs[0]!.environment, {
+      type: "host", hostId: "host_1", workspace: { type: "unmanaged", path: "/local-copy" },
+    });
+  }, (target) => {
+    if (target.targetHostId === "host_1") {
+      boundProbes++;
+      Object.assign(source, { hostId: "host_2", path: "/remote-copy" });
+    }
+  });
+});
+
 test("Б4 runDelegate project-default (true): another launch host → sandbox-unavailable, 0 provider calls, 0 sandbox holds", async () => {
   const variants = [
     // the same-project coordinator runs on another machine
-    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2" } }) },
+    { parent: async () => ({ id: "thr_c", projectId: "proj_m", environment: { hostId: "host_2", path: "/remote-copy" } }) },
     // a foreign-project coordinator; the project lives on another machine
     {
       parent: async () => ({ id: "thr_c", projectId: "proj_other", environment: { hostId: "host_1" } }),
@@ -1474,6 +1517,21 @@ test("Б4 runDelegate project-default (true): an unconfirmable launch host → s
   }
 });
 
+test("Б4 runDelegate project-default (true): a known local host with no resolvable workspace refuses before spawn", async () => {
+  const variants = [
+    { parent: async () => ({ projectId: "proj_m", environment: { hostId: "host_1" } }) },
+    {
+      parent: async () => ({ projectId: "proj_other" }),
+      projects: [{ id: "proj_m", sources: [{ type: "local_path", hostId: "host_1" }] }],
+    },
+  ];
+  for (const variant of variants) {
+    await withHostBoundSandbox(async (calls) => {
+      await expectProjectDefaultRefused(projectDefaultDeps(variant), calls);
+    });
+  }
+});
+
 test("Б4 runDelegate project-default (false): the transitional mode resolves no launch host and is unaffected", async () => {
   setSandboxImplementedOverrideForTests(false);
   try {
@@ -1483,6 +1541,7 @@ test("Б4 runDelegate project-default (false): the transitional mode resolves no
     const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, made.deps);
     assert.equal(res.executionMode ?? "standard", "standard");
     assert.equal(made.spawnArgs.length, 1);
+    assert.deepEqual(made.spawnArgs[0]!.environment, { type: "project-default" });
     assert.equal(made.reads.projects, 0, "no project list read for the launch host in the false mode");
   } finally {
     setSandboxImplementedOverrideForTests(undefined);

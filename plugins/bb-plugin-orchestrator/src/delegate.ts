@@ -61,7 +61,7 @@ import {
   type ThreadFacts,
 } from "./agent-config.js";
 import { NO_ROLE, roleForLevel } from "./roles.js";
-import { delegateBase, projectRepoPath, type BbProjectListItem } from "./delegate-base.js";
+import { delegateBase, projectLocalPath, projectRepoPath, type BbProjectListItem } from "./delegate-base.js";
 import {
   presetModelMap,
   runChecked,
@@ -2173,29 +2173,27 @@ async function confirmReleaseEnvironment(
   }
 }
 
-/** Zero-Leak §3.2 п.1 / Б4: the host a `project-default` launch will
- * actually run on, resolved BEFORE the live probe the way BB resolves it
- * (cf. `confirmReleaseEnvironment`): a same-project parent (the
- * coordinator thread) supplies its environment's host; otherwise the
- * project's sources must all sit on ONE host (a pre-hostfield source
- * counts as the plugin host). Anything that cannot be confirmed — an
- * unreadable parent or project list, a parent without a host, sources on
- * several or unknown hosts — is `unresolved` (fail-closed probe). */
-export async function projectDefaultLaunchTarget(
+/** Zero-Leak §3.2 п.1 / Б4: resolve the host and workspace together before
+ * probing. A same-project parent supplies its environment. Otherwise all
+ * project sources must agree on the host and identify a local checkout. */
+async function resolveProjectDefaultSandboxEnvironment(
   deps: Pick<DispatchStepsDeps, "bbCli" | "threads" | "localHostId">,
   projectId: string | null | undefined,
   coordinatorThreadId: string | null | undefined,
-): Promise<SandboxProbeTarget> {
-  const unresolved: SandboxProbeTarget = { unresolved: true };
-  if (!projectId) return unresolved;
+): Promise<{ hostId: string; path: string } | null> {
+  if (!projectId) return null;
   try {
     if (coordinatorThreadId) {
-      if (!deps.threads?.get) return unresolved;
+      if (!deps.threads?.get) return null;
       const parent = await deps.threads.get({ threadId: coordinatorThreadId, include: "environment" });
-      if (!parent || typeof parent.projectId !== "string") return unresolved;
+      if (!parent || typeof parent.projectId !== "string") return null;
       if (parent.projectId === projectId) {
-        const host = parent.environment?.hostId?.trim();
-        return host ? { targetHostId: host } : unresolved;
+        const env = parent.environment;
+        const hostId = env?.hostId?.trim();
+        if (!hostId || !env?.path || !pathIsAbsolute(env.path) ||
+            (env.projectId && env.projectId !== projectId) ||
+            (env.status && env.status !== "ready")) return null;
+        return { hostId, path: env.path };
       }
     }
     const localHost = (await deps.localHostId?.())?.trim() ?? "";
@@ -2205,13 +2203,14 @@ export async function projectDefaultLaunchTarget(
     const sources = Array.isArray(projects)
       ? projects.find((project) => project.id === projectId)?.sources ?? []
       : [];
-    if (!sources.length) return unresolved;
     const hosts = new Set(sources.map((source) =>
       source.hostId?.trim() || (source.type === "local_path" ? localHost : "")));
-    if (hosts.size !== 1 || hosts.has("")) return unresolved;
-    return { targetHostId: [...hosts][0]! };
+    const [hostId] = hosts;
+    if (hosts.size !== 1 || !hostId) return null;
+    const path = projectLocalPath(sources, hostId, localHost);
+    return path && pathIsAbsolute(path) ? { hostId, path } : null;
   } catch {
-    return unresolved;
+    return null;
   }
 }
 
@@ -2771,29 +2770,38 @@ async function dispatchViaSpawn(
         ...storedLaunchContext(liveRow),
         diffs: await taskBranchDiffSources(liveRow, deps),
       };
-  // Zero-Leak §3.2 п.1 / Б4: the live probe is bound to the host the
-  // executor will run on (preset `machineId` / primary host; for
-  // `project-default` the host BB will pick, resolved here before the
-  // probe — the confirmed audit host for a release auditor); a host the
-  // plugin cannot probe or confirm fails closed.
+  // Zero-Leak §3.2 п.1 / Б4: use the same project-default binding for
+  // the live probe and for spawn, even if the project sources change.
+  const projectDefaultBinding = environment.type === "project-default" &&
+    zeroLeakSandboxImplemented() && !isReleaseAudit
+    ? await resolveProjectDefaultSandboxEnvironment(deps, spawnProjectId, row.coordinator_thread_id)
+    : null;
+  const defaultHost = projectDefaultBinding?.hostId ?? auditConfirmedHost;
   const launchTarget: SandboxProbeTarget =
     environment.type === "host"
       ? { targetHostId: environment.hostId }
       : !zeroLeakSandboxImplemented()
         ? {}
-        : auditConfirmedHost
-          ? { targetHostId: auditConfirmedHost }
-          : await projectDefaultLaunchTarget(deps, spawnProjectId, row.coordinator_thread_id);
+        : defaultHost ? { targetHostId: defaultHost } : { unresolved: true };
   const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
   const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
   if (!finalCheck) return refusePresetChange();
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
   knownPolicy = finalPolicy ?? knownPolicy;
+  const finalInputs = finishLaunchInputs(finalPrepared, finalPolicy, row.route, finalRoute);
   const finalGate = zeroLeakGate({
     ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
-    ...finishLaunchInputs(finalPrepared, finalPolicy, row.route, finalRoute),
+    ...finalInputs,
+    sandboxAvailable: finalInputs.sandboxAvailable && !launchTarget.unresolved,
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
+  if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
+    environment = {
+      type: "host",
+      hostId: projectDefaultBinding.hostId,
+      workspace: { type: "unmanaged", path: projectDefaultBinding.path },
+    };
+  }
   // §33.0 п.4: the launch runs in the mode of the LAST admission.
   let executionMode: ZeroLeakExecutionMode = finalGate.executionMode;
   if (taskReadError instanceof OrchestratorError && taskReadError.code === "dispatch-failed") {
