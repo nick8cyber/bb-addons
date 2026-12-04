@@ -493,9 +493,30 @@ async function ensureChrome(opts = {}) {
   throw new Error(`Chrome CDP failed to become ready on port ${port} within 15s (mode: ${targetMode || 'visible'})`);
 }
 
+function guardedVerificationVisible() {
+  const conversation = 'user-query, model-response, message-content, [contenteditable], [role="textbox"], textarea';
+  const visibleOutsideConversation = (el) =>
+    !el.closest(conversation) && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  const controls = '#captcha-form, iframe[src*="recaptcha"], iframe[src*="challenge"], iframe[title*="captcha" i]';
+  if ([...document.querySelectorAll(controls)].some(visibleOutsideConversation)) return true;
+  return [...document.querySelectorAll('h1, h2, [role="alert"]')].some((el) =>
+    visibleOutsideConversation(el) &&
+    /^(?:our )?systems have detected unusual traffic|^unusual traffic from your computer network|^verify (?:that )?you(?:'re| are) (?:human|not a robot)/i.test(el.innerText.trim()));
+}
+
 async function checkRobotVerification(page, options = {}) {
   const url = page.url();
   const isSorryUrl = url.includes('google.com/sorry');
+  if (options.stopOnAccountGate) {
+    const target = new URL(url);
+    const isBlockingPage = /(?:^|\.)google\.com$/.test(target.hostname) && /^\/sorry(?:\/|$)/.test(target.pathname);
+    if (isBlockingPage || await safeEval(page, guardedVerificationVisible)) {
+      const error = new Error('Gemini Web requires account verification (CAPTCHA or identity check)');
+      error.code = 'WEB_GEMINI_ACCOUNT_GATE';
+      throw error;
+    }
+    return { verified: true };
+  }
 
   let hasCaptchaText = false;
   try {
@@ -516,7 +537,6 @@ async function checkRobotVerification(page, options = {}) {
     return { verified: true };
   }
 
-  if (options.stopOnAccountGate) throw new Error('Google Robot Verification (CAPTCHA) Required.');
   console.warn('[gemini] Google Robot Verification (CAPTCHA) detected on:', url);
 
   // 1. Attempt automatic click on standard checkbox if present
@@ -608,7 +628,7 @@ async function getGeminiPage(browser, options = {}) {
     for (const page of pages) {
       const url = page.url();
       if (url.startsWith('https://gemini.google.com')) {
-        if (url === GEMINI_APP_URL && typeof page.evaluate === 'function' &&
+        if (typeof page.evaluate === 'function' &&
             await page.evaluate(() => Boolean(window.__bbGeminiTemporaryChat)).catch(() => false)) continue;
         if (!geminiPage) {
           geminiPage = page;
@@ -632,7 +652,7 @@ async function getGeminiPage(browser, options = {}) {
 
   const targetPage = geminiPage || blankPage;
   if (targetPage) {
-    await checkRobotVerification(targetPage, options);
+    if (!options.stopOnAccountGate) await checkRobotVerification(targetPage, options);
     await dismissOverlays(targetPage, options.stopOnAccountGate ? { ...options, isTurn: true } : undefined);
     return targetPage;
   }
@@ -641,7 +661,7 @@ async function getGeminiPage(browser, options = {}) {
   if (!ctx) ctx = await browser.newContext();
   const page = await ctx.newPage();
   await page.goto(GEMINI_APP_URL, { waitUntil: 'domcontentloaded' });
-  await checkRobotVerification(page, options);
+  if (!options.stopOnAccountGate) await checkRobotVerification(page, options);
   await dismissOverlays(page, options.stopOnAccountGate ? { ...options, isTurn: true } : undefined);
   return page;
 }
@@ -1856,9 +1876,9 @@ function fileResponseHistory(body, convId, marker) {
   return { id, text: parts?.[0] };
 }
 
-async function captureFileChannels(page, convId, marker, throwIfCancelled) {
+async function captureFileChannels(page, convId, marker, throwIfCancelled, allowHistory) {
   const dom = await safeEval(page, fileResponseDom, marker).catch(() => null);
-  if (dom?.invalid || !/^[a-f0-9]+$/i.test(convId ?? '')) return { dom };
+  if (!allowHistory || dom?.invalid || !/^[a-f0-9]+$/i.test(convId ?? '')) return { dom };
   let rpc;
   try {
     const [response] = await Promise.all([
@@ -1875,13 +1895,13 @@ async function captureFileChannels(page, convId, marker, throwIfCancelled) {
   return { rpc, dom };
 }
 
-async function captureFileResponse(page, convId, { nonce, marker }, throwIfCancelled) {
-  const captured = await captureFileChannels(page, convId, marker, throwIfCancelled);
+async function captureFileResponse(page, convId, { nonce, marker }, throwIfCancelled, allowHistory = true) {
+  const captured = await captureFileChannels(page, convId, marker, throwIfCancelled, allowHistory);
   if (!verifyFileResponse(captured, nonce).recapture) return captured;
   // The history navigation above may have just made the DOM available.
   await page.locator('model-response message-content').last().waitFor({ timeout: 5_000 }).catch(() => {});
   await throwIfCancelled();
-  return captureFileChannels(page, convId, marker, throwIfCancelled);
+  return captureFileChannels(page, convId, marker, throwIfCancelled, allowHistory);
 }
 
 async function sendPrompt({
@@ -2328,7 +2348,7 @@ async function sendPrompt({
         }
       } catch {}
     };
-    if (!temporary && page && typeof page.on === 'function') {
+    if (!stopOnAccountGate && page && typeof page.on === 'function') {
       page.on('request', onPageRequest);
     }
 
@@ -2361,7 +2381,7 @@ async function sendPrompt({
         }
       } catch {}
     };
-    if (!temporary && page && typeof page.on === 'function') {
+    if (!stopOnAccountGate && page && typeof page.on === 'function') {
       page.on('response', onPageResponse);
     }
 
@@ -2444,7 +2464,7 @@ async function sendPrompt({
       await page.waitForSelector(textboxSelector, { timeout: 15000 });
     } catch (err) {
       await safeDismissOverlays(page, overlayOpts);
-      await checkRobotVerification(page, pageOptions);
+      if (!stopOnAccountGate) await checkRobotVerification(page, pageOptions);
       await page.waitForSelector(textboxSelector, { timeout: 10000 });
     }
 
@@ -3864,7 +3884,7 @@ async function sendPrompt({
     }
 
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
-      fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled);
+      fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled, !stopOnAccountGate);
     }
 
     if (ephemeral && !temporary) {
@@ -3918,7 +3938,7 @@ async function sendPrompt({
 
       if (!searchResult) {
         searchResult = { status: 'unbound', queries: [], sources: [], unknownRows: [] };
-        if (typeof capturedResponseId === 'string' && /^(?:r_)?[0-9a-f]{16}$/i.test(capturedResponseId)) {
+        if (!stopOnAccountGate && typeof capturedResponseId === 'string' && /^(?:r_)?[0-9a-f]{16}$/i.test(capturedResponseId)) {
           for (let retry = 0; retry < 3; retry++) {
           await throwIfCancelled();
           let rawHNvQHb = null;
@@ -4051,7 +4071,7 @@ async function sendPrompt({
     // Capture usage limits post-turn on every turn (including rate-limited / failed turns)
     // before parking tab on about:blank
     try {
-      if (!temporary && page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
+      if (!stopOnAccountGate && page && !page.isClosed?.() && typeof page.url === 'function' && page.url().includes('gemini.google.com')) {
         const timeoutMs = Number(process.env.WEB_GEMINI_USAGE_TIMEOUT_MS || process.env.ARGON_USAGE_TIMEOUT_MS || 10_000);
         await withTimeout(
           usageLimits.captureUsageLimits(page, {
@@ -4111,18 +4131,13 @@ async function dismissOverlays(page, opts = {}) {
   for (let iter = 0; iter < 5; iter++) {
     let outcome = null;
     try {
+      if (opts.stopOnAccountGate) await checkRobotVerification(page, opts);
       outcome = await safeEval(page, (stopOnAccountGate) => {
         // The guarded route checks all account gates before any banner click.
         if (stopOnAccountGate) {
           const host = location.hostname;
           if (host === 'accounts.google.com') return { type: 'login' };
           if (host === 'consent.google.com') return { type: 'unclosed', text: 'Google consent page' };
-          const body = document.body?.innerText || '';
-          if (location.pathname.startsWith('/sorry/') ||
-              document.querySelector('#captcha-form, iframe[src*="recaptcha"], iframe[src*="challenge"]') ||
-              /unusual traffic from your computer network|systems have detected unusual traffic/i.test(body)) {
-            return { type: 'account-gate' };
-          }
         }
         // "Use Gemini" / "Использовать Gemini" banner anywhere on the page.
         const useBtn = Array.from(document.querySelectorAll('button, [role="button"]'))
@@ -4164,6 +4179,8 @@ async function dismissOverlays(page, opts = {}) {
         );
         const visibleDialogs = candidates.filter((el) => {
           if (el.offsetParent === null) return false;
+          if (stopOnAccountGate && (el.closest('user-query, model-response, message-content, [contenteditable], [role="textbox"], textarea') ||
+              getComputedStyle(el).visibility !== 'visible')) return false;
           if (isMenuOrTooltip(el)) return false;
           const text = (el.innerText || '').trim();
           return text.length > 0;

@@ -148,7 +148,7 @@ module.exports = { async sendPrompt(options) {
   if (${quoted(site)}) {
     const ledger = JSON.parse(readFileSync(${quoted(join(state, "accounts-state.json"))}, "utf8"));
     Object.assign(request, { site: ${quoted(site)}, headless: options.headless, fileMode: options.fileMode, temporary: options.temporary,
-      lease: ledger.leases[options.accountId]?.acquiredMs });
+      stopOnAccountGate: options.stopOnAccountGate, lease: ledger.leases[options.accountId]?.acquiredMs });
   }
   appendFileSync(${quoted(requests)}, JSON.stringify(request) + "\\n");
   options.onSubmitted?.();
@@ -462,6 +462,50 @@ test("a backend change redelivers the original pinned review and attachments", a
   assert.ok(request.prompt.includes(repo.sha));
   assert.match(request.prompt, /=== tool: read_file/);
   assert.match(request.prompt, /review value\nZX12-marker/);
+});
+
+test("Studio delivery policy survives account loss before and after the first response", async (t) => {
+  for (const interruptedSend of [1, 2]) {
+    const repo = setup(t);
+    const resource = { type: "resource_link", uri: pathToFileURL(join(repo.repo, "docs/notes.txt")).href, name: "notes" };
+    const studio = fixture(t, repo, `({ count }) => count < ${interruptedSend}
+      ? { text: '<tool name="read_file" path="docs/notes.txt"/>' }
+      : new Promise(() => {})`, {
+      splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+    });
+    const sessionId = await studio.newSession();
+    studio.notifyPrompt(sessionId, task("Review the original change and notes", { ref: "review" }), [resource]);
+    await waitFor(() => studio.requests().length === interruptedSend);
+    const [{ key: recordKey }] = records(studio.state);
+    const prior = turns(studio.state, recordKey)[0].record;
+    const requiredPolicy = { temporary: true, stopOnAccountGate: true };
+    assert.deepEqual(prior.deliveryPolicy, requiredPolicy);
+    assert.equal(Boolean(prior.convId), interruptedSend === 2);
+    studio.kill();
+    await once(studio.child, "exit");
+
+    const web = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)} })`, {
+      stateDir: studio.state, splitDrivers: true,
+      backends: [{ id: "replacement", cdp: 19224, profileDir: repo.tmp, tier: "pro" }],
+      env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "0" },
+    });
+    assert.ok((await web.loadSession(sessionId)).result);
+    assert.ok((await web.send("session/set_config_option", { sessionId, configId: "site", value: "gemini" })).result);
+    const response = await web.prompt(sessionId, "продолжай");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    const [request] = web.requests();
+    assert.equal(request.site, "gemini");
+    assert.equal(request.account, "replacement");
+    assert.equal(request.convId, null);
+    assert.equal(request.temporary, true);
+    assert.equal(request.stopOnAccountGate, true);
+    assert.match(request.prompt, /Review the original change and notes/);
+    assert.match(request.prompt, /ZX12-marker/);
+    if (interruptedSend === 2) assert.match(request.prompt, /=== tool: read_file/);
+    const completed = turns(studio.state, recordKey)[0].record;
+    assert.equal(completed.packageSha256, prior.packageSha256);
+    assert.deepEqual(completed.deliveryPolicy, requiredPolicy);
+  }
 });
 
 test("the BB ACP bridge restores the original session and review after the provider restarts", async (t) => {

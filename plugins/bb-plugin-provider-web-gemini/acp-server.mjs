@@ -2163,9 +2163,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const sites = sitesForSession(s);
   const autoSite = sites.length === 2;
   const studioTemporary = !/^(?:0|false|no|off)$/i.test(process.env.WEB_GEMINI_AISTUDIO_TEMPORARY ?? "");
-  const pinnedTemporaryWeb = s.convId?.startsWith("web-temp-") || task?.resume?.temporaryWeb;
-  const windowed = sites.includes("aistudio") || sitesForNewChat(s).includes("aistudio") || pinnedTemporaryWeb;
-  const guardAccounts = Boolean(windowed || (s.convId && s.guardAccountGate));
+  const savedPolicy = tj?.turn.deliveryPolicy;
+  const pinnedTemporary = Boolean(s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-")));
+  const deliveryPolicy = {
+    temporary: Boolean(savedPolicy?.temporary || pinnedTemporary),
+    stopOnAccountGate: Boolean(savedPolicy?.stopOnAccountGate || pinnedTemporary ||
+      sitesForNewChat(s).includes("aistudio") || sites.includes("aistudio") || (s.convId && s.guardAccountGate)),
+  };
   const maskText = context?.settings?.maskResponse ?? webTools.maskForWeb;
   const writer = context?.writer;
 
@@ -2563,8 +2567,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const { backend, site } = bound;
         activeBackendId = backend.id;
         activeSite = site;
-        const temporary = site === "aistudio" ? studioTemporary :
-          pinnedTemporaryWeb || (bound.switchedFrom === "aistudio" && studioTemporary);
+        const viaStudio = site === "aistudio" || bound.switchedFrom === "aistudio";
+        deliveryPolicy.temporary ||= viaStudio && studioTemporary;
+        deliveryPolicy.stopOnAccountGate ||= viaStudio || deliveryPolicy.temporary;
+        const { temporary, stopOnAccountGate } = deliveryPolicy;
+        const windowed = sites.includes("aistudio") || sitesForNewChat(s).includes("aistudio") || temporary;
         if (bound.switchedFrom) {
           notifySiteSwitch(upd, sessionId, backend, bound.switchedFrom, site, bound.failureCategory, temporary);
         }
@@ -2646,6 +2653,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 // Charge before the driver can submit. A crash during generation
                 // must not let the next attempt spend the same budget again.
                 budgets.contextBytes += outboundBytes;
+                // Record requirements before the driver can upload files or submit text.
+                tj.turn.deliveryPolicy = deliveryPolicy;
                 persistJournal();
                 task.ping("delivery");
               }
@@ -2689,7 +2698,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 convId: s.convId,
                 isNewChat: !s.convId,
                 headless: windowed ? "xvfb" : HEADLESS,
-                stopOnAccountGate: guardAccounts,
+                stopOnAccountGate,
                 temporary: Boolean(temporary),
                 profile: backend.profileDir || backend.profile || backend.id,
                 cdpPort: backend.cdp,
@@ -2927,7 +2936,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               if (res && res.convId) {
                 s.convId = res.convId;
                 s.site = site;
-                s.guardAccountGate = guardAccounts;
+                s.guardAccountGate = stopOnAccountGate;
+                s.temporaryChat = temporary;
                 s.backend = backend;
               }
               if (tj && res) {
@@ -2938,12 +2948,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 tj.turn.delivered = true;
                 if (res.convId) {
                   tj.turn.site = site;
-                  tj.turn.guardAccountGate = guardAccounts;
+                  tj.turn.guardAccountGate = stopOnAccountGate;
                   tj.turn.convId = res.convId;
                   tj.turn.backendId = backend.id;
                 }
                 persistJournal();
-                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, guardAccountGate: guardAccounts, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
+                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, guardAccountGate: stopOnAccountGate, temporaryChat: temporary, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
@@ -3856,18 +3866,25 @@ async function runBoundPrompt(msg, session) {
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
       const savedSite = turn.site ?? "gemini";
+      if (!turn.deliveryPolicy) {
+        // Old turns only recorded the site after the first response. Protect
+        // delivery for legacy Studio turns even when the policy is unknown.
+        const temporary = turn.convId?.startsWith("web-temp-") ||
+          (turn.site ?? session.journal.record.site) === "aistudio";
+        turn.deliveryPolicy = { temporary, stopOnAccountGate: temporary || Boolean(turn.guardAccountGate) };
+      }
       const useConv = Boolean(turn.convId) && (!context.write || savedSite === "gemini") && convBackendUsable(turn.backendId, savedSite);
       const isLightResearch = context.research && !context.write;
       task.resume = {
         convId: useConv ? turn.convId : null, pkg: plan.pkg, exact: plan.exact,
-        temporaryWeb: savedSite === "gemini" && turn.convId?.startsWith("web-temp-"),
         instruction: plan.exact
           ? (isLightResearch ? "Продолжай выполнение задачи." : "Continue the original task from the saved package.")
           : (isLightResearch ? context.settings.maskResearch(filterServiceLines(text), context.key) : context.settings.mask(text)),
       };
       session.convId = task.resume.convId;
       session.site = useConv ? savedSite : null;
-      session.guardAccountGate = useConv && Boolean(turn.guardAccountGate);
+      session.guardAccountGate = useConv && turn.deliveryPolicy.stopOnAccountGate;
+      session.temporaryChat = useConv && turn.deliveryPolicy.temporary;
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
     }
@@ -3899,6 +3916,7 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     convId: entry.record.convId ?? null,
     site: entry.record.site ?? "gemini",
     guardAccountGate: Boolean(entry.record.guardAccountGate),
+    temporaryChat: Boolean(entry.record.temporaryChat),
     siteMode: entry.record.siteMode ?? defaultSiteMode(),
     account: entry.record.account ?? "auto",
     aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
