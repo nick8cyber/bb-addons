@@ -4440,11 +4440,14 @@ if (process.argv[2] === "unlock") {
   withStateLock((state) => {
     const ids = target === "all" ? Object.keys(state.accounts) : [target];
     for (const id of ids) {
-      const e = accEntry(state, id);
-      if (!e || !Array.isArray(e.lockedModels) || e.lockedModels.length === 0) continue;
-      const hadCarbon = e.lockedModels.includes("carbon");
-      e.lockedModels = model ? e.lockedModels.filter((x) => x !== model) : [];
-      if (hadCarbon && !e.lockedModels.includes("carbon")) delete e.tier;
+      const account = accEntry(state, id);
+      // Блокировки Gemini Web лежат в самом аккаунте, AI Studio — в поле aistudio.
+      for (const e of [account, account?.aistudio]) {
+        if (!e || !Array.isArray(e.lockedModels) || e.lockedModels.length === 0) continue;
+        const hadCarbon = e.lockedModels.includes("carbon");
+        e.lockedModels = model ? e.lockedModels.filter((x) => x !== model) : [];
+        if (hadCarbon && !e.lockedModels.includes("carbon")) delete e.tier;
+      }
     }
     console.error(`unlocked: ${ids.join(", ") || "(none)"}${model ? ` model=${model}` : ""}`);
   });

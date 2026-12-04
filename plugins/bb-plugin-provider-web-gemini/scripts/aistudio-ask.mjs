@@ -51,7 +51,7 @@ let backend = null;
 const deadline = Date.now() + Number(a["wait-min"]) * 60_000;
 for (;;) {
   const r = withStateLock((state) => {
-    const p = pickBackendFromState(state, null, owner, Date.now(), a.model, backends);
+    const p = pickBackendFromState(state, null, owner, Date.now(), a.model, backends, undefined, ["aistudio"]);
     if (p.backend) acquireInState(state, p.backend, owner, Date.now());
     return p;
   });

@@ -3109,7 +3109,8 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
             tier: "pro",
             parkedReason: "model-unavailable",
           },
-          "pro-1": { cooldownUntilMs: 0, lastUsedMs: 2, lastError: null, lockedModels: ["neon", "hydrogen"] },
+          "pro-1": { cooldownUntilMs: 0, lastUsedMs: 2, lastError: null, lockedModels: ["neon", "hydrogen"],
+            aistudio: { lockedModels: ["neon", "carbon"], cooldownUntilMs: 5 } },
         },
         leases: {},
       }) + "\n"
@@ -3129,6 +3130,8 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
   runUnlock("pro-1 neon");
   st = readState();
   assert.deepEqual(st.accounts["pro-1"].lockedModels, ["hydrogen"], "unlock <id> <model> removes only that model");
+  assert.deepEqual(st.accounts["pro-1"].aistudio.lockedModels, ["carbon"], "unlock also clears the AI Studio lock of that model");
+  assert.equal(st.accounts["pro-1"].aistudio.cooldownUntilMs, 5, "unlock must not touch the AI Studio cooldown");
   assert.deepEqual(st.accounts["ultra-1"].lockedModels, ["carbon"], "unlock <id> leaves other accounts untouched");
 
   runUnlock("ultra-1");
@@ -3141,6 +3144,7 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
   runUnlock("all");
   st = readState();
   assert.deepEqual(st.accounts["pro-1"].lockedModels, [], "unlock all clears every account");
+  assert.deepEqual(st.accounts["pro-1"].aistudio.lockedModels, [], "unlock all clears AI Studio locks too");
 });
 
 test("18. PLUG-285: bb <system_instructions> blocks stripped from session/prompt", async () => {
