@@ -328,17 +328,28 @@ test("cancelling a follow-up waits for Stop to take effect", { skip: !haveChrome
 
 test("a generation that cannot be stopped closes the conversation tab", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
   const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
-  process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS = "1500";
+  process.env.WEB_GEMINI_AISTUDIO_STOP_SETTLE_MS = "1500";
   try {
     const seed = await run();
     const tab = await studioTab(b, seed.convId);
     await tab.evaluate(() => { document.body.dataset.hangMs = "60000"; document.body.dataset.unstoppable = "1"; });
-    await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "hang", stallMs: 800 }),
-      (e) => e.kind === "stalled" && /не удалось остановить/.test(e.message));
+    // Потеря разговора сообщается в том же ходе: сервер сразу забывает convId.
+    await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "hang", stallMs: 800 }), (e) =>
+      e.code === "WEB_GEMINI_CONVERSATION_LOST" && e.conversationClosed === true && e.cause?.kind === "stalled" &&
+      /не удалось остановить/.test(e.message) && !/generation stalled|stalled generation/i.test(e.message));
     assert.equal(tab.isClosed(), true);
     await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "follow up" }), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+    // Отмена остаётся отменой, но тоже помечает закрытый разговор.
+    const second = await run();
+    const secondTab = await studioTab(b, second.convId);
+    await secondTab.evaluate(() => { document.body.dataset.hangMs = "60000"; document.body.dataset.unstoppable = "1"; });
+    const controller = new AbortController();
+    await assert.rejects(run({ convId: second.convId, isNewChat: false, prompt: "hang", signal: controller.signal,
+      onSubmitted: () => setTimeout(() => controller.abort(), 300) }),
+    (e) => e.code === "ARGON_CANCELLED" && e.conversationClosed === true && e.convId === second.convId);
+    assert.equal(secondTab.isClosed(), true);
   } finally {
-    delete process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS;
+    delete process.env.WEB_GEMINI_AISTUDIO_STOP_SETTLE_MS;
     await b.close();
   }
 });

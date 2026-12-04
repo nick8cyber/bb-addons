@@ -1179,6 +1179,23 @@ test("AI Studio identity checks pause only their account and site without rotati
   assert.ok(!(state.accounts.acc1.cooldownUntilMs > Date.now()), "Gemini Web of the same account stays available");
 });
 
+test("an AI Studio tab closed after a failed stop is forgotten in the same turn", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ count, convId }) => {
+    if (count === 2) throw Object.assign(new Error("tab closed"), { code: "WEB_GEMINI_CONVERSATION_LOST", conversationClosed: true, convId });
+    if (count === 4) throw Object.assign(new Error("cancelled"), { code: "ARGON_CANCELLED", conversationClosed: true, convId });
+    return { text: "OK " + count };
+  }`, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio" } });
+  const session = await app.newSession();
+  for (const expectError of [false, true, false, true, false]) {
+    const response = await app.prompt(session, "Say OK");
+    assert.equal(Boolean(response.error || response.result?.stopReason === "cancelled"), expectError, JSON.stringify(response));
+  }
+  // После закрытой вкладки следующий ход открывает новый чат, а не упирается в потерянный разговор.
+  assert.deepEqual(app.requests().map(({ convId }) => convId ?? null),
+    [null, "fixture-conversation-1", null, "fixture-conversation-3", null]);
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));

@@ -2621,6 +2621,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         renew.unref?.();
 
         const mappedThinking = normalizeThinking(profile.thinking);
+        // Драйвер AI Studio закрыл вкладку, где генерацию не удалось остановить: разговор забывается сразу.
+        const forgetClosedConversation = (e) => {
+          if (!task && e?.conversationClosed && (!e.convId || s.convId === e.convId)) {
+            s.convId = null;
+            s.backend = null;
+          }
+        };
         currentAttempt = attempts + 1;
         if (tj) tj.currentAttempt = currentAttempt;
         const attempt = (async () => {
@@ -3203,7 +3210,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (s.activeGen === gen) s.cancelled = true;
           // AI Studio keeps the lease until the driver has left the page (upload/cleanup may be in flight),
           // but a hung browser must not keep the turn open forever.
-          await Promise.race([attempt.catch(() => {}), sleep(site === "aistudio" ? STUDIO_STOP_WAIT_MS : 15_000)]);
+          await Promise.race([attempt.catch(forgetClosedConversation), sleep(site === "aistudio" ? STUDIO_STOP_WAIT_MS : 15_000)]);
           await releaseLease(backend.id);
           activeBackendId = null;
           activeAbort = null;
@@ -3213,7 +3220,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         }
         if (outcome === "deadline") {
           abortCtrl.abort("deadline");
-          const stopped = attempt.then(() => null, (e) => e);
+          const stopped = attempt.then(() => null, (e) => { forgetClosedConversation(e); return e; });
           const attemptErr = await Promise.race([stopped, sleep(site === "aistudio" ? STUDIO_STOP_WAIT_MS : 15_000)]);
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
             recordStallEvidence(attemptErr.stallEvidence);
@@ -3235,7 +3242,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activePromptSessionId = null;
           return r;
         } catch (err) {
-          if (!task && !pinnedRefusalRetry && err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
+          if (!task && !pinnedRefusalRetry && (err?.code === "WEB_GEMINI_CONVERSATION_LOST" || err?.conversationClosed)) {
             // Синтетический convId привязан к вкладке AI Studio. После её
             // потери следующий ход должен открыть новый временный чат.
             s.convId = null;

@@ -279,7 +279,12 @@ function evaluateWithin(page, fn, arg, ms, fallback) {
   ]).finally(() => clearTimeout(timer));
 }
 
-const stopWaitMs = () => Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) : 20_000;
+// Сколько драйвер ждёт остановки генерации после Stop. Сервер ждёт выхода драйвера дольше
+// (WEB_GEMINI_AISTUDIO_STOP_WAIT_MS, 120 с), поэтому ожидание драйвера не превышает половины серверного.
+const stopWaitMs = () => {
+  const num = (name, fallback) => Number(process.env[name]) > 0 ? Number(process.env[name]) : fallback;
+  return Math.min(num('WEB_GEMINI_AISTUDIO_STOP_SETTLE_MS', 20_000), num('WEB_GEMINI_AISTUDIO_STOP_WAIT_MS', 120_000) / 2);
+};
 
 // Останавливает генерацию так же, как человек: кнопкой Stop. Затем ждёт, пока кнопка снова станет Run
 // и индикатор загрузки исчезнет. true — генерация остановлена, false — остановить не удалось.
@@ -808,8 +813,16 @@ async function sendAttempt({
       meta.stoppedAfterFailure = stopped;
       if (!stopped && preservePage) {
         preservePage = false;
-        if (e && typeof e === 'object' && typeof e.message === 'string') {
-          e.message += '. Генерацию в AI Studio не удалось остановить, вкладка разговора закрыта; следующее сообщение начнёт новый чат без прежнего контекста';
+        if (e?.kind === 'cancelled') {
+          // Отмена остаётся отменой; по метке сервер сразу забывает разговор.
+          e.conversationClosed = true;
+          e.convId = convId;
+        } else {
+          // Разговор потерян уже сейчас: сервер получает это в том же ходе, а не следующим сообщением.
+          e = new AiStudioError('failed', `Генерацию в AI Studio не удалось остановить после сбоя (${e?.kind || 'error'}), вкладка разговора закрыта и её контекст потерян. Следующее сообщение начнёт новый чат`, {
+            code: 'WEB_GEMINI_CONVERSATION_LOST', conversationClosed: true, convId, cause: e,
+            stallEvidence: e?.stallEvidence, aistudioMeta: meta,
+          });
         }
       }
     }
