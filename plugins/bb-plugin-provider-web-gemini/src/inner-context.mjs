@@ -961,7 +961,7 @@ export async function collectTask(context, blocks, materials, options) {
       add("Git status (index and worktree)", status.text);
       if (status.omitted) omit("Git status", "sensitive paths (" + status.omitted + ")");
     }
-    for (const diff of await collectDiff(root, pin, maxBytes, signal)) {
+    for (const diff of await collectDiff(root, pin, maxBytes, signal, mask)) {
       add(diff.source + " --stat", diff.stat);
       add(diff.source + " -U10", diff.patch);
       for (const entry of diff.excluded) omit(entry.source, entry.reason);

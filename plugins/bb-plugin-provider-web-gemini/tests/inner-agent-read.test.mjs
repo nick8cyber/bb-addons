@@ -4296,6 +4296,38 @@ test("pinned grep reads blobs in batches and stops verifying after the result li
   assert.deepEqual(narrow.range, { included: 1, total: 1 });
 });
 
+test("review diffs hide hunk lines inside protected blocks of either file version", async (t) => {
+  const { collectDiff, collectLeanReview, executePinned } = await import("../src/review-git.mjs");
+  const { maskForWeb } = await import("../src/web-tools.mjs");
+  const { repo, git, write } = setup(t);
+  const body = (marker) => Array.from({ length: 25 }, (_, i) => i === 12 ? `KEYBODY${marker}` : `KEYBODY${String(i).padStart(2, "0")}aaaa`);
+  const file = (marker, tail) => ["intro line", ["-----BEGIN", "PRIVATE KEY-----"].join(" "), ...body(marker),
+    "-----END PRIVATE KEY-----", "between", ...Array.from({ length: 8 }, (_, i) => "filler " + i), tail].join("\n") + "\n";
+  for (const name of ["keys/ring.txt", "keys/ü ring.txt"]) write(name, file("OLD", "tail before"));
+  git("add", "keys");
+  git("commit", "-m", "Key ring");
+  const base = git("rev-parse", "HEAD");
+  for (const name of ["keys/ring.txt", "keys/ü ring.txt"]) write(name, file("NEW", "tail after"));
+  git("add", "keys");
+  git("commit", "-m", "Rotate key body");
+  const sha = git("rev-parse", "HEAD");
+  const pin = { base, sha };
+  const signal = new AbortController().signal;
+  const lean = await collectLeanReview(repo, pin, 25_000_000, signal, { diffChars: 40_000, mask: maskForWeb });
+  const [legacy] = await collectDiff(repo, pin, 25_000_000, signal);
+  const tool = await executePinned({ name: "git", args: { args: "diff -- keys/ring.txt" } }, repo, pin, null, 25_000_000, signal);
+  for (const patch of [lean.patch, legacy.patch, tool.output]) {
+    assert.doesNotMatch(patch, /KEYBODY/);
+    assert.match(patch, /^-\[скрыто: строка защищённого блока\]$/m);
+    assert.match(patch, /^\+\[скрыто: строка защищённого блока\]$/m);
+    assert.match(patch, /^-tail before$/m);
+    assert.match(patch, /^\+tail after$/m);
+    assert.match(patch, /^ filler 7$/m);
+    assert.match(patch, /^@@ -\d+,\d+ \+\d+,\d+ @@$/m);
+  }
+  assert.equal(lean.patch.match(/^\+tail after$/gm).length, 2);
+});
+
 test("explicit review range excludes the base and older history from log and blame traversal", async (t) => {
   const { executePinned } = await import("../src/review-git.mjs");
   const { repo, git, write } = setup(t);

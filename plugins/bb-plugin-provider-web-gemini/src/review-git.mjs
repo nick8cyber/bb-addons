@@ -38,7 +38,9 @@ async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = fals
   else delete env.GIT_ATTR_SOURCE;
   let result;
   try {
-    const running = runFile("git", ["--no-pager", "-c", "core.warnAmbiguousRefs=true", ...args], {
+    // Diff headers are matched to paths, so pin Git's default prefixes and quoting.
+    const running = runFile("git", ["--no-pager", "-c", "core.warnAmbiguousRefs=true", "-c", "core.quotePath=true",
+      "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", ...args], {
       cwd, env, maxBuffer: maxBytes, timeout: TOOL_TIMEOUT_MS, encoding: "buffer", ...(signal ? { signal } : {}),
     });
     if (input != null) running.child.stdin.end(input);
@@ -200,8 +202,14 @@ async function diffNames(root, revision, options, scope) {
   return names;
 }
 
-async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped, lean }) {
+async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped, lean, mask = maskForWeb }) {
   const options = { maxBytes, signal, attributes, isolated };
+  // Between two commits, hunk lines inside a protected block of either full
+  // version (a PEM body, a project private block) are hidden before the patch
+  // is masked as text: a hunk may not contain the block's markers.
+  const protect = revision.length === 2 && revision.every((rev) => SHA.test(rev))
+    ? (text, files) => protectPatch(root, revision, text, files, scope, mask, { maxBytes, signal, isolated })
+    : async (text) => text;
   const excluded = [];
   const names = await diffNames(root, revision, options, pathspec);
   let privateCount = 0;
@@ -232,6 +240,7 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
           excluded.push({ source: sessionPath(file, scope), reason: "binary, stat only" });
           return;
         }
+        text = await protect(text, [file]);
         if (lean.mask(patch + text).length <= lean.diffChars) {
           patch += text;
           return;
@@ -245,8 +254,9 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
   const appendPatch = async (paths) => {
     if (!paths.length) return;
     const output = await git(root, [...displayArgs, "-U10", "--", ...paths.map(literal)], { ...options, binary: true });
+    let text;
     try {
-      patch += decodeText(output);
+      text = decodeText(output);
     } catch {
       // A diff attribute can force binary bytes into a nominally textual patch.
       // Locate those paths and keep only their already included Git statistics.
@@ -257,7 +267,9 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
       const mid = Math.floor(paths.length / 2);
       await appendPatch(paths.slice(0, mid));
       await appendPatch(paths.slice(mid));
+      return;
     }
+    patch += await protect(text, paths);
   };
   const flush = async () => {
     if (!batch.length) return;
@@ -288,13 +300,77 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
   return { stat, patch, excluded, ...(lean ? { deferred, paths } : {}) };
 }
 
+const HIDDEN_HUNK_LINE = "[скрыто: строка защищённого блока]";
+
+// Git's C-style path quoting for diff headers (core.quotePath).
+function quotedGitPath(value) {
+  const bytes = Buffer.from(value);
+  let out = "", quoted = false;
+  const named = { 7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\" };
+  for (const byte of bytes) {
+    if (named[byte]) { out += "\\" + named[byte]; quoted = true; }
+    else if (byte < 0x20 || byte >= 0x7f) { out += "\\" + byte.toString(8).padStart(3, "0"); quoted = true; }
+    else out += String.fromCharCode(byte);
+  }
+  return quoted ? `"${out}"` : null;
+}
+
+function diffHeader(file, scope) {
+  const name = sessionPath(file, scope);
+  const [a, b] = ["a/", "b/"].map((prefix) => quotedGitPath(prefix + name) ?? prefix + name);
+  return `diff --git ${a} ${b}`;
+}
+
+function protectedRanges(text, mask) {
+  // A version that exists but can't be read as text fails closed.
+  if (text === null) return Object.assign(() => true, { any: true });
+  const ranges = [];
+  if (text !== undefined) mask(text, { preserveLines: true, protectedLines: ranges });
+  return Object.assign((line) => ranges.some(([first, last]) => line >= first && line <= last), { any: ranges.length > 0 });
+}
+
+async function protectPatch(root, [base, head], text, files, scope, mask, { maxBytes, signal, isolated }) {
+  if (!text) return text;
+  const [before, after] = await Promise.all([base, head].map((rev) => pinnedTexts(root, rev, files, maxBytes, signal, isolated)));
+  const byHeader = new Map(files.map((file) => [diffHeader(file, scope), file]));
+  const out = [];
+  let inOld, inNew, oldLine = 0, newLine = 0, known = true;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const file = byHeader.get(line);
+      known = file !== undefined;
+      inOld = protectedRanges(before.get(file), mask);
+      inNew = protectedRanges(after.get(file), mask);
+      oldLine = newLine = 0;
+      out.push(line);
+      continue;
+    }
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      [oldLine, newLine] = [Number(hunk[1]), Number(hunk[2])];
+      // The function context after the header may quote any earlier line.
+      out.push(!known || inOld.any || inNew.any ? hunk[0] : line);
+      continue;
+    }
+    if (!oldLine && !newLine) { out.push(line); continue; }
+    const kind = line[0];
+    if (kind !== " " && kind !== "-" && kind !== "+") { out.push(line); continue; }
+    // An unmapped section fails closed: none of its hunk lines are shown.
+    const hidden = !known || (kind !== "+" && inOld(oldLine)) || (kind !== "-" && inNew(newLine));
+    if (kind !== "+") oldLine++;
+    if (kind !== "-") newLine++;
+    out.push(hidden ? kind + HIDDEN_HUNK_LINE : line);
+  }
+  return out.join("\n");
+}
+
 function withDiffExclusions(result, { excluded }) {
   return excluded?.length ? { ...result, excluded, partial: true } : result;
 }
 
-export async function collectDiff(root, pin, maxBytes, signal) {
+export async function collectDiff(root, pin, maxBytes, signal, mask = maskForWeb) {
   const options = { maxBytes, signal };
-  if (pin) return [{ source: "Git review diff", ...await diffPart(root, [pin.base, pin.sha], { ...options, attributes: pin.sha }) }];
+  if (pin) return [{ source: "Git review diff", ...await diffPart(root, [pin.base, pin.sha], { ...options, attributes: pin.sha, mask }) }];
   return [
     { source: "Git index diff", ...await diffPart(root, ["--cached"], options) },
     { source: "Git worktree diff", ...await diffPart(root, [], options) },
@@ -302,7 +378,7 @@ export async function collectDiff(root, pin, maxBytes, signal) {
 }
 
 export async function collectLeanReview(root, pin, maxBytes, signal, lean) {
-  const diff = await diffPart(root, [pin.base, pin.sha], { maxBytes, signal, attributes: pin.sha, lean });
+  const diff = await diffPart(root, [pin.base, pin.sha], { maxBytes, signal, attributes: pin.sha, lean, mask: lean.mask });
   const dirs = [...new Set([".", ...diff.paths.map((file) => path.posix.dirname(file))])];
   const rows = [];
   let chars = 0;
@@ -394,7 +470,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
       revision: target };
   }
   if (sub === "status" && !files.length && opts.every((opt) => ["--short", "-s", "--porcelain"].includes(opt))) {
-    diff ??= await diffPart(root, [pin.base, sha], { maxBytes, signal, attributes: sha, paths: gitScope([], scope), isolated, scope });
+    diff ??= await diffPart(root, [pin.base, sha], { maxBytes, signal, attributes: sha, paths: gitScope([], scope), isolated, scope, mask });
     return withDiffExclusions({ output: `Pinned commit ${sha}\n${diff.stat}` }, diff);
   }
   if (sub === "ls-files" && !opts.length && !files.length) {
@@ -432,7 +508,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     const statOnly = opts.includes("--stat");
     const details = diff && (!diff.lean || statOnly) && base === pin.base && target === sha && (!files.length || files.includes("."))
       ? diff
-      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope });
+      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope, mask });
     const output = statOnly ? details.stat : details.patch;
     return withDiffExclusions({ output, revision: target, revisionRange: [base, target] }, details);
   }
@@ -537,20 +613,21 @@ async function grepTree(root, sha, query, rel, options, scope, mask) {
 
 // Reads the regular blobs of a pinned tree with one ls-tree and one cat-file
 // process per batch. Paths that are not regular files, too large or not UTF-8
-// map to null, as readMaterial would reject them.
+// map to null, as readMaterial would reject them; absent paths have no entry.
 async function pinnedTexts(root, sha, names, maxBytes, signal, isolated) {
   const texts = new Map();
   if (!names.length) return texts;
   const listing = await git(root, ["ls-tree", "-z", "-l", sha, "--", ...names.map(literal)], { signal, isolated });
+  const wanted = new Set(names);
   const blobs = [];
   for (const row of listing.split("\0")) {
     const tab = row.indexOf("\t");
     if (tab < 0) continue;
     const [mode, type, oid, size] = row.slice(0, tab).split(/ +/);
     const name = row.slice(tab + 1);
-    if (type === "blob" && normalFile(mode) && Number(size) <= maxBytes && names.includes(name)) {
-      blobs.push({ name, oid, size: Number(size) });
-    }
+    if (!wanted.has(name)) continue;
+    if (type === "blob" && normalFile(mode) && Number(size) <= maxBytes) blobs.push({ name, oid, size: Number(size) });
+    else texts.set(name, null);
   }
   for (let start = 0; start < blobs.length;) {
     let end = start, bytes = 0;
