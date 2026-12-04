@@ -7881,3 +7881,67 @@ test("PLUG-448: cancelReissuePending prevents store.reissue and preserves unique
   assert.equal(h.store.get(row.id)!.status, "cancelled");
   assert.equal(h.store.activeByTaskKey("PLUG-448-WD"), undefined, "index freed");
 });
+
+// ── Zero-Leak §3.2 п.1 / Б4: a recovered bwrap lifts an old sandbox hold ──
+
+const POLICY_SANDBOX_REISSUE = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb"],
+  firstResponseSeconds: 30,
+  maxRunSeconds: 300,
+  levels: { simple: { chain: ["simple", "simple-alt"], autoFallback: true } },
+  routes: {
+    simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen", trust: "trusted-cloud" },
+    "simple-alt": { preset: "simple-alt", provider: "agy", trust: "public" },
+  },
+});
+
+test("Б4 reissue (snapshot-sandbox): an existing sandbox hold on the public reserve is re-probed live and lifted on the same attempt", async () => {
+  const { setSandboxImplementedOverrideForTests } = await import("../src/zero-leak-gate.js");
+  const { registerSandboxProber, recordSandboxProbe, SANDBOX_UNAVAILABLE_REASON_PREFIX } =
+    await import("../src/zero-leak-sandbox.js");
+  for (const recovered of [true, false]) {
+    let probes = 0;
+    setSandboxImplementedOverrideForTests(true);
+    registerSandboxProber(async () => {
+      probes++;
+      return recovered
+        ? { available: true }
+        : { available: false, code: "sandbox-unavailable", reason: "userns restricted", stderr: "" };
+    });
+    try {
+      const h = makeHarness({ policyText: POLICY_SANDBOX_REISSUE });
+      // A previous failed probe left a `sandbox` hold on the only reserve.
+      h.store.hold(
+        "simple-alt",
+        h.getNow() + 60 * 60_000,
+        `${SANDBOX_UNAVAILABLE_REASON_PREFIX} previous probe failed`,
+        "sandbox",
+      );
+      const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+      h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+      h.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+      await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+      h.setNow(T0 + 31_000);
+      await h.wd.checkTimers();
+
+      assert.ok(probes >= 1, "a live probe ran for the public candidate");
+      const sandboxHolds = h.store.holds().filter((r) => r.quota_group === "simple-alt" && r.scope === "sandbox");
+      if (recovered) {
+        assert.equal(h.store.get(row.id)!.status, "reissued");
+        const fresh = h.store.listActive()[0]!;
+        assert.equal(fresh.route, "simple-alt", "the recovered public reserve is taken on this attempt");
+        assert.equal(fresh.reissue_of, row.id);
+        assert.equal(sandboxHolds.length, 0, "the old sandbox hold is lifted by the live probe");
+      } else {
+        assert.notEqual(h.store.get(row.id)!.status, "reissued");
+        assert.equal(h.store.listActive().length, 0, "a still-broken bwrap never reaches the public reserve");
+        assert.equal(sandboxHolds.length, 1, "the sandbox hold is renewed, not lifted");
+      }
+    } finally {
+      registerSandboxProber(null);
+      recordSandboxProbe(null);
+      setSandboxImplementedOverrideForTests(undefined);
+    }
+  }
+});

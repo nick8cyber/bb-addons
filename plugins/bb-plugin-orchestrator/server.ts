@@ -35,6 +35,7 @@ import {
 } from "./src/zero-leak-gate.js";
 import {
   probeSandbox,
+  probeSandboxForTarget,
   registerSandboxProber,
   runLiveSandboxProbe,
   sandboxDiagnostics,
@@ -1744,6 +1745,13 @@ export async function createPlugin(
     loadPolicy: () => loadPolicy(true),
     helpers: (): HelpersSettings => helpersLoad.config,
     callerFacts: helperCallerFacts,
+    // Zero-Leak §3.2 п.1 / Б4: the reused environment's host for the
+    // host-bound live probe (`null` when it cannot be read → fail-closed).
+    environmentHostId: async (environmentId: string) => {
+      const env = await bb.sdk.environments.get({ environmentId });
+      const host = (env as { hostId?: string | null } | null)?.hostId;
+      return typeof host === "string" && host.trim() ? host.trim() : null;
+    },
     // Zero-Leak §3.2 п.3: the caller delegation's task diff joins the
     // confidential touch (resolved lazily — both are declared below).
     cmd: { run: (...a: Parameters<typeof cmdRunner.run>) => cmdRunner.run(...a) },
@@ -4265,7 +4273,10 @@ export async function createPlugin(
         // implemented the result is diagnostics only (`policy show`).
         // Under `node --test` no real bwrap runs.
         if (process.env.NODE_ENV !== "test") {
-          registerSandboxProber(() => probeSandbox());
+          // Б4: each live probe is bound to the launch host — a host other
+          // than this plugin's own cannot be probed here and fails closed.
+          registerSandboxProber(async (target) =>
+            probeSandboxForTarget(target, await localHostId(), () => probeSandbox()));
           const probe = await runLiveSandboxProbe().catch(() => null);
           if (probe) {
             try {

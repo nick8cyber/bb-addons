@@ -21,6 +21,7 @@ import {
   readdir,
   readlink,
   realpath,
+  rename,
   rm,
   stat,
 } from "node:fs/promises";
@@ -433,7 +434,55 @@ interface SandboxProbeState {
 }
 
 let sandboxProbeState: SandboxProbeState | null = null;
-let sandboxProber: (() => Promise<SandboxProbeResult>) | null = null;
+/** The host a launch will run on. `targetHostId` unset — no remote host
+ * (the plugin host / project default); `unresolved` — the launch host
+ * could not be read, so it cannot be verified (fail-closed). */
+export interface SandboxProbeTarget {
+  targetHostId?: string | null;
+  unresolved?: boolean;
+}
+
+export type SandboxProber = (target: SandboxProbeTarget) => Promise<SandboxProbeResult>;
+
+let sandboxProber: SandboxProber | null = null;
+
+/** Reason prefix of the fail-closed result for an unverifiable host. */
+export const SANDBOX_REMOTE_HOST_REASON_PREFIX =
+  "sandbox-unavailable: cannot verify bwrap preflight on remote host";
+
+/** `true` when the target is a host other than the plugin's own (or
+ * cannot be resolved): the local bwrap says nothing about it. */
+export function isRemoteSandboxTarget(
+  target: SandboxProbeTarget | null | undefined,
+  localHostId: string | null | undefined,
+): boolean {
+  if (target?.unresolved) return true;
+  const wanted = target?.targetHostId?.trim();
+  if (!wanted) return false;
+  const local = localHostId?.trim();
+  return !local || local !== wanted;
+}
+
+/** Zero-Leak §3.2 п.1 / Б4: the preflight is bound to the launch host.
+ * The plugin can run the canonical bwrap vector only on its own host, so
+ * a different (or unresolvable) target host is a fail-closed
+ * `sandbox-unavailable` — never a local result standing in for it. */
+export async function probeSandboxForTarget(
+  target: SandboxProbeTarget | null | undefined,
+  localHostId: string | null | undefined,
+  probe: () => Promise<SandboxProbeResult> = () => probeSandbox(),
+): Promise<SandboxProbeResult> {
+  if (isRemoteSandboxTarget(target, localHostId)) {
+    const host = target?.unresolved ? "(unresolved)" : target!.targetHostId!.trim();
+    return {
+      available: false,
+      code: "sandbox-unavailable",
+      reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} ${host}`,
+      stderr: "",
+    };
+  }
+  return probe();
+}
 
 /** Remember the latest preflight result — diagnostics only (`policy
  * show`/`validate`, startup status). No admission reads it. */
@@ -454,18 +503,22 @@ export function currentSandboxProbe(): SandboxProbeResult | null {
  * tests install a fake). Without one the live check runs `probeSandbox`
  * itself — there is no cached fallback. */
 export function registerSandboxProber(
-  prober: (() => Promise<SandboxProbeResult>) | null,
+  prober: SandboxProber | null,
 ): void {
   sandboxProber = prober;
 }
 
-/** One live preflight run — never a cached result (§3.2 п.1). A crashed
- * prober is a fail-closed `sandbox-unavailable`. */
-export async function runLiveSandboxProbe(): Promise<SandboxProbeResult> {
-  const prober = sandboxProber ?? (() => probeSandbox());
+/** One live preflight run for the launch host `target` — never a cached
+ * result (§3.2 п.1). A crashed prober is a fail-closed
+ * `sandbox-unavailable`. Without a registered prober the plugin host is
+ * unknown, so any explicit target host fails closed. */
+export async function runLiveSandboxProbe(
+  target: SandboxProbeTarget = {},
+): Promise<SandboxProbeResult> {
+  const prober: SandboxProber = sandboxProber ?? ((t) => probeSandboxForTarget(t, null));
   let result: SandboxProbeResult;
   try {
-    result = await prober();
+    result = await prober(target);
   } catch (e) {
     result = {
       available: false,
@@ -535,13 +588,18 @@ export interface SandboxAdmission {
 export async function sandboxAdmission(
   store: (SandboxHoldStore & SandboxHoldReader) | null | undefined,
   policy: Pick<Policy, "routes"> | null | undefined,
-  opts: { implemented?: boolean; now?: () => number } = {},
+  opts: { implemented?: boolean; now?: () => number; target?: SandboxProbeTarget | null } = {},
 ): Promise<SandboxAdmission> {
   const implemented = opts.implemented ?? zeroLeakSandboxImplemented();
   if (!implemented) {
     return { implemented, probe: null, available: () => false, holdScope: "quota" };
   }
-  const probe = await runLiveSandboxProbe();
+  const probe = await runLiveSandboxProbe(opts.target ?? {});
+  if (probe.available === false && probe.reason.startsWith(SANDBOX_REMOTE_HOST_REASON_PREFIX)) {
+    // A per-launch refusal for an unverifiable target host is not a
+    // state of this host's bwrap: no route-wide `sandbox` hold for it.
+    return { implemented, probe, available: () => false, holdScope: undefined };
+  }
   const now = opts.now?.() ?? Date.now();
   if (store) {
     try {
@@ -565,7 +623,7 @@ export async function liveSandboxAvailable(
   store: (SandboxHoldStore & SandboxHoldReader) | null | undefined,
   policy: Pick<Policy, "routes"> | null | undefined,
   routeName: string,
-  opts: { implemented?: boolean; now?: () => number } = {},
+  opts: { implemented?: boolean; now?: () => number; target?: SandboxProbeTarget | null } = {},
 ): Promise<boolean> {
   const admission = await sandboxAdmission(store, policy, opts);
   return admission.available(routeName);
@@ -712,11 +770,30 @@ function resolveConfidentialMounts(
   return { mounts, matched };
 }
 
+/** Resolve the tree of a verified base commit. `git archive` is then given
+ * the tree, not the commit: with no commit id available Git performs no
+ * `export-subst` (`$Format:…$`) expansion, so the host SHA, parents, author
+ * and message can never be written into a file of the snapshot
+ * (gitattributes(5); Zero-Leak §3.1 п.1, §6 Б1). */
+async function resolveBaseTree(repoRoot: string, baseSha: string): Promise<string> {
+  const commit = await git(["-C", repoRoot, "rev-parse", "--verify", "--quiet", `${baseSha}^{commit}`]);
+  if (commit.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(commit.stdout.trim())) {
+    throw new SandboxError("sandbox-create-failed", "base commit must be a commit id");
+  }
+  const tree = await git(["-C", repoRoot, "rev-parse", "--verify", "--quiet", `${commit.stdout.trim()}^{tree}`]);
+  const treeSha = tree.stdout.trim();
+  if (tree.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(treeSha)) {
+    throw new SandboxError("sandbox-create-failed", "cannot resolve the base tree");
+  }
+  return treeSha;
+}
+
 /** `git archive | tar -x` with no host ownership/permissions carried over;
- * tar strips leading `/` and refuses `..` members. */
+ * tar strips leading `/` and refuses `..` members. `treeSha` must be a tree
+ * object (see `resolveBaseTree`) so that `export-subst` stays disabled. */
 async function exportArchive(
   repoRoot: string,
-  baseSha: string,
+  treeSha: string,
   pathspecs: readonly string[],
   sandboxDir: string,
 ): Promise<void> {
@@ -724,7 +801,7 @@ async function exportArchive(
     const env = safeEnv();
     const archive = spawn(
       "git",
-      [...SAFE_GIT_CONFIG, "-C", repoRoot, "archive", "--format=tar", baseSha, "--", ".", ...pathspecs],
+      [...SAFE_GIT_CONFIG, "-C", repoRoot, "archive", "--format=tar", treeSha, "--", ".", ...pathspecs],
       { env, stdio: ["ignore", "pipe", "ignore"] },
     );
     const tar = spawn(
@@ -973,12 +1050,13 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
   try {
     await chmod(sandboxDir, 0o700);
     const confidentialPaths = [...(opts.confidentialPaths ?? [])].map(normalizeGlob).filter(Boolean);
-    const treeFiles = await listTreeFiles(opts.repoRoot, opts.baseSha);
+    const baseTree = await resolveBaseTree(opts.repoRoot, opts.baseSha);
+    const treeFiles = await listTreeFiles(opts.repoRoot, baseTree);
     const { mounts, matched } = resolveConfidentialMounts(treeFiles, confidentialPaths);
 
     await exportArchive(
       opts.repoRoot,
-      opts.baseSha,
+      baseTree,
       [
         ...confidentialExcludeArgs(confidentialPaths),
         ...LOCK_AND_MAP_EXCLUDES,
@@ -1422,7 +1500,15 @@ async function lstatOrNull(file: string) {
 
 export const SANDBOX_APPLY_LOCK_TTL_MS = 300_000;
 export const SANDBOX_APPLY_LOCK_NAME = "bb-sandbox-apply.lock";
-export const SANDBOX_APPLY_RECLAIM_SUFFIX = ".reclaim";
+/** Short-lived cross-process control mutex `bb-sandbox-apply.lock.ctl`:
+ * acquire (+ stale reclaim), heartbeat and release of the main lock all
+ * run under it, so no `read → unlink/write` step is ever unprotected. */
+export const SANDBOX_APPLY_CONTROL_SUFFIX = ".ctl";
+/** A control mutex older than this (by mtime, real clock) is abandoned —
+ * its sections last milliseconds. */
+export const SANDBOX_APPLY_CONTROL_STALE_MS = 10_000;
+/** How long one control-mutex wait may take before giving up. */
+export const SANDBOX_APPLY_CONTROL_WAIT_MS = 5_000;
 
 export interface TargetApplyLockOptions {
   ttlMs?: number;
@@ -1432,9 +1518,15 @@ export interface TargetApplyLockOptions {
   hostname?: string;
   /** `process.kill(pid, 0)` liveness (ESRCH → dead) by default. */
   isPidAlive?: (pid: number) => boolean;
-  /** Test seam: runs after a stale lock was observed, before the
-   * `.reclaim` lock is taken (forces the reclaim race interleaving). */
+  /** Test seam: runs after a stale lock was observed by the unlocked
+   * peek, before the control mutex is taken (forces race interleavings). */
   beforeReclaim?: () => Promise<void>;
+  /** Test seam: runs inside the control mutex right before the release
+   * re-reads the lock (forces release/acquire interleavings). */
+  beforeRelease?: () => Promise<void>;
+  /** Control mutex tuning (tests). */
+  controlStaleMs?: number;
+  controlWaitMs?: number;
 }
 
 interface ApplyLockRecord {
@@ -1531,10 +1623,11 @@ export async function resolveTargetGitDir(targetRepoRoot: string): Promise<strin
 
 /** Exclusive lock over one target copy: an in-process queue by realpath
  * plus the cross-process `O_CREAT|O_EXCL` lock file in the git dir with a
- * nonce-checked heartbeat. A stale lock (dead owner on this host, expired
- * TTL, or corrupted content older than the TTL) is reclaimed only under
- * the `.reclaim` lock after re-reading the very same content, so a racing
- * process never removes the winner's fresh lock. */
+ * nonce-checked heartbeat. Acquire (with reclaim of a stale lock: dead
+ * owner on this host, expired TTL, or corrupted content older than the
+ * TTL), heartbeat and release all run under the control mutex
+ * `bb-sandbox-apply.lock.ctl`, so a racing process never removes or
+ * overwrites another owner's fresh lock. */
 export async function withTargetApplyLock<T>(
   targetRepoRoot: string,
   fn: () => Promise<T>,
@@ -1579,6 +1672,67 @@ export async function withCrossProcessApplyLock<T>(
   return withCrossProcessLock(key, fn, opts);
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Run `fn` under the short-lived cross-process control mutex `ctlPath`
+ * (`O_CREAT|O_EXCL`, async retry with backoff, abandoned-mutex recovery by
+ * age or dead same-host PID, unlinked in `finally` only while it is still
+ * ours). Returns `{ ok: false }` when the mutex could not be taken in time. */
+async function withControlLock<T>(
+  ctlPath: string,
+  fn: () => Promise<T>,
+  opts: { host: string; isAlive: (pid: number) => boolean; staleMs: number; waitMs: number },
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const nonce = randomBytes(16).toString("hex");
+  const text = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), host: opts.host, nonce });
+  const deadline = Date.now() + opts.waitMs;
+  let delay = 2;
+  for (;;) {
+    if (await createExclusive(ctlPath, text)) break;
+    const observed = await readLockFile(ctlPath).catch(() => null);
+    if (observed) {
+      const rec = observed.record;
+      const abandoned =
+        Date.now() - observed.mtimeMs >= opts.staleMs ||
+        (rec !== null && rec.host === opts.host && rec.pid !== process.pid && !opts.isAlive(rec.pid));
+      if (abandoned) {
+        // Remove only the very content that was judged abandoned.
+        const again = await readLockFile(ctlPath).catch(() => null);
+        if (again && again.raw === observed.raw && again.mtimeMs === observed.mtimeMs) {
+          await unlinkQuiet(ctlPath);
+        }
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) return { ok: false };
+    await sleep(delay);
+    delay = Math.min(delay * 2, 50);
+  }
+  try {
+    return { ok: true, value: await fn() };
+  } finally {
+    const current = await readLockFile(ctlPath).catch(() => null);
+    if (current?.record?.nonce === nonce) await unlinkQuiet(ctlPath);
+  }
+}
+
+/** Atomic replace of `file` via a private temp file + `rename`, so a
+ * concurrent reader/acquirer never sees a truncated or foreign file. */
+async function replaceAtomically(file: string, content: string, tag: string): Promise<void> {
+  const tmp = `${file}.${tag}.tmp`;
+  try {
+    const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+      await handle.writeFile(content);
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, file);
+  } finally {
+    await unlinkQuiet(tmp);
+  }
+}
+
 async function withCrossProcessLock<T>(
   targetRepoRoot: string,
   fn: () => Promise<T>,
@@ -1594,6 +1748,13 @@ async function withCrossProcessLock<T>(
   const host = opts.hostname ?? hostname();
   const isAlive = opts.isPidAlive ?? defaultPidAlive;
   const lockPath = path.join(gitDir, SANDBOX_APPLY_LOCK_NAME);
+  const ctlPath = `${lockPath}${SANDBOX_APPLY_CONTROL_SUFFIX}`;
+  const ctlOpts = {
+    host,
+    isAlive,
+    staleMs: opts.controlStaleMs ?? SANDBOX_APPLY_CONTROL_STALE_MS,
+    waitMs: opts.controlWaitMs ?? SANDBOX_APPLY_CONTROL_WAIT_MS,
+  };
   const nonce = randomBytes(16).toString("hex");
   const recordText = (acquiredAt: number) =>
     JSON.stringify({ pid: process.pid, acquiredAt, host, nonce } satisfies ApplyLockRecord);
@@ -1605,70 +1766,58 @@ async function withCrossProcessLock<T>(
     return now() - record.acquiredAt >= ttlMs;
   };
 
-  const reclaim = async (observed: ObservedLock): Promise<boolean> => {
-    const reclaimPath = `${lockPath}${SANDBOX_APPLY_RECLAIM_SUFFIX}`;
-    if (!(await createExclusive(reclaimPath, recordText(now())))) {
-      // A crashed reclaimer must not wedge the copy forever.
-      const stuck = await readLockFile(reclaimPath).catch(() => null);
-      if (stuck && now() - stuck.mtimeMs >= ttlMs) await unlinkQuiet(reclaimPath);
-      return false;
-    }
-    try {
-      const current = await readLockFile(lockPath);
-      if (!current) return true;
-      if (current.raw !== observed.raw) return false; // a fresh lock won
-      await rm(lockPath, { force: true });
-      return true;
-    } finally {
-      await unlinkQuiet(reclaimPath);
-    }
+  const locked = {
+    ok: false as const,
+    code: "sandbox-target-locked" as const,
+    message: "sandbox-target-locked: another patch is being applied to the target copy",
   };
 
-  let acquired = false;
-  for (let attempt = 0; attempt < 4 && !acquired; attempt += 1) {
-    if (await createExclusive(lockPath, recordText(now()))) {
-      acquired = true;
-      break;
-    }
-    const observed = await readLockFile(lockPath);
-    if (!observed) continue;
-    if (!isStale(observed)) break;
-    if (opts.beforeReclaim) await opts.beforeReclaim();
-    if (!(await reclaim(observed))) break;
-  }
-  if (!acquired) {
-    return {
-      ok: false,
-      code: "sandbox-target-locked",
-      message: "sandbox-target-locked: another patch is being applied to the target copy",
-    };
+  // Unlocked peek: only drives the test seam, never a decision.
+  if (opts.beforeReclaim) {
+    const peek = await readLockFile(lockPath).catch(() => null);
+    if (peek && isStale(peek)) await opts.beforeReclaim();
   }
 
+  // (1)+(4) Acquire with stale reclaim — one step under the control mutex:
+  // the lock read, the stale verdict, the unlink and the fresh create can
+  // never interleave with another acquire, heartbeat or release.
+  const acquiredRes = await withControlLock(ctlPath, async () => {
+    const current = await readLockFile(lockPath);
+    if (current) {
+      if (!isStale(current)) return false;
+      await rm(lockPath, { force: true });
+    }
+    return createExclusive(lockPath, recordText(now()));
+  }, ctlOpts).catch(() => ({ ok: true as const, value: false }));
+  if (!acquiredRes.ok || !acquiredRes.value) return locked;
+
+  // (2) Heartbeat: nonce re-check and atomic replace under the mutex.
   let beating: Promise<void> = Promise.resolve();
+  let stopped = false;
   const timer = setInterval(() => {
     beating = beating.then(async () => {
-      const current = await readLockFile(lockPath).catch(() => null);
-      if (current?.record?.nonce !== nonce) return;
-      const handle = await open(
-        lockPath,
-        constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW,
-      ).catch(() => null);
-      if (!handle) return;
-      try {
-        await handle.writeFile(recordText(now()));
-      } finally {
-        await handle.close();
-      }
+      if (stopped) return;
+      await withControlLock(ctlPath, async () => {
+        const current = await readLockFile(lockPath);
+        if (current?.record?.nonce !== nonce) return;
+        await replaceAtomically(lockPath, recordText(now()), nonce);
+      }, { ...ctlOpts, waitMs: Math.min(ctlOpts.waitMs, heartbeatMs) });
     }).catch(() => undefined);
   }, heartbeatMs);
   timer.unref();
   try {
     return { ok: true, value: await fn() };
   } finally {
+    stopped = true;
     clearInterval(timer);
     await beating.catch(() => undefined);
-    const current = await readLockFile(lockPath).catch(() => null);
-    if (current?.record?.nonce === nonce) await unlinkQuiet(lockPath);
+    // (3) Release: remove the lock only while it still carries our nonce.
+    // If the mutex cannot be taken, the lock is left to TTL/dead-PID reclaim.
+    await withControlLock(ctlPath, async () => {
+      if (opts.beforeRelease) await opts.beforeRelease();
+      const current = await readLockFile(lockPath);
+      if (current?.record?.nonce === nonce) await rm(lockPath, { force: true });
+    }, ctlOpts).catch(() => undefined);
   }
 }
 

@@ -18,7 +18,6 @@ import { unlink } from "node:fs/promises";
 import { OrchestratorError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import { isZeroLeakRefusal, zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
-import { admissionHoldScope } from "./zero-leak-sandbox.js";
 import {
   atomicThreadSpawnMetadataSupported,
   type ServerCapabilitiesProbe,
@@ -1302,7 +1301,11 @@ export function createWatchdog(deps: WatchdogDeps) {
       // auto-reissue already used are excluded — `reissue_of IS NOT
       // NULL`). An explicit --route/--preset delegation restarts from the
       // chain's beginning and skips every route this task already ran on.
-      const held = store.heldGroups(now(), admissionHoldScope());
+      // Zero-Leak §3.2 п.1 / Б4: only QUOTA holds filter candidates here. A
+      // `sandbox` hold is decided by the gate below AFTER a live probe of this
+      // attempt has re-synced it (`launchZeroLeakInputs` → `sandboxAdmission`),
+      // so a recovered bwrap lifts the old hold on this very attempt.
+      const held = store.heldGroups(now(), "quota");
       const canonHeld = new Set(
         [...held].map((h) => canonicalQuotaGroup(h, info.policy)),
       );

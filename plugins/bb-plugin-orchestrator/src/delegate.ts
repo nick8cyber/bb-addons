@@ -104,8 +104,8 @@ import {
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import {
-  admissionHoldScope,
   sandboxAdmission,
+  type SandboxProbeTarget,
   type SandboxAdmission,
 } from "./zero-leak-sandbox.js";
 import {
@@ -113,6 +113,7 @@ import {
   resolveTouchesConfidentialPaths,
   touchesFromCollected,
   type CollectedTaskDiffs,
+  taskDiffSourcesFor,
   type TaskDiffSource,
 } from "./zero-leak-touch.js";
 
@@ -548,6 +549,8 @@ export async function prepareLaunchInputs(
   >,
   policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
   deps: { store: DelegationStore; cmd?: CmdRunner; now?: () => number },
+  /** Zero-Leak §3.2 п.1 / Б4: the launch host the live probe must verify. */
+  target?: SandboxProbeTarget | null,
 ): Promise<PreparedLaunchInputs> {
   return {
     privacy: context.privacy ?? "normal",
@@ -558,7 +561,7 @@ export async function prepareLaunchInputs(
     diffs: await collectTaskDiffs(deps.cmd, context.diffs ?? [], {
       skip: policyHint != null && !(policyHint.confidentialPaths ?? []).length,
     }),
-    sandbox: await sandboxAdmission(deps.store, policyHint, { now: deps.now }),
+    sandbox: await sandboxAdmission(deps.store, policyHint, { now: deps.now, target }),
   };
 }
 
@@ -632,11 +635,12 @@ export async function rowPrepareLaunchInputs(
   row: DelegationRow | null | undefined,
   policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
   deps: TouchDeps & { now?: () => number },
+  target?: SandboxProbeTarget | null,
 ): Promise<PreparedLaunchInputs> {
   const context = row
     ? { ...storedLaunchContext(row), diffs: await taskBranchDiffSources(row, deps) }
     : {};
-  return prepareLaunchInputs(context, policyHint, deps);
+  return prepareLaunchInputs(context, policyHint, deps, target);
 }
 
 /** orchestrator-release §2 r10 п.4: the release-auditor thread is
@@ -871,10 +875,14 @@ export async function runDelegate(
   const touchesConfidentialPaths = await resolveTouchesConfidentialPaths({
     confidentialPaths: policy.confidentialPaths,
     paths: params.attach ?? [],
-    diffs: [{
+    // Both declared bounds (`--base-sha`/`--head-sha`, spec_review range)
+    // are diffed exactly; the task branch tip is diffed too when it differs.
+    diffs: taskDiffSourcesFor({
       repoRoot: deps.repoRoot ?? null,
-      head: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
-    }],
+      base: params.baseSha ?? null,
+      head: params.headSha ?? null,
+      taskHead: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
+    }),
     cmd: deps.cmd,
   });
   const sandbox = await sandboxAdmission(store, policy, { now: deps.now });
@@ -1247,11 +1255,15 @@ export async function runDelegate(
         paths: params.attach ?? [],
         from: specHeadSha,
       }
-    : params.attach?.length || params.from
+    : params.attach?.length || params.from || params.baseSha || params.headSha
       ? {
           kind: isReview ? "review" : params.kind,
           paths: params.attach ?? [],
           from: params.from ?? null,
+          // Zero-Leak §3.2 п.3: an explicit range is re-diffed exactly on
+          // every later admission (reissue, fallback, final pre-spawn).
+          ...(params.baseSha ? { baseSha: params.baseSha } : {}),
+          ...(params.headSha ? { headSha: params.headSha } : {}),
         }
       : {};
   try {
@@ -1610,7 +1622,11 @@ export async function dispatchToRoute(
   ): Promise<DispatchStepsResult | null> => {
     const level = policy?.levels[row.level];
     if (!policy || !level) return null;
-    const held = store.heldGroups(now(), admissionHoldScope());
+    // Zero-Leak §3.2 п.1 / Б4: only QUOTA holds filter candidates here. A
+    // `sandbox` hold is decided by the gate below AFTER a live probe of this
+    // attempt has re-synced it (`launchZeroLeakInputs` → `sandboxAdmission`),
+    // so a recovered bwrap lifts the old hold on this very attempt.
+    const held = store.heldGroups(now(), "quota");
     const canonHeld = new Set(
       [...held].map((h) => canonicalQuotaGroup(h, policy)),
     );
@@ -1930,26 +1946,33 @@ type TouchDeps = Pick<DispatchStepsDeps, "store"> &
   Partial<Pick<DispatchStepsDeps, "cmd" | "repoRoot" | "resolveRepoRoot">>;
 type AdmissionDeps = TouchDeps & Pick<DispatchStepsDeps, "bbCli">;
 
-/** The task's own diff: the branch tip the task continues from (or its
- * latest result) against the exact task base — `merge-base
- * origin/<default> <head>` when no explicit base is stored. */
+/** The task's own diff: the stored exact range (`baseSha`/`headSha` of a
+ * spec_review or of an explicit `--base-sha/--head-sha`) diffed as
+ * `<base> <head>`, plus the branch tip the task continues from (or its
+ * latest result) against `merge-base origin/<default> <head>` when it
+ * differs from that range end or no range is stored. */
 async function taskBranchDiffSources(
   row: DelegationRow,
   deps: TouchDeps,
 ): Promise<TaskDiffSource[]> {
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   let from: string | undefined;
+  let baseSha: string | undefined;
+  let headSha: string | undefined;
   try {
     const parsed = row.attach ? JSON.parse(row.attach) : null;
-    if (typeof parsed?.from === "string" && parsed.from.trim()) from = parsed.from.trim();
+    from = str(parsed?.from);
+    baseSha = str(parsed?.baseSha);
+    headSha = str(parsed?.headSha);
   } catch {
-    // malformed legacy attach: no explicit --from
+    // malformed legacy attach: no explicit --from / range
   }
-  const head = row.continue_from ?? from ??
+  const taskHead = row.continue_from ?? from ??
     deps.store.latestResultByTask?.(row.task_key)?.result_sha ?? null;
-  if (!head) return [];
+  if (!taskHead && !headSha) return [];
   const repoRoot = deps.repoRoot ??
     (deps.resolveRepoRoot ? await deps.resolveRepoRoot(row).catch(() => undefined) : undefined);
-  return [{ repoRoot: repoRoot ?? null, head }];
+  return taskDiffSourcesFor({ repoRoot: repoRoot ?? null, base: baseSha, head: headSha, taskHead });
 }
 
 /** The `release-audit` range: `<audit base> <audit head>` in the release copy. */
@@ -2703,7 +2726,12 @@ async function dispatchViaSpawn(
         ...storedLaunchContext(liveRow),
         diffs: await taskBranchDiffSources(liveRow, deps),
       };
-  const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps);
+  // Zero-Leak §3.2 п.1 / Б4: the live probe is bound to the host the
+  // executor will run on (preset `machineId` / primary host); a host the
+  // plugin cannot probe fails closed.
+  const launchTarget: SandboxProbeTarget =
+    environment.type === "host" ? { targetHostId: environment.hostId } : {};
+  const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
   const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
   if (!finalCheck) return refusePresetChange();
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
@@ -2781,7 +2809,7 @@ async function dispatchViaSpawn(
     // the spawn stay in one turn.
     const preSpawnPrepared = await prepareLaunchInputs(
       releaseAuditAdmissionContext(store, store.get(row.id) ?? row, rootId),
-      knownPolicy, deps,
+      knownPolicy, deps, launchTarget,
     );
     // Keep the final policy check, release verification, and spawn in the
     // same turn. Only an asynchronous policy loader needs a final await.

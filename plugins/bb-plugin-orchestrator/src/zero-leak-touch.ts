@@ -26,6 +26,32 @@ export interface TaskDiffSource {
   defaultBranch?: string | null;
 }
 
+/** The diff sources of one task: the exact declared range `<base> <head>`
+ * (spec_review `baseSha..headSha`, an explicit `--base-sha/--head-sha`)
+ * and, when the task branch tip differs from that range end (or no range
+ * is declared), the task branch against `merge-base origin/<default>`.
+ * With both bounds the exact range is always diffed — a head already
+ * merged into `origin/<default>` must not hide a confidential change. */
+export function taskDiffSourcesFor(args: {
+  repoRoot?: string | null;
+  base?: string | null;
+  head?: string | null;
+  /** The task branch tip (`continue_from` / `--from` / last result). */
+  taskHead?: string | null;
+  defaultBranch?: string | null;
+}): TaskDiffSource[] {
+  const clean = (v: string | null | undefined) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const base = clean(args.base);
+  const taskHead = clean(args.taskHead);
+  const head = clean(args.head) ?? taskHead;
+  if (!head) return [];
+  const repoRoot = args.repoRoot ?? null;
+  const defaultBranch = args.defaultBranch ?? null;
+  const sources: TaskDiffSource[] = [{ repoRoot, base, head, defaultBranch }];
+  if (taskHead && taskHead !== head) sources.push({ repoRoot, base: null, head: taskHead, defaultBranch });
+  return sources;
+}
+
 export interface TouchInput {
   confidentialPaths: readonly string[] | null | undefined;
   /** `--attach` and the stored task paths. */

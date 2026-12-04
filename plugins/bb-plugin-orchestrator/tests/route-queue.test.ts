@@ -675,3 +675,70 @@ test("§20.1 п.5: one slot, three waiting — all queue behind the group", asyn
     assert.ok(h.store.get(r.id)!.queued_at != null);
   }
 });
+
+// ── Zero-Leak §3.2 п.1 / Б4: the busy-route advance re-probes bwrap live ──
+
+test("Б4 advanceRoute (snapshot-sandbox): an existing sandbox hold on the public reserve is re-probed live and lifted on the same attempt", async () => {
+  const { setSandboxImplementedOverrideForTests } = await import("../src/zero-leak-gate.js");
+  const { registerSandboxProber, recordSandboxProbe, SANDBOX_UNAVAILABLE_REASON_PREFIX } =
+    await import("../src/zero-leak-sandbox.js");
+  for (const recovered of [true, false]) {
+    // `script` answers the probes of one attempt in order; the last entry
+    // repeats. The busy-route attempt's first probe (the gate of the
+    // trusted busy route) still fails and renews the hold; bwrap then
+    // recovers before the reserve is considered.
+    let script: boolean[] = [true];
+    let probes = 0;
+    setSandboxImplementedOverrideForTests(true);
+    registerSandboxProber(async () => {
+      const okNow = script[Math.min(probes, script.length - 1)]!;
+      probes++;
+      return okNow
+        ? { available: true }
+        : { available: false, code: "sandbox-unavailable", reason: "userns restricted", stderr: "" };
+    });
+    try {
+      const policy = JSON.parse(POLICY_TEXT);
+      policy.routes["web-review"].routeBusyWaitSeconds = 60;
+      policy.routes["web-review"].trust = "trusted-cloud";
+      policy.routes["web-research"].trust = "trusted-cloud";
+      policy.routes["local-review"].trust = "public";
+      const { stepsDeps, store, spawnArgs, setNow } = makeDelegateDeps({
+        policyText: JSON.stringify(policy),
+      });
+      const blocker = store.insert(row("PLUG-9", { level: "research", route: "web-research", preset: "w-r2" }));
+      store.setThreadInfo(blocker.id, "thr_r9");
+      store.setStatus(blocker.id, "running");
+      const r1 = store.insert(row("PLUG-1"));
+      await dispatchToRoute(store.get(r1.id)!, {}, stepsDeps);
+      assert.ok(store.get(r1.id)!.queued_at != null, "parked behind the busy route");
+
+      // A failed probe meanwhile left a `sandbox` hold on the only reserve.
+      store.hold("local-review", T0 + 60 * 60_000, `${SANDBOX_UNAVAILABLE_REASON_PREFIX} previous probe failed`, "sandbox");
+      script = recovered ? [false, true] : [false];
+      probes = 0;
+      setNow(T0 + 61_000);
+      const sandboxHolds = () =>
+        store.holds().filter((h) => h.quota_group === "local-review" && h.scope === "sandbox");
+      if (recovered) {
+        const res = await dispatchToRoute(store.get(r1.id)!, {}, stepsDeps);
+        assert.equal(res.status, "running");
+        assert.equal(store.get(r1.id)!.route, "local-review", "the recovered public reserve is taken on this attempt");
+        assert.equal(spawnArgs.length, 1);
+        assert.equal(sandboxHolds().length, 0, "the old sandbox hold is lifted by the live probe");
+      } else {
+        await assert.rejects(
+          dispatchToRoute(store.get(r1.id)!, {}, stepsDeps),
+          (e: unknown) => (e as OrchestratorError).code === "sandbox-unavailable",
+        );
+        assert.equal(spawnArgs.length, 0, "a still-broken bwrap never reaches the public reserve");
+        assert.equal(sandboxHolds().length, 1, "the sandbox hold is renewed, not lifted");
+      }
+      assert.ok(probes >= 2, "a live probe ran again for the public candidate");
+    } finally {
+      registerSandboxProber(null);
+      recordSandboxProbe(null);
+      setSandboxImplementedOverrideForTests(undefined);
+    }
+  }
+});

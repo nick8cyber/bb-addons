@@ -33,9 +33,11 @@ import {
   type ZeroLeakGateInput,
 } from "../src/zero-leak-gate.js";
 import {
+  SANDBOX_REMOTE_HOST_REASON_PREFIX,
   SANDBOX_UNAVAILABLE_REASON_PREFIX,
   liveSandboxAvailable,
   probeSandbox,
+  probeSandboxForTarget,
   recordSandboxProbe,
   registerSandboxProber,
   sandboxAdmission,
@@ -1121,9 +1123,11 @@ async function flipBeforeSpawn(
   policyA: string,
   policyB: string,
   params: Record<string, unknown>,
+  extraDeps: Record<string, unknown> = {},
 ): Promise<{ error: unknown; spawns: number }> {
   // Dry run: how many `tasks show` calls precede the spawn.
   const dry = delegateDeps(policyA);
+  Object.assign(dry.deps as object, extraDeps);
   (dry.deps as { policy: () => unknown }).policy = () => parsePolicy(policyA, presets).policy;
   let shows = 0;
   let showsAtSpawn = -1;
@@ -1143,6 +1147,7 @@ async function flipBeforeSpawn(
   assert.ok(showsAtSpawn > 0, "the dry run reaches the spawn");
 
   const live = delegateDeps(policyA);
+  Object.assign(live.deps as object, extraDeps);
   let current = policyA;
   (live.deps as { policy: () => unknown }).policy = () => parsePolicy(current, presets).policy;
   let liveShows = 0;
@@ -1192,4 +1197,181 @@ test("Б5 (true): a confidential path declared right before the spawn hits the -
     assert.equal((error as OrchestratorError | null)?.code, "route-unavailable");
     assert.equal(spawns, 0);
   });
+});
+
+// ── Б5: an explicit base..head range is diffed exactly (§3.2 п.3) ──────
+
+/** The task commit touching `secrets/keys/a.pem` is ALREADY merged into
+ * `origin/main`: `merge-base origin/main <head>` is the head itself, so a
+ * merge-base diff is empty while the declared `base..head` touches it. */
+function mergedRangeRepo(file?: string): { repo: string; base: string; head: string } {
+  const { repo, head } = diffRepo(file);
+  git(repo, "update-ref", "refs/remotes/origin/main", head);
+  assert.equal(git(repo, "diff", "--name-only", git(repo, "merge-base", "origin/main", head), head), "");
+  return { repo, base: git(repo, "rev-parse", `${head}~1`), head };
+}
+
+for (const implemented of [false, true]) {
+  const code = implemented ? "route-unavailable" : "sandbox-not-implemented";
+  test(`Б5 (${implemented}): head already in origin/main, the explicit baseSha..headSha range touches a confidential path → ${code}, 0 calls`, async () => {
+    const { repo, base: baseSha, head } = mergedRangeRepo();
+    const confidential = publicProjectPolicy({ confidentialPaths: ["secrets/**"] });
+    await withSandbox(true, async () => {
+      const variants: Record<string, unknown>[] = [
+        { route: "pub", from: head, baseSha, headSha: head },
+        { route: "pub", kind: "spec_review", baseSha, headSha: head },
+      ];
+      for (const params of variants) {
+        const { deps, store: s, spawnArgs } = delegateDeps(confidential);
+        Object.assign(deps as object, { cmd: createCmd(), repoRoot: repo });
+        await assert.rejects(
+          runDelegate({ taskKey: "PLUG-1", level: "simple", caller, ...params } as never, deps),
+          (e: unknown) => {
+            const err = e as OrchestratorError;
+            assert.equal(err.code, code, JSON.stringify(params));
+            assert.ok((err.details?.reasons as string[]).includes("confidential-paths"));
+            return true;
+          },
+        );
+        assert.equal(spawnArgs.length, 0);
+        assert.equal(s.list().length, 0);
+      }
+      if (implemented) {
+        // Control: the same head WITHOUT the range — the merge-base diff is
+        // empty, so only the explicit range above made the difference.
+        const { deps, spawnArgs } = delegateDeps(confidential);
+        Object.assign(deps as object, { cmd: createCmd(), repoRoot: repo });
+        const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller, from: head }, deps);
+        assert.equal(res.executionMode, "snapshot-sandbox");
+        assert.equal(spawnArgs.length, 1);
+      }
+    }, implemented);
+  });
+
+}
+
+// In `false` any confidentialPaths already refuses public at the early
+// admission, so the final-gate re-diff is observable in `true` only.
+test("Б5 (true): the final pre-spawn gate re-diffs the STORED range (also spec_review) under the current policy → route-unavailable, 0 calls", async () => {
+  // A spec document of the range, already merged into origin/main.
+  const file = "docs/specs/private-plan.md";
+  const { repo, base: baseSha, head } = mergedRangeRepo(file);
+  await withSandbox(true, async () => {
+    for (const params of [
+      { route: "pub", from: head, baseSha, headSha: head },
+      { route: "pub", kind: "spec_review", baseSha, headSha: head },
+    ]) {
+      // A: a non-matching confidential list (the early range diff IS read
+      // and admitted); B: the range's file becomes confidential right
+      // before the spawn — only the stored exact range can see it.
+      const { error, spawns } = await flipBeforeSpawn(
+        policyText({ confidentialPaths: ["other/**"] }),
+        policyText({ confidentialPaths: [file] }),
+        params,
+        { cmd: createCmd(), repoRoot: repo },
+      );
+      assert.equal((error as OrchestratorError | null)?.code, "route-unavailable", JSON.stringify(params));
+      assert.equal(spawns, 0);
+    }
+  });
+});
+
+// ── Б4: the live probe is bound to the launch host (§3.2 п.1) ──────────
+
+/** The plugin host is `host_1`; its bwrap works. Any other launch host
+ * cannot be probed from here. */
+function withHostBoundSandbox<T>(fn: (calls: { local: number }) => Promise<T>): Promise<T> {
+  const calls = { local: 0 };
+  setSandboxImplementedOverrideForTests(true);
+  registerSandboxProber((target) =>
+    probeSandboxForTarget(target, "host_1", async () => {
+      calls.local++;
+      return { available: true };
+    }));
+  return fn(calls).finally(() => {
+    registerSandboxProber(null);
+    recordSandboxProbe(null);
+    setSandboxImplementedOverrideForTests(undefined);
+  });
+}
+
+test("Б4 probeSandboxForTarget: no/own host → local probe; another or unresolved host → fail-closed without running bwrap", async () => {
+  let runs = 0;
+  const local = async (): Promise<SandboxProbeResult> => { runs++; return { available: true }; };
+  assert.deepEqual(await probeSandboxForTarget({}, "host_1", local), { available: true });
+  assert.deepEqual(await probeSandboxForTarget({ targetHostId: "host_1" }, "host_1", local), { available: true });
+  assert.equal(runs, 2);
+  for (const [target, localId] of [
+    [{ targetHostId: "host_2" }, "host_1"],
+    [{ targetHostId: "host_2" }, ""],
+    [{ unresolved: true }, "host_1"],
+  ] as const) {
+    const res = await probeSandboxForTarget(target, localId, local);
+    assert.equal(res.available, false);
+    assert.equal(!res.available && res.code, "sandbox-unavailable");
+    assert.ok(!res.available && res.reason.startsWith(SANDBOX_REMOTE_HOST_REASON_PREFIX), JSON.stringify(res));
+  }
+  assert.equal(runs, 2, "the local bwrap never stands in for another host");
+});
+
+test("Б4 runDelegate: a preset on the plugin host runs snapshot-sandbox; on another host sandbox-unavailable with 0 provider calls", async () => {
+  for (const machineId of ["host_1", "host_2"]) {
+    await withHostBoundSandbox(async () => {
+      const { deps, store: s, spawnArgs } = delegateDeps(policyText());
+      const inner = (deps as { bbCli: BbCli }).bbCli;
+      (deps as { bbCli: BbCli }).bbCli = {
+        run: async (args, o) => {
+          if (args.join(" ").startsWith("tasks preset show") && args[3] === "pub") {
+            return ok(JSON.stringify({ preset: { ...preset, environmentKind: "host", machineId } }));
+          }
+          return inner.run(args, o);
+        },
+      };
+      if (machineId === "host_1") {
+        const res = await runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, deps);
+        assert.equal(res.executionMode, "snapshot-sandbox");
+        assert.equal(spawnArgs.length, 1);
+        assert.equal((spawnArgs[0]!.environment as { hostId?: string }).hostId, "host_1");
+      } else {
+        await assert.rejects(
+          runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, deps),
+          (e: unknown) => {
+            const err = e as OrchestratorError;
+            assert.equal(err.code, "sandbox-unavailable");
+            return true;
+          },
+        );
+        assert.equal(spawnArgs.length, 0, "0 provider calls on the unverifiable host");
+        assert.equal(
+          s.holds().filter((h) => h.scope === "sandbox").length, 0,
+          "a remote-host refusal never holds the public routes of this host",
+        );
+      }
+    });
+  }
+});
+
+test("Б4 helper: the caller environment on the plugin host runs snapshot-sandbox; on another (or unreadable) host sandbox-unavailable with 0 provider calls", async () => {
+  const providers = { pub: "acp-opencode", safe: "acp-devin" };
+  for (const host of ["host_1", "host_2", null] as const) {
+    await withHostBoundSandbox(async () => {
+      const { deps, spawns, store: s } = helperDeps(policyText(), providers);
+      const seen: string[] = [];
+      (deps as { environmentHostId?: (id: string) => Promise<string | null> }).environmentHostId =
+        async (environmentId) => { seen.push(environmentId); return host; };
+      if (host === "host_1") {
+        const res = await runHelper({ prompt: "x", threadId: "thr_c", preset: "pub" }, deps);
+        assert.equal(res.executionMode, "snapshot-sandbox");
+        assert.equal(spawns.length, 1);
+      } else {
+        await assert.rejects(
+          runHelper({ prompt: "x", threadId: "thr_c", preset: "pub" }, deps),
+          (e: unknown) => (e as OrchestratorError).code === "sandbox-unavailable",
+        );
+        assert.equal(spawns.length, 0, "0 provider calls on the unverifiable host");
+        assert.equal(s.listActiveHelpers().length, 0);
+      }
+      assert.deepEqual([...new Set(seen)], ["env_1"], "the reused environment's host is the probe target");
+    });
+  }
 });

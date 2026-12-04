@@ -260,6 +260,28 @@ test("Б1 (real bwrap): one-commit sandbox git, no host history, no host env", a
   });
 });
 
+test("Б1: export-subst never writes host commit metadata into /workspace (tree is archived, not the commit)", async () => {
+  const template = "$Format:%H|%P|%an|%ae|%cn|%ce|%s|%B$\n";
+  const { repo, base } = makeRepo({
+    ".gitattributes": "info.txt export-subst\n",
+    "info.txt": template,
+  });
+  const parent = git(repo, ["rev-parse", "HEAD~1"]).trim();
+  // Control: archiving the COMMIT does expand the placeholders on this Git.
+  const expanded = execFileSync("git", ["-C", repo, "archive", "--format=tar", base, "info.txt"]);
+  assert.ok(expanded.includes(Buffer.from(base)), "fixture must exercise export-subst");
+  await withSandbox({ repo, base }, async (handle) => {
+    const exported = readFileSync(join(handle.sandboxDir, "info.txt"), "utf8");
+    assert.equal(exported, template, "the literal $Format:…$ template stays as-is");
+    const committed = git(handle.sandboxDir, ["show", "HEAD:info.txt"]);
+    assert.equal(committed, template);
+    for (const leaked of [base, parent, "agent@example.invalid", "Agent|", "fixture"]) {
+      assert.ok(!exported.includes(leaked), `snapshot file leaks ${leaked}`);
+      assert.ok(!committed.includes(leaked), `sandbox commit leaks ${leaked}`);
+    }
+  });
+});
+
 // ── Б2 ──────────────────────────────────────────────────────────────
 
 test("Б2 (real bwrap): confidential file/dir masked; patch keeps dist, drops garbage, applies new file", async () => {
@@ -658,8 +680,10 @@ test("§3.2 п.2 шаг 6: a stale lock (dead PID / expired TTL / old corrupted 
 test("§3.2 п.2 шаг 6: two concurrent reclaims of one stale lock never delete the winner's fresh lock", async () => {
   const { wt } = worktreeTarget();
   const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
-  writeFileSync(lockPath, JSON.stringify({ pid: 1, acquiredAt: Date.now(), host: hostname(), nonce: "stale" }));
-  const dead = () => false;
+  const deadPid = spawnSync("true").pid!;
+  writeFileSync(lockPath, JSON.stringify({ pid: deadPid, acquiredAt: Date.now(), host: hostname(), nonce: "stale" }));
+  // Real liveness: only the crashed owner is dead; both contenders live.
+  const dead = (pid: number) => pid === process.pid;
   let inside = 0;
   let maxInside = 0;
   let releaseWinner!: () => void;
@@ -696,6 +720,117 @@ test("§3.2 п.2 шаг 6: two concurrent reclaims of one stale lock never delet
   assert.equal(maxInside, 1, "the critical sections never overlapped");
   assert.equal(existsSync(lockPath), false);
   assert.equal(existsSync(`${lockPath}.reclaim`), false);
+  assert.equal(existsSync(`${lockPath}.ctl`), false);
+});
+
+test("§3.2 п.2 шаг 6: a releasing TTL-expired owner, a new acquire and a concurrent reclaim/heartbeat never touch the new owner's fresh lock", async () => {
+  const { wt } = worktreeTarget();
+  const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
+  const future = () => Date.now() + 10 * SANDBOX_APPLY_LOCK_TTL_MS;
+  const readNonce = () => JSON.parse(readFileSync(lockPath, "utf8")).nonce as string;
+
+  // Old owner O: a fast heartbeat keeps running while it holds, then it
+  // releases AFTER the others already judged its lock expired by TTL.
+  let oldEntered!: () => void;
+  const oldIn = new Promise<void>((r) => { oldEntered = r; });
+  let oldMayLeave!: () => void;
+  const oldLeaves = new Promise<void>((r) => { oldMayLeave = r; });
+  let oldNonce = "";
+  const oldOwner = withCrossProcessApplyLock(wt, async () => {
+    oldNonce = readNonce();
+    oldEntered();
+    await oldLeaves;
+    // Several heartbeats of O fire while the new owner holds the lock.
+    await new Promise((r) => setTimeout(r, 80));
+    return "O";
+  }, { ttlMs: 30, heartbeatMs: 10 });
+  await oldIn;
+
+  // Two contenders N1/N2 (clock past O's TTL) race to reclaim O's lock.
+  let newEntered!: () => void;
+  const newIn = new Promise<void>((r) => { newEntered = r; });
+  let newMayLeave!: () => void;
+  const newLeaves = new Promise<void>((r) => { newMayLeave = r; });
+  const seen: string[] = [];
+  let snapshot = "";
+  const contender = (name: string) => withCrossProcessApplyLock(wt, async () => {
+    snapshot = readFileSync(lockPath, "utf8");
+    seen.push(name);
+    newEntered();
+    await newLeaves;
+    // Nothing (O's heartbeat/release, the loser's reclaim) changed it.
+    assert.equal(readFileSync(lockPath, "utf8"), snapshot, `${name}: fresh lock untouched`);
+    return name;
+  }, { now: future, heartbeatMs: 60_000 });
+  const n1 = contender("N1");
+  const n2 = contender("N2");
+  await newIn;
+  const newNonce = readNonce();
+  assert.notEqual(newNonce, oldNonce, "the TTL-expired lock was reclaimed");
+
+  // O now finishes: its heartbeats and its release see a foreign nonce.
+  oldMayLeave();
+  assert.deepEqual(await oldOwner, { ok: true, value: "O" });
+  assert.equal(readFileSync(lockPath, "utf8"), snapshot, "O's release/heartbeat left the new lock intact");
+
+  // A late third contender with the same clock sees a live lock.
+  const late = await withCrossProcessApplyLock(wt, async () => "late", { now: future });
+  assert.equal(late.ok, false);
+  assert.equal(!late.ok && late.code, "sandbox-target-locked");
+  assert.equal(readFileSync(lockPath, "utf8"), snapshot);
+
+  // The winner is still inside its section, so the first contender to
+  // settle is the loser (whenever it got to try — also under load).
+  const firstSettled = await Promise.race([n1, n2]);
+  assert.equal(firstSettled.ok, false, JSON.stringify(firstSettled));
+  assert.equal(readFileSync(lockPath, "utf8"), snapshot, "the losing reclaim left the new lock intact");
+
+  newMayLeave();
+  const results = await Promise.all([n1, n2]);
+  const winners = results.filter((r) => r.ok);
+  const losers = results.filter((r) => !r.ok);
+  assert.equal(winners.length, 1, JSON.stringify(results));
+  assert.equal(losers.length, 1);
+  assert.equal(!losers[0]!.ok && losers[0]!.code, "sandbox-target-locked");
+  assert.equal(seen.length, 1, "only one contender entered the section");
+  assert.equal(existsSync(lockPath), false, "the winner removed its own lock");
+  assert.equal(existsSync(`${lockPath}.ctl`), false, "control mutex is never left behind");
+});
+
+test("§3.2 п.2 шаг 6: a release never deletes a lock that a new owner re-acquired after a TTL reclaim", async () => {
+  const { wt } = worktreeTarget();
+  const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
+  let foreign = "";
+  const res = await withCrossProcessApplyLock(wt, async () => "A", {
+    // Inside the control mutex, before the release re-reads: simulate that
+    // a reclaim already replaced the lock with a new owner's record.
+    beforeRelease: async () => {
+      foreign = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), host: hostname(), nonce: "new-owner" });
+      writeFileSync(lockPath, foreign);
+    },
+  });
+  assert.deepEqual(res, { ok: true, value: "A" });
+  assert.equal(readFileSync(lockPath, "utf8"), foreign, "the new owner's lock survived A's release");
+  assert.equal(existsSync(`${lockPath}.ctl`), false);
+});
+
+test("§3.2 п.2 шаг 6: an abandoned control mutex is recovered; a live one makes the acquire fail closed", async () => {
+  const { wt } = worktreeTarget();
+  const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
+  const ctlPath = `${lockPath}.ctl`;
+  const deadPid = spawnSync("true").pid!;
+  writeFileSync(ctlPath, JSON.stringify({ pid: deadPid, acquiredAt: Date.now(), host: hostname(), nonce: "crashed" }));
+  const ok = await withCrossProcessApplyLock(wt, async () => "ok");
+  assert.deepEqual(ok, { ok: true, value: "ok" });
+  assert.equal(existsSync(ctlPath), false);
+
+  const live = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), host: hostname(), nonce: "busy" });
+  writeFileSync(ctlPath, live);
+  const busy = await withCrossProcessApplyLock(wt, async () => "never", { controlWaitMs: 40 });
+  assert.equal(busy.ok, false);
+  assert.equal(!busy.ok && busy.code, "sandbox-target-locked");
+  assert.equal(readFileSync(ctlPath, "utf8"), live, "a live control mutex is never removed");
+  assert.equal(existsSync(lockPath), false);
 });
 
 test("§3.2 п.2 шаг 6: the heartbeat refreshes acquiredAt of its own lock during a long section", async () => {

@@ -43,8 +43,24 @@ import type {
   HelperRow,
 } from "./store.js";
 import type { T } from "./i18n/index.js";
-import { zeroLeakGate, type ZeroLeakExecutionMode } from "./zero-leak-gate.js";
-import { sandboxAdmission, type SandboxAdmission } from "./zero-leak-sandbox.js";
+import { zeroLeakGate, zeroLeakSandboxImplemented, type ZeroLeakExecutionMode } from "./zero-leak-gate.js";
+import { sandboxAdmission, type SandboxAdmission, type SandboxProbeTarget } from "./zero-leak-sandbox.js";
+
+/** The launch host of a helper — the host of the caller's reused
+ * environment. Read only in `snapshot-sandbox` mode (no extra SDK call
+ * otherwise); an unreadable host is `unresolved` (fail-closed). */
+async function helperLaunchTarget(
+  environmentId: string | null | undefined,
+  deps: Pick<HelperDeps, "environmentHostId">,
+): Promise<SandboxProbeTarget> {
+  if (!zeroLeakSandboxImplemented() || !environmentId || !deps.environmentHostId) return {};
+  try {
+    const host = (await deps.environmentHostId(environmentId))?.trim();
+    return host ? { targetHostId: host } : { unresolved: true };
+  } catch {
+    return { unresolved: true };
+  }
+}
 
 /** §19.1: active helper statuses (dispatching counts — a spawn in
  * flight occupies its slot). */
@@ -221,6 +237,10 @@ export interface HelperDeps {
   loadPolicy(): Promise<PolicyLoad>;
   helpers(): HelpersSettings;
   callerFacts(threadId: string): Promise<HelperCallerFacts>;
+  /** Zero-Leak §3.2 п.1 / Б4: the host of the reused environment (the
+   * helper runs there) — the live probe must verify THAT host. `null` —
+   * the environment's host could not be read (fail-closed). */
+  environmentHostId?(environmentId: string): Promise<string | null>;
   /** §19.1: `bb tasks preset show <name> --json` — resolves the route's
    * preset into the provider/model fields `threads.spawn` needs (the
    * server spawn schema has no `preset` field — the preset is carried
@@ -601,9 +621,10 @@ export async function runHelper(
     // Zero-Leak §3.2 п.1/п.3: the caller delegation's privacy and task
     // files, and (snapshot-sandbox mode) a live preflight for this pick.
     const callerRow = deps.store.byThreadId(input.threadId!) ?? null;
+    const launchTarget = await helperLaunchTarget(caller.environmentId, deps);
     const zl: HelperZeroLeak = {
       ...(await rowLaunchTouch(callerRow, load.policy, deps)),
-      sandbox: await sandboxAdmission(deps.store, load.policy, { now: deps.now }),
+      sandbox: await sandboxAdmission(deps.store, load.policy, { now: deps.now, target: launchTarget }),
     };
     const route = await resolveRoute(input, load.policy, load, deps, readPreset, caller.projectId, zl);
     // §20.1 п.5 (r34.4): a route's `maxActive` counts the whole
@@ -755,7 +776,7 @@ export async function runHelper(
       // preflight are read first; the policy read below is the last one
       // before the gate decision.
       const prepared = await rowPrepareLaunchInputs(
-        deps.store.byThreadId(input.threadId!) ?? null, load.policy, deps,
+        deps.store.byThreadId(input.threadId!) ?? null, load.policy, deps, launchTarget,
       );
       const fresh = await readHelperPreset(deps, route.preset);
       const liveCaller = await deps.callerFacts(input.threadId!);
