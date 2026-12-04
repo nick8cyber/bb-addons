@@ -1036,9 +1036,10 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
   if (["WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED", "WEB_GEMINI_ACCOUNT_GATE"].includes(err?.code) ||
       (site === "aistudio" &&
         /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|account suspended/i.test(dialogText))) {
-    // Короткая пауза пары «аккаунт × сайт»: следующие ходы не упираются в ту же проверку.
-    const cooldownMs = HUMAN_ACTION_COOLDOWN_MS;
-    return { category: "human-action", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: false, parkedReason: null };
+    // Пауза ставится только паре «аккаунт × AI Studio». На защищённом Web-маршруте отдельной записи
+    // нет: пауза в общей записи Gemini Web закрыла бы аккаунт и для обычных сессий, поэтому её нет.
+    const cooldownMs = site === "aistudio" ? HUMAN_ACTION_COOLDOWN_MS : 0;
+    return { category: "human-action", cooldownMs, untilMs: cooldownMs ? Date.now() + cooldownMs : 0, rotatable: false, parkedReason: null };
   }
 
 

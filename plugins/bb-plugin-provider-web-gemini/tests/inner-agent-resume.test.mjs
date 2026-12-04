@@ -1196,6 +1196,30 @@ test("an AI Studio tab closed after a failed stop is forgotten in the same turn"
     [null, "fixture-conversation-1", null, "fixture-conversation-3", null]);
 });
 
+test("an identity check on the guarded Web route leaves the account to ordinary Gemini Web", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  // Защищённый маршрут: auto у провайдера AI Studio, AI Studio охлаждён, Gemini Web просит проверку личности.
+  const guarded = fixture(t, repo, `({ site, account }) => {
+    if (site === "aistudio") throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+    if (account === "acc1") throw Object.assign(new Error("gate"), { code: "WEB_GEMINI_ACCOUNT_GATE" });
+    return { text: "OK" };
+  }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  await guarded.prompt(await guarded.newSession(), "Say OK");
+  const gate = guarded.requests().find(({ site, account }) => site === "gemini" && account === "acc1");
+  assert.ok(gate?.stopOnAccountGate, JSON.stringify(guarded.requests()));
+  const state = JSON.parse(readFileSync(join(guarded.state, "accounts-state.json"), "utf8"));
+  assert.ok(!(state.accounts.acc1.cooldownUntilMs > Date.now()), "no pause in the shared Gemini Web record");
+
+  // Обычная сессия с одним acc1 в пуле получает этот аккаунт сразу.
+  const web = fixture(t, repo, () => ({ text: "Web works" }), {
+    owner: false, backends: backends.slice(0, 1), splitDrivers: true, stateDir: guarded.state, env: { WEB_GEMINI_SITE_MODE: "gemini" },
+  });
+  const response = await web.prompt(await web.newSession(), "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.deepEqual(web.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"]]);
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));

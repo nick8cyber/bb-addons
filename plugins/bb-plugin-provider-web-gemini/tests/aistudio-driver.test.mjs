@@ -432,17 +432,19 @@ test("identity checks keep the pre-fallback classification on ordinary Gemini We
       assert.deepEqual({ category, cooldownMs, rotatable, parkedReason }, expected, err.dialogText ?? err.message);
     }
   }
-  // Без ротации — только AI Studio и коды защищённого пути; пауза у пары «аккаунт × сайт».
-  for (const [err, site] of [
-    [dialog("Verify it's you"), "aistudio"],
-    [Object.assign(new Error("gate"), { code: "WEB_GEMINI_ACCOUNT_GATE" }), "gemini"],
-    [Object.assign(new Error("blocked"), { code: "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" }), "aistudio"],
+  // Без ротации — только AI Studio и коды защищённого пути. Пауза — только у пары «аккаунт × AI Studio»:
+  // проверка на защищённом Web-маршруте не закрывает аккаунт для обычного Gemini Web.
+  for (const [err, site, paused] of [
+    [dialog("Verify it's you"), "aistudio", true],
+    [Object.assign(new Error("gate"), { code: "WEB_GEMINI_ACCOUNT_GATE" }), "gemini", false],
+    [Object.assign(new Error("blocked"), { code: "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" }), "aistudio", true],
   ]) {
     const cls = classifyFailure(err, null, site);
     assert.equal(cls.category, "human-action");
     assert.equal(cls.rotatable, false);
     assert.equal(cls.parkedReason, null);
-    assert.ok(cls.cooldownMs > 0 && cls.untilMs > Date.now());
+    if (paused) assert.ok(cls.cooldownMs > 0 && cls.untilMs > Date.now());
+    else assert.deepEqual([cls.cooldownMs, cls.untilMs], [0, 0]);
   }
 });
 
