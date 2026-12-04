@@ -1701,6 +1701,90 @@ test("a lean Studio review gets the Studio tool line and recovers a repeated URL
   });
 });
 
+const requestRows = (state) => readFileSync(join(state, "metrics", "requests.jsonl"), "utf8")
+  .split("\n").filter(Boolean).map((line) => JSON.parse(line));
+
+test("the request log has one row per send of a compacted review, including a refusal and its retry", async (t) => {
+  const repo = setup(t);
+  const refusal = "Моя программа не рассчитана на такие задачи.";
+  const app = fixture(t, repo, `({ count }) => ({
+    text: [${JSON.stringify(READ)}, ${JSON.stringify(SUMMARY)}, ${JSON.stringify(refusal)}, ${JSON.stringify(FINAL)}][count - 1],
+    meta: { tokens: { before: 1000 * count, after: 1000 * count + 500, saturated: false }, generationSeconds: count },
+  })`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } } });
+  const sessionId = await app.newSession();
+  assert.ok((await app.send("session/set_model", { sessionId, modelId: "hydrogen" })).result);
+  const reply = await app.prompt(sessionId, firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const requests = app.requests();
+  const rows = requestRows(app.state);
+  assert.equal(rows.length, requests.length);
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.sessionId, sessionId);
+    assert.deepEqual([row.kind, row.task, row.site, row.model], ["review", true, "aistudio", "hydrogen"]);
+    assert.ok(Number.isFinite(Date.parse(row.ts)) && row.durationMs >= 0);
+  }
+  assert.deepEqual(rows.map((row) => [row.convRequest, row.transition, row.outcome, row.summaryRequest, row.afterTransition, row.retry]), [
+    [1, 0, "ok", false, false, false],
+    [2, 0, "ok", true, false, false],
+    [1, 1, "WEB_GEMINI_MODEL_REFUSAL", false, true, false],
+    [1, 1, "ok", false, true, true],
+  ]);
+  assert.equal(rows[2].category, "model-refusal");
+  assert.deepEqual(rows.map(({ chars }) => chars), requests.map(({ prompt }) => prompt.length));
+  assert.deepEqual([rows[0].convSentChars, rows[0].convReceivedChars], [0, 0]);
+  assert.equal(rows[1].convSentChars, rows[0].chars + rows[0].attachedChars);
+  assert.equal(rows[1].convReceivedChars, READ.length);
+  assert.deepEqual([rows[0].tokensBefore, rows[0].tokensAfter, rows[0].tokensSaturated, rows[0].generationSeconds], [1000, 1500, false, 1]);
+  assert.equal(rows[3].receivedChars, FINAL.length);
+  const raw = readFileSync(join(app.state, "metrics", "requests.jsonl"), "utf8");
+  for (const text of ["Review the change", "docs/notes.txt", "Моя программа", "Report body", "Пакет ревью", repo.repo]) {
+    assert.ok(!raw.includes(text), "no request or answer text: " + text);
+  }
+});
+
+test("the request log marks a Studio driver retry, keeps the saturated counter and sums a chat across turns", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ count }, options) => {
+    if (count === 2) {
+      options.beforeRetry(Object.assign(new Error("Model isn't available"), {
+        code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE", aistudioMeta: { tokens: { before: 150000, after: 150000, saturated: true } },
+      }));
+    }
+    return { convId: "studio-chat", text: count === 1 ? "First answer" : "Second answer" };
+  }, { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio" } });
+  const sessionId = await app.newSession();
+  assert.equal((await app.prompt(sessionId, "Say OK")).result?.stopReason, "end_turn");
+  assert.equal((await app.prompt(sessionId, "Say OK again")).result?.stopReason, "end_turn");
+  const rows = requestRows(app.state);
+  assert.deepEqual(rows.map((row) => [row.kind, row.task, row.convRequest, row.outcome, row.retry, row.driverRetryFollows]), [
+    ["chat", false, 1, "ok", false, false],
+    ["chat", false, 2, "WEB_GEMINI_AISTUDIO_UNAVAILABLE", false, true],
+    ["chat", false, 2, "ok", true, false],
+  ]);
+  assert.deepEqual([rows[1].tokensBefore, rows[1].tokensSaturated], [150000, true]);
+  assert.equal(rows[1].category, "transient");
+  assert.equal(rows[2].convSentChars, rows[0].chars);
+  assert.equal(rows[2].convReceivedChars, "First answer".length);
+});
+
+test("server start drops request log rows older than the metrics retention", async (t) => {
+  const repo = setup(t);
+  const first = fixture(t, repo, () => ({ text: "OK" }), { owner: false });
+  assert.equal((await first.prompt(await first.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  first.kill();
+  await once(first.child, "exit");
+  const file = join(first.state, "metrics", "requests.jsonl");
+  const old = { ts: new Date(Date.now() - 15 * 86_400_000).toISOString(), sessionId: "old", outcome: "ok" };
+  writeFileSync(file, JSON.stringify(old) + "\n" + readFileSync(file, "utf8"));
+  const next = fixture(t, repo, () => ({ text: "OK" }), { owner: false, stateDir: first.state });
+  assert.equal((await next.prompt(await next.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  const rows = requestRows(first.state);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(({ sessionId }) => sessionId !== "old"));
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));

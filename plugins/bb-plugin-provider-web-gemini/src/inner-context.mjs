@@ -127,6 +127,8 @@ export function loadSettings(stateDir, projectId) {
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
     progressIntervalMs: setting(input.progressIntervalMs, 15_000, 1, "progressIntervalMs"),
     stateRetentionMs: setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs"),
+    metricsRetentionMs: setting(input.state?.metricsRetentionMs, 14 * 86_400_000, 1, "state.metricsRetentionMs"),
+    metricsMaxBytes: setting(input.state?.metricsMaxBytes, 4 * 1024 * 1024, 1024, "state.metricsMaxBytes"),
     mask(text, { preserveLines = false, protectedLines } = {}) {
       let value = String(text);
       if (preserveLines) return tools.maskFileText(value, fileMaskRules, { protectedLines });

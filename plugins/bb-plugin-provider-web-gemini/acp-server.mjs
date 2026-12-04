@@ -18,6 +18,7 @@ import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import { extractSummary, summarizeExchanges, summaryRequest } from "./src/review-continuation.mjs";
 import * as journal from "./src/turn-journal.mjs";
+import { appendRequest, DEFAULT_METRICS_MAX_BYTES, DEFAULT_METRICS_RETENTION_MS, pruneRequests } from "./src/request-log.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
 import modelRefusal from "./src/model-refusal.cjs";
 import { resultPaths, WorktreeWriter } from "./src/worktree-writer.mjs";
@@ -2346,6 +2347,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let refusalRetried = false;
       let pinnedRefusalRetry = false;
       let urlContextNotice = null; // { fresh, previous } после отправленного поручения про URL Context
+      // Журнал размера запросов: повтор того же текста и запрос сводки отмечаются в строке.
+      let lastSentMessage = null;
+      let sendingSummary = false;
+      const requestKind = !task ? "chat" : write ? "write" : context?.research ? "research" : context?.pin ? "review" : "task";
       let refusalReplay = null;
       const refusalRetryFits = () => !refusalRetried &&
         Date.now() + MODEL_REFUSAL_RETRY_MS < (task?.deadline ?? turnDeadline);
@@ -2817,6 +2822,40 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 task.ping("delivery");
               };
               if (task) reserveDelivery();
+              // Строка журнала размера на каждую фактическую отправку (§ журнал размера запросов).
+              const convBefore = s.convId && s.requestStats?.convId === s.convId ? s.requestStats : null;
+              const attachedSize = (filesPending ?? []).reduce((total, file) => {
+                try { return total + statSync(file).size; } catch { return total; }
+              }, 0);
+              const requestBase = {
+                sessionId, kind: requestKind, task: Boolean(task), site, account: backend.id, model: profile.model,
+                thinking: mappedThinking, attempt: currentAttempt, convRequest: (convBefore?.requests ?? 0) + 1,
+                transition: tj?.turn.compaction?.number ?? 0, chars: message.length, attachedChars: attachedSize,
+                convSentChars: convBefore?.sentChars ?? 0, convReceivedChars: convBefore?.receivedChars ?? 0,
+                convHistoryKnown: !s.convId || Boolean(convBefore),
+                retry: message === lastSentMessage || pinnedRefusalRetry || verifyPin,
+                summaryRequest: sendingSummary, afterTransition: Boolean(continuingReview && !s.convId),
+              };
+              lastSentMessage = message;
+              let requestStarted = Date.now();
+              let requestLogged = false;
+              const logRequest = ({ error = null, res = null, driverRetryFollows = false } = {}) => {
+                const meta = res?.meta ?? error?.aistudioMeta ?? null;
+                const tokens = meta?.tokens ?? null;
+                try {
+                  appendRequest(STATE_DIR, {
+                    ...requestBase,
+                    tokensBefore: tokens?.before, tokensAfter: tokens?.after, tokensSaturated: tokens?.saturated,
+                    durationMs: Date.now() - requestStarted, generationSeconds: meta?.generationSeconds,
+                    receivedChars: res ? String(res.rawText || res.text || "").length : undefined,
+                    outcome: error ? (error.code || "error") : "ok",
+                    category: error ? classifyFailure(error, null, site).category : undefined,
+                    driverRetryFollows,
+                  }, { maxBytes: metricsLimits().maxBytes });
+                } catch (logError) {
+                  slog("metrics:request-log-error", { error: String(logError?.message || logError).slice(0, 120) });
+                }
+              };
               slog("driver:send", {
                 sessionId,
                 account: backend.id,
@@ -2880,7 +2919,15 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 downloadsDir: task ? null : DOWNLOADS_DIR,
                 requireFullDelivery: Boolean(task),
                 onSubmitted: task ? () => task.ping("generation") : null,
-                ...(task && site === "aistudio" ? { beforeRetry: reserveDelivery } : {}),
+                ...(site === "aistudio" ? {
+                  beforeRetry: (failed) => {
+                    // Неудачная попытка внутри драйвера — отдельная строка; следующая отправка — повтор.
+                    logRequest({ error: failed ?? { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" }, driverRetryFollows: true });
+                    requestBase.retry = true;
+                    requestStarted = Date.now();
+                    if (task) reserveDelivery();
+                  },
+                } : {}),
                 shouldCancel: () => {
                   if (s.cancelled || s._cancelRequested) return "cancelled";
                   if (abortCtrl.signal.aborted && abortCtrl.signal.reason === "deadline") return "deadline";
@@ -2957,6 +3004,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 if (!task) countDelivery();
                 res = await sendWebPrompt(request);
                 metrics.receivedChars += String(res?.rawText || res?.text || "").length;
+                s.requestStats = {
+                  convId: res?.convId || s.convId || null,
+                  requests: requestBase.convRequest,
+                  sentChars: requestBase.convSentChars + requestBase.chars + requestBase.attachedChars,
+                  receivedChars: requestBase.convReceivedChars + String(res?.rawText || res?.text || "").length,
+                };
                 flushThoughts();
 
                 const isCancelled = s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted;
@@ -2973,6 +3026,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   }
                   publishAnswer(studioText);
                 }
+                requestLogged = true;
+                logRequest({ res });
                 if (!isCancelled && res?.search?.queries?.length) {
                   const promptIdx = (tj?.turn?.turnNo != null)
                     ? `${tj.turn.turnNo}_${budgets.repairRounds ?? 0}_${tj.turn.sendCount ?? 1}`
@@ -3041,6 +3096,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   }
                 }
               } catch (error) {
+                if (!requestLogged) {
+                  requestLogged = true;
+                  logRequest({ error, res });
+                }
                 for (const toolCallId of openSearchToolCalls) {
                   if (streamThoughtsEnabled) {
                     upd({
@@ -3188,7 +3247,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               const request = summaryRequest(toolResults);
               const original = task.resume?.pkg ?? initialPackage;
               if (Buffer.byteLength(request) + original.totalBytes + 12_000 > maxContextBytes - budgets.contextBytes) return toolResults;
-              const response = await sendOnce(request);
+              sendingSummary = true;
+              let response;
+              try {
+                response = await sendOnce(request);
+              } finally {
+                sendingSummary = false;
+              }
               const summary = extractSummary(response, context.settings.mask);
               const fallback = () => summarizeExchanges(readExchanges(), context.settings.mask);
               if (!checkpointReview(summary ?? (previous?.fromModel ? previous.summary : fallback()),
@@ -3881,6 +3946,21 @@ function taskSessionsForWorktree(fingerprint) {
   return journal.listSessionRecords(STATE_DIR).filter((entry) =>
     entry.record?.version === journal.JOURNAL_VERSION &&
     entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint));
+}
+
+// Журнал размера запросов: срок хранения и предел файла из inner-agent.json
+// (state.metricsRetentionMs, state.metricsMaxBytes) или переменных окружения.
+let metricsLimitsCache = null;
+function metricsLimits() {
+  if (metricsLimitsCache) return metricsLimitsCache;
+  let settings = null;
+  try { settings = loadSettings(STATE_DIR, null); } catch {}
+  const env = (name) => Number.isSafeInteger(Number(process.env[name])) && Number(process.env[name]) > 0 ? Number(process.env[name]) : undefined;
+  metricsLimitsCache = {
+    retentionMs: env("WEB_GEMINI_METRICS_RETENTION_MS") ?? settings?.metricsRetentionMs ?? DEFAULT_METRICS_RETENTION_MS,
+    maxBytes: env("WEB_GEMINI_METRICS_MAX_BYTES") ?? settings?.metricsMaxBytes ?? DEFAULT_METRICS_MAX_BYTES,
+  };
+  return metricsLimitsCache;
 }
 
 function loadSettingsRetention(projectId) {
@@ -4581,6 +4661,11 @@ export function startServer({ webDriver } = {}) {
     });
   } catch (error) {
     slog("journal:prune-error", { error: String(error?.message || error) });
+  }
+  try {
+    pruneRequests(STATE_DIR, { retentionMs: metricsLimits().retentionMs });
+  } catch (error) {
+    slog("metrics:prune-error", { error: String(error?.message || error).slice(0, 120) });
   }
   // PLUG-291: чистка каталогов веб-вложений при старте (TTL 24ч, ≤20 файлов).
   pruneDir(UPLOADS_DIR, { protectedPaths: journal.collectProtectedPaths(STATE_DIR) });
