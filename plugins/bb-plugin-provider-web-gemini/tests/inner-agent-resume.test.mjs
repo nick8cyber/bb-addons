@@ -926,7 +926,8 @@ test("dialog wave and the common log contain site, hash and masked excerpt", asy
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
   const syntheticSecret = ["sk", "fixtureToken123456789"].join("-");
-  const shown = "Unknown beta dialog for operator@work.example with " + syntheticSecret;
+  const syntheticEmail = ["operator", "work.example"].join("@");
+  const shown = `Unknown beta dialog for ${syntheticEmail} with ${syntheticSecret}`;
   const app = fixture(t, repo, `() => { throw Object.assign(new Error("unknown dialog"), {
     code: "WEB_GEMINI_UNKNOWN_DIALOG", dialogText: ${JSON.stringify(shown)}
   }); }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
@@ -938,7 +939,8 @@ test("dialog wave and the common log contain site, hash and masked excerpt", asy
   for (const log of [wave, common]) {
     assert.match(log, /Unknown beta dialog for \[скрыто: email\]/);
     assert.ok(log.includes(digest(shown)));
-    assert.doesNotMatch(log, /operator@work\.example|text120/);
+    assert.doesNotMatch(log, /text120/);
+    assert.ok(!log.includes(syntheticEmail));
     assert.ok(!log.includes(syntheticSecret));
   }
   assert.ok(JSON.parse(wave).entries.every(({ site }) => site === "gemini"));
