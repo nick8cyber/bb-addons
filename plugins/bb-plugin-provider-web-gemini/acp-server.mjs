@@ -13,9 +13,10 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as webTools from "./src/web-tools.mjs";
-import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
+import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, isLeanReview, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
+import { extractSummary, summarizeExchanges, summaryRequest } from "./src/review-continuation.mjs";
 import * as journal from "./src/turn-journal.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
 import modelRefusal from "./src/model-refusal.cjs";
@@ -2194,18 +2195,24 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const maxToolRounds = budgets?.maxToolRounds ?? webTools.MAX_TOOL_ROUNDS;
   const maxRepairRounds = budgets?.maxRepairRounds ?? context?.settings.maxRepairRounds;
   const write = context?.write;
-  const sites = sitesForSession(s);
-  const autoSite = sites.length === 2;
+  const newChatSites = sitesForNewChat(s);
+  const autoSite = newChatSites.length === 2;
   const studioTemporary = !/^(?:0|false|no|off)$/i.test(process.env.WEB_GEMINI_AISTUDIO_TEMPORARY ?? "");
   const savedPolicy = tj?.turn.deliveryPolicy;
-  const pinnedTemporary = Boolean(s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-")));
+  const pinnedTemporary = Boolean(tj?.turn.compaction?.temporaryWeb ||
+    (s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-"))));
   const deliveryPolicy = {
     temporary: Boolean(savedPolicy?.temporary || pinnedTemporary),
     stopOnAccountGate: Boolean(savedPolicy?.stopOnAccountGate || pinnedTemporary ||
-      sitesForNewChat(s).includes("aistudio") || sites.includes("aistudio") || (s.convId && s.guardAccountGate)),
+      newChatSites.includes("aistudio") || s.site === "aistudio" || (s.convId && s.guardAccountGate)),
   };
   const maskText = context?.settings?.maskResponse ?? webTools.maskForWeb;
   const writer = context?.writer;
+  const leanReview = isLeanReview(context);
+  const maxTransitions = budgets?.maxChatTransitions ?? context?.settings.maxChatTransitions ?? 0;
+  const metrics = { requests: tj?.turn.sendCount ?? 0, sentChars: 0, receivedChars: 0, firstMessageChars: 0,
+    ...tj?.turn.metrics };
+  if (tj) tj.turn.metrics = metrics;
 
   const streamThoughtsEnv = process.env.WEB_GEMINI_STREAM_THOUGHTS ?? process.env.ARGON_STREAM_THOUGHTS ?? "1";
   const streamThoughtsEnabled = streamThoughtsEnv !== "0";
@@ -2326,7 +2333,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       const turnStarted = task?.started ?? Date.now();
       const turnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
       const sessionCapAt = task?.sessionCapAt ?? (turnStarted + SESSION_CAP_MS);
-      const waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+      let waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
       let attempts = 0;
       let stallRetries = 0;
       let refusalRetried = false;
@@ -2414,6 +2421,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       // треды, задачи). У существующего разговора (s.convId) текст идёт как есть.
       let collected;
       let packed;
+      let initialPackage;
       let messageLimit = webTools.effectiveMessageBytes() - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
       let packageOptions;
 
@@ -2423,6 +2431,68 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let resumedConv = Boolean(task?.resume?.convId);
       let convVerify = resumedConv;
       let resumeFallbackDone = false;
+      let continuingReview = false;
+      let recoveringReview = false;
+      const readExchanges = () => journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo);
+      const reviewContinuation = (checkpoint) => {
+        const stored = task.resume?.pkg ?? initialPackage;
+        const instruction = [
+          "=== Сводка прерванного ревью ===",
+          checkpoint.summary,
+          "Продолжай исходную задачу с места остановки. Сверяй выводы с закреплённым деревом и сохрани договор вердикта.",
+          `Осталось раундов инструментов: ${Math.max(0, maxToolRounds - budgets.toolRounds)}.`,
+          task.resume && !task.resume.exact ? task.resume.instruction : "",
+        ].filter(Boolean).join("\n\n");
+        let message = stored.message + "\n\n" + instruction;
+        let files = [...stored.files];
+        if (Buffer.byteLength(message) > messageLimit) {
+          if (Buffer.byteLength(instruction) > messageLimit) {
+            throw new TaskTurnError("saved review summary exceeds the web textbox limit");
+          }
+          const spill = webTools.writeSpillPackage(UPLOADS_DIR, randomUUID(), stored.message);
+          task.ownedFiles.push(spill.pkgPath);
+          files = [...files, spill.pkgPath];
+          message = `Прочитай исходный пакет ревью во вложении ${spill.pkgName}.\n\n` + instruction;
+          if (Buffer.byteLength(message) > messageLimit) {
+            throw new TaskTurnError("saved review summary exceeds the web textbox limit");
+          }
+        }
+        const totalBytes = Buffer.byteLength(message) + files.reduce((total, file) => total + statSync(file).size, 0);
+        return { ...stored, message, files, totalBytes };
+      };
+      const checkpointReview = (summary, reason, fromModel) => {
+        const checkpoint = {
+          number: (tj.turn.compaction?.number ?? 0) + 1,
+          summary, reason, fromModel, toolRounds: budgets.toolRounds,
+          chars: metrics.sentChars + metrics.receivedChars,
+        };
+        if (checkpoint.number > maxTransitions || task.signal.aborted) return false;
+        const next = reviewContinuation(checkpoint);
+        if (next.totalBytes > maxContextBytes - budgets.contextBytes) return false;
+        tj.turn.compaction = checkpoint;
+        tj.turn.deliveryPolicy = deliveryPolicy;
+        tj.turn.convId = null;
+        tj.turn.backendId = null;
+        tj.turn.delivered = false;
+        persistJournal(() => journal.saveTurn(STATE_DIR, tj.sessKey, tj.turn, true));
+        resumedConv = false;
+        convVerify = false;
+        s.convId = null;
+        packed = next;
+        continuingReview = true;
+        waitDeadline = Math.min(Date.now() + 130_000, task.deadline);
+        const title = `Контекст сжат, продолжаю в новом чате (переход ${checkpoint.number} из ${maxTransitions})`;
+        upd({ sessionUpdate: "tool_call", toolCallId: "gemini-compact-" + randomUUID(), kind: "other", title, status: "completed" });
+        slog("task:context-transition", { sessionId, number: checkpoint.number, reason, fromModel, summaryChars: summary.length });
+        return true;
+      };
+      const recoverReview = (reason) => {
+        if (!leanReview || (!s.convId && !tj.turn.convId && !tj.turn.compaction) || task.signal.aborted ||
+            (tj.turn.compaction?.number ?? 0) >= maxTransitions) return false;
+        const previous = tj.turn.compaction;
+        const summary = previous?.fromModel ? previous.summary : summarizeExchanges(readExchanges(), context.settings.mask);
+        return checkpointReview(summary, reason, previous?.fromModel ?? false);
+      };
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
       // spill-файлом, поручение обязано поместиться (§5.2).
@@ -2430,7 +2500,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const isLight = context.research && !write;
         let prior;
         try {
-          prior = journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo)
+          prior = readExchanges()
             .map((entry) => isLight ? context.settings.maskResearch(entry.text, context.key) : context.settings.mask(entry.text))
             .filter(Boolean).join("\n");
         } catch {
@@ -2483,16 +2553,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             // (целостность проверена loadTurnPackage); diff для инструментов
             // перечитывается по записанному в ходе закреплённому SHA.
             collected = { reviewDiff: null };
-            if (context.pin) {
+            if (context.pin && !leanReview) {
               const diffs = await collectDiff(context.root, context.pin, context.settings.maxTotalBytes, task.signal);
               collected.reviewDiff = diffs.length ? Object.freeze({ stat: diffs[0].stat, patch: diffs[0].patch }) : null;
             }
-            if (!resumedConv) packed = redeliveryPackage();
+            if (!resumedConv && tj.turn.compaction) {
+              packed = reviewContinuation(tj.turn.compaction);
+              continuingReview = true;
+            } else if (!resumedConv && !recoverReview("resume-backend-unavailable")) packed = redeliveryPackage();
             task.packageSha256 = task.resume.pkg.packageSha256;
             slog("task:package-resume", { sessionId, packageSha256: task.packageSha256, turnNo: tj.turn.turnNo });
           } else {
             packageOptions = { ...taskAttachmentOptions(s, task), limit: messageLimit, reserveBytes: write ? FILE_CAPTURE_MARKER_BYTES : 0, isFirstTurn: !s.convId,
-              studio: sites.includes("aistudio") };
+              studio: sitesForSession(s).includes("aistudio") };
             const materials = attachments.materials ?? await collectTaskAttachments(context, attachments.blocks, packageOptions);
             if (materials.stats && !task.resume) {
               slog("task:attachments", materials.stats);
@@ -2507,7 +2580,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             if (context.settings.innerAgent && (context.root || context.pin) && !context.research) {
               const agent = await gatherAgentContext(context, collected.core, {
                 signal: task.signal,
-                maxExtraBytes: context.settings.maxTotalBytes - packed.totalBytes - packageOptions.reserveBytes,
+                maxExtraBytes: Math.min(context.settings.maxTotalBytes - packed.totalBytes - packageOptions.reserveBytes,
+                  leanReview ? context.settings.reviewAgentBytes : Infinity),
                 onStage: (stage, extra) => task.ping(stage, extra),
                 onToolStart: (name) => {
                   const toolCallId = "gemini-fast-" + randomUUID();
@@ -2534,6 +2608,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 }
               }
             }
+            initialPackage = packed;
             task.packageSha256 = packed.packageSha256;
             // §7.2: пакет сохраняется в журнал до доставки — повторная
             // доставка после рестарта шлёт именно его, а не пустой промпт.
@@ -2557,7 +2632,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             spillDir: UPLOADS_DIR,
             spillId: sessionId,
             repo: Boolean(s.cwd),
-            studio: sites.includes("aistudio"),
+            studio: sitesForSession(s).includes("aistudio"),
           });
       }
       // Spill-пакет идёт сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки
@@ -2575,15 +2650,20 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           return { cancelled: true };
         }
         const bound = retained ?? await bindBackend(s, sessionId, profile, {
-          allowSameBackend: stallRetries > 0,
+          allowSameBackend: stallRetries > 0 || recoveringReview,
           excludeId: autoSite ? triedAccounts : excludeBackendId,
-          sites,
+          sites: sitesForSession(s),
         });
         retained = null;
         if (bound.error) {
           if (task?.resume?.convId && s.convId && !resumeFallbackDone) {
             // Прежний backend недоступен — повторная доставка в новый чат.
-            switchToRedelivery("backend-unavailable");
+            if (recoverReview("backend-unavailable")) {
+              s.backend = null;
+              recoveringReview = true;
+            } else if (leanReview && tj.turn.compaction) {
+              throw new Error(bound.error);
+            } else switchToRedelivery("backend-unavailable");
             continue;
           }
           slog("bind:error", { sessionId, error: bound.error });
@@ -2600,7 +2680,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           while (!s.cancelled && !task?.signal.aborted && Date.now() < wakeAt) await sleep(500);
           continue;
         }
-        if (s.cancelled || task?.signal.aborted || Date.now() >= turnDeadline) {
+        if (s.cancelled || task?.signal.aborted || Date.now() >= (task?.deadline ?? turnDeadline)) {
           if (bound.backend) await releaseLease(bound.backend.id);
           activeBackendId = null;
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
@@ -2614,7 +2694,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         deliveryPolicy.temporary ||= viaStudio && studioTemporary;
         deliveryPolicy.stopOnAccountGate ||= viaStudio || deliveryPolicy.temporary;
         const { temporary, stopOnAccountGate } = deliveryPolicy;
-        const windowed = sites.includes("aistudio") || sitesForNewChat(s).includes("aistudio") || temporary;
+        const windowed = newChatSites.includes("aistudio") || site === "aistudio" || temporary;
         if (bound.switchedFrom) {
           notifySiteSwitch(upd, sessionId, backend, bound.switchedFrom, site, bound.failureCategory, temporary);
         }
@@ -2651,12 +2731,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             // при ротации на новый чат файлы прикладываются заново.
             let filesPending = task ? (resumedConv ? null : [...packed.files]) : uploadFiles.length ? uploadFiles.slice() : null;
             let delivered = resumedConv;
-            const toolLimit = Math.min(webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
+            const toolLimit = Math.min(context?.settings.toolResultBytes ?? webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
             const contract = task ? taskInstruction(context) : "";
             // §3 Tool Loop: все раунды — в том же convId на том же бэкенде,
             // лиз удерживается до конца хода.
             const sendOnce = async (message, canRepack = true, verifyPin = false) => {
               const originalMessage = message;
+              const payloadChars = message.length;
               let outboundBytes = 0;
               if (task) {
                 if (task.signal.aborted) throw Object.assign(new Error("prompt cancelled"), { code: "ARGON_CANCELLED" });
@@ -2693,12 +2774,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               const tooLargeMsg = promptTooLargeError(message);
               if (tooLargeMsg) throw tooLargeMsg;
+              const countDelivery = () => {
+                const attachedChars = task ? (filesPending ?? []).reduce((total, file) => total + readFileSync(file, "utf8").length, 0) : 0;
+                if (!metrics.requests) metrics.firstMessageChars = payloadChars + (delivered ? 0 : attachedChars);
+                metrics.requests++;
+                metrics.sentChars += message.length + attachedChars;
+              };
               const reserveDelivery = () => {
                 if (outboundBytes > maxContextBytes - budgets.contextBytes) {
                   throw new TaskTurnError(task.resume
                     ? "recovery: saved task context exceeds remaining byte budget"
                     : "outgoing task context exceeds byte budget");
                 }
+                countDelivery();
                 // Persist before the driver can upload files or submit text.
                 budgets.contextBytes += outboundBytes;
                 tj.turn.deliveryPolicy = deliveryPolicy;
@@ -2752,6 +2840,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               const request = {
                 prompt: message,
+                site,
                 model: profile.model,
                 thinking: mappedThinking,
                 convId: s.convId,
@@ -2844,7 +2933,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               let res;
               try {
                 s.geminiTurnCount = (s.geminiTurnCount ?? 0) + 1;
+                if (!task) countDelivery();
                 res = await sendWebPrompt(request);
+                metrics.receivedChars += String(res?.rawText || res?.text || "").length;
                 flushThoughts();
 
                 const isCancelled = s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted;
@@ -2987,8 +3078,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 // §7.3: сохранённый разговор недоступен (редирект на новый
                 // чат) — одноразовая конвертация в повторную доставку
                 // сохранённого пакета с обменами хода.
-                if (task && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
-                  budgets.contextBytes -= outboundBytes;
+                if (task && !leanReview && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
                   switchToRedelivery("conversation-lost");
                   delivered = false;
                   filesPending = [...packed.files];
@@ -3007,7 +3097,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 messageLimit = smallerLimit;
                 if (!delivered) {
                   try {
-                    if (task.resume) {
+                    if (continuingReview) {
+                      packed = reviewContinuation(tj.turn.compaction);
+                    } else if (task.resume) {
                       // Повторная доставка собирается из сохранённого пакета —
                       // перепаковывается под новый лимит только её обёртка.
                       packed = redeliveryPackage();
@@ -3019,6 +3111,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                       if (task.journal) {
                         journal.stageTurnPackage(STATE_DIR, task.journal.sessKey, task.journal.turn, packed);
                       }
+                      initialPackage = packed;
                     }
                     task.packageSha256 = packed.packageSha256;
                     slog("task:package", { sessionId, packageSha256: packed.packageSha256, totalBytes: packed.totalBytes });
@@ -3064,6 +3157,24 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny, ...(studioMeta ? { aistudio: studioMeta } : {}) });
               return res;
             };
+            const compactBeforeFollowUp = async (toolResults) => {
+              const previous = tj.turn.compaction;
+              if (!s.convId || (previous?.number ?? 0) >= maxTransitions) return toolResults;
+              const { compactAfterChars, compactAfterRounds } = context.settings;
+              const chars = metrics.sentChars + metrics.receivedChars - (previous?.chars ?? 0);
+              const rounds = budgets.toolRounds - (previous?.toolRounds ?? 0);
+              if (!(compactAfterChars && chars >= compactAfterChars) && !(compactAfterRounds && rounds >= compactAfterRounds)) return toolResults;
+              const request = summaryRequest(toolResults);
+              const original = task.resume?.pkg ?? initialPackage;
+              if (Buffer.byteLength(request) + original.totalBytes + 12_000 > maxContextBytes - budgets.contextBytes) return toolResults;
+              const response = await sendOnce(request);
+              const summary = extractSummary(response, context.settings.mask);
+              const fallback = () => summarizeExchanges(readExchanges(), context.settings.mask);
+              if (!checkpointReview(summary ?? fallback(), "threshold", Boolean(summary))) return toolResults;
+              delivered = false;
+              filesPending = [...packed.files];
+              return packed.message;
+            };
             let loop;
             if (task && context.research && !write) {
               const firstMessage = resumedConv ? [task.resume.instruction, write ? contract : ""].filter(Boolean).join("\n\n") : packed.message;
@@ -3077,6 +3188,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   : s.convId ? text : packed.message,
                 send: sendOnce,
                 execute: (call) => task ? taskTool(context, collected, call, toolLimit, task.signal) : webTools.executeTool(call, { cwd: s.cwd }),
+                beforeFollowUp: leanReview ? compactBeforeFollowUp : null,
                 onToolRound: task ? (_round, forcedFinal) => {
                   if (!forcedFinal) {
                     budgets.toolRounds = (budgets.toolRounds ?? 0) + 1;
@@ -3366,30 +3478,39 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           const deadlineError = /deadline|^AbortError$/i.test(err?.code ?? "") ||
             err?.name === "AbortError" || /deadline exceeded/i.test(err?.message ?? "");
           const refused = cls.category === "model-refusal";
-          if (refused && (task || !s.convId) && !streamedAnswer && !deadlineError && refusalRetryFits()) {
-            noteRefusalRetry(site);
-            try {
-              if (task && s.convId) {
-                if (resumedConv) {
-                  switchToRedelivery("model-refusal");
-                } else {
-                  // A fresh tab needs the original task and any results already sent to Gemini.
-                  refusalReplay = packed;
-                  packed = buildRedelivery("", refusalReplay, true);
-                  s.convId = null;
-                  s.backend = null;
-                  tj.turn.convId = null;
-                  persistJournal();
-                }
+          let retryRefusal = refused && (task || !s.convId) && !streamedAnswer && !deadlineError && refusalRetryFits();
+          let recoveredReview = false;
+          try {
+            if (retryRefusal && task && s.convId) {
+              if (leanReview) {
+                // A confirmed chat needs a counted replacement. A refusal on the
+                // first send of an already counted replacement just retries it.
+                retryRefusal = recoverReview("model-refusal");
+              } else if (resumedConv) {
+                switchToRedelivery("model-refusal");
+              } else {
+                refusalReplay = packed;
+                packed = buildRedelivery("", refusalReplay, true);
+                s.convId = null;
+                s.backend = null;
+                tj.turn.convId = null;
+                persistJournal();
               }
-            } catch (replayError) {
-              await releaseLease(backend.id);
-              activeBackendId = null;
-              activeAbort = null;
-              activeAttempt = null;
-              activePromptSessionId = null;
-              throw replayError;
             }
+            if (!retryRefusal && !deadlineError && ["model-refusal", "transient", "conversation-lost", "rate-limit",
+              "model-locked", "model-unavailable"].includes(cls.category)) {
+              recoveredReview = recoverReview(cls.category);
+            }
+          } catch (replayError) {
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            throw replayError;
+          }
+          if (retryRefusal) {
+            noteRefusalRetry(site);
             retained = { backend, site };
             attempts += 1;
             const retryAt = Date.now() + MODEL_REFUSAL_RETRY_MS;
@@ -3399,8 +3520,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
-            (cls.rotatable || refused || ["upload-consent", "permission", "url-context"].includes(cls.category));
-          const alternateSite = canFallback && site === sites[0] ? sites[1] : undefined;
+            (recoveredReview || cls.rotatable || refused || ["upload-consent", "permission", "url-context"].includes(cls.category));
+          const alternateSite = canFallback && (recoveredReview || site === newChatSites[0])
+            ? newChatSites.find((candidate) => candidate !== site) : undefined;
           const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
             cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
           activeBackendId = cooled === "retained" ? backend.id : null;
@@ -3408,6 +3530,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
+          if (cooled === "breaker") throw err;
           if (autoSite) {
             if (!canFallback || (cooled !== "retained" && profile.account !== "auto")) throw err;
             if (cooled === "retained") {
@@ -3419,6 +3542,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           if (deadlineError) throw err;
+          if (recoveredReview && cooled !== "breaker") {
+            recoveringReview = true;
+            excludeBackendId = backend.id;
+            s.backend = null;
+            continue;
+          }
 
           const isStalled = Boolean(
             err && (err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(err.message || ""))
@@ -3589,6 +3718,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       }
     }
   } finally {
+    slog("prompt:metrics", { sessionId, ...metrics, transitions: tj?.turn.compaction?.number ?? 0 });
     if (task && s.activeTask === task) s.activeTask = null;
   }
 }
@@ -3869,6 +3999,7 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
     budgetLimits: {
       maxTotalBytes: context.settings.maxTotalBytes,
       maxToolRounds: webTools.MAX_TOOL_ROUNDS,
+      maxChatTransitions: context.settings.maxChatTransitions,
       maxRepairRounds: context.settings.maxRepairRounds,
     },
     head,
@@ -4015,6 +4146,8 @@ async function runBoundPrompt(msg, session) {
       session.temporaryChat = useConv && turn.deliveryPolicy.temporary;
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
+    } else if (isLeanReview(context)) {
+      session.convId = null;
     }
     if (Date.now() >= task.deadline) task.stop("deadline exceeded");
     task.signal.throwIfAborted();

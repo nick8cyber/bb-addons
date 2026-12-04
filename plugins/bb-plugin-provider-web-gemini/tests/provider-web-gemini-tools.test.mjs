@@ -767,7 +767,8 @@ test("7. packFirstMessage: переполнение — подсказка «М�
   fs.mkdirSync(path.join(cwd, "src"));
   fs.writeFileSync(path.join(cwd, "src", "alpha.md"), "ALPHA-BODY");
   const text = `Проверь src/alpha.md, тред ${THREAD_ID} и задачу PLUG-129.`;
-  const r = withBbStub(() => packFirstMessage({ text, cwd, maxBytes: 1400 }));
+  const maxBytes = Buffer.byteLength(toolSystemHeader()) + 290;
+  const r = withBbStub(() => packFirstMessage({ text, cwd, maxBytes }));
   assert.match(r.message, /Можно запросить инструментом:/);
   assert.match(r.message, /read_file\("src\/alpha\.md"\)/);
   assert.match(r.message, new RegExp(`bb_thread_output\\("${THREAD_ID}"\\)`));
@@ -786,7 +787,7 @@ test("7. packFirstMessage: секреты вложений и текста ма�
 
 /* ---------- 8. Усечение и формат ---------- */
 
-test("8. truncResult: >60 КБ обрезается суффиксом провайдера", () => {
+test("8. truncResult: большой ответ обрезается суффиксом провайдера", () => {
   const big = "x".repeat(MAX_TOOL_RESULT_BYTES + 500);
   const out = truncResult(big);
   assert.ok(out.endsWith(TRUNC_SUFFIX.trimEnd()));
@@ -802,6 +803,36 @@ test("8. read_file: диапазон from/to и таймаут-защищённ�
   );
   assert.equal(r.ok, true);
   assert.equal(r.output, "l2\nl3");
+});
+
+test("outline finds declarations with source line numbers and excludes fenced Markdown", () => {
+  const cwd = mkTmp("gemini-outline-");
+  const fixtures = [
+    ["ledger.ts", "export class Ledger {\n  public add(value: number): void {\n  }\n}\nexport const total = (a: number) => a;\n", ["1: Ledger", "2: add", "5: total"]],
+    ["ledger.py", "class Ledger:\n    async def add(self):\n        pass\n", ["1: Ledger", "2: add"]],
+    ["ledger.go", "type Ledger struct {}\nfunc (l *Ledger) Add() {}\nfunc Total() {}\n", ["1: Ledger", "2: Add", "3: Total"]],
+    ["ledger.md", "# Ledger\n\n```text\n# Hidden\n```\n\nTotals\n------\n", ["1: Ledger", "7: Totals"]],
+  ];
+  for (const [file, text, rows] of fixtures) {
+    fs.writeFileSync(path.join(cwd, file), text);
+    const result = executeTool({ name: "outline", args: { path: file } }, { cwd });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.output.split("\n"), rows);
+  }
+});
+
+test("read_file keeps UTF-8 output within its byte limit and points to the exact next window", () => {
+  const cwd = mkTmp("gemini-read-window-");
+  const lines = Array.from({ length: 10 }, (_, index) => `Line ${index + 1} ${"я".repeat(42)}`);
+  fs.writeFileSync(path.join(cwd, "lines.txt"), lines.join("\n") + "\n");
+  const options = { cwd, mask: String, windowLines: 5, maxResultBytes: 240 };
+  const call = (args) => executeTool({ name: "read_file", args: { path: "lines.txt", ...args } }, options);
+  const first = call({});
+  const next = first.range.toLine + 1;
+  assert.ok(first.truncated);
+  assert.ok(Buffer.byteLength(first.output) <= 240);
+  assert.match(first.output, new RegExp(`Ещё ${11 - next} строк; запроси from="${next}" to="${next + 4}"`));
+  assert.equal(call({ from: next, to: next }).output, lines[next - 1]);
 });
 
 test("8. bb_* инструменты: валидация аргументов до вызова bb", () => {

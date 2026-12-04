@@ -143,7 +143,7 @@ const { appendFileSync, readFileSync } = require("node:fs");
 let count = 0;
 module.exports = { async sendPrompt(options) {
   const files = (options.files ?? []).map((path) => ({ path, text: readFileSync(path, "utf8"), data: readFileSync(path).toString("base64") }));
-  const request = { prompt: options.prompt, files, convId: options.convId, strict: options.requireFullDelivery, verify: options.verifyConversation,
+  const request = { prompt: options.prompt, files, convId: options.convId, isNewChat: options.isNewChat, strict: options.requireFullDelivery, verify: options.verifyConversation,
     model: options.model, thinking: options.thinking, account: options.accountId, count: ++count };
   if (${quoted(site)}) {
     const ledger = JSON.parse(readFileSync(${quoted(join(state, "accounts-state.json"))}, "utf8"));
@@ -221,6 +221,104 @@ module.exports = { async sendPrompt(options) {
 const records = (state) => journal.listSessionRecords(state);
 const turns = (state, key) => journal.listTurns(state, key);
 const journalTurnsDir = (state, key, turnNo) => journal.turnDir(state, key, turnNo);
+
+const SUMMARY = "## Проверено\nПакет ревью\n## Находки\nНет\n## Прочитанные файлы\ndocs/notes.txt:1\n" +
+  "## Открытые вопросы\nПоследняя строка\n## План\nДочитать файл";
+const OUTLINE = '<tool name="outline" path="docs/notes.txt"/>';
+const READ = '<tool name="read_file" path="docs/notes.txt" from="2" to="2"/>';
+const firstReview = task("Review the change", { ref: "review" });
+
+test("review compacts after a tool round, keeps the tool budget and logs a new conversation", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ count }) => ({ text: [${JSON.stringify(OUTLINE)}, ${JSON.stringify(SUMMARY)},
+    ${JSON.stringify(READ)}, ${JSON.stringify(FINAL)}][count - 1] })`, {
+    settings: { context: { compactAfterRounds: 1, maxChatTransitions: 1 } },
+  });
+  const sessionId = await app.newSession();
+  const reply = await app.prompt(sessionId, firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const [first, summarize, next, followUp] = app.requests();
+  assert.match(first.prompt, /Git review diff -U3/);
+  assert.match(summarize.prompt, /Сожми состояние ревью/);
+  assert.match(summarize.prompt, /=== tool: outline/);
+  assert.equal(summarize.convId, "fixture-conversation-1");
+  assert.equal(next.convId, null);
+  assert.equal(next.isNewChat, true);
+  assert.match(next.prompt, /Review the change/);
+  assert.match(next.prompt, /Договор вердикта/);
+  assert.match(next.prompt, /## Находки\nНет/);
+  assert.equal(followUp.convId, "fixture-conversation-3");
+  assert.match(followUp.prompt, /=== tool: read_file/);
+  assert.equal(app.requests().length, 4);
+  const [turn] = turns(app.state, records(app.state)[0].key);
+  assert.equal(turn.record.budgets.toolRounds, 2);
+  assert.equal(turn.record.compaction.number, 1);
+  assert.equal(turn.record.compaction.summary, SUMMARY);
+  assert.deepEqual(turn.record.metrics, {
+    requests: 4, sentChars: app.requests().reduce((sum, { prompt }) => sum + prompt.length, 0),
+    receivedChars: OUTLINE.length + SUMMARY.length + READ.length + FINAL.length, firstMessageChars: first.prompt.length,
+  });
+});
+
+test("lost review conversation moves to another account using a bounded journal excerpt", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ count }) => {
+    if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+    return { text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(FINAL)} };
+  }`, { backends: [
+    { id: "fixture-first", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
+    { id: "fixture-second", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
+  ] });
+  const sessionId = await app.newSession();
+  const reply = await app.prompt(sessionId, firstReview);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const [first, failed, next] = app.requests();
+  assert.equal(failed.account, first.account);
+  assert.notEqual(next.account, failed.account);
+  assert.equal(next.isNewChat, true);
+  assert.match(next.prompt, /Сводка прерванного ревью/);
+  assert.match(next.prompt, /ZX12-marker/);
+  const [turn] = turns(app.state, records(app.state)[0].key);
+  assert.equal(turn.record.compaction.fromModel, false);
+});
+
+test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, `({ count }) => {
+    if (count === 2) return { text: ${JSON.stringify(SUMMARY)} };
+    if (count <= 3) return { text: ${JSON.stringify(READ)} };
+    throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+  }`, { settings: { context: { compactAfterRounds: 1, maxChatTransitions: 2 } } });
+  const reply = await app.prompt(await app.newSession(), firstReview);
+  assert.ok(reply.error);
+  const [turn] = turns(app.state, records(app.state)[0].key);
+  assert.equal(turn.record.compaction.number, 2);
+  assert.equal(turn.record.compaction.summary, SUMMARY);
+  assert.equal(turn.record.outcome, "failed");
+  assert.equal(app.requests().filter(({ isNewChat }) => isNewChat).length, 3);
+});
+
+test("a restart before the replacement chat replies restores the saved summary", async (t) => {
+  const repo = setup(t);
+  const first = fixture(t, repo, `({ count }) => count === 3 ? new Promise(() => {}) : ({
+    text: count === 1 ? ${JSON.stringify(READ)} : ${JSON.stringify(SUMMARY)}
+  })`, { settings: { context: { compactAfterChars: 1, compactAfterRounds: 0 } } });
+  const sessionId = await first.newSession();
+  first.notifyPrompt(sessionId, firstReview);
+  await waitFor(() => first.requests().length === 3);
+  first.kill();
+  await once(first.child, "exit");
+  const next = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)} })`, { stateDir: first.state });
+  assert.ok((await next.loadSession(sessionId)).result);
+  const reply = await next.prompt(sessionId, "продолжай");
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+  const [request] = next.requests();
+  assert.equal(request.isNewChat, true);
+  assert.match(request.prompt, /Дочитать файл/);
+  const [turn] = turns(next.state, records(next.state)[0].key);
+  assert.equal(turn.record.compaction.number, 1);
+  assert.equal(turn.record.budgets.toolRounds, 1);
+});
 
 test("fresh task turn writes session record, package, exchanges and outcome into the provider journal", async (t) => {
   const repo = setup(t);

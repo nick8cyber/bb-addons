@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as tools from "./web-tools.mjs";
 import { agentSettings } from "./fast-agent.mjs";
-import { collectDiff, executePinned, pinReview, readMaterial, readTextFile, repoRoot, worktreeStatus } from "./review-git.mjs";
+import { collectDiff, collectLeanReview, executePinned, pinReview, readMaterial, readTextFile, repoRoot, worktreeStatus } from "./review-git.mjs";
 import { deserializeVerdict } from "./turn-journal.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -99,10 +99,24 @@ export function loadSettings(stateDir, projectId) {
   const maxTotalBytes = setting(input.context?.maxTotalBytes, DEFAULT_TOTAL, 1, "context.maxTotalBytes");
   const optionalBytesRaw = setting(input.context?.optionalAttachmentBytes, 240_000, 0, "context.optionalAttachmentBytes");
   const optionalAttachmentBytes = Math.min(optionalBytesRaw, maxTotalBytes);
+  const leanReview = process.env.WEB_GEMINI_LEAN_REVIEW === undefined ? input.context?.leanReview
+    : ({ 0: false, 1: true })[process.env.WEB_GEMINI_LEAN_REVIEW];
+  if ((leanReview !== undefined && typeof leanReview !== "boolean") ||
+    (process.env.WEB_GEMINI_LEAN_REVIEW !== undefined && leanReview === undefined)) throw new Error("invalid context.leanReview");
+  const contextLimit = (key, env, fallback, min) =>
+    setting(process.env[env] === undefined ? input.context?.[key] : Number(process.env[env]), fallback, min, "context." + key);
   return Object.freeze({
     innerAgent: agentSettings(input.innerAgent, setting),
     maxTotalBytes,
     optionalAttachmentBytes,
+    leanReview: leanReview ?? true,
+    reviewDiffChars: contextLimit("reviewDiffChars", "WEB_GEMINI_REVIEW_DIFF_CHARS", 40_000, 0),
+    reviewAgentBytes: contextLimit("reviewAgentBytes", "WEB_GEMINI_REVIEW_AGENT_BYTES", 15_000, 0),
+    toolResultBytes: contextLimit("toolResultBytes", "WEB_GEMINI_TOOL_RESULT_BYTES", tools.MAX_TOOL_RESULT_BYTES, 1),
+    readWindowLines: contextLimit("readWindowLines", "WEB_GEMINI_READ_WINDOW_LINES", tools.READ_WINDOW_LINES, 1),
+    compactAfterChars: contextLimit("compactAfterChars", "WEB_GEMINI_COMPACT_AFTER_CHARS", 250_000, 0),
+    compactAfterRounds: contextLimit("compactAfterRounds", "WEB_GEMINI_COMPACT_AFTER_ROUNDS", 5, 0),
+    maxChatTransitions: contextLimit("maxChatTransitions", "WEB_GEMINI_MAX_CHAT_TRANSITIONS", 3, 0),
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
     progressIntervalMs: setting(input.progressIntervalMs, 15_000, 1, "progressIntervalMs"),
     stateRetentionMs: setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs"),
@@ -360,6 +374,10 @@ export function taskInstruction(context) {
     "A reply requesting tools must contain only tool call lines. The final file response must contain only the envelope fence.",
     allowedPaths ? "Allowed paths: " + JSON.stringify(allowedPaths) : "",
   ].filter(Boolean).join("\n");
+}
+
+export function isLeanReview(context) {
+  return Boolean(context?.pin && !context.write && context.settings.leanReview);
 }
 
 async function fileBaseInfo(context, path) {
@@ -920,7 +938,17 @@ export async function collectTask(context, blocks, materials, options) {
     }
   }
   let reviewDiff = null;
-  if (root && !context.research) {
+  if (isLeanReview(context)) {
+    const diff = await collectLeanReview(root, pin, maxBytes, signal, { diffChars: settings.reviewDiffChars, mask });
+    const deferred = diff.deferred.length
+      ? "\nНе вошли в дифф — читай инструментом git diff -- <путь>:\n" + diff.deferred.map((file) => "- " + JSON.stringify(file)).join("\n")
+      : "";
+    add("Git review diff --stat", diff.stat + deferred);
+    add("Git review diff -U3", diff.patch);
+    add("Карта каталогов закреплённого дерева / Repository directory map", diff.map);
+    for (const entry of diff.excluded) omit(entry.source, entry.reason);
+    reviewDiff = Object.freeze({ stat: diff.stat, patch: diff.patch, excluded: diff.excluded, lean: true });
+  } else if (root && !context.research) {
     if (!pin) {
       const status = await worktreeStatus(root, maxBytes, signal);
       add("Git status (index and worktree)", status.text);
@@ -1226,21 +1254,30 @@ export function packTask(context, collected, options) {
 export async function taskTool(context, collected, call, limit, signal) {
   const mask = context.settings.mask;
   const bbRead = tools.bbReadCommand(call);
-  if (bbRead) return readBbMaterial(bbRead, mask, limit, signal);
+  if (bbRead) return readBbMaterial(bbRead, mask, limit, signal, call.args);
   // PLUG-384: в публичном research шапка инструменты дерева не объявляет —
   // их вызов получает явный отказ, а не чтение локальных файлов.
-  if (context.research && !context.write && ["read_file", "list_dir", "grep", "git"].includes(call.name)) {
+  if (context.research && !context.write && tools.REPOSITORY_TOOLS.has(call.name)) {
     return { ok: false, output: "error: repository tools are unavailable in a public research task" };
   }
-  const options = { cwd: context.root ?? context.cwd, mask, maxResultBytes: limit, rejectSensitive: true };
-  if (!context.pin || !["read_file", "list_dir", "grep", "git"].includes(call.name)) {
+  const options = { cwd: context.root ?? context.cwd, mask, maxResultBytes: limit,
+    windowLines: context.settings.readWindowLines, rejectSensitive: true };
+  if (!context.pin || !tools.REPOSITORY_TOOLS.has(call.name)) {
     const result = await tools.executeTool(call, options);
     const base = result.ok && call.name === "read_file" ? await fileBaseInfo(context, call.args.path) : null;
     return base ? { ...result, base } : result;
   }
   try {
+    if (call.name === "outline" || call.name === "read_file") {
+      const { path } = call.args;
+      if (!path) throw new Error("expected a file path");
+      const text = await readMaterial(context.root, context.pin, path, context.settings.maxTotalBytes, signal);
+      return { ok: true, ...(call.name === "outline"
+        ? tools.fileOutline(text, path, call.args, options)
+        : tools.readFileWindow(text, call.args, options)) };
+    }
     const { output, range, partial, excluded } = await executePinned(call, context.root, context.pin, collected.reviewDiff, context.settings.maxTotalBytes, signal);
-    return { ok: true, range, ...tools.limitResult(mask(output), limit),
+    return { ok: true, range, ...tools.limitToolOutput(mask(output), call.args, limit),
       ...(partial ? { partial } : {}),
       ...(excluded ? { excluded: excluded.map(({ source, reason }) => ({ source: mask(source), reason: mask(reason) })) } : {}),
     };
@@ -1249,18 +1286,19 @@ export async function taskTool(context, collected, call, limit, signal) {
   }
 }
 
-async function readBbMaterial(command, mask, limit, signal) {
+async function readBbMaterial(command, mask, limit, signal, args) {
   if (command?.error) return { ok: false, output: "error: invalid BB read arguments" };
   try {
     const text = await bb(command.argv, signal);
-    return { ok: true, ...tools.limitResult(mask(text), limit) };
+    const masked = mask(text);
+    return { ok: true, ...(args ? tools.limitToolOutput(masked, args, limit) : tools.limitResult(masked, limit)) };
   } catch {
     return { ok: false, output: "error: linked BB material is unavailable" };
   }
 }
 
 export function formatTaskToolResult(context, call, result) {
-  const repositoryTool = ["read_file", "list_dir", "grep", "git"].includes(call.name);
+  const repositoryTool = tools.REPOSITORY_TOOLS.has(call.name);
   const manifest = {
     revision: repositoryTool ? context.pin?.sha ?? "working copy" : "BB output at collection",
     source: context.settings.mask(tools.callArgsString(call)),

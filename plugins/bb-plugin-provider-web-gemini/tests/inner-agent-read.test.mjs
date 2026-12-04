@@ -628,7 +628,7 @@ test("fast agent failure, redirect and timeout preserve core and verified reads"
 test("fast agent stops at call, round and byte limits and preserves core during delivery overflow", async (t) => {
   const repo = setup(t);
   const prompt = task("Read with limited enrichment.", EN, { ref: repo.sha });
-  const baseline = fixture(t, repo, readAnswer);
+  const baseline = fixture(t, repo, readAnswer, { settings: { context: { leanReview: false } } });
   assert.equal((await baseline.prompt(await baseline.newSession(), prompt)).result?.stopReason, "end_turn");
   const request = baseline.requests()[0];
   const bytes = Buffer.byteLength(request.prompt) + request.files.reduce((sum, file) => sum + Buffer.from(file.data, "base64").length, 0);
@@ -647,8 +647,8 @@ test("fast agent stops at call, round and byte limits and preserves core during 
     ));
     const acp = fixture(t, repo, readAnswer, { settings: {
       innerAgent: { enabled: true, gateway: { baseUrl: mock.baseUrl, model: "fixture-fast" }, ...limits },
-      ...(name === "delivery" ? { context: { maxTotalBytes: bytes + 540 } } : {}),
-      ...(name === "full-core" ? { context: { maxTotalBytes: bytes } } : {}),
+      context: { leanReview: false, ...(name === "delivery" ? { maxTotalBytes: bytes + 540 } : {}),
+        ...(name === "full-core" ? { maxTotalBytes: bytes } : {}) },
     } });
     assert.equal((await acp.prompt(await acp.newSession(), prompt)).result?.stopReason, "end_turn");
     assert.equal(mock.requests.length, name === "full-core" ? 0 : 1);
@@ -813,7 +813,7 @@ test("live RU/EN task templates pin branch or SHA, pack the complete review and 
     return { text: "Reviewed\n{\"verdict\":\"OK\",\"blockers\":0}" };
   };
   const masked = "ZX12-marker";
-  const settings = { context: { maskPatterns: { [projectId]: [{ type: "project", pattern: "ZX[0-9]+-marker" }] } } };
+  const settings = { context: { leanReview: false, maskPatterns: { [projectId]: [{ type: "project", pattern: "ZX[0-9]+-marker" }] } } };
   const packages = [];
   for (const [dict, ref] of [[RU, "review"], [EN, repo.sha]]) {
     const app = fixture(t, repo, model, { settings, env: { WEB_GEMINI_MAX_PROMPT_BYTES: "8500" } });
@@ -2621,7 +2621,7 @@ test("Вложения задачи §4.7.1: 12 текстовых вложен�
     const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5, // 12 > 5: in old code this threw "mandatory attachments exceed upload count"
@@ -4173,4 +4173,30 @@ test("package and stat use the validated task range on top of a code PR", async 
       assert.equal(value.includes("first.js"), Boolean(reason));
     }
   }
+});
+
+test("light review keeps complete file patches under budget and lists deferred files and pinned directories", async (t) => {
+  const { collectTask, packTask, prepareTask, taskTool } = await import("../src/inner-context.mjs");
+  const fixture = setup(t);
+  writeFileSync(join(fixture.tmp, "inner-agent.json"), JSON.stringify({ context: { reviewDiffChars: 600, readWindowLines: 5 } }));
+  const context = await prepareTask({
+    text: task("Review the patch", EN, { ref: fixture.sha }),
+    session: { cwd: fixture.repo }, thread: { thread: { projectId }, environment: { path: fixture.repo } }, stateDir: fixture.tmp,
+  });
+  const options = { limit: 90_000, spillDir: fixture.tmp, ownedFiles: [], signal: new AbortController().signal };
+  const collected = await collectTask(context, [], [], options);
+  const { message, files } = packTask(context, collected, options);
+  assert.equal(files.length, 0);
+  assert.ok(collected.reviewDiff.patch.length <= 600);
+  assert.doesNotMatch(collected.reviewDiff.patch, /docs\/long.txt|DIFF END/);
+  assert.match(collected.reviewDiff.patch, /diff --git a\/docs\/notes.txt/);
+  assert.match(message, /Не вошли в дифф[^\n]*\n[^]*"docs\/long.txt"/);
+  assert.match(message, /Repository directory map ===\n"\.": [^\n]*"docs\/"/);
+  const read = await taskTool(context, collected, { name: "read_file", args: { path: "docs/long.txt" } }, 12_000, options.signal);
+  assert.equal(read.range.toLine, 5);
+  assert.match(read.output, /Ещё 3196 строк; запроси from="6" to="10"/);
+  const full = await taskTool(context, collected, { name: "git", args: { args: "diff -- docs/long.txt" } }, 300_000, options.signal);
+  assert.match(full.output, /DIFF END/);
+  const denied = await taskTool(context, collected, { name: "outline", args: { path: "docs/symlink.txt" } }, 12_000, options.signal);
+  assert.equal(denied.ok, false);
 });

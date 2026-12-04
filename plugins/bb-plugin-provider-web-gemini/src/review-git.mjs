@@ -46,7 +46,7 @@ async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = fals
     if (allow.includes(error.code) && (!error.stderr?.length || args[0] === "rev-parse")) return null;
     const reason = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeds context budget"
       : error.killed ? "command timed out" : "command failed";
-    throw new Error(`git ${args[0]}: ${reason}`);
+    throw new Error(`git ${args[0]}: ${reason}`, { cause: error });
   }
   if (strict && result.stderr.length) throw new Error(`git ${args[0]}: ambiguous commit or Git warning`);
   return binary ? result.stdout : decoder.decode(result.stdout);
@@ -198,7 +198,7 @@ async function diffNames(root, revision, options, scope) {
   return names;
 }
 
-async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped }) {
+async function diffPart(root, revision, { maxBytes, signal, attributes, paths: pathspec = [], isolated, scope = ".", skipped, lean, statOnly }) {
   const options = { maxBytes, signal, attributes, isolated };
   const excluded = [];
   const names = await diffNames(root, revision, options, pathspec);
@@ -216,6 +216,30 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
   const args = ["diff", ...DIFF_OPTIONS, ...revision];
   const displayArgs = ["diff", ...relativeDiffOptions(scope), ...revision];
   let stat = "", patch = "", batch = [], batchBytes = 0;
+  const deferred = [];
+  const appendLeanPatch = async (file) => {
+    const remaining = lean.diffChars - patch.length;
+    if (remaining > 0) {
+      try {
+        const output = await git(root, [...displayArgs, "-U3", "--", literal(file)],
+          { ...options, maxBytes: Math.min(maxBytes, remaining * 4), binary: true });
+        let text;
+        try {
+          text = decodeText(output);
+        } catch {
+          excluded.push({ source: sessionPath(file, scope), reason: "binary, stat only" });
+          return;
+        }
+        if (lean.mask(patch + text).length <= lean.diffChars) {
+          patch += text;
+          return;
+        }
+      } catch (error) {
+        if (error.cause?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+      }
+    }
+    deferred.push(sessionPath(file, scope));
+  };
   const appendPatch = async (paths) => {
     if (!paths.length) return;
     const output = await git(root, [...displayArgs, "-U10", "--", ...paths.map(literal)], { ...options, binary: true });
@@ -245,7 +269,11 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
       else textPaths.push(file);
     }
     stat += await git(root, [...displayArgs, "--stat", "--stat-width=4096", "--", ...batch.map(literal)], options);
-    await appendPatch(textPaths);
+    if (!statOnly) {
+      if (lean) {
+        for (const file of textPaths) await appendLeanPatch(file);
+      } else await appendPatch(textPaths);
+    }
     if (Buffer.byteLength(stat) + Buffer.byteLength(patch) > maxBytes) throw new Error("Git diff exceeds context budget");
     batch = [];
     batchBytes = 0;
@@ -257,7 +285,7 @@ async function diffPart(root, revision, { maxBytes, signal, attributes, paths: p
     batchBytes += size;
   }
   await flush();
-  return { stat, patch, excluded };
+  return { stat, patch, excluded, ...(lean ? { deferred, paths } : {}) };
 }
 
 function withDiffExclusions(result, { excluded }) {
@@ -271,6 +299,33 @@ export async function collectDiff(root, pin, maxBytes, signal) {
     { source: "Git index diff", ...await diffPart(root, ["--cached"], options) },
     { source: "Git worktree diff", ...await diffPart(root, [], options) },
   ];
+}
+
+export async function collectLeanReview(root, pin, maxBytes, signal, lean) {
+  const diff = await diffPart(root, [pin.base, pin.sha], { maxBytes, signal, attributes: pin.sha, lean });
+  const dirs = [...new Set([".", ...diff.paths.map((file) => path.posix.dirname(file))])];
+  const rows = [];
+  let chars = 0;
+  for (const dir of dirs) {
+    const target = dir === "." ? pin.sha : `${pin.sha}:${dir}`;
+    // A directory containing only deleted files may be absent from the head.
+    const data = await git(root, ["ls-tree", "-z", "-d", target], { maxBytes, signal, allow: dir === "." ? [] : [128] })
+      .catch(async (error) => {
+        if (dir !== "." && !(await tree(root, pin.sha, signal, dir)).some((entry) => entry.type === "tree")) return "";
+        throw error;
+      });
+    const children = data?.split("\0").filter(Boolean).map((row) => row.slice(row.indexOf("\t") + 1))
+      .filter((child) => !sensitive(path.posix.join(dir, child))) ?? [];
+    const row = `${JSON.stringify(dir)}: ${children.slice(0, 20).map((child) => JSON.stringify(child + "/")).join(", ")}` +
+      (children.length > 20 ? " …; list_dir" : "");
+    chars += row.length + 1;
+    if (chars > 4000) {
+      rows.push("[Карта сокращена. Остальные каталоги доступны через list_dir.]");
+      break;
+    }
+    rows.push(row);
+  }
+  return { ...diff, map: rows.join("\n") };
 }
 
 export async function worktreeStatus(root, maxBytes, signal, isolated, scope = ".", skipped) {
@@ -373,10 +428,11 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     if (isolated && refs.length > 2) throw new Error("expected a range of two revisions");
     const base = isolated && refs.length === 2 ? await revision([refs[0]]) : pin.base;
     const target = isolated ? await revision(refs.slice(-1)) : sha;
-    const details = diff && base === pin.base && target === sha && (!files.length || files.includes("."))
+    const statOnly = opts.includes("--stat");
+    const details = diff && (!diff.lean || statOnly) && base === pin.base && target === sha && (!files.length || files.includes("."))
       ? diff
-      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope });
-    const output = opts.includes("--stat") ? details.stat : details.patch;
+      : await diffPart(root, [base, target], { maxBytes, signal, attributes: target, paths: gitScope(files, scope), isolated, scope, statOnly });
+    const output = statOnly ? details.stat : details.patch;
     return withDiffExclusions({ output, revision: target, revisionRange: [base, target] }, details);
   }
   if (sub === "show") {

@@ -20,7 +20,10 @@ const num = (name, legacyName, dflt) => {
 };
 
 export const TOOL_TIMEOUT_MS = num("WEB_GEMINI_TOOL_TIMEOUT_MS", "ARGON_TOOL_TIMEOUT_MS", 15_000);
-export const MAX_TOOL_RESULT_BYTES = 60_000;
+export const MAX_TOOL_RESULT_BYTES = num("WEB_GEMINI_TOOL_RESULT_BYTES", "ARGON_TOOL_RESULT_BYTES", 12_000);
+export const READ_WINDOW_LINES = 120;
+export const REPOSITORY_TOOLS = new Set(["read_file", "outline", "list_dir", "grep", "git"]);
+const MESSAGE_MATERIAL_BYTES = 60_000;
 export const MAX_MESSAGE_BYTES = num("WEB_GEMINI_MAX_MESSAGE_BYTES", "ARGON_MAX_MESSAGE_BYTES", 120_000);
 
 // provider-web-gemini §4.1: бюджет исходящего промпта (зеркалит
@@ -312,6 +315,7 @@ export function toolTitle(call) {
 
 const TOOL_KINDS = {
   read_file: "read",
+  outline: "read",
   list_dir: "read",
   grep: "search",
   git: "execute",
@@ -349,8 +353,8 @@ function runCmd(file, argv, opts = {}) {
 
 const err = (msg) => ({ error: msg });
 const lineNo = (v) => {
-  const n = parseInt(v, 10);
-  return Number.isInteger(n) && n >= 1 ? n : null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
 };
 
 /* ---------- §4: инструменты ---------- */
@@ -376,7 +380,7 @@ function splitArgs(s) {
   return out;
 }
 
-function toolReadFile(args, ctx) {
+function toolReadFile(args, ctx, outline = false) {
   const relStr = String(args.path ?? "").trim();
   if (!relStr) return err("missing required arg: path");
   if (isSensitivePath(relStr)) return err(SENSITIVE_DENIED);
@@ -397,15 +401,97 @@ function toolReadFile(args, ctx) {
   } catch (e) {
     return err(`cannot read ${relStr}: ${e.code || e.message}`);
   }
-  const from = lineNo(args.from);
-  const to = lineNo(args.to);
-  if (from !== null || to !== null) {
-    const lines = text.split("\n");
-    const f = Math.max(1, from ?? 1);
-    const t = Math.min(lines.length, to ?? lines.length);
-    text = f > t ? "" : lines.slice(f - 1, t).join("\n");
+  if (ctx.material) return { output: text };
+  const options = { ...ctx, mask: ctx.mask ?? maskForWeb };
+  return outline ? fileOutline(text, relStr, args, options) : readFileWindow(text, args, options);
+}
+
+export function readFileWindow(text, args, { mask, windowLines = READ_WINDOW_LINES, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const from = lineNo(args.from) ?? 1;
+  const to = Math.min(lineNo(args.to) ?? from + windowLines - 1, lines.length);
+  return formatFileRows(lines.slice(from - 1, to).map((text, index) => ({ text, line: from + index })),
+    from, to, lines.length, mask, maxResultBytes, windowLines, lineNo(args.to) == null);
+}
+
+export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+  const ext = path.extname(file).toLowerCase();
+  const patterns = {
+    js: [
+      /^\s*(?:(?:export|default|declare|abstract|async)\s+)*(?:(?:class|interface|enum|type)\s+|function\b\s*\*?\s*)([\w$]+)/,
+      /^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)(?::[^=]+)?\s*=>)/,
+      /^\s*(?:(?:public|private|protected|static|abstract|override|async|get|set)\s+)*([\w$#]+)\s*\([^)]*\)\s*(?::[^{}]+)?\s*\{/,
+    ],
+    py: [/^\s*(?:async\s+)?(?:def|class)\s+([\w]+)/],
+    go: [/^\s*func\s+(?:\([^)]*\)\s*)?(\w+)/, /^\s*type\s+(\w+)\s+(?:struct|interface)\b/],
+    md: [/^\s{0,3}#{1,6}[ \t]+(.+?)\s*$/],
+  };
+  const lang = /^\.(?:[cm]?[jt]sx?)$/.test(ext) ? "js"
+    : /^\.(?:md|mdx|markdown)$/.test(ext) ? "md" : ext.slice(1);
+  if (!Object.hasOwn(patterns, lang)) return { output: "Формат outline доступен для JS/TS, Python, Go и Markdown." };
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const from = lineNo(args.from) ?? 1;
+  const to = Math.min(lineNo(args.to) ?? lines.length, lines.length);
+  const rows = [];
+  let fence = null;
+  for (const [index, text] of lines.entries()) {
+    const line = index + 1;
+    if (lang === "md") {
+      const marker = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(text);
+      if (fence && marker?.[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = null;
+        continue;
+      }
+      if (fence) continue;
+      if (marker) { fence = marker[1]; continue; }
+    }
+    if (line < from || line > to) continue;
+    let name = patterns[lang].map((pattern) => pattern.exec(text)).find(Boolean)?.[1];
+    if (lang === "md") {
+      if (name) name = name.replace(/[ \t]+#+$/, "");
+      else if (/^\s{0,3}(?:=+|-+)\s*$/.test(lines[index + 1] ?? "") && /^\s{0,3}\p{L}/u.test(text)) name = text.trim();
+    }
+    if (name && !(lang === "js" && /^(?:if|while|for|switch|catch|with)$/.test(name))) {
+      rows.push({ line, text: `${line}: ${name}` });
+    }
   }
-  return { output: text };
+  return formatFileRows(rows, from, to, lines.length, mask, maxResultBytes);
+}
+
+function formatFileRows(rows, from, to, totalLines, mask, maxBytes, windowLines = READ_WINDOW_LINES, showNext = true) {
+  const content = mask(rows.map(({ text }) => text).join("\n"));
+  const hint = (next) => next <= totalLines
+    ? `[Ещё ${totalLines - next + 1} строк; запроси from="${next}" to="${Math.min(totalLines, next + windowLines - 1)}".]`
+    : "";
+  const suffix = showNext ? hint(to + 1) : "";
+  const full = [content, suffix].filter(Boolean).join("\n");
+  if (Buffer.byteLength(full) <= maxBytes) return { output: full, range: { fromLine: from, toLine: to, totalLines } };
+
+  // Keep the window aligned to source lines, even when a mask changes its size.
+  let count = rows.length;
+  while (count > 1) {
+    count = Math.floor(count / 2);
+    const next = rows[count].line;
+    const body = mask(rows.slice(0, count).map(({ text }) => text).join("\n"));
+    const result = body + "\n" + hint(next);
+    if (Buffer.byteLength(result) <= maxBytes) {
+      return { output: result, range: { fromLine: from, toLine: next - 1, totalLines },
+        truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(body) } };
+    }
+  }
+  const next = (rows[0]?.line ?? to) + 1;
+  const line = mask(rows[0]?.text ?? "");
+  const nextPage = hint(next);
+  const range = { fromLine: from, toLine: next - 1, totalLines };
+  const firstLine = [line, nextPage].filter(Boolean).join("\n");
+  if (Buffer.byteLength(firstLine) <= maxBytes) {
+    return { output: firstLine, range, truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(line) } };
+  }
+  const marker = "\n[Строка не поместилась целиком.]" + (nextPage ? "\n" + nextPage : "");
+  const result = limitResult(line + marker, maxBytes, marker);
+  return { ...result, range, truncated: { ...result.truncated, totalBytes: Buffer.byteLength(full) } };
 }
 
 function toolListDir(args, ctx) {
@@ -1113,7 +1199,7 @@ function extraArgs(args, allowed) {
 
 export function bbReadCommand({ name, args }) {
   if (name === "bb_task_show") {
-    const extra = extraArgs(args, ["key"]);
+    const extra = extraArgs(args, ["key", "from", "to"]);
     if (extra.length) return err(`unexpected args: ${extra.join(", ")}`);
     const key = String(args.key ?? "");
     if (!TASK_KEY_RE.test(key)) return err(`invalid key: ${key || "(empty)"}`);
@@ -1121,7 +1207,7 @@ export function bbReadCommand({ name, args }) {
   }
   if (name !== "bb_thread_output" && name !== "bb_thread_message") return null;
   const hasMessage = name === "bb_thread_message";
-  const extra = extraArgs(args, hasMessage ? ["threadId", "msg"] : ["threadId"]);
+  const extra = extraArgs(args, hasMessage ? ["threadId", "msg", "from", "to"] : ["threadId", "from", "to"]);
   if (extra.length) return err(`unexpected args: ${extra.join(", ")}`);
   const id = String(args.threadId ?? "");
   if (!THREAD_ID_RE.test(id)) return err(`invalid threadId: ${id || "(empty)"}`);
@@ -1145,12 +1231,7 @@ function toolBb(call) {
 
 /** §7.2: результат >60 КБ обрезается с явным суффиксом. */
 export function truncResult(text) {
-  const s = String(text ?? "");
-  if (Buffer.byteLength(s, "utf8") <= MAX_TOOL_RESULT_BYTES) return s;
-  return (
-    Buffer.from(s, "utf8").subarray(0, MAX_TOOL_RESULT_BYTES).toString("utf8") +
-    TRUNC_SUFFIX
-  );
+  return limitResult(String(text ?? ""), MAX_TOOL_RESULT_BYTES).output;
 }
 
 /** Обрезка UTF-8 строки по байтовому лимиту с сохранением валидности символов. */
@@ -1162,6 +1243,11 @@ export function limitResult(text, maxBytes, marker = TRUNC_SUFFIX) {
   let end = Math.max(0, maxBytes - Buffer.byteLength(suffix));
   while (end && (buf[end] & 0xc0) === 0x80) end--;
   return { output: buf.subarray(0, end).toString("utf8") + suffix, truncated: { includedBytes: end, totalBytes } };
+}
+
+export function limitToolOutput(text, args, maxBytes) {
+  if (Buffer.byteLength(text) <= maxBytes && args.from == null && args.to == null) return { output: text };
+  return readFileWindow(text, args, { mask: String, maxResultBytes: maxBytes });
 }
 
 export function truncateUtf8(str, maxBytes) {
@@ -1182,6 +1268,7 @@ export function executeTool(call, ctx = {}) {
   let out;
   switch (call.name) {
     case "read_file": out = toolReadFile(call.args, ctx); break;
+    case "outline": out = toolReadFile(call.args, ctx, true); break;
     case "list_dir": out = toolListDir(call.args, ctx); break;
     case "grep": out = toolGrep(call.args, ctx); break;
     case "git": out = toolGit(call.args, ctx); break;
@@ -1191,9 +1278,13 @@ export function executeTool(call, ctx = {}) {
     default: out = err(`unknown tool: ${call.name}`);
   }
   const text = out.error ? `error: ${out.error}` : String(out.output ?? "");
-  if (ctx.mask) return { ok: !out.error, ...limitResult(ctx.mask(text), ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES),
+  if (out.range && (call.name === "read_file" || call.name === "outline")) {
+    return { ok: true, output: out.output, ...(out.truncated ? { truncated: out.truncated } : {}),
+      ...(ctx.mask || ctx.includeRanges ? { range: out.range } : {}) };
+  }
+  if (ctx.material) return { ok: !out.error, ...limitResult(maskForWeb(text), MESSAGE_MATERIAL_BYTES) };
+  return { ok: !out.error, ...limitToolOutput((ctx.mask ?? maskForWeb)(text), call.args, ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES),
     ...(ctx.includeRanges && out.range ? { range: out.range } : {}) };
-  return { ok: !out.error, output: truncResult(maskForWeb(text)) };
 }
 
 /* ---------- §2/§3: системная шапка и цикл раундов ---------- */
@@ -1212,15 +1303,18 @@ export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, 
   if (repo) {
     lines.push(
       '<tool name="read_file" path="src/index.js" from="1" to="80"/>',
+      '<tool name="outline" path="src/index.js"/>',
       '<tool name="list_dir" path="plugins"/>',
       '<tool name="grep" pattern="pickBackend" path="plugins"/>',
       pinned ? '<tool name="git" args="diff --stat"/>' : '<tool name="git" args="diff --stat HEAD~1..HEAD"/>',
+      "outline — приближённый список объявлений JS/TS, Python, Go и заголовков Markdown с номерами строк. read_file и outline принимают включительные from/to.",
     );
   }
   lines.push(
     `<tool name="bb_thread_output" threadId="${THR}xxxxxxxxxx"/>`,
     `<tool name="bb_thread_message" threadId="${THR}xxxxxxxxxx" msg="2"/>`,
     '<tool name="bb_task_show" key="PLUG-129"/>',
+    "У обрезанного результата запроси продолжение той же команды с указанными from/to.",
     repo
       ? "git — только show|diff|log|blame|ls-files|status; bb_* — по указанным аргументам."
       : "bb_* — по указанным аргументам.",
@@ -1257,6 +1351,7 @@ export async function runToolLoop({
   maxRounds = MAX_TOOL_ROUNDS,
   isCancelled = () => false,
   toolText = (text) => text,
+  beforeFollowUp = null,
 }) {
   let message = firstMessage;
   let round = 0;
@@ -1299,6 +1394,7 @@ export async function runToolLoop({
     if (isCancelled()) {
       return { cancelled: true, forcedFinal: false, finalText: "", rounds: round, executed, lastRes };
     }
+    if (beforeFollowUp) message = await beforeFollowUp(message);
   }
 }
 
@@ -1349,7 +1445,7 @@ function fileCandidates(text, cwd, seen, out) {
     out.push({
       block: `file: ${rel}`,
       hint: `read_file("${rel}")`,
-      fetch: () => executeTool({ name: "read_file", args: { path: rel }, attrs: [["path", rel]] }, { cwd }),
+      fetch: () => executeTool({ name: "read_file", args: { path: rel } }, { cwd, material: true }),
     });
   }
 }
@@ -1440,7 +1536,7 @@ export function packFirstMessage({
         candidates.push({
           block: "git status --short",
           hint: 'git("status --short")',
-          fetch: () => executeTool({ name: "git", args: { args: "status --short" }, attrs: [["args", "status --short"]] }, { cwd }),
+          fetch: () => executeTool({ name: "git", args: { args: "status --short" } }, { cwd, material: true }),
         });
         candidates.push({
           block: "git diff HEAD",
@@ -1453,7 +1549,7 @@ export function packFirstMessage({
                 args: { args: `diff HEAD -- . ${excludeArgs}` },
                 attrs: [["args", "diff HEAD"]],
               },
-              { cwd },
+              { cwd, material: true },
             );
           },
         });
@@ -1484,7 +1580,7 @@ export function packFirstMessage({
     candidates.push({
       block: `file: ${title}`,
       hint: `read_file("${title}")`,
-      fetch: () => ({ ok: true, output: truncResult(maskForWeb(content)) }),
+      fetch: () => ({ ok: true, ...limitResult(maskForWeb(content), MESSAGE_MATERIAL_BYTES) }),
     });
   }
 
@@ -1504,7 +1600,7 @@ export function packFirstMessage({
         fetch: () =>
           executeTool(
             { name: "bb_thread_message", args: { threadId: id, msg }, attrs: [["threadId", id], ["msg", msg]] },
-            {},
+            { material: true },
           ),
       });
     } else {
@@ -1512,7 +1608,7 @@ export function packFirstMessage({
         block: `thread: ${id}`,
         hint: `bb_thread_output("${id}")`,
         fetch: () =>
-          executeTool({ name: "bb_thread_output", args: { threadId: id }, attrs: [["threadId", id]] }, {}),
+          executeTool({ name: "bb_thread_output", args: { threadId: id }, attrs: [["threadId", id]] }, { material: true }),
       });
     }
   }
@@ -1528,7 +1624,7 @@ export function packFirstMessage({
       block: `task: ${key0}`,
       hint: `bb_task_show("${key0}")`,
       fetch: () =>
-        executeTool({ name: "bb_task_show", args: { key: key0 }, attrs: [["key", key0]] }, {}),
+        executeTool({ name: "bb_task_show", args: { key: key0 }, attrs: [["key", key0]] }, { material: true }),
     });
   }
 
