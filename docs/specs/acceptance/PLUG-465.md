@@ -1,0 +1,48 @@
+# Договор приёмки — провайдер «Gemini (AI Studio)» (поток B PR #34)
+
+Нормативный текст: `docs/specs/provider-web-gemini-aistudio.md` r3, `docs/specs/provider-argon.md` r36, `docs/specs/provider-web-gemini-inner-agent.md` r20, `docs/adr/0053-web-gemini-aistudio-second-site.md`. Все проверки — тесты в новых файлах: на базовом коммите их нет.
+
+| № | Пункт | Файл и имя теста | Ожидание |
+|---|---|---|---|
+| B1 | Кулдаун, парковка и `lockedModels` от AI Studio пишутся в `sites.aistudio` и не меняют поля сайта `gemini`, и наоборот; отсутствие `carbon` в списке сайта (`MODEL_MISSING`) пишет `carbon` в `sites.aistudio.lockedModels`, не паркует аккаунт и не меняет общий `tier` | `tests/site-health.test.mjs`: `account health is tracked per site` | `ok` |
+| B2 | Аккаунт в кулдауне Gemini Web выбирается для AI Studio и наоборот; занятый одним сайтом аккаунт второй сайт не получает | тот же файл: `pool picks by site health, lease stays shared` | `ok` |
+| B3 | Запись без `sites` читается как раньше; `sites` и `breakers` переживают чтение и запись; `lockedModels` в `sites` нормализуются; прежние `loadState`/`saveState` из `tests/fixtures/legacy-state-io.mjs` (копия с `origin/main` `78194d30`) сохраняют `sites` | тот же файл: `state schema is backward compatible` | `ok` |
+| B4 | Для AI Studio правило тарифа не действует; модель вне таблицы идентификаторов даёт отказ без парковки сайта `gemini` | тот же файл: `studio model gating ignores web tiers` | `ok` |
+| B5 | `unpark --site aistudio` и `unlock --site aistudio` меняют только состояние сайта | тот же файл: `ops commands are site scoped` | `ok` |
+| B6 | Каждая строка таблицы aistudio §8: категория, кулдаун, парковка, ротация и начало строки исхода; `AiStudioError` без кода даёт `site-error`; `LEVEL_MISSING` и `MODEL_UNKNOWN` не меняют состояние аккаунта и не ротируют; в строках `stalled` и `unknown dialog` нет полей `status` и `dialog` | `tests/studio-classify.test.mjs`: `every studio error code maps to its table row` | `ok` |
+| B7 | Полный текст `Provider error: <сообщение>: <data JSON>` для каждого кода таблицы не содержит шаблонов `BUILTIN_QUOTA_PATTERNS` и `BUILTIN_UNAVAILABLE_PATTERNS`: при тексте сайта «Rate limit exceeded» и «quota exceeded», при `chars=1429000`, при каталоге `turn-0429`, при отказе сбора с вложением `quota-notes.md`; в `error.data` нет поля `category`; список шаблонов сверяется с `plugins/bb-plugin-orchestrator/src` | тот же файл: `full error text never trips the watchdog patterns` | `ok` |
+| B8 | После первого `site-unavailable` берётся не более одного нового аккаунта при любой категории следующего отказа; новый аккаунт без повторов; суммарное ожидание повторов не больше бюджета, повтор с задержкой больше остатка не выполняется (`throttled`: один повтор через 180 с, второго нет); в раунде инструментов ротации нет | тот же файл: `site-unavailable rotation and retry budget are capped` | `ok` |
+| B9 | `ACCOUNT_BLOCKED` паркует `sites.aistudio` на 7 суток без ротации; `PERMISSION` паркует на 1 час с ротацией | тот же файл: `human-action codes park the site state` | `ok` |
+| B10 | В ходе задачи режим `upload` даёт `not_started`; драйвер не вызван | `tests/studio-guards.test.mjs`: `task turns never upload to Drive` | `ok` |
+| B11 | Research-задача на AI Studio получает `not_started`; драйвер не вызван | тот же файл: `research tasks are refused on AI Studio` | `ok` |
+| B12 | При `SITE = "aistudio"` действующий `maxTotalBytes` не больше `MAX_INLINE_CHARS − 100 000`; необязательные материалы отрезаются; обязательные сверх предела завершают ход на сборе строкой `request too large: bytes=… limit=…` без имени вложения | тот же файл: `task package budget follows the studio message limit` | `ok` |
+| B13 | Недопустимый `WEB_GEMINI_AISTUDIO_URL` — сервер не стартует; loopback и официальный адрес принимаются; без `src/aistudio-driver.js` сервер не стартует | тот же файл: `studio start-up guards` | `ok` |
+| B14 | `resolveServerScript({ requireFiles })`: внешний каталог с драйвером выбирается, без драйвера нет | тот же файл: `studio launch prefers a mirror that has the driver` | `ok` |
+| B15 | В `acp-server.mjs` одно чтение `process.env.WEB_GEMINI_SITE`; дубля сброса `s.cancelled` перед очередью нет | тот же файл: `site is resolved once` (тест читает исходник) | `ok` |
+| B16 | После отмены и истечения `STOP_WAIT_MS` вкладка попытки закрыта, затем аренда отпущена; при остановке сервера ожидание не больше 30 с | тот же файл: `cancel and shutdown waits are bounded` | `ok` |
+| B17 | Запись сессии или хода с другим `site`: `convId` и `backendId` не восстанавливаются, ход получает повторную доставку пакета в новый чат | тот же файл: `conversation of another site is not resumed` | `ok` |
+| B18 | Перехват копирования работает в продолженной вкладке после перезагрузки страницы | `tests/studio-capture.test.mjs`: `copy capture is re-armed on every turn` | `ok` |
+| B19 | В ходе задачи сбой перехвата после 3 попыток даёт `capture failed:`; текст страницы ответом не становится | тот же файл: `task turn fails closed when markdown capture fails` | `ok` |
+| B20 | В обычном чате при пустом перехвате ответ — текст страницы с `textSource: "aistudio-dom"`; `copyMismatch` источник не меняет | тот же файл: `chat falls back to page text and mismatch is diagnostic only` | `ok` |
+| B21 | Тесты драйвера не пропускаются: браузер из `GEMINI_CHROME_BIN` / `CHROME_BIN` или playwright; в `tests/aistudio-driver.test.mjs` нет опции `skip`, без браузера `setup` падает | тот же файл: `driver tests cannot be skipped` (тест читает исходник) | `ok` |
+| B22 | Зарегистрировано 3 провайдера; у AI Studio режимы `["full"]`, только чтение, `WEB_GEMINI_SITE=aistudio`, `WEB_GEMINI_HEADLESS=xvfb`. В существующем `tests/provider-web-gemini.test.mjs` счётчик регистраций меняется с 2 на 3 | `tests/studio-guards.test.mjs`: `three providers are registered and studio is read-only` | `ok` |
+| B23 | Драйвер на макете: временный чат включён, Grounding выключен, модель и уровень выставлены и перечитаны, ответ получен перехватом Markdown | `tests/aistudio-driver.test.mjs`: `happy path: settings are applied and the Markdown answer is returned` | `ok` |
+| B24 | Драйвер на макете: продолжение в помеченной вкладке; файлы `inline` блоками `<<<BB_FILE …>>>`; диалог согласия даёт `UPLOAD_CONSENT` и не нажимается; отменённая загрузка убирает плашки | тот же файл: `follow-ups reuse the marked AI Studio tab; files are explicit until upload consent` и `copies the verified answer, counts duplicate names and clears a cancelled upload` | `ok` |
+| B25 | Драйвер на макете: отказ по нагрузке в новом чате повторяется с чистой вкладки, в продолжении — кнопкой «Rerun this turn»; отмена нажимает Stop | тот же файл: `capacity retry reopens a fresh chat and reruns the failed follow-up` и `cancel presses Stop and leaves the page` | `ok` |
+| B26 | Сервер с драйвером-заглушкой: раунд инструмента идёт в тот же `convId`, файл из `resource_link` доходит до драйвера, предупреждение про Drive приходит отдельным обновлением; после отмены принимается следующий запрос | `tests/aistudio-server-round3.test.mjs`: `AI Studio server tool round keeps conversation, files and Drive warning separate` и `server accepts the next ordinary prompt after cancellation` | `ok` |
+| B27 | Тесты PR приведены к r3, не удалены: `failure classes map onto the pool's rotation rules` ждёт `WEB_GEMINI_AISTUDIO_SITE_LIMIT` → `site-limit` (кулдаун по тексту), `WEB_GEMINI_AISTUDIO_UNAVAILABLE` → `site-unavailable`; `unknown model has no AI Studio id` ждёт `WEB_GEMINI_AISTUDIO_MODEL_UNKNOWN` → `request-unsupported` (не `ARGON_MODEL_UNAVAILABLE`); тест отказа по нагрузке (в PR `capacity refusal … becomes a rotatable 'unavailable' error`) ждёт `kind === "capacity"` (поле `kind` — подвид по aistudio §8). Проверки `auth-dead` для обычной ошибки «sign in required» и `unknown-dialog` для `WEB_GEMINI_UNKNOWN_DIALOG` в `failure classes map …` остаются как есть (матрица argon §3.4) . Остальные проверки `e.kind` с прежними значениями класса (`failed` и др., например `a chat that vanishes after submit is reported, not waited on forever` → код строки `site-error`) переводятся на код или категорию по таблице aistudio §8 | `tests/aistudio-driver.test.mjs`: эти тесты по имени | `ok` |
+
+## Как проверять (вручную: ревьюер и куратор)
+
+Смотрит ревьюер: существующие тесты не ослаблены — в `git diff origin/main -- tests/` нет удалённых `assert`; тесты, перенесённые из PR #34, приведены к r3 правкой ожиданий, а не удалением проверок (B27).
+
+Размеченного блока команд для узла `checks` в договоре нет намеренно. Узел запускает команды из корня репозитория, где нет `package.json`; в политике проекта `checks` не задан, поэтому разрешены только `npm test`, `npm run test`, `npm run test:*`, а флаг `--prefix` в командах договора запрещён (`workgraph.ts`: `DEFAULT_ALLOWED_RUNNERS`, `ALLOWED_CONTRACT_FLAGS`, `cwd: workRoot`). Команду для каталога плагина машина сейчас выполнить не может. Без размеченного блока предпроверка «красные тесты до кода» штатно пропускается и договор пустым не считается (orchestrator.md §34 п. 5).
+
+Команды запускаются из каталога `plugins/bb-plugin-provider-web-gemini`:
+
+```text
+node --test --test-timeout=240000 tests/site-health.test.mjs tests/studio-classify.test.mjs tests/studio-guards.test.mjs tests/studio-capture.test.mjs tests/aistudio-driver.test.mjs tests/aistudio-server-round3.test.mjs
+WEB_GEMINI_STATE_DIR=<временный каталог> npm test
+```
+
+Первая команда: все названные тесты есть в выводе со статусом `ok`, упавших и пропущенных нет. Вторая: полный набор без упавших. До кода первая команда падает: файлов нет.
