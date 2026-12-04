@@ -138,6 +138,11 @@ describe("system theme reconciliation", () => {
     document.documentElement.classList.toggle("dark", !systemDark);
     const media = mockSystemTheme(systemDark);
     const storageLength = window.localStorage.length;
+    const storageWrites = [
+      vi.spyOn(Storage.prototype, "setItem"),
+      vi.spyOn(Storage.prototype, "removeItem"),
+      vi.spyOn(Storage.prototype, "clear"),
+    ];
     const events = captureStorageEvents();
 
     mountSync();
@@ -147,6 +152,7 @@ describe("system theme reconciliation", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(systemDark);
     expect(window.localStorage.length).toBe(storageLength);
     expect(window.localStorage.getItem(THEME_KEY)).toBe(stored);
+    for (const write of storageWrites) expect(write).not.toHaveBeenCalled();
   });
 
   it.each([
