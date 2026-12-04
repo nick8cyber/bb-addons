@@ -245,6 +245,24 @@ test("follow-ups reuse the marked AI Studio tab; files are explicit until upload
   fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
 });
 
+test("inline files with CRLF or CR line endings are delivered whole", { skip: !haveChrome && "no Chrome" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-crlf-"));
+  const file = path.join(dir, "windows.txt");
+  fs.writeFileSync(file, "line one\r\nline two\r\nold mac\rend\r\n");
+  try {
+    const res = await run({ prompt: "check\r\nthis", files: [file] });
+    assert.equal(res.meta.files[0].name, "windows.txt");
+    const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+    try {
+      const bodies = await Promise.all(b.contexts()[0].pages().map((page) => page.evaluate(() => document.body.dataset.received)));
+      const body = bodies.find((value) => value?.includes("line one"));
+      assert.ok(body.includes("check\nthis"));
+      assert.ok(body.includes("line one\nline two\nold mac\nend\n"));
+      assert.equal(res.meta.insertedChars, body.length);
+    } finally { await b.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("failure classes map onto the pool's rotation rules", async () => {
   const { classifyFailure } = await import("../acp-server.mjs");
   const unavailable = classifyFailure(Object.assign(new Error("AI Studio model error: Model isn't available right now. Please wait a minute and try again."), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" }));

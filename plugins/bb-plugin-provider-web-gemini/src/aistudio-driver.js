@@ -531,7 +531,9 @@ async function sendAttempt({
     for (const l of SWITCHES) meta.switches[l] = await switchState(page, l);
     const uploadBase = await readState(page);
 
-    let text = String(prompt).replace(/\r\n/g, '\n');
+    // textarea.value сам приводит CRLF и одиночный CR к LF; нормализуем заранее, чтобы длина поля совпала.
+    const normalizeNewlines = (value) => String(value).replace(/\r\n?/g, '\n');
+    let text = normalizeNewlines(prompt);
     if (selectedFileMode === 'inline' && requestedFiles.length) {
       const blocks = [];
       for (const raw of requestedFiles) {
@@ -544,6 +546,7 @@ async function sendAttempt({
           e.rotatable = false;
           throw e;
         }
+        body = normalizeNewlines(body);
         const name = path.basename(filePath);
         const id = crypto.randomBytes(12).toString('hex');
         blocks.push(`<<<BB_FILE id=${id} name=${JSON.stringify(name)}>>>\n${body}\n<<<BB_END_FILE id=${id}>>>`);
