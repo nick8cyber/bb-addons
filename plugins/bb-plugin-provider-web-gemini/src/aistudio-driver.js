@@ -270,6 +270,48 @@ function sameOrigin(page) {
   try { return new URL(page.url()).origin === new URL(baseUrl()).origin; } catch { return false; }
 }
 
+// page.evaluate без тайм-аута висит на вкладке с зависшим рендерером или открытым alert.
+function evaluateWithin(page, fn, arg, ms, fallback) {
+  let timer;
+  return Promise.race([
+    page.evaluate(fn, arg).catch(() => fallback),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+const stopWaitMs = () => Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) : 20_000;
+
+// Останавливает генерацию так же, как человек: кнопкой Stop. Затем ждёт, пока кнопка снова станет Run
+// и индикатор загрузки исчезнет. true — генерация остановлена, false — остановить не удалось.
+async function stopAndSettle(page, ms = stopWaitMs()) {
+  const until = Date.now() + ms;
+  let lastPress = 0;
+  while (Date.now() < until) {
+    const state = await evaluateWithin(page, () => {
+      const button = document.querySelector('button.ctrl-enter-submits');
+      return { stop: /stop/i.test(button?.innerText || ''), busy: Boolean(document.querySelector('ms-chat-loading-indicator')) };
+    }, undefined, 2000, null);
+    if (state && !state.stop && !state.busy) return true;
+    if (state?.stop && Date.now() - lastPress >= 2000) {
+      lastPress = Date.now();
+      const clicked = await evaluateWithin(page, () => {
+        const button = document.querySelector('button.ctrl-enter-submits');
+        if (!button || !/stop/i.test(button.innerText)) return false;
+        button.focus();
+        button.click();
+        return true;
+      }, undefined, 2000, false);
+      if (!clicked) {
+        // cookie-плашка может перекрывать кнопку: резерв через фокус и Enter
+        await page.locator(SEL.run).focus({ timeout: 1000 }).catch(() => {});
+        await page.keyboard.press('Enter').catch(() => {});
+      }
+    }
+    await sleep(Math.min(250, Math.max(0, until - Date.now())));
+  }
+  return false;
+}
+
 async function markPage(page, convId) {
   await page.evaluate((id) => {
     window.name = 'bb-aistudio:' + id;
@@ -279,10 +321,10 @@ async function markPage(page, convId) {
 }
 
 async function pageMarker(page) {
-  return page.evaluate(() => ({
+  return evaluateWithin(page, () => ({
     name: window.name.startsWith('bb-aistudio:') ? window.name.slice('bb-aistudio:'.length) : '',
     lastUsedAt: Number(window.__aistudioLastUsedAt || 0),
-  })).catch(() => ({ name: '', lastUsedAt: 0 }));
+  }), undefined, 2000, { name: '', lastUsedAt: 0 });
 }
 
 async function cleanupTabs(ctx, activeId, idleMs) {
@@ -462,6 +504,7 @@ async function sendAttempt({
   const browser = await pw.chromium.connectOverCDP(`http://127.0.0.1:${port || process.env.GEMINI_CDP_PORT || '9222'}`);
   const draft = { pending: false };
   let page = null;
+  let submitAttempted = false; // Run/Rerun мог запустить генерацию в этой вкладке
   let preservePage = Boolean(convId && !isNewChat);
   const meta = { site: 'aistudio', model: modelId, thinking, grounding: Boolean(grounding), temporary: useTemporary, promptChars: prompt.length, account: accountId, resumed: Boolean(convId && !isNewChat), fileMode: selectedFileMode };
   const cancelReason = () => {
@@ -474,6 +517,7 @@ async function sendAttempt({
     const ctx = browser.contexts()[0];
     const idleMs = Number(process.env.WEB_GEMINI_AISTUDIO_TAB_IDLE_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_TAB_IDLE_MS) : 2 * 60 * 60_000;
     await cleanupTabs(ctx, convId, idleMs);
+    check();
     if (convId && !isNewChat) {
       for (const candidate of ctx.pages()) {
         if (!sameOrigin(candidate)) continue;
@@ -508,25 +552,32 @@ async function sendAttempt({
       await page.bringToFront().catch(() => {});
     }
     page.setDefaultTimeout(10_000);
+    check();
     const activeConvId = convId || `aist-${accountId || port || 'default'}-${crypto.randomUUID()}`;
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
-    if (!convId || isNewChat) await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    if (!convId || isNewChat) await interruptible(page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 }), check);
+    check();
     if (!sameOrigin(page)) {
       if (/\/sorry\//.test(page.url())) throw new AiStudioError('blocked', 'AI Studio captcha page');
       throw new AiStudioError('login', 'AI Studio session is not authenticated: unexpected navigation');
     }
     await markPage(page, activeConvId);
 
-    meta.accountButtonPresent = await assertUsable(page, log);
-    await sleep(2500);
+    meta.accountButtonPresent = await interruptible(assertUsable(page, log), check);
+    await interruptible(sleep(2500), check);
+    // Настройки меняются кликами: их не обрываем на середине, а проверяем отмену между шагами.
     if (!convId || isNewChat) {
       meta.temporary = await ensureTemporary(page, useTemporary, log);
       if (meta.temporary !== useTemporary) throw new AiStudioError('layout', `temporary chat is ${meta.temporary}, wanted ${useTemporary}`);
+      check();
     }
     meta.modelCard = (await ensureModel(page, modelId, log)).slice(0, 160);
+    check();
     meta.thinkingShown = await ensureThinking(page, thinking, log);
+    check();
     meta.groundingState = await ensureGrounding(page, Boolean(grounding), log);
+    check();
     meta.switches = {};
     for (const l of SWITCHES) meta.switches[l] = await switchState(page, l);
     const uploadBase = await readState(page);
@@ -573,7 +624,7 @@ async function sendAttempt({
     const before = await readState(page);
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
-    const tSend = Date.now();
+    if (retryTurn) submitAttempted = true;
     const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check, beforeRetry);
     if (reran) {
       before.modelTurns = retryTurn.baseline;
@@ -597,6 +648,7 @@ async function sendAttempt({
       if (got !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got} of ${text.length} chars`);
       if (cancelReason()) throw new AiStudioError('cancelled', 'prompt cancelled before submit');
 
+      submitAttempted = true;
       await tb.press('Control+Enter');
       log('run pressed (Ctrl+Enter)');
       for (let i = 0; ; i++) {
@@ -610,6 +662,8 @@ async function sendAttempt({
       }
     }
     draft.pending = false;
+    // Часы ответа идут от подтверждённой отправки: загрузка файлов и Rerun их не съедают.
+    const tSend = Date.now();
     log('submitted');
     if (typeof onSubmitted === 'function') { try { onSubmitted(); } catch {} }
 
@@ -619,15 +673,9 @@ async function sendAttempt({
       await sleep(pollMs);
       const why = cancelReason();
       if (why) {
-        // stop generation the way a user would: press the Stop button
-        await page.evaluate(() => {
-          const b = document.querySelector('button.ctrl-enter-submits');
-          if (b && /stop/i.test(b.innerText)) { b.focus(); b.click(); }
-        }).catch(async () => {
-          await page.locator(SEL.run).focus().catch(() => {});
-          await page.keyboard.press('Enter').catch(() => {});
-        });
-        throw new AiStudioError('cancelled', `prompt cancelled (${why})`);
+        // Stop с ожиданием остановки выполняется в catch, как и для зависания и таймаута.
+        const reason = signal?.aborted ? signal.reason || why : why;
+        throw new AiStudioError('cancelled', `prompt cancelled (${reason})`, { cancelReason: reason });
       }
       try { st = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts }); errStreak = 0; } catch (e) {
         if (++errStreak >= 8) throw new AiStudioError('failed', `AI Studio page unreadable: ${String(e.message).slice(0, 160)}`);
@@ -734,6 +782,18 @@ async function sendAttempt({
       e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta, maskText);
     }
     if (e && typeof e === 'object') e.aistudioMeta = meta;
+    if (submitAttempted && page && !page.isClosed()) {
+      // Генерация могла продолжиться после зависания, таймаута, ошибки или отмены. Вкладка разговора
+      // остаётся для следующего хода только когда генерация действительно остановлена.
+      const stopped = await stopAndSettle(page, preservePage ? stopWaitMs() : 1000);
+      meta.stoppedAfterFailure = stopped;
+      if (!stopped && preservePage) {
+        preservePage = false;
+        if (e && typeof e === 'object' && typeof e.message === 'string') {
+          e.message += '. Генерацию в AI Studio не удалось остановить, вкладка разговора закрыта; следующее сообщение начнёт новый чат без прежнего контекста';
+        }
+      }
+    }
     if (draft.pending && page && preservePage) {
       try {
         const shelf = page.locator('.composer-attachments-shelf ms-prompt-media');

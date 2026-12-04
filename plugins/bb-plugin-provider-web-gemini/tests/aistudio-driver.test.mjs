@@ -39,7 +39,15 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 const Q = new URLSearchParams(location.search);
 const MODE = (document.cookie.match(/mockmode=(\\w+)/) || [])[1] || 'ok';
 const $ = (id) => document.getElementById(id);
-let temporary = false, generating = false, lastAnswer = '';
+let temporary = false, generating = false, lastAnswer = '', pending = [];
+function stop() {
+  if (document.body.dataset.unstoppable) return;
+  setTimeout(() => {
+    pending.forEach(clearTimeout); pending = [];
+    document.querySelectorAll('ms-chat-loading-indicator').forEach((x) => x.remove());
+    generating = false; $('run').textContent = 'Run Ctrl';
+  }, Number(document.body.dataset.stopDelay || 0));
+}
 $('more').onclick = () => $('menu').classList.toggle('hidden');
 $('temp').onclick = () => { temporary = true; $('menu').classList.add('hidden'); $('hdr').textContent = "Temporary chat Your conversation won't be saved automatically"; };
 $('think').onclick = () => $('opts').classList.toggle('hidden');
@@ -77,6 +85,14 @@ function send(rerun = false) {
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
+  if (text === 'hang') {
+    // генерация молчит; без Stop через hangMs допишет устаревший ответ
+    pending.push(setTimeout(() => {
+      m.remove(); turn('model', '<ms-text-chunk>STALE ANSWER</ms-text-chunk>');
+      generating = false; $('run').textContent = 'Run Ctrl';
+    }, Number(document.body.dataset.hangMs || 4000)));
+    return;
+  }
   if (MODE === 'ratelimit' || MODE === 'ratelimittoast') {
     const error = document.createElement('div');
     error.className = MODE === 'ratelimit' ? 'model-error' : 'v4-toast-error';
@@ -137,7 +153,7 @@ function send(rerun = false) {
   }, 2200);
 }
 $('tb').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.ctrlKey) send(); });
-$('run').onclick = send;
+$('run').onclick = () => generating ? stop() : send();
 </script>`;
 
 function freePort() {
@@ -145,7 +161,10 @@ function freePort() {
 }
 
 async function startMock() {
-  const srv = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); res.end(MOCK_HTML); });
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(req.url.startsWith("/blank") ? "<!doctype html><title>Loading</title>" : MOCK_HTML);
+  });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   return { srv, url: `http://127.0.0.1:${srv.address().port}` };
 }
@@ -261,6 +280,74 @@ test("inline files with CRLF or CR line endings are delivered whole", { skip: !h
       assert.equal(res.meta.insertedChars, body.length);
     } finally { await b.close(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function studioTab(b, convId) {
+  for (const page of b.contexts()[0].pages()) {
+    if (await page.evaluate(() => window.name) === "bb-aistudio:" + convId) return page;
+  }
+}
+
+test("a stalled follow-up is stopped before the tab serves the next turn", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  try {
+    const seed = await run();
+    const tab = await studioTab(b, seed.convId);
+    await tab.evaluate(() => { document.body.dataset.hangMs = "4000"; document.body.dataset.stopDelay = "600"; });
+    const follow = { convId: seed.convId, isNewChat: false };
+    await assert.rejects(run({ ...follow, prompt: "hang", stallMs: 800 }), (e) => e.kind === "stalled" && e.aistudioMeta.stoppedAfterFailure === true);
+    assert.match(await tab.locator("#run").innerText(), /^Run/, "the driver waited until Run returned");
+    const next = await run({ ...follow, prompt: "follow up after stall" });
+    assert.equal(next.text, "follow up after stall");
+    await new Promise((resolve) => setTimeout(resolve, 4500));
+    assert.equal(await tab.getByText("STALE ANSWER").count(), 0, "the stopped generation never lands in a later turn");
+  } finally { await b.close(); }
+});
+
+test("cancelling a follow-up waits for Stop to take effect", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  try {
+    const seed = await run();
+    const tab = await studioTab(b, seed.convId);
+    await tab.evaluate(() => { document.body.dataset.hangMs = "60000"; document.body.dataset.stopDelay = "800"; });
+    const controller = new AbortController();
+    await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "hang", signal: controller.signal,
+      onSubmitted: () => setTimeout(() => controller.abort(), 300) }), { code: "ARGON_CANCELLED" });
+    assert.equal(tab.isClosed(), false);
+    assert.match(await tab.locator("#run").innerText(), /^Run/);
+    const next = await run({ convId: seed.convId, isNewChat: false, prompt: "follow up after cancel" });
+    assert.equal(next.text, "follow up after cancel");
+  } finally { await b.close(); }
+});
+
+test("a generation that cannot be stopped closes the conversation tab", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS = "1500";
+  try {
+    const seed = await run();
+    const tab = await studioTab(b, seed.convId);
+    await tab.evaluate(() => { document.body.dataset.hangMs = "60000"; document.body.dataset.unstoppable = "1"; });
+    await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "hang", stallMs: 800 }),
+      (e) => e.kind === "stalled" && /не удалось остановить/.test(e.message));
+    assert.equal(tab.isClosed(), true);
+    await assert.rejects(run({ convId: seed.convId, isNewChat: false, prompt: "follow up" }), { code: "WEB_GEMINI_CONVERSATION_LOST" });
+  } finally {
+    delete process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS;
+    await b.close();
+  }
+});
+
+test("tab preparation stops on cancellation", { skip: !haveChrome && "no Chrome", timeout: 60000 }, async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  setTimeout(() => controller.abort("cancelled"), 300);
+  // промпт-поле не появится: без отмены драйвер ждал бы его 45 с
+  const original = process.env.WEB_GEMINI_AISTUDIO_URL;
+  process.env.WEB_GEMINI_AISTUDIO_URL = ctx.mock.url + "/blank";
+  try {
+    await assert.rejects(run({ signal: controller.signal }), { code: "ARGON_CANCELLED" });
+  } finally { process.env.WEB_GEMINI_AISTUDIO_URL = original; }
+  assert.ok(Date.now() - started < 10_000, "cancellation is honoured during preparation");
 });
 
 test("failure classes map onto the pool's rotation rules", async () => {
