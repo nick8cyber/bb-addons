@@ -13,11 +13,14 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as webTools from "./src/web-tools.mjs";
-import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
+import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, isLeanReview, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool, taskToolLimits } from "./src/inner-context.mjs";
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
+import { extractSummary, summarizeExchanges, summaryRequest } from "./src/review-continuation.mjs";
 import * as journal from "./src/turn-journal.mjs";
+import { appendRequest, DEFAULT_METRICS_MAX_BYTES, DEFAULT_METRICS_RETENTION_MS, pruneRequests } from "./src/request-log.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
+import modelRefusal from "./src/model-refusal.cjs";
 import { resultPaths, WorktreeWriter } from "./src/worktree-writer.mjs";
 import {
   existsSync,
@@ -38,6 +41,12 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(join(HERE, "package.json"));
 const browserGroups = require("./src/browser-groups.cjs");
+const { MODEL_REFUSAL_CODE, isModelRefusal, modelRefusalError } = modelRefusal;
+const MODEL_REFUSAL_RETRY_MS = 2_000;
+// AI Studio показал «Enable URL Context» (или ответ из одних мыслей): одно поручение в том же разговоре.
+const URL_CONTEXT_CODE = "WEB_GEMINI_AISTUDIO_URL_CONTEXT";
+export const URL_CONTEXT_NOTICE = "URL Context недоступен. Ссылки и имена вида *.md — это пути в репозитории; " +
+  "читай их только командами <tool .../> из описания инструментов. Продолжай задачу.";
 
 // Diagnostics must stay off stdout — it is the JSON-RPC channel.
 console.log = console.error;
@@ -51,12 +60,54 @@ const BB_THREAD_ARG = process.argv.find((arg) => arg.startsWith("--bb-thread-id=
   (process.env.BB_THREAD_ID ? "--bb-thread-id=" + process.env.BB_THREAD_ID : undefined);
 const BB_THREAD_ID = BB_THREAD_ARG?.slice("--bb-thread-id=".length);
 const SESSION_ACCESS = process.argv.find((arg) => arg.startsWith("--session-access="))?.split("=")[1];
-const WRITE_LAUNCH = SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
+const STUDIO = process.env.WEB_GEMINI_SITE?.toLowerCase() === "aistudio";
+const PRIMARY_SITE = STUDIO ? "aistudio" : "gemini";
+const SITE_MODES = ["aistudio", "gemini", "auto"];
+const SITE_NAMES = { aistudio: "AI Studio", gemini: "Gemini Web" };
+const SITE_FAILURE_LABELS = {
+  "cooldown": "пауза для аккаунта",
+  "rate-limit": "лимит аккаунта",
+  "model-unavailable": "модель недоступна на аккаунте",
+  "model-locked": "модель недоступна на аккаунте",
+  "auth-dead": "требуется вход в аккаунт",
+  "upload-consent": "требуется согласие на загрузку файлов аккаунта",
+  "permission": "отказ в доступе для аккаунта",
+  "model-refusal": "шаблонный отказ модели на аккаунте",
+  "url-context": "нет ответа (запрос URL Context) на аккаунте",
+  "unknown-dialog": "требуется подтверждение для аккаунта",
+  "transient": "сбой запроса на аккаунте",
+};
+function defaultSiteMode() {
+  const mode = process.env.WEB_GEMINI_SITE_MODE?.toLowerCase();
+  return SITE_MODES.includes(mode) ? mode : STUDIO ? "auto" : "gemini";
+}
+// Запись проверяет файловый ответ по истории разговора. AI Studio и защищённый Web-маршрут
+// (временный чат, переход с AI Studio) историю не читают, поэтому такие разговоры только для чтения.
+function readOnlyConversation(s) {
+  if (!s.convId) return null;
+  if (s.site === "aistudio") return "AI Studio conversations are read-only";
+  if (s.guardAccountGate || s.temporaryChat || s.convId.startsWith("web-temp-")) {
+    return "guarded Gemini Web conversations are read-only";
+  }
+  return null;
+}
+function sitesForSession(s) {
+  if (s.convId) return [s.site ?? "gemini"];
+  return sitesForNewChat(s);
+}
+function sitesForNewChat(s) {
+  if (sessionMode(s) === "write") return ["gemini"];
+  const mode = s.siteMode ?? defaultSiteMode();
+  return mode === "auto" ? [PRIMARY_SITE, PRIMARY_SITE === "aistudio" ? "gemini" : "aistudio"] : [mode];
+}
+const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
+// Upper bound for waiting on an AI Studio attempt after cancel/deadline before the turn is closed anyway.
+const STUDIO_STOP_WAIT_MS = Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_STOP_WAIT_MS) : 120_000;
 const FILE_CAPTURE_MARKER_BYTES = 64;
-const WRITE_REFUSED = "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
+const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
 
-function resolveDefaultStateDir() {
+export function resolveDefaultStateDir() {
   const geminiDir = join(homedir(), ".bb", "plugins", "provider-web-gemini");
   const argonDir = join(homedir(), ".bb", "plugins", "provider-argon");
   if (existsSync(geminiDir)) return geminiDir;
@@ -375,10 +426,10 @@ const accEnsure = (state, id) => {
   return state.accounts[id];
 };
 
-export function getAccountTier(b, state) {
+export function getAccountTier(b, state, site = "gemini") {
   if (!b) return "pro";
   const e = accEntry(state, b.id);
-  if (e?.lockedModels && e.lockedModels.includes("carbon")) {
+  if (site === "gemini" && e?.lockedModels?.includes("carbon")) {
     return "pro";
   }
   if (e?.tier) {
@@ -402,6 +453,29 @@ export function getAccountPriority(b, state) {
   return 10;
 }
 
+// Legacy account-level cooldowns and model locks came from Gemini Web.
+function siteEntry(account, site, create = false) {
+  if (site === "gemini") return account;
+  if (create) return (account.aistudio ??= {});
+  return account?.aistudio;
+}
+
+function supportsModelOnSite(b, state, model, site) {
+  if (model && siteEntry(accEntry(state, b.id), site)?.lockedModels?.includes(model)) return false;
+  return model !== "carbon" || getAccountTier(b, state, site) === "ultra";
+}
+
+function siteReadyAt(account, site) {
+  return siteEntry(account, site)?.cooldownUntilMs ?? 0;
+}
+
+function notifySiteSwitch(upd, sessionId, backend, from, to, category, temporary) {
+  const storage = temporary ? "Временный чат, без записи в историю аккаунта." : "Переписка сохраняется в истории аккаунта.";
+  const title = `${SITE_NAMES[from]}: ${SITE_FAILURE_LABELS[category]} ${backend.id}, переключаюсь на ${SITE_NAMES[to]}. ${storage}`;
+  upd({ sessionUpdate: "tool_call", toolCallId: "gemini-site-" + randomUUID(), kind: "other", title, status: "completed" });
+  slog("driver:site-fallback", { sessionId, account: backend.id, from, to, reason: category, temporary });
+}
+
 function leasedUntil(state, b, owner, now) {
   const l = state.leases && state.leases[b.id];
   if (l && l.pid !== process.pid && now - (l.acquiredMs || 0) < LEASE_TTL_MS && isPidAlive(l.pid)) {
@@ -418,34 +492,28 @@ function reapingBusyUntil(stateDir, port, now) {
   return browserGroups.isReaping(meta, now) ? meta.reaping.sinceMs + browserGroups.REAPING_TTL_MS : 0;
 }
 
-export function pickBackendFromState(state, excludeId, owner, now, requestedModel = null, backends = BACKENDS, stateDir = STATE_DIR) {
+export function pickBackendFromState(state, excludeId, owner, now, requestedModel = null, backends = BACKENDS, stateDir = STATE_DIR, sites = ["gemini"]) {
   const isLeased = (b) => Math.max(leasedUntil(state, b, owner, now), reapingBusyUntil(stateDir, b.cdp, now));
 
   const req = requestedModel ? (resolveModelId(requestedModel) || requestedModel.toLowerCase()) : null;
+  const readyAt = (b) => Math.min(...sites.filter((site) => supportsModelOnSite(b, state, req, site))
+    .map((site) => siteReadyAt(accEntry(state, b.id), site)));
   const candidates = backends.filter((b) => {
     const prio = getAccountPriority(b, state);
-    if (b.id === excludeId || prio <= 0) return false;
-    const tier = getAccountTier(b, state);
-    if (req === "carbon" && tier !== "ultra") return false;
-    if (req) {
-      const e = accEntry(state, b.id);
-      if (e?.lockedModels && e.lockedModels.includes(req)) {
-        return false;
-      }
-    }
-    return true;
+    if ((excludeId instanceof Set ? excludeId.has(b.id) : b.id === excludeId) || prio <= 0) return false;
+    return readyAt(b) < Infinity;
   });
   if (candidates.length === 0) return { none: true };
 
   const free = candidates.filter(
-    (b) => (accEntry(state, b.id)?.cooldownUntilMs ?? 0) <= now && isLeased(b) === 0
+    (b) => readyAt(b) <= now && isLeased(b) === 0
   );
   if (free.length === 0) {
     const maxCandidatePrio = Math.max(...candidates.map((b) => getAccountPriority(b, state)));
     const topCandidates = candidates.filter((b) => getAccountPriority(b, state) === maxCandidatePrio);
     const soonest = Math.min(
       ...topCandidates.map((b) => {
-        const freeAt = Math.max(isLeased(b), accEntry(state, b.id)?.cooldownUntilMs ?? 0);
+        const freeAt = Math.max(isLeased(b), readyAt(b));
         return freeAt > now ? freeAt : Infinity;
       })
     );
@@ -478,12 +546,14 @@ export function pickBackendFromState(state, excludeId, owner, now, requestedMode
   return { backend: eligibleTier[0] };
 }
 
-function acquireInState(state, b, owner, now) {
+export function acquireInState(state, b, owner, now) {
   const e = accEnsure(state, b.id);
   e.lastUsedMs = now;
   e.inUseUntilMs = now + LEASE_TTL_MS;
   e.owner = owner;
-  e.parkedReason = null;
+  for (const entry of [e, e.aistudio]) {
+    if (entry?.parkedReason && (entry.cooldownUntilMs ?? 0) <= now) entry.parkedReason = null;
+  }
   // `cdp` lets non-ACP readers (the driver's stopChrome teardown) map the
   // lease to a browser-group port without loading the backend pool.
   state.leases[b.id] = { pid: process.pid, acquiredMs: now, cdp: b.cdp };
@@ -638,6 +708,17 @@ export function pruneDir(dir, { maxAgeMs = FILES_MAX_AGE_MS, keep = FILES_KEEP_C
 function uploadRootsFor(s) {
   const roots = [];
   const extra = s && Array.isArray(s.roots) ? s.roots : [];
+  // Files the user attaches to a message in BB are copied into the thread's own
+  // storage (`$BB_THREAD_STORAGE/Attachments/attach-…`), outside the workspace.
+  // Only this thread's attachment folder is added; sensitive-file checks still apply.
+  const threadStorage = process.env.BB_THREAD_STORAGE;
+  if (threadStorage?.trim()) {
+    try {
+      const storage = realpathSync(threadStorage);
+      const attachments = realpathSync(join(storage, "Attachments"));
+      if (attachments.startsWith(storage + sep)) roots.push(attachments);
+    } catch {}
+  }
   for (const r of [s && s.cwd, ...extra]) {
     if (typeof r !== "string" || !r.trim()) continue;
     try {
@@ -693,13 +774,13 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
       } catch {
         continue;
       }
-      cands.push(p);
+      cands.push({ path: p, block: b });
     } else if (
       (b.type === "localFile" || b.type === "localImage" || b.type === "image") &&
       typeof b.path === "string" &&
       b.path.trim()
     ) {
-      cands.push(b.path);
+      cands.push({ path: b.path, block: b });
     }
   }
   const maxCount = argonMaxUploadCount();
@@ -710,7 +791,15 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
   const base = (s && typeof s.cwd === "string" && s.cwd.trim()) || ".";
   const out = [];
   const seen = new Set();
-  for (const raw of cands) {
+  for (const { path: raw, block } of cands) {
+    const names = [block.name, block.title, block.filename, block.fileName, block.resource?.name];
+    const storedName = basename(raw);
+    // A copied attachment can lack ACP name metadata. Keep the protected
+    // basename prefixes effective after BB prepends its attachment ID.
+    const protectedCopy = /^attach-.*-(?:\.env|id_(?:rsa|ed25519|dsa|ecdsa))/i.test(storedName);
+    if (protectedCopy || [...names, storedName].some((name) => typeof name === "string" && webTools.isSensitivePath(name))) {
+      return { error: "upload denied to sensitive file" };
+    }
     const abs = resolve(base, raw);
     let st;
     try {
@@ -771,43 +860,42 @@ function withWaveLock(stateDir, fn) {
   }
 }
 
-export function checkDialogWave(dialogText, accountId, now = Date.now(), stateDir = STATE_DIR) {
-  const text120 = String(dialogText || "").slice(0, 120).trim();
+const maskLogText = (text, mask = webTools.maskForWeb) =>
+  webTools.maskForWeb(mask(String(text ?? ""))).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, "[скрыто: email]");
+
+function dialogDiagnostic(dialogText, site, mask) {
+  const raw = String(dialogText ?? "");
+  const normalize = (text) => text.replace(/\s+/g, " ").trim();
+  return {
+    site,
+    hash: sha256(normalize(raw)),
+    excerpt: normalize(maskLogText(raw, mask)).slice(0, 120),
+  };
+}
+
+export function checkDialogWave(dialogText, accountId, now = Date.now(), stateDir = STATE_DIR, site = "gemini", mask) {
+  const diagnostic = dialogDiagnostic(dialogText, site, mask);
   const windowMs = 30 * 60_000;
   return withWaveLock(stateDir, () => {
     const waveFile = join(stateDir, "dialog-wave.json");
-    let state = { entries: [], warned: [] };
-    try {
-      if (existsSync(waveFile)) {
-        state = JSON.parse(readFileSync(waveFile, "utf8"));
-        if (!Array.isArray(state.entries)) state.entries = [];
-        if (!Array.isArray(state.warned)) state.warned = [];
-      }
-    } catch {}
+    let previous;
+    try { previous = JSON.parse(readFileSync(waveFile, "utf8")); } catch {}
+    const recent = (items) => (Array.isArray(items) ? items : []).filter((item) =>
+      item && typeof item.hash === "string" && now - item.ts <= windowMs);
+    const entries = recent(previous?.entries);
+    const warned = recent(previous?.warned);
+    entries.push({ ...diagnostic, accountId, ts: now });
 
-    state.entries = state.entries.filter((e) => now - e.ts <= windowMs);
-    state.entries.push({ text120, accountId, ts: now });
-
-    // Warned entries expire with the 30-minute window so subsequent waves trigger driver:dialog-wave again
-    state.warned = (state.warned || [])
-      .map((w) => (typeof w === "string" ? { text120: w, ts: 0 } : w))
-      .filter((w) => w && typeof w.text120 === "string" && now - w.ts <= windowMs);
-
-    const accounts = new Set(
-      state.entries
-        .filter((e) => e.text120 === text120 && e.accountId)
-        .map((e) => e.accountId)
-    );
+    const matches = (entry) => entry.site === site && entry.hash === diagnostic.hash;
+    const accounts = new Set(entries.filter((entry) => matches(entry) && entry.accountId).map((entry) => entry.accountId));
     const isWave = accounts.size >= 3;
-    const hasWarned = state.warned.some((w) => w.text120 === text120);
-    if (isWave && !hasWarned) {
-      state.warned.push({ text120, ts: now });
-      slog("driver:dialog-wave", { text120, accountCount: accounts.size, accounts: Array.from(accounts) });
-      console.warn(`[web-gemini] Dialog wave detected across ${accounts.size} accounts for: ${text120}`);
+    if (isWave && !warned.some(matches)) {
+      warned.push({ ...diagnostic, ts: now });
+      slog("driver:dialog-wave", { ...diagnostic, accountCount: accounts.size });
     }
     try {
       const tmp = `${waveFile}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+      writeFileSync(tmp, JSON.stringify({ entries, warned }, null, 2), { mode: 0o600 });
       renameSync(tmp, waveFile);
     } catch {}
     return isWave;
@@ -912,8 +1000,64 @@ export function appendThoughtLog(filePath, eventType, payload) {
   } catch {}
 }
 
-export function classifyFailure(err, authHint = null) {
+const HUMAN_ACTION_COOLDOWN_MS = 900_000;
+
+function isStudioSizeError(err) {
+  return err?.code === "WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW" || err?.code === "WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE";
+}
+
+export function classifyFailure(err, authHint = null, site = "gemini") {
   const message = (err?.message || String(err || "")).trim();
+  const dialogText = err?.dialogText ?? message;
+
+  if (err?.code === MODEL_REFUSAL_CODE) {
+    return { category: "model-refusal", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (["EACCES", "EPERM", "EIO", "ENOENT", "EISDIR", "ENOTDIR", "EBADF", "EROFS"].includes(err?.code) ||
+      err?.code === "WEB_GEMINI_TEMP_CHAT_UNAVAILABLE") {
+    return { category: "caller", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === "WEB_GEMINI_AISTUDIO_RATE_LIMIT" || (site === "aistudio" && /reached your rate limit/i.test(message))) {
+    const configured = Number(process.env.WEB_GEMINI_AISTUDIO_RATE_LIMIT_COOLDOWN_MS);
+    const cooldownMs = Number.isFinite(configured) && configured > 0 ? configured : 3600_000;
+    return { category: "rate-limit", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: true, parkedReason: null };
+  }
+
+  if (isStudioSizeError(err)) {
+    return { category: "request-size", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === "WEB_GEMINI_CONVERSATION_LOST") {
+    return { category: "conversation-lost", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  if (err?.code === URL_CONTEXT_CODE) {
+    // Сбой сайта, а не аккаунта: без паузы и ротации; в auto новый чат переходит на другой сайт.
+    return { category: "url-context", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+
+  if (err?.code === "WEB_GEMINI_AISTUDIO_UPLOAD_CONSENT" || /согласие AI Studio на загрузку|copyright acknowledgement|media upload consent/i.test(message)) {
+    const cooldownMs = 900_000;
+    return { category: "upload-consent", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: false, parkedReason: null };
+  }
+  if (["WEB_GEMINI_AISTUDIO_SAFETY_BLOCKED", "WEB_GEMINI_SAFETY_BLOCKED"].includes(err?.code) ||
+      /safety block|blocked (?:by|for|due to) safety|заблокировал ответ по безопасности/i.test(message)) {
+    return { category: "safety-blocked", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
+  // Проверка личности без ротации — только по кодам защищённого пути и на AI Studio.
+  // Обычный Gemini Web классифицирует такой диалог как раньше (unknown-dialog: парковка и ротация).
+  if (["WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED", "WEB_GEMINI_ACCOUNT_GATE"].includes(err?.code) ||
+      (site === "aistudio" &&
+        /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|account suspended/i.test(dialogText))) {
+    // Пауза ставится только паре «аккаунт × AI Studio». На защищённом Web-маршруте отдельной записи
+    // нет: пауза в общей записи Gemini Web закрыла бы аккаунт и для обычных сессий, поэтому её нет.
+    const cooldownMs = site === "aistudio" ? HUMAN_ACTION_COOLDOWN_MS : 0;
+    return { category: "human-action", cooldownMs, untilMs: cooldownMs ? Date.now() + cooldownMs : 0, rotatable: false, parkedReason: null };
+  }
+
+
+  if (["WEB_GEMINI_AISTUDIO_PERMISSION", "WEB_GEMINI_PERMISSION"].includes(err?.code)) {
+    const cooldownMs = 900_000;
+    return { category: "permission", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: false, parkedReason: null };
+  }
 
   // 0. unknown-dialog
   if (
@@ -948,7 +1092,7 @@ export function classifyFailure(err, authHint = null) {
     /generation still running after (?:540|900|\d+)s cap|generation did not complete within (?:540|900|\d+)s cap|stream_timeout|argon_stream_timeout|web_gemini_stream_timeout|hung page|stalled generation|generation stalled/i.test(
       message
     ) ||
-    (err && (err.code === "WEB_GEMINI_STREAM_TIMEOUT" || err.code === "ARGON_STREAM_TIMEOUT" || err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || err.name === "TimeoutError")) ||
+    (err && (err.code === "WEB_GEMINI_STREAM_TIMEOUT" || err.code === "ARGON_STREAM_TIMEOUT" || err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || err.code === "WEB_GEMINI_AISTUDIO_UNAVAILABLE" || err.name === "TimeoutError")) ||
     DRIVER_TRANSIENT_RE.test(message)
   ) {
     return {
@@ -962,6 +1106,16 @@ export function classifyFailure(err, authHint = null) {
 
   // 3. rate-limit
   const parsedReset = parseResetTimeMs(message);
+  if (err?.code === "WEB_GEMINI_AISTUDIO_QUOTA" || /AI Studio quota exceeded.*(?:tomorrow|resets in)/i.test(message)) {
+    const now = Date.now();
+    const reset = message.match(/resets? in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)/i);
+    let duration = 0;
+    for (const [, value, unit] of reset?.[1]?.matchAll(/(\d+(?:\.\d+)?)\s*([hms])\w*/gi) ?? []) {
+      duration += Number(value) * ({ h: 3600, m: 60, s: 1 }[unit.toLowerCase()]) * 1000;
+    }
+    const untilMs = now + Math.min(duration || (/daily|tomorrow/i.test(message) ? 86_400_000 : 60_000), 86_400_000);
+    return { category: "rate-limit", cooldownMs: untilMs - now, untilMs, rotatable: true, parkedReason: "quota" };
+  }
   if (
     parsedReset !== null ||
     /rate-limit|rate limit|quota|limit resets|thinking level unavailable|thinking level is rate-limited|try again later|too many requests|лимит|повторите попытку позже/i.test(
@@ -1032,16 +1186,21 @@ export function classifyFailure(err, authHint = null) {
   };
 }
 
-export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE) {
+export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE, { site = "gemini", alternateSite, model, category } = {}) {
   const owner = `${process.pid}:${sessionId}`;
   return withStateLock((state) => {
-    if (state.leases && state.leases[backendId] && state.leases[backendId].pid === process.pid) {
-      delete state.leases[backendId];
-    }
-    const e = accEnsure(state, backendId);
-    if (e.owner === owner) {
-      e.inUseUntilMs = 0;
-      e.owner = null;
+    const account = accEnsure(state, backendId);
+    const e = siteEntry(account, site, true);
+    const backend = BACKENDS.find((b) => b.id === backendId);
+    const keepLease = alternateSite && backend && account.owner === owner &&
+      supportsModelOnSite(backend, state, model, alternateSite) &&
+      siteReadyAt(account, alternateSite) <= Date.now();
+    if (!keepLease) {
+      if (state.leases[backendId]?.pid === process.pid) delete state.leases[backendId];
+      if (account.owner === owner) {
+        account.inUseUntilMs = 0;
+        account.owner = null;
+      }
     }
     e.lastError = String(message).slice(0, 500);
     if (lockedModel) {
@@ -1050,11 +1209,8 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
       if (!e.lockedModels.includes(canonical)) {
         e.lockedModels.push(canonical);
       }
-      if (canonical === "carbon") {
-        e.tier = "pro";
-      }
     }
-    if (parkedReason) {
+    if (parkedReason && site === "gemini") {
       const enabled = BACKENDS.filter((b) => getAccountPriority(b, state) > 0).length;
       const parked = Object.entries(state.accounts).filter(
         ([k, v]) =>
@@ -1065,25 +1221,25 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
       ).length;
       if (enabled > 1 && parked >= enabled - 1) {
         state.breaker = { at: Date.now(), reason: parkedReason, account: backendId };
-        return "breaker";
+        return keepLease ? "retained" : "breaker";
       }
-      e.parkedReason = parkedReason;
     }
-    if (untilMs > 0) e.cooldownUntilMs = Math.max(e.cooldownUntilMs ?? 0, untilMs);
-    return "cooled";
+    if (parkedReason) e.parkedReason = parkedReason;
+    if (untilMs > 0) {
+      e.cooldownUntilMs = Math.max(e.cooldownUntilMs ?? 0, untilMs);
+      if (category) e.failureCategory = category;
+    }
+    return keepLease ? "retained" : "cooled";
   }, ledgerPath, lockPath);
 }
 
-let driver = null;
-function getDriver() {
-  if (!driver) {
-    // Test hook: a fixture driver module (e.g. tests/test-driver.js) can be
-    // injected instead of the real CDP driver so failure/rotation paths run
-    // without a browser. Unset in production launches.
-    const override = process.env.WEB_GEMINI_DRIVER_MODULE || process.env.ARGON_DRIVER_MODULE;
-    driver = override ? require(override) : require("./src/gemini-driver.js");
-  }
-  return driver;
+let injectedDriver = null;
+export function getDriver(site) {
+  if (injectedDriver) return injectedDriver;
+  // Site-specific fixtures let ACP tests exercise both transports in one server.
+  const override = (site === "aistudio" ? process.env.WEB_GEMINI_AISTUDIO_DRIVER_MODULE : process.env.WEB_GEMINI_GEMINI_DRIVER_MODULE)
+    || process.env.WEB_GEMINI_DRIVER_MODULE || process.env.ARGON_DRIVER_MODULE;
+  return require(override || (site === "aistudio" ? "./src/aistudio-driver.js" : "./src/gemini-driver.js"));
 }
 
 async function fakeTaskReply({ onSubmitted, convId, signal }) {
@@ -1580,14 +1736,11 @@ export function resolveModelId(val) {
 // PLUG-280 §2.1: model↔account compatibility predicate — mirrors the
 // runtime checks in pickBackendFromState and bindBackend (lockedModels in
 // accounts-state.json + carbon requires the ultra tier).
-export function modelSupportedOnAccount(model, b, state) {
+export function modelSupportedOnAccount(model, b, state, sites = ["gemini"]) {
   const req = model ? (resolveModelId(model) || String(model).toLowerCase()) : null;
   if (!req || !b) return true;
   const st = state || { accounts: Object.create(null) };
-  const e = accEntry(st, b.id);
-  if (e?.lockedModels && e.lockedModels.includes(req)) return false;
-  if (req === "carbon" && getAccountTier(b, st) !== "ultra") return false;
-  return true;
+  return sites.some((site) => supportsModelOnSite(b, st, req, site));
 }
 
 // The user's intent is the value just picked; the other axis falls back to
@@ -1595,7 +1748,7 @@ export function modelSupportedOnAccount(model, b, state) {
 function resetAccountForModel(s, backends = BACKENDS) {
   if (!s.account || s.account === "auto") return;
   const b = backends.find((x) => x.id === s.account);
-  if (b && !modelSupportedOnAccount(s.model, b, loadState())) {
+  if (b && !modelSupportedOnAccount(s.model, b, loadState(), sitesForSession(s))) {
     s.account = "auto";
     s.backend = null;
     s.convId = null;
@@ -1605,7 +1758,7 @@ function resetAccountForModel(s, backends = BACKENDS) {
 function resetModelForAccount(s, backends = BACKENDS) {
   if (!s.account || s.account === "auto") return;
   const b = backends.find((x) => x.id === s.account);
-  if (b && !modelSupportedOnAccount(s.model, b, loadState())) {
+  if (b && !modelSupportedOnAccount(s.model, b, loadState(), sitesForSession(s))) {
     s.model = "neon";
   }
 }
@@ -1613,6 +1766,7 @@ function resetModelForAccount(s, backends = BACKENDS) {
 export function configOptionsFor(s, backends = BACKENDS, state = null) {
   const normalizedLevel = normalizeThinking(s.thinking);
   const st = state || { accounts: Object.create(null) };
+  const sites = sitesForSession(s);
   const explicit =
     s.account && s.account !== "auto"
       ? backends.find((b) => b.id === s.account) || null
@@ -1625,9 +1779,9 @@ export function configOptionsFor(s, backends = BACKENDS, state = null) {
       currentValue: s.model,
       options: MODELS.filter((m) =>
         explicit
-          ? modelSupportedOnAccount(m.value, explicit, st)
+          ? modelSupportedOnAccount(m.value, explicit, st, sites)
           : backends.length === 0 ||
-            backends.some((b) => modelSupportedOnAccount(m.value, b, st))
+            backends.some((b) => modelSupportedOnAccount(m.value, b, st, sites))
       ).map((m) => ({ value: m.value, name: m.name })),
     },
     {
@@ -1642,10 +1796,35 @@ export function configOptionsFor(s, backends = BACKENDS, state = null) {
       ],
     },
   ];
+  const writeSession = sessionMode(s) === "write";
+  const siteMode = writeSession ? "gemini" : s.siteMode ?? defaultSiteMode();
+  opts.push({
+    id: "site",
+    name: "Сайт Gemini",
+    type: "select",
+    currentValue: siteMode,
+    options: [
+      ...(writeSession ? [] : [{ value: "aistudio", name: "Только AI Studio" }]),
+      { value: "gemini", name: "Только Gemini Web" },
+      ...(writeSession ? [] : [{ value: "auto", name: "Авто · второй сайт при сбое" }]),
+    ],
+  });
+  if (siteMode !== "gemini" || (s.convId && s.site === "aistudio")) {
+    opts.push({
+      id: "aistudio_files",
+      category: "files",
+      type: "select",
+      currentValue: s.aistudioFiles || (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
+      options: [
+        { value: "inline", name: "Вставлять текст в сообщение" },
+        { value: "upload", name: "Загружать в AI Studio (сохранится в Google Drive)" },
+      ],
+    });
+  }
   if (backends.length > 1) {
-    const capable = backends.filter((b) => modelSupportedOnAccount(s.model, b, st));
+    const capable = backends.filter((b) => modelSupportedOnAccount(s.model, b, st, sites));
     let currentAccount = "auto";
-    if (explicit && modelSupportedOnAccount(s.model, explicit, st)) {
+    if (explicit && modelSupportedOnAccount(s.model, explicit, st, sites)) {
       currentAccount = explicit.id;
     } else if (capable.length === 1) {
       currentAccount = capable[0].id;
@@ -1692,17 +1871,17 @@ class TaskTurnError extends Error {}
 // updating the same item and drop a coalesced update when the item closes.
 const BB_PROGRESS_WINDOW_MS = 600;
 
-function turnError(id, outcome, reason, stage = "preflight") {
+function turnError(id, outcome, reason, stage = "preflight", driverCode) {
   slog("task:error", { outcome, reason, stage });
   out({ jsonrpc: "2.0", id, error: {
-    code: -32000, message: "[web-gemini:" + outcome + "] " + reason, data: { outcome, reason, stage },
+    code: -32000, message: "[web-gemini:" + outcome + "] " + reason, data: { outcome, reason, stage, ...(driverCode ? { driverCode } : {}) },
   } });
 }
 
 export function createTaskTurn(sessionId) {
   const controller = new AbortController();
   const started = Date.now();
-  const sessionCapAt = started + SESSION_CAP_MS;
+  let sessionCapAt = started + SESSION_CAP_MS;
   let deadline = started + SEND_DEADLINE_MS;
   const toolCallId = "gemini-turn-" + randomUUID();
   const update = (fields) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { toolCallId, ...fields } } });
@@ -1750,6 +1929,12 @@ export function createTaskTurn(sessionId) {
     get deadline() { return deadline; },
     get started() { return started; },
     get sessionCapAt() { return sessionCapAt; },
+    restoreDeadline(turn) {
+      turn.sessionCapAt ??= turn.createdAt + SESSION_CAP_MS;
+      turn.activeDeadlineAt ??= turn.stage === "generation" ? turn.sessionCapAt : turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS;
+      sessionCapAt = turn.sessionCapAt;
+      setDeadline(Math.min(turn.activeDeadlineAt, sessionCapAt));
+    },
     setDeadline, signal: controller.signal, aborted, stop, ownedFiles: [],
     pinnedSha: null,
     packageSha256: null,
@@ -1772,10 +1957,11 @@ export function createTaskTurn(sessionId) {
           setDeadline(Math.min(Date.now() + SEND_DEADLINE_MS, sessionCapAt));
         }
       }
-      if (turn.journal && turn.journal.turn.stage !== stage) {
-        turn.journal.turn.stage = stage;
+      const saved = turn.journal?.turn;
+      if (saved && (saved.stage !== stage || saved.activeDeadlineAt !== deadline || saved.sessionCapAt !== sessionCapAt)) {
+        Object.assign(saved, { stage, activeDeadlineAt: deadline, sessionCapAt });
         try {
-          journal.saveTurn(STATE_DIR, turn.journal.sessKey, turn.journal.turn);
+          journal.saveTurn(STATE_DIR, turn.journal.sessKey, saved, stage === "generation");
         } catch {}
       }
       progress("in_progress");
@@ -1835,9 +2021,10 @@ export function cancelSession(sessionId) {
 }
 
 /* ---------- auth probe on error path ---------- */
-async function probeAuthHint(backend) {
+async function probeAuthHint(backend, site) {
+  if (site !== "gemini") return null;
   try {
-    const pw = getDriver().getPlaywright();
+    const pw = getDriver(site).getPlaywright();
     const browser = await pw.chromium.connectOverCDP(cdpUrlOf(backend));
     try {
       for (const ctx of browser.contexts()) {
@@ -1867,28 +2054,42 @@ async function probeAuthHint(backend) {
 }
 
 /* ---------- backend binding ---------- */
-async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false, excludeId = null } = {}) {
+async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false, excludeId = null, sites = sitesForSession(s) } = {}) {
   const owner = `${process.pid}:${sessionId}`;
   const reqModel = profile.model
     ? (resolveModelId(profile.model) || profile.model.toLowerCase())
     : null;
 
-  if (profile.account && profile.account !== "auto") {
-    const b = BACKENDS.find((x) => x.id === profile.account);
+  const explicit = s.convId ? s.backend?.id : profile.account;
+  if (s.convId && !explicit) return { error: "the conversation's account is missing from the pool" };
+  const readyAt = (state, b, site) => supportsModelOnSite(b, state, reqModel, site)
+    ? siteReadyAt(accEntry(state, b.id), site)
+    : Infinity;
+  const firstReadyAt = (state, b) => Math.min(...sites.map((site) => readyAt(state, b, site)));
+  const leased = (state, b, now) => {
+    const site = sites.find((candidate) => readyAt(state, b, candidate) <= now);
+    acquireInState(state, b, owner, now);
+    if (site === sites[0]) return { backend: b, site };
+    const primary = siteEntry(accEntry(state, b.id), sites[0]);
+    const failureCategory = readyAt(state, b, sites[0]) === Infinity ? "model-locked" : primary?.failureCategory ?? "cooldown";
+    return { backend: b, site, switchedFrom: sites[0], failureCategory };
+  };
+
+  if (explicit && explicit !== "auto") {
+    const b = BACKENDS.find((x) => x.id === explicit);
     if (!b) {
       return { error: `unknown account "${profile.account}" — pool has: ${BACKENDS.map((x) => x.id).join(", ")}` };
     }
     const st = withStateLock((state) => {
       const now = Date.now();
-      const e = accEntry(state, b.id);
-      const tier = getAccountTier(b, state);
-      if (reqModel === "carbon" && tier !== "ultra") {
+      const tier = getAccountTier(b, state, sites[0]);
+      if (reqModel === "carbon" && sites.every((site) => getAccountTier(b, state, site) !== "ultra")) {
         return { error: `account "${b.id}" has ${tier} tier and does not support Carbon (Ultra tier required)` };
       }
-      if (reqModel && e?.lockedModels?.includes(reqModel)) {
+      const cool = firstReadyAt(state, b);
+      if (cool === Infinity) {
         return { error: `account "${b.id}" does not support model "${reqModel}" (locked: paid upgrade required)` };
       }
-      const cool = e?.cooldownUntilMs ?? 0;
       if (cool > now) {
         return { error: `account "${b.id}" is in cooldown until ${new Date(cool).toISOString()}` };
       }
@@ -1898,43 +2099,28 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       }
       const reapUntil = reapingBusyUntil(STATE_DIR, b.cdp, now);
       if (reapUntil > now) return { busyUntil: reapUntil, account: b.id };
-      acquireInState(state, b, owner, now);
-      return { ok: true };
+      return leased(state, b, now);
     });
-    if (st.ok) {
-      s.backend = b;
-      return { backend: b };
-    }
+    if (st.backend) s.backend = st.backend;
     return st;
   }
 
   const st = withStateLock((state) => {
     const now = Date.now();
     if (s.backend) {
-      const e = accEntry(state, s.backend.id);
-      const tier = getAccountTier(s.backend, state);
-      const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || (reqModel === "carbon" && tier !== "ultra");
-      const cool = e?.cooldownUntilMs ?? 0;
+      const cool = firstReadyAt(state, s.backend);
       const l = state.leases && state.leases[s.backend.id];
       const busy = l && l.pid !== process.pid && now - (l.acquiredMs || 0) < LEASE_TTL_MS && isPidAlive(l.pid);
       const reapUntil = reapingBusyUntil(STATE_DIR, s.backend.cdp, now);
       const reaping = reapUntil > now;
 
-      if (cool <= now && !busy && !isLocked && !reaping) {
-        acquireInState(state, s.backend, owner, now);
-        return { backend: s.backend };
+      if (cool <= now && !busy && !reaping) {
+        return leased(state, s.backend, now);
       }
       const prev = s.backend.id;
-      if (s.convId) {
-        if (busy) return { busyUntil: l.acquiredMs + LEASE_TTL_MS, account: prev };
-        if (reaping) return { busyUntil: reapUntil, account: prev };
-        if (isLocked) return { error: `account "${prev}" does not support model "${reqModel}" (tier: ${tier}); this conversation is pinned to it` };
-        return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()}; this conversation is pinned to it` };
-      }
-      const r = pickBackendFromState(state, prev, owner, now, reqModel);
+      const r = pickBackendFromState(state, prev, owner, now, reqModel, BACKENDS, STATE_DIR, sites);
       if (r.backend) {
-        acquireInState(state, r.backend, owner, now);
-        return { backend: r.backend };
+        return leased(state, r.backend, now);
       }
       if (r.busyUntil) return { busyUntil: r.busyUntil };
       if (busy) return { busyUntil: l.acquiredMs + LEASE_TTL_MS, account: prev };
@@ -1942,21 +2128,18 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       if (r.none) {
         if (allowSameBackend) {
           const same = BACKENDS.find((b) => b.id === prev);
-          const coolUntil = accEntry(state, prev)?.cooldownUntilMs ?? 0;
-          if (same && !isLocked && coolUntil <= now && leasedUntil(state, same, owner, now) === 0) {
-            acquireInState(state, same, owner, now);
-            return { backend: same };
+          if (same && firstReadyAt(state, same) <= now && leasedUntil(state, same, owner, now) === 0) {
+            return leased(state, same, now);
           }
         }
         return { error: reqModel === "carbon" ? "no accounts in pool with Carbon available" : "all accounts are in cooldown or busy and no sibling is free" };
       }
-      return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()} and no sibling is free` };
+      return { error: `no eligible account is free; nearest reopen ${new Date(r.cooledUntil).toISOString()}` };
     }
 
-    const r = pickBackendFromState(state, excludeId, owner, now, reqModel);
+    const r = pickBackendFromState(state, excludeId, owner, now, reqModel, BACKENDS, STATE_DIR, sites);
     if (r.backend) {
-      acquireInState(state, r.backend, owner, now);
-      return { backend: r.backend };
+      return leased(state, r.backend, now);
     }
     if (r.busyUntil) return { busyUntil: r.busyUntil };
     if (r.none) {
@@ -1964,15 +2147,8 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       // свободных соседей в пуле совсем нет.
       if (allowSameBackend && excludeId) {
         const same = BACKENDS.find((b) => b.id === excludeId);
-        const e = same ? accEntry(state, same.id) : null;
-        const tier = same ? getAccountTier(same, state) : null;
-        const sameLocked = Boolean(same) && (
-          (reqModel && e?.lockedModels?.includes(reqModel)) ||
-          (reqModel === "carbon" && tier !== "ultra")
-        );
-        if (same && !sameLocked && (e?.cooldownUntilMs ?? 0) <= now && leasedUntil(state, same, owner, now) === 0) {
-          acquireInState(state, same, owner, now);
-          return { backend: same };
+        if (same && firstReadyAt(state, same) <= now && leasedUntil(state, same, owner, now) === 0) {
+          return leased(state, same, now);
         }
       }
       return { error: reqModel === "carbon" ? "no accounts in pool with Carbon available" : "account pool is empty (no enabled backends)" };
@@ -1993,6 +2169,7 @@ let activeBackendId = null;
 let activeAbort = null;
 let activeAttempt = null;
 let activePromptSessionId = null;
+let activeSite = null;
 
 export async function runPrompt(id, sessionId, text, attachments = {}) {
   const s = sessions.get(sessionId) ?? {
@@ -2006,6 +2183,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const upd = (update) =>
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
   const { task, context } = attachments;
+  // После отменённого обычного хода следующий prompt — новая генерация.
+  // Старый AbortController уже остановит прежнюю попытку, поэтому флаг
+  // сессии можно сбросить до входа в общую очередь.
+  if (!task && s.cancelled) {
+    s.cancelled = false;
+    s._cancelRequested = false;
+  }
   const tj = task?.journal;
   const profile = tj?.turn.profile ?? s;
   if (profile?.model) {
@@ -2019,7 +2203,24 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const maxToolRounds = budgets?.maxToolRounds ?? webTools.MAX_TOOL_ROUNDS;
   const maxRepairRounds = budgets?.maxRepairRounds ?? context?.settings.maxRepairRounds;
   const write = context?.write;
+  const newChatSites = sitesForNewChat(s);
+  const autoSite = newChatSites.length === 2;
+  const studioTemporary = !/^(?:0|false|no|off)$/i.test(process.env.WEB_GEMINI_AISTUDIO_TEMPORARY ?? "");
+  const savedPolicy = tj?.turn.deliveryPolicy;
+  // A saved summary keeps its private mode through deliveryPolicy.
+  const pinnedTemporary = Boolean(s.convId && (s.temporaryChat || s.convId.startsWith("web-temp-")));
+  const deliveryPolicy = {
+    temporary: Boolean(savedPolicy?.temporary || pinnedTemporary),
+    stopOnAccountGate: Boolean(savedPolicy?.stopOnAccountGate || pinnedTemporary ||
+      newChatSites.includes("aistudio") || s.site === "aistudio" || (s.convId && s.guardAccountGate)),
+  };
+  const maskText = context?.settings?.maskResponse ?? webTools.maskForWeb;
   const writer = context?.writer;
+  const leanReview = isLeanReview(context);
+  const maxTransitions = budgets?.maxChatTransitions ?? context?.settings.maxChatTransitions ?? 0;
+  const metrics = { requests: tj?.turn.sendCount ?? 0, sentChars: 0, receivedChars: 0, firstMessageChars: 0,
+    ...tj?.turn.metrics };
+  if (tj) tj.turn.metrics = metrics;
 
   const streamThoughtsEnv = process.env.WEB_GEMINI_STREAM_THOUGHTS ?? process.env.ARGON_STREAM_THOUGHTS ?? "1";
   const streamThoughtsEnabled = streamThoughtsEnv !== "0";
@@ -2140,12 +2341,29 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       const turnStarted = task?.started ?? Date.now();
       const turnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
       const sessionCapAt = task?.sessionCapAt ?? (turnStarted + SESSION_CAP_MS);
-      const waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+      let waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
       let attempts = 0;
       let stallRetries = 0;
+      let refusalRetried = false;
+      let pinnedRefusalRetry = false;
+      let urlContextNotice = null; // { fresh, previous } после отправленного поручения про URL Context
+      // Журнал размера запросов: повтор того же текста и запрос сводки отмечаются в строке.
+      let lastSentMessage = null;
+      let sendingSummary = false;
+      const requestKind = !task ? "chat" : write ? "write" : context?.research ? "research" : context?.pin ? "review" : "task";
+      let refusalReplay = null;
+      const refusalRetryFits = () => !refusalRetried &&
+        Date.now() + MODEL_REFUSAL_RETRY_MS < (task?.deadline ?? turnDeadline);
+      const noteRefusalRetry = (site) => {
+        refusalRetried = true;
+        slog("driver:refusal-retry", { sessionId, site, attempt: currentAttempt });
+      };
       let excludeBackendId = null;
       let lastErr = null;
       let streamedAny = false;
+      let streamedAnswer = false;
+      let retained = null;
+      const triedAccounts = new Set();
 
       const loggedStallEvidence = new Set();
       const recordStallEvidence = (stallEvidence) => {
@@ -2192,12 +2410,15 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           isBusyOrThinking: page.isBusyOrThinking,
           hasFinishedContent: page.hasFinishedContent,
           hasActiveThinkingOrTool: page.hasActiveThinkingOrTool,
-          statusText: page.statusText,
+          statusText: page.statusText == null ? null : maskLogText(page.statusText, maskText).slice(0, 120),
           targetTextLength: page.targetTextLength,
           lastDomChangeAt: page.lastDomChangeAt,
           domIdleMs: page.domIdleMs,
           visibleTextTailChars: page.visibleTextTail ? page.visibleTextTail.length : 0,
-          dialogs: (page.dialogs || []).map((d) => ({ role: d.role, ariaLabel: d.ariaLabel })),
+          dialogs: (page.dialogs || []).map((d) => ({
+            role: d.role,
+            ariaLabel: d.ariaLabel == null ? null : maskLogText(d.ariaLabel, maskText).slice(0, 120),
+          })),
           stallMs: rec.stallMs,
           sinceProgressMs: rec.sinceProgressMs,
           highWindowMs: rec.highWindowMs,
@@ -2212,6 +2433,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       // треды, задачи). У существующего разговора (s.convId) текст идёт как есть.
       let collected;
       let packed;
+      let initialPackage;
       let messageLimit = webTools.effectiveMessageBytes() - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
       let packageOptions;
 
@@ -2221,21 +2443,87 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let resumedConv = Boolean(task?.resume?.convId);
       let convVerify = resumedConv;
       let resumeFallbackDone = false;
+      let continuingReview = false;
+      let recoveringReview = false;
+      const readExchanges = () => journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo);
+      const reviewContinuation = (checkpoint) => {
+        const stored = task.resume?.pkg ?? initialPackage;
+        const instruction = [
+          "=== Сводка прерванного ревью ===",
+          checkpoint.summary,
+          "Продолжай исходную задачу с места остановки. Сверяй выводы с закреплённым деревом и сохрани договор вердикта.",
+          `Осталось раундов инструментов: ${Math.max(0, maxToolRounds - budgets.toolRounds)}.`,
+          task.resume && !task.resume.exact ? task.resume.instruction : "",
+        ].filter(Boolean).join("\n\n");
+        let message = stored.message + "\n\n" + instruction;
+        let files = [...stored.files];
+        if (Buffer.byteLength(message) > messageLimit) {
+          if (Buffer.byteLength(instruction) > messageLimit) {
+            throw new TaskTurnError("saved review summary exceeds the web textbox limit");
+          }
+          const spill = webTools.writeSpillPackage(UPLOADS_DIR, randomUUID(), stored.message);
+          task.ownedFiles.push(spill.pkgPath);
+          files = [...files, spill.pkgPath];
+          message = `Прочитай исходный пакет ревью во вложении ${spill.pkgName}.\n\n` + instruction;
+          if (Buffer.byteLength(message) > messageLimit) {
+            throw new TaskTurnError("saved review summary exceeds the web textbox limit");
+          }
+        }
+        const totalBytes = Buffer.byteLength(message) + files.reduce((total, file) => total + statSync(file).size, 0);
+        return { ...stored, message, files, totalBytes };
+      };
+      const checkpointReview = (summary, reason, fromModel) => {
+        const checkpoint = {
+          number: (tj.turn.compaction?.number ?? 0) + 1,
+          summary, reason, fromModel, toolRounds: budgets.toolRounds,
+          chars: metrics.sentChars + metrics.receivedChars,
+        };
+        if (checkpoint.number > maxTransitions || task.signal.aborted) return false;
+        const next = reviewContinuation(checkpoint);
+        if (next.totalBytes > maxContextBytes - budgets.contextBytes) return false;
+        tj.turn.compaction = checkpoint;
+        tj.turn.deliveryPolicy = deliveryPolicy;
+        tj.turn.convId = null;
+        tj.turn.backendId = null;
+        tj.turn.delivered = false;
+        persistJournal(() => journal.saveTurn(STATE_DIR, tj.sessKey, tj.turn, true));
+        resumedConv = false;
+        convVerify = false;
+        s.convId = null;
+        packed = next;
+        continuingReview = true;
+        // The replacement chat may get its own URL Context notice.
+        urlContextNotice = null;
+        waitDeadline = Math.min(Date.now() + 130_000, task.deadline);
+        const title = `Контекст сжат, продолжаю в новом чате (переход ${checkpoint.number} из ${maxTransitions})`;
+        upd({ sessionUpdate: "tool_call", toolCallId: "gemini-compact-" + randomUUID(), kind: "other", title, status: "completed" });
+        slog("task:context-transition", { sessionId, number: checkpoint.number, reason, fromModel, summaryChars: summary.length });
+        return true;
+      };
+      const recoverReview = (reason) => {
+        if (!leanReview || (!s.convId && !tj.turn.convId) || task.signal.aborted ||
+            (tj.turn.compaction?.number ?? 0) >= maxTransitions) return false;
+        const previous = tj.turn.compaction;
+        const summary = previous?.fromModel ? previous.summary : summarizeExchanges(readExchanges(), context.settings.mask);
+        return checkpointReview(summary, reason, previous?.fromModel ?? false);
+      };
+      const resumeLostReview = (reason) => {
+        if (!recoverReview(reason)) throw new TaskTurnError("saved review chat could not be restored within the transition or context budget");
+      };
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
       // spill-файлом, поручение обязано поместиться (§5.2).
-      const buildRedelivery = (instruction) => {
-        const stored = task.resume.pkg;
+      const buildRedelivery = (instruction, stored, reuseStored) => {
         const isLight = context.research && !write;
         let prior;
         try {
-          prior = journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo)
+          prior = readExchanges()
             .map((entry) => isLight ? context.settings.maskResearch(entry.text, context.key) : context.settings.mask(entry.text))
             .filter(Boolean).join("\n");
         } catch {
           throw new TaskTurnError("recovery: saved exchange log is missing or corrupt");
         }
-        if (task.resume.exact && !prior && Buffer.byteLength(stored.message) <= messageLimit) return stored;
+        if (reuseStored && !prior && Buffer.byteLength(stored.message) <= messageLimit) return stored;
         const heading = isLight ? "\n\n" : "\n\n=== Продолжение прерванного хода / Resumed turn ===\n";
         const tail = isLight ? (instruction ? "\n\n" + instruction : "") : ("=== Поручение / Instruction ===\n" + instruction);
         let extraFiles = [];
@@ -2258,7 +2546,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const totalBytes = Buffer.byteLength(message) + fileBytes;
         return { message, files: [...stored.files, ...extraFiles], packageSha256: stored.packageSha256, totalBytes };
       };
-      const redeliveryPackage = () => buildRedelivery(task.resume.instruction);
+      const redeliveryPackage = () => buildRedelivery(task.resume.instruction, task.resume.pkg, task.resume.exact);
       // Конвертация продолжения в повторную доставку: разговор недоступен —
       // новый чат получает сохранённый пакет (§7.3), не пустой промпт.
       const switchToRedelivery = (reason) => {
@@ -2282,15 +2570,26 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             // (целостность проверена loadTurnPackage); diff для инструментов
             // перечитывается по записанному в ходе закреплённому SHA.
             collected = { reviewDiff: null };
-            if (context.pin) {
+            if (context.pin && !leanReview) {
               const diffs = await collectDiff(context.root, context.pin, context.settings.maxTotalBytes, task.signal);
               collected.reviewDiff = diffs.length ? Object.freeze({ stat: diffs[0].stat, patch: diffs[0].patch }) : null;
             }
-            if (!resumedConv) packed = redeliveryPackage();
+            if (!resumedConv) {
+              if (leanReview && tj.turn.convId) {
+                resumeLostReview("resume-backend-unavailable");
+              } else if (leanReview && tj.turn.compaction) {
+                // This replacement was charged before sending, but never confirmed.
+                packed = reviewContinuation(tj.turn.compaction);
+                continuingReview = true;
+              } else {
+                packed = redeliveryPackage();
+              }
+            }
             task.packageSha256 = task.resume.pkg.packageSha256;
             slog("task:package-resume", { sessionId, packageSha256: task.packageSha256, turnNo: tj.turn.turnNo });
           } else {
-            packageOptions = { ...taskAttachmentOptions(s, task), limit: messageLimit, reserveBytes: write ? FILE_CAPTURE_MARKER_BYTES : 0, isFirstTurn: !s.convId };
+            packageOptions = { ...taskAttachmentOptions(s, task), limit: messageLimit, reserveBytes: write ? FILE_CAPTURE_MARKER_BYTES : 0, isFirstTurn: !s.convId,
+              studio: sitesForSession(s).includes("aistudio") };
             const materials = attachments.materials ?? await collectTaskAttachments(context, attachments.blocks, packageOptions);
             if (materials.stats && !task.resume) {
               slog("task:attachments", materials.stats);
@@ -2305,7 +2604,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             if (context.settings.innerAgent && (context.root || context.pin) && !context.research) {
               const agent = await gatherAgentContext(context, collected.core, {
                 signal: task.signal,
-                maxExtraBytes: context.settings.maxTotalBytes - packed.totalBytes - packageOptions.reserveBytes,
+                maxExtraBytes: Math.min(context.settings.maxTotalBytes - packed.totalBytes - packageOptions.reserveBytes,
+                  leanReview ? context.settings.reviewAgentBytes : Infinity),
                 onStage: (stage, extra) => task.ping(stage, extra),
                 onToolStart: (name) => {
                   const toolCallId = "gemini-fast-" + randomUUID();
@@ -2332,6 +2632,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 }
               }
             }
+            initialPackage = packed;
             task.packageSha256 = packed.packageSha256;
             // §7.2: пакет сохраняется в журнал до доставки — повторная
             // доставка после рестарта шлёт именно его, а не пустой промпт.
@@ -2352,11 +2653,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             text,
             cwd: s.cwd,
             embeddedResources: attachments.embeddedResources ?? [],
-            // PLUG-291: материалы сверх лимита первого сообщения уходят
-            // .md-файлом в uploads/ и прикладываются как веб-вложение.
             spillDir: UPLOADS_DIR,
             spillId: sessionId,
             repo: Boolean(s.cwd),
+            studio: sitesForSession(s).includes("aistudio"),
           });
       }
       // Spill-пакет идёт сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки
@@ -2366,16 +2666,31 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       if (packed?.spilledFile) uploadFiles.push(packed.spilledFile);
 
       while (true) {
-        if (s.cancelled || task?.signal.aborted) return { cancelled: true };
-        const bound = await bindBackend(s, sessionId, profile, { allowSameBackend: stallRetries > 0, excludeId: excludeBackendId });
+        if (s.cancelled || task?.signal.aborted) {
+          if (retained) {
+            await releaseLease(retained.backend.id);
+            activeBackendId = null;
+          }
+          return { cancelled: true };
+        }
+        const bound = retained ?? await bindBackend(s, sessionId, profile, {
+          allowSameBackend: stallRetries > 0 || recoveringReview,
+          excludeId: autoSite ? triedAccounts : excludeBackendId,
+          sites: sitesForSession(s),
+        });
+        retained = null;
         if (bound.error) {
           if (task?.resume?.convId && s.convId && !resumeFallbackDone) {
             // Прежний backend недоступен — повторная доставка в новый чат.
-            switchToRedelivery("backend-unavailable");
+            if (leanReview) {
+              resumeLostReview("backend-unavailable");
+              s.backend = null;
+              recoveringReview = true;
+            } else switchToRedelivery("backend-unavailable");
             continue;
           }
           slog("bind:error", { sessionId, error: bound.error });
-          throw new Error(bound.error);
+          throw lastErr ?? new Error(bound.error);
         }
         if (bound.busyUntil) {
           task?.ping("queue");
@@ -2388,14 +2703,24 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           while (!s.cancelled && !task?.signal.aborted && Date.now() < wakeAt) await sleep(500);
           continue;
         }
-        if (s.cancelled || task?.signal.aborted || Date.now() >= turnDeadline) {
+        if (s.cancelled || task?.signal.aborted || Date.now() >= (task?.deadline ?? turnDeadline)) {
           if (bound.backend) await releaseLease(bound.backend.id);
+          activeBackendId = null;
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
           throw new TaskTurnError("deadline exceeded");
         }
 
-        const backend = bound.backend;
+        const { backend, site } = bound;
         activeBackendId = backend.id;
+        activeSite = site;
+        const viaStudio = site === "aistudio" || bound.switchedFrom === "aistudio";
+        deliveryPolicy.temporary ||= viaStudio && studioTemporary;
+        deliveryPolicy.stopOnAccountGate ||= viaStudio || deliveryPolicy.temporary;
+        const { temporary, stopOnAccountGate } = deliveryPolicy;
+        const windowed = newChatSites.includes("aistudio") || site === "aistudio" || temporary;
+        if (bound.switchedFrom) {
+          notifySiteSwitch(upd, sessionId, backend, bound.switchedFrom, site, bound.failureCategory, temporary);
+        }
         activePromptSessionId = sessionId;
         const abortCtrl = new AbortController();
         activeAbort = { abort: (reason = "deadline") => abortCtrl.abort(reason || "deadline") };
@@ -2412,22 +2737,30 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         renew.unref?.();
 
         const mappedThinking = normalizeThinking(profile.thinking);
+        // Драйвер AI Studio закрыл вкладку, где генерацию не удалось остановить: разговор забывается сразу.
+        const forgetClosedConversation = (e) => {
+          if (!task && e?.conversationClosed && (!e.convId || s.convId === e.convId)) {
+            s.convId = null;
+            s.backend = null;
+          }
+        };
         currentAttempt = attempts + 1;
         if (tj) tj.currentAttempt = currentAttempt;
         const attempt = (async () => {
           try {
-            const sendWebPrompt = task && FAKE ? fakeTaskReply : getDriver().sendPrompt;
+            const sendWebPrompt = task && FAKE ? fakeTaskReply : getDriver(site).sendPrompt;
             // PLUG-291: пользовательские файлы идут веб-вложениями первой
             // отправкой попытки (перед вставкой текста, без insertText);
             // при ротации на новый чат файлы прикладываются заново.
             let filesPending = task ? (resumedConv ? null : [...packed.files]) : uploadFiles.length ? uploadFiles.slice() : null;
             let delivered = resumedConv;
-            const toolLimit = Math.min(webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
+            const toolLimit = Math.min(taskToolLimits(context).resultBytes, webTools.effectiveMessageBytes());
             const contract = task ? taskInstruction(context) : "";
             // §3 Tool Loop: все раунды — в том же convId на том же бэкенде,
             // лиз удерживается до конца хода.
-            const sendOnce = async (message, canRepack = true) => {
+            const sendOnce = async (message, canRepack = true, verifyPin = false) => {
               const originalMessage = message;
+              const payloadChars = message.length;
               let outboundBytes = 0;
               if (task) {
                 if (task.signal.aborted) throw Object.assign(new Error("prompt cancelled"), { code: "ARGON_CANCELLED" });
@@ -2445,11 +2778,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   filesPending = [spill.pkgPath];
                   message = "Read the complete tool results and instructions in " + spill.pkgName + ".";
                   outboundBytes += Buffer.byteLength(message);
-                }
-                if (outboundBytes > maxContextBytes - budgets.contextBytes) {
-                  throw new TaskTurnError(task.resume
-                    ? "recovery: saved task context exceeds remaining byte budget"
-                    : "outgoing task context exceeds byte budget");
                 }
               }
               // PLUG-281/§4.1: каждый уходящий в Gemini текст (первое
@@ -2469,16 +2797,69 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               const tooLargeMsg = promptTooLargeError(message);
               if (tooLargeMsg) throw tooLargeMsg;
-              if (task) {
-                // Charge before the driver can submit. A crash during generation
-                // must not let the next attempt spend the same budget again.
+              const countDelivery = () => {
+                // Attachment size from the file system: metrics must not read
+                // or fail on files before the driver reports their delivery.
+                const attachedChars = task ? (filesPending ?? []).reduce((total, file) => {
+                  try { return total + statSync(file).size; } catch { return total; }
+                }, 0) : 0;
+                if (!metrics.requests) metrics.firstMessageChars = payloadChars + (delivered ? 0 : attachedChars);
+                metrics.requests++;
+                metrics.sentChars += message.length + attachedChars;
+              };
+              const reserveDelivery = () => {
+                if (outboundBytes > maxContextBytes - budgets.contextBytes) {
+                  throw new TaskTurnError(task.resume
+                    ? "recovery: saved task context exceeds remaining byte budget"
+                    : "outgoing task context exceeds byte budget");
+                }
+                countDelivery();
+                // Persist before the driver can upload files or submit text.
                 budgets.contextBytes += outboundBytes;
+                tj.turn.deliveryPolicy = deliveryPolicy;
+                tj.turn.sendCount = (tj.turn.sendCount ?? 0) + 1;
                 persistJournal();
                 task.ping("delivery");
-              }
+              };
+              if (task) reserveDelivery();
+              // Строка журнала размера на каждую фактическую отправку (§ журнал размера запросов).
+              const convBefore = s.convId && s.requestStats?.convId === s.convId ? s.requestStats : null;
+              const attachedSize = (filesPending ?? []).reduce((total, file) => {
+                try { return total + statSync(file).size; } catch { return total; }
+              }, 0);
+              const requestBase = {
+                sessionId, kind: requestKind, task: Boolean(task), site, account: backend.id, model: profile.model,
+                thinking: mappedThinking, attempt: currentAttempt, convRequest: (convBefore?.requests ?? 0) + 1,
+                transition: tj?.turn.compaction?.number ?? 0, chars: message.length, attachedChars: attachedSize,
+                convSentChars: convBefore?.sentChars ?? 0, convReceivedChars: convBefore?.receivedChars ?? 0,
+                convHistoryKnown: !s.convId || Boolean(convBefore),
+                retry: message === lastSentMessage || pinnedRefusalRetry || verifyPin,
+                summaryRequest: sendingSummary, afterTransition: Boolean(continuingReview && !s.convId),
+              };
+              lastSentMessage = message;
+              let requestStarted = Date.now();
+              let requestLogged = false;
+              const logRequest = ({ error = null, res = null, driverRetryFollows = false } = {}) => {
+                const meta = res?.meta ?? error?.aistudioMeta ?? null;
+                const tokens = meta?.tokens ?? null;
+                try {
+                  appendRequest(STATE_DIR, {
+                    ...requestBase,
+                    tokensBefore: tokens?.before, tokensAfter: tokens?.after, tokensSaturated: tokens?.saturated,
+                    durationMs: Date.now() - requestStarted, generationSeconds: meta?.generationSeconds,
+                    receivedChars: res ? String(res.rawText || res.text || "").length : undefined,
+                    outcome: error ? (error.code || "error") : "ok",
+                    category: error ? classifyFailure(error, null, site).category : undefined,
+                    driverRetryFollows,
+                  }, { maxBytes: metricsLimits().maxBytes });
+                } catch (logError) {
+                  slog("metrics:request-log-error", { error: String(logError?.message || logError).slice(0, 120) });
+                }
+              };
               slog("driver:send", {
                 sessionId,
                 account: backend.id,
+                site,
                 model: profile.model,
                 thinking: mappedThinking,
                 chars: message.length,
@@ -2508,23 +2889,45 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
               };
+              const expectedConvId = s.convId;
+              const studioChunks = [];
+              let emittedAnswer = false;
+              const publishAnswer = (chunk) => {
+                if (!chunk || s.cancelled || s.activeGen !== gen) return;
+                emittedAnswer = true;
+                streamedAnswer = true;
+                streamedAny = true;
+                upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } });
+              };
               const request = {
                 prompt: message,
                 model: profile.model,
                 thinking: mappedThinking,
                 convId: s.convId,
                 isNewChat: !s.convId,
-                headless: HEADLESS,
+                headless: windowed ? "xvfb" : HEADLESS,
+                stopOnAccountGate,
+                temporary: Boolean(temporary),
                 profile: backend.profileDir || backend.profile || backend.id,
                 cdpPort: backend.cdp,
                 strict: true,
                 strictModel: true,
                 signal: abortCtrl.signal,
                 files: filesPending,
+                ...(site === "aistudio" ? { fileMode: s.aistudioFiles || process.env.WEB_GEMINI_AISTUDIO_FILES || "inline" } : {}),
                 sessionId,
                 downloadsDir: task ? null : DOWNLOADS_DIR,
                 requireFullDelivery: Boolean(task),
                 onSubmitted: task ? () => task.ping("generation") : null,
+                ...(site === "aistudio" ? {
+                  beforeRetry: (failed) => {
+                    // Неудачная попытка внутри драйвера — отдельная строка; следующая отправка — повтор.
+                    logRequest({ error: failed ?? { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" }, driverRetryFollows: true });
+                    requestBase.retry = true;
+                    requestStarted = Date.now();
+                    if (task) reserveDelivery();
+                  },
+                } : {}),
                 shouldCancel: () => {
                   if (s.cancelled || s._cancelRequested) return "cancelled";
                   if (abortCtrl.signal.aborted && abortCtrl.signal.reason === "deadline") return "deadline";
@@ -2532,8 +2935,27 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   if (abortCtrl.signal.aborted || task?.signal?.aborted || s.activeGen !== gen) return "cancelled";
                   return false;
                 },
+                onEvent: (event) => {
+                  const message = typeof event?.msg === "string" ? event.msg : "";
+                  if (event?.kind !== "capacity-retry" && !message.startsWith("AI Studio: файлы ")) return;
+                  const toolCallId = `aistudio-${gen}-${randomUUID()}`;
+                  upd({
+                    sessionUpdate: "tool_call",
+                    toolCallId,
+                    kind: "other",
+                    title: message.split(". Они")[0],
+                    status: "in_progress",
+                  });
+                  upd({
+                    sessionUpdate: "tool_call_update",
+                    toolCallId,
+                    status: "completed",
+                    content: [{ type: "content", content: { type: "text", text: message } }],
+                  });
+                  slog(event?.kind === "capacity-retry" ? "aistudio:retry" : "aistudio:drive-warning", { sessionId, account: backend.id });
+                },
                 attempt: attempts + 1,
-                maskText: (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb,
+                maskText,
                 backend: backend,
                 accountId: backend.id,
                 tier: backend.tier,
@@ -2543,7 +2965,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   : join(STATE_DIR, "screenshots"),
                 // §7.3: проверяемое восстановление — драйвер подтверждает,
                 // что страница осталась тем же разговором.
-                verifyConversation: convVerify,
+                verifyConversation: convVerify || verifyPin,
                 ...(fileCapture ? { fileCapture } : {}),
                 onThoughtChunk: (chunk) => {
                   if (!chunk || s.cancelled || s.activeGen !== gen) return;
@@ -2573,28 +2995,39 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                     });
                   }
                 },
-                onChunk: task ? null : (c) => {
-                  if (c && !s.cancelled && s.activeGen === gen) {
-                    streamedAny = true;
-                    upd({
-                      sessionUpdate: "agent_message_chunk",
-                      content: { type: "text", text: c },
-                    });
-                  }
-                },
+                onChunk: task ? null : site === "aistudio" ? (chunk) => studioChunks.push(chunk) : publishAnswer,
               };
               const openSearchToolCalls = [];
               let res;
               try {
                 s.geminiTurnCount = (s.geminiTurnCount ?? 0) + 1;
-                if (tj?.turn) {
-                  tj.turn.sendCount = (tj.turn.sendCount ?? 0) + 1;
-                  persistJournal();
-                }
+                if (!task) countDelivery();
                 res = await sendWebPrompt(request);
+                metrics.receivedChars += String(res?.rawText || res?.text || "").length;
+                s.requestStats = {
+                  convId: res?.convId || s.convId || null,
+                  requests: requestBase.convRequest,
+                  sentChars: requestBase.convSentChars + requestBase.chars + requestBase.attachedChars,
+                  receivedChars: requestBase.convReceivedChars + String(res?.rawText || res?.text || "").length,
+                };
                 flushThoughts();
 
                 const isCancelled = s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted;
+                const rawAnswer = typeof res?.rawText === "string" ? res.rawText.trim() : "";
+                if (!isCancelled) {
+                  if (verifyPin && res?.convId && res.convId !== expectedConvId) {
+                    const lost = new Error("could not retry in the existing web conversation");
+                    lost.code = "WEB_GEMINI_CONVERSATION_LOST";
+                    throw lost;
+                  }
+                  const studioText = studioChunks.join("");
+                  if (isModelRefusal(rawAnswer || res?.text || studioText || res) || isModelRefusal(studioText)) {
+                    throw modelRefusalError();
+                  }
+                  publishAnswer(studioText);
+                }
+                requestLogged = true;
+                logRequest({ res });
                 if (!isCancelled && res?.search?.queries?.length) {
                   const promptIdx = (tj?.turn?.turnNo != null)
                     ? `${tj.turn.turnNo}_${budgets.repairRounds ?? 0}_${tj.turn.sendCount ?? 1}`
@@ -2663,6 +3096,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   }
                 }
               } catch (error) {
+                if (!requestLogged) {
+                  requestLogged = true;
+                  logRequest({ error, res });
+                }
                 for (const toolCallId of openSearchToolCalls) {
                   if (streamThoughtsEnabled) {
                     upd({
@@ -2677,15 +3114,51 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
                 openSearchToolCalls.length = 0;
-                if (task && (error.code === "WEB_GEMINI_STALLED" || error.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(error?.message || ""))) {
-                  budgets.contextBytes = Math.max(0, budgets.contextBytes - outboundBytes);
-                  persistJournal();
+                if (site === "aistudio" && error.code === URL_CONTEXT_CODE && error.convId && !urlContextNotice &&
+                    !emittedAnswer && !s.cancelled && !abortCtrl.signal.aborted && !task?.signal.aborted) {
+                  // Разговор цел: одно короткое поручение в той же вкладке (Rerun повторил бы тот же запрос).
+                  urlContextNotice = {
+                    fresh: !expectedConvId,
+                    previous: { convId: s.convId, backend: s.backend, delivered, turnConvId: tj?.turn.convId, turnDelivered: tj?.turn.delivered },
+                  };
+                  slog("aistudio:url-context", { sessionId, account: backend.id, fresh: urlContextNotice.fresh });
+                  s.convId = error.convId;
+                  s.site = site;
+                  s.backend = backend;
+                  s.guardAccountGate = stopOnAccountGate;
+                  s.temporaryChat = temporary;
+                  filesPending = null;
+                  if (task) {
+                    delivered = true;
+                    Object.assign(tj.turn, { delivered: true, site, convId: error.convId, backendId: backend.id, guardAccountGate: stopOnAccountGate });
+                    persistJournal();
+                  }
+                  return sendOnce(URL_CONTEXT_NOTICE, false);
+                }
+                if (error.code === URL_CONTEXT_CODE && urlContextNotice?.fresh) {
+                  // Повтор не помог в чате, который открыла эта же попытка: это сбой сайта. Разговор не
+                  // продолжаем, чтобы в auto сработал переход на другой сайт по обычным правилам.
+                  const { previous } = urlContextNotice;
+                  s.convId = previous.convId;
+                  s.backend = previous.backend;
+                  delivered = previous.delivered;
+                  if (task) {
+                    tj.turn.convId = previous.turnConvId ?? null;
+                    tj.turn.delivered = previous.turnDelivered;
+                    persistJournal();
+                  }
+                }
+                if (!task && expectedConvId && error.code === MODEL_REFUSAL_CODE && !emittedAnswer && refusalRetryFits()) {
+                  pinnedRefusalRetry = true;
+                  noteRefusalRetry(site);
+                  await delay(MODEL_REFUSAL_RETRY_MS, undefined, { signal: abortCtrl.signal });
+                  if (s.convId !== expectedConvId) throw error;
+                  return sendOnce(originalMessage, false, true);
                 }
                 // §7.3: сохранённый разговор недоступен (редирект на новый
                 // чат) — одноразовая конвертация в повторную доставку
                 // сохранённого пакета с обменами хода.
-                if (task && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
-                  budgets.contextBytes -= outboundBytes;
+                if (task && !leanReview && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
                   switchToRedelivery("conversation-lost");
                   delivered = false;
                   filesPending = [...packed.files];
@@ -2704,16 +3177,21 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 messageLimit = smallerLimit;
                 if (!delivered) {
                   try {
-                    if (task.resume) {
+                    if (continuingReview) {
+                      packed = reviewContinuation(tj.turn.compaction);
+                    } else if (task.resume) {
                       // Повторная доставка собирается из сохранённого пакета —
                       // перепаковывается под новый лимит только её обёртка.
                       packed = redeliveryPackage();
+                    } else if (refusalReplay) {
+                      packed = buildRedelivery("", refusalReplay, true);
                     } else {
                       packed = packTask(context, collected, { ...packageOptions, limit: messageLimit });
                       if (packed.agentDeliveryLimited) task.ping("fast_agent_delivery_limit");
                       if (task.journal) {
                         journal.stageTurnPackage(STATE_DIR, task.journal.sessKey, task.journal.turn, packed);
                       }
+                      initialPackage = packed;
                     }
                     task.packageSha256 = packed.packageSha256;
                     slog("task:package", { sessionId, packageSha256: packed.packageSha256, totalBytes: packed.totalBytes });
@@ -2729,6 +3207,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               convVerify = false;
               if (res && res.convId) {
                 s.convId = res.convId;
+                s.site = site;
+                s.guardAccountGate = stopOnAccountGate;
+                s.temporaryChat = temporary;
                 s.backend = backend;
               }
               if (tj && res) {
@@ -2738,15 +3219,48 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 }
                 tj.turn.delivered = true;
                 if (res.convId) {
+                  tj.turn.site = site;
+                  tj.turn.guardAccountGate = stopOnAccountGate;
                   tj.turn.convId = res.convId;
                   tj.turn.backendId = backend.id;
                 }
                 persistJournal();
-                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
+                if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, guardAccountGate: stopOnAccountGate, temporaryChat: temporary, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
               }
               if (!task) emitGenerated(res);
-              slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
+              // Признаки драйвера AI Studio без текста: повторы, дубль сообщения, расхождение копии.
+              const studioMeta = site === "aistudio" && res?.meta ? {
+                retries: res.meta.retries, duplicatedUserMessage: res.meta.duplicatedUserMessage || undefined,
+                copyMismatch: res.meta.copyMismatch || undefined, textSource: res.textSource,
+                generationSeconds: res.meta.generationSeconds,
+              } : undefined;
+              slog("driver:done", { sessionId, convId: s.convId || null, streamedAny, ...(studioMeta ? { aistudio: studioMeta } : {}) });
               return res;
+            };
+            const compactBeforeFollowUp = async (toolResults) => {
+              const previous = tj.turn.compaction;
+              if (!s.convId || (previous?.number ?? 0) >= maxTransitions) return toolResults;
+              const { compactAfterChars, compactAfterRounds } = context.settings;
+              const chars = metrics.sentChars + metrics.receivedChars - (previous?.chars ?? 0);
+              const rounds = budgets.toolRounds - (previous?.toolRounds ?? 0);
+              if (!(compactAfterChars && chars >= compactAfterChars) && !(compactAfterRounds && rounds >= compactAfterRounds)) return toolResults;
+              const request = summaryRequest(toolResults);
+              const original = task.resume?.pkg ?? initialPackage;
+              if (Buffer.byteLength(request) + original.totalBytes + 12_000 > maxContextBytes - budgets.contextBytes) return toolResults;
+              sendingSummary = true;
+              let response;
+              try {
+                response = await sendOnce(request);
+              } finally {
+                sendingSummary = false;
+              }
+              const summary = extractSummary(response, context.settings.mask);
+              const fallback = () => summarizeExchanges(readExchanges(), context.settings.mask);
+              if (!checkpointReview(summary ?? (previous?.fromModel ? previous.summary : fallback()),
+                "threshold", Boolean(summary || previous?.fromModel))) return toolResults;
+              delivered = false;
+              filesPending = [...packed.files];
+              return packed.message;
             };
             let loop;
             if (task && context.research && !write) {
@@ -2761,6 +3275,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   : s.convId ? text : packed.message,
                 send: sendOnce,
                 execute: (call) => task ? taskTool(context, collected, call, toolLimit, task.signal) : webTools.executeTool(call, { cwd: s.cwd }),
+                beforeFollowUp: leanReview ? compactBeforeFollowUp : null,
                 onToolRound: task ? (_round, forcedFinal) => {
                   if (!forcedFinal) {
                     budgets.toolRounds = (budgets.toolRounds ?? 0) + 1;
@@ -2939,7 +3454,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (outcome === "cancelled") {
           abortCtrl.abort("cancelled");
           if (s.activeGen === gen) s.cancelled = true;
-          await Promise.race([attempt.catch(() => {}), sleep(15_000)]);
+          // AI Studio keeps the lease until the driver has left the page (upload/cleanup may be in flight),
+          // but a hung browser must not keep the turn open forever.
+          await Promise.race([attempt.catch(forgetClosedConversation), sleep(site === "aistudio" ? STUDIO_STOP_WAIT_MS : 15_000)]);
           await releaseLease(backend.id);
           activeBackendId = null;
           activeAbort = null;
@@ -2949,7 +3466,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         }
         if (outcome === "deadline") {
           abortCtrl.abort("deadline");
-          const attemptErr = await Promise.race([attempt.then(() => null, (e) => e), sleep(15_000)]);
+          const stopped = attempt.then(() => null, (e) => { forgetClosedConversation(e); return e; });
+          const attemptErr = await Promise.race([stopped, sleep(site === "aistudio" ? STUDIO_STOP_WAIT_MS : 15_000)]);
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
             recordStallEvidence(attemptErr.stallEvidence);
           }
@@ -2970,17 +3488,25 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activePromptSessionId = null;
           return r;
         } catch (err) {
+          if (!task && !pinnedRefusalRetry && (err?.code === "WEB_GEMINI_CONVERSATION_LOST" || err?.conversationClosed)) {
+            // Синтетический convId привязан к вкладке AI Studio. После её
+            // потери следующий ход должен открыть новый временный чат.
+            s.convId = null;
+            s.backend = null;
+          }
           if (err?.stallEvidence) {
             recordStallEvidence(err.stallEvidence);
           }
           lastErr = err;
+          const dialogText = err?.dialogText ?? (/unknown dialog/i.test(err?.message ?? "") ? err.message : null);
+          const diagnostic = dialogText ? dialogDiagnostic(dialogText, site, maskText) : null;
+          const errorMessage = diagnostic?.excerpt ?? maskLogText(err?.message ?? String(err), maskText).slice(0, 300);
           slog("driver:error", {
-            sessionId,
-            account: backend.id,
-            error: task ? "task request failed" : (err?.message ? String(err.message).slice(0, 300) : String(err)),
-            code: err && err.code,
+            sessionId, account: backend.id, site,
+            ...(diagnostic ? { dialog: diagnostic } : { error: task ? "task request failed" : errorMessage }),
+            code: err?.code,
           });
-          if (err && (err.code === "WEB_GEMINI_CANCELLED" || err.code === "ARGON_CANCELLED")) {
+          if (err && (err.code === "WEB_GEMINI_CANCELLED" || err.code === "ARGON_CANCELLED" || err.code === "ABORT_ERR" || err.name === "AbortError")) {
             await releaseLease(backend.id);
             activeBackendId = null;
             activeAbort = null;
@@ -2990,21 +3516,36 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           // PLUG-281: oversized prompt is the caller's error, not the
           // account's — release the lease, never probe/rotate/cool down.
-          if (err instanceof TaskTurnError || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED"].includes(err.code))) {
+          if (err instanceof TaskTurnError || isStudioSizeError(err) || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED"].includes(err.code))) {
             await releaseLease(backend.id);
             activeBackendId = null;
             activeAbort = null;
             activeAttempt = null;
             activePromptSessionId = null;
-            if (task && !(err instanceof TaskTurnError)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
+            if (task && !(err instanceof TaskTurnError) && !isStudioSizeError(err)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
             throw err;
           }
-          const hint = await (task ? Promise.race([probeAuthHint(backend), task.aborted.then(() => null)]) : probeAuthHint(backend));
-          const cls = classifyFailure(err, hint);
+          let cls = classifyFailure(err, null, site);
+          const hint = site === "gemini" && cls.category === "transient"
+            ? await (task ? Promise.race([probeAuthHint(backend, site), task.aborted.then(() => null)]) : probeAuthHint(backend, site))
+            : null;
+          if (hint) {
+            err.authHint = hint;
+            cls = classifyFailure(err, hint, site);
+          }
+          const deadlineReached = Date.now() >= (task?.deadline ?? turnDeadline);
+          if (s.cancelled || task?.signal.aborted || deadlineReached) {
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            if (task?.signal.reason === "deadline exceeded" || deadlineReached) throw new TaskTurnError("deadline exceeded");
+            return { cancelled: true };
+          }
           if (cls.category === "unknown-dialog") {
             const isPinned = Boolean(s.convId || streamedAny);
-            const dialogText = err.dialogText || err.message || "";
-            const isWave = checkDialogWave(dialogText, backend.id);
+            const isWave = checkDialogWave(dialogText ?? err.message, backend.id, Date.now(), STATE_DIR, site, maskText);
             if (isWave) {
               cls.untilMs = 0;
               cls.parkedReason = null;
@@ -3013,7 +3554,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               cls.untilMs = 0;
               cls.parkedReason = null;
               cls.rotatable = false;
-              const text120 = String(dialogText).slice(0, 120);
+              const text120 = diagnostic?.excerpt ?? "account dialog";
               const next = new Error("unknown dialog: " + text120);
               next.code = "WEB_GEMINI_UNKNOWN_DIALOG";
               next.stallEvidence = err.stallEvidence;
@@ -3021,12 +3562,78 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               err = next;
             }
           }
-          const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || err.message, cls.parkedReason, cls.lockedModel);
-          activeBackendId = null;
+          const deadlineError = /deadline|^AbortError$/i.test(err?.code ?? "") ||
+            err?.name === "AbortError" || /deadline exceeded/i.test(err?.message ?? "");
+          const refused = cls.category === "model-refusal";
+          let retryRefusal = refused && (task || !s.convId) && !streamedAnswer && !deadlineError && refusalRetryFits();
+          let recoveredReview = false;
+          try {
+            if (retryRefusal && task && s.convId) {
+              if (leanReview) {
+                // A confirmed chat needs a counted replacement. A refusal on the
+                // first send of an already counted replacement just retries it.
+                retryRefusal = recoverReview("model-refusal");
+              } else if (resumedConv) {
+                switchToRedelivery("model-refusal");
+              } else {
+                refusalReplay = packed;
+                packed = buildRedelivery("", refusalReplay, true);
+                s.convId = null;
+                s.backend = null;
+                tj.turn.convId = null;
+                persistJournal();
+              }
+            }
+            if (!retryRefusal && !deadlineError && ["model-refusal", "transient", "conversation-lost", "rate-limit",
+              "model-locked", "model-unavailable", "url-context"].includes(cls.category)) {
+              recoveredReview = recoverReview(cls.category);
+            }
+          } catch (replayError) {
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            throw replayError;
+          }
+          if (retryRefusal) {
+            noteRefusalRetry(site);
+            retained = { backend, site };
+            attempts += 1;
+            const retryAt = Date.now() + MODEL_REFUSAL_RETRY_MS;
+            while (!s.cancelled && !task?.signal.aborted && Date.now() < retryAt) {
+              await sleep(Math.min(200, retryAt - Date.now()));
+            }
+            continue;
+          }
+          const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
+            (recoveredReview || cls.rotatable || refused || ["upload-consent", "permission", "url-context"].includes(cls.category));
+          const alternateSite = canFallback && (recoveredReview || site === newChatSites[0])
+            ? newChatSites.find((candidate) => candidate !== site) : undefined;
+          const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
+            cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
+          activeBackendId = cooled === "retained" ? backend.id : null;
           activeAbort = null;
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
+          if (autoSite) {
+            if (!canFallback || (cooled !== "retained" && profile.account !== "auto")) throw err;
+            if (cooled === "retained") {
+              retained = { backend, site: alternateSite, switchedFrom: site, failureCategory: cls.category };
+            } else {
+              triedAccounts.add(backend.id);
+              s.backend = null;
+            }
+            continue;
+          }
+          if (deadlineError || cooled === "breaker") throw err;
+          if (recoveredReview) {
+            recoveringReview = true;
+            excludeBackendId = backend.id;
+            s.backend = null;
+            continue;
+          }
 
           const isStalled = Boolean(
             err && (err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(err.message || ""))
@@ -3170,6 +3777,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           reason = formatStallOutcomeReason("cap", stallRecord, maskFn);
         } else if (isNoStart) {
           reason = formatStallOutcomeReason("no-start", stallRecord, maskFn);
+        } else if (err?.code === MODEL_REFUSAL_CODE) {
+          reason = err.message;
         } else if (isDialogError) {
           reason = formatStallOutcomeReason("dialog", stallRecord, maskFn);
         } else if (isDeadline) {
@@ -3179,20 +3788,23 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             reason = "deadline exceeded";
           }
         } else {
-          reason = err instanceof TaskTurnError ? err.message : "web model request failed at " + task.stage;
+          reason = err instanceof TaskTurnError || isStudioSizeError(err) ? err.message : "web model request failed at " + task.stage;
         }
         if (tj && reason.startsWith("recovery_required:")) tj.turn.recoveryRequired = true;
         await task.finish("failed", reason);
-        turnError(id, "failed", reason, task.stage);
+        turnError(id, "failed", reason, task.stage, isStudioSizeError(err) || err?.code === MODEL_REFUSAL_CODE ? err.code : undefined);
+      } else if (isStudioSizeError(err) || err?.code === MODEL_REFUSAL_CODE) {
+        out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message, data: { driverCode: err.code } } });
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {
-        const hint = FAKE ? null : (err.authHint ?? (s.backend ? await probeAuthHint(s.backend) : null));
+        const hint = err.authHint;
         const msg = hint ? `${hint}\n\n(driver error: ${err.message})` : `Gemini web driver error: ${err.message}`;
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: msg } });
       }
     }
   } finally {
+    slog("prompt:metrics", { sessionId, ...metrics, transitions: tj?.turn.compaction?.number ?? 0 });
     if (task && s.activeTask === task) s.activeTask = null;
   }
 }
@@ -3213,7 +3825,7 @@ async function cleanShutdown() {
     if (pending.length) {
       await Promise.race([
         Promise.allSettled(pending),
-        sleep(12_000),
+        sleep(activeSite === "aistudio" ? 60_000 : 12_000),
       ]);
     }
     if (activeBackendId) {
@@ -3224,9 +3836,6 @@ async function cleanShutdown() {
   } catch {}
   process.exit(0);
 }
-
-process.on("SIGTERM", () => { void cleanShutdown(); });
-process.on("SIGINT", () => { void cleanShutdown(); });
 
 /* ---------- JSON-RPC request dispatcher ---------- */
 async function sendSession(id, sessionId, session) {
@@ -3339,6 +3948,21 @@ function taskSessionsForWorktree(fingerprint) {
     entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint));
 }
 
+// Журнал размера запросов: срок хранения и предел файла из inner-agent.json
+// (state.metricsRetentionMs, state.metricsMaxBytes) или переменных окружения.
+let metricsLimitsCache = null;
+function metricsLimits() {
+  if (metricsLimitsCache) return metricsLimitsCache;
+  let settings = null;
+  try { settings = loadSettings(STATE_DIR, null); } catch {}
+  const env = (name) => Number.isSafeInteger(Number(process.env[name])) && Number(process.env[name]) > 0 ? Number(process.env[name]) : undefined;
+  metricsLimitsCache = {
+    retentionMs: env("WEB_GEMINI_METRICS_RETENTION_MS") ?? settings?.metricsRetentionMs ?? DEFAULT_METRICS_RETENTION_MS,
+    maxBytes: env("WEB_GEMINI_METRICS_MAX_BYTES") ?? settings?.metricsMaxBytes ?? DEFAULT_METRICS_MAX_BYTES,
+  };
+  return metricsLimitsCache;
+}
+
 function loadSettingsRetention(projectId) {
   try {
     return loadSettings(STATE_DIR, projectId).stateRetentionMs;
@@ -3350,12 +3974,12 @@ function loadSettingsRetention(projectId) {
 // Разговор можно восстановить только на прежнем backend: запись должна
 // указывать живой аккаунт пула вне cooldown. Смена backend — повторная
 // доставка пакета в новый чат (§7.3), а не продолжение convId.
-function convBackendUsable(backendId) {
+function convBackendUsable(backendId, site) {
   const b = BACKENDS.find((x) => x.id === backendId);
   if (!b) return false;
   try {
     const state = loadState();
-    return (accEntry(state, b.id)?.cooldownUntilMs ?? 0) <= Date.now();
+    return siteReadyAt(accEntry(state, b.id), site) <= Date.now();
   } catch {
     return false;
   }
@@ -3420,13 +4044,14 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
     if (isContinue || exact || !candidate.taskSha256) {
       if (replay) return { kind: "committed", sessKey: saved.key, turn: replay, context };
       if (candidate.mode === "write" && task.mode !== "write") {
-        return { errorOutcome: "not_started", reason: "accept-edits is required to resume the saved file task" };
+        return { errorOutcome: "not_started", reason: STUDIO ? WRITE_REFUSED : "accept-edits is required to resume the saved file task" };
       }
       const pkg = journal.loadTurnPackage(stateDir, saved.key, candidate);
       if (!pkg.ok) {
         journal.completeTurn(stateDir, saved.key, candidate, { outcome: "failed", reason: "recovery: " + pkg.reason });
         return { errorOutcome: "failed", reason: "recovery: " + pkg.reason };
       }
+      task.restoreDeadline(candidate);
       journal.addAttempt(stateDir, saved.key, candidate, fingerprint);
       session.journal = saved;
       return { kind: "resume", sessKey: saved.key, turn: candidate, pkg, exact, context };
@@ -3458,6 +4083,9 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
       model: session.model,
       thinking: session.thinking,
       account: session.account,
+      site: session.site ?? PRIMARY_SITE,
+      siteMode: session.siteMode,
+      aistudioFiles: session.aistudioFiles,
       research: context.research,
     });
   }
@@ -3470,9 +4098,11 @@ async function planTaskTurn({ session, sessionId, blocks, text, prepare, task, s
     mode: task.mode,
     profile: { model: session.model, thinking: session.thinking, account: session.account },
     deadlineAt: task.deadline,
+    sessionCapAt: task.sessionCapAt,
     budgetLimits: {
       maxTotalBytes: context.settings.maxTotalBytes,
       maxToolRounds: webTools.MAX_TOOL_ROUNDS,
+      maxChatTransitions: context.settings.maxChatTransitions,
       maxRepairRounds: context.settings.maxRepairRounds,
     },
     head,
@@ -3506,7 +4136,11 @@ async function runBoundPrompt(msg, session) {
     const system = isBbSystemInstructionsBlock(prompt[0]) ? prompt[0].text : null;
     const blocks = prompt.filter((block) => block && !isBbSystemInstructionsBlock(block));
     const text = blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("\n");
-    if (task.mode === "write" || session.journal?.record.accessCeiling === "write") {
+    if (STUDIO && (SESSION_ACCESS === "write" || resultPaths(text))) throw new TaskTurnError(WRITE_REFUSED);
+    if (task.mode === "write" && readOnlyConversation(session)) {
+      throw new TaskTurnError(readOnlyConversation(session));
+    }
+    if (!STUDIO && (task.mode === "write" || session.journal?.record.accessCeiling === "write")) {
       writer = new WorktreeWriter(realpathSync(session.cwd), STATE_DIR, thread.environment);
       await writer.lock(task.signal);
       // A transport may have opened before the previous writer created its
@@ -3538,6 +4172,7 @@ async function runBoundPrompt(msg, session) {
       const context = await prepareTask({
         text, system, session, thread, stateDir: STATE_DIR, signal: task.signal,
         onSettings: (settings) => task.heartbeat(settings.progressIntervalMs), savedTurn,
+        onRangeFallback: (reason) => slog("task:review-range-fallback", { sessionId, reason }),
       });
       if (context && !Array.isArray(context.attachmentOmissions)) {
         context.attachmentOmissions = [];
@@ -3587,12 +4222,17 @@ async function runBoundPrompt(msg, session) {
     task.pinnedSha = context.pin?.sha ?? null;
     if (context.pin) slog("task:pinned-sha", { sessionId, sha: context.pin.sha, base: context.pin.base });
     if (plan.kind === "resume") {
-      // Earlier journal records have the starting timestamp and bytes spent,
-      // before deadline and limit snapshots were added.
-      task.setDeadline(turn.deadlineAt ?? turn.createdAt + SEND_DEADLINE_MS);
       // convId восстанавливается только на прежнем backend вне cooldown;
       // иначе ход получает повторную доставку сохранённого пакета в новый чат.
-      const useConv = Boolean(plan.turn.convId) && convBackendUsable(plan.turn.backendId);
+      const savedSite = turn.site ?? "gemini";
+      if (!turn.deliveryPolicy) {
+        // Old turns only recorded the site after the first response. Protect
+        // delivery for legacy Studio turns even when the policy is unknown.
+        const temporary = turn.convId?.startsWith("web-temp-") ||
+          (turn.site ?? session.journal.record.site) === "aistudio";
+        turn.deliveryPolicy = { temporary, stopOnAccountGate: temporary || Boolean(turn.guardAccountGate) };
+      }
+      const useConv = Boolean(turn.convId) && (!context.write || savedSite === "gemini") && convBackendUsable(turn.backendId, savedSite);
       const isLightResearch = context.research && !context.write;
       task.resume = {
         convId: useConv ? turn.convId : null, pkg: plan.pkg, exact: plan.exact,
@@ -3601,6 +4241,9 @@ async function runBoundPrompt(msg, session) {
           : (isLightResearch ? context.settings.maskResearch(filterServiceLines(text), context.key) : context.settings.mask(text)),
       };
       session.convId = task.resume.convId;
+      session.site = useConv ? savedSite : null;
+      session.guardAccountGate = useConv && turn.deliveryPolicy.stopOnAccountGate;
+      session.temporaryChat = useConv && turn.deliveryPolicy.temporary;
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
     }
@@ -3630,7 +4273,12 @@ function restoreSessionFromRecord(requestedId, entry, cwd) {
     model: resolveModelId(entry.record.model) ?? "neon",
     thinking: entry.record.thinking ?? "medium",
     convId: entry.record.convId ?? null,
+    site: entry.record.site ?? "gemini",
+    guardAccountGate: Boolean(entry.record.guardAccountGate),
+    temporaryChat: Boolean(entry.record.temporaryChat),
+    siteMode: entry.record.siteMode ?? defaultSiteMode(),
     account: entry.record.account ?? "auto",
+    aistudioFiles: entry.record.aistudioFiles ?? (process.env.WEB_GEMINI_AISTUDIO_FILES || "inline"),
     backend: BACKENDS.find((b) => b.id === entry.record.backendId) ?? null,
     geminiTurnCount: entry.record.geminiTurnCount ?? (entry.record.lastTurnNo ?? 0),
     journal: entry,
@@ -3676,7 +4324,8 @@ async function validateSessionRecord(entry, cwd) {
 function persistSessionProfile(s) {
   if (!s?.journal) return;
   try {
-    journal.saveSessionRecord(STATE_DIR, s.journal, { model: s.model, thinking: s.thinking, account: s.account });
+    journal.saveSessionRecord(STATE_DIR, s.journal, { model: s.model, thinking: s.thinking, account: s.account, siteMode: s.siteMode, aistudioFiles: s.aistudioFiles,
+      convId: s.convId, backendId: s.convId ? s.backend?.id : null });
   } catch {}
 }
 
@@ -3714,8 +4363,10 @@ async function handleSessionNew(msg, p) {
     model: "neon",
     thinking: "medium",
     convId: null,
+    siteMode: defaultSiteMode(),
     account: "auto",
     backend: null,
+    aistudioFiles: process.env.WEB_GEMINI_AISTUDIO_FILES || "inline",
   };
   sessions.set(sessionId, s);
   sessions.set(`argon-${uniq}`, s);
@@ -3755,8 +4406,10 @@ async function handleSessionLoad(msg, p) {
     model: "neon",
     thinking: "medium",
     convId: null,
+    siteMode: defaultSiteMode(),
     account: "auto",
     backend: null,
+    aistudioFiles: process.env.WEB_GEMINI_AISTUDIO_FILES || "inline",
   };
   sessions.set(newId, s);
   sessions.set(`argon-${newId.slice("web-gemini-".length)}`, s);
@@ -3805,6 +4458,8 @@ export function dispatch(msg) {
       if (!s) turnError(msg.id, "not_started", "unknown session");
       else if (p.modeId !== "read-only" && (p.modeId !== "write" || !canWrite(s))) {
         turnError(msg.id, "not_started", WRITE_REFUSED);
+      } else if (p.modeId === "write" && readOnlyConversation(s)) {
+        turnError(msg.id, "not_started", readOnlyConversation(s));
       } else {
         if (p.modeId === "read-only" && s.activeTask?.mode === "write") cancelSession(p.sessionId);
         s.mode = p.modeId;
@@ -3856,6 +4511,18 @@ export function dispatch(msg) {
           s.convId = null;
           resetModelForAccount(s);
         }
+      } else if (cid === "site") {
+        if (!SITE_MODES.includes(val) || (sessionMode(s) === "write" && val !== "gemini")) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `site mode "${val}" is unavailable for this session` } });
+          return;
+        }
+        s.siteMode = val;
+      } else if (cid === "aistudio_files") {
+        if (!["inline", "upload"].includes(val)) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `unknown AI Studio file mode "${val}"` } });
+          return;
+        }
+        s.aistudioFiles = val;
       } else {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `unknown config option "${cid}"` } });
         return;
@@ -3978,7 +4645,12 @@ function dispatchPrompt(msg, sess) {
 
 /* ---------- CLI entrypoint ---------- */
 export function startServer({ webDriver } = {}) {
-  if (webDriver) driver = webDriver;
+  if (STUDIO && !existsSync(join(HERE, "src", "aistudio-driver.js"))) throw new Error("AI Studio driver missing from the bundled server");
+  if (webDriver) injectedDriver = webDriver;
+  // Сигналы принадлежат только реально запущенному ACP-серверу. Импорт
+  // модуля в smoke-тест или утилиту не должен перехватывать SIGTERM.
+  process.on("SIGTERM", () => { void cleanShutdown(); });
+  process.on("SIGINT", () => { void cleanShutdown(); });
   reapOrphanAcpServers();
   void reapOrphanBrowserGroups().catch((e) => slog("reaper:browser-groups-error", { error: String(e) }));
   // §7.2/§9: чистка журнала (TTL/лимит записей) до чистки вложений — файлы,
@@ -3989,6 +4661,11 @@ export function startServer({ webDriver } = {}) {
     });
   } catch (error) {
     slog("journal:prune-error", { error: String(error?.message || error) });
+  }
+  try {
+    pruneRequests(STATE_DIR, { retentionMs: metricsLimits().retentionMs });
+  } catch (error) {
+    slog("metrics:prune-error", { error: String(error?.message || error).slice(0, 120) });
   }
   // PLUG-291: чистка каталогов веб-вложений при старте (TTL 24ч, ≤20 файлов).
   pruneDir(UPLOADS_DIR, { protectedPaths: journal.collectProtectedPaths(STATE_DIR) });
@@ -4034,6 +4711,10 @@ if (process.argv[2] === "unpark") {
       if (e) {
         e.parkedReason = null;
         e.cooldownUntilMs = 0;
+        if (e.aistudio) {
+          e.aistudio.parkedReason = null;
+          e.aistudio.cooldownUntilMs = 0;
+        }
       }
     }
     delete state.breaker;
@@ -4055,11 +4736,14 @@ if (process.argv[2] === "unlock") {
   withStateLock((state) => {
     const ids = target === "all" ? Object.keys(state.accounts) : [target];
     for (const id of ids) {
-      const e = accEntry(state, id);
-      if (!e || !Array.isArray(e.lockedModels) || e.lockedModels.length === 0) continue;
-      const hadCarbon = e.lockedModels.includes("carbon");
-      e.lockedModels = model ? e.lockedModels.filter((x) => x !== model) : [];
-      if (hadCarbon && !e.lockedModels.includes("carbon")) delete e.tier;
+      const account = accEntry(state, id);
+      // Блокировки Gemini Web лежат в самом аккаунте, AI Studio — в поле aistudio.
+      for (const e of [account, account?.aistudio]) {
+        if (!e || !Array.isArray(e.lockedModels) || e.lockedModels.length === 0) continue;
+        const hadCarbon = e.lockedModels.includes("carbon");
+        e.lockedModels = model ? e.lockedModels.filter((x) => x !== model) : [];
+        if (hadCarbon && !e.lockedModels.includes("carbon")) delete e.tier;
+      }
     }
     console.error(`unlocked: ${ids.join(", ") || "(none)"}${model ? ` model=${model}` : ""}`);
   });

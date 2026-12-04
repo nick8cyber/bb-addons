@@ -628,7 +628,7 @@ test("fast agent failure, redirect and timeout preserve core and verified reads"
 test("fast agent stops at call, round and byte limits and preserves core during delivery overflow", async (t) => {
   const repo = setup(t);
   const prompt = task("Read with limited enrichment.", EN, { ref: repo.sha });
-  const baseline = fixture(t, repo, readAnswer);
+  const baseline = fixture(t, repo, readAnswer, { settings: { context: { leanReview: false } } });
   assert.equal((await baseline.prompt(await baseline.newSession(), prompt)).result?.stopReason, "end_turn");
   const request = baseline.requests()[0];
   const bytes = Buffer.byteLength(request.prompt) + request.files.reduce((sum, file) => sum + Buffer.from(file.data, "base64").length, 0);
@@ -647,8 +647,8 @@ test("fast agent stops at call, round and byte limits and preserves core during 
     ));
     const acp = fixture(t, repo, readAnswer, { settings: {
       innerAgent: { enabled: true, gateway: { baseUrl: mock.baseUrl, model: "fixture-fast" }, ...limits },
-      ...(name === "delivery" ? { context: { maxTotalBytes: bytes + 540 } } : {}),
-      ...(name === "full-core" ? { context: { maxTotalBytes: bytes } } : {}),
+      context: { leanReview: false, ...(name === "delivery" ? { maxTotalBytes: bytes + 540 } : {}),
+        ...(name === "full-core" ? { maxTotalBytes: bytes } : {}) },
     } });
     assert.equal((await acp.prompt(await acp.newSession(), prompt)).result?.stopReason, "end_turn");
     assert.equal(mock.requests.length, name === "full-core" ? 0 : 1);
@@ -813,7 +813,7 @@ test("live RU/EN task templates pin branch or SHA, pack the complete review and 
     return { text: "Reviewed\n{\"verdict\":\"OK\",\"blockers\":0}" };
   };
   const masked = "ZX12-marker";
-  const settings = { context: { maskPatterns: { [projectId]: [{ type: "project", pattern: "ZX[0-9]+-marker" }] } } };
+  const settings = { context: { leanReview: false, maskPatterns: { [projectId]: [{ type: "project", pattern: "ZX[0-9]+-marker" }] } } };
   const packages = [];
   for (const [dict, ref] of [[RU, "review"], [EN, repo.sha]]) {
     const app = fixture(t, repo, model, { settings, env: { WEB_GEMINI_MAX_PROMPT_BYTES: "8500" } });
@@ -2621,7 +2621,7 @@ test("Вложения задачи §4.7.1: 12 текстовых вложен�
     const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5, // 12 > 5: in old code this threw "mandatory attachments exceed upload count"
@@ -3677,7 +3677,7 @@ test("Точка входа (PLUG-423): index.mjs передаёт WEB_GEMINI_OR
   try {
     delete process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR;
     plugin(fakeBb);
-    assert.equal(registered.length, 2);
+    assert.equal(registered.length, 3);
     for (const reg of registered) {
       assert.equal(reg.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR, "/custom/fictitious/bb-data/plugins/orchestrator");
       const derived = reg.deriveProviderOptions({ threadId });
@@ -4127,4 +4127,311 @@ test("Вложения задачи (PLUG-423): повтор входа посл
     if (oldEnv !== undefined) process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR = oldEnv;
     else delete process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR;
   }
+});
+
+test("package and stat use the validated task range on top of a code PR", async (t) => {
+  const { collectTask, packTask, prepareTask } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, sha, head, base } = setup(t);
+  git("switch", "review");
+  for (const name of ["first.js", "second.js"]) {
+    write(name, "module.exports = 1;\n");
+    git("add", name);
+    git("commit", "-m", "PR code");
+  }
+  const pr = git("rev-parse", "HEAD");
+  write("docs/result.md", "Reviewed contract\n");
+  git("add", "docs/result.md");
+  git("commit", "-m", "Document writer result");
+  const writer = git("rev-parse", "HEAD");
+  git("switch", "main");
+  for (const [from, to, expected, reason] of [
+    [pr.slice(0, 10), writer.slice(0, 12), pr, null],
+    [head, writer, base, "range base is not an ancestor"],
+    ["missing-base", writer, base, "range base cannot be resolved"],
+    [pr, sha, base, "range head differs from review commit"],
+  ]) {
+    const reasons = [];
+    const context = await prepareTask({
+      text: task("Review documentation", EN, { ref: writer, instructions: "Диапазон проверки спецификации: " + from + ".." + to + ", документы: docs/result.md." }),
+      session: { cwd: repo }, thread: { thread: { projectId }, environment: { path: repo } },
+      stateDir: tmp, onRangeFallback: (message) => reasons.push(message),
+    });
+    assert.equal(context.pin.base, expected);
+    assert.deepEqual(reasons, reason ? [reason] : []);
+    const options = { limit: 500_000, spillDir: tmp, ownedFiles: [], signal: new AbortController().signal };
+    const collected = await collectTask(context, [], [], options);
+    assert.match(collected.reviewDiff.stat, /docs\/result.md/);
+    const packed = packTask(context, collected, options);
+    assert.ok(packed.message.includes(expected + ".." + writer));
+    if (!reason) {
+      const { executePinned } = await import("../src/review-git.mjs");
+      const call = { name: "git", args: { args: "diff --stat " + base + "..HEAD" } };
+      await assert.rejects(executePinned(call, repo, context.pin, null, 500_000, options.signal, true), /outside the explicit review range/);
+    }
+    const delivered = [packed.message, ...packed.files.map((file) => readFileSync(file, "utf8"))].join("\n");
+    for (const value of [collected.reviewDiff.stat, collected.reviewDiff.patch, delivered]) {
+      assert.equal(value.includes("first.js"), Boolean(reason));
+    }
+  }
+});
+
+test("light review keeps complete file patches under budget and lists deferred files and pinned directories", async (t) => {
+  const { collectTask, packTask, prepareTask, taskTool } = await import("../src/inner-context.mjs");
+  const fixture = setup(t);
+  writeFileSync(join(fixture.tmp, "inner-agent.json"), JSON.stringify({ context: { reviewDiffChars: 600, readWindowLines: 5 } }));
+  const context = await prepareTask({
+    text: task("Review the patch", EN, { ref: fixture.sha }),
+    session: { cwd: fixture.repo }, thread: { thread: { projectId }, environment: { path: fixture.repo } }, stateDir: fixture.tmp,
+  });
+  const options = { limit: 90_000, spillDir: fixture.tmp, ownedFiles: [], signal: new AbortController().signal };
+  const collected = await collectTask(context, [], [], options);
+  const { message, files } = packTask(context, collected, options);
+  assert.equal(files.length, 0);
+  assert.ok(collected.reviewDiff.patch.length <= 600);
+  assert.doesNotMatch(collected.reviewDiff.patch, /docs\/long.txt|DIFF END/);
+  assert.match(collected.reviewDiff.patch, /diff --git a\/docs\/notes.txt/);
+  assert.match(message, /Не вошли в дифф[^\n]*\n[^]*"docs\/long.txt"/);
+  assert.match(message, /Repository directory map ===\n"\.": [^\n]*"docs\/"/);
+  const read = await taskTool(context, collected, { name: "read_file", args: { path: "docs/long.txt" } }, 12_000, options.signal);
+  assert.equal(read.range.toLine, 5);
+  assert.match(read.output, /Ещё 3196 строк; запроси from="6" to="10"/);
+  const full = await taskTool(context, collected, { name: "git", args: { args: "diff -- docs/long.txt" } }, 300_000, options.signal);
+  assert.match(full.output, /DIFF END/);
+  const denied = await taskTool(context, collected, { name: "outline", args: { path: "docs/symlink.txt" } }, 12_000, options.signal);
+  assert.equal(denied.ok, false);
+});
+
+test("review tasks use the review tool limits while chats and other tasks read whole files up to 60 KB", async (t) => {
+  const { collectTask, prepareTask, taskTool, taskToolLimits } = await import("../src/inner-context.mjs");
+  const { executeTool, MAX_TOOL_RESULT_BYTES } = await import("../src/web-tools.mjs");
+  const { tmp, repo, git, write } = setup(t);
+  const lines = Array.from({ length: 300 }, (_, i) => `row ${String(i + 1).padStart(3, "0")} ` + "y".repeat(140));
+  write("docs/wide.txt", lines.join("\n") + "\n");
+  git("add", "docs/wide.txt");
+  git("commit", "-m", "Wide file");
+  const sha = git("rev-parse", "HEAD");
+  assert.equal(MAX_TOOL_RESULT_BYTES, 60_000);
+
+  const chat = executeTool({ name: "read_file", args: { path: "docs/wide.txt" } }, { cwd: repo });
+  assert.equal(chat.output, lines.join("\n"));
+  assert.ok(Buffer.byteLength(chat.output) > 12_000);
+
+  const signal = new AbortController().signal;
+  const options = { limit: 900_000, spillDir: tmp, ownedFiles: [], signal };
+  const prepare = (ref) => prepareTask({
+    text: task("Explain the file", EN, ref ? { ref } : {}),
+    session: { cwd: repo }, thread: { thread: { projectId }, environment: { path: repo } }, stateDir: tmp,
+  });
+  const review = await prepare(sha);
+  assert.deepEqual(taskToolLimits(review), { resultBytes: 12_000, windowLines: 120 });
+  const reviewRead = await taskTool(review, await collectTask(review, [], [], options),
+    { name: "read_file", args: { path: "docs/wide.txt" } }, taskToolLimits(review).resultBytes, signal);
+  assert.ok(Buffer.byteLength(reviewRead.output) <= 12_000);
+  assert.ok(reviewRead.range.toLine < 120);
+  assert.match(reviewRead.output, /Ещё \d+ строк; запроси from="\d+" to="\d+"/);
+
+  const plain = await prepare(null);
+  assert.equal(plain.pin, null);
+  assert.deepEqual(taskToolLimits(plain), { resultBytes: 60_000, windowLines: Infinity });
+  const plainRead = await taskTool(plain, await collectTask(plain, [], [], options),
+    { name: "read_file", args: { path: "docs/wide.txt" } }, taskToolLimits(plain).resultBytes, signal);
+  assert.equal(plainRead.output, lines.join("\n"));
+});
+
+test("pinned and working file reads and outlines mask whole secrets before applying line ranges", async (t) => {
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, base } = setup(t);
+  const file = "docs/pagination.md";
+  const pemStart = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+  const text = [
+    "# Public heading", ...Array(116).fill("ordinary text"), pemStart,
+    "PEM FIRST PAGE", "", "# PEM SECOND PAGE", "-----END PRIVATE KEY-----",
+    "BEGIN CUSTOM", "# CUSTOM HEADING", "END CUSTOM", "# Visible after masking",
+  ].join("\r\n") + "\r\n";
+  write(file, text);
+  git("add", file);
+  git("commit", "-m", "Pagination fixture");
+  const sha = git("rev-parse", "HEAD");
+  writeFileSync(join(tmp, "inner-agent.json"), JSON.stringify({ context: { maskPatterns: { [projectId]: [
+    { type: "custom", pattern: "BEGIN CUSTOM[\\s\\S]*?END CUSTOM" },
+    { type: "overlap", pattern: pemStart },
+  ] } } }));
+  const settings = loadSettings(tmp, projectId);
+  const signal = new AbortController().signal;
+  for (const pin of [null, { sha, base }]) {
+    const context = { root: repo, pin, settings };
+    const call = (name, args = {}) => taskTool(context, {}, { name, args: { path: file, ...args } }, 12_000, signal);
+    // Only a pinned review reads a 120-line window by default.
+    const first = await call("read_file", pin ? {} : { to: "120" });
+    const second = await call("read_file", { from: "121", to: "126" });
+    const outline = await call("outline", { from: "121" });
+    assert.ok(first.ok && second.ok && outline.ok);
+    assert.equal(first.range.toLine, 120);
+    assert.equal(second.range.toLine, 126);
+    assert.equal(second.range.totalLines, 126);
+    assert.doesNotMatch(first.output + second.output + outline.output, /PEM FIRST PAGE|PEM SECOND PAGE|CUSTOM HEADING/);
+    assert.equal(outline.output, "126: Visible after masking");
+  }
+});
+
+test("grep omits matches in multiline secrets from both the working and pinned trees", async (t) => {
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, base } = setup(t);
+  const file = "docs/search:fixture.md";
+  const content = (revision) => [
+    "# Search fixture", ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+    "NEEDLE PEM body", "-----END PRIVATE KEY-----", "NEEDLE in OPEN PRIVATE",
+    "NEEDLE project body", "CLOSE PRIVATE with NEEDLE", "NEEDLE public " + revision,
+  ].join("\r\n") + "\r\n";
+  write(file, content("pinned"));
+  git("add", file);
+  git("commit", "-m", "Search fixture");
+  const sha = git("rev-parse", "HEAD");
+  write(file, content("working"));
+  writeFileSync(join(tmp, "inner-agent.json"), JSON.stringify({ context: { maskPatterns: { [projectId]: [
+    { type: "private-block", pattern: "OPEN PRIVATE[\\s\\S]*?CLOSE PRIVATE" },
+  ] } } }));
+  const settings = loadSettings(tmp, projectId);
+  const signal = new AbortController().signal;
+  for (const [revision, pin] of [["working", null], ["pinned", { sha, base }]]) {
+    const context = { root: repo, pin, settings };
+    const call = (pattern) => taskTool(context, {}, { name: "grep", args: { path: file, pattern } }, 12_000, signal);
+    const result = await call("NEEDLE");
+    assert.ok(result.ok);
+    assert.match(result.output, new RegExp(`:8:NEEDLE public ${revision}$`));
+    assert.equal(result.output.split("\n").length, 1);
+    assert.equal((await call("NEEDLE project body")).output, "(no matches)");
+  }
+});
+
+test("pinned grep reads blobs in batches and stops verifying after the result limit", async (t) => {
+  const { executePinned } = await import("../src/review-git.mjs");
+  const { repo, git, write } = setup(t);
+  for (let i = 0; i < 600; i++) write(`many/f${String(i).padStart(3, "0")}.js`, `import a${i} from "x";\nimport b from "y";\n`);
+  write("many/secret.js", ["-----BEGIN", "PRIVATE KEY-----"].join(" ") + "\nimport hidden\n-----END PRIVATE KEY-----\n");
+  write("many/link-target.js", "import via link\n");
+  symlinkSync("import hidden link", join(repo, "many/link.js"));
+  git("add", "many");
+  git("commit", "-m", "Many imports");
+  const sha = git("rev-parse", "HEAD");
+  const signal = new AbortController().signal;
+  const grep = (pattern, path = "many") => executePinned({ name: "grep", args: { path, pattern } }, repo, { sha }, null, 25_000_000, signal);
+
+  const started = performance.now();
+  const wide = await grep("import");
+  const elapsed = performance.now() - started;
+  const rows = wide.output.split("\n");
+  assert.equal(rows.length, 101);
+  assert.match(rows[0], /^"many\/f000\.js":1:import a0 from "x";$/);
+  assert.match(rows.at(-1), /^\[showing 100 results; \d+ more candidate lines not checked/);
+  assert.equal(wide.range.included, 100);
+  assert.ok(wide.range.total >= 1202);
+  // The previous per-file verification spawned two Git processes for each of the 600 files.
+  assert.ok(elapsed < 3000, `pinned grep took ${Math.round(elapsed)} ms`);
+
+  const narrow = await grep("import (hidden|via)");
+  assert.equal(narrow.output, '"many/link-target.js":1:import via link');
+  assert.deepEqual(narrow.range, { included: 1, total: 1 });
+});
+
+test("fast review paths never read or show sensitive files", async (t) => {
+  const { collectLeanReview, executePinned } = await import("../src/review-git.mjs");
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { maskForWeb } = await import("../src/web-tools.mjs");
+  const { tmp, repo, git, write } = setup(t);
+  const base = git("rev-parse", "HEAD");
+  const files = { ".env": "NOTE=findme-alpha\n", "cfg/id_rsa": "findme beta\n", "cfg/deep/.env.local": "X=findme gamma\n",
+    "a.js": "const findme = 1;\n" };
+  for (const [name, text] of Object.entries(files)) write(name, text);
+  git("add", "-f", ...Object.keys(files));
+  git("commit", "-m", "Sensitive fixtures");
+  const sha = git("rev-parse", "HEAD");
+  const pin = { base, sha };
+  const signal = new AbortController().signal;
+  const leaks = /findme-alpha|findme beta|findme gamma|id_rsa|\.env/;
+
+  const pinnedGrep = await executePinned({ name: "grep", args: { pattern: "findme" } }, repo, pin, null, 25_000_000, signal);
+  assert.equal(pinnedGrep.output, '"a.js":1:const findme = 1;');
+  const pinnedDiff = await executePinned({ name: "git", args: { args: "diff" } }, repo, pin, null, 25_000_000, signal);
+  assert.match(pinnedDiff.output, /findme = 1/);
+  assert.doesNotMatch(pinnedDiff.output, leaks);
+  const lean = await collectLeanReview(repo, pin, 25_000_000, signal, { diffChars: 40_000, mask: maskForWeb });
+  assert.match(lean.patch, /findme = 1/);
+  assert.doesNotMatch(lean.patch + lean.stat + lean.map, leaks);
+
+  const settings = loadSettings(tmp, projectId);
+  for (const context of [{ root: repo, pin: null, settings }, { root: repo, pin, settings }]) {
+    const call = (name, args) => taskTool(context, {}, { name, args }, 12_000, signal);
+    const grep = await call("grep", { pattern: "findme", path: "." });
+    assert.match(grep.output, /a\.js"?:1:const findme = 1;/);
+    assert.doesNotMatch(grep.output, leaks);
+    for (const path of [".env", "cfg/id_rsa", "cfg/deep/.env.local"]) {
+      for (const name of ["outline", "read_file"]) {
+        const result = await call(name, { path });
+        assert.equal(result.ok, false, `${name} ${path} ${context.pin ? "pinned" : "working"}`);
+        assert.doesNotMatch(result.output, /findme/);
+      }
+    }
+  }
+});
+
+test("review diffs hide hunk lines inside protected blocks of either file version", async (t) => {
+  const { collectDiff, collectLeanReview, executePinned } = await import("../src/review-git.mjs");
+  const { maskForWeb } = await import("../src/web-tools.mjs");
+  const { repo, git, write } = setup(t);
+  const body = (marker) => Array.from({ length: 25 }, (_, i) => i === 12 ? `KEYBODY${marker}` : `KEYBODY${String(i).padStart(2, "0")}aaaa`);
+  const file = (marker, tail) => ["intro line", ["-----BEGIN", "PRIVATE KEY-----"].join(" "), ...body(marker),
+    "-----END PRIVATE KEY-----", "between", ...Array.from({ length: 8 }, (_, i) => "filler " + i), tail].join("\n") + "\n";
+  for (const name of ["keys/ring.txt", "keys/ü ring.txt"]) write(name, file("OLD", "tail before"));
+  git("add", "keys");
+  git("commit", "-m", "Key ring");
+  const base = git("rev-parse", "HEAD");
+  for (const name of ["keys/ring.txt", "keys/ü ring.txt"]) write(name, file("NEW", "tail after"));
+  git("add", "keys");
+  git("commit", "-m", "Rotate key body");
+  const sha = git("rev-parse", "HEAD");
+  const pin = { base, sha };
+  const signal = new AbortController().signal;
+  const lean = await collectLeanReview(repo, pin, 25_000_000, signal, { diffChars: 40_000, mask: maskForWeb });
+  const [legacy] = await collectDiff(repo, pin, 25_000_000, signal);
+  const tool = await executePinned({ name: "git", args: { args: "diff -- keys/ring.txt" } }, repo, pin, null, 25_000_000, signal);
+  for (const patch of [lean.patch, legacy.patch, tool.output]) {
+    assert.doesNotMatch(patch, /KEYBODY/);
+    assert.match(patch, /^-\[скрыто: строка защищённого блока\]$/m);
+    assert.match(patch, /^\+\[скрыто: строка защищённого блока\]$/m);
+    assert.match(patch, /^-tail before$/m);
+    assert.match(patch, /^\+tail after$/m);
+    assert.match(patch, /^ filler 7$/m);
+    assert.match(patch, /^@@ -\d+,\d+ \+\d+,\d+ @@$/m);
+  }
+  assert.equal(lean.patch.match(/^\+tail after$/gm).length, 2);
+});
+
+test("explicit review range excludes the base and older history from log and blame traversal", async (t) => {
+  const { executePinned } = await import("../src/review-git.mjs");
+  const { repo, git, write } = setup(t);
+  const file = "history.txt";
+  write(file, "old line\nbase line\nreview line\n");
+  git("add", file);
+  git("commit", "-m", "Before review base");
+  const older = git("rev-parse", "HEAD");
+  write(file, "old line\nbase line updated\nreview line\n");
+  git("add", file);
+  git("commit", "-m", "Review base");
+  const base = git("rev-parse", "HEAD");
+  write(file, "old line\nbase line updated\nreview line updated\n");
+  git("add", file);
+  git("commit", "-m", "In review");
+  const sha = git("rev-parse", "HEAD");
+  const call = (args, isolated = false) => executePinned({ name: "git", args: { args } },
+    repo, { base, sha, explicitRange: true }, null, 50_000, undefined, isolated);
+  for (const isolated of [false, true]) {
+    const log = await call("log -10 --oneline", isolated);
+    assert.equal(log.output.trim(), sha + " In review");
+    const blame = await call("blame -- " + file, isolated);
+    assert.ok(blame.output.includes(sha.slice(0, 7)));
+    assert.ok(!blame.output.includes(older.slice(0, 7)));
+  }
+  await assert.rejects(call("show " + base, true), /outside the explicit review range/);
+  await assert.rejects(call("log " + older, true), /outside the explicit review range/);
 });

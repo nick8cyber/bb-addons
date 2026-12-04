@@ -457,7 +457,10 @@ test("4. grep fallback git grep: чувствительные файлы иск�
   const repo = mkGitRepo();
   const git = (args) =>
     execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  fs.writeFileSync(path.join(repo, "tracked.txt"), "TARGET_TOKEN_SEARCH = public_value\n");
+  fs.writeFileSync(path.join(repo, "tracked.txt"), [
+    "TARGET_TOKEN_SEARCH = public_value", ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+    "TARGET_TOKEN_SEARCH = private_multiline_value", "-----END PRIVATE KEY-----", "",
+  ].join("\n"));
   fs.writeFileSync(path.join(repo, ".env"), "TARGET_TOKEN_SEARCH = config_secret_val\n");
   fs.mkdirSync(path.join(repo, "secrets"));
   fs.writeFileSync(path.join(repo, "secrets", "key.pem"), "TARGET_TOKEN_SEARCH = pem_secret_val\n");
@@ -479,6 +482,7 @@ test("4. grep fallback git grep: чувствительные файлы иск�
     assert.equal(res.ok, true);
     assert.match(res.output, /tracked\.txt/);
     assert.match(res.output, /public_value/);
+    assert.doesNotMatch(res.output, /private_multiline_value/);
     assert.doesNotMatch(res.output, /\.env/);
     assert.doesNotMatch(res.output, /secrets/);
     assert.doesNotMatch(res.output, /id_rsa/);
@@ -767,7 +771,8 @@ test("7. packFirstMessage: переполнение — подсказка «М�
   fs.mkdirSync(path.join(cwd, "src"));
   fs.writeFileSync(path.join(cwd, "src", "alpha.md"), "ALPHA-BODY");
   const text = `Проверь src/alpha.md, тред ${THREAD_ID} и задачу PLUG-129.`;
-  const r = withBbStub(() => packFirstMessage({ text, cwd, maxBytes: 1400 }));
+  const maxBytes = Buffer.byteLength(toolSystemHeader()) + 290;
+  const r = withBbStub(() => packFirstMessage({ text, cwd, maxBytes }));
   assert.match(r.message, /Можно запросить инструментом:/);
   assert.match(r.message, /read_file\("src\/alpha\.md"\)/);
   assert.match(r.message, new RegExp(`bb_thread_output\\("${THREAD_ID}"\\)`));
@@ -786,7 +791,7 @@ test("7. packFirstMessage: секреты вложений и текста ма�
 
 /* ---------- 8. Усечение и формат ---------- */
 
-test("8. truncResult: >60 КБ обрезается суффиксом провайдера", () => {
+test("8. truncResult: большой ответ обрезается суффиксом провайдера", () => {
   const big = "x".repeat(MAX_TOOL_RESULT_BYTES + 500);
   const out = truncResult(big);
   assert.ok(out.endsWith(TRUNC_SUFFIX.trimEnd()));
@@ -802,6 +807,77 @@ test("8. read_file: диапазон from/to и таймаут-защищённ�
   );
   assert.equal(r.ok, true);
   assert.equal(r.output, "l2\nl3");
+});
+
+test("outline finds declarations with source line numbers and excludes fenced Markdown", () => {
+  const cwd = mkTmp("gemini-outline-");
+  const fixtures = [
+    ["ledger.ts", "export class Ledger {\n  public add(value: number): void {\n  }\n}\nexport const total = (a: number) => a;\n", ["1: Ledger", "2: add", "5: total"]],
+    ["ledger.py", "class Ledger:\n    async def add(self):\n        pass\n", ["1: Ledger", "2: add"]],
+    ["ledger.go", "type Ledger struct {}\nfunc (l *Ledger) Add() {}\nfunc Total() {}\n", ["1: Ledger", "2: Add", "3: Total"]],
+    ["ledger.md", "# Ledger\n\n```text\n# Hidden\n```\n\nTotals\n------\n", ["1: Ledger", "7: Totals"]],
+  ];
+  for (const [file, text, rows] of fixtures) {
+    fs.writeFileSync(path.join(cwd, file), text);
+    const result = executeTool({ name: "outline", args: { path: file } }, { cwd });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.output.split("\n"), rows);
+  }
+});
+
+test("outline stays linear on very long lines and keeps closing Markdown hashes rules", () => {
+  const cwd = mkTmp("gemini-outline-long-");
+  const spaces = " ".repeat(40_000);
+  const fixtures = [
+    ["long.ts", ["foo()" + spaces + ":" + spaces, "const x" + spaces + ":" + spaces, "  bar(a) :" + spaces + "x",
+      "const f = (a)" + spaces, "export function kept() {}", "  method(a: string): void {"], ["5: kept", "6: method"]],
+    ["long.md", ["# Spaced" + spaces + "x", "# Closed" + spaces + "#".repeat(20_000) + spaces, "## Plain ##", "# ###"],
+      ["1: Spaced", "2: Closed", "3: Plain", "4: ###"]],
+  ];
+  for (const [file, lines, rows] of fixtures) {
+    fs.writeFileSync(path.join(cwd, file), lines.join("\n") + "\n");
+    const started = performance.now();
+    const result = executeTool({ name: "outline", args: { path: file } }, { cwd, mask: String });
+    const elapsed = performance.now() - started;
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.output.split("\n"), rows);
+    // Before the fix these files took several seconds each.
+    assert.ok(elapsed < 500, `${file} outline took ${Math.round(elapsed)} ms`);
+  }
+});
+
+test("read_file keeps UTF-8 output within its byte limit and points to the exact next window", () => {
+  const cwd = mkTmp("gemini-read-window-");
+  const lines = Array.from({ length: 10 }, (_, index) => `Line ${index + 1} ${"я".repeat(42)}`);
+  fs.writeFileSync(path.join(cwd, "lines.txt"), lines.join("\n") + "\n");
+  const options = { cwd, mask: String, windowLines: 5, maxResultBytes: 240 };
+  const call = (args) => executeTool({ name: "read_file", args: { path: "lines.txt", ...args } }, options);
+  const first = call({});
+  const next = first.range.toLine + 1;
+  assert.ok(first.truncated);
+  assert.ok(Buffer.byteLength(first.output) <= 240);
+  assert.match(first.output, new RegExp(`Ещё ${11 - next} строк; запроси from="${next}" to="${next + 4}"`));
+  assert.equal(call({ from: next, to: next }).output, lines[next - 1]);
+});
+
+test("read_file reports errors and out-of-range windows, and a cut keeps the largest fitting window", () => {
+  const cwd = mkTmp("gemini-read-errors-");
+  const lines = Array.from({ length: 120 }, (_, index) => `Line ${String(index + 1).padStart(3, "0")} ` + "z".repeat(190));
+  fs.writeFileSync(path.join(cwd, "rows.txt"), lines.join("\n") + "\n");
+  const call = (args, options = {}) => executeTool({ name: "read_file", args }, { cwd, ...options });
+
+  const missing = call({ path: "missing.js", from: "200" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.output, "error: file not found: missing.js");
+  const beyond = call({ path: "rows.txt", from: "500" });
+  assert.equal(beyond.output, '[В файле 120 строк; from="500" за концом файла.]');
+
+  const review = { maxResultBytes: 12_000, windowLines: 120, includeRanges: true };
+  const window = call({ path: "rows.txt" }, review);
+  assert.equal(window.range.toLine, 59);
+  assert.match(window.output, /\[Ещё 61 строк; запроси from="60" to="120"\.\]$/);
+  const explicit = call({ path: "rows.txt", from: "1", to: "100" }, review);
+  assert.match(explicit.output, /\[Ещё 41 строк; запроси from="60" to="100"\.\]$/);
 });
 
 test("8. bb_* инструменты: валидация аргументов до вызова bb", () => {
@@ -886,6 +962,17 @@ test("8. toolSystemHeader: repo: false -> нет read_file/git в тексте, 
   assert.match(header, /<tool name="bb_thread_message"/);
   assert.match(header, /<tool name="bb_task_show"/);
   assert.match(header, /bb_\* — по указанным аргументам\./);
+});
+
+test("8. toolSystemHeader: путь AI Studio предупреждает, что ссылки и браузинг недоступны, а *.md — пути репозитория", () => {
+  const header = toolSystemHeader(8, { studio: true });
+  const first = header.split("\n")[0];
+  assert.match(first, /встроенные инструменты браузинга \(URL Context, веб-поиск\) недоступны/);
+  assert.match(first, /\*\.md .*пути файлов репозитория/);
+  assert.doesNotMatch(header, /Для веб-поиска используй/);
+  assert.match(header, /<tool name="read_file"/);
+  const packed = packFirstMessage({ text: "Посмотри docs/notes.md", repo: true, studio: true });
+  assert.ok(packed.message.startsWith("[provider tools] Внешние ссылки"), packed.message.slice(0, 80));
 });
 
 /* ---------- Findings 1-4 аудита: неблокирующие замечания ---------- */

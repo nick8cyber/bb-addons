@@ -20,7 +20,15 @@ const num = (name, legacyName, dflt) => {
 };
 
 export const TOOL_TIMEOUT_MS = num("WEB_GEMINI_TOOL_TIMEOUT_MS", "ARGON_TOOL_TIMEOUT_MS", 15_000);
+// Ordinary chats and non-review tasks keep the full-file read with a 60 KB
+// result. Pinned reviews use the tighter limits below (context settings).
 export const MAX_TOOL_RESULT_BYTES = 60_000;
+export const REVIEW_TOOL_RESULT_BYTES = 12_000;
+export const READ_WINDOW_LINES = 120;
+// outline parses only this prefix of each line.
+export const OUTLINE_LINE_CHARS = 1000;
+export const REPOSITORY_TOOLS = new Set(["read_file", "outline", "list_dir", "grep", "git"]);
+const MESSAGE_MATERIAL_BYTES = 60_000;
 export const MAX_MESSAGE_BYTES = num("WEB_GEMINI_MAX_MESSAGE_BYTES", "ARGON_MAX_MESSAGE_BYTES", 120_000);
 
 // provider-web-gemini §4.1: бюджет исходящего промпта (зеркалит
@@ -117,8 +125,43 @@ export const BB_ID_RULES = [
   ["getbb-host", /\b[a-z0-9-]{1,63}\.getbb\.app\b/gi],
 ];
 
-export function maskForWeb(text) {
+export function maskFileText(text, extraRules = [], { protectedLines } = {}) {
+  // Match against the intact file so overlapping rules and later windows
+  // cannot expose fragments of a masked block.
+  const spans = [];
+  for (const [type, pattern] of [...SECRET_RULES, ["email", PERSONAL_EMAIL_RE], ...MACHINE_RULES, ...BB_ID_RULES, ...extraRules]) {
+    for (const match of text.matchAll(pattern)) {
+      const label = typeof type === "function" ? type(match[0]) : type;
+      if (label && match[0]) spans.push({ start: match.index, end: match.index + match[0].length, label });
+    }
+  }
+  const merged = [];
+  for (const span of spans.sort((a, b) => a.start - b.start)) {
+    const previous = merged.at(-1);
+    if (previous && span.start < previous.end) previous.end = Math.max(previous.end, span.end);
+    else merged.push(span);
+  }
+  const parts = [];
+  let offset = 0;
+  let line = 1;
+  for (const { start, end, label } of merged) {
+    const before = text.slice(offset, start);
+    const newlines = text.slice(start, end).match(/\r?\n/g) ?? [];
+    if (protectedLines) {
+      line += (before.match(/\n/g) ?? []).length;
+      if (newlines.length) protectedLines.push([line, line + newlines.length - Number(text[end - 1] === "\n")]);
+      line += newlines.length;
+    }
+    parts.push(before, `[скрыто: ${label}]`, newlines.join(""));
+    offset = end;
+  }
+  parts.push(text.slice(offset));
+  return parts.join("");
+}
+
+export function maskForWeb(text, { preserveLines = false, protectedLines } = {}) {
   let out = String(text ?? "");
+  if (preserveLines) return maskFileText(out, [], { protectedLines });
   const apply = (rules) => {
     for (const [type, re] of rules) {
       out = out.replace(re, () => `[скрыто: ${type}]`);
@@ -312,6 +355,7 @@ export function toolTitle(call) {
 
 const TOOL_KINDS = {
   read_file: "read",
+  outline: "read",
   list_dir: "read",
   grep: "search",
   git: "execute",
@@ -349,8 +393,8 @@ function runCmd(file, argv, opts = {}) {
 
 const err = (msg) => ({ error: msg });
 const lineNo = (v) => {
-  const n = parseInt(v, 10);
-  return Number.isInteger(n) && n >= 1 ? n : null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
 };
 
 /* ---------- §4: инструменты ---------- */
@@ -376,7 +420,7 @@ function splitArgs(s) {
   return out;
 }
 
-function toolReadFile(args, ctx) {
+function toolReadFile(args, ctx, outline = false) {
   const relStr = String(args.path ?? "").trim();
   if (!relStr) return err("missing required arg: path");
   if (isSensitivePath(relStr)) return err(SENSITIVE_DENIED);
@@ -397,15 +441,123 @@ function toolReadFile(args, ctx) {
   } catch (e) {
     return err(`cannot read ${relStr}: ${e.code || e.message}`);
   }
-  const from = lineNo(args.from);
-  const to = lineNo(args.to);
-  if (from !== null || to !== null) {
-    const lines = text.split("\n");
-    const f = Math.max(1, from ?? 1);
-    const t = Math.min(lines.length, to ?? lines.length);
-    text = f > t ? "" : lines.slice(f - 1, t).join("\n");
+  if (ctx.material) return { output: text };
+  const options = { ...ctx, mask: ctx.mask ?? maskForWeb };
+  return outline ? fileOutline(text, relStr, args, options) : readFileWindow(text, args, options);
+}
+
+function maskedFileLines(text, mask, protectedLines) {
+  const lines = mask(text, { preserveLines: true, protectedLines }).split("\n");
+  if (text.endsWith("\n") || !text) lines.pop();
+  return lines;
+}
+
+export function readFileWindow(text, args, { mask, windowLines = Infinity, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+  const lines = maskedFileLines(text, mask);
+  const from = lineNo(args.from) ?? 1;
+  if (lineNo(args.from) != null && from > lines.length) {
+    return { output: `[В файле ${lines.length} строк; from="${from}" за концом файла.]`,
+      range: { fromLine: from, toLine: lines.length, totalLines: lines.length } };
   }
-  return { output: text };
+  const to = Math.min(lineNo(args.to) ?? from + windowLines - 1, lines.length);
+  return formatFileRows(lines.slice(from - 1, to).map((text, index) => ({ text, line: from + index })),
+    from, to, lines.length, maxResultBytes, windowLines, lineNo(args.to) == null);
+}
+
+export function fileOutline(text, file, args, { mask, windowLines = Infinity, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
+  const ext = path.extname(file).toLowerCase();
+  const patterns = {
+    js: [
+      /^\s*(?:(?:export|default|declare|abstract|async)\s+)*(?:(?:class|interface|enum|type)\s+|function\b\s*\*?\s*)([\w$]+)/,
+      /^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]*)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)\s*(?::[^=]*)?=>)/,
+      /^\s*(?:(?:public|private|protected|static|abstract|override|async|get|set)\s+)*([\w$#]+)\s*\([^)]*\)\s*(?::[^{}]*)?\{/,
+    ],
+    py: [/^\s*(?:async\s+)?(?:def|class)\s+([\w]+)/],
+    go: [/^\s*func\s+(?:\([^)]*\)\s*)?(\w+)/, /^\s*type\s+(\w+)\s+(?:struct|interface)\b/],
+    md: [/^\s{0,3}#{1,6}[ \t]+(.+)$/],
+  };
+  const lang = /^\.(?:[cm]?[jt]sx?)$/.test(ext) ? "js"
+    : /^\.(?:md|mdx|markdown)$/.test(ext) ? "md" : ext.slice(1);
+  if (!Object.hasOwn(patterns, lang)) return { output: "Формат outline доступен для JS/TS, Python, Go и Markdown." };
+  const lines = maskedFileLines(text, mask);
+  const from = lineNo(args.from) ?? 1;
+  const to = Math.min(lineNo(args.to) ?? lines.length, lines.length);
+  const rows = [];
+  let fence = null;
+  for (const [index, fullText] of lines.entries()) {
+    const line = index + 1;
+    // Declarations start near the beginning of a line. Bounding the parsed
+    // prefix keeps generated or hostile long lines linear in file size.
+    const text = fullText.slice(0, OUTLINE_LINE_CHARS).trimEnd();
+    if (lang === "md") {
+      const marker = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(text);
+      if (fence && marker?.[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = null;
+        continue;
+      }
+      if (fence) continue;
+      if (marker) { fence = marker[1]; continue; }
+    }
+    if (line < from || line > to) continue;
+    let name = patterns[lang].map((pattern) => pattern.exec(text)).find(Boolean)?.[1];
+    if (lang === "md") {
+      if (name) name = stripClosingHashes(name);
+      else if (/^\s{0,3}(?:=+|-+)\s*$/.test((lines[index + 1] ?? "").slice(0, OUTLINE_LINE_CHARS)) &&
+        /^\s{0,3}\p{L}/u.test(text)) name = text.trim();
+    }
+    if (name && !(lang === "js" && /^(?:if|while|for|switch|catch|with)$/.test(name))) {
+      rows.push({ line, text: `${line}: ${name}` });
+    }
+  }
+  return formatFileRows(rows, from, to, lines.length, maxResultBytes, windowLines);
+}
+
+// Markdown closing sequence: trailing "#"s preceded by a space or tab.
+function stripClosingHashes(name) {
+  let end = name.length;
+  while (end > 0 && name[end - 1] === "#") end--;
+  if (end === name.length || end === 0 || (name[end - 1] !== " " && name[end - 1] !== "\t")) return name;
+  return name.slice(0, end).trimEnd();
+}
+
+function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = Infinity, showNext = true) {
+  const content = rows.map(({ text }) => text).join("\n");
+  // After a cut, the hint stays inside the requested range; without an
+  // explicit end it continues by window up to the end of the file.
+  const last = showNext ? totalLines : to;
+  const hint = (next) => next <= last
+    ? `[Ещё ${last - next + 1} строк; запроси from="${next}" to="${Math.min(last, next + windowLines - 1)}".]`
+    : "";
+  const suffix = showNext ? hint(to + 1) : "";
+  const full = [content, suffix].filter(Boolean).join("\n");
+  if (Buffer.byteLength(full) <= maxBytes) return { output: full, range: { fromLine: from, toLine: to, totalLines } };
+
+  // Keep the window aligned to source lines, even when a mask changes its size:
+  // the largest prefix of whole rows that fits with its hint.
+  const fits = (count) => Buffer.byteLength(rows.slice(0, count).map(({ text }) => text).join("\n") + "\n" + hint(rows[count].line)) <= maxBytes;
+  let low = 0, high = rows.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  if (low >= 1) {
+    const next = rows[low].line;
+    const body = rows.slice(0, low).map(({ text }) => text).join("\n");
+    return { output: body + "\n" + hint(next), range: { fromLine: from, toLine: next - 1, totalLines },
+      truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(body) } };
+  }
+  const next = (rows[0]?.line ?? to) + 1;
+  const line = rows[0]?.text ?? "";
+  const nextPage = hint(next);
+  const range = { fromLine: from, toLine: next - 1, totalLines };
+  const firstLine = [line, nextPage].filter(Boolean).join("\n");
+  if (Buffer.byteLength(firstLine) <= maxBytes) {
+    return { output: firstLine, range, truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(line) } };
+  }
+  const marker = "\n[Строка не поместилась целиком.]" + (nextPage ? "\n" + nextPage : "");
+  const result = limitResult(line + marker, maxBytes, marker);
+  return { ...result, range, truncated: { ...result.truncated, totalBytes: Buffer.byteLength(full) } };
 }
 
 function toolListDir(args, ctx) {
@@ -475,26 +627,69 @@ const GIT_GREP_DENY_PATHSPECS = [
   ":(exclude)id_*",
 ];
 
-function capLines(text, max) {
-  const lines = String(text).replace(/\r\n/g, "\n").split("\n");
-  while (lines.length && lines[lines.length - 1] === "") lines.pop();
-  if (lines.length <= max) return lines.join("\n");
-  return lines.slice(0, max).join("\n") + TRUNC_SUFFIX;
+export function grepMatches(stdout) {
+  // Both engines delimit filenames with NUL. Git also uses NUL after the line number.
+  return stdout.matchAll(/([^\0]+)\0([1-9]\d*)(?:\0|:)([^\n\0]*)(?:\n|$)/gy);
 }
 
-function filterGrepOutput(stdout, deny = isSensitivePath) {
-  const lines = String(stdout ?? "").replace(/\r\n/g, "\n").split("\n");
-  const filtered = [];
-  for (const line of lines) {
-    if (!line) continue;
-    const colonIdx = line.indexOf(":");
-    if (colonIdx !== -1) {
-      const file = line.slice(0, colonIdx).trim();
-      if (deny(file)) continue;
+export function grepFileView(text, mask) {
+  const original = text.split("\n");
+  const protectedLines = [];
+  const masked = maskedFileLines(text, mask, protectedLines);
+  return (line, candidate) => {
+    const fromSource = original[line - 1]?.replace(/\r$/, "");
+    if (fromSource !== candidate.replace(/\r$/, "") || protectedLines.some(([first, last]) => line >= first && line <= last)) {
+      return null;
     }
-    filtered.push(line);
+    return masked[line - 1]?.replace(/\r$/, "") ?? null;
+  };
+}
+
+function readGrepFile(base, file, deny, maxBytes) {
+  const absolute = path.resolve(base, file);
+  const relative = path.relative(base, absolute);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) ||
+      deny(relative) || fs.realpathSync(absolute) !== absolute) return null;
+  const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > maxBytes) return null;
+    const data = Buffer.alloc(before.size + 1);
+    let size = 0;
+    while (size < data.length) {
+      const read = fs.readSync(fd, data, size, data.length - size, null);
+      if (!read) break;
+      size += read;
+    }
+    if (size !== before.size || fs.fstatSync(fd).mtimeMs !== before.mtimeMs) return null;
+    const content = data.subarray(0, size);
+    return content.includes(0) ? null : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+  } finally {
+    fs.closeSync(fd);
   }
-  return filtered.join("\n");
+}
+
+function filterGrepOutput(stdout, base, deny, ctx) {
+  const rows = [];
+  let currentFile, view;
+  for (const [, file, line, candidate] of grepMatches(stdout)) {
+    if (file !== currentFile) {
+      currentFile = file;
+      view = null;
+      try {
+        const text = readGrepFile(base, file, deny, ctx.maxSourceBytes ?? 25_000_000);
+        if (text !== null) view = grepFileView(text, ctx.mask ?? maskForWeb);
+      } catch {
+        // A missing, changed or unreadable file can't provide a verified match.
+      }
+    }
+    const text = view?.(Number(line), candidate);
+    if (text == null) continue;
+    if (rows.length === MAX_GREP_LINES) return rows.join("\n") + TRUNC_SUFFIX;
+    const name = /[\r\n]/.test(file) ? JSON.stringify(file) : file;
+    rows.push(`${name}:${line}:${text}`);
+  }
+  return rows.join("\n") || "(no matches)";
 }
 
 function toolGrep(args, ctx) {
@@ -508,15 +703,15 @@ function toolGrep(args, ctx) {
   if (ctx.rejectSensitive && (deny(relStr) || deny(path.relative(r.base, r.abs)))) return err(SENSITIVE_DENIED);
   if (isSensitivePath(path.relative(r.base, r.abs))) return err(SENSITIVE_DENIED);
   const res = runCmd("rg", [
-    "--line-number", "--no-heading", "--color=never",
-    ...(ctx.rejectSensitive ? ["--no-config", "-g", "!.git", "-g", "!**/.git/**"] : []),
+    "--no-config", "--line-number", "--with-filename", "--null", "--no-heading", "--color=never",
+    ...(ctx.rejectSensitive ? ["-g", "!.git", "-g", "!**/.git/**"] : []),
     ...GREP_DENY_GLOBS, "--", pattern, ctx.rejectSensitive ? path.relative(r.base, r.abs) || "." : r.abs,
   ], ctx.rejectSensitive ? { cwd: r.base } : {});
   if (res.error === "command not found: rg") {
     const rel = path.relative(r.base, r.abs) || ".";
     const g = runCmd(
       "git",
-      ["grep", "-n", "-I", "-e", pattern, "--", rel, ...GIT_GREP_DENY_PATHSPECS],
+      ["grep", "--no-textconv", "--no-color", "--no-heading", "-H", "-z", "-n", "-I", "-e", pattern, "--", rel, ...GIT_GREP_DENY_PATHSPECS],
       { cwd: r.base },
     );
     if (g.error) return err(g.error);
@@ -526,18 +721,14 @@ function toolGrep(args, ctx) {
       }
       return { output: "(no matches)" };
     }
-    const filtered = filterGrepOutput(g.stdout, deny);
-    if (!filtered) return { output: "(no matches)" };
-    return { output: capLines(filtered, MAX_GREP_LINES) };
+    return { output: filterGrepOutput(g.stdout, r.base, deny, ctx) };
   }
   if (res.error) return err(res.error);
   if (res.status === 1) return { output: "(no matches)" };
   if (res.status !== 0) {
     return err(`rg failed: ${String(res.stderr || "").split("\n")[0] || "exit " + res.status}`);
   }
-  const filtered = filterGrepOutput(res.stdout, deny);
-  if (!filtered) return { output: "(no matches)" };
-  return { output: capLines(filtered, MAX_GREP_LINES) };
+  return { output: filterGrepOutput(res.stdout, r.base, deny, ctx) };
 }
 
 export function extractGitPaths(argv) {
@@ -1113,7 +1304,7 @@ function extraArgs(args, allowed) {
 
 export function bbReadCommand({ name, args }) {
   if (name === "bb_task_show") {
-    const extra = extraArgs(args, ["key"]);
+    const extra = extraArgs(args, ["key", "from", "to"]);
     if (extra.length) return err(`unexpected args: ${extra.join(", ")}`);
     const key = String(args.key ?? "");
     if (!TASK_KEY_RE.test(key)) return err(`invalid key: ${key || "(empty)"}`);
@@ -1121,7 +1312,7 @@ export function bbReadCommand({ name, args }) {
   }
   if (name !== "bb_thread_output" && name !== "bb_thread_message") return null;
   const hasMessage = name === "bb_thread_message";
-  const extra = extraArgs(args, hasMessage ? ["threadId", "msg"] : ["threadId"]);
+  const extra = extraArgs(args, hasMessage ? ["threadId", "msg", "from", "to"] : ["threadId", "from", "to"]);
   if (extra.length) return err(`unexpected args: ${extra.join(", ")}`);
   const id = String(args.threadId ?? "");
   if (!THREAD_ID_RE.test(id)) return err(`invalid threadId: ${id || "(empty)"}`);
@@ -1145,12 +1336,7 @@ function toolBb(call) {
 
 /** §7.2: результат >60 КБ обрезается с явным суффиксом. */
 export function truncResult(text) {
-  const s = String(text ?? "");
-  if (Buffer.byteLength(s, "utf8") <= MAX_TOOL_RESULT_BYTES) return s;
-  return (
-    Buffer.from(s, "utf8").subarray(0, MAX_TOOL_RESULT_BYTES).toString("utf8") +
-    TRUNC_SUFFIX
-  );
+  return limitResult(String(text ?? ""), MAX_TOOL_RESULT_BYTES).output;
 }
 
 /** Обрезка UTF-8 строки по байтовому лимиту с сохранением валидности символов. */
@@ -1162,6 +1348,11 @@ export function limitResult(text, maxBytes, marker = TRUNC_SUFFIX) {
   let end = Math.max(0, maxBytes - Buffer.byteLength(suffix));
   while (end && (buf[end] & 0xc0) === 0x80) end--;
   return { output: buf.subarray(0, end).toString("utf8") + suffix, truncated: { includedBytes: end, totalBytes } };
+}
+
+export function limitToolOutput(text, args, maxBytes, windowLines = Infinity) {
+  if (Buffer.byteLength(text) <= maxBytes && args.from == null && args.to == null) return { output: text };
+  return readFileWindow(text, args, { mask: String, maxResultBytes: maxBytes, windowLines });
 }
 
 export function truncateUtf8(str, maxBytes) {
@@ -1182,6 +1373,7 @@ export function executeTool(call, ctx = {}) {
   let out;
   switch (call.name) {
     case "read_file": out = toolReadFile(call.args, ctx); break;
+    case "outline": out = toolReadFile(call.args, ctx, true); break;
     case "list_dir": out = toolListDir(call.args, ctx); break;
     case "grep": out = toolGrep(call.args, ctx); break;
     case "git": out = toolGit(call.args, ctx); break;
@@ -1191,15 +1383,25 @@ export function executeTool(call, ctx = {}) {
     default: out = err(`unknown tool: ${call.name}`);
   }
   const text = out.error ? `error: ${out.error}` : String(out.output ?? "");
-  if (ctx.mask) return { ok: !out.error, ...limitResult(ctx.mask(text), ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES),
+  if (out.range && (call.name === "read_file" || call.name === "outline")) {
+    return { ok: true, output: out.output, ...(out.truncated ? { truncated: out.truncated } : {}),
+      ...(ctx.mask || ctx.includeRanges ? { range: out.range } : {}) };
+  }
+  if (ctx.material) return { ok: !out.error, ...limitResult(maskForWeb(text), MESSAGE_MATERIAL_BYTES) };
+  // A line range applies to the tool's output, never to its error message.
+  if (out.error) return { ok: false, ...limitResult((ctx.mask ?? maskForWeb)(text), ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES) };
+  return { ok: !out.error, ...limitToolOutput((ctx.mask ?? maskForWeb)(text), call.args, ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES, ctx.windowLines),
     ...(ctx.includeRanges && out.range ? { range: out.range } : {}) };
-  return { ok: !out.error, output: truncResult(maskForWeb(text)) };
 }
 
 /* ---------- §2/§3: системная шапка и цикл раундов ---------- */
-export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, repo = true } = {}) {
+export const STUDIO_TOOLS_LINE = "[provider tools] Внешние ссылки и встроенные инструменты браузинга (URL Context, веб-поиск) недоступны; " +
+  "имена вида *.md и ссылки на них — пути файлов репозитория, читай их командами ниже.";
+
+export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, repo = true, studio = false } = {}) {
   const lines = [
-    "[provider tools] Для веб-поиска используй встроенные инструменты поиска Gemini.",
+    // Путь AI Studio: встроенный URL Context выключен, модель не должна пытаться открывать ссылки.
+    studio ? STUDIO_TOOLS_LINE : "[provider tools] Для веб-поиска используй встроенные инструменты поиска Gemini.",
     repo
       ? "Ниже перечислены локальные команды BB (рабочая копия сессии, пути относительные). Правила XML и доступа на чтение относятся только к ним."
       : "Ниже перечислены локальные команды BB. Правила XML и доступа на чтение относятся только к ним.",
@@ -1208,15 +1410,18 @@ export function toolSystemHeader(maxRounds = MAX_TOOL_ROUNDS, { pinned = false, 
   if (repo) {
     lines.push(
       '<tool name="read_file" path="src/index.js" from="1" to="80"/>',
+      '<tool name="outline" path="src/index.js"/>',
       '<tool name="list_dir" path="plugins"/>',
       '<tool name="grep" pattern="pickBackend" path="plugins"/>',
       pinned ? '<tool name="git" args="diff --stat"/>' : '<tool name="git" args="diff --stat HEAD~1..HEAD"/>',
+      "outline — приближённый список объявлений JS/TS, Python, Go и заголовков Markdown с номерами строк. read_file и outline принимают включительные from/to.",
     );
   }
   lines.push(
     `<tool name="bb_thread_output" threadId="${THR}xxxxxxxxxx"/>`,
     `<tool name="bb_thread_message" threadId="${THR}xxxxxxxxxx" msg="2"/>`,
     '<tool name="bb_task_show" key="PLUG-129"/>',
+    "У обрезанного результата запроси продолжение той же команды с указанными from/to.",
     repo
       ? "git — только show|diff|log|blame|ls-files|status; bb_* — по указанным аргументам."
       : "bb_* — по указанным аргументам.",
@@ -1253,6 +1458,7 @@ export async function runToolLoop({
   maxRounds = MAX_TOOL_ROUNDS,
   isCancelled = () => false,
   toolText = (text) => text,
+  beforeFollowUp = null,
 }) {
   let message = firstMessage;
   let round = 0;
@@ -1295,6 +1501,7 @@ export async function runToolLoop({
     if (isCancelled()) {
       return { cancelled: true, forcedFinal: false, finalText: "", rounds: round, executed, lastRes };
     }
+    if (beforeFollowUp) message = await beforeFollowUp(message);
   }
 }
 
@@ -1345,7 +1552,7 @@ function fileCandidates(text, cwd, seen, out) {
     out.push({
       block: `file: ${rel}`,
       hint: `read_file("${rel}")`,
-      fetch: () => executeTool({ name: "read_file", args: { path: rel }, attrs: [["path", rel]] }, { cwd }),
+      fetch: () => executeTool({ name: "read_file", args: { path: rel } }, { cwd, material: true }),
     });
   }
 }
@@ -1407,6 +1614,7 @@ export function packFirstMessage({
   spillId = null,
   completePackage = null,
   repo = undefined,
+  studio = false,
 }) {
   maxBytes = effectiveMessageBytes(maxBytes);
   if (completePackage) {
@@ -1435,7 +1643,7 @@ export function packFirstMessage({
         candidates.push({
           block: "git status --short",
           hint: 'git("status --short")',
-          fetch: () => executeTool({ name: "git", args: { args: "status --short" }, attrs: [["args", "status --short"]] }, { cwd }),
+          fetch: () => executeTool({ name: "git", args: { args: "status --short" } }, { cwd, material: true }),
         });
         candidates.push({
           block: "git diff HEAD",
@@ -1448,7 +1656,7 @@ export function packFirstMessage({
                 args: { args: `diff HEAD -- . ${excludeArgs}` },
                 attrs: [["args", "diff HEAD"]],
               },
-              { cwd },
+              { cwd, material: true },
             );
           },
         });
@@ -1479,7 +1687,7 @@ export function packFirstMessage({
     candidates.push({
       block: `file: ${title}`,
       hint: `read_file("${title}")`,
-      fetch: () => ({ ok: true, output: truncResult(maskForWeb(content)) }),
+      fetch: () => ({ ok: true, ...limitResult(maskForWeb(content), MESSAGE_MATERIAL_BYTES) }),
     });
   }
 
@@ -1499,7 +1707,7 @@ export function packFirstMessage({
         fetch: () =>
           executeTool(
             { name: "bb_thread_message", args: { threadId: id, msg }, attrs: [["threadId", id], ["msg", msg]] },
-            {},
+            { material: true },
           ),
       });
     } else {
@@ -1507,7 +1715,7 @@ export function packFirstMessage({
         block: `thread: ${id}`,
         hint: `bb_thread_output("${id}")`,
         fetch: () =>
-          executeTool({ name: "bb_thread_output", args: { threadId: id }, attrs: [["threadId", id]] }, {}),
+          executeTool({ name: "bb_thread_output", args: { threadId: id }, attrs: [["threadId", id]] }, { material: true }),
       });
     }
   }
@@ -1523,11 +1731,11 @@ export function packFirstMessage({
       block: `task: ${key0}`,
       hint: `bb_task_show("${key0}")`,
       fetch: () =>
-        executeTool({ name: "bb_task_show", args: { key: key0 }, attrs: [["key", key0]] }, {}),
+        executeTool({ name: "bb_task_show", args: { key: key0 }, attrs: [["key", key0]] }, { material: true }),
     });
   }
 
-  const header = toolSystemHeader(maxRounds, { repo: hasRepo });
+  const header = toolSystemHeader(maxRounds, { repo: hasRepo, studio });
   let body = String(text ?? "");
   const len = (s) => Buffer.byteLength(s, "utf8");
   // Резерв на строку «Можно запросить инструментом:».

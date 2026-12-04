@@ -5,9 +5,13 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export function resolveServerScript({ requireWriteSupport = false } = {}) {
+function bundledServer() {
   const adjacent = path.join(__dirname, "acp-server.mjs");
-  const bundled = fs.existsSync(adjacent) ? adjacent : path.resolve(__dirname, "..", "acp-server.mjs");
+  return fs.existsSync(adjacent) ? adjacent : path.resolve(__dirname, "..", "acp-server.mjs");
+}
+
+export function resolveServerScript({ requireWriteSupport = false } = {}) {
+  const bundled = bundledServer();
   if (process.env.WEB_GEMINI_USE_BUNDLED === "1" || process.env.ARGON_USE_BUNDLED === "1") {
     return bundled;
   }
@@ -38,19 +42,25 @@ export default function plugin(bb) {
     // при исключении переменную не задавать (дальше шаги 2–3)
   }
   const launchEnv = orchestratorDataDir ? { WEB_GEMINI_ORCHESTRATOR_DATA_DIR: orchestratorDataDir } : {};
-  for (const [id, displayName, badgeLabel] of [
-    ["acp-web-gemini", "Gemini (Web)", "Gemini"],
-    ["acp-argon", "Gemini (Argon)", "Argon"],
+  for (const [id, displayName, badgeLabel, siteEnv] of [
+    ["acp-web-gemini", "Gemini (Web)", "Gemini", {}],
+    ["acp-argon", "Gemini (Argon)", "Argon", {}],
+    // The Studio transport requires a windowed account browser.
+    ["acp-web-gemini-aistudio", "Gemini (AI Studio)", "AI Studio", {
+      WEB_GEMINI_SITE: "aistudio",
+      WEB_GEMINI_HEADLESS: "xvfb",
+    }],
   ]) {
+    const studio = siteEnv.WEB_GEMINI_SITE === "aistudio";
     const acpLaunchSpec = {
       displayName,
       command: process.execPath,
-      args: [scriptPath],
-      env: { ...launchEnv },
+      args: [studio ? bundledServer() : scriptPath],
+      env: { ...launchEnv, ...siteEnv },
       permissionCli: {
         insertAfterArgs: 1,
         full: ["--session-access=read-only"],
-        workspaceWrite: ["--session-access=write"],
+        workspaceWrite: [studio ? "--session-access=read-only" : "--session-access=write"],
       },
     };
     bb.providers.register({
@@ -66,12 +76,12 @@ export default function plugin(bb) {
         supportsThreadRename: false,
         fork: "none",
         reasoningLevels: ["low", "medium", "high"],
-        permissionModes: ["full", "accept-edits"],
+        permissionModes: studio ? ["full"] : ["full", "accept-edits"],
         defaultPermissionMode: "full",
       },
       experimental_bridgeOptions: { acpDialect: "generic", acpLaunchSpec },
       deriveProviderOptions: ({ threadId }) => threadId ? {
-        acpLaunchSpec: { ...acpLaunchSpec, env: { ...acpLaunchSpec.env }, args: [boundScript, "--bb-thread-id=" + threadId] },
+        acpLaunchSpec: { ...acpLaunchSpec, env: { ...acpLaunchSpec.env }, args: [studio ? bundledServer() : boundScript, "--bb-thread-id=" + threadId] },
       } : {},
     });
   }

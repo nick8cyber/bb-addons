@@ -1127,7 +1127,7 @@ test("5. Full JSON-RPC cycle of acp-server.mjs in ARGON_FAKE=1 mode with lease r
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "300",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1441,7 +1441,7 @@ test("6. Automatic lease release upon SIGTERM during prompt execution", async ()
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "1200",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1552,7 +1552,7 @@ test("7. Close stdin during active prompt with ARGON_FAKE_DELAY_MS=10000 release
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_FAKE_DELAY_MS: "10000",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1701,7 +1701,7 @@ test("8. PLUG-281/PLUG-303 prompt-size guard and spill (r22): driver boundary, p
     ...process.env,
     ARGON_FAKE: "1",
     ARGON_MAX_PROMPT_BYTES: "300",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -1838,7 +1838,7 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
       },
     },
   });
-  assert.equal(registered.length, 2);
+  assert.equal(registered.length, 3);
   const primary = registered.find((p) => p.id === "acp-web-gemini");
   assert.ok(primary, "Primary provider acp-web-gemini must be registered");
   assert.equal(primary.displayName, "Gemini (Web)");
@@ -1847,6 +1847,22 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
   const legacy = registered.find((p) => p.id === "acp-argon");
   assert.ok(legacy, "Legacy provider acp-argon must be registered for backward compatibility");
   assert.equal(legacy.displayName, "Gemini (Argon)");
+
+  // AI Studio provider: same server and pool, only the site differs
+  const aistudio = registered.find((p) => p.id === "acp-web-gemini-aistudio");
+  assert.ok(aistudio, "provider acp-web-gemini-aistudio must be registered");
+  assert.equal(aistudio.displayName, "Gemini (AI Studio)");
+  assert.equal(aistudio.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, "aistudio");
+  assert.equal(primary.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, undefined, "ordinary providers keep gemini.google.com");
+  assert.equal(legacy.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_SITE, undefined);
+  assert.equal(
+    aistudio.deriveProviderOptions({ threadId: "thr_x" }).acpLaunchSpec.env.WEB_GEMINI_SITE,
+    "aistudio",
+    "thread-bound launches keep the site too",
+  );
+  // windowed Chrome is the verified mode for AI Studio; an explicit server-level choice still wins
+  assert.ok(aistudio.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_HEADLESS, "AI Studio provider always carries a browser mode");
+  assert.equal(primary.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_HEADLESS, undefined, "ordinary providers are not touched");
 
   // Test resolveServerScript with WEB_GEMINI_USE_BUNDLED
   const prevUse = process.env.WEB_GEMINI_USE_BUNDLED;
@@ -2121,8 +2137,13 @@ test("10b. legacy accounts-state.json with lockedModels:['argon'] normalizes to 
 test("11. acp-server slog and lifecycle guards, driver :visible and RU selectors", async () => {
   // 1. slog writes to acp-server.log under STATE_DIR
   const tmpDir = trackTmpDir(fs.mkdtempSync(path.join(os.tmpdir(), "argon-slog-test-")));
-  process.env.ARGON_STATE_DIR = tmpDir;
-  slog("test:stage", { foo: "bar" });
+  const previous = process.env.WEB_GEMINI_STATE_DIR;
+  process.env.WEB_GEMINI_STATE_DIR = tmpDir;
+  try { slog("test:stage", { foo: "bar" }); }
+  finally {
+    if (previous === undefined) delete process.env.WEB_GEMINI_STATE_DIR;
+    else process.env.WEB_GEMINI_STATE_DIR = previous;
+  }
   const logFile = path.join(tmpDir, "acp-server.log");
   assert.ok(fs.existsSync(logFile), "acp-server.log must be created");
   const logContent = fs.readFileSync(logFile, "utf8");
@@ -2577,7 +2598,7 @@ test("16. PLUG-280 model↔account selector filtering and incompatibility resets
   const serverProc = spawnServer({
     ...process.env,
     ARGON_FAKE: "1",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -2978,6 +2999,43 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
     delete globalThis.document;
   }
 
+  // Защищённый путь: окно upsell появляется после клика. Блокировка распознаётся после ожидания,
+  // окно не нажимается, и проверка неизвестных окон не превращает его в unknown dialog.
+  {
+    const guardedDialogs = [];
+    let notNow = 0;
+    let overlayChecks = 0;
+    const mockPageGuarded = {
+      ...mockPagePromo,
+      $$: async () => [
+        {
+          innerText: async () => "Код и анализ\n4 Argon",
+          evaluate: async (fn) => fn({ querySelectorAll: () => [], hasAttribute: () => false, getAttribute: () => null, classList: { contains: () => false } }),
+          click: async () => {
+            // окно появляется не сразу, как на живой странице
+            setTimeout(() => guardedDialogs.push(dlg([btn("Сменить план"), btn("Не сейчас", () => { notNow++; })])), 0);
+          },
+        },
+      ],
+      evaluate: async (fn, arg) => fn(arg),
+      waitForTimeout: async () => { await new Promise((resolve) => setTimeout(resolve, 5)); },
+    };
+    globalThis.document = doc(guardedDialogs);
+    try {
+      await assert.rejects(
+        () => selectModelAndThinking(mockPageGuarded, "neon", null, true, async () => {
+          overlayChecks++;
+          if (guardedDialogs.length) throw Object.assign(new Error("unknown dialog"), { code: "WEB_GEMINI_UNKNOWN_DIALOG" });
+        }),
+        (err) => err instanceof ModelUnavailable && err.isLocked === true && err.lockedModel === "neon",
+      );
+    } finally {
+      delete globalThis.document;
+    }
+    assert.equal(notNow, 0, "the guarded path never clicks a dialog button");
+    assert.equal(overlayChecks, 0, "the lock is recognised before generic overlay checks");
+  }
+
   // Promo dialog with a plan CTA that was ALREADY open before the click →
   // marked and skipped; not a click response, so no lock even though the
   // model did not get selected.
@@ -3051,12 +3109,13 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
             tier: "pro",
             parkedReason: "model-unavailable",
           },
-          "pro-1": { cooldownUntilMs: 0, lastUsedMs: 2, lastError: null, lockedModels: ["neon", "hydrogen"] },
+          "pro-1": { cooldownUntilMs: 0, lastUsedMs: 2, lastError: null, lockedModels: ["neon", "hydrogen"],
+            aistudio: { lockedModels: ["neon", "carbon"], cooldownUntilMs: 5 } },
         },
         leases: {},
       }) + "\n"
     );
-  const unlockEnv = { ...process.env, ARGON_STATE_DIR: tmpDir, ARGON_BACKENDS: "[]" };
+  const unlockEnv = { ...process.env, WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir, ARGON_BACKENDS: "[]" };
   const runUnlock = (args) =>
     execSync(`node acp-server.mjs unlock ${args}`, { cwd: PLUGIN_ROOT, env: unlockEnv, stdio: "pipe" });
   const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -3071,6 +3130,8 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
   runUnlock("pro-1 neon");
   st = readState();
   assert.deepEqual(st.accounts["pro-1"].lockedModels, ["hydrogen"], "unlock <id> <model> removes only that model");
+  assert.deepEqual(st.accounts["pro-1"].aistudio.lockedModels, ["carbon"], "unlock also clears the AI Studio lock of that model");
+  assert.equal(st.accounts["pro-1"].aistudio.cooldownUntilMs, 5, "unlock must not touch the AI Studio cooldown");
   assert.deepEqual(st.accounts["ultra-1"].lockedModels, ["carbon"], "unlock <id> leaves other accounts untouched");
 
   runUnlock("ultra-1");
@@ -3083,6 +3144,7 @@ test("17. PLUG-282: exact lock predicate, upsell CTA gate, and ops unlock", asyn
   runUnlock("all");
   st = readState();
   assert.deepEqual(st.accounts["pro-1"].lockedModels, [], "unlock all clears every account");
+  assert.deepEqual(st.accounts["pro-1"].aistudio.lockedModels, [], "unlock all clears AI Studio locks too");
 });
 
 test("18. PLUG-285: bb <system_instructions> blocks stripped from session/prompt", async () => {
@@ -3132,7 +3194,7 @@ test("18. PLUG-285: bb <system_instructions> blocks stripped from session/prompt
   const serverProc = spawnServer({
     ...process.env,
     ARGON_FAKE: "1",
-    ARGON_STATE_DIR: tmpDir,
+    WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
     ARGON_POOL_FILE: poolFile,
   });
 
@@ -3346,6 +3408,51 @@ test("19. PLUG-291: uploads/downloads — collectUploadFiles, pruneDir, spill ho
     sess // без roots — чужой каталог
   );
   assert.ok(errRoots.error && /outside session roots/.test(errRoots.error));
+
+  // Вложения сообщения BB лежат в хранилище треда ($BB_THREAD_STORAGE/Attachments):
+  // принимаются только они, остальное хранилище треда и чужие треды — нет.
+  const storage = path.join(tmpDir, "thread-storage", "thr_a");
+  fs.mkdirSync(path.join(storage, "Attachments"), { recursive: true });
+  const att = path.join(storage, "Attachments", "attach-1-x.md");
+  fs.writeFileSync(att, "# attached\n");
+  const notAtt = path.join(storage, "other.md");
+  fs.writeFileSync(notAtt, "x\n");
+  const otherThread = path.join(tmpDir, "thread-storage", "thr_b", "Attachments");
+  fs.mkdirSync(otherThread, { recursive: true });
+  const foreign = path.join(otherThread, "attach-2-y.md");
+  fs.writeFileSync(foreign, "x\n");
+  const attEnv = path.join(storage, "Attachments", ".e" + "nv");
+  fs.writeFileSync(attEnv, "SECRET=1\n");
+  const prevStorage = process.env.BB_THREAD_STORAGE;
+  try {
+    const errNoEnv = collectUploadFiles([{ type: "resource_link", uri: `file://${att}` }], sess);
+    assert.ok(errNoEnv.error && /outside session roots/.test(errNoEnv.error));
+    process.env.BB_THREAD_STORAGE = storage;
+    const okAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${att}` }], sess);
+    assert.ok(!okAtt.error, `unexpected error: ${okAtt.error}`);
+    assert.deepEqual(okAtt.files, [fs.realpathSync(att)]);
+    for (const name of [".env", "id_rsa"]) {
+      const copied = path.join(storage, "Attachments", "attach-731-" + name);
+      fs.writeFileSync(copied, "fixture");
+      assert.match(collectUploadFiles([{ type: "resource_link", uri: "file://" + copied, name }], sess).error, /sensitive/);
+      assert.match(collectUploadFiles([{ type: "localFile", path: att, title: name }], sess).error, /sensitive/);
+    }
+    const linked = path.join(tmpDir, "linked-storage");
+    fs.mkdirSync(linked);
+    fs.symlinkSync(otherThread, path.join(linked, "Attachments"));
+    process.env.BB_THREAD_STORAGE = linked;
+    assert.match(collectUploadFiles([{ type: "localFile", path: foreign }], sess).error, /outside/);
+    process.env.BB_THREAD_STORAGE = storage;
+    const errNotAtt = collectUploadFiles([{ type: "resource_link", uri: `file://${notAtt}` }], sess);
+    assert.ok(errNotAtt.error && /outside session roots/.test(errNotAtt.error));
+    const errForeign = collectUploadFiles([{ type: "resource_link", uri: `file://${foreign}` }], sess);
+    assert.ok(errForeign.error && /outside session roots/.test(errForeign.error));
+    const errAttSens = collectUploadFiles([{ type: "resource_link", uri: `file://${attEnv}` }], sess);
+    assert.ok(errAttSens.error && /sensitive/.test(errAttSens.error), `expected sensitive error, got ${errAttSens.error}`);
+  } finally {
+    if (prevStorage === undefined) delete process.env.BB_THREAD_STORAGE;
+    else process.env.BB_THREAD_STORAGE = prevStorage;
+  }
 
   // Файл за пределами корней → отказ.
   const outside = path.join(tmpDir, "outside.md");
@@ -9169,7 +9276,7 @@ test("38. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     const driverLog = path.join(tmpDir, "driver-calls.jsonl");
     const serverProc = spawnServer({
       ...process.env,
-      ARGON_STATE_DIR: tmpDir,
+      WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
       ARGON_POOL_FILE: poolFile,
       WEB_GEMINI_DRIVER_MODULE: mockDriver,
       WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout_once",
@@ -9214,7 +9321,7 @@ test("38. PLUG-381: acp-server level — driver STREAM_TIMEOUT fails the turn an
     );
     const serverProc = spawnServer({
       ...process.env,
-      ARGON_STATE_DIR: tmpDir,
+      WEB_GEMINI_STATE_DIR: "", ARGON_STATE_DIR: tmpDir,
       ARGON_POOL_FILE: poolFile,
       WEB_GEMINI_DRIVER_MODULE: mockDriver,
       WEB_GEMINI_TEST_DRIVER_MODE: "stream_timeout",
@@ -12407,4 +12514,29 @@ test("53. PLUG-381 audit4: service-only message-content is not an answer in live
     assert.equal(chunks.join(""), answer, "streaming must contain only cleaned answer text");
     assert.equal(res.textSource, "mc");
   }
+});
+
+test("tab selection skips a Gemini tab that does not answer and cleans idle temporary tabs", async () => {
+  const closed = [];
+  const page = (url, evaluate) => ({ url: () => url, evaluate, close: async () => { closed.push(url); } });
+  const hung = page("https://gemini.google.com/app/hung", () => new Promise(() => {}));
+  const idleTemp = page("https://gemini.google.com/app/idle", async () => ({ id: "web-temp-old", lastUsed: Date.now() - 3 * 3600_000 }));
+  const freshTemp = page("https://gemini.google.com/app/fresh", async () => ({ id: "web-temp-new", lastUsed: Date.now() }));
+  const ordinary = page("https://gemini.google.com/app", async (fn) => {
+    // метка временного чата отсутствует; остальные вызовы — проверки страницы без окон
+    return String(fn).includes("__bbGeminiTemporaryChat") ? null : false;
+  });
+  Object.assign(ordinary, {
+    waitForTimeout: async () => {},
+    $: async () => null,
+    $$: async () => [],
+    keyboard: { press: async () => {} },
+    frames: () => [],
+  });
+  const browser = { contexts: () => [{ pages: () => [hung, idleTemp, freshTemp, ordinary] }] };
+  const started = Date.now();
+  const chosen = await driver.getGeminiPage(browser);
+  assert.equal(chosen, ordinary);
+  assert.ok(Date.now() - started < 5000, "a hung tab does not block selection");
+  assert.deepEqual(closed, ["https://gemini.google.com/app/idle"]);
 });

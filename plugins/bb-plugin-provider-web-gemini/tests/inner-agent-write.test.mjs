@@ -192,20 +192,22 @@ test("both provider ids launch a write-capable server for BB threads even with a
   try {
     const registrations = [];
     plugin({ providers: { register: (provider) => registrations.push(provider) } });
-    assert.equal(registrations.length, 2);
+    assert.equal(registrations.length, 3);
     assert.equal(resolveServerScript(), old);
     for (const provider of registrations) {
-      assert.deepEqual(provider.capabilities.permissionModes, ["full", "accept-edits"]);
+      const studio = provider.id === "acp-web-gemini-aistudio";
+      assert.deepEqual(provider.capabilities.permissionModes, studio ? ["full"] : ["full", "accept-edits"]);
       assert.equal(provider.capabilities.defaultPermissionMode, "full");
       const ordinary = provider.experimental_bridgeOptions.acpLaunchSpec;
-      assert.deepEqual(ordinary.args, [old]);
+      if (studio) assert.notEqual(ordinary.args[0], old);
+      else assert.deepEqual(ordinary.args, [old]);
       const accept = provider.deriveProviderOptions({ threadId: thread, permissionMode: "accept-edits" }).acpLaunchSpec;
       const full = provider.deriveProviderOptions({ threadId: thread, permissionMode: "full" }).acpLaunchSpec;
       assert.equal(accept.args[0], full.args[0]);
       assert.notEqual(accept.args[0], old);
       assert.match(accept.args[0], /acp-server\.mjs$/);
       assert.equal(accept.args[1], "--bb-thread-id=" + thread);
-      assert.deepEqual(accept.permissionCli.workspaceWrite, ["--session-access=write"]);
+      assert.deepEqual(accept.permissionCli.workspaceWrite, [studio ? "--session-access=read-only" : "--session-access=write"]);
       assert.deepEqual(full.permissionCli.full, ["--session-access=read-only"]);
     }
   } finally {
@@ -663,4 +665,22 @@ test("a filesystem write failure restores earlier files in the same plan", { ski
   } finally {
     chmodSync(restricted, 0o755);
   }
+});
+
+test("conversations on the guarded Web route stay read-only", async (t) => {
+  const repo = repoFixture(t);
+  // В режиме auto Gemini Web идёт по защищённому маршруту: окна не нажимаются, история не читается.
+  const app = acp(repo, `(options) => {
+    if (!options.stopOnAccountGate) throw new Error("expected the guarded route");
+    return { text: "read-only answer" };
+  }`);
+  const { result: session } = await app.session();
+  assert.ok((await app.send("session/set_mode", { sessionId: session.sessionId, modeId: "read-only" })).result);
+  assert.ok((await app.send("session/set_config_option", { sessionId: session.sessionId, configId: "site", value: "auto" })).result);
+  const response = await app.prompt(session.sessionId, "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.equal(app.requests().length, 1);
+  const refused = await app.send("session/set_mode", { sessionId: session.sessionId, modeId: "write" });
+  assert.equal(refused.error?.data?.outcome, "not_started");
+  assert.match(refused.error.message + JSON.stringify(refused.error.data), /guarded Gemini Web conversations are read-only/);
 });

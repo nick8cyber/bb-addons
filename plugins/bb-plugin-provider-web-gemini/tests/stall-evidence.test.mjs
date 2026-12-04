@@ -14,6 +14,7 @@ import {
   BUILTIN_UNAVAILABLE_PATTERNS,
   RATE_LIMIT_CATEGORY_RE,
   runPrompt,
+  loadBackends,
   sessions,
   _setOutputHook,
 } from "../acp-server.mjs";
@@ -1177,7 +1178,7 @@ test("runPrompt catch block accesses currentAttempt and formats stall outcome re
   sessions.set("s_test_stall_scope", {
     convId: "c_existing",
     account: "auto",
-    backend: null,
+    backend: loadBackends()[0],
   });
 
   let turnErrorMsg = null;
@@ -1286,7 +1287,7 @@ test("driver:stall is logged exactly once on deadline before attempt timer", asy
   sessions.set("s_test_deadline_dedup", {
     convId: "c_existing",
     account: "auto",
-    backend: null,
+    backend: loadBackends()[0],
   });
 
   let rpcMsg = null;
@@ -1398,7 +1399,7 @@ test("recordStallEvidence catches persistJournal disk error without throwing", a
   sessions.set("s_test_persist_err", {
     convId: "c_existing",
     account: "auto",
-    backend: null,
+    backend: loadBackends()[0],
   });
 
   try {
