@@ -265,6 +265,35 @@ test("failure classes map onto the pool's rotation rules", async () => {
   assert.equal(blocked.category, "unknown-dialog");
 });
 
+test("identity checks keep the pre-fallback classification on ordinary Gemini Web", async () => {
+  const { classifyFailure } = await import("../acp-server.mjs");
+  const dialog = (text) => Object.assign(new Error("unknown dialog"), { code: "WEB_GEMINI_UNKNOWN_DIALOG", dialogText: text });
+  // Ожидаемое — результат classifyFailure из origin/main на тех же объектах ошибки.
+  const before = [
+    [dialog("Verify it's you"), { category: "unknown-dialog", cooldownMs: 900_000, rotatable: true, parkedReason: "unknown-dialog" }],
+    [dialog("We noticed unusual activity"), { category: "unknown-dialog", cooldownMs: 900_000, rotatable: true, parkedReason: "unknown-dialog" }],
+    [new Error("Google Robot Verification (CAPTCHA) Required."), { category: "transient", cooldownMs: 0, rotatable: false, parkedReason: null }],
+  ];
+  for (const [err, expected] of before) {
+    for (const cls of [classifyFailure(err), classifyFailure(err, null, "gemini")]) {
+      const { category, cooldownMs, rotatable, parkedReason } = cls;
+      assert.deepEqual({ category, cooldownMs, rotatable, parkedReason }, expected, err.dialogText ?? err.message);
+    }
+  }
+  // Без ротации — только AI Studio и коды защищённого пути; пауза у пары «аккаунт × сайт».
+  for (const [err, site] of [
+    [dialog("Verify it's you"), "aistudio"],
+    [Object.assign(new Error("gate"), { code: "WEB_GEMINI_ACCOUNT_GATE" }), "gemini"],
+    [Object.assign(new Error("blocked"), { code: "WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED" }), "aistudio"],
+  ]) {
+    const cls = classifyFailure(err, null, site);
+    assert.equal(cls.category, "human-action");
+    assert.equal(cls.rotatable, false);
+    assert.equal(cls.parkedReason, null);
+    assert.ok(cls.cooldownMs > 0 && cls.untilMs > Date.now());
+  }
+});
+
 test("AI Studio exposes the file mode session option", async () => {
   const { configOptionsFor } = await import("../acp-server.mjs");
   const option = configOptionsFor({ model: "neon", thinking: "low", account: "auto", siteMode: "auto" }, [], { accounts: {} })

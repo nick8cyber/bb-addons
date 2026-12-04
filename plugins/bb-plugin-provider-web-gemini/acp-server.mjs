@@ -983,6 +983,8 @@ export function appendThoughtLog(filePath, eventType, payload) {
   } catch {}
 }
 
+const HUMAN_ACTION_COOLDOWN_MS = 900_000;
+
 function isStudioSizeError(err) {
   return err?.code === "WEB_GEMINI_AISTUDIO_CONTEXT_OVERFLOW" || err?.code === "WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE";
 }
@@ -1019,9 +1021,14 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
       /safety block|blocked (?:by|for|due to) safety|заблокировал ответ по безопасности/i.test(message)) {
     return { category: "safety-blocked", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
   }
+  // Проверка личности без ротации — только по кодам защищённого пути и на AI Studio.
+  // Обычный Gemini Web классифицирует такой диалог как раньше (unknown-dialog: парковка и ротация).
   if (["WEB_GEMINI_AISTUDIO_ACCOUNT_BLOCKED", "WEB_GEMINI_ACCOUNT_GATE"].includes(err?.code) ||
-      /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|account suspended/i.test(dialogText)) {
-    return { category: "human-action", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+      (site === "aistudio" &&
+        /captcha|unusual (?:traffic|(?:account )?activity)|verify (?:your account|it'?s you|you'?re human)|account suspended/i.test(dialogText))) {
+    // Короткая пауза пары «аккаунт × сайт»: следующие ходы не упираются в ту же проверку.
+    const cooldownMs = HUMAN_ACTION_COOLDOWN_MS;
+    return { category: "human-action", cooldownMs, untilMs: Date.now() + cooldownMs, rotatable: false, parkedReason: null };
   }
 
 

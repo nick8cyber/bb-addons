@@ -1150,6 +1150,35 @@ test("only a permission refusal confirmed by the site triggers fallback and cool
   }
 });
 
+test("ordinary Gemini Web parks an account on a verify-it's-you dialog and rotates, as before site fallback", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  const app = fixture(t, repo, `({ account }) => {
+    if (account === "acc1") throw Object.assign(new Error("unknown dialog"), { code: "WEB_GEMINI_UNKNOWN_DIALOG", dialogText: "Verify it's you" });
+    return { text: "OK" };
+  }`, { owner: false, backends, splitDrivers: true });
+  const response = await app.prompt(await app.newSession(), "Say OK");
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  assert.deepEqual(app.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"], ["gemini", "acc2"]]);
+  const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  assert.equal(state.accounts.acc1.parkedReason, "unknown-dialog");
+  assert.ok(state.accounts.acc1.cooldownUntilMs > Date.now() + 600_000);
+});
+
+test("AI Studio identity checks pause only their account and site without rotation", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  const app = fixture(t, repo, `() => { throw Object.assign(new Error("unknown dialog on AI Studio page"), {
+    code: "WEB_GEMINI_UNKNOWN_DIALOG", dialogText: "Verify it's you" }); }`,
+  { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio" } });
+  assert.ok((await app.prompt(await app.newSession(), "Say OK")).error);
+  assert.deepEqual(app.requests().map(({ site, account }) => [site, account]), [["aistudio", "acc1"]]);
+  const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  assert.ok(state.accounts.acc1.aistudio.cooldownUntilMs > Date.now());
+  assert.equal(state.accounts.acc1.aistudio.parkedReason, undefined);
+  assert.ok(!(state.accounts.acc1.cooldownUntilMs > Date.now()), "Gemini Web of the same account stays available");
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
