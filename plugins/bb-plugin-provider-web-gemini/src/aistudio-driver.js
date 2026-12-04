@@ -777,7 +777,9 @@ async function sendAttempt({
     res.responseId = null;
     return res;
   } catch (e) {
-    if (e && ['stalled', 'timeout', 'cancelled', 'failed', 'unavailable', 'blocked', 'layout'].includes(e.kind)) {
+    // Отмена пользователем снимок не оставляет: сервер его не читает. Дедлайн хода — читает.
+    const userCancel = e?.kind === 'cancelled' && e.cancelReason !== 'deadline';
+    if (e && !userCancel && ['stalled', 'timeout', 'cancelled', 'failed', 'unavailable', 'blocked', 'layout'].includes(e.kind)) {
       e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta, maskText);
     }
     if (e && typeof e === 'object') e.aistudioMeta = meta;

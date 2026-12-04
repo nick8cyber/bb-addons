@@ -3001,7 +3001,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 if (res.convId) persistJournal(() => journal.saveSessionRecord(STATE_DIR, tj.entry, { site, guardAccountGate: stopOnAccountGate, temporaryChat: temporary, convId: res.convId, backendId: backend.id, geminiTurnCount: s.geminiTurnCount }));
               }
               if (!task) emitGenerated(res);
-              slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
+              // Признаки драйвера AI Studio без текста: повторы, дубль сообщения, расхождение копии.
+              const studioMeta = site === "aistudio" && res?.meta ? {
+                retries: res.meta.retries, duplicatedUserMessage: res.meta.duplicatedUserMessage || undefined,
+                copyMismatch: res.meta.copyMismatch || undefined, textSource: res.textSource,
+                generationSeconds: res.meta.generationSeconds,
+              } : undefined;
+              slog("driver:done", { sessionId, convId: s.convId || null, streamedAny, ...(studioMeta ? { aistudio: studioMeta } : {}) });
               return res;
             };
             let loop;
