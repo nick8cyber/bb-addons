@@ -575,7 +575,10 @@ async function grepTree(root, sha, query, rel, options, scope, mask) {
   const candidates = [];
   for (const [, file, line, candidate] of grepMatches(data)) {
     if (sha && !file.startsWith(sha + ":")) continue;
-    candidates.push({ name: sha ? file.slice(sha.length + 1) : file, line: Number(line), candidate });
+    const name = sha ? file.slice(sha.length + 1) : file;
+    // Same path rule as read_file: a sensitive name is never read or shown.
+    if (sensitive(name)) continue;
+    candidates.push({ name, line: Number(line), candidate });
   }
   const rows = [];
   const views = new Map();
@@ -626,7 +629,7 @@ async function pinnedTexts(root, sha, names, maxBytes, signal, isolated) {
     const [mode, type, oid, size] = row.slice(0, tab).split(/ +/);
     const name = row.slice(tab + 1);
     if (!wanted.has(name)) continue;
-    if (type === "blob" && normalFile(mode) && Number(size) <= maxBytes) blobs.push({ name, oid, size: Number(size) });
+    if (type === "blob" && normalFile(mode) && Number(size) <= maxBytes && !sensitive(name)) blobs.push({ name, oid, size: Number(size) });
     else texts.set(name, null);
   }
   for (let start = 0; start < blobs.length;) {

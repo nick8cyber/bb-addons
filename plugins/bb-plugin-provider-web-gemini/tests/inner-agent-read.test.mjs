@@ -4334,6 +4334,47 @@ test("pinned grep reads blobs in batches and stops verifying after the result li
   assert.deepEqual(narrow.range, { included: 1, total: 1 });
 });
 
+test("fast review paths never read or show sensitive files", async (t) => {
+  const { collectLeanReview, executePinned } = await import("../src/review-git.mjs");
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { maskForWeb } = await import("../src/web-tools.mjs");
+  const { tmp, repo, git, write } = setup(t);
+  const base = git("rev-parse", "HEAD");
+  const files = { ".env": "NOTE=findme-alpha\n", "cfg/id_rsa": "findme beta\n", "cfg/deep/.env.local": "X=findme gamma\n",
+    "a.js": "const findme = 1;\n" };
+  for (const [name, text] of Object.entries(files)) write(name, text);
+  git("add", "-f", ...Object.keys(files));
+  git("commit", "-m", "Sensitive fixtures");
+  const sha = git("rev-parse", "HEAD");
+  const pin = { base, sha };
+  const signal = new AbortController().signal;
+  const leaks = /findme-alpha|findme beta|findme gamma|id_rsa|\.env/;
+
+  const pinnedGrep = await executePinned({ name: "grep", args: { pattern: "findme" } }, repo, pin, null, 25_000_000, signal);
+  assert.equal(pinnedGrep.output, '"a.js":1:const findme = 1;');
+  const pinnedDiff = await executePinned({ name: "git", args: { args: "diff" } }, repo, pin, null, 25_000_000, signal);
+  assert.match(pinnedDiff.output, /findme = 1/);
+  assert.doesNotMatch(pinnedDiff.output, leaks);
+  const lean = await collectLeanReview(repo, pin, 25_000_000, signal, { diffChars: 40_000, mask: maskForWeb });
+  assert.match(lean.patch, /findme = 1/);
+  assert.doesNotMatch(lean.patch + lean.stat + lean.map, leaks);
+
+  const settings = loadSettings(tmp, projectId);
+  for (const context of [{ root: repo, pin: null, settings }, { root: repo, pin, settings }]) {
+    const call = (name, args) => taskTool(context, {}, { name, args }, 12_000, signal);
+    const grep = await call("grep", { pattern: "findme", path: "." });
+    assert.match(grep.output, /a\.js"?:1:const findme = 1;/);
+    assert.doesNotMatch(grep.output, leaks);
+    for (const path of [".env", "cfg/id_rsa", "cfg/deep/.env.local"]) {
+      for (const name of ["outline", "read_file"]) {
+        const result = await call(name, { path });
+        assert.equal(result.ok, false, `${name} ${path} ${context.pin ? "pinned" : "working"}`);
+        assert.doesNotMatch(result.output, /findme/);
+      }
+    }
+  }
+});
+
 test("review diffs hide hunk lines inside protected blocks of either file version", async (t) => {
   const { collectDiff, collectLeanReview, executePinned } = await import("../src/review-git.mjs");
   const { maskForWeb } = await import("../src/web-tools.mjs");
