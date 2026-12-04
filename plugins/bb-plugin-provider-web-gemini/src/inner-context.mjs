@@ -96,6 +96,12 @@ export function loadSettings(stateDir, projectId) {
       throw new Error("invalid project context.maskPatterns expression");
     }
   });
+  const fileMaskRules = [
+    ...compiled.map(({ type, re }) => [type, re]),
+    ["credentials", /(?<=\b(?:https?|ftp):\/\/)[^\s/@]+(?=@)/gi],
+    ["bb-thread-id", THREAD_TOKEN],
+    [(token) => tools.isTaskKeyToken(token) ? "task-key" : null, TASK_TOKEN],
+  ];
   const maxTotalBytes = setting(input.context?.maxTotalBytes, DEFAULT_TOTAL, 1, "context.maxTotalBytes");
   const optionalBytesRaw = setting(input.context?.optionalAttachmentBytes, 240_000, 0, "context.optionalAttachmentBytes");
   const optionalAttachmentBytes = Math.min(optionalBytesRaw, maxTotalBytes);
@@ -120,8 +126,9 @@ export function loadSettings(stateDir, projectId) {
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
     progressIntervalMs: setting(input.progressIntervalMs, 15_000, 1, "progressIntervalMs"),
     stateRetentionMs: setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs"),
-    mask(text) {
+    mask(text, { preserveLines = false } = {}) {
       let value = String(text);
+      if (preserveLines) return tools.maskFileText(value, fileMaskRules);
       for (const { type, re } of compiled) value = value.replace(re, () => "[скрыто: " + type + "]");
       return tools.maskForWeb(value)
         .replace(/(\b(?:https?|ftp):\/\/)[^\s/@]+(?=@)/gi, "$1[скрыто: credentials]")

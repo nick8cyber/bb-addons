@@ -120,8 +120,36 @@ export const BB_ID_RULES = [
   ["getbb-host", /\b[a-z0-9-]{1,63}\.getbb\.app\b/gi],
 ];
 
-export function maskForWeb(text) {
+export function maskFileText(text, extraRules = []) {
+  // Match against the intact file so overlapping rules and later windows
+  // cannot expose fragments of a masked block.
+  const spans = [];
+  for (const [type, pattern] of [...SECRET_RULES, ["email", PERSONAL_EMAIL_RE], ...MACHINE_RULES, ...BB_ID_RULES, ...extraRules]) {
+    for (const match of text.matchAll(pattern)) {
+      const label = typeof type === "function" ? type(match[0]) : type;
+      if (label && match[0]) spans.push({ start: match.index, end: match.index + match[0].length, label });
+    }
+  }
+  const merged = [];
+  for (const span of spans.sort((a, b) => a.start - b.start)) {
+    const previous = merged.at(-1);
+    if (previous && span.start < previous.end) previous.end = Math.max(previous.end, span.end);
+    else merged.push(span);
+  }
+  const parts = [];
+  let offset = 0;
+  for (const { start, end, label } of merged) {
+    const newlines = text.slice(start, end).match(/\r?\n/g) ?? [];
+    parts.push(text.slice(offset, start), `[скрыто: ${label}]`, newlines.join(""));
+    offset = end;
+  }
+  parts.push(text.slice(offset));
+  return parts.join("");
+}
+
+export function maskForWeb(text, { preserveLines = false } = {}) {
   let out = String(text ?? "");
+  if (preserveLines) return maskFileText(out);
   const apply = (rules) => {
     for (const [type, re] of rules) {
       out = out.replace(re, () => `[скрыто: ${type}]`);
@@ -406,13 +434,18 @@ function toolReadFile(args, ctx, outline = false) {
   return outline ? fileOutline(text, relStr, args, options) : readFileWindow(text, args, options);
 }
 
+function maskedFileLines(text, mask) {
+  const lines = mask(text, { preserveLines: true }).split("\n");
+  if (text.endsWith("\n") || !text) lines.pop();
+  return lines;
+}
+
 export function readFileWindow(text, args, { mask, windowLines = READ_WINDOW_LINES, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
+  const lines = maskedFileLines(text, mask);
   const from = lineNo(args.from) ?? 1;
   const to = Math.min(lineNo(args.to) ?? from + windowLines - 1, lines.length);
   return formatFileRows(lines.slice(from - 1, to).map((text, index) => ({ text, line: from + index })),
-    from, to, lines.length, mask, maxResultBytes, windowLines, lineNo(args.to) == null);
+    from, to, lines.length, maxResultBytes, windowLines, lineNo(args.to) == null);
 }
 
 export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
@@ -430,8 +463,7 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
   const lang = /^\.(?:[cm]?[jt]sx?)$/.test(ext) ? "js"
     : /^\.(?:md|mdx|markdown)$/.test(ext) ? "md" : ext.slice(1);
   if (!Object.hasOwn(patterns, lang)) return { output: "Формат outline доступен для JS/TS, Python, Go и Markdown." };
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
+  const lines = maskedFileLines(text, mask);
   const from = lineNo(args.from) ?? 1;
   const to = Math.min(lineNo(args.to) ?? lines.length, lines.length);
   const rows = [];
@@ -457,11 +489,11 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
       rows.push({ line, text: `${line}: ${name}` });
     }
   }
-  return formatFileRows(rows, from, to, lines.length, mask, maxResultBytes);
+  return formatFileRows(rows, from, to, lines.length, maxResultBytes);
 }
 
-function formatFileRows(rows, from, to, totalLines, mask, maxBytes, windowLines = READ_WINDOW_LINES, showNext = true) {
-  const content = mask(rows.map(({ text }) => text).join("\n"));
+function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = READ_WINDOW_LINES, showNext = true) {
+  const content = rows.map(({ text }) => text).join("\n");
   const hint = (next) => next <= totalLines
     ? `[Ещё ${totalLines - next + 1} строк; запроси from="${next}" to="${Math.min(totalLines, next + windowLines - 1)}".]`
     : "";
@@ -474,7 +506,7 @@ function formatFileRows(rows, from, to, totalLines, mask, maxBytes, windowLines 
   while (count > 1) {
     count = Math.floor(count / 2);
     const next = rows[count].line;
-    const body = mask(rows.slice(0, count).map(({ text }) => text).join("\n"));
+    const body = rows.slice(0, count).map(({ text }) => text).join("\n");
     const result = body + "\n" + hint(next);
     if (Buffer.byteLength(result) <= maxBytes) {
       return { output: result, range: { fromLine: from, toLine: next - 1, totalLines },
@@ -482,7 +514,7 @@ function formatFileRows(rows, from, to, totalLines, mask, maxBytes, windowLines 
     }
   }
   const next = (rows[0]?.line ?? to) + 1;
-  const line = mask(rows[0]?.text ?? "");
+  const line = rows[0]?.text ?? "";
   const nextPage = hint(next);
   const range = { fromLine: from, toLine: next - 1, totalLines };
   const firstLine = [line, nextPage].filter(Boolean).join("\n");

@@ -4200,3 +4200,67 @@ test("light review keeps complete file patches under budget and lists deferred f
   const denied = await taskTool(context, collected, { name: "outline", args: { path: "docs/symlink.txt" } }, 12_000, options.signal);
   assert.equal(denied.ok, false);
 });
+
+test("pinned and working file reads and outlines mask whole secrets before applying line ranges", async (t) => {
+  const { loadSettings, taskTool } = await import("../src/inner-context.mjs");
+  const { tmp, repo, git, write, base } = setup(t);
+  const file = "docs/pagination.md";
+  const pemStart = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+  const text = [
+    "# Public heading", ...Array(116).fill("ordinary text"), pemStart,
+    "PEM FIRST PAGE", "", "# PEM SECOND PAGE", "-----END PRIVATE KEY-----",
+    "BEGIN CUSTOM", "# CUSTOM HEADING", "END CUSTOM", "# Visible after masking",
+  ].join("\r\n") + "\r\n";
+  write(file, text);
+  git("add", file);
+  git("commit", "-m", "Pagination fixture");
+  const sha = git("rev-parse", "HEAD");
+  writeFileSync(join(tmp, "inner-agent.json"), JSON.stringify({ context: { maskPatterns: { [projectId]: [
+    { type: "custom", pattern: "BEGIN CUSTOM[\\s\\S]*?END CUSTOM" },
+    { type: "overlap", pattern: pemStart },
+  ] } } }));
+  const settings = loadSettings(tmp, projectId);
+  const signal = new AbortController().signal;
+  for (const pin of [null, { sha, base }]) {
+    const context = { root: repo, pin, settings };
+    const call = (name, args = {}) => taskTool(context, {}, { name, args: { path: file, ...args } }, 12_000, signal);
+    const first = await call("read_file");
+    const second = await call("read_file", { from: "121", to: "126" });
+    const outline = await call("outline", { from: "121" });
+    assert.ok(first.ok && second.ok && outline.ok);
+    assert.equal(first.range.toLine, 120);
+    assert.equal(second.range.toLine, 126);
+    assert.equal(second.range.totalLines, 126);
+    assert.doesNotMatch(first.output + second.output + outline.output, /PEM FIRST PAGE|PEM SECOND PAGE|CUSTOM HEADING/);
+    assert.equal(outline.output, "126: Visible after masking");
+  }
+});
+
+test("explicit review range excludes the base and older history from log and blame traversal", async (t) => {
+  const { executePinned } = await import("../src/review-git.mjs");
+  const { repo, git, write } = setup(t);
+  const file = "history.txt";
+  write(file, "old line\nbase line\nreview line\n");
+  git("add", file);
+  git("commit", "-m", "Before review base");
+  const older = git("rev-parse", "HEAD");
+  write(file, "old line\nbase line updated\nreview line\n");
+  git("add", file);
+  git("commit", "-m", "Review base");
+  const base = git("rev-parse", "HEAD");
+  write(file, "old line\nbase line updated\nreview line updated\n");
+  git("add", file);
+  git("commit", "-m", "In review");
+  const sha = git("rev-parse", "HEAD");
+  const call = (args, isolated = false) => executePinned({ name: "git", args: { args } },
+    repo, { base, sha, explicitRange: true }, null, 50_000, undefined, isolated);
+  for (const isolated of [false, true]) {
+    const log = await call("log -10 --oneline", isolated);
+    assert.equal(log.output.trim(), sha + " In review");
+    const blame = await call("blame -- " + file, isolated);
+    assert.ok(blame.output.includes(sha.slice(0, 7)));
+    assert.ok(!blame.output.includes(older.slice(0, 7)));
+  }
+  await assert.rejects(call("show " + base, true), /outside the explicit review range/);
+  await assert.rejects(call("log " + older, true), /outside the explicit review range/);
+});

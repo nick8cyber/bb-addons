@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { executeTool, isSensitivePath, MAX_GREP_LINES, MAX_LIST_ENTRIES, TOOL_TIMEOUT_MS } from "./web-tools.mjs";
+import { executeTool, isSensitivePath, maskForWeb, MAX_GREP_LINES, MAX_LIST_ENTRIES, TOOL_TIMEOUT_MS } from "./web-tools.mjs";
 
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const LOCK = /(?:\.lock|[-]lock\.(?:json|yaml)|(?:^|\/)(?:bun\.lockb|npm-shrinkwrap\.json|go\.sum))$/i;
@@ -341,13 +341,13 @@ export async function worktreeStatus(root, maxBytes, signal, isolated, scope = "
   return { text, omitted: entries.length - visible.length };
 }
 
-export async function executePinned(call, root, pin, diff, maxBytes, signal, isolated = false, scope = ".", shallow = []) {
+export async function executePinned(call, root, pin, diff, maxBytes, signal, isolated = false, scope = ".", shallow = [], mask = maskForWeb) {
   const { sha } = pin;
   const args = call.args ?? {};
   const scoped = (value) => path.posix.join(scope, relPath(value));
   const rel = scoped(args.path || ".");
   if (call.name === "read_file") {
-    return readLines(await readMaterial(root, pin, rel, maxBytes, signal, isolated), args);
+    return readLines(mask(await readMaterial(root, pin, rel, maxBytes, signal, isolated), { preserveLines: true }), args);
   }
   if (call.name === "list_dir") {
     if (rel !== "." && (await pinnedEntry(root, sha, rel, signal, isolated)).type !== "tree") throw new Error("expected a Git tree");
@@ -384,6 +384,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     }) === null) throw new Error("revision is outside the explicit review range");
     return ref;
   };
+  const historyTarget = (target) => pin.explicitRange ? `${pin.base}..${target}` : target;
   if (sub === "show" && !files.length && opts.length === 1 && opts[0].includes(":")) {
     const colon = opts[0].indexOf(":");
     const target = await revision([opts[0].slice(0, colon)]);
@@ -403,7 +404,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     const file = shorthand ? scoped(opts.at(-1)) : files.length === 1 ? files[0] : null;
     const target = await revision(shorthand ? opts.slice(0, -1) : opts);
     if (!file || !normalFile((await pinnedEntry(root, target, file, signal, isolated)).mode)) throw new Error("expected a regular file for blame");
-    const output = await git(root, ["blame", "--no-textconv", ...(scope === "." ? [] : ["--no-show-name"]), target, "--", file],
+    const output = await git(root, ["blame", "--no-textconv", ...(scope === "." ? [] : ["--no-show-name"]), historyTarget(target), "--", file],
       { maxBytes, signal, isolated });
     return withHistory(output, target, shallow);
   }
@@ -411,7 +412,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
     const countFlag = /^-(?:[1-9]|[1-4][0-9]|50)$/;
     const count = opts.find((opt) => countFlag.test(opt)) ?? "-10";
     const target = await revision(opts.filter((opt) => opt !== "--oneline" && !countFlag.test(opt)));
-    const output = await git(root, ["log", count, "--format=%H %s", target, "--", ...gitScope(files, scope).map(literal)],
+    const output = await git(root, ["log", count, "--format=%H %s", historyTarget(target), "--", ...gitScope(files, scope).map(literal)],
       { maxBytes, signal, isolated });
     return withHistory(output, target, shallow);
   }
@@ -435,6 +436,7 @@ export async function executePinned(call, root, pin, diff, maxBytes, signal, iso
   }
   if (sub === "show") {
     const target = await revision(range);
+    if (pin.explicitRange && target === pin.base) throw new Error("base commit changes are outside the explicit review range");
     if (shallow.includes(target)) {
       // Git treats shallow boundaries as root commits and would display a synthetic creation patch.
       const output = await git(root, ["show", "--no-patch", "--format=%H %s", target, "--"], { maxBytes, signal, isolated });
@@ -572,8 +574,8 @@ export async function openAgentRepository(context, signal) {
       omitted: snapshot ? [...snapshot.skipped].map(([file, reason]) => ({ source: sessionPath(file, scope), reason })) : [],
       async execute(call) {
         signal.throwIfAborted();
-        if (pin) return executePinned(call, root, pin, null, maxBytes, signal, true, scope, shallow);
-        return executeWorkingSnapshot(call, root, scope, head, isolated, snapshot, shallow);
+        if (pin) return executePinned(call, root, pin, null, maxBytes, signal, true, scope, shallow, settings.mask);
+        return executeWorkingSnapshot(call, root, scope, head, isolated, snapshot, shallow, settings.mask);
       },
     };
   } catch (error) {
@@ -644,12 +646,14 @@ async function copySnapshotFile(original, target, { maxBytes, signal }) {
   }
 }
 
-async function executeWorkingSnapshot(call, root, scope, head, options, { skipped, sensitiveCount, deleted }, shallow) {
+async function executeWorkingSnapshot(call, root, scope, head, options, { skipped, sensitiveCount, deleted }, shallow, mask) {
   const { maxBytes, signal } = options;
   if (call.name !== "git") {
     const rel = relPath(call.args.path ?? ".");
     const cwd = path.join(root, scope);
-    if (call.name === "read_file") return readLines(await readMaterial(cwd, null, rel, maxBytes, signal), call.args);
+    if (call.name === "read_file") {
+      return readLines(mask(await readMaterial(cwd, null, rel, maxBytes, signal), { preserveLines: true }), call.args);
+    }
     const absolute = path.join(cwd, rel);
     const target = path.posix.join(scope, rel);
     const paths = gitScope([], target);
