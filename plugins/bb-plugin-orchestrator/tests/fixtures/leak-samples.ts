@@ -89,3 +89,43 @@ export const LEAK_GH_TOKEN_2 = synthetic("ghp_", 18);
 /** The packet tests' mask pattern over the sample shape — a regex,
  * not a secret value. */
 export const GH_TOKEN_RE = /ghp_[A-Za-z0-9]+/g;
+
+/** Literal synthetic samples for zero-leak DLP. */
+export const DLP_TEST_SECRET = "ghp_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy";
+export const DLP_TEST_PEM = `-----BEGIN EXAMPLE PRIVATE KEY-----
+Ynl0ZXMtZm9yLXRlc3Rz
+-----END EXAMPLE PRIVATE KEY-----`;
+export const DLP_REGISTRY_SECRET = "example-auth:packages.example.test/path";
+export const DLP_ENTITY_SECRET = {
+  decoded: "example-report-secret",
+  encoded: "exa&#109;ple-report-secret",
+  beforeStderrEscape: "example<diagnostic",
+  afterStderrEscape: "example&lt;diagnostic",
+} as const;
+export const DLP_STDERR_PATHS = {
+  service: "/srv/internal/app/config.ts",
+  data: "/data/vault/key.pem",
+  mount: "/mnt/vol/file",
+  app: "/app/config.json",
+  windowsBackslash: String.raw`C:\vault\release notes.txt`,
+  windowsSlash: "D:/vault/file",
+  sandbox: "/tmp/bb-sandbox-t1/src/index.ts",
+  configuredSandbox: "/cache/test worktree",
+  configuredSandboxFile: "/cache/test worktree/src/check.ts",
+} as const;
+export const DLP_CONFIG_SECRETS = {
+  token: "abc123",
+  auth: "ZGVm",
+  password: "ghi789",
+  userInfo: "secret",
+  proxyPassword: "pw-secret",
+  identity: "def456",
+  firstLine: "first part",
+  secondLine: "second part",
+  npmQuotedToken: String.raw`first \"quoted\" tail`,
+  npmQuotedPassword: String.raw`second \'quoted\' tail`,
+  yamlSingleQuoted: "first ''nested''",
+  yamlDoubleQuoted: String.raw`first \"nested\"`,
+  yamlEscapedValue: String.raw`exa\u006dple-quoted`,
+  yamlEscapedProxy: String.raw`https://user:exa\u006dple-proxy@proxy.example.test`,
+} as const;
