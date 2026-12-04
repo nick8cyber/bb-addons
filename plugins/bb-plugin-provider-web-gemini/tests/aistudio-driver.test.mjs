@@ -20,6 +20,7 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 <style>.hidden{display:none}</style>
 <button class="account-switcher-button" aria-label="Google Account: Test (test@example.com)">test@example.com PRO</button>
 <div id="hdr"></div>
+<ms-token-count><span class="v3-token-count-value" id="tokcount">0 tokens</span></ms-token-count>
 <button aria-label="View more actions" id="more">more_vert</button>
 <div id="menu" class="cdk-overlay-pane hidden"><button role="menuitem" id="temp">incognito Temporary chat</button></div>
 <button class="model-selector-card" id="card">Gemini 4 Neon gemini-4-neon</button>
@@ -40,6 +41,12 @@ const Q = new URLSearchParams(location.search);
 const MODE = (document.cookie.match(/mockmode=(\\w+)/) || [])[1] || 'ok';
 const $ = (id) => document.getElementById(id);
 let temporary = false, generating = false, lastAnswer = '', pending = [];
+// Счётчик токенов шапки: растёт с каждым сообщением и ответом, насыщается на 150,000.
+let tokenTotal = 0;
+function addTokens(n) {
+  tokenTotal += n;
+  $('tokcount').textContent = Math.min(tokenTotal + Number(document.body.dataset.tokenBase || 0), 150000).toLocaleString('en-US') + ' tokens';
+}
 function stop() {
   if (document.body.dataset.unstoppable) return;
   setTimeout(() => {
@@ -82,6 +89,7 @@ function send(rerun = false) {
   document.body.dataset.received = text; $('tb').value = '';
   $('shelf').replaceChildren();
   if (!rerun) turn('user', '<ms-text-chunk>' + text.slice(0, 40).replace(/</g, '') + '</ms-text-chunk>');
+  if (!rerun) addTokens(Math.ceil(text.length / 2));
   generating = true; $('run').textContent = 'progress_activity Stop';
   if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
@@ -161,6 +169,7 @@ function send(rerun = false) {
   setTimeout(() => {
     lastAnswer = '# Verdict\\n\\n* finding one\\n* finding two with **bold**';
     const a = turn('model', '<ms-text-chunk># Verdict\\nfinding one\\nfinding two with bold</ms-text-chunk><button aria-label="Open options">more_vert</button>');
+    addTokens(40);
     if (text.startsWith('follow up')) {
       lastAnswer = text;
       a.querySelector('ms-text-chunk').textContent = text;
@@ -227,6 +236,7 @@ test("happy path: settings are applied and the Markdown answer is returned", { s
   assert.equal(res.meta.groundingState, false, "grounding switched off");
   assert.equal(res.meta.thinkingShown, "High");
   assert.equal(res.meta.insertedChars, "audit this\nline two".length);
+  assert.deepEqual(res.meta.tokens, { before: 0, after: 50, saturated: false }, "token counter before send and after the answer");
   assert.match(res.convId, /^aist-/);
   assert.deepEqual(fs.readdirSync(diagnostics), []);
   fs.rmdirSync(diagnostics);
@@ -252,6 +262,8 @@ test("capacity refusal in the model turn becomes a rotatable 'unavailable' error
     (e) => {
       const record = JSON.parse(fs.readFileSync(path.join(evidence, e.stallEvidence.path)));
       assert.equal(record.message, "masked error");
+      assert.deepEqual(record.tokens, { before: 0, after: 10, saturated: false });
+      assert.deepEqual(e.aistudioMeta.tokens, record.tokens);
       assert.ok(fs.existsSync(path.join(evidence, record.snapshot)));
       return e.kind === "unavailable" && e.code === "WEB_GEMINI_AISTUDIO_UNAVAILABLE";
     },
@@ -624,8 +636,13 @@ test("an internal error mid-conversation is retried in the same chat without los
     }
     await page.evaluate(() => localStorage.removeItem("tried"));
     const userTurnsBefore = await page.locator(".chat-turn-container.user").count();
+    const retried = [];
+    await page.evaluate(() => { document.body.dataset.tokenBase = "149990"; });
     const continued = await run({ attempt: 1, prompt: "internal retry", convId: seed.convId, isNewChat: false,
-      onEvent: (e) => { if (e.kind) notices.push(e); } });
+      beforeRetry: (error) => retried.push(error?.code), onEvent: (e) => { if (e.kind) notices.push(e); } });
+    assert.deepEqual(retried, ["WEB_GEMINI_AISTUDIO_UNAVAILABLE"], "the failed attempt is passed to beforeRetry");
+    assert.equal(continued.meta.tokens.after, 150000);
+    assert.equal(continued.meta.tokens.saturated, true);
     assert.equal(continued.convId, seed.convId, "the retry stays in the same conversation");
     assert.equal(continued.meta.retries, 1);
     assert.equal(await page.locator(".chat-turn-container.user").count(), userTurnsBefore + 1, "rerun, not a duplicated user message");

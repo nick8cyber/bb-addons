@@ -363,6 +363,19 @@ async function cleanupTabs(ctx, activeId, idleMs) {
   }
 }
 
+// Счётчик токенов в шапке AI Studio («72,500 tokens»). На длинной переписке он упирается в
+// 150,000 (RECON §8): значение пишется как есть, с признаком насыщения.
+const TOKEN_COUNTER_SATURATION = 150_000;
+function parseTokenCount(raw) {
+  const value = Number(String(raw ?? '').replace(/[,.\s]/g, ''));
+  return raw != null && Number.isSafeInteger(value) ? value : null;
+}
+function tokenMeta(meta) {
+  const values = [meta.tokensBefore, meta.tokensAfter].filter((value) => value != null);
+  return { before: meta.tokensBefore ?? null, after: meta.tokensAfter ?? null,
+    saturated: values.some((value) => value >= TOKEN_COUNTER_SATURATION) };
+}
+
 async function collectStallEvidence(page, screenshotDir, stateDir, branch, meta, maskText) {
   if (!screenshotDir || !page) return null;
   const dir = path.join(screenshotDir, 'evidence');
@@ -370,7 +383,7 @@ async function collectStallEvidence(page, screenshotDir, stateDir, branch, meta,
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const relativeTo = stateDir || screenshotDir;
-    const record = { site: 'aistudio', branch, at: Date.now(), generationSeconds: meta.generationSeconds };
+    const record = { site: 'aistudio', branch, at: Date.now(), generationSeconds: meta.generationSeconds, tokens: tokenMeta(meta) };
     if (typeof maskText === 'function' && meta.modelError) record.message = String(maskText(meta.modelError)).slice(0, 200);
     const shot = path.join(dir, stem + '.png');
     const pixels = await page.screenshot({ timeout: 3000 }).catch(() => null);
@@ -646,6 +659,7 @@ async function sendAttempt({
     }
     const tb = page.locator(SEL.prompt);
     const before = await readState(page);
+    meta.tokensBefore = parseTokenCount(before.tokens);
     meta.beforeTurns = before.turns;
     meta.beforeModelTurns = before.modelTurns;
     if (retryTurn) submitAttempted = true;
@@ -728,6 +742,8 @@ async function sendAttempt({
         continue;
       }
       checkContextSize(st);
+      // Тот же опрос страницы: последнее показанное значение счётчика остаётся и при сбое.
+      meta.tokensAfter = parseTokenCount(st.tokens) ?? meta.tokensAfter ?? null;
       const working = st.stopVisible || st.busy;
       if (typeof onThoughtChunk === 'function' && st.thought.length > sentThought.length) {
         const delta = st.thought.startsWith(sentThought) ? st.thought.slice(sentThought.length) : st.thought;
@@ -794,6 +810,8 @@ async function sendAttempt({
     }
     meta.generationSeconds = Math.round((Date.now() - tSend) / 1000);
     meta.tokensShown = st.tokens;
+    meta.tokensAfter = parseTokenCount(st.tokens) ?? meta.tokensAfter ?? null;
+    meta.tokens = tokenMeta(meta);
     meta.temporaryAfter = st.temporary;
     const returnedConvId = activeConvIdFor(page);
     if (!useTemporary) await markPage(page, returnedConvId);
@@ -828,6 +846,7 @@ async function sendAttempt({
     return res;
   } catch (e) {
     // Отмена пользователем снимок не оставляет: сервер его не читает. Дедлайн хода — читает.
+    meta.tokens = tokenMeta(meta);
     const userCancel = e?.kind === 'cancelled' && e.cancelReason !== 'deadline';
     if (e && !userCancel && ['stalled', 'timeout', 'cancelled', 'failed', 'unavailable', 'blocked', 'layout'].includes(e.kind)) {
       e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e.kind, meta, maskText);
@@ -948,9 +967,11 @@ async function sendPrompt(options = {}) {
   const check = () => checkCancelled(options.signal, options.shouldCancel);
   let retryTurn = null;
   let duplicated = false;
+  let lastError = null;
   for (let n = 0; ; n++) {
     check();
-    if (n > 0) options.beforeRetry?.();
+    // Сервер списывает повтор в бюджет и пишет строку о неудачной попытке.
+    if (n > 0) options.beforeRetry?.(lastError);
     try {
       const result = await sendAttempt({ ...options, retryTurn });
       result.meta.retries = n;
@@ -958,6 +979,7 @@ async function sendPrompt(options = {}) {
       return result;
     } catch (error) {
       if (!error.retryTurn || n >= retries) throw error;
+      lastError = error;
       duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
       retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
