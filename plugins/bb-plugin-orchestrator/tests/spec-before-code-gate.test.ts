@@ -7954,3 +7954,142 @@ test("§31.9 PLUG-461 strict release drift hints: feature/docs/fix/simple and re
     assert.doesNotMatch(strict.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
   }
 });
+
+function multiSpecContractFixture() {
+  const dir = makeTempDir("p461-multi-spec-");
+  const { run, cmd } = initGitRepo(dir);
+  const specA = "docs/specs/a.md";
+  const specB = "docs/specs/b.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specA), "# Spec A\n");
+  writeFileSync(join(dir, specB), "# Spec B\n");
+  run(["add", "."]);
+  run(["commit", "-qm", "docs: accepted specs a and b"]);
+  const specSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "fix.ts"), "export const fixed = true;\n");
+  run(["add", "fix.ts"]);
+  run(["commit", "-qm", "fix: code"]);
+  const codeSha = run(["rev-parse", "HEAD"]).trim();
+
+  const key = "MULTI-461";
+  const store = plug461Store();
+  plug461Task(store, key, "fix");
+  const task = store.getTask(key)!;
+  const specPath = `${specA},${specB}`;
+  store.saveSpecContract({
+    taskKey: key,
+    kind: "bugfix",
+    projectId: task.project_id,
+    specPath,
+    specSha,
+    approvalId: `appr:${task.project_id}:${key}:${specSha}:1`,
+  });
+  const base = {
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    workGraphMode: "shadow" as const,
+    approvalMode: "auto" as const,
+  };
+  return { base, task, dir, run, specA, specB, specPath, specSha, codeSha };
+}
+
+test("§31.9 PLUG-461 delta 3: a review of one of several accepted specs carries the unchanged rest forward", async () => {
+  const { base, task, dir, run, specA, specB, specSha, codeSha } = multiSpecContractFixture();
+  const policy = parsePolicy(POLICY_TEXT).policy;
+  writeFileSync(join(dir, specA), "# Spec A clarified\n");
+  run(["commit", "-qam", "docs: clarify spec a"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const reviewId = await plug461AcceptedReview({ ...base, repoRoot: dir }, task, codeSha, headSha);
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store: base.store,
+    delegation: base.store.get(reviewId)!,
+    cmd: base.cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+  }), true);
+  const updated = base.store.getSpecContract(base.taskKey)!;
+  assert.notEqual(updated.spec_sha, specSha);
+  assert.equal(updated.spec_sha, headSha);
+  assert.deepEqual(updated.spec_path!.split(",").sort(), [specA, specB]);
+  await verifyReleaseDocumentsGate({ ...base, publishedSha: headSha });
+
+  // The carried spec stays under the gate: a later edit of b.md blocks the release.
+  writeFileSync(join(dir, specB), "# Spec B changed after review\n");
+  run(["commit", "-qam", "docs: edit spec b"]);
+  const laterSha = run(["rev-parse", "HEAD"]).trim();
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate({ ...base, publishedSha: laterSha }));
+  assert.equal(err.code, "spec-gate-violation");
+  assert.ok(err.message.includes(headSha));
+  assert.ok(err.message.includes(laterSha));
+});
+
+test("§31.9 PLUG-461 delta 3: drift of another accepted spec outside the reviewed range keeps the previous contract", async () => {
+  const { base, task, dir, run, specA, specB, specPath, specSha } = multiSpecContractFixture();
+  const policy = parsePolicy(POLICY_TEXT).policy;
+  writeFileSync(join(dir, specB), "# Spec B drifted\n");
+  run(["commit", "-qam", "docs: edit spec b"]);
+  const driftSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, specA), "# Spec A clarified\n");
+  run(["commit", "-qam", "docs: clarify spec a"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  // The review covers only a.md; b.md changed in the commit before the range.
+  const reviewId = await plug461AcceptedReview({ ...base, repoRoot: dir }, task, driftSha, headSha);
+  const warnings: string[] = [];
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store: base.store,
+    delegation: base.store.get(reviewId)!,
+    cmd: base.cmd,
+    approvalMode: "auto",
+    policy,
+    workGraphMode: "shadow",
+    log: { warn: (m: string) => warnings.push(m) },
+  }), false);
+  assert.ok(warnings.some((m) => m.includes("changed outside the reviewed range") && m.includes(specB)));
+  const kept = base.store.getSpecContract(base.taskKey)!;
+  assert.equal(kept.spec_sha, specSha);
+  assert.equal(kept.spec_path, specPath);
+  assert.equal(base.store.get(reviewId)!.spec_contract_at, null);
+  assert.equal(await findAcceptedSpecReview({
+    taskKey: base.taskKey, store: base.store, cmd: base.cmd, repoRoot: dir, targetSha: headSha, previousContract: kept,
+  }), null);
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate({ ...base, publishedSha: headSha }));
+  assert.equal(err.code, "spec-gate-violation");
+  assert.ok(err.message.includes(specSha));
+  assert.ok(err.message.includes(headSha));
+});
+
+test("§31.9 PLUG-461 delta 4: a merge-base timeout is a Git error, never not-ancestor", async () => {
+  const { input, task, docBaseSha } = bugfixAdrDriftFixture();
+  const { store, cmd, repoRoot: dir, publishedSha } = input;
+  const ancestorTimeout = plug461FlakyCmd(
+    cmd,
+    (args) => args[0] === "merge-base" && args[1] === "--is-ancestor" && args[2] === docBaseSha && args[3] === publishedSha,
+  );
+
+  const range = await inspectSpecReviewRange(ancestorTimeout, dir, docBaseSha, publishedSha);
+  assert.equal(range.ok, false);
+  assert.equal(range.reason, "git-error");
+  // The same range is valid once Git answers.
+  assert.equal((await inspectSpecReviewRange(cmd, dir, docBaseSha, publishedSha)).ok, true);
+
+  const spawned: unknown[] = [];
+  const err = await plug461CaptureError(runDelegate({
+    taskKey: input.taskKey,
+    level: "review",
+    kind: "spec_review",
+    baseSha: docBaseSha,
+    from: publishedSha,
+    caller: plug461Coordinator(task),
+  }, plug461DelegateDeps(store, ancestorTimeout, dir, spawned)));
+  assert.equal(err.code, "spec-review-invalid-range");
+  assert.equal(err.details?.reason, "git-error");
+  assert.ok(err.message.includes("ошибка Git"));
+  assert.doesNotMatch(err.message, /не является предком/);
+  assert.equal(spawned.length, 0);
+  assert.equal(store.delegationsByTask(input.taskKey).length, 0);
+});

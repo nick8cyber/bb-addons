@@ -292,7 +292,9 @@ export async function inspectSpecReviewRange(
   };
 
   try {
+    // A timeout is reported with exit code 1: it means "unknown", never "not an ancestor" (§31.4).
     const ancRes = await cmd.run("git", ["merge-base", "--is-ancestor", baseSha, headSha], { cwd: repoRoot });
+    if (ancRes.timedOut) return result(false, "git-error");
     if (ancRes.exitCode === 1) return result(false, "not-ancestor");
     if (ancRes.exitCode !== 0) return result(false, "git-error");
 
@@ -302,7 +304,7 @@ export async function inspectSpecReviewRange(
       ["log", "--no-merges", "--format=", "--name-only", "--no-renames", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (logRes.exitCode !== 0) return result(false, "git-error");
+    if (logRes.timedOut || logRes.exitCode !== 0) return result(false, "git-error");
 
     const allRangeFiles = logRes.stdout
       .split("\n")
@@ -315,7 +317,7 @@ export async function inspectSpecReviewRange(
       ["log", "--merges", "--format=%H", `${baseSha}..${headSha}`],
       { cwd: repoRoot },
     );
-    if (mergesRes.exitCode !== 0) return result(false, "git-error");
+    if (mergesRes.timedOut || mergesRes.exitCode !== 0) return result(false, "git-error");
     const mergeShas = mergesRes.stdout
       .split("\n")
       .map((s) => s.trim())
@@ -326,7 +328,7 @@ export async function inspectSpecReviewRange(
         ["diff-tree", "--cc", "--name-only", "-r", "--no-commit-id", mSha],
         { cwd: repoRoot },
       );
-      if (diffTreeRes.exitCode !== 0) return result(false, "git-error");
+      if (diffTreeRes.timedOut || diffTreeRes.exitCode !== 0) return result(false, "git-error");
       const mFiles = diffTreeRes.stdout
         .split("\n")
         .map((s) => s.trim())
@@ -338,7 +340,7 @@ export async function inspectSpecReviewRange(
 
     // 3) Net diff between base and head
     const diffRes = await cmd.run("git", ["diff", "--name-only", baseSha, headSha], { cwd: repoRoot });
-    if (diffRes.exitCode !== 0) return result(false, "git-error");
+    if (diffRes.timedOut || diffRes.exitCode !== 0) return result(false, "git-error");
 
     const changedFiles = diffRes.stdout
       .split("\n")
@@ -2436,10 +2438,13 @@ async function reviewedContractPaths(
     else specs.push(path);
   }
   if (previous?.spec_sha) {
+    // Every previously accepted document outside the reviewed range is carried
+    // forward only after Git proves it unchanged, whatever else the range covers.
+    const reviewed = new Set(paths);
     const carried = [
-      ...(specs.length === 0 ? splitDocPaths(previous.spec_path).filter((path) => !adrs.has(path)) : []),
-      ...splitDocPaths(previous.adr_path).filter((path) => !adrs.has(path)),
-    ];
+      ...splitDocPaths(previous.spec_path),
+      ...splitDocPaths(previous.adr_path),
+    ].filter((path) => !reviewed.has(path));
     const drift: string[] = [];
     const failed: string[] = [];
     for (const path of new Set(carried)) {
