@@ -1840,7 +1840,7 @@ test("9. Backward compatibility and web-gemini naming convention", async () => {
       },
     },
   });
-  assert.equal(registered.length, 2);
+  assert.equal(registered.length, 3);
   const primary = registered.find((p) => p.id === "acp-web-gemini");
   assert.ok(primary, "Primary provider acp-web-gemini must be registered");
   assert.equal(primary.displayName, "Gemini (Web)");

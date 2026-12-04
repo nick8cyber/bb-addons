@@ -1,6 +1,6 @@
 # bb-plugin-provider-web-gemini
 
-ACP-провайдер «Gemini Web» (`acp-web-gemini`, обратная совместимость: `acp-argon`) для bb поверх веб-интерфейса `gemini.google.com` без API-ключей.
+Плагин регистрирует три ACP-провайдера для BB без API-ключей: «Gemini (Web)» (`acp-web-gemini`), совместимый «Gemini (Argon)» (`acp-argon`) и «Gemini (AI Studio)» (`acp-web-gemini-aistudio`).
 
 Провайдер обслуживает семейство моделей веб-Gemini (химические элементы: `neon` [Gemini 4], `carbon`, `hydrogen` и др.).
 Транспорт работает по JSON-RPC 2.0 (протокол ACP) через `acp-server.mjs` и управляет изолированными headless-профилями Chrome по Chrome DevTools Protocol (`playwright` или `playwright-core`).
@@ -27,7 +27,7 @@ ACP-провайдер «Gemini Web» (`acp-web-gemini`, обратная сов
 
 ## Архитектура
 
-1. **`index.mjs`**: манифест плагина BB (`export default function plugin(bb)`), регистрация основного провайдера `acp-web-gemini` и алиаса обратной совместимости `acp-argon` с возможностями потоковой передачи (`supportsStreaming: true`), отмены (`supportsCancel: true`), уровнями рассуждений `low`, `medium`, `high`.
+1. **`index.mjs`**: манифест плагина BB (`export default function plugin(bb)`), регистрация трёх провайдеров с возможностями потоковой передачи (`supportsStreaming: true`), отмены (`supportsCancel: true`), уровнями рассуждений `low`, `medium`, `high`.
 2. **`acp-server.mjs`**: JSON-RPC 2.0 ACP-сервер (stdio). Управляет пулом аккаунтов (`pool.json`), файлом состояния и эксклюзивной аренды (`accounts-state.json`), разбором времени сброса квот, ротацией и корректным завершением с освобождением аренды при закрытии или `SIGTERM`.
 3. **`src/gemini-driver.js`**: веб-драйвер на базе CDP (`playwright` или `playwright-core`), надёжная вставка больших промптов через `execCommand('insertText')`, отслеживание многоходовых ответов строго через `findTurnTarget` без утечки предыдущего ответа, парковка вкладки на `about:blank` в простое для нулевой фоновой нагрузки CPU.
 4. **`src/profile-manager.js`**, **`bin/gemini.js`**, **`scripts/`**: утилиты ручного входа в аккаунты Google и управления пулом профилей.
@@ -61,6 +61,19 @@ ACP-провайдер «Gemini Web» (`acp-web-gemini`, обратная сов
 
 Если `scripts/glogin.mjs` упирается в `signin/rejected` (антибот Google на холодном профиле), вход делает владелец через web-VNC: headed-хром под Xvfb на CDP-порту аккаунта + VNC-мост наружу через `bb connect expose`. Процедура и правила (гейт `/app` открывается только реальным кликом владельца; `Continue` на speedbump пароля пропускает смену; не закрывать окно Chrome) — в спецификации `docs/specs/provider-argon.md` §7 и `infra/provider-argon.md` в KB.
 
+## Gemini (AI Studio)
+
+Выберите «Gemini (AI Studio)» в BB для чата или задачи на чтение. Провайдер запускает оконный Chrome под Xvfb с теми же профилями и общей арендой аккаунтов, что и Gemini (Web). Кулдауны, парковки и доступность моделей хранятся отдельно в `sites.aistudio`. Правило тарифа Ultra для Carbon действует в Gemini (Web). Для обслуживания здоровья AI Studio используйте `unpark <id|all> --site aistudio` и `unlock <id|all> [model] --site aistudio` в `acp-server.mjs`.
+
+> [!IMPORTANT]
+> Разговор привязан к вкладке Chrome. Перезапуск браузера, смена режима или уборка по простою могут закрыть вкладку. Обычный чат после этого начинает новую беседу. При восстановлении незавершённой задачи сервер один раз повторно доставляет сохранённый пакет в новый чат.
+
+У задач AI Studio доступен только режим чтения. Задачи записи, research и задачи с выбранным режимом файлов `upload` получают `not_started`. Обычный чат принимает текстовые файлы в режиме `inline` или предлагает `upload` через меню AI Studio. Перед загрузкой в Google Drive появляется отдельное предупреждение, а диалог согласия остаётся пользователю.
+
+Драйвер выключает Grounding with Google Search, проверяет модель и Thinking и получает ответ через «Copy as markdown». Задача требует перехваченный Markdown. Обычный чат после трёх пустых перехватов использует текст страницы. При отказе по нагрузке драйвер повторяет отправку в пределах бюджета хода. Первая отправка нового чата может сменить аккаунт один раз после такого отказа.
+
+Для приёмки с авторизованным пулом есть `scripts/aistudio-acp-smoke.mjs`. Скрипт `scripts/aistudio-ask.mjs` читает запрос из файла, использует общую аренду аккаунта и сохраняет ответ и метаданные локально. Полный контракт описан в [спецификации AI Studio](../../docs/specs/provider-web-gemini-aistudio.md).
+
 ## Переменные окружения
 
 Поддерживаются как целевые переменные `WEB_GEMINI_*`, так и прежние `ARGON_*` для полной обратной совместимости:
@@ -89,7 +102,24 @@ ACP-провайдер «Gemini Web» (`acp-web-gemini`, обратная сов
 
 **Разделение пула между OS-пользователями:** `profileDir` в `pool.json` должен быть абсолютным (`~` резолвится в HOME читающего процесса — `pool-add.mjs` пишет абсолютным); `STATE_DIR` общий с default-ACL `rwx` на каталог и `accounts/`; у второго юзера ставить `GEMINI_NO_AUTOSPAWN=1`.
 
+### AI Studio
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `WEB_GEMINI_SITE` | `gemini` | Провайдер AI Studio выставляет `aistudio` |
+| `WEB_GEMINI_AISTUDIO_URL` | `https://aistudio.google.com` | Официальный адрес или `http://127.0.0.1:<порт>` / `http://localhost:<порт>` для макета |
+| `WEB_GEMINI_AISTUDIO_TEMPORARY` | включён | `0` сохраняет чат в истории аккаунта |
+| `WEB_GEMINI_AISTUDIO_FILES` | `inline` | Режим файлов чата, также выбирается опцией `aistudio_files` |
+| `WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS` | `1200000` | Предел UTF-16 для сообщения с файлами. Бюджет пакета задачи на 100 000 единиц ниже этого предела |
+| `WEB_GEMINI_AISTUDIO_STALL_MS` | `1800000` | Предел без изменений, пока модель работает |
+| `WEB_GEMINI_AISTUDIO_MAX_MS` | `3600000` | Потолок ожидания ответа |
+| `WEB_GEMINI_AISTUDIO_TAB_IDLE_MS` | `7200000` | Срок простоя вкладки. Драйвер сохраняет до трёх простаивающих вкладок |
+| `WEB_GEMINI_AISTUDIO_STOP_WAIT_MS` | `30000` | Ожидание выхода драйвера после отмены. По истечении срока сервер закрывает вкладку перед освобождением аренды |
+| `WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES` | `2` | Число повторов отправки при временном отказе сайта |
+| `WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS` | `60000,120000` | Задержки повторов, втрое длиннее для `throttled` |
+| `WEB_GEMINI_AISTUDIO_UNAVAILABLE_BUDGET_MS` | `360000` | Общий бюджет ожидания повторов на ход |
+
 ## Тестирование
 
-- Офлайн-тесты: `npm test` (`node --test tests/*.test.mjs`)
+- Офлайн-тесты запускаются командой `WEB_GEMINI_STATE_DIR=$(mktemp -d) npm test`. Драйвер AI Studio работает с локальным макетом в браузере из `GEMINI_CHROME_BIN` / `CHROME_BIN` или Chromium из Playwright.
 - Ручной дымовой тест с живым Chrome: `npm run test:live`

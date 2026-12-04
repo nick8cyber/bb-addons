@@ -107,6 +107,10 @@ export async function headOf(cwd, signal) {
 
 /* ---------- Записи сессий ---------- */
 
+export function conversationForSite(record, site) {
+  return (record.site ?? "gemini") === site ? record.convId ?? null : null;
+}
+
 export function createSessionRecord(stateDir, fields) {
   const key = sessionKey(fields.sessionId);
   const now = Date.now();
@@ -125,6 +129,8 @@ export function createSessionRecord(stateDir, fields) {
     account: fields.account ?? "auto",
     convId: fields.convId ?? null,
     backendId: fields.backendId ?? null,
+    site: fields.site ?? "gemini",
+    aistudioFiles: fields.aistudioFiles ?? null,
     research: Boolean(fields.research),
     lastTurnNo: 0,
     createdAt: now,
@@ -235,6 +241,7 @@ export function createTurn(stateDir, entry, fields) {
     completedAt: null,
     stage: "preflight",
     mode: fields.mode ?? "read-only",
+    site: fields.site ?? entry.record.site ?? "gemini",
     profile: { model: entry.record.model, thinking: entry.record.thinking, account: entry.record.account, ...fields.profile },
     deadlineAt: fields.deadlineAt ?? null,
     inputBlocksSha256: fields.inputSha256,

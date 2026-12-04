@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const serverPath = join(pluginRoot, "acp-server.mjs");
@@ -40,7 +40,7 @@ test("signal handlers belong to the started server", async (t) => {
   writeFileSync(importCheck, `
 const beforeTerm = process.listenerCount("SIGTERM");
 const beforeInt = process.listenerCount("SIGINT");
-await import(${JSON.stringify(pathToFileURL(serverPath).href)});
+await import(${JSON.stringify(new URL("./fixtures/isolated-server.mjs", import.meta.url).href)});
 if (process.listenerCount("SIGTERM") !== beforeTerm || process.listenerCount("SIGINT") !== beforeInt) process.exit(3);
 `);
   const importResult = spawnSync(process.execPath, [importCheck], {

@@ -270,7 +270,17 @@ function buildSkippedAttachmentsBlock(omittedOptional, mask = (t) => t) {
   return "=== Вложения задачи, не вошедшие в пакет ===\n" + lines.join("\n");
 }
 
-export async function prepareTask({ text, system, session, thread, stateDir, signal, onSettings, savedTurn, onRangeFallback }) {
+// Keep the masked reason for logs and carry exact counts for the Studio outcome.
+class TaskBudgetError extends Error {
+  constructor(message, bytes, limit) {
+    super(message);
+    this.name = "TaskBudgetError";
+    this.bytes = bytes;
+    this.limit = limit;
+  }
+}
+
+export async function prepareTask({ text, system, session, thread, stateDir, signal, onSettings, savedTurn, onRangeFallback, maxTotalBytes = Infinity }) {
   if (!text.trim()) throw new Error("task text is empty");
   if (!session.cwd || !isAbsolute(session.cwd)) throw new Error("task requires an absolute session working directory");
   let cwd;
@@ -282,7 +292,10 @@ export async function prepareTask({ text, system, session, thread, stateDir, sig
   } catch {
     throw new Error("task working directory does not match trusted BB environment");
   }
-  const settings = loadSettings(stateDir, thread.thread.projectId);
+  const configured = loadSettings(stateDir, thread.thread.projectId);
+  const settings = maxTotalBytes < configured.maxTotalBytes
+    ? { ...configured, maxTotalBytes, optionalAttachmentBytes: Math.min(configured.optionalAttachmentBytes, maxTotalBytes) }
+    : configured;
   onSettings?.(settings);
   const additional = section(text, /^## (?:Additional instructions|Дополнительные инструкции)[ \t]*$/, { last: true });
   const attachmentSearchText = extractAttachmentSearchText(additional);
@@ -487,7 +500,7 @@ export async function collectTaskAttachments(context, blocks, options) {
       throw new Error("mandatory attachment exceeds upload count or size limit");
     }
     materialBytes += size;
-    if (materialBytes > maxBytes) throw new Error("mandatory task context exceeds byte budget");
+    if (materialBytes > maxBytes) throw new TaskBudgetError("mandatory task context exceeds byte budget", materialBytes, maxBytes);
     materials.push({
       source,
       text,
@@ -519,8 +532,10 @@ export async function collectTaskAttachments(context, blocks, options) {
   const light = context.research && !context.write;
   if (!light) for (const file of new Set(context.repoFiles)) {
     try {
-      add("Repository attachment", await readMaterial(root ?? context.cwd, pin, file, maxBytes, signal), { name: file, upload: false, required: true });
-    } catch {
+      const readLimit = options.studio ? Math.max(maxBytes, maxUploadBytes) : maxBytes;
+      add("Repository attachment", await readMaterial(root ?? context.cwd, pin, file, readLimit, signal), { name: file, upload: false, required: true });
+    } catch (error) {
+      if (options.studio && error instanceof TaskBudgetError) throw error;
       throw new Error("mandatory repository attachment could not be collected");
     }
   }
@@ -636,7 +651,7 @@ export async function collectTaskAttachments(context, blocks, options) {
       const maskedText = mask(text);
       const size = bytes(maskedText);
       if (materialBytes + size > maxBytes) {
-        throw new Error("mandatory audit package exceeds byte budget: " + mask(fileName));
+        throw new TaskBudgetError("mandatory audit package exceeds byte budget: " + mask(fileName), materialBytes + size, maxBytes);
       }
       mandatoryCount++;
       add("orchestrator-data", text, {
@@ -769,7 +784,7 @@ export async function collectTaskAttachments(context, blocks, options) {
             throw new Error("mandatory tracker attachment exceeds upload limit: " + mask(item.name));
           }
           if (materialBytes + size > maxBytes) {
-            throw new Error("mandatory tracker attachment exceeds byte budget: " + mask(item.name));
+            throw new TaskBudgetError("mandatory tracker attachment exceeds byte budget: " + mask(item.name), materialBytes + size, maxBytes);
           }
           add("Tracker attachment", text, {
             name: item.name,
@@ -878,7 +893,7 @@ export async function collectTask(context, blocks, materials, options) {
     const text = mask(value);
     const size = bytes(text);
     coreBytes += size;
-    if (coreBytes > maxBytes) throw new Error("mandatory task context exceeds byte budget");
+    if (coreBytes > maxBytes) throw new TaskBudgetError("mandatory task context exceeds byte budget", coreBytes, maxBytes);
     const entry = { source, ...(name ? { name: mask(name) } : {}), ...(createdAt ? { createdAt } : {}), ...(id ? { id } : {}), ...(path ? { path } : {}), revision: at, required, included, bytes: size, sha256: digest(text), delivery };
     core.push(Object.freeze({ entry: Object.freeze(entry), text }));
   };
@@ -1150,7 +1165,7 @@ function renderTaskPackage(context, collected, options, supplements, agentOmissi
     collected.core.filter(({ entry }) => entry.delivery !== "package").reduce((total, { entry }) => total + entry.bytes, 0);
   if (bytes(message) > limit || totalBytes + (options.reserveBytes ?? 0) > context.settings.maxTotalBytes) {
     if (spilledFile) rmSync(spilledFile, { force: true });
-    throw new Error("mandatory task and manifest exceed delivery budget");
+    throw new TaskBudgetError("mandatory task and manifest exceed delivery budget", totalBytes + (options.reserveBytes ?? 0), Math.min(limit, context.settings.maxTotalBytes));
   }
   if (spilledFile) options.ownedFiles.push(spilledFile);
   return { message, files: Object.freeze([...collected.files, ...(spilledFile ? [spilledFile] : [])]),

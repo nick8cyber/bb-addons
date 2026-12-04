@@ -16,7 +16,7 @@ import test from "node:test";
 import { EN } from "../../bb-plugin-orchestrator/src/i18n/en.ts";
 import { RU } from "../../bb-plugin-orchestrator/src/i18n/ru.ts";
 
-const server = new URL("../acp-server.mjs", import.meta.url).href;
+const isolatedServer = new URL("./fixtures/isolated-server.mjs", import.meta.url).href;
 const threadId = "t" + "hr_" + "fixture123";
 const projectId = "p" + "roj_" + "fixture123";
 const key = "EX" + "AMPLE-" + "42";
@@ -215,7 +215,8 @@ if (area === "thread" && action === "show" && arg === threadId && extra[0] === "
 import { appendFileSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { startServer } from ${quoted(server)};
+import { server } from ${quoted(isolatedServer)};
+const { startServer } = server;
 let count = 0;
 startServer({ webDriver: { async sendPrompt(options) {
   const files = (options.files ?? []).map((path) => ({ path, text: readFileSync(path, "utf8"), data: readFileSync(path).toString("base64") }));
@@ -3679,7 +3680,7 @@ test("Точка входа (PLUG-423): index.mjs передаёт WEB_GEMINI_OR
   try {
     delete process.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR;
     plugin(fakeBb);
-    assert.equal(registered.length, 2);
+    assert.equal(registered.length, 3);
     for (const reg of registered) {
       assert.equal(reg.experimental_bridgeOptions.acpLaunchSpec.env.WEB_GEMINI_ORCHESTRATOR_DATA_DIR, "/custom/fictitious/bb-data/plugins/orchestrator");
       const derived = reg.deriveProviderOptions({ threadId });

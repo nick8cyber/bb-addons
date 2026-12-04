@@ -67,5 +67,5 @@ const fakeDriver = {
   },
 };
 
-const { startServer } = await import("../../acp-server.mjs");
+const { server: { startServer } } = await import("./isolated-server.mjs");
 startServer({ webDriver: fakeDriver });

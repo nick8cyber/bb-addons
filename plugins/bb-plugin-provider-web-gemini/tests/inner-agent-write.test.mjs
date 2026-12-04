@@ -16,7 +16,7 @@ import * as journal from "../src/turn-journal.mjs";
 import { outputPath, resultPaths } from "../src/worktree-writer.mjs";
 
 const { sha256, verifyFileResponse } = envelope;
-const server = new URL("../acp-server.mjs", import.meta.url).href;
+const isolatedServer = new URL("./fixtures/isolated-server.mjs", import.meta.url).href;
 const thread = "t" + "hr_fixture335";
 const fence = "\x60".repeat(3);
 const outerFence = "\x60".repeat(4);
@@ -109,7 +109,8 @@ function acp(repo, model, { mode = "write", owner = true, env = {} } = {}) {
   const log = join(repo.dir, "requests-" + repo.processes.length);
   writeFileSync(entry, [
     "import { appendFileSync } from 'node:fs';",
-    "import { startServer } from " + JSON.stringify(server) + ";",
+    "import { server } from " + JSON.stringify(isolatedServer) + ";",
+    "const { startServer } = server;",
     "const create = " + create.toString() + ";",
     "const output = " + output.toString() + ";",
     "const envelopeText = " + envelopeText.toString() + ";",
@@ -181,7 +182,7 @@ function acp(repo, model, { mode = "write", owner = true, env = {} } = {}) {
 
 const job = (paths) => "Write documentation.\n\n## Файлы результата\n" + paths.map((path) => "- " + path).join("\n");
 
-test("both provider ids launch a write-capable server for BB threads even with an external legacy server", (t) => {
+test("Gemini Web and Argon launch a write-capable server for BB threads even with an external legacy server", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "web-gemini-legacy-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   const old = join(dir, "acp-server.mjs");
@@ -192,9 +193,11 @@ test("both provider ids launch a write-capable server for BB threads even with a
   try {
     const registrations = [];
     plugin({ providers: { register: (provider) => registrations.push(provider) } });
-    assert.equal(registrations.length, 2);
+    assert.equal(registrations.length, 3);
+    const webProviders = registrations.filter(({ id }) => id === "acp-web-gemini" || id === "acp-argon");
+    assert.equal(webProviders.length, 2);
     assert.equal(resolveServerScript(), old);
-    for (const provider of registrations) {
+    for (const provider of webProviders) {
       assert.deepEqual(provider.capabilities.permissionModes, ["full", "accept-edits"]);
       assert.equal(provider.capabilities.defaultPermissionMode, "full");
       const ordinary = provider.experimental_bridgeOptions.acpLaunchSpec;

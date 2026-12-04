@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import * as journal from "../src/turn-journal.mjs";
 
-const server = new URL("../acp-server.mjs", import.meta.url).href;
+const isolatedServer = new URL("./fixtures/isolated-server.mjs", import.meta.url).href;
 const threadId = "t" + "hr_" + "fixture456";
 const projectId = "p" + "roj_" + "fixture456";
 const key = "EX" + "AMPLE-" + "77";
@@ -140,7 +140,8 @@ if (area === "thread" && action === "show" && arg === threadId && extra[0] === "
   const entry = join(dir, "server-fixture.mjs");
   writeFileSync(entry, `
 import { appendFileSync, readFileSync } from "node:fs";
-import { startServer } from ${quoted(server)};
+import { server } from ${quoted(isolatedServer)};
+const { startServer } = server;
 let count = 0;
 startServer({ webDriver: { async sendPrompt(options) {
   const files = (options.files ?? []).map((path) => ({ path, text: readFileSync(path, "utf8"), data: readFileSync(path).toString("base64") }));
