@@ -925,6 +925,32 @@ test("a stock refusal retries once before auto switches sites", async (t) => {
   assert.doesNotMatch(readFileSync(join(dir, "exchanges.jsonl"), "utf8"), /Моя программа/);
 });
 
+test("retry after a Web refusal preserves the temporary Studio policy and attachments", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ site, count }) => {
+    if (site === "aistudio") throw Object.assign(new Error("rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+    if (count === 1) return { text: "Моя программа не рассчитана на такие задачи." };
+    return { convId: "web-temp-retry", text: 'Report body\n{"verdict":"OK","blockers":0}' };
+  }, {
+    splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" },
+  });
+  const sessionId = await app.newSession();
+  const resource = { type: "resource_link", uri: pathToFileURL(join(repo.repo, "docs/notes.txt")).href, name: "notes" };
+  const response = await app.prompt(sessionId, task("Review the original change and notes", { ref: "review" }), [resource]);
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  const attempts = app.requests();
+  assert.deepEqual(attempts.map(({ site, convId, temporary, stopOnAccountGate }) => [site, convId, temporary, stopOnAccountGate]), [
+    ["aistudio", null, true, true], ["gemini", null, true, true], ["gemini", null, true, true],
+  ]);
+  assert.equal(attempts[1].lease, attempts[2].lease);
+  assert.equal(attempts[1].prompt, attempts[2].prompt);
+  assert.deepEqual(attempts[1].files, attempts[2].files);
+  assert.match(attempts[2].prompt, /Review the original change and notes/);
+  assert.match(attempts[2].prompt, /ZX12-marker/);
+  const [{ key }] = records(app.state);
+  assert.deepEqual(turns(app.state, key)[0].record.deliveryPolicy, { temporary: true, stopOnAccountGate: true });
+});
+
 test("two stock refusals fail a task in fixed-site mode", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, () => ({ text: "I'm just a language model, so I can't help with that." }),

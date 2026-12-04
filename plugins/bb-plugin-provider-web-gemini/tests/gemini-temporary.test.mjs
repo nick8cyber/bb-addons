@@ -53,7 +53,8 @@ test("guarded Gemini Web clicks safe banners only when there is no account gate"
   }
   await page.setContent(safetyPage.replace("window.clicked++", "window.clicked++; this.remove()") + `
     <model-response><div role="alert">systems have detected unusual traffic</div>
-      <h2>Our systems have detected unusual traffic</h2></model-response>
+      <h2>Our systems have detected unusual traffic</h2>
+      <button onclick="window.clicked++">Use Gemini</button></model-response>
     <div contenteditable="true"><div role="alert">Verify that you are not a robot</div></div>
     <form id="captcha-form" style="visibility:hidden"><button>Verify</button></form>
   `);

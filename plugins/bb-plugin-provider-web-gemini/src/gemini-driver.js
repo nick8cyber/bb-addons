@@ -4146,6 +4146,7 @@ async function dismissOverlays(page, opts = {}) {
     try {
       if (opts.stopOnAccountGate) await checkRobotVerification(page, opts);
       outcome = await safeEval(page, (stopOnAccountGate) => {
+        const conversation = 'user-query, model-response, message-content, [contenteditable], [role="textbox"], textarea';
         // The guarded route checks all account gates before any banner click.
         if (stopOnAccountGate) {
           const host = location.hostname;
@@ -4154,7 +4155,7 @@ async function dismissOverlays(page, opts = {}) {
         }
         // "Use Gemini" / "Использовать Gemini" banner anywhere on the page.
         const useBtn = Array.from(document.querySelectorAll('button, [role="button"]'))
-          .filter((el) => el.offsetParent !== null)
+          .filter((el) => el.offsetParent !== null && (!stopOnAccountGate || !el.closest(conversation)))
           .find((el) => {
             const text = (el.innerText || '').trim().toLowerCase();
             const aria = (typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '').trim().toLowerCase();
@@ -4192,7 +4193,7 @@ async function dismissOverlays(page, opts = {}) {
         );
         const visibleDialogs = candidates.filter((el) => {
           if (el.offsetParent === null) return false;
-          if (stopOnAccountGate && (el.closest('user-query, model-response, message-content, [contenteditable], [role="textbox"], textarea') ||
+          if (stopOnAccountGate && (el.closest(conversation) ||
               getComputedStyle(el).visibility !== 'visible')) return false;
           if (isMenuOrTooltip(el)) return false;
           const text = (el.innerText || '').trim();
