@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
+import { server } from "./fixtures/isolated-server.mjs";
+
+const {
   formatStallOutcomeReason,
   formatStallDuration,
   replaceNonBoundary429,
@@ -16,7 +18,7 @@ import {
   runPrompt,
   sessions,
   _setOutputHook,
-} from "../acp-server.mjs";
+} = server;
 import * as journal from "../src/turn-journal.mjs";
 
 const require = createRequire(import.meta.url);

@@ -56,7 +56,7 @@ const FILE_CAPTURE_MARKER_BYTES = 64;
 const WRITE_REFUSED = "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
 
-function resolveDefaultStateDir() {
+export function resolveDefaultStateDir() {
   const geminiDir = join(homedir(), ".bb", "plugins", "provider-web-gemini");
   const argonDir = join(homedir(), ".bb", "plugins", "provider-argon");
   if (existsSync(geminiDir)) return geminiDir;
@@ -64,7 +64,22 @@ function resolveDefaultStateDir() {
   return geminiDir;
 }
 
-const STATE_DIR = process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR || resolveDefaultStateDir();
+export function isNodeTestRuntime() {
+  return Boolean(process.env.NODE_TEST_CONTEXT) ||
+    process.execArgv.some((arg) => arg === "--test" || arg.startsWith("--test="));
+}
+
+function resolveStateDir() {
+  const configured = process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR;
+  if (configured) return configured;
+  const fallback = resolveDefaultStateDir();
+  if (isNodeTestRuntime()) {
+    throw new Error(`refusing to use default state directory under node --test: ${fallback}; set WEB_GEMINI_STATE_DIR or ARGON_STATE_DIR`);
+  }
+  return fallback;
+}
+
+const STATE_DIR = resolveStateDir();
 const POOL_FILE = process.env.WEB_GEMINI_POOL_FILE || process.env.ARGON_POOL_FILE || join(STATE_DIR, "pool.json");
 const LEDGER_FILE = join(STATE_DIR, "accounts-state.json");
 const LOCK_FILE = join(STATE_DIR, "accounts-state.json.lock");
@@ -638,6 +653,14 @@ export function pruneDir(dir, { maxAgeMs = FILES_MAX_AGE_MS, keep = FILES_KEEP_C
 function uploadRootsFor(s) {
   const roots = [];
   const extra = s && Array.isArray(s.roots) ? s.roots : [];
+  const threadStorage = process.env.BB_THREAD_STORAGE;
+  if (threadStorage?.trim()) {
+    try {
+      const storage = realpathSync(threadStorage);
+      const attachments = realpathSync(join(storage, "Attachments"));
+      if (attachments.startsWith(storage + sep)) roots.push(attachments);
+    } catch {}
+  }
   for (const r of [s && s.cwd, ...extra]) {
     if (typeof r !== "string" || !r.trim()) continue;
     try {
@@ -693,13 +716,13 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
       } catch {
         continue;
       }
-      cands.push(p);
+      cands.push({ path: p, block: b });
     } else if (
       (b.type === "localFile" || b.type === "localImage" || b.type === "image") &&
       typeof b.path === "string" &&
       b.path.trim()
     ) {
-      cands.push(b.path);
+      cands.push({ path: b.path, block: b });
     }
   }
   const maxCount = argonMaxUploadCount();
@@ -710,7 +733,7 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
   const base = (s && typeof s.cwd === "string" && s.cwd.trim()) || ".";
   const out = [];
   const seen = new Set();
-  for (const raw of cands) {
+  for (const { path: raw, block } of cands) {
     const abs = resolve(base, raw);
     let st;
     try {
@@ -733,7 +756,16 @@ export function collectUploadFiles(promptBlocks, s, { limitCount = true } = {}) 
     const root = roots.find((r) => real === r || real.startsWith(r.endsWith(sep) ? r : r + sep));
     if (!root) return { error: `upload file outside session roots: ${raw}` };
     const rel = relative(root, real);
-    if (webTools.isSensitivePath(rel)) {
+    const sensitiveNames = [
+      basename(real),
+      rel,
+      block.name,
+      block.title,
+      block.filename,
+      block.fileName,
+      block.resource?.name,
+    ];
+    if (sensitiveNames.some((name) => webTools.isSensitivePath(name))) {
       return { error: `upload denied to sensitive file: ${rel}` };
     }
     if (seen.has(real)) continue;
@@ -2006,6 +2038,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const upd = (update) =>
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
   const { task, context } = attachments;
+  // A cancelled ordinary turn must not poison the next generation while the
+  // previous attempt is still unwinding.
+  if (s.cancelled || s._cancelRequested) {
+    s.cancelled = false;
+    s._cancelRequested = false;
+  }
   const tj = task?.journal;
   const profile = tj?.turn.profile ?? s;
   if (profile?.model) {
@@ -2045,8 +2083,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const gen = (s.gen || 0) + 1;
   s.gen = gen;
   s.activeGen = gen;
-  s.cancelled = false;
-  s._cancelRequested = false;
 
   // PLUG-291: локальные файлы-вложения текущего промпта (уже провалидированы
   // в session/prompt через collectUploadFiles) + собранные файлы Gemini.
@@ -3225,9 +3261,6 @@ async function cleanShutdown() {
   process.exit(0);
 }
 
-process.on("SIGTERM", () => { void cleanShutdown(); });
-process.on("SIGINT", () => { void cleanShutdown(); });
-
 /* ---------- JSON-RPC request dispatcher ---------- */
 async function sendSession(id, sessionId, session) {
   if (BB_THREAD_ARG) {
@@ -3538,6 +3571,7 @@ async function runBoundPrompt(msg, session) {
       const context = await prepareTask({
         text, system, session, thread, stateDir: STATE_DIR, signal: task.signal,
         onSettings: (settings) => task.heartbeat(settings.progressIntervalMs), savedTurn,
+        onRangeFallback: (reason) => slog("task:review-range-fallback", { sessionId, reason }),
       });
       if (context && !Array.isArray(context.attachmentOmissions)) {
         context.attachmentOmissions = [];
@@ -3979,6 +4013,8 @@ function dispatchPrompt(msg, sess) {
 /* ---------- CLI entrypoint ---------- */
 export function startServer({ webDriver } = {}) {
   if (webDriver) driver = webDriver;
+  process.on("SIGTERM", () => { void cleanShutdown(); });
+  process.on("SIGINT", () => { void cleanShutdown(); });
   reapOrphanAcpServers();
   void reapOrphanBrowserGroups().catch((e) => slog("reaper:browser-groups-error", { error: String(e) }));
   // §7.2/§9: чистка журнала (TTL/лимит записей) до чистки вложений — файлы,

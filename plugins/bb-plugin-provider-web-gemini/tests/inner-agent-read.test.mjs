@@ -3182,7 +3182,8 @@ test("Вложения задачи §4.7.9: событие task:attachments с�
       assert.ok(Number.isInteger(v) && v >= 0, `materials.stats.${k} must be a non-negative integer`);
     }
 
-    const { slog } = await import("../acp-server.mjs");
+    const { server: serverModule } = await import("./fixtures/isolated-server.mjs");
+    const { slog } = serverModule;
     const origStateDir = process.env.WEB_GEMINI_STATE_DIR;
     process.env.WEB_GEMINI_STATE_DIR = tmp;
     try {
@@ -3410,7 +3411,8 @@ test("Вложения задачи §4.7.12: обязательные влож�
 });
 
 test("Вложения задачи §4.7.13: ход с коммитом при изменении обязательного вложения не возвращает старый SHA, а начинает новый ход (PLUG-419)", async (t) => {
-  const { normalizeInput, planTaskTurn, taskInputSha256, taskMandatorySha256 } = await import("../acp-server.mjs");
+  const { server: serverModule } = await import("./fixtures/isolated-server.mjs");
+  const { normalizeInput, planTaskTurn, taskInputSha256, taskMandatorySha256 } = serverModule;
   const { createSessionRecord, createTurn, saveTurn } = await import("../src/turn-journal.mjs");
   const { collectTaskAttachments, prepareTask } = await import("../src/inner-context.mjs");
   const tmp = mkdtempSync(join(tmpdir(), "plug-419-test13-"));
