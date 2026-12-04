@@ -143,6 +143,18 @@ test("empty review range falls back to merge-base", async (t) => {
   assert.match(collected.reviewDiff.stat, /first\.js/);
 });
 
+test("malformed review range falls back with a reason", async (t) => {
+  const fx = setup(t);
+  const reasons = [];
+  const context = await prepare(fx, fx.pr, `${fx.writer}..extra`, reasons);
+  assert.equal(context.pin.base, fx.base);
+  assert.equal(context.pin.sha, fx.writer);
+  assert.equal(context.pin.explicitRange, undefined);
+  assert.deepEqual(reasons, ["range could not be verified"]);
+  const { collected } = await collectAndPack(context, fx);
+  assert.match(collected.reviewDiff.stat, /first\.js/);
+});
+
 test("review range line matches the orchestrator template", async () => {
   const from = "a".repeat(40);
   const to = "b".repeat(40);

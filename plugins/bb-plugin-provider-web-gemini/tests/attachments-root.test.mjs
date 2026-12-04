@@ -5,7 +5,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { collectUploadFiles } from "../acp-server.mjs";
+import { server } from "./fixtures/isolated-server.mjs";
+
+const { collectUploadFiles } = server;
 
 function fixture(t, prefix) {
   const tmp = mkdtempSync(join(tmpdir(), prefix));

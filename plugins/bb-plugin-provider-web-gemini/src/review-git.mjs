@@ -77,25 +77,30 @@ export async function pinReview(root, refs, environment, signal, { ranges = new 
   if (ranges.size) {
     let reason = "conflicting review ranges";
     if (ranges.size === 1) {
-      const [from, to] = [...ranges][0].split("..");
-      try {
-        const end = await commit(root, to, signal, [128]);
-        reason = "range head differs from review commit";
-        if (end === sha) {
-          const start = await commit(root, from, signal, [128]);
-          reason = "range base cannot be resolved";
-          if (start) {
-            reason = "empty review range";
-            if (start !== sha) {
-              const ancestor = await git(root, ["merge-base", "--is-ancestor", start, sha], { allow: [1], signal });
-              if (ancestor !== null) return Object.freeze({ sha, base: start, explicitRange: true });
-              reason = "range base is not an ancestor";
+      const parts = [...ranges][0].split("..");
+      if (parts.length !== 2) {
+        reason = "range could not be verified";
+      } else {
+        const [from, to] = parts;
+        try {
+          const end = await commit(root, to, signal, [128]);
+          reason = "range head differs from review commit";
+          if (end === sha) {
+            const start = await commit(root, from, signal, [128]);
+            reason = "range base cannot be resolved";
+            if (start) {
+              reason = "empty review range";
+              if (start !== sha) {
+                const ancestor = await git(root, ["merge-base", "--is-ancestor", start, sha], { allow: [1], signal });
+                if (ancestor !== null) return Object.freeze({ sha, base: start, explicitRange: true });
+                reason = "range base is not an ancestor";
+              }
             }
           }
+        } catch {
+          signal?.throwIfAborted();
+          reason = "range could not be verified";
         }
-      } catch {
-        signal?.throwIfAborted();
-        reason = "range could not be verified";
       }
     }
     onRangeFallback?.(reason);

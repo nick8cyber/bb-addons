@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 
 import { createRequire } from "node:module";
 
-import {
+import { server } from "./fixtures/isolated-server.mjs";
+
+const {
   parseResetTimeMs,
   classifyFailure,
   loadBackends,
@@ -44,7 +46,7 @@ import {
   cancelSession,
   sessions,
   _setOutputHook,
-} from "../acp-server.mjs";
+} = server;
 import { checkedAnswer } from "../src/inner-context.mjs";
 
 const require = createRequire(import.meta.url);
@@ -669,7 +671,7 @@ test("4. gemini-driver strict selectModelAndThinking and no fallback", async () 
   assert.equal(clickedCarbonUpsell, false, "Carbon item with upsell_* mode-id must not be clicked");
 
   // Test resolveModelId for aliases and official labels
-  const { resolveModelId } = await import("../acp-server.mjs");
+  const { resolveModelId } = server;
   assert.equal(resolveModelId("neon"), "neon");
   assert.equal(resolveModelId("Gemini 4 Neon"), "neon");
   assert.equal(resolveModelId("argon"), "neon");
