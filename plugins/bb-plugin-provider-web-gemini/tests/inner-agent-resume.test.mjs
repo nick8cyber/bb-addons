@@ -399,6 +399,34 @@ test("Neon retries a replacement chat with its summary only when the byte budget
   }
 });
 
+test("a Studio review whose stuck tab was closed continues in a new chat with the exchange digest", async (t) => {
+  // The AI Studio driver closes a tab it cannot stop; the follow-up then
+  // fails as stalled or reports a lost conversation.
+  for (const code of ["WEB_GEMINI_STALLED", "WEB_GEMINI_CONVERSATION_LOST"]) await t.test(code, async (t) => {
+    const repo = setup(t);
+    const app = fixture(t, repo, `({ count }) => {
+      if (count === 1) return { text: ${JSON.stringify(READ)} };
+      if (count === 2) throw Object.assign(new Error("tab closed"), { code: ${JSON.stringify(code)} });
+      return { text: ${JSON.stringify(FINAL)} };
+    }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "aistudio", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" } });
+    const reply = await app.prompt(await app.newSession(), firstReview);
+    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+    const requests = app.requests();
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests.map(({ site, isNewChat }) => [site, Boolean(isNewChat)]),
+      [["aistudio", true], ["aistudio", false], ["aistudio", true]]);
+    assert.equal(requests[2].convId, null);
+    assert.ok(requests[2].temporary);
+    assert.match(requests[2].prompt, /Review the change/);
+    assert.match(requests[2].prompt, /docs\/notes\.txt/);
+    const [{ key }] = records(app.state);
+    const [turn] = turns(app.state, key);
+    assert.equal(turn.record.compaction.number, 1);
+    assert.equal(turn.record.compaction.fromModel, false);
+    assert.equal(turn.record.outcome, "passed");
+  });
+});
+
 test("review reuses its last model summary after a failure and stops at the transition limit", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, `({ count }) => {
@@ -1439,26 +1467,32 @@ test("the Web breaker preserves a usable account for a second session while auto
 });
 
 test("an auto breaker without a usable second site moves on to the next account", async (t) => {
-  const repo = setup(t);
-  const backends = [
-    { id: "acc1", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
-    { id: "acc2", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
-  ];
-  const app = fixture(t, repo, ({ site }) => {
-    if (site === "gemini") throw Object.assign(new Error("model not available"), { code: "WEB_GEMINI_MODEL_UNAVAILABLE" });
-    return { text: "Studio works" };
-  }, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" } });
-  const until = Date.now() + 3600_000;
-  writeFileSync(join(app.state, "accounts-state.json"), JSON.stringify({ leases: {}, accounts: {
-    acc1: { aistudio: { cooldownUntilMs: until, failureCategory: "rate-limit" } },
-    acc2: { cooldownUntilMs: until, parkedReason: "model-unavailable" },
-  } }));
+  // A Gemini Web identity dialog parks the account again (unknown-dialog), so it can trip the breaker too.
+  for (const [code, dialogText, reason] of [
+    ["WEB_GEMINI_MODEL_UNAVAILABLE", undefined, "model-unavailable"],
+    ["WEB_GEMINI_UNKNOWN_DIALOG", "Verify it's you", "unknown-dialog"],
+  ]) await t.test(reason, async (t) => {
+    const repo = setup(t);
+    const backends = [
+      { id: "acc1", cdp: 19223, profileDir: repo.tmp, tier: "pro" },
+      { id: "acc2", cdp: 19224, profileDir: repo.tmp, tier: "pro" },
+    ];
+    const app = fixture(t, repo, `({ site }) => {
+      if (site === "gemini") throw Object.assign(new Error("web failure"), { code: ${JSON.stringify(code)}, dialogText: ${JSON.stringify(dialogText)} });
+      return { text: "Studio works" };
+    }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "auto" } });
+    const until = Date.now() + 3600_000;
+    writeFileSync(join(app.state, "accounts-state.json"), JSON.stringify({ leases: {}, accounts: {
+      acc1: { aistudio: { cooldownUntilMs: until, failureCategory: "rate-limit" } },
+      acc2: { cooldownUntilMs: until, parkedReason: "model-unavailable" },
+    } }));
 
-  const response = await app.prompt(await app.newSession(), "Say OK");
-  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
-  assert.deepEqual(app.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"], ["aistudio", "acc2"]]);
-  const ledger = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
-  assert.equal(ledger.breaker.account, "acc1");
+    const response = await app.prompt(await app.newSession(), "Say OK");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    assert.deepEqual(app.requests().map(({ site, account }) => [site, account]), [["gemini", "acc1"], ["aistudio", "acc2"]]);
+    const ledger = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+    assert.deepEqual([ledger.breaker.account, ledger.breaker.reason], ["acc1", reason]);
+  });
 });
 
 test("only a permission refusal confirmed by the site triggers fallback and cooldown", async (t) => {
