@@ -22,6 +22,8 @@ const num = (name, legacyName, dflt) => {
 export const TOOL_TIMEOUT_MS = num("WEB_GEMINI_TOOL_TIMEOUT_MS", "ARGON_TOOL_TIMEOUT_MS", 15_000);
 export const MAX_TOOL_RESULT_BYTES = num("WEB_GEMINI_TOOL_RESULT_BYTES", "ARGON_TOOL_RESULT_BYTES", 12_000);
 export const READ_WINDOW_LINES = 120;
+// outline parses only this prefix of each line.
+export const OUTLINE_LINE_CHARS = 1000;
 export const REPOSITORY_TOOLS = new Set(["read_file", "outline", "list_dir", "grep", "git"]);
 const MESSAGE_MATERIAL_BYTES = 60_000;
 export const MAX_MESSAGE_BYTES = num("WEB_GEMINI_MAX_MESSAGE_BYTES", "ARGON_MAX_MESSAGE_BYTES", 120_000);
@@ -460,12 +462,12 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
   const patterns = {
     js: [
       /^\s*(?:(?:export|default|declare|abstract|async)\s+)*(?:(?:class|interface|enum|type)\s+|function\b\s*\*?\s*)([\w$]+)/,
-      /^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)(?::[^=]+)?\s*=>)/,
-      /^\s*(?:(?:public|private|protected|static|abstract|override|async|get|set)\s+)*([\w$#]+)\s*\([^)]*\)\s*(?::[^{}]+)?\s*\{/,
+      /^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]*)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)\s*(?::[^=]*)?=>)/,
+      /^\s*(?:(?:public|private|protected|static|abstract|override|async|get|set)\s+)*([\w$#]+)\s*\([^)]*\)\s*(?::[^{}]*)?\{/,
     ],
     py: [/^\s*(?:async\s+)?(?:def|class)\s+([\w]+)/],
     go: [/^\s*func\s+(?:\([^)]*\)\s*)?(\w+)/, /^\s*type\s+(\w+)\s+(?:struct|interface)\b/],
-    md: [/^\s{0,3}#{1,6}[ \t]+(.+?)\s*$/],
+    md: [/^\s{0,3}#{1,6}[ \t]+(.+)$/],
   };
   const lang = /^\.(?:[cm]?[jt]sx?)$/.test(ext) ? "js"
     : /^\.(?:md|mdx|markdown)$/.test(ext) ? "md" : ext.slice(1);
@@ -475,8 +477,11 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
   const to = Math.min(lineNo(args.to) ?? lines.length, lines.length);
   const rows = [];
   let fence = null;
-  for (const [index, text] of lines.entries()) {
+  for (const [index, fullText] of lines.entries()) {
     const line = index + 1;
+    // Declarations start near the beginning of a line. Bounding the parsed
+    // prefix keeps generated or hostile long lines linear in file size.
+    const text = fullText.slice(0, OUTLINE_LINE_CHARS).trimEnd();
     if (lang === "md") {
       const marker = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(text);
       if (fence && marker?.[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
@@ -489,14 +494,23 @@ export function fileOutline(text, file, args, { mask, maxResultBytes = MAX_TOOL_
     if (line < from || line > to) continue;
     let name = patterns[lang].map((pattern) => pattern.exec(text)).find(Boolean)?.[1];
     if (lang === "md") {
-      if (name) name = name.replace(/[ \t]+#+$/, "");
-      else if (/^\s{0,3}(?:=+|-+)\s*$/.test(lines[index + 1] ?? "") && /^\s{0,3}\p{L}/u.test(text)) name = text.trim();
+      if (name) name = stripClosingHashes(name);
+      else if (/^\s{0,3}(?:=+|-+)\s*$/.test((lines[index + 1] ?? "").slice(0, OUTLINE_LINE_CHARS)) &&
+        /^\s{0,3}\p{L}/u.test(text)) name = text.trim();
     }
     if (name && !(lang === "js" && /^(?:if|while|for|switch|catch|with)$/.test(name))) {
       rows.push({ line, text: `${line}: ${name}` });
     }
   }
   return formatFileRows(rows, from, to, lines.length, maxResultBytes);
+}
+
+// Markdown closing sequence: trailing "#"s preceded by a space or tab.
+function stripClosingHashes(name) {
+  let end = name.length;
+  while (end > 0 && name[end - 1] === "#") end--;
+  if (end === name.length || end === 0 || (name[end - 1] !== " " && name[end - 1] !== "\t")) return name;
+  return name.slice(0, end).trimEnd();
 }
 
 function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = READ_WINDOW_LINES, showNext = true) {

@@ -825,6 +825,27 @@ test("outline finds declarations with source line numbers and excludes fenced Ma
   }
 });
 
+test("outline stays linear on very long lines and keeps closing Markdown hashes rules", () => {
+  const cwd = mkTmp("gemini-outline-long-");
+  const spaces = " ".repeat(40_000);
+  const fixtures = [
+    ["long.ts", ["foo()" + spaces + ":" + spaces, "const x" + spaces + ":" + spaces, "  bar(a) :" + spaces + "x",
+      "const f = (a)" + spaces, "export function kept() {}", "  method(a: string): void {"], ["5: kept", "6: method"]],
+    ["long.md", ["# Spaced" + spaces + "x", "# Closed" + spaces + "#".repeat(20_000) + spaces, "## Plain ##", "# ###"],
+      ["1: Spaced", "2: Closed", "3: Plain", "4: ###"]],
+  ];
+  for (const [file, lines, rows] of fixtures) {
+    fs.writeFileSync(path.join(cwd, file), lines.join("\n") + "\n");
+    const started = performance.now();
+    const result = executeTool({ name: "outline", args: { path: file } }, { cwd, mask: String });
+    const elapsed = performance.now() - started;
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.output.split("\n"), rows);
+    // Before the fix these files took several seconds each.
+    assert.ok(elapsed < 500, `${file} outline took ${Math.round(elapsed)} ms`);
+  }
+});
+
 test("read_file keeps UTF-8 output within its byte limit and points to the exact next window", () => {
   const cwd = mkTmp("gemini-read-window-");
   const lines = Array.from({ length: 10 }, (_, index) => `Line ${index + 1} ${"я".repeat(42)}`);
