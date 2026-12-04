@@ -860,6 +860,26 @@ test("read_file keeps UTF-8 output within its byte limit and points to the exact
   assert.equal(call({ from: next, to: next }).output, lines[next - 1]);
 });
 
+test("read_file reports errors and out-of-range windows, and a cut keeps the largest fitting window", () => {
+  const cwd = mkTmp("gemini-read-errors-");
+  const lines = Array.from({ length: 120 }, (_, index) => `Line ${String(index + 1).padStart(3, "0")} ` + "z".repeat(190));
+  fs.writeFileSync(path.join(cwd, "rows.txt"), lines.join("\n") + "\n");
+  const call = (args, options = {}) => executeTool({ name: "read_file", args }, { cwd, ...options });
+
+  const missing = call({ path: "missing.js", from: "200" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.output, "error: file not found: missing.js");
+  const beyond = call({ path: "rows.txt", from: "500" });
+  assert.equal(beyond.output, '[В файле 120 строк; from="500" за концом файла.]');
+
+  const review = { maxResultBytes: 12_000, windowLines: 120, includeRanges: true };
+  const window = call({ path: "rows.txt" }, review);
+  assert.equal(window.range.toLine, 59);
+  assert.match(window.output, /\[Ещё 61 строк; запроси from="60" to="120"\.\]$/);
+  const explicit = call({ path: "rows.txt", from: "1", to: "100" }, review);
+  assert.match(explicit.output, /\[Ещё 41 строк; запроси from="60" to="100"\.\]$/);
+});
+
 test("8. bb_* инструменты: валидация аргументов до вызова bb", () => {
   const bad = executeTool(
     { name: "bb_thread_output", args: { threadId: "not-a-thread" }, attrs: [["threadId", "not-a-thread"]] },

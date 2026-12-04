@@ -455,6 +455,10 @@ function maskedFileLines(text, mask, protectedLines) {
 export function readFileWindow(text, args, { mask, windowLines = Infinity, maxResultBytes = MAX_TOOL_RESULT_BYTES }) {
   const lines = maskedFileLines(text, mask);
   const from = lineNo(args.from) ?? 1;
+  if (lineNo(args.from) != null && from > lines.length) {
+    return { output: `[В файле ${lines.length} строк; from="${from}" за концом файла.]`,
+      range: { fromLine: from, toLine: lines.length, totalLines: lines.length } };
+  }
   const to = Math.min(lineNo(args.to) ?? from + windowLines - 1, lines.length);
   return formatFileRows(lines.slice(from - 1, to).map((text, index) => ({ text, line: from + index })),
     from, to, lines.length, maxResultBytes, windowLines, lineNo(args.to) == null);
@@ -518,24 +522,30 @@ function stripClosingHashes(name) {
 
 function formatFileRows(rows, from, to, totalLines, maxBytes, windowLines = Infinity, showNext = true) {
   const content = rows.map(({ text }) => text).join("\n");
-  const hint = (next) => next <= totalLines
-    ? `[Ещё ${totalLines - next + 1} строк; запроси from="${next}" to="${Math.min(totalLines, next + windowLines - 1)}".]`
+  // After a cut, the hint stays inside the requested range; without an
+  // explicit end it continues by window up to the end of the file.
+  const last = showNext ? totalLines : to;
+  const hint = (next) => next <= last
+    ? `[Ещё ${last - next + 1} строк; запроси from="${next}" to="${Math.min(last, next + windowLines - 1)}".]`
     : "";
   const suffix = showNext ? hint(to + 1) : "";
   const full = [content, suffix].filter(Boolean).join("\n");
   if (Buffer.byteLength(full) <= maxBytes) return { output: full, range: { fromLine: from, toLine: to, totalLines } };
 
-  // Keep the window aligned to source lines, even when a mask changes its size.
-  let count = rows.length;
-  while (count > 1) {
-    count = Math.floor(count / 2);
-    const next = rows[count].line;
-    const body = rows.slice(0, count).map(({ text }) => text).join("\n");
-    const result = body + "\n" + hint(next);
-    if (Buffer.byteLength(result) <= maxBytes) {
-      return { output: result, range: { fromLine: from, toLine: next - 1, totalLines },
-        truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(body) } };
-    }
+  // Keep the window aligned to source lines, even when a mask changes its size:
+  // the largest prefix of whole rows that fits with its hint.
+  const fits = (count) => Buffer.byteLength(rows.slice(0, count).map(({ text }) => text).join("\n") + "\n" + hint(rows[count].line)) <= maxBytes;
+  let low = 0, high = rows.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  if (low >= 1) {
+    const next = rows[low].line;
+    const body = rows.slice(0, low).map(({ text }) => text).join("\n");
+    return { output: body + "\n" + hint(next), range: { fromLine: from, toLine: next - 1, totalLines },
+      truncated: { totalBytes: Buffer.byteLength(full), includedBytes: Buffer.byteLength(body) } };
   }
   const next = (rows[0]?.line ?? to) + 1;
   const line = rows[0]?.text ?? "";
@@ -1378,6 +1388,8 @@ export function executeTool(call, ctx = {}) {
       ...(ctx.mask || ctx.includeRanges ? { range: out.range } : {}) };
   }
   if (ctx.material) return { ok: !out.error, ...limitResult(maskForWeb(text), MESSAGE_MATERIAL_BYTES) };
+  // A line range applies to the tool's output, never to its error message.
+  if (out.error) return { ok: false, ...limitResult((ctx.mask ?? maskForWeb)(text), ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES) };
   return { ok: !out.error, ...limitToolOutput((ctx.mask ?? maskForWeb)(text), call.args, ctx.maxResultBytes ?? MAX_TOOL_RESULT_BYTES, ctx.windowLines),
     ...(ctx.includeRanges && out.range ? { range: out.range } : {}) };
 }
