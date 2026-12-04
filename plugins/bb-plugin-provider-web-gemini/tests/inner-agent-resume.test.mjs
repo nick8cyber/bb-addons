@@ -902,6 +902,71 @@ test("auto keeps caller errors, safety blocks, security gates and deadline failu
   }
 });
 
+test("a stock refusal retries once before auto switches sites", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ site }) => site === "gemini"
+    ? { text: "Моя программа не рассчитана на такие задачи." }
+    : { text: "Report body\n{\"verdict\":\"OK\",\"blockers\":0}" },
+  { splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "auto" } });
+
+  const response = await app.prompt(await app.newSession(), task("Review", { ref: "review" }));
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  const requests = app.requests();
+  assert.deepEqual(requests.map(({ site, convId }) => [site, convId]), [
+    ["gemini", null], ["gemini", null], ["aistudio", null],
+  ]);
+  assert.equal(requests[0].prompt, requests[1].prompt);
+  assert.equal(requests[0].lease, requests[2].lease);
+  const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  assert.equal(state.accounts["web-fixture"].cooldownUntilMs, 0);
+  const { key } = records(app.state)[0];
+  const dir = journalTurnsDir(app.state, key, 1);
+  assert.equal(readFileSync(join(dir, "answer.txt"), "utf8"), FINAL);
+  assert.doesNotMatch(readFileSync(join(dir, "exchanges.jsonl"), "utf8"), /Моя программа/);
+});
+
+test("two stock refusals fail a task in fixed-site mode", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, () => ({ text: "I'm just a language model, so I can't help with that." }),
+    { splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+  const response = await app.prompt(await app.newSession(), task("Review", { ref: "review" }));
+  assert.equal(response.error?.data?.driverCode, "WEB_GEMINI_MODEL_REFUSAL", JSON.stringify(response));
+  assert.deepEqual(app.requests().map(({ site, convId }) => [site, convId]), [["gemini", null], ["gemini", null]]);
+  const { key } = records(app.state)[0];
+  assert.equal(turns(app.state, key)[0].record.outcome, "failed");
+  assert.ok(!existsSync(join(journalTurnsDir(app.state, key, 1), "answer.txt")));
+});
+
+test("a refusal after a tool call redelivers the task and tool result into a new chat", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ count }) => {
+    if (count === 1) return { text: '<tool name="read_file" path="docs/notes.txt"/>' };
+    if (count === 2) return { text: "Я просто языковая модель." };
+    return { text: "Report body\n{\"verdict\":\"OK\",\"blockers\":0}" };
+  }, { splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+
+  const response = await app.prompt(await app.newSession(), task("Review changes", { ref: "review" }));
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+  const requests = app.requests();
+  assert.deepEqual(requests.map(({ convId }) => convId), [null, "fixture-conversation-1", null]);
+  assert.ok(requests[2].prompt.startsWith(requests[0].prompt));
+  assert.ok(requests[2].prompt.includes(requests[1].prompt));
+  assert.doesNotMatch(requests[2].prompt, /Я просто языковая модель/);
+});
+
+test("a failed refusal retry preserves the prior chat for the next ordinary prompt", async (t) => {
+  const repo = setup(t);
+  const app = fixture(t, repo, ({ count }) => ({
+    text: count === 2 || count === 3 ? "Моя программа не рассчитана на такие задачи." : "OK",
+  }), { owner: false, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "gemini" } });
+
+  const sessionId = await app.newSession();
+  assert.equal((await app.prompt(sessionId, "First prompt")).result?.stopReason, "end_turn");
+  assert.equal((await app.prompt(sessionId, "Second prompt")).error?.data?.driverCode, "WEB_GEMINI_MODEL_REFUSAL");
+  assert.equal((await app.prompt(sessionId, "Third prompt")).result?.stopReason, "end_turn");
+  assert.deepEqual(app.requests().map(({ convId }) => convId), [null, "fixture-conversation-1", null, "fixture-conversation-1"]);
+});
+
 test("site cooldowns isolate both routes and legacy Gemini records remain readable", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, () => ({ text: "OK" }), {

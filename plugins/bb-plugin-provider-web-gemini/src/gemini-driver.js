@@ -6,6 +6,7 @@ const profileManager = require('./profile-manager');
 const usageLimits = require('./usage-limits');
 const browserGroups = require('./browser-groups.cjs');
 const { isFileToolReply, verifyFileResponse } = require('./file-envelope.cjs');
+const { isModelRefusal, isModelRefusalPrefix, modelRefusalError } = require('./model-refusal.cjs');
 
 let driverHooks = null;
 function _setDriverHooks(hooks) {
@@ -2388,6 +2389,17 @@ async function sendPrompt({
     let lastText = '';
     let lastSrc = null;
     let rawText = null;
+    let pendingAnswer = '';
+    // Keep a possible stock refusal out of the stream until the full answer is known.
+    const streamAnswer = (text, chunk) => {
+      if (typeof onChunk !== 'function') return;
+      if (isModelRefusalPrefix(text)) {
+        pendingAnswer = text;
+        return;
+      }
+      onChunk(pendingAnswer ? text : chunk);
+      pendingAnswer = '';
+    };
     initialCount = 0;
     let fileResponse;
     let downloadedPath = null;
@@ -2994,8 +3006,8 @@ async function sendPrompt({
           const chunk = currentText.text.slice(lastText.length);
           // 'raw' pre-mc text carries "Show thinking…" chrome — stream it as
           // the answer's tail later via the mc prefix replay instead.
-          if (currentText.src === 'mc' && onChunk && typeof onChunk === 'function') {
-            onChunk(chunk);
+          if (currentText.src === 'mc') {
+            streamAnswer(currentText.text, chunk);
           }
           lastText = currentText.text;
           stableStartTime = null;
@@ -3202,9 +3214,7 @@ async function sendPrompt({
               lastSrc = 'mc';
               if (finalText.length > lastText.length) {
                 const chunk = finalText.slice(lastText.length);
-                if (onChunk && typeof onChunk === 'function') {
-                  onChunk(chunk);
-                }
+                streamAnswer(finalText, chunk);
                 lastText = finalText;
               }
               return lastSrc !== prevSrc || lastText !== prevText;
@@ -3904,6 +3914,9 @@ async function sendPrompt({
       });
     }
     }
+
+    if (isModelRefusal(rawText?.trim() || lastText)) throw modelRefusalError();
+    if (pendingAnswer) onChunk(pendingAnswer);
 
     let searchResult = resObj?.search || null;
     try {

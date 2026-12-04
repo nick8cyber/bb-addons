@@ -18,6 +18,7 @@ import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import * as journal from "./src/turn-journal.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
+import modelRefusal from "./src/model-refusal.cjs";
 import { resultPaths, WorktreeWriter } from "./src/worktree-writer.mjs";
 import {
   existsSync,
@@ -38,6 +39,8 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(join(HERE, "package.json"));
 const browserGroups = require("./src/browser-groups.cjs");
+const { MODEL_REFUSAL_CODE, isModelRefusal, modelRefusalError } = modelRefusal;
+const MODEL_REFUSAL_RETRY_MS = 2_000;
 
 // Diagnostics must stay off stdout — it is the JSON-RPC channel.
 console.log = console.error;
@@ -63,6 +66,7 @@ const SITE_FAILURE_LABELS = {
   "auth-dead": "требуется вход в аккаунт",
   "upload-consent": "требуется согласие на загрузку файлов аккаунта",
   "permission": "отказ в доступе для аккаунта",
+  "model-refusal": "шаблонный отказ модели на аккаунте",
   "unknown-dialog": "требуется подтверждение для аккаунта",
   "transient": "сбой запроса на аккаунте",
 };
@@ -987,6 +991,9 @@ export function classifyFailure(err, authHint = null, site = "gemini") {
   const message = (err?.message || String(err || "")).trim();
   const dialogText = err?.dialogText ?? message;
 
+  if (err?.code === MODEL_REFUSAL_CODE) {
+    return { category: "model-refusal", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
+  }
   if (["EACCES", "EPERM", "EIO", "ENOENT", "EISDIR", "ENOTDIR", "EBADF", "EROFS"].includes(err?.code) ||
       err?.code === "WEB_GEMINI_TEMP_CHAT_UNAVAILABLE") {
     return { category: "caller", cooldownMs: 0, untilMs: 0, rotatable: false, parkedReason: null };
@@ -2229,6 +2236,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   };
 
   let currentAttempt = 0;
+  let chatBeforeRefusalRetry = null;
   try {
     // PLUG-281: >~100KB prompts hang execCommand('insertText') in the driver
     // and used to surface as model-unavailable — fail fast BEFORE any
@@ -2295,6 +2303,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       const waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
       let attempts = 0;
       let stallRetries = 0;
+      let refusalRetried = false;
+      let refusalReplay = null;
       let excludeBackendId = null;
       let lastErr = null;
       let streamedAny = false;
@@ -2382,8 +2392,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
       // spill-файлом, поручение обязано поместиться (§5.2).
-      const buildRedelivery = (instruction) => {
-        const stored = task.resume.pkg;
+      const buildRedelivery = (instruction, stored, reuseStored) => {
         const isLight = context.research && !write;
         let prior;
         try {
@@ -2393,7 +2402,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         } catch {
           throw new TaskTurnError("recovery: saved exchange log is missing or corrupt");
         }
-        if (task.resume.exact && !prior && Buffer.byteLength(stored.message) <= messageLimit) return stored;
+        if (reuseStored && !prior && Buffer.byteLength(stored.message) <= messageLimit) return stored;
         const heading = isLight ? "\n\n" : "\n\n=== Продолжение прерванного хода / Resumed turn ===\n";
         const tail = isLight ? (instruction ? "\n\n" + instruction : "") : ("=== Поручение / Instruction ===\n" + instruction);
         let extraFiles = [];
@@ -2416,7 +2425,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const totalBytes = Buffer.byteLength(message) + fileBytes;
         return { message, files: [...stored.files, ...extraFiles], packageSha256: stored.packageSha256, totalBytes };
       };
-      const redeliveryPackage = () => buildRedelivery(task.resume.instruction);
+      const redeliveryPackage = () => buildRedelivery(task.resume.instruction, task.resume.pkg, task.resume.exact);
       // Конвертация продолжения в повторную доставку: разговор недоступен —
       // новый чат получает сохранённый пакет (§7.3), не пустой промпт.
       const switchToRedelivery = (reason) => {
@@ -2432,6 +2441,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         slog("task:resume-redeliver", { sessionId, turnNo: task.journal?.turn?.turnNo, reason });
       };
 
+      const packNewChat = () => webTools.packFirstMessage({
+        text,
+        cwd: s.cwd,
+        embeddedResources: attachments.embeddedResources ?? [],
+        spillDir: UPLOADS_DIR,
+        spillId: sessionId,
+        repo: Boolean(s.cwd),
+      });
       if (task) {
         task.ping("collect");
         try {
@@ -2504,18 +2521,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           throw new TaskTurnError(context.settings.mask(reason));
         }
       } else {
-        packed = s.convId
-          ? { message: text }
-          : webTools.packFirstMessage({
-            text,
-            cwd: s.cwd,
-            embeddedResources: attachments.embeddedResources ?? [],
-            // PLUG-291: материалы сверх лимита первого сообщения уходят
-            // .md-файлом в uploads/ и прикладываются как веб-вложение.
-            spillDir: UPLOADS_DIR,
-            spillId: sessionId,
-            repo: Boolean(s.cwd),
-          });
+        packed = s.convId ? { message: text } : packNewChat();
       }
       // Spill-пакет идёт сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки
       // WEB_GEMINI_MAX_UPLOAD_BYTES: это наш сгенерированный .md с материалами
@@ -2801,6 +2807,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 flushThoughts();
 
                 const isCancelled = s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted;
+                const rawAnswer = typeof res?.rawText === "string" ? res.rawText.trim() : "";
+                if (!isCancelled && isModelRefusal(rawAnswer || res?.text || res)) throw modelRefusalError();
                 if (!isCancelled && res?.search?.queries?.length) {
                   const promptIdx = (tj?.turn?.turnNo != null)
                     ? `${tj.turn.turnNo}_${budgets.repairRounds ?? 0}_${tj.turn.sendCount ?? 1}`
@@ -2883,7 +2891,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
                 openSearchToolCalls.length = 0;
-                if (task && (error.code === "WEB_GEMINI_STALLED" || error.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(error?.message || ""))) {
+                if (task && (error.code === MODEL_REFUSAL_CODE || error.code === "WEB_GEMINI_STALLED" ||
+                    error.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(error?.message || ""))) {
                   budgets.contextBytes = Math.max(0, budgets.contextBytes - outboundBytes);
                   persistJournal();
                 }
@@ -2914,6 +2923,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                       // Повторная доставка собирается из сохранённого пакета —
                       // перепаковывается под новый лимит только её обёртка.
                       packed = redeliveryPackage();
+                    } else if (refusalReplay) {
+                      packed = buildRedelivery("", refusalReplay, true);
                     } else {
                       packed = packTask(context, collected, { ...packageOptions, limit: messageLimit });
                       if (packed.agentDeliveryLimited) task.ping("fast_agent_delivery_limit");
@@ -3260,8 +3271,49 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           const deadlineError = /deadline|^AbortError$/i.test(err?.code ?? "") ||
             err?.name === "AbortError" || /deadline exceeded/i.test(err?.message ?? "");
+          const refused = cls.category === "model-refusal";
+          if (refused && !refusalRetried && !streamedAnswer && !deadlineError &&
+              Date.now() + MODEL_REFUSAL_RETRY_MS < (task?.deadline ?? turnDeadline)) {
+            refusalRetried = true;
+            try {
+              if (task && s.convId) {
+                if (resumedConv) {
+                  switchToRedelivery("model-refusal");
+                } else {
+                  // A fresh tab needs the original task and any results already sent to Gemini.
+                  refusalReplay = packed;
+                  packed = buildRedelivery("", refusalReplay, true);
+                  s.convId = null;
+                  s.backend = null;
+                  tj.turn.convId = null;
+                  persistJournal();
+                }
+              } else if (s.convId) {
+                packed = packNewChat();
+                if (packed.spilledFile) uploadFiles.push(packed.spilledFile);
+                chatBeforeRefusalRetry = { convId: s.convId, backend: s.backend };
+                s.convId = null;
+                s.backend = null;
+              }
+            } catch (replayError) {
+              await releaseLease(backend.id);
+              activeBackendId = null;
+              activeAbort = null;
+              activeAttempt = null;
+              activePromptSessionId = null;
+              throw replayError;
+            }
+            retained = { backend, site };
+            attempts += 1;
+            slog("driver:refusal-retry", { sessionId, site, attempt: attempts });
+            const retryAt = Date.now() + MODEL_REFUSAL_RETRY_MS;
+            while (!s.cancelled && !task?.signal.aborted && Date.now() < retryAt) {
+              await sleep(Math.min(200, retryAt - Date.now()));
+            }
+            continue;
+          }
           const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
-            (cls.rotatable || cls.category === "upload-consent" || cls.category === "permission");
+            (cls.rotatable || refused || cls.category === "upload-consent" || cls.category === "permission");
           const alternateSite = canFallback && site === sites[0] ? sites[1] : undefined;
           const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
             cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
@@ -3436,6 +3488,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           reason = formatStallOutcomeReason("cap", stallRecord, maskFn);
         } else if (isNoStart) {
           reason = formatStallOutcomeReason("no-start", stallRecord, maskFn);
+        } else if (err?.code === MODEL_REFUSAL_CODE) {
+          reason = err.message;
         } else if (isDialogError) {
           reason = formatStallOutcomeReason("dialog", stallRecord, maskFn);
         } else if (isDeadline) {
@@ -3449,8 +3503,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         }
         if (tj && reason.startsWith("recovery_required:")) tj.turn.recoveryRequired = true;
         await task.finish("failed", reason);
-        turnError(id, "failed", reason, task.stage, isStudioSizeError(err) ? err.code : undefined);
-      } else if (isStudioSizeError(err)) {
+        turnError(id, "failed", reason, task.stage, isStudioSizeError(err) || err?.code === MODEL_REFUSAL_CODE ? err.code : undefined);
+      } else if (isStudioSizeError(err) || err?.code === MODEL_REFUSAL_CODE) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message, data: { driverCode: err.code } } });
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
@@ -3462,6 +3516,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
     }
   } finally {
     if (task && s.activeTask === task) s.activeTask = null;
+    if (chatBeforeRefusalRetry && !s.convId && s.gen === gen) Object.assign(s, chatBeforeRefusalRetry);
   }
 }
 
