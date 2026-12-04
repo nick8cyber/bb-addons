@@ -12,7 +12,9 @@ import { RU } from "./i18n/ru.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
   effectiveRouteTrust,
+  executionModeForTrust,
   zeroLeakGate,
+  type ZeroLeakExecutionMode,
   type ZeroLeakPrivacy,
 } from "./zero-leak-gate.js";
 
@@ -1126,6 +1128,11 @@ export const BUILTIN_UNAVAILABLE_PATTERNS = [
   "model not found",
   "model_not_found",
   "unknown model",
+  // Zero-Leak §3.1 п.3 / §3.2 п.1: bwrap cannot create the namespaces.
+  "bwrap: setting up uid map: Permission denied",
+  "loopback: Failed RTM_NEWADDR",
+  "bwrap: creating new namespace failed",
+  "sandbox-unavailable:",
 ] as const;
 
 /**
@@ -1139,6 +1146,13 @@ export interface PickRouteZeroLeak {
   privacy?: ZeroLeakPrivacy;
   hasUntrustedOperatorMetadata?: boolean;
   unconfirmedRepository?: boolean;
+  /** §5.2: the task's files hit `confidentialPaths` (fail-closed for public). */
+  touchesConfidentialPaths?: boolean;
+  /** §33.0 п.3: live preflight + no `sandbox-unavailable:` hold, per route
+   * when a lookup is given. Absent → `false` (fail-closed). */
+  sandboxAvailable?: boolean | ((routeName: string) => boolean);
+  /** Test seam: the activation-constant state for `zeroLeakGate`. */
+  sandboxImplementedOverride?: boolean;
   /** Optional verified-preset lookup. When supplied, a missing providerId
    * or a provider mismatch is a hard `needs-configuration` — explicit
    * trust and publicProjects never lift it. */
@@ -1210,7 +1224,12 @@ export function pickRoute(
     lastExecutorModel?: string;
     zeroLeak?: PickRouteZeroLeak;
   } = {},
-): { name: string; route: PolicyRoute; warning?: string } {
+): {
+  name: string;
+  route: PolicyRoute;
+  warning?: string;
+  executionMode: ZeroLeakExecutionMode;
+} {
   const level = policy.levels[levelName];
   if (!level) {
     throw new OrchestratorError(
@@ -1227,6 +1246,25 @@ export function pickRoute(
 
   const zeroLeakErrors = new Map<string, OrchestratorError>();
   const zeroLeakSkipped: string[] = [];
+  const zeroLeakModes = new Map<string, ZeroLeakExecutionMode>();
+  const gateFor = (resolved: { name: string; route: PolicyRoute }) => {
+    const zl = opts.zeroLeak!;
+    const sandboxAvailable = typeof zl.sandboxAvailable === "function"
+      ? zl.sandboxAvailable(resolved.name)
+      : zl.sandboxAvailable === true;
+    return zeroLeakGate({
+      route: resolved.route,
+      routeName: resolved.name,
+      projectId: zl.projectId,
+      policy,
+      privacy: zl.privacy,
+      hasUntrustedOperatorMetadata: zl.hasUntrustedOperatorMetadata,
+      unconfirmedRepository: zl.unconfirmedRepository,
+      touchesConfidentialPaths: zl.touchesConfidentialPaths,
+      sandboxAvailable,
+      sandboxImplementedOverride: zl.sandboxImplementedOverride,
+    });
+  };
   const zeroLeakErrorFor = (name: string): OrchestratorError | null => {
     if (!opts.zeroLeak) return null;
     const resolved = resolvePolicyRoute(policy, name);
@@ -1246,18 +1284,30 @@ export function pickRoute(
         );
       }
     }
-    const gate = zeroLeakGate({
-      route: resolved.route,
-      routeName: resolved.name,
-      projectId: opts.zeroLeak.projectId,
-      policy,
-      privacy: opts.zeroLeak.privacy,
-      hasUntrustedOperatorMetadata:
-        opts.zeroLeak.hasUntrustedOperatorMetadata,
-      unconfirmedRepository: opts.zeroLeak.unconfirmedRepository,
-    });
-    return gate.allowed ? null : gate.error;
+    const gate = gateFor(resolved);
+    if (gate.allowed) {
+      zeroLeakModes.set(resolved.name, gate.executionMode);
+      return null;
+    }
+    return gate.error;
   };
+  /** A held public route whose gate says `sandbox-unavailable` (its hold
+   * is the sandbox hold) reports that code when the chain runs dry. */
+  const noteHeldSandboxRefusal = (name: string): void => {
+    if (!opts.zeroLeak) return;
+    const resolved = resolvePolicyRoute(policy, name);
+    if (!resolved) return;
+    const gate = gateFor(resolved);
+    if (gate.allowed || gate.error.code !== "sandbox-unavailable") return;
+    zeroLeakErrors.set(resolved.name, gate.error);
+    if (!zeroLeakSkipped.includes(resolved.name)) zeroLeakSkipped.push(resolved.name);
+  };
+  const modeOf = (resolved: { name: string; route: PolicyRoute }): ZeroLeakExecutionMode =>
+    zeroLeakModes.get(resolved.name) ??
+    executionModeForTrust(
+      effectiveRouteTrust(resolved.route).trust,
+      opts.zeroLeak?.sandboxImplementedOverride,
+    );
   const zeroLeakDenied = (name: string): boolean => {
     const error = zeroLeakErrorFor(name);
     if (!error) return false;
@@ -1286,7 +1336,13 @@ export function pickRoute(
       !canonHeld.has(qg)
     );
   };
-  const usable = (name: string) => baseUsable(name) && !zeroLeakDenied(name);
+  const usable = (name: string) => {
+    if (!baseUsable(name)) {
+      noteHeldSandboxRefusal(name);
+      return false;
+    }
+    return !zeroLeakDenied(name);
+  };
 
   const matchesExecutor = (name: string): boolean => {
     const resolved = resolvePolicyRoute(policy, name);
@@ -1330,6 +1386,9 @@ export function pickRoute(
     const zeroError = zeroLeakErrorFor(resolved.name);
     if (zeroError) throw zeroError;
     if (!baseUsable(resolved.name) && !baseUsable(opts.requested)) {
+      noteHeldSandboxRefusal(resolved.name);
+      const sandboxError = zeroLeakErrors.get(resolved.name);
+      if (sandboxError) throw sandboxError;
       throw new OrchestratorError(
         "route-unavailable",
         `route "${opts.requested}" is unavailable (missing preset or route/quota hold)`,
@@ -1341,7 +1400,7 @@ export function pickRoute(
         opts.lastExecutorProvider ?? resolved.route.provider ?? "same";
       warning = `warning: reviewer-same-model: ревьюер и исполнитель используют одного провайдера/модель (${provider}); рекомендуется добавить альтернативный маршрут в цепочку уровня`;
     }
-    return { ...resolved, ...(warning ? { warning } : {}) };
+    return { ...resolved, ...(warning ? { warning } : {}), executionMode: modeOf(resolved) };
   }
 
   let name: string | undefined;
@@ -1398,6 +1457,7 @@ export function pickRoute(
   return {
     ...resolved,
     ...(warning ? { warning } : {}),
+    executionMode: modeOf(resolved),
   };
 }
 

@@ -13,6 +13,7 @@ import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { DelegationStore } from "../src/store.js";
 import type { CmdRunner } from "../src/cmd.js";
 import { createPlugin } from "../server.js";
+import { recordSandboxProbe } from "../src/zero-leak-sandbox.js";
 
 const POLICY_TEXT = JSON.stringify({
   version: 1,
@@ -1932,21 +1933,38 @@ test("§24 п.3 (PLUG-439): checkout-notice — тред существует �
   assert.deepEqual(sent, ["thr_parent"]);
 });
 
-test("§33.0 policy show and validate report the temporary block and route trust", async () => {
+test("§33.0 policy show and validate report the temporary block, the bwrap preflight and route trust", async () => {
   const host = await hostWith();
   for (const command of ["show", "validate"]) {
+    recordSandboxProbe(null);
     const text = await host.harness.runCli(["policy", command]);
     assert.equal(text.exitCode, 0);
     assert.match(text.stdout, /route simple: trust=public source=provider-default/);
     assert.match(text.stdout, /zero-leak: песочница не реализована/);
+    // Zero-Leak §3.2 п.3: the preflight is reported (diagnostics only).
+    assert.match(text.stdout, /zero-leak: проверка bwrap: sandbox-unavailable/);
     const json = await host.harness.runCli(["policy", command, "--json"]);
     assert.equal(json.exitCode, 0);
     const { zeroLeak } = JSON.parse(json.stdout);
     assert.equal(zeroLeak.sandboxAvailable, false);
+    assert.equal(zeroLeak.executionMode, "standard");
+    assert.equal(zeroLeak.preflight, "sandbox-unavailable");
     assert.match(zeroLeak.status, /zero-leak:/);
     assert.deepEqual(zeroLeak.routes, [
       { name: "simple", trust: "public", trustSource: "provider-default" },
     ]);
+    recordSandboxProbe({ available: true });
+    try {
+      const live = await host.harness.runCli(["policy", command]);
+      assert.match(live.stdout, /zero-leak: песочница не реализована/);
+      assert.match(live.stdout, /zero-leak: проверка bwrap: available/);
+      assert.equal(
+        JSON.parse((await host.harness.runCli(["policy", command, "--json"])).stdout).zeroLeak.preflight,
+        "available",
+      );
+    } finally {
+      recordSandboxProbe(null);
+    }
   }
 });
 

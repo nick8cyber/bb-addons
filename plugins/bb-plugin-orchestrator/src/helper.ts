@@ -31,14 +31,20 @@ import {
 import { NO_ROLE, isRoleId } from "./roles.js";
 import {
   quotaGroupsOfRow,
+  finishLaunchInputs,
+  rowLaunchTouch,
+  rowPrepareLaunchInputs,
   type SpawnThreadArgs,
 } from "./delegate.js";
+import type { CmdRunner } from "./cmd.js";
 import type {
+  DelegationRow,
   DelegationStore,
   HelperRow,
 } from "./store.js";
 import type { T } from "./i18n/index.js";
-import { zeroLeakGate } from "./zero-leak-gate.js";
+import { zeroLeakGate, type ZeroLeakExecutionMode } from "./zero-leak-gate.js";
+import { sandboxAdmission, type SandboxAdmission } from "./zero-leak-sandbox.js";
 
 /** §19.1: active helper statuses (dispatching counts — a spawn in
  * flight occupies its slot). */
@@ -239,6 +245,18 @@ export interface HelperDeps {
   t: T;
   now?: () => number;
   log?: { warn?(m: string): void };
+  /** Zero-Leak §3.2 п.3: git access and the caller task's repository —
+   * the caller delegation's task diff joins the confidential touch. */
+  cmd?: CmdRunner;
+  resolveRepoRoot?: (row: DelegationRow) => Promise<string | undefined>;
+}
+
+/** Zero-leak inputs of a helper decision: the caller delegation's
+ * privacy/touch and the sandbox view of this decision. */
+interface HelperZeroLeak {
+  privacy: "normal" | "strict";
+  touchesConfidentialPaths: boolean;
+  sandbox: SandboxAdmission;
 }
 
 export interface HelperInput {
@@ -262,6 +280,8 @@ export interface HelperResult {
   /** §19.1: the launch line — the CLI/tool prints it; the caller's own
    * turn is NOT woken by a plugin message. */
   message: string;
+  /** §33.0 п.4: `snapshot-sandbox` when a public route was admitted. */
+  executionMode?: ZeroLeakExecutionMode;
 }
 
 /** §19.1: `helper#<id> · <title>` at most 120 characters; without an
@@ -372,16 +392,18 @@ async function resolveRoute(
   load: PolicyLoad,
   deps: HelperDeps,
   readPreset: (name: string) => Promise<VerifiedHelperPreset>,
-  projectId?: string,
+  projectId: string | undefined,
+  zl: HelperZeroLeak,
 ): Promise<{
   level: string;
   routeName: string;
   preset: string;
   route: PolicyRoute;
   snapshot: VerifiedHelperPreset;
+  executionMode: ZeroLeakExecutionMode;
 }> {
   const cfg = deps.helpers();
-  const held = deps.store.heldGroups(deps.now?.() ?? Date.now());
+  const held = deps.store.heldGroups(deps.now?.() ?? Date.now(), zl.sandbox.holdScope);
   const canonHeld = new Set(
     [...held].map((h) => canonicalQuotaGroup(h, policy)),
   );
@@ -402,10 +424,14 @@ async function resolveRoute(
     const isUnavailable = names.some((n) =>
       load.unavailableRoutes.includes(n),
     );
+    // A `sandbox` hold is judged by the gate below (it reports
+    // `sandbox-unavailable`); only quota/route holds close the preset here.
+    const quotaHeld = deps.store.heldGroups(deps.now?.() ?? Date.now(), "quota");
+    const canonQuotaHeld = new Set([...quotaHeld].map((h) => canonicalQuotaGroup(h, policy)));
     const heldGroup =
-      names.some((n) => held.has(n)) ||
-      held.has(qg) ||
-      canonHeld.has(qg);
+      names.some((n) => quotaHeld.has(n)) ||
+      quotaHeld.has(qg) ||
+      canonQuotaHeld.has(qg);
     if (isUnavailable || heldGroup) {
       throw new OrchestratorError(
         "route-unavailable",
@@ -421,7 +447,12 @@ async function resolveRoute(
     }
     const snapshot = await readPreset(route.preset);
     verifyHelperRoute(name, route, snapshot, deps.t);
-    const gate = zeroLeakGate({ route, routeName: name, projectId, policy }, deps.t);
+    const gate = zeroLeakGate({
+      route, routeName: name, projectId, policy,
+      privacy: zl.privacy,
+      touchesConfidentialPaths: zl.touchesConfidentialPaths,
+      sandboxAvailable: zl.sandbox.available(name),
+    }, deps.t);
     if (!gate.allowed) throw gate.error;
     return {
       level: input.level ?? name,
@@ -429,6 +460,7 @@ async function resolveRoute(
       preset: route.preset,
       route,
       snapshot,
+      executionMode: gate.executionMode,
     };
   }
   if (input.level !== undefined) {
@@ -458,7 +490,12 @@ async function resolveRoute(
   const picked = await pickVerifiedRoute(policy, level, {
     unavailableRoutes: new Set(load.unavailableRoutes),
     heldGroups: held,
-    zeroLeak: { projectId },
+    zeroLeak: {
+      projectId,
+      privacy: zl.privacy,
+      touchesConfidentialPaths: zl.touchesConfidentialPaths,
+      sandboxAvailable: zl.sandbox.available,
+    },
   }, readPreset);
   return {
     level,
@@ -466,6 +503,7 @@ async function resolveRoute(
     preset: picked.route.preset,
     route: picked.route,
     snapshot: picked.snapshot,
+    executionMode: picked.executionMode,
   };
 }
 
@@ -560,7 +598,14 @@ export async function runHelper(
       snapshots.set(name, read);
       return read;
     };
-    const route = await resolveRoute(input, load.policy, load, deps, readPreset, caller.projectId);
+    // Zero-Leak §3.2 п.1/п.3: the caller delegation's privacy and task
+    // files, and (snapshot-sandbox mode) a live preflight for this pick.
+    const callerRow = deps.store.byThreadId(input.threadId!) ?? null;
+    const zl: HelperZeroLeak = {
+      ...(await rowLaunchTouch(callerRow, load.policy, deps)),
+      sandbox: await sandboxAdmission(deps.store, load.policy, { now: deps.now }),
+    };
+    const route = await resolveRoute(input, load.policy, load, deps, readPreset, caller.projectId, zl);
     // §20.1 п.5 (r34.4): a route's `maxActive` counts the whole
     // `quotaGroup` — active delegations AND helpers. A level pick
     // walks the rest of the chain for a usable non-busy route —
@@ -596,7 +641,7 @@ export async function runHelper(
     };
     const busyRoute = (name: string, r: PolicyRoute) =>
       r.maxActive !== undefined && groupBusy(name, r) >= r.maxActive;
-    const held = deps.store.heldGroups(deps.now?.() ?? Date.now());
+    const held = deps.store.heldGroups(deps.now?.() ?? Date.now(), zl.sandbox.holdScope);
     const canonHeld = new Set(
       [...held].map((h) => canonicalQuotaGroup(h, load.policy)),
     );
@@ -622,12 +667,17 @@ export async function runHelper(
         if (!r || isUnavailable(name)) continue;
         const snapshot = await readPreset(r.preset);
         verifyHelperRoute(name, r, snapshot, deps.t);
-        const zl = zeroLeakGate(
-          { route: r, routeName: name, projectId: caller.projectId, policy: load.policy },
+        const zlGate = zeroLeakGate(
+          {
+            route: r, routeName: name, projectId: caller.projectId, policy: load.policy,
+            privacy: zl.privacy,
+            touchesConfidentialPaths: zl.touchesConfidentialPaths,
+            sandboxAvailable: zl.sandbox.available(name),
+          },
           deps.t,
         );
-        if (!zl.allowed) {
-          zeroLeakSkip ??= { name, error: zl.error! };
+        if (!zlGate.allowed) {
+          zeroLeakSkip ??= { name, error: zlGate.error! };
           continue;
         }
         const qg = quotaGroupOf(r, name, load.policy);
@@ -640,7 +690,7 @@ export async function runHelper(
           continue;
         }
         const resolved = resolvePolicyRoute(load.policy, name);
-        return { name: resolved?.name ?? name, route: r, snapshot };
+        return { name: resolved?.name ?? name, route: r, snapshot, executionMode: zlGate.executionMode };
       }
       return undefined;
     };
@@ -660,6 +710,7 @@ export async function runHelper(
       route.preset = next.route.preset;
       route.route = next.route;
       route.snapshot = next.snapshot;
+      route.executionMode = next.executionMode;
     }
     if (caller.environmentId === null || caller.environmentId === undefined) {
       throw new OrchestratorError(
@@ -700,6 +751,12 @@ export async function runHelper(
     // identity after the async reads, before entering the spawn call.
     const verifiedPreset = route.snapshot;
     try {
+      // Zero-Leak §3.2 п.3: the caller delegation's task diff and the live
+      // preflight are read first; the policy read below is the last one
+      // before the gate decision.
+      const prepared = await rowPrepareLaunchInputs(
+        deps.store.byThreadId(input.threadId!) ?? null, load.policy, deps,
+      );
       const fresh = await readHelperPreset(deps, route.preset);
       const liveCaller = await deps.callerFacts(input.threadId!);
       const livePolicy = (await deps.loadPolicy()).policy;
@@ -709,11 +766,16 @@ export async function runHelper(
         throw new OrchestratorError("needs-configuration",
           deps.t("zl.presetChanged", { preset: route.preset, route: route.routeName }));
       }
+      // The final gate: the re-read policy, the caller delegation's
+      // privacy/paths/task diff and the live preflight of this decision.
       const gate = zeroLeakGate({
         route: liveRoute, routeName: route.routeName,
         projectId: liveCaller.projectId, policy: livePolicy,
+        ...finishLaunchInputs(prepared, livePolicy, route.routeName, liveRoute),
       }, deps.t);
       if (!gate.allowed) throw gate.error;
+      // §33.0 п.4: the spawn runs in the mode of this last admission.
+      route.executionMode = gate.executionMode;
       if (liveCaller.projectId !== caller.projectId || liveCaller.environmentId !== caller.environmentId) {
         throw new OrchestratorError("needs-configuration", "helper caller environment changed during admission");
       }
@@ -741,7 +803,9 @@ export async function runHelper(
         parentNotifications: "auto",
         lifecycleOwnerThreadId: input.threadId,
         visibility: "hidden",
-        pluginMetadata: { helperId: row.id },
+        pluginMetadata: route.executionMode === "snapshot-sandbox"
+          ? { helperId: row.id, executionMode: route.executionMode }
+          : { helperId: row.id },
       });
     } catch (e) {
       // §19.1 spawn outcome: a 4xx is a definitive refusal → `failed`
@@ -804,6 +868,9 @@ export async function runHelper(
         preset: route.preset,
         thread: threadId ?? "—",
       }),
+      ...(route.executionMode === "snapshot-sandbox"
+        ? { executionMode: route.executionMode }
+        : {}),
     };
   });
 }

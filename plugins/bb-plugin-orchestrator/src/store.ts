@@ -14,6 +14,7 @@ import { OrchestratorError } from "./errors.js";
 import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
+import { ROUTE_HOLDS_SCOPE_MIGRATION, type RouteHoldScope } from "./migrations.js";
 import { attachReleaseRepoBinding, withoutPresetSnapshot, withPresetSnapshot, type PresetSnapshot } from "./zero-leak-gate.js";
 
 export const MIGRATIONS: readonly string[] = [
@@ -600,6 +601,8 @@ export const MIGRATIONS: readonly string[] = [
    ALTER TABLE releases ADD COLUMN restore_owner TEXT`,
   `ALTER TABLE releases ADD COLUMN host_id TEXT`,
   `ALTER TABLE releases ADD COLUMN common_dir TEXT`,
+  // Zero-Leak §3.2 п.1 (PLUG-460): quota and sandbox holds per route.
+  ROUTE_HOLDS_SCOPE_MIGRATION,
 ];
 
 export type CommandRunStatus =
@@ -744,9 +747,13 @@ export interface DelegationRow {
 
 export interface RouteHoldRow {
   quota_group: string;
+  /** Zero-Leak §3.2 п.1: `quota` (route/quota failures) or `sandbox`. */
+  scope: RouteHoldScope;
   until: number;
   reason: string;
 }
+
+export type { RouteHoldScope } from "./migrations.js";
 
 export interface PendingRoleRow {
   project_id: string;
@@ -3519,21 +3526,90 @@ export class DelegationStore {
     })();
   }
 
-  /** Quota groups and route names currently on hold (`route_holds.until` in the future). */
-  heldGroups(now: number): Set<string> {
-    const rows = this.db
-      .prepare(`SELECT quota_group FROM route_holds WHERE until > ?`)
-      .all(now) as { quota_group: string }[];
+  /** Quota groups and route names currently on hold (`route_holds.until`
+   * in the future). `scope` limits the read to one hold purpose — the
+   * route admission reads only `quota` while the sandbox is not active
+   * (Zero-Leak §3.2 п.1). */
+  heldGroups(now: number, scope?: RouteHoldScope): Set<string> {
+    const rows = (scope
+      ? this.db
+        .prepare(`SELECT quota_group FROM route_holds WHERE until > ? AND scope = ?`)
+        .all(now, scope)
+      : this.db
+        .prepare(`SELECT quota_group FROM route_holds WHERE until > ?`)
+        .all(now)) as { quota_group: string }[];
     return new Set(rows.map((r) => r.quota_group));
   }
 
-  hold(group: string, until: number, reason: string): void {
+  /** Write (or extend) the hold of `group` in its own `scope` only — a
+   * sandbox hold never overwrites the quota hold of the same key. */
+  hold(group: string, until: number, reason: string, scope: RouteHoldScope = "quota"): void {
     this.db
       .prepare(
-        `INSERT INTO route_holds (quota_group, until, reason) VALUES (?, ?, ?)
-         ON CONFLICT(quota_group) DO UPDATE SET until = excluded.until, reason = excluded.reason`,
+        `INSERT OR REPLACE INTO route_holds (quota_group, scope, until, reason)
+         VALUES (?, ?, ?, ?)`,
       )
-      .run(group, until, reason);
+      .run(group, scope, until, reason);
+  }
+
+  /** Zero-Leak §3.2 п.1: lift only the holds of `group` whose reason
+   * starts with `reasonPrefix` (and, with `scope`, only in that scope).
+   * An empty/blank prefix removes nothing (fail-closed), so a sandbox
+   * unhold never clears a foreign quota hold. */
+  unhold(group: string, reasonPrefix: string, scope?: RouteHoldScope): boolean {
+    if (typeof reasonPrefix !== "string" || reasonPrefix.trim() === "") return false;
+    // Exact, case-sensitive prefix (SQLite LIKE folds ASCII case).
+    const res = scope
+      ? this.db
+        .prepare(
+          `DELETE FROM route_holds
+           WHERE quota_group = ? AND scope = ? AND substr(reason, 1, length(?)) = ?`,
+        )
+        .run(group, scope, reasonPrefix, reasonPrefix)
+      : this.db
+        .prepare(
+          `DELETE FROM route_holds
+           WHERE quota_group = ? AND substr(reason, 1, length(?)) = ?`,
+        )
+        .run(group, reasonPrefix, reasonPrefix);
+    return res.changes > 0;
+  }
+
+  /** The live hold of `group` (the latest one across scopes, or in `scope`). */
+  getHold(group: string, now: number = Date.now(), scope?: RouteHoldScope): RouteHoldRow | undefined {
+    return (scope
+      ? this.db
+        .prepare(
+          `SELECT * FROM route_holds WHERE quota_group = ? AND scope = ? AND until > ?
+           ORDER BY until DESC LIMIT 1`,
+        )
+        .get(group, scope, now)
+      : this.db
+        .prepare(
+          `SELECT * FROM route_holds WHERE quota_group = ? AND until > ?
+           ORDER BY until DESC LIMIT 1`,
+        )
+        .get(group, now)) as RouteHoldRow | undefined;
+  }
+
+  isHeld(group: string, now: number = Date.now(), scope?: RouteHoldScope): boolean {
+    return this.getHold(group, now, scope) !== undefined;
+  }
+
+  /** Strictly the `sandbox` scope (`sandbox-unavailable:` holds). */
+  hasSandboxHold(group: string, now: number = Date.now()): boolean {
+    return this.isHeld(group, now, "sandbox");
+  }
+
+  /** Live holds (`until > now`), optionally of one scope. */
+  listHolds(now: number = Date.now(), scope?: RouteHoldScope): RouteHoldRow[] {
+    return (scope
+      ? this.db
+        .prepare(`SELECT * FROM route_holds WHERE until > ? AND scope = ? ORDER BY until DESC`)
+        .all(now, scope)
+      : this.db
+        .prepare(`SELECT * FROM route_holds WHERE until > ? ORDER BY until DESC`)
+        .all(now)) as RouteHoldRow[];
   }
 
   holds(): RouteHoldRow[] {

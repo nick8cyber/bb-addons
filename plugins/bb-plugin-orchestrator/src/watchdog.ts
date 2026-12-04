@@ -13,11 +13,12 @@
  * through the shared `enqueue` chain with `delegate`, so the watchdog,
  * `delegate` and `cancel` cannot interleave.
  */
-import { delegationAdmissionContext, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
+import { delegationAdmissionContext, launchZeroLeakInputs, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
 import { unlink } from "node:fs/promises";
 import { OrchestratorError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
-import { zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
+import { isZeroLeakRefusal, zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
+import { admissionHoldScope } from "./zero-leak-sandbox.js";
 import {
   atomicThreadSpawnMetadataSupported,
   type ServerCapabilitiesProbe,
@@ -409,6 +410,8 @@ export interface ReconcileSummary {
 
 export interface WatchdogDeps {
   store: DelegationStore;
+  /** Zero-Leak §3.2 п.3: the task's repository for its diff (reissue gate). */
+  resolveRepoRoot?: (row: DelegationRow) => Promise<string | undefined>;
   /** §18.1: the language catalog (defaults to T_RU). */
   t?: T;
   bbCli: BbCli;
@@ -1016,6 +1019,25 @@ export function createWatchdog(deps: WatchdogDeps) {
       return false;
     }
   };
+  /** §33.0 п.5–6: the row ended on a zero-leak refusal of the gate
+   * (`sandbox-not-implemented`, `sandbox-unavailable` or the gate's
+   * `route-unavailable`) — never reissued. */
+  const hasZeroLeakRefusal = (row: DelegationRow) => {
+    try {
+      const parsed = JSON.parse(row.setup_errors) as { step?: string; message?: string }[];
+      return Array.isArray(parsed) && parsed.some((e) => {
+        if (e?.step === "sandbox-not-implemented" || e?.step === "sandbox-unavailable") return true;
+        if (e?.step !== "route-unavailable" || typeof e.message !== "string") return false;
+        try {
+          return isZeroLeakRefusal({ code: e.step, ...(JSON.parse(e.message) as object) });
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
+  };
 
   /**
    * §16.1: the thread's pending BB auto-retry rows are cancelled before
@@ -1211,7 +1233,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
   ) => {
-    if (hasSetupError(store.get(row.id) ?? row, "sandbox-not-implemented")) return;
+    if (hasZeroLeakRefusal(store.get(row.id) ?? row)) return;
     // ADR-0049 п.4: a release-audit row entering the reissue decision
     // carries `reissue-pending` BEFORE the first await — the release
     // pump treats the marked terminal row as still active, so a crash
@@ -1262,6 +1284,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       return;
     }
+    // Zero-Leak §3.2 п.3: privacy, stored paths and the task diff; the
+    // live preflight (snapshot-sandbox mode) runs per public candidate.
     const context = await delegationAdmissionContext(row, deps);
     let nextName: string | undefined;
     let nextRoute: PolicyRoute | undefined;
@@ -1278,7 +1302,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // auto-reissue already used are excluded — `reissue_of IS NOT
       // NULL`). An explicit --route/--preset delegation restarts from the
       // chain's beginning and skips every route this task already ran on.
-      const held = store.heldGroups(now());
+      const held = store.heldGroups(now(), admissionHoldScope());
       const canonHeld = new Set(
         [...held].map((h) => canonicalQuotaGroup(h, info.policy)),
       );
@@ -1329,6 +1353,9 @@ export function createWatchdog(deps: WatchdogDeps) {
           assertVerifiedPresetForRoute(target.name, target.route, snapshot, t);
           const gate = zeroLeakGate({
             ...context, route: target.route, routeName: target.name, policy: info.policy,
+            ...(await launchZeroLeakInputs(
+              context, info.policy, { store, cmd: deps.cmd, now }, target.name, target.route,
+            )),
           }, t);
           if (!gate.allowed) {
             admissionError = gate.error;
@@ -1469,7 +1496,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           );
         } catch (e) {
           const code = (e as { code?: string }).code;
-          if (code === "sandbox-not-implemented" || code === "spawn-schema-rejected" || code === "audit-input-lost") return;
+          if (isZeroLeakRefusal(e) || code === "spawn-schema-rejected" || code === "audit-input-lost") return;
           if (
             code === "dispatch-failed" &&
             (await dispatchRefusalIsUnavailable(fresh, message(e)))
@@ -1538,7 +1565,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         finishReleaseAuditWithoutSuccessor(current, outcome);
         return true;
       });
-      if (recorded && (row.level !== RELEASE_AUDIT_LEVEL || error.code !== "sandbox-not-implemented")) {
+      if (recorded && (row.level !== RELEASE_AUDIT_LEVEL || !isZeroLeakRefusal(error))) {
         await report(row, `${error.code}: ${error.message}`);
       }
       return;
@@ -4637,7 +4664,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           }
         } catch (e) {
           const err = e as { code?: string };
-          if (err.code !== "dispatch-failed" && err.code !== "sandbox-not-implemented" &&
+          if (err.code !== "dispatch-failed" && !isZeroLeakRefusal(e) &&
               err.code !== "spawn-schema-rejected" && err.code !== "audit-input-lost") {
             s.errors.push(`delegation #${row.id}: queue retry failed`);
           }
@@ -4792,7 +4819,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             }
           } catch (e) {
             const err = e as { code?: string };
-            if (err.code === "sandbox-not-implemented" || err.code === "spawn-schema-rejected" || err.code === "audit-input-lost") return;
+            if (isZeroLeakRefusal(e) || err.code === "spawn-schema-rejected" || err.code === "audit-input-lost") return;
             if (
               err.code === "dispatch-failed" ||
               err.code === DEVIN_PRESET_CONTRACT

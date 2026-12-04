@@ -106,10 +106,13 @@ import {
   type PolicyLoad,
 } from "./policy.js";
 import {
+  isZeroLeakRefusal,
+  matchesConfidentialPaths,
   normalizeGitOrigin,
   withPresetSnapshot,
   withReleaseRepoBinding,
 } from "./zero-leak-gate.js";
+import { sandboxAdmission } from "./zero-leak-sandbox.js";
 import { ACTIVE_STATUSES, normalizeTaskKey } from "./store.js";
 import type {
   CommandRunRow,
@@ -4472,13 +4475,24 @@ async function runReleaseSteps(
     const releaseOrigin = normalizeGitOrigin(
       await git(deps, repo, ["remote", "get-url", "origin"]).catch(() => ""),
     );
+    // Zero-Leak §3.2 п.1: a live preflight for this decision in
+    // snapshot-sandbox mode (no cache); otherwise only quota holds count.
+    const sandbox = await sandboxAdmission(deps.store, policyLoad.policy, { now: deps.now });
     const route = await pickVerifiedRoute(policyLoad.policy, AUDIT_LEVEL, {
       unavailableRoutes: new Set(policyLoad.unavailableRoutes),
-      heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now()),
+      heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now(), sandbox.holdScope),
       zeroLeak: {
         projectId: auditProjectId,
         hasUntrustedOperatorMetadata,
         unconfirmedRepository: hasUnconfirmedDocsMap || !releaseOrigin,
+        // Zero-Leak §3.2 п.3: the audited range `<base> <head>` is the
+        // auditor's material — its changed files join the touch.
+        touchesConfidentialPaths: matchesConfidentialPaths(
+          changedFiles, policyLoad.policy.confidentialPaths,
+        ),
+        // §33.0 п.3: the live preflight + the route's sandbox hold; an
+        // admitted public auditor runs only in `snapshot-sandbox`.
+        sandboxAvailable: sandbox.available,
       },
     }, (name) => readPresetSnapshotForAdmission(deps.stepsDeps.bbCli, name, t).catch(() => null));
     if (route.warning) deps.log?.warn?.(`orchestrator: ${route.warning}`);
@@ -4595,8 +4609,8 @@ async function runReleaseSteps(
         (e as { code?: string }).code === "spawn_target_invalid" ||
         (e as { code?: string }).code === "spawn-schema-rejected" ||
         (e as { code?: string }).code === "dispatch-failed");
-    const failure = dispatchCode === "sandbox-not-implemented"
-      ? `sandbox-not-implemented: ${message(e)}`
+    const failure = isZeroLeakRefusal(e)
+      ? `${dispatchCode}: ${message(e)}`
       : isAuditDispatchFail
         ? t("rel.auditDispatchFailed")
         : message(e).slice(0, 400);
@@ -5396,8 +5410,19 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           setupSteps.has("spawn_target_invalid") ||
           setupSteps.has("retry-exhausted:metadata-api-unavailable") ||
           setupSteps.has("thread-not-created");
-        const sandbox = deps.store.findSetupError(delegation, "sandbox-not-implemented");
-        let sandboxMessage = "sandbox-not-implemented";
+        const sandboxStep = (["sandbox-not-implemented", "sandbox-unavailable", "route-unavailable"] as const)
+          .find((step) => {
+            const hit = deps.store.findSetupError(delegation, step);
+            if (!hit) return false;
+            if (step !== "route-unavailable") return true;
+            try {
+              return isZeroLeakRefusal({ code: step, ...(JSON.parse(hit.message) as object) });
+            } catch {
+              return false;
+            }
+          });
+        const sandbox = sandboxStep ? deps.store.findSetupError(delegation, sandboxStep) : undefined;
+        let sandboxMessage: string = sandboxStep ?? "sandbox-not-implemented";
         if (sandbox) {
           try {
             const error = JSON.parse(sandbox.message) as { message?: string };
