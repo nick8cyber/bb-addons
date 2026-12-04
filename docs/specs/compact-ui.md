@@ -11,6 +11,7 @@
 - **Перестановка проектов мышкой (Drag-and-Drop)**: изменение порядка проектов через нативный бэкенд BB SDK.
 - **Иконки навигации в верхнем ряду (Nav top row)**: перенос навигационных кнопок в шапку chrome рядом со стрелками истории, освобождающий место в сайдбаре.
 - **Ограничение высоты композера (Composer viewport cap)**: ограничение поля ввода сообщения 1/3 высоты экрана со скроллом, предотвращающее перекрытие чата.
+- **Автосинхронизация системной темы (System theme sync)**: защита BB Desktop/Electron от залипания светлой или тёмной палитры после сна и фоновой работы через повторную сверку `prefers-color-scheme` с классом `<html>`.
 - **Постоянно видимые действия тредов**: кнопки «Копировать ссылку» и меню «⋯» доступны в строке без наведения мыши (hover); «Архивировать» доступно как пункт выпадающего меню «⋯».
 - **Скрытие навигационной полосы (Navigation Rail)**: опциональное отключение вертикальной полосы разделов при развернутом списке.
 - **Компактная очередь сообщений и индикаторы шапки**: аккуратное сжатие очереди отправки, индикаторы фоновой активности и измененных файлов git.
@@ -28,6 +29,7 @@
   - `compact-queue`: автоматическое сворачивание очереди сообщений при появлении и автораскрытие при сбоях отправки.
   - `composer-cap`: ограничение высоты редактора ввода и кеп развёрнутой очереди сообщений (до 3 строк).
   - `nav-top-row`: клонирование навигационных иконок в верхний ряд chrome.
+  - `system-theme-sync`: периодическая и событийная сверка системной темы ОС с фактическим классом `<html>` в режиме `System` (`mountSystemThemeSync`).
   - `navigation-rail`: управление видимостью вертикальной полосы навигации при включении `hideNavigationRail` (`mountNavigationRail`, `app.tsx:913-916`).
 - **Оверлей приложения**: `app.slots.experimental_appOverlay`:
   - `id: "navigation-rail"`, компонент `NavigationRailBridge` (`app.tsx:917-919`).
@@ -175,7 +177,64 @@
 - `nav_top_row_diag({ report })`: сохранение диагностического отчета в `/tmp/compact-ui-nav-top-row.json`.
 - `nav_top_row_poll`: опрос отладочных команд из `/tmp/compact-ui-nav-cmd.txt`.
 
-## 9. Тесты, сборка и верификация
+
+## 9. Автосинхронизация системной темы (`system-theme-sync`, PLUG-458)
+
+### 9.1. Проблема и область решения
+- В BB Desktop/Electron при режиме темы `System` хост подписывается на `window.matchMedia("(prefers-color-scheme: dark)")` один раз через `addEventListener("change", ...)`. Если событие `change` потеряно во время сна macOS или долгой фоновой работы, `nativeTheme` и свежий `matchMedia(...).matches` уже отражают новый режим ОС, а `<html>` остаётся со старым классом до ручной перезагрузки страницы.
+- Плагин компенсирует только потерянное событие в renderer/content script. Он не патчит Electron main, не заменяет родной механизм темы BB и не меняет поведение Chrome PWA, где штатная подписка работает.
+- Решение фиксируется в [ADR-0052](../adr/0052-system-theme-sync.md).
+
+### 9.2. Регистрация и допустимые режимы
+- Реализуется модуль `plugins/bb-plugin-compact-ui/lib/system-theme-sync.ts` с экспортом `mountSystemThemeSync(signal: AbortSignal): void`.
+- Модуль регистрируется в `app.tsx` рядом с остальными всегда включёнными content scripts:
+  ```ts
+  app.contentScripts.register({ id: "system-theme-sync", mount: ({ signal }) => mountSystemThemeSync(signal) });
+  ```
+- Отдельной настройки в `server.ts` не вводится: функция активна из коробки по умолчанию, как `composer-cap` и `nav-top-row`. Пользовательский opt-out — явный ручной выбор темы `light`/`dark` в BB или выключение плагина; скрытого переключения режима пользователя плагин не выполняет.
+- На каждом проходе сверки `localStorage.getItem("bb.theme")` читается заново в `try/catch`. Работа разрешена только при значении `null`, пустой строке или `"system"`. При `"light"` или `"dark"` проход является полным no-op. Ошибка чтения `localStorage` трактуется как неизвестный пользовательский выбор и тоже даёт no-op (fail-closed относительно ручной темы).
+
+### 9.3. Триггеры сверки и cleanup
+`mountSystemThemeSync(signal)` выполняет сверку:
+1. однократно при монтировании;
+2. по событию `window` `"focus"`;
+3. по событию `document` `"visibilitychange"` только когда `document.visibilityState === "visible"`;
+4. по событию `window` `"pageshow"`;
+5. по интервалу `45_000` мс (в допустимом диапазоне 30–60 секунд), пропуская тик, если `document.visibilityState !== "visible"`.
+
+Все слушатели снимаются через переданный `AbortSignal`, интервал очищается, а отложенная проверка в microtask перед применением fallback проверяет `signal.aborted` и после abort ничего не меняет. Повторное монтирование после abort создаёт независимый чистый экземпляр; осиротевших таймеров и слушателей не остаётся.
+
+### 9.4. Сверка и идемпотентность
+- Каждый проход заново вызывает `window.matchMedia("(prefers-color-scheme: dark)").matches`; объект `MediaQueryList` не кэшируется, потому что закэшированный объект может быть тем самым залипшим источником состояния.
+- Полученное `wantDark` сравнивается с `document.documentElement.classList.contains("dark")`. При совпадении проход является полным no-op: не диспатчатся события, не изменяются классы, `meta` и `localStorage`.
+- Если `window.matchMedia` отсутствует или выбрасывает ошибку, проход молча завершается без изменений (fail-open для неподдерживаемой среды).
+
+### 9.5. Синхронизация без записи в `localStorage`
+При рассинхроне `wantDark !== document.documentElement.classList.contains("dark")`:
+1. Сначала предпринимается попытка разбудить родной контракт хоста BB без записи в `localStorage`: на `window` синхронно диспатчатся два `StorageEvent` типа `"storage"` в одном тике:
+   - первый: `key: "bb.theme"`, `oldValue` — фактически прочитанное значение ключа (`null`, пустая строка или `"system"`), `newValue: wantDark ? "dark" : "light"`, `url: window.location.href`, `storageArea: window.localStorage`;
+   - второй: `key: "bb.theme"`, `oldValue` — значение `newValue` первого события, `newValue: "system"`, тот же `url` и `storageArea`.
+2. Пара нужна для обновления React/Jotai-подписчиков хоста, но итоговое наблюдаемое ими значение остаётся `"system"`, чтобы `nativeTheme.themeSource` не фиксировался вручную в `"dark"`/`"light"`. Плагин не вызывает `localStorage.setItem`, `removeItem` или `clear`: фактическое содержимое `localStorage` обязано остаться неизменным, ключ `bb.theme` не должен создаваться.
+3. Сразу после второго события и повторно в microtask проверяется `document.documentElement.classList.contains("dark") === wantDark`. Microtask необходим для случая, когда обработчик второго `StorageEvent("system")` читает залипший закэшированный `MediaQueryList` и откатывает класс назад.
+4. Если хост не привёл класс к `wantDark` (или откатил его), fallback обязан принудительно выполнить `document.documentElement.classList.toggle("dark", wantDark)` и синхронизировать `<meta name="theme-color">` с `getComputedStyle(document.body).backgroundColor`, когда вычисленный цвет не равен `rgba(0, 0, 0, 0)`. Элемент `meta[name="theme-color"]` обновляется, если уже существует; при его отсутствии создаётся в `document.head`. Прозрачный или нечитаемый цвет не перезаписывает существующее значение.
+5. Если конструирование или диспатч `StorageEvent` выбрасывает ошибку, fallback всё равно применяется: ошибка вспомогательного канала хоста не должна оставлять залипшую палитру. Перед fallback в microtask заново проверяются `signal.aborted` и допустимый режим `bb.theme`, чтобы не перебить ручной выбор, сделанный в том же тике.
+6. Fallback применяется только до состояния `wantDark` и не зацикливается: повторные проверки при уже корректном классе не мутируют DOM.
+
+### 9.6. Приёмочные тесты
+В `plugins/bb-plugin-compact-ui/lib/system-theme-sync.test.ts` на Vitest + jsdom покрываются:
+- сверка при монтировании, `focus`, `visibilitychange` в visible, `pageshow` и интервале; пропуск интервального тика в hidden;
+- рассинхрон в обе стороны (`light → dark` и `dark → light`) при `bb.theme` равном `null`, пустой строке и `"system"`;
+- ручной режим `bb.theme` равный `"light"` или `"dark"` — ни событий, ни DOM-мутаций;
+- совпадение `matchMedia` и `.dark` — полный no-op;
+- фактическое `localStorage` не мутируется и ключ `bb.theme` не создаётся;
+- порядок и поля синтетической пары `StorageEvent`, включая `storageArea === window.localStorage` и финальный `newValue: "system"`;
+- cleanup слушателей и таймера по `signal.abort()`, отсутствие fallback после abort;
+- fallback при молчании хоста, при откате класса после второго `StorageEvent`, при ошибке конструктора/диспатча события и обновление `meta[name="theme-color"]`.
+
+### 9.7. Пользовательская документация
+- `plugins/bb-plugin-compact-ui/PLUGIN_OVERVIEW.md` и `plugins/bb-plugin-compact-ui/README.md` обновляются в том же изменении: кратко описываются назначение `system-theme-sync`, работа только в режиме `System`, сохранение ручного выбора `light`/`dark`, отсутствие записи в `localStorage` и fallback с `.dark`/`theme-color`. Документация не содержит внутренних путей стенда, имён хостов и идентификаторов bb.
+
+## 10. Тесты, сборка и верификация
 
 - **Сборка и типизация**: `npm run build` (`tsc --noEmit && NODE_ENV=test vitest run --testTimeout=60000`).
 - **Тестовое покрытие**: Vitest (`npm test` = `NODE_ENV=test vitest run --testTimeout=60000`):
@@ -186,9 +245,11 @@
   - `lib/composer-cap.test.ts`: расчеты высоты композера и гистерезис перерисовок.
   - `lib/navigation-rail.test.ts`: логика скрытия навигационного рельса.
   - `lib/sidebar-controls.test.ts`: контрастность бейджей и кнопки действий.
+  - `lib/system-theme-sync.test.ts`: событийная и интервальная синхронизация системной темы, storage-события без мутации `localStorage`, fallback и cleanup.
   - `lib/chat-compact.test.ts` и `lib/git-header.test.ts`: поведение шапок и очереди сообщений.
 
-## 10. Известные ограничения и граничные случаи
+## 11. Известные ограничения и граничные случаи
 
 - **Зависимость от DOM-селекторов**: контент-скрипты опираются на атрибуты `[data-app-composer]`, `.ProseMirror`, `[data-sidebar-thread-id]`. При масштабных обновлениях разметки хоста плагин деградирует в штатный режим без нарушения базовой работы BB.
+- **Контракт темы хоста**: `system-theme-sync` опирается на наблюдаемый контракт BB (`bb.theme` в `localStorage`, класс `.dark` на `<html>`, подписка хоста на `storage`). Если хост изменит этот контракт, синтетические события могут перестать обновлять React-подписчиков; обязательный fallback сохраняет визуальную тему и `meta[name="theme-color"]`, но не обещает обновления внутреннего состояния хоста.
 - **Поддержка сплита**: открытие в сплите (`Cmd+клик`) активно только в средах, где хост поддерживает сплит-представление (`experimental_useSidebarThreadSplit`).
