@@ -803,8 +803,9 @@ test("auto tries both sites on each account, resends files and pins the restored
     }
     return { convId: "web-temp-fixture", text: 'Report body\n{"verdict":"OK","blockers":0}' };
   }, {
+    // Прежний порядок перехода (значение настройки): тот же аккаунт на другом сайте под той же арендой.
     backends, splitDrivers: true,
-    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500" },
+    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500", WEB_GEMINI_FALLBACK_ORDER: "site" },
   });
   const sessionId = await app.newSession();
   const setOption = (configId, value) => app.send("session/set_config_option", { sessionId, configId, value });
@@ -916,7 +917,8 @@ test("a stock refusal retries once before auto switches sites", async (t) => {
     ["gemini", null], ["gemini", null], ["aistudio", null],
   ]);
   assert.equal(requests[0].prompt, requests[1].prompt);
-  assert.equal(requests[0].lease, requests[2].lease);
+  // единственный аккаунт пула: после отказа на основном сайте другой сайт берёт его заново
+  assert.deepEqual(requests.map(({ account }) => account), ["web-fixture", "web-fixture", "web-fixture"]);
   const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
   assert.equal(state.accounts["web-fixture"].cooldownUntilMs, 0);
   const { key } = records(app.state)[0];
@@ -1120,8 +1122,9 @@ test("the Web breaker preserves a usable account for a second session while auto
   }, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "auto" } });
 
   assert.equal((await auto.prompt(await auto.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  // сначала основной сайт на обоих аккаунтах, затем другой сайт
   assert.deepEqual(auto.requests().map(({ site, account }) => [site, account]), [
-    ["gemini", "acc1"], ["aistudio", "acc1"], ["gemini", "acc2"], ["aistudio", "acc2"],
+    ["gemini", "acc1"], ["gemini", "acc2"], ["aistudio", "acc1"], ["aistudio", "acc2"],
   ]);
   const ledger = JSON.parse(readFileSync(join(auto.state, "accounts-state.json"), "utf8"));
   assert.equal(ledger.breaker.account, "acc2");
