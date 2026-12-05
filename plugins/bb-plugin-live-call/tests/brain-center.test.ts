@@ -46,8 +46,8 @@ describe("BrainCenter (§12.11)", () => {
       targetBranchName: "feat/my-branch",
       isGitRepo: true,
       allMessages: [
-        { number: 1, role: "owner", text: "Привет", createdAt: new Date("2026-11-03T18:00:00Z").getTime(), seq: 1 },
-        { number: 2, role: "agent", text: "Здравствуйте", createdAt: new Date("2026-11-03T18:01:00Z").getTime(), seq: 2 },
+        { number: 1, role: "owner", text: "Привет", createdAt: new Date(2026, 10, 3, 18, 0, 0).getTime(), seq: 1 },
+        { number: 2, role: "agent", text: "Здравствуйте", createdAt: new Date(2026, 10, 3, 18, 1, 0).getTime(), seq: 2 },
       ],
       storageDir: testDir,
     });
