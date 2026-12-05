@@ -31,6 +31,30 @@ test("matches complete Gemini refusal templates in Russian and English", () => {
   assert.equal(modelRefusalError().code, MODEL_REFUSAL_CODE);
 });
 
+test("treats short Gemini Web service error replies as refusals", () => {
+  for (const text of [
+    "I encountered an error doing what you asked. Could you try again?",
+    "I encountered an error doing what you asked.",
+    "Something went wrong. Please try again later.",
+    "Something went wrong…",
+    "Что-то пошло не так. Попробуйте ещё раз.",
+    "Произошла ошибка. Повторите попытку позже.",
+    "Произошла ошибка при выполнении вашего запроса.",
+    "Я вас не понимаю. Я просто языковая модель и не смогу вам с этим помочь.",
+  ]) {
+    assert.equal(isModelRefusal(text), true, text);
+    for (let i = 0; i <= text.length; i++) assert.equal(isModelRefusalPrefix(text.slice(0, i)), true, text.slice(0, i));
+  }
+  for (const text of [
+    "Something went wrong in the migration: the index is missing.",
+    "I encountered an error doing what you asked. The report follows.",
+    "Произошла ошибка в миграции: индекс не создан. " + "Подробности в отчёте. ".repeat(5),
+    "## Отчёт\n\nЧто-то пошло не так в обработке кандидатов.\n\n{\"verdict\":\"CHANGES\",\"blockers\":1}",
+  ]) {
+    assert.equal(isModelRefusal(text), false, text);
+  }
+});
+
 test("keeps answers that mention or start with a refusal template", () => {
   for (const text of [
     null,
