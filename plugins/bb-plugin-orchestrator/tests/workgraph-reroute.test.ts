@@ -1042,6 +1042,9 @@ test("§29.9 & §31.9: task PLUG-414 passes §31.9 gate via standard feature pip
     if (key.includes("rev-parse --verify refs/heads/bb/plug-414-test-task-slug-feature")) {
       return ok("branch-sha-414");
     }
+    if (key.includes("rev-parse --verify") && key.includes("sha-spec-plug414:docs/specs/PLUG-414.md")) {
+      return ok("blob-sha-plug414");
+    }
     if (file === "git" && args[0] === "cat-file") {
       return ok("");
     }

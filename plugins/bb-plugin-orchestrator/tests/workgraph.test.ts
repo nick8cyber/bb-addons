@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test, { beforeEach, after } from "node:test";
 import fs, { writeFileSync } from "node:fs";
 import path from "node:path";
@@ -37,6 +38,7 @@ import {
   reorderFlagsBeforeFiles,
 } from "../src/workgraph.js";
 import { parsePolicy } from "../src/policy.js";
+import { immutableReviewVerdict, validRoleVerdictInText } from "../src/release.js";
 
 const ORIGINAL_BB_THREAD_ID = process.env.BB_THREAD_ID;
 delete process.env.BB_THREAD_ID;
@@ -2241,6 +2243,7 @@ test("§34.5 (ADR-0037): Rule 81 end-to-end via runRunQueue on spec_review with 
   await runRunQueue({
     store,
     workGraphMode: "strict",
+    policy: { version: 1, levels: {}, routes: {}, maxReviewRounds: 3 },
     runTddCheck: async () => {
       tddCalls++;
       return { ok: true, failedAsExpected: false, output: "acceptance-contract-vacuous" };
@@ -2275,6 +2278,7 @@ test("§34.5 (ADR-0037): Rule 81 end-to-end via runRunQueue on spec_review with 
   await runRunQueue({
     store,
     workGraphMode: "strict",
+    policy: { version: 1, levels: {}, routes: {}, maxReviewRounds: 3 },
     runTddCheck: async () => ({ ok: true, failedAsExpected: false, output: "acceptance-contract-vacuous" }),
   });
 
@@ -3645,6 +3649,527 @@ test("§31.9 п.5 PLUG-441: CLI reject --target spec --json returns next_command
   assert.equal(data.next_command, `bb orchestrator delegate ${key} --level spec`);
 });
 
+test("PLUG-432: post-code reject from review opens amendment cycle and returns pre-sha command", async () => {
+  const key = "SPEC-CYCLE-1";
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const resultSha = "a".repeat(40);
+  const previousSpecSha = "b".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.updateTask(key, {
+    node: "review",
+    status: "running",
+    result_sha: resultSha,
+    spec_sha: previousSpecSha,
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec-cycle.md",
+    specSha: previousSpecSha,
+    approvalId: `appr:proj_1:${key}:${previousSpecSha}:1`,
+  });
+
+  const res = await host.harness.runCli(
+    ["reject", key, "--target", "spec", "--reason", "review-target-spec", "--json"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(res.exitCode, 0, res.stderr);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.task.node, "spec");
+  assert.equal(data.next_command, `bb orchestrator delegate ${key} --level spec --from ${resultSha}`);
+
+  const task = store.getTask(key)!;
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, resultSha);
+  assert.equal(payload.previous_spec_sha, previousSpecSha);
+  assert.equal(payload.spec_amend_origin, "reject");
+  assert.equal(payload.spec_amend_from_node, "review");
+  assert.equal(payload.spec_amend_cycles, 1);
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.approval_id, null);
+  assert.equal(contract.spec_sha, null);
+  assert.equal(contract.spec_path, "docs/specs/spec-cycle.md");
+});
+
+test("PLUG-432: post-code reject target spec opens cycle from checks, design_check and code", async () => {
+  for (const [index, node] of ["checks", "design_check", "code"].entries()) {
+    const key = `SPEC-CYCLE-N${index}`;
+    const host = await hostWith({ workGraph: "strict" });
+    const db = (host.bb.storage as any).database();
+    const store = new DelegationStore(db);
+    const resultSha = `${String(index + 1).repeat(40)}`;
+    const previousSpecSha = `${String(index + 7).repeat(40)}`;
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    } as any);
+    store.updateTask(key, {
+      node,
+      status: "running",
+      result_sha: resultSha,
+      spec_sha: previousSpecSha,
+    } as any);
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_1",
+      kind: "behavior_change",
+      specPath: "docs/specs/spec-cycle.md",
+      specSha: previousSpecSha,
+      approvalId: `appr:proj_1:${key}:${previousSpecSha}:1`,
+    });
+    const res = await host.harness.runCli(
+      ["reject", key, "--target", "spec", "--reason", `${node}-target-spec`, "--json"],
+      { threadId: "thr_coord" } as any,
+    );
+    assert.equal(res.exitCode, 0, `${node}: ${res.stderr}`);
+    const task = store.getTask(key)!;
+    assert.equal(task.node, "spec");
+    const payload = JSON.parse(task.payload ?? "{}");
+    assert.equal(payload.pre_spec_amend_sha, resultSha);
+    assert.equal(payload.previous_spec_sha, previousSpecSha);
+    assert.equal(payload.spec_amend_from_node, node);
+    assert.equal(store.getSpecContract(key)?.spec_sha, null);
+  }
+});
+
+test("PLUG-432: post-code reject target spec rejects blocked/deferred and active delegation", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const insert = (key: string, node: string, status: string) => {
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    } as any);
+    store.updateTask(key, { node, status, result_sha: "a".repeat(40) } as any);
+  };
+  for (const [key, status] of [["SPEC-RJ-BLOCKED", "blocked"], ["SPEC-RJ-DEFERRED", "deferred"]] as const) {
+    insert(key, "review", status);
+    const res = await host.harness.runCli(
+      ["reject", key, "--target", "spec", "--reason", "bad", "--json"],
+      { threadId: "thr_coord" } as any,
+    );
+    assert.equal(res.exitCode, 1);
+    assert.equal(JSON.parse(res.stdout).error.code, "invalid-status");
+  }
+
+  for (const [index, node] of ["code", "checks", "review", "design_check"].entries()) {
+    const key = `SPEC-RJ-BUSY-${index}`;
+    insert(key, node, "running");
+    store.insert({
+      taskKey: key,
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      level: "complex",
+      route: "simple",
+      preset: "simple",
+      provider: "p",
+    });
+    const res = await host.harness.runCli(
+      ["reject", key, "--target", "spec", "--reason", "busy", "--json"],
+      { threadId: "thr_coord" } as any,
+    );
+    assert.equal(res.exitCode, 1, `${node}: ${res.stdout}`);
+    assert.equal(JSON.parse(res.stdout).error.code, "task-busy");
+  }
+});
+
+test("PLUG-432: owner resume to code aborts amendment and restores previous contract", async () => {
+  const key = "SPEC-CYCLE-2";
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const preSha = "c".repeat(40);
+  const previousSpecSha = "d".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec-cycle.md",
+    adrPath: "docs/adr/0055-orchestrator-post-code-spec-amend-and-review-round-cap.md",
+    specSha: previousSpecSha,
+    approvalId: `appr:proj_1:${key}:${previousSpecSha}:1`,
+  });
+  store.revokeSpecContractApproval(key, 10);
+  store.updateTask(key, {
+    node: "spec",
+    status: "blocked",
+    result_sha: preSha,
+    spec_sha: null,
+    payload: JSON.stringify({
+      pre_spec_amend_sha: preSha,
+      previous_spec_sha: previousSpecSha,
+      spec_amend_origin: "reject",
+      spec_amend_from_node: "review",
+      spec_amend_started_at: 20,
+      spec_amend_cycles: 1,
+      spec_path: "docs/specs/spec-cycle.md",
+    }),
+  } as any);
+
+  const res = await host.harness.runCli(["resume", key, "--target", "code", "--json"]);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "code");
+  assert.equal(task.status, "running");
+  assert.equal(task.spec_sha, previousSpecSha);
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amend_aborted_base_sha, preSha);
+  assert.equal(payload.spec_amended_sha, undefined);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "aborted");
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.spec_sha, previousSpecSha);
+  assert.ok(contract.approval_id?.includes(previousSpecSha));
+  assert.equal(contract.spec_path, "docs/specs/spec-cycle.md");
+});
+
+test("PLUG-432: dequeue during amendment aborts the cycle and restores the previous contract", async () => {
+  const key = "SPEC-CYCLE-DQ";
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const preSha = "e".repeat(40);
+  const previousSpecSha = "f".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec-cycle.md",
+    specSha: previousSpecSha,
+    approvalId: `appr:proj_1:${key}:${previousSpecSha}:1`,
+  });
+  store.revokeSpecContractApproval(key, 10);
+  store.updateTask(key, {
+    node: "spec",
+    status: "running",
+    result_sha: preSha,
+    spec_sha: null,
+    payload: JSON.stringify({
+      pre_spec_amend_sha: preSha,
+      previous_spec_sha: previousSpecSha,
+      spec_amend_origin: "reject",
+      spec_amend_started_at: 20,
+      spec_path: "docs/specs/spec-cycle.md",
+    }),
+  } as any);
+
+  const res = await host.harness.runCli(["dequeue", key, "--reason", "owner cancelled", "--json"]);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "spec");
+  assert.equal(task.status, "cancelled");
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amend_aborted_base_sha, undefined);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "aborted");
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.spec_sha, previousSpecSha);
+  assert.ok(contract.approval_id?.includes(previousSpecSha));
+});
+
+
+function plug432ApproveRepo() {
+  const dir = makeTempDir("p432-approve-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  fs.mkdirSync(path.join(dir, "docs/specs"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  writeFileSync(path.join(dir, "docs/specs/contract.md"), "# Accepted\n");
+  git(["add", "."]); git(["commit", "-qm", "docs: accepted"]);
+  const contractSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(path.join(dir, "docs/specs/contract.md"), "# Drifted\n");
+  writeFileSync(path.join(dir, "src/code.ts"), "export const x = 1;\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: code with drift"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(path.join(dir, "docs/specs/amendment.md"), "# Amendment\n");
+  git(["add", "docs/specs/amendment.md"]); git(["commit", "-qm", "docs: amendment"]);
+  const headSha = git(["rev-parse", "HEAD"]);
+  return { dir, contractSha, preSha, headSha };
+}
+
+function insertManualAmendmentGateTask(store: DelegationStore, key: string, fx: ReturnType<typeof plug432ApproveRepo>) {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "manual",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: "docs/specs/contract.md",
+    specSha: fx.contractSha,
+    approvalId: `appr:proj_1:${key}:${fx.contractSha}:1`,
+  });
+  store.revokeSpecContractApproval(key, 10);
+  store.updateTask(key, {
+    node: "owner_gate",
+    status: "waiting_approval",
+    result_sha: fx.preSha,
+    spec_sha: fx.headSha,
+    payload: JSON.stringify({
+      gate_stage: "pre_code",
+      pre_spec_amend_sha: fx.preSha,
+      previous_spec_sha: fx.contractSha,
+      spec_sha: fx.headSha,
+      spec_path: "docs/specs/contract.md",
+    }),
+  } as any);
+}
+
+test("PLUG-432: manual approve writes the amendment union contract and finishes the cycle", async () => {
+  const fx = plug432ApproveRepo();
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+  const key = "P432-MANUAL-OK";
+  insertManualAmendmentGateTask(store, key, fx);
+
+  const out = await runApprove(key, undefined, {
+    store,
+    ctx: { cwd: fx.dir } as any,
+    workGraphMode: "strict",
+    cmd: createCmd(),
+  } as any);
+  assert.equal(out.ok, true);
+  assert.equal(out.task.node, "code");
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.spec_sha, fx.headSha);
+  assert.equal(contract.prepared_base_sha, fx.preSha);
+  assert.deepEqual(
+    (contract.spec_path ?? "").split(",").filter(Boolean).sort(),
+    ["docs/specs/amendment.md", "docs/specs/contract.md"].sort(),
+  );
+  const payload = JSON.parse(store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, fx.headSha);
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "accepted");
+  assert.ok(payload.approval_id?.includes(fx.headSha));
+});
+
+test("PLUG-432: manual approve git timeout refuses before contract write or transition", async () => {
+  const fx = plug432ApproveRepo();
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+  const key = "P432-MANUAL-TIMEOUT";
+  insertManualAmendmentGateTask(store, key, fx);
+  const real = createCmd();
+  const flaky = {
+    run: async (file: string, args: string[], opts?: unknown) => {
+      if (file === "git" && args[0] === "merge-base" && args.includes(fx.contractSha) && args.includes(fx.preSha)) {
+        return { exitCode: 1, stdout: "", stderr: "git timed out", timedOut: true };
+      }
+      return real.run(file, args, opts as any);
+    },
+  };
+
+  const err = await runApprove(key, undefined, {
+    store,
+    ctx: { cwd: fx.dir } as any,
+    workGraphMode: "strict",
+    cmd: flaky,
+  } as any).then(() => null, (e) => e);
+  assert.equal(err?.code, "spec-gate-violation");
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "owner_gate");
+  assert.equal(task.status, "waiting_approval");
+  const contract = store.getSpecContract(key)!;
+  assert.equal(contract.spec_sha, null);
+  assert.equal(contract.approval_id, null);
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, fx.preSha);
+  assert.equal(payload.spec_amended_sha, undefined);
+});
+
+test("PLUG-432: a second amendment uses the previous amended SHA and history remains capped at 10", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const key = "P432-SECOND";
+  const preSha = "a".repeat(40);
+  const firstAmendedSha = "b".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: "docs/specs/second.md",
+    specSha: firstAmendedSha,
+    approvalId: `appr:proj_1:${key}:${firstAmendedSha}:1`,
+  });
+  store.updateTask(key, {
+    node: "review",
+    status: "running",
+    result_sha: preSha,
+    spec_sha: firstAmendedSha,
+    payload: JSON.stringify({
+      spec_amended_sha: firstAmendedSha,
+      spec_amend_history: Array.from({ length: 10 }, (_, i) => ({
+        pre_spec_amend_sha: `${i}`.repeat(40), outcome: "accepted",
+      })),
+    }),
+  } as any);
+  const res = await host.harness.runCli(
+    ["reject", key, "--target", "spec", "--reason", "second amendment", "--json"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(res.exitCode, 0, res.stdout);
+  const task = store.getTask(key)!;
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(task.node, "spec");
+  assert.equal(payload.pre_spec_amend_sha, firstAmendedSha);
+  assert.equal(payload.previous_spec_sha, firstAmendedSha);
+  assert.equal(payload.spec_amend_cycles, 1);
+  assert.equal(payload.spec_amend_history.length, 10);
+  assert.equal(store.getSpecContract(key)!.spec_sha, null);
+});
+
+test("PLUG-432: fix with an accepted spec can amend after code and escalates to feature", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const key = "P432-FIXESC";
+  const resultSha = "c".repeat(40);
+  const contractSha = "d".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    route: "fix",
+    level: "simple",
+    confirmationMode: "auto",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "bugfix",
+    specPath: "docs/specs/fix-contract.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_1:${key}:${contractSha}:1`,
+  });
+  store.updateTask(key, {
+    node: "design_check",
+    status: "running",
+    result_sha: resultSha,
+    spec_sha: contractSha,
+    payload: JSON.stringify({ spec_path: "docs/specs/fix-contract.md" }),
+  } as any);
+  const res = await host.harness.runCli(
+    ["reject", key, "--target", "spec", "--reason", "fix needs spec amendment", "--json"],
+    { threadId: "thr_coord" } as any,
+  );
+  assert.equal(res.exitCode, 0, res.stdout);
+  const task = store.getTask(key)!;
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(task.node, "spec");
+  assert.equal(task.route, "feature");
+  assert.equal(payload.route_escalated, "feature");
+  assert.equal(payload.pre_spec_amend_sha, resultSha);
+  assert.equal(payload.previous_spec_sha, contractSha);
+  assert.equal(store.getSpecContract(key)!.spec_sha, null);
+});
+
+test("PLUG-432: owner-gate reject and blocked resume to design preserve the amendment and mark design pass", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const db = (host.bb.storage as any).database();
+  const store = new DelegationStore(db);
+  const preSha = "a".repeat(40);
+  const previousSpecSha = "b".repeat(40);
+  const setup = (key: string, node: string, status: string) => {
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "manual",
+    } as any);
+    store.updateTask(key, {
+      node,
+      status,
+      result_sha: preSha,
+      payload: JSON.stringify({
+        gate_stage: node === "owner_gate" ? "pre_code" : undefined,
+        pre_spec_amend_sha: preSha,
+        previous_spec_sha: previousSpecSha,
+        spec_amend_cycles: 1,
+      }),
+    } as any);
+  };
+
+  setup("P432-DESIGN-GATE", "owner_gate", "waiting_approval");
+  const rejectRes = await host.harness.runCli(
+    ["reject", "P432-DESIGN-GATE", "--target", "design", "--reason", "redesign", "--json"],
+    {} as any,
+  );
+  assert.equal(rejectRes.exitCode, 0, rejectRes.stdout);
+  let payload = JSON.parse(store.getTask("P432-DESIGN-GATE")!.payload ?? "{}");
+  assert.equal(store.getTask("P432-DESIGN-GATE")!.node, "design");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_amend_design_pass, true);
+  assert.equal(payload.spec_amended_sha, undefined);
+
+  setup("P432-DESIGN-RESUME", "spec", "blocked");
+  const resumeRes = await host.harness.runCli(
+    ["resume", "P432-DESIGN-RESUME", "--target", "design", "--json"],
+    {} as any,
+  );
+  assert.equal(resumeRes.exitCode, 0, resumeRes.stdout + resumeRes.stderr);
+  payload = JSON.parse(store.getTask("P432-DESIGN-RESUME")!.payload ?? "{}");
+  assert.equal(store.getTask("P432-DESIGN-RESUME")!.node, "design");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_amend_design_pass, true);
+  assert.equal(payload.spec_amended_sha, undefined);
+});
+
 // ── §32.1 п.1, §31.9 п.5 (PLUG-441 заход 12): исключение strict mode для шага 2 восстановления spec ──
 
 test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --level spec in strict when node=spec, status=running and no active delegation", async () => {
@@ -3926,4 +4451,41 @@ test("§31.9 п.5 PLUG-441: RPC ownerReject pushes step 2 command to coordinator
     coordMsg.text.includes(`bb orchestrator delegate ${key} --level spec`),
     `coordinator message must include step 2 command, got: ${coordMsg.text}`,
   );
+});
+
+test("PLUG-432 §31.9 п. 8: review.verdict carries the optional target additively", async () => {
+  const host = await hostWith({ workGraph: "strict" });
+  const store = new DelegationStore((host.bb.storage as any).database());
+  const parsed = validRoleVerdictInText('{"verdict":"CHANGES","blockers":1,"target":"spec"}', "auditor");
+  assert.deepEqual(parsed, { verdict: "CHANGES", blockers: 1, target: "spec" });
+  assert.deepEqual(validRoleVerdictInText('{"verdict":"OK","blockers":0}', "auditor"), { verdict: "OK", blockers: 0 });
+  assert.deepEqual(
+    validRoleVerdictInText('{"verdict":"CHANGES","blockers":1,"target":"elsewhere"}', "auditor"),
+    { verdict: "CHANGES", blockers: 1 },
+  );
+
+  const ids: number[] = [];
+  for (const target of ["spec", undefined] as const) {
+    const d = store.insert({
+      taskKey: "VERDICT-TARGET",
+      projectId: "proj_1",
+      coordinatorThreadId: "thr_coord",
+      level: "review",
+      route: "review-route",
+      preset: "review-preset",
+      provider: "test",
+    });
+    store.setStatus(d.id, "running");
+    assert.equal(store.setStatusIf(d.id, "running", "done", {
+      reviewVerdict: { verdict: "CHANGES", blockers: 1, ...(target ? { target } : {}) },
+    }), true);
+    ids.push(d.id);
+  }
+  const events = store.listEvents("review.verdict").map((ev) => JSON.parse(ev.payload));
+  const withTarget = events.find((p) => p.delegationId === ids[0]);
+  const withoutTarget = events.find((p) => p.delegationId === ids[1]);
+  assert.equal(withTarget?.target, "spec");
+  assert.equal("target" in (withoutTarget ?? {}), false);
+  assert.equal(immutableReviewVerdict(store, store.get(ids[0]!)!, "auditor")?.target, "spec");
+  assert.equal(immutableReviewVerdict(store, store.get(ids[1]!)!, "auditor")?.target, undefined);
 });

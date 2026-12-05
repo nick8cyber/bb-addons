@@ -14,6 +14,7 @@ import {
   quotaGroupsForOneOff,
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
+  resolveMaxReviewRounds,
   type Policy,
 } from "../src/policy.js";
 
@@ -832,3 +833,34 @@ test("§34.1 (ADR-0037): pickRoute with skipSameModelAsExecutor skips matching r
   assert.ok(picked3.warning?.includes("reviewer-same-model"));
 });
 
+
+test("PLUG-432: maxReviewRounds validation and default", () => {
+  const base = JSON.parse(VALID);
+
+  const absent = parsePolicy(JSON.stringify(base), presets);
+  assert.equal(absent.errors.length, 0);
+  assert.equal(resolveMaxReviewRounds(absent.policy), 6);
+
+  for (const value of [1, 20]) {
+    const doc = { ...base, maxReviewRounds: value };
+    const load = parsePolicy(JSON.stringify(doc), presets);
+    assert.equal(load.errors.length, 0);
+    assert.equal(load.policy?.maxReviewRounds, value);
+    assert.equal(resolveMaxReviewRounds(load.policy), value);
+  }
+
+  for (const value of [0, 21, 2.5, "6", null, true]) {
+    const doc = { ...base, maxReviewRounds: value };
+    const load = parsePolicy(JSON.stringify(doc), presets);
+    assert.equal(load.errors.length, 0, `invalid value ${value} must warn, not invalidate policy`);
+    assert.equal(load.policy?.maxReviewRounds, undefined);
+    assert.equal(resolveMaxReviewRounds(load.policy), 6);
+    assert.ok(
+      load.warnings.some((w) => w.path === "maxReviewRounds"),
+      `expected warning for ${String(value)}`,
+    );
+  }
+
+  const changed = parsePolicy(JSON.stringify({ ...base, maxReviewRounds: 4 }), presets);
+  assert.equal(resolveMaxReviewRounds(changed.policy), 4);
+});

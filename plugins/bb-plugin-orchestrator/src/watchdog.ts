@@ -2993,6 +2993,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     verdict?: "OK" | "CHANGES";
     blockers?: number | null;
     audit?: AuditVerdict;
+    target?: "code" | "design" | "spec";
     readFailure?: boolean;
   }> => {
     let outputFailure = false;
@@ -3020,6 +3021,7 @@ export function createWatchdog(deps: WatchdogDeps) {
               verdict: v.verdict as "OK" | "CHANGES",
               blockers: v.blockers,
               audit: v.audit,
+              ...(v.target ? { target: v.target } : {}),
             };
           }
         }
@@ -3052,6 +3054,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           verdict: v.verdict as "OK" | "CHANGES",
           blockers: v.blockers,
           audit: v.audit,
+          ...(v.target ? { target: v.target } : {}),
         };
       }
     } catch (e) {
@@ -3201,7 +3204,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // транзакцией, что и переход в done (у release-audit исход —
       // события выкладки).
       let reviewVerdict:
-        | { verdict: string; blockers: number | null; findings?: unknown }
+        | { verdict: string; blockers: number | null; findings?: unknown; target?: "code" | "design" | "spec" }
         | undefined;
       if (r31Role === "auditor" || r31Role === "release-audit") {
         const verdictCheck = await reviewerVerdict(row, r31Role);
@@ -3348,6 +3351,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           reviewVerdict = {
             verdict: verdictCheck.verdict,
             blockers: verdictCheck.blockers ?? null,
+            ...(verdictCheck.target ? { target: verdictCheck.target } : {}),
           };
         } else if (r31Role === "release-audit" && verdictCheck.audit) {
           reviewVerdict = {

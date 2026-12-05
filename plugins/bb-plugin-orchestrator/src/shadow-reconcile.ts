@@ -22,11 +22,13 @@ import type {
 } from "./store.js";
 import { normalizeTaskKey } from "./store.js";
 import {
+  DEFAULT_MAX_REVIEW_ROUNDS,
   resolveTransition,
   type TransitionCounters,
   type TransitionEvent,
 } from "./transition-matrix.js";
-import type { Policy } from "./policy.js";
+import { resolveMaxReviewRounds, type Policy } from "./policy.js";
+import { resolveHasSpecPath } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import type { WorkGraphOverride } from "./workgraph-mode.js";
 
@@ -113,6 +115,107 @@ export function readMirror(payload: Record<string, unknown>): MirrorState {
     return { dispatched: obj.dispatched === true, last_verdict: { ...lv } };
   }
   return { dispatched: false, last_verdict: {} };
+}
+
+function isRealShadowResultSha(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+}
+
+function clearShadowSpecAmendFields(payload: Record<string, unknown>): void {
+  for (const key of [
+    "pre_spec_amend_sha", "previous_spec_sha", "spec_amend_origin",
+    "spec_amend_from_node", "spec_amend_started_at", "spec_amend_design_pass",
+  ]) delete payload[key];
+}
+
+function appendShadowSpecAmendHistory(payload: Record<string, unknown>, entry: Record<string, unknown>): void {
+  const old = Array.isArray(payload.spec_amend_history) ? payload.spec_amend_history : [];
+  payload.spec_amend_history = [...old.slice(-9), entry];
+}
+
+/** Nodes through which an open amendment travels in the mirror (§32.5.2). */
+function isShadowSpecAmendContinuationNode(node: TaskNode): boolean {
+  return node === "spec" || node === "spec_review" || node === "design" || node === "owner_gate";
+}
+
+/**
+ * Mirror the observable part of the PLUG-432 amendment lifecycle (§32.5.2).
+ * Strict mode owns the authoritative implementation in workgraph.ts; shadow
+ * only keeps the payload shape consistent with the manual actions it follows
+ * and never writes or restores the spec contract.
+ */
+function applyShadowSpecAmendLifecycle(opts: {
+  store: DelegationStore;
+  task: TaskQueueRow;
+  payload: Record<string, unknown>;
+  action: ShadowAction;
+  target: { node: TaskNode };
+  mirror: MirrorState;
+  now: number;
+}): void {
+  const { store, task, payload, action, target, mirror, now } = opts;
+  if (target.node === "spec" && task.node !== "spec" && !payload.pre_spec_amend_sha) {
+    const delegationId =
+      action.command === "delegate" || action.command === "merge" ? action.delegationId ?? null : null;
+    const continueFrom = delegationId != null ? store.get(delegationId)?.continue_from ?? null : null;
+    const resultSha = isRealShadowResultSha(continueFrom)
+      ? continueFrom
+      : task.result_sha ?? (typeof payload.result_sha === "string" ? payload.result_sha : null);
+    if (isRealShadowResultSha(resultSha)) {
+      const previous = store.getSpecContract(task.task_key)?.spec_sha ?? task.spec_sha ??
+        (typeof payload.spec_sha === "string" ? payload.spec_sha : null);
+      payload.pre_spec_amend_sha = resultSha;
+      if (previous) payload.previous_spec_sha = previous;
+      payload.spec_amend_origin ??= "shadow";
+      payload.spec_amend_from_node = task.node;
+      payload.spec_amend_started_at = now;
+      payload.spec_amend_cycles = (Number(payload.spec_amend_cycles) || 0) + 1;
+      for (const key of [
+        "spec_review_verdict", "spec_review_blockers", "spec_gate_error", "spec_gate_hint",
+        "review_verdict", "review_blockers", "design_check_verdict", "design_check_blockers",
+        "design_check_target", "spec_done", "code_done", "spec_amend_aborted_base_sha",
+      ]) delete payload[key];
+      // A verdict issued before the amendment is not a verdict on it, even OK.
+      delete mirror.last_verdict.spec_review;
+      delete mirror.last_verdict.review;
+      delete mirror.last_verdict.design_check;
+    }
+  }
+  if (!payload.pre_spec_amend_sha) return;
+  if (target.node === "design") {
+    payload.spec_amend_design_pass = true;
+    return;
+  }
+  if (isShadowSpecAmendContinuationNode(target.node)) return;
+  if (target.node === "code" && mirror.last_verdict.spec_review === "OK") {
+    const specSha = task.spec_sha ?? (typeof payload.spec_sha === "string" ? payload.spec_sha : null);
+    if (specSha) {
+      appendShadowSpecAmendHistory(payload, {
+        pre_sha: payload.pre_spec_amend_sha,
+        previous_spec_sha: payload.previous_spec_sha ?? null,
+        spec_sha: specSha,
+        at: now,
+        outcome: "accepted",
+      });
+      payload.spec_amended_sha = specSha;
+      clearShadowSpecAmendFields(payload);
+      delete payload.spec_amend_aborted_base_sha;
+      return;
+    }
+  }
+  // Off-matrix exit (code without a fresh spec_review OK, or any other node):
+  // the cycle is aborted without spec_amended_sha.
+  if (target.node === "code") payload.spec_amend_aborted_base_sha = payload.pre_spec_amend_sha;
+  appendShadowSpecAmendHistory(payload, {
+    pre_sha: payload.pre_spec_amend_sha,
+    previous_spec_sha: payload.previous_spec_sha ?? null,
+    spec_sha: null,
+    at: now,
+    outcome: "aborted",
+    actor: "shadow:follow",
+  });
+  clearShadowSpecAmendFields(payload);
+  delete payload.spec_amended_sha;
 }
 
 /** Роль уровня по политике (§2.3, §27.3) — без импорта workgraph.ts. */
@@ -321,9 +424,14 @@ const PROBES: Probe[] = [
   { event: { type: "checks_result", exitCode: 1 }, success: false },
   { event: { type: "review_verdict", verdict: "OK", blockers: 0 }, verdict: "OK", success: true },
   { event: { type: "review_verdict", verdict: "CHANGES", blockers: 1 }, verdict: "CHANGES", success: false },
+  { event: { type: "review_verdict", verdict: "CHANGES", blockers: 1, target: "spec" }, verdict: "CHANGES", success: false },
   { event: { type: "design_check_verdict", verdict: "OK", blockers: 0 }, verdict: "OK", success: true },
   { event: { type: "design_check_verdict", verdict: "CHANGES", blockers: 1, target: "code" }, verdict: "CHANGES", success: false },
   { event: { type: "design_check_verdict", verdict: "CHANGES", blockers: 1, target: "design" }, verdict: "CHANGES", success: false },
+  { event: { type: "design_check_verdict", verdict: "CHANGES", blockers: 1, target: "spec" }, verdict: "CHANGES", success: false },
+  { event: { type: "post_code_reject", reason: "probe", target: "spec", isOwnerOrCoordinator: true }, success: false },
+  { event: { type: "code_reject", reason: "probe", target: "spec", isOwnerOrCoordinator: true }, success: false },
+  { event: { type: "release_failed_checks_conflict_reject", reason: "probe" }, success: false },
   { event: { type: "release_published", prMode: false }, success: true },
   { event: { type: "research_delivered", report: "probe" }, success: true },
 ];
@@ -331,8 +439,14 @@ const PROBES: Probe[] = [
 const graphCache = new Map<string, GraphEdge[]>();
 
 /** Рёбра матрицы §28.1 между разными узлами для маршрута и режима. */
-export function matrixEdges(route: TaskRoute, mode: ConfirmationMode): GraphEdge[] {
-  const cacheKey = `${route}:${mode}`;
+export function matrixEdges(
+  route: TaskRoute,
+  mode: ConfirmationMode,
+  opts: { maxRounds?: number; hasSpecPath?: boolean } = {},
+): GraphEdge[] {
+  const maxRounds = opts.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
+  const hasSpecPath = opts.hasSpecPath === true;
+  const cacheKey = `${route}:${mode}:${maxRounds}:${hasSpecPath ? 1 : 0}`;
   const hit = graphCache.get(cacheKey);
   if (hit) return hit;
   const edges: GraphEdge[] = [];
@@ -350,6 +464,8 @@ export function matrixEdges(route: TaskRoute, mode: ConfirmationMode): GraphEdge
           mode,
           counters: ZERO,
           gateStage: p.gate,
+          maxRounds,
+          hasSpecPath,
         });
       } catch {
         continue;
@@ -403,13 +519,19 @@ export function findMatrixPath(input: {
   to: TaskNode;
   approve: boolean;
   lastVerdict: MirrorState["last_verdict"];
+  maxRounds?: number;
+  hasSpecPath?: boolean;
+  allowCodeIntermediate?: boolean;
 }): TaskNode[] | null {
-  const edges = matrixEdges(input.route, input.mode);
+  const edges = matrixEdges(input.route, input.mode, {
+    maxRounds: input.maxRounds,
+    hasSpecPath: input.hasSpecPath,
+  });
   const allowedMid = new Set<TaskNode>(MACHINE_NODES);
   if (input.approve) allowedMid.add("owner_gate");
   const targetGate = input.to === "code" ? "pre_code" : "pre_release";
-  type State = { node: TaskNode; path: TaskNode[] };
-  const queue: State[] = [{ node: input.from, path: [] }];
+  type State = { node: TaskNode; path: TaskNode[]; releaseFailed: boolean };
+  const queue: State[] = [{ node: input.from, path: [], releaseFailed: false }];
   const seen = new Set<TaskNode>([input.from]);
   while (queue.length) {
     const cur = queue.shift()!;
@@ -424,14 +546,25 @@ export function findMatrixPath(input: {
         }
         if (e.event === "owner_approve" && !input.approve) continue;
       } else {
-        // машинные узлы и шлюз проходятся только успешным исходом
-        if (!e.success) continue;
+        // Машинные узлы и шлюз проходятся только успешным исходом; само
+        // целевое ребро может быть отрицательным/ручным (например reject
+        // в spec), потому что фактический узел уже известен наблюдателю.
+        if (!e.success && e.to !== input.to) continue;
       }
       if (e.event === "owner_approve" && e.gate !== targetGate) continue;
       if (e.to === input.to) return cur.path;
-      if (!allowedMid.has(e.to) || seen.has(e.to)) continue;
+      const releaseFailureEdge =
+        first && e.event === "release_failed_checks_conflict_reject" && e.to === "code";
+      const codeIntermediate =
+        e.to === "code" &&
+        (input.allowCodeIntermediate === true || cur.releaseFailed || releaseFailureEdge);
+      if ((!allowedMid.has(e.to) && !codeIntermediate) || seen.has(e.to)) continue;
       seen.add(e.to);
-      queue.push({ node: e.to, path: [...cur.path, e.to] });
+      queue.push({
+        node: e.to,
+        path: [...cur.path, e.to],
+        releaseFailed: cur.releaseFailed || releaseFailureEdge,
+      });
     }
   }
   return null;
@@ -444,19 +577,23 @@ function roundCapExceeded(
   action: ShadowAction,
   target: { node: TaskNode },
   mirror: MirrorState,
+  configuredMaxRounds?: number,
 ): boolean {
   const cur = task.node;
   const tgt = target.node;
   const same = cur === tgt;
+  // §32.5.8 / PLUG-432: shadow repeat classification uses the default
+  // review-round ceiling (6); release attempts stay capped at 3 below.
+  const maxReviewRounds = configuredMaxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
   if (action.command === "delegate") {
-    if (tgt === "review" && task.code_review_rounds >= 3) return true;
-    if (tgt === "spec_review" && task.spec_review_rounds >= 3) return true;
-    if (!same && tgt === "code" && cur === "review" && task.code_review_rounds >= 3) return true;
-    if (!same && tgt === "spec" && cur === "spec_review" && task.spec_review_rounds >= 3) return true;
-    if (!same && tgt === "design" && cur === "design_check" && task.design_check_rounds >= 3) return true;
+    if (tgt === "review" && task.code_review_rounds >= maxReviewRounds) return true;
+    if (tgt === "spec_review" && task.spec_review_rounds >= maxReviewRounds) return true;
+    if (!same && tgt === "code" && cur === "review" && task.code_review_rounds >= maxReviewRounds) return true;
+    if (!same && tgt === "spec" && cur === "spec_review" && task.spec_review_rounds >= maxReviewRounds) return true;
+    if (!same && tgt === "design" && cur === "design_check" && task.design_check_rounds >= maxReviewRounds) return true;
     if (same && mirror.dispatched) {
-      if (tgt === "code" && task.code_attempts >= 3) return true;
-      if (tgt === "spec" && task.spec_attempts >= 3) return true;
+      if (tgt === "code" && task.code_attempts >= maxReviewRounds) return true;
+      if (tgt === "spec" && task.spec_attempts >= maxReviewRounds) return true;
     }
   }
   if (action.command === "merge" && same && mirror.dispatched && task.release_attempts >= 3) {
@@ -470,6 +607,7 @@ export function classifyShadowAction(
   task: TaskQueueRow,
   action: ShadowAction,
   target: { node: TaskNode; status: TaskStatus } | null,
+  context: { store?: DelegationStore; policy?: Policy | null } = {},
 ): ShadowVerdict {
   if (!target) {
     return {
@@ -530,7 +668,10 @@ export function classifyShadowAction(
       );
     }
   }
-  if (roundCapExceeded(task, action, target, mirror)) {
+  const maxReviewRounds = resolveMaxReviewRounds(context.policy);
+  const hasSpecPath = context.store ? resolveHasSpecPath(context.store, task) : false;
+  const specAmendActive = typeof payload.pre_spec_amend_sha === "string";
+  if (roundCapExceeded(task, action, target, mirror, maxReviewRounds)) {
     return skip("skip-6", "round-cap-exceeded", null);
   }
 
@@ -543,12 +684,15 @@ export function classifyShadowAction(
       to: tgt,
       approve: action.command === "approve",
       lastVerdict: lv,
+      maxRounds: maxReviewRounds,
+      hasSpecPath,
+      allowCodeIntermediate: specAmendActive,
     });
     if (path) {
       return {
         verdict: "match",
         rule: "3",
-        graph_only: path.filter((n) => MACHINE_NODES.has(n)),
+        graph_only: path.filter((n) => MACHINE_NODES.has(n) || n === "code"),
       };
     }
   } else {
@@ -655,7 +799,10 @@ export function shadowFollow(
     if (!task) return { ok: false };
     const now = opts.now ?? Date.now();
     const target = mapActionToTarget(task, action, opts.policy);
-    const verdict = classifyShadowAction(task, action, target);
+    const verdict = classifyShadowAction(task, action, target, {
+      store,
+      policy: opts.policy,
+    });
     const delegationId =
       action.command === "delegate" || action.command === "merge"
         ? (action.delegationId ?? null)
@@ -699,9 +846,27 @@ export function shadowFollow(
     const payload = parseTaskPayload(task.payload);
     const prevMirror = readMirror(payload);
     const mirror = nextMirror(task, action, target);
+    const mirrorPayload: Record<string, unknown> = { ...payload, mirror };
+    applyShadowSpecAmendLifecycle({
+      store,
+      task,
+      payload: mirrorPayload,
+      action,
+      target,
+      mirror,
+      now,
+    });
+    if (
+      target.node === "spec" &&
+      task.route === "fix" &&
+      resolveHasSpecPath(store, task)
+    ) {
+      mirrorPayload.route_escalated = "feature";
+    }
     const updates: Partial<TaskQueueRow> = {
       ...counterUpdates(task, action, target, prevMirror),
-      payload: JSON.stringify({ ...payload, mirror }),
+      ...(mirrorPayload.route_escalated === "feature" && task.route === "fix" ? { route: "feature" as TaskRoute } : {}),
+      payload: JSON.stringify(mirrorPayload),
     };
     const tr = store.transitionTask(
       {
@@ -1087,6 +1252,7 @@ export function shadowObserveStoreEvent(
         }
       })();
       if (attachKind === "spec_review") stage = "spec_review";
+      else if (attachKind === "review") stage = "review";
       else if (task.node === "spec_review" || task.node === "spec") stage = "spec_review";
     }
     const blockers = typeof doc.blockers === "number" ? doc.blockers : null;

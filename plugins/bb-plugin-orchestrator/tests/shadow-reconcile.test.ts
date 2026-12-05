@@ -21,6 +21,7 @@ import {
   releaseRefusalCountedByEvent,
   reverseReviewLevel,
   SHADOW_RECONCILE_STARTED_EVENT,
+  shadowFollow,
 } from "../src/shadow-reconcile.js";
 import {
   parseWorkGraphProjects,
@@ -565,7 +566,7 @@ test("§32.5.8 2в: feature manual, merge после ревью кода OK бе
   assert.equal(c.store.getTask("SMK-5")!.node, "release", "запись всё равно следует за фактом");
 });
 
-test("§32.5.8 2г: repeat в code, match 3 review → code после CHANGES, четвёртый круг ревью → skip round-cap-exceeded", async () => {
+test("§32.5.8 2г: repeat в code, match 3 review → code после CHANGES, счётчик 6 → skip round-cap-exceeded", async () => {
   const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
   const k = "SMK-6";
   const c1 = await delegate(c, k, "complex"); // приём в code
@@ -574,7 +575,7 @@ test("§32.5.8 2г: repeat в code, match 3 review → code после CHANGES, 
   finish(c, c2);
   let rows = followRows(c.store.listTransitions(k));
   assert.equal(rows.at(-1)!.verdict, "repeat");
-  for (let round = 1; round <= 3; round++) {
+  for (let round = 1; round <= 5; round++) {
     const rv = await delegate(c, k, "review");
     assert.equal(c.store.getTask(k)!.node, "review");
     finish(c, rv, "CHANGES");
@@ -583,17 +584,19 @@ test("§32.5.8 2г: repeat в code, match 3 review → code после CHANGES, 
     finish(c, code);
     rows = followRows(c.store.listTransitions(k));
     const last = rows.at(-1)!;
-    if (round < 3) {
+    if (round < 5) {
       assert.equal(last.verdict, "match", `round ${round}: review → code после CHANGES`);
       assert.equal(last.rule, "3");
     }
   }
-  const rv4 = await delegate(c, k, "review");
-  finish(c, rv4, "CHANGES");
+  // Классификация выполняется до завершения нового ревью; потолок 6
+  // проверяется по уже накопленному счётчику.
+  c.store.updateTask(k, { code_review_rounds: 6 });
+  await delegate(c, k, "review");
   rows = followRows(c.store.listTransitions(k));
-  const fourth = rows.filter((r) => r.command === "delegate" && r.node === "review").at(-1)!;
-  assert.equal(fourth.verdict, "skip");
-  assert.equal(fourth.detail.reason, "round-cap-exceeded");
+  const capped = rows.filter((r) => r.command === "delegate" && r.node === "review").at(-1)!;
+  assert.equal(capped.verdict, "skip");
+  assert.equal(capped.detail.reason, "round-cap-exceeded");
 });
 
 test("§32.5.8 2д: research с ключом → приём route=research, branch=NULL, node=research; release-audit → 0 записей", async () => {
@@ -1311,4 +1314,315 @@ test("§32.6 п. 5: adopt §32.5.1 of high level delegation creates task_queue e
   assert.equal(task.route, "feature");
   assert.equal(task.node, "code");
   assert.equal(task.status, "running");
+});
+
+
+// ── §32.5.8 тесты 12–20 (PLUG-432): пост-кодовая правка спецификации ──
+
+function mergeTaskPayload(c: Ctx, key: string, patch: Record<string, unknown>) {
+  const task = c.store.getTask(key)!;
+  const payload = JSON.parse(task.payload ?? "{}");
+  c.store.updateTask(key, { payload: JSON.stringify({ ...payload, ...patch }) });
+  return JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+}
+
+test("§32.5.8 12 PLUG-432: delegate spec из code/checks/review/design_check — match, не skip-7", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  for (const [index, node] of ["code", "checks", "review", "design_check"].entries()) {
+    const key = `SA12-${index}`;
+    finish(c, await delegate(c, key, "complex"));
+    c.store.updateTask(key, {
+      node,
+      status: "running",
+      result_sha: `${String(index + 1).repeat(40)}`,
+    } as any);
+    await delegate(c, key, "spec");
+    const last = followRows(c.store.listTransitions(key)).at(-1)!;
+    assert.equal(last.command, "delegate");
+    assert.equal(last.node, "spec");
+    assert.equal(last.verdict, "match", `${node}: ${JSON.stringify(last.detail)}`);
+    assert.notEqual(last.detail?.reason, "matrix-violation");
+  }
+});
+
+test("§32.5.8 13 PLUG-432: цикл spec→spec_review→code match; spec_review OK→review имеет graph-only code", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA13-1";
+  const reviewArgs = specReviewArgs(c, key);
+  const preSha = reviewArgs[reviewArgs.indexOf("--base-sha") + 1]!;
+  const newSpecSha = reviewArgs[reviewArgs.indexOf("--from") + 1]!;
+  finish(c, await delegate(c, key, "complex"));
+  c.store.updateTask(key, { node: "review", status: "running", result_sha: preSha } as any);
+  const specDelegation = await delegate(c, key, "spec");
+  finish(c, specDelegation);
+  let payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+
+  const sr = await delegate(c, key, "review", reviewArgs);
+  finish(c, sr, "OK");
+  mergeTaskPayload(c, key, { spec_sha: newSpecSha });
+  c.store.updateTask(key, { spec_sha: newSpecSha } as any);
+  finish(c, await delegate(c, key, "complex"));
+  let rows = followRows(c.store.listTransitions(key));
+  assert.equal(rows.at(-1)!.verdict, "match");
+  assert.equal(c.store.getTask(key)!.node, "code");
+  payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, newSpecSha);
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+
+  const skipped = "SA13-2";
+  finish(c, await delegate(c, skipped, "complex"));
+  c.store.updateTask(skipped, { node: "spec_review", status: "running", result_sha: preSha, spec_sha: newSpecSha } as any);
+  mergeTaskPayload(c, skipped, {
+    pre_spec_amend_sha: preSha,
+    spec_sha: newSpecSha,
+    mirror: { dispatched: false, last_verdict: { spec_review: "OK" } },
+  });
+  await delegate(c, skipped, "review", ["--kind", "review", "--from", preSha]);
+  rows = followRows(c.store.listTransitions(skipped));
+  const last = rows.filter((r) => r.verdict !== "graph-only").at(-1)!;
+  assert.equal(last.verdict, "match", JSON.stringify(last.detail));
+  assert.equal(last.node, "review");
+  assert.ok(rows.some((r) => r.verdict === "graph-only" && r.node === "code"));
+});
+
+test("§32.5.8 14 PLUG-432: simple и fix без принятой спеки не имеют права на post-code spec", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  for (const [key, route] of [["SA14-S", "simple"], ["SA14-F", "fix"]] as const) {
+    c.tracker.set(key, { route });
+    finish(c, await delegate(c, key, route === "simple" ? "simple" : "complex"));
+    c.store.updateTask(key, { node: "review", status: "running", result_sha: "c".repeat(40) } as any);
+    assert.equal(c.store.getTask(key)!.route, route);
+    await delegate(c, key, "spec");
+    const last = followRows(c.store.listTransitions(key)).at(-1)!;
+    assert.equal(last.verdict, "skip");
+    assert.equal(last.rule, "skip-7");
+    assert.equal(last.detail?.reason, "matrix-violation");
+  }
+});
+
+test("§32.5.8 15 PLUG-432: fix с принятой спекой после delegate spec становится feature", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA15-F";
+  c.tracker.set(key, { route: "fix" });
+  finish(c, await delegate(c, key, "complex"));
+  const specSha = "d".repeat(40);
+  c.store.saveSpecContract({
+    taskKey: key,
+    projectId: PROJECT,
+    kind: "bugfix",
+    specPath: "docs/specs/fix.md",
+    specSha,
+    approvalId: `appr:${PROJECT}:${key}:${specSha}:1`,
+  });
+  mergeTaskPayload(c, key, { spec_path: "docs/specs/fix.md" });
+  c.store.updateTask(key, { node: "review", status: "running", result_sha: "e".repeat(40), spec_sha: specSha } as any);
+  await delegate(c, key, "spec");
+  const task = c.store.getTask(key)!;
+  assert.equal(task.route, "feature");
+  assert.equal(task.node, "spec");
+  const last = followRows(c.store.listTransitions(key)).at(-1)!;
+  assert.equal(last.verdict, "match");
+});
+
+test("§32.5.8 16 PLUG-432: round-cap читается из maxReviewRounds политики", async () => {
+  const policy = { ...POLICY, maxReviewRounds: 3 };
+  const c = (await makeHost({ approvalMode: "auto", policy: JSON.stringify(policy) })) as Ctx;
+  const key = "SA16-CAP";
+  finish(c, await delegate(c, key, "complex"));
+  c.store.updateTask(key, { code_review_rounds: 3 } as any);
+  await delegate(c, key, "review");
+  const last = followRows(c.store.listTransitions(key)).at(-1)!;
+  assert.equal(last.verdict, "skip");
+  assert.equal(last.detail?.reason, "round-cap-exceeded");
+});
+
+test("§32.5.8 17 PLUG-432: attach.kind=review при узле spec пишет last_verdict.review", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA17-R";
+  finish(c, await delegate(c, key, "complex"));
+  c.store.updateTask(key, { node: "spec", status: "running" } as any);
+  const reviewId = await delegate(c, key, "review", ["--from", "f".repeat(40)]);
+  c.store.updateTask(key, { node: "spec", status: "running" } as any);
+  finish(c, reviewId, "OK");
+  const payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.mirror?.last_verdict?.review, "OK");
+  assert.equal(payload.mirror?.last_verdict?.spec_review, undefined);
+});
+
+test("§32.5.8 18 PLUG-432: после отказа выкладки delegate spec — match", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA18-R";
+  finish(c, await delegate(c, key, "complex"));
+  c.store.updateTask(key, {
+    node: "release",
+    status: "running",
+    result_sha: "1".repeat(40),
+    release_attempts: 1,
+  } as any);
+  await delegate(c, key, "spec");
+  const rows = followRows(c.store.listTransitions(key));
+  const last = rows.filter((r) => r.verdict !== "graph-only").at(-1)!;
+  assert.equal(last.node, "spec");
+  assert.equal(last.verdict, "match", JSON.stringify(last.detail));
+});
+
+test("§32.5.8 19 PLUG-432: зеркало сохраняет design, принимает code после spec_review OK и abort resume очищает цикл", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const preSha = "2".repeat(40);
+  const previousSpecSha = "3".repeat(40);
+  const newSpecSha = "4".repeat(40);
+
+  const designKey = "SA19-D";
+  finish(c, await delegate(c, designKey, "complex"));
+  c.store.updateTask(designKey, { node: "spec", status: "blocked", result_sha: preSha, spec_sha: previousSpecSha } as any);
+  mergeTaskPayload(c, designKey, {
+    pre_spec_amend_sha: preSha,
+    previous_spec_sha: previousSpecSha,
+    spec_amend_origin: "reject",
+    spec_amend_started_at: 10,
+  });
+  const resumeDesign = await cli(c, ["resume", designKey, "--target", "design"], null);
+  assert.equal(resumeDesign.exitCode, 0, resumeDesign.stderr);
+  let payload = JSON.parse(c.store.getTask(designKey)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_amend_design_pass, true);
+  assert.equal(payload.spec_amended_sha, undefined);
+
+  const acceptKey = "SA19-A";
+  finish(c, await delegate(c, acceptKey, "complex"));
+  c.store.updateTask(acceptKey, { node: "spec_review", status: "running", result_sha: preSha, spec_sha: newSpecSha } as any);
+  mergeTaskPayload(c, acceptKey, {
+    pre_spec_amend_sha: preSha,
+    previous_spec_sha: previousSpecSha,
+    spec_sha: newSpecSha,
+    mirror: { dispatched: false, last_verdict: { spec_review: "OK" } },
+  });
+  finish(c, await delegate(c, acceptKey, "complex"));
+  payload = JSON.parse(c.store.getTask(acceptKey)!.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, newSpecSha);
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "accepted");
+
+  const abortKey = "SA19-B";
+  finish(c, await delegate(c, abortKey, "complex"));
+  c.store.saveSpecContract({
+    taskKey: abortKey,
+    projectId: PROJECT,
+    kind: "behavior_change",
+    specPath: "docs/specs/abort.md",
+    specSha: previousSpecSha,
+    approvalId: `appr:${PROJECT}:${abortKey}:${previousSpecSha}:1`,
+  });
+  c.store.revokeSpecContractApproval(abortKey, 10);
+  c.store.updateTask(abortKey, { node: "spec", status: "blocked", result_sha: preSha, spec_sha: null } as any);
+  mergeTaskPayload(c, abortKey, {
+    pre_spec_amend_sha: preSha,
+    previous_spec_sha: previousSpecSha,
+    spec_path: "docs/specs/abort.md",
+    spec_amend_origin: "reject",
+    spec_amend_started_at: 10,
+  });
+  const resumeCode = await cli(c, ["resume", abortKey, "--target", "code"], null);
+  assert.equal(resumeCode.exitCode, 0, resumeCode.stderr);
+  payload = JSON.parse(c.store.getTask(abortKey)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amended_sha, undefined);
+  assert.equal(payload.spec_amend_aborted_base_sha, preSha);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "aborted");
+});
+
+test("§32.5.8 19a PLUG-432: прежний spec_review OK не принимает правку — code без нового spec_review прерывает цикл", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA19-X";
+  const preSha = "5".repeat(40);
+  const previousSpecSha = "6".repeat(40);
+  finish(c, await delegate(c, key, "complex"));
+  // До кода был принятый spec_review; ревью кода вернуло CHANGES с target:"spec".
+  c.store.updateTask(key, { node: "review", status: "running", result_sha: preSha, spec_sha: previousSpecSha } as any);
+  mergeTaskPayload(c, key, {
+    spec_sha: previousSpecSha,
+    mirror: { dispatched: true, last_verdict: { spec_review: "OK", review: "CHANGES", design_check: "OK" } },
+  });
+  finish(c, await delegate(c, key, "spec"));
+  let payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.mirror.last_verdict.spec_review, undefined, "OK до правки сброшен");
+  assert.equal(payload.mirror.last_verdict.review, undefined);
+  assert.equal(payload.mirror.last_verdict.design_check, undefined);
+
+  await delegate(c, key, "complex");
+  const last = followRows(c.store.listTransitions(key)).filter((r) => r.verdict !== "graph-only").at(-1)!;
+  assert.equal(last.command, "delegate");
+  assert.equal(last.node, "code");
+  assert.equal(last.verdict, "skip", JSON.stringify(last.detail));
+  payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(payload.spec_amended_sha, undefined, "spec_amended_sha не пишется");
+  assert.equal(payload.spec_amend_aborted_base_sha, preSha);
+  assert.equal(payload.spec_amend_history?.at(-1)?.outcome, "aborted");
+});
+
+test("§32.5.8 19b PLUG-432: зеркало берёт pre_spec_amend_sha из continue_from делегирования", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA19-C";
+  const resultSha = "7".repeat(40);
+  const continueFrom = "8".repeat(40);
+  finish(c, await delegate(c, key, "complex"));
+  c.store.updateTask(key, { node: "review", status: "running", result_sha: resultSha } as any);
+  const d = c.store.insert({
+    taskKey: key,
+    projectId: PROJECT,
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "r",
+    preset: "p",
+    provider: "test",
+    continueFrom,
+  } as any);
+  const fr = shadowFollow(c.store, key, { command: "delegate", level: "spec", delegationId: d.id });
+  assert.equal(fr.ok, true);
+  let payload = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(c.store.getTask(key)!.node, "spec");
+  assert.equal(payload.pre_spec_amend_sha, continueFrom);
+
+  const key2 = "SA19-C2";
+  finish(c, await delegate(c, key2, "complex"));
+  c.store.updateTask(key2, { node: "review", status: "running", result_sha: resultSha } as any);
+  const d2 = c.store.insert({
+    taskKey: key2,
+    projectId: PROJECT,
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "r",
+    preset: "p",
+    provider: "test",
+    continueFrom: "feature-branch",
+  } as any);
+  assert.equal(shadowFollow(c.store, key2, { command: "delegate", level: "spec", delegationId: d2.id }).ok, true);
+  payload = JSON.parse(c.store.getTask(key2)!.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, resultSha, "не 40 hex — последний result_sha задачи");
+});
+
+test("§32.5.8 20 PLUG-432: hasSpecPath читается из task_spec_contracts даже без payload.spec_path", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const key = "SA20-F";
+  c.tracker.set(key, { route: "fix" });
+  finish(c, await delegate(c, key, "complex"));
+  const specSha = "5".repeat(40);
+  c.store.saveSpecContract({
+    taskKey: key,
+    projectId: PROJECT,
+    kind: "bugfix",
+    specPath: "docs/specs/contract-only.md",
+    specSha,
+    approvalId: `appr:${PROJECT}:${key}:${specSha}:1`,
+  });
+  c.store.updateTask(key, { node: "design_check", status: "running", result_sha: "6".repeat(40), spec_sha: specSha } as any);
+  const before = JSON.parse(c.store.getTask(key)!.payload ?? "{}");
+  assert.equal(before.spec_path, undefined);
+  await delegate(c, key, "spec");
+  const last = followRows(c.store.listTransitions(key)).at(-1)!;
+  assert.equal(last.verdict, "match", JSON.stringify(last.detail));
+  assert.equal(c.store.getTask(key)!.route, "feature");
 });

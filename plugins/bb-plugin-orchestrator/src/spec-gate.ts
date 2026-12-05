@@ -175,6 +175,113 @@ export function isCompanionDocPath(p: string): boolean {
   return hasDocExtension;
 }
 
+export interface SpecContractBaseline {
+  specSha: string;
+  specPath?: string | null;
+  adrPath?: string | null;
+  source: "contract" | "amend-payload";
+}
+
+function payloadObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** §31.9 (PLUG-432): accepted spec baseline, including a revoked contract during a post-code amendment cycle. */
+export function resolveSpecContractBaseline(
+  store: DelegationStore,
+  taskKey: string,
+): SpecContractBaseline | null {
+  const key = normalizeTaskKey(taskKey);
+  const row = store.getSpecContract(key);
+  if (row?.spec_sha) {
+    return {
+      specSha: row.spec_sha,
+      specPath: row.spec_path,
+      adrPath: row.adr_path,
+      source: "contract",
+    };
+  }
+  const task = store.getTask(key);
+  const payload = payloadObject(task?.payload);
+  const pre = typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : null;
+  const previous = typeof payload.previous_spec_sha === "string" ? payload.previous_spec_sha : null;
+  if (pre && previous) {
+    return {
+      specSha: previous,
+      specPath: row?.spec_path ?? (typeof payload.spec_path === "string" ? payload.spec_path : null),
+      adrPath: row?.adr_path ?? (typeof payload.adr_path === "string" ? payload.adr_path : null),
+      source: "amend-payload",
+    };
+  }
+  return null;
+}
+
+function baselineContractRow(
+  store: DelegationStore,
+  taskKey: string,
+  fallback?: TaskSpecContractRow | null,
+): TaskSpecContractRow | null {
+  const baseline = resolveSpecContractBaseline(store, taskKey);
+  if (!baseline) return fallback ?? null;
+  const row = store.getSpecContract(taskKey) ?? fallback ?? null;
+  return {
+    task_key: normalizeTaskKey(taskKey),
+    project_id: row?.project_id ?? null,
+    kind: row?.kind ?? "behavior_change",
+    spec_path: baseline.specPath ?? row?.spec_path ?? null,
+    spec_sha: baseline.specSha,
+    spec_section: row?.spec_section ?? null,
+    adr_path: baseline.adrPath ?? row?.adr_path ?? null,
+    is_architectural: row?.is_architectural ?? 0,
+    alters_contract: row?.alters_contract ?? 0,
+    mechanical_basis: row?.mechanical_basis ?? null,
+    approval_id: row?.approval_id ?? null,
+    prepared_base_sha: row?.prepared_base_sha ?? null,
+    created_at: row?.created_at ?? 0,
+    updated_at: row?.updated_at ?? 0,
+  };
+}
+
+/** §31.9 (PLUG-432): single source for whether the route has an accepted spec path. */
+export function resolveHasSpecPath(
+  store: DelegationStore,
+  task: Pick<TaskQueueRow, "task_key" | "payload"> | null | undefined,
+): boolean {
+  if (!task) return false;
+  const row = store.getSpecContract(task.task_key);
+  if (splitDocPaths(row?.spec_path).length > 0) return true;
+  const payload = payloadObject(task.payload);
+  return splitDocPaths(typeof payload.spec_path === "string" ? payload.spec_path : null).length > 0;
+}
+
+/** §31.9 (PLUG-432): normative spec/ADR files changed by code commits between contract acceptance and amendment base. */
+export async function computeSpecDriftPaths(
+  cmd: CmdRunner,
+  repoRoot: string,
+  contractBaseSha: string,
+  rangeBaseSha: string,
+): Promise<{ ok: true; paths: string[] } | { ok: false; reason: "not-ancestor" | "git-error" }> {
+  if (contractBaseSha === rangeBaseSha) return { ok: true, paths: [] };
+  try {
+    const anc = await cmd.run("git", ["merge-base", "--is-ancestor", contractBaseSha, rangeBaseSha], { cwd: repoRoot });
+    if (anc.timedOut) return { ok: false, reason: "git-error" };
+    if (anc.exitCode === 1) return { ok: false, reason: "not-ancestor" };
+    if (anc.exitCode !== 0) return { ok: false, reason: "git-error" };
+    const diff = await cmd.run("git", ["diff", "--name-only", "--no-renames", contractBaseSha, rangeBaseSha], { cwd: repoRoot });
+    if (diff.timedOut || diff.exitCode !== 0) return { ok: false, reason: "git-error" };
+    const paths = diff.stdout.split("\n").map((x) => x.trim()).filter((x) => x && isDocOrSpecPath(x));
+    return { ok: true, paths: [...new Set(paths)] };
+  } catch {
+    return { ok: false, reason: "git-error" };
+  }
+}
+
 export interface AcceptedSpecReview {
   delegation: any;
   reviewedSha: string;
@@ -518,17 +625,23 @@ export async function findAcceptedSpecReview(opts: {
     const rangeCheck = await verifySpecReviewRange(opts.cmd, opts.repoRoot, baseSha, headSha);
     if (!rangeCheck.ok) continue;
 
-    let previous = opts.previousContract;
+    let previous = baselineContractRow(opts.store, normKey, opts.previousContract);
     if (previous?.spec_sha && previous.spec_sha !== headSha) {
       const ancestor = await opts.cmd.run(
         "git", ["merge-base", "--is-ancestor", previous.spec_sha, headSha], { cwd: opts.repoRoot },
       ).catch(() => null);
-      // §31.9 п. 2: an unknown answer is not "not an ancestor" — fail closed.
+      // §31.9 п. 2 / PLUG-432: an unknown answer is not "not an ancestor" —
+      // fail closed; a replacement head must descend from the accepted revision.
       if (!ancestor || gitCheckFailed(ancestor)) continue;
-      if (ancestor.exitCode !== 0) previous = null;
+      if (ancestor.exitCode !== 0) continue;
     }
     const reviewed = await reviewedContractPaths(
       rangeCheck.specPaths, opts.cmd, opts.repoRoot, headSha, previous,
+      {
+        baseSha,
+        contractBaseSha: typeof att.contractBaseSha === "string" ? att.contractBaseSha : undefined,
+        driftPaths: Array.isArray(att.driftPaths) ? att.driftPaths.filter((x: unknown) => typeof x === "string") : undefined,
+      },
     );
     if (!reviewed.ok) continue;
     const { specPath, adrPath } = reviewed;
@@ -1200,13 +1313,59 @@ function strictSpecRecoveryHint(
   const key = normalizeTaskKey(taskKey);
   const route = (taskRow as any)?.route ?? (input.task as any)?.route;
   const node = (taskRow as any)?.node ?? (input.task as any)?.node;
-  if (route === "fix" || route === "simple") {
+  if (route === "simple") {
     return `bb orchestrator reroute ${key} --route feature --reason spec-gate-requires-feature-pipeline`;
   }
-  if (route === "feature" && (node === "spec_review" || node === "code")) {
-    return `bb orchestrator reject ${key} --target spec --reason ${strictSpecGateCauseSlug(cause)}`;
+  if (route === "fix" && !resolveHasSpecPath(input.store, taskRow)) {
+    return `bb orchestrator reroute ${key} --route feature --reason spec-gate-requires-feature-pipeline`;
+  }
+  const postCodeNode =
+    node === "code" || node === "checks" || node === "review" || node === "design_check";
+  if ((route === "feature" || route === "fix") && (node === "spec_review" || postCodeNode)) {
+    const slug =
+      node === "review"
+        ? "review-target-spec"
+        : node === "design_check"
+          ? "design-check-target-spec"
+          : strictSpecGateCauseSlug(cause);
+    return `bb orchestrator reject ${key} --target spec --reason ${slug}`;
   }
   return "bb orchestrator run-queue --once";
+}
+
+/**
+ * PLUG-432 П1: the earliest commit T on the first-parent chain of `headSha`
+ * (bounded by the contract base when it is an ancestor) such that T..headSha
+ * is a clean spec range.  Returns undefined when even the last commit is not
+ * a clean spec commit.
+ */
+async function findEarliestCleanSpecTailBase(
+  cmd: CmdRunner,
+  repoRoot: string,
+  headSha: string,
+  contractBase?: string,
+  limit = 50,
+): Promise<string | undefined> {
+  let range = headSha;
+  if (contractBase && contractBase !== headSha) {
+    const anc = await cmd.run("git", ["merge-base", "--is-ancestor", contractBase, headSha], { cwd: repoRoot })
+      .catch(() => ({ exitCode: 1 }));
+    if (anc.exitCode === 0) range = `${contractBase}..${headSha}`;
+  }
+  const list = await cmd.run(
+    "git", ["rev-list", "--first-parent", `--max-count=${limit}`, range], { cwd: repoRoot },
+  ).catch(() => null);
+  if (!list || list.exitCode !== 0) return undefined;
+  const chain = list.stdout.split("\n").map((x) => x.trim()).filter((x) => fullCommitSha(x));
+  let best: string | undefined;
+  for (const commit of chain) {
+    const parent = await resolveCommitSha(cmd, repoRoot, `${commit}^1`);
+    if (!parent) break;
+    const tail = await inspectSpecReviewRange(cmd, repoRoot, parent, headSha).catch(() => ({ ok: false }));
+    if (!tail.ok) break;
+    best = parent;
+  }
+  return best;
 }
 
 async function resolveAutoSpecReviewHint(
@@ -1255,6 +1414,45 @@ async function resolveAutoSpecReviewHint(
     if (headSha) break;
   }
   if (!headSha) return createSpecHint;
+
+  // PLUG-432 hints: once code exists the next spec edit is a docs-only
+  // commit on top of that code.  `--fresh` is offered only before code.
+  const preSpecAmendSha =
+    payloadObj && typeof payloadObj.pre_spec_amend_sha === "string"
+      ? fullCommitSha(payloadObj.pre_spec_amend_sha) ?? payloadObj.pre_spec_amend_sha
+      : undefined;
+  const delegatedCodeSha = input.store.delegationsByTask?.(key).find((row) =>
+    row.status === "done" &&
+    ["complex", "medium", "simple", "high"].includes(row.level) &&
+    fullCommitSha(row.result_sha),
+  )?.result_sha ?? undefined;
+  const submittedCodeSha =
+    fullCommitSha(taskRow?.result_sha) ??
+    (payloadObj && typeof payloadObj.result_sha === "string" ? fullCommitSha(payloadObj.result_sha) : undefined) ??
+    fullCommitSha(delegatedCodeSha);
+  if (preSpecAmendSha) {
+    // Open amendment: the review range is strictly pre..H (§31.9 п. 4).  When
+    // H carries code on top of pre, the spec writer restarts from pre itself.
+    const amendRange = await inspectSpecReviewRange(input.cmd, input.repoRoot, preSpecAmendSha, headSha);
+    if (amendRange.ok && preSpecAmendSha !== headSha) {
+      return `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${preSpecAmendSha} --from ${headSha}`;
+    }
+    return `сначала создай коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${preSpecAmendSha}`;
+  }
+  if (submittedCodeSha) {
+    const postCodeRange = await inspectSpecReviewRange(input.cmd, input.repoRoot, submittedCodeSha, headSha);
+    if (postCodeRange.ok && submittedCodeSha !== headSha) {
+      return `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${submittedCodeSha} --from ${headSha}`;
+    }
+    const contractBase =
+      fullCommitSha(input.store.getSpecContract?.(key)?.spec_sha) ??
+      (payloadObj && typeof payloadObj.previous_spec_sha === "string" ? fullCommitSha(payloadObj.previous_spec_sha) : undefined);
+    const cleanTailBase = await findEarliestCleanSpecTailBase(input.cmd, input.repoRoot, headSha, contractBase);
+    if (cleanTailBase) {
+      return `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${cleanTailBase} --from ${headSha}`;
+    }
+    return `сначала создай коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${headSha}`;
+  }
 
   const mergeBaseBranch =
     ((input.project as any)?.mergeBaseBranch as string | undefined) ??
@@ -2286,7 +2484,8 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   const projId = delegation.project_id ?? att.projectId ?? (taskRow as any)?.project_id ?? "proj";
 
   while (true) {
-    const existingSha = existingRow?.spec_sha ?? existing?.specSha;
+    const effectiveExistingRow = baselineContractRow(store, normKey, existingRow);
+    const existingSha = effectiveExistingRow?.spec_sha ?? existing?.specSha;
     if (existingSha && existingSha !== att.headSha) {
       const anc = await opts.cmd.run(
         "git",
@@ -2302,7 +2501,12 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
     }
 
     const reviewed = await reviewedContractPaths(
-      rangeCheck.specPaths, opts.cmd, att.repo, att.headSha, existingRow,
+      rangeCheck.specPaths, opts.cmd, att.repo, att.headSha, effectiveExistingRow,
+      {
+        baseSha: att.baseSha,
+        contractBaseSha: typeof att.contractBaseSha === "string" ? att.contractBaseSha : undefined,
+        driftPaths: Array.isArray(att.driftPaths) ? att.driftPaths.filter((x: unknown) => typeof x === "string") : undefined,
+      },
     );
     if (!reviewed.ok) {
       log.warn?.(
@@ -2344,9 +2548,17 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
       }
 
       const approvalId = `appr:${projId}:${normKey}:${att.headSha}:${now}`;
+      const taskBeforeSave = store.getTask(normKey);
+      let taskPayloadForKind: Record<string, unknown> = {};
+      try {
+        if (taskBeforeSave?.payload) taskPayloadForKind = JSON.parse(taskBeforeSave.payload);
+      } catch {}
       const contract: SpecContract = {
         ...(existing ?? {}),
-        kind: storedRev?.kind ?? "behavior_change",
+        kind:
+          taskPayloadForKind.route_escalated === "feature" && storedRev?.kind === "bugfix"
+            ? "behavior_change"
+            : storedRev?.kind ?? "behavior_change",
         projectId: projId,
         specPath,
         specSha: att.headSha,
@@ -2414,7 +2626,7 @@ async function contractPathState(
   return exists.exitCode === 0 ? "unchanged" : "missing";
 }
 
-type ReviewedContractPaths =
+export type ReviewedContractPaths =
   | { ok: true; specPath: string; adrPath?: string }
   | { ok: false; reason: "drift" | "git-error"; paths: string[] };
 
@@ -2424,23 +2636,54 @@ type ReviewedContractPaths =
  * proves them unchanged; drift or an unknown answer keeps the previous contract
  * (orchestrator-release.md §4.2, orchestrator-graph.md §31.9 п. 2).
  */
-async function reviewedContractPaths(
+export async function reviewedContractPaths(
   paths: string[],
   cmd: CmdRunner,
   cwd: string,
   headSha: string,
   previous?: TaskSpecContractRow | null,
+  review?: { baseSha?: string; contractBaseSha?: string; driftPaths?: string[] },
 ): Promise<ReviewedContractPaths> {
   const specs: string[] = [];
   const adrs = new Set<string>();
-  for (const path of paths) {
+  const reviewed = new Set(paths);
+  if (
+    previous?.spec_sha &&
+    review?.contractBaseSha === previous.spec_sha &&
+    Array.isArray(review.driftPaths)
+  ) {
+    for (const path of review.driftPaths) reviewed.add(path);
+  }
+  const missingAtHead: string[] = [];
+  const unreadableAtHead: string[] = [];
+  for (const path of reviewed) {
+    const exists = await cmd.run(
+      "git", ["rev-parse", "--verify", "--quiet", `${headSha}:${path}`], { cwd },
+    ).catch(() => null);
+    if (!exists || gitCheckFailed(exists)) {
+      unreadableAtHead.push(path);
+      continue;
+    }
+    if (exists.exitCode !== 0) {
+      missingAtHead.push(path);
+      continue;
+    }
     if (/(^|\/)adr\//i.test(path)) adrs.add(path);
     else specs.push(path);
+  }
+  if (unreadableAtHead.length) return { ok: false, reason: "git-error", paths: unreadableAtHead };
+  if (previous?.spec_sha && review?.baseSha) {
+    const driftNow = await computeSpecDriftPaths(cmd, cwd, previous.spec_sha, review.baseSha);
+    if (!driftNow.ok) {
+      if (driftNow.reason === "git-error") return { ok: false, reason: "git-error", paths: [review.baseSha] };
+    } else {
+      const uncovered = driftNow.paths.filter((path) => !reviewed.has(path));
+      if (uncovered.length) return { ok: false, reason: "drift", paths: uncovered };
+    }
   }
   if (previous?.spec_sha) {
     // Every previously accepted document outside the reviewed range is carried
     // forward only after Git proves it unchanged, whatever else the range covers.
-    const reviewed = new Set(paths);
     const carried = [
       ...splitDocPaths(previous.spec_path),
       ...splitDocPaths(previous.adr_path),
@@ -2461,7 +2704,7 @@ async function reviewedContractPaths(
   }
   return {
     ok: true,
-    specPath: (specs.length ? specs : paths).join(","),
+    specPath: specs.join(","),
     // An empty string clears an obsolete ADR list in the store's COALESCE upsert.
     adrPath: adrs.size || previous?.adr_path ? [...adrs].join(",") : undefined,
   };
@@ -2491,14 +2734,6 @@ async function findReleaseDocTailBase(args: {
     ...revList.stdout.split("\n").map((s) => s.trim()).filter(Boolean),
   ];
   for (const candidate of chain) {
-    if (args.trackedSpecAndAdrFiles.length > 0) {
-      const specDiff = await args.cmd.run(
-        "git",
-        ["diff", "--quiet", args.contractSha, candidate, "--", ...args.trackedSpecAndAdrFiles],
-        { cwd: args.repoRoot },
-      ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      if (specDiff.exitCode !== 0) continue;
-    }
     const range = await inspectSpecReviewRange(
       args.cmd,
       args.repoRoot,
@@ -2560,7 +2795,10 @@ async function releaseSpecDriftHint(
     if (route === "docs") {
       return `конвейер вернёт задачу в spec/running по §28.1 для повторного согласования спецификации; продолжи штатный цикл spec → spec_review графа${codeSuffix}`;
     }
-    if (route === "fix" || route === "simple") {
+    if (route === "fix") {
+      return `после возврата конвейером в code/running по §28.1 выполни: bb orchestrator reject ${input.taskKey} --target spec --reason spec-drift-after-acceptance${codeSuffix}`;
+    }
+    if (route === "simple") {
       return `конвейер вернёт задачу в code/running по §28.1; откати несогласованные правки спецификации/ADR из ветки задачи${codeSuffix}`;
     }
     return `после возврата конвейером в code/running по §28.1 выполни: bb orchestrator reject ${input.taskKey} --target spec --reason spec-drift-after-acceptance${codeSuffix}`;
@@ -2584,7 +2822,7 @@ async function releaseSpecDriftHint(
   const mixed = codePaths.length > 0
     ? `; смешанные файлы кода: ${limitedReleaseDriftPaths(codePaths)}`
     : "";
-  return `не найден чистый документационный хвост после принятой редакции${mixed}; выпусти отдельный коммит спецификации: bb orchestrator delegate ${input.taskKey} --level spec`;
+  return `не найден чистый документационный хвост после принятой редакции${mixed}; выпусти отдельный коммит спецификации поверх кода: bb orchestrator delegate ${input.taskKey} --level spec --from ${input.publishedSha}`;
 }
 
 async function releaseSpecDriftError(

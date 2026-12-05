@@ -20,7 +20,7 @@ function defaultCounters(): TransitionCounters {
   };
 }
 
-test("TRANSITION_TABLE contains exactly 84 rules matching §28.1 matrix", () => {
+test("TRANSITION_TABLE contains exactly 87 rules matching §28.1 matrix", () => {
   const graphSpecPath = new URL(
     "../../../docs/specs/orchestrator-graph.md",
     import.meta.url,
@@ -38,13 +38,13 @@ test("TRANSITION_TABLE contains exactly 84 rules matching §28.1 matrix", () => 
     .filter((l) => l.startsWith("|") && !l.startsWith("| Маршрут") && !l.startsWith("|:---") && !l.startsWith("|---"));
 
   assert.equal(TRANSITION_TABLE.length, tableLines.length);
-  assert.equal(TRANSITION_TABLE.length, 84);
+  assert.equal(TRANSITION_TABLE.length, 87);
 
   const ids = new Set<string>();
   const rowNumbers = new Set<number>();
   for (const rule of TRANSITION_TABLE) {
     assert.ok(rule.id, "rule must have an id");
-    assert.ok(rule.rowNumber >= 1 && rule.rowNumber <= 84, `valid rowNumber: ${rule.rowNumber}`);
+    assert.ok(rule.rowNumber >= 1 && rule.rowNumber <= 87, `valid rowNumber: ${rule.rowNumber}`);
     assert.ok(!ids.has(rule.id), `duplicate id: ${rule.id}`);
     assert.ok(!rowNumbers.has(rule.rowNumber), `duplicate rowNumber: ${rule.rowNumber}`);
     ids.add(rule.id);
@@ -60,6 +60,7 @@ test("Row 1: feature | start | queued | queue_take -> design (running)", () => {
     event: { type: "queue_take" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.allowed, true);
   assert.equal(res.toNode, "design");
@@ -77,6 +78,7 @@ test("Row 2: docs | start | queued | queue_take -> spec (running)", () => {
     event: { type: "queue_take" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.allowed, true);
   assert.equal(res.toNode, "spec");
@@ -95,6 +97,7 @@ test("Row 3: fix/simple | start | queued | queue_take manual -> owner_gate (wait
       event: { type: "queue_take" },
       mode: "manual",
       counters: defaultCounters(),
+    maxRounds: 3,
     });
     assert.equal(res.allowed, true);
     assert.equal(res.toNode, "owner_gate");
@@ -113,6 +116,7 @@ test("Row 4: fix/simple | start | queued | queue_take auto -> code (running)", (
       event: { type: "queue_take" },
       mode: "auto",
       counters: defaultCounters(),
+    maxRounds: 3,
     });
     assert.equal(res.allowed, true);
     assert.equal(res.toNode, "code");
@@ -131,6 +135,7 @@ test("Row 5: * | start | branch-exists with commits -> stalled", () => {
       event: { type: "queue_take", branchExistsWithCommits: true },
       mode: "manual",
       counters: defaultCounters(),
+    maxRounds: 3,
     });
     assert.equal(res.allowed, true);
     assert.equal(res.toNode, "start");
@@ -148,6 +153,7 @@ test("Row 6: research | start | queue_take -> research (running)", () => {
     event: { type: "queue_take" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.allowed, true);
   assert.equal(res.toNode, "research");
@@ -163,6 +169,7 @@ test("Row 7: feature | design | design_delivered -> spec (running)", () => {
     event: { type: "design_delivered", acceptanceText: "contract" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.allowed, true);
   assert.equal(res.toNode, "spec");
@@ -179,6 +186,7 @@ test("Row 8: feature | design | design_failed -> running (reissue) or stalled", 
     event: { type: "design_failed", exhausted: true, reason: "exhausted" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resExhausted.toStatus, "stalled");
   assert.equal(resExhausted.ruleId, "rule-08-feature-design-failed");
@@ -190,6 +198,7 @@ test("Row 8: feature | design | design_failed -> running (reissue) or stalled", 
     event: { type: "design_failed", exhausted: false },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resReissue.toStatus, "running");
   assert.equal(resReissue.ruleId, "rule-08-feature-design-failed");
@@ -203,6 +212,7 @@ test("Row 9: feature | design | design_question_or_no_report -> design (running)
     event: { type: "design_question_or_no_report" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "design");
   assert.equal(res.toStatus, "running");
@@ -217,6 +227,7 @@ test("Row 10: feature | spec | spec_delivered (untampered) -> spec_review (runni
     event: { type: "spec_delivered", specSha: "sha1" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "spec_review");
   assert.equal(res.toStatus, "running");
@@ -232,6 +243,7 @@ test("Row 11: docs | spec | spec_delivered -> spec_review (running)", () => {
     event: { type: "spec_delivered", specSha: "sha1" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "spec_review");
   assert.equal(res.toStatus, "running");
@@ -246,6 +258,7 @@ test("Row 12: feature/docs | spec | spec_invalid_reference -> retry or blocked",
     event: { type: "spec_invalid_reference", reason: "unknown symbol foo" },
     mode: "manual",
     counters: { ...defaultCounters(), spec_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resRetry.toStatus, "running");
   assert.equal(resRetry.ruleId, "rule-12-spec-invalid-codebase-reference");
@@ -258,6 +271,7 @@ test("Row 12: feature/docs | spec | spec_invalid_reference -> retry or blocked",
     event: { type: "spec_invalid_reference", reason: "unknown symbol foo" },
     mode: "manual",
     counters: { ...defaultCounters(), spec_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toStatus, "blocked");
   assert.equal(resBlocked.ruleId, "rule-12-spec-invalid-codebase-reference");
@@ -272,6 +286,7 @@ test("Row 13: feature | spec | acceptance contract modified -> retry or blocked"
     event: { type: "spec_delivered", specSha: "sha1", acceptanceTampered: true },
     mode: "manual",
     counters: { ...defaultCounters(), spec_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resRetry.toStatus, "running");
   assert.equal(resRetry.ruleId, "rule-13-feature-spec-acceptance-modified");
@@ -284,6 +299,7 @@ test("Row 13: feature | spec | acceptance contract modified -> retry or blocked"
     event: { type: "spec_delivered", specSha: "sha1", acceptanceTampered: true },
     mode: "manual",
     counters: { ...defaultCounters(), spec_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toStatus, "blocked");
   assert.equal(resBlocked.ruleId, "rule-13-feature-spec-acceptance-modified");
@@ -299,6 +315,7 @@ test("Row 14: feature/docs | spec | spec_failed -> running or stalled", () => {
     event: { type: "spec_failed", exhausted: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toStatus, "stalled");
   assert.equal(res.ruleId, "rule-14-spec-failed");
@@ -312,6 +329,7 @@ test("Row 15: feature/docs | spec | filesOutsideDocs or question -> retry or run
     event: { type: "spec_delivered", specSha: "sha1", filesOutsideDocs: true },
     mode: "manual",
     counters: { ...defaultCounters(), spec_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toStatus, "blocked");
   assert.equal(resBlocked.ruleId, "rule-15-spec-question-or-files-outside-docs");
@@ -324,6 +342,7 @@ test("Row 15: feature/docs | spec | filesOutsideDocs or question -> retry or run
     event: { type: "spec_question_or_no_report" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-15-spec-question-or-files-outside-docs");
@@ -337,6 +356,7 @@ test("Row 16: feature | spec_review | OK manual mode -> owner_gate (waiting_appr
     event: { type: "spec_review_verdict", verdict: "OK" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "owner_gate");
   assert.equal(res.toStatus, "waiting_approval");
@@ -351,6 +371,7 @@ test("Row 17: feature | spec_review | OK auto mode -> code (running)", () => {
     event: { type: "spec_review_verdict", verdict: "OK" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "code");
   assert.equal(res.toStatus, "running");
@@ -365,6 +386,7 @@ test("Row 18: docs | spec_review | OK manual mode -> owner_gate (waiting_approva
     event: { type: "spec_review_verdict", verdict: "OK" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "owner_gate");
   assert.equal(res.toStatus, "waiting_approval");
@@ -379,6 +401,7 @@ test("Row 19: docs | spec_review | OK auto mode -> release (running)", () => {
     event: { type: "spec_review_verdict", verdict: "OK" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "release");
   assert.equal(res.toStatus, "running");
@@ -393,6 +416,7 @@ test("Row 20 & 21: spec_review | CHANGES loop (<3 rounds) and blocked (>=3 round
     event: { type: "spec_review_verdict", verdict: "CHANGES" },
     mode: "auto",
     counters: { ...defaultCounters(), spec_review_rounds: 1 },
+    maxRounds: 3,
   });
   assert.equal(resLoop.toNode, "spec");
   assert.equal(resLoop.toStatus, "running");
@@ -406,6 +430,7 @@ test("Row 20 & 21: spec_review | CHANGES loop (<3 rounds) and blocked (>=3 round
     event: { type: "spec_review_verdict", verdict: "CHANGES" },
     mode: "auto",
     counters: { ...defaultCounters(), spec_review_rounds: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toNode, "spec_review");
   assert.equal(resBlocked.toStatus, "blocked");
@@ -422,6 +447,7 @@ test("Row 22 & 23: spec_review | failed or question", () => {
     event: { type: "spec_review_failed", exhausted: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFailed.toStatus, "stalled");
   assert.equal(resFailed.ruleId, "rule-22-spec-review-failed");
@@ -433,6 +459,7 @@ test("Row 22 & 23: spec_review | failed or question", () => {
     event: { type: "spec_review_question_or_no_verdict" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-23-spec-review-question");
@@ -446,6 +473,7 @@ test("Row 24 & 25: owner_gate | approve pre_code -> code, pre_release -> release
     event: { type: "owner_approve", isOwner: false },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_code",
   });
   assert.equal(resDeny.allowed, false);
@@ -458,6 +486,7 @@ test("Row 24 & 25: owner_gate | approve pre_code -> code, pre_release -> release
     event: { type: "owner_approve", isOwner: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_code",
   });
   assert.equal(resCode.toNode, "code");
@@ -471,6 +500,7 @@ test("Row 24 & 25: owner_gate | approve pre_code -> code, pre_release -> release
     event: { type: "owner_approve", isOwner: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_release",
   });
   assert.equal(resRel.toNode, "release");
@@ -486,6 +516,7 @@ test("Row 26, 27, 28: owner_gate | reject (pre_code feature, pre_code fix/simple
     event: { type: "owner_reject", isOwner: true, target: "design", reason: "redesign" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_code",
   });
   assert.equal(resFeat.toNode, "design");
@@ -499,6 +530,7 @@ test("Row 26, 27, 28: owner_gate | reject (pre_code feature, pre_code fix/simple
     event: { type: "owner_reject", isOwner: true, reason: "wait" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_code",
   });
   assert.equal(resFix.toNode, "owner_gate");
@@ -512,6 +544,7 @@ test("Row 26, 27, 28: owner_gate | reject (pre_code feature, pre_code fix/simple
     event: { type: "owner_reject", isOwner: true, target: "code", reason: "rework" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
     gateStage: "pre_release",
   });
   assert.equal(resPreRel.toNode, "code");
@@ -527,6 +560,7 @@ test("Row 29, 30, 31: owner_gate | update acceptance, defer, timeout", () => {
     event: { type: "owner_enqueue_acceptance", isOwner: true, acceptanceText: "new text" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resUpdate.toStatus, "waiting_approval");
   assert.equal(resUpdate.ruleId, "rule-29-fix-simple-owner-gate-update-acceptance");
@@ -538,6 +572,7 @@ test("Row 29, 30, 31: owner_gate | update acceptance, defer, timeout", () => {
     event: { type: "owner_defer", isOwner: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDefer.toStatus, "deferred");
   assert.equal(resDefer.ruleId, "rule-30-owner-gate-defer");
@@ -549,6 +584,7 @@ test("Row 29, 30, 31: owner_gate | update acceptance, defer, timeout", () => {
     event: { type: "owner_gate_timeout" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resTimeout.toStatus, "waiting_approval");
   assert.equal(resTimeout.ruleId, "rule-31-owner-gate-timeout");
@@ -562,6 +598,7 @@ test("Row 32: fix/simple | code | route violation -> design (running on feature 
     event: { type: "code_route_violation", reason: "diff too large" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res.toNode, "design");
   assert.equal(res.toStatus, "running");
@@ -576,6 +613,7 @@ test("Row 33, 34, 35: code | delivered OK, acceptance tampered, no commits", () 
     event: { type: "code_delivered", resultSha: "sha-res", commits: 2 },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resOk.toNode, "checks");
   assert.equal(resOk.toStatus, "running");
@@ -588,6 +626,7 @@ test("Row 33, 34, 35: code | delivered OK, acceptance tampered, no commits", () 
     event: { type: "code_delivered", resultSha: "sha-res", commits: 1, acceptanceTampered: true },
     mode: "auto",
     counters: { ...defaultCounters(), code_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resTampered.toNode, "code");
   assert.equal(resTampered.toStatus, "blocked");
@@ -601,6 +640,7 @@ test("Row 33, 34, 35: code | delivered OK, acceptance tampered, no commits", () 
     event: { type: "code_delivered", resultSha: "sha-res", commits: 0 },
     mode: "auto",
     counters: { ...defaultCounters(), code_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resNoCommits.toNode, "code");
   assert.equal(resNoCommits.toStatus, "running");
@@ -616,6 +656,7 @@ test("Row 36, 37, 38: code | failed, question, code_reject", () => {
     event: { type: "code_failed", exhausted: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFail.toStatus, "stalled");
   assert.equal(resFail.ruleId, "rule-36-code-failed");
@@ -627,6 +668,7 @@ test("Row 36, 37, 38: code | failed, question, code_reject", () => {
     event: { type: "code_question_or_no_report" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-37-code-question");
@@ -638,6 +680,7 @@ test("Row 36, 37, 38: code | failed, question, code_reject", () => {
     event: { type: "code_reject", reason: "fix bug" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resRej.toStatus, "running");
   assert.equal(resRej.ruleId, "rule-38-code-reject");
@@ -651,6 +694,7 @@ test("Row 39, 40, 41, 42: checks | exit 0, exit != 0 loop, exit != 0 blocked, no
     event: { type: "checks_result", exitCode: 0 },
     mode: "auto",
     counters: { ...defaultCounters(), check_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resPass.toNode, "review");
   assert.equal(resPass.toStatus, "running");
@@ -664,6 +708,7 @@ test("Row 39, 40, 41, 42: checks | exit 0, exit != 0 loop, exit != 0 blocked, no
     event: { type: "checks_result", exitCode: 1 },
     mode: "auto",
     counters: { ...defaultCounters(), check_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resFailLoop.toNode, "code");
   assert.equal(resFailLoop.toStatus, "running");
@@ -677,6 +722,7 @@ test("Row 39, 40, 41, 42: checks | exit 0, exit != 0 loop, exit != 0 blocked, no
     event: { type: "checks_result", exitCode: 1 },
     mode: "auto",
     counters: { ...defaultCounters(), check_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resFailBlocked.toNode, "checks");
   assert.equal(resFailBlocked.toStatus, "blocked");
@@ -691,6 +737,7 @@ test("Row 39, 40, 41, 42: checks | exit 0, exit != 0 loop, exit != 0 blocked, no
     event: { type: "checks_result", exitCode: 1, notRun: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resNotRun.toNode, "checks");
   assert.equal(resNotRun.toStatus, "stalled");
@@ -705,6 +752,7 @@ test("Row 43, 44, 45: review | OK feature -> design_check, OK fix manual -> owne
     event: { type: "review_verdict", verdict: "OK" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFeat.toNode, "design_check");
   assert.equal(resFeat.toStatus, "running");
@@ -717,6 +765,7 @@ test("Row 43, 44, 45: review | OK feature -> design_check, OK fix manual -> owne
     event: { type: "review_verdict", verdict: "OK" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFixManual.toNode, "owner_gate");
   assert.equal(resFixManual.toStatus, "waiting_approval");
@@ -729,6 +778,7 @@ test("Row 43, 44, 45: review | OK feature -> design_check, OK fix manual -> owne
     event: { type: "review_verdict", verdict: "OK" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFixAuto.toNode, "release");
   assert.equal(resFixAuto.toStatus, "running");
@@ -743,6 +793,7 @@ test("Row 46, 47, 48, 49: review | CHANGES loop/blocked, failed, question", () =
     event: { type: "review_verdict", verdict: "CHANGES" },
     mode: "auto",
     counters: { ...defaultCounters(), code_review_rounds: 1 },
+    maxRounds: 3,
   });
   assert.equal(resLoop.toNode, "code");
   assert.equal(resLoop.toStatus, "running");
@@ -756,6 +807,7 @@ test("Row 46, 47, 48, 49: review | CHANGES loop/blocked, failed, question", () =
     event: { type: "review_verdict", verdict: "CHANGES" },
     mode: "auto",
     counters: { ...defaultCounters(), code_review_rounds: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toNode, "review");
   assert.equal(resBlocked.toStatus, "blocked");
@@ -769,6 +821,7 @@ test("Row 46, 47, 48, 49: review | CHANGES loop/blocked, failed, question", () =
     event: { type: "review_failed", exhausted: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFail.toStatus, "stalled");
   assert.equal(resFail.ruleId, "rule-48-review-failed");
@@ -780,6 +833,7 @@ test("Row 46, 47, 48, 49: review | CHANGES loop/blocked, failed, question", () =
     event: { type: "review_question_or_no_verdict" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-49-review-question");
@@ -793,6 +847,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_verdict", verdict: "OK" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resManual.toNode, "owner_gate");
   assert.equal(resManual.toStatus, "waiting_approval");
@@ -805,6 +860,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_verdict", verdict: "OK" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resOk.toNode, "release");
   assert.equal(resOk.toStatus, "running");
@@ -817,6 +873,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_verdict", verdict: "CHANGES", target: "code" },
     mode: "auto",
     counters: { ...defaultCounters(), design_check_rounds: 0 },
+    maxRounds: 3,
   });
   assert.equal(resCode.toNode, "code");
   assert.equal(resCode.ruleId, "rule-52-feature-design-check-changes-code");
@@ -848,6 +905,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_verdict", verdict: "CHANGES" },
     mode: "auto",
     counters: { ...defaultCounters(), design_check_rounds: 2 },
+    maxRounds: 3,
   });
   assert.equal(resBlocked.toNode, "design_check");
   assert.equal(resBlocked.toStatus, "blocked");
@@ -861,6 +919,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_failed", exhausted: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFail.toStatus, "stalled");
   assert.equal(resFail.ruleId, "rule-55-feature-design-check-failed");
@@ -872,6 +931,7 @@ test("Row 50 to 56: design_check | OK manual/auto, CHANGES code/design, blocked,
     event: { type: "design_check_question_or_no_verdict" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-56-feature-design-check-question");
@@ -885,6 +945,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "release_published", prMode: false },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resPush.toNode, "release");
   assert.equal(resPush.toStatus, "done");
@@ -897,6 +958,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "release_published", prMode: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resPr.toNode, "release");
   assert.equal(resPr.toStatus, "pr_open");
@@ -909,6 +971,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "pr_merged" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resMerged.toStatus, "done");
   assert.equal(resMerged.ruleId, "rule-59-release-pr-merged");
@@ -920,6 +983,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "pr_changes_requested" },
     mode: "auto",
     counters: { ...defaultCounters(), code_attempts: 2, release_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resChangesCode.toNode, "code");
   assert.equal(resChangesCode.toStatus, "running");
@@ -933,6 +997,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "pr_changes_requested" },
     mode: "auto",
     counters: { ...defaultCounters(), spec_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resChangesDocs.toNode, "spec");
   assert.equal(resChangesDocs.ruleId, "rule-61-release-pr-changes-requested-docs");
@@ -945,6 +1010,7 @@ test("Row 57 to 62: release | published push, published PR, pr_merged, pr_change
     event: { type: "pr_closed" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resClosed.toStatus, "stalled");
   assert.equal(resClosed.ruleId, "rule-62-release-pr-closed");
@@ -958,6 +1024,7 @@ test("Row 63 & 64: release | resume from pr_closed (code or spec)", () => {
     event: { type: "resume", prClosedReason: true, target: "code", isOwner: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resCode.toNode, "code");
   assert.equal(resCode.toStatus, "running");
@@ -970,6 +1037,7 @@ test("Row 63 & 64: release | resume from pr_closed (code or spec)", () => {
     event: { type: "resume", prClosedReason: true, target: "spec", isOwner: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDocs.toNode, "spec");
   assert.equal(resDocs.toStatus, "running");
@@ -984,6 +1052,7 @@ test("Row 65, 66, 67: release | refused KB, refused UI, waiting note", () => {
     event: { type: "release_refused_kb" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resKb.toStatus, "stalled");
   assert.equal(resKb.ruleId, "rule-65-release-refused-uncommitted-kb");
@@ -995,6 +1064,7 @@ test("Row 65, 66, 67: release | refused KB, refused UI, waiting note", () => {
     event: { type: "release_refused_ui" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resUi.toStatus, "stalled");
   assert.equal(resUi.ruleId, "rule-66-release-refused-unmerged-ui");
@@ -1006,6 +1076,7 @@ test("Row 65, 66, 67: release | refused KB, refused UI, waiting note", () => {
     event: { type: "release_waiting_note" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resNote.toStatus, "waiting_release_note");
   assert.equal(resNote.ruleId, "rule-67-release-waiting-note");
@@ -1019,6 +1090,7 @@ test("Row 68, 69, 70, 71: release failures (code/docs loop & blocked)", () => {
     event: { type: "release_failed_checks_conflict_reject", reason: "conflict" },
     mode: "auto",
     counters: { ...defaultCounters(), release_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resCodeLoop.toNode, "code");
   assert.equal(resCodeLoop.ruleId, "rule-68-release-failed-code-loop");
@@ -1031,6 +1103,7 @@ test("Row 68, 69, 70, 71: release failures (code/docs loop & blocked)", () => {
     event: { type: "release_failed_checks_conflict_reject", reason: "conflict" },
     mode: "auto",
     counters: { ...defaultCounters(), release_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resCodeBlocked.toNode, "release");
   assert.equal(resCodeBlocked.toStatus, "blocked");
@@ -1044,6 +1117,7 @@ test("Row 68, 69, 70, 71: release failures (code/docs loop & blocked)", () => {
     event: { type: "release_failed_checks_conflict_reject", reason: "conflict" },
     mode: "auto",
     counters: { ...defaultCounters(), release_attempts: 1 },
+    maxRounds: 3,
   });
   assert.equal(resDocsLoop.toNode, "spec");
   assert.equal(resDocsLoop.ruleId, "rule-70-release-failed-docs-loop");
@@ -1056,6 +1130,7 @@ test("Row 68, 69, 70, 71: release failures (code/docs loop & blocked)", () => {
     event: { type: "release_failed_checks_conflict_reject", reason: "conflict" },
     mode: "auto",
     counters: { ...defaultCounters(), release_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(resDocsBlocked.toNode, "release");
   assert.equal(resDocsBlocked.toStatus, "blocked");
@@ -1071,6 +1146,7 @@ test("Row 72 & 73: release script failure & release note provided", () => {
     event: { type: "release_failed_script", reason: "crash" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFail.toStatus, "stalled");
   assert.equal(resFail.ruleId, "rule-72-release-failed-script");
@@ -1082,6 +1158,7 @@ test("Row 72 & 73: release script failure & release note provided", () => {
     event: { type: "release_note_provided", note: "v1.0.0" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resNote.toStatus, "running");
   assert.equal(resNote.ruleId, "rule-73-release-note-provided");
@@ -1095,6 +1172,7 @@ test("Row 74 & 75: resume stalled (no target) & dequeue", () => {
     event: { type: "resume" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resResume.toNode, "code");
   assert.equal(resResume.toStatus, "running");
@@ -1107,6 +1185,7 @@ test("Row 74 & 75: resume stalled (no target) & dequeue", () => {
     event: { type: "dequeue", isOwner: true, reason: "cancelled by user" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDeq.toStatus, "cancelled");
   assert.equal(resDeq.ruleId, "rule-75-dequeue");
@@ -1121,6 +1200,7 @@ test("Row 76 & 77: resume blocked & resume deferred", () => {
     event: { type: "resume", target: "code", isOwner: true },
     mode: "auto",
     counters: { ...defaultCounters(), code_attempts: 3, check_attempts: 3 },
+    maxRounds: 3,
   });
   assert.equal(resBlockedCode.toNode, "code");
   assert.equal(resBlockedCode.toStatus, "running");
@@ -1136,6 +1216,7 @@ test("Row 76 & 77: resume blocked & resume deferred", () => {
     event: { type: "resume", target: "release", isOwner: true },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resBadRel.allowed, false);
   assert.equal(resBadRel.errorCode, "target-invalid");
@@ -1147,6 +1228,7 @@ test("Row 76 & 77: resume blocked & resume deferred", () => {
     event: { type: "resume", isOwner: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDeferred.toNode, "owner_gate");
   assert.equal(resDeferred.toStatus, "waiting_approval");
@@ -1159,6 +1241,7 @@ test("Row 76 & 77: resume blocked & resume deferred", () => {
     event: { type: "resume", isOwner: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDeferredStart.toNode, "start");
   assert.equal(resDeferredStart.toStatus, "queued");
@@ -1173,6 +1256,7 @@ test("Row 78, 79, 80: research delivered, failed, question", () => {
     event: { type: "research_delivered", report: "done" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resDelivered.toNode, "research");
   assert.equal(resDelivered.toStatus, "done");
@@ -1185,6 +1269,7 @@ test("Row 78, 79, 80: research delivered, failed, question", () => {
     event: { type: "research_failed", exhausted: true },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resFailed.toStatus, "stalled");
   assert.equal(resFailed.ruleId, "rule-79-research-failed");
@@ -1196,6 +1281,7 @@ test("Row 78, 79, 80: research delivered, failed, question", () => {
     event: { type: "research_question_or_no_report" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(resQ.toStatus, "running");
   assert.equal(resQ.ruleId, "rule-80-research-question");
@@ -1210,6 +1296,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res81.allowed, true);
   assert.equal(res81.toNode, "design");
@@ -1226,6 +1313,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "auto",
     counters: { ...defaultCounters(), design_check_rounds: 2 },
+    maxRounds: 3,
   });
   assert.equal(res81b.allowed, true);
   assert.equal(res81b.toNode, "spec_review");
@@ -1241,6 +1329,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res82.allowed, true);
   assert.equal(res82.toNode, "owner_gate");
@@ -1260,6 +1349,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "auto",
     counters: { ...defaultCounters(), check_attempts: 2 },
+    maxRounds: 3,
   });
   assert.equal(res82b.allowed, true);
   assert.equal(res82b.toNode, "start");
@@ -1274,6 +1364,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res82og.allowed, true);
   assert.equal(res82og.toNode, "owner_gate");
@@ -1293,6 +1384,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "manual",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res82def.allowed, true);
   assert.equal(res82def.toNode, "owner_gate");
@@ -1312,6 +1404,7 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
     event: { type: "acceptance_vacuous" },
     mode: "auto",
     counters: defaultCounters(),
+    maxRounds: 3,
   });
   assert.equal(res82running.allowed, true);
   assert.equal(res82running.toNode, "owner_gate");
@@ -1320,12 +1413,232 @@ test("Row 81 & 82: acceptance_vacuous -> design / owner_gate", () => {
   assert.equal(res82running.counterUpdates?.check_attempts, 1);
 });
 
-test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", () => {
+test("Rows 85-87: post-code spec amendment transitions (PLUG-432)", () => {
+  const review = resolveTransition({
+    route: "feature",
+    node: "review",
+    status: "running",
+    event: { type: "review_verdict", verdict: "CHANGES", blockers: 2, target: "spec" },
+    mode: "auto",
+    counters: { ...defaultCounters(), code_review_rounds: 1 },
+  });
+  assert.equal(review.allowed, true);
+  assert.equal(review.ruleId, "rule-85-review-changes-spec");
+  assert.equal(review.toNode, "spec");
+  assert.equal(review.counterUpdates?.code_review_rounds, 2);
+  assert.equal(review.counterUpdates?.spec_attempts, 0);
+  assert.equal(review.counterUpdates?.code_attempts, 0);
+  assert.equal(review.action?.setPayload?.spec_amend_origin, "review_verdict");
+
+  const design = resolveTransition({
+    route: "feature",
+    node: "design_check",
+    status: "running",
+    event: { type: "design_check_verdict", verdict: "CHANGES", blockers: 1, target: "spec" },
+    mode: "auto",
+    counters: { ...defaultCounters(), design_check_rounds: 2 },
+  });
+  assert.equal(design.allowed, true);
+  assert.equal(design.ruleId, "rule-86-feature-design-check-changes-spec");
+  assert.equal(design.toNode, "spec");
+  assert.equal(design.counterUpdates?.design_check_rounds, 3);
+  assert.equal(design.counterUpdates?.code_review_rounds, 0);
+
+  const manual = resolveTransition({
+    route: "fix",
+    node: "checks",
+    status: "stalled",
+    event: { type: "post_code_reject", reason: "wrong contract", target: "spec", isOwnerOrCoordinator: true },
+    mode: "auto",
+    counters: defaultCounters(),
+    hasSpecPath: true,
+  });
+  assert.equal(manual.allowed, true);
+  assert.equal(manual.ruleId, "rule-87-post-code-reject-spec");
+  assert.equal(manual.toNode, "spec");
+  assert.equal(manual.counterUpdates, undefined);
+  assert.equal(manual.action?.setPayload?.route_escalated, "feature");
+
+  const fixWithoutSpec = resolveTransition({
+    route: "fix",
+    node: "review",
+    status: "running",
+    event: { type: "post_code_reject", reason: "wrong contract", target: "spec", isOwnerOrCoordinator: true },
+    mode: "auto",
+    counters: defaultCounters(),
+    hasSpecPath: false,
+  });
+  assert.equal(fixWithoutSpec.allowed, false);
+  assert.equal(fixWithoutSpec.errorCode, "target-invalid");
+
+  const simpleReviewTarget = resolveTransition({
+    route: "simple",
+    node: "review",
+    status: "running",
+    event: { type: "review_verdict", verdict: "CHANGES", blockers: 1, target: "spec" },
+    mode: "auto",
+    counters: defaultCounters(),
+  });
+  assert.equal(simpleReviewTarget.ruleId, "rule-46-review-changes-loop");
+  assert.equal(simpleReviewTarget.toNode, "code");
+  assert.match(simpleReviewTarget.reason, /target spec unsupported/);
+
+  const cap = resolveTransition({
+    route: "feature",
+    node: "review",
+    status: "running",
+    event: { type: "review_verdict", verdict: "CHANGES", blockers: 1, target: "spec" },
+    mode: "auto",
+    counters: { ...defaultCounters(), code_review_rounds: 5 },
+  });
+  assert.equal(cap.ruleId, "rule-47-review-changes-blocked");
+  assert.equal(cap.toStatus, "blocked");
+
+  const customCap = resolveTransition({
+    route: "feature",
+    node: "review",
+    status: "running",
+    event: { type: "review_verdict", verdict: "CHANGES", blockers: 1, target: "spec" },
+    mode: "auto",
+    counters: { ...defaultCounters(), code_review_rounds: 6 },
+    maxRounds: 8,
+  });
+  assert.equal(customCap.ruleId, "rule-85-review-changes-spec");
+});
+
+test("PLUG-432: default/custom review-round ceilings and fixed attempt ceilings", () => {
+  const cases = [
+    {
+      name: "rule 12/13/15-style spec failure",
+      input: {
+        route: "feature" as const,
+        node: "spec" as const,
+        status: "running" as const,
+        event: { type: "spec_invalid_reference" as const, reason: "missing" },
+        counter: "spec_attempts" as const,
+        blockedRule: "rule-12-spec-invalid-codebase-reference",
+      },
+    },
+    {
+      name: "rule 21 spec review",
+      input: {
+        route: "feature" as const,
+        node: "spec_review" as const,
+        status: "running" as const,
+        event: { type: "spec_review_verdict" as const, verdict: "CHANGES" as const },
+        counter: "spec_review_rounds" as const,
+        blockedRule: "rule-21-spec-review-changes-blocked",
+      },
+    },
+    {
+      name: "rule 35 zero commits",
+      input: {
+        route: "feature" as const,
+        node: "code" as const,
+        status: "running" as const,
+        event: { type: "code_delivered" as const, resultSha: "sha1", commits: 0 },
+        counter: "code_attempts" as const,
+        blockedRule: "rule-35-code-no-commits",
+      },
+    },
+    {
+      name: "rule 47 code review",
+      input: {
+        route: "feature" as const,
+        node: "review" as const,
+        status: "running" as const,
+        event: { type: "review_verdict" as const, verdict: "CHANGES" as const },
+        counter: "code_review_rounds" as const,
+        blockedRule: "rule-47-review-changes-blocked",
+      },
+    },
+    {
+      name: "rule 54 design check",
+      input: {
+        route: "feature" as const,
+        node: "design_check" as const,
+        status: "running" as const,
+        event: { type: "design_check_verdict" as const, verdict: "CHANGES" as const, target: "code" as const },
+        counter: "design_check_rounds" as const,
+        blockedRule: "rule-54-feature-design-check-changes-blocked",
+      },
+    },
+  ];
+  for (const c of cases) {
+    const fifth = resolveTransition({
+      ...c.input,
+      mode: "auto",
+      counters: { ...defaultCounters(), [c.input.counter]: 4 },
+    });
+    assert.notEqual(fifth.toStatus, "blocked", `${c.name}: fifth negative outcome still retries by default`);
+    const sixth = resolveTransition({
+      ...c.input,
+      mode: "auto",
+      counters: { ...defaultCounters(), [c.input.counter]: 5 },
+    });
+    assert.equal(sixth.toStatus, "blocked", `${c.name}: sixth negative outcome blocks by default`);
+    assert.equal(sixth.ruleId, c.input.blockedRule);
+    const firstAtCustomOne = resolveTransition({
+      ...c.input,
+      mode: "auto",
+      counters: defaultCounters(),
+      maxRounds: 1,
+    });
+    assert.equal(firstAtCustomOne.toStatus, "blocked", `${c.name}: maxRounds=1 blocks immediately`);
+  }
+
+  const checksAtThree = resolveTransition({
+    route: "feature",
+    node: "checks",
+    status: "running",
+    event: { type: "checks_result", exitCode: 1 },
+    mode: "auto",
+    counters: { ...defaultCounters(), check_attempts: 2 },
+    maxRounds: 20,
+  });
+  assert.equal(checksAtThree.ruleId, "rule-41-checks-failed-blocked");
+  assert.equal(checksAtThree.toStatus, "blocked");
+
+  const releaseAtThree = resolveTransition({
+    route: "feature",
+    node: "release",
+    status: "running",
+    event: { type: "release_failed_checks_conflict_reject", reason: "conflict" },
+    mode: "auto",
+    counters: { ...defaultCounters(), release_attempts: 2 },
+    maxRounds: 20,
+  });
+  assert.equal(releaseAtThree.ruleId, "rule-69-release-failed-code-blocked");
+  assert.equal(releaseAtThree.toStatus, "blocked");
+});
+
+test("PLUG-432: amended spec delivery may have zero commits only with specAmended", () => {
+  const base = {
+    route: "feature" as const,
+    node: "code" as const,
+    status: "running" as const,
+    mode: "auto" as const,
+    counters: defaultCounters(),
+  };
+  const amended = resolveTransition({
+    ...base,
+    event: { type: "code_delivered", resultSha: "a".repeat(40), commits: 0, specAmended: true },
+  });
+  assert.equal(amended.ruleId, "rule-33-code-delivered-ok");
+  assert.equal(amended.toNode, "checks");
+  const plain = resolveTransition({
+    ...base,
+    event: { type: "code_delivered", resultSha: "a".repeat(40), commits: 0 },
+  });
+  assert.equal(plain.ruleId, "rule-35-code-no-commits");
+});
+
+test("Coverage: all 87 rules in TRANSITION_TABLE are exercised and verified", () => {
   const allRuleIds = new Set<string>();
   for (const rule of TRANSITION_TABLE) {
     allRuleIds.add(rule.id);
   }
-  assert.equal(allRuleIds.size, 84);
+  assert.equal(allRuleIds.size, 87);
 
   // Execute every rule explicitly and verify ruleId matches
   const exercisedRuleIds = new Set<string>();
@@ -1377,21 +1690,26 @@ test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", ()
   // Row 20
   check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), spec_review_rounds: 0 } }), "rule-20-spec-review-changes-loop");
   // Row 21
-  check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), spec_review_rounds: 2 } }), "rule-21-spec-review-changes-blocked");
+  check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), spec_review_rounds: 5 } }), "rule-21-spec-review-changes-blocked");
   // Row 22
   check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_failed", exhausted: true }, mode: "auto", counters: defaultCounters() }), "rule-22-spec-review-failed");
   // Row 23
   check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_question_or_no_verdict" }, mode: "auto", counters: defaultCounters() }), "rule-23-spec-review-question");
   // Row 24
-  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_approve", isOwner: true }, mode: "manual", counters: defaultCounters(), gateStage: "pre_code" }), "rule-24-owner-gate-approve-pre-code");
+  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_approve", isOwner: true }, mode: "manual", counters: defaultCounters(),
+    maxRounds: 3, gateStage: "pre_code" }), "rule-24-owner-gate-approve-pre-code");
   // Row 25
-  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_approve", isOwner: true }, mode: "manual", counters: defaultCounters(), gateStage: "pre_release" }), "rule-25-owner-gate-approve-pre-release");
+  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_approve", isOwner: true }, mode: "manual", counters: defaultCounters(),
+    maxRounds: 3, gateStage: "pre_release" }), "rule-25-owner-gate-approve-pre-release");
   // Row 26
-  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, target: "spec", reason: "r" }, mode: "manual", counters: defaultCounters(), gateStage: "pre_code" }), "rule-26-feature-owner-gate-reject-pre-code");
+  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, target: "spec", reason: "r" }, mode: "manual", counters: defaultCounters(),
+    maxRounds: 3, gateStage: "pre_code" }), "rule-26-feature-owner-gate-reject-pre-code");
   // Row 27
-  check(resolveTransition({ route: "fix", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, reason: "r" }, mode: "manual", counters: defaultCounters(), gateStage: "pre_code" }), "rule-27-fix-simple-owner-gate-reject-pre-code");
+  check(resolveTransition({ route: "fix", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, reason: "r" }, mode: "manual", counters: defaultCounters(),
+    maxRounds: 3, gateStage: "pre_code" }), "rule-27-fix-simple-owner-gate-reject-pre-code");
   // Row 28
-  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, target: "code", reason: "r" }, mode: "manual", counters: defaultCounters(), gateStage: "pre_release" }), "rule-28-owner-gate-reject-pre-release");
+  check(resolveTransition({ route: "feature", node: "owner_gate", status: "waiting_approval", event: { type: "owner_reject", isOwner: true, target: "code", reason: "r" }, mode: "manual", counters: defaultCounters(),
+    maxRounds: 3, gateStage: "pre_release" }), "rule-28-owner-gate-reject-pre-release");
   // Row 29
   check(resolveTransition({ route: "fix", node: "owner_gate", status: "waiting_approval", event: { type: "owner_enqueue_acceptance", isOwner: true, acceptanceText: "t" }, mode: "manual", counters: defaultCounters() }), "rule-29-fix-simple-owner-gate-update-acceptance");
   // Row 30
@@ -1429,7 +1747,7 @@ test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", ()
   // Row 46
   check(resolveTransition({ route: "feature", node: "review", status: "running", event: { type: "review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), code_review_rounds: 0 } }), "rule-46-review-changes-loop");
   // Row 47
-  check(resolveTransition({ route: "feature", node: "review", status: "running", event: { type: "review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), code_review_rounds: 2 } }), "rule-47-review-changes-blocked");
+  check(resolveTransition({ route: "feature", node: "review", status: "running", event: { type: "review_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), code_review_rounds: 5 } }), "rule-47-review-changes-blocked");
   // Row 48
   check(resolveTransition({ route: "feature", node: "review", status: "running", event: { type: "review_failed", exhausted: true }, mode: "auto", counters: defaultCounters() }), "rule-48-review-failed");
   // Row 49
@@ -1443,7 +1761,7 @@ test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", ()
   // Row 53
   check(resolveTransition({ route: "feature", node: "design_check", status: "running", event: { type: "design_check_verdict", verdict: "CHANGES", target: "design" }, mode: "auto", counters: { ...defaultCounters(), design_check_rounds: 0 } }), "rule-53-feature-design-check-changes-design");
   // Row 54
-  check(resolveTransition({ route: "feature", node: "design_check", status: "running", event: { type: "design_check_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), design_check_rounds: 2 } }), "rule-54-feature-design-check-changes-blocked");
+  check(resolveTransition({ route: "feature", node: "design_check", status: "running", event: { type: "design_check_verdict", verdict: "CHANGES" }, mode: "auto", counters: { ...defaultCounters(), design_check_rounds: 5 } }), "rule-54-feature-design-check-changes-blocked");
   // Row 55
   check(resolveTransition({ route: "feature", node: "design_check", status: "running", event: { type: "design_check_failed", exhausted: true }, mode: "auto", counters: defaultCounters() }), "rule-55-feature-design-check-failed");
   // Row 56
@@ -1504,9 +1822,40 @@ test("Coverage: all 84 rules in TRANSITION_TABLE are exercised and verified", ()
   check(resolveTransition({ route: "feature", node: "spec_review", status: "running", event: { type: "spec_review_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true }, mode: "auto", counters: defaultCounters() }), "rule-83-feature-spec-review-reject-spec");
   // Row 84
   check(resolveTransition({ route: "feature", node: "code", status: "running", event: { type: "code_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true }, mode: "auto", counters: defaultCounters() }), "rule-84-feature-code-reject-spec");
+  // Row 85
+  check(resolveTransition({ route: "feature", node: "review", status: "running", event: { type: "review_verdict", verdict: "CHANGES", target: "spec" }, mode: "auto", counters: defaultCounters() }), "rule-85-review-changes-spec");
+  // Row 86
+  check(resolveTransition({ route: "feature", node: "design_check", status: "running", event: { type: "design_check_verdict", verdict: "CHANGES", target: "spec" }, mode: "auto", counters: defaultCounters() }), "rule-86-feature-design-check-changes-spec");
+  // Row 87
+  check(resolveTransition({ route: "feature", node: "checks", status: "running", event: { type: "post_code_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true }, mode: "auto", counters: defaultCounters() }), "rule-87-post-code-reject-spec");
 
-  assert.equal(exercisedRuleIds.size, 84, `all 84 rules must be exercised, exercised count: ${exercisedRuleIds.size}`);
+  assert.equal(exercisedRuleIds.size, 87, `all 87 rules must be exercised, exercised count: ${exercisedRuleIds.size}`);
   for (const id of allRuleIds) {
     assert.ok(exercisedRuleIds.has(id), `rule ${id} must be exercised`);
   }
+});
+
+test("PLUG-432 rule 84: caller rights are checked before the fix-without-spec refusal", () => {
+  const denied = resolveTransition({
+    route: "fix",
+    node: "code",
+    status: "running",
+    event: { type: "code_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: false },
+    mode: "auto",
+    counters: defaultCounters(),
+    hasSpecPath: false,
+  });
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.errorCode, "permission-denied");
+  const invalid = resolveTransition({
+    route: "fix",
+    node: "code",
+    status: "running",
+    event: { type: "code_reject", reason: "spec gate", target: "spec", isOwnerOrCoordinator: true },
+    mode: "auto",
+    counters: defaultCounters(),
+    hasSpecPath: false,
+  });
+  assert.equal(invalid.allowed, false);
+  assert.equal(invalid.errorCode, "target-invalid");
 });

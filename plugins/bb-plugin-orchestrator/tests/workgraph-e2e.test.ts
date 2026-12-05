@@ -6,14 +6,19 @@
 import assert from "node:assert/strict";
 import test, { beforeEach, after } from "node:test";
 import Database from "better-sqlite3";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { type CmdRunner, createCmd } from "../src/cmd.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { createPlugin } from "../server.js";
+import { materializeSpecReviewContractOnVerdict } from "../src/spec-gate.js";
 import {
   runRunQueue,
+  runReject,
   commitAcceptanceContract,
   validateCheckCommand,
   executeChecks,
@@ -33,6 +38,20 @@ after(() => {
     delete process.env.BB_THREAD_ID;
   }
 });
+
+const LEGACY_REVIEW_POLICY = {
+  version: 1 as const,
+  maxReviewRounds: 3,
+  reviewByLevel: { simple: "review", complex: "review", medium: "review" },
+  levels: {
+    simple: { chain: ["simple-route"] },
+    review: { role: "auditor" as const, chain: ["review-route"] },
+  },
+  routes: {
+    "simple-route": { preset: "simple-preset", provider: "acp-opencode" },
+    "review-route": { preset: "review-preset", provider: "acp-opencode" },
+  },
+};
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 
@@ -144,7 +163,7 @@ test("Full cycle auto-transitions: queued -> code -> checks -> review -> release
   });
 
   // Step 1: run-queue picks up from queued -> start -> code (running)
-  let res = await runRunQueue({
+  let res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -161,7 +180,7 @@ test("Full cycle auto-transitions: queued -> code -> checks -> review -> release
     payload: JSON.stringify({ code_done: true, result_commits: 1, result_sha: "sha-code-1" }),
   });
 
-  res = await runRunQueue({
+  res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -181,7 +200,7 @@ test("Full cycle auto-transitions: queued -> code -> checks -> review -> release
     payload: JSON.stringify({ review_verdict: "OK", review_blockers: 0 }),
   });
 
-  res = await runRunQueue({
+  res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -245,7 +264,7 @@ test("Sequential queue: maxActiveTasks=1 and depends_on blocks and unblocks next
   });
 
   // Tick 1: TASK-1 starts, TASK-2 stays in queued
-  let res = await runRunQueue({
+  let res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     maxActiveTasks: 1,
@@ -269,7 +288,7 @@ test("Sequential queue: maxActiveTasks=1 and depends_on blocks and unblocks next
     }),
   });
 
-  res = await runRunQueue({
+  res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     maxActiveTasks: 1,
@@ -323,7 +342,7 @@ test("Concurrency limit maxActiveTasks allows parallel tasks when limit > 1", as
   });
 
   // Run with maxActiveTasks = 2
-  const res = await runRunQueue({
+  const res = await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     maxActiveTasks: 2,
@@ -378,7 +397,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   });
 
   // 1. Queued -> design
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   let t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "design");
   assert.equal(t.status, "running");
@@ -387,7 +406,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ design_done: true, acceptance_text: "Acceptance criteria 1.0" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "spec");
   assert.ok(t.acceptance_sha);
@@ -396,7 +415,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ spec_done: true, spec_sha: "2222222222222222222222222222222222222222" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "spec_review");
   assert.equal(t.spec_sha, "2222222222222222222222222222222222222222");
@@ -429,7 +448,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ spec_review_verdict: "OK" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo" });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo" });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "code");
 
@@ -437,7 +456,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ code_done: true, result_commits: 2, result_sha: "sha-code-feat1" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -450,7 +469,7 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ review_verdict: "OK" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "design_check");
 
@@ -458,12 +477,12 @@ test("Full feature pipeline: design -> spec -> spec_review -> code -> checks -> 
   store.updateTask("FEAT-1", {
     payload: JSON.stringify({ design_check_verdict: "OK" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("FEAT-1")!;
   assert.equal(t.node, "release");
 
   // 8. Release published -> done
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -492,13 +511,13 @@ test("Checks failure loop: returns to code up to 3 times then transitions to blo
   });
 
   // Start task -> code
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   // Failure round 1: code done -> checks fail -> returns to code (check_attempts = 1)
   store.updateTask("CHK-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -514,7 +533,7 @@ test("Checks failure loop: returns to code up to 3 times then transitions to blo
   store.updateTask("CHK-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -530,7 +549,7 @@ test("Checks failure loop: returns to code up to 3 times then transitions to blo
   store.updateTask("CHK-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -578,7 +597,7 @@ test("Checks validation: forbidden flags, metacharacters and not_run stalled tra
     confirmationMode: "auto",
   });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   store.updateTask("CHK-STALL", {
     payload: JSON.stringify({
@@ -588,7 +607,7 @@ test("Checks validation: forbidden flags, metacharacters and not_run stalled tra
     }),
   });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   const t = store.getTask("CHK-STALL")!;
   assert.equal(t.node, "checks");
   assert.equal(t.status, "stalled");
@@ -610,13 +629,13 @@ test("Tampered acceptance contract rejected and blocks after 3 attempts", async 
   });
   store.updateTask("TAMPER-1", { acceptance_sha: "sha-original-acc" });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   // Tampering attempt 1: code_done with tampered contract
   store.updateTask("TAMPER-1", {
     payload: JSON.stringify({ code_done: true, acceptance_tampered: true }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   let t = store.getTask("TAMPER-1")!;
   assert.equal(t.node, "code");
@@ -627,7 +646,7 @@ test("Tampered acceptance contract rejected and blocks after 3 attempts", async 
   store.updateTask("TAMPER-1", {
     payload: JSON.stringify({ code_done: true, acceptance_tampered: true }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("TAMPER-1")!;
   assert.equal(t.code_attempts, 2);
 
@@ -635,7 +654,7 @@ test("Tampered acceptance contract rejected and blocks after 3 attempts", async 
   store.updateTask("TAMPER-1", {
     payload: JSON.stringify({ code_done: true, acceptance_tampered: true }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("TAMPER-1")!;
   assert.equal(t.node, "code");
   assert.equal(t.status, "blocked");
@@ -657,13 +676,13 @@ test("Zero commits delivery rejected and blocked after 3 attempts", async () => 
     confirmationMode: "auto",
   });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   // Deliver with 0 commits
   store.updateTask("NO-COMMITS", {
     payload: JSON.stringify({ code_done: true, result_commits: 0 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   let t = store.getTask("NO-COMMITS")!;
   assert.equal(t.node, "code");
   assert.equal(t.status, "running");
@@ -673,7 +692,7 @@ test("Zero commits delivery rejected and blocked after 3 attempts", async () => 
   store.updateTask("NO-COMMITS", {
     payload: JSON.stringify({ code_done: true, result_commits: 0 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("NO-COMMITS")!;
   assert.equal(t.code_attempts, 2);
 
@@ -681,7 +700,7 @@ test("Zero commits delivery rejected and blocked after 3 attempts", async () => 
   store.updateTask("NO-COMMITS", {
     payload: JSON.stringify({ code_done: true, result_commits: 0 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("NO-COMMITS")!;
   assert.equal(t.node, "code");
   assert.equal(t.status, "blocked");
@@ -704,13 +723,13 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
     payload: JSON.stringify({ acceptance_text: "Kind: mechanical\nBasis: Review loop acceptance criteria" }),
   });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   // Move code -> checks -> review
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -724,7 +743,7 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ review_verdict: "CHANGES", review_blockers: 2 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   t = store.getTask("REV-LOOP")!;
   assert.equal(t.node, "code");
@@ -735,7 +754,7 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -744,7 +763,7 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ review_verdict: "CHANGES", review_blockers: 1 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   t = store.getTask("REV-LOOP")!;
   assert.equal(t.node, "code");
@@ -755,7 +774,7 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ code_done: true, result_commits: 1 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -764,7 +783,7 @@ test("Review CHANGES loop: returns to code up to 3 times then transitions to blo
   store.updateTask("REV-LOOP", {
     payload: JSON.stringify({ review_verdict: "CHANGES", review_blockers: 1 }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   t = store.getTask("REV-LOOP")!;
   assert.equal(t.node, "review");
@@ -789,11 +808,11 @@ test("Release failure loop: returns to code up to 3 times then transitions to bl
   });
 
   // Fast forward to release node
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   store.updateTask("REL-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1, review_verdict: "OK" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -804,7 +823,7 @@ test("Release failure loop: returns to code up to 3 times then transitions to bl
   assert.equal(t.node, "release");
 
   // Release attempt 1: failed -> returns to code (release_attempts = 1)
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -819,13 +838,13 @@ test("Release failure loop: returns to code up to 3 times then transitions to bl
   store.updateTask("REL-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1, review_verdict: "OK" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
     runChecks: async () => ({ ok: true, exitCode: 0 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -839,13 +858,13 @@ test("Release failure loop: returns to code up to 3 times then transitions to bl
   store.updateTask("REL-FAIL", {
     payload: JSON.stringify({ code_done: true, result_commits: 1, review_verdict: "OK" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
     runChecks: async () => ({ ok: true, exitCode: 0 }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -874,7 +893,7 @@ test("Delegation failure or exhaustion transitions task to stalled", async () =>
   });
 
   // Start task -> code (running)
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   // Simulate active delegation for DELEG-STALL exhausting level chain (status stalled)
   const d = store.insert({
@@ -887,7 +906,7 @@ test("Delegation failure or exhaustion transitions task to stalled", async () =>
   });
   store.setStatusIf(d.id, "dispatching", "stalled");
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   const t = store.getTask("DELEG-STALL")!;
   assert.equal(t.node, "code");
   assert.equal(t.status, "stalled");
@@ -917,7 +936,7 @@ test("Branch collision on start transitions task to stalled: branch-exists", asy
     confirmationMode: "auto",
   });
 
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   const t = store.getTask("COLL-1")!;
   assert.equal(t.node, "start");
   assert.equal(t.status, "stalled");
@@ -942,7 +961,7 @@ test("Docs route: spec -> spec_review -> release -> done", async () => {
   });
 
   // Start -> spec (running, acceptance_sha is null)
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   let t = store.getTask("DOCS-1")!;
   assert.equal(t.node, "spec");
   assert.equal(t.status, "running");
@@ -952,7 +971,7 @@ test("Docs route: spec -> spec_review -> release -> done", async () => {
   store.updateTask("DOCS-1", {
     payload: JSON.stringify({ spec_done: true, spec_sha: "sha-docs-spec" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("DOCS-1")!;
   assert.equal(t.node, "spec_review");
 
@@ -960,12 +979,12 @@ test("Docs route: spec -> spec_review -> release -> done", async () => {
   store.updateTask("DOCS-1", {
     payload: JSON.stringify({ spec_review_verdict: "OK" }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("DOCS-1")!;
   assert.equal(t.node, "release");
 
   // Release published -> done
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     workGraphMode: "strict",
     cmd,
@@ -992,7 +1011,7 @@ test("Research route: start -> research -> done without branch or release", asyn
   });
 
   // Start -> research (running, branch is null)
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   let t = store.getTask("RES-1")!;
   assert.equal(t.node, "research");
   assert.equal(t.status, "running");
@@ -1002,7 +1021,7 @@ test("Research route: start -> research -> done without branch or release", asyn
   store.updateTask("RES-1", {
     payload: JSON.stringify({ research_done: true }),
   });
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("RES-1")!;
   assert.equal(t.node, "research");
   assert.equal(t.status, "done");
@@ -1024,13 +1043,13 @@ test("Manual mode pauses at owner_gate with waiting_approval until approved", as
   });
 
   // Start in manual mode transitions to owner_gate / waiting_approval
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   let t = store.getTask("MAN-1")!;
   assert.equal(t.node, "owner_gate");
   assert.equal(t.status, "waiting_approval");
 
   // Subsequent runRunQueue tick leaves task in waiting_approval
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
   t = store.getTask("MAN-1")!;
   assert.equal(t.node, "owner_gate");
   assert.equal(t.status, "waiting_approval");
@@ -1089,7 +1108,7 @@ test("Design check redesign request resets downstream counters", async () => {
   });
 
   // Run queue advances design_check with target: design
-  await runRunQueue({ store, workGraphMode: "strict", cmd });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, workGraphMode: "strict", cmd });
 
   const t = store.getTask("REDESIGN-1")!;
   assert.equal(t.node, "design");
@@ -1134,4 +1153,678 @@ test("CLI run-queue in strict mode advances queue automatically", async () => {
   assert.equal(data.ok, true);
   assert.equal(data.activeCount, 1);
   assert.equal(data.queuedCount, 0);
+});
+
+
+test("PLUG-432 full auto amendment cycle: review target spec → amended spec review → zero-commit code enters checks without TDD", async () => {
+  const dir = makeTempDir("p432-auto-cycle-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/base.md"), "# Accepted spec\n");
+  git(["add", "."]); git(["commit", "-qm", "docs: accepted spec"]);
+  const contractSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "src/code.ts"), "export const implementation = true;\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: implementation"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amended spec\n");
+  git(["add", "docs/specs/amendment.md"]); git(["commit", "-qm", "docs: amendment"]);
+  const newSpecSha = git(["rev-parse", "HEAD"]);
+
+  const store = createTestStore();
+  const key = "P432-AUTO";
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/base.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_test:${key}:${contractSha}:1`,
+  });
+  store.updateTask(key, {
+    node: "review",
+    status: "running",
+    result_sha: preSha,
+    spec_sha: contractSha,
+    acceptance_sha: "a".repeat(40),
+  } as any);
+
+  const rejected = await runReject(key, "spec", "review-target-spec", {
+    store,
+    ctx: {} as any,
+    workGraphMode: "strict",
+  });
+  assert.equal(rejected.ok, true);
+  assert.equal(rejected.task.node, "spec");
+  let payload = JSON.parse(rejected.task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+
+  const specWriter = store.insert({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "simple-route",
+    preset: "simple-preset",
+    provider: "test",
+  });
+  store.setStatus(specWriter.id, "running");
+  store.setStatusIf(specWriter.id, "running", "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(newSpecSha, specWriter.id);
+
+  const cmd = createCmd();
+  const tddCalls: unknown[] = [];
+  const queueDeps = {
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict" as const,
+    cmd,
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+    checkAcceptanceTampered: async () => false,
+    runTddCheck: async () => {
+      tddCalls.push(1);
+      return { ok: true, failedAsExpected: true, outcome: "red_confirmed" };
+    },
+  };
+  await runRunQueue(queueDeps as any);
+  let task = store.getTask(key)!;
+  assert.equal(task.node, "spec_review");
+  assert.equal(task.spec_sha, newSpecSha);
+  payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_path, "docs/specs/amendment.md");
+
+  const specReview = store.insert({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "review-preset",
+    provider: "test",
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: key,
+      projectId: "proj_test",
+      repo: dir,
+      baseSha: preSha,
+      headSha: newSpecSha,
+      specPaths: ["docs/specs/amendment.md"],
+      paths: [],
+    }),
+  });
+  store.setStatus(specReview.id, "running");
+  store.setStatusIf(specReview.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(specReview.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd,
+    approvalMode: "auto",
+    workGraphMode: "strict",
+  }), true);
+  store.updateTask(key, {
+    payload: JSON.stringify({
+      ...JSON.parse(store.getTask(key)!.payload ?? "{}"),
+      spec_review_verdict: "OK",
+      spec_review_blockers: 0,
+    }),
+  } as any);
+  await runRunQueue(queueDeps as any);
+  task = store.getTask(key)!;
+  assert.equal(task.node, "code", JSON.stringify(JSON.parse(task.payload ?? "{}"), null, 2));
+  payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, newSpecSha);
+  assert.equal(payload.pre_spec_amend_sha, undefined);
+  assert.equal(tddCalls.length, 0, "amended spec must not rerun TDD without a design pass");
+  assert.equal(payload.acceptance_vacuous, undefined);
+  assert.ok(store.listTransitions(key).some((tr) => tr.to_node === "code" && tr.reason.includes("[tdd: skipped_spec_amend]")));
+  assert.equal(store.getSpecContract(key)?.spec_sha, newSpecSha);
+
+  store.updateTask(key, {
+    payload: JSON.stringify({
+      ...payload,
+      code_done: true,
+      result_commits: 0,
+    }),
+  } as any);
+  await runRunQueue({
+    ...queueDeps,
+    runChecks: async () => ({ ok: true, exitCode: 0 }),
+  } as any);
+  task = store.getTask(key)!;
+  assert.equal(task.node, "review");
+  assert.equal(task.result_sha, newSpecSha);
+  payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, undefined);
+  assert.equal(payload.spec_amend_aborted_base_sha, undefined);
+});
+
+
+for (const variant of ["no-contract", "drift"] as const) {
+  test(`PLUG-432: auto spec_review OK without an amendment contract (${variant}) keeps the task in spec_review and the cycle open`, async () => {
+    const dir = makeTempDir(`p432-pending-${variant}-`);
+    const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.name", "test"]);
+    git(["config", "user.email", "test@example.com"]);
+    mkdirSync(join(dir, "docs/specs"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "docs/specs/base.md"), "# Accepted spec\n");
+    git(["add", "."]); git(["commit", "-qm", "docs: accepted spec"]);
+    const contractSha = git(["rev-parse", "HEAD"]);
+    writeFileSync(join(dir, "src/code.ts"), "export const implementation = true;\n");
+    if (variant === "drift") writeFileSync(join(dir, "docs/specs/base.md"), "# Drifted by code\n");
+    git(["add", "."]); git(["commit", "-qm", "feat: implementation"]);
+    const preSha = git(["rev-parse", "HEAD"]);
+    writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amended spec\n");
+    git(["add", "docs/specs/amendment.md"]); git(["commit", "-qm", "docs: amendment"]);
+    const newSpecSha = git(["rev-parse", "HEAD"]);
+
+    const store = createTestStore();
+    const key = variant === "drift" ? "P432-PEND-D" : "P432-PEND-N";
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_test",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_test",
+      kind: "behavior_change",
+      specPath: "docs/specs/base.md",
+      specSha: contractSha,
+      approvalId: `appr:proj_test:${key}:${contractSha}:1`,
+    });
+    store.updateTask(key, {
+      node: "review",
+      status: "running",
+      result_sha: preSha,
+      spec_sha: contractSha,
+      acceptance_sha: "a".repeat(40),
+    } as any);
+    const rejected = await runReject(key, "spec", "review-target-spec", {
+      store,
+      ctx: {} as any,
+      workGraphMode: "strict",
+    });
+    assert.equal(rejected.task.node, "spec");
+
+    const specWriter = store.insert({
+      taskKey: key,
+      projectId: "proj_test",
+      coordinatorThreadId: "thr_coord",
+      level: "spec",
+      route: "simple-route",
+      preset: "simple-preset",
+      provider: "test",
+    });
+    store.setStatus(specWriter.id, "running");
+    store.setStatusIf(specWriter.id, "running", "done");
+    (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(newSpecSha, specWriter.id);
+
+    const cmd = createCmd();
+    const queueDeps = {
+      policy: LEGACY_REVIEW_POLICY,
+      store,
+      workGraphMode: "strict" as const,
+      cmd,
+      repoRoot: dir,
+      mergeBaseBranch: "main",
+      dispatchNode: async () => ({ ok: true }),
+      verifySpecReferences: async () => ({ valid: true }),
+      checkAcceptanceTampered: async () => false,
+      runTddCheck: async () => ({ ok: true, failedAsExpected: true, outcome: "red_confirmed" }),
+    };
+    await runRunQueue(queueDeps as any);
+    assert.equal(store.getTask(key)!.node, "spec_review");
+
+    if (variant === "drift") {
+      // The reviewer did not see the drifted base spec: no driftPaths in attach.
+      const specReview = store.insert({
+        taskKey: key,
+        projectId: "proj_test",
+        coordinatorThreadId: "thr_coord",
+        level: "review",
+        route: "review-route",
+        preset: "review-preset",
+        provider: "test",
+        attach: JSON.stringify({
+          kind: "spec_review",
+          taskKey: key,
+          projectId: "proj_test",
+          repo: dir,
+          baseSha: preSha,
+          headSha: newSpecSha,
+          specPaths: ["docs/specs/amendment.md"],
+          paths: [],
+        }),
+      });
+      store.setStatus(specReview.id, "running");
+      store.setStatusIf(specReview.id, "running", "done", {
+        reviewVerdict: { verdict: "OK", blockers: 0 },
+      } as any);
+      assert.equal(await materializeSpecReviewContractOnVerdict({
+        store,
+        delegation: store.get(specReview.id)!,
+        reviewVerdict: { verdict: "OK", blockers: 0 },
+        cmd,
+        approvalMode: "auto",
+        workGraphMode: "strict",
+      }), false, "drift must refuse materialization");
+    }
+    store.updateTask(key, {
+      payload: JSON.stringify({
+        ...JSON.parse(store.getTask(key)!.payload ?? "{}"),
+        spec_review_verdict: "OK",
+        spec_review_blockers: 0,
+      }),
+    } as any);
+    await runRunQueue(queueDeps as any);
+
+    const task = store.getTask(key)!;
+    const payload = JSON.parse(task.payload ?? "{}");
+    assert.equal(task.node, "spec_review", JSON.stringify(payload, null, 2));
+    assert.equal(task.status, "running");
+    assert.equal(payload.pre_spec_amend_sha, preSha, "the amendment cycle stays open");
+    assert.equal(payload.previous_spec_sha, contractSha);
+    assert.equal(payload.spec_amended_sha, undefined);
+    assert.equal(payload.spec_amend_aborted_base_sha, undefined);
+    assert.ok(
+      !(payload.spec_amend_history ?? []).some((h: any) => h.outcome === "aborted"),
+      "rule 17 never aborts the amendment",
+    );
+    assert.ok(typeof payload.spec_gate_error === "string" && payload.spec_gate_error.includes("spec-gate-violation"));
+    const contract = store.getSpecContract(key)!;
+    assert.equal(contract.spec_sha, null, "the revoked contract is not restored");
+    assert.equal(contract.approval_id, null, "no synthetic approval id for the previous contract");
+    assert.ok(!store.listTransitions(key).some((tr) => tr.to_node === "code"));
+  });
+}
+
+test("PLUG-432: spec writer mixed code+docs commit is refused by rule 15; git range errors wait", async () => {
+  const dir = makeTempDir("p432-rule15-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const beforeAmendment = true;\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: delivered code"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "src/code.ts"), "export const afterAmendment = true;\n");
+  writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amendment\n");
+  git(["add", "."]); git(["commit", "-qm", "mixed: code and docs"]);
+  const mixedSha = git(["rev-parse", "HEAD"]);
+
+  const makeFixture = (key: string) => {
+    const store = createTestStore();
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_test",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    store.updateTask(key, {
+      node: "spec",
+      status: "running",
+      result_sha: preSha,
+      payload: JSON.stringify({ pre_spec_amend_sha: preSha }),
+    } as any);
+    const writer = store.insert({
+      taskKey: key,
+      projectId: "proj_test",
+      coordinatorThreadId: "thr_coord",
+      level: "spec",
+      route: "simple-route",
+      preset: "simple-preset",
+      provider: "test",
+    });
+    store.setStatus(writer.id, "running");
+    store.setStatusIf(writer.id, "running", "done");
+    (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(mixedSha, writer.id);
+    return store;
+  };
+
+  const deps = (store: DelegationStore, cmdOverride?: CmdRunner) => ({
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict" as const,
+    cmd: cmdOverride ?? createCmd(),
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+    checkAcceptanceTampered: async () => false,
+  });
+
+  const mixedStore = makeFixture("P432-R15-MIXED");
+  await runRunQueue(deps(mixedStore) as any);
+  let task = mixedStore.getTask("P432-R15-MIXED")!;
+  assert.equal(task.node, "spec");
+  assert.equal(task.status, "running");
+  assert.equal(task.spec_attempts, 1);
+  assert.equal(task.spec_sha, mixedSha, "the invalid writer SHA is diagnostic state, not an accepted amendment contract");
+  assert.equal(JSON.parse(task.payload ?? "{}").spec_amended_sha, undefined);
+
+  const errorStore = makeFixture("P432-R15-GITERR");
+  const real = createCmd();
+  const flaky: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (file === "git" && args[0] === "merge-base" && args.includes(preSha) && args.includes(mixedSha)) {
+        return { exitCode: 1, stdout: "", stderr: "git timed out", timedOut: true };
+      }
+      return real.run(file, args, opts);
+    },
+  };
+  const beforeGitErrorTransitions = errorStore.listTransitions("P432-R15-GITERR").length;
+  await runRunQueue(deps(errorStore, flaky) as any);
+  task = errorStore.getTask("P432-R15-GITERR")!;
+  assert.equal(task.node, "spec");
+  assert.equal(task.status, "running");
+  assert.equal(task.spec_attempts, 0, "git errors are a wait state, not a writer refusal");
+  assert.equal(errorStore.listTransitions("P432-R15-GITERR").length, beforeGitErrorTransitions);
+});
+
+
+test("PLUG-432: acceptance-contract edit in an amendment is rule 13 and keeps the cycle without design pass", async () => {
+  const dir = makeTempDir("p432-rule13-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  mkdirSync(join(dir, "docs/specs/acceptance"), { recursive: true });
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "src.txt"), "code\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: delivered code"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amendment\n");
+  writeFileSync(join(dir, "docs/specs/acceptance/P432-R13.md"), "updated acceptance\n");
+  git(["add", "."]); git(["commit", "-qm", "docs: amendment with acceptance edit"]);
+  const amendSha = git(["rev-parse", "HEAD"]);
+
+  const store = createTestStore();
+  const key = "P432-R13";
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.updateTask(key, {
+    node: "spec",
+    status: "running",
+    result_sha: preSha,
+    acceptance_sha: "a".repeat(40),
+    payload: JSON.stringify({ pre_spec_amend_sha: preSha, spec_amend_cycles: 1, spec_path: "docs/specs/base.md" }),
+  } as any);
+  const writer = store.insert({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "simple-route",
+    preset: "simple-preset",
+    provider: "test",
+  });
+  store.setStatus(writer.id, "running");
+  store.setStatusIf(writer.id, "running", "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(amendSha, writer.id);
+  await runRunQueue({
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict",
+    cmd: createCmd(),
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+    checkAcceptanceTampered: async () => true,
+  } as any);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "spec");
+  assert.equal(task.status, "running");
+  assert.equal(task.spec_attempts, 1);
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_amend_cycles, 1);
+  assert.equal(payload.spec_amend_design_pass, undefined);
+  assert.equal(payload.spec_amended_sha, undefined);
+  assert.deepEqual(
+    String(payload.spec_path).split(/,\s*/).sort(),
+    ["docs/specs/amendment.md", "docs/specs/base.md"],
+  );
+});
+
+test("PLUG-432: spec_review OK after an amendment design pass runs the TDD precheck", async () => {
+  const dir = makeTempDir("p432-designpass-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/base.md"), "# Accepted spec\n");
+  git(["add", "."]); git(["commit", "-qm", "docs: accepted spec"]);
+  const contractSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "src/code.ts"), "export const implementation = true;\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: implementation"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amended after design pass\n");
+  git(["add", "docs/specs/amendment.md"]); git(["commit", "-qm", "docs: amendment"]);
+  const newSpecSha = git(["rev-parse", "HEAD"]);
+
+  const store = createTestStore();
+  const key = "P432-TDD-DESIGN";
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/base.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_test:${key}:${contractSha}:1`,
+  });
+  store.revokeSpecContractApproval(key, 10);
+  store.updateTask(key, {
+    node: "spec_review",
+    status: "running",
+    result_sha: preSha,
+    spec_sha: newSpecSha,
+    acceptance_sha: "a".repeat(40),
+    payload: JSON.stringify({
+      pre_spec_amend_sha: preSha,
+      previous_spec_sha: contractSha,
+      spec_amend_design_pass: true,
+      spec_review_verdict: "OK",
+      spec_review_blockers: 0,
+    }),
+  } as any);
+  const review = store.insert({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review-route",
+    preset: "review-preset",
+    provider: "test",
+    attach: JSON.stringify({
+      kind: "spec_review", taskKey: key, projectId: "proj_test", repo: dir,
+      baseSha: preSha, headSha: newSpecSha, specPaths: ["docs/specs/amendment.md"], paths: [],
+    }),
+  });
+  store.setStatus(review.id, "running");
+  store.setStatusIf(review.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  const cmd = createCmd();
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(review.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd,
+    approvalMode: "auto",
+    workGraphMode: "strict",
+  }), true);
+  let tddCalls = 0;
+  await runRunQueue({
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict",
+    cmd,
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+    checkAcceptanceTampered: async () => false,
+    runTddCheck: async () => {
+      tddCalls += 1;
+      return { ok: true, failedAsExpected: true, outcome: "red_confirmed" };
+    },
+  } as any);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "code");
+  assert.equal(tddCalls, 1, "a design pass re-enables the TDD precheck");
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.spec_amended_sha, newSpecSha);
+});
+
+
+test("PLUG-432: code delivery that does not contain the amended spec is refused as rule 35", async () => {
+  const dir = makeTempDir("p432-code-mismatch-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const base = true;\n");
+  git(["add", "."]); git(["commit", "-qm", "feat: delivered code"]);
+  const preSha = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/amendment.md"), "# Amendment\n");
+  git(["add", "docs/specs/amendment.md"]); git(["commit", "-qm", "docs: amendment"]);
+  const amendedSha = git(["rev-parse", "HEAD"]);
+  git(["checkout", "-q", preSha]);
+  writeFileSync(join(dir, "src/code.ts"), "export const wrongContinuation = true;\n");
+  git(["commit", "-qam", "feat: continuation without amendment"]);
+  const wrongSha = git(["rev-parse", "HEAD"]);
+
+  const store = createTestStore();
+  const key = "P432-CODE-MISMATCH";
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.updateTask(key, {
+    node: "code",
+    status: "running",
+    result_sha: preSha,
+    payload: JSON.stringify({
+      spec_amended_sha: amendedSha,
+      code_done: true,
+      result_commits: 1,
+      result_sha: wrongSha,
+    }),
+  } as any);
+  await runRunQueue({
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict",
+    cmd: createCmd(),
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    dispatchNode: async () => ({ ok: true }),
+    checkAcceptanceTampered: async () => false,
+  } as any);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "code");
+  assert.equal(task.status, "running");
+  assert.equal(task.code_attempts, 1);
+  assert.equal(JSON.parse(task.payload ?? "{}").spec_amended_sha, amendedSha);
+  assert.ok(store.listTransitions(key).some((tr) => tr.reason.includes("does not contain amended spec")));
+});
+
+
+test("PLUG-432: acceptance_vacuous in an amendment goes to design and marks design pass", async () => {
+  const store = createTestStore();
+  const key = "P432-VACUOUS-DESIGN";
+  const preSha = "c".repeat(40);
+  const specSha = "d".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.updateTask(key, {
+    node: "spec_review",
+    status: "running",
+    result_sha: preSha,
+    spec_sha: specSha,
+    acceptance_sha: "a".repeat(40),
+    payload: JSON.stringify({
+      pre_spec_amend_sha: preSha,
+      spec_amend_design_pass: true,
+      spec_review_verdict: "OK",
+      spec_review_blockers: 0,
+    }),
+  } as any);
+  await runRunQueue({
+    policy: LEGACY_REVIEW_POLICY,
+    store,
+    workGraphMode: "strict",
+    dispatchNode: async () => ({ ok: true }),
+    runTddCheck: async () => ({
+      ok: true,
+      failedAsExpected: false,
+      outcome: "already_green",
+      commands: ["npm test"],
+      output: "all contract tests already pass",
+    }),
+  } as any);
+  const task = store.getTask(key)!;
+  assert.equal(task.node, "design");
+  assert.equal(task.status, "running");
+  const payload = JSON.parse(task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, preSha);
+  assert.equal(payload.spec_amend_design_pass, true);
+  assert.equal(payload.vacuous_contract, true);
+  assert.equal(payload.spec_amended_sha, undefined);
 });
