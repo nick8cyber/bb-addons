@@ -1,19 +1,19 @@
 ---
 title: Orchestrator — будильник треда с учётом кэша провайдера (keepalive)
-status: draft
-updated: 2026-11-28
-revision: 35 (PLUG-433)
-adr: ../adr/0046-orchestrator-keepalive.md
+status: approved
+updated: 2026-12-05
+revision: 36 (PLUG-433, r34.38)
+adr: ../adr/0057-orchestrator-keepalive.md
 ---
 
 # Будильник треда с учётом кэша провайдера (keepalive)
 
-Раздел §35 спеки [orchestrator.md](orchestrator.md). Решения и причины — [ADR-0046](../adr/0046-orchestrator-keepalive.md).
+Раздел §36 спеки [orchestrator.md](orchestrator.md). Решения и причины — [ADR-0057](../adr/0057-orchestrator-keepalive.md).
 
 > [!NOTE]
 > **Зачем.** Сейчас агент сам ставит себе напоминания. Кэш подсказки у провайдера живёт ограниченное время; тред на 270 тыс. токенов после остывания кэша стоит около $4.3 за пробуждение против $0.05 из тёплого кэша. Будить тред должен плагин, и только когда это выгодно: пока есть открытая работа и кэш ещё тёплый. Когда работы нет — один раз сжать контекст, пока кэш тёплый, и больше не трогать.
 
-## 35.0 Проверено фактом (28.11, стенд, bb 0.49.0, SDK плагина 0.4.87)
+## 36.0 Проверено фактом (стенд BB, актуально для SDK 0.6.132)
 
 | № | Вопрос | Ответ | Доказательство |
 |---|---|---|---|
@@ -21,18 +21,19 @@ adr: ../adr/0046-orchestrator-keepalive.md
 | 1б | Конец последнего хода | Событие журнала `turn/completed`, поле `createdAt`. Читать `threads.events.list({ threadId, order: "desc", types: ["turn/completed"], limit: "1" })`. Сигнал «ход закончился» — жизненное событие `thread.idle` (уже подписано в `server.ts`) | Журнал простаивающего треда claude-code: `seq 426 turn/completed createdAt 1795832160492`; после него ещё бывают `thread/contextWindowUsage/updated` — они ходом не считаются |
 | 1в | Провайдер и модель треда | Провайдер — `threads.get().providerId`. Модель — `threads.defaultExecutionOptions({ threadId }).model` (разрешённые параметры последнего хода); запасной источник — `threads.context().usage.snapshot.model` | SDK `ThreadsArea.defaultExecutionOptions(args: ThreadStatusArgs): Promise<ResolvedThreadExecutionOptions \| null>`, схема `resolvedThreadExecutionOptionsSchema` (`model: string`). В ответе `threads.get` поля модели нет; `usage.snapshot` необязателен (может отсутствовать), `model` внутри снимка — строка |
 | 2 | Команда сжатия в SDK | Есть: `bb.sdk.threads.compact({ threadId })` → `{ ok: true }`; только для треда в `idle`/`error`. CLI-аналог — `bb thread compact <id>` | SDK `ThreadsArea.compact(args: ThreadActionArgs): Promise<ThreadCompactResult>`; `bb thread compact --help`: «Request compaction of an idle or errored thread's context». Сжатие оставляет в журнале `thread/compacted` и/или `item/completed` с `item.type = "contextCompaction"` (уже распознаётся `watchdog.ts`, §16.5) |
-| 3 | Сжимает ли провайдер простаивающий тред сам | В Claude Code 2.1.332 такая функция есть (`idleCompaction`, по умолчанию включена, только при TTL кэша 1 ч, порог ≥ 100 тыс. токенов, «Compacted while idle, before the prompt cache expired»). **В режиме, как её запускает BB (`claude --output-format stream-json --input-format stream-json`), на стенде она не срабатывала ни разу**: в журналах сессий `~/.claude/projects/**.jsonl` 91 сжатие — 55 `trigger: "auto"`, 36 `trigger: "manual"`, ни одного idle | Строки из бинаря `claude.exe` 2.1.332 (`idleCompaction`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, причины `not_one_hour`, `lapsed`, `small`); подсчёт `compactMetadata.trigger` по журналам. **Вывод:** плагин сжимает сам по умолчанию; для провайдера, который сжимает сам, владелец ставит в профиле `compactOnSleep: false` (§35.2) — плагин сжатие не дублирует |
+| 3 | Сжимает ли провайдер простаивающий тред сам | В Claude Code 2.1.332 такая функция есть (`idleCompaction`, по умолчанию включена, только при TTL кэша 1 ч, порог ≥ 100 тыс. токенов, «Compacted while idle, before the prompt cache expired»). **В режиме, как её запускает BB (`claude --output-format stream-json --input-format stream-json`), на стенде она не срабатывала ни разу**: в журналах сессий Claude Code 91 сжатие — 55 `trigger: "auto"`, 36 `trigger: "manual"`, ни одного idle | Строки из бинаря `claude` 2.1.332 (`idleCompaction`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, причины `not_one_hour`, `lapsed`, `small`); подсчёт `compactMetadata.trigger` по журналам. **Вывод:** плагин сжимает сам по умолчанию; для провайдера, который сжимает сам, владелец ставит в профиле `compactOnSleep: false` (§36.2) — плагин сжатие не дублирует |
 | 4 | Не оставлять тред непрочитанным после пинга без изменений | Можно: `bb.sdk.threads.markRead({ threadId })` (CLI `bb thread read <id>`). Признак «был прочитан до пинга» — `threads.get()`: `lastReadAt != null && lastReadAt >= latestAttentionAt` | SDK `ThreadsArea.markRead(args: ThreadActionArgs): Promise<ThreadReadStateResult>`; поля `lastReadAt`, `latestAttentionAt` в схеме треда |
-| 5 | Окно лимита провайдера | `bb.sdk.system.usageLimits()` → запись по `providerId`: `{ status: "ok", windows: [{ label, usedPercent, resetsAt, kind?, model? }] }` либо `status` `error`/`not_installed`/`unauthenticated`/`expired`. CLI — `bb settings usage --json`. **Может ходить в сеть провайдера** — в такт сторожа не вызывается (§35.6) | SDK `SystemArea.usageLimits(): Promise<ProviderUsageResponse>`; живой вызов: окна `five-hour`, `weekly` и окно с полем `model` |
+| 5 | Окно лимита провайдера | `bb.sdk.system.usageLimits()` → запись по `providerId`: `{ status: "ok", windows: [{ label, usedPercent, resetsAt, kind?, model? }] }` либо `status` `error`/`not_installed`/`unauthenticated`/`expired`. CLI — `bb settings usage --json`. **Может ходить в сеть провайдера** — в такт сторожа не вызывается (§36.6) | SDK `SystemArea.usageLimits(): Promise<ProviderUsageResponse>`; живой вызов: окна `five-hour`, `weekly` и окно с полем `model` |
+| 6 | Кэш Gemini / Antigravity (`providerId: "agy"`, плагин `provider-agy`, 05.12) | Gemini 4 использует только автоматический Implicit Prefix Caching (скидка 95%, промах 1.0× без штрафа на запись, trailing-окно ~2 050 токенов); реальный обрыв горячего кэша на бэкенде Antigravity наступает на **55–60 минутах** (0–45 мин: 80–100% warm; ≥ 55–60 мин: 0–1.6% warm), серверный кэш переживает перезапуск локального процесса `agy`. Плагин `provider-agy` (`providerId = "agy"`) **не репортит `promptCacheTtlMs`** (хотя репортит `cachedInputTokens`), поэтому `usage.compactionOfferAt` ядра BB для `agy` не срабатывает; отдельный устаревший `providerId = "acp-antigravity"` не является автоматическим алиасом — сопоставление ключей в `cacheProfiles` строго точное | Аудит `bb-plugin-provider-agy` + 619 чистых переходов телеметрии `agy` (контекст ≥ 40 тыс.). **Вывод:** `keepAlive` опирается на собственный таймер `cacheProfiles`; для `agy/gemini-4*` точка безубыточности пингов — 2.5–6 ч (`maxWarmHours: 12` убыточен), оптимум — короткий `maxWarmHours: 3` + горячее сжатие перед сном; для `agy/claude-*` и `gemini-2.5/3` пинги невыгодны (профиль не задаётся) |
 
-## 35.1 Кого касается
+## 36.1 Кого касается
 
 1. Треды с ролью `orchestrator` или `architect` по `thread_roles.role`. Исполнители, ревьюеры, аудиторы, помощники, исследователи и треды без роли — никогда.
-2. Действия (пинг, сжатие, сообщение после сброса лимита) — только у тредов, для провайдера которых есть профиль кэша (§35.2). Нет профиля — тред этого провайдера не пингуется и не сжимается никогда. **Запись `keepalive_state` при этом создаётся для каждого треда с ролью `orchestrator`/`architect`, в том числе без профиля** (`profile_key = NULL`): по ней архитектор находит координаторов своего проекта (`project_id`, §35.3), а `status` показывает «без профиля».
+2. Действия (пинг, сжатие, сообщение после сброса лимита) — только у тредов, для провайдера которых есть профиль кэша (§36.2). Нет профиля — тред этого провайдера не пингуется и не сжимается никогда. **Запись `keepalive_state` при этом создаётся для каждого треда с ролью `orchestrator`/`architect`, в том числе без профиля** (`profile_key = NULL`): по ней архитектор находит координаторов своего проекта (`project_id`, §36.3), а `status` показывает «без профиля».
 3. Не трогаются треды: заархивированные или удалённые (`archivedAt != null`, `deletedAt != null`), не в `idle` (`status !== "idle"`), с очередью сообщений (`queuedMessageCount > 0`).
 4. В коде плагина нет имён провайдеров и моделей: провайдер и модель — непрозрачные строки из BB, сопоставляемые с ключами профиля.
 
-## 35.2 Настройки (меняет только владелец)
+## 36.2 Настройки (меняет только владелец)
 
 Две новые настройки плагина (`bb.settings.define` в `server.ts`), обе — строки JSON, по умолчанию пустые:
 
@@ -45,7 +46,7 @@ adr: ../adr/0046-orchestrator-keepalive.md
 | Поле | Тип, пределы | По умолчанию | Смысл |
 |---|---|---|---|
 | `enabled` | boolean | `false` | Общий выключатель. `false`, пустая настройка или невалидный JSON — ноль пингов и сжатий (невалидный JSON — ещё и предупреждение `keepAlive: <причина>` в `status`) |
-| `limitCompactPercent` | целое 50…100 | `85` | Правило Л1 (§35.4): если применимое окно лимита провайдера занято на этот процент и больше — тёплый тред сжимается сейчас и засыпает до сброса окна. Заменяет прежний «пропуск пинга при 90%»: сначала сжатие, потом тишина |
+| `limitCompactPercent` | целое 50…100 | `85` | Правило Л1 (§36.4): если применимое окно лимита провайдера занято на этот процент и больше — тёплый тред сжимается сейчас и засыпает до сброса окна. Заменяет прежний «пропуск пинга при 90%»: сначала сжатие, потом тишина |
 
 Поле вне пределов — значение по умолчанию и предупреждение `keepAlive.<поле>: <причина>` в `status`; `enabled` не `true` — выключено.
 
@@ -64,7 +65,7 @@ adr: ../adr/0046-orchestrator-keepalive.md
 | `marginMinutes` | целое 1…`ttlMinutes − 1` | да | Запас: пинг/сжатие на `ttlMinutes − marginMinutes` после конца хода |
 | `minContextTokens` | целое ≥ 0 | да | Ниже — ни пингов, ни сжатия (режим «мало контекста») |
 | `maxWarmHours` | число 1…168 | да | Тёплый режим без единого события дольше — сжатие и сон |
-| `compactAtTokens` | целое > `minContextTokens` или `null` | нет, `300000` | Правило Л2 (§35.4): контекст тёплого треда достиг этого размера — одно сжатие, тред остаётся в тёплом режиме. `null` — правило Л2 у этого профиля выключено |
+| `compactAtTokens` | целое > `minContextTokens` или `null` | нет, `300000` | Правило Л2 (§36.4): контекст тёплого треда достиг этого размера — одно сжатие, тред остаётся в тёплом режиме. `null` — правило Л2 у этого профиля выключено |
 | `compactOnSleep` | boolean | нет, `true` | `false` — при засыпании (правила Л1 и 14) плагин только перестаёт пинговать, команду сжатия не шлёт (провайдер сжимает сам или сжатие не нужно). На Л2 не влияет |
 
 Правила разбора:
@@ -72,16 +73,18 @@ adr: ../adr/0046-orchestrator-keepalive.md
 1. **Выбор профиля — для каждого треда отдельно** (уточнение архитектора 28.11): сначала точный ключ `"<providerId>/<model>"`, затем `"<providerId>"`, иначе профиля нет. `providerId` — `threads.get().providerId`; `model` — `threads.defaultExecutionOptions().model`, при `null`/ошибке — `threads.context().usage.snapshot.model`; модель не известна — только ключ провайдера. Сравнение строк точное.
 2. У каждого треда свой таймер по своему профилю.
 3. Невалидная запись профиля (не объект, поле вне пределов, лишний тип) пропускается целиком с предупреждением в `status` (`keepAlive.errors: ["cacheProfiles.<ключ>: <причина>"]`); остальные записи работают. Невалидный JSON всей настройки — профилей нет, предупреждение в `status`.
-4. На стенде владелец задаёт один профиль значением настройки (не кодом): `{"claude-code": {"ttlMinutes": 60, "marginMinutes": 5, "minContextTokens": 100000, "maxWarmHours": 12}}`. В коде плагина значения по умолчанию для профилей нет.
+4. Примеры настройки `cacheProfiles` владельцем (только в документации/настройке, в коде плагина значений по умолчанию и имён провайдеров нет):
+   - для часового кэша со штрафом на запись (`claude-code`): `{"claude-code": {"ttlMinutes": 60, "marginMinutes": 5, "minContextTokens": 100000, "maxWarmHours": 12, "compactAtTokens": 300000, "compactOnSleep": true}}`;
+   - для implicit-кэша Gemini 4 через плагин `provider-agy` (`threads.get().providerId === "agy"`, см. §36.0 п.6): точный модельный ключ `"agy/<модель-gemini-4>": {"ttlMinutes": 45, "marginMinutes": 5, "minContextTokens": 150000, "maxWarmHours": 3, "compactOnSleep": true}` (при использовании отдельного `providerId` вроде `"acp-antigravity"` требуется отдельный ключ с точным `providerId`, т.к. автоалиасов нет; модели `agy/claude-*` и `gemini-2.5`/`gemini-3` в `cacheProfiles` не добавляются, чтобы исключить убыточные пинги; поднятие `idleProviderSessionTimeoutMinutes` с 30 до 60 имеет смысл только при включённом `keepAlive`).
 
 **Защита (§32.3, §23).** `keepAlive` и `cacheProfiles` добавляются в список критических настроек `CRITICAL_SETTINGS` (`server.ts`). Сверх §32.3:
 
 1. Будильник работает только по **принятой копии** обеих настроек: `plugin_meta` ключи `keepalive_accepted:keepAlive` и `keepalive_accepted:cacheProfiles`.
-2. Принятая копия обновляется: (а) при первом старте ревизии 35 — текущим значением настроек (одобрение «миграция»); (б) кнопкой владельца «Оставить» в карточке §32.3 п.4 для этой настройки.
+2. Принятая копия обновляется: (а) при первом старте ревизии 36 — текущим значением настроек (одобрение «миграция»); (б) кнопкой владельца «Оставить» в карточке §32.3 п.4 для этой настройки.
 3. Смена вне меню (у этих настроек меню нет, значит любая смена) — событие `setting.changed` с `source: "outside_menu"` и карточка владельцу; **до нажатия «Оставить» будильник продолжает работать по прежней принятой копии**. «Вернуть прежнее значение» — возвращает значение настройки, принятая копия не меняется.
 4. Тексты ролей уже запрещают агентам менять настройки плагинов (§23 п.4); новых строк не нужно.
 
-## 35.3 Открытая работа (считает код, без сети и без модели)
+## 36.3 Открытая работа (считает код, без сети и без модели)
 
 Функция `keepAliveOpenWork(threadId, role)` читает **только SQLite плагина и кэши в памяти**; сетевых вызовов, git и вызовов модели нет.
 
@@ -89,21 +92,21 @@ adr: ../adr/0046-orchestrator-keepalive.md
 
 1. есть строка `task_queue` с `coordinator_thread_id = T` и `status NOT IN ('done', 'cancelled')`;
 2. есть делегирование с `coordinator_thread_id = T` и `status IN ('dispatching', 'running')`;
-3. есть несданные в выкладку итоги по критериям сторожа §5.6 п.1 (а) и (б): `store.coordinatorPendingTasks(T, coordinator_watchdog_installed_at)` за вычетом задач, закрытых в кэше трекера (`trackerTaskClosed`, §5.6 «Сверка с фактом» п.1) — тот же фильтр, что у `coordinatorPass`. Функция `trackerTaskClosed` экспортируется напрямую из API сторожа `watchdog.trackerTaskClosed` (§35.11) и передаётся в зависимости `keepalive`, чтобы не дублировать кэш статусов задач трекера и сетевые запросы.
+3. есть несданные в выкладку итоги по критериям сторожа §5.6 п.1 (а) и (б): `store.coordinatorPendingTasks(T, coordinator_watchdog_installed_at)` за вычетом задач, закрытых в кэше трекера (`trackerTaskClosed`, §5.6 «Сверка с фактом» п.1) — тот же фильтр, что у `coordinatorPass`. Функция `trackerTaskClosed` экспортируется напрямую из API сторожа `watchdog.trackerTaskClosed` (§36.11) и передаётся в зависимости `keepalive`, чтобы не дублировать кэш статусов задач трекера и сетевые запросы.
 
-**Архитектор** (`role = architect`) — открытая работа есть, если она есть (по правилам выше) хотя бы у одного треда с ролью `orchestrator`, у которого `projectId` совпадает с `projectId` треда архитектора. `projectId` берётся из `threads.get()` и хранится в `keepalive_state.project_id` (обновляется не чаще раза в 10 минут; вызов локального сервера BB, не сеть). Запись есть у каждого координатора, в том числе без профиля кэша (§35.1 п.2), поэтому архитектор не засыпает при живой работе координатора, которого сам будильник не трогает. Координатор, у которого `project_id` ещё не прочитан, при проверке архитектора не учитывается до первого прохода, который его прочтёт.
+**Архитектор** (`role = architect`) — открытая работа есть, если она есть (по правилам выше) хотя бы у одного треда с ролью `orchestrator`, у которого `projectId` совпадает с `projectId` треда архитектора. `projectId` берётся из `threads.get()` и хранится в `keepalive_state.project_id` (обновляется не чаще раза в 10 минут; вызов локального сервера BB, не сеть). Запись есть у каждого координатора, в том числе без профиля кэша (§36.1 п.2), поэтому архитектор не засыпает при живой работе координатора, которого сам будильник не трогает. Координатор, у которого `project_id` ещё не прочитан, при проверке архитектора не учитывается до первого прохода, который его прочтёт.
 
-## 35.4 Состояния и переходы
+## 36.4 Состояния и переходы
 
 Термины для треда `T` с профилем `P`:
 
 - `turnEnd` — `createdAt` последнего `turn/completed` в журнале `T`;
 - `due = turnEnd + (P.ttlMinutes − P.marginMinutes)·60 000`;
 - `cold = turnEnd + P.ttlMinutes·60 000` — после этого кэш считается остывшим; **тёплый кэш** — `now < cold`;
-- `lastEventAt` — последнее «событие» треда: `max(createdAt последнего настоящего хода, created_at последнего события сводки §35.5 для T)`; при первом учёте треда — `turnEnd`;
+- `lastEventAt` — последнее «событие» треда: `max(createdAt последнего настоящего хода, created_at последнего события сводки §36.5 для T)`; при первом учёте треда — `turnEnd`;
 - **настоящий ход** — запись журнала `client/turn/requested` с `createdAt` позже точки отсчёта, текст которой (`requestText`, как в `watchdog.ts`) **не** начинается с `[orchestrator:keepalive]` и которая не порождена сжатием этого же будильника (лежит не в окне `[compactRequestedAt, событие сжатия]`). Ходы владельца, сообщения других тредов (`bb thread tell`), уведомления BB (`child-completed` и др.) и сообщения плагина (`[orchestrator] …`) — настоящие ходы;
-- `usageMax` — максимум `usedPercent` применимых окон лимита провайдера треда из кэша `usageCache` (§35.6 п.3) вместе с `label` и `resetsAt` этого окна; кэш не `ok`, отсутствует или старше 15 минут — `usageMax` неизвестен;
-- **сброс окна** (для правила Л3) — свежий кэш (получен после `asleep_at`, не старше 15 минут) и одновременно: `now ≥ sleep_resets_at` (если при засыпании `resetsAt` был известен) и окно `sleep_window` в свежей записи отсутствует или занято меньше `limitCompactPercent`. `resetsAt` не был известен — достаточно второго условия.
+- `usageMax` — максимум `usedPercent` применимых окон лимита провайдера треда из кэша `usageCache` (§36.6 п.3) вместе с `label` и `resetsAt` этого окна; кэш не `ok`, отсутствует или старше 15 минут — `usageMax` неизвестен;
+- **сброс окна** (для правила Л3) — свежий кэш (получен после `asleep_at`, не старше 15 минут) и одновременно: `now ≥ sleep_resets_at` (если при засыпании `resetsAt` был известен) и окно `sleep_window` присутствует в свежей записи и занято меньше `limitCompactPercent` (отсутствие окна или `usage == null` сбросом не считается). `resetsAt` не был известен — достаточно второго условия.
 
 ```
                настоящий ход (а после сна по лимиту — ещё и Л3: сброс окна + открытая работа)
@@ -122,32 +125,37 @@ adr: ../adr/0046-orchestrator-keepalive.md
  └────────────────────── сжатие (если compactOnSleep), причина limit ──────────┘
 ```
 
-Решение принимает проход `keepAlivePass(nowMs)` (§35.6) по каждому треду из §35.1 в таком порядке; первое сработавшее правило завершает обработку треда на этом проходе:
+Решение принимает проход `keepAlivePass(nowMs)` (§36.6) по каждому треду из §36.1 в таком порядке; первое сработавшее правило завершает обработку треда на этом проходе:
 
 1. `keepAlive.enabled !== true` (по принятой копии) → ничего, событий нет.
 2. Роль не `orchestrator`/`architect` → ничего, событий нет.
-3. Профиля нет → ничего, событий нет (запись `keepalive_state` с `profile_key = NULL` поддерживается для §35.3; `status` показывает «без профиля»).
+3. Профиля нет → ничего, событий нет (запись `keepalive_state` с `profile_key = NULL` поддерживается для §36.3; `status` показывает «без профиля»).
 4. Тред заархивирован/удалён → ничего.
-5. **Пинг в полёте.** `ping_in_flight = 1` → тред на этом проходе пропускается: ни пинга, ни сжатия, ни сообщения Л3. Исключение — предохранитель от зависшего флага: если с `last_ping_at` прошло больше 10 минут **и** по свежему `threads.get()` тред в `idle` с `queuedMessageCount === 0` (ход пинга точно не идёт и не стоит в очереди), — флаг снимается (`ping_in_flight = 0`, `idle_since` сторожа не трогается), `turnEnd` перечитывается из журнала (§35.6 п.4), событие `keepalive.skip` `reason: "ping-stuck"`; обработка треда на этом проходе всё равно завершается. Сбой хода пинга (`thread.failed`) снимает флаг сразу, без ожидания 10 минут (§35.5 п.3).
+5. **Пинг в полёте.** `ping_in_flight = 1` → тред на этом проходе пропускается: ни пинга, ни сжатия, ни сообщения Л3. Исключение — предохранитель от зависшего флага: если с `last_ping_at` прошло больше 10 минут **и** по свежему `threads.get()` тред в `idle` с `queuedMessageCount === 0` (ход пинга точно не идёт и не стоит в очереди), — флаг снимается (`ping_in_flight = 0`, `idle_since` сторожа не трогается), `turnEnd` перечитывается из журнала (§36.6 п.4), событие `keepalive.skip` `reason: "ping-stuck"`; обработка треда на этом проходе всё равно завершается. Сбой хода пинга (`thread.failed`) снимает флаг сразу, без ожидания 10 минут (§36.5 п.3).
 6. `mode = asleep`:
    - а) в журнале после `asleep_at` есть настоящий ход → `mode = warm`, `warm_since = now`, `lastEventAt = createdAt хода`, `sleep_reason = NULL`, событие `keepalive.wake` `reason: "turn"`;
-   - б) **Л3 (после сброса лимита):** `sleep_reason = 'limit'`, наступил сброс окна, у треда есть открытая работа (§35.3), тред в `idle` с `queuedMessageCount === 0` → одно сообщение со сводкой (§35.5, текст `keepalive.limitReset`), отправка по правилам пинга п.16 (флаг `ping_in_flight`, `last_ping_turn_end`, обработка сбоя); затем `mode = warm`, `warm_since = lastEventAt = now`, `sleep_reason = NULL`, события `keepalive.wake` `reason: "limit-reset"` и `keepalive.ping` `trigger: "limit-reset"`. Сброс окна без открытой работы — ничего, проверка повторяется на следующих проходах, пока тред спит с причиной `limit`;
+   - б) **Л3 (после сброса лимита):** `sleep_reason = 'limit'`, наступил сброс окна, у треда есть открытая работа (§36.3), тред в `idle` с `queuedMessageCount === 0` и `last_limit_reset_sleep_at !== asleep_at` → одно сообщение со сводкой (§36.5, текст `keepalive.limitReset`), отправка по правилам финальной проверки и отправки п.16 (проверка `idle`/очереди/архива, неизменности `providerId`, сверка свежего `turn/completed` в журнале BB с решением, повторное чтение `keepalive_state` на `ping_in_flight === 0`, действующий режим `mode === 'asleep'` + `sleep_reason === 'limit'` и отдельный ключ дедупликации Л3 `last_limit_reset_sleep_at !== asleep_at` — независимый от `last_ping_turn_end`, чтобы сбой прежнего тёплого пинга до сна по Л1 не блокировал первую законную Л3; при любом расхождении — отмена отправки); **до `send`** одной записью в `keepalive_state` фиксируются `ping_in_flight = 1`, `last_ping_at = now` и `last_limit_reset_sleep_at = asleep_at` (при сбое `send` `ping_in_flight` сразу сбрасывается в `0`, а `last_limit_reset_sleep_at = asleep_at` остаётся, предотвращая повторную отправку Л3 для этого сна); затем при успешной отправке `mode = warm`, `warm_since = lastEventAt = now`, `sleep_reason = NULL`, события `keepalive.wake` `reason: "limit-reset"` и `keepalive.ping` `trigger: "limit-reset"`. Сброс окна без открытой работы — ничего, проверка повторяется на следующих проходах, пока тред спит с причиной `limit`;
    - в) иначе ничего (во сне — ни пингов, ни сжатия).
 7. `turnEnd` не известен или `turnEnd < keepalive_installed_at` → ничего (урок 8: ход до включения будильника — прошлое; тред учитывается с первого хода, закончившегося после включения).
-8. `now ≥ cold` → кэш уже остыл (плагин был выключен, тред был занят и т.п.): ни пинга, ни сжатия — ни по одному правилу, включая Л1 и Л2; одно событие `keepalive.skip` с `reason: "cache-expired"` на этот `turnEnd`. Уже остывший большой тред будильник не сжимает — известное ограничение §35.13.
+8. **Отсев остывших тредов до чтения снимка модели и проверка `now ≥ cold`:**
+   - если `defaultExecutionOptions()` вернул `null` (и для определения модели потребовался бы запрос снимка `threads.context()`), **до запроса снимка** вычисляется `maxApplicableTtlMs` — максимум `ttlMinutes · 60 000` среди всех валидных ключей `cacheProfiles`, равных `<providerId>` либо имеющих префикс `<providerId>/`: если `now ≥ turnEnd + maxApplicableTtlMs`, тред заведомо остыл при любой модели — чтение `threads.context()` **не выполняется** (слот лимита 20 чтений §36.6 п.2 сохраняется для тёплых тредов), фиксируется `keepalive.skip` `reason: "cache-expired"` (одно на `turnEnd`);
+   - после выбора профиля `P`: `now ≥ cold` → кэш уже остыл (плагин был выключен, тред был занят и т.п.): ни пинга, ни сжатия — ни по одному правилу, включая Л1 и Л2; одно событие `keepalive.skip` с `reason: "cache-expired"` на этот `turnEnd`. Уже остывший большой тред будильник не сжимает — известное ограничение §36.13.
 9. Тред не в `idle` или `queuedMessageCount > 0` → ничего; если `now ≥ due` — `keepalive.skip` `reason: "thread-busy"` (одно на `turnEnd`). Проверка повторяется на следующих проходах до `cold`.
 10. `usage = threads.context().usage`; `usage == null` → `keepalive.skip` `reason: "context-unknown"`; `usage.usedTokens < P.minContextTokens` → `keepalive.skip` `reason: "context-small"`, режим «мало контекста» (ни пингов, ни сжатия — ни по одному правилу) — оба по одному разу на `turnEnd`.
-11. **Л1 (перед лимитом):** `usageMax` известен и `≥ keepAlive.limitCompactPercent` → открытая работа этому не мешает и `due` не ждётся: если `P.compactOnSleep !== false` — `threads.compact` (§35.8), событие `keepalive.compact` `reason: "limit"`; затем `mode = asleep`, `asleep_at = now`, `sleep_reason = 'limit'`, `sleep_window = label`, `sleep_resets_at = resetsAt | NULL`, событие `keepalive.sleep` `reason: "limit"` с `usedPercent`, `window`, `compacted`. Дальше — тишина до настоящего хода или до Л3 (правило 6).
-12. **Л2 (размер):** `P.compactAtTokens != null`, `usage.usedTokens ≥ P.compactAtTokens` и `last_compact_turn_end ≠ turnEnd` → одно сжатие сейчас (`due` не ждётся; §35.8), `last_compact_turn_end = turnEnd`, событие `keepalive.compact` `reason: "size"` с `contextTokens`; `mode` остаётся `warm`, `turnEnd` и `lastEventAt` не меняются — дальше обычные правила (пинг на `due`, если контекст после сжатия не ниже `minContextTokens`). Не больше одного сжатия по Л2 на `turnEnd`, даже если `threads.context` ещё отдаёт размер до сжатия.
+11. **Л1 (перед лимитом):** `usageMax` известен и `≥ keepAlive.limitCompactPercent` → открытая работа этому не мешает и `due` не ждётся: если `P.compactOnSleep !== false` — `threads.compact` (§36.8), событие `keepalive.compact` `reason: "limit"`; затем `mode = asleep`, `asleep_at = now`, `sleep_reason = 'limit'`, `sleep_window = label`, `sleep_resets_at = resetsAt | NULL`, событие `keepalive.sleep` `reason: "limit"` с `usedPercent`, `window`, `compacted`. Дальше — тишина до настоящего хода или до Л3 (правило 6).
+12. **Л2 (размер):** `P.compactAtTokens != null`, `usage.usedTokens ≥ P.compactAtTokens` и `last_compact_turn_end ≠ turnEnd` → одно сжатие сейчас (`due` не ждётся; §36.8), `last_compact_turn_end = turnEnd`, событие `keepalive.compact` `reason: "size"` с `contextTokens`; `mode` остаётся `warm`, `turnEnd` и `lastEventAt` не меняются — дальше обычные правила (пинг на `due`, если контекст после сжатия не ниже `minContextTokens`). Не больше одного сжатия по Л2 на `turnEnd`, даже если `threads.context` ещё отдаёт размер до сжатия.
 13. `now < due` → ничего.
-14. Нет открытой работы (§35.3) **или** `now − lastEventAt ≥ P.maxWarmHours·3 600 000` → **сон**: если `P.compactOnSleep !== false` — `threads.compact({ threadId })` (§35.8), событие `keepalive.compact` с `reason: "no-open-work" | "max-warm"`; затем `mode = asleep`, `asleep_at = now`, `sleep_reason = reason`, событие `keepalive.sleep` (с тем же `reason`, полем `compacted: true|false`).
+14. Нет открытой работы (§36.3) **или** `now − lastEventAt ≥ P.maxWarmHours·3 600 000` → **сон**: если `P.compactOnSleep !== false` — `threads.compact({ threadId })` (§36.8), событие `keepalive.compact` с `reason: "no-open-work" | "max-warm"`; затем `mode = asleep`, `asleep_at = now`, `sleep_reason = reason`, событие `keepalive.sleep` (с тем же `reason`, полем `compacted: true|false`).
 15. `last_ping_turn_end = turnEnd` → ничего (на этот `turnEnd` пинг уже отправлялся — в том числе неудачно).
-16. Иначе — **пинг** (§35.5):
-    - а) непосредственно перед отправкой повторно `threads.get()` — `status === "idle"` и `queuedMessageCount === 0`, иначе правило 9;
-    - б) **до вызова `send`** одной записью в `keepalive_state`: `ping_in_flight = 1`, `last_ping_at = now`, `last_ping_turn_end = turnEnd` (тот `turnEnd`, по которому принято решение), `was_read`, `ping_changed`;
-    - в) отправка — тем же швом, что у памятки §16.5 (`compactionReminders`, `watchdog.ts:4388`): `deps.threads.send({ threadId, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] })`, где `deps.threads.send` — `bb.sdk.threads.send` из `server.ts` (как `send: (a) => bb.sdk.threads.send(a as never)`, `server.ts:1555`). Текст целиком собирает `keepalive.ts` и начинается с `[orchestrator:keepalive]`; функции уведомлений плагина, добавляющие свой префикс `[orchestrator]`, не используются;
+16. Иначе — **пинг** (§36.5):
+    - а) **финальная проверка перед отправкой (единый шов для правила 16 и Л3 п.6б):**
+      1) повторно вызывается `threads.get()`: тред должен быть не удалён, не в архиве, `status === "idle"`, `queuedMessageCount === 0`, **а `latest.providerId === initial.providerId`** (при смене `providerId` отправка отменяется без записи `ping_in_flight`/`last_ping_turn_end`, профиль перевыбирается на следующем проходе);
+      2) сверка с журналом BB: читается свежий `turn/completed` (`threads.events.list({ threadId, order: "desc", types: ["turn/completed"], limit: "1" })`, с учётом подтверждённого собственного сжатия §36.8) — если появился более новый настоящий ход (`createdAt` отличается от `turnEnd`, по которому принято решение), отправка отменяется (новый `turn_end_at` обработает `onThreadIdle`/следующий проход);
+      3) повторно читается строка `keepalive_state` из SQLite: проверяется `ping_in_flight === 0`, действующий режим (`mode === "warm"` для тёплого пинга; `mode === "asleep"` и `sleep_reason === "limit"` для Л3) и соответствующий ключ дедупликации (`last_ping_turn_end !== turnEnd` для тёплого пинга; `last_limit_reset_sleep_at !== asleep_at` для Л3) — при любом расхождении отправка отменяется;
+    - б) **до вызова `send`** одной записью в `keepalive_state`: `ping_in_flight = 1`, `last_ping_at = now`, `last_ping_turn_end = turnEnd` (для тёплого пинга; для Л3 — `last_limit_reset_sleep_at = asleep_at`), `was_read`, `ping_changed`;
+    - в) отправка — тем же швом, что у памятки §16.5 (`compactionReminders` в `watchdog.ts`): `deps.threads.send({ threadId, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] })`, где `deps.threads.send` — `bb.sdk.threads.send` из `server.ts`. Текст целиком собирает `keepalive.ts` и начинается с `[orchestrator:keepalive]`; функции уведомлений плагина, добавляющие свой префикс `[orchestrator]`, не используются;
     - г) успех — событие `keepalive.ping` `outcome: "sent"` с `trigger: "warm"`, `summaryLines`, `changed`, `contextTokens`, `profileKey`, `usedPercent|null`;
-    - д) **сбой `send`** (исключение) — сразу `ping_in_flight = 0` (якорь простоя `idle_since` сторожа больше не заморожен), событие `keepalive.ping` `outcome: "failed"` с `error`; `last_ping_turn_end` остаётся равным `turnEnd`, поэтому повторной отправки на этот `turnEnd` нет (правило 15): `send` мог доставить сообщение и бросить исключение на ответе — повтор дал бы двойной пинг. Курсоры сводки (§35.5) не сдвигаются — строки попадут в следующий пинг.
+    - д) **сбой `send`** (исключение) — сразу `ping_in_flight = 0` (якорь простоя `idle_since` сторожа больше не заморожен), событие `keepalive.ping` `outcome: "failed"` с `error`; `last_ping_turn_end` остаётся равным `turnEnd`, поэтому повторной отправки на этот `turnEnd` нет (правило 15): `send` мог доставить сообщение и бросить исключение на ответе — повтор дал бы двойной пинг. Курсоры сводки (§36.5) не сдвигаются — строки попадут в следующий пинг.
 
 Защита от двойного пинга двойная: пока ход пинга не обработан `keepalive.onThreadIdle`, тред пропускается по правилу 5; и даже после снятия флага старый `turnEnd` закрыт правилом 15 до записи нового `turnEnd` из журнала.
 
@@ -157,16 +165,16 @@ adr: ../adr/0046-orchestrator-keepalive.md
 - Пинг не продлевает `lastEventAt`: только настоящие ходы, события сводки и сообщение Л3. Поэтому `maxWarmHours` истекает и при регулярных пингах.
 - Ход владельца в тёплом режиме просто даёт новый `turnEnd`; режим не меняется.
 - Сон по лимиту (Л1) снимается настоящим ходом или правилом Л3; после пробуждения настоящим ходом при всё ещё высоком окне Л1 может сработать снова — не больше одного раза на `turnEnd`.
-- Тред вне ролей §35.1, сменивший роль, удаляется из `keepalive_state` на следующем проходе.
+- Тред вне ролей §36.1, сменивший роль, удаляется из `keepalive_state` на следующем проходе.
 
-## 35.5 Пинг и сводка
+## 36.5 Пинг и сводка
 
 **Сводка** собирается чистой функцией `buildKeepAliveSummary(store, threadId, role, cursors)` по таблицам `events` (§18.5) и `task_transitions` плагина и `coordinator_watchdog_state`. `cursors = { summaryEventId, summaryTransitionId, lastPingAt }` из `keepalive_state`. Функция не вызывает ни SDK, ни CLI, ни сеть.
 
 Источники и курсоры:
 
 - строки `events` с `id > keepalive_state.summary_event_id`;
-- строки `task_transitions` с `id > keepalive_state.summary_transition_id` (курсор по `task_transitions.id`, AUTOINCREMENT; колонки таблицы — `from_status`/`to_status`, `store.ts:417–428`).
+- строки `task_transitions` с `id > keepalive_state.summary_transition_id` (курсор по `task_transitions.id`, AUTOINCREMENT; колонки таблицы — `from_status`/`to_status` в `store.ts`).
 
 | Строка сводки | Источник | Отбор для координатора T |
 |---|---|---|
@@ -176,7 +184,7 @@ adr: ../adr/0046-orchestrator-keepalive.md
 | превышение лимита кругов / блокировка | `events.kind = 'task.blocked'` и строки `task_transitions` с `to_status = 'blocked'` | `payload.taskKey` или `task_transitions.task_key` есть в `task_queue` с `coordinator_thread_id = T` |
 | координатор простаивает при открытой работе | `coordinator_watchdog_state` | только для архитектора: у координатора его проекта `last_nudge_at` или `escalated_at` позже `keepalive_state.last_ping_at` архитектора (при первом пинге — позже `keepalive_installed_at`) |
 
-Для архитектора — объединение строк всех координаторов его проекта (§35.3) с пометкой `@thread:<id>` координатора.
+Для архитектора — объединение строк всех координаторов его проекта (§36.3) с пометкой `@thread:<id>` координатора.
 
 **Эмиссия события `task.blocked`:** при переходе задачи в статус `blocked` (превышение лимита кругов ревью, проверок, релизов в `workgraph.ts` / матрице переходов) код плагина обязан записывать событие `task.blocked` через `store.recordTaskEvent("task.blocked", { task: task.key, taskKey: task.key, coordinatorThreadId: task.coordinator_thread_id, project: task.project, reason })`. Для независимости от порядка наката `buildKeepAliveSummary` читает оба источника; **одна задача — одна строка «блокировка»**: событие `task.blocked` и переход `to_status = 'blocked'` той же задачи в одном окне сводки сливаются в одну строку (причина — из события, если оно есть, иначе `task_transitions.reason`).
 
@@ -204,43 +212,44 @@ adr: ../adr/0046-orchestrator-keepalive.md
 
 **Пинг ходом владельца не считается** (всё ниже относится и к сообщению Л3):
 
-1. Префикс `[orchestrator:keepalive]` добавляется в `COORD_SYS_PREFIXES` (`watchdog.ts:181`) — пинг не обновляет `last_activity_at`, не сбрасывает `nudge_count` и не закрывает эпоху (`idle_since`) сторожа §5.6. (Без этого префикс не совпадает с `[orchestrator]` из-за двоеточия.)
+1. Префикс `[orchestrator:keepalive]` добавляется в `COORD_SYS_PREFIXES` (`watchdog.ts`) — пинг не обновляет `last_activity_at`, не сбрасывает `nudge_count` и не закрывает эпоху (`idle_since`) сторожа §5.6. (Без этого префикс не совпадает с `[orchestrator]` из-за двоеточия.)
 2. **Защита отсчёта простоя сторожа:** пинг не сбивает зафиксированное время простоя `idle_since`:
-   - в `onThreadActive` сторожа (`watchdog.ts:2857`): пропуск сброса `idle_since: null`, если для треда координатора взведён флаг `ping_in_flight` (`store.keepAlivePingInFlight(thread.id)`);
-   - в активной ветке прохода координатора `coordinatorPass` (`watchdog.ts:3720–3727`): пропуск сброса `idle_since: null` при взведённом `ping_in_flight`;
-   - в `onThreadIdle` сторожа (`watchdog.ts:2884`): не сбрасывать и не переставлять `idle_since: now()`, если `ping_in_flight = 1`. Существующий `idle_since` сохраняется неизменным.
+   - в `onThreadActive` сторожа (`watchdog.ts`): пропуск сброса `idle_since: null`, если для треда координатора взведён флаг `ping_in_flight` (`store.keepAlivePingInFlight(thread.id)`);
+   - в активной ветке прохода координатора `coordinatorPass` (`watchdog.ts`): пропуск сброса `idle_since: null` при взведённом `ping_in_flight`;
+   - в `onThreadIdle` сторожа (`watchdog.ts`): не сбрасывать и не переставлять `idle_since: now()`, если `ping_in_flight = 1`. Существующий `idle_since` сохраняется неизменным.
 3. **Флаг `ping_in_flight` — порядок взвода и снятия:**
-   - взвод — §35.4 правило 16б: до `send`, одной записью с `last_ping_at` и `last_ping_turn_end`;
-   - сбой `send` — снятие сразу (§35.4 правило 16д);
+   - взвод — §36.4 правило 16б: до `send`, одной записью с `last_ping_at` и `last_ping_turn_end`;
+   - сбой `send` — снятие сразу (§36.4 правило 16д);
    - конец хода пинга, жизненное событие `thread.idle` — порядок в очереди `enqueue` строго детерминирован: (а) первым `watchdog.onThreadIdle(thread)` — видит `ping_in_flight = 1` и не трогает `idle_since`; (б) вторым `keepalive.onThreadIdle(thread)` — записывает `turn_end_at` по последнему `turn/completed` (это конец хода пинга; `last_ping_turn_end` уже записан при отправке и не меняется), при `ping_changed = 0` и `was_read = 1` вызывает `markRead`, и последним действием снимает `ping_in_flight = 0`;
    - сбой хода пинга, жизненное событие `thread.failed` — `keepalive.onThreadFailed(thread)` в `enqueue` снимает `ping_in_flight = 0` (без изменения `idle_since`);
-   - зависший флаг — предохранитель §35.4 правило 5 (больше 10 минут с `last_ping_at` **и** тред в `idle` без очереди).
+   - зависший флаг — предохранитель §36.4 правило 5 (больше 10 минут с `last_ping_at` **и** тред в `idle` без очереди).
 4. Счётчики напоминаний §5.6 и шкала эскалации пингом не трогаются.
 
 **Непрочитанность.** Перед пингом в `keepalive_state.was_read` сохраняется `lastReadAt != null && lastReadAt >= latestAttentionAt`, в `ping_changed` — есть ли строки сводки. После конца хода пинга, если сводка была «изменений нет» и `was_read = 1`, — `threads.markRead({ threadId })`. С изменениями, после сообщения Л3 или если тред и до пинга был непрочитанным — отметку не трогать.
 
-## 35.6 Проход, частота и сеть
+## 36.6 Проход, частота и сеть
 
 1. `keepAlivePass(nowMs)` вызывается 60-секундным таймером `reconcileTimer` (`server.ts`) внутри `beat`/`enqueue`. Он использует только SQLite, кэши в памяти и локальные вызовы сервера BB (`threads.get`, `threads.context`, `threads.defaultExecutionOptions`, `threads.events.list`, `threads.send`, `threads.compact`, `threads.markRead`). `git`, трекер и `system.usageLimits` в нём запрещены.
-2. На один проход — не больше 20 вызовов `threads.context`. Контекст читается только у тредов, дошедших до правила 10 §35.4 (тёплый кэш, `idle`, без очереди) — им нужен размер для Л1, Л2 и пинга. Не уместившиеся в 20 — на следующем проходе, первыми те, у кого `context_checked_at` старше. Прочитанный размер сохраняется в `keepalive_state.context_tokens` для `status`.
+2. На один проход — не больше 20 вызовов `threads.context`. Контекст читается только у тредов, дошедших до правила 10 §36.4 (тёплый кэш, `idle`, без очереди) — им нужен размер для Л1, Л2 и пинга. Заведомо остывшие треды, у которых истекли TTL всех применимых профилей их провайдера (§36.4 правило 8), отсеиваются **до** чтения снимка модели через `threads.context` и не расходуют бюджет 20 чтений. Не уместившиеся в 20 — на следующем проходе, первыми те, у кого `context_checked_at` (время фактического чтения) старше. Прочитанный размер сохраняется в `keepalive_state.context_tokens` для `status`.
 3. **Окно лимита** — кэш `usageCache` в памяти, который заполняет отдельный проход `keepAliveUsageRefresh` вне `enqueue` (single-flight, таймаут 15 с), не чаще раза в 5 минут и только пока `keepAlive.enabled = true` и есть хотя бы один тред с профилем (в том числе спящий с причиной `limit` — ему кэш нужен для Л3). Применимые окна записи провайдера `providerId`: окна без поля `model` и окна, у которых `model` (без учёта регистра) входит подстрокой в модель треда. `usageMax` — максимум `usedPercent` применимых окон вместе с `label` и `resetsAt` этого окна. Запись не `ok`, отсутствует или кэш старше 15 минут — значение «неизвестно»: Л1 и Л3 не срабатывают, пинг разрешён, в событии `usedPercent: null`.
-4. `turnEnd` обновляется: (а) на жизненном событии `thread.idle` для тредов §35.1 (обработчик в `enqueue`, одно чтение `events.list desc types=[turn/completed] limit=1`); (б) в проходе для тредов без записи `keepalive_state` и после снятия зависшего флага предохранителем (§35.4 правило 5).
+4. `turnEnd` обновляется: (а) на жизненном событии `thread.idle` для тредов §36.1 (обработчик в `enqueue`, одно чтение `events.list desc types=[turn/completed] limit=1`); (б) в проходе для тредов без записи `keepalive_state` и после снятия зависшего флага предохранителем (§36.4 правило 5).
 5. Будильник выключен (`enabled = false`) — проход завершается на шаге 1, `keepAliveUsageRefresh` не запускается.
 
-## 35.7 Урок 8: отсчёт с момента включения
+## 36.7 Урок 8: отсчёт с момента включения
 
-Как в §5.6: `plugin_meta` ключи `keepalive_installed_at` и `keepalive_enabled_last`. На каждом проходе: принятая копия `enabled = false` → `keepalive_enabled_last = 'false'`; `true` при `enabled_last ≠ 'true'` → `INSERT OR REPLACE keepalive_installed_at = now`, `keepalive_enabled_last = 'true'`, `DELETE FROM keepalive_state` (сброс курсоров и режимов — состояние до выключения не продолжается). Следствия: ходы, закончившиеся до `keepalive_installed_at`, не дают ни пинга, ни сжатия (§35.4 правило 7); события и переходы задач до включения не попадают в сводку (§35.5, курсоры).
+Как в §5.6: `plugin_meta` ключи `keepalive_installed_at` и `keepalive_enabled_last`. На каждом проходе: принятая копия `enabled = false` → `keepalive_enabled_last = 'false'`; `true` при `enabled_last ≠ 'true'` → `INSERT OR REPLACE keepalive_installed_at = now`, `keepalive_enabled_last = 'true'`, `DELETE FROM keepalive_state` (сброс курсоров и режимов — состояние до выключения не продолжается). Следствия: ходы, закончившиеся до `keepalive_installed_at`, не дают ни пинга, ни сжатия (§36.4 правило 7); события и переходы задач до включения не попадают в сводку (§36.5, курсоры).
 
-## 35.8 Сжатие будильником и памятка §16.5
+## 36.8 Сжатие будильником и памятка §16.5
 
-Сжатие будильником (§35.4 правила 11 — Л1, 12 — Л2, 14 — сон) не должно будить тред. Поэтому:
+Сжатие будильником (§36.4 правила 11 — Л1, 12 — Л2, 14 — сон) не должно будить тред. Поэтому:
 
-1. Перед `threads.compact` будильник пишет `plugin_meta` `keepalive_compact:<threadId> = now` и `keepalive_state.compact_requested_at = now`.
-2. Проход памятки после сжатия (`compactionReminders`, §16.5, `watchdog.ts:4282`) пропускает событие сжатия с `createdAt ≥ keepalive_compact:<threadId>` и в пределах 10 минут от него: записывает `compact-reminded:<threadId>` на это событие и сообщения не шлёт.
-3. Правило §3 и путь хендоффа тред получит со следующим настоящим ходом через инструкцию роли (§13.3).
-4. Ошибка `compact` — событие `keepalive.compact` с `outcome: "failed"` и текстом ошибки; при Л1 и сне тред всё равно переходит в `asleep` (`compacted: false`), при Л2 `last_compact_turn_end` всё равно записывается (повтора на этот `turnEnd` нет).
+1. Перед `threads.compact` будильник фиксирует текущую вершину журнала `compact_pre_seq` (`threads.events.list({ threadId, order: "desc", limit: "1" })` → `events[0]?.seq ?? 0`), записывает `plugin_meta` `keepalive_compact:<threadId> = now`, `keepalive_state.compact_requested_at = now` и `keepalive_state.compact_pre_seq = String(preSeq)`.
+2. При обработке `onThreadIdle` (и проверке журнала после собственного сжатия) подтверждение сжатия (`thread/compacted` или `item/completed` с `item.type = "contextCompaction"`) ищется **строго после `compact_pre_seq` с учётом пагинации** (`afterSeq`, обход страниц до исчерпания — не одна возрастающая страница `limit = 10`) и связывается с активным запросом сжатия (`compact_requested_at != null`). При подтверждённом собственном сжатии (Л1, Л2, сон) сохраняются `turn_end_at` и `last_event_at` последнего **настоящего** хода — собственный `client/turn/requested` сжатия и прежние запросы владельца до `compact_pre_seq` не сдвигают `turn_end_at` (поэтому `last_compact_turn_end` гарантированно защищает от повторного Л2 даже в длинном журнале).
+3. Проход памятки после сжатия (`compactionReminders`, §16.5) пропускает событие сжатия с `createdAt ≥ keepalive_compact:<threadId>` и в пределах 10 минут от него: записывает `compact-reminded:<threadId>` на это событие и сообщения не шлёт.
+4. Правило §3 и путь хендоффа тред получит со следующим настоящим ходом через инструкцию роли (§13.3).
+5. **Ошибка `compact`:** событие `keepalive.compact` с `outcome: "failed"` и текстом ошибки; маркеры незавершённого сжатия **`compact_requested_at = NULL` и `compact_pre_seq = NULL` немедленно очищаются** (чтобы незакрытое окно `[compactRequestedAt, событие сжатия]` не могло проглотить последующий настоящий ход владельца и не мешало пробуждению спящего треда); при Л1 и сне тред всё равно переходит в `asleep` (`compacted: false`), при Л2 `last_compact_turn_end` всё равно сохраняется равным `turnEnd` (повтора Л2 на этот `turnEnd` нет).
 
-## 35.9 Хранение (миграция — чистый статический SQL)
+## 36.9 Хранение (миграция — чистый статический SQL)
 
 ```sql
 CREATE TABLE IF NOT EXISTS keepalive_state (
@@ -258,11 +267,13 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
   warm_since INTEGER,
   last_ping_at INTEGER,
   last_ping_turn_end INTEGER,
+  last_limit_reset_sleep_at INTEGER,
   ping_in_flight INTEGER NOT NULL DEFAULT 0,
   was_read INTEGER,
   ping_changed INTEGER,
   asleep_at INTEGER,
   compact_requested_at INTEGER,
+  compact_pre_seq TEXT,
   last_compact_turn_end INTEGER,
   context_tokens INTEGER,
   context_checked_at INTEGER,
@@ -274,14 +285,14 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
 );
 ```
 
-- `last_ping_turn_end` — `turnEnd`, по которому отправлен последний пинг (пишется до `send`, §35.4 правило 16б); `last_compact_turn_end` — `turnEnd` последнего сжатия по Л2.
-- `summary_event_id` — курсор сводки по `events.id`; `summary_transition_id` — курсор сводки по `task_transitions.id` (§35.5).
+- `last_ping_turn_end` — `turnEnd`, по которому отправлен последний тёплый пинг (пишется до `send`, §36.4 правило 16б); `last_limit_reset_sleep_at` — `asleep_at` сна по лимиту, для которого уже отправлялось сообщение Л3 (пишется до `send`, §36.4 правило 6б, независимо от `last_ping_turn_end`); `last_compact_turn_end` — `turnEnd` последнего сжатия по Л2; `compact_pre_seq` — позиция журнала до `threads.compact` (очищается вместе с `compact_requested_at` при завершении или ошибке `compact`).
+- `summary_event_id` — курсор сводки по `events.id`; `summary_transition_id` — курсор сводки по `task_transitions.id` (§36.5).
 - `sleep_reason`, `sleep_window`, `sleep_resets_at` — причина сна и окно лимита, по которому ждётся сброс (Л3).
 - `last_skip_key` — `"<reason>:<turn_end_at>"`: одно событие `keepalive.skip` на причину и `turnEnd`.
 - `journal_seq` — курсор чтения журнала для поиска настоящего хода во сне.
 - `plugin_meta`: `keepalive_installed_at`, `keepalive_enabled_last`, `keepalive_accepted:keepAlive`, `keepalive_accepted:cacheProfiles`, `keepalive_compact:<threadId>`.
 
-## 35.10 Наблюдаемость
+## 36.10 Наблюдаемость
 
 1. **События** в `events` (§18.5), новые виды в `EVENT_KINDS` (`src/events.ts`), полезная нагрузка — общие поля `{ version: 1, event, at, coordinatorThreadId: <тред>, project }` плюс:
 
@@ -295,21 +306,21 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
 
 2. **`bb orchestrator status`**: в JSON `statusReport` — блок `keepAlive: { enabled, errors, threads: [{ threadId, role, profileKey, mode, sleepReason, warmUntil, asleepAt, lastPingAt, contextTokens }] }`, где `warmUntil = turn_end_at + ttlMinutes`. В тексте по каждому треду одна строка: «тёплый до HH:MM» / «спит с HH:MM» / «спит до сброса лимита с HH:MM» / «мало контекста» / «без профиля». Без чтения журнала и без вызовов SDK — только `keepalive_state` и принятые настройки.
 
-## 35.11 Где код
+## 36.11 Где код
 
 | Место | Что |
 |---|---|
-| `src/keepalive.ts` (новый) | разбор настроек, выбор профиля, `keepAliveOpenWork` (с использованием экспортированного `deps.trackerTaskClosed`), `buildKeepAliveSummary` (по `events` и `task_transitions`), `keepAlivePass` (правила §35.4, включая Л1–Л3), `keepAliveUsageRefresh`, обработчики `onThreadIdle` и `onThreadFailed` будильника; отправка пинга и сообщения Л3 швом `deps.threads.send` с текстом, собранным целиком в `keepalive.ts` (как `compactionReminders`, `watchdog.ts:4388`); свой интерфейс швов SDK (`send`, `context`, `compact`, `markRead`, `defaultExecutionOptions`, `usageLimits`) и DTO треда с полями `providerId`, `projectId`, `status`, `archivedAt`, `deletedAt`, `queuedMessageCount`, `lastReadAt`, `latestAttentionAt` (в `WatchdogThreadDto` последних трёх и `providerId` нет — сторож не расширяется) |
-| `src/store.ts` | миграция `keepalive_state`, запросы состояния, методы `keepAliveGet`, `keepAliveUpsert`, `keepAlivePingInFlight`, выборка событий сводки из `events` (`id > summary_event_id`) и переходов `task_transitions` (`id > summary_transition_id`, `to_status = 'blocked'`) |
+| `src/keepalive.ts` (новый) | разбор настроек, выбор профиля, `keepAliveOpenWork` (с использованием экспортированного `deps.trackerTaskClosed`), `buildKeepAliveSummary` (по `events` и `task_transitions`), `keepAlivePass` (правила §36.4, включая Л1–Л3), `keepAliveUsageRefresh`, обработчики `onThreadIdle` и `onThreadFailed` будильника; отправка пинга и сообщения Л3 швом `deps.threads.send` с текстом, собранным целиком в `keepalive.ts` (как `compactionReminders` в `watchdog.ts`); свой интерфейс швов SDK (`send`, `context`, `compact`, `markRead`, `defaultExecutionOptions`, `usageLimits`) и DTO треда с полями `providerId`, `projectId`, `status`, `archivedAt`, `deletedAt`, `queuedMessageCount`, `lastReadAt`, `latestAttentionAt` (в `WatchdogThreadDto` последних трёх и `providerId` нет — сторож не расширяется) |
+| `src/store.ts` | миграция `keepalive_state` (включая `last_limit_reset_sleep_at` и `compact_pre_seq`), запросы состояния, методы `keepAliveGet`, `keepAliveUpsert`, `keepAlivePingInFlight`, выборка событий сводки из `events` (`id > summary_event_id`) и переходов `task_transitions` (`id > summary_transition_id`, `to_status = 'blocked'`) |
 | `src/events.ts` | виды `keepalive.*` в `EVENT_KINDS` |
 | `src/workgraph.ts` | запись события `task.blocked` через `store.recordTaskEvent('task.blocked', { task, taskKey, coordinatorThreadId, project, reason })` при переходе задачи в статус `blocked` (превышение лимитов кругов) |
-| `src/watchdog.ts` | префикс в `COORD_SYS_PREFIXES` (`:181`); экспорт `trackerTaskClosed` (`:3388`) из `createWatchdog` / `Watchdog` API для переиспользования кэша статусов задач трекера; пропуск сброса `idle_since: null` при `ping_in_flight = 1` в `onThreadActive` (`:2857`) и в активной ветке `coordinatorPass` (`:3720–3727`); пропуск перестановки `idle_since` в `onThreadIdle` (`:2884`) при `ping_in_flight = 1`; пропуск памятки §35.8 в `compactionReminders` (`:4282`) |
-| `server.ts` | настройки `keepAlive`, `cacheProfiles`; `CRITICAL_SETTINGS` (`:773`); принятая копия; передача `watchdog.trackerTaskClosed` в зависимости `keepalive`; швы SDK (`threads.send`, `context`, `compact`, `markRead`, `defaultExecutionOptions`, `system.usageLimits`); детерминированный порядок вызовов в `thread.idle`: `watchdog.onThreadIdle` перед `keepalive.onThreadIdle`; `keepalive.onThreadFailed` на `thread.failed`; вызов из `reconcileTimer`; блок в `statusReport` |
+| `src/watchdog.ts` | префикс в `COORD_SYS_PREFIXES`; экспорт `trackerTaskClosed` из `createWatchdog` / `Watchdog` API для переиспользования кэша статусов задач трекера; пропуск сброса `idle_since: null` при `ping_in_flight = 1` в `onThreadActive` и в активной ветке `coordinatorPass`; пропуск перестановки `idle_since` в `onThreadIdle` при `ping_in_flight = 1`; пропуск памятки §36.8 в `compactionReminders` |
+| `server.ts` | настройки `keepAlive`, `cacheProfiles`; `CRITICAL_SETTINGS`; принятая копия; передача `watchdog.trackerTaskClosed` в зависимости `keepalive`; швы SDK (`threads.send`, `context`, `compact`, `markRead`, `defaultExecutionOptions`, `system.usageLimits`); детерминированный порядок вызовов в `thread.idle`: `watchdog.onThreadIdle` перед `keepalive.onThreadIdle`; `keepalive.onThreadFailed` на `thread.failed`; вызов из `reconcileTimer`; блок в `statusReport` |
 | `src/i18n/ru.ts`, `en.ts` | тексты пинга, сообщения Л3 и строк сводки |
 
 Очередь: после раздачи спек PLUG-426 и PLUG-428, раньше PLUG-431 (обе трогают `watchdog.ts`; правки этой задачи в `watchdog.ts` — точечные и изолированные).
 
-## 35.12 Договор приёмки (тесты через настоящие входы, время подставное)
+## 36.12 Договор приёмки (тесты через настоящие входы, время подставное)
 
 Тесты вызывают `keepAlivePass(now)` и обработчики `thread.idle`/`thread.failed` с подставными швами SDK, настоящей SQLite плагина и подставными часами. Провайдеры в тестах — выдуманные (`prov-alpha`, `prov-beta`). Если тест не говорит иное: профиль 60/5, `minContextTokens = 100000`, `compactAtTokens = 300000`, контекст 150 тыс., окно лимита 10%, `limitCompactPercent = 85`.
 
@@ -337,10 +348,14 @@ CREATE TABLE IF NOT EXISTS keepalive_state (
 22. Пинг «изменений нет» у прочитанного треда → после конца хода `markRead`; с изменениями, после сообщения Л3 или у непрочитанного — `markRead` не вызывается.
 23. Смена `keepAlive` через `settings.set` без «Оставить» → событие `setting.changed` `outside_menu`, будильник работает по прежней принятой копии; после «Оставить» — по новой.
 24. Архитектор: открытая работа только у координатора другого проекта → архитектор засыпает; у координатора своего проекта → пинг со строками этого координатора; у координатора своего проекта **без профиля кэша** → архитектор не засыпает (запись координатора с `project_id` есть).
+25. **Гонка перед отправкой и независимая дедупликация Л3 (блокер 1):** на втором `threads.get` (перед `send` для тёплого пинга или Л3) в журнал BB добавлены новый запрос владельца и `turn/completed`, либо в SQLite изменился `ping_in_flight = 1` / `mode` / ключ дедупликации → отправка отменяется (0 вызовов `send`), новый `turn_end_at` обрабатывается штатно без пинга в ту же миллисекунду. Отдельный тест ключа Л3 (`last_limit_reset_sleep_at`): после сбоя тёплого `send` (`last_ping_turn_end = turnEnd`) Л1 усыпляет тред с `asleep_at` → после сброса окна первая законная Л3 **отправляется** и записывает `last_limit_reset_sleep_at = asleep_at`; повторная Л3 для того же сна (в том числе после сбоя `send` Л3) не отправляется.
+26. **Длинный журнал при Л2 и очистка маркеров при ошибке сжатия (блокер 2):** при первом Л2 (`journal_seq` пуст) в журнале >10 записей предыдущего хода до события `contextCompaction`/`thread/compacted` → `compact_pre_seq` фиксируется до `threads.compact`, постраничный обход после `compact_pre_seq` находит подтверждение сжатия (как при наличии, так и при отсутствии `client/turn/requested` от сжатия), сохраняет `turn_end_at` и `last_event_at` последнего настоящего хода, и следующий проход при прежнем контексте 350 тыс. НЕ вызывает `compact` второй раз. Отдельный тест ошибки `threads.compact`: при сбое вызова `compact_requested_at` и `compact_pre_seq` немедленно очищаются (`NULL`), при этом для Л2 сохраняется `last_compact_turn_end = turnEnd` (повтора Л2 нет), а для Л1/сна последующий настоящий ход владельца немедленно будит спящий тред (`keepalive.wake`, `mode = warm`).
+27. **Изоляция слотов чтения снимка от холодных тредов (блокер 3):** единственный модельный профиль `"prov-alpha/current"` (60 мин), `defaultExecutionOptions` возвращает `null`, 100 холодных тредов (`now ≥ turnEnd + 60m`) и 1 тёплый тред с открытой работой → холодные треды отсеиваются до `threads.context`, целевой тред получает пинг на первом же проходе (до истечения TTL), при сохранении ротации по `context_checked_at` среди тёплых тредов.
+28. **Смена провайдера в финальном снимке (блокер 4):** первый `threads.get` вернул `prov-alpha` (есть профиль), финальный `threads.get` перед `send` вернул `prov-beta` (нет профиля или другой провайдер) → отправка отменяется (0 вызовов `send`), на следующем проходе профиль выбирается заново.
 
-## 35.13 Вне объёма и известные ограничения
+## 36.13 Вне объёма и известные ограничения
 
 - Расчёт по ценам в коде.
 - Интерфейс в меню роли.
 - Мгновенная доставка событий архитектору (сводка приходит только с пингом).
-- **Известное ограничение: уже остывший большой тред плагин не сжимает.** Сжатие остывшего треда — полный холодный проход по контексту (та же цена, что пробуждение), поэтому правила §35.4 сжимают только при тёплом кэше (`now < cold`), а остывший тред лишь отмечают `keepalive.skip` `cache-expired`. Для таких тредов есть плагин `external-compact` (сжатие бесплатной Gemini в новый тред); его привязка к оркестратору — отдельная задача в backlog PLUG-436 (уровень medium), в объём PLUG-433 не входит и не начинается.
+- **Известное ограничение: уже остывший большой тред плагин не сжимает.** Сжатие остывшего треда — полный холодный проход по контексту (та же цена, что пробуждение), поэтому правила §36.4 сжимают только при тёплом кэше (`now < cold`), а остывший тред лишь отмечают `keepalive.skip` `cache-expired`. Для таких тредов есть плагин `external-compact` (сжатие бесплатной Gemini в новый тред); его привязка к оркестратору — отдельная задача в backlog PLUG-436 (уровень medium), в объём PLUG-433 не входит и не начинается.
