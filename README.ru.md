@@ -15,6 +15,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin tasks-pro
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin orchestrator
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
 ```
 
 Либо из локальной копии (удобно при разработке, так как bb автоматически подхватывает изменения при установке из каталога):
@@ -135,6 +136,16 @@ bb plugin install ./plugins/bb-plugin-ru
 - **Zero-Leak Sandbox (§33, ADR-0035):** Одноразовая песочница Snapshot Sandbox на базе Bubblewrap с RFC ASCII DLP-маскированием секретов для безопасного запуска публичных и бесплатных моделей.
 
 Подробности: [plugins/bb-plugin-orchestrator/README.md](plugins/bb-plugin-orchestrator/README.md).
+
+### `housekeeping`
+
+Плановая уборка архивных тредов, рабочих копий/worktree, дисковых артефактов и временных каталогов с fail-closed проверкой защиты активных задач оркестратора и rescue-работы.
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
+```
+
+Подробности: [Спецификация](docs/specs/housekeeping.md), [ADR 0046](docs/adr/0046-housekeeping-policy-layer-over-native-retention.md), [README плагина](plugins/bb-plugin-housekeeping/README.md).
 
 ## Темы оформления
 
