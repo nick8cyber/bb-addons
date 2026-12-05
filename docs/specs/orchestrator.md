@@ -2661,25 +2661,27 @@ CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(task_ke
 
 1. **Автораспознавание `spec_review` при `delegate --level review` (`src/delegate.ts`):**
    - Явные флаги имеют абсолютный приоритет:
-     - `kind === "review"` никогда не повышается до `spec_review` (обычное ревью кода);
-     - `kind === "spec_review"`, `level === "spec_review"` либо `isReview && taskRow?.node === "spec_review"` (при `kind !== "review"`) сохраняют существующее строгое поведение явного `spec_review` (§31.9 / PLUG-461) с отказом `spec-review-invalid-range` при битом диапазоне.
-   - Когда `isReview === true`, явный `spec_review` не задан, `params.kind !== "review"`, а `cmd` и `repoRoot` доступны:
-     - Определяется `head` из `params.headSha ?? params.from ?? continueFrom` (разрешается в 40-hex коммит). Если `head` не разрешён — автораспознавание не срабатывает, остаётся обычный `review`.
+     - `params.kind === "review"` никогда не повышается до `spec_review` (обычное ревью кода);
+     - явный `spec_review` — это `params.kind === "spec_review"`, `level === "spec_review"` либо `isReview && taskRow?.node === "spec_review"` (при `params.kind !== "review"`).
+   - **Общий вывод `head` и `base` для обоих режимов (явного node-derived `spec_review` без `--base-sha` и неявного `delegate --level review`):**
+     - `head` разрешается в 40-hex коммит с явным приоритетом: `params.headSha ?? params.from ?? continueFrom ?? HEAD` (где `HEAD` разрешается через `git rev-parse --verify HEAD^{commit}` в `repoRoot` только если не заданы `headSha`, `from` и `continueFrom`, то есть `continueFrom` имеет приоритет над `HEAD`).
+     - Список кандидатов `base` (40-hex коммиты, отличные от `head`):
+       - если передан явный `params.baseSha` — проверяется **только** разрешённый `params.baseSha` (явная база не подменяется);
+       - иначе (если `--base-sha` не передан):
+         1) `pre_spec_amend_sha` из `task_queue.payload` (если открыт пост-кодовый цикл правки спеки §31.9 / PLUG-432 — при открытом цикле допускается только он);
+         2) последний кодовый `result_sha` задачи (`taskRow?.result_sha` или последний `done` заход кодового уровня, отличный от `head`);
+         3) `storedContract?.spec_sha` (если отличен от `head`);
+         4) `git merge-base <baseTip> <head>` относительно базовой ветки проекта (`origin/<baseBranch>`, `origin/main`, `<baseBranch>`, `main`).
+   - **Поведение при явном `spec_review` (включая `taskRow?.node === "spec_review"` в `shadow`):**
+     - Если `--base-sha` не передан (например, `delegate <KEY> --level review` на узле `spec_review`), используется общий вывод `base`/`head` выше; при нахождении первого кандидата `base` с `inspectSpecReviewRange(cmd, repoRoot, base, head).ok === true` и разрешённым `repoIdentity` раздача получает `kind = "spec_review"`, `baseSha = base`, `headSha = head`, `specPaths = rangeCheck.specPaths`, `repo = repoIdentity` (плюс `contractBaseSha`/`driftPaths` при правке поверх базового контракта).
+     - Если вывести валидный чистый docs-диапазон не удалось (или явно переданный `--base-sha` невалиден/содержит код) — **жёсткий отказ `spec-review-invalid-range`** без тихого понижения в обычный `review` (защита §31.9 / PLUG-461 сохраняется целиком).
+   - **Поведение при неявном `delegate --level review` (когда `isReview === true`, явный `spec_review` не задан, `params.kind !== "review"`, а `cmd` и `repoRoot` доступны):**
      - Проверяется применимость к состоянию задачи:
        (а) у задачи ещё нет принятого договора спеки (`storedContract` отсутствует либо `storedContract.approval_id` пуст); ИЛИ
-       (б) у задачи есть принятый `spec_sha` / последний кодовый `result_sha` / открытый `pre_spec_amend_sha`, отличный от `head` (то есть поверх него добавлены новые коммиты).
+       (б) у задачи есть принятый `spec_sha` / последний кодовый `result_sha` / открытый `pre_spec_amend_sha`, отличный от `head` (поверх него добавлены новые коммиты).
        Если договор уже принят на точном `head` (`storedContract.spec_sha === head`) и явный `--base-sha` не передан — автораспознавание не срабатывает.
-     - Формируется упорядоченный список кандидатов `base` (40-hex коммиты, не равные `head`):
-       - если передан явный `params.baseSha` — проверяется **только** разрешённый `params.baseSha` (явная база не подменяется);
-       - иначе:
-         1) `pre_spec_amend_sha` из `task_queue.payload` (если открыт пост-кодовый цикл правки спеки §31.9 / PLUG-432 — при открытом цикле допускается только он);
-         2) последний кодовый `result_sha` задачи (`taskRow?.result_sha` или последний `done` заход кодового уровня, не равный `head`);
-         3) `storedContract?.spec_sha` (если не равен `head`);
-         4) `git merge-base <baseTip> <head>` относительно базовой ветки проекта (`origin/<baseBranch>`, `origin/main`, `<baseBranch>`, `main`).
-     - Для первого кандидата `base`, у которого `inspectSpecReviewRange(cmd, repoRoot, base, head).ok === true` и разрешается `repoIdentity`:
-       - раздача автоматически получает `kind = "spec_review"`, `baseSha = base`, `headSha = head`, `specPaths = rangeCheck.specPaths`, `repo = repoIdentity`;
-       - при наличии базового контракта и `pre_spec_amend_sha` (или кодового коммита поверх `baseline.specSha`) дополнительно вычисляются `contractBaseSha` и `driftPaths` (`computeSpecDriftPaths`), как в явном `spec_review`.
-     - При любой ошибке git, пустом `repoIdentity` или нечистом диапазоне (кодовые файлы в `base..head`) автораспознавание **не бросает** `spec-review-invalid-range`, а тихо оставляет раздачу обычным `kind = "review"`.
+     - Если по общему выводу выше найден первый кандидат `base` с `inspectSpecReviewRange(cmd, repoRoot, base, head).ok === true` и разрешённым `repoIdentity`, раздача автоматически повышается до `kind = "spec_review"` с `baseSha`, `headSha`, `specPaths`, `repo` (и `contractBaseSha`/`driftPaths` при наличии базового контракта).
+     - При любой ошибке git, пустом `head`/`repoIdentity` или нечистом диапазоне (кодовые файлы в `base..head`) неявное автораспознавание **не бросает** `spec-review-invalid-range`, а тихо оставляет раздачу обычным `kind = "review"`.
 
 2. **Отказ гейта `spec-gate` = причина + готовая команда с реальными SHA (`src/spec-gate.ts`, `src/workgraph.ts`):**
    - Во всех ветках отказа `verifySpecBeforeCodeGate`, `verifyReleaseDocumentsGate` и `specAmendContractPendingError` запрещены неразрешённые плейсхолдеры `<KEY>`, `<base>`, `<head>`, `<sha>`, `<новая версия спецификации>`, когда ключ задачи и/или соответствующие SHA известны или вычислимы из БД и git.
@@ -2688,22 +2690,31 @@ CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(task_ke
    - Ветка `specSha не найден в истории базовой ветки`: при валидном `contract.specSha` дополняет подсказку готовой командой с `--from <contract.specSha>` (например, `bb orchestrator delegate <KEY> --level <level> --from <contract.specSha>`).
    - В `specAmendContractPendingError` (`workgraph.ts`): если в `task.spec_sha` или `payload.spec_sha` известен валидный 40-hex SHA новой спеки, отличный от `pre_spec_amend_sha`, в подсказку подставляется реальный `--from <specSha>` вместо `<sha>`.
 
-3. **Итог `spec_review` содержит готовый следующий шаг (`src/watchdog.ts`, `src/i18n/ru.ts`, `src/i18n/en.ts`):**
+3. **Итог `spec_review` содержит готовый следующий шаг с учётом режима `workGraph` (`src/watchdog.ts`, `src/i18n/ru.ts`, `src/i18n/en.ts`):**
    - При доставке итога завершённой (`done`) раздачи с `attach.kind === "spec_review"` и валидным `attach.headSha` в `deliverResult`:
-     - Плагин читает последний записанный вердикт `review.verdict` этой раздачи (`verdict`, `blockers`).
-     - При `verdict === "OK"` и `blockers === 0`: добавляется строка следующего шага с готовой командой кодовой раздачи от проверенного коммита:
-       - RU: `Следующий шаг: запусти реализацию — bb orchestrator delegate <KEY> --level <level> --from <headSha>`
-       - EN: `Next step: dispatch implementation — bb orchestrator delegate <KEY> --level <level> --from <headSha>`
-       где `<level>` берётся из `task_queue.level` (если это кодовый уровень политики) либо из первого неаудиторского/не-spec уровня политики (`complex`/`medium`/`simple`), по умолчанию `medium`.
-     - При `verdict === "CHANGES"` или `blockers > 0`: добавляется строка следующего шага с готовыми командами доработки спеки от `<headSha>` и повторного `spec_review` (с реальным `baseSha`, если он есть в `attach`):
-       - RU: `Следующий шаг: доработай спеку — bb orchestrator delegate <KEY> --level spec --from <headSha>; затем повтори ревью: bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <новый-SHA>`
-       - EN: `Next step: amend spec — bb orchestrator delegate <KEY> --level spec --from <headSha>; then re-run spec review: bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <new-SHA>`
-   - Если BB уже доставил текст отчёта ревьюера (`bbCarried === true`), для `spec_review` с вычисленным следующим шагом плагин всё равно отправляет компактную однострочную подсказку (без дублирования 3000-символьного тела отчёта), чтобы координатор всегда видел готовую команду. Для остальных (не `spec_review`) раздач прежнее правило подавления дубля (`seen && !doubt`) не меняется.
+     - Плагин читает последний записанный вердикт `review.verdict` этой раздачи (`verdict`, `blockers`) и определяет эффективный режим графа проекта (`workGraphMode` через `deps.workGraphMode` / `resolveWorkGraphMode`).
+     - **В режиме `shadow`/`off` (прямые раздачи):**
+       - При `verdict === "OK"` и `blockers === 0`: добавляется строка с готовой командой кодовой раздачи от проверенного коммита:
+         - RU: `Следующий шаг: запусти реализацию — bb orchestrator delegate <KEY> --level <level> --from <headSha>`
+         - EN: `Next step: dispatch implementation — bb orchestrator delegate <KEY> --level <level> --from <headSha>`
+         где `<level>` берётся из `task_queue.level` (если это кодовый уровень политики) либо из первого неаудиторского/не-spec уровня политики (`complex`/`medium`/`simple`), по умолчанию `medium`.
+       - При `verdict === "CHANGES"` или `blockers > 0`: добавляется строка с готовыми командами доработки спеки от `<headSha>` и повторного `spec_review` (с реальным `baseSha`, если он есть в `attach`):
+         - RU: `Следующий шаг: доработай спеку — bb orchestrator delegate <KEY> --level spec --from <headSha>; затем повтори ревью: bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <новый-SHA>`
+         - EN: `Next step: amend spec — bb orchestrator delegate <KEY> --level spec --from <headSha>; then re-run spec review: bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <baseSha> --from <new-SHA>`
+     - **В режиме `workGraph: strict` (автоматическое ведение через `run-queue`):** прямые команды `delegate` в подсказке **не выдаются** (чтобы исключить `graph-managed` и гонку с `run-queue`):
+       - При `verdict === "OK"` и `blockers === 0`:
+         - RU: `Следующий шаг (strict): run-queue переведёт задачу <KEY> дальше автоматически; статус: bb orchestrator status <KEY>`
+         - EN: `Next step (strict): run-queue will advance <KEY> automatically; check status: bb orchestrator status <KEY>`
+       - При `verdict === "CHANGES"` или `blockers > 0`:
+         - RU: `Следующий шаг (strict): run-queue вернёт <KEY> на доработку спеки; статус: bb orchestrator status <KEY> (ручное управление: bb orchestrator reject <KEY> --target spec --reason "…")`
+         - EN: `Next step (strict): run-queue will return <KEY> to spec revision; check status: bb orchestrator status <KEY> (manual control: bb orchestrator reject <KEY> --target spec --reason "…")`
+   - Если BB уже доставил текст отчёта ревьюера (`bbCarried === true`), для `spec_review` с вычисленным следующим шагом плагин всё равно отправляет компактную однострочную подсказку (без дублирования 3000-символьного тела отчёта), чтобы координатор всегда видел готовый шаг. Для остальных (не `spec_review`) раздач прежнее правило подавления дубля (`seen && !doubt`) не меняется.
 
 4. **Переключение ветки в общей копии проекта (`server.ts`, `hooks/post-checkout`, дополнение к §35.7):**
    - **Сохранение всех инвариантов §35.7 (PLUG-457):** `activeOnly: true`, host-aware привязка `copyProjectId`/`copyRepoRoot`, однократный `threads.get` на адресата и подавление собственных копий координатора полностью сохраняются.
-   - **Подсказка своей копии вызвавшему треду:** при формировании уведомления о переключении чужой/общей копии сервер определяет собственную рабочую копию треда-источника `threadId` (`ownCopyPath` — из `del?.result_env_id`, `thr.environmentId`/`thr.environmentPath` или действующей записи `coordinator_worktrees` этого треда на локальном хосте, переиспользуя уже загруженный кэш сред). Если `ownCopyPath` найден и не совпадает с `copy` — формируется подсказка `работай в своей копии: <ownCopyPath>` (EN: `use your own copy: <ownCopyPath>`); иначе — `получи свою рабочую копию: bb orchestrator worktree create` (EN: `create your own worktree: bb orchestrator worktree create`).
-   - В `CheckoutNoticeResult` добавляется поле `ownCopyHint: string`; адресатам из `callers` (вызвавшему треду) отправляется строка `[orchestrator] ${line} (${ownCopyHint})`. В `hooks/post-checkout` при успешном ответе `checkout-notice` с непустым `ownCopyHint` подсказка дополнительно выводится в `stderr` треду, выполнившему `git checkout`.
+   - **Разделение адресации подсказки копии (источник vs родительский `caller`):**
+     - **Тред-источник (`threadId`, вызвавший `git checkout` / `checkout-notice`):** сервер определяет собственную рабочую копию `threadId` (`sourceOwnCopy` — из `del?.result_env_id`, `thr.environmentId`/`thr.environmentPath` или действующей записи `coordinator_worktrees` этого треда на локальном хосте, переиспользуя уже загруженный кэш сред). Если `sourceOwnCopy` найден и отличается от `copy` — формируется `ownCopyHint`: `работай в своей копии: <sourceOwnCopy>` (EN: `use your own copy: <sourceOwnCopy>`); иначе — `получи свою рабочую копию: bb orchestrator worktree create` (EN: `create your own worktree: bb orchestrator worktree create`). Поле `ownCopyHint` возвращается в `CheckoutNoticeResult`, а `hooks/post-checkout` при успешном ответе `checkout-notice` выводит `[orchestrator] ${ownCopyHint}` в `stderr` треду-источнику.
+     - **Родительские адресаты (`caller` в `callers`):** строка для `caller` **никогда** не предлагает ему работать в чужой копии исполнителя; вместо этого `caller` получает точную фактологическую формулировку о копии треда-источника `threadId`: при наличии `sourceOwnCopy` — `[orchestrator] ${line} (собственная копия ${threadId}: ${sourceOwnCopy})` (EN: `(${threadId}'s own copy: ${sourceOwnCopy})`); при отсутствии — `[orchestrator] ${line} (у ${threadId} нет отдельной копии; получить свою: bb orchestrator worktree create)` (EN: `(${threadId} has no own copy; create one: bb orchestrator worktree create)`).
    - **Усиление отбора `ownerThread` (уведомление владельцу):** в дополнение к фильтрам §35.7 кандидат в `ownerThread` допускается **только** если:
      1) тред жив (`!archivedAt && !deletedAt`, в том же единственном вызове `threads.get`);
      2) если у кандидата есть запись в `thread_roles` — его роль обязана быть `"orchestrator"` (треды с ролями `executor`, `helper`, `auditor`, `none` и др. никогда не получают уведомление владельцу);
@@ -2714,11 +2725,11 @@ CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(task_ke
      - Итоговая строка гарантированно укладывается в `ROUTING_RULE_MAX = 1500` символов (RU и EN) при любом режиме и любом количестве уровней.
      - `server.ts` передаёт эффективный `workGraphMode` проекта в `generateRoutingRule` и при сборке сессии `bb.agents.configure` (по `context.thread.projectId`), и в CLI `bb orchestrator instructions` (по проекту треда-вызывающего либо глобальной настройке).
      - В классическом/`shadow`/`off` режиме (и при неуказанном `workGraphMode`) включается компактный блок из 3 команд: спека (`delegate <KEY> --level spec`) → ревью спеки (`delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`) → код (`delegate <KEY> --level <уровень> --from <head>`), плюс запрет переключать ветки в общей копии проекта (работать в своей через `worktree create`).
-     - В режиме `workGraph: strict` вместо блока прямых `delegate`-шагов включается компактный регламент очереди: постановка через `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <уровень>`, автоматическое ведение узлов сервисом `run-queue` (прямые `delegate`/`merge`/`release` заблокированы с `graph-managed`), штатные команды управления `status`, `reroute`, `reject <KEY> --target spec --reason "…"`, `resume <KEY>`.
+     - В режиме `workGraph: strict` вместо блока прямых `delegate`-шагов включается компактный регламент очереди: постановка через `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <уровень>`, автоматическое ведение узлов сервисом `run-queue` (прямые `delegate`/`merge`/`release` заблокированы с `graph-managed`, кроме узкого восстановления `delegate <KEY> --level spec` при `node=spec`/`running` без активной раздачи по §31.9 п.5 / §32.1 п.1), штатные команды управления `status`, `reroute`, `reject <KEY> --target spec --reason "…"`, `resume <KEY>`.
    - **Навыки `skills/orchestrator-coordinator/SKILL.md` и `skills/orchestrator-coordinator-ru/SKILL.md`:**
      - Содержат явный раздел/пункты для обоих режимов:
        - `shadow`/`off`: три шага «спека → ревью спеки → код» с точными командами и запрет переключать ветки в общей копии проекта (`bb orchestrator worktree create`);
-       - `workGraph: strict`: регламент работы через `enqueue`, `run-queue`, блокировку прямых `delegate`/`merge`/`release` (`graph-managed`) и команды `status`, `reroute`, `reject <KEY> --target spec --reason "…"`, `resume <KEY>`.
+       - `workGraph: strict`: регламент работы через `enqueue`, `run-queue`, блокировку прямых `delegate`/`merge`/`release` (`graph-managed`) с явной оговоркой про узкое исключение восстановления §31.9 п.5 / §32.1 п.1 (`delegate <KEY> --level spec` при `node=spec`, `status=running` и без активной раздачи) и команды `status`, `reroute`, `reject <KEY> --target spec --reason "…"`, `resume <KEY>`.
 
 6. **Защита роли/уровня `spec` от коммита кода (`src/policy.ts`, `src/delegate.ts`, `src/spec-gate.ts`, `src/watchdog.ts`, `hooks/pre-commit`, `src/release.ts`):**
    - **Распознавание уровня спеки (`isSpecLevel` в `src/policy.ts`):**
