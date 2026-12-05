@@ -147,6 +147,15 @@ function send(rerun = false) {
     }, 700);
     return;
   }
+  if (text === 'rate limit once' && !localStorage.getItem('tried')) {
+    localStorage.setItem('tried', 'yes');
+    const rerunButton = document.createElement('button');
+    rerunButton.setAttribute('aria-label', 'Rerun this turn');
+    m.append(rerunButton);
+    rerunButton.onclick = () => { m.remove(); send(true); };
+    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="model-error">You\\'ve reached your rate limit. Please try again later.</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 700);
+    return;
+  }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (MODE === 'error' || errorOnce) {
     localStorage.setItem('tried', 'yes');
@@ -530,9 +539,10 @@ test("AI Studio rate limit ends the attempt without a fast retry", { skip: !have
   process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "2";
   try {
     for (const mode of ["ratelimit", "ratelimittoast"]) {
-      await assert.rejects(runWithCookie(mode), (error) => {
+      const events = [];
+      await assert.rejects(runWithCookie(mode, { onEvent: (e) => { if (e.kind) events.push(e); } }), (error) => {
         assert.equal(error.code, "WEB_GEMINI_AISTUDIO_RATE_LIMIT");
-        assert.equal(error.retryTurn, undefined);
+        assert.equal(events.length, 0, "a new chat moves on to the next account instead of waiting");
         assert.equal(classifyFailure(error).cooldownMs, 3_600_000);
         return true;
       });
@@ -631,6 +641,49 @@ test("an internal error mid-conversation is retried in the same chat without los
     assert.equal(await page.locator(".chat-turn-container.user").count(), userTurnsBefore + 1, "rerun, not a duplicated user message");
     assert.equal(notices.length, 1);
     assert.match(notices[0].msg, /временный сбой/);
+  } finally {
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
+    delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
+    await b.close();
+  }
+});
+
+test("AI Studio retries three times with growing pauses, and always in a continuation", () => {
+  const saved = { retries: process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES, delays: process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS };
+  delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES;
+  delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;
+  try {
+    const policy = (options) => { const { retries, delays } = ctx.driver.retryPolicy(options); return [retries, delays]; };
+    assert.deepEqual(policy({ attempt: 1 }), [3, [60_000, 120_000, 240_000]]);
+    assert.deepEqual(policy({ attempt: 2 }), [0, [60_000, 120_000, 240_000]], "a later account of a new chat switches instead of waiting");
+    assert.deepEqual(policy({ attempt: 3, convId: "aist-x", isNewChat: false })[0], 3, "a continuation has nowhere to switch");
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
+    process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "5000";
+    assert.deepEqual(policy({ attempt: 1 }), [1, [5000]]);
+  } finally {
+    if (saved.retries === undefined) delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES; else process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = saved.retries;
+    if (saved.delays === undefined) delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS; else process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = saved.delays;
+  }
+});
+
+test("a continuation waits out a rate limit and a capacity error on later attempts", { skip: !haveChrome && "no Chrome", timeout: 90000 }, async () => {
+  const b = await ctx.driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + ctx.chrome.port);
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "1";
+  process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS = "1";
+  try {
+    for (const prompt of ["rate limit once", "capacity retry"]) {
+      const seed = await run();
+      const tab = await studioTab(b, seed.convId);
+      await tab.evaluate(() => localStorage.removeItem("tried"));
+      const events = [];
+      const res = await run({ attempt: 3, prompt, convId: seed.convId, isNewChat: false, onEvent: (e) => { if (e.kind) events.push(e); } });
+      assert.equal(res.meta.retries, 1, prompt);
+      assert.equal(res.convId, seed.convId, prompt);
+      assert.equal(events.length, 1, prompt);
+    }
+    const seed = await run();
+    await (await studioTab(b, seed.convId)).evaluate(() => localStorage.removeItem("tried"));
+    await assert.rejects(run({ attempt: 1, prompt: "rate limit once" }), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
   } finally {
     process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES = "0";
     delete process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS;

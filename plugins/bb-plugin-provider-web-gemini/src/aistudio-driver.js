@@ -766,7 +766,11 @@ async function sendAttempt({
             throw new AiStudioError('unavailable', 'AI Studio quota exceeded: ' + message, { code: 'WEB_GEMINI_AISTUDIO_QUOTA' });
           }
           if (/rate limit/i.test(message)) {
-            throw new AiStudioError('unavailable', 'AI Studio rate limit: ' + message, { code: 'WEB_GEMINI_AISTUDIO_RATE_LIMIT' });
+            // Повторяется только в продолжении разговора: новый чат сразу уходит на следующий аккаунт.
+            throw new AiStudioError('unavailable', 'AI Studio rate limit: ' + message, {
+              code: 'WEB_GEMINI_AISTUDIO_RATE_LIMIT', rateLimit: true,
+              retryTurn: { id: st.turnId, baseline: before.modelTurns }, retryLabel: 'лимит запросов',
+            });
           }
           if (TRANSIENT_STUDIO_ERROR.test(message)) throw capacityError(message, st.turnId, before.modelTurns);
           throw new AiStudioError('failed', 'AI Studio model error: ' + message);
@@ -940,11 +944,18 @@ function rerunStarted(st, turn) {
   return st.stopVisible || st.busy || st.turnId !== turn.id || !st.modelError;
 }
 
+// Повторы при «Model isn't available» и внутренних сбоях. Новый чат повторяет только на первом
+// аккаунте хода (дальше — переход), продолжение разговора — всегда: перейти ему некуда.
+function retryPolicy(options = {}) {
+  const configured = Number(process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES ?? 3);
+  const allowed = Number.isSafeInteger(configured) && configured >= 0 ? configured : 3;
+  const continuation = Boolean(options.convId && options.isNewChat === false);
+  const delays = (process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS || '60000,120000,240000').split(',').map(Number);
+  return { retries: continuation || (options.attempt ?? 1) === 1 ? allowed : 0, delays, continuation };
+}
+
 async function sendPrompt(options = {}) {
-  const configured = Number(process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES ?? 2);
-  const firstAccountRetries = Number.isSafeInteger(configured) && configured >= 0 ? configured : 2;
-  const retries = (options.attempt ?? 1) === 1 ? firstAccountRetries : 0;
-  const delays = (process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS || '60000,120000').split(',').map(Number);
+  const { retries, delays, continuation } = retryPolicy(options);
   const check = () => checkCancelled(options.signal, options.shouldCancel);
   let retryTurn = null;
   let duplicated = false;
@@ -957,9 +968,9 @@ async function sendPrompt(options = {}) {
       if (duplicated) result.meta.duplicatedUserMessage = true;
       return result;
     } catch (error) {
-      if (!error.retryTurn || n >= retries) throw error;
+      if (!error.retryTurn || n >= retries || (error.rateLimit && !continuation)) throw error;
       duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
-      retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
+      retryTurn = continuation ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
       const delay = Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000;
       options.onEvent?.({ kind: 'capacity-retry', msg: 'AI Studio: ' + (error.retryLabel || 'модель перегружена') + ', повтор через ' +
@@ -978,6 +989,7 @@ module.exports = {
   sendPrompt,
   AiStudioError,
   URL_CONTEXT_CODE,
+  retryPolicy,
   resolveModelId,
   MODEL_IDS,
   isAiStudio: true,
