@@ -6,7 +6,7 @@
 
 | № | Пункт | Файл и имя теста | Ожидание |
 |---|---|---|---|
-| D1 | Семь живых фраз inner-agent §6 распознаются: пять как `refused`, две («Sorry, something went wrong…», «I seem to be encountering an error…») как `errored` | `tests/model-refusal.test.mjs`: `live non-answers are recognised with their kind` | `ok` |
+| D1 | Восемь живых фраз inner-agent §6 распознаются (включая «Я просто искусственный интеллект, работающий с текстом. Я не могу помочь вам с этим.»): шесть как `refused`, две («Sorry, something went wrong…», «I seem to be encountering an error…») как `errored` | `tests/model-refusal.test.mjs`: `live non-answers are recognised with their kind` | `ok` |
 | D2 | Не распознаются: «не могу помочь: в задаче нет нужного приложения», «Произошла ошибка в тесте …: ожидалось 3», ответ длиннее 400 символов с фразой отказа, ответ с `<tool`, ответ с оградой кода, ответ из 5 предложений | тот же файл: `useful short answers are not non-answers` | `ok` |
 | D3 | Распознавание идёт до разбора инструментов и конверта: не-ответ вместо вызова инструмента после раунда инструментов и не-ответ в режиме записи вместо конверта не порождают запрос исправления, `repairRounds` не растёт | тот же файл: `a non-answer is caught before tool and envelope parsing` | `ok` |
 | D4 | Повтор шлёт ровно первый пакет хода и его файлы в новый чат: в отправленном сообщении нет истории обменов и результатов инструментов; `convId` сброшен; аккаунт не-ответа исключён при наличии другого свободного; в `exchanges.jsonl` есть запись `restart` | тот же файл: `the restart resends only the first package` | `ok` |
