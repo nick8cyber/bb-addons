@@ -50,6 +50,10 @@
     {
       "name": "remote-pills",
       "source": "./plugins/bb-plugin-remote-pills"
+    },
+    {
+      "name": "housekeeping",
+      "source": "./plugins/bb-plugin-housekeeping"
     }
   ]
 }
