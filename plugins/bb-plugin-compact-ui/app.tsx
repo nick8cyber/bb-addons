@@ -87,7 +87,9 @@ function IndicatorDot({
           ? "bg-destructive"
           : indicator === "waiting-for-input"
             ? "bg-sidebar-primary"
-            : "bg-muted-foreground/60",
+            : indicator === "unread-success"
+              ? "bg-success"
+              : "bg-muted-foreground/60",
       )}
     />
   );

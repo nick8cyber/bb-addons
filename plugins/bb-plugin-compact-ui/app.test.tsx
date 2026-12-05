@@ -648,6 +648,101 @@ describe("bb-plugin-compact-ui frontend tests", () => {
   });
 });
 
+describe("цвет точки статуса треда (§3.7)", () => {
+  const DONE_LABEL = "Готово, не прочитано";
+
+  async function renderDot(overrides: Partial<PluginSidebarThread>) {
+    const app = await appPromise;
+    const thread = makeThread({
+      id: "t1",
+      title: "One",
+      indicatorLabel: DONE_LABEL,
+      ...overrides,
+    });
+    const slot = renderSlot(
+      app.threadLists[0]!,
+      {
+        activeThreadId: null,
+        activeProjectId: null,
+        isCompactViewport: false,
+        onNavigate: () => {},
+        searchQuery: "",
+        Original: () => <div>bb list</div>,
+      },
+      {
+        settings: {},
+        sidebarThreads: {
+          status: "ready",
+          threads: [thread],
+          projects: [makeProject()],
+        },
+      },
+    );
+    const dot = slot.container.querySelector('[role="img"][aria-label]');
+    const result = {
+      classes: dot?.className ?? null,
+      unmount: () => slot.lifecycle.unmount(),
+    };
+    return result;
+  }
+
+  it("unread-success рисует зелёную точку из темового токена success", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "unread-success" });
+    expect(classes).toContain("bg-success");
+    expect(classes).not.toContain("bg-muted-foreground/60");
+    unmount();
+  });
+
+  const neutralIndicators = [
+    "runtime",
+    "background-agent",
+    "background-command",
+    "workflow",
+    "working-draft",
+  ];
+  for (const indicator of neutralIndicators) {
+    it(`${indicator} остаётся нейтральным, без зелёного`, async () => {
+      const { classes, unmount } = await renderDot({ indicator });
+      expect(classes).toContain("bg-muted-foreground/60");
+      expect(classes).not.toContain("bg-success");
+      unmount();
+    });
+  }
+
+  it("none без непрочитанного не рисует точку", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "none", isUnread: false });
+    expect(classes).toBeNull();
+    unmount();
+  });
+
+  it("isUnread при рабочем indicator не делает точку зелёной", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "runtime", isUnread: true });
+    expect(classes).toContain("bg-muted-foreground/60");
+    expect(classes).not.toContain("bg-success");
+    unmount();
+  });
+
+  it("waiting-for-input остаётся attention-цветом ожидания", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "waiting-for-input" });
+    expect(classes).toContain("bg-sidebar-primary");
+    expect(classes).not.toContain("bg-success");
+    unmount();
+  });
+
+  it("unread-error остаётся destructive", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "unread-error" });
+    expect(classes).toContain("bg-destructive");
+    expect(classes).not.toContain("bg-success");
+    unmount();
+  });
+
+  it("неизвестное значение indicator не рисует точку", async () => {
+    const { classes, unmount } = await renderDot({ indicator: "some-future-indicator" });
+    expect(classes).toBeNull();
+    unmount();
+  });
+});
+
 describe("необязательная иконка звонка live-call", () => {
   const props = {
     activeThreadId: null, activeProjectId: null, isCompactViewport: false,
