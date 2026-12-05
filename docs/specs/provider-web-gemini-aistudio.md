@@ -4,7 +4,7 @@ status: draft
 owner: coordinator
 date: 2026-12-04
 updated: 2026-12-05
-revision: '4 (r4 — аудит 05.12: §2 п. 6 подключение через customAgents, §8 строка model refused и единый список шаблонов сторожа; r3 — второе ревью спеки: полный текст ошибки хода проходит фильтр шаблонов сторожа, код SITE_LIMIT вместо QUOTA и категория site-limit, отсутствие модели закрывает модель на аккаунте сайта без парковки, отсутствие уровня Thinking — отказ запроса, строки stalled и unknown dialog без полей status и dialog, переполнение обязательными материалами как request too large, правило бюджета повторов; r2 — ревью спеки: строка исхода из фиксированного словаря без текста сайта, свой код у каждой ошибки драйвера, категории capture-failed, layout и site-error, предел перебора и бюджет ожидания для site-unavailable, бюджет пакета задачи под предел сообщения, парковка PERMISSION, живая приёмка без маршрута оркестратора; r1 — второй сайт одного пула по ADR-0053: раздельное здоровье аккаунта, ответ из перехваченного Markdown, запрет upload и research в задачах, категория site-unavailable)'
+revision: '5 (r5 — живой прогон 05.12: отсутствие модели даёт кулдаун модели на аккаунте, строка account unavailable для закреплённого аккаунта в кулдауне, не-ответ двух видов, итоги прогона в §10; r4 — аудит 05.12: §2 п. 6 подключение через customAgents, §8 строка model refused и единый список шаблонов сторожа; r3 — второе ревью спеки: полный текст ошибки хода проходит фильтр шаблонов сторожа, код SITE_LIMIT вместо QUOTA и категория site-limit, отсутствие модели закрывает модель на аккаунте сайта без парковки, отсутствие уровня Thinking — отказ запроса, строки stalled и unknown dialog без полей status и dialog, переполнение обязательными материалами как request too large, правило бюджета повторов; r2 — ревью спеки: строка исхода из фиксированного словаря без текста сайта, свой код у каждой ошибки драйвера, категории capture-failed, layout и site-error, предел перебора и бюджет ожидания для site-unavailable, бюджет пакета задачи под предел сообщения, парковка PERMISSION, живая приёмка без маршрута оркестратора; r1 — второй сайт одного пула по ADR-0053: раздельное здоровье аккаунта, ответ из перехваченного Markdown, запрет upload и research в задачах, категория site-unavailable)'
 tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 ---
 
@@ -61,7 +61,7 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 
 Несовпадение после изменения — ошибка вёрстки (§8), запрос не отправляется.
 
-Правила тарифа Gemini Web (`carbon` только для `ultra`, provider-argon.md §3.3) к AI Studio не применяются. Модель доступна на аккаунте, если её нет в `accounts[<id>].sites.aistudio.lockedModels`.
+Правила тарифа Gemini Web (`carbon` только для `ultra`, provider-argon.md §3.3) к AI Studio не применяются. Модель доступна на аккаунте, если её нет в `accounts[<id>].sites.aistudio.lockedModels` и для неё нет действующего `sites.aistudio.modelCooldowns` (provider-argon.md §3.4 r38).
 
 ## 4. Разговоры
 
@@ -107,7 +107,7 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 
 Все эффекты на аккаунт пишутся в состояние сайта `aistudio` (provider-argon.md §3.1) и не меняют состояние сайта `gemini`, включая общее поле `tier`.
 
-**Классификация только по коду.** Каждая ошибка драйвера AI Studio (`err.name === "AiStudioError"`) несёт код из таблицы. `classifyFailure` для такой ошибки смотрит только на код; текстовые правила матрицы provider-argon.md §3.4 к ней не применяются. `AiStudioError` без кода или с неизвестным кодом получает категорию `site-error`. Ошибки без этого имени (сбои playwright и CDP, общие ошибки с кодами `WEB_GEMINI_*`) классифицируются прежней матрицей provider-argon.md §3.4 (ветка `AiStudioError` в `classifyFailure` стоит первой). Поле `kind` у `AiStudioError` означает только подвид отказа из таблицы ниже (`capacity`, `throttled`, `internal`); внутренний класс ошибки драйвера, если он нужен, хранится в другом поле.
+**Классификация только по коду.** Каждая ошибка драйвера AI Studio (`err.name === "AiStudioError"`) несёт код из таблицы. `classifyFailure` для такой ошибки смотрит только на код; текстовые правила матрицы provider-argon.md §3.4 к ней не применяются. `AiStudioError` без кода или с неизвестным кодом получает категорию `site-error`. Строка `site error:` выдаётся только для ошибок драйвера: отказ сервера до драйвера получает строку `account unavailable:` или `provider error:` из таблицы и поле `driverCode` не несёт. Ошибки без этого имени (сбои playwright и CDP, общие ошибки с кодами `WEB_GEMINI_*`) классифицируются прежней матрицей provider-argon.md §3.4 (ветка `AiStudioError` в `classifyFailure` стоит первой). Поле `kind` у `AiStudioError` означает только подвид отказа из таблицы ниже (`capacity`, `throttled`, `internal`); внутренний класс ошибки драйвера, если он нужен, хранится в другом поле.
 
 | Признак | Код | Категория | Кулдаун и парковка | Ротация | Начало строки исхода |
 |---|---|---|---|---|---|
@@ -115,7 +115,7 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 | «Rate limit exceeded» | тот же код, `kind: "throttled"` | `site-unavailable` | нет | п. 1 | `site unavailable (throttled):` |
 | «An internal error has occurred», «Network error» | тот же код, `kind: "internal"` | `site-unavailable` | нет | п. 1 | `site unavailable (internal):` |
 | «quota exceeded» | `WEB_GEMINI_AISTUDIO_SITE_LIMIT` | `site-limit` | до времени сброса из текста; «daily» / «tomorrow» — 24 ч; иначе 60 с; потолок 24 ч; `parkedReason: "site-limit"` | да | `site limit reached:` |
-| Модели нет в списке сайта на этом аккаунте | `WEB_GEMINI_AISTUDIO_MODEL_MISSING` | `model-locked` | кулдауна и парковки нет; модель добавляется в `sites.aistudio.lockedModels` | да | `model not offered:` |
+| Модели нет в списке сайта на этом аккаунте | `WEB_GEMINI_AISTUDIO_MODEL_MISSING` | `model-missing` | кулдауна и парковки аккаунта нет; `sites.aistudio.modelCooldowns[<модель>]` на 6 ч (provider-argon.md §3.4 r38) | да | `model not offered:` |
 | Уровня Thinking нет в списке модели | `WEB_GEMINI_AISTUDIO_LEVEL_MISSING` | `request-unsupported` | нет | нет | `thinking level not offered:` |
 | У имени модели нет идентификатора сайта | `WEB_GEMINI_AISTUDIO_MODEL_UNKNOWN` | `request-unsupported` | нет | нет | `model has no site id:` |
 | Переадресация на вход, «sign in» | `WEB_GEMINI_AISTUDIO_AUTH` | `auth-dead` | 7 сут, `parkedReason: "auth-dead"` | да | `sign-in required:` |
@@ -131,7 +131,9 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
 | Прочая ошибка страницы: неизвестное сообщение в ходе модели или уведомлении, вкладка ушла с сайта, чат сброшен, пустой ответ, ход модели не появился | `WEB_GEMINI_AISTUDIO_PAGE_ERROR` | `site-error` | нет | нет | `site error:` |
 | Нет изменений дольше предела | `WEB_GEMINI_STALLED` | `transient` | нет | да | `stalled (<branch>):` |
 | Превышен потолок ожидания | `WEB_GEMINI_STREAM_TIMEOUT` | `transient` | нет | да | `stream timeout:` |
-| Шаблонный отказ модели (inner-agent §6) | — (отказ распознаёт сервер, не драйвер) | — | нет | один повтор хода в новом чате | `model refused:` |
+| Не-ответ модели: отказ или текст ошибки (inner-agent §6) | — (распознаёт сервер, не драйвер) | — | нет | один повтор хода в новом чате | `model refused:` либо `site error: source=answer` |
+| Закреплённый или явно выбранный аккаунт недоступен: кулдаун, парковка, занят другим ходом | — (отказ сервера до драйвера) | — | нет | нет | `account unavailable: reason=<cooldown\|parked\|busy> until=<время ISO или ->` |
+| Прочий отказ сервера до драйвера без кода | — | — | нет | нет | `provider error:` |
 
 1. **`site-unavailable`: повторы и перебор.**
    - Повтор с ожиданием выполняет драйвер: по умолчанию 2 повтора через 60 и 120 с, для `throttled` задержки втрое длиннее (`WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES`, `WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS`). Новый чат повторяется с чистой вкладки, продолжение — кнопкой «Rerun this turn» на ходе с ошибкой; если кнопка недоступна, сообщение отправляется заново с пометкой `meta.duplicatedUserMessage`.
@@ -182,3 +184,4 @@ tags: [bb, plugins, provider-web-gemini, aistudio, acp, gemini]
    - замер: сколько BB ждёт процесс ACP после `SIGTERM` до принудительного завершения; по замеру подтверждается или меняется `WEB_GEMINI_AISTUDIO_STOP_WAIT_MS` и потолок §7 п. 3.
 3. Ход через маршрут оркестратора в приёмку не входит: провайдер получает доверие `public`, а orchestrator.md §33.0 запрещает public-маршруты на проектах вне `publicProjects`. Он проверяется после решения владельца о маршруте и о списке `publicProjects` либо после снятия блокировки (PLUG-460).
 4. Внешний каталог сервера на стенде обновляется вместе с плагином: рантайм-файлы скопированы, `cmp` чистый, включая `src/aistudio-driver.js`.
+5. **Итог живого прогона 5 декабря (r5).** Драйвер на живой странице отработал настройку страницы: временный чат включён, Grounding выключен, модель и уровень выставлены, запрос отправлен. Google ответил «Permission denied. Please check your account permissions and project settings.» на трёх аккаунтах пула (два `pro`, один `ultra`); на странице баннер «Unlock Gemini 4 Neon». Провайдер отработал по §8: `human-action`, парковка сайта на 1 ч, поля сайта `gemini` не изменились, блок `sites.aistudio` пережил ход Gemini Web. Не проверены из-за отказа доступа: двухканальная проба (§6 п. 8), Neon High, совпадение списков моделей, `errorInfo.category`, `WEB_GEMINI_AISTUDIO_STOP_WAIT_MS`. Сервер в простое выходит по `SIGTERM` за 11 мс. До получения доступа аккаунтов к AI Studio маршрут в политику оркестратора не ставится.
