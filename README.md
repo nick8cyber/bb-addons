@@ -193,7 +193,7 @@ Two Gemini API keys go into the plugin's secret setting at install; nothing else
 
 [Spec](docs/specs/live-call.md),
 [contract](docs/specs/live-call-contract.md),
-ADRs [0005](docs/adr/0005-live-call-server-relay.md)–[0012](docs/adr/0012-live-call-voice-confirmation-rules.md),
+ADRs [0005](docs/adr/0005-live-call-server-relay.md)–[0012](docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](docs/adr/0017-live-call-project-brain.md), [0020](docs/adr/0020-live-call-fast-confirmation.md), [0026](docs/adr/0026-live-call-message-call.md), [0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md),
 [plugin README](plugins/bb-plugin-live-call/README.md).
 
 ### `voice-stt` 🎙️ — Gemini STT Live Voice (voice input)
