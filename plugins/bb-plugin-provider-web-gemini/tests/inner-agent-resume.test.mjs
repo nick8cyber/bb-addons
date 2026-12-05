@@ -1277,6 +1277,59 @@ test("a repeated URL Context callout mid-conversation ends the turn without swit
     [["aistudio", null], ["aistudio", "fixture-conversation-1"], ["aistudio", "fixture-conversation-1"]]);
 });
 
+test("auto tries the primary site on every account before switching sites; the old order is a setting", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  // AI Studio перегружен на обоих аккаунтах, Gemini Web отвечает только со второй попытки.
+  const model = `({ site }) => {
+    if (site === "aistudio") throw Object.assign(new Error("AI Studio model error: Model isn't available right now"), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
+    const fs = require("node:fs");
+    const marker = process.env.FIXTURE_WEB_MARKER;
+    if (!fs.existsSync(marker)) { fs.writeFileSync(marker, "1"); throw Object.assign(new Error("Gemini Web stalled"), { code: "WEB_GEMINI_STALLED" }); }
+    return { text: "OK" };
+  }`;
+  for (const [order, expected] of [
+    [undefined, ["aistudio", "aistudio", "gemini", "gemini"]],
+    ["site", ["aistudio", "gemini", "aistudio", "gemini"]],
+  ]) {
+    const marker = join(repo.tmp, "web-marker-" + (order ?? "default"));
+    const app = fixture(t, repo, model, { owner: false, backends, splitDrivers: true, env: {
+      WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", FIXTURE_WEB_MARKER: marker,
+      ...(order ? { WEB_GEMINI_FALLBACK_ORDER: order } : {}),
+    } });
+    const response = await app.prompt(await app.newSession(), "Say OK");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    const requests = app.requests();
+    assert.deepEqual(requests.map(({ site }) => site), expected, order ?? "accounts");
+    // на каждом сайте аккаунты не повторяются
+    for (const site of ["aistudio", "gemini"]) {
+      const accounts = requests.filter((r) => r.site === site).map((r) => r.account);
+      assert.equal(new Set(accounts).size, accounts.length, site);
+    }
+    assert.ok(requests.filter((r) => r.site === "gemini").every((r) => r.temporary && r.stopOnAccountGate));
+  }
+});
+
+test("accounts-first fallback respects cooldown per account and site", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  const app = fixture(t, repo, `({ site }) => {
+    if (site === "aistudio") throw Object.assign(new Error("AI Studio rate limit: You've reached your rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+    return { text: "OK" };
+  }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  assert.equal((await app.prompt(await app.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  assert.deepEqual(app.requests().map(({ site }) => site), ["aistudio", "aistudio", "gemini"]);
+  // AI Studio охлаждён на обоих аккаунтах, Gemini Web — нет: следующий новый чат сразу идёт в Gemini Web.
+  const next = await app.prompt(await app.newSession(), "Say OK again");
+  assert.equal(next.result?.stopReason, "end_turn", JSON.stringify(next.error));
+  assert.deepEqual(app.requests().slice(3).map(({ site }) => site), ["gemini"]);
+  const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  for (const id of ["acc1", "acc2"]) {
+    assert.ok(state.accounts[id].aistudio.cooldownUntilMs > Date.now(), id);
+    assert.ok(!(state.accounts[id].cooldownUntilMs > Date.now()), id + ": Gemini Web stays open");
+  }
+});
+
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
   const repo = setup(t);
   const backends = ["acc1", "acc2", "acc3"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
