@@ -110,21 +110,28 @@ const WORKLET_SOURCE = `
 class LiveCallCapture extends AudioWorkletProcessor {
   constructor() {
     super();
-    // Прореживание input rate -> 16 кГц: один выходной сэмпл на каждые ratio входных.
+    // Прореживание input rate -> 16 кГц с антиалиасинг-усреднением по окну ratio (FIR boxcar).
     this.ratio = sampleRate / 16000;
     this.buffer = new Float32Array(2048);
     this.filled = 0;
     this.pos = 0;
+    this.acc = 0;
+    this.accCount = 0;
   }
   process(inputs) {
     const input = inputs[0];
     if (!input || input.length === 0) return true;
     const ch = input[0];
     for (let i = 0; i < ch.length; i++) {
+      this.acc += ch[i];
+      this.accCount += 1;
       this.pos += 1;
       if (this.pos >= this.ratio) {
         this.pos -= this.ratio;
-        if (this.filled < this.buffer.length) this.buffer[this.filled++] = ch[i];
+        const sample = this.accCount > 0 ? this.acc / this.accCount : ch[i];
+        this.acc = 0;
+        this.accCount = 0;
+        if (this.filled < this.buffer.length) this.buffer[this.filled++] = sample;
       }
       if (this.filled === this.buffer.length) {
         this.port.postMessage(this.buffer.slice(0, this.filled));
@@ -134,16 +141,225 @@ class LiveCallCapture extends AudioWorkletProcessor {
     return true;
   }
 }
+
+class LiveCallPlayback extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    // Единый кольцевой буфер 24 кГц (180 с): обходит баг Chromium 152 (Electron BB 0.50),
+    // где нарезка на отдельные AudioBufferSourceNode зацикливает 128-сэмпловый блок в 8-битный писк.
+    this.cap = 24000 * 180;
+    this.buf = new Float32Array(this.cap);
+    this.r = 0;
+    this.w = 0;
+    this.count = 0;
+    this.frac = 0;
+    this.step = 24000 / sampleRate;
+    this.prebuffer = 1920; // 80 мс при 24 кГц — запас под джиттер двух WS-плеч
+    this.playing = false;
+    this.lastOut = 0;
+    this.fadeSamples = Math.max(1, Math.round(sampleRate * 0.003)); // 3 мс микро-фейд без щелчков
+    this.fadeInLeft = 0;
+    this.fadeOutLeft = 0;
+    this.fadeOutStart = 0;
+    this.turns = [];
+    this.reportTick = 0;
+    this.reportEvery = Math.max(128, Math.round(sampleRate * 0.04));
+
+    this.port.onmessage = (ev) => {
+      const m = ev.data;
+      if (!m || typeof m !== "object") return;
+      if (m.type === "flush") {
+        if (Math.abs(this.lastOut) > 0.0005) {
+          this.fadeOutStart = this.lastOut;
+          this.fadeOutLeft = this.fadeSamples;
+        }
+        this.r = 0;
+        this.w = 0;
+        this.count = 0;
+        this.frac = 0;
+        this.playing = false;
+        this.turns = [];
+        return;
+      }
+      if (m.type === "eof") {
+        const seq = m.turnSeq;
+        let hit = null;
+        for (let i = this.turns.length - 1; i >= 0; i--) {
+          if (this.turns[i].seq === seq) {
+            hit = this.turns[i];
+            break;
+          }
+        }
+        if (!hit) {
+          this.port.postMessage({ type: "drained", turnSeq: seq, playedSamples: 0 });
+          return;
+        }
+        hit.eof = true;
+        this.drainFinishedTurns();
+        return;
+      }
+      if (m.type === "chunk" && m.samples instanceof Float32Array) {
+        const src = m.samples;
+        const len = src.length;
+        if (len === 0 || len > this.cap) return;
+        if (this.count + len > this.cap) {
+          const drop = this.count + len - this.cap;
+          this.r = (this.r + drop) % this.cap;
+          this.count -= drop;
+          this.advanceTurnSamples(drop);
+        }
+        const w = this.w;
+        const first = Math.min(len, this.cap - w);
+        this.buf.set(src.subarray(0, first), w);
+        if (first < len) this.buf.set(src.subarray(first), 0);
+        this.w = (w + len) % this.cap;
+        this.count += len;
+
+        const last = this.turns.length > 0 ? this.turns[this.turns.length - 1] : null;
+        if (last && last.seq === m.turnSeq && !last.eof) {
+          last.remaining += len;
+        } else {
+          for (let i = 0; i < this.turns.length; i++) {
+            if (this.turns[i].seq !== m.turnSeq) this.turns[i].eof = true;
+          }
+          this.turns.push({ seq: m.turnSeq, remaining: len, played: 0, eof: false });
+          this.drainFinishedTurns();
+        }
+      }
+    };
+  }
+
+  drainFinishedTurns() {
+    while (this.turns.length > 0 && this.turns[0].remaining <= 0 && this.turns[0].eof) {
+      const done = this.turns.shift();
+      this.port.postMessage({ type: "drained", turnSeq: done.seq, playedSamples: done.played });
+    }
+  }
+
+  advanceTurnSamples(n) {
+    let left = n;
+    while (left > 0 && this.turns.length > 0) {
+      const t = this.turns[0];
+      const take = Math.min(left, Math.max(0, t.remaining));
+      t.remaining -= take;
+      t.played += take;
+      left -= take;
+      if (t.remaining <= 0) {
+        if (t.eof) {
+          this.turns.shift();
+          this.port.postMessage({ type: "drained", turnSeq: t.seq, playedSamples: t.played });
+        } else if (this.turns.length > 1) {
+          this.turns.shift();
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0] && outputs[0][0];
+    if (!out) return true;
+
+    if (!this.playing && this.count > 0) {
+      const hasCompleteTurn = this.turns.some((t) => t.eof);
+      if (this.count >= this.prebuffer || hasCompleteTurn) {
+        this.playing = true;
+        this.fadeInLeft = this.fadeSamples;
+      }
+    }
+
+    for (let i = 0; i < out.length; i++) {
+      if (this.fadeOutLeft > 0) {
+        const g = this.fadeOutLeft / this.fadeSamples;
+        this.fadeOutLeft -= 1;
+        out[i] = this.fadeOutStart * g;
+        this.lastOut = out[i];
+        continue;
+      }
+      if (!this.playing || this.count === 0) {
+        if (this.playing && this.count === 0) {
+          this.playing = false;
+          this.frac = 0;
+          this.drainFinishedTurns();
+          if (Math.abs(this.lastOut) > 0.0005) {
+            this.fadeOutStart = this.lastOut;
+            this.fadeOutLeft = this.fadeSamples;
+            const g = this.fadeOutLeft / this.fadeSamples;
+            this.fadeOutLeft -= 1;
+            out[i] = this.fadeOutStart * g;
+            this.lastOut = out[i];
+            continue;
+          }
+        }
+        out[i] = 0;
+        this.lastOut = 0;
+        continue;
+      }
+
+      const s0 = this.buf[this.r];
+      const s1 = this.count > 1 ? this.buf[(this.r + 1) % this.cap] : s0;
+      let val = s0 + (s1 - s0) * this.frac;
+      if (this.fadeInLeft > 0) {
+        const g = 1 - this.fadeInLeft / this.fadeSamples;
+        this.fadeInLeft -= 1;
+        val *= g;
+      }
+      out[i] = val;
+      this.lastOut = val;
+
+      this.frac += this.step;
+      let consumed = 0;
+      while (this.frac >= 1 && this.count > 0) {
+        this.frac -= 1;
+        this.r = (this.r + 1) % this.cap;
+        this.count -= 1;
+        consumed += 1;
+      }
+      if (consumed > 0) this.advanceTurnSamples(consumed);
+    }
+
+    this.reportTick += out.length;
+    if (this.reportTick >= this.reportEvery) {
+      this.reportTick = 0;
+      if (this.turns.length > 0) {
+        this.port.postMessage({
+          type: "pos",
+          turnSeq: this.turns[0].seq,
+          playedSamples: this.turns[0].played,
+        });
+      }
+    }
+    return true;
+  }
+}
+
 registerProcessor("live-call-capture", LiveCallCapture);
+registerProcessor("live-call-playback", LiveCallPlayback);
 `;
 
+export interface PlaybackWorkletPortLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  onmessage: ((ev: MessageEvent) => void) | null;
+}
+
+export interface PlaybackWorkletNodeLike {
+  readonly port: PlaybackWorkletPortLike;
+  disconnect(): void;
+}
+
 /**
- * Плеер: один курсор воспроизведения — каждый кусок начинается строго после
- * предыдущего, ходы не накладываются. playback_drained уходит, когда ход доигран.
+ * Плеер: в основном режиме работает через один непрерывный AudioWorkletNode с кольцевым
+ * буфером (без AudioBufferSourceNode и без 8-битных зацикливаний Chromium 152).
+ * Запасной путь без worklet сохранён для старых WebView и модульных тестов.
  */
 export class TurnPlayer {
   private pending: Array<{ turnSeq: number; buffer: AudioBuffer }> = [];
   private sources: Array<{ turnSeq: number; source: AudioBufferSourceNode; startedAt: number }> = [];
+  private activeWorkletTurns: number[] = [];
+  private workletPlayedMs = new Map<number, number>();
+  private workletLastUpdateAt = new Map<number, number>();
+  private eofTurns = new Set<number>();
   private lastTurnSeq: number | null = null;
   private drainedSent = new Set<number>();
   private nextStart = 0;
@@ -157,19 +373,70 @@ export class TurnPlayer {
     private ctx: AudioContext,
     private drained: (turnSeq: number) => void,
     private stopped?: (turnSeq: number, playedMs: number) => void,
-  ) {}
+    private worklet?: PlaybackWorkletNodeLike | null,
+  ) {
+    if (this.worklet) {
+      this.worklet.port.onmessage = (ev: MessageEvent) => {
+        const m = ev.data as { type?: string; turnSeq?: number; playedSamples?: number } | null;
+        if (!m || typeof m !== "object" || typeof m.turnSeq !== "number") return;
+        if (m.type === "pos" && typeof m.playedSamples === "number") {
+          this.workletPlayedMs.set(m.turnSeq, (m.playedSamples / 24000) * 1000);
+          this.workletLastUpdateAt.set(m.turnSeq, this.ctx.currentTime);
+        } else if (m.type === "drained") {
+          if (typeof m.playedSamples === "number") {
+            this.workletPlayedMs.set(m.turnSeq, (m.playedSamples / 24000) * 1000);
+          }
+          this.activeWorkletTurns = this.activeWorkletTurns.filter((s) => s !== m.turnSeq);
+          if (!this.drainedSent.has(m.turnSeq)) {
+            this.drainedSent.add(m.turnSeq);
+            this.drained(m.turnSeq);
+          }
+        }
+      };
+    }
+  }
 
   enqueue(turnSeq: number, pcm: Uint8Array) {
     if (pcm.length === 0) {
-      this.maybeDrain(turnSeq);
+      this.eofTurns.add(turnSeq);
+      if (this.worklet) {
+        this.worklet.port.postMessage({ type: "eof", turnSeq });
+      } else {
+        this.maybeDrain(turnSeq);
+      }
       return;
     }
+    if (this.lastTurnSeq !== null && this.lastTurnSeq !== turnSeq) {
+      this.eofTurns.add(this.lastTurnSeq);
+    }
     this.lastTurnSeq = turnSeq;
-    const samples = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length >> 1);
-    if (samples.length === 0) return;
-    const buffer = this.ctx.createBuffer(1, samples.length, 24000);
+    const sampleCount = pcm.length >> 1;
+    if (sampleCount === 0) return;
+    const view = new DataView(pcm.buffer, pcm.byteOffset, sampleCount * 2);
+
+    if (this.worklet) {
+      const f32 = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        f32[i] = view.getInt16(i * 2, true) / 32768;
+      }
+      const now = this.ctx.currentTime;
+      const lead = now >= this.nextStart ? 0.08 : 0;
+      const start = Math.max(now + lead, this.nextStart);
+      const dur = sampleCount / 24000;
+      this.nextStart = start + dur;
+      const pos = this.turnPos.get(turnSeq) ?? { startedAt: start, totalMs: 0 };
+      pos.totalMs += dur * 1000;
+      this.turnPos.set(turnSeq, pos);
+      if (!this.activeWorkletTurns.includes(turnSeq)) {
+        this.activeWorkletTurns.push(turnSeq);
+      }
+      this.worklet.port.postMessage({ type: "chunk", turnSeq, samples: f32 }, [f32.buffer]);
+      return;
+    }
+
+    const buffer = this.ctx.createBuffer(1, sampleCount, 24000);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < samples.length; i++) data[i] = samples[i] / 32768;
+    for (let i = 0; i < sampleCount; i++) data[i] = view.getInt16(i * 2, true) / 32768;
     this.pending.push({ turnSeq, buffer });
     this.schedule();
   }
@@ -187,7 +454,7 @@ export class TurnPlayer {
       this.turnPos.set(item.turnSeq, pos);
       source.onended = () => {
         this.sources = this.sources.filter((p) => p.source !== source);
-        if (this.lastTurnSeq !== null) this.maybeDrain(this.lastTurnSeq);
+        if (this.lastTurnSeq !== null) this.maybeDrain(item.turnSeq);
       };
       this.sources.push({ turnSeq: item.turnSeq, source, startedAt: start });
       source.start(start);
@@ -195,14 +462,50 @@ export class TurnPlayer {
   }
 
   private maybeDrain(turnSeq: number) {
-    if (this.pending.length > 0 || this.sources.length > 0) return;
+    if (!this.eofTurns.has(turnSeq)) return;
+    if (this.pending.some((p) => p.turnSeq === turnSeq) || this.sources.some((s) => s.turnSeq === turnSeq)) return;
     if (this.drainedSent.has(turnSeq)) return;
     this.drainedSent.add(turnSeq);
     this.drained(turnSeq);
   }
 
+  private currentPlayedMs(seq: number, now: number): number {
+    const pos = this.turnPos.get(seq);
+    if (!pos) return 0;
+    if (pos.playedMs !== undefined) return pos.playedMs;
+    const fromWorklet = this.workletPlayedMs.get(seq);
+    if (fromWorklet !== undefined) {
+      const updatedAt = this.workletLastUpdateAt.get(seq) ?? now;
+      const extra = Math.max(0, Math.min(50, (now - updatedAt) * 1000));
+      return Math.min(fromWorklet + extra, pos.totalMs);
+    }
+    return Math.min(Math.max(0, now - pos.startedAt) * 1000, pos.totalMs);
+  }
+
+  isPlaying(): boolean {
+    if (this.worklet) {
+      return this.activeWorkletTurns.length > 0 && this.ctx.currentTime < this.nextStart + 0.05;
+    }
+    return this.sources.length > 0 || this.pending.length > 0;
+  }
+
+  dispose() {
+    if (this.worklet) {
+      try {
+        this.worklet.port.onmessage = null;
+        this.worklet.disconnect();
+      } catch {
+        // уже отключён
+      }
+      this.worklet = null;
+    }
+  }
+
   interrupted() {
     const now = this.ctx.currentTime;
+    if (this.worklet) {
+      this.worklet.port.postMessage({ type: "flush" });
+    }
     for (const p of this.sources) {
       try {
         p.source.stop();
@@ -214,16 +517,21 @@ export class TurnPlayer {
     // оборванного хода и шлём playback_stopped (§7.2.1). Повторный interrupted
     // уже остановленного хода (стрей кадр, смена режима, реконнект) playedMs
     // не раздувает и кадр не шлёт.
-    const finished = new Set<number>([...this.sources.map((s) => s.turnSeq), ...this.pending.map((p) => p.turnSeq)]);
+    const finished = new Set<number>([
+      ...this.activeWorkletTurns,
+      ...this.sources.map((s) => s.turnSeq),
+      ...this.pending.map((p) => p.turnSeq),
+    ]);
     for (const seq of finished) {
       const pos = this.turnPos.get(seq);
       if (!pos || pos.playedMs !== undefined) continue;
-      pos.playedMs = Math.min(Math.max(0, now - pos.startedAt) * 1000, pos.totalMs);
+      pos.playedMs = this.currentPlayedMs(seq, now);
       this.stopped?.(seq, Math.round(pos.playedMs));
       // Оборванный ход уже отчитался playback_stopped: отложенный onended
       // остановленного буфера не должен слать ложный playback_drained.
       this.drainedSent.add(seq);
     }
+    this.activeWorkletTurns = [];
     this.sources = [];
     this.pending = [];
     this.nextStart = this.ctx.currentTime;
@@ -236,14 +544,13 @@ export class TurnPlayer {
    */
   playbackPosition(): { turnSeq: number; playedMs: number } | null {
     const now = this.ctx.currentTime;
+    if (this.worklet && this.activeWorkletTurns.length > 0) {
+      const seq = this.activeWorkletTurns[0];
+      return { turnSeq: seq, playedMs: this.currentPlayedMs(seq, now) };
+    }
     const cur = this.sources[0];
     if (cur) {
-      const pos = this.turnPos.get(cur.turnSeq);
-      if (pos) {
-        const played = Math.max(0, now - pos.startedAt) * 1000;
-        return { turnSeq: cur.turnSeq, playedMs: Math.min(played, pos.totalMs) };
-      }
-      return { turnSeq: cur.turnSeq, playedMs: 0 };
+      return { turnSeq: cur.turnSeq, playedMs: this.currentPlayedMs(cur.turnSeq, now) };
     }
     if (this.lastTurnSeq !== null) {
       const pos = this.turnPos.get(this.lastTurnSeq);
@@ -610,6 +917,11 @@ export class CallEngine {
 
   private releaseAudio() {
     try {
+      this.player?.dispose();
+    } catch {
+      // плеер уже освобождён
+    }
+    try {
       this.stream?.getTracks().forEach((t) => t.stop());
     } catch {
       // поток уже остановлен
@@ -881,7 +1193,9 @@ export class CallEngine {
 
   private detectSpeechStart(samples: number, peak: number) {
     const chunkMs = samples / 16; // 16 кГц → сэмплов на мс
-    if (peak > 0.03) {
+    // Пока агент говорит в динамик, порог выше, чтобы остаток эха ноутбука (~0.045) не давал ложный старт.
+    const threshold = this.player?.isPlaying() ? 0.06 : 0.03;
+    if (peak > threshold) {
       this.speechAboveMs += chunkMs;
       this.speechBelowMs = 0;
       if (this.speechArmed && this.speechAboveMs >= 120) {
@@ -959,26 +1273,44 @@ export class CallEngine {
       await ctx.resume().catch(() => {});
       const micState = { silent: 0 };
       let capture: AudioNode;
+      let playbackWorklet: AudioWorkletNode | null = null;
       try {
         if (!ctx.audioWorklet) throw new Error("AudioWorklet недоступен");
-        await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: "application/javascript" })));
+        const moduleUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: "application/javascript" }));
+        try {
+          await ctx.audioWorklet.addModule(moduleUrl);
+        } finally {
+          URL.revokeObjectURL(moduleUrl);
+        }
         const worklet = new AudioWorkletNode(ctx, "live-call-capture");
         worklet.port.onmessage = (e: MessageEvent<Float32Array>) => this.onMicChunk(e.data, micState);
         capture = worklet;
+        playbackWorklet = new AudioWorkletNode(ctx, "live-call-playback", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        playbackWorklet.connect(ctx.destination);
       } catch (e) {
-        // Запасной путь (старый WebKit, WebView без AudioWorklet): ScriptProcessor + то же прореживание до 16 кГц.
+        // Запасной путь (старый WebKit, WebView без AudioWorklet): ScriptProcessor + усредняющее прореживание до 16 кГц.
         this.diag("worklet_fallback", e instanceof Error ? e.message : String(e));
         const proc = ctx.createScriptProcessor(4096, 1, 1);
         const ratio = ctx.sampleRate / 16000;
         let pos = 0;
+        let acc = 0;
+        let accCount = 0;
         proc.onaudioprocess = (ev: AudioProcessingEvent) => {
           const ch = ev.inputBuffer.getChannelData(0);
           const out: number[] = [];
           for (let i = 0; i < ch.length; i++) {
+            acc += ch[i];
+            accCount += 1;
             pos += 1;
             if (pos >= ratio) {
               pos -= ratio;
-              out.push(ch[i]);
+              out.push(accCount > 0 ? acc / accCount : ch[i]);
+              acc = 0;
+              accCount = 0;
             }
           }
           this.onMicChunk(Float32Array.from(out), micState);
@@ -994,6 +1326,7 @@ export class CallEngine {
         ctx,
         (turnSeq) => this.send({ type: "playback_drained", turnSeq }),
         (turnSeq, playedMs) => this.sendPlaybackStopped(turnSeq, playedMs),
+        playbackWorklet,
       );
       const devices = await navigator.mediaDevices.enumerateDevices();
       const mics = devices.filter((d) => d.kind === "audioinput").map((d, i) => ({ id: d.deviceId, label: d.label || `Микрофон ${i + 1}` }));

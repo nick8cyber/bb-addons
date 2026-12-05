@@ -3,7 +3,7 @@ title: Live Call — контракт для исполнителей
 status: draft
 owner: coordinator
 date: 2026-11-02
-updated: 2026-11-29
+updated: 2026-12-05
 tags: [live-call, contract]
 ---
 
@@ -43,7 +43,7 @@ tags: [live-call, contract]
 ```text
 byte 0      тип: 0x01 — микрофон (клиент → сервер), 0x02 — звук агента (сервер → клиент)
 bytes 1..4  turnSeq, uint32 LE (для 0x01 всегда 0)
-bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02 — 24 кГц, любой длины
+bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02 — 24 кГц любой длины, либо 0 байт (кадр ровно 5 байт) как маркер конца хода (eof по turnComplete, ADR-0054)
 ```
 
 ### 2.2. JSON-кадры (zod, `discriminatedUnion("type")`)
@@ -99,6 +99,7 @@ bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02
 - `goAway` → переподключение тем же ключом с последним `newHandle` до истечения `timeLeft`.
 - 429 / `RESOURCE_EXHAUSTED` / закрытие с кодом квоты → `KeyPool` переходит на запасной ключ: новая сессия + пересказ из `ContextLedger` (последние 10 реплик + сводка ≤800 токенов, `clientContent`, `turnComplete: false`). Запасного нет → `error { code: "quota_all_keys" }`.
 - `usageMetadata` суммируется за скользящие 60 с. Больше 50 000 → `warning { code: "tpm_near_limit" }`. Ключ заранее не меняется.
+- Входящий аудиопоток от Google (`LiveClient`, [ADR-0054](../adr/0054-live-call-worklet-playback-and-bridge-hardening.md)): `ws.binaryType = "arraybuffer"`, резервное чтение `Blob` сериализуется в строгую FIFO-цепочку; принимаются только части без `mimeType` либо с `audio/pcm*` / `audio/l16*`; base64 декодируется через `Buffer.from(data, "base64")`; нечётный остаточный байт (`pcmResidual`) переносится в начало следующего чанка того же хода и сбрасывается на `interrupted` / `turnComplete`. По `turnComplete` для открытого аудио-хода сервер пересылает браузеру нулевой бинарный кадр `0x02` (`pcm.length === 0`), фиксирующий `eof` хода перед `playback_drained`.
 
 ## 4. Инструменты
 
@@ -214,9 +215,9 @@ type Verdict = "approved" | "hint" | "cancelled" | "expired" | "not_confirmed";
 
 ## 7. Сервер ↔ мост (внутренний протокол)
 
-- Сервер пишет `<dataDir>/plugins/live-call/bridge-data/server.json = { "url": bb.server.loopbackBaseUrl, "protocol": 1 }` при загрузке.
-- Мост читает файл (повтор раз в секунду, пока файла нет) и подключается к WS `/bridge` (`auth: "local"`, без `Origin`).
-- Мост → сервер: `hello { pid, protocol: 1 }`, `own { threadId }` (после `thread/start` и `thread/resume`), `turn { threadId, providerTurnId, text }`, `turn_closed { threadId, providerTurnId, status }`. Мост шлёт `turn_closed`, когда закрыл открытый ход: по `end` сервера, при закрытии хода ради следующего (новая реплика после `end`) или при `thread/stop interrupt` (тогда `status: "interrupted"`).
+- Сервер генерирует случайный 24-байтовый `bridgeToken` (`base64url`) и пишет `<dataDir>/plugins/live-call/bridge-data/server.json = { "url": bb.server.loopbackBaseUrl, "protocol": 1, "token": bridgeToken }` с правами `0600` (`chmod 0o600`) при загрузке ([ADR-0054](../adr/0054-live-call-worklet-playback-and-bridge-hardening.md)).
+- Мост подключается к WS `/bridge` (`auth: "local"`, без `Origin`) **лениво** — только при реальных операциях треда (`thread/start`, `thread/resume`, отправка кадра серверу), чтобы фоновые проверки `provider/health` не открывали холостых соединений; при обрыве читает `server.json` повторно раз в секунду; локальный журнал `bridge.log` ротируется при достижении 256 КБ.
+- Мост → сервер: `hello { pid, protocol: 1, token }` (при отсутствии или несовпадении `token` сервер закрывает сокет кодом `4003`), `own { threadId }` (после `thread/start` и `thread/resume`), `turn { threadId, providerTurnId, text }`, `turn_closed { threadId, providerTurnId, status }`. Мост шлёт `turn_closed`, когда закрыл открытый ход: по `end` сервера, при закрытии хода ради следующего (новая реплика после `end`) или при `thread/stop interrupt` (тогда `status: "interrupted"`).
 - Сервер → мост: `say { threadId, text }`, `end { threadId }`. Сообщения идут только процессу-владельцу треда (`own`).
 - Рукопожатие: `grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3]`, `steerMode: "queue"`. У `item.close` обязателен `status`. Каждая пачка дельт в тестах проходит `threadDeltaSchema`.
 - Скрытие: `experimental_visibility: "installed"`, `maintenance: { health: true }`, `provider/health → status: "not_installed"`. Обычное сообщение, напечатанное в тред звонка вне звонка, получает ответ «Это запись звонка. Новый звонок — кнопкой 📞» и ход закрывается.
@@ -237,7 +238,7 @@ type Verdict = "approved" | "hint" | "cancelled" | "expired" | "not_confirmed";
 
 ## 9. Хранилище и CLI
 
-- `bb.storage` — доступ плагина к своему SQLite: `bb.storage.database()` открывает `<dataDir>/plugins/live-call/data.db` (better-sqlite3, WAL, busy_timeout 5000, один хэндл на загрузку плагина); миграции — `bb.storage.migrate(db, statements)` (append-only). Схема: `calls(id, thread_id, started_at, ended_at, mode_history JSON, key_switches INT, end_reason)`, `call_events(call_id, seq, ts, kind, payload JSON)`. Хранится 90 дней: `CallStore.rotate()` вызывается при загрузке плагина и далее раз в 24 ч; таймер снимается в `bb.onDispose`. Удаляются `calls` со `started_at` старше 90 дней и их `call_events`. Файлы мозгового центра `<dataDir>/plugins/live-call/brain-files/brain-history-<callId>.txt` удаляет та же ротация — по `mtime` старше **90 дней** (срок — решение куратора 05.11 по аналогии со звонками, подтверждено владельцем 06.11). `voice_memory` и снимки реестра `project_registry_*` не ротируются. (PLUG-120 п. 10) Мелкие настройки (последний режим) — `bb.storage.kv` (значения ≤256 КБ).
+- `bb.storage` — доступ плагина к своему SQLite: `bb.storage.database()` открывает `<dataDir>/plugins/live-call/data.db` (better-sqlite3, WAL, busy_timeout 5000, один хэндл на загрузку плагина); миграции — `bb.storage.migrate(db, statements)` (append-only). Схема: `calls(id, thread_id, started_at, ended_at, mode_history JSON, key_switches INT, end_reason)`, `call_events(call_id, seq, ts, kind, payload JSON)`. Хранится 90 дней: `CallStore.rotate()` вызывается при загрузке плагина и далее раз в 24 ч; таймер снимается в `bb.onDispose`. Удаляются `calls` со `started_at` старше 90 дней, их `call_events`, а также осиротевшие записи `call_events` с `ts` старше 90 дней (включая системные события `"browser"` и `"registry"` без строки в `calls`; подготовленные SQL-выражения и счётчик `seq` активных звонков кэшируются в памяти, ADR-0054). Файлы мозгового центра `<dataDir>/plugins/live-call/brain-files/brain-history-<callId>.txt` удаляет та же ротация — по `mtime` старше **90 дней** (срок — решение куратора 05.11 по аналогии со звонками, подтверждено владельцем 06.11). `voice_memory` и снимки реестра `project_registry_*` не ротируются. (PLUG-120 п. 10) Мелкие настройки (последний режим) — `bb.storage.kv` (значения ≤256 КБ).
 - RPC (`bb.rpc`): `status → { configured, keys: 0|1|2, activeCall: { callId, threadId, mode, startedAt } | null }`, `probe → { extendedNativeTools: boolean, checkedAt }`.
 - CLI `bb call`: `status`, `calls [--limit N]`, `transcript <callId>`, `probe [--json]` — проверка нативных вызовов Extended одной сессией, только отчёт, режимы не меняет.
 
@@ -977,3 +978,13 @@ stderr (§14.6): точный секрет — ASCII, с пробелом, ки�
 | Принятые остаточные риски | [ADR-0012](../adr/0012-live-call-voice-confirmation-rules.md) | — |
 
 Порядок работы над плагином для агентов — `plugins/bb-plugin-live-call/AGENTS.md`.
+
+## 18. Изменения 05.12 (ADR-0054): потоковый `AudioWorklet`-плеер, конец хода и защита моста
+
+| Тема | Правило | Где |
+|---|---|---|
+| Потоковый плеер `live-call-playback` (кольцевой буфер 180 с, 24 кГц → `sampleRate`, предбуфер 80 мс, фейд 3 мс, без нарезки на `AudioBufferSourceNode`) | `TurnPlayer` в основном режиме работает через один постоянный `AudioWorkletNode` на общем `AudioContext`; `playback_drained` ждёт явного `eof` хода | `live-call.md` §6, [ADR-0054](../adr/0054-live-call-worklet-playback-and-bridge-hardening.md) |
+| Сглаживающее прореживание микрофона и порог `speech_start` | `LiveCallCapture` усредняет окно `ratio` (FIR boxcar) при `sampleRate → 16 кГц`; во время `player.isPlaying()` порог пика `detectSpeechStart` повышен с `0.03` до `0.06` | `live-call.md` §6, [ADR-0054](../adr/0054-live-call-worklet-playback-and-bridge-hardening.md) |
+| Нулевой кадр `0x02` как маркер конца хода (`eof`) и чистота PCM | `CallSession` пересылает `0` байт PCM по `turnComplete`; `LiveClient` сериализует `Blob` FIFO, фильтрует `audio/pcm` / `audio/l16` и переносит нечётный байт между чанками хода | §2.1, §3 |
+| Ленивое подключение `/bridge` и токен `0600` | `server.json` хранит `token` с правами `0600`, `/bridge` проверяет `hello.token` (`4003`), `bridge.ts` подключается только на операции треда и ротирует `bridge.log` (256 КБ) | §7 |
+| Ротация осиротевших `call_events` и кэш SQL | `CallStore.rotate()` удаляет `call_events` старше 90 дней по `ts`; подготовленные выражения и `seq` кэшируются | §9 |

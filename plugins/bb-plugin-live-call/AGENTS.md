@@ -1,6 +1,6 @@
 ---
 title: live-call — как работать агенту
-updated: 2026-11-05
+updated: 2026-12-05
 ---
 
 # live-call — как работать агенту
@@ -14,7 +14,7 @@ updated: 2026-11-05
 |---|---|
 | Архитектура и решения владельца | [docs/specs/live-call.md](../../docs/specs/live-call.md) |
 | Точный контракт (кадры, инструменты, коннекторы, реестр) | [docs/specs/live-call-contract.md](../../docs/specs/live-call-contract.md) |
-| Решения (почему так) | ADR [0005](../../docs/adr/0005-live-call-server-relay.md)–[0012](../../docs/adr/0012-live-call-voice-confirmation-rules.md) |
+| Решения (почему так) | ADR [0005](../../docs/adr/0005-live-call-server-relay.md)–[0012](../../docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](../../docs/adr/0017-live-call-project-brain.md), [0020](../../docs/adr/0020-live-call-fast-confirmation.md), [0026](../../docs/adr/0026-live-call-message-call.md), [0054](../../docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md) |
 | Что работает и что открыто | [STATUS.md](STATUS.md) (сверху — последний итог), [TODO.md](TODO.md) |
 | Обзор для пользователя | [README.md](README.md) |
 

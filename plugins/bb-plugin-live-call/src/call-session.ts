@@ -608,10 +608,13 @@ export class CallSession extends EventEmitter {
     this.gateTicker();
   }
 
+  private gateTickerTimer: NodeJS.Timeout | null = null;
+
   private gateTicker() {
     if (this.ended) return;
     this.gate.tick();
-    setTimeout(() => this.gateTicker(), 1000);
+    this.gateTickerTimer = setTimeout(() => this.gateTicker(), 1000);
+    this.gateTickerTimer.unref?.();
   }
 
   /**
@@ -1194,10 +1197,14 @@ export class CallSession extends EventEmitter {
         if (this.turnAudioBytes === 0) this.turnFirstAudioAt = Date.now();
         this.turnAudioBytes += pcm.length;
         this.lastAudioTurnSeq = turnSeq;
+        this.deps.sendBrowserAudio(turnSeq, pcm);
+        this.voiceTalking = true;
+        if (this.state !== "speaking") this.setState("speaking");
+      } else if (this.lastAudioTurnSeq === turnSeq) {
+        // Нулевой кадр конца хода (turnComplete): плеер браузера закрывает ход
+        // и шлёт playback_drained строго после проигрывания последнего сэмпла.
+        this.deps.sendBrowserAudio(turnSeq, pcm);
       }
-      if (pcm.length > 0) this.deps.sendBrowserAudio(turnSeq, pcm);
-      if (pcm.length > 0) this.voiceTalking = true;
-      if (this.state !== "speaking" && pcm.length > 0) this.setState("speaking");
     });
     client.on("interrupted", (turnSeq: number | null) => {
       this.voiceTalking = false;
@@ -2168,6 +2175,10 @@ export class CallSession extends EventEmitter {
     this.gate.end();
     this.storedArgs.clear();
     this.twoStepPreviews.clear();
+    if (this.gateTickerTimer) {
+      clearTimeout(this.gateTickerTimer);
+      this.gateTickerTimer = null;
+    }
     if (this.systemBatchTimer) {
       clearTimeout(this.systemBatchTimer);
       this.systemBatchTimer = null;

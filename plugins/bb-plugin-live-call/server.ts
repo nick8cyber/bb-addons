@@ -7,7 +7,7 @@
  */
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -100,6 +100,7 @@ type Sock = { send(data: string | Uint8Array): void; close(code?: number, reason
 
 export default async function plugin(bb: BbPluginApi) {
   const callToken = randomUUID();
+  const bridgeToken = randomUUID();
   const settings = bb.settings.define({
     geminiKeys: {
       type: "string",
@@ -151,6 +152,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.onDispose(() => clearInterval(rotateTimer));
   const projectRegistry = new ProjectRegistryManager(store);
   const bridges = new Set<Sock>();
+  const authedBridges = new WeakSet<Sock>();
   const bridgeOwner = new Map<string, Sock>();
   const turnClosedWaiters = new Map<string, () => void>();
 
@@ -184,17 +186,22 @@ export default async function plugin(bb: BbPluginApi) {
   /** Кеш id проекта «Звонки»: фильтр автопрочтения (треды звонков не должны маячить непрочитанными). */
   let callsProjectCache: string | null = null;
 
-  /** bridge-data/server.json: мост без BB_* переменных читает URL отсюда (контракт §7). */
+  /** bridge-data/server.json: мост без BB_* переменных читает URL и токен отсюда (контракт §7, права 0600). */
   const writeServerJson = () => {
     try {
       const dir = join(bb.server.experimental_dataDir, "plugins", "live-call", "bridge-data");
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "server.json"), JSON.stringify({ url: bb.server.loopbackBaseUrl, protocol: 1 }));
+      const serverJsonPath = join(dir, "server.json");
+      writeFileSync(serverJsonPath, JSON.stringify({ url: bb.server.loopbackBaseUrl, protocol: 1, token: bridgeToken }), {
+        mode: 0o600,
+      });
+      chmodSync(serverJsonPath, 0o600);
     } catch (e) {
       bb.log.warn(`server.json failed: ${String(e)}`);
     }
   };
-  setTimeout(writeServerJson, 500);
+  writeServerJson();
+  setTimeout(writeServerJson, 500).unref?.();
 
   const settings_get = async () => settings.get();
   const keysList = async (): Promise<string[]> => {
@@ -395,7 +402,17 @@ export default async function plugin(bb: BbPluginApi) {
       ...sessionThreadHelpers(sessionRef),
     });
     sessionRef.current = session;
+    let limitInterval: NodeJS.Timeout | null = null;
+    let drainInterval: NodeJS.Timeout | null = null;
     const release = () => {
+      if (limitInterval) {
+        clearInterval(limitInterval);
+        limitInterval = null;
+      }
+      if (drainInterval) {
+        clearInterval(drainInterval);
+        drainInterval = null;
+      }
       if (active?.session !== session) return;
       if (active.grace) clearTimeout(active.grace);
       active = null;
@@ -409,17 +426,18 @@ export default async function plugin(bb: BbPluginApi) {
     onSession?.(session);
     await session.start();
     // Лимит минут: проверка раз в 30 с (спека §4).
-    const interval = setInterval(() => {
+    limitInterval = setInterval(() => {
       if (!active || active.session !== session) {
-        clearInterval(interval);
+        if (limitInterval) clearInterval(limitInterval);
         return;
       }
       session.checkTimeLimit();
     }, 30_000);
+    limitInterval.unref?.();
     // События наблюдаемых тредов: вброс в паузе (спека §4 EventBridge).
-    const drain = setInterval(() => {
+    drainInterval = setInterval(() => {
       if (!active || active.session !== session) {
-        clearInterval(drain);
+        if (drainInterval) clearInterval(drainInterval);
         return;
       }
       if (!eventBridge.canInject) return;
@@ -431,6 +449,7 @@ export default async function plugin(bb: BbPluginApi) {
         session.injectWhenQuiet(`[СОБЫТИЕ] ${e.kind} ${e.threadId}: ${e.summary}`);
       }
     }, 1500);
+    drainInterval.unref?.();
     return session;
   };
 
@@ -683,14 +702,26 @@ export default async function plugin(bb: BbPluginApi) {
       },
       onMessage: (sock: Sock, data: string | Uint8Array) => {
         if (typeof data !== "string") return;
-        let m: { type?: string; threadId?: string; pid?: number; text?: string };
+        let m: { type?: string; threadId?: string; pid?: number; text?: string; token?: string };
         try {
           m = JSON.parse(data);
         } catch {
           return;
         }
-        if (m.type === "hello") bb.log.info(`bridge hello pid=${m.pid}`);
-        else if (m.type === "own" && m.threadId) {
+        if (m.type === "hello") {
+          if (m.token !== bridgeToken) {
+            sock.close(UNAUTHORIZED_CLOSE_CODE, "unauthorized");
+            return;
+          }
+          authedBridges.add(sock);
+          bb.log.info(`bridge hello pid=${m.pid}`);
+          return;
+        }
+        if (!authedBridges.has(sock)) {
+          sock.close(UNAUTHORIZED_CLOSE_CODE, "unauthorized");
+          return;
+        }
+        if (m.type === "own" && m.threadId) {
           bridgeOwner.set(m.threadId, sock);
           bb.log.info(`bridge owns ${m.threadId}`);
         } else if (m.type === "turn" && m.threadId) {

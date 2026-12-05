@@ -597,7 +597,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: {
             get_info: "R" as const,
             create_record: "C" as const,
@@ -757,7 +757,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: {
             get_info: "R" as const,
           },
@@ -834,7 +834,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: {
             create_record: "C" as const,
           },
@@ -916,7 +916,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: { create_record: "C" as const },
           defaultClass: "deny" as const,
           twoStep: ["create_record"],
@@ -1002,7 +1002,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: { create_record: "C" as const },
           defaultClass: "deny" as const,
           twoStep: ["create_record"],
@@ -1089,7 +1089,7 @@ describe("3. E2E с тестовым коннектором stdio и CallSession
         {
           id: "test",
           transport: "stdio" as const,
-          command: ["/usr/bin/node", fixturePath],
+          command: [process.execPath, fixturePath],
           tools: { create_record: "C" as const },
           defaultClass: "deny" as const,
           twoStep: ["create_record"],
