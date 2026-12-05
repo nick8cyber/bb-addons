@@ -41,7 +41,7 @@ import {
   revokeLiveToken,
   LIVE_TIMEOUTS,
 } from "./live-checkout.js";
-import { verifyReleaseDocumentsGate } from "./spec-gate.js";
+import { isCodePath, verifyReleaseDocumentsGate } from "./spec-gate.js";
 import { resolveGitWorktreeRoot, type GitWorktreeRoot } from "./repo-root.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
@@ -100,6 +100,7 @@ import {
   type SpawnedCommand,
 } from "./commands.js";
 import {
+  isSpecLevel,
   levelRole,
   pickVerifiedRoute,
   type Policy,
@@ -1049,6 +1050,171 @@ async function reviewVerdict(
   return "missing";
 }
 
+/** §35.8: a spec-only review never proves code. The kind rides in the
+ * dispatch attach; the bare level name covers legacy/explicit rows. */
+function isSpecReviewDelegation(d: DelegationRow): boolean {
+  if (d.level === "spec_review") return true;
+  if (!d.attach) return false;
+  try {
+    const parsed = JSON.parse(d.attach) as { kind?: unknown } | null;
+    return parsed?.kind === "spec_review";
+  } catch {
+    return false;
+  }
+}
+
+async function reviewRefResolvesToSha(
+  deps: ReleaseDeps,
+  repo: string | null,
+  ref: string,
+  sha: string,
+): Promise<boolean> {
+  const clean = ref.trim();
+  if (clean === sha) return true;
+  if (!repo || clean.length < 7 || clean.length >= 40 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    return false;
+  }
+  const res = await deps.cmd.run(
+    "git",
+    ["-C", repo, "rev-parse", "--verify", "--quiet", `${clean}^{commit}`],
+    { timeoutMs: 10_000 },
+  );
+  return res.exitCode === 0 && res.stdout.trim() === sha;
+}
+
+function releaseLevelRole(
+  policy: Policy | null | undefined,
+  level: string,
+): string {
+  return level === AUDIT_LEVEL ? "release-audit" : levelRole(policy, level);
+}
+
+/** A code-level round with a result makes the task code-bearing even when
+ * the final commit sitting on the branch tip is documentation-only. */
+function hasCodeExecutorRound(
+  policy: Policy | null | undefined,
+  rows: DelegationRow[],
+): boolean {
+  return rows.some(
+    (d) =>
+      releaseLevelRole(policy, d.level) === "executor" &&
+      !isSpecLevel(policy, d.level) &&
+      (Boolean(d.result_sha) || (d.result_commits ?? 0) > 0),
+  );
+}
+
+interface PublishRangeCodeCheck {
+  checked: boolean;
+  hasCode: boolean;
+  gitError: boolean;
+}
+
+/** Inspect the publish range against the first usable target ref. The
+ * merge-base diff is the range that would actually be published; absent or
+ * unreadable refs leave the range unproven (`checked: false`). */
+async function inspectPublishRangeForCode(
+  deps: ReleaseDeps,
+  repo: string,
+  sha: string,
+  targetBranch?: string,
+): Promise<PublishRangeCodeCheck> {
+  const refs = [
+    ...(targetBranch ? [`origin/${targetBranch}`] : []),
+    "origin/main",
+    "main",
+  ].filter((ref, index, all) => all.indexOf(ref) === index);
+  let sawRef = false;
+  let gitError = false;
+  for (const ref of refs) {
+    const exists = await deps.cmd.run(
+      "git",
+      ["-C", repo, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+      { timeoutMs: 10_000 },
+    );
+    if (exists.exitCode !== 0) continue;
+    sawRef = true;
+    const mergeBase = await deps.cmd.run(
+      "git",
+      ["-C", repo, "merge-base", ref, sha],
+      { timeoutMs: 10_000 },
+    );
+    const base = mergeBase.stdout.trim().split("\n")[0]?.trim();
+    if (mergeBase.exitCode !== 0 || !base) {
+      gitError = true;
+      continue;
+    }
+    const diff = await deps.cmd.run(
+      "git",
+      ["-C", repo, "diff", "--name-only", base, sha],
+      { timeoutMs: 30_000 },
+    );
+    if (diff.exitCode !== 0) {
+      gitError = true;
+      continue;
+    }
+    const files = diff.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return {
+      checked: true,
+      hasCode: files.some((file) => isCodePath(file)),
+      gitError: false,
+    };
+  }
+  return { checked: false, hasCode: false, gitError: gitError || !sawRef };
+}
+
+/** `spec_review` may satisfy the release review gate only for a branch
+ * proven to carry no code: no code-level round in the task and no code path
+ * in the target-relative publish diff. Every doubt is fail-closed. */
+async function confirmedDocsOnlyRelease(
+  deps: ReleaseDeps,
+  policy: Policy | null | undefined,
+  rows: DelegationRow[],
+  opts: { repo?: string | null; sha?: string | null; targetBranch?: string },
+): Promise<boolean> {
+  if (hasCodeExecutorRound(policy, rows)) return false;
+  if (!opts.repo || !opts.sha) return false;
+  const range = await inspectPublishRangeForCode(
+    deps,
+    opts.repo,
+    opts.sha,
+    opts.targetBranch,
+  );
+  return range.checked && !range.hasCode;
+}
+
+async function configuredTargetBranchHint(
+  deps: ReleaseDeps,
+  projectId: string | null | undefined,
+  repo?: string | null,
+): Promise<string | undefined> {
+  try {
+    const cfg = deps.loadReleaseConfig().config;
+    if (!cfg) return undefined;
+    if (repo && projectId) {
+      try {
+        const settingsProject = await settingsProjectId(
+          deps,
+          repo,
+          projectId,
+          cfg,
+        );
+        return resolveProject(cfg, settingsProject).target.branch;
+      } catch {
+        return undefined;
+      }
+    }
+    if (projectId && cfg.projects[projectId]?.target?.branch) {
+      return cfg.projects[projectId].target.branch;
+    }
+    return cfg.defaults.target?.branch;
+  } catch {
+    return undefined;
+  }
+}
+
 /** §2 step 1 — everything the pipeline refuses on, as one list. */
 async function acceptTask(
   input: ReleaseInput,
@@ -1184,33 +1350,60 @@ async function acceptTask(
   if (executor && !requiredSha) {
     missing.push(t("rel.missingNoSha"));
   } else if (executor && executor.merge_status !== "merged") {
-    // Exact canonical full Git SHA match without prefix diluting
-    let review = taskDelegations.find(
-      (d) => roleOf(d.level) === "auditor" && d.continue_from === requiredSha,
-    );
-    // If not found, resolve valid short hex ref (7-39 hex chars) in repo
-    if (!review && requiredSha) {
-      const execThread = executor.thread_id
-        ? await deps.threads.get({ threadId: executor.thread_id }).catch(() => null)
-        : null;
-      const repo = execThread?.environmentPath ?? null;
-      if (repo) {
-        for (const d of taskDelegations) {
-          if (roleOf(d.level) !== "auditor" || !d.continue_from) continue;
-          const ref = d.continue_from.trim();
-          if (ref.length >= 7 && ref.length < 40 && /^[0-9a-fA-F]+$/.test(ref)) {
-            const res = await deps.cmd.run(
-              "git",
-              ["-C", repo, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-              { timeoutMs: 10_000 },
-            );
-            if (res.exitCode === 0 && res.stdout.trim() === requiredSha) {
-              review = d;
-              break;
-            }
-          }
+    let execThreadCache: ReleaseThreadDto | null | undefined;
+    let execThreadLoaded = false;
+    const reviewRepo = async (): Promise<string | null> => {
+      if (!execThreadLoaded) {
+        execThreadLoaded = true;
+        execThreadCache = executor.thread_id
+          ? await deps.threads.get({ threadId: executor.thread_id }).catch(() => null)
+          : null;
+      }
+      return execThreadCache?.environmentPath ?? null;
+    };
+
+    // Exact canonical full Git SHA match without prefix diluting. A plain
+    // code review is always preferred; a spec-only review is considered
+    // separately and only after the publish range is proven docs-only.
+    const findReviewBound = async (
+      specReviews: boolean,
+    ): Promise<DelegationRow | undefined> => {
+      const matchesKind = (d: DelegationRow) =>
+        roleOf(d.level) === "auditor" &&
+        (specReviews ? isSpecReviewDelegation(d) : !isSpecReviewDelegation(d));
+      const exact = taskDelegations.find(
+        (d) => matchesKind(d) && d.continue_from === requiredSha,
+      );
+      if (exact || !requiredSha) return exact;
+      const repo = await reviewRepo();
+      if (!repo) return undefined;
+      for (const d of taskDelegations) {
+        if (!matchesKind(d) || !d.continue_from) continue;
+        if (await reviewRefResolvesToSha(deps, repo, d.continue_from, requiredSha)) {
+          return d;
         }
       }
+      return undefined;
+    };
+
+    let review = await findReviewBound(false);
+    if (
+      !review &&
+      taskDelegations.some(
+        (d) => roleOf(d.level) === "auditor" && isSpecReviewDelegation(d),
+      )
+    ) {
+      const repo = await reviewRepo();
+      const docsOnly = await confirmedDocsOnlyRelease(deps, policy, taskDelegations, {
+        repo,
+        sha: requiredSha,
+        targetBranch: await configuredTargetBranchHint(
+          deps,
+          executor.project_id ?? input.caller.projectId,
+          repo,
+        ),
+      });
+      if (docsOnly) review = await findReviewBound(true);
     }
     if (!review) {
       missing.push(
@@ -3354,15 +3547,21 @@ async function okReviewOn(
   policy: Policy,
   taskKey: string,
   sha: string,
+  opts?: { allowSpecReview?: boolean },
 ): Promise<DelegationRow | undefined> {
-  const review = deps.store
+  const reviews = deps.store
     .delegationsByTask(taskKey)
-    .find(
+    .filter(
       (d) =>
         levelRole(policy, d.level) === "auditor" &&
         d.status === "done" &&
         d.continue_from === sha,
     );
+  const review =
+    reviews.find((d) => !isSpecReviewDelegation(d)) ??
+    (opts?.allowSpecReview === true
+      ? reviews.find((d) => isSpecReviewDelegation(d))
+      : undefined);
   if (!review) return undefined;
   const show = await runJson<TaskShow>(deps.bbCli, [
     "tasks",
@@ -3426,6 +3625,35 @@ async function reviewGate(
         }),
       );
     }
+    const taskRows = deps.store.delegationsByTask(taskKey);
+    const reviewRows = taskRows.filter(
+      (d) => levelRole(policy, d.level) === "auditor" && d.continue_from,
+    );
+    if (reviewRows.some((d) => isSpecReviewDelegation(d))) {
+      let plainBound = false;
+      let specBound = false;
+      for (const d of reviewRows) {
+        if (!(await reviewRefResolvesToSha(deps, repo, d.continue_from!, need))) {
+          continue;
+        }
+        if (isSpecReviewDelegation(d)) specBound = true;
+        else plainBound = true;
+      }
+      if (
+        specBound &&
+        !plainBound &&
+        !(await confirmedDocsOnlyRelease(deps, policy, taskRows, {
+          repo,
+          sha: tipSha,
+          targetBranch: project.target.branch,
+        }))
+      ) {
+        throw new OrchestratorError(
+          "release-refused",
+          t("rel.missingNoReview", { sha7: need.slice(0, 7) }),
+        );
+      }
+    }
     // «Опубликовано» — the same notRefs the merged path builds below:
     // the remote target plus every published tip recorded for this
     // copy. A sync merge now records ONLY its own merge commit in
@@ -3470,16 +3698,27 @@ async function reviewGate(
   // commits separate it from the tip (ревью PLUG-214: a retry after a
   // mid-run refusal carries the failed run's sync merge on top, so the
   // reviewed tip is one first-parent step down).
+  const allowSpecReview = await confirmedDocsOnlyRelease(
+    deps,
+    policy,
+    deps.store.delegationsByTask(taskKey),
+    { repo, sha: tipSha, targetBranch: project.target.branch },
+  );
   let candidate: string | null = tipSha;
   const seen = new Set<string>();
   while (candidate && !seen.has(candidate)) {
     seen.add(candidate);
-    const tipReview = deps.store
+    const tipReviews = deps.store
       .delegationsByContinueFrom(candidate)
-      .find(
+      .filter(
         (d) =>
           levelRole(policy, d.level) === "auditor" && d.status === "done",
       );
+    const tipReview =
+      tipReviews.find((d) => !isSpecReviewDelegation(d)) ??
+      (allowSpecReview
+        ? tipReviews.find((d) => isSpecReviewDelegation(d))
+        : undefined);
     if (tipReview) {
       const tShow = await runJson<TaskShow>(deps.bbCli, [
         "tasks",
@@ -3588,13 +3827,18 @@ async function reviewGate(
       key: row.task_key,
       sha: row.merged_sha,
     });
-    const rReview = deps.store
+    const rReviews = deps.store
       .delegationsByTask(row.task_key)
-      .find(
+      .filter(
         (d) =>
           levelRole(policy, d.level) === "auditor" &&
           d.continue_from === row.merged_sha,
       );
+    const rReview =
+      rReviews.find((d) => !isSpecReviewDelegation(d)) ??
+      (allowSpecReview
+        ? rReviews.find((d) => isSpecReviewDelegation(d))
+        : undefined);
     if (!rReview) {
       throw new OrchestratorError(
         "unreviewed-commits",
