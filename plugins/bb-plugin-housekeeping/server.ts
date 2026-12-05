@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { DEFAULT_CONFIG, validateConfig } from "./src/config.js";
 import { HousekeepingEngine } from "./src/engine.js";
 import { executeHousekeepingCli } from "./src/cli.js";
-import { createRpcThreadProtectionProvider } from "./src/protection.js";
+import { createRpcThreadProtectionProvider, housekeepingBoundaryOutputSchema, type PluginsApiLike } from "./src/protection.js";
 import { hasBbEnvironmentInDir as hasBbEnvironmentMarkers, hasProcessInDir, isPathInside } from "./src/fs-utils.js";
 import { listGitWorktrees, removeGitWorktree } from "./src/git-worktrees.js";
 import { homedir } from "node:os";
@@ -56,17 +56,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   const isProjectManagedByOrchestrator = async (projectId: string): Promise<boolean> => {
     try {
-      const raw = await (bb.sdk.plugins as unknown as { callRpc: (args: unknown) => Promise<unknown> }).callRpc({
+      const raw = await (bb.sdk.plugins as unknown as PluginsApiLike).callRpc({
         pluginId: "orchestrator",
         method: "housekeepingProtection",
         input: { projectIds: [projectId] },
+        outputSchema: housekeepingBoundaryOutputSchema,
       });
-      if (!raw || typeof raw !== "object") return true; // fail closed
-      const protection = raw as {
-        janitorConfigured?: boolean;
-        janitorEnabled?: boolean;
-        janitorExcludedProjectIds?: string[];
-      };
+      const protection = housekeepingBoundaryOutputSchema.parse(raw);
       if (!protection.janitorConfigured || !protection.janitorEnabled) return false;
       return !(protection.janitorExcludedProjectIds ?? []).includes(projectId);
     } catch {

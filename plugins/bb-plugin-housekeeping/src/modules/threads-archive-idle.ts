@@ -12,6 +12,9 @@ import {
   type SdkThreadsApiLike,
 } from "../thread-utils.js";
 
+export const VISIBLE_THREAD_PROTECTED =
+  "Visible sidebar thread is protected (archiveRootThreads: false)";
+
 export interface ArchiveIdleDeps {
   sdkThreads: SdkThreadsApiLike;
   journal: JournalStore;
@@ -70,6 +73,42 @@ export async function runThreadsArchiveIdle(
   const subagentOrigins = new Set(
     subagentsCfg?.origins ?? ["tasks", "advisor", "perspectives", "catchup", "live-call-spike"],
   );
+  // Owner invariant (§6.2): unless `archiveRootThreads` is explicitly `true`, the
+  // module never selects or archives a live thread that is not `visibility: "hidden"`.
+  const archiveRootThreads = modConfig.archiveRootThreads === true;
+
+  const originOf = (t: Record<string, unknown>): string =>
+    typeof t.originPluginId === "string" ? t.originPluginId : "";
+
+  const isEligibleSubagent = (t: Record<string, unknown>): boolean => {
+    const origin = originOf(t);
+    return (
+      subagentsEnabled &&
+      t.visibility === "hidden" &&
+      (t.status === "idle" || t.status === "error") &&
+      origin !== "orchestrator" &&
+      (subagentOrigins.size === 0 || subagentOrigins.has(origin))
+    );
+  };
+
+  /** Single source of truth for candidate selection; used by the snapshot and the main pass. */
+  const classify = (
+    t: Record<string, unknown>,
+  ): { kind: "root" | "subagent"; skipReason?: undefined } | { kind: null; skipReason: string } => {
+    if (archiveRootThreads && !t.parentThreadId) return { kind: "root" };
+    if (isEligibleSubagent(t)) return { kind: "subagent" };
+    if (!archiveRootThreads && t.visibility !== "hidden") {
+      return { kind: null, skipReason: VISIBLE_THREAD_PROTECTED };
+    }
+    if (!t.parentThreadId) {
+      return { kind: null, skipReason: "Hidden root thread is not an eligible subagent" };
+    }
+    return { kind: null, skipReason: "Has parent thread (owned by orchestrator or hide-dispatched)" };
+  };
+
+  /** A live (not archived) visible thread inside a subtree blocks archiving it. */
+  const isProtectedVisibleDescendant = (d: Record<string, unknown>): boolean =>
+    !archiveRootThreads && !(d.archived || d.archivedAt) && d.visibility !== "hidden";
 
   const result: ModuleExecutionResult = {
     module: "threads.archiveIdle",
@@ -104,39 +143,15 @@ export async function runThreadsArchiveIdle(
     return result;
   }
 
-  // Identify candidates:
-  // 1. Root candidates (!parentThreadId)
-  // 2. Hidden subagents if enabled (visibility === 'hidden', status === 'idle' | 'error', origin !== 'orchestrator')
-  const candidates: Array<{ thread: Record<string, unknown>; kind: "root" | "subagent"; thresholdMs: number; thresholdDays: number }> = [];
+  // Identify candidates (see classify): hidden subagents when archiveHiddenSubagents is
+  // enabled, and root threads only when archiveRootThreads is explicitly true.
+  const candidates: Array<{ thread: Record<string, unknown>; kind: "root" | "subagent" }> = [];
 
   for (const t of activeThreads) {
     const threadId = threadIdOf(t);
     if (!threadId) continue;
-
-    const isHidden = t.visibility === "hidden";
-    const origin = typeof t.originPluginId === "string" ? t.originPluginId : "";
-    const isSubagent =
-      subagentsEnabled &&
-      isHidden &&
-      (t.status === "idle" || t.status === "error") &&
-      origin !== "orchestrator" &&
-      (subagentOrigins.size === 0 || subagentOrigins.has(origin));
-
-    if (!t.parentThreadId) {
-      candidates.push({
-        thread: t,
-        kind: "root",
-        thresholdMs: rootThresholdMs,
-        thresholdDays: rootThresholdDays,
-      });
-    } else if (isSubagent) {
-      candidates.push({
-        thread: t,
-        kind: "subagent",
-        thresholdMs: subagentThresholdMs,
-        thresholdDays: subagentThresholdDays,
-      });
-    }
+    const { kind } = classify(t);
+    if (kind) candidates.push({ thread: t, kind });
   }
 
   const candidateRootIds = candidates.map((c) => threadIdOf(c.thread)).filter(Boolean);
@@ -236,19 +251,13 @@ export async function runThreadsArchiveIdle(
     const threadId = threadIdOf(t);
     if (!threadId) continue;
 
-    const isHidden = t.visibility === "hidden";
-    const origin = typeof t.originPluginId === "string" ? t.originPluginId : "";
-    const isSubagent =
-      subagentsEnabled &&
-      isHidden &&
-      (t.status === "idle" || t.status === "error") &&
-      origin !== "orchestrator" &&
-      (subagentOrigins.size === 0 || subagentOrigins.has(origin));
-
-    if (t.parentThreadId && !isSubagent) {
-      recordSkipReason("Has parent thread (owned by orchestrator or hide-dispatched)");
+    const classified = classify(t);
+    if (!classified.kind) {
+      recordSkipReason(classified.skipReason);
       continue;
     }
+    const isSubagent = classified.kind === "subagent";
+    const origin = originOf(t);
 
     const thresholdDays = isSubagent ? subagentThresholdDays : rootThresholdDays;
     const thresholdMs = isSubagent ? subagentThresholdMs : rootThresholdMs;
@@ -294,6 +303,12 @@ export async function runThreadsArchiveIdle(
       const dVeto = evaluateThreadVeto(dVetoInput, config.protect);
       if (!dVeto.allowed) {
         recordSkipReason(`Descendant vetoed (${dId}): ${dVeto.vetoReason ?? "vetoed"}`);
+        subtreeBlocked = true;
+        break;
+      }
+
+      if (isProtectedVisibleDescendant(dThread)) {
+        recordSkipReason(`Descendant is a visible sidebar thread (${dId}); ${VISIBLE_THREAD_PROTECTED}`);
         subtreeBlocked = true;
         break;
       }
@@ -440,6 +455,10 @@ export async function runThreadsArchiveIdle(
           eventCount: freshRootEvents,
           updatedAt: (freshRoot.updatedAt as string | number | null | undefined) ?? null,
         };
+        if (!archiveRootThreads && freshRoot.visibility !== "hidden") {
+          recordSkipReason(`Pre-archive re-check: ${VISIBLE_THREAD_PROTECTED}`);
+          continue;
+        }
         const freshRootVeto = evaluateThreadVeto(freshVetoInput, config.protect);
         if (!freshRootVeto.allowed) {
           recordSkipReason(`Pre-archive re-verification failed: ${freshRootVeto.vetoReason ?? "vetoed"}`);
@@ -488,6 +507,12 @@ export async function runThreadsArchiveIdle(
           const freshDescVeto = evaluateThreadVeto(freshDescVetoInput, config.protect);
           if (!freshDescVeto.allowed) {
             recordSkipReason(`Pre-archive descendant re-verification failed (${dId}): ${freshDescVeto.vetoReason ?? "vetoed"}`);
+            preCheckPassed = false;
+            break;
+          }
+
+          if (isProtectedVisibleDescendant(freshDesc)) {
+            recordSkipReason(`Pre-archive descendant is a visible sidebar thread (${dId}); ${VISIBLE_THREAD_PROTECTED}`);
             preCheckPassed = false;
             break;
           }

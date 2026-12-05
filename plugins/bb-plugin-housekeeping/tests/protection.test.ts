@@ -1,40 +1,235 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRpcThreadProtectionProvider } from "../src/protection.js";
+import {
+  SCRIPT_THREAD_DISABLED,
+  SCRIPT_THREAD_FROM_FILE,
+  SCRIPT_THREAD_INLINE_A,
+  SCRIPT_THREAD_INLINE_B,
+  SCRIPT_THREAD_LOCAL_FILE,
+} from "./fixtures/leak-samples.js";
 
-test("protection: automations_list is called once with input {} and populates targets", async () => {
-  const rpcCalls: Array<{ pluginId: string; method: string; input: unknown }> = [];
+type RpcArgs = { pluginId: string; method: string; input?: unknown; outputSchema: { parse(value: unknown): unknown } };
 
+/**
+ * Mimics `@get-bb/plugin-sdk` `plugins.callRpc`: the SDK always runs
+ * `args.outputSchema.parse(response)`, so a call without `outputSchema`
+ * throws `TypeError: Cannot read properties of undefined (reading 'parse')`.
+ */
+function sdkLikeCallRpc(handler: (args: RpcArgs) => unknown, calls: RpcArgs[] = []) {
+  return async (args: RpcArgs) => {
+    calls.push(args);
+    const raw = await handler(args);
+    return (args.outputSchema as { parse(value: unknown): unknown }).parse(raw);
+  };
+}
+
+function automationRecord(overrides: Record<string, unknown>) {
+  return {
+    id: "auto",
+    projectId: "proj-1",
+    name: "automation",
+    enabled: true,
+    trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+    origin: "human",
+    createdByThreadId: null,
+    nextRunAt: null,
+    lastRunAt: null,
+    runCount: 0,
+    lastRunStatus: null,
+    lastRunThreadId: null,
+    lastError: null,
+    createdAt: 0,
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
+test("protection: automations_overview is called once with input null and an outputSchema", async () => {
+  const calls: RpcArgs[] = [];
   const provider = createRpcThreadProtectionProvider({
     pluginsApi: {
-      callRpc: async (args) => {
-        rpcCalls.push(args as never);
-        if (args.method === "automations_list") {
-          return [
-            { id: "auto-1", targetThreadId: "thr-auto-target-1", schedule: "0 * * * *" },
-            { id: "auto-2", targetThreadId: "thr-auto-target-2", enabled: false },
-          ];
+      callRpc: sdkLikeCallRpc((args) => {
+        if (args.method === "automations_overview") {
+          return {
+            automations: [
+              {
+                automation: automationRecord({
+                  id: "auto-1",
+                  execution: { mode: "agent", prompt: "p", providerId: "x", model: "m", targetThreadId: "thr-target-1" },
+                }),
+                project: { id: "proj-1", name: "Project" },
+              },
+              {
+                automation: automationRecord({
+                  id: "auto-2",
+                  enabled: false,
+                  execution: { mode: "agent", prompt: "p", providerId: "x", model: "m", targetThreadId: "thr-target-2" },
+                }),
+                project: { id: "proj-1", name: "Project" },
+              },
+              {
+                // Broken stored automation: no execution, must not break the pass.
+                automation: { id: "auto-3", projectId: "proj-1", name: "broken", problem: "invalid-stored-data" },
+                project: { id: "proj-1", name: "Project" },
+              },
+            ],
+          };
         }
         if (args.method === "housekeepingProtection") {
-          return { undeliveredRescueThreadIds: ["thr-rescue-1"] };
+          return {
+            undeliveredRescueThreadIds: ["thr-rescue-1"],
+            janitorConfigured: true,
+            janitorEnabled: true,
+            janitorExcludedProjectIds: [],
+          };
         }
-        return {};
-      },
+        throw new Error(`unexpected method ${args.method}`);
+      }, calls),
     },
   });
 
   const snapshot = await provider(["thr-1", "thr-2", "thr-3"]);
-  assert.equal(snapshot.unavailable.length, 0);
-  assert.ok(snapshot.automationTargets.has("thr-auto-target-1"));
-  assert.ok(snapshot.automationTargets.has("thr-auto-target-2"));
-  assert.ok(snapshot.dutyThreads.has("thr-auto-target-1"));
-  assert.ok(!snapshot.dutyThreads.has("thr-auto-target-2")); // disabled recurring is not duty
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.ok(snapshot.automationTargets.has("thr-target-1"));
+  assert.ok(snapshot.automationTargets.has("thr-target-2"));
+  assert.ok(snapshot.dutyThreads.has("thr-target-1"));
+  assert.ok(!snapshot.dutyThreads.has("thr-target-2")); // disabled recurring is not duty
   assert.ok(snapshot.orchestratorRescues.has("thr-rescue-1"));
 
-  // Verify automations_list was called exactly once with input: {}
-  const autoCalls = rpcCalls.filter((c) => c.method === "automations_list");
+  const autoCalls = calls.filter((c) => c.pluginId === "automations");
   assert.equal(autoCalls.length, 1);
-  assert.deepEqual(autoCalls[0].input, {});
+  assert.equal(autoCalls[0].method, "automations_overview");
+  assert.equal(autoCalls[0].input, null);
+  assert.ok(calls.every((c) => c.outputSchema && typeof c.outputSchema.parse === "function"));
+  // automations_list rejects input {} with HTTP 400; it must not be used for the cross-project listing.
+  assert.equal(calls.filter((c) => c.method === "automations_list").length, 0);
+});
+
+test("protection: active script automations protect thread ids from script text and stored script file", async () => {
+  const readPaths: string[] = [];
+  const provider = createRpcThreadProtectionProvider({
+    checkOrchestratorRescue: false,
+    readScriptFile: async (path) => {
+      readPaths.push(path);
+      if (path === "/scripts/auto-file/run.sh") return `bb thread tell ${SCRIPT_THREAD_FROM_FILE} 'ping'\n`;
+      return null; // unreadable
+    },
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        automations: [
+          {
+            automation: automationRecord({
+              id: "auto-inline",
+              execution: {
+                mode: "script",
+                script: `bb thread tell ${SCRIPT_THREAD_INLINE_A} hi; bb thread tell ${SCRIPT_THREAD_INLINE_B} hi; echo thr_x`,
+                timeoutMs: 1000,
+                workingDirectory: { type: "automation-storage" },
+              },
+            }),
+            project: { id: "proj-1", name: "Project" },
+          },
+          {
+            automation: automationRecord({
+              id: "auto-file",
+              trigger: { triggerType: "once", runAt: 1 },
+              execution: {
+                mode: "script",
+                scriptFile: "run.sh",
+                storedScriptPath: "/scripts/auto-file/run.sh",
+                timeoutMs: 1000,
+                workingDirectory: { type: "automation-storage" },
+              },
+            }),
+            project: { id: "proj-1", name: "Project" },
+          },
+          {
+            automation: automationRecord({
+              id: "auto-unreadable",
+              execution: {
+                mode: "script",
+                storedScriptPath: "/scripts/missing/run.sh",
+                timeoutMs: 1000,
+                workingDirectory: { type: "automation-storage" },
+              },
+            }),
+            project: { id: "proj-1", name: "Project" },
+          },
+          {
+            automation: automationRecord({
+              id: "auto-disabled-script",
+              enabled: false,
+              execution: {
+                mode: "script",
+                script: `bb thread tell ${SCRIPT_THREAD_DISABLED} hi`,
+                storedScriptPath: "/scripts/disabled/run.sh",
+                timeoutMs: 1000,
+                workingDirectory: { type: "automation-storage" },
+              },
+            }),
+            project: { id: "proj-1", name: "Project" },
+          },
+        ],
+      })),
+    },
+  });
+
+  const snapshot = await provider(["thr-1"]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_INLINE_A));
+  assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_INLINE_B));
+  assert.ok(snapshot.dutyThreads.has(SCRIPT_THREAD_INLINE_A)); // recurring schedule -> duty
+  assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_FROM_FILE));
+  assert.ok(!snapshot.dutyThreads.has(SCRIPT_THREAD_FROM_FILE)); // one-shot trigger -> not duty
+  assert.ok(!snapshot.automationTargets.has("thr_x")); // shorter than thr_[a-z0-9]{6,}
+  assert.ok(!snapshot.automationTargets.has(SCRIPT_THREAD_DISABLED)); // inactive automation
+  assert.deepEqual(readPaths, ["/scripts/auto-file/run.sh", "/scripts/missing/run.sh"]);
+});
+
+test("protection: default script reader extracts ids from a readable local file", async () => {
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "hk-script-"));
+  const file = join(dir, "run.sh");
+  await writeFile(file, `#!/bin/sh\nbb thread tell ${SCRIPT_THREAD_LOCAL_FILE} ok\n`);
+
+  const provider = createRpcThreadProtectionProvider({
+    checkOrchestratorRescue: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        automations: [
+          {
+            automation: automationRecord({
+              execution: { mode: "script", storedScriptPath: file, timeoutMs: 1000, workingDirectory: { type: "project" } },
+            }),
+            project: { id: "proj-1", name: "Project" },
+          },
+        ],
+      })),
+    },
+  });
+
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_LOCAL_FILE));
+});
+
+test("protection: invalid automations or orchestrator responses fail closed", async () => {
+  const provider = createRpcThreadProtectionProvider({
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc((args) => {
+        if (args.pluginId === "automations") return [{ id: "legacy-array-shape" }];
+        return { undeliveredRescueThreadIds: "not-an-array" };
+      }),
+    },
+  });
+
+  const snapshot = await provider(["thr-1"]);
+  assert.equal(snapshot.unavailable.length, 2);
+  assert.ok(snapshot.unavailable[0].includes("Automation target data is unavailable"));
+  assert.ok(snapshot.unavailable[1].includes("Orchestrator rescue data is unavailable"));
 });
 
 test("protection: orchestrator chunking splits threadIds <= 500 per call", async () => {
@@ -48,15 +243,20 @@ test("protection: orchestrator chunking splits threadIds <= 500 per call", async
 
   const provider = createRpcThreadProtectionProvider({
     pluginsApi: {
-      callRpc: async (args) => {
+      callRpc: sdkLikeCallRpc((args) => {
         rpcCalls.push(args as never);
         if (args.method === "housekeepingProtection") {
           const input = args.input as { threadIds: string[] };
           assert.ok(input.threadIds.length <= 500, `Chunk size ${input.threadIds.length} exceeds 500!`);
-          return { undeliveredRescueThreadIds: [] };
+          return {
+            undeliveredRescueThreadIds: [],
+            janitorConfigured: false,
+            janitorEnabled: false,
+            janitorExcludedProjectIds: [],
+          };
         }
-        return [];
-      },
+        return { automations: [] };
+      }),
     },
   });
 

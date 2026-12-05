@@ -1,10 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runThreadsArchiveIdle } from "../src/modules/threads-archive-idle.js";
+import { runThreadsArchiveIdle, VISIBLE_THREAD_PROTECTED } from "../src/modules/threads-archive-idle.js";
 import { JournalStore } from "../src/db.js";
 import { createTestDb } from "./mock-db.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { emptyProtectionSnapshot } from "../src/protection.js";
+
+/**
+ * Legacy root-archiving scenarios run with the explicit opt-in
+ * `archiveRootThreads: true`; the default (`false`) is covered by the
+ * "owner invariant" tests at the end of this file.
+ */
+const ROOT_ARCHIVE_CONFIG = {
+  ...DEFAULT_CONFIG,
+  enabled: true,
+  modules: {
+    ...DEFAULT_CONFIG.modules,
+    "threads.archiveIdle": {
+      ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+      archiveRootThreads: true,
+    },
+  },
+};
 
 function makeJournal() {
   const db = createTestDb();
@@ -21,7 +38,7 @@ test("blocker 2: archiveIdle uses runtime automation protection data", async () 
   protection.automationTargets.add("thr-duty");
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [
@@ -50,7 +67,7 @@ test("blocker 2: archiveIdle fails closed when protection data is unavailable", 
   const journal = makeJournal();
   const now = Date.now();
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [{ id: "thr-root", status: "idle", updatedAt: now - 60 * 86400000 }],
@@ -73,7 +90,7 @@ test("fail-closed: archiveIdle fails closed when experimental_listDescendants is
   const journal = makeJournal();
   const now = Date.now();
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [{ id: "thr-root", status: "idle", updatedAt: now - 60 * 86400000 }],
@@ -109,6 +126,7 @@ test("§6.2: archiveIdle honors the configured idleDays threshold", async () => 
         ...DEFAULT_CONFIG.modules,
         "threads.archiveIdle": {
           ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+          archiveRootThreads: true,
           idleDays: 60,
         },
       },
@@ -240,7 +258,7 @@ test("review #2952: archiveIdle blocks archiving when descendant is active", asy
   ]);
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async (args) => {
@@ -298,7 +316,7 @@ test("review #2952: archiveIdle blocks archiving when descendant is fresh", asyn
   ]);
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async (args) => {
@@ -357,7 +375,7 @@ test("review #2952: archiveIdle blocks archiving when descendant is protected (p
   ]);
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async (args) => {
@@ -415,7 +433,7 @@ test("review #2952: pre-archive re-check blocks archiving if descendant becomes 
   ]);
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async (args) => {
@@ -480,7 +498,7 @@ test("review #2952: archiveIdle succeeds when root and descendant are both idle,
   ]);
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async (args) => {
@@ -531,7 +549,7 @@ test("review #2980: pre-archive re-check discovers newly spawned descendant and 
 
   let listDescendantsCalls = 0;
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [rootThread],
@@ -583,7 +601,7 @@ test("review #2980: missing sdkThreads.get skips thread (fail-closed)", async ()
   };
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [rootThread],
@@ -623,7 +641,7 @@ test("review #2980 & #3012: empty or missing updatedAt on root or descendant ski
   };
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [rootThreadNoDate],
@@ -663,7 +681,7 @@ test("review #3012: pre-archive experimental_listDescendants missing threadId ke
 
   let listDescendantsCount = 0;
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [rootThread],
@@ -720,7 +738,7 @@ test("review #3012: pre-archive worktree re-check uses freshRoot snapshot", asyn
   const checkedSnapshots: unknown[] = [];
 
   const res = await runThreadsArchiveIdle(
-    { ...DEFAULT_CONFIG, enabled: true },
+    ROOT_ARCHIVE_CONFIG,
     {
       sdkThreads: {
         list: async () => [initialRoot],
@@ -756,4 +774,250 @@ test("review #3012: pre-archive worktree re-check uses freshRoot snapshot", asyn
   assert.ok(
     Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Worktree is dirty during pre-archive check")),
   );
+});
+
+// ---------------------------------------------------------------------------
+// Owner invariant (§6.2): with the default `archiveRootThreads: false` a live
+// thread that is not `visibility: "hidden"` is never a candidate and is never
+// archived, however long it has been idle.
+// ---------------------------------------------------------------------------
+
+function hiddenSubagentConfig(overrides: Record<string, unknown> = {}) {
+  return {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": {
+        ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+        enabled: true,
+        archiveHiddenSubagents: {
+          enabled: true,
+          afterDays: 2,
+          origins: ["tasks", "advisor", "perspectives", "catchup", "live-call-spike"],
+        },
+        ...overrides,
+      },
+    },
+  };
+}
+
+function invariantThreads(now: number) {
+  const day = 86400000;
+  return [
+    // Visible root idle for a year: must never be touched.
+    { id: "thr-visible-root", visibility: "visible", status: "idle", updatedAt: now - 365 * day },
+    // Visible child of a coordinator: must never be touched.
+    {
+      id: "thr-visible-child",
+      parentThreadId: "thr-visible-root",
+      visibility: "visible",
+      status: "idle",
+      originPluginId: "tasks",
+      updatedAt: now - 365 * day,
+    },
+    // Unknown visibility is treated as visible (fail-closed).
+    { id: "thr-unknown-visibility", status: "idle", originPluginId: "tasks", updatedAt: now - 365 * day },
+    // Hidden finished subagent: the only eligible thread.
+    {
+      id: "thr-hidden-subagent",
+      parentThreadId: "thr-visible-root",
+      visibility: "hidden",
+      status: "idle",
+      originPluginId: "tasks",
+      updatedAt: now - 5 * day,
+    },
+  ];
+}
+
+test("owner invariant: default config has archiveRootThreads false", () => {
+  assert.equal(DEFAULT_CONFIG.modules["threads.archiveIdle"].archiveRootThreads, false);
+});
+
+test("owner invariant: report mode lists no visible threads as candidates with archiveRootThreads false", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const threads = invariantThreads(now);
+
+  const res = await runThreadsArchiveIdle(
+    hiddenSubagentConfig(),
+    {
+      sdkThreads: {
+        list: async () => threads,
+        get: async ({ threadId }) => threads.find((t) => t.id === threadId)!,
+        archive: async () => {
+          throw new Error("archive must not be called in report mode");
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "report",
+  );
+
+  assert.equal(res.status, "ok");
+  const candidates = journal.list({ module: "threads.archiveIdle" }).map((e) => e.targetId);
+  assert.deepEqual(candidates, ["thr-hidden-subagent"]);
+  assert.equal(res.itemsActioned, 1);
+  assert.equal(res.skippedReasons?.[VISIBLE_THREAD_PROTECTED], 3);
+});
+
+test("owner invariant: apply never archives visible threads with archiveRootThreads false", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const threads = invariantThreads(now);
+  const archived: string[] = [];
+
+  const res = await runThreadsArchiveIdle(
+    hiddenSubagentConfig(),
+    {
+      sdkThreads: {
+        list: async () => threads,
+        get: async ({ threadId }) => threads.find((t) => t.id === threadId)!,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.deepEqual(archived, ["thr-hidden-subagent"]);
+});
+
+test("owner invariant: with archiveHiddenSubagents disabled the default config touches nothing", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const threads = invariantThreads(now);
+  const archived: string[] = [];
+  const listedDescendantsFor: string[] = [];
+
+  const res = await runThreadsArchiveIdle(
+    { ...DEFAULT_CONFIG, enabled: true },
+    {
+      sdkThreads: {
+        list: async () => threads,
+        get: async ({ threadId }) => threads.find((t) => t.id === threadId)!,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => {
+          listedDescendantsFor.push(...threadIds);
+          return { threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })) };
+        },
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.deepEqual(archived, []);
+  assert.deepEqual(listedDescendantsFor, []);
+});
+
+test("owner invariant: hidden subagent with a live visible descendant is not archived", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const day = 86400000;
+  const threads = [
+    {
+      id: "thr-hidden-parent",
+      parentThreadId: "thr-coord",
+      visibility: "hidden",
+      status: "idle",
+      originPluginId: "tasks",
+      updatedAt: now - 10 * day,
+    },
+  ];
+  const visibleDescendant = {
+    id: "thr-visible-grandchild",
+    parentThreadId: "thr-hidden-parent",
+    visibility: "visible",
+    status: "idle",
+    updatedAt: now - 100 * day,
+  };
+  const archived: string[] = [];
+
+  const res = await runThreadsArchiveIdle(
+    hiddenSubagentConfig(),
+    {
+      sdkThreads: {
+        list: async (args?: { threadIds?: string[] }) =>
+          args?.threadIds ? [visibleDescendant].filter((t) => args.threadIds!.includes(t.id)) : threads,
+        get: async ({ threadId }) => [...threads, visibleDescendant].find((t) => t.id === threadId)!,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({
+            threadId: id,
+            descendantIds: id === "thr-hidden-parent" ? ["thr-visible-grandchild"] : [],
+          })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.deepEqual(archived, []);
+  assert.ok(
+    Object.keys(res.skippedReasons ?? {}).some((k) => k.includes("visible sidebar thread")),
+    JSON.stringify(res.skippedReasons),
+  );
+});
+
+test("owner invariant: thread made visible before archive is not archived (pre-archive re-check)", async () => {
+  const journal = makeJournal();
+  const now = Date.now();
+  const snapshotThread = {
+    id: "thr-unhidden",
+    parentThreadId: "thr-coord",
+    visibility: "hidden",
+    status: "idle",
+    originPluginId: "tasks",
+    updatedAt: now - 10 * 86400000,
+  };
+  const archived: string[] = [];
+
+  const res = await runThreadsArchiveIdle(
+    hiddenSubagentConfig(),
+    {
+      sdkThreads: {
+        list: async () => [snapshotThread],
+        // The owner un-hid the thread after the snapshot was taken.
+        get: async () => ({ ...snapshotThread, visibility: "visible" }),
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      protectionProvider: async () => emptyProtectionSnapshot(),
+    },
+    "apply",
+  );
+
+  assert.deepEqual(archived, []);
+  assert.ok(Object.keys(res.skippedReasons ?? {}).some((k) => k.startsWith("Pre-archive re-check")));
 });

@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
       enabled: false,
       idleDays: 30,
       schedule: "0 2 * * *",
+      archiveRootThreads: false,
       archiveHiddenSubagents: {
         enabled: false,
         afterDays: 2,
@@ -102,6 +103,7 @@ const KNOWN_MODULE_KEYS: Record<keyof ModulesConfig, ReadonlySet<string>> = {
     "mode",
     "idleDays",
     "schedule",
+    "archiveRootThreads",
     "archiveHiddenSubagents",
   ]),
   "git.copies": new Set(["enabled", "mode", "projects", "idleDays"]),
@@ -224,6 +226,9 @@ function validateModuleConfig(
       (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
     ) {
       errors.push(`"threads.archiveIdle.schedule" must be a non-empty string`);
+    }
+    if (moduleConfig.archiveRootThreads !== undefined && typeof moduleConfig.archiveRootThreads !== "boolean") {
+      errors.push(`"threads.archiveIdle.archiveRootThreads" must be a boolean`);
     }
     if (moduleConfig.archiveHiddenSubagents !== undefined) {
       if (!isPlainObject(moduleConfig.archiveHiddenSubagents)) {
@@ -527,6 +532,8 @@ export function mergeWithDefaults(raw: Record<string, unknown>): HousekeepingCon
       return {
         ...defArchive,
         ...userArchive,
+        // Visible sidebar threads are archived only on an explicit `true` (§6.2).
+        archiveRootThreads: userArchive.archiveRootThreads === true,
         archiveHiddenSubagents: userArchive.archiveHiddenSubagents
           ? {
               enabled:

@@ -183,3 +183,37 @@ test("mergeWithDefaults correctly overlays partial overrides", () => {
   assert.equal(res.config?.modules["threads.deleteArchived"].afterDays, 21);
   assert.equal(res.config?.modules["threads.deleteArchived"].maxPerRun, 50); // preserved default
 });
+
+test("§6.2 / §7: threads.archiveIdle.archiveRootThreads defaults to false and is kept false when omitted", () => {
+  const res = validateConfig({
+    enabled: true,
+    modules: { "threads.archiveIdle": { enabled: true, idleDays: 30 } },
+  });
+  assert.equal(res.valid, true);
+  assert.equal(DEFAULT_CONFIG.modules["threads.archiveIdle"].archiveRootThreads, false);
+  assert.equal(res.config?.modules["threads.archiveIdle"].archiveRootThreads, false);
+});
+
+test("§6.2 / §7: threads.archiveIdle.archiveRootThreads accepts an explicit true", () => {
+  const res = validateConfig({
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": { ...DEFAULT_CONFIG.modules["threads.archiveIdle"], archiveRootThreads: true },
+    },
+  });
+  assert.equal(res.valid, true);
+  assert.equal(res.config?.modules["threads.archiveIdle"].archiveRootThreads, true);
+});
+
+test("§7: non-boolean threads.archiveIdle.archiveRootThreads fails validation", () => {
+  const res = validateConfig({
+    ...DEFAULT_CONFIG,
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": { ...DEFAULT_CONFIG.modules["threads.archiveIdle"], archiveRootThreads: "yes" },
+    },
+  });
+  assert.equal(res.valid, false);
+  assert.ok(res.errors.some((e) => e.includes("archiveRootThreads")));
+});

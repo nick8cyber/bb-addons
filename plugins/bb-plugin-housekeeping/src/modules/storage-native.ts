@@ -1,9 +1,17 @@
 import type { HousekeepingConfig, ModuleExecutionResult } from "../types.js";
 import type { JournalStore } from "../db.js";
+import { z } from "zod";
+import type { PluginsApiLike } from "../protection.js";
 
-export interface StorageRetentionRpcApi {
-  callRpc(args: { pluginId: string; method: string; input?: unknown }): Promise<unknown>;
-}
+export type StorageRetentionRpcApi = PluginsApiLike;
+
+/**
+ * Output contracts for `bb--storage-retention` calls. The SDK parses every
+ * RPC response with `outputSchema`; this adapter only needs the state object,
+ * the host list and opaque results it logs into the journal.
+ */
+export const storageRetentionStateOutputSchema = z.record(z.string(), z.unknown());
+export const storageRetentionOpaqueOutputSchema = z.unknown();
 
 export interface StorageNativeDeps {
   pluginsApi?: StorageRetentionRpcApi;
@@ -49,6 +57,7 @@ export async function runStorageNative(
       pluginId: "bb--storage-retention",
       method: "state",
       input: null,
+      outputSchema: storageRetentionStateOutputSchema,
     })) as Record<string, unknown>;
   } catch (err) {
     const reason = `bb--storage-retention is unavailable or disabled: ${String(err)}`;
@@ -81,6 +90,7 @@ export async function runStorageNative(
           archiveAfterDays: null, // Keep retention policies disabled in native plugin
           deleteAfterDays: null,
         },
+        outputSchema: storageRetentionOpaqueOutputSchema,
       });
       result.itemsActioned++;
     } catch (cfgErr) {
@@ -95,6 +105,7 @@ export async function runStorageNative(
       pluginId: "bb--storage-retention",
       method: "hosts",
       input: {},
+      outputSchema: storageRetentionOpaqueOutputSchema,
     });
     if (Array.isArray(rawHosts)) {
       hosts = rawHosts.filter((h): h is Record<string, unknown> => Boolean(h) && typeof h === "object");
@@ -113,6 +124,7 @@ export async function runStorageNative(
       pluginId: "bb--storage-retention",
       method: "scanAll",
       input: {},
+      outputSchema: storageRetentionOpaqueOutputSchema,
     });
     result.itemsExamined++;
   } catch (err) {
@@ -129,6 +141,7 @@ export async function runStorageNative(
         archiveAfterDays: 30,
         deleteAfterDays: 90,
       },
+      outputSchema: storageRetentionOpaqueOutputSchema,
     });
   } catch (err) {
     deps.log?.warn(`[housekeeping] storage-retention preview warning: ${String(err)}`);
@@ -150,6 +163,7 @@ export async function runStorageNative(
             pluginId: "bb--storage-retention",
             method: actionMethod,
             input,
+            outputSchema: storageRetentionOpaqueOutputSchema,
           });
           result.itemsActioned++;
           actionSummary[actionMethod] = (actionSummary[actionMethod] ?? 0) + 1;

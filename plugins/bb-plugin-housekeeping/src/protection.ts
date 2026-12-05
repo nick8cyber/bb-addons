@@ -1,3 +1,6 @@
+import { readFile, stat } from "node:fs/promises";
+import { z } from "zod";
+
 export interface ThreadProtectionSnapshot {
   automationTargets: Set<string>;
   dutyThreads: Set<string>;
@@ -30,27 +33,85 @@ export function failClosedProtectionSnapshot(reason: string): ThreadProtectionSn
   return snapshot;
 }
 
-function asArray(value: unknown): Array<Record<string, unknown>> {
-  if (Array.isArray(value)) return value.filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === "object");
-  if (value && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    for (const key of ["automations", "items", "data", "results"]) {
-      if (Array.isArray(obj[key])) {
-        return (obj[key] as unknown[]).filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === "object");
-      }
-    }
+/**
+ * Zod output contracts for every `pluginsApi.callRpc` call (§8).
+ * `@get-bb/plugin-sdk` calls `args.outputSchema.parse(...)` on the response,
+ * so a call without `outputSchema` throws a TypeError and fails closed.
+ * Schemas are permissive (`passthrough`) for additive fields of the
+ * producing plugin, but strict about the fields housekeeping relies on.
+ */
+export const automationsOverviewOutputSchema = z
+  .object({
+    automations: z.array(
+      z
+        .object({
+          automation: z.record(z.string(), z.unknown()),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+export const housekeepingRescueOutputSchema = z
+  .object({
+    undeliveredRescueThreadIds: z.array(z.string()),
+  })
+  .passthrough();
+
+export const housekeepingBoundaryOutputSchema = z
+  .object({
+    janitorConfigured: z.boolean().optional(),
+    janitorEnabled: z.boolean().optional(),
+    janitorExcludedProjectIds: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+export type RpcOutputSchema = z.ZodType<unknown>;
+
+/** Thread id pattern searched for in the body of script automations (§8). */
+const THREAD_ID_PATTERN = /thr_[a-z0-9]{6,}/g;
+/** Upper bound for reading a stored script file; larger files are not scanned. */
+const MAX_SCRIPT_FILE_BYTES = 1024 * 1024;
+
+export function extractThreadIds(text: string): string[] {
+  return Array.from(new Set(text.match(THREAD_ID_PATTERN) ?? []));
+}
+
+/** Reads a local script file; returns null when it is missing, unreadable or too large. */
+export async function readLocalScriptFile(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path);
+    if (!info.isFile() || info.size > MAX_SCRIPT_FILE_BYTES) return null;
+    return await readFile(path, "utf8");
+  } catch {
+    return null;
   }
-  return [];
+}
+
+function executionOf(automation: Record<string, unknown>): Record<string, unknown> | null {
+  const execution = automation.execution;
+  return execution && typeof execution === "object" ? (execution as Record<string, unknown>) : null;
 }
 
 function automationTargetThreadId(automation: Record<string, unknown>): string | null {
-  const execution = automation.execution;
-  if (execution && typeof execution === "object") {
-    const target = (execution as Record<string, unknown>).targetThreadId;
+  const execution = executionOf(automation);
+  if (execution) {
+    const target = execution.targetThreadId;
     if (typeof target === "string" && target) return target;
   }
   const direct = automation.targetThreadId ?? automation.threadId;
   return typeof direct === "string" && direct ? direct : null;
+}
+
+function isScriptAutomation(automation: Record<string, unknown>): boolean {
+  return executionOf(automation)?.mode === "script";
+}
+
+/** Local paths of the script body: the stored copy BB runs, or an explicit script path. */
+function scriptPathsOf(automation: Record<string, unknown>): string[] {
+  const execution = executionOf(automation) ?? {};
+  const paths = [execution.storedScriptPath, execution.scriptPath, automation.scriptPath];
+  return Array.from(new Set(paths.filter((p): p is string => typeof p === "string" && p.length > 0)));
 }
 
 function isRecurringAutomation(automation: Record<string, unknown>): boolean {
@@ -66,7 +127,7 @@ function isRecurringAutomation(automation: Record<string, unknown>): boolean {
 }
 
 export interface PluginsApiLike {
-  callRpc(args: { pluginId: string; method: string; input?: unknown; outputSchema?: unknown }): Promise<unknown>;
+  callRpc(args: { pluginId: string; method: string; input?: unknown; outputSchema: RpcOutputSchema }): Promise<unknown>;
 }
 
 export interface ProtectionProviderOptions {
@@ -75,12 +136,14 @@ export interface ProtectionProviderOptions {
   orchestratorPluginId?: string;
   checkAutomationTargets?: boolean | (() => boolean);
   checkOrchestratorRescue?: boolean | (() => boolean);
+  /** Reads a local script file of a script automation; defaults to the filesystem. */
+  readScriptFile?: (path: string) => Promise<string | null>;
 }
 
 /**
  * Runtime protection source.
  * Addresses:
- * - O(1) single-RPC query for automations_list
+ * - O(1) single-RPC query for automations_overview (all projects; input null)
  * - Chunking <= 500 for orchestrator.housekeepingProtection (.max(500))
  * - Config flags check: disabled protection does not fail-closed when plugin is absent (§8)
  */
@@ -119,20 +182,40 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
       return snapshot;
     }
 
-    // 1. Automations query: single O(1) call with input: {}
+    // 1. Automations query: one O(1) call per pass. `automations_list` requires
+    // `projectId` or `targetThreadId` (input {} is rejected with HTTP 400), so the
+    // cross-project listing is `automations_overview` with input null.
     if (checkAutomations) {
       try {
         const raw = await deps.pluginsApi.callRpc({
           pluginId: automationsPluginId,
-          method: "automations_list",
-          input: {},
+          method: "automations_overview",
+          input: null,
+          outputSchema: automationsOverviewOutputSchema,
         });
-        for (const automation of asArray(raw)) {
+        const parsed = automationsOverviewOutputSchema.parse(raw);
+        const readScript = deps.readScriptFile ?? readLocalScriptFile;
+        for (const entry of parsed.automations) {
+          const automation = entry.automation;
+          const recurring = isRecurringAutomation(automation);
+          const protectedIds = new Set<string>();
           const target = automationTargetThreadId(automation);
-          if (!target) continue;
-          snapshot.automationTargets.add(target);
-          if (isRecurringAutomation(automation)) {
-            snapshot.dutyThreads.add(target);
+          if (target) protectedIds.add(target);
+          if (automation.enabled !== false && isScriptAutomation(automation)) {
+            const script = executionOf(automation)?.script;
+            if (typeof script === "string") {
+              for (const id of extractThreadIds(script)) protectedIds.add(id);
+            }
+            for (const path of scriptPathsOf(automation)) {
+              const body = await readScript(path);
+              if (body) {
+                for (const id of extractThreadIds(body)) protectedIds.add(id);
+              }
+            }
+          }
+          for (const id of protectedIds) {
+            snapshot.automationTargets.add(id);
+            if (recurring) snapshot.dutyThreads.add(id);
           }
         }
       } catch (err) {
@@ -150,16 +233,10 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
             pluginId: orchestratorPluginId,
             method: "housekeepingProtection",
             input: { threadIds: chunk },
+            outputSchema: housekeepingRescueOutputSchema,
           });
-          if (!raw || typeof raw !== "object") {
-            throw new Error("invalid orchestrator protection response");
-          }
-          const obj = raw as Record<string, unknown>;
-          const rescueIds = obj.undeliveredRescueThreadIds;
-          if (!Array.isArray(rescueIds) || rescueIds.some((id) => typeof id !== "string")) {
-            throw new Error("invalid orchestrator rescue response");
-          }
-          for (const id of rescueIds) {
+          const { undeliveredRescueThreadIds } = housekeepingRescueOutputSchema.parse(raw);
+          for (const id of undeliveredRescueThreadIds) {
             snapshot.orchestratorRescues.add(id);
           }
         } catch (err) {

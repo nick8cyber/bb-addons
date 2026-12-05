@@ -36,6 +36,11 @@ export interface ThreadsArchiveIdleConfig {
   mode?: ModuleMode;
   idleDays: number;
   schedule: string;
+  /**
+   * Opt-in archiving of idle root threads (§6.2). Default `false`: the module
+   * never selects or archives a thread whose `visibility` is not `"hidden"`.
+   */
+  archiveRootThreads?: boolean;
   archiveHiddenSubagents?: ArchiveHiddenSubagentsConfig;
 }
 
