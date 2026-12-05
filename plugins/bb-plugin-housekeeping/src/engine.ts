@@ -42,6 +42,14 @@ export interface HousekeepingEngineDeps {
   removeProjectWorktree?: (projectId: string, worktree: { path: string; branch: string }, projectConfig: { baseBranch?: string; protectedBranches?: string[]; idleDays?: number }) => Promise<void>;
 }
 
+export interface RunModuleOptions {
+  /** Report-only pass: no archive/delete/file removal; still honours switches. */
+  dryRun?: boolean;
+  forceApply?: boolean;
+  /** `report --module M`: dry-run that bypasses `enabled` switches (§9). */
+  diagnostic?: boolean;
+}
+
 export class HousekeepingEngine {
   private deps: HousekeepingEngineDeps;
   private journal: JournalStore;
@@ -97,13 +105,23 @@ export class HousekeepingEngine {
     };
   }
 
+  /**
+   * Runs one module.
+   * - `diagnostic: true` is `report --module M` (§9): always dry-run and runs the
+   *   module even when the module or the whole plugin is disabled; it can never
+   *   switch to apply (`forceApply` is ignored).
+   * - Any other call (`run`, `run --dry-run`, `report` without `--module`,
+   *   schedules) honours `config.enabled` and `modules[M].enabled`.
+   */
   public async runModule(
     moduleName: string,
-    options?: { dryRun?: boolean; forceApply?: boolean },
+    options?: RunModuleOptions,
   ): Promise<ModuleExecutionResult> {
     this.eventReader.clearCache?.();
     const now = this.deps.nowMs ? this.deps.nowMs() : Date.now();
-    const modeOverride = options?.dryRun ? "report" : options?.forceApply ? "apply" : undefined;
+    const diagnostic = options?.diagnostic === true;
+    const modeOverride =
+      diagnostic || options?.dryRun ? "report" : options?.forceApply ? "apply" : undefined;
 
     const modConfig = (this.config.modules as unknown as Record<string, { enabled?: boolean; mode?: "report" | "apply" }>)[moduleName];
     if (!modConfig) {
@@ -118,7 +136,7 @@ export class HousekeepingEngine {
       };
     }
 
-    if (!this.config.enabled && !options?.dryRun) {
+    if (!this.config.enabled && !diagnostic) {
       const reason = "Housekeeping is disabled (config.enabled: false)";
       this.deps.log?.info(`[housekeeping] ${reason}`);
       return {
@@ -132,7 +150,7 @@ export class HousekeepingEngine {
       };
     }
 
-    if (!modConfig.enabled && !options?.dryRun) {
+    if (!modConfig.enabled && !diagnostic) {
       const reason = `Module "${moduleName}" is disabled in configuration`;
       this.deps.log?.info(`[housekeeping] ${reason}`);
       return {
@@ -276,8 +294,16 @@ export class HousekeepingEngine {
     return result;
   }
 
+  /**
+   * Runs every enabled module (`report` without `--module`, `run`). With
+   * `config.enabled: false` no module runs at all (§9).
+   */
   public async runAll(options?: { dryRun?: boolean; forceApply?: boolean }): Promise<ModuleExecutionResult[]> {
     const results: ModuleExecutionResult[] = [];
+    if (!this.config.enabled) {
+      this.deps.log?.info("[housekeeping] Housekeeping is disabled (config.enabled: false); no module runs");
+      return results;
+    }
     const orderedModules = [
       "threads.deleteArchived",
       "threads.archiveIdle",
@@ -292,7 +318,7 @@ export class HousekeepingEngine {
     for (const name of orderedModules) {
       const modCfg = this.config.modules[name as keyof HousekeepingConfig["modules"]];
       if (modCfg && modCfg.enabled) {
-        const res = await this.runModule(name, options);
+        const res = await this.runModule(name, { dryRun: options?.dryRun, forceApply: options?.forceApply });
         results.push(res);
       }
     }

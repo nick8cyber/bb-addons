@@ -532,7 +532,8 @@ export function mergeWithDefaults(raw: Record<string, unknown>): HousekeepingCon
       return {
         ...defArchive,
         ...userArchive,
-        // Visible sidebar threads are archived only on an explicit `true` (§6.2).
+        // Only an explicit `true` enables archiving idle *hidden* root threads;
+        // visible/unknown-visibility threads are never archived at any value (§6.2).
         archiveRootThreads: userArchive.archiveRootThreads === true,
         archiveHiddenSubagents: userArchive.archiveHiddenSubagents
           ? {

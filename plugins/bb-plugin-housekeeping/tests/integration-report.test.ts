@@ -14,6 +14,24 @@ type RpcArgs = { pluginId: string; method: string; input?: unknown; outputSchema
 
 const DAY = 86400000;
 
+/** Read-only `bb--storage-retention` methods with their public inputs (`null`). */
+function storageRetentionResponse(args: RpcArgs): unknown {
+  if (args.input !== null && args.method !== "preview") {
+    throw new Error("BbHttpError: HTTP 400: rpc input validation failed");
+  }
+  switch (args.method) {
+    case "state":
+      return { policy: { archiveAfterDays: null, deleteAfterDays: null, deleteStorageOnArchive: true }, lastRun: null };
+    case "hosts":
+    case "scanAll":
+      return { hosts: [{ hostId: "host-a", report: null }], entryCleanups: [] };
+    case "preview":
+      return { archiveCount: 0, deleteCount: 0 };
+    default:
+      throw new Error(`unexpected storage-retention call ${args.method}`);
+  }
+}
+
 /**
  * End-to-end `bb housekeeping report` against the real server wiring. The
  * `plugins.callRpc` stub behaves like `@get-bb/plugin-sdk`: it always calls
@@ -91,6 +109,8 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
         janitorEnabled: false,
         janitorExcludedProjectIds: [],
       };
+    } else if (args.pluginId === "bb--storage-retention") {
+      raw = storageRetentionResponse(args);
     } else {
       throw new Error(`plugin ${args.pluginId} is not installed`);
     }
@@ -151,17 +171,42 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
         skippedReasons?: Record<string, number>;
       }>;
       const text = JSON.stringify(result);
-      assert.notEqual(result.status, "skipped", text);
-      assert.notEqual(result.status, "error", text);
-      assert.doesNotMatch(text, /unavailable/i, text);
+      assert.equal(result.status, "ok", text);
+      assert.ok(!result.error, text);
       assert.doesNotMatch(text, /Cannot read properties of undefined/, text);
       assert.doesNotMatch(text, /HTTP 400/, text);
     }
 
+    // §10 live criterion, field by field.
+    const [criterion, ...extra] = JSON.parse(
+      (await host.harness.runCli(["report", "--module", "threads.archiveIdle", "--json"])).stdout,
+    ) as Array<Record<string, any>>;
+    assert.equal(extra.length, 0);
+    assert.equal(criterion.module, "threads.archiveIdle");
+    assert.equal(criterion.status, "ok");
+    assert.equal(criterion.itemsExamined, live.length);
+    assert.deepEqual(criterion.protection.checked, { automations: true, orchestrator: true });
+    assert.deepEqual(criterion.protection.unavailable, []);
+    assert.equal(criterion.candidateReport.byVisibility.visible, 0);
+    assert.equal(criterion.candidateReport.byVisibility.unknown, 0);
+    assert.equal(criterion.candidateReport.nonHidden, 0);
+    assert.equal(criterion.candidateReport.total, 1);
+    assert.deepEqual(criterion.candidateReport.preview, [
+      { threadId: "thr-hidden-sub", visibility: "hidden", archivedAt: null, kind: "subagent" },
+    ]);
+
+    const storage = JSON.parse(
+      (await host.harness.runCli(["report", "--module", "storage.native", "--json"])).stdout,
+    ) as Array<Record<string, any>>;
+    assert.equal(storage.length, 1);
+    assert.equal(storage[0].status, "ok", JSON.stringify(storage[0]));
+    assert.ok(!storage[0].error, JSON.stringify(storage[0]));
+
     const journal = await host.harness.runCli(["journal", "--module", "threads.archiveIdle", "--json"]);
     assert.equal(journal.exitCode, 0, journal.stderr);
     const archiveIdleCandidates = (JSON.parse(journal.stdout) as Array<{ targetId: string }>).map((e) => e.targetId);
-    assert.deepEqual(archiveIdleCandidates, ["thr-hidden-sub"]);
+    // Every report journals its candidates; only the hidden subagent ever appears.
+    assert.deepEqual([...new Set(archiveIdleCandidates)], ["thr-hidden-sub"]);
 
     const archiveIdle = JSON.parse(
       (await host.harness.runCli(["report", "--module", "threads.archiveIdle", "--json"])).stdout,

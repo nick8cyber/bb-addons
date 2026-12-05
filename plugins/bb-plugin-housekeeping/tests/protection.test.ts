@@ -7,6 +7,7 @@ import {
   SCRIPT_THREAD_INLINE_A,
   SCRIPT_THREAD_INLINE_B,
   SCRIPT_THREAD_LOCAL_FILE,
+  SCRIPT_THREAD_DUTY,
 } from "./fixtures/leak-samples.js";
 
 type RpcArgs = { pluginId: string; method: string; input?: unknown; outputSchema: { parse(value: unknown): unknown } };
@@ -146,9 +147,11 @@ test("protection: active script automations protect thread ids from script text 
           },
           {
             automation: automationRecord({
-              id: "auto-unreadable",
+              id: "auto-inline-extra-file",
               execution: {
                 mode: "script",
+                script: "echo no ids here",
+                scriptFile: "run.sh",
                 storedScriptPath: "/scripts/missing/run.sh",
                 timeoutMs: 1000,
                 workingDirectory: { type: "automation-storage" },
@@ -176,7 +179,12 @@ test("protection: active script automations protect thread ids from script text 
   });
 
   const snapshot = await provider(["thr-1"]);
+  // Inline body was read, so the extra unreadable file is only a warning (§8).
   assert.deepEqual(snapshot.unavailable, []);
+  assert.deepEqual(snapshot.warnings, [
+    "Automation auto-inline-extra-file: script file is unreadable (/scripts/missing/run.sh)",
+  ]);
+  assert.deepEqual(snapshot.checked, { automations: true, orchestrator: false });
   assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_INLINE_A));
   assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_INLINE_B));
   assert.ok(snapshot.dutyThreads.has(SCRIPT_THREAD_INLINE_A)); // recurring schedule -> duty
@@ -317,4 +325,137 @@ test("protection: dynamic config getters and call-time options disable queries a
   // 3. Call-time options override getter: disabling automations check avoids error
   const s3 = await provider(["thr-1"], { checkAutomationTargets: false, checkOrchestratorRescue: false });
   assert.equal(s3.unavailable.length, 0);
+});
+
+function scriptOnlyProvider(
+  automations: Array<Record<string, unknown>>,
+  readScriptFile: (path: string) => Promise<string | null>,
+) {
+  return createRpcThreadProtectionProvider({
+    checkOrchestratorRescue: false,
+    readScriptFile,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        automations: automations.map((automation) => ({
+          automation: automationRecord(automation),
+          project: { id: "proj-1", name: "Project" },
+        })),
+      })),
+    },
+  });
+}
+
+test("§8 fail-closed: active script automation without inline body and with an unreadable file blocks the pass", async () => {
+  const provider = scriptOnlyProvider(
+    [
+      {
+        id: "auto-unreadable",
+        execution: { mode: "script", scriptFile: "run.sh", storedScriptPath: "/scripts/missing/run.sh", timeoutMs: 1000 },
+      },
+    ],
+    async () => null,
+  );
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.unavailable, ["Automation auto-unreadable: script body is unreadable"]);
+  assert.equal(snapshot.checked.automations, true);
+});
+
+test("§8 fail-closed: active script automation with neither inline body nor any path blocks the pass", async () => {
+  const reads: string[] = [];
+  const provider = scriptOnlyProvider(
+    [{ id: "auto-no-body", execution: { mode: "script", timeoutMs: 1000 } }],
+    async (path) => {
+      reads.push(path);
+      return null;
+    },
+  );
+  const snapshot = await provider(["thr-1"]);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(snapshot.unavailable, ["Automation auto-no-body: script body is unreadable"]);
+});
+
+test("§8: one readable file without inline body is enough; other unreadable files are warnings", async () => {
+  const provider = scriptOnlyProvider(
+    [
+      {
+        id: "auto-two-files",
+        execution: {
+          mode: "script",
+          scriptFile: "run.sh",
+          storedScriptPath: "/scripts/ok/run.sh",
+          scriptPath: "/scripts/legacy/run.sh",
+          timeoutMs: 1000,
+        },
+      },
+    ],
+    async (path) => (path === "/scripts/ok/run.sh" ? `bb thread tell ${SCRIPT_THREAD_FROM_FILE} hi` : null),
+  );
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.ok(snapshot.automationTargets.has(SCRIPT_THREAD_FROM_FILE));
+  assert.deepEqual(snapshot.warnings, ["Automation auto-two-files: script file is unreadable (/scripts/legacy/run.sh)"]);
+});
+
+test("§8: a disabled script automation with an unreadable body does not fail closed", async () => {
+  const provider = scriptOnlyProvider(
+    [
+      {
+        id: "auto-off",
+        enabled: false,
+        execution: { mode: "script", scriptFile: "run.sh", storedScriptPath: "/scripts/missing/run.sh", timeoutMs: 1000 },
+      },
+    ],
+    async () => null,
+  );
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.deepEqual(snapshot.warnings, []);
+});
+
+test("§8 / §11.17: empty id list still calls housekeepingProtection once with threadIds: [] and automations_overview once", async () => {
+  const calls: RpcArgs[] = [];
+  const provider = createRpcThreadProtectionProvider({
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(
+        (args) =>
+          args.method === "housekeepingProtection"
+            ? { undeliveredRescueThreadIds: [SCRIPT_THREAD_DUTY] }
+            : { automations: [] },
+        calls,
+      ),
+    },
+  });
+  const snapshot = await provider([]);
+  const orch = calls.filter((c) => c.method === "housekeepingProtection");
+  const auto = calls.filter((c) => c.method === "automations_overview");
+  assert.equal(orch.length, 1);
+  assert.deepEqual(orch[0].input, { threadIds: [] });
+  assert.equal(auto.length, 1);
+  assert.equal(auto[0].input, null);
+  assert.deepEqual(snapshot.checked, { automations: true, orchestrator: true });
+  assert.deepEqual(snapshot.unavailable, []);
+  // Ids outside the (empty) request are protected as usual.
+  assert.ok(snapshot.orchestratorRescues.has(SCRIPT_THREAD_DUTY));
+});
+
+test("§9: failed polls are still marked checked and recorded in unavailable", async () => {
+  const provider = createRpcThreadProtectionProvider({
+    pluginsApi: {
+      callRpc: async (args) => {
+        throw new Error(`Plugin ${args.pluginId} not found`);
+      },
+    },
+  });
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.checked, { automations: true, orchestrator: true });
+  assert.equal(snapshot.unavailable.length, 2);
+  assert.ok(snapshot.unavailable.some((r) => r.startsWith("Automation target data is unavailable")));
+  assert.ok(snapshot.unavailable.some((r) => r.startsWith("Orchestrator rescue data is unavailable")));
+});
+
+test("§9: no RPC API means not checked and unavailable (fail-closed)", async () => {
+  const provider = createRpcThreadProtectionProvider({});
+  const snapshot = await provider([]);
+  assert.deepEqual(snapshot.checked, { automations: false, orchestrator: false });
+  assert.deepEqual(snapshot.unavailable, ["Plugin RPC API is unavailable"]);
 });

@@ -6,12 +6,18 @@ import type { PluginsApiLike } from "../protection.js";
 export type StorageRetentionRpcApi = PluginsApiLike;
 
 /**
- * Output contracts for `bb--storage-retention` calls. The SDK parses every
- * RPC response with `outputSchema`; this adapter only needs the state object,
- * the host list and opaque results it logs into the journal.
+ * Output contracts for `bb--storage-retention` calls (public RPC contract of
+ * the built-in plugin). The SDK parses every RPC response with `outputSchema`;
+ * schemas are permissive for extra fields but strict about what is used here:
+ * `hosts`/`scanAll` return `{ hosts: [{ hostId, ... }], ... }`.
  */
 export const storageRetentionStateOutputSchema = z.record(z.string(), z.unknown());
+export const storageRetentionHostsOutputSchema = z
+  .object({ hosts: z.array(z.object({ hostId: z.string() }).passthrough()) })
+  .passthrough();
 export const storageRetentionOpaqueOutputSchema = z.unknown();
+
+const PLUGIN_ID = "bb--storage-retention";
 
 export interface StorageNativeDeps {
   pluginsApi?: StorageRetentionRpcApi;
@@ -50,11 +56,11 @@ export async function runStorageNative(
     return result;
   }
 
-  // 1. Check if bb--storage-retention is reachable
+  // 1. Check if bb--storage-retention is reachable (`state`, input null)
   let pluginState: Record<string, unknown> | null = null;
   try {
     pluginState = (await deps.pluginsApi.callRpc({
-      pluginId: "bb--storage-retention",
+      pluginId: PLUGIN_ID,
       method: "state",
       input: null,
       outputSchema: storageRetentionStateOutputSchema,
@@ -67,7 +73,7 @@ export async function runStorageNative(
       module: "storage.native",
       mode,
       action: "skip",
-      targetId: "bb--storage-retention",
+      targetId: PLUGIN_ID,
       targetType: "storage",
       status: "skipped",
       reason,
@@ -78,64 +84,74 @@ export async function runStorageNative(
   }
 
   result.itemsExamined++;
+  // Failures of the read-only calls are surfaced in `error` so the live
+  // `report --module storage.native` sees callRpc regressions (§10).
+  const rpcFailures: string[] = [];
+  const warnings: Record<string, number> = {};
+  const warn = (message: string) => {
+    deps.log?.warn(`[housekeeping] ${message}`);
+    warnings[message] = (warnings[message] ?? 0) + 1;
+  };
 
-  // 2. Ensure deleteStorageOnArchive is configured as requested
+  // 2. Ensure deleteStorageOnArchive is configured as requested. The native
+  // retention rules stay "never" (§4.1); the other policy flag is preserved.
   if (modConfig.deleteStorageOnArchive && mode === "apply") {
+    const policy =
+      pluginState && typeof pluginState.policy === "object" && pluginState.policy
+        ? (pluginState.policy as Record<string, unknown>)
+        : {};
     try {
       await deps.pluginsApi.callRpc({
-        pluginId: "bb--storage-retention",
+        pluginId: PLUGIN_ID,
         method: "configure",
         input: {
-          deleteStorageOnArchive: true,
-          archiveAfterDays: null, // Keep retention policies disabled in native plugin
+          archiveAfterDays: null,
           deleteAfterDays: null,
+          deleteStorageOnArchive: true,
+          deleteDevDataOnCheckoutRemoval: policy.deleteDevDataOnCheckoutRemoval === true,
         },
         outputSchema: storageRetentionOpaqueOutputSchema,
       });
       result.itemsActioned++;
     } catch (cfgErr) {
-      deps.log?.warn(`[housekeeping] Failed to set deleteStorageOnArchive in storage-retention: ${String(cfgErr)}`);
+      warn(`Failed to set deleteStorageOnArchive in storage-retention: ${String(cfgErr)}`);
     }
   }
 
-  // 3. Query hosts list for persistent machines
-  let hosts: Array<Record<string, unknown>> = [];
+  // 3. Persistent hosts (`hosts`, input null)
+  let hostIds: string[] = [];
   try {
     const rawHosts = await deps.pluginsApi.callRpc({
-      pluginId: "bb--storage-retention",
+      pluginId: PLUGIN_ID,
       method: "hosts",
-      input: {},
-      outputSchema: storageRetentionOpaqueOutputSchema,
+      input: null,
+      outputSchema: storageRetentionHostsOutputSchema,
     });
-    if (Array.isArray(rawHosts)) {
-      hosts = rawHosts.filter((h): h is Record<string, unknown> => Boolean(h) && typeof h === "object");
-    } else if (rawHosts && typeof rawHosts === "object" && Array.isArray((rawHosts as { hosts?: unknown[] }).hosts)) {
-      hosts = ((rawHosts as { hosts: unknown[] }).hosts).filter(
-        (h): h is Record<string, unknown> => Boolean(h) && typeof h === "object",
-      );
-    }
+    hostIds = storageRetentionHostsOutputSchema.parse(rawHosts).hosts.map((h) => h.hostId).filter(Boolean);
   } catch (err) {
-    deps.log?.warn(`[housekeeping] storage-retention hosts query warning: ${String(err)}`);
+    rpcFailures.push(`hosts: ${String(err)}`);
   }
 
-  // 4. Trigger scanAll (disk report update across hosts)
+  // 4. Disk report refresh across hosts (`scanAll`, input null)
   try {
-    await deps.pluginsApi.callRpc({
-      pluginId: "bb--storage-retention",
+    const rawScan = await deps.pluginsApi.callRpc({
+      pluginId: PLUGIN_ID,
       method: "scanAll",
-      input: {},
-      outputSchema: storageRetentionOpaqueOutputSchema,
+      input: null,
+      outputSchema: storageRetentionHostsOutputSchema,
     });
+    const scanned = storageRetentionHostsOutputSchema.parse(rawScan).hosts.map((h) => h.hostId).filter(Boolean);
+    if (hostIds.length === 0) hostIds = scanned;
     result.itemsExamined++;
   } catch (err) {
-    deps.log?.warn(`[housekeeping] storage-retention scanAll warning: ${String(err)}`);
+    rpcFailures.push(`scanAll: ${String(err)}`);
   }
 
-  // 5. Native preview
+  // 5. Native preview of the retention rules
   let preview: unknown = null;
   try {
     preview = await deps.pluginsApi.callRpc({
-      pluginId: "bb--storage-retention",
+      pluginId: PLUGIN_ID,
       method: "preview",
       input: {
         archiveAfterDays: 30,
@@ -144,37 +160,44 @@ export async function runStorageNative(
       outputSchema: storageRetentionOpaqueOutputSchema,
     });
   } catch (err) {
-    deps.log?.warn(`[housekeeping] storage-retention preview warning: ${String(err)}`);
+    rpcFailures.push(`preview: ${String(err)}`);
   }
 
-  // 6. In apply mode: execute startCleanup, removeOrphans, clearLargeFiles, retryWorktreeCleanup
+  // 6. In apply mode: per-host cleanup with the native inputs (`hostId`);
+  // uncommitted worktrees are never included.
   const actionSummary: Record<string, number> = {};
   if (mode === "apply") {
-    const targetMachines = hosts.length > 0 ? hosts : [{}];
-    const cleanupActions = ["startCleanup", "removeOrphans", "clearLargeFiles", "retryWorktreeCleanup"];
+    if (hostIds.length === 0) warn("No persistent hosts reported by bb--storage-retention; cleanup skipped");
+    const cleanupActions: Array<{ method: string; input: (hostId: string) => unknown }> = [
+      { method: "removeOrphans", input: (hostId) => ({ hostId }) },
+      { method: "clearLargeFiles", input: (hostId) => ({ hostId }) },
+      { method: "retryWorktreeCleanup", input: (hostId) => ({ hostId, includeUncommitted: false }) },
+      { method: "startCleanup", input: (hostId) => ({ hostId, kind: "worktrees", includeUncommitted: false }) },
+    ];
 
-    for (const target of targetMachines) {
-      const machineId = (target.id ?? target.machineId ?? target.name) as string | undefined;
-      const input = machineId ? { machineId } : {};
-
-      for (const actionMethod of cleanupActions) {
+    for (const hostId of hostIds) {
+      for (const action of cleanupActions) {
         try {
           await deps.pluginsApi.callRpc({
-            pluginId: "bb--storage-retention",
-            method: actionMethod,
-            input,
+            pluginId: PLUGIN_ID,
+            method: action.method,
+            input: action.input(hostId),
             outputSchema: storageRetentionOpaqueOutputSchema,
           });
           result.itemsActioned++;
-          actionSummary[actionMethod] = (actionSummary[actionMethod] ?? 0) + 1;
+          actionSummary[action.method] = (actionSummary[action.method] ?? 0) + 1;
         } catch (actionErr) {
-          deps.log?.warn(
-            `[housekeeping] ${actionMethod} for machine ${machineId ?? "default"}: ${String(actionErr)}`,
-          );
+          warn(`${action.method} failed: ${String(actionErr)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
+  }
+
+  if (Object.keys(warnings).length > 0) result.skippedReasons = warnings;
+  if (rpcFailures.length > 0) {
+    result.status = "error";
+    result.error = `bb--storage-retention calls failed: ${rpcFailures.join("; ")}`;
   }
 
   deps.journal.record({
@@ -182,12 +205,12 @@ export async function runStorageNative(
     module: "storage.native",
     mode,
     action: mode === "apply" ? "clean" : "report",
-    targetId: "bb--storage-retention",
+    targetId: PLUGIN_ID,
     targetType: "storage",
-    details: JSON.stringify({ pluginState, preview, hostsCount: hosts.length, actions: actionSummary }),
-    status: "ok",
+    details: JSON.stringify({ pluginState, preview, hostsCount: hostIds.length, actions: actionSummary, rpcFailures }),
+    status: rpcFailures.length > 0 ? "failed" : "ok",
     reason: mode === "apply"
-      ? `Storage retention actions executed across ${hosts.length || 1} machines`
+      ? `Storage retention actions executed across ${hostIds.length} hosts`
       : "Storage retention adapter scan and preview completed",
   });
 

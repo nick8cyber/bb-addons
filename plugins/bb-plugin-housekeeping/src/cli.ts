@@ -65,8 +65,11 @@ export async function executeHousekeepingCli(
       case "report": {
         const targetModule = (options.module as string) || undefined;
         let results;
+        // §9: `report --module M` is a diagnostic dry-run that runs M even when
+        // M or the whole plugin is disabled; plain `report` runs only enabled
+        // modules and nothing when `config.enabled: false`. Never apply.
         if (targetModule) {
-          results = [await engine.runModule(targetModule, { dryRun: true })];
+          results = [await engine.runModule(targetModule, { diagnostic: true })];
         } else {
           results = await engine.runAll({ dryRun: true });
         }
@@ -81,6 +84,16 @@ export async function executeHousekeepingCli(
           out += `    Status: ${r.status}\n`;
           out += `    Items examined: ${r.itemsExamined}\n`;
           out += `    Items eligible: ${r.itemsActioned}\n`;
+          if (r.protection) {
+            out += `    Protection checked: automations=${r.protection.checked.automations}, orchestrator=${r.protection.checked.orchestrator}\n`;
+            out += `    Protection unavailable: ${r.protection.unavailable.length}\n`;
+            for (const w of r.protection.warnings) out += `      ! ${w}\n`;
+          }
+          if (r.candidateReport) {
+            const c = r.candidateReport;
+            out += `    Candidates: ${c.total} (hidden ${c.byVisibility.hidden}, visible ${c.byVisibility.visible}, unknown ${c.byVisibility.unknown}, nonHidden ${c.nonHidden})\n`;
+          }
+          if (r.error) out += `    Error: ${r.error}\n`;
           if (r.bytesFreed) {
             out += `    Estimated space to free: ${(r.bytesFreed / (1024 * 1024)).toFixed(1)} MB\n`;
           }
@@ -98,7 +111,8 @@ export async function executeHousekeepingCli(
       case "run": {
         const targetModule = (options.module as string) || undefined;
         const dryRun = Boolean(options["dry-run"]);
-        // §9: manual CLI execution must not bypass a module configured as
+        // §9: `run` (with or without --dry-run) always honours `config.enabled`
+        // and `modules[M].enabled`, and must not bypass a module configured as
         // `mode: "report"`. `--apply/--force` are intentionally not honored;
         // apply happens only for modules whose config mode is already apply.
         let results;

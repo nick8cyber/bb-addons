@@ -37,8 +37,9 @@ export interface ThreadsArchiveIdleConfig {
   idleDays: number;
   schedule: string;
   /**
-   * Opt-in archiving of idle root threads (§6.2). Default `false`: the module
-   * never selects or archives a thread whose `visibility` is not `"hidden"`.
+   * Opt-in archiving of idle hidden root threads (§6.2). Default `false`: root
+   * threads are never archived. `true` adds hidden roots only; a thread whose
+   * `visibility` is not `"hidden"` is never selected or archived at any value.
    */
   archiveRootThreads?: boolean;
   archiveHiddenSubagents?: ArchiveHiddenSubagentsConfig;
@@ -165,6 +166,29 @@ export interface JournalEntry {
   reason?: string | null;
 }
 
+/** Machine-readable protection polling result of `threads.archiveIdle` (§9). */
+export interface ProtectionReport {
+  checked: { automations: boolean; orchestrator: boolean };
+  unavailable: string[];
+  /** Non-blocking issues, e.g. an extra unreadable script file (§8). */
+  warnings: string[];
+}
+
+export interface CandidatePreviewEntry {
+  threadId: string;
+  visibility: string | null;
+  archivedAt: string | number | null;
+  kind: "root" | "subagent";
+}
+
+/** Machine-readable candidate counters of `threads.archiveIdle` (§9). */
+export interface CandidateReport {
+  total: number;
+  byVisibility: { hidden: number; visible: number; unknown: number };
+  nonHidden: number;
+  preview: CandidatePreviewEntry[];
+}
+
 export interface ModuleExecutionResult {
   module: string;
   mode: ModuleMode;
@@ -175,6 +199,8 @@ export interface ModuleExecutionResult {
   bytesFreed?: number;
   skippedReasons?: Record<string, number>;
   error?: string;
+  protection?: ProtectionReport;
+  candidateReport?: CandidateReport;
 }
 
 export interface OverallStatus {

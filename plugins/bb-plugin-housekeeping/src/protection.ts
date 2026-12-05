@@ -5,7 +5,15 @@ export interface ThreadProtectionSnapshot {
   automationTargets: Set<string>;
   dutyThreads: Set<string>;
   orchestratorRescues: Set<string>;
+  /** Reasons protection data is unavailable; any entry means fail-closed (§8). */
   unavailable: string[];
+  /** Non-blocking issues, e.g. an extra unreadable script file (§8). */
+  warnings: string[];
+  /**
+   * Which sources were actually polled in this call and finished (parsed or the
+   * failure recorded in `unavailable`), §9 `protection.checked`.
+   */
+  checked: { automations: boolean; orchestrator: boolean };
 }
 
 export interface ThreadProtectionQueryOptions {
@@ -24,6 +32,8 @@ export function emptyProtectionSnapshot(): ThreadProtectionSnapshot {
     dutyThreads: new Set<string>(),
     orchestratorRescues: new Set<string>(),
     unavailable: [],
+    warnings: [],
+    checked: { automations: false, orchestrator: false },
   };
 }
 
@@ -107,23 +117,41 @@ function isScriptAutomation(automation: Record<string, unknown>): boolean {
   return executionOf(automation)?.mode === "script";
 }
 
-/** Local paths of the script body: the stored copy BB runs, or an explicit script path. */
+/**
+ * Local paths of the script body: normative `execution.storedScriptPath`, plus
+ * tolerated fallbacks `execution.scriptPath` / `automation.scriptPath`
+ * (duplicates collapsed, §8).
+ */
 function scriptPathsOf(automation: Record<string, unknown>): string[] {
   const execution = executionOf(automation) ?? {};
   const paths = [execution.storedScriptPath, execution.scriptPath, automation.scriptPath];
   return Array.from(new Set(paths.filter((p): p is string => typeof p === "string" && p.length > 0)));
 }
 
+function automationIdOf(automation: Record<string, unknown>): string {
+  const id = automation.id ?? automation.automationId ?? automation.name;
+  return typeof id === "string" && id ? id : "<unknown automation>";
+}
+
+/**
+ * Recurring = active and `trigger.triggerType === "schedule"` (§8). Fallback
+ * fields (`trigger.cron`, `schedule`, string `type`/`kind`/`triggerType`) are
+ * honoured only towards more protection; `"once"` alone is not recurring.
+ */
 function isRecurringAutomation(automation: Record<string, unknown>): boolean {
   if (automation.enabled === false) return false;
-  const execution = automation.execution;
-  const schedule = automation.schedule ?? (execution && typeof execution === "object" ? (execution as Record<string, unknown>).schedule : undefined);
+  const trigger = automation.trigger;
+  if (trigger && typeof trigger === "object") {
+    const t = trigger as Record<string, unknown>;
+    if (t.triggerType === "schedule") return true;
+    if (typeof t.cron === "string" && t.cron.trim()) return true;
+  }
+  const execution = executionOf(automation);
+  const schedule = automation.schedule ?? execution?.schedule;
   if (typeof schedule === "string" && schedule.trim()) return true;
   if (schedule && typeof schedule === "object") return true;
   const type = automation.type ?? automation.kind ?? automation.triggerType;
-  if (typeof type === "string" && /recurr|cron|schedule|interval/i.test(type)) return true;
-  const trigger = automation.trigger;
-  return Boolean(trigger && typeof trigger === "object" && (trigger as Record<string, unknown>).triggerType === "schedule");
+  return typeof type === "string" && /recurr|cron|schedule|interval/i.test(type);
 }
 
 export interface PluginsApiLike {
@@ -144,7 +172,8 @@ export interface ProtectionProviderOptions {
  * Runtime protection source.
  * Addresses:
  * - O(1) single-RPC query for automations_overview (all projects; input null)
- * - Chunking <= 500 for orchestrator.housekeepingProtection (.max(500))
+ * - Chunking <= 500 for orchestrator.housekeepingProtection (.max(500)); an
+ *   empty id list still makes one call with `{ threadIds: [] }`
  * - Config flags check: disabled protection does not fail-closed when plugin is absent (§8)
  */
 export function createRpcThreadProtectionProvider(deps: ProtectionProviderOptions): ThreadProtectionProvider {
@@ -182,8 +211,9 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
       return snapshot;
     }
 
-    // 1. Automations query: one O(1) call per pass. `automations_list` requires
-    // `projectId` or `targetThreadId` (input {} is rejected with HTTP 400), so the
+    // 1. Automations query: exactly one call per pass, regardless of how many
+    // candidates there are (§8). `automations_list` requires `projectId` or
+    // `targetThreadId` (input {} is rejected with HTTP 400), so the
     // cross-project listing is `automations_overview` with input null.
     if (checkAutomations) {
       try {
@@ -202,14 +232,30 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
           const target = automationTargetThreadId(automation);
           if (target) protectedIds.add(target);
           if (automation.enabled !== false && isScriptAutomation(automation)) {
+            const automationId = automationIdOf(automation);
             const script = executionOf(automation)?.script;
-            if (typeof script === "string") {
+            const hasInline = typeof script === "string";
+            if (hasInline) {
               for (const id of extractThreadIds(script)) protectedIds.add(id);
             }
+            let filesRead = 0;
+            const unreadable: string[] = [];
             for (const path of scriptPathsOf(automation)) {
               const body = await readScript(path);
-              if (body) {
-                for (const id of extractThreadIds(body)) protectedIds.add(id);
+              if (body === null) {
+                unreadable.push(path);
+                continue;
+              }
+              filesRead++;
+              for (const id of extractThreadIds(body)) protectedIds.add(id);
+            }
+            if (!hasInline && filesRead === 0) {
+              // Fail-closed: an active script automation whose body cannot be
+              // read may reference any thread (§8).
+              snapshot.unavailable.push(`Automation ${automationId}: script body is unreadable`);
+            } else {
+              for (const path of unreadable) {
+                snapshot.warnings.push(`Automation ${automationId}: script file is unreadable (${path})`);
               }
             }
           }
@@ -221,13 +267,18 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
       } catch (err) {
         snapshot.unavailable.push(`Automation target data is unavailable: ${String(err)}`);
       }
+      snapshot.checked.automations = true;
     }
 
-    // 2. Orchestrator rescue query: chunked in slices of <= 500
-    if (checkOrchestrator && uniqueIds.length > 0) {
+    // 2. Orchestrator rescue query: chunked in slices of <= 500. At least one
+    // call per pass: an empty id list is sent as `{ threadIds: [] }` (§8), so a
+    // broken call is visible even when there are no candidates.
+    if (checkOrchestrator) {
       const CHUNK_SIZE = 500;
-      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
-        const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const chunks: string[][] = [];
+      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) chunks.push(uniqueIds.slice(i, i + CHUNK_SIZE));
+      if (chunks.length === 0) chunks.push([]);
+      for (const chunk of chunks) {
         try {
           const raw = await deps.pluginsApi.callRpc({
             pluginId: orchestratorPluginId,
@@ -236,6 +287,8 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
             outputSchema: housekeepingRescueOutputSchema,
           });
           const { undeliveredRescueThreadIds } = housekeepingRescueOutputSchema.parse(raw);
+          // The response may contain ids outside the request (an empty list means
+          // "no filter" on the orchestrator side); they are protected as usual.
           for (const id of undeliveredRescueThreadIds) {
             snapshot.orchestratorRescues.add(id);
           }
@@ -245,6 +298,7 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
         }
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
       }
+      snapshot.checked.orchestrator = true;
     }
 
     return snapshot;

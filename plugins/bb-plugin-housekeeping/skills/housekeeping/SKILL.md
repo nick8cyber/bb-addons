@@ -15,9 +15,9 @@ Unified maintenance and retention layer over BB core mechanisms:
 
 ```bash
 bb housekeeping status              # Show status, schedules, and recent runs
-bb housekeeping report [--module M] # Preview eligible deletions without taking action
-bb housekeeping run [--module M]    # Run cleanup passes
-bb housekeeping run --dry-run       # Run all modules in report/dry-run mode
+bb housekeeping report [--module M] # Preview without action; --module M runs M even if M or the plugin is disabled
+bb housekeeping run [--module M]    # Run cleanup passes (enabled modules only)
+bb housekeeping run --dry-run       # Run enabled modules in report/dry-run mode
 bb housekeeping journal [--since 7d]# Inspect the deletion audit log
 bb housekeeping config validate     # Check configuration schema and unknown keys
 bb housekeeping giant-thread-summary <id> # Extract Markdown summary for manual handoff
