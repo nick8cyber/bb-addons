@@ -77,6 +77,11 @@ const SITE_FAILURE_LABELS = {
   "unknown-dialog": "требуется подтверждение для аккаунта",
   "transient": "сбой запроса на аккаунте",
 };
+// WEB_GEMINI_FALLBACK_ORDER: accounts (по умолчанию) — сначала основной сайт на следующих аккаунтах,
+// затем другой сайт; site — прежний порядок: тот же аккаунт на другом сайте, затем следующий аккаунт.
+function fallbackOrder() {
+  return process.env.WEB_GEMINI_FALLBACK_ORDER?.toLowerCase() === "site" ? "site" : "accounts";
+}
 function defaultSiteMode() {
   const mode = process.env.WEB_GEMINI_SITE_MODE?.toLowerCase();
   return SITE_MODES.includes(mode) ? mode : STUDIO ? "auto" : "gemini";
@@ -2364,6 +2369,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let streamedAnswer = false;
       let retained = null;
       const triedAccounts = new Set();
+      // Порядок перехода в auto для нового чата. accounts (по умолчанию): основной сайт на всех аккаунтах,
+      // затем другой сайт. site (прежний): тот же аккаунт на другом сайте, затем следующий аккаунт.
+      const accountsFirst = autoSite && profile.account === "auto" && fallbackOrder() === "accounts";
+      let sitePhase = 0;
+      const triedBySite = new Map(newChatSites.map((x) => [x, new Set()]));
+      let phaseSwitch = null;
+      let lastFailureCategory = null;
 
       const loggedStallEvidence = new Set();
       const recordStallEvidence = (stallEvidence) => {
@@ -2673,12 +2685,25 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           return { cancelled: true };
         }
-        const bound = retained ?? await bindBackend(s, sessionId, profile, {
+        let bound = retained ?? await bindBackend(s, sessionId, profile, accountsFirst ? {
+          excludeId: triedBySite.get(newChatSites[sitePhase]),
+          sites: [newChatSites[sitePhase]],
+        } : {
           allowSameBackend: stallRetries > 0 || recoveringReview,
           excludeId: autoSite ? triedAccounts : excludeBackendId,
           sites: sitesForSession(s),
         });
         retained = null;
+        if (accountsFirst && bound.error && sitePhase === 0 && !task?.resume?.convId) {
+          // На основном сайте свободных и непробованных аккаунтов нет: дальше — другой сайт.
+          sitePhase = 1;
+          phaseSwitch = { switchedFrom: newChatSites[0], failureCategory: lastFailureCategory ?? "cooldown" };
+          continue;
+        }
+        if (accountsFirst && phaseSwitch && bound.backend) {
+          bound = { ...bound, ...phaseSwitch };
+          phaseSwitch = null;
+        }
         if (bound.error) {
           if (task?.resume?.convId && s.convId && !resumeFallbackDone) {
             // Прежний backend недоступен — повторная доставка в новый чат.
@@ -3608,7 +3633,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           const canFallback = autoSite && !s.convId && !streamedAnswer && !deadlineError &&
             (recoveredReview || cls.rotatable || refused || ["upload-consent", "permission", "url-context"].includes(cls.category));
-          const alternateSite = canFallback && (recoveredReview || site === newChatSites[0])
+          // При accountsFirst новый чат (и переход ревью со сводкой) идёт на основной сайт следующего аккаунта.
+          const alternateSite = canFallback && !accountsFirst && (recoveredReview || site === newChatSites[0])
             ? newChatSites.find((candidate) => candidate !== site) : undefined;
           const cooled = await settleBackend(backend.id, sessionId, cls.untilMs, task ? "task request failed" : hint || errorMessage,
             cls.parkedReason, cls.lockedModel, LEDGER_FILE, LOCK_FILE, { site, alternateSite, model: profile.model, category: cls.category });
@@ -3617,6 +3643,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
+          if (accountsFirst) {
+            if (!canFallback) throw err;
+            triedBySite.get(site).add(backend.id);
+            lastFailureCategory = cls.category;
+            s.backend = null;
+            continue;
+          }
           if (autoSite) {
             if (!canFallback || (cooled !== "retained" && profile.account !== "auto")) throw err;
             if (cooled === "retained") {

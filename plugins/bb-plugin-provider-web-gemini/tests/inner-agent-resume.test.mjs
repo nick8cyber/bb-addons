@@ -292,12 +292,16 @@ test("lost review conversation moves to another account using a bounded journal 
 });
 
 test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat with the review summary", async (t) => {
+  // With a single account the accounts-first order reaches Gemini Web after AI Studio; the old
+  // site order keeps the lease of the same account for the other site.
+  for (const order of ["accounts", "site"]) await t.test(order, async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, `({ site, count }) => {
     if (site === "gemini") return { text: ${JSON.stringify(FINAL)}, convId: "web-temp-replacement" };
     if (count === 2) throw Object.assign(new Error("lost"), { code: "WEB_GEMINI_CONVERSATION_LOST" });
     return { text: ${JSON.stringify(READ)}, convId: "studio-original" };
-  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1" } });
+  }`, { splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", WEB_GEMINI_AISTUDIO_TEMPORARY: "1",
+    WEB_GEMINI_FALLBACK_ORDER: order } });
   const reply = await app.prompt(await app.newSession(), firstReview);
   assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
   const [first, failed, next] = app.requests();
@@ -308,7 +312,7 @@ test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat w
   assert.equal(next.stopOnAccountGate, true);
   assert.equal(next.headless, "xvfb");
   assert.equal(next.account, first.account);
-  assert.equal(next.lease, failed.lease);
+  if (order === "site") assert.equal(next.lease, failed.lease);
   assert.equal(next.convId, null);
   assert.equal(next.isNewChat, true);
   assert.match(next.prompt, /Сводка прерванного ревью/);
@@ -320,6 +324,7 @@ test("auto routes a lost AI Studio conversation to a temporary Gemini Web chat w
   assert.equal(turn.record.compaction.number, 1);
   assert.equal(turn.record.metrics.requests, 3);
   assert.ok(turn.record.budgets.contextBytes > Buffer.byteLength(next.prompt));
+  });
 });
 
 test("a pending replacement with a model summary preserves guarded delivery after account loss", async (t) => {
@@ -1155,8 +1160,9 @@ test("auto tries both sites on each account, resends files and pins the restored
     }
     return { convId: "web-temp-fixture", text: 'Report body\n{"verdict":"OK","blockers":0}' };
   }, {
+    // Прежний порядок перехода (значение настройки): тот же аккаунт на другом сайте под той же арендой.
     backends, splitDrivers: true,
-    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500" },
+    env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_HEADLESS: "native", WEB_GEMINI_MAX_PROMPT_BYTES: "7500", WEB_GEMINI_FALLBACK_ORDER: "site" },
   });
   const sessionId = await app.newSession();
   const setOption = (configId, value) => app.send("session/set_config_option", { sessionId, configId, value });
@@ -1268,7 +1274,8 @@ test("a stock refusal retries once before auto switches sites", async (t) => {
     ["gemini", null], ["gemini", null], ["aistudio", null],
   ]);
   assert.equal(requests[0].prompt, requests[1].prompt);
-  assert.equal(requests[0].lease, requests[2].lease);
+  // единственный аккаунт пула: после отказа на основном сайте другой сайт берёт его заново
+  assert.deepEqual(requests.map(({ account }) => account), ["web-fixture", "web-fixture", "web-fixture"]);
   const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
   assert.equal(state.accounts["web-fixture"].cooldownUntilMs, 0);
   const { key } = records(app.state)[0];
@@ -1481,8 +1488,9 @@ test("the Web breaker preserves a usable account for a second session while auto
   }, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE_MODE: "auto" } });
 
   assert.equal((await auto.prompt(await auto.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  // сначала основной сайт на обоих аккаунтах, затем другой сайт
   assert.deepEqual(auto.requests().map(({ site, account }) => [site, account]), [
-    ["gemini", "acc1"], ["aistudio", "acc1"], ["gemini", "acc2"], ["aistudio", "acc2"],
+    ["gemini", "acc1"], ["gemini", "acc2"], ["aistudio", "acc1"], ["aistudio", "acc2"],
   ]);
   const ledger = JSON.parse(readFileSync(join(auto.state, "accounts-state.json"), "utf8"));
   assert.equal(ledger.breaker.account, "acc2");
@@ -1667,6 +1675,59 @@ test("a repeated URL Context callout mid-conversation ends the turn without swit
     [["aistudio", null], ["aistudio", "fixture-conversation-1"], ["aistudio", "fixture-conversation-1"]]);
 });
 
+test("auto tries the primary site on every account before switching sites; the old order is a setting", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  // AI Studio перегружен на обоих аккаунтах, Gemini Web отвечает только со второй попытки.
+  const model = `({ site }) => {
+    if (site === "aistudio") throw Object.assign(new Error("AI Studio model error: Model isn't available right now"), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
+    const fs = require("node:fs");
+    const marker = process.env.FIXTURE_WEB_MARKER;
+    if (!fs.existsSync(marker)) { fs.writeFileSync(marker, "1"); throw Object.assign(new Error("Gemini Web stalled"), { code: "WEB_GEMINI_STALLED" }); }
+    return { text: "OK" };
+  }`;
+  for (const [order, expected] of [
+    [undefined, ["aistudio", "aistudio", "gemini", "gemini"]],
+    ["site", ["aistudio", "gemini", "aistudio", "gemini"]],
+  ]) {
+    const marker = join(repo.tmp, "web-marker-" + (order ?? "default"));
+    const app = fixture(t, repo, model, { owner: false, backends, splitDrivers: true, env: {
+      WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto", FIXTURE_WEB_MARKER: marker,
+      ...(order ? { WEB_GEMINI_FALLBACK_ORDER: order } : {}),
+    } });
+    const response = await app.prompt(await app.newSession(), "Say OK");
+    assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+    const requests = app.requests();
+    assert.deepEqual(requests.map(({ site }) => site), expected, order ?? "accounts");
+    // на каждом сайте аккаунты не повторяются
+    for (const site of ["aistudio", "gemini"]) {
+      const accounts = requests.filter((r) => r.site === site).map((r) => r.account);
+      assert.equal(new Set(accounts).size, accounts.length, site);
+    }
+    assert.ok(requests.filter((r) => r.site === "gemini").every((r) => r.temporary && r.stopOnAccountGate));
+  }
+});
+
+test("accounts-first fallback respects cooldown per account and site", async (t) => {
+  const repo = setup(t);
+  const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+  const app = fixture(t, repo, `({ site }) => {
+    if (site === "aistudio") throw Object.assign(new Error("AI Studio rate limit: You've reached your rate limit"), { code: "WEB_GEMINI_AISTUDIO_RATE_LIMIT" });
+    return { text: "OK" };
+  }`, { owner: false, backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto" } });
+  assert.equal((await app.prompt(await app.newSession(), "Say OK")).result?.stopReason, "end_turn");
+  assert.deepEqual(app.requests().map(({ site }) => site), ["aistudio", "aistudio", "gemini"]);
+  // AI Studio охлаждён на обоих аккаунтах, Gemini Web — нет: следующий новый чат сразу идёт в Gemini Web.
+  const next = await app.prompt(await app.newSession(), "Say OK again");
+  assert.equal(next.result?.stopReason, "end_turn", JSON.stringify(next.error));
+  assert.deepEqual(app.requests().slice(3).map(({ site }) => site), ["gemini"]);
+  const state = JSON.parse(readFileSync(join(app.state, "accounts-state.json"), "utf8"));
+  for (const id of ["acc1", "acc2"]) {
+    assert.ok(state.accounts[id].aistudio.cooldownUntilMs > Date.now(), id);
+    assert.ok(!(state.accounts[id].cooldownUntilMs > Date.now()), id + ": Gemini Web stays open");
+  }
+});
+
 test("a lean Studio review gets the Studio tool line and recovers a repeated URL Context callout in a new chat", async (t) => {
   for (const mode of ["auto", "aistudio"]) await t.test(mode, async (t) => {
     const repo = setup(t);
@@ -1801,6 +1862,71 @@ test("server start drops request log rows older than the metrics retention", asy
   const rows = requestRows(first.state);
   assert.equal(rows.length, 2);
   assert.ok(rows.every(({ sessionId }) => sessionId !== "old"));
+});
+
+test("a review failing mid-conversation on AI Studio continues with its summary on AI Studio of the next account", async (t) => {
+  // Раздача 30: AI Studio одного аккаунта посреди разговора отвечает «Model isn't available».
+  for (const withSummary of [false, true]) await t.test(withSummary ? "model summary" : "exchange digest", async (t) => {
+    const repo = setup(t);
+    const backends = ["acc1", "acc2"].map((id, i) => ({ id, cdp: 19223 + i, profileDir: repo.tmp, tier: "pro" }));
+    const app = fixture(t, repo, `({ site, account, convId }) => {
+      if (site === "gemini") return { convId: "web-temp-review", text: ${JSON.stringify(FINAL)} };
+      globalThis.first ??= account;
+      globalThis.calls = (globalThis.calls ?? 0) + 1;
+      if (account !== globalThis.first) return { text: ${JSON.stringify(FINAL)} };
+      const script = ${withSummary}
+        ? [${JSON.stringify(READ)}, ${JSON.stringify(SUMMARY)}, ${JSON.stringify(READ)}]
+        : [${JSON.stringify(READ)}];
+      if (globalThis.calls <= script.length) return { text: script[globalThis.calls - 1] };
+      throw Object.assign(new Error("AI Studio model error: Model isn't available right now"), { code: "WEB_GEMINI_AISTUDIO_UNAVAILABLE" });
+    }`, { backends, splitDrivers: true, env: { WEB_GEMINI_SITE: "aistudio", WEB_GEMINI_SITE_MODE: "auto",
+      WEB_GEMINI_AISTUDIO_TEMPORARY: "1", WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES: "0" },
+    settings: { context: withSummary ? { compactAfterRounds: 1, maxChatTransitions: 2 } : {} } });
+    const reply = await app.prompt(await app.newSession(), firstReview);
+    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+    const requests = app.requests();
+    assert.ok(requests.every(({ site }) => site === "aistudio"), "Gemini Web is not used while AI Studio has another account");
+    const last = requests.at(-1);
+    assert.notEqual(last.account, requests[0].account);
+    assert.equal(last.isNewChat, true);
+    assert.ok(last.temporary);
+    assert.match(last.prompt, /Сводка прерванного ревью/);
+    if (withSummary) assert.ok(last.prompt.includes(SUMMARY));
+    const [{ key }] = records(app.state);
+    const [turn] = turns(app.state, key);
+    assert.equal(turn.record.compaction.number, withSummary ? 2 : 1);
+    assert.equal(turn.record.compaction.fromModel, withSummary);
+    assert.equal(turn.record.outcome, "passed");
+  });
+});
+
+test("a stock error reply to a summary request or a verdict repair is a refusal, not an answer", async (t) => {
+  // Раздача 31: Gemini Web отвечает «I encountered an error doing what you asked…» вместо содержания.
+  const stock = "I encountered an error doing what you asked. Could you try again?";
+  for (const step of ["summary", "repair"]) await t.test(step, async (t) => {
+    const repo = setup(t);
+    const script = step === "summary"
+      ? [READ, stock, FINAL]
+      : ["Report body without the verdict line", stock, FINAL];
+    const app = fixture(t, repo, `({ count }) => ({ convId: "web-temp-" + (count === 3 ? "b" : "a"),
+      text: ${JSON.stringify(script)}[count - 1] })`, { splitDrivers: true,
+      env: { WEB_GEMINI_SITE: "gemini", WEB_GEMINI_SITE_MODE: "gemini" },
+      settings: { context: step === "summary" ? { compactAfterRounds: 1 } : {} } });
+    const reply = await app.prompt(await app.newSession(), firstReview);
+    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply.error));
+    const requests = app.requests();
+    assert.equal(requests.length, 3);
+    if (step === "summary") assert.match(requests[1].prompt, /Сожми состояние ревью/);
+    else assert.match(requests[1].prompt, /Correct the previous reply/);
+    assert.equal(requests[2].isNewChat, true);
+    const [{ key }] = records(app.state);
+    const [turn] = turns(app.state, key);
+    assert.equal(turn.record.outcome, "passed");
+    assert.equal(turn.record.compaction.fromModel, false);
+    const dir = journalTurnsDir(app.state, key, turn.record.turnNo);
+    assert.equal(readFileSync(join(dir, "answer.txt"), "utf8"), FINAL);
+    assert.ok(!readFileSync(join(dir, "exchanges.jsonl"), "utf8").includes("I encountered an error"));
+  });
 });
 
 test("dialog wave and the common log contain site, hash and masked excerpt", async (t) => {
