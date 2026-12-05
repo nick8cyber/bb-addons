@@ -22,6 +22,7 @@ import type {
 } from "./store.js";
 import { normalizeTaskKey } from "./store.js";
 import {
+  DEFAULT_MAX_REVIEW_ROUNDS,
   resolveTransition,
   type TransitionCounters,
   type TransitionEvent,
@@ -443,7 +444,7 @@ export function matrixEdges(
   mode: ConfirmationMode,
   opts: { maxRounds?: number; hasSpecPath?: boolean } = {},
 ): GraphEdge[] {
-  const maxRounds = opts.maxRounds ?? 6;
+  const maxRounds = opts.maxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
   const hasSpecPath = opts.hasSpecPath === true;
   const cacheKey = `${route}:${mode}:${maxRounds}:${hasSpecPath ? 1 : 0}`;
   const hit = graphCache.get(cacheKey);
@@ -583,7 +584,7 @@ function roundCapExceeded(
   const same = cur === tgt;
   // §32.5.8 / PLUG-432: shadow repeat classification uses the default
   // review-round ceiling (6); release attempts stay capped at 3 below.
-  const maxReviewRounds = configuredMaxRounds ?? 6;
+  const maxReviewRounds = configuredMaxRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
   if (action.command === "delegate") {
     if (tgt === "review" && task.code_review_rounds >= maxReviewRounds) return true;
     if (tgt === "spec_review" && task.spec_review_rounds >= maxReviewRounds) return true;
