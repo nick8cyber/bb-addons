@@ -983,11 +983,17 @@ function main() {
         unlinkSync(STDERR_FILE);
       } catch {}
     }
-    process.exit(code);
+    // Queue the callback behind the final reply. A stalled reader gets only
+    // the time remaining on the shutdown deadline.
+    if (process.stdout.destroyed || process.stdout.writableLength === 0) {
+      process.exit(code);
+    }
+    process.stdout.write("", () => process.exit(code));
   }
 
   function shutdown(reason) {
     if (shuttingDown) return;
+    const deadline = performance.now() + SHUTDOWN_DEADLINE_MS;
     shuttingDown = true;
     activeShutdownReason = reason;
     acceptingClientInput = false;
@@ -1055,13 +1061,14 @@ function main() {
       treeTracker.signalTree("SIGKILL");
       finishShutdown(exitCode);
     }, finishAt);
-    // Insurance only. The normal control pass above is earlier; this deadline is
-    // referenced too, so an empty event loop cannot skip the ladder.
+    // The control pass may already have cleaned up and be waiting on stdout.
+    // Enforce the same deadline even when finishShutdown is a no-op.
     setTimeout(() => {
       treeTracker.updateSnapshot();
       treeTracker.signalTree("SIGKILL");
       finishShutdown(exitCode);
-    }, SHUTDOWN_DEADLINE_MS);
+      process.exit(exitCode);
+    }, Math.max(0, deadline - performance.now()));
   }
 
   // Parent-death watchdog: a reparented ppid means the bridge worker is gone.
