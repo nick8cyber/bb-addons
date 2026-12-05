@@ -2019,3 +2019,73 @@ test("§33.0 run-queue CLI blocks a private task before provider dispatch and gi
   );
   assert.notEqual(branch.status, 0, "task branch must not exist after the pre-dispatch refusal");
 });
+
+test("§35.8 status <KEY> returns graph state, delegations and releases; missing key is not-found", async () => {
+  const host = await hostWith();
+  const store = new DelegationStore(host.bb.storage.database());
+  store.insertTask({
+    taskKey: "ST442-1",
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "medium",
+    confirmationMode: "auto",
+  });
+  store.updateTask("ST442-1", {
+    node: "spec_review",
+    status: "running",
+    spec_review_rounds: 2,
+    code_review_rounds: 1,
+  });
+  const delegation = store.insert({
+    taskKey: "ST442-1",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "simple",
+    preset: "simple",
+    provider: "acp-opencode",
+  });
+  store.setStatus(delegation.id, "running");
+  const release = store.insertRelease({
+    taskKey: "ST442-1",
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    repoPath: "/repo",
+    branch: "work",
+    targetAction: "push",
+    targetBranch: "main",
+  });
+  store.updateRelease(release.id, { status: "failed", error: "check failed" });
+
+  const json = await host.harness.runCli(["status", "ST442-1", "--json"], { threadId: "thr_coord" });
+  assert.equal(json.exitCode, 0, json.stderr);
+  const body = JSON.parse(json.stdout);
+  assert.equal(body.ok, true);
+  assert.equal(body.task.task_key, "ST442-1");
+  assert.equal(body.task.route, "feature");
+  assert.equal(body.task.node, "spec_review");
+  assert.equal(body.task.status, "running");
+  assert.equal(body.task.spec_review_rounds, 2);
+  assert.equal(body.task.code_review_rounds, 1);
+  assert.equal(body.activeDelegation.id, delegation.id);
+  assert.equal(body.delegations[0].id, delegation.id);
+  assert.equal(body.releases[0].id, release.id);
+
+  const text = await host.harness.runCli(["status", "ST442-1"], { threadId: "thr_coord" });
+  assert.equal(text.exitCode, 0, text.stderr);
+  assert.match(
+    text.stdout.split("\n")[0] ?? "",
+    /^task ST442-1: route=feature node=spec_review status=running spec_review_rounds=2 code_review_rounds=1$/,
+  );
+  assert.match(text.stdout, /release#\d+ ST442-1 status=failed/);
+
+  const missing = await host.harness.runCli(["status", "ST442-404", "--json"], { threadId: "thr_coord" });
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.stderr + missing.stdout, /not-found|ST442-404/);
+
+  const bare = await host.harness.runCli(["status", "--json"], { threadId: "thr_coord" });
+  assert.equal(bare.exitCode, 0);
+  const bareBody = JSON.parse(bare.stdout);
+  assert.ok(Array.isArray(bareBody.delegations));
+  assert.equal(bareBody.task, undefined);
+});

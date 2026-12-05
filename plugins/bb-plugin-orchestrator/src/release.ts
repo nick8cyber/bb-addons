@@ -2433,6 +2433,7 @@ const PRE_COMMIT_MESSAGE_KEYS = [
   "helperNoCommit",
   "foreignCopy",
   "architectNoCode",
+  "specNoCode",
   "dbUnavailable",
   "projectsRegistryMissing",
 ] as const;

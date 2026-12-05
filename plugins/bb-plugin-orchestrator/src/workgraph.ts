@@ -4621,13 +4621,37 @@ function isSpecAmendAcceptanceRule(resolution: TransitionResolution): boolean {
 }
 
 /** PLUG-432: refusal while an open amendment has no contract on its reviewed SHA. */
-function specAmendContractPendingError(taskKey: string, payload: Record<string, unknown>): OrchestratorError {
+export function specAmendContractPendingError(
+  taskKey: string,
+  payload: Record<string, unknown>,
+  taskMode: WorkGraphMode,
+  task?: TaskQueueRow,
+): OrchestratorError {
   const pre = typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : "?";
-  return new OrchestratorError(
-    "spec-gate-violation",
-    `spec-gate-violation: правка спецификации задачи ${taskKey} после кода (от ${pre}) ещё не принята: договор приёмки на проверенную версию спецификации не записан`,
-    `Задача ждёт в spec_review: прогони spec_review диапазона ${pre}..<новая версия спецификации> (bb orchestrator delegate ${taskKey} --level spec_review --base-sha ${pre} --from <sha>) или верни её на правку спецификации`,
-  );
+  const candidate = [task?.spec_sha, payload.spec_sha, payload.specSha]
+    .find((value): value is string =>
+      typeof value === "string" &&
+      /^[0-9a-f]{40}$/i.test(value) &&
+      value !== pre,
+    );
+  const rangeEnd = candidate ?? "новой версии спецификации";
+  const message = `spec-gate-violation: правка спецификации задачи ${taskKey} после кода (от ${pre}) ещё не принята: договор приёмки на проверенную версию спецификации не записан`;
+  if (taskMode === "strict") {
+    const statusCommand = `bb orchestrator status ${taskKey}`;
+    const manualReturn =
+      task?.route === "feature" && task.node === "spec_review" && task.status === "running"
+        ? `; пока задача feature остаётся в spec_review/running, допустим ручной возврат: bb orchestrator reject ${taskKey} --target spec --reason spec-amend-pending`
+        : "";
+    return new OrchestratorError(
+      "spec-gate-violation",
+      message,
+      `Задача ждёт в spec_review: правка спецификации ${pre}..${rangeEnd} ещё не принята, конвейер run-queue не переведёт её в code. Проверь состояние графа: ${statusCommand}${manualReturn}`,
+    );
+  }
+  const hint = candidate
+    ? `Задача ждёт в spec_review: прогони spec_review диапазона ${pre}..${candidate} (bb orchestrator delegate ${taskKey} --level review --kind spec_review --base-sha ${pre} --from ${candidate}) или верни её на правку спецификации`
+    : `Задача ждёт в spec_review: сначала сдай чистый документационный коммит спецификации поверх ${pre}, затем прогони spec_review диапазона от ${pre} до нового коммита спецификации или верни её на правку спецификации`;
+  return new OrchestratorError("spec-gate-violation", message, hint);
 }
 
 /** PLUG-432: open/update/close the post-code spec amendment cycle in payload. */
@@ -8070,7 +8094,7 @@ async function advanceActiveTask(
                 task,
                 taskMode,
                 payload: parsePayload(freshTask.payload),
-                error: specAmendContractPendingError(task.task_key, payload),
+                error: specAmendContractPendingError(task.task_key, payload, taskMode, task),
                 now,
               });
               return false;

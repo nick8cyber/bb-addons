@@ -33,7 +33,7 @@ const HOOK_NAME = "pre-commit";
 // setting — the plugin rewrites this JSON block on install and whenever
 // the language changes (`renderPreCommit` in release.ts). This file
 // carries the Russian variant; English installs get en texts.
-const MESSAGES = {"finding":"{file}:{line} — {type}: {text}","findingWarn":"{file}:{line} — {type}: {text} (предупреждение)","typeMachine":"путь машины","typeThreadId":"id треда","typeEmail":"почта","typeSecret":"секрет","targetBranch":"в целевую ветку не коммитят, работай в копии задачи","coordinatorNoCode":"координатор код не пишет: delegate","coordinatorMixed":"координатор код не пишет: delegate (пути вне docs: {paths})","helperNoCommit":"помощник не коммитит, итог — текстом вызвавшему","foreignCopy":"коммит вне копии задачи","architectNoCode":"архитектор код не коммитит, итог сдаётся текстом","dbUnavailable":"база плагина недоступна ({error}) — проверена только целевая ветка","projectsRegistryMissing":"реестр проектов не найден — запрет целевой ветки только по слепку настроек; запусти bb orchestrator hooks install"};
+const MESSAGES = {"finding":"{file}:{line} — {type}: {text}","findingWarn":"{file}:{line} — {type}: {text} (предупреждение)","typeMachine":"путь машины","typeThreadId":"id треда","typeEmail":"почта","typeSecret":"секрет","targetBranch":"в целевую ветку не коммитят, работай в копии задачи","coordinatorNoCode":"координатор код не пишет: delegate","coordinatorMixed":"координатор код не пишет: delegate (пути вне docs: {paths})","helperNoCommit":"помощник не коммитит, итог — текстом вызвавшему","foreignCopy":"коммит вне копии задачи","architectNoCode":"архитектор код не коммитит, итог сдаётся текстом","specNoCode":"исполнитель спеки не коммитит код (кодовые пути: {paths})","dbUnavailable":"база плагина недоступна ({error}) — проверена только целевая ветка","projectsRegistryMissing":"реестр проектов не найден — запрет целевой ветки только по слепку настроек; запусти bb orchestrator hooks install"};
 function msg(k, p = {}) {
   return String(MESSAGES[k] ?? k).replace(/\{(\w+)\}/g, (m, n) =>
     n in p ? String(p[n]) : m,
@@ -143,6 +143,51 @@ export function isCoordinatorDocPath(p) {
   return false;
 }
 
+// §35.8 п.6: staged paths (both sides of rename/copy) and the hook-local
+// copy of the plugin's code-path predicate. The hook must stay
+// self-contained beside an installed gate, so it does not import src/.
+function readStagedPaths() {
+  const stagedRes = git(["diff", "--cached", "--name-status", "-C", "--find-copies-harder", "-z"]);
+  const tokens = (stagedRes.stdout ?? "").split("\0").filter((x) => x.length > 0);
+  const paths = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const status = tokens[i];
+    if (status.startsWith("R") || status.startsWith("C")) {
+      if (i + 1 < tokens.length) paths.push(tokens[++i]);
+      if (i + 1 < tokens.length) paths.push(tokens[++i]);
+    } else if (i + 1 < tokens.length) {
+      paths.push(tokens[++i]);
+    }
+  }
+  return paths;
+}
+
+const SPEC_CODE_EXTENSIONS = [
+  ".ts", ".js", ".mjs", ".cjs", ".jsx", ".tsx", ".py", ".go", ".rs",
+  ".java", ".c", ".cpp", ".h", ".sh", ".bash",
+];
+function isSpecCodePath(p) {
+  const clean = String(p).replace(/\\/g, "/").toLowerCase();
+  if (
+    clean.startsWith("docs/") ||
+    clean.includes("/specs/") ||
+    clean.startsWith("specs/") ||
+    clean.includes("/adr/") ||
+    clean.startsWith("adr/") ||
+    clean.endsWith(".md") ||
+    clean.endsWith(".txt") ||
+    clean.endsWith(".rst")
+  ) return false;
+  return (
+    clean.startsWith("src/") ||
+    clean.startsWith("lib/") ||
+    clean.startsWith("app/") ||
+    clean.startsWith("packages/") ||
+    clean.startsWith("plugins/") ||
+    SPEC_CODE_EXTENSIONS.some((ext) => clean.endsWith(ext))
+  );
+}
+
 // ── §24 п.2 (б) & §24.1 п.4–5: Роли агентов ──────────────────────────
 // The plugin database is opened read-only. Unavailable or unreadable —
 // a warning and rule (а) only; "no role" is a different, normal state.
@@ -162,18 +207,7 @@ if (threadId && lib) {
       const here = paths.top || lib.real(process.cwd());
       if (role === "orchestrator") {
         // §24.1 п.4: allowed doc paths only — both sides of a rename/copy count.
-        const stagedRes = git(["diff", "--cached", "--name-status", "-C", "--find-copies-harder", "-z"]);
-        const tokens = (stagedRes.stdout ?? "").split("\0").filter((t) => t.length > 0);
-        const stagedPaths = [];
-        for (let i = 0; i < tokens.length; i++) {
-          const status = tokens[i];
-          if (status.startsWith("R") || status.startsWith("C")) {
-            if (i + 1 < tokens.length) stagedPaths.push(tokens[++i]);
-            if (i + 1 < tokens.length) stagedPaths.push(tokens[++i]);
-          } else if (i + 1 < tokens.length) {
-            stagedPaths.push(tokens[++i]);
-          }
-        }
+        const stagedPaths = readStagedPaths();
         const nonDocs = [...new Set(stagedPaths.filter((p) => !isCoordinatorDocPath(p)))];
         if (nonDocs.length > 0) {
           if (nonDocs.length === new Set(stagedPaths).size) refuse("coordinatorNoCode");
@@ -206,13 +240,24 @@ if (threadId && lib) {
         let delegation = null;
         try {
           delegation = db.get(
-            "SELECT result_env_id FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
+            "SELECT result_env_id, level, attach FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
             threadId,
           );
         } catch (e) {
           console.warn(msg("dbUnavailable", { error: String(e?.message ?? e) }));
         }
         if (delegation) {
+          let specOnly = delegation.level === "spec";
+          try {
+            const attach = delegation.attach ? JSON.parse(String(delegation.attach)) : null;
+            specOnly = specOnly || attach?.specOnly === true;
+          } catch {}
+          if (specOnly) {
+            const offenders = [...new Set(readStagedPaths().filter((p) => isSpecCodePath(p)))];
+            if (offenders.length > 0) {
+              refuse("specNoCode", { paths: offenders.slice(0, 5).join(", ") });
+            }
+          }
           // §24 п.2 (б): only in the copy of its own task — the result
           // environment of the delegation, else the thread's environment,
           // compared by real path. Unknown path — refusal, never a guess.

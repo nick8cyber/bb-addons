@@ -64,7 +64,7 @@ export interface PolicyRoute {
 
 /** §2.3: what a level's delegation does — executes, only checks, or
  * researches (§21). */
-export type LevelRole = "auditor" | "executor" | "researcher" | "architect";
+export type LevelRole = "auditor" | "executor" | "researcher" | "architect" | "spec";
 
 export interface PolicyLevel {
   description?: string;
@@ -474,7 +474,8 @@ export function parsePolicy(
         value.role !== "auditor" &&
         value.role !== "executor" &&
         value.role !== "researcher" &&
-        value.role !== "architect"
+        value.role !== "architect" &&
+        value.role !== "spec"
       ) {
         err(`${path}.role`, t("pol.roleEnum"));
       }
@@ -507,7 +508,8 @@ export function parsePolicy(
         ...(value.role === "auditor" ||
         value.role === "executor" ||
         value.role === "researcher" ||
-        value.role === "architect"
+        value.role === "architect" ||
+        value.role === "spec"
           ? { role: value.role }
           : {}),
         chain,
@@ -1091,6 +1093,17 @@ export function levelRole(
   if (levelName === "research") return "researcher";
   if (levelName === "architect") return "architect";
   return "executor";
+}
+
+/** §35.8 (PLUG-442): a spec-writing level — either the canonical `spec`
+ * level or a policy level explicitly marked `role: "spec"`. The default
+ * role of the bare `spec` level remains executor for compatibility. */
+export function isSpecLevel(
+  policy: Policy | null | undefined,
+  levelName: string | null | undefined,
+): boolean {
+  if (!levelName) return false;
+  return levelName === "spec" || policy?.levels[levelName]?.role === "spec";
 }
 
 /**

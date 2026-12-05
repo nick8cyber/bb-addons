@@ -3067,3 +3067,343 @@ test("PLUG-432: after amendment abort the next code delegation continues from th
   assert.equal(res.ok, true);
   assert.equal(store.get(res.delegationId)!.continue_from, repo.pre);
 });
+
+// ── §35.8 (PLUG-442): automatic spec_review recognition ───────────────
+
+const SPEC_REVIEW_POLICY = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
+  levels: {
+    review: { chain: ["simple"] },
+    simple: { chain: ["simple"] },
+    complex: { chain: ["simple"] },
+    spec: { role: "spec", chain: ["simple"] },
+  },
+  routes: {
+    simple: { preset: "simple", provider: "acp-devin" },
+  },
+});
+
+function setupSpecReviewClone() {
+  const { repo } = makeClone();
+  const baseSha = gitR(repo, ["rev-parse", "origin/main"]);
+  gitR(repo, ["checkout", "-qb", "spec-work"]);
+  mkdirSync(join(repo, "docs/specs"), { recursive: true });
+  writeFileSync(join(repo, "docs/specs/auto.md"), "# Auto spec\n§1 requirement\n");
+  gitR(repo, ["add", "docs/specs/auto.md"]);
+  gitR(repo, ["commit", "-qm", "docs: auto spec"]);
+  const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+  return { repo, baseSha, headSha };
+}
+
+function specReviewDeps(repo: string) {
+  return makeDeps({
+    cli: wtCli(repo),
+    cmd: createCmd(),
+    repoRoot: repo,
+    localHostId: async () => "host_1",
+    policyText: SPEC_REVIEW_POLICY,
+  });
+}
+
+function attachOf(row: { attach: string | null }): Record<string, unknown> {
+  return row.attach ? JSON.parse(row.attach) as Record<string, unknown> : {};
+}
+
+test("§35.8 bare review on a clean docs range is promoted to spec_review with inferred base/head", async () => {
+  const { repo, baseSha, headSha } = setupSpecReviewClone();
+  const { deps, store } = specReviewDeps(repo);
+  const res = await runDelegate(
+    { taskKey: "PLUG-442A", level: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  const attach = attachOf(store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, baseSha);
+  assert.equal(attach.headSha, headSha);
+  assert.deepEqual(attach.specPaths, ["docs/specs/auto.md"]);
+  assert.equal(store.get(res.delegationId)!.continue_from, headSha);
+});
+
+test("§35.8 explicit kind review is never promoted to spec_review", async () => {
+  const { repo } = setupSpecReviewClone();
+  const { deps, store } = specReviewDeps(repo);
+  const res = await runDelegate(
+    { taskKey: "PLUG-442B", level: "review", kind: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  assert.notEqual(attachOf(store.get(res.delegationId)!).kind, "spec_review");
+});
+
+test("§35.8 bare review on a range containing code stays an ordinary review", async () => {
+  const { repo } = setupSpecReviewClone();
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src/code.ts"), "export const x = 1;\n");
+  gitR(repo, ["add", "src/code.ts"]);
+  gitR(repo, ["commit", "-qm", "code in range"]);
+  const { deps, store } = specReviewDeps(repo);
+  const res = await runDelegate(
+    { taskKey: "PLUG-442C", level: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  assert.notEqual(attachOf(store.get(res.delegationId)!).kind, "spec_review");
+});
+
+test("§35.8 review on a spec_review graph node infers the range without explicit flags", async () => {
+  const { repo, baseSha, headSha } = setupSpecReviewClone();
+  const { deps, store } = specReviewDeps(repo);
+  store.insertTask({
+    taskKey: "PLUG-442D",
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  });
+  store.updateTask("PLUG-442D", { node: "spec_review", status: "running" } as any);
+  const res = await runDelegate(
+    { taskKey: "PLUG-442D", level: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  const attach = attachOf(store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, baseSha);
+  assert.equal(attach.headSha, headSha);
+});
+
+test("§35.8 bare review over an accepted spec_sha infers the new docs-only amendment range", async () => {
+  const { repo, headSha: acceptedSha } = setupSpecReviewClone();
+  writeFileSync(join(repo, "docs/specs/auto.md"), "# Auto spec\n§1 requirement\n§2 amendment\n");
+  gitR(repo, ["add", "docs/specs/auto.md"]);
+  gitR(repo, ["commit", "-qm", "docs: amend accepted spec"]);
+  const amendedSha = gitR(repo, ["rev-parse", "HEAD"]);
+  const key = "PLUG-442E";
+  const { deps, store } = specReviewDeps(repo);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/auto.md",
+    specSha: acceptedSha,
+    approvalId: `appr:proj_bb:${key}:${acceptedSha}:1`,
+  });
+
+  const res = await runDelegate(
+    { taskKey: key, level: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  const attach = attachOf(store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, acceptedSha);
+  assert.equal(attach.headSha, amendedSha);
+});
+
+test("§35.8 bare review over a code result_sha infers the clean docs tail above it", async () => {
+  const { repo } = makeClone();
+  gitR(repo, ["checkout", "-qb", "spec-after-code"]);
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src/feature.ts"), "export const feature = true;\n");
+  gitR(repo, ["add", "src/feature.ts"]);
+  gitR(repo, ["commit", "-qm", "feat: implementation"]);
+  const codeSha = gitR(repo, ["rev-parse", "HEAD"]);
+  mkdirSync(join(repo, "docs/specs"), { recursive: true });
+  writeFileSync(join(repo, "docs/specs/after-code.md"), "# After code\n§1 amendment\n");
+  gitR(repo, ["add", "docs/specs/after-code.md"]);
+  gitR(repo, ["commit", "-qm", "docs: amendment after code"]);
+  const docsSha = gitR(repo, ["rev-parse", "HEAD"]);
+
+  const key = "PLUG-442F";
+  const { deps, store } = specReviewDeps(repo);
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  });
+  store.updateTask(key, { result_sha: codeSha } as any);
+
+  const res = await runDelegate(
+    { taskKey: key, level: "review", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  const attach = attachOf(store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, codeSha);
+  assert.equal(attach.headSha, docsSha);
+});
+
+function setupSpecReviewChainClone() {
+  const { repo } = makeClone();
+  const baseSha = gitR(repo, ["rev-parse", "origin/main"]);
+  gitR(repo, ["checkout", "-qb", "spec-chain"]);
+  mkdirSync(join(repo, "docs/specs"), { recursive: true });
+  const commitDoc = (name: string) => {
+    writeFileSync(join(repo, `docs/specs/chain-${name}.md`), `# Chain ${name}\n§1 requirement\n`);
+    gitR(repo, ["add", `docs/specs/chain-${name}.md`]);
+    gitR(repo, ["commit", "-qm", `docs: chain ${name}`]);
+    return gitR(repo, ["rev-parse", "HEAD"]);
+  };
+  const d1 = commitDoc("one");
+  const d2 = commitDoc("two");
+  const d3 = commitDoc("three");
+  const d4 = commitDoc("four");
+  return { repo, baseSha, d1, d2, d3, d4 };
+}
+
+function insertDoneExecutorResult(store: DelegationStore, key: string, sha: string) {
+  const row = store.insert({
+    taskKey: key,
+    coordinatorThreadId: "thr_coord",
+    projectId: "proj_bb",
+    level: "complex",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+    now: 200,
+  });
+  store.setStatus(row.id, "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(sha, row.id);
+}
+
+test("§35.8 spec_review head resolution follows (headSha | from) > continueFrom > HEAD and rejects conflicting heads", async () => {
+  const chain = setupSpecReviewChainClone();
+  const runCase = async (opts: {
+    key: string;
+    continueSha?: string;
+    delegate?: { headSha?: string; from?: string };
+    expectedHead: string;
+  }) => {
+    const { deps, store } = specReviewDeps(chain.repo);
+    if (opts.continueSha) insertDoneExecutorResult(store, opts.key, opts.continueSha);
+    const res = await runDelegate(
+      {
+        taskKey: opts.key,
+        level: "review",
+        caller: COORDINATOR,
+        ...(opts.delegate ?? {}),
+      } as any,
+      deps,
+    );
+    assert.equal(res.status, "running");
+    const row = store.get(res.delegationId)!;
+    const attach = attachOf(row);
+    assert.equal(attach.kind, "spec_review", opts.key);
+    assert.equal(attach.headSha, opts.expectedHead, opts.key);
+    assert.equal(row.continue_from, opts.expectedHead, opts.key);
+  };
+
+  await runCase({
+    key: "PLUG-442H1",
+    continueSha: chain.d3,
+    delegate: { headSha: chain.d2 },
+    expectedHead: chain.d2,
+  });
+  await runCase({
+    key: "PLUG-442H2",
+    continueSha: chain.d3,
+    delegate: { from: chain.d2 },
+    expectedHead: chain.d2,
+  });
+  await runCase({
+    key: "PLUG-442H3",
+    continueSha: chain.d3,
+    delegate: { headSha: chain.d2, from: chain.d2 },
+    expectedHead: chain.d2,
+  });
+  await runCase({
+    key: "PLUG-442H4",
+    continueSha: chain.d2,
+    expectedHead: chain.d2,
+  });
+  await runCase({
+    key: "PLUG-442H5",
+    expectedHead: chain.d4,
+  });
+
+  // §31.9/§35.8: different explicit heads are contradictory input, not a priority choice.
+  const mismatchKey = "PLUG-442H6";
+  const { deps, store } = specReviewDeps(chain.repo);
+  insertDoneExecutorResult(store, mismatchKey, chain.d3);
+  const before = store.list().length;
+  await assert.rejects(
+    runDelegate(
+      {
+        taskKey: mismatchKey,
+        level: "review",
+        caller: COORDINATOR,
+        headSha: chain.d1,
+        from: chain.d2,
+      } as any,
+      deps,
+    ),
+    (e: unknown) => (e as OrchestratorError).code === "spec-head-mismatch",
+  );
+  assert.equal(store.list().length, before, "conflicting heads refuse before store.insert");
+});
+
+test("§35.8 an explicit baseSha wins over task results and merge-base inference", async () => {
+  const chain = setupSpecReviewChainClone();
+  const key = "PLUG-442I";
+  const { deps, store } = specReviewDeps(chain.repo);
+  insertDoneExecutorResult(store, key, chain.d3);
+  const res = await runDelegate(
+    { taskKey: key, level: "review", baseSha: chain.d1, caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  const attach = attachOf(store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, chain.d1);
+  assert.equal(attach.headSha, chain.d3);
+});
+
+test("§35.8 node-derived spec_review hard-fails invalid ranges instead of degrading to review", async () => {
+  const makeFixture = (variant: "code" | "no-spec" | "empty") => {
+    if (variant === "code") {
+      const fixture = setupSpecReviewClone();
+      mkdirSync(join(fixture.repo, "src"), { recursive: true });
+      writeFileSync(join(fixture.repo, "src/code.ts"), "export const invalid = true;\n");
+      gitR(fixture.repo, ["add", "src/code.ts"]);
+      gitR(fixture.repo, ["commit", "-qm", "code after docs"]);
+      return { repo: fixture.repo };
+    }
+    const { repo } = makeClone();
+    gitR(repo, ["checkout", "-qb", "spec-invalid"]);
+    if (variant === "no-spec") {
+      writeFileSync(join(repo, "README.md"), "# Companion only\n");
+      gitR(repo, ["add", "README.md"]);
+      gitR(repo, ["commit", "-qm", "docs: companion without normative spec"]);
+    }
+    return { repo };
+  };
+
+  for (const variant of ["code", "no-spec", "empty"] as const) {
+    const key = `PLUG-442J-${variant.toUpperCase()}`;
+    const fixture = makeFixture(variant);
+    const { deps, store } = specReviewDeps(fixture.repo);
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_bb",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+    });
+    store.updateTask(key, { node: "spec_review", status: "running" } as any);
+    const before = store.list().length;
+    const err = await runDelegate(
+      { taskKey: key, level: "review", caller: COORDINATOR },
+      deps,
+    ).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "spec-review-invalid-range", `${variant}: ${err?.message}`);
+    assert.equal(store.list().length, before, `${variant}: refusal happened before store.insert`);
+  }
+});

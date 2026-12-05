@@ -7,6 +7,22 @@ description: The complete delegation coordinator workflow — decomposing work i
 
 You do not do the work yourself: you decompose, dispatch, verify, and merge. See `bb orchestrator instructions` for levels and routes — they are not in this skill text.
 
+## Work graph modes
+
+### `shadow` / `off` — direct three-step flow
+
+1. Write the spec: `bb orchestrator delegate <KEY> --level spec`.
+2. Review the spec: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
+3. Dispatch implementation from the reviewed commit: `bb orchestrator delegate <KEY> --level <level> --from <head>`.
+
+Never switch branches in the shared project checkout. If you need your own copy, open it with `bb orchestrator worktree create` and work there.
+
+### `workGraph: strict` — queue-managed flow
+
+Put tasks into the graph with `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <level>`. The `run-queue` service drives the nodes automatically. Direct `delegate`, `merge`, and `release` for a graph-managed task are blocked with `graph-managed`.
+
+The only narrow recovery exception is `bb orchestrator delegate <KEY> --level spec`, and only while `node=spec`, `status=running`, and the task has no active delegation. Manage the task with `bb orchestrator status <KEY>`, `bb orchestrator reroute`, `bb orchestrator reject <KEY> --target spec --reason "…"` where the route/node allows it, and `bb orchestrator resume <KEY>` from `stalled`/`deferred`; leaving `blocked` is owner-only.
+
 ## Procedure
 
 1. **Launch modes (auto vs manual).**
