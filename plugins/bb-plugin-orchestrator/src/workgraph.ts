@@ -36,6 +36,13 @@ import {
   resolveTaskSpecContract,
   parseContractFromText,
   resolveEffectiveApprovalMode,
+  inspectSpecReviewRange,
+  resolveHasSpecPath,
+  resolveSpecContractBaseline,
+  computeSpecDriftPaths,
+  reviewedContractPaths,
+  isDocOrSpecPath,
+  splitDocPaths,
   type SpecContract,
 } from "./spec-gate.js";
 import {
@@ -68,6 +75,7 @@ import {
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
   pickVerifiedRoute,
+  resolveMaxReviewRounds,
   type PolicyLoad,
   type Policy,
   type PolicyChecksConfig,
@@ -1330,6 +1338,8 @@ export async function runEnqueue(
               },
               mode: existing.confirmation_mode,
               counters: extractCounters(existing),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, existing),
             });
             if (vacuousTr.allowed) {
               delete (existingPayload as any).queued_stalled;
@@ -1637,6 +1647,16 @@ export async function runDequeue(
   payloadObj.cancelled_reason = reason ?? "dequeue";
 
   const now = deps.now ? deps.now() : Date.now();
+  const dequeueBefore = { ...payloadObj };
+  const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+    store: deps.store,
+    task,
+    payload: payloadObj,
+    resolution,
+    now,
+    actor: "owner",
+  });
+  payloadObj = transitionPayload;
   const res = deps.store.transitionTask(
     {
       taskKey: key,
@@ -1657,8 +1677,11 @@ export async function runDequeue(
       `не удалось отменить задачу ${key}: конфликт CAS`,
     );
   }
+  restoreSpecContractAfterAbort({
+    store: deps.store, task, before: dequeueBefore, after: transitionPayload, resolution, now,
+  });
 
-  return { ok: true, task: res.task! };
+  return { ok: true, task: deps.store.getTask(key) ?? res.task! };
 }
 
 /**
@@ -1831,6 +1854,7 @@ export async function runReject(
     ctx: PluginCliContext;
     workGraphMode: WorkGraphMode;
     now?: () => number;
+    policy?: Policy | null;
     dispatchNode?: (
       task: TaskQueueRow,
       node: TaskNode,
@@ -1841,7 +1865,12 @@ export async function runReject(
   // §31.9 п.5 (заход 9): двухшаговое восстановление. Диспетчера узлов в production
   // нет — reject не запускает исполнителя, а выдаёт готовую команду шага 2.
   if (out.task && target === "spec" && out.task.node === "spec" && !deps.dispatchNode) {
-    const step = specRecoveryNextStep(out.task.task_key, reason);
+    let preSha: string | undefined;
+    try {
+      const payload = out.task.payload ? JSON.parse(out.task.payload) : {};
+      if (typeof payload.pre_spec_amend_sha === "string") preSha = payload.pre_spec_amend_sha;
+    } catch {}
+    const step = specRecoveryNextStep(out.task.task_key, reason, preSha);
     return { ...out, ...step };
   }
   return out;
@@ -1851,8 +1880,9 @@ export async function runReject(
 export function specRecoveryNextStep(
   taskKey: string,
   reason: string | undefined,
+  preSha?: string,
 ): { nextCommand: string; nextStep: string } {
-  const nextCommand = `bb orchestrator delegate ${taskKey} --level spec`;
+  const nextCommand = `bb orchestrator delegate ${taskKey} --level spec${preSha ? ` --from ${preSha}` : ""}`;
   return {
     nextCommand,
     nextStep: `задача ${taskKey} возвращена в узел spec (причина: ${reason ?? "rejected"}); запусти спецификацию: ${nextCommand}`,
@@ -1918,6 +1948,8 @@ async function runRejectInner(
       event: { type: "owner_reject", isOwner: true, target: tgt, reason: reason! },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+      maxRounds: resolveMaxReviewRounds(deps.policy),
+      hasSpecPath: resolveHasSpecPath(deps.store, task),
       gateStage,
     });
 
@@ -1936,11 +1968,20 @@ async function runRejectInner(
       if (task.payload) rejectPayload = JSON.parse(task.payload);
     } catch {}
     delete rejectPayload.previous_status;
+    const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+      store: deps.store,
+      task,
+      payload: rejectPayload,
+      resolution,
+      now,
+      actor: "owner",
+    });
 
     const updates: Partial<TaskQueueRow> = {
-      payload: JSON.stringify(rejectPayload),
+      payload: JSON.stringify(transitionPayload),
       interaction_id: null,
     };
+    applyRouteEscalationUpdate(updates, transitionPayload);
     if (resolution.toStatus === "deferred") {
       updates.deferred_by = "owner";
       updates.deferred_reason = reason ?? "rejected at owner_gate";
@@ -2009,6 +2050,8 @@ async function runRejectInner(
       },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+      maxRounds: resolveMaxReviewRounds(deps.policy),
+      hasSpecPath: resolveHasSpecPath(deps.store, task),
     });
     if (!resolution.allowed) {
       throw new OrchestratorError(
@@ -2060,7 +2103,7 @@ async function runRejectInner(
         `возврат узла code возможен только в статусе running или stalled (current: ${task.status})`,
       );
     }
-    if (target && target !== "code" && !(task.route === "feature" && target === "spec")) {
+    if (target && target !== "code" && target !== "spec") {
       throw new OrchestratorError(
         "target-invalid",
         `недопустимая цель ${target} для узла code`,
@@ -2072,6 +2115,13 @@ async function runRejectInner(
         "permission-denied: owner-or-coordinator-only",
       );
     }
+    const active = deps.store.activeByTaskKey?.(key);
+    if (target === "spec" && active && (active.status === "running" || active.status === "dispatching")) {
+      throw new OrchestratorError(
+        "task-busy",
+        `task-busy: по задаче ${key} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
+      );
+    }
     const resolution = resolveTransition({
       route: task.route,
       node: "code",
@@ -2079,7 +2129,15 @@ async function runRejectInner(
       event: { type: "code_reject", reason: reason!, target: target as TaskNode | undefined, isOwnerOrCoordinator: true },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+      maxRounds: resolveMaxReviewRounds(deps.policy),
+      hasSpecPath: resolveHasSpecPath(deps.store, task),
     });
+    if (!resolution.allowed) {
+      throw new OrchestratorError(
+        resolution.errorCode ?? "invalid-status",
+        resolution.errorMessage ?? "reject failed",
+      );
+    }
 
     let rejectPayload: Record<string, unknown> = {};
     try {
@@ -2092,6 +2150,16 @@ async function runRejectInner(
       delete rejectPayload.spec_gate_error;
       delete rejectPayload.spec_gate_hint;
     }
+    const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+      store: deps.store,
+      task,
+      payload: rejectPayload,
+      resolution,
+      now,
+      actor: isOwner ? "owner" : "coordinator",
+    });
+    const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
+    applyRouteEscalationUpdate(updates, transitionPayload);
     const res = deps.store.transitionTask(
       {
         taskKey: key,
@@ -2102,7 +2170,7 @@ async function runRejectInner(
         actor: isOwner ? "owner" : "coordinator",
         reason: reason ?? "rejected",
         now,
-        updates: { payload: JSON.stringify(rejectPayload) },
+        updates,
       },
       now,
     );
@@ -2113,6 +2181,97 @@ async function runRejectInner(
       );
     }
     if (resolution.toNode === "spec" || resolution.toNode === "design") {
+      deps.store.revokeSpecContractApproval(key, now);
+    }
+    if (res.task && resolution.action?.dispatchNode && deps.dispatchNode) {
+      await deps.dispatchNode(res.task, resolution.action.dispatchNode);
+    }
+    return { ok: true, task: res.task! };
+  }
+
+  if (task.node === "checks" || task.node === "review" || task.node === "design_check") {
+    if (task.status !== "running" && task.status !== "stalled") {
+      throw new OrchestratorError(
+        "invalid-status",
+        `возврат узла ${task.node} возможен только в статусе running или stalled (current: ${task.status})`,
+      );
+    }
+    if (target !== "spec") {
+      throw new OrchestratorError(
+        "target-invalid",
+        `недопустимая цель ${target ?? "undefined"} для узла ${task.node}; используй --target spec`,
+      );
+    }
+    if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
+      throw new OrchestratorError(
+        "permission-denied",
+        "permission-denied: owner-or-coordinator-only",
+      );
+    }
+    const active = deps.store.activeByTaskKey?.(key);
+    if (active && (active.status === "running" || active.status === "dispatching")) {
+      throw new OrchestratorError(
+        "task-busy",
+        `task-busy: по задаче ${key} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
+      );
+    }
+    const resolution = resolveTransition({
+      route: task.route,
+      node: task.node,
+      status: task.status,
+      event: {
+        type: "post_code_reject",
+        reason: reason!,
+        target: "spec",
+        isOwnerOrCoordinator: true,
+      },
+      mode: task.confirmation_mode,
+      counters: extractCounters(task),
+      maxRounds: resolveMaxReviewRounds(deps.policy),
+      hasSpecPath: resolveHasSpecPath(deps.store, task),
+    });
+    if (!resolution.allowed) {
+      throw new OrchestratorError(
+        resolution.errorCode ?? "invalid-status",
+        resolution.errorMessage ?? "reject failed",
+      );
+    }
+
+    let rejectPayload: Record<string, unknown> = {};
+    try {
+      if (task.payload) rejectPayload = JSON.parse(task.payload);
+    } catch {}
+    const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+      store: deps.store,
+      task,
+      payload: rejectPayload,
+      resolution,
+      now,
+      actor: isOwner ? "owner" : "coordinator",
+    });
+    const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
+    applyRouteEscalationUpdate(updates, transitionPayload);
+    const res = deps.store.transitionTask(
+      {
+        taskKey: key,
+        expectedNode: task.node,
+        expectedStatus: task.status,
+        toNode: resolution.toNode,
+        toStatus: resolution.toStatus,
+        actor: isOwner ? "owner" : "coordinator",
+        reason: reason ?? "rejected",
+        now,
+        updates,
+      },
+      now,
+    );
+    if (!res.ok) {
+      throw new OrchestratorError(
+        "transition-failed",
+        `не удалось отклонить задачу ${key}: конфликт CAS`,
+      );
+    }
+    if (resolution.toNode === "spec") {
       deps.store.revokeSpecContractApproval(key, now);
     }
     if (res.task && resolution.action?.dispatchNode && deps.dispatchNode) {
@@ -2135,6 +2294,7 @@ export async function runResume(
     ctx: PluginCliContext;
     workGraphMode: WorkGraphMode;
     now?: () => number;
+    policy?: Policy | null;
     reopen?: boolean;
     cmd?: CmdRunner;
     repoRoot?: string;
@@ -2200,6 +2360,8 @@ export async function runResume(
         },
         mode: task.confirmation_mode,
         counters: extractCounters(task),
+        maxRounds: resolveMaxReviewRounds(deps.policy),
+        hasSpecPath: resolveHasSpecPath(deps.store, task),
       });
 
       if (!resolution.allowed) {
@@ -2261,6 +2423,8 @@ export async function runResume(
       event: { type: "resume" },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+        maxRounds: resolveMaxReviewRounds(deps.policy),
+        hasSpecPath: resolveHasSpecPath(deps.store, task),
     });
 
     const res = deps.store.transitionTask(
@@ -2291,9 +2455,10 @@ export async function runResume(
   if (task.status === "blocked") {
     assertOwnerOnly(deps.ctx);
 
+    const hasSpecPath = resolveHasSpecPath(deps.store, task);
     const validTargetsByRoute: Record<string, string[]> = {
       feature: ["code", "spec", "design", "release"],
-      fix: ["code", "release"],
+      fix: hasSpecPath ? ["code", "spec", "release"] : ["code", "release"],
       simple: ["code", "release"],
       docs: ["spec", "release"],
       research: ["research"],
@@ -2328,6 +2493,8 @@ export async function runResume(
       },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+        maxRounds: resolveMaxReviewRounds(deps.policy),
+        hasSpecPath,
     });
 
     if (!resolution.allowed) {
@@ -2337,7 +2504,20 @@ export async function runResume(
       );
     }
 
-    const updates: Partial<TaskQueueRow> = {};
+    let blockedPayload: Record<string, unknown> = {};
+    try {
+      if (task.payload) blockedPayload = JSON.parse(task.payload);
+    } catch {}
+    const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+      store: deps.store,
+      task,
+      payload: blockedPayload,
+      resolution,
+      now,
+      actor: "owner",
+    });
+    const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
+    applyRouteEscalationUpdate(updates, transitionPayload);
     if (resolution.counterUpdates) {
       Object.assign(updates, resolution.counterUpdates);
     }
@@ -2361,6 +2541,12 @@ export async function runResume(
         "transition-failed",
         `не удалось возобновить задачу ${key}: конфликт CAS`,
       );
+    }
+    restoreSpecContractAfterAbort({
+      store: deps.store, task, before: blockedPayload, after: transitionPayload, resolution, now,
+    });
+    if (resolution.toNode === "spec" && transitionPayload.pre_spec_amend_sha) {
+      deps.store.revokeSpecContractApproval(key, now);
     }
     if (res.task && resolution.action?.dispatchNode && deps.dispatchNode) {
       await deps.dispatchNode(res.task, resolution.action.dispatchNode);
@@ -2389,6 +2575,8 @@ export async function runResume(
       event: { type: "resume", isOwner: true, prevStatus },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+        maxRounds: resolveMaxReviewRounds(deps.policy),
+        hasSpecPath: resolveHasSpecPath(deps.store, task),
     });
 
     const res = deps.store.transitionTask(
@@ -2477,6 +2665,102 @@ export async function runApprove(
   }
 
   const now = deps.now ? deps.now() : Date.now();
+
+  // PLUG-432 manual path: on owner_gate(pre_code) in a post-code amendment
+  // cycle the contract must be provable before approve moves the task.  The
+  // write itself happens below, before finishSpecAmend state is committed.
+  let amendmentContract: SpecContract | null = null;
+  let amendmentApprovalId: string | undefined;
+  const amendPreSha =
+    typeof payloadObj.pre_spec_amend_sha === "string" ? payloadObj.pre_spec_amend_sha : null;
+  if (task.node === "owner_gate" && gateStage === "pre_code" && amendPreSha) {
+    const baseline = resolveSpecContractBaseline(deps.store, key);
+    const headSha = task.spec_sha ?? (typeof payloadObj.spec_sha === "string" ? payloadObj.spec_sha : null);
+    if (!baseline || !headSha) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: правка спецификации задачи ${key} не имеет доказанной базы или вершины`,
+      );
+    }
+    const tRepo = (deps as any).resolveTaskRepoContext
+      ? await Promise.resolve((deps as any).resolveTaskRepoContext(task)).catch(() => null)
+      : null;
+    const proj = task.project_id && (deps as any).resolveProject
+      ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
+      : (deps as any).project ?? null;
+    const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.ctx?.cwd;
+    const cmdRunner: CmdRunner | undefined = (deps as any).cmd ?? (deps.ctx as any)?.cmd;
+    if (!cmdRunner || !repoRoot) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: git недоступен для проверки правки спецификации задачи ${key}`,
+      );
+    }
+    const drift = await computeSpecDriftPaths(cmdRunner, repoRoot, baseline.specSha, amendPreSha);
+    if (!drift.ok) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: не удалось доказать дрейф спецификации ${baseline.specSha}..${amendPreSha} (${drift.reason})`,
+      );
+    }
+    const amendDiff = await cmdRunner.run(
+      "git", ["diff", "--name-only", "--no-renames", amendPreSha, headSha], { cwd: repoRoot },
+    ).catch(() => null);
+    if (!amendDiff || amendDiff.timedOut || amendDiff.exitCode !== 0) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: не удалось прочитать диапазон правки спецификации ${amendPreSha}..${headSha}`,
+      );
+    }
+    const amendPaths = amendDiff.stdout
+      .split("\n")
+      .map((x) => x.trim())
+      .filter((x) => x && isDocOrSpecPath(x));
+    const contractRow = deps.store.getSpecContract(key);
+    const baselineRow = {
+      task_key: key,
+      project_id: contractRow?.project_id ?? task.project_id ?? null,
+      kind: contractRow?.kind ?? (task.route === "fix" ? "bugfix" : "behavior_change"),
+      spec_path: baseline.specPath ?? contractRow?.spec_path ?? null,
+      spec_sha: baseline.specSha,
+      spec_section: contractRow?.spec_section ?? null,
+      adr_path: baseline.adrPath ?? contractRow?.adr_path ?? null,
+      is_architectural: contractRow?.is_architectural ?? 0,
+      alters_contract: contractRow?.alters_contract ?? 0,
+      mechanical_basis: contractRow?.mechanical_basis ?? null,
+      approval_id: contractRow?.approval_id ?? null,
+      prepared_base_sha: contractRow?.prepared_base_sha ?? null,
+      created_at: contractRow?.created_at ?? 0,
+      updated_at: contractRow?.updated_at ?? 0,
+    };
+    const reviewed = await reviewedContractPaths(
+      [...new Set([...amendPaths, ...drift.paths])],
+      cmdRunner,
+      repoRoot,
+      headSha,
+      baselineRow,
+      { baseSha: amendPreSha, contractBaseSha: baseline.specSha, driftPaths: drift.paths },
+    );
+    if (!reviewed.ok) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: правка спецификации задачи ${key} не прошла проверку документов (${reviewed.reason}: ${reviewed.paths.join(", ")})`,
+      );
+    }
+    amendmentContract = {
+      kind:
+        payloadObj.route_escalated === "feature" && contractRow?.kind === "bugfix"
+          ? "behavior_change"
+          : (contractRow?.kind ?? (task.route === "fix" ? "bugfix" : "behavior_change")),
+      projectId: task.project_id ?? undefined,
+      specPath: reviewed.specPath,
+      specSha: headSha,
+      adrPath: reviewed.adrPath,
+      isArchitectural: Boolean(reviewed.adrPath),
+      preparedBaseSha: amendPreSha,
+    };
+  }
+
   let approvedTask: TaskQueueRow;
   if (
     deps.workGraphMode === "shadow" &&
@@ -2517,6 +2801,8 @@ export async function runApprove(
       event: { type: "owner_approve", isOwner: isOwnerCalling(deps.ctx), comment },
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+      maxRounds: resolveMaxReviewRounds(deps.policy),
+      hasSpecPath: resolveHasSpecPath(deps.store, task),
       gateStage,
     });
 
@@ -2527,6 +2813,22 @@ export async function runApprove(
       throw new OrchestratorError(
         "invalid-status",
         `task is not waiting for approval (current: node=${task.node}, status=${task.status})`,
+      );
+    }
+
+    // PLUG-432 manual amendment: the replacement contract is written before
+    // the rule-24 owner-gate transition.  finishSpecAmend below may then clear
+    // the cycle only because the contract row already proves the approved SHA.
+    if (amendmentContract && resolution.ruleId === "rule-24-owner-gate-approve-pre-code") {
+      amendmentApprovalId = `appr:${task.project_id ?? "proj"}:${key}:${amendmentContract.specSha}:${now}`;
+      deps.store.saveSpecContract(
+        {
+          ...amendmentContract,
+          taskKey: key,
+          projectId: task.project_id ?? undefined,
+          approvalId: amendmentApprovalId,
+        },
+        now,
       );
     }
 
@@ -2615,6 +2917,10 @@ export async function runApprove(
     }
   }
 
+  if (amendmentContract) {
+    approvedContract = amendmentContract;
+  }
+
   if (approvedContract) {
     if (approvedContract.kind === "mechanical") {
       const approvalId = `appr:${task.project_id ?? "proj"}:${key}:mech:${now}`;
@@ -2665,20 +2971,36 @@ export async function runApprove(
           );
         }
       }
-      const approvalId = `appr:${task.project_id ?? "proj"}:${key}:${specSha}:${now}`;
-      deps.store.saveSpecContract(
-        {
-          ...approvedContract,
-          taskKey: key,
-          projectId: task.project_id ?? undefined,
-          specSha,
-          isArchitectural: approvedContract.isArchitectural,
-          approvalId,
-        },
-        now,
-      );
+      const approvalId = amendmentContract && amendmentApprovalId
+        ? amendmentApprovalId
+        : `appr:${task.project_id ?? "proj"}:${key}:${specSha}:${now}`;
+      if (!amendmentContract || !amendmentApprovalId) {
+        deps.store.saveSpecContract(
+          {
+            ...approvedContract,
+            taskKey: key,
+            projectId: task.project_id ?? undefined,
+            specSha,
+            isArchitectural: approvedContract.isArchitectural,
+            approvalId,
+          },
+          now,
+        );
+      }
       payloadObj.approval_id = approvalId;
       payloadObj.spec_sha = specSha;
+      if (amendPreSha && amendmentContract) {
+        appendSpecAmendHistory(payloadObj, {
+          pre_sha: amendPreSha,
+          previous_spec_sha: payloadObj.previous_spec_sha ?? null,
+          spec_sha: specSha,
+          at: now,
+          outcome: "accepted",
+        });
+        payloadObj.spec_amended_sha = specSha;
+        clearSpecAmendCycleFields(payloadObj);
+        delete payloadObj.spec_amend_aborted_base_sha;
+      }
       if (approvedContract.specPath) {
         payloadObj.spec_path = approvedContract.specPath;
       }
@@ -4085,7 +4407,7 @@ export function formatDesignCheckPacket(params: {
     params.reviewComments ?? "Замечаний нет.",
     "",
     "---",
-    'Верни вердикт строгим JSON последней строкой: {"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"design"}',
+    'Верни вердикт строгим JSON последней строкой: {"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"design"|"spec"}',
   ].join("\n");
 }
 
@@ -4265,6 +4587,189 @@ function parsePayload(raw: string | null | undefined): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+function isRealResultSha(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) && !value.startsWith("sha-code-");
+}
+
+function clearSpecAmendCycleFields(payload: Record<string, unknown>): void {
+  for (const key of [
+    "pre_spec_amend_sha", "previous_spec_sha", "spec_amend_origin",
+    "spec_amend_from_node", "spec_amend_started_at", "spec_amend_design_pass",
+  ]) delete payload[key];
+}
+
+function appendSpecAmendHistory(payload: Record<string, unknown>, entry: Record<string, unknown>): void {
+  const old = Array.isArray(payload.spec_amend_history) ? payload.spec_amend_history : [];
+  payload.spec_amend_history = [...old.slice(-9), entry];
+}
+
+/**
+ * Nodes through which an open post-code amendment may travel without being
+ * accepted or aborted.  owner_gate counts only while it is the pre-code gate.
+ */
+function isSpecAmendContinuationNode(node: TaskNode, payload: Record<string, unknown>): boolean {
+  if (node === "spec" || node === "spec_review" || node === "design") return true;
+  return node === "owner_gate" && payload.gate_stage === "pre_code";
+}
+
+function isSpecAmendAcceptanceRule(resolution: TransitionResolution): boolean {
+  return resolution.toNode === "code" &&
+    (resolution.ruleId === "rule-17-feature-spec-review-ok-auto" ||
+      resolution.ruleId === "rule-24-owner-gate-approve-pre-code");
+}
+
+/** PLUG-432: refusal while an open amendment has no contract on its reviewed SHA. */
+function specAmendContractPendingError(taskKey: string, payload: Record<string, unknown>): OrchestratorError {
+  const pre = typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : "?";
+  return new OrchestratorError(
+    "spec-gate-violation",
+    `spec-gate-violation: правка спецификации задачи ${taskKey} после кода (от ${pre}) ещё не принята: договор приёмки на проверенную версию спецификации не записан`,
+    `Задача ждёт в spec_review: прогони spec_review диапазона ${pre}..<новая версия спецификации> (bb orchestrator delegate ${taskKey} --level spec_review --base-sha ${pre} --from <sha>) или верни её на правку спецификации`,
+  );
+}
+
+/** PLUG-432: open/update/close the post-code spec amendment cycle in payload. */
+function applySpecAmendLifecycleToPayload(opts: {
+  store?: DelegationStore;
+  task: TaskQueueRow;
+  payload: Record<string, unknown>;
+  resolution: TransitionResolution;
+  now: number;
+  actor?: string;
+  contractSpecSha?: string | null;
+}): void {
+  const { task, payload, resolution, now, actor } = opts;
+  if (resolution.action?.setPayload) Object.assign(payload, resolution.action.setPayload);
+  if (resolution.toNode === "spec" && !payload.pre_spec_amend_sha && isRealResultSha(task.result_sha)) {
+    const previous = opts.contractSpecSha ?? opts.store?.getSpecContract(task.task_key)?.spec_sha ?? task.spec_sha ??
+      (typeof payload.spec_sha === "string" ? payload.spec_sha : null);
+    payload.pre_spec_amend_sha = typeof payload.spec_amended_sha === "string" ? payload.spec_amended_sha : task.result_sha;
+    if (previous) payload.previous_spec_sha = previous;
+    payload.spec_amend_origin = (resolution.action?.setPayload?.spec_amend_origin as string | undefined) ?? payload.spec_amend_origin ?? "reject";
+    payload.spec_amend_from_node = task.node;
+    payload.spec_amend_started_at = now;
+    payload.spec_amend_cycles = (Number(payload.spec_amend_cycles) || 0) + 1;
+    for (const key of [
+      "spec_review_verdict", "spec_review_blockers", "spec_gate_error", "spec_gate_hint",
+      "review_verdict", "review_blockers", "design_check_verdict", "design_check_blockers",
+      "design_check_target", "spec_done", "code_done", "spec_amend_aborted_base_sha",
+    ]) delete payload[key];
+  }
+  if (!payload.pre_spec_amend_sha) return;
+  if (resolution.toNode === "design") {
+    payload.spec_amend_design_pass = true;
+    return;
+  }
+  const contractRow = opts.store?.getSpecContract(task.task_key);
+  const acceptedIntoCode = isSpecAmendAcceptanceRule(resolution) &&
+    typeof task.spec_sha === "string" && task.spec_sha.length > 0 &&
+    contractRow?.spec_sha === task.spec_sha &&
+    Boolean(contractRow?.approval_id && contractRow.approval_id.trim());
+  if (acceptedIntoCode) {
+    appendSpecAmendHistory(payload, {
+      pre_sha: payload.pre_spec_amend_sha,
+      previous_spec_sha: payload.previous_spec_sha ?? null,
+      spec_sha: task.spec_sha,
+      at: now,
+      outcome: "accepted",
+    });
+    payload.spec_amended_sha = task.spec_sha;
+    clearSpecAmendCycleFields(payload);
+    delete payload.spec_amend_aborted_base_sha;
+    return;
+  }
+  // Rules 17/24 are the regular acceptance exits.  Without a contract on the
+  // reviewed SHA they never abort the cycle: the caller refuses the
+  // transition and the task waits in its node with the cycle still open.
+  if (isSpecAmendAcceptanceRule(resolution)) return;
+  // Dequeue keeps the same node while changing only the status; it is still
+  // an external exit from the amendment cycle and must abort it.
+  const dequeueAbort = resolution.ruleId === "rule-75-dequeue";
+  const abortToCode = resolution.toNode === "code" &&
+    !isSpecAmendContinuationNode(resolution.toNode, payload);
+  const aborted = dequeueAbort || !isSpecAmendContinuationNode(resolution.toNode, payload);
+  if (aborted) {
+    if (abortToCode) payload.spec_amend_aborted_base_sha = payload.pre_spec_amend_sha;
+    appendSpecAmendHistory(payload, {
+      pre_sha: payload.pre_spec_amend_sha,
+      previous_spec_sha: payload.previous_spec_sha ?? null,
+      spec_sha: null,
+      at: now,
+      outcome: "aborted",
+      actor: actor ?? "owner",
+    });
+    clearSpecAmendCycleFields(payload);
+    delete payload.spec_amended_sha;
+  }
+}
+
+/**
+ * PLUG-432: an explicit owner exit (rule 75 dequeue, rule 76 resume) that
+ * aborted an open amendment restores the contract the amendment revoked.
+ * Called strictly after the successful CAS transition; acceptance exits
+ * (rules 17/24) never reach here.
+ */
+function restoreSpecContractAfterAbort(opts: {
+  store: DelegationStore;
+  task: TaskQueueRow;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  resolution: TransitionResolution;
+  now: number;
+}): void {
+  const { store, task, before, after, resolution, now } = opts;
+  if (resolution.ruleId !== "rule-75-dequeue" && resolution.ruleId !== "rule-76-resume-blocked") return;
+  if (typeof before.pre_spec_amend_sha !== "string" || typeof after.pre_spec_amend_sha === "string") return;
+  const previous = typeof before.previous_spec_sha === "string" ? before.previous_spec_sha : null;
+  if (!previous) return;
+  const row = store.getSpecContract(task.task_key);
+  const approvalId = `appr:${task.project_id ?? "proj"}:${task.task_key}:${previous}:${now}`;
+  store.saveSpecContract(
+    {
+      taskKey: task.task_key,
+      projectId: task.project_id,
+      kind: row?.kind ?? (task.route === "fix" ? "bugfix" : "behavior_change"),
+      specPath: row?.spec_path ?? (typeof before.spec_path === "string" ? before.spec_path : null),
+      specSha: previous,
+      specSection: row?.spec_section ?? null,
+      adrPath: row?.adr_path ?? (typeof before.adr_path === "string" ? before.adr_path : null),
+      isArchitectural: Boolean(row?.is_architectural),
+      altersContract: Boolean(row?.alters_contract),
+      mechanicalBasis: row?.mechanical_basis ?? null,
+      approvalId,
+      preparedBaseSha: row?.prepared_base_sha ?? null,
+    },
+    now,
+  );
+  try {
+    const fresh = store.getTask(task.task_key);
+    const freshPayload = parsePayload(fresh?.payload);
+    freshPayload.approval_id = approvalId;
+    freshPayload.spec_sha = previous;
+    store.updateTask(task.task_key, { spec_sha: previous, payload: JSON.stringify(freshPayload) });
+  } catch {}
+}
+
+function applyRouteEscalationUpdate(
+  updates: Partial<TaskQueueRow>,
+  payload: Record<string, unknown>,
+): void {
+  if (payload.route_escalated === "feature") updates.route = "feature";
+}
+
+function transitionPayloadWithSpecAmendLifecycle(opts: {
+  store: DelegationStore;
+  task: TaskQueueRow;
+  payload: Record<string, unknown>;
+  resolution: TransitionResolution;
+  now: number;
+  actor?: string;
+}): Record<string, unknown> {
+  const nextPayload = { ...opts.payload };
+  applySpecAmendLifecycleToPayload({ ...opts, payload: nextPayload });
+  return nextPayload;
 }
 
 export interface RunQueueDeps {
@@ -5064,6 +5569,8 @@ export async function runRunQueue(
           event: { type: "queue_take" },
           mode: t.confirmation_mode,
           counters: extractCounters(t),
+          maxRounds: resolveMaxReviewRounds(deps.policy),
+          hasSpecPath: resolveHasSpecPath(deps.store, t),
         });
         const shadowEval = {
           command: "run-queue",
@@ -5128,6 +5635,8 @@ export async function runRunQueue(
             event: failEvent,
             mode: t.confirmation_mode,
             counters: extractCounters(t),
+            maxRounds: resolveMaxReviewRounds(deps.policy),
+            hasSpecPath: resolveHasSpecPath(deps.store, t),
           });
           if (res.allowed) {
             wouldTrans = {
@@ -5204,6 +5713,8 @@ export async function runRunQueue(
               event,
               mode: t.confirmation_mode,
               counters: extractCounters(t),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, t),
             });
             if (res.allowed) {
               wouldTrans = {
@@ -6080,12 +6591,12 @@ async function startQueuedTask(
 export function parseVerdictDetailsFromText(body: string): {
   verdict: "OK" | "CHANGES";
   blockers: number;
-  target?: "code" | "design";
+  target?: "code" | "design" | "spec";
 } | null {
   let result: {
     verdict: "OK" | "CHANGES";
     blockers: number;
-    target?: "code" | "design";
+    target?: "code" | "design" | "spec";
   } | null = null;
 
   for (const raw of body.split("\n")) {
@@ -6104,8 +6615,8 @@ export function parseVerdictDetailsFromText(body: string): {
         typeof parsed.blockers === "number"
           ? parsed.blockers
           : 1;
-      let t: "code" | "design" | undefined;
-      if (parsed.target === "design" || parsed.target === "code") {
+      let t: "code" | "design" | "spec" | undefined;
+      if (parsed.target === "design" || parsed.target === "code" || parsed.target === "spec") {
         t = parsed.target;
       }
       result = { verdict: v, blockers: b, target: t };
@@ -6215,7 +6726,7 @@ async function extractVerdictFromDelegation(
   taskKey: string,
   delegation: DelegationRow,
   bbCli?: BbCli,
-): Promise<{ verdict: "OK" | "CHANGES"; blockers: number; target?: "code" | "design" } | null> {
+): Promise<{ verdict: "OK" | "CHANGES"; blockers: number; target?: "code" | "design" | "spec" } | null> {
   if (!bbCli || !delegation.thread_id) return null;
 
   // 1. Check task comments (only agent comments from this delegation thread)
@@ -6495,6 +7006,8 @@ async function advanceActiveTask(
           event: failEvent,
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) {
           throw new OrchestratorError(
@@ -6579,6 +7092,8 @@ async function advanceActiveTask(
       event: failEvent,
       mode: task.confirmation_mode,
       counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
     });
     if (!resolution.allowed) return false;
     if (resolution.toNode === task.node && resolution.toStatus === task.status) {
@@ -6642,6 +7157,8 @@ async function advanceActiveTask(
           event: { type: "design_delivered", acceptanceText: contractText },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 
@@ -6656,6 +7173,8 @@ async function advanceActiveTask(
               event: { type: "git_failure", reason },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!failTr.allowed) {
               throw new OrchestratorError(
@@ -6692,6 +7211,8 @@ async function advanceActiveTask(
               event: { type: "git_failure", reason },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!failTr.allowed) {
               throw new OrchestratorError(
@@ -6784,6 +7305,8 @@ async function advanceActiveTask(
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (!tr.allowed) {
             throw new OrchestratorError(
@@ -6810,6 +7333,8 @@ async function advanceActiveTask(
           event: { type: "design_question_or_no_report" },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
         if (latestDelegation?.thread_id && deps.bbCli) {
@@ -6849,10 +7374,29 @@ async function advanceActiveTask(
 
     case "spec": {
       if (latestDelegation?.status === "done" || payload.spec_done === true) {
-        const specSha =
+        let specSha =
           latestDelegation?.result_sha ||
           (typeof payload.spec_sha === "string" ? payload.spec_sha : null) ||
           (!latestDelegation && payload.spec_done ? `sha-spec-${normKey.toLowerCase()}` : null);
+        const preSpecAmendShaAtEntry =
+          typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : null;
+        let amendRange: Awaited<ReturnType<typeof inspectSpecReviewRange>> | null = null;
+        if (specSha && preSpecAmendShaAtEntry && deps.cmd && !specSha.startsWith("sha-")) {
+          if (specSha === preSpecAmendShaAtEntry) {
+            specSha = null;
+          } else {
+            amendRange = await inspectSpecReviewRange(deps.cmd, repoRoot, preSpecAmendShaAtEntry, specSha);
+            if (
+              amendRange.reason === "not-ancestor" ||
+              amendRange.reason === "empty-diff" ||
+              amendRange.reason === "no-spec-files"
+            ) {
+              // PLUG-432: no new docs-only amendment is "no report", never a
+              // successful spec delivery and never a rule-15 code violation.
+              specSha = null;
+            }
+          }
+        }
 
         if (!specSha) {
           const lastNudge = typeof payload.last_nudge_at === "number" ? payload.last_nudge_at : 0;
@@ -6877,6 +7421,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!tr.allowed) {
               throw new OrchestratorError(
@@ -6903,6 +7449,8 @@ async function advanceActiveTask(
             event: { type: "spec_question_or_no_report" },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (!resolution.allowed) return false;
           if (latestDelegation?.thread_id && deps.bbCli) {
@@ -6956,7 +7504,17 @@ async function advanceActiveTask(
         let filesOutsideDocs = false;
         let detectedSpecFiles: string[] = [];
         let detectedAdrFiles: string[] = [];
-        if (deps.cmd && specSha && !specSha.startsWith("sha-")) {
+        const preSpecAmendSha = preSpecAmendShaAtEntry;
+        if (deps.cmd && specSha && !specSha.startsWith("sha-") && preSpecAmendSha) {
+          amendRange ??= await inspectSpecReviewRange(deps.cmd, repoRoot, preSpecAmendSha, specSha);
+          if (amendRange.reason === "git-error") return false;
+          if (!amendRange.ok) {
+            filesOutsideDocs = amendRange.reason === "blocking-paths";
+          } else {
+            detectedSpecFiles = amendRange.specPaths.filter((f) => !/(^|\/)adr\//i.test(f) && !f.includes("/acceptance/"));
+            detectedAdrFiles = amendRange.specPaths.filter((f) => /(^|\/)adr\//i.test(f));
+          }
+        } else if (deps.cmd && specSha && !specSha.startsWith("sha-")) {
           try {
             let branchRes = await deps.cmd.run(
               "git",
@@ -7052,6 +7610,8 @@ async function advanceActiveTask(
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
         } else {
           resolution = resolveTransition({
@@ -7067,6 +7627,8 @@ async function advanceActiveTask(
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
         }
         if (!resolution.allowed) return false;
@@ -7089,14 +7651,26 @@ async function advanceActiveTask(
             ? deps.policy.routes[specRoute].model
             : (latestDelegation as any)?.model ?? payload.last_executor_model ?? null;
 
+        const unionDocPaths = (existing: unknown, detected: string[]): string[] => [
+          ...new Set([
+            ...splitDocPaths(typeof existing === "string" ? existing : null),
+            ...detected,
+          ]),
+        ];
+        const mergedSpecFiles = preSpecAmendSha
+          ? unionDocPaths(payload.spec_path, detectedSpecFiles)
+          : detectedSpecFiles;
+        const mergedAdrFiles = preSpecAmendSha
+          ? unionDocPaths(payload.adr_path, detectedAdrFiles)
+          : detectedAdrFiles;
         const updates: Partial<TaskQueueRow> = {
           spec_sha: specSha,
           payload: JSON.stringify({
             ...payload,
             ...(resolution.action?.setPayload ?? {}),
             spec_sha: specSha,
-            ...(detectedSpecFiles.length > 0 ? { spec_path: detectedSpecFiles.join(", ") } : {}),
-            ...(detectedAdrFiles.length > 0 ? { adr_path: detectedAdrFiles.join(", ") } : {}),
+            ...(mergedSpecFiles.length > 0 ? { spec_path: mergedSpecFiles.join(", ") } : {}),
+            ...(mergedAdrFiles.length > 0 ? { adr_path: mergedAdrFiles.join(", ") } : {}),
             is_architectural: detectedAdrFiles.length > 0,
             last_executor_route: specRoute,
             last_executor_provider: specProvider,
@@ -7172,6 +7746,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!tr.allowed) {
               throw new OrchestratorError(
@@ -7198,6 +7774,8 @@ async function advanceActiveTask(
             event: { type: "spec_review_question_or_no_verdict" },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (resolution.allowed) {
             if (latestDelegation?.thread_id && deps.bbCli) {
@@ -7243,6 +7821,8 @@ async function advanceActiveTask(
           event: { type: "spec_review_verdict", verdict, blockers },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 
@@ -7258,8 +7838,13 @@ async function advanceActiveTask(
         let tddCommands: string[] | undefined;
         let tddOutput: string | undefined;
 
-        // §34.5 (ADR-0037): TDD Fail-First Verification for feature route
-        if (verdict === "OK" && task.acceptance_sha) {
+        // §34.5 (ADR-0037): TDD Fail-First Verification for feature route.
+        // PLUG-432: a post-code spec amendment does not rerun TDD unless the cycle passed through design.
+        const skipSpecAmendTdd =
+          verdict === "OK" &&
+          typeof payload.pre_spec_amend_sha === "string" &&
+          payload.spec_amend_design_pass !== true;
+        if (verdict === "OK" && task.acceptance_sha && !skipSpecAmendTdd) {
           const tdd = deps.runTddCheck
             ? await deps.runTddCheck(task, task.acceptance_sha)
             : await runTddFailFirstVerification(
@@ -7284,6 +7869,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (failTr.allowed) {
               deps.store.transitionTask(
@@ -7314,11 +7901,19 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (vacuousTr.allowed) {
+              const vacuousPayload = {
+                ...payload,
+                ...(vacuousTr.toNode === "design" && payload.pre_spec_amend_sha
+                  ? { spec_amend_design_pass: true }
+                  : {}),
+              };
               const updates: Partial<TaskQueueRow> = {
                 payload: JSON.stringify({
-                  ...payload,
+                  ...vacuousPayload,
                   vacuous_contract: true,
                   spec_review_verdict: null,
                   spec_review_blockers: null,
@@ -7380,25 +7975,40 @@ async function advanceActiveTask(
           };
         }
 
-        const updates: Partial<TaskQueueRow> = {
-          payload: JSON.stringify({
-            ...payload,
-            ...(resolution.action?.setPayload ?? {}),
-            tdd_outcome: tddOutcome ?? payload.tdd_outcome,
-            tdd_new_tests: tddNewTests ?? payload.tdd_new_tests,
-            tdd_commands: tddCommands ?? payload.tdd_commands,
-            tdd_output: tddOutput ?? payload.tdd_output,
-            checks_run: Object.keys(checksRun).length > 0 ? checksRun : payload.checks_run,
-            spec_review_verdict: null,
-            spec_review_blockers: null,
-            consumed_delegations: consumed,
-            nudge_count: 0,
-            last_nudge_at: null,
-          }),
+        const buildSpecReviewUpdates = (lifecycleTask: TaskQueueRow): {
+          updates: Partial<TaskQueueRow>;
+          transitionPayload: Record<string, unknown>;
+        } => {
+          const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+            store: deps.store,
+            task: lifecycleTask,
+            payload,
+            resolution,
+            now,
+            actor: "run-queue",
+          });
+          const updates: Partial<TaskQueueRow> = {
+            payload: JSON.stringify({
+              ...transitionPayload,
+              tdd_outcome: tddOutcome ?? payload.tdd_outcome,
+              tdd_new_tests: tddNewTests ?? payload.tdd_new_tests,
+              tdd_commands: tddCommands ?? payload.tdd_commands,
+              tdd_output: tddOutput ?? payload.tdd_output,
+              checks_run: Object.keys(checksRun).length > 0 ? checksRun : payload.checks_run,
+              spec_review_verdict: null,
+              spec_review_blockers: null,
+              consumed_delegations: consumed,
+              nudge_count: 0,
+              last_nudge_at: null,
+            }),
+          };
+          if (resolution.counterUpdates) {
+            Object.assign(updates, resolution.counterUpdates);
+          }
+          applyRouteEscalationUpdate(updates, transitionPayload);
+          return { updates, transitionPayload };
         };
-        if (resolution.counterUpdates) {
-          Object.assign(updates, resolution.counterUpdates);
-        }
+        let { updates } = buildSpecReviewUpdates(task);
 
         // §31.9 (PLUG-441, заход 7, заход 13): проверка гейта спеки выполняется до
         // CAS-перехода в code. В auto-режиме не создаём синтетический approvalId
@@ -7446,12 +8056,35 @@ async function advanceActiveTask(
             }
             throw gateErr;
           }
+          // PLUG-432 (§31.9): in auto the gate itself may materialize the
+          // amendment contract, so the lifecycle is recomputed against the
+          // fresh row.  Rule 17 never aborts an open amendment: while no
+          // contract proves the reviewed SHA the task stays in spec_review,
+          // the revoked contract stays revoked and the cycle stays open.
+          if (typeof payload.pre_spec_amend_sha === "string") {
+            const freshTask = deps.store.getTask(task.task_key) ?? task;
+            const rebuilt = buildSpecReviewUpdates(freshTask);
+            if (typeof rebuilt.transitionPayload.pre_spec_amend_sha === "string") {
+              await recordSpecGateRefusal({
+                deps,
+                task,
+                taskMode,
+                payload: parsePayload(freshTask.payload),
+                error: specAmendContractPendingError(task.task_key, payload),
+                now,
+              });
+              return false;
+            }
+            updates = rebuilt.updates;
+          }
         }
 
         const transReason =
           tddOutcome === "skipped_new_test"
             ? `${resolution.reason} [tdd: skipped_new_test (${(tddNewTests ?? []).join(", ")})]`
-            : resolution.reason;
+            : skipSpecAmendTdd
+              ? `${resolution.reason} [tdd: skipped_spec_amend]`
+              : resolution.reason;
 
         const tr = deps.store.transitionTask({
           taskKey: task.task_key,
@@ -7483,9 +8116,12 @@ async function advanceActiveTask(
 
     case "code": {
       if (latestDelegation?.status === "done" || payload.code_done === true) {
-        const resultSha =
+        const specAmendedSha =
+          typeof payload.spec_amended_sha === "string" ? payload.spec_amended_sha : null;
+        let resultSha =
           latestDelegation?.result_sha ||
           (typeof payload.result_sha === "string" ? payload.result_sha : null) ||
+          specAmendedSha ||
           (!latestDelegation && payload.code_done ? `sha-code-${normKey.toLowerCase()}` : null);
 
         if (!resultSha) {
@@ -7511,6 +8147,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!tr.allowed) {
               throw new OrchestratorError(
@@ -7537,6 +8175,8 @@ async function advanceActiveTask(
             event: { type: "code_question_or_no_report" },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (!resolution.allowed) return false;
           if (latestDelegation?.thread_id && deps.bbCli) {
@@ -7577,6 +8217,31 @@ async function advanceActiveTask(
           (typeof payload.result_commits === "number"
             ? payload.result_commits
             : 0);
+
+        let specAmendedDelivery = false;
+        let specAmendMismatch = false;
+        if (
+          specAmendedSha &&
+          deps.cmd &&
+          /^[0-9a-f]{40}$/i.test(specAmendedSha) &&
+          /^[0-9a-f]{40}$/i.test(resultSha)
+        ) {
+          if (resultSha === specAmendedSha) {
+            specAmendedDelivery = true;
+          } else {
+            try {
+              const ancestor = await deps.cmd.run(
+                "git",
+                ["merge-base", "--is-ancestor", specAmendedSha, resultSha],
+                { cwd: repoRoot },
+              );
+              if (ancestor.exitCode === 0) specAmendedDelivery = true;
+              else specAmendMismatch = true;
+            } catch {
+              specAmendMismatch = true;
+            }
+          }
+        }
 
         const tampered = deps.checkAcceptanceTampered
           ? await deps.checkAcceptanceTampered(task, resultSha)
@@ -7620,6 +8285,8 @@ async function advanceActiveTask(
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
         } else {
           resolution = resolveTransition({
@@ -7629,14 +8296,20 @@ async function advanceActiveTask(
             event: {
               type: "code_delivered",
               resultSha,
-              commits,
+              commits: specAmendMismatch ? 0 : commits,
               noCode: Boolean(payload.no_code),
               acceptanceTampered: tampered,
               routeViolation: false,
+              specAmended: specAmendedDelivery,
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
+        }
+        if (specAmendMismatch && resolution.ruleId === "rule-35-code-no-commits") {
+          resolution.reason = `code-refused: result does not contain amended spec ${specAmendedSha}`;
         }
         if (!resolution.allowed) return false;
 
@@ -7658,11 +8331,18 @@ async function advanceActiveTask(
             ? deps.policy.routes[execRoute].model
             : (latestDelegation as any)?.model ?? payload.last_executor_model ?? null;
 
+        const transitionPayload: Record<string, unknown> = {
+          ...payload,
+          ...(resolution.action?.setPayload ?? {}),
+        };
+        if (resolution.ruleId === "rule-33-code-delivered-ok") {
+          delete transitionPayload.spec_amended_sha;
+          delete transitionPayload.spec_amend_aborted_base_sha;
+        }
         const updates: Partial<TaskQueueRow> = {
           result_sha: resultSha,
           payload: JSON.stringify({
-            ...payload,
-            ...(resolution.action?.setPayload ?? {}),
+            ...transitionPayload,
             last_executor_route: execRoute,
             last_executor_provider: execProvider,
             last_executor_model: execModel,
@@ -7733,6 +8413,8 @@ async function advanceActiveTask(
         },
         mode: task.confirmation_mode,
         counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
       });
       if (!resolution.allowed) return false;
 
@@ -7788,9 +8470,11 @@ async function advanceActiveTask(
 
     case "review": {
       let verdict: "OK" | "CHANGES" | null = null;
+      let target: "code" | "spec" = "code";
       let blockers = 0;
       if (typeof payload.review_verdict === "string") {
         verdict = payload.review_verdict === "CHANGES" ? "CHANGES" : "OK";
+        if (payload.review_target === "spec") target = "spec";
         blockers = Number(payload.review_blockers) || 0;
       } else if (latestDelegation?.status === "done") {
         const parsed = await extractVerdictFromDelegation(
@@ -7801,6 +8485,7 @@ async function advanceActiveTask(
         if (parsed) {
           verdict = parsed.verdict;
           blockers = parsed.blockers;
+          if (parsed.target === "spec" || parsed.target === "code") target = parsed.target;
         } else {
           const lastNudge = typeof payload.last_nudge_at === "number" ? payload.last_nudge_at : 0;
           const nudgeCount = typeof payload.nudge_count === "number" ? payload.nudge_count : 0;
@@ -7824,6 +8509,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!tr.allowed) {
               throw new OrchestratorError(
@@ -7850,6 +8537,8 @@ async function advanceActiveTask(
             event: { type: "review_question_or_no_verdict" },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (resolution.allowed) {
             if (latestDelegation?.thread_id && deps.bbCli) {
@@ -7858,7 +8547,7 @@ async function advanceActiveTask(
                   "thread",
                   "tell",
                   latestDelegation.thread_id,
-                  'Заверши вердиктом: закончи строкой JSON {"verdict":"OK"|"CHANGES","blockers":<n>}',
+                  'Заверши вердиктом: закончи строкой JSON {"verdict":"OK"|"CHANGES","blockers":<n>,"target":"code"|"spec"}',
                 ])
                 .catch(() => {});
             }
@@ -7892,9 +8581,11 @@ async function advanceActiveTask(
           route: task.route,
           node: "review",
           status: "running",
-          event: { type: "review_verdict", verdict, blockers },
+          event: { type: "review_verdict", verdict, blockers, target },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 
@@ -7953,10 +8644,17 @@ async function advanceActiveTask(
           });
         }
 
+        const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+          store: deps.store,
+          task,
+          payload,
+          resolution,
+          now,
+          actor: "run-queue",
+        });
         const updates: Partial<TaskQueueRow> = {
           payload: JSON.stringify({
-            ...payload,
-            ...(resolution.action?.setPayload ?? {}),
+            ...transitionPayload,
             ...(designCheckPacket ? { design_check_packet: designCheckPacket } : {}),
             review_verdict: null,
             review_blockers: null,
@@ -7968,6 +8666,7 @@ async function advanceActiveTask(
         if (resolution.counterUpdates) {
           Object.assign(updates, resolution.counterUpdates);
         }
+        applyRouteEscalationUpdate(updates, transitionPayload);
 
         const tr = deps.store.transitionTask({
           taskKey: task.task_key,
@@ -7981,6 +8680,9 @@ async function advanceActiveTask(
           timeoutSeconds: getNodeTimeoutSeconds(deps.policy, resolution.toNode),
         }, now);
         if (tr.ok && tr.task) {
+          if (resolution.toNode === "spec") {
+            deps.store.revokeSpecContractApproval(task.task_key, now);
+          }
           const logged = deps.store.listTransitions(task.task_key).at(-1);
           if (logged) transitions.push(logged);
           if (resolution.action?.dispatchNode) {
@@ -7994,12 +8696,14 @@ async function advanceActiveTask(
 
     case "design_check": {
       let verdict: "OK" | "CHANGES" | null = null;
-      let target: "code" | "design" = "code";
+      let target: "code" | "design" | "spec" = "code";
       let blockers = 0;
       if (typeof payload.design_check_verdict === "string") {
         verdict =
           payload.design_check_verdict === "CHANGES" ? "CHANGES" : "OK";
-        if (payload.design_check_target === "design") target = "design";
+        if (payload.design_check_target === "design" || payload.design_check_target === "spec") {
+          target = payload.design_check_target;
+        }
         blockers = Number(payload.design_check_blockers) || 0;
       } else if (latestDelegation?.status === "done") {
         const parsed = await extractVerdictFromDelegation(
@@ -8010,7 +8714,7 @@ async function advanceActiveTask(
         if (parsed) {
           verdict = parsed.verdict;
           blockers = parsed.blockers;
-          if (parsed.target === "design" || parsed.target === "code") {
+          if (parsed.target === "design" || parsed.target === "code" || parsed.target === "spec") {
             target = parsed.target;
           }
         } else {
@@ -8036,6 +8740,8 @@ async function advanceActiveTask(
               },
               mode: task.confirmation_mode,
               counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
             });
             if (!tr.allowed) {
               throw new OrchestratorError(
@@ -8062,6 +8768,8 @@ async function advanceActiveTask(
             event: { type: "design_check_question_or_no_verdict" },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (resolution.allowed) {
             if (latestDelegation?.thread_id && deps.bbCli) {
@@ -8070,7 +8778,7 @@ async function advanceActiveTask(
                   "thread",
                   "tell",
                   latestDelegation.thread_id,
-                  'Заверши вердиктом: закончи строкой JSON {"verdict":"OK"|"CHANGES","blockers":<n>,"target":"code"|"design"}',
+                  'Заверши вердиктом: закончи строкой JSON {"verdict":"OK"|"CHANGES","blockers":<n>,"target":"code"|"design"|"spec"}',
                 ])
                 .catch(() => {});
             }
@@ -8107,6 +8815,8 @@ async function advanceActiveTask(
           event: { type: "design_check_verdict", verdict, blockers, target },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 
@@ -8117,10 +8827,17 @@ async function advanceActiveTask(
           consumed.push(latestDelegation.id);
         }
 
+        const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+          store: deps.store,
+          task,
+          payload,
+          resolution,
+          now,
+          actor: "run-queue",
+        });
         const updates: Partial<TaskQueueRow> = {
           payload: JSON.stringify({
-            ...payload,
-            ...(resolution.action?.setPayload ?? {}),
+            ...transitionPayload,
             design_check_verdict: null,
             design_check_blockers: null,
             design_check_target: null,
@@ -8132,6 +8849,7 @@ async function advanceActiveTask(
         if (resolution.counterUpdates) {
           Object.assign(updates, resolution.counterUpdates);
         }
+        applyRouteEscalationUpdate(updates, transitionPayload);
 
         const tr = deps.store.transitionTask({
           taskKey: task.task_key,
@@ -8263,6 +8981,8 @@ async function advanceActiveTask(
           event,
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 
@@ -8360,6 +9080,8 @@ async function advanceActiveTask(
             },
             mode: task.confirmation_mode,
             counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
           });
           if (!resolution.allowed) return false;
 
@@ -8412,6 +9134,8 @@ async function advanceActiveTask(
           event: { type: "research_delivered", report },
           mode: task.confirmation_mode,
           counters: extractCounters(task),
+              maxRounds: resolveMaxReviewRounds(deps.policy),
+              hasSpecPath: resolveHasSpecPath(deps.store, task),
         });
         if (!resolution.allowed) return false;
 

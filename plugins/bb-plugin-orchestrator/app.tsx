@@ -364,6 +364,9 @@ function OwnerGateCard(props: PluginPendingInteractionProps) {
   const resultSha = payload.resultSha
     ? String(payload.resultSha).slice(0, 7)
     : null;
+  const specAmendDriftPaths = Array.isArray(payload.specAmendDriftPaths)
+    ? payload.specAmendDriftPaths.map((x) => String(x)).filter(Boolean)
+    : [];
 
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [rejectMode, setRejectMode] = useState<boolean>(false);
@@ -470,6 +473,12 @@ function OwnerGateCard(props: PluginPendingInteractionProps) {
         {resultSha && (
           <>
             <span>Результат:</span> <code>{resultSha}</code>
+          </>
+        )}
+        {specAmendDriftPaths.length > 0 && (
+          <>
+            <span>Дрейф документов:</span>{" "}
+            <span>{specAmendDriftPaths.join(", ")}</span>
           </>
         )}
       </div>

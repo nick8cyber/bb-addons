@@ -8,6 +8,7 @@ import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import {
   runDelegate,
+  resolveSpecAmendBase,
   createDelegateQueue,
   dispatchToRoute,
   retrySetupSteps,
@@ -150,6 +151,7 @@ function makeDeps(overrides: {
   primaryHostId?: () => Promise<string>;
   /** §22.2: real git runner + local host id for the base check. */
   cmd?: DelegateDeps["cmd"];
+  repoRoot?: string;
   localHostId?: () => string | Promise<string>;
   /** §22.1 (ревью): leaks-snapshot callback the base check invokes. */
   leaksSnapshot?: DelegateDeps["leaksSnapshot"];
@@ -208,6 +210,7 @@ function makeDeps(overrides: {
     },
     primaryHostId: overrides.primaryHostId ?? (async () => "host_1"),
     ...(overrides.cmd ? { cmd: overrides.cmd } : {}),
+    ...(overrides.repoRoot ? { repoRoot: overrides.repoRoot } : {}),
     ...(overrides.localHostId
       ? { localHostId: overrides.localHostId }
       : {}),
@@ -2858,4 +2861,209 @@ test("§2.3 PLUG-438 (5): another provider's preset without modelId/reasoningLev
   assert.equal(res.status, "running");
   assert.equal(spawnArgs[0]!.providerId, "acp-opencode");
   assert.equal(spawnArgs[0]!.model, undefined);
+});
+
+
+test("PLUG-432: resolveSpecAmendBase accepts only the pre-tip or clean docs descendants", async () => {
+  const dir = makeTempDir("spec-amend-base-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 1;\n");
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  git(["add", "."]);
+  git(["commit", "-qm", "code: base"]);
+  const beforeCode = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 2;\n");
+  git(["commit", "-qam", "code: pre amendment tip"]);
+  const pre = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# v1\n");
+  git(["add", "docs/specs/spec.md"]);
+  git(["commit", "-qm", "docs: amendment v1"]);
+  const v1 = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 3;\n");
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# mixed\n");
+  git(["commit", "-qam", "mixed: code and docs"]);
+  const mixed = git(["rev-parse", "HEAD"]);
+
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+  store.insertTask({
+    taskKey: "AMEND-BASE",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.updateTask("AMEND-BASE", {
+    payload: JSON.stringify({ pre_spec_amend_sha: pre, spec_amend_started_at: 100 }),
+  } as any);
+  const row = store.insert({
+    taskKey: "AMEND-BASE",
+    coordinatorThreadId: "thr_coord",
+    projectId: "proj_main",
+    level: "spec",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+    now: 200,
+  });
+  store.setStatus(row.id, "done");
+  db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(v1, row.id);
+
+  const task = store.getTask("AMEND-BASE")!;
+  const cmd = createCmd();
+  const fallback = await resolveSpecAmendBase(store, cmd, dir, task, null);
+  assert.deepEqual(fallback, { ok: true, baseSha: v1 });
+  assert.deepEqual(await resolveSpecAmendBase(store, cmd, dir, task, v1), { ok: true, baseSha: v1 });
+  assert.deepEqual(await resolveSpecAmendBase(store, cmd, dir, task, pre), { ok: true, baseSha: pre });
+
+  const nonDescendant = await resolveSpecAmendBase(store, cmd, dir, task, beforeCode);
+  assert.equal(nonDescendant.ok, false);
+  assert.equal(nonDescendant.reason, "base-mismatch");
+  assert.equal(nonDescendant.baseSha, v1);
+  const mixedDescendant = await resolveSpecAmendBase(store, cmd, dir, task, mixed);
+  assert.equal(mixedDescendant.ok, false);
+  assert.equal(mixedDescendant.reason, "base-mismatch");
+  assert.equal(mixedDescendant.baseSha, v1);
+});
+
+
+function setupSpecAmendRepo() {
+  const dir = makeTempDir("spec-amend-delegate-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 1;\n");
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  git(["add", "."]);
+  git(["commit", "-qm", "code: base"]);
+  const beforeCode = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 2;\n");
+  git(["commit", "-qam", "code: pre amendment tip"]);
+  const pre = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# v1\n");
+  git(["add", "docs/specs/spec.md"]);
+  git(["commit", "-qm", "docs: amendment v1"]);
+  const v1 = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "app.ts"), "export const v = 3;\n");
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# mixed\n");
+  git(["commit", "-qam", "mixed: code and docs"]);
+  const mixed = git(["rev-parse", "HEAD"]);
+  return { dir, beforeCode, pre, v1, mixed };
+}
+
+function specPolicyText() {
+  const policy = JSON.parse(POLICY_TEXT);
+  policy.levels.spec = { chain: ["simple"] };
+  return JSON.stringify(policy);
+}
+
+function insertSpecAmendTask(store: DelegationStore, key: string, pre: string) {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.updateTask(key, {
+    payload: JSON.stringify({ pre_spec_amend_sha: pre, spec_amend_started_at: 100 }),
+  } as any);
+}
+
+function insertDoneSpecResult(store: DelegationStore, key: string, sha: string) {
+  const row = store.insert({
+    taskKey: key,
+    coordinatorThreadId: "thr_coord",
+    projectId: "proj_main",
+    level: "spec",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+    now: 200,
+  });
+  store.setStatus(row.id, "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(sha, row.id);
+}
+
+test("PLUG-432: runDelegate uses validated amendment bases and rejects invalid bases before insert", async () => {
+  const repo = setupSpecAmendRepo();
+  const make = () => makeDeps({
+    cmd: createCmd(),
+    repoRoot: repo.dir,
+    policyText: specPolicyText(),
+  });
+
+  for (const [key, explicitFrom] of [
+    ["AMEND-E2E-FALLBACK", undefined],
+    ["AMEND-E2E-EXPLICIT", repo.v1],
+  ] as const) {
+    const { deps, store } = make();
+    insertSpecAmendTask(store, key, repo.pre);
+    insertDoneSpecResult(store, key, repo.v1);
+    const res = await runDelegate(
+      { taskKey: key, level: "spec", caller: COORDINATOR, ...(explicitFrom ? { from: explicitFrom } : {}) },
+      deps,
+    );
+    assert.equal(res.ok, true);
+    assert.equal(store.get(res.delegationId)!.continue_from, repo.v1);
+  }
+
+  for (const [key, params, expectedBase] of [
+    ["AMEND-E2E-FRESH", { fresh: true }, repo.v1],
+    ["AMEND-E2E-NONDESC", { from: repo.beforeCode }, repo.v1],
+    ["AMEND-E2E-MIXED", { from: repo.mixed }, repo.v1],
+  ] as const) {
+    const { deps, store } = make();
+    insertSpecAmendTask(store, key, repo.pre);
+    insertDoneSpecResult(store, key, repo.v1);
+    const before = store.delegationsByTask(key).length;
+    const err = await runDelegate(
+      { taskKey: key, level: "spec", caller: COORDINATOR, ...params },
+      deps,
+    ).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "spec-amend-base-mismatch", `${key}: ${err?.message}`);
+    assert.match(err!.message, new RegExp(`--from ${expectedBase}`));
+    assert.equal(store.delegationsByTask(key).length, before, `${key}: refusal happened before store.insert`);
+  }
+
+  {
+    const { deps, store } = make();
+    const key = "AMEND-E2E-RULE15";
+    insertSpecAmendTask(store, key, repo.pre);
+    insertDoneSpecResult(store, key, repo.mixed);
+    const res = await runDelegate({ taskKey: key, level: "spec", caller: COORDINATOR }, deps);
+    assert.equal(res.ok, true);
+    assert.equal(store.get(res.delegationId)!.continue_from, repo.pre);
+  }
+});
+
+test("PLUG-432: after amendment abort the next code delegation continues from the pre-code base", async () => {
+  const repo = setupSpecAmendRepo();
+  const { deps, store } = makeDeps({
+    cmd: createCmd(),
+    repoRoot: repo.dir,
+    policyText: specPolicyText(),
+  });
+  const key = "AMEND-ABORT-CODE-BASE";
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.updateTask(key, {
+    payload: JSON.stringify({ spec_amend_aborted_base_sha: repo.pre }),
+  } as any);
+  const res = await runDelegate({ taskKey: key, level: "complex", caller: COORDINATOR }, deps);
+  assert.equal(res.ok, true);
+  assert.equal(store.get(res.delegationId)!.continue_from, repo.pre);
 });

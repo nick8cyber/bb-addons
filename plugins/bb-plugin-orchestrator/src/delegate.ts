@@ -78,6 +78,8 @@ import {
   resolveTaskSpecContract,
   resolveRepoIdentity,
   inspectSpecReviewRange,
+  resolveSpecContractBaseline,
+  computeSpecDriftPaths,
   type SpecContract,
   type SpecReviewRangeResult,
 } from "./spec-gate.js";
@@ -121,6 +123,89 @@ import {
 export interface SetupError {
   step: string;
   message: string;
+}
+
+export type SpecAmendBaseResolution =
+  | { ok: true; baseSha: string }
+  | { ok: false; reason: string; baseSha: string; detail: string };
+
+function delegatePayloadObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * §31.9 (PLUG-432): validate the base of a spec writer in a post-code
+ * amendment cycle.  Valid bases are `pre` itself or a clean docs-only descendant.
+ */
+export async function resolveSpecAmendBase(
+  store: DelegationStore,
+  cmd: CmdRunner | undefined,
+  repoRoot: string | undefined,
+  task: { task_key: string; payload?: string | null },
+  fromSha?: string | null,
+): Promise<SpecAmendBaseResolution> {
+  const payload = delegatePayloadObject(task.payload);
+  const pre = typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : null;
+  if (!pre) return { ok: false, reason: "no-spec-amend", baseSha: "", detail: "post-code spec amendment is not active" };
+  const fallbackCommandBase = async (): Promise<string> => {
+    if (!cmd || !repoRoot) return pre;
+    const startedAt = typeof payload.spec_amend_started_at === "number" ? payload.spec_amend_started_at : 0;
+    const candidate = store
+      .delegationsByTask(task.task_key)
+      .find((row) =>
+        row.level === "spec" &&
+        row.status === "done" &&
+        typeof row.result_sha === "string" &&
+        row.created_at >= startedAt &&
+        row.result_sha !== pre,
+      )?.result_sha;
+    if (!candidate) return pre;
+    const valid = await validateBase(candidate);
+    return valid ? candidate : pre;
+  };
+  const validateBase = async (sha: string): Promise<boolean> => {
+    if (!cmd || !repoRoot) return false;
+    if (sha === pre) return true;
+    try {
+      const ancestor = await cmd.run("git", ["merge-base", "--is-ancestor", pre, sha], { cwd: repoRoot });
+      if (ancestor.timedOut || ancestor.exitCode !== 0) return false;
+      const range = await inspectSpecReviewRange(cmd, repoRoot, pre, sha);
+      return range.ok === true;
+    } catch {
+      return false;
+    }
+  };
+  const fallbackBase = await fallbackCommandBase();
+  const reject = (reason: string, detail: string): SpecAmendBaseResolution => ({
+    ok: false,
+    reason,
+    baseSha: fallbackBase,
+    detail,
+  });
+  if (!cmd || !repoRoot) return reject("git-error", "git runner or repository root is unavailable");
+  if (!fromSha) return { ok: true, baseSha: fallbackBase };
+
+  let resolved = "";
+  try {
+    const rev = await cmd.run("git", ["rev-parse", "--verify", `${fromSha}^{commit}`], { cwd: repoRoot });
+    if (rev.timedOut || rev.exitCode !== 0 || rev.stdout.trim().length !== 40) {
+      return reject("not-a-commit", `base ${fromSha} does not resolve to a commit`);
+    }
+    resolved = rev.stdout.trim();
+  } catch {
+    return reject("git-error", `git could not resolve base ${fromSha}`);
+  }
+  if (await validateBase(resolved)) return { ok: true, baseSha: resolved };
+  return reject(
+    "base-mismatch",
+    `base ${resolved} is not ${pre} and is not a clean docs-only descendant of the pre-amendment code tip`,
+  );
 }
 
 export interface DelegateParams {
@@ -850,7 +935,7 @@ export async function runDelegate(
 
   // §17.3: the continuation point is read before admission — the task
   // branch it names is part of the task's files (Zero-Leak §3.2 п.3).
-  const continueFrom = params.fresh
+  let continueFrom = params.fresh
     ? null
     : (params.from ??
       (await store.continuePoint(
@@ -891,6 +976,37 @@ export async function runDelegate(
   const held = store.heldGroups(Date.now(), sandbox.holdScope);
   const role = roleForLevel(level, policy);
   const taskRow = store.getTask?.(taskKey);
+
+  const taskPayload = delegatePayloadObject(taskRow?.payload);
+  const preSpecAmendSha =
+    typeof taskPayload.pre_spec_amend_sha === "string" ? taskPayload.pre_spec_amend_sha : null;
+  if (level === "spec" && preSpecAmendSha) {
+    if (params.fresh) {
+      const fallback = await resolveSpecAmendBase(store, deps.cmd, deps.repoRoot, taskRow!, null);
+      const base = fallback.ok ? fallback.baseSha : preSpecAmendSha;
+      throw new OrchestratorError(
+        "spec-amend-base-mismatch",
+        `spec-amend-base-mismatch: --fresh запрещён в цикле правки спецификации после кода; база должна сохранить кодовую вершину. Используй: bb orchestrator delegate ${taskKey} --level spec --from ${base}`,
+      );
+    }
+    const amendBase = await resolveSpecAmendBase(store, deps.cmd, deps.repoRoot, taskRow!, params.from ?? null);
+    if (!amendBase.ok) {
+      throw new OrchestratorError(
+        "spec-amend-base-mismatch",
+        `spec-amend-base-mismatch: ${amendBase.detail}. Используй: bb orchestrator delegate ${taskKey} --level spec --from ${amendBase.baseSha}`,
+      );
+    }
+    continueFrom = amendBase.baseSha;
+  } else if (
+    role === "executor" &&
+    !params.from &&
+    !params.fresh &&
+    typeof taskPayload.spec_amend_aborted_base_sha === "string"
+  ) {
+    // PLUG-432: after abortSpecAmend the next code pass continues from the
+    // pre-amendment code tip, ignoring the rejected docs commit.
+    continueFrom = taskPayload.spec_amend_aborted_base_sha;
+  }
 
   const taskProjectId = params.projectId ?? taskRow?.project_id ?? params.caller.projectId;
   let routeName: string;
@@ -1108,12 +1224,14 @@ export async function runDelegate(
   const isExplicitSpecReview =
     params.kind === "spec_review" ||
     level === "spec_review" ||
-    (isReview && taskRow?.node === "spec_review");
+    (params.kind !== "review" && isReview && taskRow?.node === "spec_review");
 
   let specBaseSha: string | undefined;
   let specHeadSha: string | undefined;
   let specPaths: string[] = [];
   let repoIdentity: string | undefined;
+  let specContractBaseSha: string | undefined;
+  let specDriftPaths: string[] = [];
 
   if (isReview || isExplicitSpecReview) {
     const resolveReviewSha = async (ref?: string | null): Promise<string | undefined> => {
@@ -1193,6 +1311,35 @@ export async function runDelegate(
         });
       }
       specPaths = [...rangeCheck.specPaths];
+
+      if (preSpecAmendSha) {
+        if (specBaseSha !== preSpecAmendSha) {
+          throw specReviewInvalidRangeError({
+            taskKey,
+            reason: "amend-base-mismatch",
+            detail: `в цикле правки спецификации baseSha обязан равняться pre_spec_amend_sha ${preSpecAmendSha}; используй: bb orchestrator delegate ${taskKey} --level review --kind spec_review --base-sha ${preSpecAmendSha} --from ${specHeadSha}`,
+            baseSha: specBaseSha,
+            headSha: specHeadSha,
+            rangeResult: rangeCheck,
+          });
+        }
+        const baseline = resolveSpecContractBaseline(store, taskKey);
+        if (baseline) {
+          const drift = await computeSpecDriftPaths(deps.cmd!, deps.repoRoot!, baseline.specSha, specBaseSha!);
+          if (!drift.ok) {
+            throw specReviewInvalidRangeError({
+              taskKey,
+              reason: "git-error",
+              detail: `не удалось вычислить дрейф договора спецификации ${baseline.specSha}..${specBaseSha}: ${drift.reason}`,
+              baseSha: specBaseSha,
+              headSha: specHeadSha,
+              rangeResult: rangeCheck,
+            });
+          }
+          specContractBaseSha = baseline.specSha;
+          specDriftPaths = drift.paths;
+        }
+      }
     }
   }
 
@@ -1253,6 +1400,8 @@ export async function runDelegate(
         baseSha: specBaseSha,
         headSha: specHeadSha,
         specPaths: specPaths,
+        ...(specContractBaseSha ? { contractBaseSha: specContractBaseSha } : {}),
+        ...(specDriftPaths.length > 0 ? { driftPaths: specDriftPaths } : {}),
         paths: params.attach ?? [],
         from: specHeadSha,
       }
@@ -1813,6 +1962,9 @@ export async function dispatchToRoute(
               ? att.specPaths.join(", ")
               : "спецификации задачи";
           specReviewPrompt = `Диапазон проверки спецификации: ${att.baseSha}..${att.headSha}, документы: ${docsList}.\nУбедись, что проверяются исключительно изменения спецификации/документации в указанном диапазоне и нет изменений кода.`;
+          if (att.contractBaseSha && Array.isArray(att.driftPaths) && att.driftPaths.length > 0) {
+            specReviewPrompt += `\nПринятая редакция: ${att.contractBaseSha}. Дополнительно проверь полный дифф документов, изменённых кодовыми коммитами после принятия: git diff ${att.contractBaseSha} ${att.headSha} -- ${att.driftPaths.join(" ")}`;
+          }
         }
       } catch {}
     }

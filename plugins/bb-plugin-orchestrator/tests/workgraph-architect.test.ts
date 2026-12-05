@@ -14,7 +14,7 @@ import {
   resolveLevelRoleForWorkGraph,
   matchesNodeLevel,
 } from "../src/workgraph.js";
-import { createRehearsalHost } from "./workgraph-rehearsal.test.js";
+import { createRehearsalHost, LEGACY_REVIEW_POLICY } from "./workgraph-rehearsal.test.js";
 
 const ORIGINAL_BB_THREAD_ID = process.env.BB_THREAD_ID;
 delete process.env.BB_THREAD_ID;
@@ -145,7 +145,7 @@ test("§30 / §31: design node extracts architect acceptance contract and create
   });
 
   // start -> design
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("ARCH-1")!;
   assert.equal(task.node, "design");
   assert.equal(task.status, "running");
@@ -158,7 +158,7 @@ test("§30 / §31: design node extracts architect acceptance contract and create
     }),
   });
 
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("ARCH-1")!;
   assert.equal(task.node, "spec");
   assert.equal(task.status, "running");
@@ -187,11 +187,11 @@ test("§31.5: spec node verifies acceptance contract unchanged; tampered contrac
   });
 
   // start -> design -> spec
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   store.updateTask("ARCH-2", {
     payload: JSON.stringify({ acceptance_text: "Acceptance 1.0", design_done: true }),
   });
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("ARCH-2")!;
   assert.equal(task.node, "spec");
 
@@ -206,7 +206,7 @@ test("§31.5: spec node verifies acceptance contract unchanged; tampered contrac
   store.updateTask("ARCH-2", {
     payload: JSON.stringify({ spec_done: true, spec_sha: "sha-spec-1" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -223,7 +223,7 @@ test("§31.5: spec node verifies acceptance contract unchanged; tampered contrac
   store.updateTask("ARCH-2", {
     payload: JSON.stringify({ spec_done: true, spec_sha: "sha-spec-2" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -238,7 +238,7 @@ test("§31.5: spec node verifies acceptance contract unchanged; tampered contrac
   store.updateTask("ARCH-2", {
     payload: JSON.stringify({ spec_done: true, spec_sha: "sha-spec-3" }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -281,7 +281,7 @@ test("§30.3: design_check node verdict OK in auto mode advances to release, in 
   store.updateTask("ARCH-3A", {
     payload: JSON.stringify({ design_check_verdict: "OK", design_check_blockers: 0 }),
   });
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("ARCH-3A")!;
   assert.equal(task.node, "release");
   assert.equal(task.status, "running");
@@ -308,7 +308,7 @@ test("§30.3: design_check node verdict OK in auto mode advances to release, in 
   store.updateTask("ARCH-3B", {
     payload: JSON.stringify({ design_check_verdict: "OK", design_check_blockers: 0 }),
   });
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("ARCH-3B")!;
   assert.equal(task.node, "owner_gate");
   assert.equal(task.status, "waiting_approval");
@@ -354,7 +354,7 @@ test("§30.3: design_check verdict CHANGES target=code loops to code, target=des
       design_check_blockers: 1,
     }),
   });
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("ARCH-4A")!;
   assert.equal(task.node, "code");
   assert.equal(task.status, "running");
@@ -390,7 +390,7 @@ test("§30.3: design_check verdict CHANGES target=code loops to code, target=des
       design_check_blockers: 2,
     }),
   });
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("ARCH-4B")!;
   assert.equal(task.node, "design");
   assert.equal(task.status, "running");

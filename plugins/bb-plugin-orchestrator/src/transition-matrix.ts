@@ -5,6 +5,10 @@
 
 import { OrchestratorError } from "./errors.js";
 
+export const DEFAULT_MAX_REVIEW_ROUNDS = 6;
+export const MAX_CHECK_ATTEMPTS = 3;
+export const MAX_RELEASE_ATTEMPTS = 3;
+
 export type TaskRoute = "feature" | "fix" | "simple" | "docs" | "research";
 
 export type TaskNode =
@@ -150,6 +154,7 @@ export type TransitionEvent =
       noCode?: boolean;
       acceptanceTampered?: boolean;
       routeViolation?: boolean;
+      specAmended?: boolean;
     }
   | {
       type: "code_route_violation";
@@ -175,6 +180,12 @@ export type TransitionEvent =
       isOwnerOrCoordinator?: boolean;
     }
   | {
+      type: "post_code_reject";
+      reason: string;
+      target?: TaskNode;
+      isOwnerOrCoordinator?: boolean;
+    }
+  | {
       type: "checks_result";
       exitCode: number;
       notRun?: boolean;
@@ -184,6 +195,7 @@ export type TransitionEvent =
       type: "review_verdict";
       verdict: "OK" | "CHANGES";
       blockers?: number;
+      target?: "code" | "spec";
     }
   | {
       type: "review_failed";
@@ -200,7 +212,7 @@ export type TransitionEvent =
       type: "design_check_verdict";
       verdict: "OK" | "CHANGES";
       blockers?: number;
-      target?: "code" | "design";
+      target?: "code" | "design" | "spec";
     }
   | {
       type: "design_check_failed";
@@ -288,6 +300,8 @@ export interface TransitionInput {
   mode: ConfirmationMode;
   counters: TransitionCounters;
   gateStage?: "pre_code" | "pre_release";
+  maxRounds?: number;
+  hasSpecPath?: boolean;
 }
 
 export interface TransitionAction {
@@ -389,6 +403,17 @@ function matchesEventType(
 ): boolean {
   if (Array.isArray(ruleEventType)) return ruleEventType.includes(eventType);
   return ruleEventType === eventType;
+}
+
+function resolveMaxRounds(input: TransitionInput): number {
+  const value = input.maxRounds;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 20
+    ? value
+    : DEFAULT_MAX_REVIEW_ROUNDS;
+}
+
+function canAmendSpec(input: TransitionInput): boolean {
+  return input.route === "feature" || (input.route === "fix" && input.hasSpecPath === true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -721,7 +746,8 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (!isInvalid) return null;
 
       const attempts = input.counters.spec_attempts + 1;
-      if (attempts >= 3) {
+      const maxRounds = resolveMaxRounds(input);
+      if (attempts >= maxRounds) {
         return {
           allowed: true,
           toNode: "spec",
@@ -729,7 +755,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
           reason:
             "spec-refused: invalid-codebase-reference: непомеченные несуществующие файлы/символы (попытка " +
             attempts +
-            " >= 3) -> blocked",
+            " >= " + maxRounds + ") -> blocked",
           ruleId: "rule-12-spec-invalid-codebase-reference",
           counterUpdates: { spec_attempts: attempts },
           action: { escalateArchitect: true },
@@ -742,7 +768,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
         reason:
           "spec-refused: invalid-codebase-reference: непомеченные несуществующие файлы или символы (попытка " +
           attempts +
-          " < 3) -> retry",
+          " < " + maxRounds + ") -> retry",
         ruleId: "rule-12-spec-invalid-codebase-reference",
         counterUpdates: { spec_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "spec" },
@@ -763,7 +789,8 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "spec_delivered" || !input.event.acceptanceTampered)
         return null;
       const attempts = input.counters.spec_attempts + 1;
-      if (attempts >= 3) {
+      const maxRounds = resolveMaxRounds(input);
+      if (attempts >= maxRounds) {
         return {
           allowed: true,
           toNode: "spec",
@@ -771,7 +798,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
           reason:
             "spec-refused: acceptance-contract-modified: изменение договора приёмки запрещено (попытка " +
             attempts +
-            " >= 3) -> blocked",
+            " >= " + maxRounds + ") -> blocked",
           ruleId: "rule-13-feature-spec-acceptance-modified",
           counterUpdates: { spec_attempts: attempts },
           action: { escalateArchitect: true },
@@ -784,7 +811,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
         reason:
           "spec-refused: acceptance-contract-modified: договор приёмки изменён (попытка " +
           attempts +
-          " < 3) -> retry",
+          " < " + maxRounds + ") -> retry",
         ruleId: "rule-13-feature-spec-acceptance-modified",
         counterUpdates: { spec_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "spec" },
@@ -855,7 +882,8 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
 
       if (input.event.type === "spec_delivered" && input.event.filesOutsideDocs) {
         const attempts = input.counters.spec_attempts + 1;
-        if (attempts >= 3) {
+        const maxRounds = resolveMaxRounds(input);
+        if (attempts >= maxRounds) {
           return {
             allowed: true,
             toNode: "spec",
@@ -863,7 +891,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
             reason:
               "spec-refused: files outside docs (attempt " +
               attempts +
-              " >= 3) -> blocked",
+              " >= " + maxRounds + ") -> blocked",
             ruleId: "rule-15-spec-question-or-files-outside-docs",
             counterUpdates: { spec_attempts: attempts },
             action: { escalateArchitect: true },
@@ -995,7 +1023,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 20: feature, docs | spec_review | verdict CHANGES round < 3 -> spec (running loop)
+  // ── Row 20: feature, docs | spec_review | verdict CHANGES round < maxReviewRounds -> spec (running loop)
   {
     id: "rule-20-spec-review-changes-loop",
     rowNumber: 20,
@@ -1003,7 +1031,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "spec_review",
     status: "running",
     eventType: "spec_review_verdict",
-    description: "замечания ревьюера (раунд < 3) -> возврат в spec",
+    description: "замечания ревьюера (раунд < maxReviewRounds) -> возврат в spec",
     resolve(input) {
       if (
         input.event.type !== "spec_review_verdict" ||
@@ -1011,12 +1039,13 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.spec_review_rounds + 1;
-      if (rounds >= 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
       return {
         allowed: true,
         toNode: "spec",
         toStatus: "running",
-        reason: `spec review CHANGES: round ${rounds} < 3 -> return to spec`,
+        reason: `spec review CHANGES: round ${rounds} < ${maxRounds} -> return to spec`,
         ruleId: "rule-20-spec-review-changes-loop",
         counterUpdates: { spec_review_rounds: rounds },
         action: { retryDispatch: true, dispatchNode: "spec" },
@@ -1024,7 +1053,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 21: feature, docs | spec_review | verdict CHANGES round >= 3 -> blocked
+  // ── Row 21: feature, docs | spec_review | verdict CHANGES round >= maxReviewRounds -> blocked
   {
     id: "rule-21-spec-review-changes-blocked",
     rowNumber: 21,
@@ -1032,7 +1061,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "spec_review",
     status: "running",
     eventType: "spec_review_verdict",
-    description: "замечания ревьюера (раунд >= 3) -> blocked / эскалация архитектору",
+    description: "замечания ревьюера (раунд >= maxReviewRounds) -> blocked / эскалация архитектору",
     resolve(input) {
       if (
         input.event.type !== "spec_review_verdict" ||
@@ -1040,12 +1069,13 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.spec_review_rounds + 1;
-      if (rounds < 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds < maxRounds) return null;
       return {
         allowed: true,
         toNode: "spec_review",
         toStatus: "blocked",
-        reason: `spec review CHANGES: round ${rounds} >= 3 reached -> blocked`,
+        reason: `spec review CHANGES: round ${rounds} >= ${maxRounds} reached -> blocked`,
         ruleId: "rule-21-spec-review-changes-blocked",
         counterUpdates: { spec_review_rounds: rounds },
         action: { escalateArchitect: true },
@@ -1288,7 +1318,9 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
 
       let target: TaskNode = input.event.target ?? (input.route === "docs" ? "spec" : "code");
       if (input.route === "feature" && !["code", "spec", "design"].includes(target)) target = "code";
-      if ((input.route === "fix" || input.route === "simple") && target !== "code") target = "code";
+      if (input.route === "fix" && target === "spec" && input.hasSpecPath !== true) target = "code";
+      if (input.route === "fix" && target !== "spec" && target !== "code") target = "code";
+      if (input.route === "simple" && target !== "code") target = "code";
       if (input.route === "docs" && target !== "spec") target = "spec";
 
       return {
@@ -1297,7 +1329,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
         toStatus: "running",
         reason: input.event.reason || "rejected on pre_release by owner -> return to " + target,
         ruleId: "rule-28-owner-gate-reject-pre-release",
-        action: { dispatchNode: target },
+        action: {
+          dispatchNode: target,
+          ...(input.route === "fix" && target === "spec"
+            ? { setPayload: { route_escalated: "feature" } }
+            : {}),
+        },
       };
     },
   },
@@ -1464,7 +1501,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     resolve(input) {
       if (input.event.type !== "code_delivered") return null;
       if (input.event.routeViolation || input.event.acceptanceTampered) return null;
-      if (!input.event.noCode && (input.event.commits === undefined || input.event.commits <= 0)) return null;
+      if (
+        !input.event.noCode &&
+        input.event.specAmended !== true &&
+        (input.event.commits === undefined || input.event.commits <= 0)
+      )
+        return null;
       return {
         allowed: true,
         toNode: "checks",
@@ -1489,7 +1531,8 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "code_delivered" || !input.event.acceptanceTampered)
         return null;
       const attempts = input.counters.code_attempts + 1;
-      if (attempts >= 3) {
+      const maxRounds = resolveMaxRounds(input);
+      if (attempts >= maxRounds) {
         return {
           allowed: true,
           toNode: "code",
@@ -1497,7 +1540,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
           reason:
             "acceptance-contract-tampered: изменение договора приёмки запрещено (попытка " +
             attempts +
-            " >= 3) -> blocked",
+            " >= " + maxRounds + ") -> blocked",
           ruleId: "rule-34-code-acceptance-tampered",
           counterUpdates: { code_attempts: attempts },
           action: { escalateArchitect: true },
@@ -1510,7 +1553,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
         reason:
           "acceptance-contract-tampered: договор приёмки изменён (попытка " +
           attempts +
-          " < 3) -> retry",
+          " < " + maxRounds + ") -> retry",
         ruleId: "rule-34-code-acceptance-tampered",
         counterUpdates: { code_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "code" },
@@ -1531,18 +1574,20 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (
         input.event.type !== "code_delivered" ||
         (input.event.commits !== undefined && input.event.commits > 0) ||
-        input.event.noCode
+        input.event.noCode ||
+        input.event.specAmended === true
       )
         return null;
       const nextAttempts = input.counters.code_attempts + 1;
-      const blocked = nextAttempts >= 3;
+      const maxRounds = resolveMaxRounds(input);
+      const blocked = nextAttempts >= maxRounds;
       return {
         allowed: true,
         toNode: "code",
         toStatus: blocked ? "blocked" : "running",
         reason: blocked
-          ? "code-refused: no-commits (attempts limit reached: 3/3)"
-          : `code-refused: no-commits (attempt ${nextAttempts}/3)`,
+          ? `code-refused: no-commits (attempts limit reached: ${maxRounds}/${maxRounds})`
+          : `code-refused: no-commits (attempt ${nextAttempts}/${maxRounds})`,
         ruleId: "rule-35-code-no-commits",
         counterUpdates: { code_attempts: nextAttempts },
         action: blocked
@@ -1672,7 +1717,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 40: feature, fix, simple | checks | exit != 0 attempts < 3 -> code (running loop)
+  // ── Row 40: feature, fix, simple | checks | exit != 0 attempts < MAX_CHECK_ATTEMPTS -> code (running loop)
   {
     id: "rule-40-checks-failed-loop",
     rowNumber: 40,
@@ -1685,12 +1730,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "checks_result") return null;
       if (input.event.notRun || input.event.exitCode === 0) return null;
       const attempts = input.counters.check_attempts + 1;
-      if (attempts >= 3) return null;
+      if (attempts >= MAX_CHECK_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "code",
         toStatus: "running",
-        reason: `checks failed (exit ${input.event.exitCode}): attempt ${attempts} < 3 -> return to code`,
+        reason: `checks failed (exit ${input.event.exitCode}): attempt ${attempts} < ${MAX_CHECK_ATTEMPTS} -> return to code`,
         ruleId: "rule-40-checks-failed-loop",
         counterUpdates: { check_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "code" },
@@ -1698,7 +1743,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 41: feature, fix, simple | checks | exit != 0 attempts >= 3 -> blocked
+  // ── Row 41: feature, fix, simple | checks | exit != 0 attempts >= MAX_CHECK_ATTEMPTS -> blocked
   {
     id: "rule-41-checks-failed-blocked",
     rowNumber: 41,
@@ -1711,12 +1756,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "checks_result") return null;
       if (input.event.notRun || input.event.exitCode === 0) return null;
       const attempts = input.counters.check_attempts + 1;
-      if (attempts < 3) return null;
+      if (attempts < MAX_CHECK_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "checks",
         toStatus: "blocked",
-        reason: `checks failed (exit ${input.event.exitCode}): attempt ${attempts} >= 3 reached -> blocked`,
+        reason: `checks failed (exit ${input.event.exitCode}): attempt ${attempts} >= ${MAX_CHECK_ATTEMPTS} reached -> blocked`,
         ruleId: "rule-41-checks-failed-blocked",
         counterUpdates: { check_attempts: attempts },
         action: { escalateArchitect: true },
@@ -1829,7 +1874,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 46: feature, fix, simple | review | verdict CHANGES round < 3 -> code (running loop)
+  // ── Row 46: feature, fix, simple | review | verdict CHANGES round < maxReviewRounds -> code (running loop)
   {
     id: "rule-46-review-changes-loop",
     rowNumber: 46,
@@ -1837,7 +1882,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "review",
     status: "running",
     eventType: "review_verdict",
-    description: "замечания ревьюера (раунд < 3) -> возврат в code",
+    description: "замечания ревьюера (раунд < maxReviewRounds) -> возврат в code",
     resolve(input) {
       if (
         input.event.type !== "review_verdict" ||
@@ -1845,12 +1890,19 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.code_review_rounds + 1;
-      if (rounds >= 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
+      const target = input.event.target ?? "code";
+      if (target === "spec" && canAmendSpec(input)) return null;
+      const unsupportedSpecTarget =
+        target === "spec"
+          ? " (target spec unsupported for this route; treating as code)"
+          : "";
       return {
         allowed: true,
         toNode: "code",
         toStatus: "running",
-        reason: `code review CHANGES: round ${rounds} < 3 -> return to code`,
+        reason: `code review CHANGES: round ${rounds} < ${maxRounds} -> return to code${unsupportedSpecTarget}`,
         ruleId: "rule-46-review-changes-loop",
         counterUpdates: { code_review_rounds: rounds },
         action: { retryDispatch: true, dispatchNode: "code" },
@@ -1858,7 +1910,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 47: feature, fix, simple | review | verdict CHANGES round >= 3 -> blocked
+  // ── Row 47: feature, fix, simple | review | verdict CHANGES round >= maxReviewRounds -> blocked
   {
     id: "rule-47-review-changes-blocked",
     rowNumber: 47,
@@ -1866,7 +1918,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "review",
     status: "running",
     eventType: "review_verdict",
-    description: "замечания ревьюера (раунд >= 3) -> blocked / эскалация архитектору",
+    description: "замечания ревьюера (раунд >= maxReviewRounds) -> blocked / эскалация архитектору",
     resolve(input) {
       if (
         input.event.type !== "review_verdict" ||
@@ -1874,12 +1926,13 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.code_review_rounds + 1;
-      if (rounds < 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds < maxRounds) return null;
       return {
         allowed: true,
         toNode: "review",
         toStatus: "blocked",
-        reason: `code review CHANGES: round ${rounds} >= 3 reached -> blocked`,
+        reason: `code review CHANGES: round ${rounds} >= ${maxRounds} reached -> blocked`,
         ruleId: "rule-47-review-changes-blocked",
         counterUpdates: { code_review_rounds: rounds },
         action: { escalateArchitect: true },
@@ -2018,16 +2071,18 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (
         input.event.type !== "design_check_verdict" ||
         (input.event.verdict === "OK" && (!input.event.blockers || input.event.blockers === 0)) ||
-        input.event.target === "design"
+        input.event.target === "design" ||
+        input.event.target === "spec"
       )
         return null;
       const rounds = input.counters.design_check_rounds + 1;
-      if (rounds >= 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
       return {
         allowed: true,
         toNode: "code",
         toStatus: "running",
-        reason: `design_check CHANGES target=code: round ${rounds} < 3 -> return to code`,
+        reason: `design_check CHANGES target=code: round ${rounds} < ${maxRounds} -> return to code`,
         ruleId: "rule-52-feature-design-check-changes-code",
         counterUpdates: { design_check_rounds: rounds },
         action: { retryDispatch: true, dispatchNode: "code" },
@@ -2052,12 +2107,13 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.design_check_rounds + 1;
-      if (rounds >= 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
       return {
         allowed: true,
         toNode: "design",
         toStatus: "running",
-        reason: `design_check CHANGES target=design: round ${rounds} < 3 -> return to design`,
+        reason: `design_check CHANGES target=design: round ${rounds} < ${maxRounds} -> return to design`,
         ruleId: "rule-53-feature-design-check-changes-design",
         counterUpdates: {
           design_check_rounds: rounds,
@@ -2072,7 +2128,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 54: feature | design_check | verdict CHANGES round >= 3 -> blocked
+  // ── Row 54: feature | design_check | verdict CHANGES round >= maxReviewRounds -> blocked
   {
     id: "rule-54-feature-design-check-changes-blocked",
     rowNumber: 54,
@@ -2080,7 +2136,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "design_check",
     status: "running",
     eventType: "design_check_verdict",
-    description: "замечания design_check (раунд >= 3) -> blocked / эскалация архитектору",
+    description: "замечания design_check (раунд >= maxReviewRounds) -> blocked / эскалация архитектору",
     resolve(input) {
       if (
         input.event.type !== "design_check_verdict" ||
@@ -2088,12 +2144,13 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       )
         return null;
       const rounds = input.counters.design_check_rounds + 1;
-      if (rounds < 3) return null;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds < maxRounds) return null;
       return {
         allowed: true,
         toNode: "design_check",
         toStatus: "blocked",
-        reason: `design_check CHANGES: round ${rounds} >= 3 reached -> blocked`,
+        reason: `design_check CHANGES: round ${rounds} >= ${maxRounds} reached -> blocked`,
         ruleId: "rule-54-feature-design-check-changes-blocked",
         counterUpdates: { design_check_rounds: rounds },
         action: { escalateArchitect: true },
@@ -2450,7 +2507,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 68: feature, fix, simple | release | release_failed attempts < 3 -> code (running)
+  // ── Row 68: feature, fix, simple | release | release_failed attempts < MAX_RELEASE_ATTEMPTS -> code (running)
   {
     id: "rule-68-release-failed-code-loop",
     rowNumber: 68,
@@ -2463,12 +2520,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "release_failed_checks_conflict_reject")
         return null;
       const attempts = input.counters.release_attempts + 1;
-      if (attempts >= 3) return null;
+      if (attempts >= MAX_RELEASE_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "code",
         toStatus: "running",
-        reason: `release failed: ${input.event.reason ?? "checks/conflict/reject"} (attempt ${attempts} < 3) -> code`,
+        reason: `release failed: ${input.event.reason ?? "checks/conflict/reject"} (attempt ${attempts} < ${MAX_RELEASE_ATTEMPTS}) -> code`,
         ruleId: "rule-68-release-failed-code-loop",
         counterUpdates: { release_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "code" },
@@ -2476,7 +2533,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 69: feature, fix, simple | release | release_failed attempts >= 3 -> release (blocked)
+  // ── Row 69: feature, fix, simple | release | release_failed attempts >= MAX_RELEASE_ATTEMPTS -> release (blocked)
   {
     id: "rule-69-release-failed-code-blocked",
     rowNumber: 69,
@@ -2489,12 +2546,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "release_failed_checks_conflict_reject")
         return null;
       const attempts = input.counters.release_attempts + 1;
-      if (attempts < 3) return null;
+      if (attempts < MAX_RELEASE_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "release",
         toStatus: "blocked",
-        reason: `release failed: ${input.event.reason ?? "checks/conflict/reject"} (attempt ${attempts} >= 3) -> blocked`,
+        reason: `release failed: ${input.event.reason ?? "checks/conflict/reject"} (attempt ${attempts} >= ${MAX_RELEASE_ATTEMPTS}) -> blocked`,
         ruleId: "rule-69-release-failed-code-blocked",
         counterUpdates: { release_attempts: attempts },
         action: { escalateArchitect: true },
@@ -2502,7 +2559,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 70: docs | release | release_failed docs attempts < 3 -> spec (running)
+  // ── Row 70: docs | release | release_failed docs attempts < MAX_RELEASE_ATTEMPTS -> spec (running)
   {
     id: "rule-70-release-failed-docs-loop",
     rowNumber: 70,
@@ -2515,12 +2572,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "release_failed_checks_conflict_reject")
         return null;
       const attempts = input.counters.release_attempts + 1;
-      if (attempts >= 3) return null;
+      if (attempts >= MAX_RELEASE_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "spec",
         toStatus: "running",
-        reason: `release failed docs: ${input.event.reason ?? "audit/reject"} (attempt ${attempts} < 3) -> spec`,
+        reason: `release failed docs: ${input.event.reason ?? "audit/reject"} (attempt ${attempts} < ${MAX_RELEASE_ATTEMPTS}) -> spec`,
         ruleId: "rule-70-release-failed-docs-loop",
         counterUpdates: { release_attempts: attempts },
         action: { retryDispatch: true, dispatchNode: "spec" },
@@ -2528,7 +2585,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     },
   },
 
-  // ── Row 71: docs | release | release_failed docs attempts >= 3 -> release (blocked)
+  // ── Row 71: docs | release | release_failed docs attempts >= MAX_RELEASE_ATTEMPTS -> release (blocked)
   {
     id: "rule-71-release-failed-docs-blocked",
     rowNumber: 71,
@@ -2541,12 +2598,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       if (input.event.type !== "release_failed_checks_conflict_reject")
         return null;
       const attempts = input.counters.release_attempts + 1;
-      if (attempts < 3) return null;
+      if (attempts < MAX_RELEASE_ATTEMPTS) return null;
       return {
         allowed: true,
         toNode: "release",
         toStatus: "blocked",
-        reason: `release failed docs: ${input.event.reason ?? "audit/reject"} (attempt ${attempts} >= 3) -> blocked`,
+        reason: `release failed docs: ${input.event.reason ?? "audit/reject"} (attempt ${attempts} >= ${MAX_RELEASE_ATTEMPTS}) -> blocked`,
         ruleId: "rule-71-release-failed-docs-blocked",
         counterUpdates: { release_attempts: attempts },
         action: { escalateArchitect: true },
@@ -2706,7 +2763,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
       // Validate allowed targets by route
       const allowedByRoute: Record<TaskRoute, TaskNode[]> = {
         feature: ["code", "spec", "design", "release"],
-        fix: ["code", "release"],
+        fix: input.hasSpecPath === true ? ["code", "spec", "release"] : ["code", "release"],
         simple: ["code", "release"],
         docs: ["spec", "release"],
         research: ["research"],
@@ -2772,7 +2829,12 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
         reason: `resumed from blocked to ${targetNode}`,
         ruleId: "rule-76-resume-blocked",
         counterUpdates,
-        action: { dispatchNode: targetNode },
+        action: {
+          dispatchNode: targetNode,
+          ...(input.route === "fix" && targetNode === "spec"
+            ? { setPayload: { route_escalated: "feature" } }
+            : {}),
+        },
       };
     },
   },
@@ -2914,16 +2976,17 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: "spec_review",
     status: "running",
     eventType: "acceptance_vacuous",
-    description: "договор приёмки тривиален / без падающих тестов -> design running / blocked при >=3",
+    description: "договор приёмки тривиален / без падающих тестов -> design running / blocked при >= maxReviewRounds",
     resolve(input) {
       if (input.event.type !== "acceptance_vacuous") return null;
       const nextRounds = input.counters.design_check_rounds + 1;
-      if (nextRounds >= 3) {
+      const maxRounds = resolveMaxRounds(input);
+      if (nextRounds >= maxRounds) {
         return {
           allowed: true,
           toNode: "spec_review",
           toStatus: "blocked",
-          reason: "blocked: acceptance-contract-vacuous ceiling 3 rounds reached",
+          reason: `blocked: acceptance-contract-vacuous ceiling ${maxRounds} rounds reached`,
           ruleId: "rule-81-acceptance-vacuous-feature",
           counterUpdates: { design_check_rounds: nextRounds },
           action: { escalateArchitect: true },
@@ -2949,16 +3012,16 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
     node: ["start", "owner_gate"],
     status: ["queued", "running", "waiting_approval", "deferred"],
     eventType: "acceptance_vacuous",
-    description: "договор приёмки на fix/simple уже полностью зелёный -> owner_gate waiting_approval / blocked при >=3",
+    description: "договор приёмки на fix/simple уже полностью зелёный -> owner_gate waiting_approval / blocked при >= MAX_CHECK_ATTEMPTS",
     resolve(input) {
       if (input.event.type !== "acceptance_vacuous") return null;
       const nextAttempts = input.counters.check_attempts + 1;
-      if (nextAttempts >= 3) {
+      if (nextAttempts >= MAX_CHECK_ATTEMPTS) {
         return {
           allowed: true,
           toNode: input.node,
           toStatus: "blocked",
-          reason: "blocked: acceptance-contract-vacuous ceiling 3 attempts reached on fix/simple",
+          reason: `blocked: acceptance-contract-vacuous ceiling ${MAX_CHECK_ATTEMPTS} attempts reached on fix/simple`,
           ruleId: "rule-82-acceptance-vacuous-fix-simple",
           counterUpdates: { check_attempts: nextAttempts },
         };
@@ -3028,7 +3091,7 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
   {
     id: "rule-84-feature-code-reject-spec",
     rowNumber: 84,
-    route: "feature",
+    route: ["feature", "fix"],
     node: "code",
     status: ["running", "stalled"],
     eventType: "code_reject",
@@ -3046,13 +3109,180 @@ export const TRANSITION_TABLE: readonly TransitionRule[] = [
           ruleId: "rule-84-feature-code-reject-spec",
         };
       }
+      if (input.route === "fix" && input.hasSpecPath !== true) {
+        return {
+          allowed: false,
+          errorCode: "target-invalid",
+          errorMessage: "target-invalid: target spec not allowed for route fix without accepted spec",
+          toNode: "code",
+          toStatus: input.status,
+          reason: "target-invalid: target spec not allowed for route fix without accepted spec",
+          ruleId: "rule-84-feature-code-reject-spec",
+        };
+      }
       return {
         allowed: true,
         toNode: "spec",
         toStatus: "running",
         reason: input.event.reason || "code rejected because spec acceptance is invalid -> return to spec",
         ruleId: "rule-84-feature-code-reject-spec",
-        action: { retryDispatch: true, dispatchNode: "spec" },
+        action: {
+          retryDispatch: true,
+          dispatchNode: "spec",
+          setPayload: {
+            spec_amend_origin: "reject",
+            ...(input.route === "fix" ? { route_escalated: "feature" } : {}),
+          },
+        },
+      };
+    },
+  },
+
+  // ── Row 85: feature, fix(with spec) | review | CHANGES target=spec -> spec (running)
+  {
+    id: "rule-85-review-changes-spec",
+    rowNumber: 85,
+    route: ["feature", "fix"],
+    node: "review",
+    status: "running",
+    eventType: "review_verdict",
+    description: "замечания ревью кода с target=spec -> пост-кодовая правка спеки",
+    resolve(input) {
+      if (
+        input.event.type !== "review_verdict" ||
+        (input.event.verdict === "OK" && (!input.event.blockers || input.event.blockers === 0)) ||
+        input.event.target !== "spec" ||
+        !canAmendSpec(input)
+      )
+        return null;
+      const rounds = input.counters.code_review_rounds + 1;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
+      return {
+        allowed: true,
+        toNode: "spec",
+        toStatus: "running",
+        reason: `code review CHANGES target=spec: round ${rounds} < ${maxRounds} -> return to spec`,
+        ruleId: "rule-85-review-changes-spec",
+        counterUpdates: {
+          code_review_rounds: rounds,
+          spec_attempts: 0,
+          spec_review_rounds: 0,
+          code_attempts: 0,
+          check_attempts: 0,
+        },
+        action: {
+          retryDispatch: true,
+          dispatchNode: "spec",
+          setPayload: {
+            spec_amend_origin: "review_verdict",
+            ...(input.route === "fix" ? { route_escalated: "feature" } : {}),
+          },
+        },
+      };
+    },
+  },
+
+  // ── Row 86: feature | design_check | CHANGES target=spec -> spec (running)
+  {
+    id: "rule-86-feature-design-check-changes-spec",
+    rowNumber: 86,
+    route: "feature",
+    node: "design_check",
+    status: "running",
+    eventType: "design_check_verdict",
+    description: "замечания design_check с target=spec -> пост-кодовая правка спеки",
+    resolve(input) {
+      if (
+        input.event.type !== "design_check_verdict" ||
+        (input.event.verdict === "OK" && (!input.event.blockers || input.event.blockers === 0)) ||
+        input.event.target !== "spec"
+      )
+        return null;
+      const rounds = input.counters.design_check_rounds + 1;
+      const maxRounds = resolveMaxRounds(input);
+      if (rounds >= maxRounds) return null;
+      return {
+        allowed: true,
+        toNode: "spec",
+        toStatus: "running",
+        reason: `design_check CHANGES target=spec: round ${rounds} < ${maxRounds} -> return to spec`,
+        ruleId: "rule-86-feature-design-check-changes-spec",
+        counterUpdates: {
+          design_check_rounds: rounds,
+          spec_attempts: 0,
+          spec_review_rounds: 0,
+          code_attempts: 0,
+          check_attempts: 0,
+          code_review_rounds: 0,
+        },
+        action: {
+          retryDispatch: true,
+          dispatchNode: "spec",
+          setPayload: { spec_amend_origin: "design_check_verdict" },
+        },
+      };
+    },
+  },
+
+  // ── Row 87: feature, fix(with spec) | checks/review/design_check | reject --target spec -> spec (running)
+  {
+    id: "rule-87-post-code-reject-spec",
+    rowNumber: 87,
+    route: ["feature", "fix"],
+    node: ["checks", "review", "design_check"],
+    status: ["running", "stalled"],
+    eventType: "post_code_reject",
+    description: "явный возврат координатором/владельцем из пост-кодовых узлов в spec",
+    resolve(input) {
+      if (input.event.type !== "post_code_reject") return null;
+      if (input.event.isOwnerOrCoordinator === false) {
+        return {
+          allowed: false,
+          errorCode: "permission-denied",
+          errorMessage: "permission-denied: owner-or-coordinator-only",
+          toNode: input.node,
+          toStatus: input.status,
+          reason: "permission-denied: owner-or-coordinator-only",
+          ruleId: "rule-87-post-code-reject-spec",
+        };
+      }
+      if (input.event.target !== "spec") {
+        return {
+          allowed: false,
+          errorCode: "target-invalid",
+          errorMessage: `target-invalid: target ${input.event.target ?? "undefined"} not allowed for post-code reject`,
+          toNode: input.node,
+          toStatus: input.status,
+          reason: "target-invalid: post-code reject accepts only target spec",
+          ruleId: "rule-87-post-code-reject-spec",
+        };
+      }
+      if (input.route === "fix" && input.hasSpecPath !== true) {
+        return {
+          allowed: false,
+          errorCode: "target-invalid",
+          errorMessage: "target-invalid: target spec not allowed for route fix without accepted spec",
+          toNode: input.node,
+          toStatus: input.status,
+          reason: "target-invalid: target spec not allowed for route fix without accepted spec",
+          ruleId: "rule-87-post-code-reject-spec",
+        };
+      }
+      return {
+        allowed: true,
+        toNode: "spec",
+        toStatus: "running",
+        reason: input.event.reason || "post-code reject -> return to spec",
+        ruleId: "rule-87-post-code-reject-spec",
+        action: {
+          retryDispatch: true,
+          dispatchNode: "spec",
+          setPayload: {
+            spec_amend_origin: "reject",
+            ...(input.route === "fix" ? { route_escalated: "feature" } : {}),
+          },
+        },
       };
     },
   }

@@ -8,6 +8,7 @@
  * level whose whole chain is unavailable refuses delegation at call time.
  */
 import { OrchestratorError } from "./errors.js";
+import { DEFAULT_MAX_REVIEW_ROUNDS } from "./transition-matrix.js";
 import { RU } from "./i18n/ru.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
@@ -21,6 +22,17 @@ import {
 /** §20.1 п.5: the queue wait when the route sets no
  * `routeBusyWaitSeconds`. */
 export const DEFAULT_ROUTE_BUSY_WAIT_SECONDS = 1200;
+
+/** §2 rule 9 / ADR-0055: default ceiling for review amendment rounds
+ * (single source: transition-matrix.ts). */
+export { DEFAULT_MAX_REVIEW_ROUNDS };
+
+export function resolveMaxReviewRounds(policy?: Policy | null): number {
+  const value = policy?.maxReviewRounds;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 20
+    ? value
+    : DEFAULT_MAX_REVIEW_ROUNDS;
+}
 
 export interface PolicyRoute {
   preset: string;
@@ -98,6 +110,8 @@ export interface Policy {
   routeLimits?: RouteLimitsConfig;
   /** §31.9 (ADR-0032): spec-before-code gate enforcement flag */
   specBeforeCode?: boolean;
+  /** §2 rule 9 (PLUG-432): ceiling for review amendment rounds, default 6. */
+  maxReviewRounds?: number;
   /** §33.0: bb projects whose repositories are public. Absent/empty —
    * every project is private by default (fail-closed). */
   publicProjects?: string[];
@@ -877,6 +891,16 @@ export function parsePolicy(
   const publicProjects = stringArrayTop("publicProjects");
   const confidentialPaths = stringArrayTop("confidentialPaths");
 
+  let maxReviewRounds: number | undefined;
+  if (raw.maxReviewRounds !== undefined) {
+    const value = raw.maxReviewRounds;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 20) {
+      maxReviewRounds = value;
+    } else {
+      warn("maxReviewRounds", t("pol.maxReviewRoundsInvalid"));
+    }
+  }
+
   if (errors.length > 0) return done();
   return {
     policy: {
@@ -904,6 +928,7 @@ export function parsePolicy(
       ...(checks && Object.keys(checks).length > 0 ? { checks } : {}),
       ...(routeLimits && Object.keys(routeLimits).length > 0 ? { routeLimits } : {}),
       ...(typeof raw.specBeforeCode === "boolean" ? { specBeforeCode: raw.specBeforeCode } : {}),
+      ...(maxReviewRounds !== undefined ? { maxReviewRounds } : {}),
       ...(publicProjects !== undefined ? { publicProjects } : {}),
       ...(confidentialPaths !== undefined ? { confidentialPaths } : {}),
       ...(raw.presets && typeof raw.presets === "object" ? { presets: raw.presets as any } : {}),

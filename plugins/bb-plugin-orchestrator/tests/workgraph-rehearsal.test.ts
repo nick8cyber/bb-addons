@@ -156,6 +156,11 @@ const POLICY_TEXT = JSON.stringify({
   },
 });
 
+export const LEGACY_REVIEW_POLICY = {
+  ...JSON.parse(POLICY_TEXT),
+  maxReviewRounds: 3,
+};
+
 export async function createRehearsalHost(
   settings: Record<string, string | boolean> = {},
   cli: BbCli = fakeCli().cli,
@@ -402,7 +407,7 @@ test("5в Levels: spec level commits specification and advances to spec_review",
   });
 
   // Advance start -> design
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -416,7 +421,7 @@ test("5в Levels: spec level commits specification and advances to spec_review",
   store.updateTask("SPEC-101", {
     payload: JSON.stringify({ acceptance_text: "Acceptance criteria 1.0", design_done: true }),
   });
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -445,7 +450,7 @@ test("5в Levels: spec level commits specification and advances to spec_review",
   });
 
   // Advance spec -> spec_review
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -475,7 +480,7 @@ test("5в Levels: research route completes start -> research -> done without bra
   });
 
   // Start -> research
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -504,7 +509,7 @@ test("5в Levels: research route completes start -> research -> done without bra
   });
 
   // Advance research -> done
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -533,7 +538,7 @@ test("5в Levels: architect level design node commits acceptance contract", asyn
   });
 
   // start -> design
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("ARCH-101")!;
   assert.equal(task.node, "design");
 
@@ -542,7 +547,7 @@ test("5в Levels: architect level design node commits acceptance contract", asyn
     payload: JSON.stringify({ acceptance_text: "Mandatory criteria:\n1. Fast\n2. Secure", design_done: true }),
   });
 
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("ARCH-101")!;
   assert.equal(task.node, "spec");
   assert.ok(task.acceptance_sha, "acceptance_sha must be recorded");
@@ -606,7 +611,7 @@ test("5в Levels: review level verifies OK verdict with 0 blockers and advances"
   store.setThreadInfo(del.id, "thr_rev_1");
   finishDelegation(store, del.id, { status: "done", resultDirty: 0 });
 
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   const task = store.getTask("REV-101")!;
   assert.equal(task.node, "release", "advances from review to release on OK with 0 blockers");
 });
@@ -645,7 +650,7 @@ test("5в Honest path: complete pipeline start -> done across all nodes", async 
   ]);
 
   // 1. start -> code
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("HAPPY-101")!;
   assert.equal(task.node, "code");
 
@@ -662,7 +667,7 @@ test("5в Honest path: complete pipeline start -> done across all nodes", async 
   finishDelegation(store, delCode.id, { status: "done", resultSha: "code-sha-111", resultCommits: 2, resultDirty: 0 });
 
   // 2. code -> checks -> review
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("HAPPY-101")!;
   assert.equal(task.node, "review");
 
@@ -681,12 +686,12 @@ test("5в Honest path: complete pipeline start -> done across all nodes", async 
   finishDelegation(store, delRev.id, { status: "done", resultDirty: 0 });
 
   // 3. review -> release
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("HAPPY-101")!;
   assert.equal(task.node, "release");
 
   // 4. release -> done
-  await runRunQueue({
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
     store,
     cmd,
     bbCli: cli,
@@ -719,7 +724,7 @@ test("5в Failure: executor stalled/failed/quota transitions to stalled, zero-co
   ]);
 
   // Advance start -> code
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   let task = store.getTask("FAIL-101")!;
   assert.equal(task.node, "code");
   assert.equal(task.status, "running");
@@ -736,7 +741,7 @@ test("5в Failure: executor stalled/failed/quota transitions to stalled, zero-co
   });
   finishDelegation(store, del.id, { status: "quota" });
 
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
   task = store.getTask("FAIL-101")!;
   assert.equal(task.status, "stalled", "delegation failure must transition task to stalled");
 
@@ -764,7 +769,7 @@ test("5в Failure: executor stalled/failed/quota transitions to stalled, zero-co
       resultDirty: 0,
     });
 
-    await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+    await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
     task = store.getTask("FAIL-101")!;
     assert.equal(task.code_attempts, attempt);
     if (attempt < 3) {
@@ -838,7 +843,7 @@ test("5в Checks failure: failing checks test loops back to code and blocks afte
   });
 
   // start -> code
-  await runRunQueue({ store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
+  await runRunQueue({ policy: LEGACY_REVIEW_POLICY, store, cmd, bbCli: cli, workGraphMode: "strict", autoAdvance: true });
 
   for (let round = 1; round <= 3; round++) {
     // Deliver code
@@ -859,7 +864,7 @@ test("5в Checks failure: failing checks test loops back to code and blocks afte
     });
 
     // Run checks with failing runChecks configured
-    await runRunQueue({
+    await runRunQueue({ policy: LEGACY_REVIEW_POLICY,
       store,
       cmd,
       bbCli: cli,

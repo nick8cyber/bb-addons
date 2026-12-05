@@ -1515,7 +1515,7 @@ export class DelegationStore {
     /** §18.5: у делегирования ревью — прочитанный вердикт (r31) для
      * события review.verdict в той же транзакции. */
     opts?: {
-      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown };
+      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown; target?: "code" | "design" | "spec" };
       onVerdictClaimed?: () => void;
     },
   ): boolean {
@@ -5796,7 +5796,7 @@ export class DelegationStore {
     to: DelegationStatus,
     at: number,
     opts?: {
-      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown };
+      reviewVerdict?: { verdict: string; blockers: number | null; findings?: unknown; target?: "code" | "design" | "spec" };
       onVerdictClaimed?: () => void;
     },
   ): void {
@@ -5832,6 +5832,10 @@ export class DelegationStore {
               ...base,
               verdict: opts.reviewVerdict.verdict,
               blockers: opts.reviewVerdict.blockers,
+              // §31.9 п. 8 (PLUG-432): необязательная цель возврата — аддитивно.
+              ...(opts.reviewVerdict.target !== undefined
+                ? { target: opts.reviewVerdict.target }
+                : {}),
               ...(opts.reviewVerdict.findings !== undefined
                 ? { findings: opts.reviewVerdict.findings }
                 : {}),

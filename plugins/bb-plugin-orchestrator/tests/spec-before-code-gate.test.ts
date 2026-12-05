@@ -7551,8 +7551,10 @@ test("§31.9 PLUG-461: release of a bugfix checks ADR drift even when the spec i
   const laterSha = run(["rev-parse", "HEAD"]).trim();
   const mixed = await plug461CaptureError(verifyReleaseDocumentsGate({ ...input, publishedSha: laterSha }));
   assert.equal(mixed.code, "spec-gate-violation");
-  assert.ok(mixed.hint?.includes("смешанные файлы кода: fix.ts"));
-  assert.ok(mixed.hint?.endsWith(`bb orchestrator delegate ${key} --level spec`));
+  assert.match(
+    mixed.hint ?? "",
+    /^bb orchestrator delegate FIX-461 --level review --kind spec_review --base-sha [0-9a-f]{40} --from [0-9a-f]{40}$/,
+  );
 
   fs.unlinkSync(join(dir, adrPath));
   run(["commit", "-qam", "docs: delete ADR"]);
@@ -7944,15 +7946,17 @@ test("§31.9 PLUG-461 strict release drift hints: feature/docs/fix/simple and re
   assert.match(docs.err.hint ?? "", /повторного согласования спецификации/);
   assert.doesNotMatch(docs.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
 
-  for (const [key, route] of [
-    ["P461-STFIX", "fix"],
-    ["P461-STSIMPLE", "simple"],
-  ] as const) {
-    const strict = await plug461StrictDrift(key, route);
-    assert.match(strict.err.hint ?? "", /code\/running/);
-    assert.match(strict.err.hint ?? "", /откати несогласованные правки спецификации\/ADR/);
-    assert.doesNotMatch(strict.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
-  }
+  const strictFix = await plug461StrictDrift("P461-STFIX", "fix");
+  assert.equal(
+    strictFix.err.hint,
+    "после возврата конвейером в code/running по §28.1 выполни: bb orchestrator reject P461-STFIX --target spec --reason spec-drift-after-acceptance",
+  );
+  assert.doesNotMatch(strictFix.err.hint ?? "", /--kind spec_review|approve|владелец/i);
+
+  const strictSimple = await plug461StrictDrift("P461-STSIMPLE", "simple");
+  assert.match(strictSimple.err.hint ?? "", /code\/running/);
+  assert.match(strictSimple.err.hint ?? "", /откати несогласованные правки спецификации\/ADR/);
+  assert.doesNotMatch(strictSimple.err.hint ?? "", /bb orchestrator delegate|bb orchestrator reject|approve|владелец/i);
 });
 
 function multiSpecContractFixture() {
@@ -8092,4 +8096,380 @@ test("§31.9 PLUG-461 delta 4: a merge-base timeout is a Git error, never not-an
   assert.doesNotMatch(err.message, /не является предком/);
   assert.equal(spawned.length, 0);
   assert.equal(store.delegationsByTask(input.taskKey).length, 0);
+});
+
+
+// ── PLUG-432: drift coverage in a post-code spec amendment ─────────────
+
+function plug432DriftFixture(key: string) {
+  const dir = makeTempDir("p432-drift-");
+  const { run, cmd } = initGitRepo(dir);
+  const contractPath = "docs/specs/contract.md";
+  const outsidePath = "docs/specs/outside-contract.md";
+  const amendPath = "docs/specs/amendment.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, contractPath), "# Accepted contract\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: accepted contract"]);
+  const contractSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, contractPath), "# Drifted by mixed code commit\n");
+  writeFileSync(join(dir, outsidePath), "# New normative document drift\n");
+  writeFileSync(join(dir, "src/code.ts"), "export const implementation = true;\n");
+  run(["add", "."]); run(["commit", "-qm", "feat: code with normative drift"]);
+  const preSha = run(["rev-parse", "HEAD"]).trim();
+
+  writeFileSync(join(dir, amendPath), "# Post-code amendment\n");
+  run(["add", amendPath]); run(["commit", "-qm", "docs: post-code amendment"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = plug461Store();
+  plug461Task(store, key, "feature", "auto");
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: contractPath,
+    specSha: contractSha,
+    approvalId: `appr:proj_bb:${key}:${contractSha}:1`,
+  });
+  store.revokeSpecContractApproval(key, 10);
+  store.updateTask(key, {
+    result_sha: preSha,
+    payload: JSON.stringify({
+      pre_spec_amend_sha: preSha,
+      previous_spec_sha: contractSha,
+      spec_path: contractPath,
+    }),
+  } as any);
+  return { dir, run, cmd, store, key, contractPath, outsidePath, amendPath, contractSha, preSha, headSha };
+}
+
+async function plug432DelegateAmendReview(fx: ReturnType<typeof plug432DriftFixture>, spawned: unknown[]) {
+  return runDelegate(
+    {
+      taskKey: fx.key,
+      level: "review",
+      kind: "spec_review",
+      baseSha: fx.preSha,
+      from: fx.headSha,
+      caller: {
+        threadId: "thr_coord",
+        parentThreadId: null,
+        title: "coordinator",
+        originPluginId: null,
+        projectId: "proj_bb",
+      },
+    },
+    plug461DelegateDeps(fx.store, fx.cmd, fx.dir, spawned),
+  );
+}
+
+test("§31.9 PLUG-432: amendment review carries driftPaths, prompts the full diff and materializes the union contract", async () => {
+  const fx = plug432DriftFixture("P432-DRIFT1");
+  const spawned: unknown[] = [];
+  const delegated = await plug432DelegateAmendReview(fx, spawned);
+  assert.equal(delegated.ok, true);
+  assert.equal(spawned.length, 1);
+  const row = fx.store.get(delegated.delegationId)!;
+  const attach = JSON.parse(row.attach!);
+  assert.equal(attach.contractBaseSha, fx.contractSha);
+  assert.deepEqual(attach.driftPaths.sort(), [fx.contractPath, fx.outsidePath].sort());
+  const prompt = String((spawned[0] as { prompt?: unknown }).prompt ?? "");
+  assert.match(
+    prompt,
+    new RegExp(`git diff ${fx.contractSha} ${fx.headSha} -- ${fx.contractPath} ${fx.outsidePath}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+  );
+
+  fx.store.setStatusIf(row.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store: fx.store,
+    delegation: fx.store.get(row.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd: fx.cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+    workGraphMode: "shadow",
+  });
+  assert.equal(materialized, true);
+  const updated = fx.store.getSpecContract(fx.key)!;
+  assert.equal(updated.spec_sha, fx.headSha);
+  assert.equal(updated.prepared_base_sha, fx.preSha);
+  assert.deepEqual(
+    (updated.spec_path ?? "").split(",").filter(Boolean).sort(),
+    [fx.contractPath, fx.outsidePath, fx.amendPath].sort(),
+  );
+  assert.ok(updated.approval_id?.includes(fx.headSha));
+  await verifyReleaseDocumentsGate({
+    taskKey: fx.key,
+    store: fx.store,
+    cmd: fx.cmd,
+    repoRoot: fx.dir,
+    publishedSha: fx.headSha,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  });
+  const preDocsRelease = await plug461CaptureError(verifyReleaseDocumentsGate({
+    taskKey: fx.key,
+    store: fx.store,
+    cmd: fx.cmd,
+    repoRoot: fx.dir,
+    publishedSha: fx.preSha,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  }));
+  assert.equal(preDocsRelease.code, "spec-gate-violation");
+});
+
+test("§31.9 PLUG-432: a legacy amendment review without driftPaths keeps the revoked contract unchanged", async () => {
+  const fx = plug432DriftFixture("P432-DRIFT-LEGACY");
+  const spawned: unknown[] = [];
+  const delegated = await plug432DelegateAmendReview(fx, spawned);
+  const row = fx.store.get(delegated.delegationId)!;
+  const attach = JSON.parse(row.attach!);
+  delete attach.driftPaths;
+  delete attach.contractBaseSha;
+  (fx.store as any).db.prepare("UPDATE delegations SET attach = ? WHERE id = ?").run(JSON.stringify(attach), row.id);
+  fx.store.setStatusIf(row.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store: fx.store,
+    delegation: fx.store.get(row.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd: fx.cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+    workGraphMode: "shadow",
+  });
+  assert.equal(materialized, false);
+  const contract = fx.store.getSpecContract(fx.key)!;
+  assert.equal(contract.spec_sha, null);
+  assert.equal(contract.approval_id, null);
+});
+
+test("§31.9 PLUG-432: a git timeout while computing amendment drift refuses spec_review before insert", async () => {
+  const fx = plug432DriftFixture("P432-DRIFT-TIMEOUT");
+  const flaky = plug461FlakyCmd(fx.cmd, (args) =>
+    args[0] === "merge-base" && args.includes(fx.contractSha) && args.includes(fx.preSha),
+  );
+  const spawned: unknown[] = [];
+  const err = await plug461CaptureError(runDelegate(
+    {
+      taskKey: fx.key,
+      level: "review",
+      kind: "spec_review",
+      baseSha: fx.preSha,
+      from: fx.headSha,
+      caller: {
+        threadId: "thr_coord",
+        parentThreadId: null,
+        title: "coordinator",
+        originPluginId: null,
+        projectId: "proj_bb",
+      },
+    },
+    plug461DelegateDeps(fx.store, flaky, fx.dir, spawned),
+  ));
+  assert.equal(err.code, "spec-review-invalid-range");
+  assert.equal((err as any).details?.reason, "git-error");
+  assert.equal(fx.store.list().length, 0, "git-error refusal happens before store.insert");
+  assert.equal(spawned.length, 0);
+});
+
+
+test("§31.9 PLUG-432: release drift without a clean docs tail hints a spec commit from the published SHA", async () => {
+  const key = "P432-REL-1";
+  const dir = makeTempDir("p432-release-notail-");
+  const { run, cmd } = initGitRepo(dir);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# Accepted\n");
+  run(["add", "."]); run(["commit", "-qm", "docs: accept spec"]);
+  const contractSha = run(["rev-parse", "HEAD"]).trim();
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const x = 1;\n");
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# Drifted in the same commit as code\n");
+  run(["add", "."]); run(["commit", "-qm", "mixed: code and spec drift"]);
+  const publishedSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = plug461Store();
+  plug461Task(store, key, "feature", "auto");
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: contractSha,
+    approvalId: `appr:proj_bb:${key}:${contractSha}:1`,
+  });
+  const err = await plug461CaptureError(verifyReleaseDocumentsGate({
+    taskKey: key,
+    store,
+    cmd,
+    repoRoot: dir,
+    publishedSha,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  })) as unknown as OrchestratorError;
+  assert.equal(err.code, "spec-gate-violation");
+  assert.equal(
+    err.hint,
+    `не найден чистый документационный хвост после принятой редакции; смешанные файлы кода: src/code.ts; выпусти отдельный коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${publishedSha}`,
+  );
+  assert.doesNotMatch(err.hint ?? "", /approve|владелец|--fresh/i);
+});
+
+
+test("§31.9 PLUG-432: materializing an escalated fix amendment writes behavior_change", async () => {
+  const fx = plug432DriftFixture("P432-FIX-KIND");
+  (fx.store as any).db.prepare("UPDATE task_spec_contracts SET kind = 'bugfix' WHERE task_key = ?").run(fx.key);
+  const task = fx.store.getTask(fx.key)!;
+  fx.store.updateTask(fx.key, {
+    route: "feature",
+    payload: JSON.stringify({
+      ...JSON.parse(task.payload ?? "{}"),
+      route_escalated: "feature",
+    }),
+  } as any);
+  const spawned: unknown[] = [];
+  const delegated = await plug432DelegateAmendReview(fx, spawned);
+  const row = fx.store.get(delegated.delegationId)!;
+  fx.store.setStatusIf(row.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  } as any);
+  assert.equal(await materializeSpecReviewContractOnVerdict({
+    store: fx.store,
+    delegation: fx.store.get(row.id)!,
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+    cmd: fx.cmd,
+    approvalMode: "auto",
+    policy: parsePolicy(POLICY_TEXT).policy,
+    workGraphMode: "shadow",
+  }), true);
+  assert.equal(fx.store.getSpecContract(fx.key)!.kind, "behavior_change");
+});
+
+
+test("§31.9 PLUG-432: a completed code delegation suppresses --fresh and yields the post-code review hint", async () => {
+  const key = "P432-HINT-CODE-ROW";
+  const dir = makeTempDir("p432-hint-code-row-");
+  const { run, cmd } = initGitRepo(dir);
+  run(["update-ref", "refs/remotes/origin/main", run(["rev-parse", "HEAD"]).trim()]);
+  const branch = "bb/p432-hint-code-row";
+  run(["checkout", "-qb", branch]);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const mixed = true;\n");
+  run(["add", "src/code.ts"]);
+  run(["commit", "-qm", "feat: delivered code"]);
+  const codeSha = run(["rev-parse", "HEAD"]).trim();
+  const specPath = "docs/specs/P432-HINT.md";
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, specPath), "# Spec after code\n");
+  run(["add", specPath]);
+  run(["commit", "-qm", "docs: spec after code"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+  const codeDelegation = store.insert({
+    taskKey: key,
+    projectId: "proj_1",
+    coordinatorThreadId: "thr_coord",
+    level: "complex",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+  });
+  store.setStatus(codeDelegation.id, "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(codeSha, codeDelegation.id);
+
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+  assert.equal(err.code, "spec-gate-violation");
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${codeSha} --from ${headSha}`,
+  );
+  assert.doesNotMatch(err.hint ?? "", /--fresh|approve|владелец/i);
+});
+
+async function p432HintFixture(key: string, opts: { openAmendment: boolean }) {
+  const dir = makeTempDir(`p432-hint-${opts.openAmendment ? "p2" : "p1"}-`);
+  const { run, cmd } = initGitRepo(dir);
+  run(["update-ref", "refs/remotes/origin/main", run(["rev-parse", "HEAD"]).trim()]);
+  const branch = `bb/${key.toLowerCase()}`;
+  run(["checkout", "-qb", branch]);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const delivered = true;\n");
+  run(["add", "src/code.ts"]);
+  run(["commit", "-qm", "feat: delivered code"]);
+  const codeSha = run(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "src/later.ts"), "export const later = true;\n");
+  run(["add", "src/later.ts"]);
+  run(["commit", "-qm", "feat: more code"]);
+  const laterCodeSha = run(["rev-parse", "HEAD"]).trim();
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/P432-TAIL.md"), "# One\n");
+  run(["add", "docs/specs"]);
+  run(["commit", "-qm", "docs: spec one"]);
+  writeFileSync(join(dir, "docs/specs/P432-TAIL.md"), "# Two\n");
+  run(["add", "docs/specs"]);
+  run(["commit", "-qm", "docs: spec two"]);
+  const headSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, branch);
+  store.updateTask(key, { result_sha: codeSha } as any);
+  if (opts.openAmendment) {
+    store.updateTask(key, { payload: JSON.stringify({ pre_spec_amend_sha: codeSha }) } as any);
+  }
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd,
+      repoRoot: dir,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+  return { err, codeSha, laterCodeSha, headSha };
+}
+
+test("§31.9 PLUG-432 П1: without an open amendment the hint reviews the earliest clean docs tail", async () => {
+  const key = "P432-HINT-P1";
+  const { err, laterCodeSha, headSha } = await p432HintFixture(key, { openAmendment: false });
+  assert.equal(err.code, "spec-gate-violation");
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${laterCodeSha} --from ${headSha}`,
+  );
+});
+
+test("§31.9 PLUG-432 П2: an open amendment with code on top of pre restarts the spec writer from pre", async () => {
+  const key = "P432-HINT-P2";
+  const { err, codeSha } = await p432HintFixture(key, { openAmendment: true });
+  assert.equal(err.code, "spec-gate-violation");
+  assert.equal(
+    err.hint,
+    `сначала создай коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${codeSha}`,
+  );
 });

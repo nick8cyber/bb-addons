@@ -3505,6 +3505,32 @@ export async function createPlugin(
 
     const interactionId = `interaction-${task.task_key}-${gateStage}-${Date.now()}`;
 
+    let taskPayload: Record<string, unknown> = {};
+    try {
+      if (task.payload) taskPayload = JSON.parse(task.payload);
+    } catch {}
+    const preSpecAmendSha =
+      typeof taskPayload.pre_spec_amend_sha === "string" ? taskPayload.pre_spec_amend_sha : null;
+    let specAmendContractBaseSha: string | undefined;
+    let specAmendDriftPaths: string[] = [];
+    if (preSpecAmendSha) {
+      for (const row of store.delegationsByTask(task.task_key)) {
+        try {
+          const attach = row.attach ? JSON.parse(row.attach) : null;
+          if (
+            attach?.kind === "spec_review" &&
+            attach.baseSha === preSpecAmendSha &&
+            attach.headSha === task.spec_sha &&
+            Array.isArray(attach.driftPaths)
+          ) {
+            specAmendDriftPaths = attach.driftPaths.filter((x: unknown) => typeof x === "string");
+            specAmendContractBaseSha = typeof attach.contractBaseSha === "string" ? attach.contractBaseSha : undefined;
+            break;
+          }
+        } catch {}
+      }
+    }
+
     const payload = {
       taskKey: task.task_key,
       gateStage,
@@ -3514,6 +3540,8 @@ export async function createPlugin(
       acceptanceSha: task.acceptance_sha,
       specSha: task.spec_sha,
       resultSha: task.result_sha,
+      ...(specAmendContractBaseSha ? { specAmendContractBaseSha } : {}),
+      ...(specAmendDriftPaths.length > 0 ? { specAmendDriftPaths } : {}),
       interactionId,
     };
 
@@ -3634,11 +3662,13 @@ export async function createPlugin(
       } catch {}
       const existing = store.getTask(input.taskKey);
       const reviewKind =
-        input.kind === "spec_review" ||
-        attach.kind === "spec_review" ||
-        existing?.node === "spec_review"
-          ? ("spec_review" as const)
-          : ("review" as const);
+        input.kind === "review"
+          ? ("review" as const)
+          : input.kind === "spec_review" ||
+              attach.kind === "spec_review" ||
+              existing?.node === "spec_review"
+            ? ("spec_review" as const)
+            : ("review" as const);
       const closed =
         !!existing && (existing.status === "done" || existing.status === "cancelled");
       const adopting = !existing || closed;

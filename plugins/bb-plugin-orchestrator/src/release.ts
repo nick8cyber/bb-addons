@@ -971,21 +971,29 @@ export function verdictInBody(body: string): "ok" | "not-ok" | null {
  * review.verdict. Тот же разбор, что verdictInBody: последняя
  * отдельная строка-JSON с verdict OK|CHANGES; blockers — число или
  * null. */
+export type ReviewVerdictTarget = "code" | "design" | "spec";
+
+export function isReviewVerdictTarget(value: unknown): value is ReviewVerdictTarget {
+  return value === "code" || value === "design" || value === "spec";
+}
+
 export function verdictDetailsInBody(
   body: string,
-): { verdict: "OK" | "CHANGES"; blockers: number | null } | null {
+): { verdict: "OK" | "CHANGES"; blockers: number | null; target?: ReviewVerdictTarget } | null {
   let verdict: "OK" | "CHANGES" | undefined;
   let blockers: number | null = null;
+  let target: ReviewVerdictTarget | undefined;
   for (const raw of body.split("\n")) {
     const line = raw.trim();
     // §16.7/r31: только отдельная строка-JSON — хвост после прозы
     // вердиктом не считается (ревью PLUG-244 заход 1, Н8).
     if (!line.startsWith("{") || !line.endsWith("}")) continue;
-    let parsed: { verdict?: unknown; blockers?: unknown };
+    let parsed: { verdict?: unknown; blockers?: unknown; target?: unknown };
     try {
       parsed = JSON.parse(line) as {
         verdict?: unknown;
         blockers?: unknown;
+        target?: unknown;
       };
     } catch {
       continue;
@@ -994,9 +1002,11 @@ export function verdictDetailsInBody(
     verdict = parsed.verdict;
     blockers =
       typeof parsed.blockers === "number" ? parsed.blockers : null;
+    // §16.7/§19.2 (PLUG-432): необязательный `target` — аддитивно.
+    target = isReviewVerdictTarget(parsed.target) ? parsed.target : undefined;
   }
   if (verdict === undefined) return null;
-  return { verdict, blockers };
+  return { verdict, blockers, ...(target ? { target } : {}) };
 }
 
 export function reviewVerdictOk(body: string): boolean {
@@ -2176,6 +2186,8 @@ export interface NormalizedReviewVerdict {
   verdict: string;
   blockers: number | null;
   audit?: AuditVerdict;
+  /** §31.9 п. 8 (PLUG-432): optional return target of a CHANGES verdict. */
+  target?: ReviewVerdictTarget;
 }
 
 /** ADR-0049 п.7: strict role-aware verdict validation. An invalid enum,
@@ -2217,7 +2229,7 @@ export function validRoleVerdictInText(
   }
   const d = verdictDetailsInBody(text);
   if (!d || typeof d.blockers !== "number") return null;
-  return { verdict: d.verdict, blockers: d.blockers };
+  return { verdict: d.verdict, blockers: d.blockers, ...(d.target ? { target: d.target } : {}) };
 }
 
 export interface VerdictCommentLike {
@@ -2294,7 +2306,11 @@ export function immutableReviewVerdict(
       (payload.verdict === "OK" || payload.verdict === "CHANGES") &&
       typeof payload.blockers === "number"
     ) {
-      return { verdict: payload.verdict, blockers: payload.blockers };
+      return {
+        verdict: payload.verdict,
+        blockers: payload.blockers,
+        ...(isReviewVerdictTarget(payload.target) ? { target: payload.target } : {}),
+      };
     }
     return null;
   }

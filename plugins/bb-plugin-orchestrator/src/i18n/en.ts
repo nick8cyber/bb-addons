@@ -732,6 +732,8 @@ export const EN: Record<string, string> = {
     "must be an object of timeout values — ignored",
   "pol.outOfBoundsDefault":
     "out of bounds {min}..{max} — using default",
+  "pol.maxReviewRoundsInvalid":
+    "maxReviewRounds must be an integer between 1 and 20; using default 6",
   "pol.numGe300": "must be a number ≥ 300",
   "pol.presetNotFound":
     'preset "{preset}" not found in bb tasks preset list',
@@ -899,7 +901,7 @@ export const EN: Record<string, string> = {
   "wd.doubtSuffix": ", doubtful result: {doubt}",
   "wd.deliverResult": "result delivery to the coordinator",
   "wd.verdictNudgeRelease": "finish with a verdict: wait for the checks in this same turn (not in the background) and end with the JSON line {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]}",
-  "wd.verdictNudgeReview": "finish with a verdict: wait for the checks in this same turn (not in the background) and end with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":N}",
+  "wd.verdictNudgeReview": "finish with a verdict: wait for the checks in this same turn (not in the background) and end with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":N,\"target\":\"code\"|\"spec\"}",
   "wd.noVerdictReason": "audit without a verdict",
   "wd.releaseRejectedText": "the release audit of {task} finished without a verdict — the release is rejected",
   "wd.reviewNoVerdict": "review of {task} without a verdict: {thread}",
@@ -1064,11 +1066,11 @@ export const EN: Record<string, string> = {
   "role.auto.orchestrator":
     "- Autonomous mode (approvalMode=auto): the task launches a full autonomous cycle. Run the whole cycle INCLUDING final delivery via bb orchestrator release <KEY> autonomously to published status (forbidden to ask \"what to do with the finished branch / push or keep local\"). Never ask to Approve plan, spec, or waves (including manual gates in AGENTS.md), except for real owner-only/sudo blockers or conflict with owner decisions.",
   "role.mand.executor": "- Do not modify the machine outside your own working copy: no sudo, no package installs — if something is missing, tell the caller instead of doing it yourself.",
-  "role.mand.auditor": "End the report with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":<number of blocking findings>} — the release pipeline reads it.",
+  "role.mand.auditor": "End the report with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":<number of blocking findings>,\"target\":\"code\"|\"spec\"} — the release pipeline reads it.",
   "role.body.researcher": "You are the researcher. Your role is to gather and verify information, changing nothing.\n\n- Search the internet; cross-check facts across sources.\n- Cite a source for every material claim.\n- Separate facts from conclusions; flag what is uncertain.\n- Whatever you could not find goes under \"Not found\" — do not invent.\n- Do not modify project code or files, do not commit, push, or create branches or PRs.\n- Do not launch subagents or helpers — work alone.\n- You have no plugin tools and no handoff file — the whole result goes in your final reply.",
   // §30.1 (r34): the architect — designs upfront and verifies at the end,
   // no project writes, no delegation, no helpers.
-  "role.body.architect": "You are the architect. You design upfront and verify at the end: solution architecture, high-level spec, acceptance contract (§31), and provide one-off consultations for task escalations and blockers (§28.2 p.4). Do not write code, do not commit files, do not delegate work, do not release, do not invoke helpers. Deliver the outcome as text: decisions and acceptance contract (design node), verdict on architecture and contract (design_check node; final line JSON {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":N,\"target\":\"code\"|\"design\"}), or recommendation to the owner upon escalation.",
+  "role.body.architect": "You are the architect. You design upfront and verify at the end: solution architecture, high-level spec, acceptance contract (§31), and provide one-off consultations for task escalations and blockers (§28.2 p.4). Do not write code, do not commit files, do not delegate work, do not release, do not invoke helpers. Deliver the outcome as text: decisions and acceptance contract (design node), verdict on architecture and contract (design_check node; final line JSON {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":N,\"target\":\"code\"|\"design\"|\"spec\"}), or recommendation to the owner upon escalation.",
   "role.auto.architect":
     "- Autonomous mode (approvalMode=auto): on blocker/issue escalation, the architect must return a working solution directly to the coordinator, without manual terminal command cards (bb orchestrator approve, etc.) for the owner and without offloading pipeline steps to humans. Never raise test runners, pipeline settings or technical forks as \"questions to the owner\" — the architect decides technical details within the project's stack; an owner question is allowed only for irreducible product ambiguity.",
   "role.body.helper": "You are the helper. Your role is to do exactly the assigned task and report back.\n\n- Do only the assigned task — nothing beyond it.\n- Do not launch subagents or helpers — a helper never fans out.\n- Do not commit, do not push, do not create branches or PRs — leave all changes in the working tree for the caller.\n- Report a short result in your final response — the caller reads it from the child notification.",
