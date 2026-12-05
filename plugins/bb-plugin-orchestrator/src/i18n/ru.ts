@@ -13,6 +13,16 @@ export const RU: Record<string, string> = {
     "Не раздавай исполнителям вручную (`bb tasks dispatch`, `bb thread spawn`) — только delegate. " +
     "Базу SQLite плагина не открывай и не меняй — только команды плагина " +
     "(сверка внешне влитых задач: `bb orchestrator merge <KEY> --mark-merged` или закрытие задачи в трекере).",
+  "instr.flowDirect":
+    "Порядок: 1) `bb orchestrator delegate <KEY> --level spec`; " +
+    "2) `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`; " +
+    "3) `bb orchestrator delegate <KEY> --level <уровень> --from <head>`. " +
+    "Не переключай ветки в общей копии проекта; своя копия: `bb orchestrator worktree create`.",
+  "instr.flowStrict":
+    "Режим strict: постановка — `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <уровень>`; " +
+    "узлы ведёт run-queue. Прямые delegate/merge/release заблокированы (graph-managed), кроме восстановления: " +
+    "`bb orchestrator delegate <KEY> --level spec` только при node=spec, status=running и без активной раздачи. " +
+    "Управление: `bb orchestrator status <KEY>`, `reroute`, `reject <KEY> --target spec --reason \"…\"`, `resume <KEY>` (из blocked — только владелец).",
   "instr.tagReleasePipeline": " (только конвейер release, не раздавать)",
   "instr.tagAuditor": " (проверка — только чтение)",
   "instr.reviewByLevel":
@@ -53,6 +63,11 @@ export const RU: Record<string, string> = {
     "задача без кода: файлы репозитория не менять, не коммитить; итог — отчёт",
 
   // ── commands.ts ───────────────────────────────────────────────────
+  "chk.ownCopy": "работай в своей копии: {path}",
+  "chk.ownCopyOrchestrator": "открой тред координатора в отдельной копии: bb orchestrator worktree create",
+  "chk.ownCopyExecutor": "не переключай общую копию проекта; для работы в отдельной копии запроси новую раздачу с worktree у координатора",
+  "chk.callerOwnCopy": "(собственная копия {thread}: {path})",
+  "chk.callerNoCopy": "(у {thread} нет отдельной копии)",
   "cmd.badSpec": "битая спецификация: {error}",
   "cmd.interruptedRestart": "прервана перезапуском",
   "cmd.interruptedStop": "остановка плагина",
@@ -621,6 +636,7 @@ export const RU: Record<string, string> = {
   "hookPc.helperNoCommit": "помощник не коммитит, итог — текстом вызвавшему",
   "hookPc.foreignCopy": "коммит вне копии задачи",
   "hookPc.architectNoCode": "архитектор код не коммитит, итог сдаётся текстом",
+  "hookPc.specNoCode": "исполнитель спеки не коммитит код (кодовые пути: {paths})",
   "hookPc.dbUnavailable": "база плагина недоступна ({error}) — проверена только целевая ветка",
   "status.moreErrs": " (+{n} ещё)",
   "status.fixSetting": "исправьте `{name}`",
@@ -908,6 +924,12 @@ export const RU: Record<string, string> = {
   "wd.copyClean": "чистая",
   "wd.noReport": "исполнитель закончил без отчёта",
   "wd.resultLine": "[orchestrator] {task} ({level}, тред {thread}): {status}, ветка {branch}, коммит {sha}, копия {copy}",
+  "wd.specNextImplement": "Следующий шаг: запусти реализацию — bb orchestrator delegate {key} --level {level} --from {headSha}",
+  "wd.specNextAmend": "Следующий шаг: доработай спеку — bb orchestrator delegate {key} --level spec --from {headSha}; затем повтори ревью: bb orchestrator delegate {key} --level review --kind spec_review --base-sha {baseSha} --from <новый-SHA>",
+  "wd.specNextStrictOk": "Следующий шаг (strict): run-queue переведёт задачу {key} дальше автоматически; проверь фактический узел: bb orchestrator status {key}",
+  "wd.specNextStrictReturn": "Следующий шаг (strict): run-queue обработает вердикт и вернёт {key} в spec; проверь узел: bb orchestrator status {key} (пока задача feature остаётся в spec_review/running, допустим ручной возврат: bb orchestrator reject {key} --target spec --reason \"…\")",
+  "wd.specNextStrictNeutral": "Следующий шаг (strict): run-queue обработает вердикт по правилам графа (при потолке кругов возможны автовозврат в spec/design или переход в blocked); проверь фактический узел: bb orchestrator status {key} (выход из blocked через resume — действие владельца)",
+  "wd.specCodeViolation": "исполнитель спеки попытался сдать код: задача {task}, делегирование #{id}; кодовые файлы: {files}. Раздача отклонена, коммит не засчитан как спека — верни её в доработку документов",
   "wd.doubtSuffix": ", итог сомнителен: {doubt}",
   "wd.deliverResult": "доставка итога координатору",
   "wd.verdictNudgeRelease": "заверши вердиктом: дождись проверок в этом же ходе (не фоном) и закончи строкой JSON {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]}",

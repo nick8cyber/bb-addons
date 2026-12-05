@@ -2791,6 +2791,124 @@ test("§17.3 Б4: a review bound to a stale sha does not satisfy the gate", asyn
   );
 });
 
+function commitCodeThenDocs(repo: string): { baseSha: string; headSha: string } {
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src", "code.ts"), "export const answer = 42;\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "feat: add code"]);
+  mkdirSync(join(repo, "docs", "specs"), { recursive: true });
+  writeFileSync(join(repo, "docs", "specs", "guardrail.md"), "# Guardrail\n\nDocs only.\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "docs: add guardrail spec"]);
+  return {
+    baseSha: gitR(repo, ["merge-base", "origin/main", "HEAD"]),
+    headSha: gitR(repo, ["rev-parse", "HEAD"]),
+  };
+}
+
+function commitDocsOnly(repo: string): { baseSha: string; headSha: string } {
+  mkdirSync(join(repo, "docs", "specs"), { recursive: true });
+  writeFileSync(join(repo, "docs", "specs", "guardrail.md"), "# Guardrail\n\nDocs only.\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "docs: add guardrail spec"]);
+  return {
+    baseSha: gitR(repo, ["merge-base", "origin/main", "HEAD"]),
+    headSha: gitR(repo, ["rev-parse", "HEAD"]),
+  };
+}
+
+function specReviewAttach(baseSha: string, headSha: string): string {
+  return JSON.stringify({
+    kind: "spec_review",
+    baseSha,
+    headSha,
+    specPaths: ["docs/specs/guardrail.md"],
+  });
+}
+
+test("§35.8: spec_review on a docs tip does not satisfy code release review", async () => {
+  const { repo } = makeRepo();
+  const { baseSha, headSha } = commitCodeThenDocs(repo);
+  const { deps, store, exec, rev, db, spawnCalls } = makeDeps(repo);
+  store.setAttach(rev.id, specReviewAttach(baseSha, headSha));
+
+  db.prepare("UPDATE delegations SET level = 'spec' WHERE id = ?").run(exec.id);
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "release-refused" &&
+      /нет ревью/.test((e as OrchestratorError).message),
+  );
+
+  db.prepare("UPDATE delegations SET level = 'complex' WHERE id = ?").run(exec.id);
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "release-refused" &&
+      /нет ревью/.test((e as OrchestratorError).message),
+  );
+  assert.equal(spawnCalls.length, 0);
+
+  store.setAttach(rev.id, null);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  assert.equal(res.status, "auditing");
+  assert.equal(spawnCalls.length, 1);
+});
+
+test("§35.8: merged code branch ignores spec_review until a plain review exists", async () => {
+  const { coord } = makeMergedCoordinatorCopy();
+  gitR(coord, ["checkout", "work"]);
+  const { baseSha, headSha } = commitCodeThenDocs(coord);
+  gitR(coord, ["checkout", "work-2"]);
+  const { deps, store, exec, rev, bindReview, spawnCalls } = makeDeps("/nonexistent-exec", {
+    coordPath: coord,
+  });
+  store.setMerged(exec.id, { into: "work", sha: headSha });
+  bindReview(headSha);
+  store.setAttach(rev.id, specReviewAttach(baseSha, headSha));
+
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
+    (e: unknown) =>
+      (e as OrchestratorError).code === "unreviewed-commits" &&
+      /нет ревью на влитый итог/.test((e as OrchestratorError).message),
+  );
+  assert.equal(spawnCalls.length, 0);
+
+  store.setAttach(rev.id, null);
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  assert.equal(res.status, "auditing");
+  assert.equal(spawnCalls.length, 1);
+});
+
+test("§35.8: docs-only executor branch may release on spec_review OK", async () => {
+  const { repo } = makeRepo();
+  const { baseSha, headSha } = commitDocsOnly(repo);
+  const { deps, store, exec, rev, db, spawnCalls } = makeDeps(repo);
+  db.prepare("UPDATE delegations SET level = 'spec' WHERE id = ?").run(exec.id);
+  store.setAttach(rev.id, specReviewAttach(baseSha, headSha));
+
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  assert.equal(res.status, "auditing");
+  assert.equal(spawnCalls.length, 1);
+});
+
+test("§35.8: merged docs-only branch may release on spec_review OK", async () => {
+  const { coord, workTip } = makeMergedCoordinatorCopy();
+  const baseSha = gitR(coord, ["merge-base", "origin/main", workTip]);
+  const { deps, store, exec, rev, bindReview, db, spawnCalls } = makeDeps("/nonexistent-exec", {
+    coordPath: coord,
+  });
+  db.prepare("UPDATE delegations SET level = 'spec' WHERE id = ?").run(exec.id);
+  store.setMerged(exec.id, { into: "work", sha: workTip });
+  bindReview(workTip);
+  store.setAttach(rev.id, specReviewAttach(baseSha, workTip));
+
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  assert.equal(res.status, "auditing");
+  assert.equal(spawnCalls.length, 1);
+});
+
 test("§17.3 Б4: merged — a commit outside the merged shas is unreviewed-commits", async () => {
   const { coord, workTip } = makeMergedCoordinatorCopy();
   // a coordinator commit on `work` that no merged delegation explains

@@ -30,6 +30,8 @@ import {
   findRoute,
   resolvePolicyRoute,
   levelRole,
+  resolveMaxReviewRounds,
+  isSpecLevel,
   quotaGroupOf,
   quotaGroupsForOneOff,
   routeNameChain,
@@ -81,6 +83,7 @@ import { DEFAULT_HANDOFF_PATH } from "./roles.js";
 import { isPluginUiFile, pluginNameForPaths } from "./staged.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
+  isCodePath,
   isSpecBeforeCodeEnforced,
   materializeSpecReviewContractOnVerdict,
   resolveTaskSpecContract,
@@ -2758,6 +2761,191 @@ export function createWatchdog(deps: WatchdogDeps) {
     return null; // page cap — the journal tail was not proven
   };
 
+  const parseRowAttach = (row: DelegationRow): Record<string, unknown> | null => {
+    if (!row.attach) return null;
+    try {
+      const parsed = JSON.parse(row.attach);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const currentPolicy = async (): Promise<Policy | null> => {
+    const direct = deps.policy?.();
+    if (direct) return direct;
+    try {
+      return (await deps.loadPolicy()).policy;
+    } catch {
+      return null;
+    }
+  };
+
+  /** §35.8 п.3: the implementation level named in the post-spec-review
+   * next-step command — the graph task's own code level when possible,
+   * otherwise the first executor non-spec policy level. */
+  const implementationLevelFor = async (
+    row: DelegationRow,
+    policy: Policy | null,
+  ): Promise<string> => {
+    const usable = (name: string | null | undefined): name is string =>
+      Boolean(name) &&
+      levelRole(policy, name!) === "executor" &&
+      !isSpecLevel(policy, name!);
+    const taskLevel = store.getTask(row.task_key)?.level;
+    if (usable(taskLevel)) return taskLevel!;
+    for (const name of ["complex", "medium", "simple"]) {
+      if (policy?.levels[name] && usable(name)) return name;
+    }
+    for (const name of Object.keys(policy?.levels ?? {})) {
+      if (usable(name)) return name;
+    }
+    return "medium";
+  };
+
+  /** §35.8 п.3: one compact next-step line for a completed spec_review.
+   * It reads the recorded review verdict and follows the effective graph
+   * mode: direct commands outside strict, queue/status wording in strict. */
+  const specReviewNextStep = async (
+    row: DelegationRow,
+  ): Promise<string | null> => {
+    if (row.status !== "done") return null;
+    const attach = parseRowAttach(row);
+    if (attach?.kind !== "spec_review") return null;
+    const headSha = typeof attach.headSha === "string" && /^[0-9a-f]{40}$/i.test(attach.headSha)
+      ? attach.headSha
+      : null;
+    if (!headSha) return null;
+
+    let verdictPayload: Record<string, unknown> | null = null;
+    for (const event of store.listEvents("review.verdict").slice().reverse()) {
+      try {
+        const payload = JSON.parse(event.payload) as Record<string, unknown>;
+        if (payload.delegationId === row.id) {
+          verdictPayload = payload;
+          break;
+        }
+      } catch {}
+    }
+    if (!verdictPayload) return null;
+    const verdict = typeof verdictPayload.verdict === "string"
+      ? verdictPayload.verdict.toUpperCase()
+      : "";
+    const blockers = typeof verdictPayload.blockers === "number"
+      ? verdictPayload.blockers
+      : null;
+    const positive = verdict === "OK" && blockers === 0;
+    const policy = await currentPolicy();
+    const task = store.getTask(row.task_key);
+    const projectId = row.project_id ?? task?.project_id ?? null;
+    const mode = deps.workGraphMode?.(projectId);
+
+    if (mode === "strict") {
+      if (positive) {
+        return t("wd.specNextStrictOk", { key: row.task_key });
+      }
+      const maxRounds = resolveMaxReviewRounds(policy);
+      const manualReturnAllowed = Boolean(
+        task &&
+        task.route === "feature" &&
+        task.node === "spec_review" &&
+        task.status === "running" &&
+        ((task.spec_review_rounds ?? 0) + 1 < maxRounds),
+      );
+      return manualReturnAllowed
+        ? t("wd.specNextStrictReturn", { key: row.task_key })
+        : t("wd.specNextStrictNeutral", { key: row.task_key });
+    }
+
+    if (positive) {
+      const level = await implementationLevelFor(row, policy);
+      return t("wd.specNextImplement", {
+        key: row.task_key,
+        level,
+        headSha,
+      });
+    }
+    const baseSha = typeof attach.baseSha === "string" && /^[0-9a-f]{40}$/i.test(attach.baseSha)
+      ? attach.baseSha
+      : "<baseSha>";
+    return t("wd.specNextAmend", {
+      key: row.task_key,
+      headSha,
+      baseSha,
+    });
+  };
+
+  /** §35.8 п.6: positive proof of code paths in the round of a spec-only
+   * delegation. An unreadable environment/git is not treated as a violation;
+   * only a proven `isCodePath` blocks acceptance. */
+  const specRoundCodePaths = async (
+    row: DelegationRow,
+  ): Promise<{ checked: boolean; codePaths: string[] }> => {
+    if (!deps.round || !row.thread_id) return { checked: false, codePaths: [] };
+    try {
+      const env = await deps.round.environment(row.thread_id);
+      if (!env?.path) return { checked: false, codePaths: [] };
+      const git = (args: string[]) => deps.round!.git(env.path!, args);
+      const branch = await git(["symbolic-ref", "--short", "HEAD"])
+        .then((x) => x.trim())
+        .catch(() => null);
+      let start = row.continue_from?.trim() || null;
+      if (!start) {
+        const ref = (branch ?? env.branchName)?.trim();
+        if (ref) {
+          const reflog = await git([
+            "log",
+            "-g",
+            "--format=%H%x00%gs",
+            `refs/heads/${ref}`,
+          ]).catch(() => "");
+          for (const line of reflog.split("\n")) {
+            const sep = line.indexOf("\0");
+            if (sep < 0) continue;
+            if (/^branch: Created from\b/.test(line.slice(sep + 1))) {
+              start = line.slice(0, sep);
+              break;
+            }
+          }
+        }
+      }
+      const files = new Set<string>();
+      const addLines = (out: string) => {
+        for (const line of out.split("\n")) {
+          const clean = line.trim();
+          if (clean) files.add(clean);
+        }
+      };
+      if (start) {
+        addLines(await git(["diff", "--name-only", `${start}..HEAD`]));
+        addLines(await git([
+          "log",
+          "--no-merges",
+          "--name-only",
+          "--pretty=format:",
+          `${start}..HEAD`,
+        ]));
+      } else {
+        addLines(await git([
+          "diff-tree",
+          "--no-commit-id",
+          "--name-only",
+          "-r",
+          "HEAD",
+        ]));
+      }
+      return {
+        checked: true,
+        codePaths: [...files].filter((file) => isCodePath(file)),
+      };
+    } catch (e) {
+      log.warn?.(`orchestrator: spec round diff #${row.id}: ${message(e)}`);
+      return { checked: false, codePaths: [] };
+    }
+  };
+
   /**
    * §16.5: BB is the primary outcome channel — `parentNotifications =
    * auto` (§4 step 4) makes it report the executor's `done`/`cancelled`
@@ -2860,6 +3048,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       return;
     }
     const report = output?.trim() ?? "";
+    const specNextStep = await specReviewNextStep(fresh);
     // §16.5 one channel: the round's doubts ride the result message.
     const doubt = store.findSetupError(fresh, "round-problems")?.message;
     // §16.5: BB's own notice about this thread in the coordinator's
@@ -2884,7 +3073,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           store.releaseResultClaim(fresh.id);
           return;
         }
-      } else if (seen && !doubt) {
+      } else if (seen && !doubt && !specNextStep) {
         store.setResultNotified(fresh.id, "bb");
         store.resetRetry(fresh.id);
         return;
@@ -2922,7 +3111,10 @@ export function createWatchdog(deps: WatchdogDeps) {
                 copy,
               }) +
               (doubt ? t("wd.doubtSuffix", { doubt }) : "") +
-              (bbCarried ? "" : `\n${body}`),
+              (bbCarried ? "" : `
+${body}`) +
+              (specNextStep ? `
+${specNextStep}` : ""),
             mentions: [],
           },
         ],
@@ -3362,6 +3554,34 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
         // verdict present — the ordinary done path below
       }
+      // §35.8 п.6: a spec writer never gets a code diff accepted. The
+      // check runs before the conditional `done` transition, so neither
+      // `result_sha` nor the autoFallback chain can credit the round.
+      const policyForSpec = await currentPolicy();
+      const attachForSpec = parseRowAttach(row);
+      if (
+        isSpecLevel(policyForSpec, row.level) ||
+        attachForSpec?.specOnly === true
+      ) {
+        const specDiff = await specRoundCodePaths(row);
+        if (specDiff.codePaths.length > 0) {
+          const files = specDiff.codePaths.slice(0, 5).join(", ");
+          store.addSetupError(row.id, "spec-code-violation", files);
+          if (!store.setStatusIf(row.id, "running", "failed")) return;
+          clearMarks(row.id);
+          const failed = store.get(row.id) ?? row;
+          await report(
+            failed,
+            t("wd.specCodeViolation", {
+              task: failed.task_key,
+              id: failed.id,
+              files,
+            }),
+          );
+          return;
+        }
+      }
+
       // PLUG-184: the status move is conditional — a row that left
       // `running` meanwhile (manual cancel, revive) never flips to done.
       let verdictClaimed = false;

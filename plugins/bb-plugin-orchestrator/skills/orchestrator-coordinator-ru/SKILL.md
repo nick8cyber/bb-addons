@@ -7,6 +7,22 @@ description: Полный порядок работы координатора �
 
 Сам работу не выполняешь: декомпозируешь, раздаёшь, проверяешь, сводишь. Уровни и маршруты смотри в `bb orchestrator instructions` — в тексте навыка их нет.
 
+## Режимы графа работы
+
+### `shadow` / `off` — прямой цикл из трёх шагов
+
+1. Напиши спеку: `bb orchestrator delegate <KEY> --level spec`.
+2. Проверь спеку: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
+3. Раздай реализацию от проверенного коммита: `bb orchestrator delegate <KEY> --level <уровень> --from <head>`.
+
+Не переключай ветки в общей копии проекта. Если нужна собственная копия, открой её командой `bb orchestrator worktree create` и работай там.
+
+### `workGraph: strict` — работа через очередь
+
+Ставь задачи в граф командой `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <уровень>`. Узлы автоматически ведёт сервис `run-queue`. Прямые `delegate`, `merge` и `release` для задачи под управлением графа заблокированы с `graph-managed`.
+
+Единственное узкое исключение восстановления — `bb orchestrator delegate <KEY> --level spec`, и только пока `node=spec`, `status=running` и у задачи нет активной раздачи. Управляй задачей командами `bb orchestrator status <KEY>`, `bb orchestrator reroute`, `bb orchestrator reject <KEY> --target spec --reason "…"` там, где это допускают узел и маршрут, и `bb orchestrator resume <KEY>` из `stalled`/`deferred`; выход из `blocked` — только владелец.
+
 ## Порядок
 
 1. **Режимы запуска (auto vs manual).**

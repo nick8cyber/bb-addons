@@ -79,6 +79,7 @@ async function hostWith(opts: {
   projectsError?: boolean;
   environments?: Record<string, { id: string; path: string; hostId?: string | null }>;
   sent?: string[];
+  sentInputs?: Array<{ threadId: string; input?: Array<{ type: string; text?: string }> }>;
   cmd?: CmdRunner;
   bbCli?: BbCli;
   settings?: Record<string, string | boolean>;
@@ -86,6 +87,7 @@ async function hostWith(opts: {
   sendDelayMs?: number;
 } = {}) {
   const sent = opts.sent ?? [];
+  const sentInputs = opts.sentInputs ?? [];
   const threads = opts.threads ?? {};
   const environments = opts.environments ?? {};
   const counts = {
@@ -108,7 +110,8 @@ async function hostWith(opts: {
           if (!row) throw new Error("thread not found");
           return { ...row };
         },
-        send: async (input: { threadId: string }) => {
+        send: async (input: { threadId: string; input?: Array<{ type: string; text?: string }> }) => {
+          sentInputs.push(input);
           if (opts.sendDelayMs) {
             await new Promise((resolve) => setTimeout(resolve, opts.sendDelayMs));
           }
@@ -142,7 +145,7 @@ async function hostWith(opts: {
     bbCli: opts.bbCli ?? fakeBbCli,
     ...(opts.cmd ? { cmd: opts.cmd } : {}),
   });
-  return { host, sent, counts };
+  return { host, sent, sentInputs, counts };
 }
 
 function initRepo(repo: string): void {
@@ -165,13 +168,14 @@ function setRole(
   host: Awaited<ReturnType<typeof hostWith>>["host"],
   threadId: string,
   decidedAt = 100,
+  role = "orchestrator",
 ): void {
   host.bb.storage.database()
     .prepare(
       `INSERT OR REPLACE INTO thread_roles (thread_id, role, decided_at, source)
-       VALUES (?, 'orchestrator', ?, 'owner')`,
+       VALUES (?, ?, ?, 'owner')`,
     )
-    .run(threadId, decidedAt);
+    .run(threadId, role, decidedAt);
 }
 
 function insertDelegation(
@@ -301,12 +305,14 @@ async function runNotice(
       duplicate?: boolean;
       suppressed?: boolean;
       reason?: string;
+      ownCopyHint?: string;
     };
     delivered?: boolean;
     targets?: string[];
     duplicate?: boolean;
     suppressed?: boolean;
     reason?: string;
+    ownCopyHint?: string;
   };
   return { res, out: body.data ?? body };
 }
@@ -4480,4 +4486,137 @@ test("PLUG-457: переезд дочернего треда не запраши
   assert.equal(counts.environmentsGet.get("env_e2"), 1);
   // Устаревшая среда в делегации не запрашивалась вообще.
   assert.equal(counts.environmentsGet.get("env_e1") ?? 0, 0);
+});
+
+test("§35.8 ownCopyHint: orchestrator whose environmentPath is the shared copy gets worktree create", async () => {
+  const tmp = makeTempDir("orch-cn-442-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const { host } = await hostWith({
+    threads: {
+      thr_src: live("thr_src", {
+        projectId: "proj_a",
+        environmentId: "env_src",
+        environmentPath: repo,
+        environmentHostId: "h1",
+      }),
+      thr_coord: live("thr_coord", { projectId: "proj_a" }),
+    },
+    environments: {
+      env_src: { id: "env_src", path: repo, hostId: "h1" },
+    },
+    projects: [project("proj_a", repo)],
+  });
+  setRole(host, "thr_src");
+  insertDelegation(host, { projectId: "proj_a", coordinator: "thr_coord" });
+
+  const { out } = await runNotice(host, "thr_src", repo);
+  assert.equal(out.delivered, true);
+  assert.equal(
+    out.ownCopyHint,
+    "открой тред координатора в отдельной копии: bb orchestrator worktree create",
+  );
+});
+
+test("§35.8 ownCopyHint: executor without a separate copy is not offered worktree create; caller text is factual", async () => {
+  const tmp = makeTempDir("orch-cn-442-");
+  const repo = join(tmp, "repo");
+  initRepo(repo);
+  const sentInputs: Array<{ threadId: string; input?: Array<{ type: string; text?: string }> }> = [];
+  const { host } = await hostWith({
+    sentInputs,
+    threads: {
+      thr_src: live("thr_src", {
+        parentThreadId: "thr_parent",
+        projectId: "proj_a",
+        environmentId: "env_src",
+        environmentPath: repo,
+        environmentHostId: "h1",
+      }),
+      thr_parent: live("thr_parent", { projectId: "proj_a" }),
+    },
+    environments: {
+      env_src: { id: "env_src", path: repo, hostId: "h1" },
+    },
+    projects: [project("proj_a", repo)],
+  });
+  setRole(host, "thr_src", 100, "executor");
+
+  const { out } = await runNotice(host, "thr_src", repo);
+  assert.equal(out.delivered, true);
+  assert.equal(
+    out.ownCopyHint,
+    "не переключай общую копию проекта; для работы в отдельной копии запроси новую раздачу с worktree у координатора",
+  );
+  assert.doesNotMatch(out.ownCopyHint ?? "", /worktree create/);
+  const parentText = sentInputs.find((input) => input.threadId === "thr_parent")?.input?.[0]?.text ?? "";
+  assert.match(parentText, /\(у thr_src нет отдельной копии\)/);
+  assert.doesNotMatch(parentText, /worktree create|работай в своей копии|не переключай/i);
+});
+
+test("§35.8 ownCopyHint: delegation result environment is the source's separate copy", async () => {
+  const tmp = makeTempDir("orch-cn-442-");
+  const repo = join(tmp, "repo");
+  const own = join(tmp, "own");
+  initRepo(repo);
+  mkdirSync(own, { recursive: true });
+  const sentInputs: Array<{ threadId: string; input?: Array<{ type: string; text?: string }> }> = [];
+  const { host } = await hostWith({
+    sentInputs,
+    threads: {
+      thr_src: live("thr_src", {
+        parentThreadId: "thr_parent",
+        projectId: "proj_a",
+        environmentId: "env_src",
+        environmentPath: repo,
+        environmentHostId: "h1",
+      }),
+      thr_parent: live("thr_parent", { projectId: "proj_a" }),
+    },
+    environments: {
+      env_src: { id: "env_src", path: repo, hostId: "h1" },
+      env_own: { id: "env_own", path: own, hostId: "h1" },
+    },
+    projects: [project("proj_a", repo)],
+  });
+  setRole(host, "thr_src", 100, "executor");
+  insertDelegation(host, {
+    projectId: "proj_a",
+    coordinator: "thr_coord",
+    threadId: "thr_src",
+    envId: "env_own",
+  });
+
+  const { out } = await runNotice(host, "thr_src", repo);
+  assert.equal(out.delivered, true);
+  assert.equal(out.ownCopyHint, `работай в своей копии: ${own}`);
+  const parentText = sentInputs.find((input) => input.threadId === "thr_parent")?.input?.[0]?.text ?? "";
+  assert.match(parentText, new RegExp(`\\(собственная копия thr_src: ${own.replaceAll("/", "\\/")}\\)`));
+  assert.doesNotMatch(parentText, /worktree create|работай в своей копии|не переключай/i);
+});
+
+test("§35.8 ownerThread rejects non-orchestrator roles and conflicting projectId", async () => {
+  for (const mode of ["wrong-role", "wrong-project"] as const) {
+    const tmp = makeTempDir("orch-cn-442-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const sent: string[] = [];
+    const { host } = await hostWith({
+      sent,
+      threads: {
+        thr_src: live("thr_src", { projectId: "proj_a" }),
+        thr_coord: live("thr_coord", {
+          projectId: mode === "wrong-project" ? "proj_b" : "proj_a",
+        }),
+      },
+      projects: [project("proj_a", repo)],
+    });
+    insertDelegation(host, { projectId: "proj_a", coordinator: "thr_coord" });
+    if (mode === "wrong-role") setRole(host, "thr_coord", 100, "executor");
+
+    const { out } = await runNotice(host, "thr_src", repo);
+    assert.equal(out.delivered, false, mode);
+    assert.deepEqual(out.targets, [], mode);
+    assert.deepEqual(sent, [], mode);
+  }
 });

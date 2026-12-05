@@ -16,6 +16,16 @@ export const EN: Record<string, string> = {
     "Do not dispatch executors manually (`bb tasks dispatch`, `bb thread spawn`) — delegate only. " +
     "Do not open or modify the plugin's SQLite database — plugin commands only " +
     "(to reconcile externally merged tasks: `bb orchestrator merge <KEY> --mark-merged`, or close the tracker task).",
+  "instr.flowDirect":
+    "Order: 1) `bb orchestrator delegate <KEY> --level spec`; " +
+    "2) `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`; " +
+    "3) `bb orchestrator delegate <KEY> --level <level> --from <head>`. " +
+    "Do not switch branches in the shared project checkout; your own copy: `bb orchestrator worktree create`.",
+  "instr.flowStrict":
+    "strict mode: enqueue work — `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <level>`; " +
+    "run-queue drives the nodes. Direct delegate/merge/release are blocked (graph-managed), except recovery: " +
+    "`bb orchestrator delegate <KEY> --level spec` only at node=spec, status=running and no active delegation. " +
+    "Controls: `bb orchestrator status <KEY>`, `reroute`, `reject <KEY> --target spec --reason \"…\"`, `resume <KEY>` (owner-only out of blocked).",
   "instr.tagReleasePipeline": " (release pipeline only — do not delegate)",
   "instr.tagAuditor": " (review — read-only)",
   "instr.reviewByLevel":
@@ -52,6 +62,11 @@ export const EN: Record<string, string> = {
     "no-code task: do not change repository files, do not commit; the report is the result",
 
   // ── commands.ts — journal outcome tails (§18.5, PLUG-245) ─────────
+  "chk.ownCopy": "work in your own copy: {path}",
+  "chk.ownCopyOrchestrator": "open a coordinator thread in a separate worktree: bb orchestrator worktree create",
+  "chk.ownCopyExecutor": "do not switch branches in the shared project checkout; request a dedicated worktree dispatch from the coordinator",
+  "chk.callerOwnCopy": "({thread}'s own copy: {path})",
+  "chk.callerNoCopy": "({thread} has no separate copy)",
   "cmd.badSpec": "bad spec: {error}",
   "cmd.interruptedRestart": "interrupted by a restart",
   "cmd.interruptedStop": "plugin shutdown",
@@ -623,6 +638,7 @@ export const EN: Record<string, string> = {
   "hookPc.helperNoCommit": "helper never commits, report outcome as text to caller",
   "hookPc.foreignCopy": "commit outside task worktree",
   "hookPc.architectNoCode": "architect does not commit code, report outcome as text",
+  "hookPc.specNoCode": "spec executor must not commit code (code paths: {paths})",
   "hookPc.dbUnavailable": "plugin database unavailable ({error}) — only the target branch was checked",
   "status.moreErrs": " (+{n} more)",
   "status.fixSetting": "fix `{name}`",
@@ -898,6 +914,12 @@ export const EN: Record<string, string> = {
   "wd.copyClean": "clean",
   "wd.noReport": "the executor finished without a report",
   "wd.resultLine": "[orchestrator] {task} ({level}, thread {thread}): {status}, branch {branch}, commit {sha}, copy {copy}",
+  "wd.specNextImplement": "Next step: dispatch implementation — bb orchestrator delegate {key} --level {level} --from {headSha}",
+  "wd.specNextAmend": "Next step: amend spec — bb orchestrator delegate {key} --level spec --from {headSha}; then re-run spec review: bb orchestrator delegate {key} --level review --kind spec_review --base-sha {baseSha} --from <new-SHA>",
+  "wd.specNextStrictOk": "Next step (strict): run-queue will advance {key} automatically; check actual node: bb orchestrator status {key}",
+  "wd.specNextStrictReturn": "Next step (strict): run-queue will process the verdict and return {key} to spec; check node: bb orchestrator status {key} (while the feature task stays in spec_review/running, manual return is allowed: bb orchestrator reject {key} --target spec --reason \"…\")",
+  "wd.specNextStrictNeutral": "Next step (strict): run-queue will process the verdict per graph rules (at the round cap an automatic return to spec/design or a move to blocked is possible); check actual node: bb orchestrator status {key} (leaving blocked via resume is an owner-only action)",
+  "wd.specCodeViolation": "the spec executor tried to submit code: task {task}, delegation #{id}; code files: {files}. The delegation is rejected and the commit is not credited as a spec — return it to document work",
   "wd.doubtSuffix": ", doubtful result: {doubt}",
   "wd.deliverResult": "result delivery to the coordinator",
   "wd.verdictNudgeRelease": "finish with a verdict: wait for the checks in this same turn (not in the background) and end with the JSON line {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]}",
