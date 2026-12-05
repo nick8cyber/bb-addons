@@ -105,3 +105,25 @@ test("skill texts contain no thread ids, filesystem paths or model names", () =>
     assert.doesNotMatch(text, forbidden, `${id} leaks a forbidden token`);
   }
 });
+
+test("§35.8 coordinator skills document direct and strict modes in both languages", async () => {
+  const { readFileSync } = await import("node:fs");
+  const en = readFileSync(new URL("../skills/orchestrator-coordinator/SKILL.md", import.meta.url), "utf8");
+  const ru = readFileSync(new URL("../skills/orchestrator-coordinator-ru/SKILL.md", import.meta.url), "utf8");
+  for (const [name, text] of [["en", en], ["ru", ru]] as const) {
+    assert.match(text, /shadow/, `${name} missing shadow/off section`);
+    assert.match(text, /strict/, `${name} missing strict section`);
+    assert.match(text, /bb orchestrator enqueue <KEY> --route <feature\|fix\|docs\|simple\|research>/, `${name} missing enqueue contract`);
+    assert.match(text, /graph-managed/, `${name} missing graph-managed`);
+    assert.match(text, /delegate <KEY> --level spec/, `${name} missing narrow spec recovery`);
+    assert.match(text, /node=spec/, `${name} missing recovery node condition`);
+    assert.match(text, /status=running/, `${name} missing recovery status condition`);
+    assert.match(text, /bb orchestrator status <KEY>/, `${name} missing status <KEY>`);
+    assert.match(text, /reject <KEY> --target spec --reason/, `${name} missing reject contract`);
+    assert.match(text, /resume <KEY>/, `${name} missing resume contract`);
+    assert.match(text, /bb orchestrator worktree create/, `${name} missing coordinator worktree command`);
+    assert.match(text, /--kind spec_review --base-sha <base> --from <head>/, `${name} missing spec review command`);
+  }
+  assert.match(ru, /Не переключай ветки в общей копии проекта/);
+  assert.match(en, /Never switch branches in the shared project checkout/);
+});

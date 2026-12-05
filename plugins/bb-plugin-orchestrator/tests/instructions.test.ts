@@ -122,3 +122,56 @@ test("the rule's last line is the footer text — for en and ru (§18.1)", () =>
     assert.doesNotMatch(text, /=>/);
   }
 });
+
+test("§35.8 routing rule covers direct and strict modes in RU/EN within the budget", () => {
+  for (const [lang, strictNeedles, directNeedles] of [
+    [
+      "ru",
+      [
+        "bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research>",
+        "graph-managed",
+        "delegate <KEY> --level spec",
+        "node=spec",
+        "status=running",
+        "bb orchestrator status <KEY>",
+        "reject <KEY> --target spec --reason",
+        "resume <KEY>",
+      ],
+      [
+        "delegate <KEY> --level spec",
+        "--kind spec_review --base-sha <base> --from <head>",
+        "bb orchestrator worktree create",
+      ],
+    ],
+    [
+      "en",
+      [
+        "bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research>",
+        "graph-managed",
+        "delegate <KEY> --level spec",
+        "node=spec",
+        "status=running",
+        "bb orchestrator status <KEY>",
+        "reject <KEY> --target spec --reason",
+        "resume <KEY>",
+      ],
+      [
+        "delegate <KEY> --level spec",
+        "--kind spec_review --base-sha <base> --from <head>",
+        "bb orchestrator worktree create",
+      ],
+    ],
+  ] as const) {
+    const strict = generateRoutingRule(POLICY, createT(lang), { workGraphMode: "strict" });
+    assert.ok(strict.length <= ROUTING_RULE_MAX, `${lang} strict len=${strict.length}`);
+    for (const needle of strictNeedles) assert.ok(strict.includes(needle), `${lang} strict missing ${needle}`);
+    assert.ok(!strict.includes("2) `bb orchestrator delegate <KEY> --level review"), `${lang} strict must not use the direct flow`);
+
+    for (const mode of ["shadow", "off"] as const) {
+      const direct = generateRoutingRule(POLICY, createT(lang), { workGraphMode: mode });
+      assert.ok(direct.length <= ROUTING_RULE_MAX, `${lang} ${mode} len=${direct.length}`);
+      for (const needle of directNeedles) assert.ok(direct.includes(needle), `${lang} ${mode} missing ${needle}`);
+      assert.ok(!direct.includes("graph-managed"), `${lang} ${mode} must not use the strict flow`);
+    }
+  }
+});

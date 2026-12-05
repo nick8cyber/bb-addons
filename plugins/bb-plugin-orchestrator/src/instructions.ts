@@ -8,6 +8,7 @@ import { levelRole, type Policy } from "./policy.js";
 import { EN } from "./i18n/en.js";
 import { RU } from "./i18n/ru.js";
 import { T_RU, type T } from "./i18n/index.js";
+import type { WorkGraphMode } from "./workgraph-mode.js";
 
 export const ROUTING_RULE_MAX = 1500;
 
@@ -83,12 +84,18 @@ function limitsLine(policy: Policy, t: T): string | null {
 export function generateRoutingRule(
   policy: Policy,
   t: T = T_RU,
+  opts?: { workGraphMode?: WorkGraphMode },
 ): string {
   const limits = limitsLine(policy, t);
   const reviewLine = reviewByLevelLine(policy, t);
+  const flowKey = opts?.workGraphMode === "strict"
+    ? "instr.flowStrict"
+    : "instr.flowDirect";
   const build = (line: (name: string, desc?: string) => string) =>
     [
       HEADER(t),
+      "",
+      t(flowKey),
       "",
       t("instr.levelsHeader"),
       ...Object.entries(policy.levels).map(([name, l]) =>

@@ -18,7 +18,7 @@ import type {
 } from "./store.js";
 import { normalizeTaskKey } from "./store.js";
 import type { WorkGraphMode } from "./workgraph.js";
-import type { Policy } from "./policy.js";
+import { isSpecLevel, type Policy } from "./policy.js";
 import {
   normalizeAcceptanceDir,
   type ResolvedProject,
@@ -1525,9 +1525,9 @@ export async function verifySpecBeforeCodeGate(
   if (
     input.level === "review" ||
     input.level === "research" ||
-    input.level === "spec" ||
     input.level === "architect" ||
-    input.level === "design"
+    input.level === "design" ||
+    isSpecLevel(input.policy, input.level)
   ) {
     return;
   }
@@ -1749,7 +1749,10 @@ export async function verifySpecBeforeCodeGate(
       throw new OrchestratorError(
         "spec-gate-violation",
         `spec-gate-violation: задача ${input.taskKey} изменяет кодовую базу, но принятая спецификация или договор приёмки отсутствует (§31.9; approvalMode: не задан)`,
-        "Добавь задачу в очередь конвейера или назначь ревью спецификации через bb orchestrator delegate <KEY> --level review --kind spec_review",
+        await autoSpecReviewHint(
+          null,
+          `spec-gate-violation: задача ${input.taskKey} изменяет кодовую базу, но принятая спецификация или договор приёмки отсутствует`,
+        ),
       );
     }
 
@@ -2073,7 +2076,7 @@ export async function verifySpecBeforeCodeGate(
         throw new OrchestratorError(
           "spec-gate-violation",
           `spec-gate-violation: коммит спецификации ${contract.specSha} не найден в истории базовой ветки (${currentBaseSha})`,
-          "Влей коммит спецификации в базовую ветку перед запуском кода",
+          `Влей коммит спецификации в базовую ветку перед запуском кода; затем продолжи от принятой редакции: bb orchestrator delegate ${input.taskKey} --level ${input.level} --from ${contract.specSha}`,
         );
       }
 

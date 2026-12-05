@@ -2109,3 +2109,33 @@ test("тест-страж (PLUG-439): за прогон файла настоя�
   const untracked = existsSync(FILE_BB_LOG) ? readFileSync(FILE_BB_LOG, "utf8").trim() : "";
   assert.equal(untracked, "", `вызовы bb мимо заглушки hookEnv:\n${untracked}`);
 });
+
+test("§35.8 pre-commit: spec executors cannot commit code paths, docs-only commits pass", async () => {
+  for (const mode of ["canonical", "attach"] as const) {
+    const { tmp, store, env, db, bbDb } = await roleEnv(`orch-spec-hook-${mode}-`);
+    store.setThreadRole("thr_spec", "executor", "owner");
+    insertDelegation(db, "thr_spec", "env_own");
+    if (mode === "canonical") {
+      db.prepare(`UPDATE delegations SET level = 'spec' WHERE thread_id = 'thr_spec'`).run();
+    } else {
+      db.prepare(`UPDATE delegations SET level = 'spec-writing', attach = ? WHERE thread_id = 'thr_spec'`)
+        .run(JSON.stringify({ specOnly: true }));
+    }
+    db.close();
+    const repo = join(tmp, "own");
+    initRepo(repo);
+    initBbDb(bbDb, [["thr_spec", "env_thread"]], [["env_own", repo], ["env_thread", repo]]);
+    const e = { ...env, BB_THREAD_ID: "thr_spec" };
+    git(repo, ["checkout", "-q", "-b", "spec-work"], e);
+
+    const bad = commit(repo, e, "src/spec-code.ts", "export const x = 1;\n");
+    assert.notEqual(bad.status, 0, mode);
+    assert.match(bad.stderr, /исполнитель спеки не коммитит код/);
+    assert.match(bad.stderr, /src\/spec-code\.ts/);
+    git(repo, ["reset", "-q", "HEAD", "--", "src/spec-code.ts"], e);
+    rmSync(join(repo, "src"), { recursive: true, force: true });
+
+    const good = commit(repo, e, "docs/specs/new.md", "# spec\n");
+    assert.equal(good.status, 0, `${mode}: ${good.stderr}`);
+  }
+});

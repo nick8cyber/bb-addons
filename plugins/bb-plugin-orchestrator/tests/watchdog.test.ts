@@ -88,6 +88,8 @@ function makeHarness(
     t?: WatchdogDeps["t"];
     /** §18.6: the configured handoff path for the §16.5 memo. */
     handoffPath?: string;
+    /** §35.8: strict/shadow mode seam for spec-review next steps. */
+    workGraphMode?: WatchdogDeps["workGraphMode"];
     fs?: WatchdogDeps["fs"];
   } = {},
 ) {
@@ -428,6 +430,7 @@ function makeHarness(
     ...(opts.handoffPath
       ? { handoffPath: () => opts.handoffPath! }
       : {}),
+    ...(opts.workGraphMode ? { workGraphMode: opts.workGraphMode } : {}),
     ...(opts.fs ? { fs: opts.fs } : {}),
     enqueue,
     now: () => nowVal,
@@ -7960,4 +7963,160 @@ test("Б4 reissue (snapshot-sandbox): an existing sandbox hold on the public res
       setSandboxImplementedOverrideForTests(undefined);
     }
   }
+});
+
+// ── §35.8: spec_review next step and spec-only code protection ─────────
+
+const SPEC_HEAD = "1111111111111111111111111111111111111111";
+const SPEC_BASE = "2222222222222222222222222222222222222222";
+
+function specReviewRow(
+  h: ReturnType<typeof makeHarness>,
+  output: string,
+): DelegationRow {
+  const row = reviewerRow(h, {
+    level: "review",
+    threadId: "thr_sr",
+    output,
+    events: [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ],
+  });
+  h.db.prepare(`UPDATE delegations SET attach = ? WHERE id = ?`).run(
+    JSON.stringify({ kind: "spec_review", baseSha: SPEC_BASE, headSha: SPEC_HEAD }),
+    row.id,
+  );
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  return h.store.get(row.id)!;
+}
+
+test("§35.8 spec_review OK in shadow mode carries the implementation command", async () => {
+  const h = makeHarness({ workGraphMode: () => "shadow" });
+  specReviewRow(h, 'отчёт ревью\n{"verdict":"OK","blockers":0}');
+  await idleOnce(h, "thr_sr", 2);
+  await settleResults(h);
+  const text = JSON.stringify(h.sends.map((m) => m.input));
+  assert.match(text, new RegExp(`Следующий шаг: запусти реализацию — bb orchestrator delegate PLUG-1 --level simple --from ${SPEC_HEAD}`));
+});
+
+test("§35.8 strict spec_review OK points to automatic graph advancement without direct delegate", async () => {
+  const h = makeHarness({ workGraphMode: () => "strict" });
+  specReviewRow(h, 'отчёт ревью\n{"verdict":"OK","blockers":0}');
+  await idleOnce(h, "thr_sr", 2);
+  await settleResults(h);
+  const text = JSON.stringify(h.sends.map((m) => m.input));
+  assert.match(text, /Следующий шаг \(strict\): run-queue переведёт задачу PLUG-1 дальше автоматически/);
+  assert.match(text, /bb orchestrator status PLUG-1/);
+  assert.doesNotMatch(text, /запусти реализацию|delegate PLUG-1/);
+});
+
+test("§35.8 spec_review CHANGES in off mode carries amend and repeat-review commands", async () => {
+  const h = makeHarness({ workGraphMode: () => "off" });
+  specReviewRow(h, 'отчёт ревью\n{"verdict":"CHANGES","blockers":1}');
+  await idleOnce(h, "thr_sr", 2);
+  await settleResults(h);
+  const text = JSON.stringify(h.sends.map((m) => m.input));
+  assert.match(text, new RegExp(`delegate PLUG-1 --level spec --from ${SPEC_HEAD}`));
+  assert.match(text, new RegExp(`--kind spec_review --base-sha ${SPEC_BASE} --from <новый-SHA>`));
+});
+
+test("§35.8 strict spec_review CHANGES uses graph wording; docs/cap fall back neutral", async () => {
+  const h = makeHarness({ workGraphMode: () => "strict" });
+  h.store.insertTask({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "simple",
+    confirmationMode: "auto",
+  });
+  h.store.updateTask("PLUG-1", { node: "spec_review", status: "running", spec_review_rounds: 0 });
+  specReviewRow(h, 'отчёт ревью\n{"verdict":"CHANGES","blockers":1}');
+  await idleOnce(h, "thr_sr", 2);
+  await settleResults(h);
+  const featureText = JSON.stringify(h.sends.map((m) => m.input));
+  assert.match(featureText, /run-queue обработает вердикт и вернёт PLUG-1 в spec/);
+  assert.match(featureText, /reject PLUG-1 --target spec --reason/);
+  assert.doesNotMatch(featureText, /resume PLUG-1|запусти реализацию/);
+
+  const docsHarness = makeHarness({ workGraphMode: () => "strict" });
+  docsHarness.store.insertTask({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    route: "docs",
+    level: "simple",
+    confirmationMode: "auto",
+  });
+  docsHarness.store.updateTask("PLUG-1", { node: "spec_review", status: "running", spec_review_rounds: 0 });
+  specReviewRow(docsHarness, 'отчёт ревью\n{"verdict":"CHANGES","blockers":1}');
+  await idleOnce(docsHarness, "thr_sr", 2);
+  await settleResults(docsHarness);
+  const docsText = JSON.stringify(docsHarness.sends.map((m) => m.input));
+  assert.match(docsText, /по правилам графа/);
+  assert.match(docsText, /выход из blocked через resume — действие владельца/);
+  assert.doesNotMatch(docsText, /reject PLUG-1|delegate PLUG-1|возьми resume|выполни resume/i);
+});
+
+test("§35.8 bbCarried spec_review still gets the compact next step without repeating the report", async () => {
+  const h = makeHarness({ workGraphMode: () => "shadow" });
+  specReviewRow(h, 'ДЛИННЫЙ_ОТЧЁТ_НЕ_ДУБЛИРОВАТЬ\n{"verdict":"OK","blockers":0}');
+  h.eventLog.set("thr_coord", [childNotice(1, T0 + 20, "thr_sr")]);
+  await idleOnce(h, "thr_sr", 2);
+  await settleResults(h);
+  const sent = h.sends.find((m) => m.threadId === "thr_coord");
+  const text = JSON.stringify(sent?.input ?? []);
+  assert.match(text, new RegExp(`--from ${SPEC_HEAD}`));
+  assert.doesNotMatch(text, /ДЛИННЫЙ_ОТЧЁТ_НЕ_ДУБЛИРОВАТЬ/);
+});
+
+function makeSpecRepo(file: string) {
+  const repo = makeTempDir("spec-round-");
+  execFileSync("git", ["init", repo]);
+  git(repo, ["config", "user.email", "a@b.c"]);
+  git(repo, ["config", "user.name", "T"]);
+  writeFileSync(join(repo, "base.txt"), "base");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+  git(repo, ["checkout", "-b", "exec-branch"]);
+  mkdirSync(join(repo, file.split("/").slice(0, -1).join("/") || "."), { recursive: true });
+  writeFileSync(join(repo, file), "work");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "spec work"]);
+  return repo;
+}
+
+async function runSpecRound(repo: string) {
+  const h = makeHarness({ round: roundDeps(repo) });
+  const row = h.insertActive({ threadId: "thr_spec", level: "spec", route: "simple" });
+  h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  h.eventLog.set("thr_spec", [
+    ev(1, "turn/started", T0),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+  await idleOnce(h, "thr_spec", 2);
+  return { h, row };
+}
+
+test("§35.8 spec executor with a code path fails without done, result_sha or autoFallback", async () => {
+  const repo = makeSpecRepo("src/code.ts");
+  const { h, row } = await runSpecRound(repo);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "failed");
+  assert.equal(fresh.result_sha, null);
+  assert.match(fresh.setup_errors ?? "", /spec-code-violation/);
+  assert.equal(h.store.delegationsByTask("PLUG-1").length, 1, "no autoFallback reissue");
+  const text = JSON.stringify(h.sends.map((m) => m.input));
+  assert.match(text, /src\/code\.ts/);
+});
+
+test("§35.8 spec executor with a docs-only diff completes normally", async () => {
+  const repo = makeSpecRepo("docs/specs/new.md");
+  const { h, row } = await runSpecRound(repo);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  assert.equal(typeof fresh.result_sha, "string");
+  assert.doesNotMatch(fresh.setup_errors ?? "", /spec-code-violation/);
 });

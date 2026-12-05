@@ -33,7 +33,7 @@ import {
   materializeSpecReviewContractOnVerdict,
   type SpecContract,
 } from "../src/spec-gate.js";
-import { runRunQueue, runApprove, runReject, runReroute } from "../src/workgraph.js";
+import { runRunQueue, runApprove, runReject, runReroute, specAmendContractPendingError } from "../src/workgraph.js";
 import { runDelegate, dispatchToRoute } from "../src/delegate.js";
 import { OrchestratorError } from "../src/errors.js";
 
@@ -8472,4 +8472,233 @@ test("§31.9 PLUG-432 П2: an open amendment with code on top of pre restarts th
     err.hint,
     `сначала создай коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${codeSha}`,
   );
+});
+
+
+// ── §35.8 п.7: refusal hints carry real SHAs, never unresolved placeholders ──
+
+function assertNoShaPlaceholder(err: any): void {
+  assert.doesNotMatch(err.hint ?? "", /<KEY>|<base>|<head>|<sha>|<новая версия спецификации>/);
+}
+
+test("§35.8 spec-gate refusal without approvalMode uses the real key and inferred range", async () => {
+  const key = "P442-NOAPPROVALMODE";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      task: {
+        task_key: key,
+        project_id: "proj_1",
+        branch: env.branch,
+        route: null,
+        confirmation_mode: null,
+        payload: null,
+      } as any,
+    }),
+  );
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /approvalMode: не задан/);
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${env.baseSha} --from ${env.headSha}`,
+  );
+  assertNoShaPlaceholder(err);
+});
+
+test("§35.8 spec-gate refusal for revoked auto approval uses the real inferred range", async () => {
+  const key = "P442-REVOKEDAUTO";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: env.specPath,
+    specSha: env.headSha,
+    approvalId: null,
+  });
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+  assert.equal(err.code, "spec-gate-violation");
+  assert.equal(
+    err.hint,
+    `bb orchestrator delegate ${key} --level review --kind spec_review --base-sha ${env.baseSha} --from ${env.headSha}`,
+  );
+  assertNoShaPlaceholder(err);
+});
+
+test("§35.8 spec-gate refusal for specSha outside the base branch continues from the real contract SHA", async () => {
+  const key = "P442-SPECOUTBASE";
+  const env = setupPlug441SpecBranch(key);
+  const store = createPlug441Store();
+  insertPlug441Task(store, key, env.branch);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_1",
+    kind: "behavior_change",
+    specPath: env.specPath,
+    specSha: env.headSha,
+    approvalId: `appr:proj_1:${key}:${env.headSha}:1`,
+  });
+  const err = await capturePlug441Error(() =>
+    verifySpecBeforeCodeGate({
+      taskKey: key,
+      role: "executor",
+      level: "complex",
+      store,
+      cmd: env.cmd,
+      repoRoot: env.dir,
+      baseSha: env.baseSha,
+      baseBranchName: "main",
+      workGraphMode: "shadow",
+      approvalMode: "auto",
+      task: store.getTask(key),
+    }),
+  );
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.message, /не найден в истории базовой ветки/);
+  assert.match(err.hint ?? "", new RegExp(`bb orchestrator delegate ${key} --level complex --from ${env.headSha}`));
+  assertNoShaPlaceholder(err);
+});
+
+test("§35.8 specAmendContractPendingError uses the known amended spec SHA", () => {
+  const pre = "a".repeat(40);
+  const amended = "b".repeat(40);
+  const err = specAmendContractPendingError(
+    "P442-AMENDPENDING",
+    { pre_spec_amend_sha: pre, spec_sha: amended },
+    "shadow",
+    { spec_sha: amended } as any,
+  );
+  assert.equal(err.code, "spec-gate-violation");
+  assert.match(err.hint ?? "", new RegExp(`${pre}\\.\\.${amended}`));
+  assert.match(err.hint ?? "", new RegExp(`--level review --kind spec_review --base-sha ${pre} --from ${amended}`));
+  assert.doesNotMatch(err.hint ?? "", /--level spec_review/);
+  assertNoShaPlaceholder(err);
+});
+
+test("§35.8 shadow/off spec-amend pending hint is executable with the standard review level", async () => {
+  const key = "P442-AMENDEXEC";
+  const env = setupPlug441SpecBranch(key);
+  const pre = env.baseSha;
+  const amended = env.headSha;
+  for (const mode of ["shadow", "off"] as const) {
+    const err = specAmendContractPendingError(
+      key,
+      { pre_spec_amend_sha: pre, spec_sha: amended },
+      mode,
+      { spec_sha: amended } as any,
+    );
+    const match = (err.hint ?? "").match(
+      /bb orchestrator delegate \S+ --level review --kind spec_review --base-sha ([0-9a-f]{40}) --from ([0-9a-f]{40})/,
+    );
+    assert.ok(match, `${mode}: hint must contain the ready review command; got: ${err.hint}`);
+    assert.equal(match[1], pre);
+    assert.equal(match[2], amended);
+
+    const store = createPlug441Store();
+    const pol = parsePolicy(POLICY_TEXT);
+    let spawnCalls = 0;
+    const res = await runDelegate(
+      {
+        taskKey: key,
+        level: "review",
+        kind: "spec_review",
+        baseSha: match[1],
+        from: match[2],
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_1",
+        },
+      },
+      {
+        store,
+        bbCli: fakeCli().cli,
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_spec_review" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+          updatePluginMetadata: async () => ({}),
+        } as any,
+        probes: { roleByThreadId: () => "orchestrator" },
+        primaryHostId: async () => "host_1",
+        loadPolicy: async () => pol,
+        policy: () => pol.policy,
+        cmd: env.cmd,
+        repoRoot: env.dir,
+        workGraphMode: mode,
+        approvalMode: "auto",
+      } as any,
+    );
+    assert.equal(res.ok, true, `${mode}: the hinted command must dispatch without unknown-level`);
+    assert.equal(spawnCalls, 1);
+    const row = store.get(res.delegationId)!;
+    const attach = row.attach ? JSON.parse(row.attach) : {};
+    assert.equal(attach.kind, "spec_review");
+    assert.equal(attach.baseSha, pre);
+    assert.equal(attach.headSha, amended);
+  }
+});
+
+test("§35.8 strict spec-amend pending hint stays on graph-managed commands", () => {
+  const pre = "a".repeat(40);
+  const amended = "b".repeat(40);
+  const key = "P442-1";
+  const eligible = specAmendContractPendingError(
+    key,
+    { pre_spec_amend_sha: pre, spec_sha: amended },
+    "strict",
+    { spec_sha: amended, route: "feature", node: "spec_review", status: "running" } as any,
+  );
+  assert.match(eligible.hint ?? "", new RegExp(`bb orchestrator status ${key}`));
+  assert.match(eligible.hint ?? "", new RegExp(`bb orchestrator reject ${key} --target spec --reason spec-amend-pending`));
+  assert.doesNotMatch(eligible.hint ?? "", /bb orchestrator delegate/);
+  assertNoShaPlaceholder(eligible);
+
+  for (const task of [
+    { route: "docs", node: "spec_review", status: "running" },
+    { route: "feature", node: "code", status: "running" },
+    { route: "feature", node: "spec_review", status: "blocked" },
+  ] as const) {
+    const err = specAmendContractPendingError(
+      key,
+      { pre_spec_amend_sha: pre, spec_sha: amended },
+      "strict",
+      { spec_sha: amended, ...task } as any,
+    );
+    assert.match(err.hint ?? "", new RegExp(`bb orchestrator status ${key}`));
+    assert.doesNotMatch(err.hint ?? "", /bb orchestrator delegate/);
+    assert.doesNotMatch(err.hint ?? "", /--target spec/);
+    assertNoShaPlaceholder(err);
+  }
 });

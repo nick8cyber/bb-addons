@@ -1569,9 +1569,11 @@ export async function createPlugin(
     maybeCheckPresets();
   });
 
-  const instructionsText = () =>
+  const instructionsText = (projectId?: string | null) =>
     policyLoad.policy
-      ? generateRoutingRule(policyLoad.policy, t)
+      ? generateRoutingRule(policyLoad.policy, t, {
+          workGraphMode: getWorkGraphMode(projectId),
+        })
       : t("instr.setupHint");
 
   // §3: one configure handler, the choice delegated to agent-config.ts. A
@@ -1581,7 +1583,7 @@ export async function createPlugin(
     try {
       const config = buildAgentConfiguration(context, {
         injectInstructions: currentSettings.injectInstructions ?? true,
-        instructionsText: instructionsText(),
+        instructionsText: instructionsText(context.project?.id),
         probes,
         // §19.3.5/§19.3.8 (r33): an INVALID defaultRole is also a
         // needs-configuration state — it narrows configure like an
@@ -1650,7 +1652,7 @@ export async function createPlugin(
       return fallbackAgentConfiguration(
         context,
         currentSettings.injectInstructions ?? true,
-        instructionsText(),
+        instructionsText(context.project?.id),
         policyLoad.policy !== null && defaultRole() !== undefined,
         userPlugins(),
         roleTextFor("orchestrator"),
@@ -2275,6 +2277,7 @@ export async function createPlugin(
     duplicate?: boolean;
     reason?: string;
     suppressed?: boolean;
+    ownCopyHint?: string;
   };
   const checkoutNoticeInFlight = new Map<string, Promise<CheckoutNoticeResult>>();
 
@@ -2680,10 +2683,12 @@ export async function createPlugin(
       store.byThreadId(threadId)?.result_env_id ??
       null;
     let envSourceHost: string | null = null;
+    let sourceEnvPath: string | null = null;
     let sourceEnvFailed = false;
     if (sourceEnvId) {
       try {
         const env = await bb.sdk.environments.get({ environmentId: sourceEnvId });
+        sourceEnvPath = typeof env?.path === "string" ? env.path : null;
         envSourceHost = hostIdOrNull(
           (env as { hostId?: string | null } | null)?.hostId,
         );
@@ -3138,13 +3143,20 @@ export async function createPlugin(
     // PLUG-457: один снимок активных координаторов и одна проверка живости на
     // тред за уведомление — `callers` и `ownerThread` делят их, поэтому
     // `threads.get` для треда-координатора вызывается ровно один раз.
-    const liveThreadCache = new Map<string, Promise<boolean>>();
-    const threadIsLiveOnce = (id: string): Promise<boolean> => {
-      const hit = liveThreadCache.get(id);
+    const threadFactsCache = new Map<string, Promise<any | null>>();
+    const threadFactsOnce = (id: string): Promise<any | null> => {
+      const hit = threadFactsCache.get(id);
       if (hit) return hit;
-      const p = threadIsLive(id);
-      liveThreadCache.set(id, p);
+      const p = bb.sdk.threads.get({ threadId: id }).then(
+        (thread) => thread ?? null,
+        () => null,
+      );
+      threadFactsCache.set(id, p);
       return p;
+    };
+    const threadIsLiveOnce = async (id: string): Promise<boolean> => {
+      const thread = await threadFactsOnce(id);
+      return Boolean(thread && thread.archivedAt == null && thread.deletedAt == null);
     };
     const activeCoordinatorList = coordinatorRoutingConfirmed
       ? store.alertActiveCoordinatorThreadIds({
@@ -3180,26 +3192,75 @@ export async function createPlugin(
       callers.add(caller);
     }
 
-    const ownerThread = coordinatorRoutingConfirmed
-      ? await resolveAlertThreadId({
-          projectId: copyProjectId ?? null,
-          repoRoot: routingRepoRoot ?? null,
-          activeOnly: true,
-          excludeThreadIds: [threadId],
-          activeCandidates: activeCoordinatorList,
-          isLive: threadIsLiveOnce,
-          hostId: copyHostScope.hostId,
-          localHostId: copyHostScope.localHostId,
-          canonicalPaths: copyHostScope.canonicalPaths ?? null,
-          legacyMetaCanonicalPaths: copyHostScope.legacyMetaCanonicalPaths ?? null,
-        }).catch(() => undefined)
-      : undefined;
+    // §35.8 п.4: the source thread's own copy is reported separately from
+    // the factual notice parents receive. A candidate equal to the switched
+    // copy is not a separate copy.
+    const copyForHint = (await canonicalPath(copy, copyHostScope, realpathCache)).path;
+    const sourceCopyCandidates: string[] = [];
+    const pushSourceCopy = (value: unknown) => {
+      if (typeof value === "string" && value.trim() && !sourceCopyCandidates.includes(value)) {
+        sourceCopyCandidates.push(value);
+      }
+    };
+    const readEnvPath = async (envId: string | null | undefined): Promise<string | null> => {
+      if (!envId) return null;
+      if (envId === sourceEnvId) return sourceEnvPath;
+      try {
+        const env = await bb.sdk.environments.get({ environmentId: envId });
+        return typeof env?.path === "string" ? env.path : null;
+      } catch {
+        return null;
+      }
+    };
+    pushSourceCopy(await readEnvPath(del?.result_env_id ?? null));
+    pushSourceCopy(await readEnvPath(sourceEnvId));
+    pushSourceCopy((thr as { environmentPath?: string | null }).environmentPath);
+    pushSourceCopy((thr as { environment?: { path?: string | null } | null }).environment?.path);
+    pushSourceCopy(worktreeStore.liveByThread(threadId)?.worktree_path ?? null);
+    let sourceOwnCopy: string | null = null;
+    for (const candidate of sourceCopyCandidates) {
+      const canonical = await canonicalPath(candidate, copyHostScope, realpathCache);
+      if (canonical.path !== copyForHint) {
+        sourceOwnCopy = candidate;
+        break;
+      }
+    }
+    const sourceRole = store.threadRole(threadId)?.role;
+    const ownCopyHint = sourceOwnCopy
+      ? t("chk.ownCopy", { path: sourceOwnCopy })
+      : sourceRole === "orchestrator"
+        ? t("chk.ownCopyOrchestrator")
+        : t("chk.ownCopyExecutor");
+
+    // §35.8 п.4: owner notification only to a live orchestrator of the same
+    // project. Active candidates retain the store's routing order; a role or
+    // project conflict rejects the candidate instead of widening the search.
+    let ownerThread: string | undefined;
+    if (coordinatorRoutingConfirmed) {
+      for (const candidate of activeCoordinatorList) {
+        if (candidate === threadId) continue;
+        const facts = await threadFactsOnce(candidate);
+        if (!facts || facts.archivedAt != null || facts.deletedAt != null) continue;
+        const candidateRole = store.threadRole(candidate)?.role;
+        if (candidateRole && candidateRole !== "orchestrator") continue;
+        if (
+          copyProjectId &&
+          typeof facts.projectId === "string" &&
+          facts.projectId &&
+          facts.projectId !== copyProjectId
+        ) {
+          continue;
+        }
+        ownerThread = candidate;
+        break;
+      }
+    }
     const targets = [...new Set([...(ownerThread ? [ownerThread] : []), ...callers])].filter(
       (x) => x !== threadId,
     );
     if (!targets.length) {
       bb.log.warn(`orchestrator: checkout-notice не доставлена без живых адресатов: ${line}`);
-      return { delivered: false, line, targets: [] };
+      return { delivered: false, line, targets: [], ownCopyHint };
     }
     let delivered = false;
     for (const target of targets) {
@@ -3207,7 +3268,16 @@ export async function createPlugin(
         await bb.sdk.threads.send({
           threadId: target,
           mode: "queue-if-active",
-          input: [{ type: "text", text: `[orchestrator] ${line}`, mentions: [] }],
+          input: [{
+            type: "text",
+            text: `[orchestrator] ${line}` +
+              (callers.has(target)
+                ? ` ${sourceOwnCopy
+                    ? t("chk.callerOwnCopy", { thread: threadId, path: sourceOwnCopy })
+                    : t("chk.callerNoCopy", { thread: threadId })}`
+                : ""),
+            mentions: [],
+          }],
         } as never);
         delivered = true;
       } catch (e) {
@@ -3216,7 +3286,7 @@ export async function createPlugin(
     }
     if (delivered) checkoutNoticeSeen.set(key, Date.now());
     if (!delivered) bb.log.warn(`orchestrator: checkout-notice не доставлена: ${line}`);
-    return { delivered, line, targets };
+    return { delivered, line, targets, ownCopyHint };
   };
 
   const checkoutNotice = (
@@ -3232,7 +3302,7 @@ export async function createPlugin(
       return running.then(
         (first) =>
           first.delivered
-            ? { delivered: true, line, targets: [], duplicate: true }
+            ? { delivered: true, line, targets: [], duplicate: true, ...(first.ownCopyHint ? { ownCopyHint: first.ownCopyHint } : {}) }
             : checkoutNotice(threadId, copy, branch, opts),
         () => checkoutNotice(threadId, copy, branch, opts),
       );
@@ -5326,6 +5396,27 @@ export async function createPlugin(
     };
   };
 
+  /** §35.8 п.3: one graph task plus its delegations and releases. */
+  const taskStatusReport = async (taskKey: string) => {
+    const key = taskKey.toUpperCase();
+    const task = store.getTask(key);
+    const delegations = store.delegationsByTask(key);
+    if (!task && delegations.length === 0) {
+      throw new OrchestratorError(
+        "not-found",
+        t("cli.noDelegation", { ref: taskKey }),
+        t("cli.noDelegationHint"),
+      );
+    }
+    const activeDelegation = store.activeByTaskKey(key) ?? null;
+    return {
+      task,
+      activeDelegation: activeDelegation ? delegationStatus(activeDelegation) : null,
+      delegations: delegations.map(delegationStatus),
+      releases: store.releasesByTask(key),
+    };
+  };
+
   type CancelDelegationResult = {
     ok: true;
     delegationId: number;
@@ -5639,7 +5730,7 @@ export async function createPlugin(
       {
         name: "status",
         summary: t("cli.helpStatusS"),
-        usage: "bb orchestrator status [--coordinator <thr>] [--all] [--json]",
+        usage: "bb orchestrator status [<KEY>] [--coordinator <thr>] [--all] [--json]",
       },
       {
         name: "show",
@@ -6451,6 +6542,28 @@ export async function createPlugin(
         }
 
         if (cmd === "status") {
+          const keyArg = positional[1];
+          if (keyArg && !keyArg.startsWith("-")) {
+            const res = await taskStatusReport(keyArg);
+            if (json) return jsonOk({ ok: true, ...res });
+            let out = "";
+            if (res.task) {
+              out +=
+                `task ${res.task.task_key}: route=${res.task.route} node=${res.task.node} ` +
+                `status=${res.task.status} spec_review_rounds=${res.task.spec_review_rounds} ` +
+                `code_review_rounds=${res.task.code_review_rounds}\n`;
+              out += `level=${res.task.level} confirmation_mode=${res.task.confirmation_mode}\n`;
+            }
+            if (res.activeDelegation) {
+              out += `active delegation: #${res.activeDelegation.id} ${res.activeDelegation.level} ${res.activeDelegation.status}\n`;
+            }
+            for (const d of res.delegations) out += renderDelegation(d) + "\n";
+            for (const release of res.releases) {
+              out += `release#${release.id} ${release.task_key} status=${release.status}` +
+                (release.stage ? ` stage=${release.stage}` : "") + "\n";
+            }
+            return { exitCode: 0, stdout: out };
+          }
           const all = argv.includes("--all");
           const coordinator = flag("--coordinator");
           const filter =
@@ -6788,7 +6901,9 @@ export async function createPlugin(
               }),
             );
           }
-          const text = generateRoutingRule(policyLoad.policy, t);
+          const text = generateRoutingRule(policyLoad.policy, t, {
+            workGraphMode: getWorkGraphMode(ctx.projectId),
+          });
           return json
             ? jsonOk({ ok: true, instructions: text })
             : { exitCode: 0, stdout: text + "\n" };

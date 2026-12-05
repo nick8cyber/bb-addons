@@ -4947,6 +4947,15 @@ export class DelegationStore {
       .get(normalizeTaskKey(taskKey)) as ReleaseRow | undefined;
   }
 
+  /** §35.8: all releases of one task for `bb orchestrator status <KEY>`. */
+  releasesByTask(taskKey: string): ReleaseRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM releases WHERE task_key = ? ORDER BY id DESC`,
+      )
+      .all(normalizeTaskKey(taskKey)) as ReleaseRow[];
+  }
+
   releasesByStatuses(statuses: readonly string[]): ReleaseRow[] {
     if (!statuses.length) return [];
     const marks = statuses.map(() => "?").join(",");

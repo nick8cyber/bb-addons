@@ -89,6 +89,13 @@ if (lib && threadId && isBranchCheckout) {
       );
       if (res.status !== 0) {
         process.stderr.write(`[orchestrator] ${line} (строка не доставлена: ${(res.stderr || res.error?.message || "").trim().slice(0, 200)})\n`);
+      } else {
+        try {
+          const parsed = JSON.parse(res.stdout || "{}");
+          if (typeof parsed.ownCopyHint === "string" && parsed.ownCopyHint) {
+            process.stderr.write(`[orchestrator] ${parsed.ownCopyHint}\n`);
+          }
+        } catch {}
       }
     }
   } else if (error) {
