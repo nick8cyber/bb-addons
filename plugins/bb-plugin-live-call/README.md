@@ -15,6 +15,7 @@
 | Запись и запуск — только после подтверждения, его проверяет сервер (`ConfirmationGate`) | спека §7.1 |
 | Звонок по проекту — реестр коннекторов, подтверждение diff владельцем | [ADR-0011](../../docs/adr/0011-live-call-project-call.md) |
 | Правила голосового подтверждения и принятые остаточные риски | [ADR-0012](../../docs/adr/0012-live-call-voice-confirmation-rules.md) |
+| Потоковый `AudioWorklet`-плеер 24 кГц без `AudioBufferSourceNode` (обход 8-битных писков Chromium 152), маркер конца хода и токен `/bridge` | [ADR-0054](../../docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md) |
 
 ## Виды звонков
 

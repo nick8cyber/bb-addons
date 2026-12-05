@@ -652,7 +652,7 @@ describe("7. Интеграция: вопрос → скрытый тред → 
           {
             id: "test",
             transport: "stdio",
-            command: ["/usr/bin/node", fixturePath],
+            command: [process.execPath, fixturePath],
             tools: { get_info: "R", set_status: "C", create_record: "C", forbidden_action: "deny" },
             defaultClass: "C",
             twoStep: ["create_record"],
@@ -976,7 +976,7 @@ describe("8. Ревью координатора (findings 1–5, P3)", () => {
       proj_p1: {
         title: "CRM",
         connectors: [
-          { id: "test", transport: "stdio", command: ["/usr/bin/node", fixturePath], tools: { get_info: "R" }, defaultClass: "deny" },
+          { id: "test", transport: "stdio", command: [process.execPath, fixturePath], tools: { get_info: "R" }, defaultClass: "deny" },
         ],
       },
     });

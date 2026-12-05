@@ -16,12 +16,23 @@ import {
   experimental_defineProviderBridge,
   type ThreadDelta,
 } from "@get-bb/plugin-sdk/provider-bridge";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 type Id = string | number;
 
+const MAX_BRIDGE_LOG_BYTES = 256 * 1024;
 let logFile: string | null = null;
+const rotateLogIfNeeded = () => {
+  if (!logFile) return;
+  try {
+    if (existsSync(logFile) && statSync(logFile).size > MAX_BRIDGE_LOG_BYTES) {
+      renameSync(logFile, `${logFile}.1`);
+    }
+  } catch {
+    // Ротация не критична
+  }
+};
 const log = (m: string) => {
   if (logFile) {
     try {
@@ -40,29 +51,40 @@ const emit = (threadId: string, ...deltas: ThreadDelta[]) => notify(THREAD_DELTA
 type Session = { threadId: string; turn: string | null; n: number; items: number; openedAt: number };
 const sessions = new Map<string, Session>();
 let ws: WebSocket | null = null;
+let connectScheduled = false;
 const outbox: string[] = [];
 const toServer = (m: unknown) => {
   const s = JSON.stringify(m);
   if (ws && ws.readyState === 1) ws.send(s);
-  else outbox.push(s);
+  else {
+    outbox.push(s);
+    ensureConnected();
+  }
 };
 
 let dataDir = "";
 let pluginId = "live-call";
 
+function ensureConnected() {
+  if (ws || connectScheduled || !dataDir) return;
+  connect();
+}
+
 function connect() {
+  connectScheduled = false;
   const f = join(dataDir, "server.json");
   if (!existsSync(f)) {
-    setTimeout(connect, 1000);
+    connectScheduled = true;
+    setTimeout(connect, 1000).unref?.();
     return;
   }
-  const base = (JSON.parse(readFileSync(f, "utf8")) as { url: string }).url;
-  const url = `${base.replace(/^http/, "ws")}/api/v1/plugins/${pluginId}/http/bridge`;
+  const cfg = JSON.parse(readFileSync(f, "utf8")) as { url: string; token?: string };
+  const url = `${cfg.url.replace(/^http/, "ws")}/api/v1/plugins/${pluginId}/http/bridge`;
   ws = new WebSocket(url);
   ws.onopen = () => {
     log(`ws open ${url}`);
+    ws!.send(JSON.stringify({ type: "hello", pid: process.pid, protocol: 1, ...(cfg.token ? { token: cfg.token } : {}) }));
     while (outbox.length) ws!.send(outbox.shift()!);
-    toServer({ type: "hello", pid: process.pid, protocol: 1 });
   };
   ws.onmessage = (e) => {
     try {
@@ -73,7 +95,10 @@ function connect() {
   };
   ws.onclose = () => {
     ws = null;
-    setTimeout(connect, 1000);
+    if (sessions.size > 0 || outbox.length > 0) {
+      connectScheduled = true;
+      setTimeout(connect, 1000).unref?.();
+    }
   };
   ws.onerror = () => log("ws error");
 }
@@ -249,10 +274,12 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   start(ctx) {
     dataDir = ctx.dataDir;
     logFile = join(ctx.dataDir, "bridge.log");
-    log(`start pid=${process.pid} dataDir=${ctx.dataDir}`);
-    connect();
+    rotateLogIfNeeded();
+    // Подключение к /bridge открывается лениво при старте/возврате треда звонка,
+    // чтобы пятиминутные проверки provider/health не плодили сокеты и записи в журнал.
   },
   onClose() {
-    log("stdin closed");
+    ws?.close();
+    ws = null;
   },
 });

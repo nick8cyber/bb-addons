@@ -48,6 +48,8 @@ export class LiveClient extends EventEmitter {
   private turnSeq: number;
   private openTurnSeq: number | null = null;
   private handle: string | null;
+  private pcmResidual: Uint8Array | null = null;
+  private blobChain: Promise<void> = Promise.resolve();
   readonly model: string;
 
   constructor(private opts: LiveClientOptions) {
@@ -60,20 +62,28 @@ export class LiveClient extends EventEmitter {
   connect(): void {
     const url = `${WS_URL}?key=${encodeURIComponent(this.opts.key)}`;
     const ws = (this.opts.wsFactory ?? ((u: string) => new WebSocket(u)))(url);
+    try {
+      (ws as unknown as { binaryType?: string }).binaryType = "arraybuffer";
+    } catch {
+      // Кастомный wsFactory может не поддерживать запись binaryType
+    }
     this.ws = ws;
     ws.addEventListener("open", () => {
       this.sendSetup();
       this.emit("open");
     });
     ws.addEventListener("message", (ev) => {
-      // Рантайм bb-сервера доставляет кадры Gemini бинарными — принимаем и строки, и байты.
+      // Рантайм bb-сервера доставляет кадры Gemini бинарными — принимаем и строки, и байты строго по порядку.
       const d = (ev as MessageEvent).data;
       if (typeof d === "string") {
         this.onMessage(d);
         return;
       }
       if (d instanceof Blob) {
-        void d.text().then((t) => this.onMessage(t));
+        this.blobChain = this.blobChain
+          .then(() => d.text())
+          .then((t) => this.onMessage(t))
+          .catch(() => {});
         return;
       }
       const bytes = d instanceof ArrayBuffer ? new Uint8Array(d) : (d as Uint8Array);
@@ -81,6 +91,7 @@ export class LiveClient extends EventEmitter {
     });
     ws.addEventListener("close", (ev) => {
       this.ws = null;
+      this.pcmResidual = null;
       this.emit("close", (ev as CloseEvent).code, (ev as CloseEvent).reason);
     });
     ws.addEventListener("error", () => this.emit("error", "websocket error"));
@@ -167,7 +178,7 @@ export class LiveClient extends EventEmitter {
       | {
           inputTranscription?: { text?: string };
           outputTranscription?: { text?: string };
-          modelTurn?: { parts?: Array<{ text?: string; inlineData?: { data?: string } }> };
+          modelTurn?: { parts?: Array<{ text?: string; inlineData?: { data?: string; mimeType?: string } }> };
           interrupted?: boolean;
           turnComplete?: boolean;
           generationComplete?: boolean;
@@ -175,17 +186,35 @@ export class LiveClient extends EventEmitter {
       | undefined;
     if (content) {
       if (content.interrupted) {
+        this.pcmResidual = null;
         this.emit("interrupted", this.openTurnSeq);
         this.openTurnSeq = null;
       }
       if (content.modelTurn?.parts) {
         for (const part of content.modelTurn.parts) {
           if (part.inlineData?.data) {
-            if (this.openTurnSeq === null) {
-              this.turnSeq += 1;
-              this.openTurnSeq = this.turnSeq;
+            const mime = part.inlineData.mimeType;
+            if (mime && !/^audio\/(?:pcm|l16)/i.test(mime)) continue;
+            const decoded = Buffer.from(part.inlineData.data, "base64");
+            let chunk = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+            if (this.pcmResidual && this.pcmResidual.length > 0) {
+              const merged = new Uint8Array(this.pcmResidual.length + chunk.length);
+              merged.set(this.pcmResidual, 0);
+              merged.set(chunk, this.pcmResidual.length);
+              chunk = merged;
+              this.pcmResidual = null;
             }
-            this.emit("audio", this.openTurnSeq, Uint8Array.from(atob(part.inlineData.data), (c) => c.charCodeAt(0)));
+            if (chunk.length % 2 !== 0) {
+              this.pcmResidual = chunk.slice(chunk.length - 1);
+              chunk = chunk.subarray(0, chunk.length - 1);
+            }
+            if (chunk.length > 0) {
+              if (this.openTurnSeq === null) {
+                this.turnSeq += 1;
+                this.openTurnSeq = this.turnSeq;
+              }
+              this.emit("audio", this.openTurnSeq, chunk);
+            }
           }
         }
       }
@@ -195,6 +224,7 @@ export class LiveClient extends EventEmitter {
       // предложениями: если считать его концом хода, ответ дробится на отдельные
       // сообщения, а аудио сегментов накладывается друг на друга (инцидент 02.11 20:4x).
       if (content.turnComplete) {
+        this.pcmResidual = null;
         if (this.openTurnSeq !== null) {
           this.emit("audio", this.openTurnSeq, new Uint8Array(0)); // нулевой кусок = конец хода
           this.openTurnSeq = null;

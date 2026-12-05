@@ -573,7 +573,7 @@ describe("7. MCP-коннектор stdio и вызовы ручек (§15.4, §
     const client = new McpClient({
       id: "test",
       transport: "stdio",
-      command: ["/usr/bin/node", fixturePath],
+      command: [process.execPath, fixturePath],
       defaultClass: "C",
     });
 
@@ -661,7 +661,7 @@ describe("7. MCP-коннектор stdio и вызовы ручек (§15.4, §
     const client = new McpClient({
       id: "test",
       transport: "stdio",
-      command: ["/usr/bin/node", fixturePath],
+      command: [process.execPath, fixturePath],
       defaultClass: "C",
       maxResultChars: 500,
     });

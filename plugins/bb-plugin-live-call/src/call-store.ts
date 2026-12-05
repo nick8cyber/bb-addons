@@ -68,19 +68,26 @@ const MIGRATIONS = [
 const RETENTION_DAYS = 90;
 
 export class CallStore {
-  private seq = 0;
+  private seqByCall = new Map<string, number>();
+  private maxSeqStmt: Database.Statement<[string], { maxSeq: number }>;
+  private insertEventStmt: Database.Statement<[string, number, number, string, string]>;
 
   constructor(private db: Database.Database) {
     for (const statement of MIGRATIONS) {
       this.db.exec(statement);
     }
+    this.maxSeqStmt = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM call_events WHERE call_id = ?");
+    this.insertEventStmt = this.db.prepare(
+      "INSERT INTO call_events (call_id, seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?)",
+    );
   }
 
   startCall(id: string, startedAt = Date.now(), threadId: string | null = null): void {
     this.db
       .prepare("INSERT OR REPLACE INTO calls (id, thread_id, started_at) VALUES (?, ?, ?)")
       .run(id, threadId, startedAt);
-    this.seq = 0;
+    const row = this.maxSeqStmt.get(id);
+    this.seqByCall.set(id, row?.maxSeq ?? 0);
   }
 
   setThread(callId: string, threadId: string): void {
@@ -179,11 +186,18 @@ export class CallStore {
   }
 
   event(callId: string, kind: string, payload: unknown, ts = Date.now()): void {
-    const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM call_events WHERE call_id = ?").get(callId) as { maxSeq: number } | undefined;
-    const nextSeq = (row?.maxSeq ?? 0) + 1;
-    this.db
-      .prepare("INSERT INTO call_events (call_id, seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?)")
-      .run(callId, nextSeq, ts, kind, JSON.stringify(payload ?? null));
+    let cur = this.seqByCall.get(callId);
+    if (cur === undefined) {
+      const row = this.maxSeqStmt.get(callId);
+      cur = row?.maxSeq ?? 0;
+    }
+    const nextSeq = cur + 1;
+    this.seqByCall.set(callId, nextSeq);
+    if (this.seqByCall.size > 256) {
+      const oldest = this.seqByCall.keys().next().value;
+      if (oldest !== undefined && oldest !== callId) this.seqByCall.delete(oldest);
+    }
+    this.insertEventStmt.run(callId, nextSeq, ts, kind, JSON.stringify(payload ?? null));
   }
 
   calls(limit = 20): CallRow[] {
@@ -209,7 +223,11 @@ export class CallStore {
     for (const c of old) {
       this.db.prepare("DELETE FROM call_events WHERE call_id = ?").run(c.id);
       this.db.prepare("DELETE FROM calls WHERE id = ?").run(c.id);
+      this.seqByCall.delete(c.id);
     }
+    // Удаляем также старые записи без строки в calls ('browser', 'registry' и др.)
+    this.db.prepare("DELETE FROM call_events WHERE ts < ?").run(cutoff);
+    this.seqByCall.clear();
     if (brainFilesDir && existsSync(brainFilesDir)) {
       try {
         const files = readdirSync(brainFilesDir);
