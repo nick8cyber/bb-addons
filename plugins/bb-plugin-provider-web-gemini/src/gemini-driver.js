@@ -772,6 +772,59 @@ function upsellDialogConfirmsLock(doc = globalThis.document) {
 // counts a dialog that appeared as a direct response to the click. Hidden
 // dialogs are left untagged — a pre-existing hidden element shown in response
 // to the click is still a click response. Self-contained for page.evaluate.
+// inner-agent §7.4.6 r22 «Ход с ошибкой сайта», п. 1: уведомление сайта
+// («Что-то пошло не так» в snack-bar) — не диалог. Уведомление — видимый
+// .cdk-overlay-pane со snack-bar / [role=status] / [aria-live] внутри, не
+// содержащий диалога и не лежащий в нём, при отсутствии видимого модального
+// фона. Функция исполняется на странице (передаётся исходником).
+function isSiteNotice(el, doc) {
+  const d = doc || (typeof document !== 'undefined' ? document : null);
+  if (!el || typeof el.matches !== 'function' || !el.matches('.cdk-overlay-pane')) return false;
+  const dialogSel = 'mat-dialog-container, [role="dialog"], [role="alertdialog"]';
+  if (el.matches(dialogSel) || (el.closest && el.closest(dialogSel)) || (el.querySelector && el.querySelector(dialogSel))) return false;
+  if (!el.querySelector || !el.querySelector('simple-snack-bar, mat-snack-bar-container, .mat-mdc-snack-bar-container, [role="status"], [aria-live]')) return false;
+  const shown = (node) => {
+    if (!node) return false;
+    if (typeof node.getBoundingClientRect === 'function') {
+      const r = node.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return false;
+    } else if (node.offsetParent === null) {
+      return false;
+    }
+    const view = d && d.defaultView;
+    const style = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(node) : null;
+    return !style || (style.visibility !== 'hidden' && style.display !== 'none');
+  };
+  const backdrops = d && typeof d.querySelectorAll === 'function'
+    ? Array.from(d.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing'))
+    : [];
+  return !backdrops.some(shown);
+}
+
+// §7.4.6 п. 3: одно нажатие кнопки повтора в элементе ответа текущего хода.
+// Исполняется на странице; findTurnTarget уже внедрён пробой статуса.
+function clickSiteErrorRetry({ idx, promptPrefix, fnSrc }) {
+  if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
+    // Safe driver evaluation: fnSrc is findTurnTarget.toString() from gemini-driver.js
+    window.__webGeminiFindTurnTarget = (0, eval)('(' + fnSrc + ')');
+    window.__webGeminiFindTurnTargetSrc = fnSrc;
+  }
+  const fn = window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget;
+  const target = fn ? fn(document, idx, promptPrefix) : null;
+  if (!target) return false;
+  const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const labels = ['повторить', 'retry', 'try again'];
+  const button = Array.from(target.querySelectorAll('button, [role="button"]')).find((b) => {
+    if (b.closest && b.closest('model-thoughts')) return false;
+    const r = b.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    return labels.includes(norm(b.innerText || b.textContent)) || labels.includes(norm(b.getAttribute('aria-label')));
+  });
+  if (!button) return false;
+  button.click();
+  return true;
+}
+
 function markVisibleDialogs(doc = globalThis.document) {
   if (!doc || typeof doc.querySelectorAll !== 'function') return 0;
   let n = 0;
@@ -910,7 +963,18 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
           }
         }
         if (!clicked) {
-          if (strict) throw new ModelUnavailable('model', `${model} not in picker`);
+          if (strict && !items.length) {
+            // r38: an empty or unopened list is not proof the model is missing.
+            throw new Error(`model picker list is empty (${model})`);
+          }
+          if (strict) {
+            // provider-argon §3.4 r38: the open, non-empty picker has no item
+            // for this model — the server cools the model, not the account.
+            const err = new ModelUnavailable('model', `${model} not in picker`);
+            err.modelMissing = true;
+            err.missingModel = m;
+            throw err;
+          }
           await page.keyboard.press('Escape').catch(() => {});
         }
         await page.waitForTimeout(400);
@@ -1720,11 +1784,50 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
     targetTextLength = getTextExcludingThoughts(target).length;
   }
 
+  // inner-agent §7.4.6 r22 п. 2: блок ошибки сайта в элементе ответа — нет
+  // содержимого ответа и есть видимая кнопка «Повторить» / «Retry» / «Try
+  // again». Текст message-content без кнопок и иконок, целиком из фраз
+  // ошибки сайта («Произошла ошибка.»), содержимым ответа не считается.
+  let siteError = false;
+  if (target && typeof target.querySelectorAll === 'function') {
+    const normLabel = (v) => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const retryLabels = ['повторить', 'retry', 'try again'];
+    const shown = (el) => {
+      if (el && typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      return false;
+    };
+    const retryButtons = Array.from(target.querySelectorAll('button, [role="button"]')).filter((b) =>
+      !isInsideThoughts(b) && shown(b) &&
+      (retryLabels.includes(normLabel(b.innerText || b.textContent)) ||
+        retryLabels.includes(normLabel(b.getAttribute && b.getAttribute('aria-label')))));
+    if (retryButtons.length) {
+      const mc = target.querySelector ? target.querySelector('message-content') : null;
+      if (!mc) {
+        siteError = true;
+      } else {
+        const copy = typeof mc.cloneNode === 'function' ? mc.cloneNode(true) : null;
+        if (copy && typeof copy.querySelectorAll === 'function') {
+          for (const el of Array.from(copy.querySelectorAll('button, [role="button"], mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, gem-icon'))) el.remove();
+        }
+        const text = normLabel(copy ? copy.textContent : mc.innerText);
+        const parts = text.split(/[.!?\n]+/).map((part) => part.trim()).filter(Boolean);
+        const siteErrorSentences = [
+          /^произошла ошибка$/, /^что-то пошло не так$/, /^(sorry, )?something went wrong$/,
+          /^an error occurred$/, /^please try (your request )?again$/, /^повторите (запрос|попытку)( позже)?$/,
+        ];
+        siteError = parts.every((part) => siteErrorSentences.some((re) => re.test(part)));
+      }
+    }
+  }
+
   return {
     targetFound: target !== null,
     hasStopButton,
     isBusyOrThinking,
-    hasFinishedContent,
+    hasFinishedContent: siteError ? false : hasFinishedContent,
     hasActionButtons,
     hasActiveThinkingOrTool,
     statusText,
@@ -1732,6 +1835,7 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
     childCount,
     targetTextLength,
     currentText,
+    siteError,
   };
 }
 
@@ -2036,7 +2140,7 @@ async function sendPrompt({
     let rawState = null;
     if (page && typeof page.evaluate === 'function') {
       try {
-        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly }) => {
+        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly, noticeSrc }) => {
           let status = null;
           try {
             if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
@@ -2068,15 +2172,34 @@ async function sendPrompt({
           const hasStopButton = Boolean(status?.hasStopButton || stopBtn !== null);
 
           const dialogEls = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
-            ? Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"], cdk-overlay-pane'))
+            ? Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane'))
             : [];
+          let isNotice = () => false;
+          try {
+            // Safe driver evaluation: noticeSrc is isSiteNotice.toString() from gemini-driver.js
+            if (noticeSrc) isNotice = (0, eval)('(' + noticeSrc + ')');
+          } catch {}
           const rawDialogs = [];
+          const rawNotices = [];
           for (const el of dialogEls) {
-            if (rawDialogs.length >= 5) break;
             const isVisible = el.offsetParent !== null ||
               (typeof el.getBoundingClientRect === 'function' && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
             const text = (el.innerText || '').trim();
-            if (isVisible && text.length > 0) {
+            if (!isVisible || text.length === 0) continue;
+            let notice = false;
+            try { notice = Boolean(isNotice(el, document)); } catch {}
+            if (notice) {
+              if (rawNotices.length < 5) {
+                const live = el.querySelector && el.querySelector('[role="status"], [role="alert"]');
+                rawNotices.push({
+                  role: (live && live.getAttribute('role')) || 'status',
+                  ariaLabel: el.getAttribute('aria-label') || null,
+                  text,
+                });
+              }
+              continue;
+            }
+            if (rawDialogs.length < 5) {
               rawDialogs.push({
                 role: el.getAttribute('role') || (el.tagName.toLowerCase().includes('dialog') ? 'dialog' : 'dialog'),
                 ariaLabel: el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || null,
@@ -2096,6 +2219,7 @@ async function sendPrompt({
             targetTextLength: status?.targetTextLength ?? 0,
             bodyText,
             rawDialogs,
+            rawNotices,
           };
         }, {
           idx: initialCount,
@@ -2106,6 +2230,7 @@ async function sendPrompt({
           mcTextSrc: extractMessageContentAnswerText.toString(),
           statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
           detectOnly: Boolean(requireFullDelivery),
+          noticeSrc: isSiteNotice.toString(),
         });
         rawState = await Promise.race([
           evalPromise,
@@ -2119,6 +2244,7 @@ async function sendPrompt({
     // 3. Visible text, dialogs & statusText masking
     let visibleTextTail = null;
     let dialogs = null;
+    let notices = null;
     let maskedStatusText = null;
 
     if (rawState != null) {
@@ -2137,6 +2263,11 @@ async function sendPrompt({
               text: maskedD,
             });
           }
+          notices = (rawState.rawNotices || []).slice(0, 5).map((n) => ({
+            role: n.role ?? 'status',
+            ariaLabel: n.ariaLabel ?? null,
+            text: maskText(String(n.text || '').replace(/\s+/g, ' ').trim()).slice(0, 120),
+          }));
           if (rawState.statusText != null) {
             const normStatus = String(rawState.statusText).replace(/\s+/g, ' ').trim();
             maskedStatusText = maskText(normStatus);
@@ -2146,6 +2277,11 @@ async function sendPrompt({
           dialogs = (rawState.rawDialogs || []).slice(0, 5).map((d) => ({
             role: d.role ?? 'dialog',
             ariaLabel: d.ariaLabel ?? null,
+            text: null,
+          }));
+          notices = (rawState.rawNotices || []).slice(0, 5).map((n) => ({
+            role: n.role ?? 'status',
+            ariaLabel: n.ariaLabel ?? null,
             text: null,
           }));
           maskedStatusText = null;
@@ -2158,9 +2294,31 @@ async function sendPrompt({
           ariaLabel: d.ariaLabel ?? null,
           text: null,
         }));
+        notices = (rawState.rawNotices || []).slice(0, 5).map((n) => ({
+          role: n.role ?? 'status',
+          ariaLabel: n.ariaLabel ?? null,
+          text: null,
+        }));
         maskedStatusText = null;
         errors.push('mask unavailable');
       }
+    }
+
+    // §7.4.2 п. 5 (r21): на ветке dialog первым элементом идёт диалог, из-за
+    // которого брошена ошибка, даже если он исчез к моменту сбора.
+    if (branch === 'dialog' && dialogErr && typeof dialogErr.dialogText === 'string' && dialogErr.dialogText.trim()) {
+      let triggerText = null;
+      if (typeof maskText === 'function') {
+        try {
+          triggerText = maskText(dialogErr.dialogText.replace(/\s+/g, ' ').trim()).slice(0, 120);
+        } catch {
+          if (!errors.includes('mask unavailable')) errors.push('mask unavailable');
+        }
+      } else if (!errors.includes('mask unavailable')) {
+        errors.push('mask unavailable');
+      }
+      const rest = (dialogs || []).filter((d) => triggerText === null || d.text !== triggerText);
+      dialogs = [{ role: 'dialog', ariaLabel: null, text: triggerText }, ...rest].slice(0, 5);
     }
 
     const nowMs = Date.now();
@@ -2196,6 +2354,7 @@ async function sendPrompt({
         domIdleMs: nowMs - effectiveDomChangeAt,
         visibleTextTail,
         dialogs,
+        notices,
       },
       snapshot: snapshotRel,
       errors,
@@ -2639,6 +2798,18 @@ async function sendPrompt({
     // call would otherwise wait past SESSION_CAP_MS forever).
     const genRemainingMs = () => Math.max(0, SESSION_CAP_MS - (Date.now() - streamStartTime));
     const genCall = (fn) => withinBudget(fn, genRemainingMs());
+    // inner-agent §7.4.6 r22 «Ход с ошибкой сайта»: один повтор за ход.
+    let siteErrorRetries = 0;
+    const SITE_ERROR_ACCEPT_MS = 10_000;
+    const siteErrorFail = async (accepted) => {
+      const evidence = await collectStallEvidence('site-error', { code: 'WEB_GEMINI_SITE_ERROR' });
+      const e = new Error(accepted
+        ? 'site error: the page showed an error block in the response again after one retry'
+        : 'site error: the page showed an error block in the response and the retry was not accepted');
+      e.code = 'WEB_GEMINI_SITE_ERROR';
+      if (evidence) e.stallEvidence = evidence;
+      return e;
+    };
 
     while (Date.now() - streamStartTime < SESSION_CAP_MS) {
       await throwIfCancelled();
@@ -2737,6 +2908,37 @@ async function sendPrompt({
         }
       } else {
         probeFailedAt = Date.now();
+      }
+
+      // §7.4.6 r22 п. 2–4: блок ошибки сайта с кнопкой повтора в элементе
+      // ответа — без ожидания STALL_MS: одно нажатие, до 10 с на переход;
+      // повторная ошибка после перехода или непринятый повтор — отказ.
+      if (status && status.targetFound && status.siteError) {
+        if (siteErrorRetries >= 1) throw await siteErrorFail(true);
+        siteErrorRetries += 1;
+        const clicked = await genCall(() => safeEval(page, clickSiteErrorRetry,
+          { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() })).catch(() => false);
+        driverLog('driver:site-error-retry', { account: accountId || null, clicked: clicked === true });
+        let accepted = false;
+        const acceptDeadline = Date.now() + SITE_ERROR_ACCEPT_MS;
+        while (clicked === true && !accepted && Date.now() < acceptDeadline) {
+          await throwIfCancelled();
+          await page.waitForTimeout(500);
+          const after = await genCall(() => safeEval(page, ({ idx, promptPrefix, detectOnly, statusSelector }) => {
+            const checkFn = window.__webGeminiCheckTurnStatus;
+            return checkFn ? checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly), statusSelector }) : null;
+          }, { idx: initialCount, promptPrefix, detectOnly: Boolean(requireFullDelivery), statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR }))
+            .catch(() => null);
+          if (after === GEN_BUDGET_EXHAUSTED) break;
+          if (after && typeof after === 'object' && 'siteError' in after &&
+              (!after.siteError || after.hasStopButton || after.isBusyOrThinking)) accepted = true;
+        }
+        if (!accepted) throw await siteErrorFail(false);
+        lastProgressTime = Date.now();
+        lastDomChangeAt = lastProgressTime;
+        highWindowStart = null;
+        stableStartTime = null;
+        continue;
       }
 
       if (status && status.statusText && status.statusText !== lastStatusText) {
@@ -4043,7 +4245,7 @@ async function dismissOverlays(page, opts = {}) {
   for (let iter = 0; iter < 5; iter++) {
     let outcome = null;
     try {
-      outcome = await safeEval(page, () => {
+      outcome = await safeEval(page, (noticeSrc) => {
         // 1. "Use Gemini" / "Использовать Gemini" banner anywhere on the page
         const useBtn = Array.from(document.querySelectorAll('button, [role="button"]'))
           .filter((el) => el.offsetParent !== null)
@@ -4078,12 +4280,16 @@ async function dismissOverlays(page, opts = {}) {
           }
           return false;
         };
+        // §7.4.6 r22 п. 1: уведомление сайта — не диалог, не закрывается.
+        // Safe driver evaluation: noticeSrc is isSiteNotice.toString() from gemini-driver.js
+        const isNotice = noticeSrc ? (0, eval)('(' + noticeSrc + ')') : () => false;
         const candidates = Array.from(
           document.querySelectorAll('mat-dialog-container, [role="dialog"], .cdk-overlay-pane')
         );
         const visibleDialogs = candidates.filter((el) => {
           if (el.offsetParent === null) return false;
           if (isMenuOrTooltip(el)) return false;
+          if (isNotice(el, document)) return false;
           const text = (el.innerText || '').trim();
           return text.length > 0;
         });
@@ -4167,7 +4373,7 @@ async function dismissOverlays(page, opts = {}) {
 
         // 3. Unknown dialog
         return { type: 'unknown', text };
-      });
+      }, isSiteNotice.toString());
     } catch (e) {
       break;
     }
@@ -6252,6 +6458,8 @@ module.exports = {
   menuItemHasLockIcon,
   upsellDialogConfirmsLock,
   markVisibleDialogs,
+  isSiteNotice,
+  clickSiteErrorRetry,
   stopGeneration,
   findTurnTarget,
   checkTurnStatus,

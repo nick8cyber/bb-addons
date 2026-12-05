@@ -190,7 +190,9 @@ async function stopChrome(proc, dir) {
 }
 
 async function startChrome() {
-  const { chromium } = require("playwright");
+  // provider-argon §6 п. 35 (r37): библиотека браузера — тем же путём, что у
+  // драйвера (getPlaywright), а не прямым require.
+  const { chromium } = require("../../src/aistudio-driver.js").getPlaywright();
   const browserPath = process.env.GEMINI_CHROME_BIN || process.env.CHROME_BIN || chromium.executablePath();
   fs.accessSync(browserPath, fs.constants.X_OK);
   const port = await freePort();
