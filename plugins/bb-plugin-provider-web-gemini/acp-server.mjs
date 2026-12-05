@@ -18,6 +18,7 @@ import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import * as journal from "./src/turn-journal.mjs";
 import { classifyStudioFailure, filterStudioError, studioOutcomeReason } from "./src/aistudio-errors.mjs";
+import { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS, replaceWatchdogPatterns } from "./src/watchdog-patterns.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
 import { resultPaths, WorktreeWriter } from "./src/worktree-writer.mjs";
 import {
@@ -35,6 +36,8 @@ import {
   appendFileSync,
   constants,
 } from "node:fs";
+
+export { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(join(HERE, "package.json"));
@@ -1147,21 +1150,6 @@ async function fakeTaskReply({ onSubmitted, convId, signal }) {
   return { convId: convId ?? "fake-task", text: 'FAKE_WEB_GEMINI_TASK\n{"verdict":"OK","blockers":0}' };
 }
 
-export const BUILTIN_QUOTA_PATTERNS = [
-  "429",
-  "rate limit",
-  "quota",
-  "usage limit",
-  "free usage limit reached",
-  "insufficient credits",
-];
-
-export const BUILTIN_UNAVAILABLE_PATTERNS = [
-  "model not found",
-  "model_not_found",
-  "unknown model",
-];
-
 export const RATE_LIMIT_CATEGORY_RE = /rate-limit|rate limit|quota|limit resets|thinking level unavailable|thinking level is rate-limited|try again later|too many requests|лимит|повторите попытку позже/i;
 
 export function replaceNonBoundary429(str) {
@@ -1311,14 +1299,8 @@ export function formatStallOutcomeReason(branch, rec, maskFn = webTools?.maskFor
     }
   }
 
-  const allFilterPatterns = [...BUILTIN_QUOTA_PATTERNS, ...BUILTIN_UNAVAILABLE_PATTERNS];
   function applyStep2Filter(text) {
-    let res = text;
-    for (const pat of allFilterPatterns) {
-      const re = new RegExp(pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-      res = res.replace(re, "-");
-    }
-    return res;
+    return replaceWatchdogPatterns(text);
   }
 
   let statusVal = statusFragment === "-" ? "-" : `"${statusFragment}"`;

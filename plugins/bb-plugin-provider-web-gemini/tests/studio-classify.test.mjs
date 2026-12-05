@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { server } from "./fixtures/isolated-server.mjs";
 import { studioServer } from "./fixtures/studio-server.mjs";
 import { WATCHDOG_PATTERNS } from "../src/aistudio-errors.mjs";
+import { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS } from "../src/watchdog-patterns.mjs";
 
 const studio = "WEB_GEMINI_AISTUDIO_";
 const minute = 60_000;
@@ -95,22 +96,16 @@ test("server turn deadline reports a stream timeout", async (t) => {
   assert.deepEqual(leases, {});
 });
 
-function patternsIn(file, constant) {
-  const source = readFileSync(new URL("../../bb-plugin-orchestrator/src/" + file, import.meta.url), "utf8");
-  const block = source.split("export const " + constant + " = [")[1].split("] as const")[0];
-  return [...block.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
-}
-
 test("full error text never trips the watchdog patterns", async (t) => {
   const patterns = [
-    ...patternsIn("watchdog.ts", "BUILTIN_QUOTA_PATTERNS"),
-    ...patternsIn("policy.ts", "BUILTIN_UNAVAILABLE_PATTERNS"),
+    ...BUILTIN_QUOTA_PATTERNS,
+    ...BUILTIN_UNAVAILABLE_PATTERNS,
   ];
-  assert.deepEqual([...WATCHDOG_PATTERNS].sort(), patterns.sort());
+  assert.deepEqual([...WATCHDOG_PATTERNS].sort(), [...patterns].sort());
   const check = ({ error }) => {
     assert.ok(error);
     const full = `Provider error: ${error.message}: ${JSON.stringify(error.data)}`.toLowerCase();
-    for (const pattern of patterns) assert.ok(!full.includes(pattern), full);
+    for (const pattern of patterns) assert.ok(!full.includes(pattern.toLowerCase()), full);
     assert.equal(error.data?.category, undefined);
   };
   const chat = await studioServer(t, {

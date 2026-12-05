@@ -1,4 +1,6 @@
 // AI Studio outcome codes and pool effects (provider-web-gemini-aistudio.md §8).
+import { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS, createWatchdogPatternRegExp } from "./watchdog-patterns.mjs";
+
 const HOUR = 3_600_000;
 const STUDIO = "WEB_GEMINI_AISTUDIO_";
 const rows = new Map([
@@ -44,12 +46,12 @@ export function classifyStudioFailure(err, parseReset, now = Date.now()) {
   };
 }
 
-// Keep these in sync with orchestrator/src/{watchdog,policy}.ts.
-export const WATCHDOG_PATTERNS = [
-  "free usage limit reached", "usage limit", "insufficient credits", "rate limit",
-  "429", "quota", "model not found", "model_not_found", "unknown model",
-];
-const watchdogPattern = new RegExp(WATCHDOG_PATTERNS.join("|"), "gi");
+export const WATCHDOG_PATTERNS = Object.freeze(Array.of(
+  ...BUILTIN_QUOTA_PATTERNS,
+  ...BUILTIN_UNAVAILABLE_PATTERNS,
+));
+const watchdogPattern = createWatchdogPatternRegExp(WATCHDOG_PATTERNS);
+
 export function filterStudioError(error) {
   const filter = (value) => {
     if (typeof value === "string") return value.replace(watchdogPattern, "-");
