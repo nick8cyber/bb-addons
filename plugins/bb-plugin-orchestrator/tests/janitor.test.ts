@@ -8622,6 +8622,124 @@ test("§15.2 visibilityGate: visibility flip after superseded insurance cancels 
   assert.equal(w.janitor.pendingBranches().length, 0);
 });
 
+test("§15.2 visibilityGate: visibility flip inside the release-time proof blocks both fast paths and rolls back", async () => {
+  const wrapFlipInsideProof = (
+    w: ReturnType<typeof makeWorld>,
+    armed: () => boolean,
+    flip: () => void,
+  ) => {
+    const baseCmd = w.deps.cmd;
+    w.deps.cmd = {
+      ...baseCmd,
+      run: async (file: string, args: string[], opts?: Parameters<CmdRunner["run"]>[2]) => {
+        if (armed()) flip();
+        return baseCmd.run(file, args, opts);
+      },
+    };
+  };
+
+  // Superseded path: the child shares the same copy, so it is archived
+  // first without a copy-release proof. The root's proof is the real
+  // release-time proof; flipping visibility inside it must roll the child back.
+  const childSup = "thr_child_vis_during_proof_sup";
+  let armSup = false;
+  let flippedSup = false;
+  const sup = supersededWorld(
+    "vis-proof-sup",
+    (p) => writeFileSync(join(p, "u.txt"), "unsaved\n"),
+    {
+      extraThreads: (env) => [
+        {
+          id: childSup,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: 1_700_000_000_000 - 60_000,
+          parentThreadId: `thr_${env.id}`,
+          environmentId: env.id,
+        },
+      ],
+      onThreadListCall: (call) => {
+        // 1-2 run-start, 3-4 fresh evaluation, 5-6 child archive gate,
+        // 7-8 root archive gate. The next git command is the root proof.
+        if (call === 8) armSup = true;
+      },
+    },
+  );
+  wrapFlipInsideProof(
+    sup.w,
+    () => armSup && !flippedSup,
+    () => {
+      flippedSup = true;
+      sup.mainThread.visibility = "visible";
+    },
+  );
+  const supRes = await sup.w.jan.run();
+  assert.equal(flippedSup, true, "superseded probe did not reach the release-time proof");
+  assert.equal(supRes.archivedThreads, 0);
+  assert.equal(supRes.removedCopies, 0);
+  assert.deepEqual(sup.w.archivedCalls, [childSup]);
+  assert.deepEqual(sup.w.unarchivedCalls, [childSup]);
+  assert.equal(sup.w.janitor.item(sup.e.id)!.reason, "visible-thread");
+  assert.equal(rescueRefsOf(sup.repo, sup.delegThread).length, 1);
+  assert.equal(sup.w.janitor.pendingBranches().length, 0);
+
+  // Zero-commit path: same cascade shape and the same late flip, but the
+  // release-time proof is `recheckZeroFinal` rather than the superseded one.
+  const { repo: zeroRepo, base: zeroBase } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const eZero = addEnv(zeroRepo, zeroBase, "vis-proof-zero", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const zeroRoot = idle({ t: clock.t }, eZero.id);
+  const childZero = "thr_child_vis_during_proof_zero";
+  let armZero = false;
+  let flippedZero = false;
+  const zeroWorld = makeWorld({
+    envs: [eZero],
+    threads: {
+      [eZero.id]: [
+        {
+          id: childZero,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: clock.t - 60_000,
+          parentThreadId: zeroRoot.id,
+          environmentId: eZero.id,
+        },
+        zeroRoot,
+      ],
+    },
+    clock,
+    onThreadListCall: (call) => {
+      if (call === 8) armZero = true;
+    },
+  });
+  addPlainDelegation(zeroWorld, {
+    taskKey: "T-VIS-PROOF-ZERO",
+    env: eZero,
+    threadId: zeroRoot.id,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  wrapFlipInsideProof(
+    zeroWorld,
+    () => armZero && !flippedZero,
+    () => {
+      flippedZero = true;
+      zeroRoot.visibility = "visible";
+    },
+  );
+  const zeroRes = await zeroWorld.jan.run();
+  assert.equal(flippedZero, true, "zero-commit probe did not reach the release-time proof");
+  assert.equal(zeroRes.archivedThreads, 0);
+  assert.equal(zeroRes.removedCopies, 0);
+  assert.deepEqual(zeroWorld.archivedCalls, [childZero]);
+  assert.deepEqual(zeroWorld.unarchivedCalls, [childZero]);
+  assert.equal(zeroWorld.janitor.item(eZero.id)!.reason, "visible-thread");
+  assert.equal(zeroWorld.janitor.pendingBranches().length, 0);
+});
+
 test("§15.2 supersededAfterTaskDone: A->X->A during insurance is caught by the post-insurance reflog scan", async () => {
   let orphanX = "";
   const { repo, e, w } = supersededWorld(

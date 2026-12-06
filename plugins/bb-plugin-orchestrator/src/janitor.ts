@@ -3265,8 +3265,9 @@ export function createJanitor(deps: JanitorDeps) {
      * are proven again against a freshly rebuilt graph. A newly appeared
      * member was never copy-checked, so it cancels the whole series;
      * already archived members roll back exactly like an archive failure.
-     * The optional copy proof runs after that gate, immediately before the
-     * one archive call that can release the copy's environment.
+     * The optional copy proof runs inside that sequence; because the proof
+     * itself may take minutes, the cheap thread-state gate is repeated
+     * after it, with no git work in between, immediately before archive.
      */
     const archiveCascadeGuarded = async (
       root: ThreadDto,
@@ -3307,45 +3308,64 @@ export function createJanitor(deps: JanitorDeps) {
         return { ok: false, reason, env };
       };
 
-      for (;;) {
-        const fresh = await fetchGraph();
-        latestGraph = fresh;
-        if (fresh.all === null) return fail("threads-unknown", null);
-        const freshRoot = fresh.byId.get(root.id);
-        if (!freshRoot) return fail("threads-unknown", null);
-        const cascade = cascadeOf(fresh, freshRoot);
+      type ArchiveGate =
+        | { ok: false; reason: string; env: string | null }
+        | {
+            ok: true;
+            cascade: ThreadDto[];
+            liveCascade: ThreadDto[];
+            next: ThreadDto | null;
+          };
+      const readArchiveGate = async (g: ThreadGraph): Promise<ArchiveGate> => {
+        if (g.all === null) return { ok: false, reason: "threads-unknown", env: null };
+        const freshRoot = g.byId.get(root.id);
+        if (!freshRoot) return { ok: false, reason: "threads-unknown", env: null };
+        const cascade = cascadeOf(g, freshRoot);
         const liveCascade = cascade.filter(
           (t) => !t.archivedAt && !archivedNow.has(t.id),
         );
         if (liveCascade.some((t) => !verifiedIds.has(t.id))) {
-          return fail("cascade-changed", null);
+          return { ok: false, reason: "cascade-changed", env: null };
         }
         for (const t of liveCascade) {
           const eid = t.environmentId;
           if (!eid) continue;
           if (!envById.has(eid)) {
-            return fail("cascade-env-external", null);
+            return { ok: false, reason: "cascade-env-external", env: null };
           }
           if (!verifiedEnvs.has(eid)) {
-            return fail("cascade-changed", eid);
+            return { ok: false, reason: "cascade-changed", env: eid };
           }
         }
         const coordBlock = coordCascadeBlock(liveCascade, verifiedEnvs);
-        if (coordBlock) return fail(coordBlock.reason, coordBlock.env);
-        const cond = cond4Threads(liveCascade, verifiedEnvs, fresh);
+        if (coordBlock) {
+          return { ok: false, reason: coordBlock.reason, env: coordBlock.env };
+        }
+        const cond = cond4Threads(liveCascade, verifiedEnvs, g);
         const blocked = await checkCond4(cond, activeDelegations());
-        if (blocked) return fail(blocked.reason, blocked.env);
+        if (blocked) return { ok: false, reason: blocked.reason, env: blocked.env };
         const visibility = checkVisibilityGate(cond);
-        if (visibility) return fail(visibility.reason, visibility.env);
-
+        if (visibility) {
+          return { ok: false, reason: visibility.reason, env: visibility.env };
+        }
         const liveIds = new Set(liveCascade.map((t) => t.id));
-        const next = [...cascade].reverse().find((t) => liveIds.has(t.id));
+        const next = [...cascade].reverse().find((t) => liveIds.has(t.id)) ?? null;
+        return { ok: true, cascade, liveCascade, next };
+      };
+
+      for (;;) {
+        const fresh = await fetchGraph();
+        latestGraph = fresh;
+        const gate = await readArchiveGate(fresh);
+        if (!gate.ok) return fail(gate.reason, gate.env);
+        let next = gate.next;
         if (!next) return { ok: true };
         // The fast-path git proof belongs to the archive call that can
         // release this copy: the last live, non-deleted thread of its env.
         // Running it in a cascade-wide pass instead would let later copies
         // invalidate it before their own proofs and the archive series.
         const nextEnvId = next.environmentId ?? null;
+        let proofRan = false;
         if (nextEnvId && preReleaseCheck && verifiedEnvs.has(nextEnvId)) {
           const envLive = (fresh.byEnv.get(nextEnvId) ?? []).filter(
             (t) => !t.archivedAt && !t.deletedAt && !archivedNow.has(t.id),
@@ -3353,7 +3373,26 @@ export function createJanitor(deps: JanitorDeps) {
           if (envLive.length === 1 && envLive[0]?.id === next.id) {
             const proven = await preReleaseCheck(nextEnvId, fresh);
             if (!proven.ok) return fail(proven.reason, nextEnvId);
+            proofRan = true;
           }
+        }
+        if (proofRan) {
+          // The expensive git proof is already complete. What remains is
+          // only the cheap thread-state proof, repeated after it: a user
+          // may have made the thread visible, queued work, answered an
+          // interaction or revived a delegation while git was running.
+          const postProof = await fetchGraph();
+          latestGraph = postProof;
+          const postGate = await readArchiveGate(postProof);
+          if (!postGate.ok) return fail(postGate.reason, postGate.env);
+          if (
+            !postGate.next ||
+            postGate.next.id !== next.id ||
+            (postGate.next.environmentId ?? null) !== nextEnvId
+          ) {
+            return fail("cascade-changed", nextEnvId);
+          }
+          next = postGate.next;
         }
         const res = await deps.bbCli.run(["thread", "archive", next.id]);
         if (res.exitCode !== 0) {
