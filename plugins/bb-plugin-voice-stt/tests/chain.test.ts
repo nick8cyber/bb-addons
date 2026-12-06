@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTranscribeChain, type ChainDeps } from "../src/chain.js";
@@ -272,5 +272,20 @@ describe("runTranscribeChain (§5)", () => {
       },
     }));
     expect(seen).toBe("ru");
+  });
+
+  it("recreates missing tempDir before mkdtemp", async () => {
+    const missingDir = join(mkdtempSync(join(tmpdir(), "voice-stt-missing-")), "nested-tmp");
+    rmSync(missingDir, { recursive: true, force: true });
+    expect(existsSync(missingDir)).toBe(false);
+
+    const result = await runTranscribeChain(
+      baseInput(),
+      { signal: new AbortController().signal, tempDir: missingDir },
+      okDeps({ gemini: async () => "после очистки tmp" }),
+    );
+    expect(result).toEqual({ ok: true, text: "после очистки tmp", engine: "gemini-live" });
+    expect(existsSync(missingDir)).toBe(true);
+    rmSync(missingDir, { recursive: true, force: true });
   });
 });

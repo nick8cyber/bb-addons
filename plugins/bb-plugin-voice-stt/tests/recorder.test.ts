@@ -1,12 +1,19 @@
-import type { CaptureEvent, RecordedAudio } from "../src/ui/capture.js";
-import { describe, expect, it } from "vitest";
+import {
+  MicCapture,
+  type CaptureEvent,
+  type MicCaptureLike,
+  type RecordedAudio,
+  type RecorderTake,
+} from "../src/ui/capture.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createVoiceRecorder,
+  dragDiscardsRetry,
   type ComposerTarget,
   type RecorderDeps,
   type RecorderSock,
 } from "../src/ui/recorder.js";
-import type { MicCaptureLike } from "../src/ui/capture.js";
+import { RPC_SHORT_TIMEOUT_MS, rpc, setCustomRpcHandler } from "../src/ui/rpc.js";
 
 class FakeSock implements RecorderSock {
   readyState = 0;
@@ -590,5 +597,640 @@ describe("voiceRecorder (§3.3, §9)", () => {
     const hello = sock.sent.filter((d): d is string => typeof d === "string" && d.includes("tok-1"));
     expect(hello).toHaveLength(1);
     expect(hello[0]).toContain('"type":"hello"');
+  });
+});
+
+function createFakeWindow() {
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+  return {
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string, ev: unknown = {}) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+    },
+  };
+}
+
+describe("zero-loss dictation v0.1.29 (§3.2, §3.3, §4.1, §4.3а, §4.3б, P1–P2, P5–P6, P10, P12–P15)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    setCustomRpcHandler(null);
+  });
+
+  it("ready timeout and liveToken failure degrade to local buffer without losing speech", async () => {
+    // 1. Таймаут ready сверх readyTimeoutMs (hello ушёл, ready не пришёл):
+    // запись не обрывается, pcm сохраняется, canReplay = false → на stop() сразу WAV в liveFallback без реплея.
+    const r1 = makeRecorder({ readyTimeoutMs: 40 });
+    const c1 = new FakeComposer();
+    r1.recorder.pressStart(c1);
+    const sock1 = await openWithHello(r1);
+    r1.capture.emit(3200);
+    await flush(60); // > readyTimeoutMs
+
+    expect(r1.recorder.getSnapshot().phase).toBe("reconnecting");
+    expect(r1.recorder.getSnapshot().notice).toContain("пишу локально");
+    expect(sock1.closed).toBe(true);
+    expect(sock1.json().some((f) => f.type === "cancel" && f.reason === "ready timeout → local buffer")).toBe(true);
+
+    // Речь после деградации тоже попадает в локальный буфер.
+    r1.capture.emit(3200);
+    r1.recorder.stop();
+    await flush(20);
+
+    expect(r1.socks).toHaveLength(1); // реплей не открывал второй сокет (canReplay = false)
+    const fb1 = r1.rpcCalls.find((c) => c.method === "liveFallback");
+    expect(fb1).toBeDefined();
+    // 2 чанка по 3200 байт + 44 байта WAV-заголовка = 6444 байт.
+    const wav1 = Buffer.from(String((fb1?.input as { audioBase64?: string }).audioBase64), "base64");
+    expect(wav1.byteLength).toBe(6400 + 44);
+    expect(c1.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
+
+    // 2. Транзиентный сбой liveToken: деградация в reconnecting, pcm цел, на stop() сразу WAV без реплея.
+    const r2 = makeRecorder({
+      rpc: async (method, input = {}) => {
+        r2Rpc.push({ method, input });
+        if (method === "liveToken") throw new Error("HTTP 502");
+        if (method === "liveFallback") return { ok: true, text: "после сбоя токена", engine: "codex" };
+        return {};
+      },
+    });
+    const r2Rpc: Array<{ method: string; input: object }> = [];
+    const c2 = new FakeComposer();
+    r2.recorder.pressStart(c2);
+    r2.capture.emit(3200);
+    r2.socks[0].open();
+    await flush(10);
+
+    expect(r2.recorder.getSnapshot().phase).toBe("reconnecting");
+    r2.capture.emit(1600);
+    r2.recorder.stop();
+    await flush(20);
+
+    expect(r2.socks).toHaveLength(1);
+    const fb2 = r2Rpc.find((c) => c.method === "liveFallback");
+    expect(fb2).toBeDefined();
+    const wav2 = Buffer.from(String((fb2?.input as { audioBase64?: string }).audioBase64), "base64");
+    expect(wav2.byteLength).toBe(4800 + 44);
+    expect(c2.inserted).toEqual([{ text: "после сбоя токена", at: "end" }]);
+  });
+
+  it("parallel liveToken and non-JSON gateway error keep recording alive", async () => {
+    // 1. liveToken стартует синхронно параллельно с wsFactory (до sock.open()).
+    const rParallel = makeRecorder();
+    rParallel.recorder.pressStart(new FakeComposer());
+    expect(rParallel.socks).toHaveLength(1);
+    expect(rParallel.rpcCalls.some((c) => c.method === "liveToken")).toBe(true);
+    rParallel.recorder.cancel();
+
+    // 2. Не-JSON ответ шлюза 502 HTML через реальный rpc() → Error("HTTP 502"), не SyntaxError; запись жива.
+    vi.stubGlobal(
+      "fetch",
+      async (url: unknown) => {
+        if (String(url).endsWith("/liveToken")) {
+          return new Response("<html><body>502 Bad Gateway</body></html>", {
+            status: 502,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, result: { ok: true, text: "через фоллбэк", engine: "codex" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+    await expect(rpc("liveToken", {})).rejects.toThrow("HTTP 502");
+
+    const cHtml = new FakeComposer();
+    const rHtml = makeRecorder({
+      rpc: (method, input) => rpc(method, input),
+    });
+    rHtml.recorder.pressStart(cHtml);
+    rHtml.capture.emit(3200);
+    rHtml.socks[0].open();
+    await flush(10);
+    expect(rHtml.recorder.getSnapshot().phase).toBe("reconnecting");
+    rHtml.recorder.stop();
+    await flush(20);
+    expect(cHtml.inserted).toEqual([{ text: "через фоллбэк", at: "end" }]);
+
+    // 3. Таймаут RPC liveToken (RPC_SHORT_TIMEOUT_MS) через реальный rpc() не роняет запись.
+    vi.useFakeTimers();
+    let fallbackHit = false;
+    vi.stubGlobal(
+      "fetch",
+      async (url: unknown, init?: { signal?: AbortSignal }) => {
+        if (String(url).endsWith("/liveToken")) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        if (String(url).endsWith("/liveFallback")) {
+          fallbackHit = true;
+          return new Response(
+            JSON.stringify({ ok: true, result: { ok: true, text: "после таймаута rpc", engine: "groq" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      },
+    );
+
+    const cTimeout = new FakeComposer();
+    const rTimeout = makeRecorder({
+      rpc: (method, input) => rpc(method, input),
+      readyTimeoutMs: 20_000, // выше RPC_SHORT_TIMEOUT_MS, чтобы сработал именно таймаут RPC
+    });
+    rTimeout.recorder.pressStart(cTimeout);
+    rTimeout.capture.emit(3200);
+    rTimeout.socks[0].open();
+    await vi.advanceTimersByTimeAsync(RPC_SHORT_TIMEOUT_MS + 10);
+
+    expect(rTimeout.recorder.getSnapshot().phase).toBe("reconnecting");
+    rTimeout.recorder.stop();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fallbackHit).toBe(true);
+    expect(cTimeout.inserted).toEqual([{ text: "после таймаута rpc", at: "end" }]);
+  });
+
+  it("pagehide preserves in-flight finishing, auto-stops non-empty recording and cancels empty start", async () => {
+    const win = createFakeWindow();
+    vi.stubGlobal("window", win);
+
+    // 1. Пустая запись (звук не захвачен) → cancel("pagehide").
+    const rEmpty = makeRecorder({ listenPagehide: true });
+    rEmpty.recorder.pressStart(new FakeComposer());
+    const emptySock = await openWithHello(rEmpty);
+    win.dispatch("pagehide");
+    expect(rEmpty.recorder.getSnapshot().phase).toBe("idle");
+    expect(emptySock.json().at(-1)).toEqual({ type: "cancel", reason: "pagehide" });
+    expect(rEmpty.capture.stopped).toBeGreaterThanOrEqual(1);
+
+    // 2. Непустая запись в потоковом MediaRecorder → stop({ warm: false }) БЕЗ синхронного capture.stop() до flushStream.
+    const order: string[] = [];
+    let releaseFlush!: () => void;
+    const streamCap = new FakeCapture();
+    streamCap.streaming = true;
+    streamCap.recorderMode = true;
+    streamCap.flushStream = async () => {
+      order.push("flushStart");
+      await new Promise<void>((res) => {
+        releaseFlush = res;
+      });
+      streamCap.emit(1600);
+      order.push("flushEnd");
+    };
+    const origStop = streamCap.stop.bind(streamCap);
+    streamCap.stop = () => {
+      order.push("captureStop");
+      origStop();
+    };
+    const cNonEmpty = new FakeComposer();
+    const rNonEmpty = makeRecorder({ capture: streamCap, listenPagehide: true });
+    rNonEmpty.recorder.pressStart(cNonEmpty);
+    const sockNonEmpty = await openWithHello(rNonEmpty);
+    streamCap.emit(3200);
+
+    win.dispatch("pagehide");
+    // Синхронный capture.stop() НЕ вызван до завершения flushStream!
+    expect(order).toEqual(["flushStart"]);
+    expect(streamCap.stopped).toBe(0);
+    releaseFlush();
+    await flush(10);
+    expect(order).toEqual(["flushStart", "flushEnd", "captureStop"]);
+    expect(rNonEmpty.recorder.getSnapshot().phase).toBe("finishing");
+    sockNonEmpty.simulateMessage({ type: "final", text: "автостоп pagehide", engine: "gemini-live" });
+    await flush();
+    expect(cNonEmpty.inserted).toEqual([{ text: "автостоп pagehide", at: "end" }]);
+
+    // 3. Летящий finishing не отменяется на pagehide (гасится только микрофон), deliver вставляет текст.
+    const cFin = new FakeComposer();
+    let resolveFb!: (v: unknown) => void;
+    const rFin = makeRecorder({ listenPagehide: true });
+    rFin.responses.liveFallback = new Promise((res) => {
+      resolveFb = res;
+    });
+    rFin.recorder.pressStart(cFin);
+    const sockFin = await openWithHello(rFin);
+    rFin.capture.emit(3200);
+    sockFin.simulateClose();
+    rFin.recorder.stop();
+    await flush(120); // liveFallback уже в полёте, phase === "finishing"
+    expect(rFin.recorder.getSnapshot().phase).toBe("finishing");
+
+    win.dispatch("pagehide");
+    expect(rFin.capture.stopped).toBeGreaterThanOrEqual(1);
+    expect(rFin.recorder.getSnapshot().phase).toBe("finishing");
+
+    resolveFb({ ok: true, text: "текст после pagehide", engine: "codex" });
+    await flush();
+    expect(cFin.inserted).toEqual([{ text: "текст после pagehide", at: "end" }]);
+    expect(rFin.recorder.getSnapshot().phase).toBe("done");
+  });
+
+  it("failed fallback retains audio for retry and delivers on second attempt", async () => {
+    vi.useFakeTimers();
+    const composer = new FakeComposer();
+    let fbAttempt = 0;
+    const r = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-retry" };
+        if (method === "liveFallback") {
+          fbAttempt += 1;
+          if (fbAttempt === 1) throw new Error("network down");
+          return { ok: true, text: "доставлено со второго раза", engine: "codex" };
+        }
+        return {};
+      },
+      reconnectTimeoutMs: 50,
+    });
+
+    r.recorder.pressStart(composer);
+    r.capture.emit(3200);
+    // Сокет не открыт (canReplay === false) → stop() сразу в liveFallback.
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+    expect(r.capture.stopped).toBeGreaterThanOrEqual(1);
+
+    // Через > 8 с запись всё ещё сохранена (авто-сброса нет).
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+
+    r.recorder.retry();
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(fbAttempt).toBe(2);
+    expect(composer.inserted).toEqual([{ text: "доставлено со второго раза", at: "end" }]);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+    expect(r.recorder.getSnapshot().canRetry).toBe(false);
+  });
+
+  it("pagehide during recorder-mode finish keeps owned chunks and sends full file", async () => {
+    const win = createFakeWindow();
+    vi.stubGlobal("window", win);
+
+    const cap = new MicCapture();
+    const c = cap as unknown as Record<string, unknown>;
+    const chunk1 = new Uint8Array([1, 2, 3, 4]);
+    const chunk2 = new Uint8Array([5, 6, 7, 8, 9]);
+    const owned: Blob[] = [new Blob([chunk1])];
+
+    let fireFinalAndStop!: () => void;
+    const mr = {
+      state: "recording",
+      ondataavailable: null as ((e: { data: Blob }) => void) | null,
+      onstop: null as (() => void) | null,
+      stop() {
+        this.state = "inactive";
+        fireFinalAndStop = () => {
+          this.ondataavailable?.({ data: new Blob([chunk2]) });
+          this.onstop?.();
+        };
+      },
+    };
+    mr.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) owned.push(e.data);
+    };
+    c.mode = "recorder";
+    c.mr = mr;
+    c.mrMime = "audio/mp4";
+    c.mrChunks = owned;
+
+    const composer = new FakeComposer();
+    const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
+    let captureOnEvent: ((ev: CaptureEvent) => void) | undefined;
+    const recorder = createVoiceRecorder({
+      capture: {
+        unlock: () => {},
+        park: () => cap.park(0),
+        stop: () => cap.stop(),
+        start: async (_onChunk, onEvent) => {
+          captureOnEvent = onEvent;
+        },
+        isRecorderMode: () => cap.isRecorderMode(),
+        takeRecording: () => cap.takeRecording(),
+        finishRecording: () => cap.finishRecording(),
+      },
+      wsFactory: () => new FakeSock(),
+      wsUrl: () => "wss://example.test/live-voice",
+      rpc: async (method, input = {}) => {
+        rpcCalls.push({ method, input: input as Record<string, unknown> });
+        if (method === "liveToken") return { token: "tok-p10" };
+        if (method === "liveFallback") return { ok: true, text: "весь файл", engine: "codex" };
+        return {};
+      },
+      listenKeys: false,
+      listenPagehide: true,
+    });
+
+    recorder.pressStart(composer);
+    captureOnEvent?.({ kind: "fallback", info: "recorder audio/mp4" });
+    // recorder.stop() синхронно вызывает takeRecording() → finishing → finishRecording() → mr.stop().
+    recorder.stop();
+    expect(recorder.getSnapshot().phase).toBe("finishing");
+
+    // Гонка: во время ожидания mr.onstop приходит pagehide → capture.stop() → discardRecorder().
+    win.dispatch("pagehide");
+    // owned не очищен, ondataavailable не снят!
+    expect(owned).toHaveLength(1);
+    expect(mr.ondataavailable).not.toBeNull();
+
+    // Теперь приходит финальный dataavailable и onstop.
+    fireFinalAndStop();
+    await flush(20);
+
+    const fb = rpcCalls.find((call) => call.method === "liveFallback");
+    expect(fb).toBeDefined();
+    const sentBytes = Array.from(Buffer.from(String(fb?.input.audioBase64), "base64"));
+    expect(sentBytes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(composer.inserted).toEqual([{ text: "весь файл", at: "end" }]);
+  });
+
+  it("empty recorder output uses PCM or reports browser data loss, never silence", async () => {
+    // 1. Owned-массив пуст, но pcm[] непуст → уходит WAV из pcm[].
+    const c1 = new FakeComposer();
+    const r1 = makeRecorder();
+    r1.recorder.pressStart(c1);
+    await openWithHello(r1);
+    r1.capture.emit(3200); // звук попал в pcm[]
+    r1.capture.fireFallback();
+    r1.capture.recording = null; // пустой файл MediaRecorder
+    r1.recorder.stop();
+    await flush(20);
+
+    const fb1 = r1.rpcCalls.find((c) => c.method === "liveFallback");
+    expect(fb1?.input).toMatchObject({ filename: "live-dictation.wav" });
+    expect(c1.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
+
+    // 2. Owned-массив пуст И pcm[] пуст → phase: "error", canRetry: false, «браузер не отдал запись»,
+    // диагностика «recorder produced no data», НЕ «тишина» (engine: "silence").
+    const c2 = new FakeComposer();
+    const r2 = makeRecorder();
+    r2.recorder.pressStart(c2);
+    await openWithHello(r2);
+    r2.capture.fireFallback();
+    r2.capture.recording = null;
+    r2.recorder.stop();
+    await flush(20);
+
+    expect(r2.recorder.getSnapshot().phase).toBe("error");
+    expect(r2.recorder.getSnapshot().canRetry).toBe(false);
+    expect(r2.recorder.getSnapshot().error).toContain("браузер не отдал запись");
+    expect(r2.recorder.getSnapshot().engine).toBeNull();
+    const logs2 = r2.rpcCalls
+      .filter((c) => c.method === "clientLog")
+      .map((c) => String((c.input as { msg?: string }).msg));
+    expect(logs2.some((m) => m.includes("recorder produced no data"))).toBe(true);
+    expect(r2.rpcCalls.some((c) => c.method === "liveFallback")).toBe(false);
+
+    // 3. finishRecording() бросил при непустом owned-массиве → error + canRetry: true, retry() шлёт весь массив.
+    const c3 = new FakeComposer();
+    const owned3 = [new Blob([new Uint8Array([10, 20])]), new Blob([new Uint8Array([30, 40, 50])])];
+    const cap3 = new FakeCapture();
+    (cap3 as FakeCapture & { takeRecording: () => RecorderTake }).takeRecording = () => ({
+      parts: owned3,
+      mimeType: "audio/mp4",
+      filename: "live-dictation.m4a",
+    });
+    cap3.finishRecording = async () => {
+      throw new Error("MediaRecorder internal error");
+    };
+    const r3 = makeRecorder({ capture: cap3 });
+    r3.recorder.pressStart(c3);
+    await openWithHello(r3);
+    cap3.fireFallback();
+    r3.recorder.stop();
+    await flush(20);
+
+    expect(r3.recorder.getSnapshot().phase).toBe("error");
+    expect(r3.recorder.getSnapshot().canRetry).toBe(true);
+
+    r3.recorder.retry();
+    await flush(20);
+    const fb3 = r3.rpcCalls.find((c) => c.method === "liveFallback");
+    expect(fb3).toBeDefined();
+    const bytes3 = Array.from(Buffer.from(String((fb3?.input as { audioBase64?: string }).audioBase64), "base64"));
+    expect(bytes3).toEqual([10, 20, 30, 40, 50]);
+    expect(c3.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
+  });
+
+  it("retry is single-flight, keeps composer target and clears snapshot on delivery", async () => {
+    const composer = new FakeComposer();
+    let fbCalls = 0;
+    let resolveSecond!: (v: unknown) => void;
+    const r = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-sf" };
+        if (method === "liveFallback") {
+          fbCalls += 1;
+          if (fbCalls === 1) return { ok: false, code: "request_failed", message: "fail 1" };
+          if (fbCalls === 2) {
+            return await new Promise((res) => {
+              resolveSecond = res;
+            });
+          }
+          return { ok: true, text: "финал в исходный композер", engine: "codex" };
+        }
+        return {};
+      },
+    });
+
+    r.recorder.pressStart(composer);
+    r.capture.emit(3200);
+    r.recorder.stop();
+    await flush(10);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+    expect(fbCalls).toBe(1);
+
+    // Одиночный повтор: два вызова retry() подряд отправляют ровно один liveFallback.
+    r.recorder.retry();
+    r.recorder.retry();
+    await flush(10);
+    expect(fbCalls).toBe(2);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Повторная ошибка снова оставляет error + canRetry.
+    resolveSecond({ ok: false, code: "request_failed", message: "fail 2" });
+    await flush(10);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+
+    // Третья попытка успешна: цель вставки (composer) сохранилась, снимок очищен.
+    r.recorder.retry();
+    await flush(10);
+    expect(fbCalls).toBe(3);
+    expect(composer.inserted).toEqual([{ text: "финал в исходный композер", at: "end" }]);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+    expect(r.recorder.getSnapshot().canRetry).toBe(false);
+
+    // Повторный retry() после deliver — no-op.
+    r.recorder.retry();
+    await flush(10);
+    expect(fbCalls).toBe(3);
+
+    // Доставка «тишина» тоже обнуляет снимок.
+    let silenceCalls = 0;
+    const rSilence = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-sil" };
+        if (method === "liveFallback") {
+          silenceCalls += 1;
+          if (silenceCalls === 1) throw new Error("net");
+          return { ok: true, text: "", engine: "silence" };
+        }
+        return {};
+      },
+    });
+    rSilence.recorder.pressStart(new FakeComposer());
+    rSilence.capture.emit(3200);
+    rSilence.recorder.stop();
+    await flush(10);
+    expect(rSilence.recorder.getSnapshot().canRetry).toBe(true);
+    rSilence.recorder.retry();
+    await flush(10);
+    expect(rSilence.recorder.getSnapshot().phase).toBe("done");
+    expect(rSilence.recorder.getSnapshot().canRetry).toBe(false);
+    rSilence.recorder.retry();
+    await flush(10);
+    expect(silenceCalls).toBe(2);
+  });
+
+  it("explicit abandonment clears retry snapshot and auto-hide leaves none", async () => {
+    vi.useFakeTimers();
+    const win = createFakeWindow();
+    vi.stubGlobal("window", win);
+
+    const makeFailed = async () => {
+      let fbCalls = 0;
+      const r = makeRecorder({
+        listenKeys: true,
+        doneDismissMs: 50,
+        rpc: async (method) => {
+          if (method === "liveToken") return { token: "tok-ab" };
+          if (method === "liveFallback") {
+            fbCalls += 1;
+            if (fbCalls === 1) throw new Error("fail once");
+            return { ok: true, text: "ок", engine: "codex" };
+          }
+          return {};
+        },
+      });
+      r.recorder.pressStart(new FakeComposer());
+      r.capture.emit(3200);
+      r.recorder.stop();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(r.recorder.getSnapshot().phase).toBe("error");
+      expect(r.recorder.getSnapshot().canRetry).toBe(true);
+      return { r, getFbCalls: () => fbCalls };
+    };
+
+    // (1) Esc на плашке error с canRetry → dismiss(), снимок сброшен, retry() — no-op.
+    const t1 = await makeFailed();
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(t1.r.recorder.getSnapshot().phase).toBe("idle");
+    expect(t1.r.recorder.getSnapshot().canRetry).toBe(false);
+    t1.r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t1.getFbCalls()).toBe(1);
+
+    // (2) Чистая функция dragDiscardsRetry(view) = true ровно при phase === "error" && canRetry === true.
+    expect(dragDiscardsRetry({ phase: "error", canRetry: true })).toBe(true);
+    expect(dragDiscardsRetry({ phase: "error", canRetry: false })).toBe(false);
+    expect(dragDiscardsRetry({ phase: "recording", canRetry: false })).toBe(false);
+    expect(dragDiscardsRetry({ phase: "reconnecting", canRetry: false })).toBe(false);
+    expect(dragDiscardsRetry({ phase: "finishing", canRetry: false })).toBe(false);
+    expect(dragDiscardsRetry({ phase: "done", canRetry: false })).toBe(false);
+    expect(dragDiscardsRetry({ phase: "idle", canRetry: false })).toBe(false);
+    const t2 = await makeFailed();
+    expect(dragDiscardsRetry(t2.r.recorder.getSnapshot())).toBe(true);
+    t2.r.recorder.dismiss();
+    expect(t2.r.recorder.getSnapshot().phase).toBe("idle");
+    t2.r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t2.getFbCalls()).toBe(1);
+
+    // (3) pressStart в error с canRetry сбрасывает снимок и стартует новую запись.
+    const t3 = await makeFailed();
+    t3.r.recorder.pressStart(new FakeComposer());
+    expect(t3.r.recorder.getSnapshot().phase).toBe("recording");
+    expect(t3.r.recorder.getSnapshot().canRetry).toBe(false);
+    t3.r.recorder.cancel();
+
+    // (4) В error с canRetry таймер авто-скрытия не взведён (через >8 с снимок цел),
+    // а после успешного retry() авто-скрытие done снимка не оставляет.
+    const t4 = await makeFailed();
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(t4.r.recorder.getSnapshot().phase).toBe("error");
+    expect(t4.r.recorder.getSnapshot().canRetry).toBe(true);
+    t4.r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t4.r.recorder.getSnapshot().phase).toBe("done");
+    await vi.advanceTimersByTimeAsync(100); // > doneDismissMs (50)
+    expect(t4.r.recorder.getSnapshot().phase).toBe("idle");
+    expect(t4.r.recorder.getSnapshot().canRetry).toBe(false);
+    t4.r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t4.getFbCalls()).toBe(2);
+  });
+
+  it("liveToken rejection keeps its reason: disabled fails, transient degrades", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // 1. Ошибка «живой ввод выключен» (отклоняется ещё ДО sock.open()) → fail(), без unhandled rejection.
+      const rDisabled = makeRecorder({
+        rpc: async (method) => {
+          if (method === "liveToken") throw new Error("живой ввод выключен в настройках плагина");
+          return {};
+        },
+      });
+      rDisabled.recorder.pressStart(new FakeComposer());
+      await flush(15); // промис уже отклонён до onopen
+      expect(unhandled).toHaveLength(0);
+      rDisabled.socks[0].open();
+      await flush(15);
+      expect(rDisabled.recorder.getSnapshot().phase).toBe("error");
+      expect(rDisabled.recorder.getSnapshot().canRetry).toBe(false);
+      expect(rDisabled.recorder.getSnapshot().error).toContain("живой ввод выключен");
+
+      // 2. Транзиентная ошибка (HTTP 502) → reconnecting без потери pcm, на stop() уходит WAV.
+      const cTransient = new FakeComposer();
+      const rTransient = makeRecorder({
+        rpc: async (method) => {
+          if (method === "liveToken") throw new Error("HTTP 502");
+          if (method === "liveFallback") return { ok: true, text: "спасено после 502", engine: "codex" };
+          return {};
+        },
+      });
+      rTransient.recorder.pressStart(cTransient);
+      rTransient.capture.emit(3200);
+      await flush(15);
+      expect(unhandled).toHaveLength(0);
+      rTransient.socks[0].open();
+      await flush(15);
+      expect(rTransient.recorder.getSnapshot().phase).toBe("reconnecting");
+      rTransient.recorder.stop();
+      await flush(20);
+      expect(cTransient.inserted).toEqual([{ text: "спасено после 502", at: "end" }]);
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -334,7 +334,10 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
         state.sock = sock;
         state.helloTimer = setTimeout(() => {
           state.helloTimer = null;
-          if (!state.authed) sock.close(BUSY_CLOSE_CODE, "hello timeout");
+          if (!state.authed) {
+            log("live-voice: hello timeout");
+            sock.close(BUSY_CLOSE_CODE, "hello timeout");
+          }
         }, helloTimeoutMs);
       },
 

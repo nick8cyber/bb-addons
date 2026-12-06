@@ -7,8 +7,8 @@
 
 ## Живой режим (диктовка, спека `docs/specs/voice-stt-live.md`)
 
-Версия 0.1.28 (отображаемое имя — «Gemini STT Live Voice», id остаётся `voice-stt`). Решения — ADR-0014 (вход, плавающая кнопка), ADR-0016
-(захват микрофона).
+Версия 0.1.29 (отображаемое имя — «Gemini STT Live Voice», id остаётся `voice-stt`). Решения — ADR-0014 (вход, плавающая кнопка), ADR-0016
+(захват микрофона), ADR-0063 (нулевая потеря диктовки).
 
 - Вход — перетаскиваемая плавающая кнопка; в строке ввода — нативный
   микрофон bb. Тап — старт/стоп, удержание — push-to-talk, перенос —
@@ -40,7 +40,19 @@
   `transcriptionMode` (select `smart`|`verbatim`, default `smart`) →
   `inputAudioTranscription.mode`; расхождение по дизайну: владелец —
   `verbatim`, второй инстанс — `smart`.
-- Тесты: 178 (`npx vitest run`), `npx tsc --noEmit`, `bb plugin build .`.
+- Нулевая потеря диктовки (0.1.29, ADR-0063): параллельный `liveToken`,
+  таймауты RPC (`AbortSignal`) и безопасный разбор не-JSON ответов;
+  таймаут `ready` (8 с) и транзиентный сбой `liveToken` деградируют в
+  локальный буфер (`reconnecting`) без сброса речи; защита потокового
+  `MediaRecorder` (таймаут декода `DECODE_TIMEOUT_MS`, автомат прироста
+  сэмплов, `STREAM_MAX_BLOB_BYTES`, `FLUSH_TOTAL_TIMEOUT_MS`, откат на
+  полный файл при `hasUndecodedTail`, сторож `RECORDER_STALL_MS`,
+  owned-массив кусков и `RECORDER_STOP_TIMEOUT_MS`); `pagehide` сохраняет
+  летящий `finishing` и авто-завершает непустую запись; снимок
+  `RetryPayload` и одиночный `retry()` на плашке ошибки (`canRetry`);
+  однократный серверный ретрай отключения хоста (`withHostRetry`);
+  идемпотентный `mkdir(tempDir, { recursive: true })` в `chain.ts`.
+- Тесты: 194 (`npx vitest run`), `npx tsc --noEmit`, `bb plugin build .`.
 
 Проверено 07.11: эмуляция WebKit (iPhone 15, десктоп 1440×900) и
 Chromium (iPhone 15, «мёртвый» Web Audio); реальные записи с iPhone и

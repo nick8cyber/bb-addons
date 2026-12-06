@@ -68,10 +68,27 @@ const STREAM_EMIT_SAMPLES = 800; // 50 мс, как кадр worklet
 const STREAM_MAX_DECODE_FAILS = 3;
 /** Сколько ждать хвост записи после requestData() при остановке. */
 const FLUSH_WAIT_MS = 700;
+/** Таймаут одного вызова OfflineAudioContext.decodeAudioData (§8.0). */
+export const DECODE_TIMEOUT_MS = 1_500;
+/** Верхняя граница ожидания декода в flushStream() (§8.0). */
+export const FLUSH_TOTAL_TIMEOUT_MS = 1_500;
+/** Порог суммарного размера кусков MediaRecorder для переключения в файловый fallback (§8.0). */
+export const STREAM_MAX_BLOB_BYTES = 512 * 1024;
+/** Порог молчания ondataavailable в режиме MediaRecorder до requestData() (§8.0). */
+export const RECORDER_STALL_MS = 3_000;
+/** Верхняя граница ожидания mr.onstop в finishRecording() (§4.3б). */
+export const RECORDER_STOP_TIMEOUT_MS = 1_500;
 
 /** Готовая запись запасного режима. */
 export interface RecordedAudio {
   bytes: Uint8Array;
+  mimeType: string;
+  filename: string;
+}
+
+/** Ссылка на owned-массив кусков текущей сессии MediaRecorder (§4.3б). */
+export interface RecorderTake {
+  parts: Blob[];
   mimeType: string;
   filename: string;
 }
@@ -117,10 +134,14 @@ export interface MicCaptureLike {
   park(ms: number): void;
   /** Запись идёт запасным режимом (MediaRecorder) — живого PCM нет. */
   isRecorderMode?(): boolean;
+  /** Синхронно передать рекордеру ссылку на owned-массив кусков текущей записи (§4.3б). */
+  takeRecording?(): RecorderTake | null;
   /** Остановить запасную запись и отдать файл (null — пусто/нет режима). */
   finishRecording?(): Promise<RecordedAudio | null>;
   /** Запасной захват отдаёт PCM потоком (раскодирование на лету). */
   isStreaming?(): boolean;
+  /** Остался недокодированный хвост или финальный decode не удался (§8.0). */
+  hasUndecodedTail?(): boolean;
   /** Дослать хвост потокового запасного захвата перед end. */
   flushStream?(): Promise<void>;
   /** Поднять getUserMedia + цепочку захвата; чанки идут в onChunk. */
@@ -317,6 +338,10 @@ export class MicCapture implements MicCaptureLike {
   private decodeDirty = false;
   private sentSamples = 0;
   private decodeFails = 0;
+  private decodedChunkCount = 0;
+  private lastDecodedSamples = 0;
+  private finalDecodeFailed = false;
+  private lastDataAt = 0;
 
   /** iOS: AudioContext живёт, только если создан и запущен прямо в нажатии. */
   unlock(): void {
@@ -603,16 +628,26 @@ export class MicCapture implements MicCaptureLike {
     return "recorder";
   }
 
+  private recorderMeta(): { mimeType: string; filename: string } {
+    const raw = this.mrMime || "audio/mp4";
+    const ext = raw.includes("webm") ? "webm" : raw.includes("ogg") ? "ogg" : "m4a";
+    return { mimeType: raw.split(";")[0], filename: `live-dictation.${ext}` };
+  }
+
   private startRecorder(info: string): void {
     const stream = this.stream;
     if (stream === null) throw new Error("нет потока для MediaRecorder");
     this.mode = "recorder";
     this.mrMime = pickRecorderMime();
-    this.mrChunks = [];
+    const owned: Blob[] = [];
+    this.mrChunks = owned;
     const mr = this.mrMime !== "" ? new MediaRecorder(stream, { mimeType: this.mrMime }) : new MediaRecorder(stream);
     this.mrMime = mr.mimeType || this.mrMime || "audio/mp4";
     this.sentSamples = 0;
     this.decodeFails = 0;
+    this.decodedChunkCount = 0;
+    this.lastDecodedSamples = 0;
+    this.finalDecodeFailed = false;
     this.decodeDirty = false;
     this.decodeBusy = null;
     this.streaming = typeof OfflineAudioContext === "function";
@@ -625,20 +660,46 @@ export class MicCapture implements MicCaptureLike {
     }
     mr.ondataavailable = (e: BlobEvent) => {
       if (e.data && e.data.size > 0) {
-        this.mrChunks.push(e.data);
-        if (this.streaming) this.scheduleDecode(false);
+        owned.push(e.data);
+        if (this.mr !== mr) return;
+        this.lastDataAt = performance.now();
+        if (this.streaming) {
+          const totalBytes = owned.reduce((sum, b) => sum + b.size, 0);
+          if (totalBytes > STREAM_MAX_BLOB_BYTES) {
+            this.streaming = false;
+            this.onEvent({
+              kind: "fallback",
+              info: `${this.info}; stream size ${Math.round(totalBytes / 1024)} KB > ${Math.round(STREAM_MAX_BLOB_BYTES / 1024)} KB`,
+            });
+            return;
+          }
+          this.scheduleDecode(false);
+        }
       }
     };
     mr.start(this.streaming ? STREAM_SLICE_MS : 1000);
     this.mr = mr;
     this.info = `recorder ${this.mrMime}; ${info}`;
-    this.lastFrameAt = performance.now();
+    const t = performance.now();
+    this.lastFrameAt = t;
+    this.lastDataAt = t;
+    this.armWatch(this.generation);
     if (this.streaming) this.onEvent({ kind: "stream", info: this.info });
     else this.onEvent({ kind: "fallback", info: this.info });
   }
 
   isStreaming(): boolean {
     return this.mode === "recorder" && this.streaming && this.mr !== null;
+  }
+
+  hasUndecodedTail(): boolean {
+    return this.mode === "recorder" && (this.mrChunks.length > this.decodedChunkCount || this.finalDecodeFailed);
+  }
+
+  takeRecording(): RecorderTake | null {
+    if (this.mode !== "recorder" || this.mr === null) return null;
+    const { mimeType, filename } = this.recorderMeta();
+    return { parts: this.mrChunks, mimeType, filename };
   }
 
   private scheduleDecode(final: boolean): Promise<void> {
@@ -657,37 +718,110 @@ export class MicCapture implements MicCaptureLike {
     return run;
   }
 
+  private decodeWithTimeout(ctx: OfflineAudioContext, buf: ArrayBuffer): Promise<AudioBuffer> {
+    return new Promise<AudioBuffer>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`decodeAudioData timeout (${DECODE_TIMEOUT_MS}ms)`));
+      }, DECODE_TIMEOUT_MS);
+      Promise.resolve()
+        .then(() => ctx.decodeAudioData(buf))
+        .then(
+          (audio) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(audio);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+    });
+  }
+
+  private recordDecodeFailure(reason: string): void {
+    this.decodeFails += 1;
+    if (this.decodeFails >= STREAM_MAX_DECODE_FAILS && this.streaming) {
+      // Раскодировать кусками не выходит (в т.ч. после уже отправленных
+      // кусков) — файл целиком после записи: в нём вся запись, без потерь.
+      this.streaming = false;
+      this.onEvent({
+        kind: "fallback",
+        info: `${this.info}; stream decode failed: ${reason}`,
+      });
+    }
+  }
+
   /** Раскодировать весь накопленный файл и отдать новые сэмплы (кроме хвоста). */
   private async decodeOnce(final: boolean): Promise<void> {
     const ctx = this.decodeCtx;
-    if (ctx === null || this.mrChunks.length === 0) return;
+    const owned = this.mrChunks;
+    if (ctx === null) {
+      if (final && this.streaming) this.finalDecodeFailed = true;
+      return;
+    }
+    const n = owned.length;
+    if (n === 0) {
+      if (final && this.streaming) this.finalDecodeFailed = true;
+      return;
+    }
     const gen = this.generation;
+    if (!final) {
+      const totalBytes = owned.reduce((sum, b) => sum + b.size, 0);
+      if (totalBytes > STREAM_MAX_BLOB_BYTES) {
+        if (gen === this.generation && this.streaming) {
+          this.streaming = false;
+          this.onEvent({
+            kind: "fallback",
+            info: `${this.info}; stream size ${Math.round(totalBytes / 1024)} KB > ${Math.round(STREAM_MAX_BLOB_BYTES / 1024)} KB`,
+          });
+        }
+        return;
+      }
+    }
     try {
-      const buf = await new Blob(this.mrChunks, { type: this.mrMime }).arrayBuffer();
-      const audio = await ctx.decodeAudioData(buf);
+      const buf = await new Blob(owned, { type: this.mrMime }).arrayBuffer();
+      const audio = await this.decodeWithTimeout(ctx, buf);
       if (gen !== this.generation || !this.streaming) return;
       const ch = audio.getChannelData(0);
-      // Хвост держим до следующего куска: последний кадр AAC/Opus меняется,
-      // когда приходит следующий (перекрытие MDCT) — иначе щелчки на стыках.
-      const upto = final ? ch.length : Math.max(this.sentSamples, ch.length - STREAM_HOLDBACK_SAMPLES);
-      if (upto > this.sentSamples) {
-        const fresh = ch.subarray(this.sentSamples, upto);
-        this.sentSamples = upto;
-        for (let i = 0; i < fresh.length; i += STREAM_EMIT_SAMPLES) {
-          this.emitPcm(fresh.subarray(i, Math.min(fresh.length, i + STREAM_EMIT_SAMPLES)));
+      if (ch.length > this.lastDecodedSamples) {
+        this.decodedChunkCount = n;
+        this.lastDecodedSamples = ch.length;
+        this.decodeFails = 0;
+        // Хвост держим до следующего куска: последний кадр AAC/Opus меняется,
+        // когда приходит следующий (перекрытие MDCT) — иначе щелчки на стыках.
+        const upto = final ? ch.length : Math.max(this.sentSamples, ch.length - STREAM_HOLDBACK_SAMPLES);
+        if (upto > this.sentSamples) {
+          const fresh = ch.subarray(this.sentSamples, upto);
+          this.sentSamples = upto;
+          for (let i = 0; i < fresh.length; i += STREAM_EMIT_SAMPLES) {
+            this.emitPcm(fresh.subarray(i, Math.min(fresh.length, i + STREAM_EMIT_SAMPLES)));
+          }
         }
+      } else if (final) {
+        if (ch.length > this.sentSamples) {
+          const fresh = ch.subarray(this.sentSamples, ch.length);
+          this.sentSamples = ch.length;
+          for (let i = 0; i < fresh.length; i += STREAM_EMIT_SAMPLES) {
+            this.emitPcm(fresh.subarray(i, Math.min(fresh.length, i + STREAM_EMIT_SAMPLES)));
+          }
+        }
+        this.finalDecodeFailed = true;
+      } else if (n > this.decodedChunkCount) {
+        this.recordDecodeFailure("no sample growth");
       }
-      this.decodeFails = 0;
     } catch (e) {
-      this.decodeFails += 1;
-      if (this.decodeFails >= STREAM_MAX_DECODE_FAILS && this.streaming) {
-        // Раскодировать кусками не выходит (в т.ч. после уже отправленных
-        // кусков) — файл целиком после записи: в нём вся запись, без потерь.
-        this.streaming = false;
-        this.onEvent({
-          kind: "fallback",
-          info: `${this.info}; stream decode failed: ${e instanceof Error ? e.message : String(e)}`,
-        });
+      if (gen !== this.generation || !this.streaming) return;
+      if (final) {
+        this.finalDecodeFailed = true;
+      } else if (n > this.decodedChunkCount) {
+        this.recordDecodeFailure(e instanceof Error ? e.message : String(e));
       }
     }
   }
@@ -709,10 +843,15 @@ export class MicCapture implements MicCaptureLike {
   async flushStream(): Promise<void> {
     const mr = this.mr;
     if (mr === null || !this.streaming) return;
+    const owned = this.mrChunks;
+    const gen = this.generation;
     // Забрать незакрытый кусок и раскодировать всё до конца, хвост включительно.
     await new Promise<void>((resolve) => {
       const prev = mr.ondataavailable;
+      let finished = false;
       const done = (): void => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
         mr.ondataavailable = prev;
         resolve();
@@ -722,7 +861,8 @@ export class MicCapture implements MicCaptureLike {
         // Chromium отвечает на requestData() сначала пустым событием, а
         // сам хвост (0,2–0,3 с) приходит следующим. Пустое — ждём дальше.
         if (!e.data || e.data.size === 0) return;
-        this.mrChunks.push(e.data);
+        owned.push(e.data);
+        this.lastDataAt = performance.now();
         done();
       };
       try {
@@ -731,8 +871,29 @@ export class MicCapture implements MicCaptureLike {
         done();
       }
     });
-    if (this.decodeBusy !== null) await this.decodeBusy.catch(() => {});
-    await this.decodeOnce(true);
+    if (gen !== this.generation || !this.streaming) return;
+    let timedOut = false;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const runFinal = async (): Promise<void> => {
+      if (this.decodeBusy !== null) {
+        await this.decodeBusy.catch(() => {});
+      }
+      if (timedOut || gen !== this.generation || !this.streaming) return;
+      await this.decodeOnce(true);
+    };
+    await Promise.race([
+      runFinal(),
+      new Promise<void>((resolve) => {
+        flushTimer = setTimeout(() => {
+          timedOut = true;
+          if (gen === this.generation && this.streaming) {
+            this.finalDecodeFailed = true;
+          }
+          resolve();
+        }, FLUSH_TOTAL_TIMEOUT_MS);
+      }),
+    ]);
+    if (flushTimer !== null) clearTimeout(flushTimer);
   }
 
   isRecorderMode(): boolean {
@@ -742,25 +903,36 @@ export class MicCapture implements MicCaptureLike {
   async finishRecording(): Promise<RecordedAudio | null> {
     const mr = this.mr;
     if (mr === null) return null;
+    const owned = this.mrChunks;
+    const mimeRaw = this.mrMime || "audio/mp4";
+    const { mimeType, filename } = this.recorderMeta();
+    // Синхронно до первого await забираем mr и отпускаем ссылку this.mrChunks (§4.3б).
     this.mr = null;
+    this.mrChunks = [];
+    this.streaming = false;
     if (mr.state !== "inactive") {
       await new Promise<void>((resolve) => {
-        mr.onstop = () => resolve();
+        let settled = false;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, RECORDER_STOP_TIMEOUT_MS);
+        mr.onstop = () => done();
         try {
           mr.stop();
         } catch {
-          resolve();
+          done();
         }
       });
     }
-    const chunks = this.mrChunks;
-    this.mrChunks = [];
-    if (chunks.length === 0) return null;
-    const blob = new Blob(chunks, { type: this.mrMime });
+    if (owned.length === 0) return null;
+    const blob = new Blob(owned, { type: mimeRaw });
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (bytes.byteLength === 0) return null;
-    const ext = this.mrMime.includes("webm") ? "webm" : this.mrMime.includes("ogg") ? "ogg" : "m4a";
-    return { bytes, mimeType: this.mrMime.split(";")[0], filename: `live-dictation.${ext}` };
+    return { bytes, mimeType, filename };
   }
 
   private streamAlive(): boolean {
@@ -768,12 +940,30 @@ export class MicCapture implements MicCaptureLike {
     return this.stream !== null && this.stream.active && track !== undefined && track.readyState === "live";
   }
 
-  /** Сторож: нет кадров / одни нули → перезапуск цепочки (до MAX_RESTARTS). */
+  /** Сторож: нет кадров / одни нули → перезапуск цепочки (до MAX_RESTARTS); в recorder — RECORDER_STALL_MS. */
   private armWatch(gen: number): void {
     this.clearWatch();
     this.watch = setInterval(() => {
       if (gen !== this.generation || this.restarting) return;
       const t = performance.now();
+      if (this.mode === "recorder") {
+        const track = this.stream?.getAudioTracks()[0];
+        if (track && track.readyState === "ended") {
+          this.onEvent({ kind: "state", info: "recorder mic track ended" });
+          this.onEvent({ kind: "failed", reason: "recorder mic track ended" });
+          this.clearWatch();
+          return;
+        }
+        if (this.mr !== null && this.mr.state === "recording" && t - this.lastDataAt > RECORDER_STALL_MS) {
+          this.lastDataAt = t;
+          try {
+            this.mr.requestData();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
       // После перезапуска на телефоне ждём меньше — быстрее в запасной режим.
       const limit = this.restarts > 0 && !isDesktop() ? STALL_NO_FRAMES_AFTER_RESTART_MS : STALL_NO_FRAMES_MS;
       if (t - this.lastFrameAt > limit) {
@@ -849,13 +1039,13 @@ export class MicCapture implements MicCaptureLike {
   private discardRecorder(): void {
     const mr = this.mr;
     this.mr = null;
+    // Отпускаем ссылку на owned-массив, не очищая его и не снимая ondataavailable (§4.3б).
     this.mrChunks = [];
     this.streaming = false;
     this.decodeCtx = null;
     this.decodeDirty = false;
     if (mr !== null && mr.state !== "inactive") {
       try {
-        mr.ondataavailable = null;
         mr.stop();
       } catch {
         // уже остановлен
