@@ -7,11 +7,50 @@ export interface RemoteThreadPill {
   href: string;
 }
 
+export interface InlineThreadMention {
+  threadId: string;
+  messageSeq: string | null;
+}
+
 const PROJECT_THREAD_PATH = /^\/projects\/([A-Za-z0-9_-]+)\/threads\/(thr_[A-Za-z0-9_-]+)\/?$/u;
 const BARE_THREAD_PATH = /^\/threads\/(thr_[A-Za-z0-9_-]+)\/?$/u;
 const GETBB_HOST = /^([a-z0-9-]+)\.getbb\.app$/iu;
 const MSG_HASH = /^#msg=(0|[1-9]\d*)$/u;
 const RAW_URL_TEXT = /^https?:\/\//iu;
+const INLINE_THREAD_MENTION = /^@thread:(thr_[A-Za-z0-9_-]+)(?:#msg=(0|[1-9]\d*))?$/u;
+const RESOLVABLE_THREAD_ID = /^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$/u;
+
+export function parseInlineThreadMention(rawText: string): InlineThreadMention | null {
+  const match = INLINE_THREAD_MENTION.exec(rawText.trim());
+  if (!match) return null;
+  return {
+    threadId: match[1],
+    messageSeq: match[2] ?? null,
+  };
+}
+
+export function isResolvableThreadId(threadId: string): boolean {
+  return RESOLVABLE_THREAD_ID.test(threadId);
+}
+
+export function buildThreadPath(
+  projectId: string,
+  threadId: string,
+  messageSeq: string | null,
+): string {
+  const base =
+    projectId === "proj_personal"
+      ? `/threads/${threadId}`
+      : `/projects/${projectId}/threads/${threadId}`;
+  return messageSeq !== null ? `${base}#msg=${messageSeq}` : base;
+}
+
+export function formatThreadMentionLabel(
+  threadLabel: string,
+  messageSeq: string | null,
+): string {
+  return messageSeq !== null ? `${threadLabel} · #${messageSeq}` : threadLabel;
+}
 
 export function formatHostLabel(url: URL): string {
   const getbb = GETBB_HOST.exec(url.hostname);
