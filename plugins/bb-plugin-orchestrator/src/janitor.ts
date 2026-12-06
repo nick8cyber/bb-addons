@@ -88,6 +88,7 @@
  * copy — an unmerged foreign branch never blocks a copy's removal.
  */
 import {
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readlinkSync,
@@ -96,7 +97,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { readdir, readlink as readlinkP, stat as statP } from "node:fs/promises";
+import { lstat, readdir, readlink as readlinkP, rmdir, stat as statP } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { runJson, type BbCli } from "./bb-cli.js";
@@ -170,6 +172,35 @@ export interface JanitorThreads {
   }): Promise<unknown>;
 }
 
+/** §15.2 r34.38: normative `git update-index` command forms — `--stdin`
+ * is always the last argument. Tests import these constants verbatim. */
+export const UPDATE_INDEX_CLEAR_FLAGS_ARGS = [
+  "update-index",
+  "--no-skip-worktree",
+  "--no-assume-unchanged",
+  "-z",
+  "--stdin",
+];
+export const UPDATE_INDEX_ADD_REMOVE_ARGS = [
+  "update-index",
+  "--add",
+  "--remove",
+  "-z",
+  "--stdin",
+];
+export const UPDATE_INDEX_FORCE_REMOVE_ARGS = [
+  "update-index",
+  "--force-remove",
+  "-z",
+  "--stdin",
+];
+export const UPDATE_INDEX_ADD_ARGS = [
+  "update-index",
+  "--add",
+  "-z",
+  "--stdin",
+];
+
 export interface JanitorDeps {
   store: DelegationStore;
   janitor: JanitorStore;
@@ -201,6 +232,28 @@ export interface JanitorDeps {
    * remoteness, so nothing is filtered then.
    */
   localHostId?: () => string | Promise<string>;
+  /** §15.2 п.5: optional base worktrees root to sweep for empty thr_<id>-<n> shells. */
+  worktreesRoot?: string;
+  /** Optional test hooks for deterministic branch-delete race verification (§15.2). */
+  branchDeleteHooks?: {
+    beforePrepare?: (ctx: {
+      commonDir: string;
+      branch: string;
+      tipSha: string;
+    }) => Promise<void> | void;
+    /**
+     * `true` drops stdin without `commit`; `"stall"` skips writing
+     * `commit` yet waits for its reply, so the line timeout fires
+     * after `prepare: ok` (the git-held lock must still be released).
+     */
+    beforeCommit?: (ctx: {
+      commonDir: string;
+      branch: string;
+      tipSha: string;
+    }) => Promise<boolean | "stall" | void> | boolean | "stall" | void;
+    /** Overrides the per-line reply timeout (default 15 s). */
+    lineTimeoutMs?: number;
+  };
 }
 
 interface EnvDto {
@@ -243,6 +296,8 @@ interface ThreadDto {
   parentThreadId?: string | null;
   sourceThreadId?: string | null;
   originPluginId?: string | null;
+  /** §15.2: sidebar visibility; absent/unknown is fail-closed retention. */
+  visibility?: string | null;
 }
 
 export interface JanitorRunOptions {
@@ -283,6 +338,8 @@ export interface JanitorRunSummary {
   removedCopies: number;
   removedBranches: number;
   archivedThreads: number;
+  /** §15.2 п.5: empty `thr_<id>-<n>` parent shell directories removed via rmdir. */
+  emptyShellsRemoved: number;
   freedKb: number;
   /** Copies eligible for removal (in report mode — would remove). */
   ready: number;
@@ -354,10 +411,12 @@ async function gitOut(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  stdin?: string,
 ): Promise<string | null> {
   const res = await cmd.run("git", ["-C", cwd, ...args], {
     timeoutMs: GIT_TIMEOUT_MS,
     env,
+    stdin,
   });
   return res.exitCode === 0 ? res.stdout : null;
 }
@@ -379,10 +438,12 @@ async function gitRes(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  stdin?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const res = await cmd.run("git", ["-C", cwd, ...args], {
     timeoutMs: GIT_TIMEOUT_MS,
     env,
+    stdin,
   });
   return { code: res.exitCode, stdout: res.stdout, stderr: res.stderr };
 }
@@ -590,6 +651,221 @@ export async function evaluateServiceWorktreePrunable(
   }
 
   return { prunable: false, reason: "active-or-fresh", taskKey: check.taskKey };
+}
+
+type RefTxnOutcome =
+  | { status: "committed" }
+  | { status: "aborted" }
+  | { status: "branch-moved"; detail: string }
+  | { status: "no-ref-transaction"; detail: string }
+  | { status: "failed"; detail: string };
+
+/** §15.2: delete a branch inside git's own update-ref transaction. The
+ * callback runs after `prepare`, while git holds the ref lock; its verdict
+ * decides `commit` versus `abort`. */
+async function updateRefDeleteTransaction(
+  commonDir: string,
+  branch: string,
+  tipSha: string,
+  verifyUnderLock: () => Promise<
+    | { action: "commit" }
+    | { action: "abort"; outcome: "held" | "pending"; reason: string }
+  >,
+  hooks?: JanitorDeps["branchDeleteHooks"],
+): Promise<
+  | RefTxnOutcome
+  | { status: "verify-aborted"; outcome: "held" | "pending"; reason: string }
+> {
+  if (hooks?.beforePrepare) {
+    await hooks.beforePrepare({ commonDir, branch, tipSha });
+  }
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+  const child = spawn(
+    "git",
+    [
+      "-c",
+      "core.quotePath=false",
+      "--git-dir",
+      commonDir,
+      "update-ref",
+      "--stdin",
+    ],
+    { stdio: ["pipe", "pipe", "pipe"], env },
+  );
+  let stdoutBuf = "";
+  let stderr = "";
+  const waiters: {
+    resolve: (line: string) => void;
+    reject: (e: Error) => void;
+    timer: NodeJS.Timeout;
+  }[] = [];
+  const lines: string[] = [];
+  let closed = false;
+  const pump = () => {
+    for (;;) {
+      const idx = stdoutBuf.indexOf("\n");
+      if (idx < 0) return;
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      const w = waiters.shift();
+      if (w) {
+        clearTimeout(w.timer);
+        w.resolve(line);
+      } else {
+        lines.push(line);
+      }
+    }
+  };
+  child.stdout.on("data", (d) => {
+    stdoutBuf += String(d);
+    pump();
+  });
+  child.stderr.on("data", (d) => {
+    stderr += String(d);
+  });
+  const finish = new Promise<{ code: number | null }>((resolve) => {
+    child.on("close", (code) => {
+      closed = true;
+      while (waiters.length) {
+        const w = waiters.shift()!;
+        clearTimeout(w.timer);
+        w.reject(new Error(stderr.trim() || `update-ref exited ${code ?? "null"}`));
+      }
+      resolve({ code });
+    });
+  });
+  const nextLine = () =>
+    new Promise<string>((resolve, reject) => {
+      if (lines.length) {
+        resolve(lines.shift()!);
+        return;
+      }
+      if (closed) {
+        reject(new Error(stderr.trim() || "update-ref closed"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new Error("timed out waiting for update-ref transaction"));
+      }, hooks?.lineTimeoutMs ?? 15_000);
+      waiters.push({ resolve, reject, timer });
+    });
+  const write = (line: string) =>
+    new Promise<void>((resolve, reject) => {
+      child.stdin.write(`${line}\n`, (e) => (e ? reject(e) : resolve()));
+    });
+  // A write racing git's exit surfaces as EPIPE on the stream; the
+  // reply wait already reports the failure.
+  child.stdin.on("error", () => {});
+  const endStdin = () => {
+    try {
+      child.stdin.end();
+    } catch {
+      // already closed
+    }
+  };
+  let prepared = false;
+  try {
+    await write("start");
+    let startLine = "";
+    try {
+      startLine = await nextLine();
+    } catch (e) {
+      const msg = message(e);
+      if (/unknown command|not a valid|unsupported|start/i.test(msg)) {
+        return { status: "no-ref-transaction", detail: msg };
+      }
+      return { status: "failed", detail: msg };
+    }
+    if (!/^start: ok/.test(startLine)) {
+      child.stdin.end();
+      await finish;
+      const detail = startLine || stderr.trim() || "start failed";
+      if (/unknown command|not a valid|unsupported/i.test(detail)) {
+        return { status: "no-ref-transaction", detail };
+      }
+      return { status: "failed", detail };
+    }
+    await write(`delete refs/heads/${branch} ${tipSha}`);
+    await write("prepare");
+    // §15.2: a refused `prepare` makes git die (exit 128) with the
+    // reason on stderr and nothing on stdout — the reply wait then
+    // rejects on close. Either channel is classified: only an
+    // old-value mismatch (`... is at X but expected Y`) means the
+    // branch moved (`branch-moved`). A lock held by another git
+    // process (`cannot lock ref ...: Unable to create '...lock': File
+    // exists`) is transient — it stays `failed` so the queue row keeps
+    // `pending` / `branch-delete-failed` until the next pass
+    // («Удаление» п.4).
+    let prepareLine = "";
+    try {
+      prepareLine = await nextLine();
+    } catch (e) {
+      prepareLine = "";
+      if (!closed) throw e;
+    }
+    if (!/^prepare: ok/.test(prepareLine)) {
+      endStdin();
+      await finish;
+      const detail = [prepareLine, stderr.trim()].filter(Boolean).join("\n");
+      if (/but expected/.test(detail)) {
+        return { status: "branch-moved", detail };
+      }
+      return { status: "failed", detail: detail || "prepare failed" };
+    }
+    prepared = true;
+    const verdict = await verifyUnderLock();
+    if (verdict.action === "commit") {
+      let stall = false;
+      if (hooks?.beforeCommit) {
+        const drop = await hooks.beforeCommit({ commonDir, branch, tipSha });
+        if (drop === true) {
+          endStdin();
+          await finish;
+          return { status: "aborted" };
+        }
+        stall = drop === "stall";
+      }
+      if (!stall) await write("commit");
+      const line = await nextLine();
+      child.stdin.end();
+      await finish;
+      if (/^commit: ok/.test(line)) return { status: "committed" };
+      return { status: "failed", detail: line || stderr.trim() || "commit failed" };
+    }
+    await write("abort");
+    await nextLine().catch(() => "abort: ok");
+    child.stdin.end();
+    await finish;
+    return { status: "verify-aborted", outcome: verdict.outcome, reason: verdict.reason };
+  } catch (e) {
+    // §15.2 «Удаление» п.4: after `prepare: ok` git holds
+    // `refs/heads/<branch>.lock`. Killing it outright would leave that
+    // lock behind (and block every later ref update of the branch), so
+    // stdin is closed without `commit` — git aborts the open
+    // transaction itself and removes the lock. SIGKILL only if it does
+    // not exit on its own.
+    endStdin();
+    if (!closed) {
+      let timer: NodeJS.Timeout | undefined;
+      const exited = await Promise.race([
+        finish.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), prepared ? 10_000 : 2_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (!exited) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+    return { status: "failed", detail: message(e) || stderr.trim() || "transaction failed" };
+  }
 }
 
 export function createJanitor(deps: JanitorDeps) {
@@ -1437,6 +1713,95 @@ export function createJanitor(deps: JanitorDeps) {
     );
   };
 
+  type ReflogProof = "ok" | "reflog-disabled" | "reflog-unknown";
+
+  /** §15.2 r34.38: prove that reflogs mean what their content says. */
+  const reflogProof = async (
+    path: string,
+    branch?: string,
+  ): Promise<ReflogProof> => {
+    const cfg = await gitRes(deps.cmd, path, [
+      "config",
+      "--get",
+      "core.logAllRefUpdates",
+    ]);
+    if (cfg.code === 0) {
+      const v = cfg.stdout.trim().toLowerCase();
+      if (["false", "no", "off", "0"].includes(v)) return "reflog-disabled";
+      if (!["true", "yes", "on", "1", "always"].includes(v)) {
+        return "reflog-unknown";
+      }
+    } else if (cfg.code === 1 && !cfg.stderr.trim()) {
+      const bare = (
+        await gitOut(deps.cmd, path, ["rev-parse", "--is-bare-repository"])
+      )?.trim();
+      if (bare !== "false") return "reflog-unknown";
+    } else {
+      return "reflog-unknown";
+    }
+    if (branch?.trim()) {
+      const ref = `refs/heads/${branch.trim()}`;
+      if (!(await gitOk(deps.cmd, path, ["reflog", "exists", ref]))) {
+        return "reflog-unknown";
+      }
+      const entries = await gitOut(deps.cmd, path, [
+        "reflog",
+        "show",
+        "--format=%H %gs",
+        ref,
+      ]);
+      const lines = entries?.split("\n").filter(Boolean) ?? [];
+      if (!lines.length) return "reflog-unknown";
+      const oldest = lines[lines.length - 1]!;
+      if (!/^[0-9a-f]{40} branch: Created from /.test(oldest)) {
+        return "reflog-unknown";
+      }
+    }
+    if (!(await gitOk(deps.cmd, path, ["reflog", "exists", "HEAD"]))) {
+      return "reflog-unknown";
+    }
+    const headEntries = await gitOut(deps.cmd, path, [
+      "reflog",
+      "show",
+      "--format=%H",
+      "HEAD",
+    ]);
+    if (!headEntries?.trim()) return "reflog-unknown";
+    return "ok";
+  };
+
+  interface ReflogWatermark {
+    count: number;
+    top: string;
+    base: string;
+  }
+
+  /** §15.2: branch reflog watermark stored in janitor_branch_pending. */
+  const reflogWatermark = async (
+    cwd: string,
+    branch: string,
+  ): Promise<ReflogWatermark | null> => {
+    const ref = `refs/heads/${branch}`;
+    const countOut = await gitOut(deps.cmd, cwd, [
+      "reflog",
+      "show",
+      "--format=%H",
+      ref,
+    ]);
+    if (countOut === null) return null;
+    const count = countOut.split("\n").filter(Boolean).length;
+    const all = await gitOut(deps.cmd, cwd, [
+      "reflog",
+      "show",
+      "--date=unix",
+      "--format=%H %gd %gs",
+      ref,
+    ]);
+    const lines = all?.split("\n").filter(Boolean) ?? [];
+    if (!count || !lines.length) return null;
+    return { count, top: lines[0]!, base: lines[lines.length - 1]! };
+  };
+
   /**
    * §15 п.3 (PLUG-202): tracked files carrying `skip-worktree` or
    * `assume-unchanged` (`git ls-files -v` — tag `S` or a lowercase
@@ -1446,39 +1811,198 @@ export function createJanitor(deps: JanitorDeps) {
    * of the cone) is skipped; a probe failure returns null — nothing
    * is proven (`hidden-unknown`).
    */
+  const nulList = (out: string | null): string[] | null =>
+    out === null ? null : out.split("\0").filter(Boolean);
+
+  const stdinPaths = (paths: string[]): string =>
+    paths.length ? `${paths.join("\0")}\0` : "";
+
+  /** Cone-mode inclusion: root files, files under a listed directory and
+   * files directly in a parent directory of a listed directory. */
+  const pathInSparseCone = (file: string, dirs: string[]): boolean => {
+    if (!file.includes("/")) return true;
+    const dir = file.slice(0, file.lastIndexOf("/"));
+    for (const raw of dirs) {
+      const d = raw.replace(/^\/+|\/+$/g, "");
+      if (!d) continue;
+      if (file === d || file.startsWith(`${d}/`)) return true;
+      let cur = d;
+      while (cur.includes("/")) {
+        cur = cur.slice(0, cur.lastIndexOf("/"));
+        if (dir === cur) return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * §15.2 r34.38: tracked files carrying `skip-worktree` or
+   * `assume-unchanged` are compared through a temporary index (never by
+   * `hash-object` — a symlink's content is its target text). The real
+   * index is copied before `write-tree`, so even cache-tree/mtime side
+   * effects never reach the working copy. Null means nothing is proven.
+   */
   const hiddenChangedFiles = async (
     path: string,
-  ): Promise<string[] | null> => {
+  ): Promise<{ changed: string[]; deleted: string[] } | null> => {
     const verbose = await gitOut(deps.cmd, path, ["ls-files", "-v", "-z"]);
     if (verbose === null) return null;
-    const flagged: string[] = [];
+    const flagged: { path: string; skip: boolean }[] = [];
     for (const rec of verbose.split("\0")) {
       if (!rec) continue;
       const tag = rec[0]!;
       if (tag === "S" || (tag >= "a" && tag <= "z")) {
-        flagged.push(rec.slice(2));
+        flagged.push({ path: rec.slice(2), skip: tag === "S" || tag === "s" });
       }
     }
-    if (!flagged.length) return [];
-    const staged = await gitOut(deps.cmd, path, ["ls-files", "-s", "-z"]);
-    if (staged === null) return null;
-    const indexSha = new Map<string, string>();
-    for (const rec of staged.split("\0")) {
-      const tab = rec.indexOf("\t");
-      if (tab < 0) continue;
-      indexSha.set(rec.slice(tab + 1), rec.slice(0, tab).split(/\s+/)[1]!);
-    }
-    const changed: string[] = [];
+    if (!flagged.length) return { changed: [], deleted: [] };
     for (const f of flagged) {
-      if (!existsSync(join(path, f))) continue;
-      const idx = indexSha.get(f);
-      if (!idx) return null; // flagged but not in the index — unproven
-      const h = (
-        await gitOut(deps.cmd, path, ["hash-object", "--", f])
-      )?.trim();
-      if (!h || h !== idx) changed.push(f);
+      try {
+        if ((await lstat(join(path, f.path))).isDirectory()) return null;
+      } catch {
+        // missing on disk is handled by update-index --add --remove + sparse check
+      }
     }
-    return changed;
+    const paths = flagged.map((f) => f.path);
+
+    const indexPathRaw = await gitOut(deps.cmd, path, [
+      "rev-parse",
+      "--git-path",
+      "index",
+    ]);
+    if (!indexPathRaw) return null;
+    const indexPath = isAbsolute(indexPathRaw.trim())
+      ? indexPathRaw.trim()
+      : join(path, indexPathRaw.trim());
+    const tmpDir = mkdtempSync(join(tmpdir(), "jan-hidden-"));
+    try {
+      const realCopy = join(tmpDir, "real-index");
+      try {
+        copyFileSync(indexPath, realCopy);
+      } catch {
+        return null;
+      }
+      const ireal = (
+        await gitOut(deps.cmd, path, ["write-tree"], {
+          GIT_INDEX_FILE: realCopy,
+        })
+      )?.trim();
+      if (!ireal) return null;
+
+      const cIndex = join(tmpDir, "probe-index");
+      if (
+        (await gitOut(deps.cmd, path, ["read-tree", ireal], {
+          GIT_INDEX_FILE: cIndex,
+        })) === null
+      ) {
+        return null;
+      }
+      const env = { GIT_INDEX_FILE: cIndex };
+      const stdin = stdinPaths(paths);
+      if (
+        (await gitOut(
+          deps.cmd,
+          path,
+          [...UPDATE_INDEX_CLEAR_FLAGS_ARGS],
+          env,
+          stdin,
+        )) === null
+      ) {
+        return null;
+      }
+      if (
+        (await gitOut(
+          deps.cmd,
+          path,
+          [...UPDATE_INDEX_ADD_REMOVE_ARGS],
+          env,
+          stdin,
+        )) === null
+      ) {
+        return null;
+      }
+      const ctree = (
+        await gitOut(deps.cmd, path, ["write-tree"], env)
+      )?.trim();
+      if (!ctree) return null;
+      const diff = await gitOut(deps.cmd, path, [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--name-status",
+        ireal,
+        ctree,
+      ]);
+      if (diff === null) return null;
+      const recs = diff.split("\0").filter(Boolean);
+      const changed = new Set<string>();
+      const deletedCandidates = new Set<string>();
+      for (let i = 0; i + 1 < recs.length; i += 2) {
+        const st = recs[i]!;
+        const file = recs[i + 1]!;
+        if (!paths.includes(file)) return null;
+        if (st === "M" || st === "T") changed.add(file);
+        else if (st === "D") deletedCandidates.add(file);
+        else return null;
+      }
+      if (recs.length % 2 !== 0) return null;
+
+      const deleted = new Set<string>();
+      if (deletedCandidates.size) {
+        const boolConfig = async (
+          key: string,
+        ): Promise<boolean | null | undefined> => {
+          const r = await gitRes(deps.cmd, path, [
+            "config",
+            "--type=bool",
+            "--get",
+            key,
+          ]);
+          if (r.code !== 0) return undefined; // absent — simply «off»
+          const v = r.stdout.trim().toLowerCase();
+          if (v === "true" || v === "yes" || v === "on" || v === "1") return true;
+          if (v === "false" || v === "no" || v === "off" || v === "0" || v === "") {
+            return false;
+          }
+          return null;
+        };
+        const sparse = await boolConfig("core.sparseCheckout");
+        const cone = await boolConfig("core.sparseCheckoutCone");
+        if (sparse === null || cone === null) return null;
+        let coneDirs: string[] | null = null;
+        if (sparse === true) {
+          if (cone !== true) return null;
+          const list = await gitRes(deps.cmd, path, ["sparse-checkout", "list"]);
+          if (list.code !== 0) return null;
+          coneDirs = list.stdout
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean);
+          if (!coneDirs.length) return null;
+        }
+        for (const file of deletedCandidates) {
+          const meta = flagged.find((f) => f.path === file);
+          const provablyOutside =
+            meta?.skip === true &&
+            sparse === true &&
+            cone === true &&
+            coneDirs !== null &&
+            !pathInSparseCone(file, coneDirs);
+          if (!provablyOutside) deleted.add(file);
+        }
+      }
+      return {
+        changed: [...changed].sort(),
+        deleted: [...deleted].sort(),
+      };
+    } finally {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // temp cleanup is best-effort
+      }
+    }
   };
 
   /** `child` strictly inside `parent`, compared after `realpath`. */
@@ -1637,6 +2161,7 @@ export function createJanitor(deps: JanitorDeps) {
       removedCopies: 0,
       removedBranches: 0,
       archivedThreads: 0,
+      emptyShellsRemoved: 0,
       freedKb: 0,
       ready: 0,
       readyItems: [],
@@ -1670,6 +2195,8 @@ export function createJanitor(deps: JanitorDeps) {
       afterMergeMs: 10 * 3_600_000,
       abandonedAfterMs: 10 * 86_400_000,
       serviceWorktreeTimeoutMs: 2 * 3_600_000,
+      afterZeroCommitFinishMs: 3_600_000,
+      supersededAfterTaskDoneMs: 48 * 3_600_000,
       intervalMinutes: 60,
       excludeProjects: [],
       protectedBranches: ["main", "master", "dev"],
@@ -1706,6 +2233,7 @@ export function createJanitor(deps: JanitorDeps) {
       log.info?.(
         `[orchestrator] janitor: removed ${summary.removedCopies} copies, ` +
           `${summary.removedBranches} branches, ${summary.archivedThreads} threads, ` +
+          `${summary.emptyShellsRemoved} empty shells, ` +
           `freed ${Math.round(summary.freedKb / 1024)} MB` +
           (keptText ? `; kept: ${keptText}` : "") +
           (error ? `; error: ${error}` : ""),
@@ -1785,7 +2313,63 @@ export function createJanitor(deps: JanitorDeps) {
       ? String((await deps.localHostId()) ?? "")
       : "";
     const allEnvs = await listEnvironments();
+    if (!Array.isArray(allEnvs)) {
+      throw new Error("environment list did not return an array");
+    }
     for (const e of allEnvs) ctx.allEnvIds.add(e.id);
+
+    // §15.2 п.5: durable registry of worktrees roots for empty shell cleanup.
+    // Corrupt meta skips shell cleanup without overwriting the stored value.
+    let worktreesRootsCorrupt = false;
+    const worktreesRoots = new Set<string>();
+    const rawShellRoots = deps.janitor.meta("worktreesRoots");
+    if (rawShellRoots !== undefined && rawShellRoots.trim() !== "") {
+      try {
+        const parsed = JSON.parse(rawShellRoots) as unknown;
+        if (
+          !Array.isArray(parsed) ||
+          parsed.some((x) => typeof x !== "string" || !x.trim())
+        ) {
+          worktreesRootsCorrupt = true;
+        } else {
+          for (const r of parsed as string[]) worktreesRoots.add(r);
+        }
+      } catch {
+        worktreesRootsCorrupt = true;
+      }
+    }
+    if (!worktreesRootsCorrupt) {
+      const addShellRoot = (raw: string) => {
+        try {
+          worktreesRoots.add(realpathSync(raw));
+        } catch {
+          worktreesRoots.add(raw);
+        }
+      };
+      for (const e of allEnvs) {
+        if (
+          e.managed === true &&
+          e.environmentProviderId === "git-worktree" &&
+          typeof e.path === "string" &&
+          e.path.length > 0 &&
+          (!localHost || !e.hostId || e.hostId === localHost)
+        ) {
+          const shell = dirname(e.path);
+          if (/^thr_[a-z0-9]+-\d+$/.test(basename(shell))) {
+            addShellRoot(dirname(shell));
+          }
+        }
+      }
+      if (deps.worktreesRoot?.trim()) {
+        addShellRoot(deps.worktreesRoot.trim());
+      }
+      if (!dry && worktreesRoots.size > 0) {
+        deps.janitor.setMeta(
+          "worktreesRoots",
+          JSON.stringify([...worktreesRoots].slice(-500)),
+        );
+      }
+    }
     // `bb/` branches belonging to envs the janitor must not touch —
     // excluded projects, and envs of other machines — stay out of the
     // branch sweep even when the repo itself is in scope.
@@ -1868,6 +2452,9 @@ export function createJanitor(deps: JanitorDeps) {
     }
     const publishedByTask = new Map(
       deps.store.publishedReleases().map((r) => [r.taskKey, r]),
+    );
+    const supersededByTask = new Map(
+      deps.store.completedReleases().map((r) => [r.taskKey, r]),
     );
     const taskMergedCache = new Map<string, boolean>();
     const taskMergedOn = async (
@@ -2484,7 +3071,7 @@ export function createJanitor(deps: JanitorDeps) {
       // content differs from the index keep the copy.
       const hidden = await hiddenChangedFiles(path);
       if (hidden === null) return after("hidden-unknown");
-      if (hidden.length) {
+      if (hidden.changed.length || hidden.deleted.length) {
         return after(
           abandoned ? "abandoned-hidden-changes" : "hidden-changes",
           abandoned,
@@ -2655,6 +3242,21 @@ export function createJanitor(deps: JanitorDeps) {
       return null;
     };
 
+    /** §15.2 п.1: the single visibility gate of every automatic archive.
+     * Only owner-archived/deleted threads or strictly hidden live threads
+     * pass; every unknown shape is fail-closed retention. */
+    const checkVisibilityGate = (
+      list: { thread: ThreadDto; env: string | null }[],
+    ): { reason: string; env: string | null } | null => {
+      for (const { thread: t, env } of list) {
+        if (t.archivedAt != null || t.deletedAt != null) continue;
+        if (t.visibility === "hidden") continue;
+        if (t.visibility === "visible") return { reason: "visible-thread", env };
+        return { reason: "visibility-unknown", env };
+      }
+      return null;
+    };
+
     /**
      * §16.3: evaluate one cascade — every unarchived member's env must
      * pass conditions 1–5 and no member may have a blocking status, an
@@ -2700,6 +3302,12 @@ export function createJanitor(deps: JanitorDeps) {
       );
       if (blocked) {
         note(blocked.reason, blocked.env);
+        return;
+      }
+      const initialCond4 = cond4Threads(members, memberEnvs, graph);
+      const visibilityBlocked = checkVisibilityGate(initialCond4);
+      if (visibilityBlocked) {
+        note(visibilityBlocked.reason, visibilityBlocked.env);
         return;
       }
       for (const e of memberEnvs.values()) {
@@ -2754,6 +3362,13 @@ export function createJanitor(deps: JanitorDeps) {
       );
       if (blockedFresh) {
         note(blockedFresh.reason, blockedFresh.env);
+        return;
+      }
+      const visibilityBlockedFresh = checkVisibilityGate(
+        cond4Threads(freshMembers, freshEnvs, fresh),
+      );
+      if (visibilityBlockedFresh) {
+        note(visibilityBlockedFresh.reason, visibilityBlockedFresh.env);
         return;
       }
       for (const e of freshEnvs.values()) {
@@ -2861,7 +3476,7 @@ export function createJanitor(deps: JanitorDeps) {
           return;
         }
         const hid = await hiddenChangedFiles(e.path!);
-        if (hid === null || hid.length) {
+        if (hid === null || hid.changed.length || hid.deleted.length) {
           note(hid === null ? "hidden-unknown" : "hidden-changes", e.id);
           return;
         }
@@ -2958,13 +3573,886 @@ export function createJanitor(deps: JanitorDeps) {
       }
     };
 
+    // ── §15.2 fast paths: zero-commit finish and superseded rounds ─────
+
+    const allDelegationRows = deps.store.list();
+    const setupErrorsOf = (
+      row: (typeof allDelegationRows)[number],
+    ): { step?: string; message?: string }[] | null => {
+      try {
+        const parsed = JSON.parse(row.setup_errors) as unknown;
+        return Array.isArray(parsed)
+          ? (parsed as { step?: string; message?: string }[])
+          : null;
+      } catch {
+        return null;
+      }
+    };
+    const hasSetupStep = (
+      row: (typeof allDelegationRows)[number],
+      step: string,
+    ): boolean | null => {
+      const errors = setupErrorsOf(row);
+      if (errors === null) return null;
+      return errors.some((e) => e?.step === step);
+    };
+    const activeStatus = (status: string) =>
+      status === "dispatching" || status === "running";
+
+    type DelegationFinality =
+      | {
+          ok: true;
+          row: (typeof allDelegationRows)[number];
+          t0: number;
+          decidedAt: number | null;
+        }
+      | { ok: false; reason: string; row?: (typeof allDelegationRows)[number] };
+
+    /** §5.4/§15.2 condition 2: terminal AND final by positive durable
+     * evidence. Rows from before r34.38 deliberately fail closed. */
+    const delegationFinality = (
+      row: (typeof allDelegationRows)[number] | undefined,
+    ): DelegationFinality => {
+      if (!row) return { ok: false, reason: "delegation-unknown" };
+      if (activeStatus(row.status)) {
+        return { ok: false, reason: "delegation-active", row };
+      }
+      const errors = setupErrorsOf(row);
+      if (errors === null) return { ok: false, reason: "delegation-unknown", row };
+      if (
+        errors.some((e) => e?.step === "reissue-pending") ||
+        errors.some((e) => e?.step === "coordinator-cancel-pending")
+      ) {
+        return { ok: false, reason: "reissue-undecided", row };
+      }
+      if (
+        allDelegationRows.some(
+          (r) => r.reissue_of === row.id && activeStatus(r.status),
+        )
+      ) {
+        return { ok: false, reason: "reissue-undecided", row };
+      }
+      if (
+        row.status === "done" ||
+        row.status === "reissued" ||
+        row.status === "cancelled"
+      ) {
+        return {
+          ok: true,
+          row,
+          t0: row.finished_at ?? row.updated_at,
+          decidedAt: null,
+        };
+      }
+      if (
+        row.status !== "stalled" &&
+        row.status !== "quota" &&
+        row.status !== "failed"
+      ) {
+        return { ok: false, reason: "delegation-active", row };
+      }
+      if (row.finished_at == null) {
+        return { ok: false, reason: "reissue-undecided", row };
+      }
+      const mark = errors.filter((e) => e?.step === "chain-exhausted").at(-1);
+      const m = /^(.+)@(\d+)$/.exec(mark?.message ?? "");
+      if (!m) return { ok: false, reason: "reissue-undecided", row };
+      const decidedAt = Number(m[2]);
+      if (!Number.isFinite(decidedAt) || decidedAt < row.finished_at) {
+        return { ok: false, reason: "reissue-undecided", row };
+      }
+      return {
+        ok: true,
+        row,
+        t0: Math.max(row.finished_at, decidedAt),
+        decidedAt,
+      };
+    };
+
+    const delegationForEnv = (
+      env: EnvDto,
+      g: ThreadGraph,
+    ): ((typeof allDelegationRows)[number] | undefined) => {
+      const threadIds = new Set((g.byEnv.get(env.id) ?? []).map((t) => t.id));
+      return allDelegationRows.find(
+        (r) =>
+          r.result_env_id === env.id ||
+          (r.thread_id !== null && threadIds.has(r.thread_id)),
+      );
+    };
+    const activeDelegationForEnv = (
+      env: EnvDto,
+      g: ThreadGraph,
+    ): boolean => {
+      const threadIds = new Set((g.byEnv.get(env.id) ?? []).map((t) => t.id));
+      return allDelegationRows.some(
+        (r) =>
+          activeStatus(r.status) &&
+          (r.result_env_id === env.id ||
+            (r.thread_id !== null && threadIds.has(r.thread_id))),
+      );
+    };
+
+    interface FastEval {
+      ready: boolean;
+      kind: "zero" | "superseded" | null;
+      reason: string;
+      headSha?: string;
+      envBranchSha?: string | null;
+      coveredTips?: string[];
+      fingerprint?: SnapshotFingerprint | null;
+      delegation?: (typeof allDelegationRows)[number];
+      release?: ReturnType<typeof deps.store.completedReleases>[number];
+      coverRefs?: { ref: string; sha: string; target: string }[];
+      dirty?: boolean;
+    }
+    const fastNo = (reason: string): FastEval => ({
+      ready: false,
+      kind: null,
+      reason,
+    });
+
+    const gitBasicsForFast = async (
+      env: EnvDto,
+      repo: RepoInfo,
+    ): Promise<
+      | {
+          ok: true;
+          head: string;
+          ownBranch: string | undefined;
+          envBranchSha: string | null;
+          dirty: boolean;
+          hidden: { changed: string[]; deleted: string[] };
+        }
+      | { ok: false; reason: string }
+    > => {
+      const path = env.path!;
+      const head = (
+        await gitOut(deps.cmd, path, ["rev-parse", "--verify", "HEAD"])
+      )?.trim();
+      if (!head) return { ok: false, reason: "no-head" };
+      const statusText = await gitOut(deps.cmd, path, [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      ]);
+      if (statusText === null) return { ok: false, reason: "status-failed" };
+      const gitDirRaw = await gitOut(deps.cmd, path, ["rev-parse", "--git-dir"]);
+      const gitDir = gitDirRaw
+        ? isAbsolute(gitDirRaw.trim())
+          ? gitDirRaw.trim()
+          : join(path, gitDirRaw.trim())
+        : null;
+      const unfinished = gitDir ? await unfinishedOp(path, gitDir) : null;
+      if (unfinished !== false) {
+        return {
+          ok: false,
+          reason: unfinished === null ? "unfinished-unknown" : "unfinished-op",
+        };
+      }
+      if (repo.worktreeListFailed) return { ok: false, reason: "nested-unknown" };
+      if (repo.worktreePaths.some((w) => pathInside(path, w))) {
+        return { ok: false, reason: "nested-worktree" };
+      }
+      const submodules = await copyHasSubmodules(path, gitDir);
+      if (submodules !== false) {
+        return {
+          ok: false,
+          reason: submodules === null ? "submodules-unknown" : "has-submodules",
+        };
+      }
+      const nested = await nestedStorageIn(path);
+      if (nested !== false) {
+        return { ok: false, reason: nested === null ? "nested-unknown" : "nested-repo" };
+      }
+      const hidden = await hiddenChangedFiles(path);
+      if (hidden === null) return { ok: false, reason: "hidden-unknown" };
+      const ownBranch = (
+        await gitOut(deps.cmd, path, ["branch", "--show-current"])
+      )?.trim();
+      const envBranch = env.branchName?.trim();
+      const envBranchSha = envBranch
+        ? (
+            await gitOut(deps.cmd, repo.root, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `refs/heads/${envBranch}`,
+            ])
+          )?.trim() || null
+        : null;
+      return {
+        ok: true,
+        head,
+        ownBranch,
+        envBranchSha,
+        dirty: statusText.trim().length > 0,
+        hidden,
+      };
+    };
+
+    /** §15.2 п.3: archive-only fast path for terminal zero-commit rounds. */
+    const evaluateZeroFast = async (
+      env: EnvDto,
+      g: ThreadGraph,
+    ): Promise<FastEval> => {
+      const repo = repoByEnv.get(env.id);
+      if (!repo || !repo.fetched) return fastNo("fetch-failed");
+      const del = delegationForEnv(env, g);
+      if (!del) return fastNo("not-fast-path");
+      const curBranch = (
+        await gitOut(deps.cmd, env.path!, ["branch", "--show-current"])
+      )?.trim();
+      const own = await countOwnCommits(env, env.path!, curBranch);
+      if (own > 0) return fastNo("not-fast-path");
+      const basics = await gitBasicsForFast(env, repo);
+      if (!basics.ok) return fastNo(basics.reason);
+      if (
+        basics.dirty ||
+        basics.hidden.changed.length ||
+        basics.hidden.deleted.length
+      ) {
+        return fastNo("not-fast-path");
+      }
+      const fin = delegationFinality(del);
+      if (!fin.ok) return fastNo(fin.reason);
+      if (activeDelegationForEnv(env, g)) return fastNo("delegation-active");
+      const branch = env.branchName?.trim() || basics.ownBranch?.trim();
+      const proof = await reflogProof(env.path!, branch);
+      if (proof !== "ok") return fastNo(proof);
+      const targets = await targetRefs(env, repo.root, repo.protectedTargets);
+      const lost = await nothingLost(
+        env,
+        env.path!,
+        basics.ownBranch,
+        repo.root,
+        targets,
+      );
+      if (lost !== "ok") {
+        return fastNo(lost === "lost" ? "unpushed-commits" : "unpushed-unknown");
+      }
+      const proc = await hasProcessIn(env.path!);
+      if (proc !== false) {
+        return fastNo(proc === null ? "process-unknown" : "process-inside");
+      }
+      if (at - fin.t0 < cfg.afterZeroCommitFinishMs) {
+        return { ...fastNo("zero-commit-wait"), delegation: fin.row };
+      }
+      const fingerprint = await snapshotFingerprint(env.path!);
+      const headTree = fingerprint
+        ? await revParse(env.path!, `${fingerprint.head}^{tree}`)
+        : null;
+      if (
+        !fingerprint ||
+        fingerprint.head !== basics.head ||
+        !headTree ||
+        fingerprint.workTree !== headTree ||
+        fingerprint.indexTree !== headTree ||
+        fingerprint.untrackedTree !== null
+      ) {
+        return fastNo("hidden-unknown");
+      }
+      return {
+        ready: true,
+        kind: "zero",
+        reason: "zero-commit-ready",
+        headSha: basics.head,
+        envBranchSha: basics.envBranchSha,
+        coveredTips: [...new Set([basics.head, basics.envBranchSha].filter((x): x is string => !!x))],
+        fingerprint,
+        delegation: fin.row,
+        coverRefs: [],
+      };
+    };
+
+    /** §15.2 п.4: intermediate rounds of an already published task. */
+    const evaluateSupersededFast = async (
+      env: EnvDto,
+      g: ThreadGraph,
+      readOnly = false,
+    ): Promise<FastEval> => {
+      const repo = repoByEnv.get(env.id);
+      if (!repo || !repo.fetched) return fastNo("fetch-failed");
+      const del = delegationForEnv(env, g);
+      if (!del) return fastNo("not-fast-path");
+      const taskKey = del.task_key;
+      const rel = supersededByTask.get(taskKey);
+      if (!rel) return fastNo("not-fast-path");
+      const target = `origin/${rel.targetBranch}`;
+      const confirmed = await gitOk(deps.cmd, repo.root, [
+        "merge-base",
+        "--is-ancestor",
+        rel.publishedSha,
+        target,
+      ]);
+      if (!confirmed) return fastNo("not-fast-path");
+      let completedAt = rel.completedAt;
+      if (completedAt == null) {
+        if (!readOnly && rel.targetAction === "pr" && apply && !dry) {
+          if (deps.store.backfillPrClosedAt(rel.id, at)) completedAt = at;
+        }
+        if (completedAt == null) return fastNo("superseded-time-unknown");
+      }
+      if (
+        del.created_at >= completedAt ||
+        (del.turn_started_at != null && del.turn_started_at > completedAt) ||
+        env.createdAt == null ||
+        env.createdAt >= completedAt ||
+        allDelegationRows.some(
+          (r) => r.task_key === taskKey && r.created_at >= completedAt,
+        )
+      ) {
+        return fastNo("not-fast-path");
+      }
+      if (activeDelegationForEnv(env, g)) return fastNo("delegation-active");
+      const basics = await gitBasicsForFast(env, repo);
+      if (!basics.ok) return fastNo(basics.reason);
+      const branchName = env.branchName?.trim();
+      if (
+        (branchName && branchName === rel.branch) ||
+        basics.head === rel.publishedSha ||
+        (rel.headSha && basics.head === rel.headSha)
+      ) {
+        return fastNo("not-fast-path");
+      }
+      const fin = delegationFinality(del);
+      if (!fin.ok) return fastNo(fin.reason);
+      if (fin.row.finished_at == null || fin.row.finished_at > completedAt) {
+        return fastNo("not-fast-path");
+      }
+      if (at - completedAt < cfg.supersededAfterTaskDoneMs) {
+        return {
+          ...fastNo("superseded-wait"),
+          dirty:
+            basics.dirty ||
+            basics.hidden.changed.length > 0 ||
+            basics.hidden.deleted.length > 0,
+          delegation: fin.row,
+          release: rel,
+        };
+      }
+      const proc = await hasProcessIn(env.path!);
+      if (proc !== false) {
+        return fastNo(proc === null ? "process-unknown" : "process-inside");
+      }
+      const branch = branchName || basics.ownBranch?.trim();
+      const proof = await reflogProof(env.path!, branch);
+      if (proof !== "ok") return fastNo(proof);
+      const coveredTips = [
+        ...new Set([basics.head, basics.envBranchSha].filter((x): x is string => !!x)),
+      ];
+      const targets = [
+        ...new Set([
+          ...(await targetRefs(env, repo.root, repo.protectedTargets)),
+          target,
+        ]),
+      ];
+      const lost = await nothingLost(
+        env,
+        env.path!,
+        basics.ownBranch,
+        repo.root,
+        targets,
+        coveredTips,
+      );
+      if (lost !== "ok") {
+        return fastNo(lost === "lost" ? "unpushed-commits" : "unpushed-unknown");
+      }
+      return {
+        ready: true,
+        kind: "superseded",
+        reason: "superseded-ready",
+        headSha: basics.head,
+        envBranchSha: basics.envBranchSha,
+        coveredTips,
+        delegation: fin.row,
+        release: rel,
+      };
+    };
+
+    const evaluateFast = async (
+      env: EnvDto,
+      g: ThreadGraph,
+      readOnly = false,
+    ): Promise<FastEval> => {
+      const zero = await evaluateZeroFast(env, g);
+      if (zero.ready) return zero;
+      const superseded = await evaluateSupersededFast(env, g, readOnly);
+      if (superseded.ready) return superseded;
+      // Clean zero-commit rounds keep their more specific 1h verdict;
+      // otherwise the superseded verdict explains the 48h path.
+      return zero.reason !== "not-fast-path" ? zero : superseded;
+    };
+
+    /** Write a snapshot ref under refs/orchestrator/rescue only when no
+     * existing snapshot of this thread carries the same fingerprint. */
+    const writeSilentSnapshotRef = async (
+      env: EnvDto,
+      threadId: string,
+      build: SnapshotBuild,
+    ): Promise<{ ref: string; created: boolean } | null> => {
+      if (!build.sha || !build.fingerprint) return null;
+      const base = `${RESCUE_PREFIX}${threadId}`;
+      const existing = await listRescueRefs(env.path!, threadId);
+      for (const ref of existing) {
+        if (await sameFingerprintAsRef(env.path!, build.fingerprint, ref)) {
+          return { ref, created: false };
+        }
+      }
+      const maxN = existing.reduce((m, r) => Math.max(m, rescueN(base, r)), 0);
+      let n = maxN === 0 ? 1 : maxN + 1;
+      let candidate = maxN === 0 ? base : `${base}-${maxN + 1}`;
+      for (let attempt = 0; attempt < 64; attempt++) {
+        const r = await gitRes(deps.cmd, env.path!, [
+          "update-ref",
+          candidate,
+          build.sha,
+          "",
+        ]);
+        if (r.code === 0) return { ref: candidate, created: true };
+        const occupiedFp = await fingerprintOfRef(env.path!, candidate);
+        if (!occupiedFp) return null;
+        if (sameFingerprint(build.fingerprint, occupiedFp)) {
+          return { ref: candidate, created: false };
+        }
+        candidate = `${base}-${++n}`;
+      }
+      return null;
+    };
+
+    /** §15.2 п.4: silent full insurance of a superseded copy. */
+    const insureSuperseded = async (
+      env: EnvDto,
+      fe: FastEval,
+    ): Promise<FastEval | "tree-changed" | null> => {
+      if (!fe.release) return null;
+      // §16.4: the snapshot lives under the delegation's thread (the
+      // cascade root) — the archive hook of that thread then matches it.
+      // A child or fork listed first on the env must not pull it aside.
+      const threadId = fe.delegation?.thread_id ?? pickThreadId(env) ?? env.id;
+      const build = await buildSnapshot(env.path!, threadId);
+      if (build.partial) return null;
+      const coverRefs: { ref: string; sha: string; target: string }[] = [];
+      const target = `origin/${fe.release.targetBranch}`;
+      let snapshotRef: string | null = null;
+      if (build.sha) {
+        const written = await writeSilentSnapshotRef(env, threadId, build);
+        if (!written) return null;
+        snapshotRef = written.ref;
+        coverRefs.push({ ref: written.ref, sha: build.sha, target });
+        if (written.created) {
+          deps.janitor.addRescue(
+            {
+              threadId,
+              ref: written.ref,
+              repoRoot: repoByEnv.get(env.id)?.root ?? null,
+              reason: "superseded",
+              notified: true,
+            },
+            at,
+          );
+        }
+      }
+      const fp = build.fingerprint;
+      for (const tip of fe.coveredTips ?? []) {
+        if (
+          await gitOk(deps.cmd, env.path!, [
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            target,
+          ])
+        ) {
+          continue;
+        }
+        if (
+          snapshotRef &&
+          (await gitOk(deps.cmd, env.path!, [
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            snapshotRef,
+          ]))
+        ) {
+          continue;
+        }
+        const ref = `refs/orchestrator/rescue-tip/${threadId}/${tip}`;
+        const wr = await gitRes(deps.cmd, env.path!, [
+          "update-ref",
+          ref,
+          tip,
+          "",
+        ]);
+        let created = wr.code === 0;
+        if (!created) {
+          const existing = await revParse(env.path!, ref);
+          if (existing !== tip) return null;
+        }
+        coverRefs.push({ ref, sha: tip, target });
+        if (created) {
+          deps.janitor.addRescue(
+            {
+              threadId,
+              ref,
+              repoRoot: repoByEnv.get(env.id)?.root ?? null,
+              reason: "superseded-tip",
+              notified: true,
+            },
+            at,
+          );
+        }
+      }
+      // The tree must be byte-for-byte the state we just insured
+      // (§15.2 п.4 «tree-changed»): refs stay, the next run starts over.
+      const nowFp = await snapshotFingerprint(env.path!);
+      if (!nowFp || !sameFingerprint(nowFp, fp)) return "tree-changed";
+      return { ...fe, fingerprint: fp, coverRefs };
+    };
+
+    const fastCompleted = new Map<string, EnvFacts & { branchQueued?: boolean }>();
+    const fastSeen = new Map<string, FastEval>();
+
+    /** §15.2: evaluate and archive one cascade through a fast path. */
+    const evalFastCascade = async (root: ThreadDto): Promise<boolean> => {
+      const members = cascadeOf(graph, root).filter(
+        (t) => !t.archivedAt && !archivedNow.has(t.id),
+      );
+      const memberEnvs = new Map<string, EnvDto>();
+      for (const t of members) {
+        const eid = t.environmentId;
+        if (!eid) continue;
+        const e = envById.get(eid);
+        if (!e) return false;
+        memberEnvs.set(eid, e);
+      }
+      if (!memberEnvs.size) return false;
+      const note = (reason: string, blameEnvId: string | null) => {
+        for (const e of memberEnvs.values()) blame(e, reason, blameEnvId);
+      };
+      if (coordCascadeBlock(members, memberEnvs)) return false;
+      const cond = cond4Threads(members, memberEnvs, graph);
+      if (await checkCond4(cond, delegatedThreads)) {
+        return false;
+      }
+      const visBlocked = checkVisibilityGate(cond);
+      const initial = new Map<string, FastEval>();
+      for (const e of memberEnvs.values()) {
+        const fe = await evaluateFast(e, graph, !apply || dry || !!visBlocked);
+        if (visBlocked) {
+          if (fe.ready) fastSeen.set(e.id, fastNo(visBlocked.reason));
+          continue;
+        }
+        fastSeen.set(e.id, fe);
+        if (!fe.ready) return false;
+        initial.set(e.id, fe);
+      }
+      if (visBlocked) return false;
+      if (!apply) {
+        for (const t of members) processedThreads.add(t.id);
+        for (const [envId, fe] of initial) {
+          fastCompleted.set(envId, {
+            ready: true,
+            reason: fe.reason,
+            reported: false,
+            firstSeenAt: null,
+            headSha: fe.headSha,
+          });
+        }
+        return true;
+      }
+
+      const fresh = await fetchGraph();
+      latestGraph = fresh;
+      const freshRoot = fresh.all === null ? undefined : fresh.byId.get(root.id);
+      if (!freshRoot || freshRoot.archivedAt || archivedNow.has(root.id)) {
+        note("threads-unknown", null);
+        return true;
+      }
+      const freshMembers = cascadeOf(fresh, freshRoot).filter(
+        (t) => !t.archivedAt && !archivedNow.has(t.id),
+      );
+      const freshEnvs = new Map<string, EnvDto>();
+      for (const t of freshMembers) {
+        const eid = t.environmentId;
+        if (!eid) continue;
+        const e = envById.get(eid);
+        if (!e) {
+          note("cascade-env-external", null);
+          return true;
+        }
+        freshEnvs.set(eid, e);
+      }
+      for (const t of freshMembers) processedThreads.add(t.id);
+      if (coordCascadeBlock(freshMembers, freshEnvs)) return false;
+      const freshCond = cond4Threads(freshMembers, freshEnvs, fresh);
+      const blockedFresh = await checkCond4(freshCond, activeDelegations());
+      if (blockedFresh) {
+        note(blockedFresh.reason, blockedFresh.env);
+        return true;
+      }
+      const visibilityFresh = checkVisibilityGate(freshCond);
+      if (visibilityFresh) {
+        note(visibilityFresh.reason, visibilityFresh.env);
+        return true;
+      }
+
+      const finalEvals = new Map<string, FastEval>();
+      for (const e of freshEnvs.values()) {
+        const init = initial.get(e.id);
+        const headBeforeEval = (
+          await gitOut(deps.cmd, e.path!, ["rev-parse", "--verify", "HEAD"])
+        )?.trim();
+        const repoForHead = repoByEnv.get(e.id);
+        const branchForHead = e.branchName?.trim();
+        const envBranchShaNow =
+          branchForHead && repoForHead
+            ? (
+                await gitOut(deps.cmd, repoForHead.root, [
+                  "rev-parse",
+                  "--verify",
+                  "--quiet",
+                  `refs/heads/${branchForHead}`,
+                ])
+              )?.trim() || null
+            : null;
+        if (
+          !headBeforeEval ||
+          (init?.headSha && headBeforeEval !== init.headSha) ||
+          (init && envBranchShaNow !== init.envBranchSha)
+        ) {
+          note("head-changed", e.id);
+          return true;
+        }
+        if (init?.kind === "zero") {
+          const st = await gitOut(deps.cmd, e.path!, [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+          ]);
+          if (st === null) {
+            note("status-failed", e.id);
+            return true;
+          }
+          if (st.trim()) {
+            note("tree-changed", e.id);
+            return true;
+          }
+          const hid = await hiddenChangedFiles(e.path!);
+          if (!hid || hid.changed.length || hid.deleted.length) {
+            note(!hid ? "hidden-unknown" : "hidden-changes", e.id);
+            return true;
+          }
+        }
+        const fe = await evaluateFast(e, fresh);
+        if (!fe.ready) {
+          note(fe.reason === "not-fast-path" ? "tree-changed" : fe.reason, e.id);
+          return true;
+        }
+        // Re-verify the mutable git state immediately before archiving.
+        const head = (
+          await gitOut(deps.cmd, e.path!, ["rev-parse", "--verify", "HEAD"])
+        )?.trim();
+        const expectedHead = init?.headSha ?? fe.headSha;
+        if (
+          !head ||
+          head !== expectedHead ||
+          (init && fe.envBranchSha !== init.envBranchSha)
+        ) {
+          note("head-changed", e.id);
+          return true;
+        }
+        const proof = await reflogProof(
+          e.path!,
+          e.branchName?.trim() || undefined,
+        );
+        if (proof !== "ok") {
+          note(proof, e.id);
+          return true;
+        }
+        if (fe.kind === "zero") {
+          const hid = await hiddenChangedFiles(e.path!);
+          if (!hid || hid.changed.length || hid.deleted.length) {
+            note(!hid ? "hidden-unknown" : "hidden-changes", e.id);
+            return true;
+          }
+          const fp = await snapshotFingerprint(e.path!);
+          const expectedFp = init?.fingerprint ?? fe.fingerprint ?? null;
+          if (!sameFingerprint(fp, expectedFp)) {
+            note("tree-changed", e.id);
+            return true;
+          }
+        } else {
+          const insured = await insureSuperseded(e, fe);
+          if (insured === "tree-changed") {
+            note("tree-changed", e.id);
+            return true;
+          }
+          if (!insured) {
+            note("rescue-failed", e.id);
+            return true;
+          }
+          const fp = await snapshotFingerprint(e.path!);
+          if (!sameFingerprint(fp, insured.fingerprint ?? null)) {
+            note("tree-changed", e.id);
+            return true;
+          }
+          finalEvals.set(e.id, insured);
+          continue;
+        }
+        finalEvals.set(e.id, fe);
+      }
+
+      // Ledger/journal SHAs are written before the first archive call; a
+      // crash after it must not lose them. The branch watermark is only
+      // *measured* here (it proves the pre-archive reflog) — the queue
+      // row itself is persisted after every archive call succeeded,
+      // because a failed archive is rolled back (unarchive) and must not
+      // leave a row that would delete the branch of a live copy. A crash
+      // between the archive and the row leaves the branch in place: no
+      // row means no deletion, and the ordinary branch sweep below only
+      // removes merged branches after its own reflog check.
+      const queueSeeds: {
+        env: EnvDto;
+        fe: FastEval;
+        watermark: ReflogWatermark;
+        branch: string;
+        tip: string;
+        repo: RepoInfo;
+      }[] = [];
+      for (const e of freshEnvs.values()) {
+        const fe = finalEvals.get(e.id)!;
+        const repo = repoByEnv.get(e.id);
+        if (!repo) {
+          note("fetch-failed", e.id);
+          return true;
+        }
+        const branch = e.branchName?.trim();
+        if (apply && cfg.deleteBranches && branch) {
+          const tip = fe.envBranchSha ?? null;
+          const watermark = tip ? await reflogWatermark(e.path!, branch) : null;
+          if (!tip || !watermark) {
+            note("reflog-unknown", e.id);
+            return true;
+          }
+          queueSeeds.push({ env: e, fe, watermark, branch, tip, repo });
+        }
+        const copyTip = fe.envBranchSha ?? fe.headSha ?? null;
+        log.info?.(
+          `orchestrator janitor: removing copy ` +
+            `${repo.commonDir}:${branch ?? "-"} at ${copyTip ?? "-"} head ${fe.headSha ?? "-"}`,
+        );
+        preArchiveShas.set(e.id, {
+          tipSha: copyTip,
+          headSha: fe.headSha ?? null,
+        });
+        if (ledger) {
+          deps.janitor.upsertItem(
+            e.id,
+            {
+              projectId: e.projectId ?? null,
+              path: e.path ?? null,
+              branch: e.branchName ?? null,
+              threadId: pickThreadId(e),
+              state: "kept",
+              reason: "removing",
+              tipSha: copyTip,
+            },
+            at,
+          );
+        }
+      }
+
+      const done: string[] = [];
+      for (const t of [...freshMembers].reverse()) {
+        const res = await deps.bbCli.run(["thread", "archive", t.id]);
+        if (res.exitCode !== 0) {
+          for (const u of done) {
+            const back = await deps.bbCli.run(["thread", "unarchive", u]);
+            if (back.exitCode !== 0) {
+              log.warn?.(
+                `orchestrator janitor: unarchive ${u} failed: ` +
+                  (back.stderr.trim() || `exit ${back.exitCode}`),
+              );
+            } else {
+              archivedNow.delete(u);
+              summary.archivedThreads -= 1;
+            }
+          }
+          note("archive-failed", root.environmentId ?? null);
+          return true;
+        }
+        done.push(t.id);
+        archivedNow.add(t.id);
+        summary.archivedThreads += 1;
+      }
+
+      // All archive calls succeeded — now the queue rows (see above).
+      for (const seed of queueSeeds) {
+        let commonReal = seed.repo.commonDir;
+        let rootReal = seed.repo.root;
+        try {
+          commonReal = realpathSync(seed.repo.commonDir);
+          rootReal = realpathSync(seed.repo.root);
+        } catch {
+          // realpath failure must not lose the already archived copy;
+          // the raw verified path is still durable enough for the queue.
+        }
+        deps.janitor.addBranchPending(
+          {
+            envId: seed.env.id,
+            threadId: pickThreadId(seed.env),
+            taskKey: seed.fe.delegation?.task_key ?? null,
+            repoCommonDir: commonReal,
+            repoRoot: rootReal,
+            branch: seed.branch,
+            tipSha: seed.tip,
+            reflogCount: seed.watermark.count,
+            reflogTop: seed.watermark.top,
+            reflogBase: seed.watermark.base,
+            coverRefs: seed.fe.coverRefs ?? [],
+          },
+          at,
+        );
+      }
+      for (const e of freshEnvs.values()) {
+        const fe = finalEvals.get(e.id)!;
+        fastCompleted.set(e.id, {
+          ready: true,
+          reason: fe.reason,
+          reported: false,
+          firstSeenAt: null,
+          headSha: fe.headSha,
+          coveredTips: fe.coveredTips,
+          branchQueued: queueSeeds.some((q) => q.env.id === e.id),
+        });
+      }
+      return true;
+    };
+
+    // Drive fast-path candidate roots before the ordinary 10h/10d path.
+    // A cascade that does not qualify simply falls through unchanged.
+    if (graph.all !== null) {
+      for (const env of envs) {
+        for (const t of graph.byEnv.get(env.id) ?? []) {
+          if (isCascadeRoot(t) && !processedThreads.has(t.id)) {
+            await evalFastCascade(t);
+          }
+        }
+      }
+    }
+
     // Drive every candidate root once. Cascades partition the unarchived
     // forest (each thread has at most one topmost ancestor), so env
     // iteration order does not matter.
     for (const env of envs) {
+      if (fastCompleted.has(env.id)) continue;
       if (!(await envFacts(env)).ready) continue;
       for (const t of graph.byEnv.get(env.id) ?? []) {
-        if (isCascadeRoot(t)) await evalCascade(t);
+        if (isCascadeRoot(t) && !processedThreads.has(t.id)) {
+          await evalCascade(t);
+        }
       }
     }
 
@@ -2996,21 +4484,41 @@ export function createJanitor(deps: JanitorDeps) {
         settle(env, coordReason);
         continue;
       }
-      const facts = await envFacts(env);
+      const fastEval = fastCompleted.get(env.id);
+      const facts = fastEval ?? (await envFacts(env));
       if (!facts.ready) {
-        if (facts.reason === "fetch-failed") {
+        const fastBlocked = envBlocked.get(env.id);
+        const fastHold = fastSeen.get(env.id);
+        let effectiveReason = fastBlocked ?? facts.reason;
+        if (
+          !fastBlocked &&
+          fastHold &&
+          !fastHold.ready &&
+          fastHold.reason !== "not-fast-path" &&
+          !(
+            fastHold.reason === "superseded-wait" &&
+            facts.reason === "merged-wait" &&
+            !fastHold.dirty
+          ) &&
+          ["fetch-failed", "missing-dir", "not-a-repo", "threads-unknown", "no-head"].every(
+            (base) => fastHold.reason !== base || facts.reason === base,
+          )
+        ) {
+          effectiveReason = fastHold.reason;
+        }
+        if (effectiveReason === "fetch-failed") {
           // The streak reset already wrote the row — overwriting it
           // would lose the previous reason («merged-wait») that explains
           // the paused clock.
-          keep(summary, facts.reason);
+          keep(summary, effectiveReason);
           continue;
         }
-        if (facts.reported) {
-          markReported(env, facts.reason);
+        if (facts.reported && !fastBlocked && effectiveReason === facts.reason) {
+          markReported(env, effectiveReason);
         } else {
-          writeKept(env, facts.reason, facts.firstSeenAt);
+          writeKept(env, effectiveReason, facts.firstSeenAt);
         }
-        settle(env, facts.reason);
+        settle(env, effectiveReason);
         continue;
       }
       const envThreadList = latestGraph.byEnv.get(env.id) ?? [];
@@ -3040,6 +4548,7 @@ export function createJanitor(deps: JanitorDeps) {
         // Report mode (nothing is archived) — «готова к удалению».
         // §17.4 (С9): the item itself, not only the count — `janitor
         // run` prints the list and `janitor report` reads the rows.
+        const readyReason = fastEval ? facts.reason : "merged-ready";
         summary.ready += 1;
         summary.readyItems.push({
           envId: env.id,
@@ -3047,10 +4556,10 @@ export function createJanitor(deps: JanitorDeps) {
           path: env.path ?? null,
           branch: env.branchName ?? null,
           threadId: pickThreadId(env),
-          reason: "merged-ready",
+          reason: readyReason,
         });
-        writeKept(env, "merged-ready", facts.firstSeenAt);
-        settle(env, "merged-ready");
+        writeKept(env, readyReason, facts.firstSeenAt);
+        settle(env, readyReason);
         continue;
       }
       if (remaining.length > 0) {
@@ -3121,7 +4630,7 @@ export function createJanitor(deps: JanitorDeps) {
             branch: env.branchName ?? null,
             threadId: pickThreadId(env),
             state: "removed",
-            reason: "removed",
+            reason: fastEval?.branchQueued ? "branch-delete-pending" : "removed",
             firstSeenAt: facts.firstSeenAt,
             removedAt: at,
             sizeKb,
@@ -3182,6 +4691,291 @@ export function createJanitor(deps: JanitorDeps) {
           headSha: null,
         });
         summary.removedCopies += 1;
+      }
+    }
+
+    // §15.2: process the durable deferred branch-deletion queue BEFORE the
+    // regular branch sweep so held branches are never touched by it. This
+    // pass is independent of BB's environment list — rows are addressed
+    // by the repository common dir recorded at archive time.
+    const realCommon = (dir: string): string => {
+      try {
+        return realpathSync(dir);
+      } catch {
+        return dir;
+      }
+    };
+    if (apply && cfg.deleteBranches) {
+      for (const row of deps.janitor.pendingBranches()) {
+        const finishRow = (
+          state: "deleted" | "held" | "repo-gone",
+          reason: string,
+        ) => deps.janitor.setBranchPendingState(row.id, state, reason, at);
+        const waitRow = (reason: string) =>
+          deps.janitor.touchBranchPending(row.id, reason, at);
+        if (!existsSync(row.repo_common_dir)) {
+          finishRow("repo-gone", "repo-gone");
+          continue;
+        }
+        const commonProbe = await gitOut(deps.cmd, row.repo_common_dir, [
+          "rev-parse",
+          "--git-common-dir",
+        ]);
+        if (!commonProbe) {
+          waitRow("repo-unknown");
+          continue;
+        }
+        const probePath = isAbsolute(commonProbe.trim())
+          ? commonProbe.trim()
+          : join(row.repo_common_dir, commonProbe.trim());
+        let sameRepo = false;
+        try {
+          sameRepo = realpathSync(probePath) === realpathSync(row.repo_common_dir);
+        } catch {
+          sameRepo = false;
+        }
+        if (!sameRepo) {
+          waitRow("repo-unknown");
+          continue;
+        }
+
+        const envRecord = row.env_id
+          ? allEnvs.find((e) => e.id === row.env_id)
+          : undefined;
+        const copyStillThere = !!envRecord?.path && existsSync(envRecord.path);
+        const ref = `refs/heads/${row.branch}`;
+        const branchOpen = async (): Promise<boolean | null> => {
+          const wtl = await gitOut(deps.cmd, row.repo_common_dir, [
+            "worktree",
+            "list",
+            "--porcelain",
+          ]);
+          if (wtl === null) return null;
+          return parseWorktreeList(wtl).worktrees.some(
+            (w) => w.branch === row.branch,
+          );
+        };
+        const open = await branchOpen();
+        if (copyStillThere || open === null || open) {
+          waitRow(open === null ? "repo-unknown" : "branch-open");
+          continue;
+        }
+        const currentTip = (
+          await gitOut(deps.cmd, row.repo_common_dir, [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            ref,
+          ])
+        )?.trim();
+        if (!currentTip) {
+          finishRow("deleted", "branch-deleted");
+          if (row.env_id && deps.janitor.item(row.env_id)) {
+            deps.janitor.upsertItem(
+              row.env_id,
+              {
+                state: "removed",
+                reason: "branch-deleted",
+                removedAt: at,
+                tipSha: row.tip_sha,
+              },
+              at,
+            );
+          }
+          continue;
+        }
+        if (currentTip !== row.tip_sha) {
+          finishRow("held", "branch-moved");
+          continue;
+        }
+        if (cfg.protectedBranches.includes(row.branch)) {
+          finishRow("held", "branch-protected");
+          continue;
+        }
+
+        const queueReflogState = async (): Promise<
+          | { ok: true; watermark: ReflogWatermark }
+          | { ok: false; reason: "reflog-unknown" | "branch-reflog-changed" }
+        > => {
+          const cfgRes = await gitRes(deps.cmd, row.repo_common_dir, [
+            "config",
+            "--get",
+            "core.logAllRefUpdates",
+          ]);
+          if (cfgRes.code === 0) {
+            const v = cfgRes.stdout.trim().toLowerCase();
+            if (["false", "no", "off", "0"].includes(v)) {
+              return { ok: false, reason: "reflog-unknown" };
+            }
+            if (!["true", "yes", "on", "1", "always"].includes(v)) {
+              return { ok: false, reason: "reflog-unknown" };
+            }
+          } else if (!(cfgRes.code === 1 && !cfgRes.stderr.trim())) {
+            return { ok: false, reason: "reflog-unknown" };
+          } else {
+            const bare = (
+              await gitOut(deps.cmd, row.repo_common_dir, [
+                "rev-parse",
+                "--is-bare-repository",
+              ])
+            )?.trim();
+            if (bare !== "false") return { ok: false, reason: "reflog-unknown" };
+          }
+          if (
+            !(await gitOk(deps.cmd, row.repo_common_dir, [
+              "reflog",
+              "exists",
+              ref,
+            ]))
+          ) {
+            return { ok: false, reason: "reflog-unknown" };
+          }
+          const watermark = await reflogWatermark(row.repo_common_dir, row.branch);
+          if (!watermark) return { ok: false, reason: "reflog-unknown" };
+          if (
+            watermark.count !== row.reflog_count ||
+            watermark.top !== row.reflog_top ||
+            watermark.base !== row.reflog_base
+          ) {
+            return { ok: false, reason: "branch-reflog-changed" };
+          }
+          return { ok: true, watermark };
+        };
+
+        const reflogState = await queueReflogState();
+        if (!reflogState.ok) {
+          finishRow("held", reflogState.reason);
+          continue;
+        }
+
+        let coverRefs: { ref: string; sha: string; target: string }[] = [];
+        try {
+          const parsed = JSON.parse(row.cover_refs) as unknown;
+          if (Array.isArray(parsed)) {
+            coverRefs = parsed.filter(
+              (x): x is { ref: string; sha: string; target: string } =>
+                !!x &&
+                typeof (x as { ref?: unknown }).ref === "string" &&
+                typeof (x as { sha?: unknown }).sha === "string" &&
+                typeof (x as { target?: unknown }).target === "string",
+            );
+          }
+        } catch {
+          coverRefs = [];
+        }
+        const targets: string[] = [];
+        let coverBad = false;
+        for (const c of coverRefs) {
+          const sha = (
+            await gitOut(deps.cmd, row.repo_common_dir, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              c.ref,
+            ])
+          )?.trim();
+          if (sha !== c.sha) {
+            coverBad = true;
+            break;
+          }
+          targets.push(c.ref, c.target);
+        }
+        if (coverBad) {
+          finishRow("held", "branch-unpushed");
+          continue;
+        }
+        for (const b of cfg.protectedBranches) {
+          const remote = `origin/${b}`;
+          if (
+            await gitOk(deps.cmd, row.repo_common_dir, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              remote,
+            ])
+          ) {
+            targets.push(remote);
+          }
+        }
+        const safe = await reflogPositionsSafe(
+          row.repo_common_dir,
+          [ref],
+          row.repo_root,
+          [...new Set(targets)],
+        );
+        if (safe !== "ok") {
+          finishRow("held", safe === "lost" ? "branch-unpushed" : "reflog-unknown");
+          continue;
+        }
+
+        const verifyUnderLock = async () => {
+          const state = await queueReflogState();
+          if (!state.ok) {
+            return {
+              action: "abort" as const,
+              outcome: "held" as const,
+              reason: state.reason,
+            };
+          }
+          const openNow = await branchOpen();
+          if (openNow !== false) {
+            return {
+              action: "abort" as const,
+              outcome: "pending" as const,
+              reason: openNow === null ? "repo-unknown" : "branch-open",
+            };
+          }
+          return { action: "commit" as const };
+        };
+        const tx = await updateRefDeleteTransaction(
+          row.repo_common_dir,
+          row.branch,
+          row.tip_sha,
+          verifyUnderLock,
+          deps.branchDeleteHooks,
+        );
+        if (tx.status === "committed") {
+          finishRow("deleted", "branch-deleted");
+          if (row.env_id && deps.janitor.item(row.env_id)) {
+            deps.janitor.upsertItem(
+              row.env_id,
+              {
+                state: "removed",
+                reason: "branch-deleted",
+                removedAt: at,
+                tipSha: row.tip_sha,
+              },
+              at,
+            );
+          }
+          summary.removedBranches += 1;
+          summary.removedItems.push({
+            envId: row.env_id ?? `branch:${row.repo_common_dir}:${row.branch}`,
+            branch: row.branch,
+            repo: row.repo_common_dir,
+            tipSha: row.tip_sha,
+            headSha: null,
+          });
+        } else if (tx.status === "verify-aborted") {
+          if (tx.outcome === "held") finishRow("held", tx.reason);
+          else waitRow(tx.reason);
+        } else if (tx.status === "branch-moved") {
+          finishRow("held", "branch-moved");
+        } else if (tx.status === "no-ref-transaction") {
+          finishRow("held", "git-no-ref-transaction");
+        } else if (tx.status === "aborted") {
+          waitRow("branch-delete-failed");
+        } else {
+          waitRow("branch-delete-failed");
+        }
+      }
+    }
+
+    const queuedOrHeldBranches = new Set<string>();
+    for (const q of deps.janitor.branchPendingRows()) {
+      if (q.state === "pending" || q.state === "held") {
+        queuedOrHeldBranches.add(`${q.repo_common_dir}\0${q.branch}`);
+        queuedOrHeldBranches.add(`${realCommon(q.repo_common_dir)}\0${q.branch}`);
       }
     }
 
@@ -3253,6 +5047,12 @@ export function createJanitor(deps: JanitorDeps) {
         if (cfg.protectedBranches.includes(branch)) continue;
         if (excludedBranches.has(branch)) continue;
         if (openBranches.has(branch)) continue;
+        if (
+          queuedOrHeldBranches.has(`${commonDir}\0${branch}`) ||
+          queuedOrHeldBranches.has(`${realCommon(commonDir)}\0${branch}`)
+        ) {
+          continue;
+        }
         let merged = await shaMergedIn(root, branch, protectedTargets);
         // §15 (r33.7): ветка промежуточного захода опубликованной
         // задачи — «влита по задаче»; её вершина покрыта публикацией и
@@ -3514,6 +5314,60 @@ export function createJanitor(deps: JanitorDeps) {
       }
     }
 
+    // §15.2 п.4: surface held rows from `janitor_branch_pending` in
+    // `janitor report` and daily coordinator notifications as abandoned.
+    for (const row of deps.janitor.branchPendingRows()) {
+      if (row.state !== "held") continue;
+      if (!existsSync(row.repo_common_dir)) continue;
+      const ref = `refs/heads/${row.branch}`;
+      const stillExists = await gitOk(deps.cmd, row.repo_common_dir, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        ref,
+      ]);
+      const itemId = `branch:${row.repo_common_dir}:${row.branch}`;
+      ctx.definite.add(itemId);
+      if (!stillExists) {
+        if (apply) {
+          deps.janitor.setBranchPendingState(row.id, "deleted", "branch-deleted", at);
+        }
+        if (ledger && deps.janitor.item(itemId)) {
+          deps.janitor.upsertItem(itemId, { state: "removed", reason: "removed" }, at);
+        }
+        reportedMem.delete(itemId);
+        continue;
+      }
+      const holdReason = row.reason ?? "held";
+      const prevItem = deps.janitor.item(itemId);
+      const prevReported = ledger
+        ? prevItem?.state === "reported"
+        : reportedMem.has(itemId);
+      reportedMem.add(itemId);
+      keep(summary, holdReason);
+      const owner = row.env_id ? deps.janitor.item(row.env_id) : undefined;
+      reportedBranches.push({
+        name: row.branch,
+        envId: itemId,
+        projectId: owner?.project_id ?? prevItem?.project_id ?? null,
+        threadId: row.thread_id ?? owner?.thread_id ?? prevItem?.thread_id ?? null,
+        isNew: !prevReported,
+      });
+      if (ledger) {
+        deps.janitor.upsertItem(
+          itemId,
+          {
+            projectId: owner?.project_id ?? null,
+            threadId: row.thread_id ?? owner?.thread_id ?? null,
+            branch: row.branch,
+            state: "reported",
+            reason: holdReason,
+          },
+          at,
+        );
+      }
+    }
+
     // §15 / §34.2 (r34.5, ADR-0037): Cleanup service worktrees (wt/release, wt/sync, wt/<KEY>-*, worktrees/*)
     for (const repo of repoInfos) {
       if (repo.worktreeListFailed) continue;
@@ -3660,9 +5514,69 @@ export function createJanitor(deps: JanitorDeps) {
         path: null,
         branch: b.name,
         threadId: b.threadId,
-        reason: "branch-unpushed",
+        reason: deps.janitor.item(b.envId)?.reason ?? "branch-unpushed",
         isNew: b.isNew,
       });
+    }
+
+    // §15.2 п.5: non-recursive rmdir of empty `thr_<id>-<n>` parent shells
+    // across durable worktreesRoots, after BB has deleted the nested copy.
+    if (apply && !dry && !worktreesRootsCorrupt && worktreesRoots.size > 0) {
+      const protectedShells = new Set<string>();
+      for (const e of allEnvs) {
+        if (!e.path) continue;
+        const phase = e.lifecycle?.phase;
+        const activeOrPresent =
+          existsSync(e.path) || phase == null || phase === "active";
+        if (!activeOrPresent) continue;
+        const parent = dirname(e.path);
+        protectedShells.add(parent);
+        try {
+          protectedShells.add(realpathSync(parent));
+        } catch {
+          // unresolvable parent path keeps the raw path protection
+        }
+      }
+      for (const root of worktreesRoots) {
+        if (!existsSync(root)) continue;
+        let entries: import("node:fs").Dirent[];
+        try {
+          entries = await readdir(root, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!/^thr_[a-z0-9]+-\d+$/.test(entry.name)) continue;
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          const shellPath = join(root, entry.name);
+          let st: Awaited<ReturnType<typeof lstat>>;
+          try {
+            st = await lstat(shellPath);
+          } catch {
+            continue;
+          }
+          if (!st.isDirectory() || st.isSymbolicLink()) continue;
+          if (at - st.mtimeMs < 15 * 60_000) continue;
+          let shellReal = shellPath;
+          try {
+            shellReal = realpathSync(shellPath);
+          } catch {
+            // keep raw shellPath
+          }
+          if (
+            protectedShells.has(shellPath) ||
+            protectedShells.has(shellReal)
+          ) {
+            continue;
+          }
+          try {
+            await rmdir(shellPath);
+            summary.emptyShellsRemoved += 1;
+          } catch {
+            // ENOENT, ENOTEMPTY, EBUSY, EACCES safely leave non-empty/busy dirs intact
+          }
+        }
+      }
     }
     return ctx;
   };
@@ -3818,17 +5732,57 @@ export function createJanitor(deps: JanitorDeps) {
    * file), never argv. `partial` marks a best-effort snapshot — some
    * content could not be saved and the coordinator is told so.
    */
-  const rescueCommit = async (
-    path: string,
-    threadId: string,
-  ): Promise<{
+  interface SnapshotFingerprint {
+    head: string;
+    workTree: string;
+    indexTree: string;
+    untrackedTree: string | null;
+  }
+  interface SnapshotBuild {
     sha: string | null;
     partial: boolean;
-    /** §16.4 r29 п.5: the failing step and its error for the
-     * «снимок НЕ удался (<шаг>: <ошибка>)» coordinator line. */
     step?: string;
     error?: string;
-  }> => {
+    fingerprint: SnapshotFingerprint | null;
+  }
+
+  const sameFingerprint = (
+    a: SnapshotFingerprint | null,
+    b: SnapshotFingerprint | null,
+  ): boolean =>
+    !!a &&
+    !!b &&
+    a.head === b.head &&
+    a.workTree === b.workTree &&
+    a.indexTree === b.indexTree &&
+    a.untrackedTree === b.untrackedTree;
+
+  const revParse = async (path: string, rev: string): Promise<string | null> =>
+    (
+      await gitOut(deps.cmd, path, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        rev,
+      ])
+    )?.trim() || null;
+
+  /**
+   * §15.2 r34.38 / §16.4: build the normative stash-shaped snapshot.
+   * `S^1` is HEAD, `S^2` the index commit, optional `S^3` the untracked
+   * (plus intent-to-add) commit. Hidden tracked edits/deletions are part
+   * of the main tree, so the normative restore is exactly
+   * `git worktree add <dir> <ref>^1` + `git stash apply --index <ref>`.
+   */
+  const buildSnapshot = async (
+    path: string,
+    threadId: string,
+  ): Promise<SnapshotBuild> => {
+    const fail = (
+      step: string,
+      error: string,
+      sha: string | null = null,
+    ): SnapshotBuild => ({ sha, partial: true, step, error, fingerprint: null });
     const headRes = await gitRes(deps.cmd, path, [
       "rev-parse",
       "--verify",
@@ -3841,93 +5795,75 @@ export function createJanitor(deps: JanitorDeps) {
         partial: false,
         step: "rev-parse HEAD",
         error: headRes.stderr.trim() || `exit ${headRes.code}`,
+        fingerprint: null,
       };
     }
-    const stashRes = await gitRes(deps.cmd, path, ["stash", "create"]);
-    if (stashRes.code !== 0) {
-      return {
-        sha: null,
-        partial: false,
-        step: "stash create",
-        error: stashRes.stderr.trim() || `exit ${stashRes.code}`,
-      };
-    }
-    const w = stashRes.stdout.trim() || null;
-    const untracked =
-      (await gitOut(deps.cmd, path, [
-        "ls-files",
-        "-z",
-        "-o",
-        "--exclude-standard",
-      ])) ?? "";
-    // §15 п.3 (PLUG-202): `skip-worktree`/`assume-unchanged` edits are
-    // invisible to `stash create` too — flagged-and-changed files ride
-    // the untracked commit so their content survives. A failed probe
-    // marks the snapshot partial rather than silently skipping them.
-    const hidden = await hiddenChangedFiles(path);
-    const uFiles = [
-      ...new Set([
-        ...untracked.split("\0").filter(Boolean),
-        ...(hidden ?? []),
-      ]),
-    ];
-    if (!uFiles.length) {
-      return w === null && hidden !== null && !hidden.length
-        ? {
-            sha: null,
-            partial: false,
-            step: "snapshot",
-            error: "nothing to save",
-          }
-        : { sha: w, partial: hidden === null };
-    }
-    // §16.4 r29 п.4: the temporary index lives in a unique mkdtemp
-    // directory, not a pid+time name (a concurrent rescue of the same
-    // copy cannot collide with itself).
-    const tmpDir = mkdtempSync(join(tmpdir(), "jan-rescue-"));
-    const tmpIndex = join(tmpDir, "index");
-    const tmpPaths = join(tmpDir, "paths");
-    const env = { GIT_INDEX_FILE: tmpIndex };
-    const partialW = { sha: w, partial: true };
+
+    const itaOut = await gitOut(deps.cmd, path, [
+      "diff-files",
+      "-z",
+      "--name-only",
+      "--no-renames",
+      "--diff-filter=A",
+    ]);
+    if (itaOut === null) return fail("intent-to-add", "git diff-files failed");
+    const ita = itaOut.split("\0").filter(Boolean);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "jan-snapshot-"));
     try {
-      writeFileSync(tmpPaths, uFiles.join("\0"));
-      const ready = await gitOut(deps.cmd, path, ["read-tree", "--empty"], env);
-      const added =
-        ready === null
-          ? null
-          : await gitOut(
-              deps.cmd,
-              path,
-              [
-                "add",
-                `--pathspec-from-file=${tmpPaths}`,
-                "--pathspec-file-nul",
-              ],
-              env,
-            );
-      if (added === null) return partialW;
-      const uTree = (
-        await gitOut(deps.cmd, path, ["write-tree"], env)
-      )?.trim();
-      if (!uTree) return partialW;
-      const uSha = (
-        await gitOut(deps.cmd, path, [
-          "commit-tree",
-          uTree,
-          "-m",
-          `orchestrator rescue (untracked) ${threadId}`,
-        ])
-      )?.trim();
-      if (!uSha) return partialW;
-      if (!w) {
-        // Only untracked work: build a stash-shaped commit so the same
-        // `git stash apply` restore command works — index commit first,
-        // then the stash head with the untracked commit as third parent.
+      const indexPathRaw = await gitOut(deps.cmd, path, [
+        "rev-parse",
+        "--git-path",
+        "index",
+      ]);
+      if (!indexPathRaw) return fail("index-copy", "git index path unknown");
+      const indexPath = isAbsolute(indexPathRaw.trim())
+        ? indexPathRaw.trim()
+        : join(path, indexPathRaw.trim());
+      const wIndex = join(tmpDir, "index-w");
+      try {
+        copyFileSync(indexPath, wIndex);
+      } catch (e) {
+        return fail("index-copy", message(e));
+      }
+      const wEnv = { GIT_INDEX_FILE: wIndex };
+      if (
+        ita.length &&
+        (await gitOut(
+          deps.cmd,
+          path,
+          [...UPDATE_INDEX_FORCE_REMOVE_ARGS],
+          wEnv,
+          stdinPaths(ita),
+        )) === null
+      ) {
+        return fail("intent-to-add", "update-index --force-remove failed");
+      }
+
+      const stashRes = await gitRes(
+        deps.cmd,
+        path,
+        ["stash", "create"],
+        wEnv,
+      );
+      if (stashRes.code !== 0) {
+        return fail(
+          "stash create",
+          stashRes.stderr.trim() || `exit ${stashRes.code}`,
+        );
+      }
+      const w = stashRes.stdout.trim() || null;
+      let indexCommit: string | null = null;
+      let wBase: string | null = null;
+      if (w) {
+        indexCommit = await revParse(path, `${w}^2`);
+        wBase = await revParse(path, `${w}^{tree}`);
+      } else {
         const iTree = (
-          await gitOut(deps.cmd, path, ["write-tree"])
+          await gitOut(deps.cmd, path, ["write-tree"], wEnv)
         )?.trim();
-        if (!iTree) return { sha: uSha, partial: true };
-        const iSha = (
+        if (!iTree) return fail("write-tree", "temporary index write failed");
+        indexCommit = (
           await gitOut(deps.cmd, path, [
             "commit-tree",
             iTree,
@@ -3936,64 +5872,195 @@ export function createJanitor(deps: JanitorDeps) {
             "-m",
             `orchestrator rescue (index) ${threadId}`,
           ])
-        )?.trim();
+        )?.trim() ?? null;
+        wBase = indexCommit ? await revParse(path, `${indexCommit}^{tree}`) : null;
+      }
+      if (!indexCommit || !wBase) {
+        return fail("index-commit", "snapshot index commit could not be built");
+      }
+
+      const hidden = await hiddenChangedFiles(path);
+      const hiddenUnknown = hidden === null;
+      let wTree = wBase;
+      if (hidden && (hidden.changed.length || hidden.deleted.length)) {
+        const aIndex = join(tmpDir, "index-a");
+        if (
+          (await gitOut(deps.cmd, path, ["read-tree", wBase], {
+            GIT_INDEX_FILE: aIndex,
+          })) === null
+        ) {
+          return fail("hidden-index", "read-tree failed");
+        }
+        const aEnv = { GIT_INDEX_FILE: aIndex };
+        const both = [...new Set([...hidden.changed, ...hidden.deleted])];
+        if (
+          both.length &&
+          (await gitOut(
+            deps.cmd,
+            path,
+            [...UPDATE_INDEX_CLEAR_FLAGS_ARGS],
+            aEnv,
+            stdinPaths(both),
+          )) === null
+        ) {
+          return fail("hidden-index", "update-index flag clearing failed");
+        }
+        if (
+          hidden.deleted.length &&
+          (await gitOut(
+            deps.cmd,
+            path,
+            [...UPDATE_INDEX_FORCE_REMOVE_ARGS],
+            aEnv,
+            stdinPaths(hidden.deleted),
+          )) === null
+        ) {
+          return fail("hidden-index", "update-index --force-remove failed");
+        }
+        if (
+          hidden.changed.length &&
+          (await gitOut(
+            deps.cmd,
+            path,
+            [...UPDATE_INDEX_ADD_ARGS],
+            aEnv,
+            stdinPaths(hidden.changed),
+          )) === null
+        ) {
+          return fail("hidden-index", "update-index --add failed");
+        }
+        wTree = (
+          await gitOut(deps.cmd, path, ["write-tree"], aEnv)
+        )?.trim() ?? "";
+        if (!wTree) return fail("hidden-index", "write-tree failed");
+      }
+
+      const untrackedOut = await gitOut(deps.cmd, path, [
+        "ls-files",
+        "-z",
+        "-o",
+        "--exclude-standard",
+      ]);
+      if (untrackedOut === null) return fail("untracked", "git ls-files failed");
+      const uFiles = new Set(untrackedOut.split("\0").filter(Boolean));
+      for (const f of ita) {
+        try {
+          const st = await lstat(join(path, f));
+          if (st.isFile() || st.isSymbolicLink()) uFiles.add(f);
+        } catch {
+          // an intent-to-add path deleted from disk has no content to save
+        }
+      }
+      let untrackedCommit: string | null = null;
+      let untrackedTree: string | null = null;
+      if (uFiles.size) {
+        const bIndex = join(tmpDir, "index-u");
+        if (
+          (await gitOut(deps.cmd, path, ["read-tree", "--empty"], {
+            GIT_INDEX_FILE: bIndex,
+          })) === null
+        ) {
+          return fail("untracked", "read-tree --empty failed", w);
+        }
+        const bEnv = { GIT_INDEX_FILE: bIndex };
+        if (
+          (await gitOut(
+            deps.cmd,
+            path,
+            [...UPDATE_INDEX_ADD_ARGS],
+            bEnv,
+            stdinPaths([...uFiles].sort()),
+          )) === null
+        ) {
+          return fail("untracked", "update-index --add failed", w);
+        }
+        untrackedTree = (
+          await gitOut(deps.cmd, path, ["write-tree"], bEnv)
+        )?.trim() ?? null;
+        if (!untrackedTree) return fail("untracked", "write-tree failed", w);
+        untrackedCommit = (
+          await gitOut(deps.cmd, path, [
+            "commit-tree",
+            untrackedTree,
+            "-m",
+            `orchestrator rescue (untracked) ${threadId}`,
+          ])
+        )?.trim() ?? null;
+        if (!untrackedCommit) return fail("untracked", "commit-tree failed", w);
+      }
+
+      const headTree = await revParse(path, `${head}^{tree}`);
+      const indexTree = await revParse(path, `${indexCommit}^{tree}`);
+      if (!headTree || !indexTree) {
+        return fail("fingerprint", "tree resolution failed", w);
+      }
+      const fingerprint: SnapshotFingerprint = {
+        head,
+        workTree: wTree,
+        indexTree,
+        untrackedTree,
+      };
+      const clean =
+        wTree === headTree && indexTree === headTree && !untrackedCommit;
+      if (clean) {
         return {
-          sha:
-            (
-              await gitOut(deps.cmd, path, [
-                "commit-tree",
-                iTree,
-                "-p",
-                head,
-                "-p",
-                iSha ?? head,
-                "-p",
-                uSha,
-                "-m",
-                `orchestrator rescue ${threadId}`,
-              ])
-            )?.trim() ?? uSha,
-          partial: false,
+          sha: null,
+          partial: hiddenUnknown,
+          step: hiddenUnknown ? "hidden" : "snapshot",
+          error: hiddenUnknown ? "hidden files unproven" : "nothing to save",
+          fingerprint: hiddenUnknown ? null : fingerprint,
         };
       }
-      const wTree = (
-        await gitOut(deps.cmd, path, ["rev-parse", `${w}^{tree}`])
-      )?.trim();
-      const wIndex = (
-        await gitOut(deps.cmd, path, [
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          `${w}^2`,
-        ])
-      )?.trim();
-      if (!wTree || !wIndex) return partialW;
+      const args = [
+        "commit-tree",
+        wTree,
+        "-p",
+        head,
+        "-p",
+        indexCommit,
+        ...(untrackedCommit ? ["-p", untrackedCommit] : []),
+        "-m",
+        `orchestrator rescue ${threadId}`,
+      ];
+      const sha = (
+        await gitOut(deps.cmd, path, args)
+      )?.trim() ?? null;
+      if (!sha) return fail("commit-tree", "snapshot commit failed", w);
       return {
-        sha:
-          (
-            await gitOut(deps.cmd, path, [
-              "commit-tree",
-              wTree,
-              "-p",
-              head,
-              "-p",
-              wIndex,
-              "-p",
-              uSha,
-              "-m",
-              `orchestrator rescue ${threadId}`,
-            ])
-          )?.trim() ?? w,
-        partial: false,
+        sha,
+        partial: hiddenUnknown,
+        ...(hiddenUnknown
+          ? { step: "hidden", error: "hidden files unproven", fingerprint: null }
+          : { fingerprint }),
       };
     } finally {
       try {
         rmSync(tmpDir, { recursive: true, force: true });
       } catch {
-        // temp dir removal failed — harmless
+        // temp cleanup is best-effort
       }
     }
   };
+
+  /** §15.2: the fingerprint is built by exactly the same code as the
+   * snapshot itself (steps 1–5), just without writing any ref. */
+  const snapshotFingerprint = async (
+    path: string,
+  ): Promise<SnapshotFingerprint | null> =>
+    (await buildSnapshot(path, "fingerprint")).fingerprint;
+
+  const rescueCommit = async (
+    path: string,
+    threadId: string,
+  ): Promise<{
+    sha: string | null;
+    partial: boolean;
+    /** §16.4 r29 п.5: the failing step and its error for the
+     * «снимок НЕ удался (<шаг>: <ошибка>)» coordinator line. */
+    step?: string;
+    error?: string;
+    fingerprint?: SnapshotFingerprint | null;
+  }> => buildSnapshot(path, threadId);
 
   const RESCUE_PREFIX = "refs/orchestrator/rescue/";
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -4027,40 +6094,37 @@ export function createJanitor(deps: JanitorDeps) {
       .sort((a, b) => rescueN(base, a) - rescueN(base, b));
   };
 
-  /** The three trees that define a snapshot's content
-   * (`<rev>^{tree}`, `^2^{tree}`, `^3^{tree}` — worktree, index,
-   * untracked); null when even the main tree cannot be resolved. */
-  const snapshotTrees = async (
+  /** §15.2: read a snapshot ref's four-component fingerprint. */
+  const fingerprintOfRef = async (
     path: string,
-    rev: string,
-  ): Promise<string | null> => {
-    const parts: string[] = [];
-    for (const spec of ["^{tree}", "^2^{tree}", "^3^{tree}"]) {
-      const t =
-        (
-          await gitOut(deps.cmd, path, [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            `${rev}${spec}`,
-          ])
-        )?.trim() ?? "";
-      parts.push(t);
-    }
-    return parts[0] ? parts.join(" ") : null;
+    ref: string,
+  ): Promise<SnapshotFingerprint | null> => {
+    const head = await revParse(path, `${ref}^1`);
+    const workTree = await revParse(path, `${ref}^{tree}`);
+    const indexTree = await revParse(path, `${ref}^2^{tree}`);
+    const untrackedTree = await revParse(path, `${ref}^3^{tree}`);
+    if (!head || !workTree || !indexTree) return null;
+    return { head, workTree, indexTree, untrackedTree };
   };
 
-  /** §16.4 r29 п.3: unproven sameness counts as different — a repeated
-   * snapshot is cheaper than lost work. */
+  /** §16.4 r34.38: compare all four fingerprint components; unproven
+   * sameness counts as different. */
   const sameSnapshot = async (
     path: string,
     a: string,
     b: string,
-  ): Promise<boolean> => {
-    const ta = await snapshotTrees(path, a);
-    const tb = await snapshotTrees(path, b);
-    return ta !== null && ta === tb;
-  };
+  ): Promise<boolean> =>
+    sameFingerprint(
+      await fingerprintOfRef(path, a),
+      await fingerprintOfRef(path, b),
+    );
+
+  const sameFingerprintAsRef = async (
+    path: string,
+    fp: SnapshotFingerprint | null,
+    ref: string,
+  ): Promise<boolean> =>
+    sameFingerprint(fp, await fingerprintOfRef(path, ref));
 
   /**
    * §16.4: `thread.archived` AND `thread.deleted` (r29) for an executor
@@ -4154,7 +6218,7 @@ export function createJanitor(deps: JanitorDeps) {
     // but still holds work — rescue it the same way.
     if (!statusText.trim()) {
       const hidden = await hiddenChangedFiles(path);
-      if (!hidden?.length) return "clean";
+      if (!hidden || (!hidden.changed.length && !hidden.deleted.length)) return "clean";
     }
     // §16.4 r29 п.2: another LIVE thread of the same env (not
     // archived, not deleted, not the event's own) keeps the env — BB
@@ -4277,6 +6341,7 @@ export function createJanitor(deps: JanitorDeps) {
       });
     const snap = await rescueCommit(path, thread.id);
     if (!snap.sha) {
+      if (!snap.partial && snap.error === "nothing to save") return "clean";
       const step = snap.step ?? "snapshot";
       const error = snap.error ?? "unknown";
       const delivered = await sendLine(failLine(step, error));
@@ -4290,12 +6355,21 @@ export function createJanitor(deps: JanitorDeps) {
     }
     const refBase = `${RESCUE_PREFIX}${thread.id}`;
     const existing = await listRescueRefs(path, thread.id);
-    const latest = existing[existing.length - 1];
-    if (latest && (await sameSnapshot(path, snap.sha, latest))) {
-      // §16.4 r29 п.3: same content already saved — no ref, no line.
+    // §16.4 r34.38: compare against EVERY snapshot ref of the thread,
+    // not only the highest N — the janitor's silent superseded snapshot
+    // may sit below later unrelated snapshots.
+    let unchangedRef: string | null = null;
+    for (const candidateRef of existing) {
+      if (await sameSnapshot(path, snap.sha, candidateRef)) {
+        unchangedRef = candidateRef;
+        break;
+      }
+    }
+    if (unchangedRef) {
+      // Same content already saved — no ref, no ledger row, no line.
       log.info?.(
         `orchestrator janitor: rescue ${thread.id}: ` +
-          `snapshot unchanged — already saved at ${latest}`,
+          `snapshot unchanged — already saved at ${unchangedRef}`,
       );
       return "unchanged";
     }
@@ -4310,7 +6384,7 @@ export function createJanitor(deps: JanitorDeps) {
       (m, r) => Math.max(m, rescueN(refBase, r)),
       0,
     );
-    let n = Math.max(1, maxN);
+    let n = maxN === 0 ? 1 : maxN + 1;
     let candidate = maxN === 0 ? refBase : `${refBase}-${maxN + 1}`;
     let ref: string | null = null;
     let updateErr: string | null = null;
@@ -4528,6 +6602,44 @@ export function createJanitor(deps: JanitorDeps) {
       }
     }
     const liveThread = (x: ThreadDto) => !x.archivedAt && !x.deletedAt;
+    const cascadeThreadsForEnv = (
+      roots: ThreadDto[],
+      all: ThreadDto[],
+    ): ThreadDto[] => {
+      const childrenOf = new Map<string, ThreadDto[]>();
+      for (const t of all) {
+        for (const p of [t.parentThreadId, t.sourceThreadId]) {
+          if (!p) continue;
+          const list = childrenOf.get(p) ?? [];
+          list.push(t);
+          childrenOf.set(p, list);
+        }
+      }
+      const seen = new Set<string>();
+      const out: ThreadDto[] = [];
+      const queue = [...roots];
+      for (const r of roots) seen.add(r.id);
+      while (queue.length) {
+        const cur = queue.shift()!;
+        out.push(cur);
+        for (const c of childrenOf.get(cur.id) ?? []) {
+          if (!seen.has(c.id)) {
+            seen.add(c.id);
+            queue.push(c);
+          }
+        }
+      }
+      return out;
+    };
+    const taskVisibilityBlocked = (list: ThreadDto[]): string | null => {
+      for (const x of list) {
+        if (x.archivedAt != null || x.deletedAt != null) continue;
+        if (x.visibility === "hidden") continue;
+        if (x.visibility === "visible") return "visible-thread";
+        return "visibility-unknown";
+      }
+      return null;
+    };
 
     for (const envId of envIds) {
       const env = await showEnvironment(envId);
@@ -4549,6 +6661,13 @@ export function createJanitor(deps: JanitorDeps) {
       const envThreads = threadsAll.filter(
         (x) => x.environmentId === envId && liveThread(x),
       );
+      const visBlocked = taskVisibilityBlocked(
+        cascadeThreadsForEnv(envThreads, threadsAll),
+      );
+      if (visBlocked) {
+        keepEnv(envId, visBlocked);
+        continue;
+      }
       // §16.9 п.1: a live coordinator-role thread protects its env and
       // branch even before a binding is registered (an executor
       // promoted to coordinator keeps its env until a dedicated
@@ -4615,8 +6734,14 @@ export function createJanitor(deps: JanitorDeps) {
       }
       let dirty = statusText.trim().length > 0;
       if (!dirty) {
+        // An unproven hidden-files check cannot call the copy clean —
+        // it is kept, not archived (§15.2 «hidden-unknown»).
         const hidden = await hiddenChangedFiles(path);
-        dirty = !!hidden?.length;
+        if (!hidden) {
+          keepEnv(envId, "hidden-unknown");
+          continue;
+        }
+        dirty = hidden.changed.length > 0 || hidden.deleted.length > 0;
       }
       if (dirty) {
         const threadRef =
@@ -4702,6 +6827,23 @@ export function createJanitor(deps: JanitorDeps) {
         continue;
       }
 
+      // §15.2 п.1: pre-archive re-read of visibility gate right before archive.
+      const freshThreads = await listThreads();
+      if (freshThreads === null) {
+        keepEnv(envId, "threads-unknown");
+        continue;
+      }
+      const freshEnvThreads = freshThreads.filter(
+        (x) => x.environmentId === envId && liveThread(x),
+      );
+      const freshVisBlocked = taskVisibilityBlocked(
+        cascadeThreadsForEnv(freshEnvThreads, freshThreads),
+      );
+      if (freshVisBlocked) {
+        keepEnv(envId, freshVisBlocked);
+        continue;
+      }
+
       // Вершины — в журнал и базу ДО архива (сбой ниже оставляет SHA).
       const tip = tipSha ?? headSha ?? null;
       log.info?.(
@@ -4715,7 +6857,7 @@ export function createJanitor(deps: JanitorDeps) {
           projectId: env?.projectId ?? null,
           path,
           branch: envBranch,
-          threadId: envThreads[0]?.id ?? null,
+          threadId: freshEnvThreads[0]?.id ?? null,
           state: "kept",
           reason: "removing",
           tipSha: tip,
@@ -4726,7 +6868,7 @@ export function createJanitor(deps: JanitorDeps) {
       // разархив уже заархивированных, копия остаётся.
       const done: string[] = [];
       let archiveFailed = false;
-      for (const x of envThreads) {
+      for (const x of freshEnvThreads) {
         const res = await deps.bbCli.run(["thread", "archive", x.id]);
         if (res.exitCode !== 0) {
           archiveFailed = true;
@@ -4941,7 +7083,9 @@ export function createJanitor(deps: JanitorDeps) {
         .filter(
           (i) =>
             i.state !== "removed" &&
-            i.reason === "merged-ready" &&
+            (i.reason === "merged-ready" ||
+              i.reason === "zero-commit-ready" ||
+              i.reason === "superseded-ready") &&
             lastRunRow(i),
         )
         .map((i) => ({

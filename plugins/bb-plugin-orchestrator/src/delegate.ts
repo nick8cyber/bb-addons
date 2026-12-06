@@ -1889,7 +1889,7 @@ export async function dispatchToRoute(
     } catch (err: any) {
       if (err?.code === "spec-gate-violation") {
         if (opts.onDispatchFailure === "fail") {
-          store.setStatus(row.id, "failed");
+          store.markFailedFinal(row.id, "not-reissuable", now());
         } else {
           store.remove(row.id);
         }
@@ -2794,7 +2794,7 @@ async function refuseDispatch(
       // written atomically above
     } else {
       deps.store.inTransaction(() => {
-        deps.store.setStatus(row.id, "failed");
+        deps.store.markFailedFinal(row.id, "not-reissuable", Date.now());
         if (row.level === "release-audit") {
           deps.store.addSetupError(row.id, machineCode, detail);
         }
@@ -3353,7 +3353,7 @@ async function dispatchViaSpawn(
       return { threadId, status: "cancelled", setupErrors: [], baseUnchecked };
     }
     if (opts.onDispatchFailure === "fail") {
-      store.setStatus(row.id, "failed");
+      store.markFailedFinal(row.id, "not-reissuable", Date.now());
     } else {
       store.remove(row.id);
     }
