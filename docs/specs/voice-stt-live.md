@@ -104,11 +104,15 @@
 в черновик; результат без композера — тап копирует текст и закрывает;
 `done` и `error` с `canRetry === false` [new] — тап закрывает (ошибка
 авто-скрывается через 8 с). Если `phase === "error"` и `canRetry === true`
-[new] (сохранён `RetryPayload` [new]), 8-секундное авто-скрытие
-отключено, `cardHint` показывает «Запись сохранена. Нажмите — повторить
-отправку (Esc — закрыть)», а тап по плашке вызывает `voiceRecorder.retry()`
-[new]; `Esc` (`dismiss()`) или старт новой записи сбрасывают буфер.
-Отдельных кнопок «Вставить»/«Отмена»/«Копировать»/× нет. Плашка
+[new] (сохранён снимок `RetryPayload` [new], §4.3б), 8-секундный таймер
+авто-скрытия не взводится вовсе, `cardHint` показывает «Запись сохранена.
+Нажмите — повторить отправку (Esc — закрыть)», а тап по плашке вызывает
+`voiceRecorder.retry()` [new] (повтор одиночный: пока идёт отправка,
+плашка в `finishing` и новые тапы игнорируются, §4.3б). Снимок
+сбрасывается только **явным отказом от записи** — единый список §4.3а:
+`Esc`, крестик, перенос (`drag`), старт новой записи; авто-скрытие
+плашки `done` и `error` без `canRetry` снимка не держит (его к этому
+моменту уже нет, §4.3б). Отдельных кнопок «Вставить»/«Отмена»/«Копировать»/× нет. Плашка
 поднимается над клавиатурой: нижний отступ 96 px плюс закрытая
 снизу часть окна (`окно − (visualViewport.offsetTop + height)`).
 На узком экране (≤ 640 px) плашка во всю ширину,
@@ -141,23 +145,42 @@
   плашке или Enter → `end`; сдвиг > 10 px = перенос. Команда и футер —
   toggle. Внутри рекордера `pressStart(…, {hold:true})` отключает окно
   выбора режима (400 мс) — его уже сделал FAB.
-- `Esc` и перенос (`drag` в push-to-talk) → `cancel` (без вставки и без
-  отправки на движки).
-- `pagehide` (`onPageHide`): в фазе `finishing` не отменяет распознавание
-  (только гасит микрофон `capture.stop()`); при активной записи
-  (`recording`/`reconnecting`) с захваченным звуком (`pcm.length > 0` или
-  `capture.isRecorderMode?.()`) запускает `recorder.stop()` вместо
-  `cancel("pagehide")`; пустую запись без захваченного звука по-прежнему
-  отменяет.
+- **Явный отказ от записи** (единый список §4.3а: `Esc`, крестик,
+  перенос `drag`, старт новой записи) — единственное, что выбрасывает
+  наговоренное аудио и снимок `RetryPayload` [new]. `Esc` и перенос
+  (`drag` в push-to-talk) во время записи или `finishing` → `cancel` (без
+  вставки и без отправки на движки); `Esc` или крестик на плашке
+  `error` с `canRetry === true` [new] → `dismiss()` со сбросом снимка;
+  старт новой записи сбрасывает снимок в `pressStart`. `dismiss()` —
+  отказ, только когда его вызвал один из этих жестов; авто-скрытие
+  (`done` по таймеру, `error` без `canRetry` через 8 с) снимка не трогает,
+  потому что снимка в этих состояниях уже нет (§4.3б).
+- `pagehide` (`onPageHide`) — **не** отказ от записи, три случая:
+  1. пустая запись (фаза `recording`/`reconnecting`, звук не захвачен:
+     `pcm.length === 0` и не режим `MediaRecorder`) → `cancel("pagehide")`;
+  2. непустая запись (`recording`/`reconnecting`, `pcm.length > 0` или
+     `capture.isRecorderMode?.()`) → авто-завершение
+     `recorder.stop({ warm: false })` [new] вместо `cancel`. Следующей
+     строкой `capture.stop()` **не** вызывается: синхронный
+     `closePipeline` → `discardRecorder()` убил бы живой `MediaRecorder` до
+     `flushStream()` и очистил `mrChunks`. Опция `warm: false` [new]
+     гасит микрофон без прогрева (`capture.stop()` вместо
+     `capture.park(warmMs)`) внутри `stop()` — только **после**
+     `flushStream()` / `finishRecording()` и снятия снимка (§4.3б); в
+     пути Web Audio — при переходе в `finishing`, когда `pcm[]` уже у
+     рекордера;
+  3. `finishing` (включая повтор `retry()` [new]) → распознавание не
+     отменяется, гасится только микрофон `capture.stop()`, и эта
+     остановка недеструктивна для уже снятого снимка.
 - Enter в оверлее → `end` + вставка (submit черновика НЕ делаем никогда).
 - Нажатие FAB во время записи — стоп на отпускании (§3.1 п. 1). Нажатие,
   пока показан результат или ошибка (`done`/`error`), закрывает плашку,
-  сбрасывает сохранённый `RetryPayload` [new] и сразу начинает новую
-  запись (раньше игнорировалось — при медленном финале вторая диктовка
-  подряд «не нажималась»); на самой плашке при `canRetry === true` [new]
-  тап повторяет отправку (`retry()` [new]), а `Esc`/`dismiss()` сбрасывают
-  снимок. Нажатия во время обработки финала (`finishing`) — игнор с
-  визуалом (тряска плашки); одновременных сессий нет.
+  сбрасывает сохранённый `RetryPayload` [new] (старт новой записи — явный
+  отказ) и сразу начинает новую запись (раньше игнорировалось — при
+  медленном финале вторая диктовка подряд «не нажималась»); на самой
+  плашке при `canRetry === true` [new] тап повторяет отправку (`retry()`
+  [new]). Нажатия во время обработки финала (`finishing`, в том числе
+  повтора) — игнор с визуалом (тряска плашки); одновременных сессий нет.
 
 ## 4. Протокол: клиент (app) ↔ server entry
 
@@ -224,9 +247,23 @@
 ### 4.3а. Обрыв сокета, деградация в локальный буфер и сохранность речи
 
 Инвариант (ADR-0063 [new]): **если микрофон захватил хотя бы один
-непустой кусок речи и пользователь явно не нажал `Esc` / крестик /
-перенос (`drag`), наговоренное аудио никогда не уничтожается из-за лагов
-сервера, таймаутов сокета, зависания декодера или ошибки доставки.**
+непустой кусок речи и пользователь явно не отказался от записи,
+наговоренное аудио никогда не уничтожается из-за лагов сервера,
+таймаутов сокета, зависания декодера, ухода со страницы или ошибки
+доставки.**
+
+**Явный отказ от записи** — единый закрытый список (тот же в §3.2, §3.3
+и ADR-0063):
+
+1. `Esc`;
+2. крестик — явное закрытие плашки пользователем через `dismiss()` (в
+   текущем UI отдельной кнопки × нет, §3.2; это изменение кнопок не
+   добавляет, на клавиатуре закрытие — тот же `Esc`);
+3. перенос кнопки (`drag`) во время push-to-talk;
+4. старт новой записи (FAB, команда, футер — `pressStart`).
+
+Больше ничего — ни `pagehide`, ни авто-скрытие плашки, ни таймауты, ни
+ошибки — отказом не считается и наговоренное не выбрасывает.
 
 - Клиент держит **свою копию всего записанного PCM** (`pcm[]`, она же идёт
   в WAV-фоллбэк).
@@ -244,27 +281,122 @@
   `pcm[]` (`fail()` — только при явном `/живой ввод выключен/i`).
 - **Обрыв посреди записи:** клиент продолжает захват локально, оверлей
   «переподключение»; серверная сессия при разрыве умирает — резюма нет.
-- **Финиш при мёртвом сокете:** флаг `everConnected` [new] выставляется в
-  `true` при первом `a.helloSent = true`. На `stop()` при мёртвом сокете:
-  если `everConnected === false` [new] — сразу `fileFallback()` без
-  попытки реплея; если `everConnected === true` [new] — новая сессия с
-  реплеем всего PCM (`replayAndFinish()`, бюджет `RECONNECT_TIMEOUT_MS` =
-  2 000 мс вместо 5 000 мс), при провале → WAV → `liveFallback` (файловая
-  цепочка через host-RPC; `skipStages` не нужен — Gemini не трогали).
-- **Повторная отправка при сбое фоллбэка:** перед `fileFallback()` /
-  `finishRecording()` при непустом звуке сохраняется снимок
-  `RetryPayload` [new] (`{ kind: "pcm", wav: Uint8Array }` | `{ kind: "file", audio: RecordedAudio }`).
-  Ошибка распознавания на `finishing` останавливает микрофон, сохраняет
-  `RetryPayload` [new], переводит в `phase: "error"` и `canRetry: true`
-  [new]. Повторная отправка запускается через `recorder.retry()` [new];
-  `Esc`, `dismiss()` или новая запись очищают снимок.
-- **Серверный ретрай хост-демона и `/tmp`:** в `plugins/bb-plugin-voice-stt/server.ts`
-  (`callTranscribe`, `liveFallback`) при `primaryHostId() === null` или
-  транзиентной ошибке `/host is not connected|no primary machine is connected/i`
-  выполняется одна повторная попытка через `HOST_RETRY_DELAY_MS` = 1 500 мс
-  [new]. В `runTranscribeChain` (`plugins/bb-plugin-voice-stt/src/chain.ts`)
-  перед `mkdtemp(join(context.tempDir, "voice-stt-"))` вызывается
+- **Финиш при мёртвом сокете:** флаг сессии записи `canReplay` [new]
+  решает, есть ли смысл в реплее:
+  - в `pressStart` → `false`;
+  - при `a.helloSent = true` → `true` (сервер принял сокет, быстрый
+    обрыв после `hello` лечится реплеем);
+  - при деградации старта по таймауту `readyTimeoutMs` (`readySeen ===
+    false`) или при ошибке `liveToken` → явно `false` (сервер занят или
+    недоступен — реплей не успеет).
+
+  На `stop()` при мёртвом сокете:
+  - `canReplay === false` [new] (сбой `liveToken`, таймаут `ready`,
+    `hello` не уходил) — сразу `fileFallback()` (WAV → `liveFallback`) без
+    `replayAndFinish()`;
+  - `canReplay === true` [new] (обрыв после `hello` до таймаута `ready`
+    или после `ready`) — новая сессия с реплеем всего PCM
+    (`replayAndFinish()`, бюджет `RECONNECT_TIMEOUT_MS` = 2 000 мс вместо
+    5 000 мс), при провале → WAV → `liveFallback` (файловая цепочка через
+    host-RPC; `skipStages` не нужен — Gemini не трогали).
+- **Повторная отправка при сбое доставки** — снимок `RetryPayload` [new]
+  и `retry()` [new], порядок и жизненный цикл — §4.3б.
+- **Серверный ретрай отключения хоста** (`plugins/bb-plugin-voice-stt/server.ts`):
+  оба серверных пути, которые зовут host-RPC `voice-stt.transcribe`,
+  идут через один общий helper `withHostRetry` [new]:
+  1. `callTranscribe` — RPC `liveFallback` клиента и остальные вызовы
+     через `callTranscribe` (RPC/AI/CLI);
+  2. замыкание `liveFallback` WS-финиша — зависимость `fallback`,
+     переданная в `createLiveVoiceHandler` (§4.5).
+
+  `withHostRetry(fn)` [new] вызывает `fn()`; если она отклонена с
+  транзиентной ошибкой `/host is not connected|no primary machine is connected/i`
+  (в том числе из `requirePrimaryHostId()` при `primaryHostId() === null`),
+  ждёт `HOST_RETRY_DELAY_MS` = 1 500 мс [new] и вызывает `fn()` ровно ещё
+  раз. `fn` заново резолвит `hostId` и `readConfig()` на каждой попытке.
+  Другие ошибки и результат `{ ok: false }` цепочки не повторяются;
+  отменённый `signal` — тоже. Вторая неудача отдаётся вызывающему как
+  раньше.
+- **`/tmp` host-воркера:** в `runTranscribeChain`
+  (`plugins/bb-plugin-voice-stt/src/chain.ts`) перед
+  `mkdtemp(join(context.tempDir, "voice-stt-"))` вызывается
   `mkdir(context.tempDir, { recursive: true })`.
+
+### 4.3б. Снимок записи `RetryPayload` и повторная отправка
+
+1. **Тип** (`plugins/bb-plugin-voice-stt/src/ui/recorder.ts`):
+   `RetryPayload` [new] = `{ kind: "pcm", wav: Uint8Array }` |
+   `{ kind: "file", parts: Blob[], mimeType: string, filename: string }`.
+   Вариант `file` держит **собственный** массив ссылок на куски
+   (`Blob` неизменяемы); байты собираются при отправке.
+2. **Когда снимается.** Синхронно в `recorder.stop()` при переходе в
+   `finishing`, если звук непустой:
+   - путь PCM (Web Audio, потоковый `MediaRecorder` с живым концом) —
+     `{ kind: "pcm", wav: pcmToWav(concatPcm(pcm)) }` (после `stop()`
+     `pcm[]` не растёт);
+   - файловый путь `MediaRecorder` (файловый режим или потоковый с
+     `hasUndecodedTail` [new]; в том числе при авто-завершении по
+     `pagehide`) — `capture.snapshotRecording()` [new]: синхронная копия
+     `[...mrChunks]` + `mrMime` + имя файла, **до** `mr.stop()` (то есть до
+     `finishRecording()`) и до любого `capture.stop()`. Нет кусков или все
+     пустые → `null`.
+3. **Порядок файлового пути `MediaRecorder` (гонка с `pagehide`):**
+   1. `recorder.stop()` в одном синхронном такте: снимок →
+      `retryPayload`, `phase: "finishing"`, вызов
+      `capture.finishRecording()`;
+   2. `finishRecording()` в синхронной части (до первого `await`)
+      забирает владение `mr`, массивом `mrChunks` и `mrMime`: финальный
+      `dataavailable` этого `mr` дописывается в забранный массив, а
+      последующие `capture.stop()` / `discardRecorder()` могут только
+      остановить `mr`, но не очистить забранный массив;
+   3. ожидание `mr.onstop` ограничено `RECORDER_STOP_TIMEOUT_MS` =
+      1 500 мс [new] (`plugins/bb-plugin-voice-stt/src/ui/capture.ts`);
+      финальный `ondataavailable`, пришедший до таймаута, добирается в
+      файл; по таймауту файл собирается из уже полученных кусков (не
+      меньше снимка);
+   4. при `stop({ warm: false })` [new] микрофон гасится (`capture.stop()`)
+      только здесь — после того как `finishRecording()` вернул файл или
+      истёк таймаут; без опции — `capture.park(warmMs)`, как раньше;
+   5. готовый файл заменяет снимок (`parts: [new Blob([rec.bytes])]`) и
+      уходит в `liveFallback`;
+   6. `finishRecording()` вернул `null` или бросил при непустом снимке —
+      это не тишина и не тихая потеря: `reportDiag("recorder file lost
+      after non-empty snapshot")`, `phase: "error"`, `canRetry: true`
+      (повтор отправит снимок). `null` при пустом снимке — «тишина», как
+      раньше.
+4. **Ошибка на `finishing`** (`res.ok === false`, исключение или таймаут
+   RPC, `HTTP <status>`, провал реплея и фоллбэка, вачдог финала) при
+   `retryPayload !== null` → микрофон останавливается, снимок
+   сохраняется, `phase: "error"`, `canRetry: true` [new]; при
+   `retryPayload === null` → обычный `fail()` (`canRetry: false`). В
+   состоянии `error` с `canRetry` хук клавиатуры остаётся подключённым,
+   чтобы `Esc` закрывал плашку (`dismiss()` со сбросом снимка).
+5. **`retry()` [new]** — одиночный (single-flight):
+   - работает только при `phase === "error"` и `retryPayload !== null`,
+     иначе ничего не делает (повторный тап или вызов во время повтора в
+     `finishing` игнорируется);
+   - синхронно переводит в `phase: "finishing"`, `canRetry: false`,
+     `notice: "повторяю отправку…"`, подключает хуки `Esc`/`pagehide`;
+   - шлёт `callRpc("liveFallback", …)`: `pcm` →
+     `filename: "live-dictation.wav"`; `file` → байты из `parts`,
+     `mimeType`, `filename`;
+   - успех → `deliver`; повторная ошибка → снова `phase: "error"`,
+     `canRetry: true` с тем же снимком.
+   Цель вставки (`target`, композер из исходного `pressStart`) между
+   попытками сохраняется: ни ошибка, ни `teardown()`, ни `retry()` её не
+   меняют и не обнуляют; заменяет её только новый `pressStart`. Ушёл
+   композер — текст остаётся в плашке, как в §3.3.
+6. **Очистка снимка:**
+   - любой `deliver` (первый или повторный, включая «тишина» и «композер
+     недоступен — текст ниже») всегда обнуляет `retryPayload` до
+     перехода в `done`;
+   - явный отказ от записи (список выше) обнуляет `retryPayload`;
+   - отсюда инвариант: `retryPayload !== null` только в `finishing` и
+     `error`, а `canRetry === (phase === "error" && retryPayload !== null)`.
+     Авто-скрытие `done` (`armDismiss`) и 8-секундное скрытие `error` без
+     `canRetry` аудио в памяти не оставляют.
+7. Снимок живёт только в памяти вкладки; сохранение между перезагрузками
+   страницы — вне охвата `0.1.29`.
 
 ### 4.4. Финиш живого стрима (отличается от файлового §6.6!)
 
@@ -325,7 +457,7 @@ codex/groq multipart.
 |---|---|
 | `liveToken` / `clientLog` (`RPC_SHORT_TIMEOUT_MS` [new]) | ≤ 10 с |
 | `ready` сокета (`READY_TIMEOUT_MS`, превышение → локальный буфер без потери речи) | ≤ 8 с |
-| `replayAndFinish` при обрыве сокета (`RECONNECT_TIMEOUT_MS`, если `everConnected` [new]) | ≤ 2 с |
+| `replayAndFinish` при обрыве сокета (`RECONNECT_TIMEOUT_MS`, если `canReplay` [new]) | ≤ 2 с |
 | запись | ≤ 5 мин (auto-end) |
 | `end` → final (settle/cap §4.4) | ≤ 6 c |
 | клиентский `liveFallback` (`RPC_FALLBACK_TIMEOUT_MS` [new], включая ретрай хоста `HOST_RETRY_DELAY_MS` [new]) | ≤ 70 с |
@@ -503,7 +635,12 @@ WebKit оставляет AudioContext «running», но граф не ренд�
   файл содержит всю запись) или нет `OfflineAudioContext`: живая сессия
   отменяется (`cancel` с причиной), плашка «живого текста не будет —
   распознаю после записи»; по концу записи файл → RPC `liveFallback` (с
-  `mimeType`) → файловая цепочка gemini→codex→groq → вставка;
+  `mimeType`) → файловая цепочка gemini→codex→groq → вставка. Сборка
+  файла (`0.1.29`): снимок `capture.snapshotRecording()` [new] до
+  `mr.stop()`, `finishRecording()` синхронно забирает владение кусками,
+  ожидание `mr.onstop` ограничено `RECORDER_STOP_TIMEOUT_MS` [new]; пустой
+  результат после непустого снимка — ошибка с `canRetry` [new], не
+  «тишина» (порядок — §4.3б);
 - на touch Web Audio помечается мёртвым до перезагрузки страницы —
   следующие записи сразу идут запасным режимом; тёплый поток держится и
   в нём (новый MediaRecorder без getUserMedia);
@@ -565,7 +702,11 @@ skipped: phase X`). Сервер логирует итог файлового р
    (> 24 px) → запись отменена, кнопка переносится.
 5. Битый ключ Gemini → `final` с `engine:"codex"`, `degraded:true`.
 6. Запись > 5 мин → auto-end, текст вставлен.
-7. Уход со страницы во время записи → cancel, сессий в логе не висит.
+7. Уход со страницы (`pagehide`), три случая: пустая запись (звук ещё не
+   захвачен) → `cancel`, сессий в логе не висит; непустая запись →
+   авто-завершение (`stop({ warm: false })` [new]), текст распознаётся и
+   вставляется, микрофон гаснет; `finishing` → распознавание не
+   отменяется, `deliver` вставляет текст (без `deliver skipped: phase idle`).
 
 Проверено 07.11 (WebKit, эмуляция iPhone 15 и окно 1440×900, touch- и
 mouse-события): п. 1–4, 7; плюс реальные диктовки владельца с телефона
@@ -589,8 +730,8 @@ UI живого режима менялся по обратной связи в�
 
 - `docs/adr/0063-voice-stt-zero-loss-dictation.md` [new] (`ADR-0063` [new])
 - `docs/specs/acceptance/PLUG-491.md` [new]
-- `plugins/bb-plugin-voice-stt/src/ui/recorder.ts`: `RetryPayload` [new], `RecorderView.canRetry` [new], `canRetry` [new], `retry` [new], `everConnected` [new]
-- `plugins/bb-plugin-voice-stt/src/ui/capture.ts`: `DECODE_TIMEOUT_MS` [new], `FLUSH_TOTAL_TIMEOUT_MS` [new], `STREAM_MAX_BLOB_BYTES` [new], `RECORDER_STALL_MS` [new], `hasUndecodedTail` [new], `decodedChunkCount` [new], `lastDecodedSamples` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/recorder.ts`: `RetryPayload` [new], `retryPayload` [new], `RecorderView.canRetry` [new], `retry` [new], `canReplay` [new], опция `stop({ warm })` — `warm` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/capture.ts`: `DECODE_TIMEOUT_MS` [new], `FLUSH_TOTAL_TIMEOUT_MS` [new], `STREAM_MAX_BLOB_BYTES` [new], `RECORDER_STALL_MS` [new], `RECORDER_STOP_TIMEOUT_MS` [new], `hasUndecodedTail` [new], `snapshotRecording` [new], `decodedChunkCount` [new], `lastDecodedSamples` [new]
 - `plugins/bb-plugin-voice-stt/src/ui/rpc.ts`: `RPC_SHORT_TIMEOUT_MS` [new], `RPC_FALLBACK_TIMEOUT_MS` [new]
-- `plugins/bb-plugin-voice-stt/server.ts`: `HOST_RETRY_DELAY_MS` [new]
-- `plugins/bb-plugin-voice-stt/tests/server-fallback-retry.test.ts` [new] (опционально для P8, альтернатива — `plugins/bb-plugin-voice-stt/tests/contract.test.ts`)
+- `plugins/bb-plugin-voice-stt/server.ts`: `HOST_RETRY_DELAY_MS` [new], `withHostRetry` [new]
+- `plugins/bb-plugin-voice-stt/tests/server-fallback-retry.test.ts` [new] (P8, P9)
