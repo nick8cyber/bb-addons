@@ -57,6 +57,8 @@ import {
   accountsEnabled,
   conversationAccount,
   checkIneligibleBreaker,
+  clearAccountGroupQuotaCooldown,
+  effectiveCooldownUntilMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
   isAccountIneligible,
@@ -66,6 +68,7 @@ import {
   isAgentMarkerCandidate,
   isAuthDead,
   isModelRefusal,
+  isQuotaCooldownOnly,
   isTosDisabled,
   isValidationRequired,
   listAccounts,
@@ -74,8 +77,10 @@ import {
   markAccountCooldown,
   markAccountIneligible,
   markAccountModelUnsupported,
+  markAccountQuotaCooldown,
   markAccountUse,
   pickAccount,
+  reconcileAccountQuotaCooldown,
   rememberConversation,
   saveAccountModelRecord,
   saveLedger,
@@ -114,6 +119,7 @@ import {
 import {
   fileTokenStorageEnv,
   parseAgyModelsOutput,
+  parseAgyUsageQuota,
   resolveAgyCommand,
 } from "./agy-cli.js";
 import {
@@ -850,6 +856,8 @@ interface WSession {
   /** Session is being rebuilt from a thread record (unknown-session
    * restore): every queued turn waits until the resume resolves. */
   restoring: boolean;
+  /** Session is reconciling a quota cooldown via `agy -p /usage`. */
+  quotaProbing: boolean;
   rotationCause: RotationCause | null;
   armedError: ArmedError | null;
   waitTimer: NodeJS.Timeout | null;
@@ -926,6 +934,7 @@ function newSession(threadId: string, cwd: string): WSession {
     reasoningLevel: undefined,
     rotating: false,
     restoring: false,
+    quotaProbing: false,
     rotationCause: null,
     armedError: null,
     waitTimer: null,
@@ -1981,14 +1990,13 @@ function buildLaunch(session: WSession): string | null {
     },
     nativeReasoning: {
       configId: "thought_level",
-      supportedLevels: THOUGHT_LEVELS,
+      supportedLevels: [...THOUGHT_LEVELS, "xhigh"],
       defaultLevel: "medium",
       levelValues: {
         none: "low",
-        xhigh: "high",
-        ultra: "high",
-        ultracode: "high",
-        max: "high",
+        ultra: "xhigh",
+        ultracode: "xhigh",
+        max: "xhigh",
       },
     },
   };
@@ -3106,6 +3114,7 @@ function drainQueue(session: WSession): void {
       session.stopped ||
       session.bridgeTurnBusy ||
       session.restoring ||
+      session.quotaProbing ||
       session.queue.length === 0
     ) {
       return;
@@ -3183,6 +3192,175 @@ function drainQueue(session: WSession): void {
 // Rotation automaton (spec §3)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Live `/usage` quota reconciliation for quota-cooled pool accounts
+// ---------------------------------------------------------------------------
+
+const DEFAULT_QUOTA_PROBE_TTL_MS = 30_000;
+const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 10_000;
+const quotaProbeLastAtMs = new Map<string, number>();
+const inFlightQuotaProbes = new Map<string, Promise<boolean>>();
+
+function quotaProbeTtlMs(): number {
+  const raw = Number(process.env.AGY_QUOTA_PROBE_TTL_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_QUOTA_PROBE_TTL_MS;
+}
+
+function quotaProbeTimeoutMs(): number {
+  const raw = Number(process.env.AGY_QUOTA_PROBE_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTA_PROBE_TIMEOUT_MS;
+}
+
+function canProbeQuotaUsage(label: string, nowMs = Date.now()): boolean {
+  if (
+    dataDir === "" ||
+    !accountsEnabled(process.env) ||
+    process.env.AGY_QUOTA_PROBE === "0"
+  ) {
+    return false;
+  }
+  if (inFlightQuotaProbes.has(label)) {
+    return true;
+  }
+  const lastAt = quotaProbeLastAtMs.get(label);
+  if (lastAt !== undefined && nowMs - lastAt < quotaProbeTtlMs()) {
+    return false;
+  }
+  const ledger = loadLedger(dataDir);
+  const entry = ledger.accounts[label];
+  if (!isQuotaCooldownOnly(entry, nowMs)) {
+    return false;
+  }
+  return locallyAvailable(ledger, label);
+}
+
+/**
+ * Run native `agy --output-format json -p /usage` on `label`'s own HOME and
+ * reconcile its quota cooldowns in `accounts-state.json` + `accounts-overlay.json`.
+ * Returns `true` when the ledger was updated (e.g. subscription upgrade or
+ * early bucket reset cleared the cooldown). Offline fakes that do not emit a
+ * `/usage` payload return `false` and leave ledger marks untouched.
+ */
+function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
+  const existing = inFlightQuotaProbes.get(label);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const now = Date.now();
+  if (!canProbeQuotaUsage(label, now)) {
+    return Promise.resolve(false);
+  }
+  quotaProbeLastAtMs.set(label, now);
+  const run = new Promise<boolean>((resolve) => {
+    const ledgerSnapshot = loadLedger(dataDir);
+    const account = accountByLabel(listAccounts(dataDir), label);
+    if (account === null || !isQuotaCooldownOnly(ledgerSnapshot.accounts[label], now)) {
+      resolve(false);
+      return;
+    }
+    const resolution = resolveInstall(
+      dataDir,
+      ledgerSnapshot.accounts[label]?.install,
+    );
+    if (resolution.kind === "unavailable" || resolution.kind === "broken") {
+      noteInstallUnavailable(label, resolution.reason);
+      resolve(false);
+      return;
+    }
+    const bin =
+      resolution.kind === "bin"
+        ? resolution.bin
+        : resolveAgyCommand(process.env);
+    let child: ChildProcess;
+    try {
+      child = spawn(bin, ["--output-format", "json", "-p", "/usage"], {
+        env: {
+          ...process.env,
+          ...(resolution.kind === "bin" ? resolution.env : {}),
+          ...fileTokenStorageEnv(process.env),
+          HOME: account.home,
+          ...(account.proxy !== null
+            ? {
+                HTTPS_PROXY: account.proxy,
+                https_proxy: account.proxy,
+                HTTP_PROXY: account.proxy,
+                http_proxy: account.proxy,
+              }
+            : {}),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+    let stdout = "";
+    const timer = setTimeout(() => {
+      killProcessTreeGracefully(child);
+    }, quotaProbeTimeoutMs());
+    timer.unref?.();
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < 262_144) {
+        stdout += chunk;
+      }
+    });
+    child.stderr?.resume();
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve(false);
+        return;
+      }
+      const finishNow = Date.now();
+      const snapshot = parseAgyUsageQuota(
+        stdout,
+        finishNow,
+        DEFAULT_QUOTA_COOLDOWN_MS,
+      );
+      if (snapshot === null) {
+        resolve(false);
+        return;
+      }
+      const freshLedger = loadLedger(dataDir);
+      const changed = reconcileAccountQuotaCooldown(
+        freshLedger,
+        label,
+        snapshot,
+        QUOTA_RETRY_JITTER_MS,
+        finishNow,
+      );
+      if (changed) {
+        saveLedger(dataDir, freshLedger);
+        const afterEntry = freshLedger.accounts[label];
+        if ((afterEntry?.cooldownUntilMs ?? 0) <= finishNow) {
+          log(`quota probe for ${label}: cooldown lifted via live /usage`);
+          // Subscription upgrade may also unlock Ultra/3P models — allow a
+          // fresh catalog probe if the existing record predates the lift.
+          const catalogRec = loadAccountModels(dataDir)[label];
+          if (catalogRec === undefined || finishNow - catalogRec.atMs > 60_000) {
+            modelProbeLastAtMs.delete(label);
+            maybeProbeCatalog(label);
+          }
+        } else {
+          log(
+            `quota probe for ${label}: reconciled cooldown until ${new Date(afterEntry?.cooldownUntilMs ?? 0).toISOString()}`,
+          );
+        }
+      }
+      resolve(changed);
+    });
+  }).finally(() => {
+    inFlightQuotaProbes.delete(label);
+  });
+  inFlightQuotaProbes.set(label, run);
+  return run;
+}
+
 function sessionAccountCooled(
   session: WSession,
 ): { cooled: boolean; untilMs: number } {
@@ -3194,7 +3372,10 @@ function sessionAccountCooled(
     return { cooled: false, untilMs: 0 };
   }
   const ledger = loadLedger(dataDir);
-  const untilMs = ledger.accounts[session.accountLabel]?.cooldownUntilMs ?? 0;
+  const untilMs = effectiveCooldownUntilMs(
+    ledger.accounts[session.accountLabel],
+    session.model ?? null,
+  );
   return { cooled: untilMs > Date.now(), untilMs };
 }
 
@@ -3236,7 +3417,10 @@ function freeSibling(
   if (candidate === null) {
     return { account: null };
   }
-  const until = ledger.accounts[candidate.label]?.cooldownUntilMs ?? 0;
+  const until = effectiveCooldownUntilMs(
+    ledger.accounts[candidate.label],
+    session.model ?? null,
+  );
   if (until > Date.now()) {
     return { account: null };
   }
@@ -3341,11 +3525,13 @@ function coolSessionAccount(
     return "cooled";
   }
   const resetAt = quotaResetAtMs(message) ?? now + DEFAULT_QUOTA_COOLDOWN_MS;
-  markAccountCooldown(
+  quotaProbeLastAtMs.set(session.accountLabel, now);
+  markAccountQuotaCooldown(
     ledger,
     session.accountLabel,
     resetAt + QUOTA_RETRY_JITTER_MS,
     message,
+    session.model ?? null,
   );
   saveLedger(dataDir, ledger);
   log(
@@ -3432,7 +3618,9 @@ function nearestCooldownEnd(session: WSession): number | null {
           now,
         ) !== "unsupported",
     )
-    .map((a) => ledger.accounts[a.label]?.cooldownUntilMs ?? 0)
+    .map((a) =>
+      effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null),
+    )
     .filter((ms) => ms > now);
   return ends.length > 0 ? Math.min(...ends) : null;
 }
@@ -4324,6 +4512,25 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
   if (status === "completed") {
     session.autoRetryCount = 0;
     clearRateLimit(session);
+    if (
+      dataDir !== "" &&
+      accountsEnabled(process.env) &&
+      session.accountLabel !== null
+    ) {
+      const ledger = loadLedger(dataDir);
+      if (
+        clearAccountGroupQuotaCooldown(
+          ledger,
+          session.accountLabel,
+          session.model ?? null,
+        )
+      ) {
+        saveLedger(dataDir, ledger);
+        log(
+          `thread ${session.threadId}: account ${session.accountLabel} stale quota cooldown cleared after completed turn`,
+        );
+      }
+    }
   }
   const wasCompactInFlight = session.compactInFlight;
   session.compactInFlight = false;
@@ -5485,6 +5692,11 @@ function discardSession(session: WSession): void {
   session.agentMessageText = "";
   session.quotaRefusalText = null;
   session.validationRefusal = false;
+  session.quotaProbing = false;
+  if (session.pendingConsume !== null) {
+    sendError(session.pendingConsume.requestId, -32000, "thread stopped");
+    session.pendingConsume = null;
+  }
   for (const queued of session.queue.splice(0)) {
     if (queued.kind === "daemon") {
       sendError(queued.requestId, -32000, "thread stopped");
@@ -5567,7 +5779,86 @@ function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void
   finishThreadStart(session, id, params);
 }
 
+function quotaCooledStartCandidates(family: string | undefined): string[] {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return [];
+  }
+  const now = Date.now();
+  const ledger = loadLedger(dataDir);
+  const accounts = listAccounts(dataDir);
+  const catalog = loadAccountModels(dataDir);
+  const suitable = accounts.filter(
+    (a) =>
+      accountPriority(ledger.accounts[a.label]) > 0 &&
+      ledger.accounts[a.label]?.parkedReason === undefined &&
+      locallyAvailable(ledger, a.label) &&
+      (family === undefined ||
+        accountModelState(
+          Object.hasOwn(catalog, a.label) ? catalog[a.label] : undefined,
+          family,
+          now,
+        ) !== "unsupported"),
+  );
+  if (suitable.length === 0) {
+    return [];
+  }
+  if (
+    suitable.some(
+      (a) =>
+        effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null) <=
+        now,
+    )
+  ) {
+    return [];
+  }
+  return suitable
+    .filter((a) => canProbeQuotaUsage(a.label, now))
+    .sort(
+      (a, b) =>
+        accountPriority(ledger.accounts[b.label]) -
+          accountPriority(ledger.accounts[a.label]) ||
+        effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null) -
+          effectiveCooldownUntilMs(ledger.accounts[b.label], family ?? null) ||
+        a.label.localeCompare(b.label),
+    )
+    .map((a) => a.label);
+}
+
+async function reconcileStartCandidatesIfAllCooling(
+  family: string | undefined,
+): Promise<void> {
+  const labels = quotaCooledStartCandidates(family);
+  for (const label of labels) {
+    await reconcileCooledAccountViaUsage(label);
+    const now = Date.now();
+    const ledger = loadLedger(dataDir);
+    if (effectiveCooldownUntilMs(ledger.accounts[label], family ?? null) <= now) {
+      break;
+    }
+  }
+}
+
 function finishThreadStart(
+  session: WSession,
+  id: JsonRpcId,
+  params: Record<string, unknown>,
+): void {
+  const probeTargets = quotaCooledStartCandidates(session.model);
+  if (probeTargets.length > 0) {
+    session.quotaProbing = true;
+    void reconcileStartCandidatesIfAllCooling(session.model).then(() => {
+      session.quotaProbing = false;
+      if (sessions.get(session.threadId) !== session || session.stopped) {
+        return;
+      }
+      finishThreadStartAfterReconcile(session, id, params);
+    });
+    return;
+  }
+  finishThreadStartAfterReconcile(session, id, params);
+}
+
+function finishThreadStartAfterReconcile(
   session: WSession,
   id: JsonRpcId,
   params: Record<string, unknown>,
@@ -5659,6 +5950,44 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
       : "full";
   session.declaredMode = declared;
   session.agyMode = mapPermissionMode(declared).agy;
+  const initialCool = sessionAccountCooled(session);
+  const initialCatalog = accountModelCatalog();
+  const initialUnfit =
+    session.model !== undefined &&
+    session.accountLabel !== null &&
+    accountModelState(
+      Object.hasOwn(initialCatalog, session.accountLabel)
+        ? initialCatalog[session.accountLabel]
+        : undefined,
+      session.model,
+      Date.now(),
+    ) === "unsupported";
+  if (
+    initialCool.cooled &&
+    !initialUnfit &&
+    session.accountLabel !== null &&
+    canProbeQuotaUsage(session.accountLabel)
+  ) {
+    session.quotaProbing = true;
+    void reconcileCooledAccountViaUsage(session.accountLabel).then(() => {
+      session.quotaProbing = false;
+      if (sessions.get(threadId) !== session || session.stopped) {
+        return;
+      }
+      finishThreadResume(session, id, params, providerThreadId);
+    });
+    return;
+  }
+  finishThreadResume(session, id, params, providerThreadId);
+}
+
+function finishThreadResume(
+  session: WSession,
+  id: JsonRpcId,
+  params: Record<string, unknown>,
+  providerThreadId: string,
+): void {
+  const threadId = session.threadId;
   const { cooled, untilMs } = sessionAccountCooled(session);
   // §2.3: an owner whose catalog lacks the requested model is unfit for
   // this resume, exactly like a cooled one — the sibling transform below.
@@ -5913,16 +6242,23 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   }
   drainShimEvents();
   if (session.rateLimitsBlocked) {
-    const resetsAt = session.blockedResetsAtMs ?? nearestCooldownEnd(session);
-    if (resetsAt !== null && Date.now() >= resetsAt) {
-      session.rateLimitsBlocked = false;
-      session.blockedResetsAtMs = null;
-      if (session.unblockTimer !== null) {
-        clearTimeout(session.unblockTimer);
-        session.unblockTimer = null;
+    if (session.accountLabel !== null) {
+      const liveNearest = nearestCooldownEnd(session);
+      const { cooled: ownerStillCooled } = sessionAccountCooled(session);
+      if (
+        !ownerStillCooled ||
+        liveNearest === null ||
+        Date.now() >= liveNearest
+      ) {
+        clearRateLimit(session);
+        drainQueue(session);
       }
-      emitRateLimits(session, "allowed", null, null);
-      drainQueue(session);
+    } else {
+      const resetsAt = session.blockedResetsAtMs;
+      if (resetsAt === null || Date.now() >= resetsAt) {
+        clearRateLimit(session);
+        drainQueue(session);
+      }
     }
   }
   if (session.rateLimitsBlocked && session.accountLabel === null) {
@@ -5966,6 +6302,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     !session.rotating &&
     !session.stopped &&
     !session.restoring &&
+    !session.quotaProbing &&
     session.compact === null
   ) {
     const { cooled } = sessionAccountCooled(session);
@@ -5976,11 +6313,10 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
         ? loadLedger(dataDir).accounts[session.accountLabel]
         : undefined;
     if (cooled || ownerEntry?.parkedReason !== undefined) {
-      log(
-        `thread ${threadId}: turn/start on ${ownerEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${ownerEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
-      );
-      const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
-      session.pendingConsume = queued;
+      const isActiveEligibilityCool =
+        ownerEntry?.ineligibleAtMs !== undefined &&
+        isAccountIneligible(ownerEntry.lastError ?? "") &&
+        (ownerEntry.cooldownUntilMs ?? 0) > Date.now();
       const cause: RotationCause =
         ownerEntry?.parkedReason === "auth-dead"
           ? "auth-dead"
@@ -5988,9 +6324,62 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             ? "tos-disabled"
             : ownerEntry?.parkedReason === "validation-required"
               ? "validation-required"
-              : ownerEntry?.ineligibleAtMs !== undefined
+              : isActiveEligibilityCool
                 ? "ineligible"
                 : "quota";
+      if (
+        cause === "quota" &&
+        session.accountLabel !== null &&
+        canProbeQuotaUsage(session.accountLabel)
+      ) {
+        session.quotaProbing = true;
+        session.pendingConsume = { kind: "daemon", requestId: id, params };
+        const probedLabel = session.accountLabel;
+        void reconcileCooledAccountViaUsage(probedLabel).then(() => {
+          if (sessions.get(threadId) !== session || session.stopped) {
+            return;
+          }
+          session.quotaProbing = false;
+          const held = session.pendingConsume;
+          session.pendingConsume = null;
+          if (held === null) {
+            drainQueue(session);
+            return;
+          }
+          const { cooled: stillCooled } = sessionAccountCooled(session);
+          const refreshedEntry =
+            dataDir !== "" && session.accountLabel !== null
+              ? loadLedger(dataDir).accounts[session.accountLabel]
+              : undefined;
+          if (!stillCooled && refreshedEntry?.parkedReason === undefined) {
+            clearRateLimit(session);
+            if (session.needsHandoff) {
+              session.needsHandoff = false;
+              const text = buildQuotaHandoffPrompt({
+                prompt: promptText(held.params.input as PromptItem[] | undefined),
+                recentAssistantText: session.recentAssistantText,
+                cwd: session.cwd,
+                queuedFollowers: session.queue.length,
+              });
+              held.params.input = [{ type: "text", text }];
+            }
+            session.queue.unshift(held);
+            drainQueue(session);
+            return;
+          }
+          log(
+            `thread ${threadId}: turn/start on ${refreshedEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${refreshedEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
+          );
+          session.pendingConsume = held;
+          startRotation(session, "quota", "account in quota cooldown");
+        });
+        return;
+      }
+      log(
+        `thread ${threadId}: turn/start on ${ownerEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${ownerEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
+      );
+      const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
+      session.pendingConsume = queued;
       startRotation(
         session,
         cause,
@@ -6093,8 +6482,8 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   session.agentMessageText = "";
   session.quotaRefusalText = null;
   session.validationRefusal = false;
-  if (session.restoring) {
-    // The rebuild lands the steered input as a fresh turn afterwards.
+  if (session.restoring || session.quotaProbing) {
+    // The rebuild / quota probe lands the steered input as a fresh turn afterwards.
     enqueueDaemonTurn(session, id, params);
     drainQueue(session);
     return;

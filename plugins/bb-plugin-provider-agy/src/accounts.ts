@@ -24,6 +24,33 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
+export type QuotaGroup = "gemini" | "3p";
+
+/**
+ * Antigravity `/usage` partitions limits into two independent bucket groups:
+ * - `"3p"`: Claude and GPT models (`claude-*`, `gpt-*`)
+ * - `"gemini"`: native Gemini & Orchestrator models (everything else)
+ */
+export function quotaGroupOf(
+  modelFamily: string | null | undefined,
+): QuotaGroup {
+  if (
+    modelFamily !== undefined &&
+    modelFamily !== null &&
+    /^(?:claude|gpt)-/iu.test(modelFamily)
+  ) {
+    return "3p";
+  }
+  return "gemini";
+}
+
+export interface AgyUsageQuotaSnapshot {
+  /** 0 when all observed Gemini buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
+  geminiResetAtMs: number;
+  /** 0 when all observed 3P buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
+  threePartyResetAtMs: number;
+}
+
 /**
  * Instance-local state (spec section 2.1, ADR-0025): accounts-state.json is
  * the SHARED pool file - an infra keeper one-way syncs it from the owner
@@ -50,6 +77,14 @@ export interface AccountLedgerEntry {
   cooldownUntilMs: number;
   lastUsedMs: number;
   lastError: string | null;
+  /**
+   * Optional per-bucket-group quota cooldowns (`"gemini"` vs `"3p"`). When
+   * `cooldownUntilMs <= max(quotaCooldowns)`, cooldown checks scope to the
+   * model's own quota group so exhausting Claude does not block Gemini (and
+   * vice versa); whole-account cooldowns (`location`, `auth-dead`, `tos-disabled`,
+   * or manual `cooldownUntilMs`) apply across all models.
+   */
+  quotaCooldowns?: Partial<Record<QuotaGroup, number>>;
   /** Last eligibility parking, persisted for the cross-session breaker. */
   ineligibleAtMs?: number;
   /** Why the account is parked, when the cause is finer than eligibility. */
@@ -111,11 +146,20 @@ export interface AccountsLedger {
    * post-dates our snapshot.
    */
   overlayStamps?: Map<string, number>;
+  /**
+   * Labels whose quota cooldown was authoritatively reconciled (e.g. lifted
+   * by a live `agy -p /usage` check or a completed turn) — never persisted.
+   * `saveLedger` writes their reconciled `cooldownUntilMs` instead of keeping
+   * a stale higher value via `Math.max`.
+   */
+  reconciledCooldownLabels?: Set<string>;
 }
 
 /** Overlay record: one account mark plus when this instance wrote it. */
 interface OverlayEntry extends AccountLedgerEntry {
   writtenMs: number;
+  /** Set when this overlay record authoritatively reconciled/lifted a quota cooldown. */
+  cooldownReconciledAtMs?: number;
 }
 
 interface OverlayFile {
@@ -185,6 +229,77 @@ function setOwn<T extends object, K extends PropertyKey, V>(
     enumerable: true,
     configurable: true,
   });
+}
+
+function normalizeQuotaCooldowns(
+  raw: unknown,
+): Partial<Record<QuotaGroup, number>> | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  const gemini =
+    typeof rec.gemini === "number" && Number.isFinite(rec.gemini) && rec.gemini > 0
+      ? rec.gemini
+      : 0;
+  const threeParty =
+    typeof rec["3p"] === "number" && Number.isFinite(rec["3p"]) && rec["3p"] > 0
+      ? rec["3p"]
+      : 0;
+  if (gemini <= 0 && threeParty <= 0) {
+    return undefined;
+  }
+  return {
+    ...(gemini > 0 ? { gemini } : {}),
+    ...(threeParty > 0 ? { "3p": threeParty } : {}),
+  };
+}
+
+function mergeQuotaCooldowns(
+  a: Partial<Record<QuotaGroup, number>> | undefined,
+  b: Partial<Record<QuotaGroup, number>> | undefined,
+): Partial<Record<QuotaGroup, number>> | undefined {
+  const na = normalizeQuotaCooldowns(a);
+  const nb = normalizeQuotaCooldowns(b);
+  if (na === undefined && nb === undefined) {
+    return undefined;
+  }
+  return normalizeQuotaCooldowns({
+    gemini: Math.max(na?.gemini ?? 0, nb?.gemini ?? 0),
+    "3p": Math.max(na?.["3p"] ?? 0, nb?.["3p"] ?? 0),
+  });
+}
+
+function maxQuotaGroupCooldown(
+  qc: Partial<Record<QuotaGroup, number>> | undefined,
+): number {
+  const norm = normalizeQuotaCooldowns(qc);
+  if (norm === undefined) {
+    return 0;
+  }
+  return Math.max(0, norm.gemini ?? 0, norm["3p"] ?? 0);
+}
+
+/**
+ * Effective cooldown timestamp for an account when serving `family`.
+ * When `quotaCooldowns` accounts for `cooldownUntilMs` (no higher whole-account
+ * cooldown was stamped on top), only the requested model's quota group counts.
+ */
+export function effectiveCooldownUntilMs(
+  entry: AccountLedgerEntry | undefined,
+  family?: string | null,
+): number {
+  if (entry === undefined) {
+    return 0;
+  }
+  const raw = entry.cooldownUntilMs ?? 0;
+  if (family !== undefined && family !== null && family.length > 0) {
+    const qc = normalizeQuotaCooldowns(entry.quotaCooldowns);
+    if (qc !== undefined && raw <= maxQuotaGroupCooldown(qc)) {
+      return qc[quotaGroupOf(family)] ?? 0;
+    }
+  }
+  return raw;
 }
 
 /**
@@ -262,20 +377,41 @@ export function loadLedger(dataDir: string): AccountsLedger {
       // that never carried the field should not hide the diagnostic the
       // shared file still has.
       const parkedReason = o.parkedReason ?? s?.parkedReason;
+      const oReconciled =
+        typeof o.cooldownReconciledAtMs === "number" &&
+        o.cooldownReconciledAtMs >= (s?.lastUsedMs ?? 0);
+      const cooldownUntilMs = oReconciled
+        ? (o.cooldownUntilMs ?? 0)
+        : Math.max(s?.cooldownUntilMs ?? 0, o.cooldownUntilMs ?? 0);
+      const quotaCooldowns = oReconciled
+        ? normalizeQuotaCooldowns(o.quotaCooldowns)
+        : mergeQuotaCooldowns(s?.quotaCooldowns, o.quotaCooldowns);
       setOwn(accounts, label, {
-        cooldownUntilMs: Math.max(s?.cooldownUntilMs ?? 0, o.cooldownUntilMs ?? 0),
+        cooldownUntilMs,
         lastUsedMs: Math.max(s?.lastUsedMs ?? 0, o.lastUsedMs ?? 0),
         lastError: o.lastError ?? null,
+        ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
         ...(parkedReason !== undefined ? { parkedReason } : {}),
         ...(s?.priority !== undefined ? { priority: s.priority } : {}),
         ...(s?.install !== undefined ? { install: s.install } : {}),
       });
     } else if (s !== undefined) {
-      setOwn(accounts, label, s);
+      const quotaCooldowns = normalizeQuotaCooldowns(s.quotaCooldowns);
+      const { quotaCooldowns: _rawQc, ...restShared } = s;
+      setOwn(accounts, label, {
+        ...restShared,
+        ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
+      });
     }
   }
-  return { accounts, conversations, dirtyLabels: new Set(), overlayStamps };
+  return {
+    accounts,
+    conversations,
+    dirtyLabels: new Set(),
+    overlayStamps,
+    reconciledCooldownLabels: new Set(),
+  };
 }
 
 /**
@@ -405,28 +541,55 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
           ? disk
           : undefined;
       const stamp = ledger.overlayStamps?.get(label) ?? 0;
-      const freshSide: AccountLedgerEntry =
-        diskEntry !== undefined && diskWrittenMs > stamp
-          ? diskEntry
-          : entry;
+      const diskFresher = diskEntry !== undefined && diskWrittenMs > stamp;
+      const freshSide: AccountLedgerEntry = diskFresher ? diskEntry : entry;
+      const weReconciled =
+        (ledger.reconciledCooldownLabels?.has(label) ?? false) && !diskFresher;
+      const diskReconciledFresher =
+        diskFresher && typeof diskEntry.cooldownReconciledAtMs === "number";
+      const cooldownUntilMs = weReconciled
+        ? (entry.cooldownUntilMs ?? 0)
+        : diskReconciledFresher
+          ? (diskEntry.cooldownUntilMs ?? 0)
+          : Math.max(
+              entry.cooldownUntilMs ?? 0,
+              diskEntry?.cooldownUntilMs ?? 0,
+            );
+      const quotaCooldowns = weReconciled
+        ? normalizeQuotaCooldowns(entry.quotaCooldowns)
+        : diskReconciledFresher
+          ? normalizeQuotaCooldowns(diskEntry.quotaCooldowns)
+          : mergeQuotaCooldowns(
+              entry.quotaCooldowns,
+              diskEntry?.quotaCooldowns,
+            );
       const ineligibleAtMs = Math.max(
         entry.ineligibleAtMs ?? 0,
         diskEntry?.ineligibleAtMs ?? 0,
       );
       const writtenMs = Math.max(now, diskEntry?.writtenMs ?? 0);
+      const cooldownReconciledAtMs = weReconciled
+        ? writtenMs
+        : diskReconciledFresher
+          ? diskEntry.cooldownReconciledAtMs
+          : typeof diskEntry?.cooldownReconciledAtMs === "number" &&
+              cooldownUntilMs <= (diskEntry.cooldownUntilMs ?? 0)
+            ? diskEntry.cooldownReconciledAtMs
+            : undefined;
       setOwn(merged, label, {
-        cooldownUntilMs: Math.max(
-          entry.cooldownUntilMs ?? 0,
-          diskEntry?.cooldownUntilMs ?? 0,
-        ),
+        cooldownUntilMs,
         lastUsedMs: Math.max(
           entry.lastUsedMs ?? 0,
           diskEntry?.lastUsedMs ?? 0,
         ),
         lastError: freshSide.lastError ?? null,
+        ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
         ...(freshSide.parkedReason !== undefined
           ? { parkedReason: freshSide.parkedReason }
+          : {}),
+        ...(cooldownReconciledAtMs !== undefined
+          ? { cooldownReconciledAtMs }
           : {}),
         writtenMs,
       });
@@ -480,12 +643,17 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
           const {
             priority: _stalePriority,
             install: _staleInstall,
+            quotaCooldowns: rawQuotaCooldowns,
             ...rest
           } = entry;
+          const cleanQuotaCooldowns = normalizeQuotaCooldowns(rawQuotaCooldowns);
           return [
             label,
             {
               ...rest,
+              ...(cleanQuotaCooldowns !== undefined
+                ? { quotaCooldowns: cleanQuotaCooldowns }
+                : {}),
               ...(priority !== undefined ? { priority } : {}),
               ...(install !== undefined ? { install } : {}),
             },
@@ -545,9 +713,191 @@ export function markAccountCooldown(
 ): void {
   const entry = ledgerEntry(ledger, label);
   entry.cooldownUntilMs = Math.max(entry.cooldownUntilMs, untilMs);
+  if (untilMs >= maxQuotaGroupCooldown(entry.quotaCooldowns)) {
+    delete entry.quotaCooldowns;
+  }
   entry.lastError = message;
+  ledger.reconciledCooldownLabels?.delete(label);
   stampStrings(ledger, label);
   markDirty(ledger, label);
+}
+
+/**
+ * Stamp a model-group-aware quota cooldown. When `family` is known, the
+ * cooldown is attributed to that family's quota group (`"gemini"` vs `"3p"`)
+ * while `cooldownUntilMs` continues to reflect the max window for external
+ * readers (`usage-pro`).
+ */
+export function markAccountQuotaCooldown(
+  ledger: AccountsLedger,
+  label: string,
+  untilMs: number,
+  message: string,
+  family?: string | null,
+): void {
+  if (family === undefined || family === null || family.length === 0) {
+    markAccountCooldown(ledger, label, untilMs, message);
+    return;
+  }
+  const entry = ledgerEntry(ledger, label);
+  const group = quotaGroupOf(family);
+  const existingQc = normalizeQuotaCooldowns(entry.quotaCooldowns);
+  const hadWholeAccountCooldown =
+    (entry.cooldownUntilMs ?? 0) > Date.now() &&
+    (entry.cooldownUntilMs ?? 0) > maxQuotaGroupCooldown(existingQc);
+  if (hadWholeAccountCooldown) {
+    markAccountCooldown(ledger, label, untilMs, message);
+    return;
+  }
+  const nextGroupUntil = Math.max(existingQc?.[group] ?? 0, untilMs);
+  const nextQc = normalizeQuotaCooldowns({
+    ...existingQc,
+    [group]: nextGroupUntil,
+  });
+  if (nextQc !== undefined) {
+    entry.quotaCooldowns = nextQc;
+  }
+  entry.cooldownUntilMs = Math.max(
+    entry.cooldownUntilMs ?? 0,
+    maxQuotaGroupCooldown(nextQc),
+  );
+  entry.lastError = message;
+  ledger.reconciledCooldownLabels?.delete(label);
+  stampStrings(ledger, label);
+  markDirty(ledger, label);
+}
+
+/**
+ * True when an account's cooldown (if any) is purely a quota cooldown — not a
+ * permanent/auth parking and not an active eligibility refusal.
+ */
+export function isQuotaCooldownOnly(
+  entry: AccountLedgerEntry | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (entry === undefined) {
+    return false;
+  }
+  if (entry.parkedReason !== undefined) {
+    return false;
+  }
+  if (
+    typeof entry.ineligibleAtMs === "number" &&
+    isAccountIneligible(entry.lastError ?? "") &&
+    (entry.cooldownUntilMs ?? 0) > nowMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Authoritatively reconcile an account's quota cooldowns against a live
+ * `agy -p /usage` snapshot (e.g. after subscription upgrade/renewal or early
+ * bucket reset). Never touches parked or eligibility-cooled accounts.
+ */
+export function reconcileAccountQuotaCooldown(
+  ledger: AccountsLedger,
+  label: string,
+  snapshot: AgyUsageQuotaSnapshot,
+  jitterMs = 0,
+  nowMs = Date.now(),
+): boolean {
+  const entry = Object.hasOwn(ledger.accounts, label)
+    ? ledger.accounts[label]
+    : undefined;
+  if (!isQuotaCooldownOnly(entry, nowMs)) {
+    return false;
+  }
+  const target = ledgerEntry(ledger, label);
+  const geminiUntil =
+    snapshot.geminiResetAtMs > 0 ? snapshot.geminiResetAtMs + jitterMs : 0;
+  const threePartyUntil =
+    snapshot.threePartyResetAtMs > 0
+      ? snapshot.threePartyResetAtMs + jitterMs
+      : 0;
+  const nextQc = normalizeQuotaCooldowns({
+    gemini: geminiUntil > nowMs ? geminiUntil : 0,
+    "3p": threePartyUntil > nowMs ? threePartyUntil : 0,
+  });
+  const nextCooldown = maxQuotaGroupCooldown(nextQc);
+  const prevCooldown = target.cooldownUntilMs ?? 0;
+  const prevQc = normalizeQuotaCooldowns(target.quotaCooldowns);
+  const changed =
+    prevCooldown !== nextCooldown ||
+    (prevQc?.gemini ?? 0) !== (nextQc?.gemini ?? 0) ||
+    (prevQc?.["3p"] ?? 0) !== (nextQc?.["3p"] ?? 0) ||
+    (nextCooldown === 0 && target.lastError !== null);
+  if (!changed) {
+    return false;
+  }
+  target.cooldownUntilMs = nextCooldown;
+  if (nextQc !== undefined) {
+    target.quotaCooldowns = nextQc;
+  } else {
+    delete target.quotaCooldowns;
+  }
+  if (nextCooldown === 0) {
+    target.lastError = null;
+  }
+  if (nextCooldown < prevCooldown) {
+    target.lastUsedMs = Math.max(target.lastUsedMs ?? 0, nowMs);
+  }
+  (ledger.reconciledCooldownLabels ??= new Set()).add(label);
+  stampStrings(ledger, label);
+  markDirty(ledger, label);
+  return true;
+}
+
+/**
+ * Lift a stale quota cooldown after a turn actually completes on `label`.
+ */
+export function clearAccountGroupQuotaCooldown(
+  ledger: AccountsLedger,
+  label: string,
+  family?: string | null,
+  nowMs = Date.now(),
+): boolean {
+  const entry = Object.hasOwn(ledger.accounts, label)
+    ? ledger.accounts[label]
+    : undefined;
+  if (!isQuotaCooldownOnly(entry, nowMs)) {
+    return false;
+  }
+  if (effectiveCooldownUntilMs(entry, family) <= nowMs) {
+    return false;
+  }
+  const target = ledgerEntry(ledger, label);
+  const qc = normalizeQuotaCooldowns(target.quotaCooldowns);
+  if (
+    family !== undefined &&
+    family !== null &&
+    family.length > 0 &&
+    qc !== undefined &&
+    (target.cooldownUntilMs ?? 0) <= maxQuotaGroupCooldown(qc)
+  ) {
+    const group = quotaGroupOf(family);
+    const nextQc = normalizeQuotaCooldowns({ ...qc, [group]: 0 });
+    const nextCooldown = maxQuotaGroupCooldown(nextQc);
+    target.cooldownUntilMs = nextCooldown;
+    if (nextQc !== undefined) {
+      target.quotaCooldowns = nextQc;
+    } else {
+      delete target.quotaCooldowns;
+    }
+    if (nextCooldown === 0) {
+      target.lastError = null;
+    }
+  } else {
+    target.cooldownUntilMs = 0;
+    delete target.quotaCooldowns;
+    target.lastError = null;
+  }
+  target.lastUsedMs = Math.max(target.lastUsedMs ?? 0, nowMs);
+  (ledger.reconciledCooldownLabels ??= new Set()).add(label);
+  stampStrings(ledger, label);
+  markDirty(ledger, label);
+  return true;
 }
 
 /**
@@ -641,7 +991,7 @@ export function pickAccount(
   const priorityOf = (a: AccountHome): number =>
     accountPriority(entryOf(a.label));
   const cooldown = (a: AccountHome): number =>
-    entryOf(a.label)?.cooldownUntilMs ?? 0;
+    effectiveCooldownUntilMs(entryOf(a.label), family);
   const stateOf = (a: AccountHome): AccountModelState =>
     family === null
       ? "supports"

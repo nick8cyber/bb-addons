@@ -95,6 +95,18 @@ if (process.argv.includes("models")) {
   }
   process.exit(0);
 }
+if (
+  process.argv.includes("-p") &&
+  process.argv[process.argv.indexOf("-p") + 1] === "/usage"
+) {
+  const usageMap = JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  const payload =
+    usageMap !== null && typeof usageMap === "object" && usageMap[homeLabel] !== undefined
+      ? usageMap[homeLabel]
+      : {};
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exit(0);
+}
 // AGY_FAKE_MODE refusal shapes: every turn settles as an ERROR result with
 // the fixture's text (spec §2.3 refusal classes).
 const fakeModeError =

@@ -70,6 +70,8 @@ import {
   accountByLabel,
   accountsEnabled,
   checkIneligibleBreaker,
+  clearAccountGroupQuotaCooldown,
+  effectiveCooldownUntilMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
   ineligibleStderrBlock,
@@ -79,6 +81,7 @@ import {
   markAccountCooldown,
   markAccountIneligible,
   markAccountUse,
+  modelFamilyOf,
   pickAccount,
   rememberConversation,
   conversationAccount,
@@ -1173,7 +1176,11 @@ function rotateCooldownAccount(
   }
   const ledger = loadLedger(cliproxyRelayDataDir);
   const entry = ledger.accounts[session.accountLabel];
-  const untilMs = entry?.cooldownUntilMs ?? 0;
+  const family =
+    session.spawnConfig.model !== undefined
+      ? modelFamilyOf(session.spawnConfig.model)
+      : null;
+  const untilMs = effectiveCooldownUntilMs(entry, family);
   const parkedReason = entry?.parkedReason;
   // §5 п.2 (provider-agy-installs): a pinned account whose install cannot
   // run here is a dead home exactly like a parked one — a resume/turn
@@ -1196,12 +1203,13 @@ function rotateCooldownAccount(
           : "quota";
   const accounts = listAccounts(cliproxyRelayDataDir);
   const candidate = pickAccount(ledger, accounts, session.accountLabel, {
+    family,
     locallyAvailable: (label) => locallyAvailable(ledger, label),
   });
   const candidateUntilMs =
     candidate === null
       ? 0
-      : (ledger.accounts[candidate.label]?.cooldownUntilMs ?? 0);
+      : effectiveCooldownUntilMs(ledger.accounts[candidate.label], family);
   if (candidate === null || candidateUntilMs > Date.now()) {
     if (parkedReason !== undefined || installDead) {
       // A parked account is never "stayed on": no free sibling means the
@@ -2863,6 +2871,22 @@ function handleResult(
     session.lastTurnFailed = false;
     session.autoRetryCount = 0;
     clearRateLimit(session);
+    if (
+      cliproxyRelayDataDir !== null &&
+      accountsEnabled(process.env) &&
+      session.accountLabel !== null
+    ) {
+      const ledger = loadLedger(cliproxyRelayDataDir);
+      const family =
+        session.spawnConfig.model !== undefined
+          ? modelFamilyOf(session.spawnConfig.model)
+          : null;
+      if (
+        clearAccountGroupQuotaCooldown(ledger, session.accountLabel, family)
+      ) {
+        saveLedger(cliproxyRelayDataDir, ledger);
+      }
+    }
     if (turn.compactFallback === "summary") {
       const summary = turn.fullText.trim();
       if (
