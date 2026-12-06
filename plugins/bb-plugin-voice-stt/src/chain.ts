@@ -7,7 +7,7 @@
  * Первый непустой текст побеждает; если все стадии упали — `{ok:false}` с
  * причинами по стадиям и кодом последней из ОТРАБОТАВШИХ.
  */
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { decodeToPcm16 } from "./audio.js";
 import { transcribeCodex, type TranscribeCodexOptions } from "./codex.js";
@@ -96,6 +96,7 @@ export async function runTranscribeChain(
   const remaining = (): number => Math.max(0, deadline - now());
   const budget = (cap: number): number => Math.min(cap, remaining());
 
+  await mkdir(context.tempDir, { recursive: true });
   const dir = await mkdtemp(join(context.tempDir, "voice-stt-"));
   const inputPath = join(dir, inputFileName(input.filename, input.mimeType));
   await writeFile(inputPath, audio);

@@ -30,6 +30,50 @@ import { vocabularyTerms } from "./src/gemini-live.js";
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-transcribe-live";
 const DEFAULT_GROQ_MODEL = "whisper-large-v3-turbo";
 
+/** Задержка однократного повтора host-RPC при кратковременном отключении хоста (§4.3а). */
+export const HOST_RETRY_DELAY_MS = 1_500;
+const TRANSIENT_HOST_RE = /host is not connected|no primary machine is connected/i;
+
+function isTransientHostError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return TRANSIENT_HOST_RE.test(msg);
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Общий helper однократного ретрая транзиентного отключения хоста (§4.3а):
+ * при отклонении с `/host is not connected|no primary machine is connected/i`
+ * ждёт `HOST_RETRY_DELAY_MS` и вызывает `fn()` ровно ещё раз.
+ */
+export async function withHostRetry<T>(
+  fn: () => Promise<T>,
+  opts: { signal?: AbortSignal; delayMs?: number } = {},
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (opts.signal?.aborted || !isTransientHostError(err)) throw err;
+    await waitWithSignal(opts.delayMs ?? HOST_RETRY_DELAY_MS, opts.signal);
+    if (opts.signal?.aborted) throw err;
+    return await fn();
+  }
+}
+
 const MIME_BY_EXT: Record<string, string> = {
   ".webm": "audio/webm",
   ".ogg": "audio/ogg",
@@ -190,22 +234,26 @@ export default async function plugin(bb: BbPluginApi) {
     audio: { bytes: Buffer; mimeType: string; filename: string },
     hint: string | null,
     signal?: AbortSignal,
-  ): Promise<TranscribeOutput> => {
-    const config = await readConfig();
-    const hostId = await requirePrimaryHostId();
-    return await host.call(
-      "voice-stt.transcribe",
-      {
-        audioBase64: audio.bytes.toString("base64"),
-        mimeType: audio.mimeType,
-        filename: audio.filename,
-        hint,
-        config,
-        timeoutMs: CHAIN_TIMEOUT_MS,
+  ): Promise<TranscribeOutput> =>
+    withHostRetry(
+      async () => {
+        const config = await readConfig();
+        const hostId = await requirePrimaryHostId();
+        return await host.call(
+          "voice-stt.transcribe",
+          {
+            audioBase64: audio.bytes.toString("base64"),
+            mimeType: audio.mimeType,
+            filename: audio.filename,
+            hint,
+            config,
+            timeoutMs: CHAIN_TIMEOUT_MS,
+          },
+          { hostId, signal, timeoutMs: HOST_CALL_TIMEOUT_MS },
+        );
       },
-      { hostId, signal, timeoutMs: HOST_CALL_TIMEOUT_MS },
+      { signal },
     );
-  };
 
   /**
    * Сводка по движкам: локальные ключи видны серверу, codex-auth и ffmpeg —
@@ -354,23 +402,24 @@ export default async function plugin(bb: BbPluginApi) {
   const liveLog = (message: string) => bb.log.info(message);
 
   /** Фоллбэк живого режима (§4.5): WAV → host-RPC codex→groq без ffmpeg. */
-  const liveFallback = async (wav: Uint8Array): Promise<TranscribeOutput> => {
-    const config = await readConfig();
-    const hostId = await requirePrimaryHostId();
-    return await liveHost.call(
-      "voice-stt.transcribe",
-      {
-        audioBase64: Buffer.from(wav).toString("base64"),
-        mimeType: "audio/wav",
-        filename: "live-dictation.wav",
-        hint: null,
-        config,
-        timeoutMs: CHAIN_TIMEOUT_MS,
-        skipStages: ["gemini-live"],
-      },
-      { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
-    );
-  };
+  const liveFallback = async (wav: Uint8Array): Promise<TranscribeOutput> =>
+    withHostRetry(async () => {
+      const config = await readConfig();
+      const hostId = await requirePrimaryHostId();
+      return await liveHost.call(
+        "voice-stt.transcribe",
+        {
+          audioBase64: Buffer.from(wav).toString("base64"),
+          mimeType: "audio/wav",
+          filename: "live-dictation.wav",
+          hint: null,
+          config,
+          timeoutMs: CHAIN_TIMEOUT_MS,
+          skipStages: ["gemini-live"],
+        },
+        { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
+      );
+    });
 
   bb.http.experimental_websocket(
     "/live-voice",
