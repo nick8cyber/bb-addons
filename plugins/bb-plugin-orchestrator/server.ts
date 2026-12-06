@@ -103,6 +103,7 @@ import {
   runDelegate,
   type DelegateThreads,
 } from "./src/delegate.js";
+import { createHash } from "node:crypto";
 import {
   cancelProviderRetries,
   createWatchdog,
@@ -121,6 +122,10 @@ import {
   type HelpersSettings,
   type HelperThreads,
 } from "./src/helper.js";
+import {
+  KeepAliveService,
+  getKeepAliveStatus,
+} from "./src/keepalive.js";
 import {
   DEFAULT_HANDOFF_PATH,
   DEFAULT_USER_THREAD_PLUGINS,
@@ -307,13 +312,13 @@ export const rpcContract = defineRpcContract({
   // §32.3 (PLUG-360): Намерение изменения настроек из меню и возврат значения
   setSettingIntent: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode"]),
+      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
     }),
     output: z.object({ ok: z.literal(true) }),
   },
   revertCriticalSetting: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode"]),
+      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
       oldValue: z.string(),
     }),
     output: z.object({ ok: z.literal(true) }),
@@ -809,6 +814,23 @@ export async function createPlugin(
         "§28.2: Maximum concurrently running tasks in task_queue (default 1).",
       default: 1,
     },
+    // §36.2 (PLUG-433, ADR-0057): owner-only keepalive switch and limit thresholds.
+    keepAlive: {
+      type: "string",
+      label: "KeepAlive",
+      description:
+        "§36.2: KeepAlive JSON {enabled: boolean, limitCompactPercent?: number|null, limitSkipPercent?: number}. Empty: disabled.",
+      experimental_multiline: true,
+      default: "",
+    },
+    cacheProfiles: {
+      type: "string",
+      label: "Cache profiles",
+      description:
+        "§36.2: cache profiles JSON {<provider[/model]>: {ttlMinutes, marginMinutes, minContextTokens, maxWarmHours, compactAtTokens?, compactOnSleep?}}.",
+      experimental_multiline: true,
+      default: "",
+    },
     // §29 (r34, ADR-0032): approvalMode for owner gate.
     approvalMode: {
       type: "string",
@@ -843,6 +865,8 @@ export async function createPlugin(
     "workGraph",
     "workGraphProjects",
     "approvalMode",
+    "keepAlive",
+    "cacheProfiles",
   ] as const;
   type CriticalSetting = (typeof CRITICAL_SETTINGS)[number];
 
@@ -938,10 +962,25 @@ export async function createPlugin(
     return firstLiveThreadId(eligible(store.coordinatorThreadIdsByRecency()), checkLive);
   }
 
+  function settingRevision(setting: CriticalSetting): number {
+    return Number(store?.metaGet(`keepalive_setting_rev:${setting}`) ?? 0) || 0;
+  }
+
+  function bumpSettingRevision(setting: CriticalSetting): number {
+    const next = settingRevision(setting) + 1;
+    store?.metaSet(`keepalive_setting_rev:${setting}`, String(next));
+    return next;
+  }
+
+  function settingValueHash(value: string): string {
+    return createHash("sha256").update(value).digest("hex");
+  }
+
   async function createCriticalSettingAlertCard(
     setting: CriticalSetting,
     oldValue: unknown,
     newValue: unknown,
+    revision?: number,
   ): Promise<void> {
     const threadId = await resolveAlertThreadId();
     if (!threadId) {
@@ -952,13 +991,20 @@ export async function createPlugin(
     }
     const oldValStr = String(oldValue ?? "");
     const newValStr = String(newValue ?? "");
-    const title = `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
+    const keepaliveSetting = setting === "keepAlive" || setting === "cacheProfiles";
+    const cardRevision = keepaliveSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
+    const title = keepaliveSetting
+      ? t("keepalive.settingCard.title", { setting })
+      : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
 
     const payload = {
       setting,
       oldValue: oldValStr,
       newValue: newValStr,
       source: "outside_menu",
+      ...(keepaliveSetting
+        ? { revision: cardRevision, newValueHash: settingValueHash(newValStr) }
+        : {}),
     };
 
     try {
@@ -968,21 +1014,63 @@ export async function createPlugin(
         title,
         payload,
         timeoutMs: 3_600_000,
+        ...(keepaliveSetting
+          ? {
+              describeSubmission: async () => {
+                const freshSettings = await settings.get();
+                const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
+                const currentRevision = settingRevision(setting);
+                const stale =
+                  currentRevision !== cardRevision ||
+                  settingValueHash(currentValue) !== settingValueHash(newValStr);
+                return stale ? { title: t("keepalive.settingCard.stale") } : {};
+              },
+            }
+          : {}),
       });
 
       reqPromise
         .then(async (result) => {
-          if (result.outcome === "submitted") {
-            const resVal =
-              result.value && typeof result.value === "object" && !Array.isArray(result.value)
-                ? (result.value as Record<string, unknown>)
-                : null;
-            if (resVal?.action === "revert" || resVal?.action === "reverted") {
-              recordMenuIntent(setting);
-              await settings.experimental_set({
-                [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
-              });
+          if (result.outcome !== "submitted") return;
+          const resVal =
+            result.value && typeof result.value === "object" && !Array.isArray(result.value)
+              ? (result.value as Record<string, unknown>)
+              : null;
+          const action = resVal?.action;
+          const isKeep = action === "keep" || action === "accepted";
+          const isRevert = action === "revert" || action === "reverted";
+          if (!isKeep && !isRevert) return;
+
+          if (keepaliveSetting) {
+            const freshSettings = await settings.get();
+            const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
+            const currentRevision = settingRevision(setting);
+            const stale =
+              currentRevision !== cardRevision ||
+              settingValueHash(currentValue) !== settingValueHash(newValStr);
+            if (stale) {
+              store.recordTaskEvent("setting.card_stale", {
+                setting,
+                cardRevision,
+                currentRevision,
+                action: isKeep ? "keep" : "revert",
+              }, now());
+              return;
             }
+            if (isKeep) {
+              store.metaSet(`keepalive_accepted:${setting}`, currentValue);
+              return;
+            }
+            recordMenuIntent(setting);
+            await settings.experimental_set({ [setting]: oldValStr || null });
+            return;
+          }
+
+          if (isRevert) {
+            recordMenuIntent(setting);
+            await settings.experimental_set({
+              [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
+            });
           }
         })
         .catch((err) => {
@@ -1021,6 +1109,12 @@ export async function createPlugin(
   const db = bb.storage.database();
   bb.storage.migrate(db, [...MIGRATIONS]);
   const store = new DelegationStore(db);
+  if (store.metaGet("keepalive_accepted:keepAlive") === undefined) {
+    store.metaSet("keepalive_accepted:keepAlive", currentSettings.keepAlive ?? "");
+  }
+  if (store.metaGet("keepalive_accepted:cacheProfiles") === undefined) {
+    store.metaSet("keepalive_accepted:cacheProfiles", currentSettings.cacheProfiles ?? "");
+  }
   // Clear stale interaction_id from previous server runs (recovery / restart)
   try {
     const waitingAtStartup = store.listWaitingApprovalTasks();
@@ -1459,6 +1553,8 @@ export async function createPlugin(
     workGraph: currentSettings.workGraph ?? "off",
     workGraphProjects: currentSettings.workGraphProjects ?? "",
     approvalMode: currentSettings.approvalMode ?? "",
+    keepAlive: currentSettings.keepAlive ?? "",
+    cacheProfiles: currentSettings.cacheProfiles ?? "",
   };
 
   settings.onChange((next: any, prev?: any) => {
@@ -1475,8 +1571,11 @@ export async function createPlugin(
         const reason = source === "menu" ? pendingSettingReasons.get(key) : undefined;
         pendingSettingReasons.delete(key);
         store.recordSettingChangeEvent(key, prevVal, nextVal, source, at, reason ? { reason } : undefined);
+        if (key === "keepAlive" || key === "cacheProfiles") {
+          bumpSettingRevision(key);
+        }
         if (source === "outside_menu") {
-          void createCriticalSettingAlertCard(key, prevVal, nextVal);
+          void createCriticalSettingAlertCard(key, prevVal, nextVal, settingRevision(key));
         }
       }
     }
@@ -1484,6 +1583,8 @@ export async function createPlugin(
       workGraph: next.workGraph ?? "off",
       workGraphProjects: next.workGraphProjects ?? "",
       approvalMode: next.approvalMode ?? "",
+      keepAlive: next.keepAlive ?? "",
+      cacheProfiles: next.cacheProfiles ?? "",
     };
 
     currentSettings = next;
@@ -4237,6 +4338,27 @@ export async function createPlugin(
     log: bb.log,
   });
 
+  const keepAliveService = new KeepAliveService({
+    store,
+    threads: {
+      get: (a) => bb.sdk.threads.get(a as never) as Promise<never>,
+      context: (a) => bb.sdk.threads.context(a as never) as Promise<never>,
+      defaultExecutionOptions: (a) =>
+        bb.sdk.threads.defaultExecutionOptions(a as never) as Promise<never>,
+      compact: (a) => bb.sdk.threads.compact(a as never) as Promise<never>,
+      markRead: (a) => bb.sdk.threads.markRead(a as never) as Promise<never>,
+      send: (a) => bb.sdk.threads.send(a as never) as Promise<never>,
+      events: {
+        list: (a) => bb.sdk.threads.events.list(a as never) as Promise<never>,
+      },
+    },
+    usageLimits: (a) => bb.sdk.system.usageLimits(a as never) as Promise<never>,
+    trackerTaskClosed: (key) => watchdog.trackerTaskClosed(key),
+    t,
+    now,
+    log: bb.log,
+  });
+
   let watchdogSubscribed = false;
   let serviceRunning = false;
   bb.background.service("orchestrator-watchdog", {
@@ -4302,10 +4424,20 @@ export async function createPlugin(
           run(live(() => watchdog.onThreadActive(thread))),
         );
         bb.events.on("thread.idle", ({ thread }) =>
-          run(live(() => watchdog.onThreadIdle(thread))),
+          run(
+            live(async () => {
+              await watchdog.onThreadIdle(thread);
+              await keepAliveService.onThreadIdle(thread);
+            }),
+          ),
         );
         bb.events.on("thread.failed", ({ thread, error }) =>
-          run(live(() => watchdog.onThreadFailed(thread, error))),
+          run(
+            live(async () => {
+              await watchdog.onThreadFailed(thread, error);
+              await keepAliveService.onThreadFailed(thread);
+            }),
+          ),
         );
         bb.events.on("turn.failed", (e) => run(live(() => watchdog.onTurnFailed(e))));
         bb.events.on("interaction.pending", ({ thread, interaction }) =>
@@ -4409,6 +4541,9 @@ export async function createPlugin(
           bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`),
         );
         await pumpRunQueue();
+        await keepAliveService.keepAlivePass().catch((e) =>
+          bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`),
+        );
       });
       // §5.6 п.9 (r34.1): the one-time historical upstream sweep at
       // plugin start — outside `beat`/`enqueue`: git+network must not
@@ -4416,6 +4551,9 @@ export async function createPlugin(
       run(live(() => watchdog.reconcileHistory()));
       maybeCheckPresets();
       const reconcileTimer = setInterval(() => {
+        void keepAliveService.keepAliveUsageRefresh().catch((e) =>
+          bb.log.warn(`orchestrator: keepalive usage: ${describeError(e)}`),
+        );
         beat(async () => {
           // ADR-0049: safety cleanup first, queue advancement second.
           await pumpRelease();
@@ -4426,6 +4564,9 @@ export async function createPlugin(
             bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`),
           );
           await pumpRunQueue();
+          await keepAliveService.keepAlivePass().catch((e) =>
+            bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`),
+          );
         });
         // §5.6 (r34.1): the 60 s tracker+git fact-check — OFF
         // `enqueue`, single-flight inside the watchdog.
@@ -5393,6 +5534,13 @@ export async function createPlugin(
       commitIdentityMissing:
         releaseConfig.config !== null &&
         commitIdentityMissing(releaseConfig.config),
+      keepAlive: getKeepAliveStatus(
+        store,
+        store.metaGet("keepalive_accepted:keepAlive"),
+        store.metaGet("keepalive_accepted:cacheProfiles"),
+        keepAliveService.getUsageErrors(),
+        t,
+      ),
     };
   };
 
@@ -6607,6 +6755,12 @@ export async function createPlugin(
           if (!res.delegations.length)
             out += t("status.noDelegations") + "\n";
           // §19.6: the helpers block — id, caller, preset, status, age.
+          if (res.keepAlive?.threads?.length) {
+            out += t("keepalive.status.header") + "\n";
+            for (const kt of res.keepAlive.threads) {
+              out += t("keepalive.status.threadLine", { thread: kt.threadId, role: kt.role, status: kt.statusText }) + "\n";
+            }
+          }
           if (res.helpers.length) {
             out += t("status.helpersHeader") + "\n";
             const nowMs = Date.now();

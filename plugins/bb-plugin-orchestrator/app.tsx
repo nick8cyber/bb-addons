@@ -763,6 +763,8 @@ function OwnerGateCard(props: PluginPendingInteractionProps) {
  */
 function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
   const { interaction, submit } = props;
+  const { values } = useSettings();
+  const t = createT(resolveLang(values?.language));
   const payload = (interaction.payload || {}) as Record<string, unknown>;
   const setting = String(payload.setting || "");
   const oldValue = String(payload.oldValue ?? "");
@@ -813,6 +815,21 @@ function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
       >
         <span>{titleText}</span>
       </div>
+      {(oldValue || newValue) && (
+        <div
+          style={{
+            fontSize: 13,
+            marginBottom: 8,
+            wordBreak: "break-all",
+            opacity: 0.9,
+            maxHeight: 160,
+            overflowY: "auto",
+          }}
+        >
+          <div><b>{t("keepalive.settingCard.old")}</b> <code>{oldValue || "—"}</code></div>
+          <div><b>{t("keepalive.settingCard.new")}</b> <code>{newValue || "—"}</code></div>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button
           type="button"

@@ -9,6 +9,7 @@
     "pluginSdkVersion": "0.6.157"
   },
   "runtimeSlots": [
+    "jsxRuntime",
     "pluginSdkApp"
   ]
 }
