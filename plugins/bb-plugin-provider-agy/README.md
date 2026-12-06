@@ -123,6 +123,7 @@ provider is configured and not only here.
 | `harness-shim-env.mjs` | regression suite for shim environment and unknown-session restore (reproduces steer without `AGY_SHIM_*` exiting code 2, proves option rewriting, fallback shim check, and `threads-state.json` restore on unknown threadId) |
 | `harness-errors.mjs`, `fake-agy-errors.mjs` | the error-surfacing suite: failed tool steps, stderr banners, turn-less rejects, the stale quota-residue replay, the immediate reject whose exit 1 must not add a raw banner, the native `provider/rateLimits/updated` blocked→allowed snapshot, and live named `tool` items with settle progress |
 | `harness-installs.mjs`, `harness-installs-commands.mjs` | the parallel-installs suites: strict per-install binary routing, live registry edits, `--rebind` under a running pool; the commands suite drives add-account/import staging, refusals and binding-write retries through `AGY_FAKE_CHECKPOINT_DIR` stop points |
+| `harness-quota-reconcile.mjs` | regression suite for live `agy -p /usage` quota cooldown reconciliation after subscription upgrade/renewal, sticky-owner preservation on `thread/resume`, and independent Gemini vs 3P (`claude-*`/`gpt-*`) bucket cooldowns |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
 

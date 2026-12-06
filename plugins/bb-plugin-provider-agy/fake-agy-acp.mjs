@@ -148,6 +148,25 @@ if (argv.includes("models")) {
   process.exit(0);
 }
 
+// `agy --output-format json -p /usage`: per-account live quota probe.
+// When `usageByLabel` (control file or `AGY_FAKE_USAGE_BY_LABEL` env) defines
+// a response for `homeLabel`, print it; otherwise print `{}` and exit 0 so
+// offline harnesses without `/usage` fixtures keep ledger marks untouched.
+if (argv.includes("-p") && argv[argv.indexOf("-p") + 1] === "/usage") {
+  const ctl = control();
+  const usageMap =
+    ctl.usageByLabel ?? JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  if (ctl.recordUsageProbe === true) {
+    record({ __usage: true });
+  }
+  const payload =
+    usageMap !== null && typeof usageMap === "object" && usageMap[homeLabel] !== undefined
+      ? usageMap[homeLabel]
+      : {};
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exit(0);
+}
+
 // Early death before session init (PLUG-373): an account home carrying
 // `.fake-acp-early-exit` inside its .gemini dir makes `agy acp --gemini-dir`
 // print the file's content to stderr and exit 1 — the spawn-time refusal

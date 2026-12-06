@@ -20,6 +20,8 @@
  */
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import type { AgyUsageQuotaSnapshot, QuotaGroup } from "./accounts.js";
+export { quotaGroupOf, type AgyUsageQuotaSnapshot, type QuotaGroup } from "./accounts.js";
 
 /** Reasoning levels bb may send, folded onto agy's three efforts. */
 export function agyEffort(reasoningLevel: string | undefined): string | null {
@@ -202,7 +204,7 @@ export function modelCarriesEffort(model: string | undefined): boolean {
   if (model === undefined) {
     return false;
   }
-  return /-(?:low|medium|high)$/u.test(model);
+  return /-(?:none|low|medium|high|xhigh|ultra|ultracode|max)$/u.test(model);
 }
 
 /** One NDJSON line agy sends us, narrowed just enough to act on. */
@@ -370,4 +372,78 @@ export function parseAgyModelsOutput(
     models.push({ id, displayName });
   }
   return models;
+}
+
+/**
+ * Parse `agy --output-format json -p /usage` stdout into per-group exhaustion
+ * reset timestamps. Returns `null` when the output is not a valid `/usage`
+ * command payload (e.g. an offline fake binary that does not implement `/usage`),
+ * leaving existing ledger cooldowns untouched.
+ */
+export function parseAgyUsageQuota(
+  stdout: string,
+  nowMs = Date.now(),
+  fallbackCooldownMs = 30 * 60_000,
+): AgyUsageQuotaSnapshot | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  const root = record(parsed);
+  if (root === null || str(root.status) !== "SUCCESS") {
+    return null;
+  }
+  const cmd = record(root.command);
+  const data = cmd === null ? null : record(cmd.data);
+  if (data === null || !Array.isArray(data.groups)) {
+    return null;
+  }
+  let sawAnyBucket = false;
+  let geminiExhausted = false;
+  let geminiResetAtMs = 0;
+  let threePartyExhausted = false;
+  let threePartyResetAtMs = 0;
+  for (const rawGroup of data.groups) {
+    const grp = record(rawGroup);
+    if (grp === null || !Array.isArray(grp.buckets)) {
+      continue;
+    }
+    const groupName = str(grp.name) ?? "";
+    const groupIs3p = /claude|gpt|\b3p\b/iu.test(groupName);
+    for (const rawBucket of grp.buckets) {
+      const bucket = record(rawBucket);
+      if (bucket === null || typeof bucket.remaining_fraction !== "number" || !Number.isFinite(bucket.remaining_fraction)) {
+        continue;
+      }
+      sawAnyBucket = true;
+      const bucketId = str(bucket.id) ?? "";
+      const is3p = bucketId.startsWith("3p-") || (!bucketId.startsWith("gemini-") && groupIs3p);
+      if (bucket.remaining_fraction <= 0) {
+        const parsedReset =
+          typeof bucket.reset_time === "string"
+            ? Date.parse(bucket.reset_time)
+            : Number.NaN;
+        const resetMs =
+          Number.isFinite(parsedReset) && parsedReset > nowMs
+            ? parsedReset
+            : nowMs + fallbackCooldownMs;
+        if (is3p) {
+          threePartyExhausted = true;
+          threePartyResetAtMs = Math.max(threePartyResetAtMs, resetMs);
+        } else {
+          geminiExhausted = true;
+          geminiResetAtMs = Math.max(geminiResetAtMs, resetMs);
+        }
+      }
+    }
+  }
+  if (!sawAnyBucket) {
+    return null;
+  }
+  return {
+    geminiResetAtMs: geminiExhausted ? geminiResetAtMs : 0,
+    threePartyResetAtMs: threePartyExhausted ? threePartyResetAtMs : 0,
+  };
 }
