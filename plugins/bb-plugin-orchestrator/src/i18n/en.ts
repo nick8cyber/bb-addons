@@ -301,6 +301,8 @@ export const EN: Record<string, string> = {
     "project check failed: {check} (exit {code})",
   "rel.checkTimeout":
     "check \"{command}\" did not finish within {min} min — check processes stopped",
+  "rel.checksQueueBusy":
+    "checks queue is busy with another release: check \"{command}\" did not acquire the checks lock within {sec} s — retry release",
   "rel.procLeftoverWarn":
     "check \"{command}\" left processes ({count}) — stopped",
   "rel.checkStdout":

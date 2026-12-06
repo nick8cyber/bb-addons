@@ -302,6 +302,8 @@ export const RU: Record<string, string> = {
     "проверка проекта упала: {check} (exit {code})",
   "rel.checkTimeout":
     "проверка «{command}» не уложилась в {min} мин — процессы проверки остановлены",
+  "rel.checksQueueBusy":
+    "очередь проверок занята другой выкладкой: проверка «{command}» не дождалась замка проверок за {sec} с — повторите release",
   "rel.procLeftoverWarn":
     "проверка «{command}» оставила процессы ({count}) — остановлены",
   "rel.checkStdout":
