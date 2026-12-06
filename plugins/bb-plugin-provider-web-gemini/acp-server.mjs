@@ -66,6 +66,7 @@ function studioMs(key, fallback, min = 1) {
 }
 const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
 const FILE_CAPTURE_MARKER_BYTES = 64;
+const DELIVERY_PREFIX_BYTES = Buffer.byteLength("BBG_DELIVERY_" + "0".repeat(32) + "\n\n");
 const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
 
@@ -2397,6 +2398,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let resumedConv = Boolean(task?.resume?.convId);
       let convVerify = resumedConv;
       let resumeFallbackDone = false;
+      // inner-agent §6 r23: байты последней доставки пакета хода — перед повтором
+      // после не-ответа они возвращаются в contextBytes, чтобы повторная
+      // отправка того же пакета не списывалась второй раз.
+      let packageCharge = null;
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
       // spill-файлом, поручение обязано поместиться (§5.2).
@@ -2673,6 +2678,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 // Charge before the driver can submit. A crash during generation
                 // must not let the next attempt spend the same budget again.
                 budgets.contextBytes += outboundBytes;
+                if (!delivered) packageCharge = outboundBytes;
                 persistJournal();
                 task.ping("delivery");
               }
@@ -2959,7 +2965,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               if (tj && res) {
                 const reply = res.rawText?.trim() ? res.rawText : res.text;
-                if (reply && (!write || fileEnvelope.isFileToolReply(reply))) {
+                // §6: перед записью restart в журнале есть reply — и для не-ответа
+                // в режиме записи, где обычные ответы без конверта не пишутся.
+                if (reply && (!write || fileEnvelope.isFileToolReply(reply) || nonAnswer(reply))) {
                   recordExchange({ kind: "reply", text: context.settings.mask(reply) });
                 }
                 tj.turn.delivered = true;
@@ -3255,6 +3263,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             budgets.refusalRetries = (budgets.refusalRetries ?? 0) + 1;
             budgets.toolRounds = 0;
             budgets.repairRounds = 0;
+            // §6 r23: повтор не списывает байты первой доставки второй раз. Если
+            // пакет доставлен в прежнем процессе (восстановление), берётся размер
+            // сохранённого пакета с обёрткой файлового ответа.
+            const refund = packageCharge ?? (pkg.totalBytes + (write ? DELIVERY_PREFIX_BYTES : 0));
+            budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - refund);
+            packageCharge = null;
             recordExchange({ kind: "restart", reason: err.kind });
             s.convId = null;
             s.backend = null;
@@ -3701,11 +3715,25 @@ function sessionRecordExpired(record) {
     !journal.unfinishedTurns(STATE_DIR, journal.sessionKey(record.sessionId)).some((turn) => turn.record?.write);
 }
 
+// inner-agent §7.3 r23: запись старше state.retentionMs, которую держит только
+// state.failedRetentionMs (в сессии есть ход failed, §7.4.7), хранится лишь для
+// разбора — она не ищется для session/new и пути записи, не блокирует и не
+// продолжается; новая задача в том же треде и каталоге начинается с чистой сессии.
+function sessionForensicOnly(entry) {
+  if (!entry?.record || entry.corrupt || !sessionRecordExpired(entry.record)) return false;
+  try {
+    return journal.listTurns(STATE_DIR, entry.key).some((turn) => turn.record?.outcome === "failed");
+  } catch {
+    return false;
+  }
+}
+
 function taskSessionsForWorktree(fingerprint) {
   if (!fingerprint) return [];
   return journal.listSessionRecords(STATE_DIR).filter((entry) =>
     entry.record?.version === journal.JOURNAL_VERSION &&
-    entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint));
+    entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint) &&
+    !sessionForensicOnly(entry));
 }
 
 function loadSettingsRetention(projectId, field = "stateRetentionMs") {
@@ -4498,7 +4526,7 @@ if (process.argv[2] === "unlock") {
   process.exit(0);
 }
 
-export { normalizeInput, planTaskTurn, sessionRecordExpired, taskInputSha256, taskMandatorySha256 };
+export { normalizeInput, planTaskTurn, sessionForensicOnly, sessionRecordExpired, taskInputSha256, taskMandatorySha256 };
 
 const isMain =
   process.argv[1] &&

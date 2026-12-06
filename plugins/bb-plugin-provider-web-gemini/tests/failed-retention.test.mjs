@@ -1,5 +1,5 @@
-// PLUG-470 D12–D13: inner-agent §7.4.7 r22, §9 — sessions with a failed turn
-// are kept state.failedRetentionMs for analysis only.
+// PLUG-470 D12–D13, D17: inner-agent §7.4.7 r22, §9, §7.3 r23 — sessions with a
+// failed turn are kept state.failedRetentionMs for analysis only.
 import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import test from "node:test";
 import { server } from "./fixtures/isolated-server.mjs";
 import * as journal from "../src/turn-journal.mjs";
 import { loadSettings } from "../src/inner-context.mjs";
+import { provider, workspace } from "./fixtures/task-provider.mjs";
 
 const DAY = 86_400_000;
 
@@ -93,5 +94,49 @@ test("failedRetentionMs is validated", (t) => {
   for (const bad of ["7d", 1.5, -1, null, true]) {
     write({ failedRetentionMs: bad });
     assert.throws(() => loadSettings(stateDir, "p"), /invalid state\.failedRetentionMs/, String(bad));
+  }
+});
+
+test("a forensic-only failed session does not block a new session", async (t) => {
+  const REFUSAL = "Я просто языковая модель. К сожалению, с такими вопросами я помочь не могу.";
+  const READ_TASK = "# FR-1 · Review the notes\n\n## Description\n\nReview untouched.md and report.\n\n" +
+    "End the report with the verdict JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":N}";
+  const ANSWER = "Report body\n{\"verdict\":\"OK\",\"blockers\":0}";
+  for (const mode of ["read-only", "write"]) {
+    const ws = workspace(t);
+    const refusing = provider(ws, `(options) => ({ text: ${JSON.stringify(REFUSAL)}, ...(options.fileCapture ? { fileResponse: { dom: null } } : {}) })`, { mode });
+    const oldId = await refusing.session();
+    const task = mode === "write" ? "Write documentation.\n\n## Файлы результата\n- result.md" : READ_TASK;
+    const failed = await refusing.prompt(oldId, task);
+    assert.match(failed.error?.message ?? "", /model refused/, mode);
+    await refusing.kill();
+
+    // Older than state.retentionMs (1 day), kept only by failedRetentionMs (7 days).
+    const [old] = journal.listSessionRecords(ws.state);
+    const file = join(ws.state, "inner-agent", "sessions", old.key + ".json");
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    record.updatedAt = Date.now() - 2 * DAY;
+    writeFileSync(file, JSON.stringify(record));
+
+    const app = provider(ws, `(options, count, { envelope }) => options.fileCapture
+      ? { text: "rendered", fileResponse: envelope(options.fileCapture.nonce) }
+      : { text: ${JSON.stringify(ANSWER)} }`, { mode });
+    const created = await app.send("session/new", { cwd: ws.cwd });
+    assert.ok(created.result?.sessionId, mode + ": " + JSON.stringify(created.error));
+    const newId = created.result.sessionId;
+    assert.notEqual(newId, oldId);
+    const response = await app.prompt(newId, task);
+    assert.equal(response.result?.stopReason, "end_turn", mode + ": " + JSON.stringify(response.error));
+    assert.equal(app.requests()[0].convId, null, mode + ": a clean session starts a new chat");
+
+    const records = journal.listSessionRecords(ws.state);
+    assert.equal(records.length, 2, mode + ": the forensic record stays next to the new one");
+    const kept = records.find((entry) => entry.key === old.key);
+    assert.ok(kept, mode + ": the failed session is kept for analysis");
+    assert.ok(!(kept.record.aliases ?? []).includes(newId), mode + ": the forensic record is not continued");
+    assert.equal(journal.listTurns(ws.state, old.key).length, 1, mode + ": no turn is added to the forensic record");
+    assert.equal(journal.listTurns(ws.state, old.key)[0].record.outcome, "failed");
+    const fresh = records.find((entry) => entry.key !== old.key);
+    assert.equal(journal.listTurns(ws.state, fresh.key).at(-1).record.outcome, "passed", mode);
   }
 });

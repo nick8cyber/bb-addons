@@ -221,6 +221,26 @@ test("a repeated or unaccepted retry fails fast without parking the account", as
   assert.ok(!(a.cooldownUntilMs > Date.now()), "not cooled");
 });
 
+test("the generation cap during the retry wait is a stream timeout, not a site error", async (t) => {
+  const dir = tempDir(t);
+  const real = await fixturePage(t, { scenario: "ignored" });
+  hooks(hybridPage(real));
+  const saved = process.env.WEB_GEMINI_SESSION_CAP_MS;
+  process.env.WEB_GEMINI_SESSION_CAP_MS = "4000";
+  try {
+    await assert.rejects(run(dir), (err) => {
+      assert.equal(err.code, "WEB_GEMINI_STREAM_TIMEOUT", err.code + ": " + err.message);
+      assert.notEqual(err.stallEvidence?.record?.branch, "site-error");
+      return true;
+    });
+    assert.equal(await real.evaluate(() => window.retryClicks), 1, "the retry was clicked once before the cap");
+  } finally {
+    if (saved === undefined) delete process.env.WEB_GEMINI_SESSION_CAP_MS;
+    else process.env.WEB_GEMINI_SESSION_CAP_MS = saved;
+    _setDriverHooks(null);
+  }
+});
+
 test("dialog evidence keeps the triggering dialog text", async (t) => {
   for (const present of [[], [{ role: "dialog", ariaLabel: null, text: "Other secret_token dialog" }]]) {
     const dir = tempDir(t);

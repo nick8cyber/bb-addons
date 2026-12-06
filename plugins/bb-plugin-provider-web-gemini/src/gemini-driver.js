@@ -2919,6 +2919,9 @@ async function sendPrompt({
         const clicked = await genCall(() => safeEval(page, clickSiteErrorRetry,
           { idx: initialCount, promptPrefix, fnSrc: findTurnTarget.toString() })).catch(() => false);
         driverLog('driver:site-error-retry', { account: accountId || null, clicked: clicked === true });
+        // Бюджет генерации кончился во время нажатия или ожидания перехода —
+        // это ветка потолка (stream timeout), а не отказ сайта.
+        let budgetOut = clicked === GEN_BUDGET_EXHAUSTED;
         let accepted = false;
         const acceptDeadline = Date.now() + SITE_ERROR_ACCEPT_MS;
         while (clicked === true && !accepted && Date.now() < acceptDeadline) {
@@ -2929,9 +2932,16 @@ async function sendPrompt({
             return checkFn ? checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly), statusSelector }) : null;
           }, { idx: initialCount, promptPrefix, detectOnly: Boolean(requireFullDelivery), statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR }))
             .catch(() => null);
-          if (after === GEN_BUDGET_EXHAUSTED) break;
+          if (after === GEN_BUDGET_EXHAUSTED) {
+            budgetOut = true;
+            break;
+          }
           if (after && typeof after === 'object' && 'siteError' in after &&
               (!after.siteError || after.hasStopButton || after.isBusyOrThinking)) accepted = true;
+        }
+        if (budgetOut) {
+          completedSuccessfully = false;
+          break;
         }
         if (!accepted) throw await siteErrorFail(false);
         lastProgressTime = Date.now();

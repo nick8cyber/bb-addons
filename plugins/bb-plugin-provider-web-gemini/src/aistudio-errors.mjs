@@ -44,7 +44,6 @@ export function classifyStudioFailure(err, parseReset, now = Date.now()) {
   }
   return {
     category, cooldownMs, untilMs: cooldownMs ? now + cooldownMs : 0, rotatable, parkedReason,
-
   };
 }
 
