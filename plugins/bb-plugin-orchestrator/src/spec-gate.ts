@@ -5,8 +5,10 @@
  * reissues, route fallbacks) and before publishing releases.
  */
 
-import { basename, resolve, isAbsolute } from "node:path";
+import { basename, resolve, isAbsolute, join } from "node:path";
 import { realpathSync } from "node:fs";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { OrchestratorError } from "./errors.js";
 import type { CmdRunner } from "./cmd.js";
 import type { BbCli } from "./bb-cli.js";
@@ -716,6 +718,8 @@ export interface VerifyReleaseDocumentsInput {
   cmd?: CmdRunner;
   repoRoot: string;
   publishedSha: string;
+  /** orchestrator-release §2 (r11.22, PLUG-494, ADR-0065): проверенный SHA вершины целевой ветки (`origin/<target>`). */
+  remoteBaseSha?: string | null;
   contract?: SpecContract | null;
   project?: ResolvedProject | null;
   policy?: Policy | null;
@@ -725,6 +729,51 @@ export interface VerifyReleaseDocumentsInput {
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
   acceptanceDir?: string;
 }
+
+/** orchestrator-release §2, §9 (r11.22, PLUG-494, ADR-0065): машинный код отказа трёхсторонней сверки документа. */
+export type ThreeWayDocRejectReason =
+  | "no-remote-base"
+  | "invalid-remote-base"
+  | "remote-base-not-ancestor"
+  | "merge-base-failed"
+  | "target-not-advanced"
+  | "criss-cross-conflict"
+  | "target-unchanged"
+  | "invalid-file-mode"
+  | "add-add-conflict"
+  | "modify-delete-conflict"
+  | "target-mismatch"
+  | "task-changes-dropped"
+  | "binary-or-too-large"
+  | "too-many-conflicts"
+  | "unexplained-clean-region"
+  | "unexplained-conflict-hunk"
+  | "git-error";
+
+/** orchestrator-release §2, §9 (r11.22, PLUG-494, ADR-0065): структурированный результат сверки одного документа. */
+export type ThreeWayDocVerifyResult =
+  | {
+      ok: true;
+      mode:
+        | "fast-path"
+        | "target-only"
+        | "target-deleted-foreign"
+        | "clean-merge"
+        | "resolved-conflicts"
+        | "criss-cross-clean";
+    }
+  | {
+      ok: false;
+      reason: ThreeWayDocRejectReason;
+      detail: string;
+      lineRange?: { start: number; end: number };
+      sampleLines?: string[];
+    };
+
+/** Предел размера одного блоба для пофайловой трёхсторонней сверки (4 МиБ; запас под MAX_BUFFER = 16 МиБ в cmd.ts). */
+export const MAX_THREE_WAY_BLOB_BYTES = 4 * 1024 * 1024;
+/** Предел числа конфликтных ханков git merge-file --diff3 (32). */
+export const MAX_THREE_WAY_CONFLICT_HUNKS = 32;
 
 /** Check if spec-before-code enforcement is active for this invocation */
 export function isSpecBeforeCodeEnforced(params: {
@@ -2828,16 +2877,2155 @@ async function releaseSpecDriftHint(
   return `не найден чистый документационный хвост после принятой редакции${mixed}; выпусти отдельный коммит спецификации поверх кода: bb orchestrator delegate ${input.taskKey} --level spec --from ${input.publishedSha}`;
 }
 
+function sanitizeDiagnosticLine(line: string): string {
+  const cleaned = line.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+}
+
+function formatThreeWayRejectDiagnostic(
+  res: Extract<ThreeWayDocVerifyResult, { ok: false }>,
+): string {
+  const parts: string[] = [`причина: ${res.reason}`];
+  if (res.detail) parts.push(res.detail);
+  if (res.lineRange) {
+    parts.push(`строки ${res.lineRange.start}–${res.lineRange.end}`);
+  }
+  if (res.sampleLines && res.sampleLines.length > 0) {
+    const samples = res.sampleLines
+      .slice(0, 3)
+      .map((l) => JSON.stringify(sanitizeDiagnosticLine(l)));
+    parts.push(`строки-примеры: ${samples.join(" | ")}`);
+  }
+  return parts.join("; ");
+}
+
 async function releaseSpecDriftError(
   input: VerifyReleaseDocumentsInput,
   contract: SpecContract,
   messagePrefix: string,
+  threeWayReject?: Extract<ThreeWayDocVerifyResult, { ok: false }>,
 ): Promise<OrchestratorError> {
+  const diag = threeWayReject
+    ? `; ${formatThreeWayRejectDiagnostic(threeWayReject)}`
+    : "";
   return new OrchestratorError(
     "spec-gate-violation",
-    `${messagePrefix} (принятая редакция ${contract.specSha}, публикуемый коммит ${input.publishedSha})`,
+    `${messagePrefix} (принятая редакция ${contract.specSha}, публикуемый коммит ${input.publishedSha}${diag})`,
     await releaseSpecDriftHint(input, contract),
   );
+}
+
+// ── orchestrator-release §2 (r11.22, PLUG-494, ADR-0065): three-way docs-gate ──
+
+interface GitTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+  path: string;
+}
+
+function isRegularFileEntry(entry: GitTreeEntry): boolean {
+  return entry.type === "blob" && (entry.mode === "100644" || entry.mode === "100755");
+}
+
+async function safeGitRun(
+  cmd: CmdRunner,
+  args: string[],
+  cwd: string,
+): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean } | null> {
+  try {
+    return await cmd.run("git", args, { cwd });
+  } catch {
+    return null;
+  }
+}
+
+async function readGitTreeEntry(
+  cmd: CmdRunner,
+  cwd: string,
+  rev: string,
+  docPath: string,
+): Promise<
+  | { ok: true; entry: GitTreeEntry | null }
+  | Extract<ThreeWayDocVerifyResult, { ok: false }>
+> {
+  const res = await safeGitRun(
+    cmd,
+    ["ls-tree", "-z", rev, "--", `:(literal)${docPath}`],
+    cwd,
+  );
+  if (!res || res.timedOut || res.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `git ls-tree завершился ошибкой для ${rev}:${docPath}`,
+    };
+  }
+  const records = res.stdout.split("\0").filter((s) => s.length > 0);
+  if (records.length === 0) {
+    return { ok: true, entry: null };
+  }
+  if (records.length > 1) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: `ожидалась единственная запись дерева для ${rev}:${docPath}, получено ${records.length}`,
+    };
+  }
+  const m = records[0].match(/^([0-7]{6}) (\S+) ([0-9a-f]{40,64})\t([\s\S]+)$/i);
+  if (!m) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `не удалось разобрать вывод git ls-tree для ${rev}:${docPath}`,
+    };
+  }
+  return {
+    ok: true,
+    entry: {
+      mode: m[1],
+      type: m[2],
+      oid: m[3].toLowerCase(),
+      path: m[4],
+    },
+  };
+}
+
+interface SplitLinesExact {
+  lines: string[];
+  endsWithNewline: boolean;
+}
+
+function splitLinesExact(text: string): SplitLinesExact {
+  if (text.length === 0) return { lines: [], endsWithNewline: false };
+  const endsWithNewline = text.endsWith("\n");
+  const body = endsWithNewline ? text.slice(0, -1) : text;
+  return { lines: body.split("\n"), endsWithNewline };
+}
+
+function stripTrailingCR(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+function computeSafeMarkerSize(...texts: string[]): number {
+  let maxRun = 0;
+  for (const text of texts) {
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/^([<|=>]+)/);
+      if (m && m[1].length > maxRun) {
+        maxRun = m[1].length;
+      }
+    }
+  }
+  return Math.max(16, maxRun + 4);
+}
+
+export interface Diff3ConflictHunk {
+  specLines: string[];
+  baseLines: string[];
+  targetLines: string[];
+}
+
+export type ParseDiff3Result =
+  | {
+      ok: true;
+      cleanSegments: string[][];
+      hunks: Diff3ConflictHunk[];
+      endsWithNewline: boolean;
+    }
+  | {
+      ok: false;
+      detail: string;
+    };
+
+/**
+ * Детерминированный парсер вывода `git merge-file --diff3 --marker-size=<N> -p`
+ * с уникальными метками `__ORCH_SPEC__`, `__ORCH_BASE__`, `__ORCH_TARGET__`.
+ */
+export function parseDiff3MergeOutput(
+  mergeStdout: string,
+  markerSize: number,
+): ParseDiff3Result {
+  if (!Number.isInteger(markerSize) || markerSize < 7) {
+    return { ok: false, detail: `некорректный markerSize: ${markerSize}` };
+  }
+  const specMarker = `${"<".repeat(markerSize)} __ORCH_SPEC__`;
+  const baseMarker = `${"|".repeat(markerSize)} __ORCH_BASE__`;
+  const eqMarker = "=".repeat(markerSize);
+  const targetMarker = `${">".repeat(markerSize)} __ORCH_TARGET__`;
+
+  const { lines, endsWithNewline } = splitLinesExact(mergeStdout);
+  const cleanSegments: string[][] = [];
+  const hunks: Diff3ConflictHunk[] = [];
+
+  let state: "clean" | "spec" | "base" | "target" = "clean";
+  let curClean: string[] = [];
+  let curHunk: Diff3ConflictHunk | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const m = stripTrailingCR(raw);
+    if (state === "clean") {
+      if (m === specMarker) {
+        cleanSegments.push(curClean);
+        curClean = [];
+        curHunk = { specLines: [], baseLines: [], targetLines: [] };
+        state = "spec";
+      } else if (m === baseMarker || m === eqMarker || m === targetMarker) {
+        return {
+          ok: false,
+          detail: `неожиданный маркер diff3 вне конфликтного ханка (строка ${i + 1})`,
+        };
+      } else {
+        curClean.push(raw);
+      }
+    } else if (state === "spec") {
+      if (m === baseMarker) {
+        state = "base";
+      } else if (m === specMarker || m === eqMarker || m === targetMarker) {
+        return {
+          ok: false,
+          detail: `нарушен порядок маркеров diff3 в секции spec (строка ${i + 1})`,
+        };
+      } else {
+        curHunk!.specLines.push(raw);
+      }
+    } else if (state === "base") {
+      if (m === eqMarker) {
+        state = "target";
+      } else if (m === specMarker || m === baseMarker || m === targetMarker) {
+        return {
+          ok: false,
+          detail: `нарушен порядок маркеров diff3 в секции base (строка ${i + 1})`,
+        };
+      } else {
+        curHunk!.baseLines.push(raw);
+      }
+    } else {
+      if (m === targetMarker) {
+        hunks.push(curHunk!);
+        curHunk = null;
+        state = "clean";
+      } else if (m === specMarker || m === baseMarker || m === eqMarker) {
+        return {
+          ok: false,
+          detail: `нарушен порядок маркеров diff3 в секции target (строка ${i + 1})`,
+        };
+      } else {
+        curHunk!.targetLines.push(raw);
+      }
+    }
+  }
+
+  if (state !== "clean") {
+    return {
+      ok: false,
+      detail: `незавершённый конфликтный ханк diff3 (состояние ${state})`,
+    };
+  }
+  cleanSegments.push(curClean);
+  return { ok: true, cleanSegments, hunks, endsWithNewline };
+}
+
+export type AdditiveHeaderLineZone = "frontmatter-revision" | "preamble-status";
+
+const REVISION_TOKEN_RE_SRC =
+  "(?<![\\p{L}\\p{N}_])(revision(?::\\s*|\\s+)|ревизия\\s+|r)(\\d+(?:\\.\\d+)*)(?![0-9.])";
+const REVISION_TOKEN_FIRST_RE = new RegExp(REVISION_TOKEN_RE_SRC, "iu");
+const REVISION_TOKEN_GLOBAL_RE = new RegExp(REVISION_TOKEN_RE_SRC, "giu");
+const VALID_REV_NUM_RE = /^\d+(?:\.\d+)*$/;
+const PREAMBLE_STATUS_PREFIX_RE = /^(?:текущее состояние|current state|> ревизия|> revision)/iu;
+const PREAMBLE_LABEL_COLON_RE =
+  /^(\s*(?:текущее состояние|current state|> ревизия|> revision)\s*:\s*)/iu;
+const HEADER_TAIL_SEP_RE = /^(\)?\s*[:—–-]\s+)/;
+const MAX_TOKEN_LCS_CELLS = 4_000_000;
+
+/**
+ * Обратимая структурная токенизация строки заголовка/преамбулы по разделителям
+ * `(`, `)`, `; `, `, `, ` + ` и завершающей точке предложения `.(?=\s|$)`
+ * (с отделением одиночного пробела после `.`, чтобы и препенд, и аппенд
+ * предложений оставались чистыми вставками токенов).
+ */
+function tokenizeHeaderLine(text: string): string[] {
+  if (text.length === 0) return [];
+  const rawParts = text.split(/(\(|\)|; |, | \+ |\.(?=\s|$))/);
+  const tokens: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const part = rawParts[i];
+    if (part.length === 0) continue;
+    if (
+      tokens.length > 0 &&
+      tokens[tokens.length - 1] === "." &&
+      part.startsWith(" ")
+    ) {
+      tokens.push(" ");
+      if (part.length > 1) tokens.push(part.slice(1));
+    } else {
+      tokens.push(part);
+    }
+  }
+  return tokens;
+}
+
+interface TokenEdit {
+  start: number;
+  end: number;
+  replacement: string[];
+}
+
+interface NormalizedTokenEdit extends TokenEdit {
+  isPureInsert: boolean;
+  pMin: number;
+  pMax: number;
+  insAtMin: string[];
+}
+
+function diffTokensMinimal(base: string[], side: string[]): TokenEdit[] | null {
+  let prefix = 0;
+  const minLen = Math.min(base.length, side.length);
+  while (prefix < minLen && base[prefix] === side[prefix]) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    base[base.length - 1 - suffix] === side[side.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const bMid = base.slice(prefix, base.length - suffix);
+  const sMid = side.slice(prefix, side.length - suffix);
+
+  if (bMid.length === 0 && sMid.length === 0) return [];
+  if (bMid.length === 0) {
+    return [{ start: prefix, end: prefix, replacement: sMid }];
+  }
+  if (sMid.length === 0) {
+    return [{ start: prefix, end: base.length - suffix, replacement: [] }];
+  }
+
+  const n = bMid.length;
+  const m = sMid.length;
+  if (n * m > MAX_TOKEN_LCS_CELLS) {
+    return null;
+  }
+
+  const cols = m + 1;
+  const dp = new Int32Array((n + 1) * cols);
+  for (let i = n - 1; i >= 0; i--) {
+    const rowOff = i * cols;
+    const nextRowOff = (i + 1) * cols;
+    for (let j = m - 1; j >= 0; j--) {
+      if (bMid[i] === sMid[j]) {
+        dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+      } else {
+        const down = dp[nextRowOff + j];
+        const right = dp[rowOff + j + 1];
+        dp[rowOff + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const matches: Array<[number, number]> = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (bMid[i] === sMid[j]) {
+      matches.push([prefix + i, prefix + j]);
+      i++;
+      j++;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+
+  const edits: TokenEdit[] = [];
+  let prevB = prefix - 1;
+  let prevS = prefix - 1;
+  const endB = base.length - suffix;
+  const endS = side.length - suffix;
+
+  for (const [mb, ms] of matches) {
+    const bStart = prevB + 1;
+    const sStart = prevS + 1;
+    if (bStart < mb || sStart < ms) {
+      edits.push({
+        start: bStart,
+        end: mb,
+        replacement: side.slice(sStart, ms),
+      });
+    }
+    prevB = mb;
+    prevS = ms;
+  }
+  if (prevB + 1 < endB || prevS + 1 < endS) {
+    edits.push({
+      start: prevB + 1,
+      end: endB,
+      replacement: side.slice(prevS + 1, endS),
+    });
+  }
+  return edits;
+}
+
+function normalizeTokenEdits(
+  base: string[],
+  edits: TokenEdit[],
+): NormalizedTokenEdit[] {
+  return edits.map((e, idx) => {
+    if (e.start === e.end && e.replacement.length > 0) {
+      const corridorLeft = idx > 0 ? edits[idx - 1].end : 0;
+      const corridorRight = idx + 1 < edits.length ? edits[idx + 1].start : base.length;
+
+      let pMin = e.start;
+      let insAtMin = [...e.replacement];
+      while (
+        pMin > corridorLeft &&
+        insAtMin[insAtMin.length - 1] === base[pMin - 1]
+      ) {
+        pMin -= 1;
+        insAtMin = [insAtMin[insAtMin.length - 1], ...insAtMin.slice(0, -1)];
+      }
+
+      let pMax = e.start;
+      let insAtMax = [...e.replacement];
+      while (pMax < corridorRight && insAtMax[0] === base[pMax]) {
+        insAtMax = [...insAtMax.slice(1), insAtMax[0]];
+        pMax += 1;
+      }
+
+      return {
+        ...e,
+        isPureInsert: true,
+        pMin,
+        pMax,
+        insAtMin,
+      };
+    }
+    return {
+      ...e,
+      isPureInsert: false,
+      pMin: e.start,
+      pMax: e.end,
+      insAtMin: [],
+    };
+  });
+}
+
+function shiftedInsertionTokens(edit: NormalizedTokenEdit, pos: number): string[] {
+  const len = edit.insAtMin.length;
+  if (len === 0) return [];
+  const shift = ((pos - edit.pMin) % len + len) % len;
+  if (shift === 0) return edit.insAtMin;
+  return [...edit.insAtMin.slice(shift), ...edit.insAtMin.slice(0, shift)];
+}
+
+interface SingleTokenInsertInfo {
+  pMin: number;
+  pMax: number;
+  insertLen: number;
+}
+
+function singleTokenPureInsert(
+  baseTok: string,
+  sideTok: string,
+): SingleTokenInsertInfo | null {
+  // Заметка ревьюера: явная проверка строгого роста длины, чтобы удаление
+  // повторяющегося символа ('aa' -> 'a') не проходило как чистая вставка.
+  if (sideTok.length <= baseTok.length) return null;
+  let lcp = 0;
+  while (lcp < baseTok.length && baseTok[lcp] === sideTok[lcp]) lcp++;
+  let lcs = 0;
+  while (
+    lcs < baseTok.length &&
+    baseTok[baseTok.length - 1 - lcs] === sideTok[sideTok.length - 1 - lcs]
+  ) {
+    lcs++;
+  }
+  const pMin = Math.max(0, baseTok.length - lcs);
+  const pMax = Math.min(baseTok.length, lcp);
+  if (pMin > pMax) return null;
+  return { pMin, pMax, insertLen: sideTok.length - baseTok.length };
+}
+
+function mergeSingleTokenPureInserts(
+  baseTok: string,
+  specTok: string,
+  targetTok: string,
+): string[] | null {
+  const sInfo = singleTokenPureInsert(baseTok, specTok);
+  const tInfo = singleTokenPureInsert(baseTok, targetTok);
+  if (!sInfo || !tInfo) return null;
+
+  const pLo = Math.max(sInfo.pMin, tInfo.pMin);
+  const pHi = Math.min(sInfo.pMax, tInfo.pMax);
+  if (pLo <= pHi) {
+    const pStar = pLo;
+    const insS = specTok.slice(pStar, pStar + sInfo.insertLen);
+    const insT = targetTok.slice(pStar, pStar + tInfo.insertLen);
+    const prefix = baseTok.slice(0, pStar);
+    const suffix = baseTok.slice(pStar);
+    const opt1 = `${prefix}${insS}${insT}${suffix}`;
+    const opt2 = `${prefix}${insT}${insS}${suffix}`;
+    return opt1 === opt2 ? [opt1] : [opt1, opt2];
+  }
+  if (sInfo.pMax < tInfo.pMin) {
+    const insS = specTok.slice(sInfo.pMax, sInfo.pMax + sInfo.insertLen);
+    const insT = targetTok.slice(tInfo.pMin, tInfo.pMin + tInfo.insertLen);
+    return [
+      `${baseTok.slice(0, sInfo.pMax)}${insS}${baseTok.slice(sInfo.pMax, tInfo.pMin)}${insT}${baseTok.slice(tInfo.pMin)}`,
+    ];
+  }
+  if (tInfo.pMax < sInfo.pMin) {
+    const insT = targetTok.slice(tInfo.pMax, tInfo.pMax + tInfo.insertLen);
+    const insS = specTok.slice(sInfo.pMin, sInfo.pMin + sInfo.insertLen);
+    return [
+      `${baseTok.slice(0, tInfo.pMax)}${insT}${baseTok.slice(tInfo.pMax, sInfo.pMin)}${insS}${baseTok.slice(sInfo.pMin)}`,
+    ];
+  }
+  return null;
+}
+
+function matchSegmentsAgainstString(
+  segments: string[][],
+  target: string,
+): boolean {
+  const failed = new Set<string>();
+  function dfs(segIdx: number, offset: number): boolean {
+    if (segIdx === segments.length) {
+      return offset === target.length;
+    }
+    const key = `${segIdx}:${offset}`;
+    if (failed.has(key)) return false;
+    for (const alt of segments[segIdx]) {
+      if (target.startsWith(alt, offset)) {
+        if (dfs(segIdx + 1, offset + alt.length)) return true;
+      }
+    }
+    failed.add(key);
+    return false;
+  }
+  return dfs(0, 0);
+}
+
+function verifyAdditiveTokensThreeWay(
+  baseText: string,
+  specText: string,
+  targetText: string,
+  resolvedText: string,
+): boolean {
+  if (specText === targetText) return resolvedText === specText;
+  if (specText === baseText) return resolvedText === targetText;
+  if (targetText === baseText) return resolvedText === specText;
+
+  const baseTokens = tokenizeHeaderLine(baseText);
+  const specTokens = tokenizeHeaderLine(specText);
+  const targetTokens = tokenizeHeaderLine(targetText);
+
+  const specRaw = diffTokensMinimal(baseTokens, specTokens);
+  const targetRaw = diffTokensMinimal(baseTokens, targetTokens);
+  if (!specRaw || !targetRaw) return false;
+
+  const specEdits = normalizeTokenEdits(baseTokens, specRaw);
+  const targetEdits = normalizeTokenEdits(baseTokens, targetRaw);
+
+  const segments: string[][] = [];
+  let basePos = 0;
+  let si = 0;
+  let ti = 0;
+
+  const emitBase = (toPos: number): void => {
+    if (toPos > basePos) {
+      segments.push([baseTokens.slice(basePos, toPos).join("")]);
+      basePos = toPos;
+    }
+  };
+
+  while (si < specEdits.length || ti < targetEdits.length) {
+    const s = si < specEdits.length ? specEdits[si] : null;
+    const t = ti < targetEdits.length ? targetEdits[ti] : null;
+
+    if (s && !t) {
+      if (s.start < basePos) return false;
+      emitBase(s.start);
+      segments.push([s.replacement.join("")]);
+      basePos = s.end;
+      si++;
+      continue;
+    }
+    if (t && !s) {
+      if (t.start < basePos) return false;
+      emitBase(t.start);
+      segments.push([t.replacement.join("")]);
+      basePos = t.end;
+      ti++;
+      continue;
+    }
+
+    // Both s and t exist.
+    const se = s!;
+    const te = t!;
+
+    if (se.isPureInsert && te.isPureInsert) {
+      const sLo = Math.max(basePos, se.pMin);
+      const tLo = Math.max(basePos, te.pMin);
+      const pLo = Math.max(sLo, tLo);
+      const pHi = Math.min(se.pMax, te.pMax);
+
+      if (pLo <= pHi) {
+        emitBase(pLo);
+        const insS = shiftedInsertionTokens(se, pLo).join("");
+        const insT = shiftedInsertionTokens(te, pLo).join("");
+        const opt1 = insS + insT;
+        const opt2 = insT + insS;
+        segments.push(opt1 === opt2 ? [opt1] : [opt1, opt2]);
+        basePos = pLo;
+        si++;
+        ti++;
+      } else if (se.pMax < tLo) {
+        const pos = Math.max(basePos, Math.min(se.start, se.pMax));
+        emitBase(pos);
+        segments.push([shiftedInsertionTokens(se, pos).join("")]);
+        basePos = pos;
+        si++;
+      } else {
+        const pos = Math.max(basePos, Math.min(te.start, te.pMax));
+        emitBase(pos);
+        segments.push([shiftedInsertionTokens(te, pos).join("")]);
+        basePos = pos;
+        ti++;
+      }
+      continue;
+    }
+
+    if (se.isPureInsert && !te.isPureInsert) {
+      if (se.pMin <= te.start && te.start >= basePos) {
+        const pos =
+          se.start <= te.start && se.start >= basePos
+            ? se.start
+            : Math.max(basePos, Math.min(te.start, se.pMax));
+        emitBase(pos);
+        segments.push([shiftedInsertionTokens(se, pos).join("")]);
+        basePos = pos;
+        si++;
+        continue;
+      }
+      if (se.pMax >= te.end && te.start >= basePos) {
+        emitBase(te.start);
+        segments.push([te.replacement.join("")]);
+        basePos = te.end;
+        ti++;
+        continue;
+      }
+      // Pure insertion falls strictly inside target's replaced/deleted span.
+      return false;
+    }
+
+    if (!se.isPureInsert && te.isPureInsert) {
+      if (te.pMin <= se.start && se.start >= basePos) {
+        const pos =
+          te.start <= se.start && te.start >= basePos
+            ? te.start
+            : Math.max(basePos, Math.min(se.start, te.pMax));
+        emitBase(pos);
+        segments.push([shiftedInsertionTokens(te, pos).join("")]);
+        basePos = pos;
+        ti++;
+        continue;
+      }
+      if (te.pMax >= se.end && se.start >= basePos) {
+        emitBase(se.start);
+        segments.push([se.replacement.join("")]);
+        basePos = se.end;
+        si++;
+        continue;
+      }
+      return false;
+    }
+
+    // Both se and te are non-inserts (replacements/deletions).
+    if (se.end <= te.start) {
+      if (se.start < basePos) return false;
+      emitBase(se.start);
+      segments.push([se.replacement.join("")]);
+      basePos = se.end;
+      si++;
+      continue;
+    }
+    if (te.end <= se.start) {
+      if (te.start < basePos) return false;
+      emitBase(te.start);
+      segments.push([te.replacement.join("")]);
+      basePos = te.end;
+      ti++;
+      continue;
+    }
+
+    // Overlapping non-insert edits on base tokens.
+    if (se.start === te.start && se.end === te.end) {
+      if (se.start < basePos) return false;
+      const sStr = se.replacement.join("");
+      const tStr = te.replacement.join("");
+      if (sStr === tStr) {
+        emitBase(se.start);
+        segments.push([sStr]);
+        basePos = se.end;
+        si++;
+        ti++;
+        continue;
+      }
+      if (
+        se.end - se.start === 1 &&
+        se.replacement.length === 1 &&
+        te.replacement.length === 1
+      ) {
+        const mergedAlts = mergeSingleTokenPureInserts(
+          baseTokens[se.start],
+          se.replacement[0],
+          te.replacement[0],
+        );
+        if (mergedAlts) {
+          emitBase(se.start);
+          segments.push(mergedAlts);
+          basePos = se.end;
+          si++;
+          ti++;
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+
+  emitBase(baseTokens.length);
+  return matchSegmentsAgainstString(segments, resolvedText);
+}
+
+function replaceStrictRevisionInDelta(
+  deltaText: string,
+  oldRev: string,
+  newRev: string,
+): string {
+  REVISION_TOKEN_GLOBAL_RE.lastIndex = 0;
+  return deltaText.replace(
+    REVISION_TOKEN_GLOBAL_RE,
+    (full: string, prefix: string, revNum: string) =>
+      revNum === oldRev ? `${prefix}${newRev}` : full,
+  );
+}
+
+/**
+ * Применяет перенумерацию `oldRev -> newRev` строго внутри вставленных
+ * дельта-фрагментов `sideText` относительно `baseText` (вычисленных до
+ * перенумерации) и никогда внутри неизменённых сегментов, унаследованных из `baseText`.
+ */
+function renumberDeltaFragments(
+  baseText: string,
+  sideText: string,
+  oldRev: string,
+  newRev: string,
+): string | null {
+  const baseTokens = tokenizeHeaderLine(baseText);
+  const sideTokens = tokenizeHeaderLine(sideText);
+  const edits = diffTokensMinimal(baseTokens, sideTokens);
+  if (!edits) return null;
+
+  const out: string[] = [];
+  let pos = 0;
+  for (const e of edits) {
+    if (e.start > pos) {
+      out.push(baseTokens.slice(pos, e.start).join(""));
+    }
+    if (e.start === e.end) {
+      out.push(replaceStrictRevisionInDelta(e.replacement.join(""), oldRev, newRev));
+    } else if (e.end - e.start === 1 && e.replacement.length === 1) {
+      const baseTok = baseTokens[e.start];
+      const sideTok = e.replacement[0];
+      const insInfo = singleTokenPureInsert(baseTok, sideTok);
+      if (insInfo) {
+        const p = insInfo.pMin;
+        const insDelta = sideTok.slice(p, p + insInfo.insertLen);
+        const renamedDelta = replaceStrictRevisionInDelta(insDelta, oldRev, newRev);
+        out.push(`${baseTok.slice(0, p)}${renamedDelta}${baseTok.slice(p)}`);
+      } else {
+        out.push(sideTok);
+      }
+    } else {
+      out.push(e.replacement.join(""));
+    }
+    pos = e.end;
+  }
+  if (pos < baseTokens.length) {
+    out.push(baseTokens.slice(pos).join(""));
+  }
+  return out.join("");
+}
+
+interface LeadingRevisionSplit {
+  head: string;
+  rev: string;
+  tail: string;
+}
+
+function extractLeadingRevision(
+  line: string,
+  zone: AdditiveHeaderLineZone,
+): LeadingRevisionSplit | null {
+  if (zone === "frontmatter-revision") {
+    const m = line.match(/^(\s*revision:\s*)(\d+(?:\.\d+)*)(?![0-9.])([\s\S]*)$/);
+    if (!m) return null;
+    return { head: m[1], rev: m[2], tail: m[3] };
+  }
+  const m = REVISION_TOKEN_FIRST_RE.exec(line);
+  if (!m || m.index === undefined) return null;
+  const revStart = m.index + m[1].length;
+  const revEnd = m.index + m[0].length;
+  return {
+    head: line.slice(0, revStart),
+    rev: m[2],
+    tail: line.slice(revEnd),
+  };
+}
+
+function stripSharedLeadingMatch(
+  re: RegExp,
+  a: string,
+  b: string,
+  c: string,
+  d: string,
+): [string, string, string, string] | null {
+  const ma = a.match(re);
+  const mb = b.match(re);
+  const mc = c.match(re);
+  const md = d.match(re);
+  if (!ma || !mb || !mc || !md) return null;
+  if (ma[1] !== mb[1] || mb[1] !== mc[1] || mc[1] !== md[1]) return null;
+  const len = ma[1].length;
+  return [a.slice(len), b.slice(len), c.slice(len), d.slice(len)];
+}
+
+/**
+ * orchestrator-release §2 п.6.3 / §9 (r11.22, PLUG-494):
+ * Проверка однострочного аддитивного слияния для поля `revision:` YAML frontmatter
+ * и преамбульной строки статуса/ревизии с узкой согласованной перенумерацией
+ * ведущего номера ревизии без допуска произвольного текста.
+ */
+export function verifyAdditiveHeaderLineMerge(params: {
+  baseLine: string;
+  specLine: string;
+  targetLine: string;
+  resolvedLine: string;
+  zone: AdditiveHeaderLineZone;
+}): boolean {
+  const { baseLine, specLine, targetLine, resolvedLine, zone } = params;
+
+  const baseCR = baseLine.endsWith("\r");
+  const specCR = specLine.endsWith("\r");
+  const targetCR = targetLine.endsWith("\r");
+  const resCR = resolvedLine.endsWith("\r");
+  if (baseCR === specCR && specCR === targetCR && resCR !== baseCR) return false;
+  if (resCR !== specCR && resCR !== targetCR) return false;
+
+  const b = stripTrailingCR(baseLine);
+  const s = stripTrailingCR(specLine);
+  const t = stripTrailingCR(targetLine);
+  const r = stripTrailingCR(resolvedLine);
+
+  if (zone === "frontmatter-revision") {
+    const sharedPrefix = stripSharedLeadingMatch(/^(\s*revision:\s*)/, b, s, t, r);
+    if (!sharedPrefix) return false;
+    if (s === t) return r === s;
+    if (s === b) return r === t;
+    if (t === b) return r === s;
+    // Candidate 0: direct additive merge after identical `revision: ` prefix (no renumbering).
+    if (verifyAdditiveTokensThreeWay(sharedPrefix[0], sharedPrefix[1], sharedPrefix[2], sharedPrefix[3])) {
+      return true;
+    }
+  } else {
+    if (
+      !PREAMBLE_STATUS_PREFIX_RE.test(b.trimStart()) ||
+      !PREAMBLE_STATUS_PREFIX_RE.test(s.trimStart()) ||
+      !PREAMBLE_STATUS_PREFIX_RE.test(t.trimStart()) ||
+      !PREAMBLE_STATUS_PREFIX_RE.test(r.trimStart())
+    ) {
+      return false;
+    }
+    if (s === t) return r === s;
+    if (s === b) return r === t;
+    if (t === b) return r === s;
+    // Candidate 0: direct additive merge without renumbering.
+    if (verifyAdditiveTokensThreeWay(b, s, t, r)) return true;
+    const strippedLabel = stripSharedLeadingMatch(PREAMBLE_LABEL_COLON_RE, b, s, t, r);
+    if (
+      strippedLabel &&
+      verifyAdditiveTokensThreeWay(
+        strippedLabel[0],
+        strippedLabel[1],
+        strippedLabel[2],
+        strippedLabel[3],
+      )
+    ) {
+      return true;
+    }
+  }
+
+  // Leading revision number alignment & narrow renumbering (Candidates A, B, C).
+  const lb = extractLeadingRevision(b, zone);
+  const ls = extractLeadingRevision(s, zone);
+  const lt = extractLeadingRevision(t, zone);
+  const lr = extractLeadingRevision(r, zone);
+  if (!lb || !ls || !lt || !lr) return false;
+  if (lb.head !== ls.head || ls.head !== lt.head || lt.head !== lr.head) return false;
+  if (!VALID_REV_NUM_RE.test(lr.rev)) return false;
+
+  const verifyTailsDirect = (
+    bTail: string,
+    sTail: string,
+    tTail: string,
+    rTail: string,
+  ): boolean => {
+    if (zone === "frontmatter-revision" && bTail.trim() === "") {
+      const sm = sTail.match(/^ \((.+)\)$/);
+      const tm = tTail.match(/^ \((.+)\)$/);
+      if (sm && tm) {
+        if (rTail === ` (${sm[1]}; ${tm[1]})` || rTail === ` (${tm[1]}; ${sm[1]})`) {
+          return true;
+        }
+      }
+    }
+    return verifyAdditiveTokensThreeWay(bTail, sTail, tTail, rTail);
+  };
+
+  const tailVariants: Array<[string, string, string, string]> = [
+    [lb.tail, ls.tail, lt.tail, lr.tail],
+  ];
+  const sepStripped = stripSharedLeadingMatch(
+    HEADER_TAIL_SEP_RE,
+    lb.tail,
+    ls.tail,
+    lt.tail,
+    lr.tail,
+  );
+  if (sepStripped) {
+    tailVariants.push(sepStripped);
+  }
+
+  const specChangedRev = ls.rev !== lb.rev;
+  const targetChangedRev = lt.rev !== lb.rev;
+
+  if (!specChangedRev && !targetChangedRev) {
+    if (lr.rev !== lb.rev) return false;
+    return tailVariants.some(([bt, st, tt, rt]) => verifyTailsDirect(bt, st, tt, rt));
+  }
+  if (specChangedRev && !targetChangedRev) {
+    if (lr.rev !== ls.rev) return false;
+    return tailVariants.some(([bt, st, tt, rt]) => verifyTailsDirect(bt, st, tt, rt));
+  }
+  if (!specChangedRev && targetChangedRev) {
+    if (lr.rev !== lt.rev) return false;
+    return tailVariants.some(([bt, st, tt, rt]) => verifyTailsDirect(bt, st, tt, rt));
+  }
+
+  // Both sides bumped the leading revision number:
+  // Candidate A: no renumbering (resolvedRev matches specRev or targetRev).
+  if (lr.rev === ls.rev || lr.rev === lt.rev) {
+    if (tailVariants.some(([bt, st, tt, rt]) => verifyTailsDirect(bt, st, tt, rt))) {
+      return true;
+    }
+  }
+
+  // Candidate B: renumber spec (ls.rev -> lr.rev) strictly inside spec's delta fragments.
+  if (lr.rev !== ls.rev) {
+    for (const [bt, st, tt, rt] of tailVariants) {
+      const stPrime = renumberDeltaFragments(bt, st, ls.rev, lr.rev);
+      if (stPrime !== null && verifyTailsDirect(bt, stPrime, tt, rt)) {
+        return true;
+      }
+    }
+  }
+
+  // Candidate C: renumber target (lt.rev -> lr.rev) strictly inside target's delta fragments.
+  if (lr.rev !== lt.rev) {
+    for (const [bt, st, tt, rt] of tailVariants) {
+      const ttPrime = renumberDeltaFragments(bt, tt, lt.rev, lr.rev);
+      if (ttPrime !== null && verifyTailsDirect(bt, st, ttPrime, rt)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function linesEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function linesMatchAt(haystack: string[], start: number, needle: string[]): boolean {
+  if (start < 0 || start + needle.length > haystack.length) return false;
+  for (let i = 0; i < needle.length; i++) {
+    if (haystack[start + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+function stripCommonPrefixSuffixTriple(
+  base: string[],
+  spec: string[],
+  target: string[],
+): {
+  prefix: string[];
+  suffix: string[];
+  baseCore: string[];
+  specCore: string[];
+  targetCore: string[];
+} {
+  let p = 0;
+  const minLen = Math.min(base.length, spec.length, target.length);
+  while (p < minLen && base[p] === spec[p] && spec[p] === target[p]) {
+    p++;
+  }
+  let s = 0;
+  while (
+    s < minLen - p &&
+    base[base.length - 1 - s] === spec[spec.length - 1 - s] &&
+    spec[spec.length - 1 - s] === target[target.length - 1 - s]
+  ) {
+    s++;
+  }
+  return {
+    prefix: base.slice(0, p),
+    suffix: s > 0 ? base.slice(base.length - s) : [],
+    baseCore: base.slice(p, base.length - s),
+    specCore: spec.slice(p, spec.length - s),
+    targetCore: target.slice(p, target.length - s),
+  };
+}
+
+function detectFrontmatterEnd(lines: string[]): number {
+  if (lines.length < 2 || stripTrailingCR(lines[0]) !== "---") return -1;
+  for (let i = 1; i < lines.length; i++) {
+    if (stripTrailingCR(lines[i]) === "---") return i;
+  }
+  return -1;
+}
+
+function detectFirstH2Index(lines: string[], startIndex: number): number {
+  for (let i = startIndex; i < lines.length; i++) {
+    if (/^##\s/.test(stripTrailingCR(lines[i]))) return i;
+  }
+  return lines.length;
+}
+
+function extractYamlKey(line: string): string | null {
+  const m = stripTrailingCR(line).match(/^([A-Za-z0-9_-]+)\s*:/);
+  return m ? m[1] : null;
+}
+
+function verifySingleConflictHunk(params: {
+  hunk: Diff3ConflictHunk;
+  resolvedLines: string[];
+  hunkStart: number;
+  pubLines: string[];
+  pubFrontmatterEnd: number;
+  pubFirstH2: number;
+  hasUntouchedFrontmatterOpening: boolean;
+}): boolean {
+  const {
+    hunk,
+    resolvedLines,
+    hunkStart,
+    pubLines,
+    pubFrontmatterEnd,
+    pubFirstH2,
+    hasUntouchedFrontmatterOpening,
+  } = params;
+  const { baseLines, specLines, targetLines } = hunk;
+  const hunkEnd = hunkStart + resolvedLines.length;
+
+  // Rule 1: purely additive multiline merge (anywhere in the file).
+  const { prefix, suffix, baseCore, specCore, targetCore } =
+    stripCommonPrefixSuffixTriple(baseLines, specLines, targetLines);
+  if (
+    resolvedLines.length >= prefix.length + suffix.length &&
+    linesMatchAt(resolvedLines, 0, prefix) &&
+    linesMatchAt(resolvedLines, resolvedLines.length - suffix.length, suffix)
+  ) {
+    const resCore = resolvedLines.slice(
+      prefix.length,
+      resolvedLines.length - suffix.length,
+    );
+    if (baseCore.length === 0) {
+      if (
+        linesEqual(resCore, [...specCore, ...targetCore]) ||
+        linesEqual(resCore, [...targetCore, ...specCore])
+      ) {
+        return true;
+      }
+      if (specCore.length > 0 && targetCore.length > 0) {
+        const usesCR =
+          specCore.every((l) => l.endsWith("\r")) &&
+          targetCore.every((l) => l.endsWith("\r"));
+        const blankLine = usesCR ? "\r" : "";
+        if (
+          linesEqual(resCore, [...specCore, blankLine, ...targetCore]) ||
+          linesEqual(resCore, [...targetCore, blankLine, ...specCore])
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Rule 2: YAML frontmatter (strictly between opening `---` at line 1 and first closing `---`).
+  const isStrictlyInsideFrontmatter =
+    hasUntouchedFrontmatterOpening &&
+    pubFrontmatterEnd >= 2 &&
+    hunkStart >= 1 &&
+    hunkEnd <= pubFrontmatterEnd &&
+    hunkEnd > hunkStart &&
+    !baseLines.some((l) => stripTrailingCR(l) === "---") &&
+    !specLines.some((l) => stripTrailingCR(l) === "---") &&
+    !targetLines.some((l) => stripTrailingCR(l) === "---") &&
+    !resolvedLines.some((l) => stripTrailingCR(l) === "---");
+
+  if (
+    isStrictlyInsideFrontmatter &&
+    baseLines.length > 0 &&
+    baseLines.length === specLines.length &&
+    specLines.length === targetLines.length &&
+    targetLines.length === resolvedLines.length
+  ) {
+    let allValid = true;
+    for (let j = 0; j < baseLines.length; j++) {
+      const kb = extractYamlKey(baseLines[j]);
+      const ks = extractYamlKey(specLines[j]);
+      const kt = extractYamlKey(targetLines[j]);
+      const kr = extractYamlKey(resolvedLines[j]);
+      if (!kb || kb !== ks || ks !== kt || kt !== kr) {
+        allValid = false;
+        break;
+      }
+      if (kb === "updated") {
+        if (resolvedLines[j] !== specLines[j] && resolvedLines[j] !== targetLines[j]) {
+          allValid = false;
+          break;
+        }
+      } else if (kb === "revision") {
+        if (
+          !verifyAdditiveHeaderLineMerge({
+            baseLine: baseLines[j],
+            specLine: specLines[j],
+            targetLine: targetLines[j],
+            resolvedLine: resolvedLines[j],
+            zone: "frontmatter-revision",
+          })
+        ) {
+          allValid = false;
+          break;
+        }
+      } else {
+        if (
+          !(
+            resolvedLines[j] === baseLines[j] &&
+            baseLines[j] === specLines[j] &&
+            specLines[j] === targetLines[j]
+          )
+        ) {
+          allValid = false;
+          break;
+        }
+      }
+    }
+    if (allValid) return true;
+  }
+
+  // Rule 3(б): single-line additive status/revision merge in preamble
+  // (strictly after closing frontmatter `---`, before first `^##\s`, within 30 lines after frontmatter).
+  if (
+    baseCore.length === 1 &&
+    specCore.length === 1 &&
+    targetCore.length === 1 &&
+    resolvedLines.length >= prefix.length + suffix.length &&
+    linesMatchAt(resolvedLines, 0, prefix) &&
+    linesMatchAt(resolvedLines, resolvedLines.length - suffix.length, suffix)
+  ) {
+    const resCore = resolvedLines.slice(
+      prefix.length,
+      resolvedLines.length - suffix.length,
+    );
+    if (resCore.length === 1) {
+      const coreLineIdx = hunkStart + prefix.length;
+      const afterFmStart = pubFrontmatterEnd >= 0 ? pubFrontmatterEnd + 1 : 0;
+      const inPreamble =
+        coreLineIdx >= afterFmStart &&
+        coreLineIdx < pubFirstH2 &&
+        coreLineIdx < afterFmStart + 30 &&
+        coreLineIdx < pubLines.length;
+      if (
+        inPreamble &&
+        verifyAdditiveHeaderLineMerge({
+          baseLine: baseCore[0],
+          specLine: specCore[0],
+          targetLine: targetCore[0],
+          resolvedLine: resCore[0],
+          zone: "preamble-status",
+        })
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * orchestrator-release §2 п.6 / §9 (r11.22, PLUG-494):
+ * Верификация выравнивания чистых сегментов и допустимости каждого конфликтного ханка.
+ */
+export function verifyConflictResolution(params: {
+  parsed: Extract<ParseDiff3Result, { ok: true }>;
+  publishedText: string;
+  baseEndsWithNewline?: boolean;
+  specEndsWithNewline?: boolean;
+  targetEndsWithNewline?: boolean;
+}): ThreeWayDocVerifyResult {
+  const { parsed, publishedText } = params;
+  const { cleanSegments, hunks, endsWithNewline: mergeEndsWithNewline } = parsed;
+  const k = hunks.length;
+  const pubSplit = splitLinesExact(publishedText);
+  const pubLines = pubSplit.lines;
+
+  const c0 = cleanSegments[0];
+  const ck = cleanSegments[k];
+
+  // Trailing newline invariant.
+  if (ck.length > 0) {
+    if (pubSplit.endsWithNewline !== mergeEndsWithNewline) {
+      const lineNum = Math.max(1, pubLines.length);
+      return {
+        ok: false,
+        reason: "unexplained-clean-region",
+        detail: "несовпадение завершающего перевода строки вне конфликтных ханков",
+        lineRange: { start: lineNum, end: lineNum },
+        sampleLines: pubLines.length > 0 ? [pubLines[pubLines.length - 1]] : [],
+      };
+    }
+  } else {
+    const allowedEof = new Set<boolean>();
+    if (params.specEndsWithNewline !== undefined) allowedEof.add(params.specEndsWithNewline);
+    if (params.targetEndsWithNewline !== undefined) allowedEof.add(params.targetEndsWithNewline);
+    if (params.baseEndsWithNewline !== undefined) allowedEof.add(params.baseEndsWithNewline);
+    if (allowedEof.size === 0) allowedEof.add(mergeEndsWithNewline);
+    if (!allowedEof.has(pubSplit.endsWithNewline)) {
+      const lineNum = Math.max(1, pubLines.length);
+      return {
+        ok: false,
+        reason: "unexplained-clean-region",
+        detail: "несовпадение завершающего перевода строки в конце файла",
+        lineRange: { start: lineNum, end: lineNum },
+        sampleLines: pubLines.length > 0 ? [pubLines[pubLines.length - 1]] : [],
+      };
+    }
+  }
+
+  // Exact prefix C_0.
+  for (let i = 0; i < c0.length; i++) {
+    if (i >= pubLines.length || pubLines[i] !== c0[i]) {
+      const lineNum = i + 1;
+      return {
+        ok: false,
+        reason: "unexplained-clean-region",
+        detail: "обнаружена правка в чистом сегменте до первого конфликта",
+        lineRange: { start: lineNum, end: lineNum },
+        sampleLines: pubLines.slice(i, Math.min(pubLines.length, i + 3)),
+      };
+    }
+  }
+
+  // Exact suffix C_k.
+  if (pubLines.length < c0.length + ck.length) {
+    const lineNum = Math.max(1, pubLines.length);
+    return {
+      ok: false,
+      reason: "unexplained-clean-region",
+      detail: "публикуемый документ короче суммы неизменённых префикса и суффикса",
+      lineRange: { start: lineNum, end: lineNum },
+      sampleLines: pubLines.slice(Math.max(0, pubLines.length - 3)),
+    };
+  }
+  const suffixStart = pubLines.length - ck.length;
+  for (let i = 0; i < ck.length; i++) {
+    if (pubLines[suffixStart + i] !== ck[i]) {
+      const lineNum = suffixStart + i + 1;
+      return {
+        ok: false,
+        reason: "unexplained-clean-region",
+        detail: "обнаружена правка в чистом сегменте после последнего конфликта",
+        lineRange: { start: lineNum, end: lineNum },
+        sampleLines: pubLines.slice(
+          suffixStart + i,
+          Math.min(pubLines.length, suffixStart + i + 3),
+        ),
+      };
+    }
+  }
+
+  const pubFrontmatterEnd = detectFrontmatterEnd(pubLines);
+  const pubFirstH2 = detectFirstH2Index(
+    pubLines,
+    pubFrontmatterEnd >= 0 ? pubFrontmatterEnd + 1 : 0,
+  );
+  const hasUntouchedFrontmatterOpening =
+    c0.length >= 1 && stripTrailingCR(c0[0]) === "---";
+
+  // Precompute max resolution lengths and minimum suffix lengths needed for pruning.
+  const maxResLens = hunks.map((h) => h.specLines.length + h.targetLines.length + 2);
+  const minCleanAfter = new Array<number>(k + 1).fill(0);
+  for (let i = k - 1; i >= 1; i--) {
+    minCleanAfter[i] = minCleanAfter[i + 1] + cleanSegments[i].length;
+  }
+
+  const findAlignment = (
+    requireValidHunks: boolean,
+  ): Array<{ start: number; end: number }> | null => {
+    const failed = new Set<string>();
+    const chosen: Array<{ start: number; end: number }> = new Array(k);
+
+    function dfs(hunkIdx: number, hunkStart: number): boolean {
+      const memoKey = `${hunkIdx}:${hunkStart}`;
+      if (failed.has(memoKey)) return false;
+
+      const hunk = hunks[hunkIdx];
+      const maxLen = maxResLens[hunkIdx];
+
+      if (hunkIdx === k - 1) {
+        const resLen = suffixStart - hunkStart;
+        if (resLen < 0 || resLen > maxLen) {
+          failed.add(memoKey);
+          return false;
+        }
+        if (requireValidHunks) {
+          const ok = verifySingleConflictHunk({
+            hunk,
+            resolvedLines: pubLines.slice(hunkStart, suffixStart),
+            hunkStart,
+            pubLines,
+            pubFrontmatterEnd,
+            pubFirstH2,
+            hasUntouchedFrontmatterOpening,
+          });
+          if (!ok) {
+            failed.add(memoKey);
+            return false;
+          }
+        }
+        chosen[hunkIdx] = { start: hunkStart, end: suffixStart };
+        return true;
+      }
+
+      const nextClean = cleanSegments[hunkIdx + 1];
+      const maxEnd = Math.min(
+        hunkStart + maxLen,
+        suffixStart - minCleanAfter[hunkIdx + 1],
+      );
+      for (let resEnd = hunkStart; resEnd <= maxEnd; resEnd++) {
+        if (!linesMatchAt(pubLines, resEnd, nextClean)) continue;
+        if (requireValidHunks) {
+          const ok = verifySingleConflictHunk({
+            hunk,
+            resolvedLines: pubLines.slice(hunkStart, resEnd),
+            hunkStart,
+            pubLines,
+            pubFrontmatterEnd,
+            pubFirstH2,
+            hasUntouchedFrontmatterOpening,
+          });
+          if (!ok) continue;
+        }
+        chosen[hunkIdx] = { start: hunkStart, end: resEnd };
+        if (dfs(hunkIdx + 1, resEnd + nextClean.length)) {
+          return true;
+        }
+      }
+      failed.add(memoKey);
+      return false;
+    }
+
+    return dfs(0, c0.length) ? chosen : null;
+  };
+
+  // Pass 1: find an alignment where every clean segment matches AND every hunk passes rules.
+  if (findAlignment(true)) {
+    return { ok: true, mode: "resolved-conflicts" };
+  }
+
+  // Pass 2: check if clean segments align at all (to distinguish clean-region edit vs invalid hunk).
+  const cleanAligned = findAlignment(false);
+  if (!cleanAligned) {
+    // When there is a single conflict hunk and both C_0 and C_1 already matched
+    // verbatim, the entire unexplained diff is strictly inside hunk #1 (e.g.
+    // leftover 5-line conflict markers on a 1-line conflict exceeding the window).
+    if (k === 1) {
+      const startLine = Math.max(1, c0.length + 1);
+      const endLine = Math.max(startLine, suffixStart);
+      const resolvedSlice = pubLines.slice(c0.length, suffixStart);
+      const samples =
+        resolvedSlice.length > 0
+          ? resolvedSlice.slice(0, 3)
+          : pubLines.slice(
+              Math.max(0, c0.length - 1),
+              Math.min(pubLines.length, c0.length + 2),
+            );
+      return {
+        ok: false,
+        reason: "unexplained-conflict-hunk",
+        detail: "конфликтный ханк #1 разрешён вне допустимых правил трёхсторонней сверки",
+        lineRange: { start: startLine, end: endLine },
+        sampleLines: samples,
+      };
+    }
+    const startLine = Math.min(pubLines.length, c0.length + 1);
+    const endLine = Math.max(startLine, suffixStart);
+    return {
+      ok: false,
+      reason: "unexplained-clean-region",
+      detail:
+        "обнаружена правка вне конфликтных ханков или превышен допустимый размер разрешения",
+      lineRange: { start: Math.max(1, startLine), end: Math.max(1, endLine) },
+      sampleLines: pubLines.slice(
+        Math.max(0, c0.length),
+        Math.min(pubLines.length, c0.length + 3),
+      ),
+    };
+  }
+
+  // Report the first hunk that violated the closed ruleset.
+  for (let i = 0; i < k; i++) {
+    const { start, end } = cleanAligned[i];
+    const resolvedSlice = pubLines.slice(start, end);
+    const ok = verifySingleConflictHunk({
+      hunk: hunks[i],
+      resolvedLines: resolvedSlice,
+      hunkStart: start,
+      pubLines,
+      pubFrontmatterEnd,
+      pubFirstH2,
+      hasUntouchedFrontmatterOpening,
+    });
+    if (!ok) {
+      const startLine = Math.max(1, start + 1);
+      const endLine = Math.max(startLine, end);
+      const samples =
+        resolvedSlice.length > 0
+          ? resolvedSlice.slice(0, 3)
+          : pubLines.slice(Math.max(0, start - 1), Math.min(pubLines.length, start + 2));
+      return {
+        ok: false,
+        reason: "unexplained-conflict-hunk",
+        detail: `конфликтный ханк #${i + 1} разрешён вне допустимых правил трёхсторонней сверки`,
+        lineRange: { start: startLine, end: endLine },
+        sampleLines: samples,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    reason: "unexplained-conflict-hunk",
+    detail: "разрешение конфликтного ханка не прошло проверку",
+  };
+}
+
+type ThreeWayRemoteContext =
+  | {
+      ok: true;
+      kind: "single";
+      fullRemoteBaseSha: string;
+      baseSha: string;
+    }
+  | {
+      ok: true;
+      kind: "criss-cross";
+      fullRemoteBaseSha: string;
+      mergeBases: string[];
+      mergedTreeResult?:
+        | { ok: true; treeOid: string }
+        | Extract<ThreeWayDocVerifyResult, { ok: false }>;
+    }
+  | Extract<ThreeWayDocVerifyResult, { ok: false }>;
+
+interface ThreeWayRemoteCache {
+  ctx?: ThreeWayRemoteContext;
+}
+
+async function resolveThreeWayRemoteContext(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  specSha: string;
+  publishedSha: string;
+  remoteBaseSha?: string | null;
+  cache?: ThreeWayRemoteCache;
+}): Promise<ThreeWayRemoteContext> {
+  if (params.cache?.ctx) return params.cache.ctx;
+
+  const storeResult = (res: ThreeWayRemoteContext): ThreeWayRemoteContext => {
+    if (params.cache) params.cache.ctx = res;
+    return res;
+  };
+
+  const rawRemote = params.remoteBaseSha?.trim();
+  if (!rawRemote) {
+    return storeResult({
+      ok: false,
+      reason: "no-remote-base",
+      detail: "целевая ветка remoteBaseSha не передана для трёхсторонней сверки",
+    });
+  }
+
+  const revRes = await safeGitRun(
+    params.cmd,
+    ["rev-parse", "--verify", "--quiet", `${rawRemote}^{commit}`],
+    params.cwd,
+  );
+  if (!revRes || revRes.timedOut) {
+    return storeResult({
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git rev-parse для remoteBaseSha ${rawRemote}`,
+    });
+  }
+  const fullRemoteBaseSha = revRes.stdout.trim().toLowerCase();
+  if (revRes.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(fullRemoteBaseSha)) {
+    return storeResult({
+      ok: false,
+      reason: "invalid-remote-base",
+      detail: `невалидный коммит целевой ветки remoteBaseSha (${rawRemote})`,
+    });
+  }
+
+  const ancRes = await safeGitRun(
+    params.cmd,
+    ["merge-base", "--is-ancestor", fullRemoteBaseSha, params.publishedSha],
+    params.cwd,
+  );
+  if (!ancRes || gitCheckFailed(ancRes)) {
+    return storeResult({
+      ok: false,
+      reason: "git-error",
+      detail: `сбой проверки предка remoteBaseSha ${fullRemoteBaseSha} в ${params.publishedSha}`,
+    });
+  }
+  if (ancRes.exitCode === 1) {
+    return storeResult({
+      ok: false,
+      reason: "remote-base-not-ancestor",
+      detail: `целевая ветка ${fullRemoteBaseSha} не является предком публикуемого коммита ${params.publishedSha}`,
+    });
+  }
+
+  const mbRes = await safeGitRun(
+    params.cmd,
+    ["merge-base", "--all", params.specSha, fullRemoteBaseSha],
+    params.cwd,
+  );
+  if (!mbRes || mbRes.timedOut) {
+    return storeResult({
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git merge-base --all для ${params.specSha} и ${fullRemoteBaseSha}`,
+    });
+  }
+  const mergeBases = Array.from(
+    new Set(
+      mbRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+  if (
+    mbRes.exitCode !== 0 ||
+    mergeBases.length === 0 ||
+    !mergeBases.every((s) => /^[0-9a-f]{40,64}$/.test(s))
+  ) {
+    return storeResult({
+      ok: false,
+      reason: "merge-base-failed",
+      detail: `не удалось определить общую базу merge-base между ${params.specSha} и ${fullRemoteBaseSha}`,
+    });
+  }
+
+  if (mergeBases.includes(fullRemoteBaseSha)) {
+    return storeResult({
+      ok: false,
+      reason: "target-not-advanced",
+      detail: `целевая ветка ${fullRemoteBaseSha} уже является предком принятой редакции ${params.specSha}`,
+    });
+  }
+
+  if (mergeBases.length > 1) {
+    return storeResult({
+      ok: true,
+      kind: "criss-cross",
+      fullRemoteBaseSha,
+      mergeBases,
+    });
+  }
+
+  return storeResult({
+    ok: true,
+    kind: "single",
+    fullRemoteBaseSha,
+    baseSha: mergeBases[0],
+  });
+}
+
+function findFirstLineMismatch(
+  expectedText: string,
+  actualText: string,
+): { lineRange: { start: number; end: number }; sampleLines: string[] } {
+  const exp = splitLinesExact(expectedText);
+  const act = splitLinesExact(actualText);
+  const maxLen = Math.max(exp.lines.length, act.lines.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (exp.lines[i] !== act.lines[i]) {
+      return {
+        lineRange: { start: i + 1, end: i + 1 },
+        sampleLines: act.lines.slice(i, Math.min(act.lines.length, i + 3)),
+      };
+    }
+  }
+  const eofLine = Math.max(1, act.lines.length);
+  return {
+    lineRange: { start: eofLine, end: eofLine },
+    sampleLines: act.lines.length > 0 ? [act.lines[act.lines.length - 1]] : [],
+  };
+}
+
+/**
+ * orchestrator-release §2 п.3–6 / §9 (r11.22, PLUG-494):
+ * Пофайловая трёхсторонняя сверка документа относительно `B = merge-base(specSha, remoteBaseSha)`
+ * через `git merge-file --diff3` (и clean-only fallback `git merge-tree --write-tree` при criss-cross).
+ */
+export async function reconcileReleaseDocThreeWay(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  specSha: string;
+  publishedSha: string;
+  publishedOid: string;
+  remoteBaseSha?: string | null;
+  remoteCache?: ThreeWayRemoteCache;
+}): Promise<ThreeWayDocVerifyResult> {
+  const { cmd, cwd, docPath, specSha, publishedSha, publishedOid, remoteBaseSha, remoteCache } =
+    params;
+
+  const ctx = await resolveThreeWayRemoteContext({
+    cmd,
+    cwd,
+    specSha,
+    publishedSha,
+    remoteBaseSha,
+    cache: remoteCache,
+  });
+  if (!ctx.ok) return ctx;
+
+  // Step 3 criss-cross branch (mergeBases.length > 1): clean-only merge-tree + ls-tree mode check.
+  if (ctx.kind === "criss-cross") {
+    if (!ctx.mergedTreeResult) {
+      const mtRes = await safeGitRun(
+        cmd,
+        ["merge-tree", "--write-tree", specSha, ctx.fullRemoteBaseSha],
+        cwd,
+      );
+      if (!mtRes || gitCheckFailed(mtRes)) {
+        ctx.mergedTreeResult = {
+          ok: false,
+          reason: "git-error",
+          detail: "сбой git merge-tree --write-tree при множественных merge-base",
+        };
+      } else if (mtRes.exitCode === 1) {
+        ctx.mergedTreeResult = {
+          ok: false,
+          reason: "criss-cross-conflict",
+          detail: "конфликт слияния при множественных merge-base (criss-cross merge)",
+        };
+      } else {
+        const treeOid = (mtRes.stdout.split(/\r?\n/)[0] ?? "").trim().toLowerCase();
+        if (!/^[0-9a-f]{40,64}$/.test(treeOid)) {
+          ctx.mergedTreeResult = {
+            ok: false,
+            reason: "git-error",
+            detail: "некорректный tree OID от git merge-tree --write-tree",
+          };
+        } else {
+          ctx.mergedTreeResult = { ok: true, treeOid };
+        }
+      }
+    }
+    if (!ctx.mergedTreeResult.ok) return ctx.mergedTreeResult;
+
+    const mergedEntryRes = await readGitTreeEntry(
+      cmd,
+      cwd,
+      ctx.mergedTreeResult.treeOid,
+      docPath,
+    );
+    if (!mergedEntryRes.ok) return mergedEntryRes;
+    if (!mergedEntryRes.entry) {
+      return {
+        ok: false,
+        reason: "criss-cross-conflict",
+        detail: `документ ${docPath} отсутствует в чистом дереве criss-cross слияния`,
+      };
+    }
+    if (!isRegularFileEntry(mergedEntryRes.entry)) {
+      return {
+        ok: false,
+        reason: "invalid-file-mode",
+        detail: `недопустимый режим объекта ${mergedEntryRes.entry.mode} в дереве criss-cross слияния для ${docPath}`,
+      };
+    }
+    if (mergedEntryRes.entry.oid !== publishedOid) {
+      return {
+        ok: false,
+        reason: "criss-cross-conflict",
+        detail: `содержимое ${docPath} на ${publishedSha} не совпадает с чистым criss-cross слиянием`,
+      };
+    }
+    return { ok: true, mode: "criss-cross-clean" };
+  }
+
+  // Step 4: single merge-base B.
+  const { baseSha, fullRemoteBaseSha } = ctx;
+  const targetDiff = await safeGitRun(
+    cmd,
+    ["diff", "--quiet", baseSha, fullRemoteBaseSha, "--", `:(literal)${docPath}`],
+    cwd,
+  );
+  if (!targetDiff || gitCheckFailed(targetDiff)) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git diff между базой ${baseSha} и целевой веткой ${fullRemoteBaseSha} для ${docPath}`,
+    };
+  }
+  if (targetDiff.exitCode === 0) {
+    return {
+      ok: false,
+      reason: "target-unchanged",
+      detail: `целевая ветка не изменяла ${docPath} после общей базы ${baseSha}`,
+    };
+  }
+
+  const [baseEntryRes, specEntryRes, targetEntryRes] = await Promise.all([
+    readGitTreeEntry(cmd, cwd, baseSha, docPath),
+    readGitTreeEntry(cmd, cwd, specSha, docPath),
+    readGitTreeEntry(cmd, cwd, fullRemoteBaseSha, docPath),
+  ]);
+  if (!baseEntryRes.ok) return baseEntryRes;
+  if (!specEntryRes.ok) return specEntryRes;
+  if (!targetEntryRes.ok) return targetEntryRes;
+
+  const baseEntry = baseEntryRes.entry;
+  const specEntry = specEntryRes.entry;
+  const targetEntry = targetEntryRes.entry;
+
+  if (baseEntry && !isRegularFileEntry(baseEntry)) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: `недопустимый режим файла ${baseEntry.mode} на базе ${baseSha} для ${docPath}`,
+    };
+  }
+  if (!specEntry || !isRegularFileEntry(specEntry)) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: specEntry
+        ? `недопустимый режим файла ${specEntry.mode} на принятой редакции ${specSha} для ${docPath}`
+        : `документ ${docPath} отсутствует в дереве принятой редакции ${specSha}`,
+    };
+  }
+  if (targetEntry && !isRegularFileEntry(targetEntry)) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: `недопустимый режим файла ${targetEntry.mode} на целевой ветке ${fullRemoteBaseSha} для ${docPath}`,
+    };
+  }
+
+  const baseOid = baseEntry?.oid ?? null;
+  const specOid = specEntry.oid;
+  const targetOid = targetEntry?.oid ?? null;
+
+  if (!baseOid && targetOid) {
+    return {
+      ok: false,
+      reason: "add-add-conflict",
+      detail: `файл ${docPath} независимо создан и в задаче, и в целевой ветке (add/add конфликт)`,
+    };
+  }
+  if (baseOid && !targetOid) {
+    return {
+      ok: false,
+      reason: "modify-delete-conflict",
+      detail: `целевая ветка удалила ${docPath}, но на публикуемом коммите файл изменён сверх принятой редакции`,
+    };
+  }
+  if (!baseOid || !targetOid) {
+    return {
+      ok: false,
+      reason: "target-unchanged",
+      detail: `целевая ветка не содержит изменений ${docPath} относительно базы ${baseSha}`,
+    };
+  }
+
+  // Foreign/unchanged document (baseOid === specOid): accept iff publishedOid === targetOid.
+  if (baseOid === specOid) {
+    if (publishedOid === targetOid) {
+      return { ok: true, mode: "target-only" };
+    }
+    return {
+      ok: false,
+      reason: "target-mismatch",
+      detail: `задача не меняла ${docPath}, но версия на ${publishedSha} не совпадает с целевой веткой`,
+    };
+  }
+
+  // Task changed docPath, but published matches target verbatim (--theirs dropped task changes).
+  if (publishedOid === targetOid) {
+    return {
+      ok: false,
+      reason: "task-changes-dropped",
+      detail: `версия ${docPath} на ${publishedSha} совпадает с целевой веткой и утрачивает принятые правки задачи`,
+    };
+  }
+
+  // Step 5: check blob sizes (<= 4 MiB) and read contents.
+  const oids: Array<{ label: string; oid: string }> = [
+    { label: "base", oid: baseOid },
+    { label: "spec", oid: specOid },
+    { label: "target", oid: targetOid },
+    { label: "published", oid: publishedOid },
+  ];
+  for (const item of oids) {
+    const sizeRes = await safeGitRun(cmd, ["cat-file", "-s", item.oid], cwd);
+    if (!sizeRes || sizeRes.timedOut || sizeRes.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `сбой git cat-file -s для блоба ${item.label} (${item.oid})`,
+      };
+    }
+    const size = Number.parseInt(sizeRes.stdout.trim(), 10);
+    if (!Number.isFinite(size) || size < 0) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `некорректный размер блоба ${item.label} (${item.oid})`,
+      };
+    }
+    if (size > MAX_THREE_WAY_BLOB_BYTES) {
+      return {
+        ok: false,
+        reason: "binary-or-too-large",
+        detail: `размер блоба ${item.label} (${size} Б) превышает предел ${MAX_THREE_WAY_BLOB_BYTES} Б`,
+      };
+    }
+  }
+
+  const blobTexts: Record<string, string> = {};
+  for (const item of oids) {
+    const blobRes = await safeGitRun(cmd, ["cat-file", "blob", item.oid], cwd);
+    if (!blobRes || blobRes.timedOut || blobRes.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `сбой чтения блоба ${item.label} (${item.oid})`,
+      };
+    }
+    if (blobRes.stdout.includes("\0")) {
+      return {
+        ok: false,
+        reason: "binary-or-too-large",
+        detail: `обнаружен бинарный блоб (\\0) в ${item.label} для ${docPath}`,
+      };
+    }
+    blobTexts[item.label] = blobRes.stdout;
+  }
+
+  const baseText = blobTexts.base;
+  const specText = blobTexts.spec;
+  const targetText = blobTexts.target;
+  const publishedText = blobTexts.published;
+  const markerSize = computeSafeMarkerSize(baseText, specText, targetText);
+
+  let mergeRes: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean } | null =
+    null;
+  let tmpDir: string | null = null;
+  try {
+    tmpDir = await mkdtemp(join(tmpdir(), "bb-orch-docs-gate-"));
+    const specTmp = join(tmpDir, "spec");
+    const baseTmp = join(tmpDir, "base");
+    const targetTmp = join(tmpDir, "target");
+    await Promise.all([
+      writeFile(specTmp, specText, "utf8"),
+      writeFile(baseTmp, baseText, "utf8"),
+      writeFile(targetTmp, targetText, "utf8"),
+    ]);
+    mergeRes = await safeGitRun(
+      cmd,
+      [
+        "merge-file",
+        "--diff3",
+        `--marker-size=${markerSize}`,
+        "-p",
+        "-L",
+        "__ORCH_SPEC__",
+        "-L",
+        "__ORCH_BASE__",
+        "-L",
+        "__ORCH_TARGET__",
+        specTmp,
+        baseTmp,
+        targetTmp,
+      ],
+      cwd,
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `ошибка подготовки временных файлов для git merge-file: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (tmpDir) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  if (
+    !mergeRes ||
+    mergeRes.timedOut ||
+    mergeRes.exitCode < 0 ||
+    mergeRes.exitCode > 127 ||
+    (mergeRes.exitCode === 127 && mergeRes.stdout.length === 0)
+  ) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git merge-file для ${docPath} (exitCode=${mergeRes?.exitCode ?? "null"})`,
+    };
+  }
+
+  if (mergeRes.exitCode === 0) {
+    if (mergeRes.stdout === publishedText) {
+      return { ok: true, mode: "clean-merge" };
+    }
+    const mismatch = findFirstLineMismatch(mergeRes.stdout, publishedText);
+    return {
+      ok: false,
+      reason: "unexplained-clean-region",
+      detail: "содержимое документа отличается от чистого трёхстороннего слияния",
+      lineRange: mismatch.lineRange,
+      sampleLines: mismatch.sampleLines,
+    };
+  }
+
+  // 1 <= exitCode <= 127 (with non-empty stdout when exitCode === 127).
+  const parsed = parseDiff3MergeOutput(mergeRes.stdout, markerSize);
+  if (!parsed.ok || parsed.hunks.length === 0) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: parsed.ok
+        ? `git merge-file вернул код ${mergeRes.exitCode}, но маркеры конфликта отсутствуют`
+        : parsed.detail,
+    };
+  }
+  if (
+    mergeRes.exitCode > MAX_THREE_WAY_CONFLICT_HUNKS ||
+    parsed.hunks.length > MAX_THREE_WAY_CONFLICT_HUNKS
+  ) {
+    return {
+      ok: false,
+      reason: "too-many-conflicts",
+      detail: `число конфликтных ханков (${Math.max(mergeRes.exitCode, parsed.hunks.length)}) превышает предел ${MAX_THREE_WAY_CONFLICT_HUNKS}`,
+    };
+  }
+  if (mergeRes.exitCode < 127 && parsed.hunks.length !== mergeRes.exitCode) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `число разобранных ханков (${parsed.hunks.length}) не совпадает с кодом выхода git merge-file (${mergeRes.exitCode})`,
+    };
+  }
+
+  return verifyConflictResolution({
+    parsed,
+    publishedText,
+    baseEndsWithNewline: baseText.endsWith("\n"),
+    specEndsWithNewline: specText.endsWith("\n"),
+    targetEndsWithNewline: targetText.endsWith("\n"),
+  });
+}
+
+/**
+ * orchestrator-release §2 / §9 (r11.22, PLUG-494):
+ * Единая процедура сверки одного документа договора (`specFiles` или `adrFiles`)
+ * на точном `publishedSha` (существование/режим, быстрый путь, трёхсторонняя сверка).
+ */
+export async function verifyReleaseDocumentAtPublishedSha(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  docKind: "spec" | "adr";
+  contractKind: "behavior_change" | "bugfix";
+  specSha: string;
+  publishedSha: string;
+  remoteBaseSha?: string | null;
+  allPeerPaths: string[];
+  remoteCache?: ThreeWayRemoteCache;
+}): Promise<ThreeWayDocVerifyResult & { deleted?: boolean }> {
+  const {
+    cmd,
+    cwd,
+    docPath,
+    docKind,
+    contractKind,
+    specSha,
+    publishedSha,
+    remoteBaseSha,
+    allPeerPaths,
+    remoteCache,
+  } = params;
+
+  // Step 1: check existence & file mode on publishedSha via git ls-tree -z.
+  const pubEntryRes = await readGitTreeEntry(cmd, cwd, publishedSha, docPath);
+  if (!pubEntryRes.ok) return pubEntryRes;
+
+  const pubEntry = pubEntryRes.entry;
+  if (!pubEntry) {
+    // Narrow exception for a foreign document polluted into contract and deleted on origin/<target>.
+    if (contractKind === "behavior_change" && remoteBaseSha && remoteBaseSha.trim()) {
+      const ctx = await resolveThreeWayRemoteContext({
+        cmd,
+        cwd,
+        specSha,
+        publishedSha,
+        remoteBaseSha,
+        cache: remoteCache,
+      });
+      if (!ctx.ok) {
+        if (ctx.reason === "git-error") return ctx;
+        return {
+          ok: false,
+          reason: ctx.reason,
+          detail: ctx.detail,
+          deleted: true,
+        };
+      }
+      if (ctx.kind === "single") {
+        const [baseEntryRes, specEntryRes, targetEntryRes] = await Promise.all([
+          readGitTreeEntry(cmd, cwd, ctx.baseSha, docPath),
+          readGitTreeEntry(cmd, cwd, specSha, docPath),
+          readGitTreeEntry(cmd, cwd, ctx.fullRemoteBaseSha, docPath),
+        ]);
+        if (!baseEntryRes.ok) return baseEntryRes;
+        if (!specEntryRes.ok) return specEntryRes;
+        if (!targetEntryRes.ok) return targetEntryRes;
+
+        const baseEntry = baseEntryRes.entry;
+        const specEntry = specEntryRes.entry;
+        const targetEntry = targetEntryRes.entry;
+
+        if (
+          (baseEntry && !isRegularFileEntry(baseEntry)) ||
+          (specEntry && !isRegularFileEntry(specEntry)) ||
+          (targetEntry && !isRegularFileEntry(targetEntry))
+        ) {
+          return {
+            ok: false,
+            reason: "invalid-file-mode",
+            detail: `недопустимый режим объекта при проверке удаления ${docPath}`,
+          };
+        }
+
+        if (
+          baseEntry !== null &&
+          specEntry !== null &&
+          baseEntry.oid === specEntry.oid &&
+          targetEntry === null
+        ) {
+          if (docKind === "adr") {
+            return { ok: true, mode: "target-deleted-foreign" };
+          }
+          // For specFiles: at least one other file in specFiles must still exist as a regular file on publishedSha.
+          for (const peer of allPeerPaths) {
+            if (peer === docPath) continue;
+            const peerRes = await readGitTreeEntry(cmd, cwd, publishedSha, peer);
+            if (!peerRes.ok) return peerRes;
+            if (peerRes.entry && isRegularFileEntry(peerRes.entry)) {
+              return { ok: true, mode: "target-deleted-foreign" };
+            }
+          }
+        }
+      }
+    }
+    return {
+      ok: false,
+      reason: "modify-delete-conflict",
+      detail: `документ ${docPath} отсутствует на публикуемом коммите ${publishedSha}`,
+      deleted: true,
+    };
+  }
+
+  if (!isRegularFileEntry(pubEntry)) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: `объект ${docPath} на ${publishedSha} имеет недопустимый режим ${pubEntry.mode} (${pubEntry.type})`,
+    };
+  }
+
+  // Step 2: fast path (byte-identical between specSha and publishedSha).
+  const diffRes = await safeGitRun(
+    cmd,
+    ["diff", "--quiet", specSha, publishedSha, "--", `:(literal)${docPath}`],
+    cwd,
+  );
+  if (!diffRes || gitCheckFailed(diffRes)) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git diff --quiet для ${docPath}`,
+    };
+  }
+  if (diffRes.exitCode === 0) {
+    return { ok: true, mode: "fast-path" };
+  }
+
+  // Steps 3–6: three-way reconciliation against target branch remoteBaseSha.
+  return reconcileReleaseDocThreeWay({
+    cmd,
+    cwd,
+    docPath,
+    specSha,
+    publishedSha,
+    publishedOid: pubEntry.oid,
+    remoteBaseSha,
+    remoteCache,
+  });
 }
 
 /**
@@ -2966,69 +5154,63 @@ export async function verifyReleaseDocumentsGate(
       );
     }
 
+    const remoteCache: ThreeWayRemoteCache = {};
+
     for (const sp of specFiles) {
-      const catRes = await cmd.run(
-        "git",
-        ["cat-file", "-e", `${input.publishedSha}:${sp}`],
-        { cwd },
-      );
-      if (catRes.exitCode !== 0) {
-        throw new OrchestratorError(
-          "spec-gate-violation",
-          `spec-gate-violation: спецификация ${sp} была удалена при сведении ветки релиза ${input.taskKey}`,
-        );
-      }
-      const diffRes = await cmd.run(
-        "git",
-        [
-          "diff",
-          "--quiet",
-          contract.specSha,
-          input.publishedSha,
-          "--",
-          sp,
-        ],
-        { cwd },
-      );
-      if (diffRes.exitCode !== 0) {
+      const checkRes = await verifyReleaseDocumentAtPublishedSha({
+        cmd,
+        cwd,
+        docPath: sp,
+        docKind: "spec",
+        contractKind: contract.kind,
+        specSha: contract.specSha,
+        publishedSha: input.publishedSha,
+        remoteBaseSha: input.remoteBaseSha,
+        allPeerPaths: specFiles,
+        remoteCache,
+      });
+      if (!checkRes.ok) {
+        if (checkRes.deleted) {
+          throw new OrchestratorError(
+            "spec-gate-violation",
+            `spec-gate-violation: спецификация ${sp} была удалена при сведении ветки релиза ${input.taskKey} (${formatThreeWayRejectDiagnostic(checkRes)})`,
+          );
+        }
         throw await releaseSpecDriftError(
           input,
           contract,
           `spec-gate-violation: спецификация ${sp} была изменена при сведении ветки релиза ${input.taskKey} без нового согласования`,
+          checkRes,
         );
       }
     }
 
     const adrFiles = splitDocPaths(contract.adrPath);
     for (const ap of adrFiles) {
-      const catAdr = await cmd.run(
-        "git",
-        ["cat-file", "-e", `${input.publishedSha}:${ap}`],
-        { cwd },
-      );
-      if (catAdr.exitCode !== 0) {
-        throw new OrchestratorError(
-          "spec-gate-violation",
-          `spec-gate-violation: файл ADR ${ap} был удален при сведении ветки релиза ${input.taskKey}`,
-        );
-      }
-      const diffAdr = await cmd.run(
-        "git",
-        [
-          "diff",
-          "--quiet",
-          contract.specSha,
-          input.publishedSha,
-          "--",
-          ap,
-        ],
-        { cwd },
-      );
-      if (diffAdr.exitCode !== 0) {
+      const checkRes = await verifyReleaseDocumentAtPublishedSha({
+        cmd,
+        cwd,
+        docPath: ap,
+        docKind: "adr",
+        contractKind: contract.kind,
+        specSha: contract.specSha,
+        publishedSha: input.publishedSha,
+        remoteBaseSha: input.remoteBaseSha,
+        allPeerPaths: adrFiles,
+        remoteCache,
+      });
+      if (!checkRes.ok) {
+        if (checkRes.deleted) {
+          throw new OrchestratorError(
+            "spec-gate-violation",
+            `spec-gate-violation: файл ADR ${ap} был удален при сведении ветки релиза ${input.taskKey} (${formatThreeWayRejectDiagnostic(checkRes)})`,
+          );
+        }
         throw await releaseSpecDriftError(
           input,
           contract,
           `spec-gate-violation: файл ADR ${ap} был изменен при сведении ветки релиза ${input.taskKey} без нового согласования`,
+          checkRes,
         );
       }
     }

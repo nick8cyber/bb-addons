@@ -1,7 +1,8 @@
 /* Mirrors BB's native .prompt-mention-pill (ug + lI(true)) without mutating React child nodes.
- * IMPORTANT: never set overflow:hidden on the inline-flex <a> itself — in CSS Flexbox that
+ * IMPORTANT: never set overflow:hidden on the inline-flex <a> or <code> itself — in CSS Flexbox that
  * moves the inline baseline to the bottom border edge and shifts the pill ~5px upward. */
-a[data-bb-remote-pill] {
+a[data-bb-remote-pill],
+code[data-bb-remote-pill="mention"] {
   display: inline-flex !important;
   max-width: 100%;
   align-items: baseline !important;
@@ -24,14 +25,26 @@ a[data-bb-remote-pill] {
   white-space: nowrap;
 }
 
-a[data-bb-remote-pill]:hover {
+code[data-bb-remote-pill="mention"] {
+  touch-action: manipulation;
+}
+
+a[data-bb-remote-pill]:hover,
+code[data-bb-remote-pill="mention"]:hover,
+code[data-bb-remote-pill="mention"]:active {
   background: var(--pill-surface-selected, var(--state-hover)) !important;
   border-color: var(--pill-surface-selected-border, var(--pill-surface-border)) !important;
   text-decoration: none !important;
 }
 
+code[data-bb-remote-pill="mention"]:focus-visible {
+  outline: 2px solid var(--ring, var(--pill-surface-selected-border, currentColor));
+  outline-offset: 1px;
+}
+
 /* Exact UserRound icon from BB's native thread mention pill (size-3.5 shrink-0 self-center) */
-a[data-bb-remote-pill]::before {
+a[data-bb-remote-pill]::before,
+code[data-bb-remote-pill="mention"]::before {
   content: "";
   display: inline-block;
   width: calc(var(--spacing, 0.25rem) * 3.5);
@@ -57,8 +70,9 @@ a[data-bb-remote-pill] code {
   cursor: pointer;
 }
 
-/* Shorten bare pasted https://.../threads/thr_... links without mutating React text nodes */
-a[data-bb-remote-pill="compact"] {
+/* Shorten bare pasted https://.../threads/thr_... links and inline `@thread:...` mentions without mutating React text nodes */
+a[data-bb-remote-pill="compact"],
+code[data-bb-remote-pill="mention"] {
   font-size: 0 !important;
   line-height: 0 !important;
 }
@@ -67,9 +81,13 @@ a[data-bb-remote-pill="compact"] > * {
   display: none !important;
 }
 
-a[data-bb-remote-pill="compact"]::after {
+a[data-bb-remote-pill="compact"]::after,
+code[data-bb-remote-pill="mention"]::after {
   content: attr(data-bb-remote-pill-label);
   font-size: var(--text-xs, 0.75rem);
   line-height: calc(var(--spacing, 0.25rem) * 4);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
