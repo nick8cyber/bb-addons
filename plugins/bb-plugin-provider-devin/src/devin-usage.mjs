@@ -115,7 +115,8 @@ function parseTomlStringValue(rawValue) {
 }
 
 /**
- * Parses Devin CLI credentials.toml extracting api_key, api_server_url,
+ * Parses Devin CLI credentials.toml extracting the static secret
+ * (api_key ?? windsurf_api_key, normalized to api_key), api_server_url,
  * and optional devin_api_url, devin_webapp_host, org_id.
  */
 export function parseDevinCredentialsToml(text) {
@@ -132,6 +133,8 @@ export function parseDevinCredentialsToml(text) {
   const cleaned = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const lines = cleaned.split(/\r?\n/u);
   let inSection = false;
+  let rawApiKey = null;
+  let rawWindsurfApiKey = null;
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) {
@@ -149,13 +152,35 @@ export function parseDevinCredentialsToml(text) {
       continue;
     }
     const key = line.slice(0, eqIdx).trim();
+    if (key === "api_key") {
+      const val = parseTomlStringValue(line.slice(eqIdx + 1)).trim();
+      rawApiKey = val.length > 0 ? val : null;
+      continue;
+    }
+    if (key === "windsurf_api_key") {
+      const val = parseTomlStringValue(line.slice(eqIdx + 1)).trim();
+      rawWindsurfApiKey = val.length > 0 ? val : null;
+      continue;
+    }
     if (!(key in result)) {
       continue;
     }
     const val = parseTomlStringValue(line.slice(eqIdx + 1)).trim();
     result[key] = val.length > 0 ? val : null;
   }
+  result.api_key = rawApiKey ?? rawWindsurfApiKey;
   return result;
+}
+
+function resolveDevinApiKey(credentials) {
+  if (!credentials || typeof credentials !== "object") {
+    return "";
+  }
+  const primary = typeof credentials.api_key === "string" ? credentials.api_key.trim() : "";
+  if (primary.length > 0) {
+    return primary;
+  }
+  return typeof credentials.windsurf_api_key === "string" ? credentials.windsurf_api_key.trim() : "";
 }
 
 function parseValidApiServerUrl(rawUrl) {
@@ -197,7 +222,7 @@ function readDevinCredentials(options = {}) {
     return null;
   }
   const parsed = parseDevinCredentialsToml(text);
-  const apiKey = typeof parsed.api_key === "string" ? parsed.api_key.trim() : "";
+  const apiKey = resolveDevinApiKey(parsed);
   const apiServerUrl = parseValidApiServerUrl(parsed.api_server_url);
   if (apiKey.length === 0 || apiServerUrl === null) {
     return null;
@@ -515,8 +540,11 @@ function sanitizeErrorMessage(errorOrMessage, apiKey) {
 
   // Strip query strings and fragments from any URLs
   msg = msg.replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/giu, "$1");
-  // Strip any bearer/key header leaks
-  msg = msg.replace(/\b(authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+/giu, "$1=[redacted]");
+  // Strip any bearer/key header or key-value secret leaks (including windsurf_api_key and api_key)
+  msg = msg.replace(
+    /["']?\b(authorization|windsurf[_-]?api[_-]?key|api[_-]?key)["']?\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|\[redacted\]|[^\s,;}\]]+)/giu,
+    "$1=[redacted]",
+  );
   msg = msg.replace(/\s+/gu, " ").trim();
   if (msg.length === 0) {
     return "Devin usage request failed.";
@@ -593,7 +621,7 @@ async function parseErrorResponseForUnauthenticated(response) {
  * on HTTP 415, or direct proto decoding when the server responds with Content-Type: application/proto.
  */
 export async function fetchDevinUserStatus(credentials, options = {}) {
-  const apiKey = typeof credentials?.api_key === "string" ? credentials.api_key.trim() : "";
+  const apiKey = resolveDevinApiKey(credentials);
   const apiServerUrl = parseValidApiServerUrl(credentials?.api_server_url);
   if (apiKey.length === 0 || apiServerUrl === null) {
     return { kind: "unauthenticated" };
