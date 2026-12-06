@@ -10290,11 +10290,40 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     assert.equal(nested, 0);
 
     const nocache = createPathInsideChecker(f.fsOps, { cache: false });
-    const before = f.realCalls.get("/c0") ?? 0;
-    for (let round = 0; round < 2; round += 1) {
-      for (let p = 0; p < 20; p += 1) nocache.pathInside(`/p${p}`, "/c0");
-    }
-    assert.equal(f.realCalls.get("/c0"), before + 40);
+    const children = f.records.slice(0, 20);
+    const totalRealCalls = () =>
+      [...f.realCalls.values()].reduce((a, b) => a + b, 0);
+    const parentCalls = () => f.realCalls.get("/p0") ?? 0;
+    const childCallsBefore = new Map(
+      children.map((child): [string, number] => [
+        child,
+        f.realCalls.get(child) ?? 0,
+      ]),
+    );
+    const expectFreshPass = (round: number) => {
+      const parentBefore = parentCalls();
+      const totalBefore = totalRealCalls();
+      assert.equal(nocache.anyInside("/p0", children), false);
+      assert.equal(
+        parentCalls() - parentBefore,
+        1,
+        "parent realpath was not resolved exactly once",
+      );
+      const passCalls = totalRealCalls() - totalBefore;
+      assert.ok(
+        passCalls <= 21,
+        `pre-archive realpath calls ${passCalls} exceed 1 + K`,
+      );
+      for (const child of children) {
+        assert.equal(
+          f.realCalls.get(child),
+          (childCallsBefore.get(child) ?? 0) + round,
+          `${child} was not re-read without cache`,
+        );
+      }
+    };
+    expectFreshPass(1);
+    expectFreshPass(2);
   }
 
   {

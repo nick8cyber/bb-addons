@@ -210,6 +210,11 @@ export interface PathInsideFsOps {
 
 export interface PathInsideChecker {
   pathInside(parent: string, child: string, vanished?: Set<string>): boolean;
+  anyInside(
+    parent: string,
+    children: readonly string[],
+    vanished?: Set<string>,
+  ): boolean;
   forget(path: string): void;
 }
 
@@ -299,15 +304,31 @@ export function createPathInsideChecker(
     }
     return { outcome: "fail-closed" };
   };
+  const resolvedChildInside = (
+    rp: string,
+    child: string,
+    vanished?: Set<string>,
+  ): boolean => {
+    const childResolution = resolveChild(child, vanished);
+    if (childResolution.outcome === "missing") return false;
+    if (childResolution.outcome === "fail-closed") return true;
+    const prefix = rp.endsWith("/") ? rp : `${rp}/`;
+    return childResolution.resolved.startsWith(prefix);
+  };
   return {
     pathInside(parent, child, vanished) {
       const rp = resolveParent(parent);
       if (rp === null) return true;
-      const childResolution = resolveChild(child, vanished);
-      if (childResolution.outcome === "missing") return false;
-      if (childResolution.outcome === "fail-closed") return true;
-      const prefix = rp.endsWith("/") ? rp : `${rp}/`;
-      return childResolution.resolved.startsWith(prefix);
+      return resolvedChildInside(rp, child, vanished);
+    },
+    anyInside(parent, children, vanished) {
+      const rp = resolveParent(parent);
+      if (rp === null) return true;
+      let inside = false;
+      for (const child of children) {
+        if (resolvedChildInside(rp, child, vanished)) inside = true;
+      }
+      return inside;
     },
     forget(path) {
       cache.delete(path);
@@ -2895,10 +2916,7 @@ export function createJanitor(deps: JanitorDeps) {
     ): boolean => {
       const snapshot = [...repo.worktreePaths];
       const vanished = new Set<string>();
-      let nested = false;
-      for (const path of snapshot) {
-        if (checker.pathInside(parent, path, vanished)) nested = true;
-      }
+      const nested = checker.anyInside(parent, snapshot, vanished);
       pruneRepoWorktreePaths(repo, vanished);
       return nested;
     };
@@ -3795,7 +3813,7 @@ export function createJanitor(deps: JanitorDeps) {
           .worktrees.filter((w) => !w.prunable && existsSync(w.path))
           .map((w) => w.path);
         const nestedChecker = freshPathChecker();
-        if (freshWtPaths.some((w) => nestedChecker.pathInside(e.path!, w))) {
+        if (nestedChecker.anyInside(e.path!, freshWtPaths)) {
           note("nested-worktree", e.id);
           return;
         }
