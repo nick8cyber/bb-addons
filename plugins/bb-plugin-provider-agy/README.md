@@ -410,9 +410,24 @@ is exactly why the pool is homes and not one swapped file). A `proxy` file next 
 (one URL per line worth: `socks5://user:pass@host:port`) gives that account
 its own egress IP via the standard proxy envs.
 
-When a turn fails on a quota whose reset agy names, the burnt account is
-cooled down until the window reopens (recorded in `accounts-state.json`,
-which also remembers which account owns which conversation) and:
+When a turn fails on a quota whose reset agy names, the burnt quota group
+(`gemini` for native Gemini/Orchestrator models vs `3p` for `claude-*`/`gpt-*`)
+is cooled down until the window reopens (`quotaCooldowns` + aggregate
+`cooldownUntilMs` in `accounts-state.json` and `accounts-overlay.json`;
+conversations live in `conversations-state.json`) so exhausting Claude does
+not block Gemini on the same account and vice versa, and:
+
+- **live `/usage` reconciliation on cooled accounts** — before rotating away
+  from a sticky conversation owner on `thread/resume`, picking among all-cooled
+  carriers on `thread/start`, or failing a `turn/start` with `account in quota
+  cooldown`, the ACP wrapper probes native `agy --output-format json -p /usage`
+  on that account's own `HOME` (singleflight, throttled by
+  `AGY_QUOTA_PROBE_TTL_MS`, default 30s; `AGY_QUOTA_PROBE=0` disables). When
+  `remaining_fraction > 0` for the requested model's group (for example right
+  after a subscription renewal or tier upgrade), the stale cooldown is cleared
+  in both `accounts-state.json` and `accounts-overlay.json` via
+  `cooldownReconciledAtMs`, live `session.rateLimitsBlocked` state is lifted
+  immediately, and the turn runs without losing conversation context;
 
 - **another healthy account exists** — the turn re-runs on it immediately,
   on a FRESH conversation (a conversation belongs to the account that made
