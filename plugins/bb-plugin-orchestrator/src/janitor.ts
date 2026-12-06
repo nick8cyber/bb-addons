@@ -90,6 +90,7 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readlinkSync,
   realpathSync,
@@ -202,6 +203,118 @@ export const UPDATE_INDEX_ADD_ARGS = [
   "--stdin",
 ];
 
+export interface PathInsideFsOps {
+  realpathSync(path: string): string;
+  lstatSync(path: string): { isSymbolicLink(): boolean };
+}
+
+export interface PathInsideChecker {
+  pathInside(parent: string, child: string, vanished?: Set<string>): boolean;
+  forget(path: string): void;
+}
+
+const defaultPathInsideFs: PathInsideFsOps = {
+  realpathSync: (path) => realpathSync(path) as string,
+  lstatSync: (path) => lstatSync(path),
+};
+
+const fsErrorCode = (e: unknown): string | undefined =>
+  typeof e === "object" && e !== null && "code" in e
+    ? String((e as { code?: unknown }).code)
+    : undefined;
+
+const isVanishedFsError = (e: unknown): boolean => {
+  const code = fsErrorCode(e);
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+export function createPathInsideChecker(
+  fsOps: PathInsideFsOps = defaultPathInsideFs,
+  options: { cache?: boolean } = {},
+): PathInsideChecker {
+  const cacheEnabled = options.cache !== false;
+  const cache = new Map<
+    string,
+    { resolved: string; kind: "realpath" | "broken-symlink" }
+  >();
+  const remember = (
+    path: string,
+    resolved: string,
+    kind: "realpath" | "broken-symlink",
+  ) => {
+    if (cacheEnabled) cache.set(path, { resolved, kind });
+  };
+  const resolveParent = (parent: string): string | null => {
+    if (cacheEnabled) {
+      const hit = cache.get(parent);
+      if (hit?.kind === "realpath") return hit.resolved;
+    }
+    try {
+      const rp = fsOps.realpathSync(parent);
+      remember(parent, rp, "realpath");
+      return rp;
+    } catch {
+      return null;
+    }
+  };
+  const resolveChild = (
+    child: string,
+    vanished?: Set<string>,
+  ):
+    | { outcome: "resolved"; resolved: string }
+    | { outcome: "missing" }
+    | { outcome: "fail-closed" } => {
+    if (cacheEnabled) {
+      const hit = cache.get(child);
+      if (hit) return { outcome: "resolved", resolved: hit.resolved };
+    }
+    let realpathError: unknown;
+    try {
+      const rc = fsOps.realpathSync(child);
+      remember(child, rc, "realpath");
+      return { outcome: "resolved", resolved: rc };
+    } catch (e) {
+      realpathError = e;
+    }
+    let lst;
+    try {
+      lst = fsOps.lstatSync(child);
+    } catch (e) {
+      if (isVanishedFsError(e)) {
+        vanished?.add(child);
+        return { outcome: "missing" };
+      }
+      return { outcome: "fail-closed" };
+    }
+    if (lst.isSymbolicLink() && fsErrorCode(realpathError) === "ENOENT") {
+      let dirReal: string;
+      try {
+        dirReal = fsOps.realpathSync(dirname(child));
+      } catch {
+        return { outcome: "fail-closed" };
+      }
+      const link = join(dirReal, basename(child));
+      remember(child, link, "broken-symlink");
+      return { outcome: "resolved", resolved: link };
+    }
+    return { outcome: "fail-closed" };
+  };
+  return {
+    pathInside(parent, child, vanished) {
+      const rp = resolveParent(parent);
+      if (rp === null) return true;
+      const childResolution = resolveChild(child, vanished);
+      if (childResolution.outcome === "missing") return false;
+      if (childResolution.outcome === "fail-closed") return true;
+      const prefix = rp.endsWith("/") ? rp : `${rp}/`;
+      return childResolution.resolved.startsWith(prefix);
+    },
+    forget(path) {
+      cache.delete(path);
+    },
+  };
+}
+
 export interface JanitorDeps {
   store: DelegationStore;
   janitor: JanitorStore;
@@ -235,6 +348,7 @@ export interface JanitorDeps {
   localHostId?: () => string | Promise<string>;
   /** §15.2 п.5: optional base worktrees root to sweep for empty thr_<id>-<n> shells. */
   worktreesRoot?: string;
+  pathFs?: PathInsideFsOps;
   /** Optional test hooks for deterministic branch-delete race verification (§15.2). */
   branchDeleteHooks?: {
     beforePrepare?: (ctx: {
@@ -874,6 +988,7 @@ export function createJanitor(deps: JanitorDeps) {
   const log = deps.log ?? {};
   const t = deps.t ?? T_RU;
   const hasProcessIn = deps.hasProcessIn ?? defaultHasProcessIn;
+  const pathFs = deps.pathFs ?? defaultPathInsideFs;
   // §15 (ревизия 25): «--dry-run и mode: report не ставят first_seen_at
   // и не меняют состояние копий; служебные отметки отчёта (janitor_meta)
   // пишутся». The merged-sighting streak and the daily-notify watermark
@@ -2006,25 +2121,6 @@ export function createJanitor(deps: JanitorDeps) {
     }
   };
 
-  /** `child` strictly inside `parent`, compared after `realpath`. */
-  const pathInside = (parent: string, child: string): boolean => {
-    let rp = parent;
-    let rc = child;
-    try {
-      rp = realpathSync(parent);
-    } catch {
-      // keep the raw path — the copy was verified to exist already
-    }
-    try {
-      rc = realpathSync(child);
-    } catch {
-      // vanished between the listing and now — not provably outside
-      return true;
-    }
-    const prefix = rp.endsWith("/") ? rp : `${rp}/`;
-    return rc.startsWith(prefix);
-  };
-
   /**
    * §15 п.3 (PLUG-203, грубое правило): nested git storage anywhere
    * under the copy means commits no origin check can see. The whole
@@ -2303,6 +2399,9 @@ export function createJanitor(deps: JanitorDeps) {
     };
     const at = now();
     const persist = apply;
+    const primaryPathChecker = createPathInsideChecker(pathFs, { cache: true });
+    const freshPathChecker = () =>
+      createPathInsideChecker(pathFs, { cache: false });
     // §17.4 (С9): item rows are written in report mode too — otherwise
     // `janitor report` has nothing to show (the audit's «посмотри отчёт»
     // was an empty ledger). Only `first_seen_at` stays apply-only
@@ -2595,6 +2694,7 @@ export function createJanitor(deps: JanitorDeps) {
       openBranches: Set<string>;
       /** Live (non-prunable, existing) worktree paths of the repo. */
       worktreePaths: string[];
+      worktreeBranches: Map<string, string | undefined>;
       /** `git worktree list` failed — the sweep cannot prove openness. */
       worktreeListFailed: boolean;
     }
@@ -2675,6 +2775,7 @@ export function createJanitor(deps: JanitorDeps) {
         localBranches: [],
         openBranches: new Set(),
         worktreePaths: [],
+        worktreeBranches: new Map(),
         worktreeListFailed: false,
       };
       if (!info.fetched) {
@@ -2715,6 +2816,9 @@ export function createJanitor(deps: JanitorDeps) {
           // branch is not «открыта ни в одной копии» (§15).
           .filter((w) => !w.prunable && existsSync(w.path));
         info.worktreePaths = liveWorktrees.map((w) => w.path);
+        info.worktreeBranches = new Map(
+          liveWorktrees.map((w) => [w.path, w.branch ?? undefined]),
+        );
         info.openBranches = new Set(
           liveWorktrees
             .map((w) => w.branch)
@@ -2764,6 +2868,63 @@ export function createJanitor(deps: JanitorDeps) {
       string,
       { tipSha: string | null; headSha: string | null }
     >();
+
+    const recomputeOpenBranches = (repo: RepoInfo) => {
+      repo.openBranches = new Set(
+        [...repo.worktreeBranches.values()].filter(
+          (branch): branch is string => !!branch,
+        ),
+      );
+    };
+    const pruneRepoWorktreePaths = (
+      repo: RepoInfo,
+      vanished: ReadonlySet<string>,
+    ) => {
+      if (vanished.size === 0) return;
+      for (const path of vanished) primaryPathChecker.forget(path);
+      repo.worktreePaths = repo.worktreePaths.filter(
+        (path) => !vanished.has(path),
+      );
+      for (const path of vanished) repo.worktreeBranches.delete(path);
+      recomputeOpenBranches(repo);
+    };
+    const nestedInRepoWorktrees = (
+      repo: RepoInfo,
+      parent: string,
+      checker: PathInsideChecker = primaryPathChecker,
+    ): boolean => {
+      const snapshot = [...repo.worktreePaths];
+      const vanished = new Set<string>();
+      let nested = false;
+      for (const path of snapshot) {
+        if (checker.pathInside(parent, path, vanished)) nested = true;
+      }
+      pruneRepoWorktreePaths(repo, vanished);
+      return nested;
+    };
+    const pruneArchivedMemberEnvs = (memberEnvs: Map<string, EnvDto>) => {
+      const vanishedByRepo = new Map<RepoInfo, Set<string>>();
+      for (const env of memberEnvs.values()) {
+        const path = env.path;
+        if (!path) continue;
+        primaryPathChecker.forget(path);
+        let missing = false;
+        try {
+          pathFs.lstatSync(path);
+        } catch (e) {
+          missing = isVanishedFsError(e);
+        }
+        if (!missing) continue;
+        const repo = repoByEnv.get(env.id);
+        if (!repo) continue;
+        const list = vanishedByRepo.get(repo) ?? new Set<string>();
+        list.add(path);
+        vanishedByRepo.set(repo, list);
+      }
+      for (const [repo, vanished] of vanishedByRepo) {
+        pruneRepoWorktreePaths(repo, vanished);
+      }
+    };
 
     const markReported = (env: EnvDto, reason: string) => {
       const prevReported = ledger
@@ -3041,7 +3202,7 @@ export function createJanitor(deps: JanitorDeps) {
       // bare structure the filesystem walk finds keeps the copy; a
       // failed probe proves nothing.
       if (repo.worktreeListFailed) return after("nested-unknown");
-      if (repo.worktreePaths.some((w) => pathInside(path, w))) {
+      if (nestedInRepoWorktrees(repo, path)) {
         return after(
           abandoned ? "abandoned-nested-worktree" : "nested-worktree",
           abandoned,
@@ -3633,7 +3794,8 @@ export function createJanitor(deps: JanitorDeps) {
         const freshWtPaths = parseWorktreeList(freshWtl)
           .worktrees.filter((w) => !w.prunable && existsSync(w.path))
           .map((w) => w.path);
-        if (freshWtPaths.some((w) => pathInside(e.path!, w))) {
+        const nestedChecker = freshPathChecker();
+        if (freshWtPaths.some((w) => nestedChecker.pathInside(e.path!, w))) {
           note("nested-worktree", e.id);
           return;
         }
@@ -3718,6 +3880,7 @@ export function createJanitor(deps: JanitorDeps) {
         note(archived.reason, archived.env);
         return;
       }
+      pruneArchivedMemberEnvs(freshEnvs);
     };
 
     // ── §15.2 fast paths: zero-commit finish and superseded rounds ─────
@@ -3865,6 +4028,7 @@ export function createJanitor(deps: JanitorDeps) {
     const gitBasicsForFast = async (
       env: EnvDto,
       repo: RepoInfo,
+      checker: PathInsideChecker = primaryPathChecker,
     ): Promise<
       | {
           ok: true;
@@ -3902,7 +4066,7 @@ export function createJanitor(deps: JanitorDeps) {
         };
       }
       if (repo.worktreeListFailed) return { ok: false, reason: "nested-unknown" };
-      if (repo.worktreePaths.some((w) => pathInside(path, w))) {
+      if (nestedInRepoWorktrees(repo, path, checker)) {
         return { ok: false, reason: "nested-worktree" };
       }
       const submodules = await copyHasSubmodules(path, gitDir);
@@ -3947,6 +4111,7 @@ export function createJanitor(deps: JanitorDeps) {
       env: EnvDto,
       g: ThreadGraph,
       rows: typeof allDelegationRows = allDelegationRows,
+      checker: PathInsideChecker = primaryPathChecker,
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
@@ -3957,7 +4122,7 @@ export function createJanitor(deps: JanitorDeps) {
       )?.trim();
       const own = await countOwnCommits(env, env.path!, curBranch);
       if (own > 0) return fastNo("not-fast-path");
-      const basics = await gitBasicsForFast(env, repo);
+      const basics = await gitBasicsForFast(env, repo, checker);
       if (!basics.ok) return fastNo(basics.reason);
       if (
         basics.dirty ||
@@ -4023,6 +4188,7 @@ export function createJanitor(deps: JanitorDeps) {
       g: ThreadGraph,
       readOnly = false,
       rows: typeof allDelegationRows = allDelegationRows,
+      checker: PathInsideChecker = primaryPathChecker,
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
@@ -4058,7 +4224,7 @@ export function createJanitor(deps: JanitorDeps) {
         return fastNo("not-fast-path");
       }
       if (activeDelegationForEnv(env, g, rows)) return fastNo("delegation-active");
-      const basics = await gitBasicsForFast(env, repo);
+      const basics = await gitBasicsForFast(env, repo, checker);
       if (!basics.ok) return fastNo(basics.reason);
       const branchName = env.branchName?.trim();
       if (
@@ -4128,10 +4294,17 @@ export function createJanitor(deps: JanitorDeps) {
       g: ThreadGraph,
       readOnly = false,
       rows: typeof allDelegationRows = allDelegationRows,
+      checker: PathInsideChecker = primaryPathChecker,
     ): Promise<FastEval> => {
-      const zero = await evaluateZeroFast(env, g, rows);
+      const zero = await evaluateZeroFast(env, g, rows, checker);
       if (zero.ready) return zero;
-      const superseded = await evaluateSupersededFast(env, g, readOnly, rows);
+      const superseded = await evaluateSupersededFast(
+        env,
+        g,
+        readOnly,
+        rows,
+        checker,
+      );
       if (superseded.ready) return superseded;
       // Clean zero-commit rounds keep their more specific 1h verdict;
       // otherwise the superseded verdict explains the 48h path.
@@ -4404,7 +4577,13 @@ export function createJanitor(deps: JanitorDeps) {
         return { ok: false, reason: "rescue-failed" };
       }
       const freshRows = deps.store.list();
-      const again = await evaluateSupersededFast(env, g, false, freshRows);
+      const again = await evaluateSupersededFast(
+        env,
+        g,
+        false,
+        freshRows,
+        freshPathChecker(),
+      );
       if (!again.ready || again.kind !== "superseded") {
         return {
           ok: false,
@@ -4465,7 +4644,12 @@ export function createJanitor(deps: JanitorDeps) {
       | { ok: false; reason: string }
     > => {
       if (!expected.delegation) return { ok: false, reason: "delegation-unknown" };
-      const again = await evaluateZeroFast(env, g, deps.store.list());
+      const again = await evaluateZeroFast(
+        env,
+        g,
+        deps.store.list(),
+        freshPathChecker(),
+      );
       if (!again.ready || again.kind !== "zero") {
         return {
           ok: false,
@@ -4772,6 +4956,7 @@ export function createJanitor(deps: JanitorDeps) {
         note(archived.reason, archived.env);
         return true;
       }
+      pruneArchivedMemberEnvs(freshEnvs);
 
       // All archive calls succeeded — now the queue rows (see above).
       for (const seed of queueSeeds) {

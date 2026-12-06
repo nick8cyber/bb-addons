@@ -3,14 +3,17 @@ import test from "node:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
 import { execFileSync, spawn } from "node:child_process";
 import Database from "better-sqlite3";
@@ -23,6 +26,7 @@ import {
 import { parseJanitorConfig } from "../src/janitor-config.js";
 import {
   createJanitor,
+  createPathInsideChecker,
   defaultHasProcessIn,
   isServiceWorktreePath,
   evaluateServiceWorktreePrunable,
@@ -33,7 +37,7 @@ import {
   type JanitorDeps,
 } from "../src/janitor.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
-import { createCmd, type CmdRunner } from "../src/cmd.js";
+import { createCmd, type CmdRunner, type CmdRunOptions } from "../src/cmd.js";
 import { createT, type T } from "../src/i18n/index.js";
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
@@ -220,6 +224,8 @@ function makeWorld(opts: {
   defaultVisibility?: string | null | false;
   worktreesRoot?: string;
   branchDeleteHooks?: JanitorDeps["branchDeleteHooks"];
+  onArchive?: (threadId: string) => void;
+  pathFs?: JanitorDeps["pathFs"];
 }) {
   const clock = opts.clock ?? { t: Date.now() };
   const db = new Database(":memory:");
@@ -311,6 +317,7 @@ function makeWorld(opts: {
         if (opts.archiveFailFor?.has(tid)) return fail("cannot archive");
         setSpecArchivedAt(tid, clock.t);
         archivedCalls.push(tid);
+        opts.onArchive?.(tid);
         return ok();
       }
       if (key.startsWith("thread unarchive")) {
@@ -379,6 +386,7 @@ function makeWorld(opts: {
     ...(opts.branchDeleteHooks
       ? { branchDeleteHooks: opts.branchDeleteHooks }
       : {}),
+    ...(opts.pathFs ? { pathFs: opts.pathFs } : {}),
     ...(opts.t ? { t: opts.t } : {}),
   };
   return {
@@ -9652,4 +9660,1030 @@ test("§15.2 multi-copy cascade: two unchanged copies are both archived after th
     assert.deepEqual(w.unarchivedCalls, [], label);
     assert.deepEqual(w.sent, [], label);
   }
+});
+
+// ── PLUG-500: janitor worktreePaths self-poisoning regression tests ───
+
+type Plug500Event = {
+  seq: number;
+  kind: "cmd" | "cmd-end" | "fs" | "action";
+  file?: string;
+  args?: string[];
+  cwd?: string;
+  exitCode?: number;
+  fn?: "realpathSync" | "lstatSync";
+  path?: string;
+  outcome?: string;
+  action?: string;
+};
+
+type Plug500CmdCall = {
+  file: string;
+  args: string[];
+  opts?: CmdRunOptions;
+  cwd: string;
+  seq: number;
+};
+
+function plug500ErrorCode(e: unknown): string {
+  return typeof e === "object" && e !== null && "code" in e
+    ? String((e as { code?: unknown }).code)
+    : "unknown";
+}
+
+function plug500EventLog() {
+  const events: Plug500Event[] = [];
+  let nextSeq = 0;
+  const push = (event: Omit<Plug500Event, "seq">): number => {
+    nextSeq += 1;
+    events.push({ seq: nextSeq, ...event });
+    return nextSeq;
+  };
+  const pathFs: NonNullable<JanitorDeps["pathFs"]> = {
+    realpathSync(path: string): string {
+      try {
+        const out = realpathSync(path) as string;
+        push({ kind: "fs", fn: "realpathSync", path, outcome: "ok" });
+        return out;
+      } catch (e) {
+        push({
+          kind: "fs",
+          fn: "realpathSync",
+          path,
+          outcome: plug500ErrorCode(e),
+        });
+        throw e;
+      }
+    },
+    lstatSync(path: string) {
+      try {
+        const out = lstatSync(path);
+        push({ kind: "fs", fn: "lstatSync", path, outcome: "ok" });
+        return out;
+      } catch (e) {
+        push({
+          kind: "fs",
+          fn: "lstatSync",
+          path,
+          outcome: plug500ErrorCode(e),
+        });
+        throw e;
+      }
+    },
+  };
+  return { events, push, pathFs };
+}
+
+function plug500CmdCwd(args: string[], opts?: CmdRunOptions): string {
+  if (args[0] === "-C") return args[1] ?? "";
+  return opts?.cwd ?? "";
+}
+
+function plug500IsWorktreeList(call: Plug500CmdCall): boolean {
+  if (call.file !== "git") return false;
+  const base = call.args[0] === "-C" ? 2 : 0;
+  return (
+    call.args[base] === "worktree" &&
+    call.args[base + 1] === "list" &&
+    call.args.includes("--porcelain")
+  );
+}
+
+function plug500LoggedCmd(
+  push: (event: Omit<Plug500Event, "seq">) => number,
+  hooks: {
+    before?: (call: Plug500CmdCall) => void | Promise<void>;
+    after?: (call: Plug500CmdCall, result: BbCliResult) => void | Promise<void>;
+  } = {},
+): CmdRunner {
+  return {
+    run: async (file, args, opts) => {
+      const cwd = plug500CmdCwd(args, opts);
+      const seq = push({
+        kind: "cmd",
+        file,
+        args: [...args],
+        cwd,
+      });
+      const call: Plug500CmdCall = { file, args, opts, cwd, seq };
+      await hooks.before?.(call);
+      const result = await realCmd.run(file, args, opts);
+      push({
+        kind: "cmd-end",
+        file,
+        args: [...args],
+        cwd,
+        exitCode: result.exitCode,
+      });
+      await hooks.after?.(call, result);
+      return result;
+    },
+  };
+}
+
+function plug500Threads(envs: EnvSpec[], clock: { t: number }) {
+  return Object.fromEntries(
+    envs.map((env) => [env.id, [idle({ t: clock.t }, env.id)]]),
+  );
+}
+
+function plug500ThreadPath(envs: EnvSpec[], threadId: string): string | null {
+  const env = envs.find((e) => `thr_${e.id}` === threadId);
+  return env?.path ?? null;
+}
+
+function plug500CascadeFixture(prefix: string) {
+  const { repo, base } = makeRepo(prefix);
+  const clock = { t: 1_700_000_000_000 };
+  const envs = ["wt1", "wt2", "wt3"].map((name) => {
+    const env = addEnv(repo, base, name, {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    commitIn(env.path, `${name}.txt`, `feat: ${name}`);
+    mergeEnv(repo, env);
+    return env;
+  });
+  return { repo, base, clock, envs };
+}
+
+function plug500SeedCascadeWorld(
+  w: ReturnType<typeof makeWorld>,
+  envs: EnvSpec[],
+  clock: { t: number },
+) {
+  for (const env of envs) {
+    w.janitor.upsertItem(
+      env.id,
+      {
+        projectId: env.projectId,
+        path: env.path,
+        branch: env.branchName,
+        state: "kept",
+        reason: "merged-wait",
+        firstSeenAt: clock.t - 20 * 60_000,
+      },
+      clock.t - 20 * 60_000,
+    );
+  }
+}
+
+function plug500FastFixture(prefix: string) {
+  const { repo, base } = makeRepo(prefix);
+  const clock = { t: 1_700_000_000_000 };
+  const envs = ["wt1", "wt2", "wt3"].map((name) =>
+    addEnv(repo, base, name, { createdAt: clock.t - 2 * 3_600_000 }),
+  );
+  return { repo, base, clock, envs };
+}
+
+function plug500SeedFastWorld(
+  w: ReturnType<typeof makeWorld>,
+  envs: EnvSpec[],
+  clock: { t: number },
+) {
+  envs.forEach((env, index) => {
+    addPlainDelegation(w, {
+      taskKey: `T-P500-Z${index + 1}`,
+      env,
+      threadId: `thr_${env.id}`,
+      status: "done",
+      createdAt: clock.t - 2 * 3_600_000,
+      finishedAt: clock.t - 2 * 3_600_000,
+    });
+  });
+}
+
+async function plug500AssertReportPath(
+  w: ReturnType<typeof makeWorld>,
+  reason: "zero-commit-ready" | "merged-ready",
+) {
+  const report = await w.jan.run({ dryRun: true });
+  assert.equal(report.readyItems.length, 3);
+  assert.ok(report.readyItems.every((item) => item.reason === reason));
+}
+
+async function plug500RunP1a(pathKind: "fast" | "cascade") {
+  const fixture =
+    pathKind === "fast"
+      ? plug500FastFixture("jan-p500-p1a-f-")
+      : plug500CascadeFixture("jan-p500-p1a-c-");
+  const { clock, envs } = fixture;
+  const w = makeWorld({
+    envs,
+    threads: plug500Threads(envs, clock),
+    clock,
+    config: CFG({ deleteBranches: false }),
+    onArchive: (threadId) => {
+      const path = plug500ThreadPath(envs, threadId);
+      if (path) rmSync(path, { recursive: true, force: true });
+    },
+  });
+  if (pathKind === "fast") plug500SeedFastWorld(w, envs, clock);
+  else plug500SeedCascadeWorld(w, envs, clock);
+  await plug500AssertReportPath(
+    w,
+    pathKind === "fast" ? "zero-commit-ready" : "merged-ready",
+  );
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 3);
+  assert.equal(res.kept["nested-worktree"], undefined);
+  assert.equal(w.archivedCalls.length, 3);
+}
+
+test("PLUG-500 P1a: one run removes all three ready copies when archive deletes copy dirs (fast path)", async () => {
+  await plug500RunP1a("fast");
+});
+
+test("PLUG-500 P1a: one run removes all three ready copies when archive deletes copy dirs (cascade path)", async () => {
+  await plug500RunP1a("cascade");
+});
+
+async function plug500RunP1b(pathKind: "fast" | "cascade") {
+  const fixture =
+    pathKind === "fast"
+      ? plug500FastFixture(`jan-p500-p1b-f-`)
+      : plug500CascadeFixture(`jan-p500-p1b-c-`);
+  const { clock, envs } = fixture;
+  const log = plug500EventLog();
+  const copyPaths = envs.map((env) => env.path);
+  const pendingDeletion: string[] = [];
+  const deferredDeletions: string[] = [];
+  let scanDone = false;
+  const cmd = plug500LoggedCmd(log.push, {
+    before: (call) => {
+      if (!scanDone || pendingDeletion.length === 0) return;
+      const victim = pendingDeletion[0]!;
+      if (!copyPaths.includes(call.cwd) || call.cwd === victim) return;
+      rmSync(victim, { recursive: true, force: true });
+      pendingDeletion.shift();
+      deferredDeletions.push(victim);
+      log.push({ kind: "action", action: "deferred-rm", path: victim });
+    },
+    after: (call, result) => {
+      if (scanDone || !plug500IsWorktreeList(call) || result.exitCode !== 0) {
+        return;
+      }
+      scanDone = true;
+      log.push({ kind: "action", action: "primary-scan-complete" });
+    },
+  });
+  const hookSeqs = new Map<string, number>();
+  const w = makeWorld({
+    envs,
+    threads: plug500Threads(envs, clock),
+    clock,
+    config: CFG({ deleteBranches: false }),
+    cmd,
+    pathFs: log.pathFs,
+    onArchive: (threadId) => {
+      const path = plug500ThreadPath(envs, threadId);
+      if (!path) return;
+      pendingDeletion.push(path);
+      hookSeqs.set(
+        path,
+        log.push({ kind: "action", action: "archive-hook", path }),
+      );
+    },
+  });
+  if (pathKind === "fast") plug500SeedFastWorld(w, envs, clock);
+  else plug500SeedCascadeWorld(w, envs, clock);
+  await plug500AssertReportPath(
+    w,
+    pathKind === "fast" ? "zero-commit-ready" : "merged-ready",
+  );
+  const removingSeqs = new Map<string, number>();
+  const originalUpsert = w.janitor.upsertItem.bind(w.janitor);
+  w.janitor.upsertItem = (envId, fields, at) => {
+    originalUpsert(envId, fields, at);
+    if (fields.reason === "removing") {
+      const env = envs.find((candidate) => candidate.id === envId);
+      if (env) {
+        removingSeqs.set(
+          envId,
+          log.push({ kind: "action", action: "removing-written", path: env.path }),
+        );
+      }
+    }
+  };
+  scanDone = false;
+  const res = await w.jan.run();
+  assert.deepEqual(
+    {
+      removedCopies: res.removedCopies,
+      nestedWorktree: res.kept["nested-worktree"],
+    },
+    { removedCopies: 3, nestedWorktree: undefined },
+  );
+  assert.equal(deferredDeletions.length, 2);
+  for (const [index, victim] of deferredDeletions.entries()) {
+    const rmEvent = log.events.find(
+      (e) => e.kind === "action" && e.action === "deferred-rm" && e.path === victim,
+    );
+    assert.ok(rmEvent, `missing deferred removal event for ${victim}`);
+    const hookSeq = hookSeqs.get(victim);
+    assert.ok(hookSeq, `missing archive hook event for ${victim}`);
+    const postArchiveLstat = log.events.find(
+      (e) =>
+        e.kind === "fs" &&
+        e.fn === "lstatSync" &&
+        e.path === victim &&
+        e.outcome === "ok" &&
+        e.seq > hookSeq &&
+        e.seq < rmEvent.seq,
+    );
+    assert.ok(postArchiveLstat, `post-archive lstat did not see ${victim}`);
+    const victimIndex = envs.findIndex((env) => env.path === victim);
+    const nextEnv = envs[victimIndex + 1];
+    assert.ok(nextEnv, `deferred victim ${victim} has no following copy`);
+    const removingBoundary = removingSeqs.get(nextEnv.id);
+    assert.ok(removingBoundary, `missing removing write for ${nextEnv.id}`);
+    const boundary: number = removingBoundary;
+    const realMissing: Plug500Event | undefined = log.events.find(
+      (e) =>
+        e.kind === "fs" &&
+        e.fn === "realpathSync" &&
+        e.path === victim &&
+        e.outcome === "ENOENT" &&
+        e.seq > rmEvent.seq &&
+        e.seq < boundary,
+    );
+    assert.ok(realMissing, `realpathSync(${victim}) after removal not seen`);
+    const nextEvent: Plug500Event | undefined = log.events.find(
+      (e) => e.seq === realMissing.seq + 1,
+    );
+    assert.equal(nextEvent?.kind, "fs");
+    assert.equal(nextEvent?.fn, "lstatSync");
+    assert.equal(nextEvent?.path, victim);
+    assert.equal(nextEvent?.outcome, "ENOENT");
+  }
+}
+
+test("PLUG-500 P1b: deferred copy dir deletion after post-archive lstat does not poison siblings (fast path)", async () => {
+  await plug500RunP1b("fast");
+});
+
+test("PLUG-500 P1b: deferred copy dir deletion after post-archive lstat does not poison siblings (cascade path)", async () => {
+  await plug500RunP1b("cascade");
+});
+
+test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent error, EACCES, ELOOP, broken symlinks)", () => {
+  const err = (code: string) => Object.assign(new Error(code), { code });
+  const fileStat = { isSymbolicLink: () => false };
+  const linkStat = { isSymbolicLink: () => true };
+  const makeOps = (over: {
+    real?: Record<string, string | Error>;
+    lst?: Record<string, Error | { isSymbolicLink(): boolean }>;
+  }) => {
+    const calls = { realpathSync: 0, lstatSync: 0 };
+    const fsOps: NonNullable<JanitorDeps["pathFs"]> = {
+      realpathSync(path: string): string {
+        calls.realpathSync += 1;
+        const v = over.real?.[path];
+        if (v instanceof Error) throw v;
+        if (typeof v === "string") return v;
+        return path;
+      },
+      lstatSync(path: string) {
+        calls.lstatSync += 1;
+        const v = over.lst?.[path];
+        if (v instanceof Error) throw v;
+        return v ?? fileStat;
+      },
+    };
+    return { calls, fsOps };
+  };
+
+  for (const code of ["ENOENT", "ENOTDIR"]) {
+    const missing = `/outside/missing-${code}`;
+    const { fsOps } = makeOps({
+      real: { "/parent": "/parent", [missing]: err("ENOENT") },
+      lst: { [missing]: err(code) },
+    });
+    const checker = createPathInsideChecker(fsOps);
+    const vanished = new Set<string>();
+    assert.equal(checker.pathInside("/parent", missing, vanished), false);
+    assert.ok(vanished.has(missing));
+  }
+
+  for (const code of ["EACCES", "ENOENT"]) {
+    const { fsOps } = makeOps({ real: { "/parent": err(code) } });
+    const checker = createPathInsideChecker(fsOps);
+    assert.equal(checker.pathInside("/parent", "/anything"), true);
+  }
+
+  for (const code of ["EACCES", "ELOOP"]) {
+    const child = `/outside/${code.toLowerCase()}`;
+    const { calls, fsOps } = makeOps({
+      real: { "/parent": "/parent", [child]: err(code) },
+      lst: { [child]: fileStat },
+    });
+    const checker = createPathInsideChecker(fsOps);
+    assert.equal(checker.pathInside("/parent", child), true);
+    assert.equal(checker.pathInside("/parent", child), true);
+    assert.equal(calls.realpathSync, 3, `${code} must not be cached`);
+  }
+
+  {
+    const child = "/outside/eacces-lstat";
+    const { fsOps } = makeOps({
+      real: { "/parent": "/parent", [child]: err("ENOENT") },
+      lst: { [child]: err("EACCES") },
+    });
+    assert.equal(createPathInsideChecker(fsOps).pathInside("/parent", child), true);
+  }
+
+  {
+    const child = "/parent/broken-link";
+    const { fsOps } = makeOps({
+      real: {
+        "/parent": "/parent",
+        [child]: err("ENOENT"),
+      },
+      lst: { [child]: linkStat },
+    });
+    const checker = createPathInsideChecker(fsOps);
+    const vanished = new Set<string>();
+    assert.equal(checker.pathInside("/parent", child, vanished), true);
+    assert.equal(vanished.size, 0);
+  }
+
+  {
+    const child = "/links/broken-link";
+    const { fsOps } = makeOps({
+      real: {
+        "/parent": "/parent",
+        [child]: err("ENOENT"),
+        "/links": "/links",
+      },
+      lst: { [child]: linkStat },
+    });
+    const checker = createPathInsideChecker(fsOps);
+    const vanished = new Set<string>();
+    assert.equal(checker.pathInside("/parent", child, vanished), false);
+    assert.equal(vanished.size, 0);
+    assert.equal(checker.pathInside("/other", child, vanished), false);
+  }
+
+  {
+    const child = "/links/broken-dir-error";
+    const { fsOps } = makeOps({
+      real: {
+        "/parent": "/parent",
+        [child]: err("ENOENT"),
+        "/links": err("EACCES"),
+      },
+      lst: { [child]: linkStat },
+    });
+    assert.equal(createPathInsideChecker(fsOps).pathInside("/parent", child), true);
+  }
+});
+
+test("PLUG-500 P2: externally vanished sibling worktree does not block and is pruned from worktreePaths", async () => {
+  const { repo, base } = makeRepo("jan-p500-p2-");
+  const clock = { t: Date.now() };
+  const envs = ["wt1", "wt2"].map((name) =>
+    addEnv(repo, base, name, { createdAt: clock.t - 2 * 3_600_000 }),
+  );
+  envs.forEach((env, index) => {
+    void index;
+  });
+  const sibling = join(base, "sib");
+  git(repo, ["worktree", "add", sibling, "-b", "bb/sib"]);
+  const service = join(base, "wt", "release");
+  mkdirSync(dirname(service), { recursive: true });
+  git(repo, ["worktree", "add", service, "-b", "bb/svc-p2"]);
+  writeFileSync(join(service, "dirty.txt"), "dirty\n");
+  const old = new Date(clock.t - 3 * 3_600_000);
+  utimesSync(service, old, old);
+
+  const log = plug500EventLog();
+  let removals = 0;
+  let scanDone = false;
+  const removeSibling = () => {
+    if (!scanDone || removals !== 0) return;
+    rmSync(sibling, { recursive: true, force: true });
+    removals += 1;
+    log.push({ kind: "action", action: "external-rm-sib", path: sibling });
+  };
+  const cmd = plug500LoggedCmd(log.push, {
+    before: () => removeSibling(),
+    after: (call, result) => {
+      if (scanDone || !plug500IsWorktreeList(call) || result.exitCode !== 0) return;
+      scanDone = true;
+    },
+  });
+  const w = makeWorld({
+    envs,
+    threads: plug500Threads(envs, clock),
+    clock,
+    config: CFG({ deleteBranches: false }),
+    cmd,
+    pathFs: log.pathFs,
+  });
+  plug500SeedFastWorld(w, envs, clock);
+  const res = await w.jan.run();
+
+  assert.equal(res.removedCopies, 2);
+  assert.equal(res.kept["nested-worktree"], undefined);
+  assert.equal(removals, 1);
+  const rmEvent = log.events.find(
+    (e) => e.kind === "action" && e.action === "external-rm-sib",
+  );
+  assert.ok(rmEvent);
+  assert.equal(
+    log.events.filter(
+      (e) => e.kind === "fs" && e.path === sibling && e.seq < rmEvent.seq,
+    ).length,
+    0,
+  );
+  const realMissing = log.events.find(
+    (e) =>
+      e.kind === "fs" &&
+      e.fn === "realpathSync" &&
+      e.path === sibling &&
+      e.outcome === "ENOENT" &&
+      e.seq > rmEvent.seq,
+  );
+  assert.ok(realMissing, "first nested check did not probe the missing sibling");
+  const nextEvent = log.events.find((e) => e.seq === realMissing.seq + 1);
+  assert.equal(nextEvent?.kind, "fs");
+  assert.equal(nextEvent?.fn, "lstatSync");
+  assert.equal(nextEvent?.path, sibling);
+  assert.equal(nextEvent?.outcome, "ENOENT");
+  assert.equal(
+    log.events.filter(
+      (e) => e.kind === "fs" && e.fn === "lstatSync" && e.path === sibling,
+    ).length,
+    1,
+  );
+  assert.ok(
+    log.events.some(
+      (e) =>
+        e.kind === "cmd" &&
+        e.file === "git" &&
+        e.cwd === service &&
+        e.args?.includes("status"),
+    ),
+    "live dirty service worktree was not traversed",
+  );
+  assert.ok(existsSync(service));
+});
+
+test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken symlinks cached, invalidated on prune, bypassed pre-archive", async () => {
+  const err = (code: string) => Object.assign(new Error(code), { code });
+  const linkStat = { isSymbolicLink: () => true };
+  const fileStat = { isSymbolicLink: () => false };
+  const fixture = (copies: number, broken: number) => {
+    const realCalls = new Map<string, number>();
+    let lstatCalls = 0;
+    const fsOps: NonNullable<JanitorDeps["pathFs"]> = {
+      realpathSync(path: string): string {
+        realCalls.set(path, (realCalls.get(path) ?? 0) + 1);
+        if (path.startsWith("/links/b")) throw err("ENOENT");
+        if (path.startsWith("/p")) return `/rp/${path}`;
+        if (path.startsWith("/c")) return `/rc/${path}`;
+        if (path === "/links") return "/resolved-links";
+        return path;
+      },
+      lstatSync(path: string) {
+        lstatCalls += 1;
+        if (path.startsWith("/links/b")) return linkStat;
+        return fileStat;
+      },
+    };
+    const records = [
+      ...Array.from({ length: copies }, (_, i) => `/c${i}`),
+      ...Array.from({ length: broken }, (_, i) => `/links/b${i}`),
+    ];
+    return { fsOps, realCalls, getLstatCalls: () => lstatCalls, records };
+  };
+
+  {
+    const f = fixture(20, 0);
+    const checker = createPathInsideChecker(f.fsOps);
+    for (let p = 0; p < 20; p += 1) {
+      for (const child of f.records) {
+        assert.equal(checker.pathInside(`/p${p}`, child), false);
+      }
+    }
+    const total = [...f.realCalls.values()].reduce((a, b) => a + b, 0);
+    assert.ok(total <= 40, `fixture A realpath calls ${total}`);
+    assert.equal(f.getLstatCalls(), 0);
+    const before = f.realCalls.get("/c0") ?? 0;
+    checker.forget("/c0");
+    assert.equal(checker.pathInside("/p0", "/c0"), false);
+    assert.equal(f.realCalls.get("/c0"), before + 1);
+  }
+
+  {
+    const f = fixture(20, 20);
+    const checker = createPathInsideChecker(f.fsOps);
+    let nested = 0;
+    for (let p = 0; p < 20; p += 1) {
+      for (const child of f.records) {
+        if (checker.pathInside(`/p${p}`, child)) nested += 1;
+      }
+    }
+    const total = [...f.realCalls.values()].reduce((a, b) => a + b, 0);
+    assert.ok(total <= 80, `fixture B realpath calls ${total}`);
+    assert.ok(f.getLstatCalls() <= 20, `fixture B lstat calls ${f.getLstatCalls()}`);
+    assert.equal(nested, 0);
+
+    const nocache = createPathInsideChecker(f.fsOps, { cache: false });
+    const before = f.realCalls.get("/c0") ?? 0;
+    for (let round = 0; round < 2; round += 1) {
+      for (let p = 0; p < 20; p += 1) nocache.pathInside(`/p${p}`, "/c0");
+    }
+    assert.equal(f.realCalls.get("/c0"), before + 40);
+  }
+
+  {
+    const fixtureFast = plug500FastFixture("jan-p500-p4-");
+    const { clock, envs } = fixtureFast;
+    const log = plug500EventLog();
+    const hookSeqs = new Map<string, number>();
+    const w = makeWorld({
+      envs,
+      threads: plug500Threads(envs, clock),
+      clock,
+      config: CFG({ deleteBranches: false }),
+      pathFs: log.pathFs,
+      onArchive: (threadId) => {
+        const path = plug500ThreadPath(envs, threadId);
+        if (!path) return;
+        hookSeqs.set(
+          path,
+          log.push({ kind: "action", action: "archive-hook", path }),
+        );
+        if (path === envs[0]!.path) rmSync(path, { recursive: true, force: true });
+      },
+    });
+    plug500SeedFastWorld(w, envs, clock);
+    let wt3RemovingSeq = Number.MAX_SAFE_INTEGER;
+    const originalUpsert = w.janitor.upsertItem.bind(w.janitor);
+    w.janitor.upsertItem = (envId, fields, at) => {
+      originalUpsert(envId, fields, at);
+      if (envId === envs[2]!.id && fields.reason === "removing") {
+        wt3RemovingSeq = log.push({
+          kind: "action",
+          action: "removing-written",
+          path: envs[2]!.path,
+        });
+      }
+    };
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 3);
+
+    const missingLstat = log.events.find(
+      (e) =>
+        e.kind === "fs" &&
+        e.fn === "lstatSync" &&
+        e.path === envs[0]!.path &&
+        e.outcome === "ENOENT" &&
+        e.seq > (hookSeqs.get(envs[0]!.path) ?? 0),
+    );
+    assert.ok(missingLstat, "post-archive lstat did not confirm wt1 missing");
+    assert.equal(
+      log.events.filter(
+        (e) =>
+          e.kind === "fs" &&
+          e.fn === "realpathSync" &&
+          e.path === envs[0]!.path &&
+          e.seq > missingLstat.seq,
+      ).length,
+      0,
+      "confirmed-missing wt1 stayed in cache or worktreePaths",
+    );
+
+    const retained = envs[1]!.path;
+    const retainedHook = hookSeqs.get(retained);
+    assert.ok(retainedHook);
+    assert.ok(
+      log.events.some(
+        (e) =>
+          e.kind === "fs" &&
+          e.fn === "lstatSync" &&
+          e.path === retained &&
+          e.outcome === "ok" &&
+          e.seq > retainedHook,
+      ),
+      "post-archive lstat did not see retained wt2",
+    );
+    assert.notEqual(wt3RemovingSeq, Number.MAX_SAFE_INTEGER);
+    assert.ok(
+      log.events.some(
+        (e) =>
+          e.kind === "fs" &&
+          e.fn === "realpathSync" &&
+          e.path === retained &&
+          e.seq > retainedHook &&
+          e.seq < wt3RemovingSeq,
+      ),
+      "retained archived wt2 was not re-resolved by the primary pass after forget",
+    );
+  }
+});
+
+test("PLUG-500 P3b: nested worktree and mid-run broken symlinks stay fail-closed inside, do not block outside; shared branch stays open", async (t) => {
+  const makeMergedCopy = (
+    prefix: string,
+    opts: { ignoreWorktrees?: boolean; clock?: { t: number } } = {},
+  ) => {
+    const { repo, base } = makeRepo(prefix);
+    const clock = opts.clock ?? { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    if (opts.ignoreWorktrees) {
+      writeFileSync(join(env.path, ".gitignore"), ".worktrees/\n.links/\ninner/\n");
+    }
+    commitIn(env.path, "w.txt", "feat: wt1");
+    mergeEnv(repo, env);
+    return { repo, base, clock, env };
+  };
+  const worldFor = (
+    fixture: ReturnType<typeof makeMergedCopy>,
+    thread: ThreadSpec,
+    extra: Partial<Parameters<typeof makeWorld>[0]> = {},
+  ) => {
+    const w = makeWorld({
+      envs: [fixture.env],
+      threads: { [fixture.env.id]: [thread] },
+      clock: fixture.clock,
+      ...extra,
+    });
+    plug500SeedCascadeWorld(w, [fixture.env], fixture.clock);
+    return w;
+  };
+
+  await t.test("live nested worktree blocks fresh and abandoned copies", async () => {
+    for (const abandoned of [false, true]) {
+      const fixture = makeMergedCopy(`jan-p500-p3b-n${abandoned ? "a" : "f"}-`, {
+        ignoreWorktrees: true,
+      });
+      const nested = join(fixture.env.path, ".worktrees", "sub-wt");
+      mkdirSync(dirname(nested), { recursive: true });
+      git(fixture.env.path, ["worktree", "add", "--detach", nested]);
+      const thread = {
+        ...idle({ t: fixture.clock.t }, fixture.env.id),
+        updatedAt: abandoned
+          ? fixture.clock.t - 2 * 24 * 3_600_000
+          : fixture.clock.t - 60_000,
+      };
+      const w = worldFor(fixture, thread, {
+        config: CFG({ deleteBranches: false }),
+      });
+      const res = await w.jan.run();
+      assert.equal(res.removedCopies, 0);
+      assert.equal(w.archivedCalls.length, 0);
+      assert.equal(
+        w.janitor.item(fixture.env.id)?.reason,
+        abandoned ? "abandoned-nested-worktree" : "nested-worktree",
+      );
+    }
+  });
+
+  await t.test("mid-run broken symlink inside blocks, outside does not", async () => {
+    const runCase = async (inside: boolean) => {
+      const fixture = makeMergedCopy(
+        `jan-p500-p3b-s${inside ? "i" : "o"}-`,
+        { ignoreWorktrees: true },
+      );
+      const original = inside
+        ? join(fixture.env.path, ".links", "wt")
+        : join(fixture.base, "outside-link-wt");
+      const target = join(
+        fixture.base,
+        inside ? "moved-target-inside" : "moved-target-outside",
+      );
+      mkdirSync(dirname(original), { recursive: true });
+      git(fixture.repo, ["worktree", "add", "--detach", original]);
+      renameSync(original, target);
+      symlinkSync(target, original, "dir");
+
+      let scanDone = false;
+      let removals = 0;
+      const cmd: CmdRunner = {
+        run: async (file, args, opts) => {
+          const cwd = plug500CmdCwd(args, opts);
+          if (
+            scanDone &&
+            removals === 0 &&
+            file === "git" &&
+            cwd === fixture.env.path
+          ) {
+            rmSync(target, { recursive: true, force: true });
+            removals += 1;
+          }
+          const result = await realCmd.run(file, args, opts);
+          const probe: Plug500CmdCall = {
+            file,
+            args,
+            opts,
+            cwd,
+            seq: 0,
+          };
+          if (!scanDone && plug500IsWorktreeList(probe) && result.exitCode === 0) {
+            scanDone = true;
+          }
+          return result;
+        },
+      };
+      const w = worldFor(
+        fixture,
+        idle({ t: fixture.clock.t }, fixture.env.id),
+        { config: CFG({ deleteBranches: false }), cmd },
+      );
+      const res = await w.jan.run();
+      assert.equal(removals, 1, inside ? "inside" : "outside");
+      if (inside) {
+        assert.equal(res.removedCopies, 0);
+        assert.equal(w.janitor.item(fixture.env.id)?.reason, "nested-worktree");
+      } else {
+        assert.equal(res.removedCopies, 1);
+        assert.equal(res.kept["nested-worktree"], undefined);
+      }
+    };
+    await runCase(true);
+    await runCase(false);
+  });
+
+  await t.test("visible unarchived thread still blocks archive", async () => {
+    const fixture = makeMergedCopy("jan-p500-p3b-v-");
+    const w = worldFor(
+      fixture,
+      { ...idle({ t: fixture.clock.t }, fixture.env.id), visibility: "visible" },
+      { config: CFG({ deleteBranches: false }) },
+    );
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["visible-thread"], 1);
+  });
+
+  await t.test("shared branch stays open after archived copy path is pruned", async () => {
+    const runBranchCase = async (shared: boolean) => {
+      const fixture = makeMergedCopy(`jan-p500-p3b-b${shared ? "s" : "c"}-`);
+      if (shared) {
+        git(fixture.repo, [
+          "worktree",
+          "add",
+          "--force",
+          join(fixture.base, "shared-wt"),
+          fixture.env.branchName,
+        ]);
+      }
+      const w = worldFor(fixture, idle({ t: fixture.clock.t }, fixture.env.id), {
+        onArchive: (threadId) => {
+          if (threadId === `thr_${fixture.env.id}`) {
+            rmSync(fixture.env.path, { recursive: true, force: true });
+          }
+        },
+      });
+      const report = await w.jan.run({ dryRun: true });
+      assert.equal(report.readyItems.length, 1);
+      assert.equal(report.readyItems[0]!.reason, "merged-ready");
+      const res = await w.jan.run();
+      assert.equal(res.removedCopies, 1);
+      const branchListed = git(fixture.repo, [
+        "branch",
+        "--list",
+        fixture.env.branchName,
+      ]);
+      if (shared) {
+        assert.equal(res.removedBranches, 0);
+        assert.equal(res.kept["branch-open"], undefined);
+        assert.notEqual(branchListed, "");
+      } else {
+        assert.equal(res.removedBranches, 1);
+        assert.equal(branchListed, "");
+      }
+    };
+    await runBranchCase(true);
+    await runBranchCase(false);
+  });
+});
+
+test("PLUG-500 P3c: pre-archive nested check bypasses the realpath cache (cascade and fast path)", async (t) => {
+  const addRetargetableWorktree = (repo: string, base: string) => {
+    const outside = join(base, "outside-retarget");
+    const link = join(base, "link");
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, link, "dir");
+    const registered = join(link, "wt");
+    git(repo, ["worktree", "add", "--detach", registered]);
+    const actual = join(outside, "wt");
+    const gitFile = readFileSync(join(actual, ".git"), "utf8").trim();
+    const metaDir = gitFile.replace(/^gitdir:\s*/, "");
+    writeFileSync(join(metaDir, "gitdir"), `${registered}/.git\n`);
+    return { outside, link, registered, actual };
+  };
+  const ignoreInner = (copy: string) => {
+    const raw = git(copy, ["rev-parse", "--git-dir"]);
+    const gitDir = raw.startsWith("/") ? raw : join(copy, raw);
+    mkdirSync(join(gitDir, "info"), { recursive: true });
+    const exclude = join(gitDir, "info", "exclude");
+    const prior = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    writeFileSync(exclude, `${prior}\ninner/\n`);
+  };
+  const retargetInside = (
+    links: ReturnType<typeof addRetargetableWorktree>,
+    copy: string,
+  ) => {
+    const inside = join(copy, "inner");
+    mkdirSync(inside, { recursive: true });
+    renameSync(join(links.outside, "wt"), join(inside, "wt"));
+    rmSync(links.link);
+    symlinkSync(inside, links.link, "dir");
+  };
+
+  await t.test("cascade path freshWtPaths uses a fresh checker", async () => {
+    const { repo, base } = makeRepo("jan-p500-p3c-c-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    commitIn(env.path, "w.txt", "feat: wt1");
+    mergeEnv(repo, env);
+    ignoreInner(env.path);
+    const links = addRetargetableWorktree(repo, base);
+    let listCalls = 0;
+    let retargets = 0;
+    const cmd: CmdRunner = {
+      run: async (file, args, opts) => {
+        const probe: Plug500CmdCall = {
+          file,
+          args,
+          opts,
+          cwd: plug500CmdCwd(args, opts),
+          seq: 0,
+        };
+        if (plug500IsWorktreeList(probe)) {
+          listCalls += 1;
+          if (listCalls === 2 && retargets === 0) {
+            retargetInside(links, env.path);
+            retargets += 1;
+          }
+        }
+        return realCmd.run(file, args, opts);
+      },
+    };
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      cmd,
+    });
+    plug500SeedCascadeWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(retargets, 1);
+    assert.equal(res.kept["nested-worktree"], 1);
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+  });
+
+  await t.test("fast path recheckZeroFinal uses a fresh checker", async () => {
+    const { repo, base } = makeRepo("jan-p500-p3c-f-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    ignoreInner(env.path);
+    const links = addRetargetableWorktree(repo, base);
+    let removingWritten = false;
+    let retargets = 0;
+    const cmd: CmdRunner = {
+      run: async (file, args, opts) => {
+        if (
+          removingWritten &&
+          retargets === 0 &&
+          file === "git" &&
+          plug500CmdCwd(args, opts) === env.path
+        ) {
+          retargetInside(links, env.path);
+          retargets += 1;
+        }
+        return realCmd.run(file, args, opts);
+      },
+    };
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      cmd,
+    });
+    plug500SeedFastWorld(w, [env], clock);
+    const originalUpsert = w.janitor.upsertItem.bind(w.janitor);
+    w.janitor.upsertItem = (envId, fields, at) => {
+      originalUpsert(envId, fields, at);
+      if (fields.reason === "removing") removingWritten = true;
+    };
+    const res = await w.jan.run();
+    assert.equal(retargets, 1);
+    assert.equal(res.kept["nested-worktree"], 1);
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+  });
 });
