@@ -414,7 +414,7 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
     15_000,
     "t-claude-quota boundary",
   );
-  setControl({ modeByLabel: {} });
+  setControl({ modeByLabel: {}, quotaMsg: undefined });
 
   const afterClaudeHit = readShared();
   check(
@@ -615,6 +615,250 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
     boundaries("t-still-exhausted").at(-1)?.status === "completed" &&
       rateLimits("t-still-exhausted").at(-1)?.rateLimits?.status === "allowed",
     `lastBoundary=${JSON.stringify(boundaries("t-still-exhausted").at(-1))} lastRl=${JSON.stringify(rateLimits("t-still-exhausted").at(-1))}`,
+  );
+}
+
+// --- Case 6: Audit regression suite (unit + integration) ---------------------
+{
+  const accountsMod = await import(new URL("./src/accounts.ts", import.meta.url).href);
+  const cliMod = await import(new URL("./src/agy-cli.ts", import.meta.url).href);
+  const installsMod = await import(new URL("./src/installs.ts", import.meta.url).href);
+
+  const now = Date.now();
+  const resetIso = new Date(now + 10 * 3_600_000).toISOString();
+  const resetMs = Date.parse(resetIso);
+
+  // 6a: Sub-1% residual (0.0004288 from live nik80525 /usage) & omitempty/amount/disabled
+  const subOnePct = cliMod.parseAgyUsageQuota(
+    JSON.stringify(
+      makeUsagePayload({
+        geminiRemaining: 0.0004288000054657459,
+        geminiResetIso: resetIso,
+        claudeRemaining: 0.76,
+      }),
+    ),
+    now,
+  );
+  check(
+    "audit/usage-sub-1pct-treated-as-exhausted",
+    subOnePct !== null &&
+      subOnePct.geminiResetAtMs === resetMs &&
+      subOnePct.threePartyResetAtMs === 0,
+    JSON.stringify(subOnePct),
+  );
+
+  const omittedAndDisabled = cliMod.parseAgyUsageQuota(
+    JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [{ id: "gemini-weekly", window: "weekly", reset_time: resetIso }],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [{ id: "3p-weekly", window: "weekly", remaining_amount: 0, disabled: true, reset_time: resetIso }],
+            },
+          ],
+        },
+      },
+    }),
+    now,
+  );
+  check(
+    "audit/usage-omitempty-and-disabled-buckets",
+    omittedAndDisabled !== null &&
+      omittedAndDisabled.geminiResetAtMs === resetMs &&
+      omittedAndDisabled.threePartyResetAtMs === resetMs,
+    JSON.stringify(omittedAndDisabled),
+  );
+
+  // 6b: Manual cooldownUntilMs=0 on disk clamps orphaned quotaCooldowns
+  const manualZeroDir = trackedMkdtemp(join(tmpdir(), "agy-audit-zero-"));
+  writeFileSync(
+    join(manualZeroDir, "accounts-state.json"),
+    JSON.stringify({
+      accounts: {
+        a1: {
+          cooldownUntilMs: 0,
+          lastUsedMs: 100,
+          lastError: null,
+          quotaCooldowns: { gemini: now + 50_000_000 },
+        },
+        a2: {
+          install: "secondary",
+        },
+      },
+    }) + "\n",
+  );
+  const loadedZero = accountsMod.loadLedger(manualZeroDir);
+  accountsMod.markAccountCooldown(loadedZero, "a2", now + 60_000, "test");
+  check(
+    "audit/manual-zero-cooldown-clamps-quotaCooldowns-and-no-nan",
+    accountsMod.effectiveCooldownUntilMs(loadedZero.accounts.a1, "gemini-4-neon") === 0 &&
+      loadedZero.accounts.a1.quotaCooldowns === undefined &&
+      Number.isFinite(loadedZero.accounts.a2.cooldownUntilMs) &&
+      loadedZero.accounts.a2.cooldownUntilMs === now + 60_000,
+    JSON.stringify(loadedZero.accounts),
+  );
+
+  // 6c: Short whole-account crash cooldown + 48h 3P quota does NOT block Gemini for 48h;
+  //     2h whole-account cooldown on top of 57h Gemini quota DOES block 3P for 2h.
+  const mixLedger = { accounts: {}, conversations: {} };
+  accountsMod.markAccountCooldown(mixLedger, "m1", now + 60_000, "session start failed");
+  accountsMod.markAccountQuotaCooldown(
+    mixLedger,
+    "m1",
+    now + 48 * 3_600_000,
+    "Resets in 48h0m0s",
+    "claude-opus-5-5",
+  );
+  const gemAfterCrashAnd3p = accountsMod.effectiveCooldownUntilMs(
+    mixLedger.accounts.m1,
+    "gemini-4-neon",
+  );
+  const claudeAfterCrashAnd3p = accountsMod.effectiveCooldownUntilMs(
+    mixLedger.accounts.m1,
+    "claude-opus-5-5",
+  );
+  accountsMod.markAccountQuotaCooldown(
+    mixLedger,
+    "m2",
+    now + 57 * 3_600_000,
+    "Resets in 57h0m0s",
+    "gemini-4-neon",
+  );
+  accountsMod.markAccountCooldown(
+    mixLedger,
+    "m2",
+    now + 2 * 3_600_000,
+    "location refusal",
+  );
+  const claudeAfterLocation = accountsMod.effectiveCooldownUntilMs(
+    mixLedger.accounts.m2,
+    "claude-opus-5-5",
+  );
+  check(
+    "audit/whole-vs-group-cooldown-composition",
+    gemAfterCrashAnd3p === now + 60_000 &&
+      claudeAfterCrashAnd3p === now + 48 * 3_600_000 &&
+      claudeAfterLocation === now + 2 * 3_600_000,
+    `gem=${gemAfterCrashAnd3p - now} claude3p=${claudeAfterCrashAnd3p - now} claudeLoc=${claudeAfterLocation - now}`,
+  );
+
+  // 6d: isQuotaCooldownOnly protects 2h eligibility window even if lastError overwritten
+  const locLedger = { accounts: {}, conversations: {} };
+  accountsMod.markAccountCooldown(locLedger, "loc", now + 7_200_000, "session start failed");
+  accountsMod.markAccountIneligible(locLedger, "loc");
+  check(
+    "audit/eligibility-window-protected-against-usage-wipe",
+    accountsMod.isQuotaCooldownOnly(locLedger.accounts.loc, now + 1_000) === false,
+    JSON.stringify(locLedger.accounts.loc),
+  );
+
+  // 6e: Concurrent wrapper saveLedger preserves sibling's fresher reconciliation
+  const raceDir = trackedMkdtemp(join(tmpdir(), "agy-audit-race-"));
+  mkdirSync(join(raceDir, "accounts", "r1", ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(
+    join(raceDir, "accounts", "r1", ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    '{"auth_method":"consumer"}\n',
+  );
+  writeFileSync(
+    join(raceDir, "accounts-state.json"),
+    JSON.stringify({
+      accounts: {
+        r1: { cooldownUntilMs: now + 3_600_000, lastUsedMs: 100, lastError: "429" },
+      },
+    }) + "\n",
+  );
+  const w1 = accountsMod.loadLedger(raceDir);
+  const w2 = accountsMod.loadLedger(raceDir);
+  await sleep(5);
+  accountsMod.reconcileAccountQuotaCooldown(
+    w1,
+    "r1",
+    { geminiResetAtMs: 0, threePartyResetAtMs: 0 },
+    0,
+    Date.now(),
+  );
+  accountsMod.saveLedger(raceDir, w1);
+  await sleep(5);
+  accountsMod.markAccountUse(w2, "r1");
+  accountsMod.saveLedger(raceDir, w2);
+  const afterRace = accountsMod.loadLedger(raceDir);
+  check(
+    "audit/concurrent-wrapper-use-preserves-reconciled-zero",
+    afterRace.accounts.r1?.cooldownUntilMs === 0 &&
+      afterRace.accounts.r1?.lastError === null,
+    JSON.stringify(afterRace.accounts.r1),
+  );
+
+  // 6f: installs directory rejection + emoji FE0F + end-to-end "Resets in 2 hours." parser
+  const dirInstallRoot = trackedMkdtemp(join(tmpdir(), "agy-audit-inst-"));
+  const subDir = join(dirInstallRoot, "not-a-file");
+  mkdirSync(subDir, { recursive: true, mode: 0o755 });
+  writeFileSync(
+    join(dirInstallRoot, "agy-installs.json"),
+    JSON.stringify({ installs: { main: { bin: subDir } }, default: "main" }) + "\n",
+  );
+  const dirRes = installsMod.resolveInstall(dirInstallRoot, undefined);
+
+  // End-to-end check on bridge: "⚠️ Individual quota reached. Resets in 2 hours."
+  // (both FE0F variation selector AND natural-language "2 hours" unit!)
+  setControl({
+    modeByLabel: { u1: "quota-always" },
+    quotaMsg:
+      "⚠️ Individual quota reached. Please upgrade your subscription. Resets in 2 hours.",
+    usageByLabel: null,
+  });
+  const t0 = Date.now();
+  const sHours = nextId();
+  send({
+    jsonrpc: "2.0",
+    id: sHours,
+    method: "thread/start",
+    params: {
+      threadId: "t-two-hours",
+      cwd: workspace,
+      options: { model: "claude-opus-5-5", reasoningLevel: "xhigh", ...pol },
+      instructionMode: "append",
+    },
+  });
+  await waitFor(() => replies(sHours).length === 1, 15_000, "t-two-hours start");
+  const ptidHours = replies(sHours)[0]?.result?.providerThreadId;
+  const tHours = nextId();
+  send({
+    jsonrpc: "2.0",
+    id: tHours,
+    method: "turn/start",
+    params: {
+      threadId: "t-two-hours",
+      providerThreadId: ptidHours,
+      input: [{ type: "text", text: "[[quota]] test 2 hours reset", mentions: [] }],
+      clientRequestId: nextCreq(),
+      options: { model: "claude-opus-5-5", reasoningLevel: "xhigh", ...pol },
+    },
+  });
+  await waitFor(
+    () => boundaries("t-two-hours").some((b) => b.status === "failed"),
+    15_000,
+    "t-two-hours quota boundary",
+  );
+  const u1After2h = readShared().accounts.u1;
+  const claude2hCool = u1After2h?.quotaCooldowns?.["3p"] ?? 0;
+  setControl({ modeByLabel: {}, quotaMsg: undefined });
+  check(
+    "audit/reset-parser-2hours-fe0f-and-installs-dir",
+    claude2hCool >= t0 + 7_200_000 &&
+      claude2hCool <= t0 + 7_220_000 &&
+      dirRes.kind === "unavailable" &&
+      accountsMod.isAgentQuotaMessage("⚠️ Individual quota reached. Resets in 2h.") &&
+      accountsMod.isAgentValidationMessage("⚠️ Verification Required") &&
+      accountsMod.isAgentMarkerCandidate("   ⚠️ Individual quota"),
+    JSON.stringify({ claude2hDeltaMs: claude2hCool - t0, dirRes }),
   );
 }
 

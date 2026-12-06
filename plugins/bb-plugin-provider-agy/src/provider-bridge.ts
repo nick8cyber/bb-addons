@@ -68,6 +68,7 @@ import {
 } from "./agy-cli.js";
 import {
   accountByLabel,
+  accountPriority,
   accountsEnabled,
   checkIneligibleBreaker,
   clearAccountGroupQuotaCooldown,
@@ -80,6 +81,7 @@ import {
   loadLedger,
   markAccountCooldown,
   markAccountIneligible,
+  markAccountQuotaCooldown,
   markAccountUse,
   modelFamilyOf,
   pickAccount,
@@ -645,20 +647,39 @@ function sessionErrorInfo(
  * "Resets in 47m42s.", "Resets in 8m11s.". bb's native rate-limit snapshot
  * takes that as a clock time.
  */
-const RESETS_IN = /resets? in (?:(\d+)h)?(?:(\d+)m)?(\d+)s?\b/iu;
+const RESETS_IN_CLAUSE =
+  /resets?\s+in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\b|(?=\d))(?:,\s*|\s+and\s+|\s*))+)/iu;
+const RESETS_IN_PART =
+  /(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\b|(?=\d))/giu;
 
 function quotaResetAtMs(message: string): number | null {
-  const m = RESETS_IN.exec(message);
+  const m = RESETS_IN_CLAUSE.exec(message);
   if (m === null) {
     return null;
   }
-  const h = m[1] === undefined ? 0 : Number(m[1]);
-  const min = m[2] === undefined ? 0 : Number(m[2]);
-  const s = Number(m[3]);
-  if (h === 0 && min === 0 && s === 0) {
+  let totalSeconds = 0;
+  RESETS_IN_PART.lastIndex = 0;
+  let part: RegExpExecArray | null;
+  while ((part = RESETS_IN_PART.exec(m[1])) !== null) {
+    const n = Number(part[1]);
+    if (!Number.isFinite(n) || n < 0) {
+      continue;
+    }
+    const unit = part[2].toLowerCase();
+    if (unit.startsWith("d")) {
+      totalSeconds += n * 86_400;
+    } else if (unit.startsWith("h")) {
+      totalSeconds += n * 3_600;
+    } else if (unit.startsWith("m")) {
+      totalSeconds += n * 60;
+    } else {
+      totalSeconds += n;
+    }
+  }
+  if (totalSeconds <= 0) {
     return null;
   }
-  return Date.now() + (h * 3600 + min * 60 + s) * 1000;
+  return Date.now() + totalSeconds * 1000;
 }
 
 /**
@@ -1366,6 +1387,10 @@ function scheduleAccountRetry(
         return false;
       }
     }
+    const family =
+      session.spawnConfig.model !== undefined
+        ? modelFamilyOf(session.spawnConfig.model)
+        : null;
     if (verificationRefusal) {
       // Permanent validation parking: parkedReason + ineligibleAtMs +
       // lastError, NO cooldownUntilMs — the parked mark alone removes the
@@ -1375,11 +1400,19 @@ function scheduleAccountRetry(
         lastError: message,
       });
       parked = true;
+    } else if (reason === "quota") {
+      markAccountQuotaCooldown(
+        ledger,
+        session.accountLabel,
+        resetAtMs + QUOTA_RETRY_JITTER_MS,
+        message,
+        family,
+      );
     } else {
       markAccountCooldown(
         ledger,
         session.accountLabel,
-        resetAtMs + (reason === "quota" ? QUOTA_RETRY_JITTER_MS : 0),
+        resetAtMs,
         message,
       );
       if (reason === "ineligible") {
@@ -1391,19 +1424,20 @@ function scheduleAccountRetry(
     const candidate = failedTurn === null
       ? null
       : pickAccount(ledger, accounts, session.accountLabel, {
+          family,
           locallyAvailable: (label) => locallyAvailable(ledger, label),
         });
-    if (
-      candidate !== null &&
-      (ledger.accounts[candidate.label]?.cooldownUntilMs ?? 0) <= Date.now()
-    ) {
+    const candidateCooldown =
+      candidate !== null
+        ? effectiveCooldownUntilMs(ledger.accounts[candidate.label], family)
+        : 0;
+    if (candidate !== null && candidateCooldown <= Date.now()) {
       switchTo = candidate;
       // Claim the sibling now, not at child start 1–2s later: two sessions
       // hitting quota at once must not both pick the same LRU candidate.
       markAccountUse(ledger, candidate.label);
     } else if (candidate !== null) {
-      candidateUntilMs =
-        ledger.accounts[candidate.label]?.cooldownUntilMs ?? null;
+      candidateUntilMs = candidateCooldown;
       log(
         `turn ${turnId}: pool candidate ${candidate.label} still cools until ` +
           `${new Date(candidateUntilMs ?? 0).toISOString()}; no rotation`,
@@ -1876,15 +1910,17 @@ function childEnvOverlay(session: Session): Record<string, string> {
 /** Overlay keys a session's envVars passthrough may not override. */
 const PROTECTED_CHILD_ENV = new Set([
   "HOME",
-  // provider-agy-acp §2.3 п.14: the file-token-storage marker of a pool
-  // account — without it agy would read the machine-wide OS keyring.
-  "SSH_CONNECTION",
+  "ELECTRON_RUN_AS_NODE",
   "GEMINI_API_KEY",
   "GOOGLE_GEMINI_BASE_URL",
   "HTTPS_PROXY",
   "https_proxy",
   "HTTP_PROXY",
   "http_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
 ]);
 
 interface StartChildArgs {
@@ -1961,17 +1997,26 @@ function startChild(args: StartChildArgs): void {
       return;
     }
   }
+  const dropSsh =
+    session.accountLabel !== null && process.env.AGY_KEYRING !== "1";
   for (const [key, value] of Object.entries(args.envVars ?? {})) {
+    if (
+      PROTECTED_CHILD_ENV.has(key) ||
+      key.startsWith("AGY_") ||
+      (dropSsh && key === "SSH_CONNECTION")
+    ) {
+      continue;
+    }
     env[key] = value;
   }
   // The overlay's identity keys get the last word: a passthrough HOME or
   // proxy would silently strand the conversation outside the pinned account.
   for (const [key, value] of Object.entries(overlay)) {
-    if (PROTECTED_CHILD_ENV.has(key)) {
+    if (PROTECTED_CHILD_ENV.has(key) || key === "SSH_CONNECTION") {
       env[key] = value;
     }
   }
-  if (!("GEMINI_API_KEY" in overlay) && args.envVars?.GEMINI_API_KEY === undefined) {
+  if (!("GEMINI_API_KEY" in overlay)) {
     // agy's Gemini-API mode keys off these; an inherited stray (the daemon
     // env, another plugin) must not flip a direct/pool child into it.
     delete env.GEMINI_API_KEY;
@@ -3281,6 +3326,11 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     const data = parsed.data;
+    const prevSession = sessions.get(data.threadId);
+    if (prevSession !== undefined) {
+      killChild(prevSession);
+      sessions.delete(data.threadId);
+    }
     const session: Session = {
       threadId: data.threadId,
       providerThreadId: null,
@@ -3319,7 +3369,12 @@ const handlers: Record<string, RequestHandler> = {
     if (accountsEnabled(process.env) && cliproxyRelayDataDir !== null) {
       const ledger = loadLedger(cliproxyRelayDataDir);
       const accounts = listAccounts(cliproxyRelayDataDir);
+      const startFamily =
+        data.options.model !== undefined
+          ? modelFamilyOf(data.options.model)
+          : null;
       const picked = pickAccount(ledger, accounts, null, {
+        family: startFamily,
         locallyAvailable: (label) => locallyAvailable(ledger, label),
       });
       session.accountLabel = picked?.label ?? null;
@@ -3333,6 +3388,23 @@ const handlers: Record<string, RequestHandler> = {
           `session ${session.threadId}: pinned to account ${picked.label} (pool ${accounts.length}, HOME ${picked.home}, proxy ${picked.proxy !== null ? "yes" : "no"})`,
         );
       } else {
+        const eligible = accounts.filter(
+          (a) => accountPriority(ledger.accounts[a.label]) > 0,
+        );
+        if (
+          eligible.length > 0 &&
+          eligible.every(
+            (a) => ledger.accounts[a.label]?.parkedReason !== undefined,
+          )
+        ) {
+          sessions.delete(data.threadId);
+          respondError(
+            id,
+            BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+            "every pool account is parked; clear a parkedReason in accounts-state.json and retry",
+          );
+          return;
+        }
         log(
           `session ${session.threadId}: no pool account pinned (pool ${accounts.length}); relay/direct mode`,
         );
@@ -3388,6 +3460,11 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     const data = parsed.data;
+    const prevResumeSession = sessions.get(data.threadId);
+    if (prevResumeSession !== undefined) {
+      killChild(prevResumeSession);
+      sessions.delete(data.threadId);
+    }
     const session: Session = {
       threadId: data.threadId,
       providerThreadId: null,

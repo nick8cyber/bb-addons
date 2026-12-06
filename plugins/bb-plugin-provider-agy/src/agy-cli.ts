@@ -21,9 +21,8 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import type { AgyUsageQuotaSnapshot, QuotaGroup } from "./accounts.js";
-export { quotaGroupOf, type AgyUsageQuotaSnapshot, type QuotaGroup } from "./accounts.js";
 
-/** Reasoning levels bb may send, folded onto agy's three efforts. */
+/** Reasoning levels bb may send, mapped onto agy's `--effort` ladder. */
 export function agyEffort(reasoningLevel: string | undefined): string | null {
   switch (reasoningLevel) {
     case "none":
@@ -32,11 +31,13 @@ export function agyEffort(reasoningLevel: string | undefined): string | null {
     case "medium":
       return "medium";
     case "high":
+      return "high";
     case "xhigh":
     case "ultra":
     case "ultracode":
+      return "xhigh";
     case "max":
-      return "high";
+      return "max";
     default:
       return null;
   }
@@ -375,6 +376,14 @@ export function parseAgyModelsOutput(
 }
 
 /**
+ * Minimum remaining fraction required for a `/usage` bucket to count as usable.
+ * Verified against live agy 1.5.25: a bucket displaying `0%` in `/usage` can
+ * carry a tiny sub-1% residual (e.g. `remaining_fraction: 0.0004288`) that
+ * still fails every prompt pre-flight with `429 Individual quota reached`.
+ */
+const MIN_USABLE_BUCKET_FRACTION = 0.01;
+
+/**
  * Parse `agy --output-format json -p /usage` stdout into per-group exhaustion
  * reset timestamps. Returns `null` when the output is not a valid `/usage`
  * command payload (e.g. an offline fake binary that does not implement `/usage`),
@@ -414,21 +423,44 @@ export function parseAgyUsageQuota(
     const groupIs3p = /claude|gpt|\b3p\b/iu.test(groupName);
     for (const rawBucket of grp.buckets) {
       const bucket = record(rawBucket);
-      if (bucket === null || typeof bucket.remaining_fraction !== "number" || !Number.isFinite(bucket.remaining_fraction)) {
+      if (bucket === null) {
+        continue;
+      }
+      const hasFraction =
+        typeof bucket.remaining_fraction === "number" &&
+        Number.isFinite(bucket.remaining_fraction);
+      const hasAmount =
+        typeof bucket.remaining_amount === "number" &&
+        Number.isFinite(bucket.remaining_amount);
+      const disabled = bucket.disabled === true;
+      const parsedReset =
+        typeof bucket.reset_time === "string"
+          ? Date.parse(bucket.reset_time)
+          : Number.NaN;
+      const hasFutureReset =
+        Number.isFinite(parsedReset) && parsedReset > nowMs;
+      const bucketId = str(bucket.id) ?? "";
+      const hasIdentity = bucketId.length > 0 || str(bucket.window) !== null;
+      if (!hasFraction && !hasAmount && !disabled && !(hasIdentity && hasFutureReset)) {
         continue;
       }
       sawAnyBucket = true;
-      const bucketId = str(bucket.id) ?? "";
-      const is3p = bucketId.startsWith("3p-") || (!bucketId.startsWith("gemini-") && groupIs3p);
-      if (bucket.remaining_fraction <= 0) {
-        const parsedReset =
-          typeof bucket.reset_time === "string"
-            ? Date.parse(bucket.reset_time)
-            : Number.NaN;
-        const resetMs =
-          Number.isFinite(parsedReset) && parsedReset > nowMs
-            ? parsedReset
-            : nowMs + fallbackCooldownMs;
+      const is3p =
+        bucketId.startsWith("3p-") ||
+        (!bucketId.startsWith("gemini-") && groupIs3p);
+      // printmode.bucketJSON uses `omitempty` on remaining_fraction /
+      // remaining_amount, so an exact 0 in Go omits the numeric key while
+      // keeping `id`/`window` + future `reset_time` (or `disabled: true`).
+      const isExhausted =
+        disabled ||
+        (hasFraction &&
+          (bucket.remaining_fraction as number) < MIN_USABLE_BUCKET_FRACTION) ||
+        (hasAmount && (bucket.remaining_amount as number) <= 0) ||
+        (!hasFraction && !hasAmount && hasFutureReset);
+      if (isExhausted) {
+        const resetMs = hasFutureReset
+          ? parsedReset
+          : nowMs + fallbackCooldownMs;
         if (is3p) {
           threePartyExhausted = true;
           threePartyResetAtMs = Math.max(threePartyResetAtMs, resetMs);

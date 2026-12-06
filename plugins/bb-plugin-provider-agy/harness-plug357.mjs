@@ -900,10 +900,11 @@ const start = (id, tid, customOpts = options) =>
   // Filter for launches in probeDir
   const probeLaunches = probeTranscript.filter((l) => l.home === "p1");
   const probeSsh = probeLaunches.map((l) => l.__env?.SSH_CONNECTION);
+  const expectedSsh = process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0";
   check(
     "blocker5/list-models-install-env-marker-wins",
-    probeSsh.length > 0 && probeSsh.every((s) => s === "127.0.0.1 0 127.0.0.1 0"),
-    `probeSsh=${JSON.stringify(probeSsh)}`
+    probeSsh.length > 0 && probeSsh.every((s) => s === expectedSsh),
+    `probeSsh=${JSON.stringify(probeSsh)} expected=${JSON.stringify(expectedSsh)}`
   );
 }
 

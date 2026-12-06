@@ -87,6 +87,8 @@ export interface AccountLedgerEntry {
   quotaCooldowns?: Partial<Record<QuotaGroup, number>>;
   /** Last eligibility parking, persisted for the cross-session breaker. */
   ineligibleAtMs?: number;
+  /** Last cooldown mutation timestamp, so fresh owner cooldowns override older satellite reconciliations. */
+  cooldownUpdatedAtMs?: number;
   /** Why the account is parked, when the cause is finer than eligibility. */
   parkedReason?: "auth-dead" | string;
   /**
@@ -137,15 +139,23 @@ export interface AccountsLedger {
    */
   dirtyPins?: Set<string>;
   /**
-   * Freshness baseline per label for saveLedger's string-field merge —
+   * Freshness baseline per label for saveLedger's disk merge —
    * never persisted. Seeded from the overlay record's writtenMs at load
    * and re-stamped to the written writtenMs on save, so a later save is
-   * not shadowed by this instance's own write. Helpers that mutate
-   * parkedReason/lastError bump it to the mutation time, which is what
-   * lets an on-disk neighbour record win the string fields only when it
-   * post-dates our snapshot.
+   * not shadowed by this instance's own write.
    */
   overlayStamps?: Map<string, number>;
+  /**
+   * Per-label timestamps when this ledger explicitly mutated string fields
+   * (`parkedReason`/`lastError`) — never persisted. Lets saveLedger tell a
+   * local string mutation apart from a numeric-only mark (`markAccountUse`).
+   */
+  dirtyStringStamps?: Map<string, number>;
+  /**
+   * Per-label timestamps when this ledger explicitly mutated or reconciled
+   * cooldowns — never persisted.
+   */
+  dirtyCooldownStamps?: Map<string, number>;
   /**
    * Labels whose quota cooldown was authoritatively reconciled (e.g. lifted
    * by a live `agy -p /usage` check or a completed turn) — never persisted.
@@ -206,8 +216,10 @@ function readJsonFile<T>(path: string): T | null {
   }
 }
 
+let atomicTmpSeq = 0;
+
 function writeJsonAtomic(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.tmp`;
+  const tmp = `${path}.${process.pid}.${++atomicTmpSeq}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, "utf8");
   renameSync(tmp, path);
 }
@@ -229,6 +241,10 @@ function setOwn<T extends object, K extends PropertyKey, V>(
     enumerable: true,
     configurable: true,
   });
+}
+
+function finiteNonNeg(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
 function normalizeQuotaCooldowns(
@@ -253,6 +269,26 @@ function normalizeQuotaCooldowns(
     ...(gemini > 0 ? { gemini } : {}),
     ...(threeParty > 0 ? { "3p": threeParty } : {}),
   };
+}
+
+/**
+ * Clamp per-group quota cooldowns to the entry's overall `cooldownUntilMs` cap
+ * so manual edits/uncools (`cooldownUntilMs: 0` or a shortened window) never
+ * leave an orphaned higher `quotaCooldowns` bucket blocking selection.
+ */
+function capQuotaCooldowns(
+  raw: unknown,
+  capMs: number,
+): Partial<Record<QuotaGroup, number>> | undefined {
+  const qc = normalizeQuotaCooldowns(raw);
+  const cap = finiteNonNeg(capMs);
+  if (qc === undefined || cap <= 0) {
+    return undefined;
+  }
+  return normalizeQuotaCooldowns({
+    gemini: qc.gemini !== undefined ? Math.min(qc.gemini, cap) : 0,
+    "3p": qc["3p"] !== undefined ? Math.min(qc["3p"], cap) : 0,
+  });
 }
 
 function mergeQuotaCooldowns(
@@ -292,9 +328,12 @@ export function effectiveCooldownUntilMs(
   if (entry === undefined) {
     return 0;
   }
-  const raw = entry.cooldownUntilMs ?? 0;
+  const raw = finiteNonNeg(entry.cooldownUntilMs);
+  if (raw <= 0) {
+    return 0;
+  }
   if (family !== undefined && family !== null && family.length > 0) {
-    const qc = normalizeQuotaCooldowns(entry.quotaCooldowns);
+    const qc = capQuotaCooldowns(entry.quotaCooldowns, raw);
     if (qc !== undefined && raw <= maxQuotaGroupCooldown(qc)) {
       return qc[quotaGroupOf(family)] ?? 0;
     }
@@ -366,12 +405,19 @@ export function loadLedger(dataDir: string): AccountsLedger {
       : undefined;
     const o = Object.hasOwn(overlay, label) ? overlay[label] : undefined;
     if (o !== undefined) {
-      overlayStamps.set(label, o.writtenMs ?? 0);
+      overlayStamps.set(label, finiteNonNeg(o.writtenMs));
     }
-    if (o !== undefined && (o.writtenMs ?? 0) >= (s?.lastUsedMs ?? 0)) {
+    if (
+      o !== undefined &&
+      finiteNonNeg(o.writtenMs) >= finiteNonNeg(s?.lastUsedMs)
+    ) {
       const ineligibleAtMs = Math.max(
-        s?.ineligibleAtMs ?? 0,
-        o.ineligibleAtMs ?? 0,
+        finiteNonNeg(s?.ineligibleAtMs),
+        finiteNonNeg(o.ineligibleAtMs),
+      );
+      const cooldownUpdatedAtMs = Math.max(
+        finiteNonNeg(s?.cooldownUpdatedAtMs),
+        finiteNonNeg(o.cooldownUpdatedAtMs),
       );
       // parkedReason falls back to the shared side: an applied shadow
       // that never carried the field should not hide the diagnostic the
@@ -379,28 +425,66 @@ export function loadLedger(dataDir: string): AccountsLedger {
       const parkedReason = o.parkedReason ?? s?.parkedReason;
       const oReconciled =
         typeof o.cooldownReconciledAtMs === "number" &&
-        o.cooldownReconciledAtMs >= (s?.lastUsedMs ?? 0);
+        o.cooldownReconciledAtMs >= finiteNonNeg(s?.lastUsedMs) &&
+        o.cooldownReconciledAtMs >= finiteNonNeg(s?.ineligibleAtMs) &&
+        o.cooldownReconciledAtMs >= finiteNonNeg(s?.cooldownUpdatedAtMs);
       const cooldownUntilMs = oReconciled
-        ? (o.cooldownUntilMs ?? 0)
-        : Math.max(s?.cooldownUntilMs ?? 0, o.cooldownUntilMs ?? 0);
+        ? finiteNonNeg(o.cooldownUntilMs)
+        : Math.max(
+            finiteNonNeg(s?.cooldownUntilMs),
+            finiteNonNeg(o.cooldownUntilMs),
+          );
       const quotaCooldowns = oReconciled
-        ? normalizeQuotaCooldowns(o.quotaCooldowns)
-        : mergeQuotaCooldowns(s?.quotaCooldowns, o.quotaCooldowns);
+        ? capQuotaCooldowns(o.quotaCooldowns, cooldownUntilMs)
+        : capQuotaCooldowns(
+            mergeQuotaCooldowns(
+              capQuotaCooldowns(
+                s?.quotaCooldowns,
+                finiteNonNeg(s?.cooldownUntilMs),
+              ),
+              capQuotaCooldowns(
+                o.quotaCooldowns,
+                finiteNonNeg(o.cooldownUntilMs),
+              ),
+            ),
+            cooldownUntilMs,
+          );
       setOwn(accounts, label, {
         cooldownUntilMs,
-        lastUsedMs: Math.max(s?.lastUsedMs ?? 0, o.lastUsedMs ?? 0),
-        lastError: o.lastError ?? null,
+        lastUsedMs: Math.max(
+          finiteNonNeg(s?.lastUsedMs),
+          finiteNonNeg(o.lastUsedMs),
+        ),
+        lastError: typeof o.lastError === "string" ? o.lastError : null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
+        ...(cooldownUpdatedAtMs > 0 && !oReconciled
+          ? { cooldownUpdatedAtMs }
+          : {}),
         ...(parkedReason !== undefined ? { parkedReason } : {}),
         ...(s?.priority !== undefined ? { priority: s.priority } : {}),
         ...(s?.install !== undefined ? { install: s.install } : {}),
       });
     } else if (s !== undefined) {
-      const quotaCooldowns = normalizeQuotaCooldowns(s.quotaCooldowns);
-      const { quotaCooldowns: _rawQc, ...restShared } = s;
+      const cooldownUntilMs = finiteNonNeg(s.cooldownUntilMs);
+      const lastUsedMs = finiteNonNeg(s.lastUsedMs);
+      const lastError = typeof s.lastError === "string" ? s.lastError : null;
+      const quotaCooldowns = capQuotaCooldowns(
+        s.quotaCooldowns,
+        cooldownUntilMs,
+      );
+      const {
+        quotaCooldowns: _rawQc,
+        cooldownUntilMs: _rawCd,
+        lastUsedMs: _rawLu,
+        lastError: _rawLe,
+        ...restShared
+      } = s;
       setOwn(accounts, label, {
         ...restShared,
+        cooldownUntilMs,
+        lastUsedMs,
+        lastError,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
       });
     }
@@ -410,6 +494,8 @@ export function loadLedger(dataDir: string): AccountsLedger {
     conversations,
     dirtyLabels: new Set(),
     overlayStamps,
+    dirtyStringStamps: new Map(),
+    dirtyCooldownStamps: new Map(),
     reconciledCooldownLabels: new Set(),
   };
 }
@@ -540,51 +626,85 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         diskWrittenMs >= (diskShared?.lastUsedMs ?? 0)
           ? disk
           : undefined;
-      const stamp = ledger.overlayStamps?.get(label) ?? 0;
-      const diskFresher = diskEntry !== undefined && diskWrittenMs > stamp;
-      const freshSide: AccountLedgerEntry = diskFresher ? diskEntry : entry;
+      const loadStamp = ledger.overlayStamps?.get(label) ?? 0;
+      const stringStamp = ledger.dirtyStringStamps?.get(label) ?? loadStamp;
+      const cooldownStamp = ledger.dirtyCooldownStamps?.get(label) ?? loadStamp;
+      const diskStringsFresher =
+        diskEntry !== undefined && diskWrittenMs > stringStamp;
+      const freshSide: AccountLedgerEntry = diskStringsFresher
+        ? diskEntry
+        : entry;
+      const diskCooldownFresher =
+        diskEntry !== undefined && diskWrittenMs > cooldownStamp;
       const weReconciled =
-        (ledger.reconciledCooldownLabels?.has(label) ?? false) && !diskFresher;
+        (ledger.reconciledCooldownLabels?.has(label) ?? false) &&
+        !diskCooldownFresher;
       const diskReconciledFresher =
-        diskFresher && typeof diskEntry.cooldownReconciledAtMs === "number";
+        diskCooldownFresher &&
+        typeof diskEntry.cooldownReconciledAtMs === "number" &&
+        diskEntry.cooldownReconciledAtMs > loadStamp;
       const cooldownUntilMs = weReconciled
-        ? (entry.cooldownUntilMs ?? 0)
+        ? finiteNonNeg(entry.cooldownUntilMs)
         : diskReconciledFresher
-          ? (diskEntry.cooldownUntilMs ?? 0)
+          ? finiteNonNeg(diskEntry.cooldownUntilMs)
           : Math.max(
-              entry.cooldownUntilMs ?? 0,
-              diskEntry?.cooldownUntilMs ?? 0,
+              finiteNonNeg(entry.cooldownUntilMs),
+              finiteNonNeg(diskEntry?.cooldownUntilMs),
             );
       const quotaCooldowns = weReconciled
-        ? normalizeQuotaCooldowns(entry.quotaCooldowns)
+        ? capQuotaCooldowns(entry.quotaCooldowns, cooldownUntilMs)
         : diskReconciledFresher
-          ? normalizeQuotaCooldowns(diskEntry.quotaCooldowns)
-          : mergeQuotaCooldowns(
-              entry.quotaCooldowns,
-              diskEntry?.quotaCooldowns,
+          ? capQuotaCooldowns(diskEntry.quotaCooldowns, cooldownUntilMs)
+          : capQuotaCooldowns(
+              mergeQuotaCooldowns(
+                capQuotaCooldowns(
+                  entry.quotaCooldowns,
+                  finiteNonNeg(entry.cooldownUntilMs),
+                ),
+                capQuotaCooldowns(
+                  diskEntry?.quotaCooldowns,
+                  finiteNonNeg(diskEntry?.cooldownUntilMs),
+                ),
+              ),
+              cooldownUntilMs,
             );
+      if (diskReconciledFresher) {
+        entry.cooldownUntilMs = cooldownUntilMs;
+        if (quotaCooldowns !== undefined) {
+          entry.quotaCooldowns = quotaCooldowns;
+        } else {
+          delete entry.quotaCooldowns;
+        }
+      }
       const ineligibleAtMs = Math.max(
-        entry.ineligibleAtMs ?? 0,
-        diskEntry?.ineligibleAtMs ?? 0,
+        finiteNonNeg(entry.ineligibleAtMs),
+        finiteNonNeg(diskEntry?.ineligibleAtMs),
       );
-      const writtenMs = Math.max(now, diskEntry?.writtenMs ?? 0);
-      const cooldownReconciledAtMs = weReconciled
-        ? writtenMs
-        : diskReconciledFresher
-          ? diskEntry.cooldownReconciledAtMs
-          : typeof diskEntry?.cooldownReconciledAtMs === "number" &&
-              cooldownUntilMs <= (diskEntry.cooldownUntilMs ?? 0)
-            ? diskEntry.cooldownReconciledAtMs
-            : undefined;
+      const cooldownUpdatedAtMs = Math.max(
+        finiteNonNeg(entry.cooldownUpdatedAtMs),
+        finiteNonNeg(diskEntry?.cooldownUpdatedAtMs),
+      );
+      const writtenMs = Math.max(now, finiteNonNeg(diskEntry?.writtenMs));
+      const cooldownReconciledAtMs =
+        weReconciled ||
+        diskReconciledFresher ||
+        (typeof diskEntry?.cooldownReconciledAtMs === "number" &&
+          cooldownUntilMs <= finiteNonNeg(diskEntry.cooldownUntilMs) &&
+          cooldownUpdatedAtMs <= diskEntry.cooldownReconciledAtMs)
+          ? writtenMs
+          : undefined;
       setOwn(merged, label, {
         cooldownUntilMs,
         lastUsedMs: Math.max(
-          entry.lastUsedMs ?? 0,
-          diskEntry?.lastUsedMs ?? 0,
+          finiteNonNeg(entry.lastUsedMs),
+          finiteNonNeg(diskEntry?.lastUsedMs),
         ),
         lastError: freshSide.lastError ?? null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
+        ...(cooldownUpdatedAtMs > 0 && cooldownReconciledAtMs === undefined
+          ? { cooldownUpdatedAtMs }
+          : {}),
         ...(freshSide.parkedReason !== undefined
           ? { parkedReason: freshSide.parkedReason }
           : {}),
@@ -597,6 +717,12 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         label,
         writtenMs,
       );
+      if (ledger.dirtyStringStamps?.has(label)) {
+        ledger.dirtyStringStamps.set(label, writtenMs);
+      }
+      if (ledger.dirtyCooldownStamps?.has(label)) {
+        ledger.dirtyCooldownStamps.set(label, writtenMs);
+      }
     }
     for (const label of Object.keys(merged)) {
       if (isGhostLabel(label)) {
@@ -620,6 +746,34 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         .filter(([label]) => !isGhostLabel(label))
         .map(([label, entry]) => {
           const hasDisk = Object.hasOwn(diskSharedAccounts, label);
+          const diskShared = hasDisk ? diskSharedAccounts[label] : undefined;
+          const isDirty = ledger.dirtyLabels?.has(label) ?? false;
+          // Non-dirty labels where disk already has a strictly fresher
+          // lastUsedMs (written by a sibling wrapper or operator after our
+          // loadLedger) preserve the fresher on-disk record instead of
+          // regressing shared state from our stale snapshot.
+          if (
+            !isDirty &&
+            diskShared !== undefined &&
+            finiteNonNeg(diskShared.lastUsedMs) > finiteNonNeg(entry.lastUsedMs)
+          ) {
+            const diskCd = finiteNonNeg(diskShared.cooldownUntilMs);
+            const diskQc = capQuotaCooldowns(diskShared.quotaCooldowns, diskCd);
+            const { quotaCooldowns: _dqc, ...diskRest } = diskShared;
+            return [
+              label,
+              {
+                ...diskRest,
+                cooldownUntilMs: diskCd,
+                lastUsedMs: finiteNonNeg(diskShared.lastUsedMs),
+                lastError:
+                  typeof diskShared.lastError === "string"
+                    ? diskShared.lastError
+                    : null,
+                ...(diskQc !== undefined ? { quotaCooldowns: diskQc } : {}),
+              },
+            ];
+          }
           const diskPriority = hasDisk
             ? diskSharedAccounts[label]?.priority
             : undefined;
@@ -646,11 +800,19 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
             quotaCooldowns: rawQuotaCooldowns,
             ...rest
           } = entry;
-          const cleanQuotaCooldowns = normalizeQuotaCooldowns(rawQuotaCooldowns);
+          const cleanCooldownUntilMs = finiteNonNeg(entry.cooldownUntilMs);
+          const cleanQuotaCooldowns = capQuotaCooldowns(
+            rawQuotaCooldowns,
+            cleanCooldownUntilMs,
+          );
           return [
             label,
             {
               ...rest,
+              cooldownUntilMs: cleanCooldownUntilMs,
+              lastUsedMs: finiteNonNeg(entry.lastUsedMs),
+              lastError:
+                typeof entry.lastError === "string" ? entry.lastError : null,
               ...(cleanQuotaCooldowns !== undefined
                 ? { quotaCooldowns: cleanQuotaCooldowns }
                 : {}),
@@ -688,13 +850,17 @@ function markDirty(ledger: AccountsLedger, label: string): void {
 /**
  * Re-stamp a label after a helper writes its string fields: saveLedger
  * hands parkedReason/lastError to whichever side is fresher by
- * overlayStamps, so a neighbour's older overlay record must not shadow
- * the mark this instance just made. Helpers that touch only numbers
- * (markAccountUse) leave the stamp alone — a stale numeric-only save
+ * dirtyStringStamps/overlayStamps, so a neighbour's older overlay record
+ * must not shadow the mark this instance just made. Helpers that touch only
+ * numbers (markAccountUse) leave the stamp alone — a stale numeric-only save
  * then yields the strings to a fresher on-disk record.
  */
-function stampStrings(ledger: AccountsLedger, label: string): void {
-  (ledger.overlayStamps ??= new Map()).set(label, Date.now());
+function stampStrings(
+  ledger: AccountsLedger,
+  label: string,
+  nowMs = Date.now(),
+): void {
+  (ledger.dirtyStringStamps ??= new Map()).set(label, nowMs);
 }
 
 export function markAccountUse(
@@ -711,14 +877,34 @@ export function markAccountCooldown(
   untilMs: number,
   message: string,
 ): void {
+  const now = Date.now();
   const entry = ledgerEntry(ledger, label);
-  entry.cooldownUntilMs = Math.max(entry.cooldownUntilMs, untilMs);
-  if (untilMs >= maxQuotaGroupCooldown(entry.quotaCooldowns)) {
+  const prevCooldown = finiteNonNeg(entry.cooldownUntilMs);
+  const targetUntil = finiteNonNeg(untilMs);
+  const nextCooldown = Math.max(prevCooldown, targetUntil);
+  entry.cooldownUntilMs = nextCooldown;
+  const existingQc = capQuotaCooldowns(entry.quotaCooldowns, prevCooldown);
+  if (existingQc === undefined || targetUntil >= maxQuotaGroupCooldown(existingQc)) {
     delete entry.quotaCooldowns;
+  } else {
+    const raised = capQuotaCooldowns(
+      {
+        gemini: Math.max(existingQc.gemini ?? 0, targetUntil),
+        "3p": Math.max(existingQc["3p"] ?? 0, targetUntil),
+      },
+      nextCooldown,
+    );
+    if (raised !== undefined) {
+      entry.quotaCooldowns = raised;
+    } else {
+      delete entry.quotaCooldowns;
+    }
   }
+  entry.cooldownUpdatedAtMs = now;
   entry.lastError = message;
   ledger.reconciledCooldownLabels?.delete(label);
-  stampStrings(ledger, label);
+  (ledger.dirtyCooldownStamps ??= new Map()).set(label, now);
+  stampStrings(ledger, label, now);
   markDirty(ledger, label);
 }
 
@@ -739,31 +925,41 @@ export function markAccountQuotaCooldown(
     markAccountCooldown(ledger, label, untilMs, message);
     return;
   }
+  const now = Date.now();
   const entry = ledgerEntry(ledger, label);
+  const prevCooldown = finiteNonNeg(entry.cooldownUntilMs);
   const group = quotaGroupOf(family);
-  const existingQc = normalizeQuotaCooldowns(entry.quotaCooldowns);
-  const hadWholeAccountCooldown =
-    (entry.cooldownUntilMs ?? 0) > Date.now() &&
-    (entry.cooldownUntilMs ?? 0) > maxQuotaGroupCooldown(existingQc);
-  if (hadWholeAccountCooldown) {
-    markAccountCooldown(ledger, label, untilMs, message);
-    return;
-  }
-  const nextGroupUntil = Math.max(existingQc?.[group] ?? 0, untilMs);
+  const existingQc = capQuotaCooldowns(entry.quotaCooldowns, prevCooldown);
+  const wholeFloor =
+    prevCooldown > now && prevCooldown > maxQuotaGroupCooldown(existingQc)
+      ? prevCooldown
+      : 0;
+  const targetUntil = finiteNonNeg(untilMs);
   const nextQc = normalizeQuotaCooldowns({
-    ...existingQc,
-    [group]: nextGroupUntil,
+    gemini: Math.max(
+      existingQc?.gemini ?? 0,
+      wholeFloor,
+      group === "gemini" ? targetUntil : 0,
+    ),
+    "3p": Math.max(
+      existingQc?.["3p"] ?? 0,
+      wholeFloor,
+      group === "3p" ? targetUntil : 0,
+    ),
   });
-  if (nextQc !== undefined) {
-    entry.quotaCooldowns = nextQc;
+  const nextCooldown = Math.max(prevCooldown, maxQuotaGroupCooldown(nextQc));
+  entry.cooldownUntilMs = nextCooldown;
+  const cappedQc = capQuotaCooldowns(nextQc, nextCooldown);
+  if (cappedQc !== undefined) {
+    entry.quotaCooldowns = cappedQc;
+  } else {
+    delete entry.quotaCooldowns;
   }
-  entry.cooldownUntilMs = Math.max(
-    entry.cooldownUntilMs ?? 0,
-    maxQuotaGroupCooldown(nextQc),
-  );
+  entry.cooldownUpdatedAtMs = now;
   entry.lastError = message;
   ledger.reconciledCooldownLabels?.delete(label);
-  stampStrings(ledger, label);
+  (ledger.dirtyCooldownStamps ??= new Map()).set(label, now);
+  stampStrings(ledger, label, now);
   markDirty(ledger, label);
 }
 
@@ -783,8 +979,9 @@ export function isQuotaCooldownOnly(
   }
   if (
     typeof entry.ineligibleAtMs === "number" &&
-    isAccountIneligible(entry.lastError ?? "") &&
-    (entry.cooldownUntilMs ?? 0) > nowMs
+    finiteNonNeg(entry.cooldownUntilMs) > nowMs &&
+    (isAccountIneligible(entry.lastError ?? "") ||
+      nowMs - entry.ineligibleAtMs < ineligibleCooldownMs(true))
   ) {
     return false;
   }
@@ -821,8 +1018,8 @@ export function reconcileAccountQuotaCooldown(
     "3p": threePartyUntil > nowMs ? threePartyUntil : 0,
   });
   const nextCooldown = maxQuotaGroupCooldown(nextQc);
-  const prevCooldown = target.cooldownUntilMs ?? 0;
-  const prevQc = normalizeQuotaCooldowns(target.quotaCooldowns);
+  const prevCooldown = finiteNonNeg(target.cooldownUntilMs);
+  const prevQc = capQuotaCooldowns(target.quotaCooldowns, prevCooldown);
   const changed =
     prevCooldown !== nextCooldown ||
     (prevQc?.gemini ?? 0) !== (nextQc?.gemini ?? 0) ||
@@ -831,6 +1028,10 @@ export function reconcileAccountQuotaCooldown(
   if (!changed) {
     return false;
   }
+  const anyDecreased =
+    nextCooldown < prevCooldown ||
+    (nextQc?.gemini ?? 0) < (prevQc?.gemini ?? 0) ||
+    (nextQc?.["3p"] ?? 0) < (prevQc?.["3p"] ?? 0);
   target.cooldownUntilMs = nextCooldown;
   if (nextQc !== undefined) {
     target.quotaCooldowns = nextQc;
@@ -839,12 +1040,16 @@ export function reconcileAccountQuotaCooldown(
   }
   if (nextCooldown === 0) {
     target.lastError = null;
+    delete target.cooldownUpdatedAtMs;
+  } else if (nextCooldown > prevCooldown) {
+    target.cooldownUpdatedAtMs = nowMs;
   }
-  if (nextCooldown < prevCooldown) {
-    target.lastUsedMs = Math.max(target.lastUsedMs ?? 0, nowMs);
+  if (anyDecreased) {
+    target.lastUsedMs = Math.max(finiteNonNeg(target.lastUsedMs), nowMs);
   }
   (ledger.reconciledCooldownLabels ??= new Set()).add(label);
-  stampStrings(ledger, label);
+  (ledger.dirtyCooldownStamps ??= new Map()).set(label, nowMs);
+  stampStrings(ledger, label, nowMs);
   markDirty(ledger, label);
   return true;
 }
@@ -868,13 +1073,14 @@ export function clearAccountGroupQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
-  const qc = normalizeQuotaCooldowns(target.quotaCooldowns);
+  const prevCooldown = finiteNonNeg(target.cooldownUntilMs);
+  const qc = capQuotaCooldowns(target.quotaCooldowns, prevCooldown);
   if (
     family !== undefined &&
     family !== null &&
     family.length > 0 &&
     qc !== undefined &&
-    (target.cooldownUntilMs ?? 0) <= maxQuotaGroupCooldown(qc)
+    prevCooldown <= maxQuotaGroupCooldown(qc)
   ) {
     const group = quotaGroupOf(family);
     const nextQc = normalizeQuotaCooldowns({ ...qc, [group]: 0 });
@@ -887,15 +1093,18 @@ export function clearAccountGroupQuotaCooldown(
     }
     if (nextCooldown === 0) {
       target.lastError = null;
+      delete target.cooldownUpdatedAtMs;
     }
   } else {
     target.cooldownUntilMs = 0;
     delete target.quotaCooldowns;
+    delete target.cooldownUpdatedAtMs;
     target.lastError = null;
   }
-  target.lastUsedMs = Math.max(target.lastUsedMs ?? 0, nowMs);
+  target.lastUsedMs = Math.max(finiteNonNeg(target.lastUsedMs), nowMs);
   (ledger.reconciledCooldownLabels ??= new Set()).add(label);
-  stampStrings(ledger, label);
+  (ledger.dirtyCooldownStamps ??= new Map()).set(label, nowMs);
+  stampStrings(ledger, label, nowMs);
   markDirty(ledger, label);
   return true;
 }
@@ -915,8 +1124,9 @@ export function markAccountIneligible(
     lastError?: string;
   } = {},
 ): void {
+  const now = Date.now();
   const entry = ledgerEntry(ledger, label);
-  entry.ineligibleAtMs = Date.now();
+  entry.ineligibleAtMs = now;
   if (options.lastError !== undefined) {
     entry.lastError = options.lastError;
   }
@@ -924,7 +1134,7 @@ export function markAccountIneligible(
     entry.parkedReason = options.parkedReason;
   }
   if (options.parkedReason !== undefined || options.lastError !== undefined) {
-    stampStrings(ledger, label);
+    stampStrings(ledger, label, now);
   }
   markDirty(ledger, label);
 }
@@ -1226,7 +1436,7 @@ export function isTosDisabled(message: string): boolean {
  * "⚠ Verification Required" inside the agent message text.
  */
 const VALIDATION_REQUIRED_PATTERN =
-  /validation_required|verify your account to continue|⚠\s*verification required/iu;
+  /validation_required|verify your account to continue|⚠\uFE0F?\s*verification required/iu;
 
 export function isValidationRequired(message: string): boolean {
   return VALIDATION_REQUIRED_PATTERN.test(message);
@@ -1241,7 +1451,7 @@ export function isValidationRequired(message: string): boolean {
  * pattern above stays reserved for real error strings.
  */
 const AGENT_VALIDATION_MESSAGE_PATTERN =
-  /^⚠\s*Verification Required\.?\s*$/iu;
+  /^⚠\uFE0F?\s*Verification Required\.?\s*$/iu;
 
 export function isAgentValidationMessage(text: string): boolean {
   return AGENT_VALIDATION_MESSAGE_PATTERN.test(text.trim());
@@ -1257,7 +1467,7 @@ export function isAgentValidationMessage(text: string): boolean {
  * the words must reach the user.
  */
 const AGENT_QUOTA_MESSAGE_PATTERN =
-  /^⚠\s*Individual quota reached\b[^\n]{0,300}$/iu;
+  /^⚠\uFE0F?\s*Individual quota reached\b[^\n]{0,300}$/iu;
 
 export function isAgentQuotaMessage(text: string): boolean {
   return AGENT_QUOTA_MESSAGE_PATTERN.test(text.trim());
@@ -1282,10 +1492,10 @@ export function isAgentInterruptedMessage(text: string): boolean {
  * they leak to the client stream.
  */
 export const AGENT_QUOTA_PREFIX_PATTERN =
-  /^\s*⚠\s*(?:i(?:n(?:d(?:i(?:v(?:i(?:d(?:u(?:a(?:l(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
+  /^\s*⚠\uFE0F?\s*(?:i(?:n(?:d(?:i(?:v(?:i(?:d(?:u(?:a(?:l(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
 
 export const AGENT_VALIDATION_PREFIX_PATTERN =
-  /^\s*⚠\s*(?:v(?:e(?:r(?:i(?:f(?:i(?:c(?:a(?:t(?:i(?:o(?:n(?:\s+(?:r(?:e(?:q(?:u(?:i(?:r(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
+  /^\s*⚠\uFE0F?\s*(?:v(?:e(?:r(?:i(?:f(?:i(?:c(?:a(?:t(?:i(?:o(?:n(?:\s+(?:r(?:e(?:q(?:u(?:i(?:r(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
 
 export const AGENT_INTERRUPTED_PREFIX_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:t(?:h(?:e(?:\s+(?:s(?:t(?:r(?:e(?:a(?:m(?:\s+(?:w(?:a(?:s(?:\s+(?:i(?:n(?:t(?:e(?:r(?:r(?:u(?:p(?:t(?:e(?:d(?:\.(?:\s*(?:p(?:l(?:e(?:a(?:s(?:e(?:\s+(?:c(?:o(?:n(?:t(?:i(?:n(?:u(?:e(?:\s+(?:t(?:h(?:e(?:\s+(?:t(?:a(?:s(?:k(?:\s+(?:y(?:o(?:u(?:\s+(?:w(?:e(?:r(?:e(?:\s+(?:w(?:o(?:r(?:k(?:i(?:n(?:g(?:\s+(?:o(?:n(?:\.?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
@@ -1318,7 +1528,7 @@ export function isAgentMarkerCandidate(text: string): boolean {
     (isAgentQuotaMessage(text) ||
       isAgentValidationMessage(text) ||
       isAgentInterruptedMessage(text)) &&
-    text.length <= 300
+    trimmedLeading.length <= 300
   ) {
     return true;
   }
