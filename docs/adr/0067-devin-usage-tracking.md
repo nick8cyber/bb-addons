@@ -11,7 +11,7 @@ date: 2026-12-06
 1. Плагин `bb-plugin-provider-devin` подключает локальный Devin CLI как провайдер `acp-devin`, но до PLUG-496 объявлял `maintenance: { health: true, usage: false, installation: false }` и не предоставлял источник квот `provider-usage.v1`. В результате ни `bb settings usage`, ни `bb-plugin-usage-pro` не показывали тариф, остаток лимитов и статус авторизации Devin.
 2. На разных хостах одного экземпляра BB могут одновременно существовать разные аккаунты и состояния Devin: общий платный аккаунт на нескольких машинах, истёкшая сессия на другой машине, отсутствие входа или неустановленный CLI. По главному правилу мультимашинного сбора ([`docs/specs/usage-pro-all-machines.md`](../specs/usage-pro-all-machines.md), §2) сервер BB не имеет права читать чужие учётные данные и ходить в API провайдера за другую машину — каждый хост опрашивает свой Devin локально.
 3. Исследование бинарника Devin CLI и живого протокола установило:
-   - CLI хранит статический `api_key` и `api_server_url` (плюс опциональные `devin_api_url`, `devin_webapp_host`, `org_id`) в локальном файле `credentials.toml` (`0600`), без OAuth refresh;
+   - CLI хранит статический секрет и адрес сервера в локальном файле `credentials.toml` (`0600`), без OAuth refresh и без системного keyring: на диске (Linux, macOS, Windows; уточнено по бинарнику в PLUG-497) файл содержит ровно 5 полей — `windsurf_api_key`, `api_server_url`, `devin_webapp_host`, `devin_api_url`, `org_id` (других имён ключа в CLI нет; парсер дополнительно поддерживает синоним `api_key` с приоритетом `api_key ?? windsurf_api_key`);
    - квоты и состояние подписки отдаёт официальный Connect-метод `POST <api_server_url>/exa.seat_management_pb.SeatManagementService/GetUserStatus` с заголовком `Connect-Protocol-Version: 1`, телом `GetUserStatusRequest` (`ide_name: "devin-cli"`, `extension_version`, `api_key`), поддерживающий как `application/json` (ProtoJSON), так и бинарный `application/proto` (родной формат CLI);
    - квота тарифов `Free` / `Pro` / `Max` / `Teams` общая на аккаунт/организацию и делится между моделями по `credit_multiplier` (промо-модели с нулевым множителем расходуют `0%`);
    - в ответе присутствуют особенности Proto3 и тарифов: на `Max` дневной лимит скрыт флагом `hide_daily_quota = true`, при исчерпании квоты (`0%` остатка) поля `daily_quota_remaining_percent` и `weekly_quota_remaining_percent` опускаются на проводе при ненулевом `*_reset_at_unix`, а значения `18446744073709551615` (`uint64::MAX` / `-1` в `int64`) обозначают отсутствие лимита.
@@ -35,13 +35,14 @@ date: 2026-12-06
    - Флаги `hide_daily_quota` / `hide_weekly_quota` подавляют соответствующие окна; отсутствующий процент остатка в квотном режиме при ненулевом `*_reset_at_unix` трактуется как `0%` остатка (`usedPercent = 100`).
    - Сентинел `uint64::MAX` / `-1` проверяется без потери точности `Number` (по `BigInt` / строке / порогу `Number.MAX_SAFE_INTEGER`) и окна не создаёт; `overage_balance_micros` без лимита как полоса не рендерится, чтобы не искажать расчёт худшего окна и индикатор вкладки.
    - По правилу владельца из [ADR-0047](0047-devin-swe-2-1-subagents.md) любое отображаемое имя модели проходит `cleanDevinModelLabel` [new] (`SWE-2.1 Medium` → `SWE-2.1`).
-   - Валидация совместима с `@get-bb/plugin-sdk@0.6.132` и контрактом `devinUsageSourceRpcContract` [new] (идентичным `usageResourceListSchema` / `usageMeasurementSchema` из `usageSourceRpcContract`): в `readDevinUsage` ключ `cost` опускается, когда лимит стоимости отсутствует (в `provider-usage.v1` передаётся `cost: w.cost ?? null`, `model: w.model ?? null`, детерминированный `id`, `kind` и верхнеуровневый `accountKey`), невалидный или пустой `accountEmail` и пустой/пробельный `planName` приводятся к `null`, а `api_key` никогда не попадает в логи, ошибки, `readDevinAccount` и RPC.
+   - Валидация совместима с `@get-bb/plugin-sdk@0.6.132` и контрактом `devinUsageSourceRpcContract` [new] (идентичным `usageResourceListSchema` / `usageMeasurementSchema` из `usageSourceRpcContract`): в `readDevinUsage` ключ `cost` опускается, когда лимит стоимости отсутствует (в `provider-usage.v1` передаётся `cost: w.cost ?? null`, `model: w.model ?? null`, детерминированный `id`, `kind` и верхнеуровневый `accountKey`), невалидный или пустой `accountEmail` и пустой/пробельный `planName` приводятся к `null`, а выбранный секрет (`api_key ?? windsurf_api_key`) нормализуется в единое внутреннее поле `apiKey`, проходит санитайзер ошибок и никогда не попадает в логи, ошибки, `readDevinAccount` и RPC.
 
 Подробные контракты зафиксированы в:
 - [`docs/specs/provider-devin.md`](../specs/provider-devin.md) §12;
 - [`docs/specs/usage-account-display.md`](../specs/usage-account-display.md) §6 п. 5 и §8;
 - [`docs/specs/usage-pro-all-machines.md`](../specs/usage-pro-all-machines.md) §2, §4.2, §7.2;
-- [`docs/specs/acceptance/PLUG-496.md`](../specs/acceptance/PLUG-496.md).
+- [`docs/specs/acceptance/PLUG-496.md`](../specs/acceptance/PLUG-496.md);
+- [`docs/specs/acceptance/PLUG-497.md`](../specs/acceptance/PLUG-497.md) (уточнение ключа `windsurf_api_key` в `credentials.toml`).
 
 ## Последствия
 
