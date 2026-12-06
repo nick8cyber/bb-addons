@@ -940,6 +940,24 @@ export class KeepAliveService {
     }
   }
 
+  /**
+   * §36.0 п.1в / §36.2 п.1: the fallback model source — `threads.context()`
+   * snapshot. The caller owns the per-pass budget of 20 reads (§36.6 п.2).
+   * `context_checked_at` records the actual read time.
+   */
+  private async readSnapshotModel(
+    threadId: string,
+    role: string,
+    nowMs: number,
+  ): Promise<{ context: KeepAliveThreadContextResult | null; model: string | null }> {
+    let context: KeepAliveThreadContextResult | null = null;
+    try {
+      context = await this.deps.threads.context({ threadId });
+      this.patch(threadId, role, { context_checked_at: nowMs }, nowMs);
+    } catch {}
+    return { context, model: context?.usage?.snapshot?.model ?? null };
+  }
+
   private async ensureState(threadId: string, role: string, dto: KeepAliveThreadDto, nowMs: number): Promise<KeepAliveStateRow> {
     const existing = this.store().keepAliveGet(threadId);
     if (existing) return existing;
@@ -1069,6 +1087,15 @@ export class KeepAliveService {
           } else {
             let sleepModel: string | null = null;
             try { sleepModel = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+            // §36.2 п.1: model unknown from the last turn's options → the
+            // threads.context() snapshot, same as the warm branch, within the
+            // per-pass budget (§36.6 п.2). Budget exhausted → the profile is
+            // not decided this pass: profile_key stays, retry next pass.
+            if (!sleepModel && Object.keys(profiles).some((k) => k.startsWith(`${providerId}/`))) {
+              if (contextBudget <= 0) continue;
+              contextBudget--;
+              ({ model: sleepModel } = await this.readSnapshotModel(threadId, role, nowMs));
+            }
             sleepKey = selectProfile(profiles, providerId, sleepModel)?.key ?? null;
           }
         }
@@ -1172,11 +1199,7 @@ export class KeepAliveService {
         if (needsModel) {
           if (contextBudget <= 0) continue;
           contextBudget--;
-          try {
-            cachedContext = await this.deps.threads.context({ threadId });
-            model = cachedContext?.usage?.snapshot?.model ?? null;
-            this.patch(threadId, role, { context_checked_at: nowMs }, nowMs);
-          } catch {}
+          ({ context: cachedContext, model } = await this.readSnapshotModel(threadId, role, nowMs));
         }
       }
 

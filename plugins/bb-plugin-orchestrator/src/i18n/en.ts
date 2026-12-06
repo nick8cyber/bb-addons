@@ -1255,6 +1255,8 @@ export const EN: Record<string, string> = {
   "keepalive.line.coordinatorIdle": "coordinator {coord} is idle with open work",
   "keepalive.settingCard.title": "⚠️ Orchestrator setting {setting} changed outside the plugin menu — review and confirm",
   "keepalive.settingCard.stale": "stale: setting was changed after this card",
+  "keepalive.settingCard.old": "Was:",
+  "keepalive.settingCard.new": "Now:",
   "keepalive.status.header": "keepalive:",
   "keepalive.status.threadLine": "  thread={thread} ({role}): {status}",
   "keepalive.status.noProfile": "no profile",

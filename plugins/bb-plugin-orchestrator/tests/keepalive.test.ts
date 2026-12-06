@@ -1460,3 +1460,43 @@ test("review #4881: status texts are localized via keepalive.status.* (§18.1)",
   assert.match(ru["warm"]!, /^тёплый до \d\d:\d\d$/);
   assert.equal(createT("en")("keepalive.status.header"), "keepalive:");
 });
+
+test("review #4902: asleep thread with a model-only profile wakes on an owner turn — model from the threads.context() snapshot", async () => {
+  const fastOnly = { "pa/fast": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactAtTokens: 300000, compactOnSleep: true } };
+  const ctx = createCtx({ profiles: fastOnly });
+  seedWarm(ctx, "coord", T0);
+  // defaultExecutionOptions → null; the model is known only from the snapshot.
+  ctx.snapshotModels.set("coord", "fast");
+
+  // No open work → sleeps with the model-only profile.
+  ctx.advance(25 * MIN);
+  await ctx.service.keepAlivePass();
+  let state = ctx.store.keepAliveGet("coord")!;
+  assert.equal(state.mode, "asleep");
+  assert.equal(state.profile_key, "pa/fast");
+
+  // The owner removes the profile → profile_key NULL (§36.4 rule 3).
+  ctx.store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify({}));
+  ctx.advance(MIN);
+  await ctx.service.keepAlivePass();
+  state = ctx.store.keepAliveGet("coord")!;
+  assert.equal(state.mode, "asleep");
+  assert.equal(state.profile_key, null);
+
+  // The profile comes back and the owner writes → the thread wakes within 2 passes.
+  ctx.store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify(fastOnly));
+  ctx.advance(MIN);
+  ctx.addEvents("coord", [request(10, ctx.now(), "continue", "req-owner")]);
+  const contextCallsBefore = ctx.contextCalls.length;
+  // No open work, so after waking the thread may fall asleep again on a later
+  // pass — check the state right after the pass that wakes it.
+  for (let pass = 0; pass < 2; pass++) {
+    await ctx.service.keepAlivePass();
+    state = ctx.store.keepAliveGet("coord")!;
+    if (state.mode !== "asleep") break;
+  }
+  assert.notEqual(state.mode, "asleep", "owner turn wakes the thread (rule 6а)");
+  assert.equal(state.profile_key, "pa/fast", "profile_key restored from the snapshot model");
+  assert.ok(ctx.contextCalls.length > contextCallsBefore, "the snapshot was read");
+  assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.wake" && e.payload.includes('"reason":"turn"')));
+});
