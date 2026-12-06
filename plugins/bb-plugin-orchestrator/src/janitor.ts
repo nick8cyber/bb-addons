@@ -3260,17 +3260,22 @@ export function createJanitor(deps: JanitorDeps) {
 
     /**
      * §15 «Действие» / §15.2 п.1: archive a verified cascade only through
-     * a fresh gate immediately before every `bb thread archive` call. The
-     * expensive copy checks above are minutes old by then; visibility,
-     * quiescence, cascade membership and the delegation state are therefore
-     * proven again against a freshly rebuilt graph. A newly appeared member
-     * was never copy-checked, so it cancels the whole series; already
-     * archived members roll back exactly like an archive failure.
+     * a fresh gate immediately before every `bb thread archive` call.
+     * Visibility, quiescence, cascade membership and the delegation state
+     * are proven again against a freshly rebuilt graph. A newly appeared
+     * member was never copy-checked, so it cancels the whole series;
+     * already archived members roll back exactly like an archive failure.
+     * The optional copy proof runs after that gate, immediately before the
+     * one archive call that can release the copy's environment.
      */
     const archiveCascadeGuarded = async (
       root: ThreadDto,
       verifiedMembers: ThreadDto[],
       verifiedEnvs: Map<string, EnvDto>,
+      preReleaseCheck?: (
+        envId: string,
+        g: ThreadGraph,
+      ) => Promise<{ ok: true } | { ok: false; reason: string }>,
     ): Promise<
       | { ok: true }
       | { ok: false; reason: string; env: string | null }
@@ -3336,6 +3341,20 @@ export function createJanitor(deps: JanitorDeps) {
         const liveIds = new Set(liveCascade.map((t) => t.id));
         const next = [...cascade].reverse().find((t) => liveIds.has(t.id));
         if (!next) return { ok: true };
+        // The fast-path git proof belongs to the archive call that can
+        // release this copy: the last live, non-deleted thread of its env.
+        // Running it in a cascade-wide pass instead would let later copies
+        // invalidate it before their own proofs and the archive series.
+        const nextEnvId = next.environmentId ?? null;
+        if (nextEnvId && preReleaseCheck && verifiedEnvs.has(nextEnvId)) {
+          const envLive = (fresh.byEnv.get(nextEnvId) ?? []).filter(
+            (t) => !t.archivedAt && !t.deletedAt && !archivedNow.has(t.id),
+          );
+          if (envLive.length === 1 && envLive[0]?.id === next.id) {
+            const proven = await preReleaseCheck(nextEnvId, fresh);
+            if (!proven.ok) return fail(proven.reason, nextEnvId);
+          }
+        }
         const res = await deps.bbCli.run(["thread", "archive", next.id]);
         if (res.exitCode !== 0) {
           return fail("archive-failed", root.environmentId ?? null);
@@ -4066,13 +4085,14 @@ export function createJanitor(deps: JanitorDeps) {
       env: EnvDto,
       threadId: string,
       build: SnapshotBuild,
-    ): Promise<{ ref: string; created: boolean } | null> => {
+    ): Promise<{ ref: string; sha: string; created: boolean } | null> => {
       if (!build.sha || !build.fingerprint) return null;
       const base = `${RESCUE_PREFIX}${threadId}`;
       const existing = await listRescueRefs(env.path!, threadId);
       for (const ref of existing) {
         if (await sameFingerprintAsRef(env.path!, build.fingerprint, ref)) {
-          return { ref, created: false };
+          const sha = await revParse(env.path!, ref);
+          return sha ? { ref, sha, created: false } : null;
         }
       }
       const maxN = existing.reduce((m, r) => Math.max(m, rescueN(base, r)), 0);
@@ -4085,11 +4105,12 @@ export function createJanitor(deps: JanitorDeps) {
           build.sha,
           "",
         ]);
-        if (r.code === 0) return { ref: candidate, created: true };
+        if (r.code === 0) return { ref: candidate, sha: build.sha, created: true };
         const occupiedFp = await fingerprintOfRef(env.path!, candidate);
         if (!occupiedFp) return null;
         if (sameFingerprint(build.fingerprint, occupiedFp)) {
-          return { ref: candidate, created: false };
+          const sha = await revParse(env.path!, candidate);
+          return sha ? { ref: candidate, sha, created: false } : null;
         }
         candidate = `${base}-${++n}`;
       }
@@ -4115,7 +4136,7 @@ export function createJanitor(deps: JanitorDeps) {
         const written = await writeSilentSnapshotRef(env, threadId, build);
         if (!written) return null;
         snapshotRef = written.ref;
-        coverRefs.push({ ref: written.ref, sha: build.sha, target });
+        coverRefs.push({ ref: written.ref, sha: written.sha, target });
         if (written.created) {
           deps.janitor.addRescue(
             {
@@ -4549,7 +4570,8 @@ export function createJanitor(deps: JanitorDeps) {
           note(fe.reason === "not-fast-path" ? "tree-changed" : fe.reason, e.id);
           return true;
         }
-        // Re-verify the mutable git state immediately before archiving.
+        // Re-verify the mutable git state after the fresh evaluation; the
+        // release-time proof inside the guarded archive is still ahead.
         const head = (
           await gitOut(deps.cmd, e.path!, ["rev-parse", "--verify", "HEAD"])
         )?.trim();
@@ -4603,26 +4625,12 @@ export function createJanitor(deps: JanitorDeps) {
         finalEvals.set(e.id, fe);
       }
 
-      // Phase 2 (§15.2 п.3–4 «непосредственно перед архивацией»): the
-      // loop above insures copies one by one, and insuring a later copy
-      // (a full snapshot) can take minutes. A copy verified earlier in
-      // that loop may have changed meanwhile, so every copy of the
-      // cascade is proven again in one tight pass right before the
-      // ledger and the archive calls — fresh delegation rows, HEAD and
-      // branch tip, the fingerprint the decision was made on, reflogs,
-      // `nothingLost` (with proven cover refs) and processes.
-      for (const e of freshEnvs.values()) {
-        const fe = finalEvals.get(e.id)!;
-        const rechecked =
-          fe.kind === "superseded"
-            ? await recheckSupersededFinal(e, fe, fresh)
-            : await recheckZeroFinal(e, fe, fresh);
-        if (!rechecked.ok) {
-          note(rechecked.reason, e.id);
-          return true;
-        }
-        finalEvals.set(e.id, rechecked.fe);
-      }
+      // §15.2 п.3–4 «непосредственно перед архивацией»: no cascade-wide
+      // final pass can satisfy that rule — insuring or proving another
+      // copy may take minutes, so the proof of an earlier copy would be
+      // stale by the archive series. The final proof therefore runs inside
+      // `archiveCascadeGuarded` immediately before the archive call that
+      // can release this copy (with rollback if a later copy fails).
 
       // Ledger/journal SHAs are written before the first archive call; a
       // crash after it must not lose them. The branch watermark is only
@@ -4688,6 +4696,18 @@ export function createJanitor(deps: JanitorDeps) {
         root,
         freshMembers,
         freshEnvs,
+        async (envId, g) => {
+          const e = freshEnvs.get(envId);
+          const fe = finalEvals.get(envId);
+          if (!e || !fe) return { ok: false as const, reason: "cascade-changed" };
+          const rechecked =
+            fe.kind === "superseded"
+              ? await recheckSupersededFinal(e, fe, g)
+              : await recheckZeroFinal(e, fe, g);
+          if (!rechecked.ok) return rechecked;
+          finalEvals.set(envId, rechecked.fe);
+          return { ok: true as const };
+        },
       );
       if (!archived.ok) {
         note(archived.reason, archived.env);

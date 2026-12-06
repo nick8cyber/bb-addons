@@ -8381,6 +8381,7 @@ function supersededWorld(
     ) => void;
     extraThreads?: (env: EnvSpec) => ThreadSpec[];
     onThreadListCall?: (call: number) => void;
+    archiveFailFor?: Set<string>;
   } = {},
 ) {
   const { repo, base } = makeRepo();
@@ -8424,6 +8425,7 @@ function supersededWorld(
     },
     clock,
     cmd,
+    ...(opts.archiveFailFor ? { archiveFailFor: opts.archiveFailFor } : {}),
     ...(opts.onThreadListCall
       ? { onThreadListCall: opts.onThreadListCall }
       : {}),
@@ -8535,6 +8537,51 @@ test("§15.2 supersededAfterTaskDone: tree-changed for every snapshot part betwe
     );
     assert.deepEqual(w.sent, [], c.label);
   }
+});
+
+test("§15.2 supersededAfterTaskDone: an unchanged tree reuses the saved snapshot after an archive failure", async () => {
+  const archiveFailFor = new Set<string>();
+  const { repo, e, w, delegThread } = supersededWorld(
+    "reuse-snapshot",
+    (p) => writeFileSync(join(p, "u.txt"), "unsaved\n"),
+    { archiveFailFor },
+  );
+  archiveFailFor.add(delegThread);
+
+  const res1 = await w.jan.run();
+  assert.equal(res1.removedCopies, 0);
+  assert.equal(res1.archivedThreads, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "archive-failed");
+  const first = rescueRefsOf(repo, delegThread);
+  assert.equal(first.length, 1);
+  assert.equal(w.janitor.rescues().filter((r) => r.reason === "superseded").length, 1);
+
+  // The snapshot committer timestamp has one-second resolution: the second
+  // build must be a different object while keeping the same fingerprint.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  archiveFailFor.delete(delegThread);
+  const res2 = await w.jan.run();
+  assert.equal(res2.removedCopies, 1);
+  assert.equal(res2.archivedThreads, 1);
+  assert.deepEqual(w.archivedCalls, [delegThread]);
+  assert.deepEqual(w.unarchivedCalls, []);
+  assert.deepEqual(rescueRefsOf(repo, delegThread), first);
+  assert.equal(w.janitor.rescues().filter((r) => r.reason === "superseded").length, 1);
+  const [firstRef, firstSha] = first[0]!.split(" ");
+  assert.ok(firstRef);
+  assert.ok(firstSha);
+  const queued = w.janitor.pendingBranches();
+  assert.equal(queued.length, 1);
+  const coverRefs = JSON.parse(queued[0]!.cover_refs) as {
+    ref: string;
+    sha: string;
+    target: string;
+  }[];
+  assert.deepEqual(coverRefs, [
+    { ref: firstRef, sha: firstSha, target: "origin/main" },
+  ]);
+  assert.deepEqual(w.sent, []);
 });
 
 test("§15.2 visibilityGate: visibility flip after superseded insurance cancels the archive series and rolls back", async () => {
@@ -8978,19 +9025,22 @@ test("release §2 п.2: taskCleanup keeps a clean-looking copy whose hidden-file
   assert.ok(existsSync(env.path));
 });
 
-// ── PLUG-474 review: multi-copy cascade, phase-2 re-verification ───────
+// ── PLUG-474 review: multi-copy cascade, release-time re-verification ───
 
 /**
  * §15.2 п.3–4: a cascade of two copies — E1 (root thread) and E2 (a child
  * thread with its own copy). E2 is always a superseded round of a pushed
  * task; E1 is either another superseded round or a zero-commit round.
- * `mutateE1` runs once, right after E2's snapshot ref is written, i.e.
- * after E1 has already passed its own checks in the insurance loop.
+ * `mutateE1` runs once either right after E2's snapshot ref is written
+ * (`e2-snapshot`, the insurance-loop race) or inside E2's last git proof
+ * (`e2-final-proof`, after E1's proof is already complete in the rejected
+ * cascade-wide phase-2 design).
  */
 function twoCopyCascadeWorld(
   label: string,
   e1Kind: "superseded" | "zero",
   mutateE1: (e1Path: string) => void,
+  mutationTrigger: "e2-snapshot" | "e2-final-proof" = "e2-snapshot",
 ) {
   const { repo, base } = makeRepo();
   const clock = { t: 1_700_000_000_000 };
@@ -9013,18 +9063,39 @@ function twoCopyCascadeWorld(
   const rootThread = `thr_${e1.id}`;
   const childThread = `thr_${e2.id}`;
   let armed = true;
+  const mutateOnce = () => {
+    if (!armed) return;
+    armed = false;
+    mutateE1(e1.path);
+  };
+  let e2StatusProbes = 0;
   const cmd: CmdRunner = {
     ...realCmd,
     run: async (f, a, o) => {
       const r = await realCmd.run(f, a, o);
       if (
+        mutationTrigger === "e2-snapshot" &&
         armed &&
         r.exitCode === 0 &&
         a.includes("update-ref") &&
         a.some((x) => x.startsWith(`refs/orchestrator/rescue/${childThread}`))
       ) {
-        armed = false;
-        mutateE1(e1.path);
+        mutateOnce();
+      }
+      if (
+        mutationTrigger === "e2-final-proof" &&
+        armed &&
+        r.exitCode === 0 &&
+        a[0] === "-C" &&
+        a[1] === e2.path &&
+        a.includes("status")
+      ) {
+        e2StatusProbes += 1;
+        // E2's superseded evaluation runs once in the initial pass, once
+        // in the insurance pass and once right after its insurance. The
+        // fourth probe is the last proof: the rejected cascade-wide
+        // phase 2 in the old design, the release-time proof now.
+        if (e2StatusProbes === 4) mutateOnce();
       }
       return r;
     },
@@ -9136,7 +9207,10 @@ test("§15.2 multi-copy cascade: a change to an already verified copy while a la
     assert.equal(isArmed(), false, `${c.label}: mutation must have fired`);
     assert.equal(res.removedCopies, 0, c.label);
     assert.equal(res.archivedThreads, 0, c.label);
-    assert.deepEqual(w.archivedCalls, [], c.label);
+    // E2 itself is unchanged, so its release-time proof passes and its
+    // archive is rolled back when E1 fails its own release-time proof.
+    assert.deepEqual(w.archivedCalls, [childThread], c.label);
+    assert.deepEqual(w.unarchivedCalls, [childThread], c.label);
     assert.equal(w.janitor.item(e1.id)!.reason, c.reason, c.label);
     assert.equal(w.janitor.item(e2.id)!.reason, `cascade:${c.reason}`, c.label);
     assert.equal(w.janitor.pendingBranches().length, 0, c.label);
@@ -9155,7 +9229,67 @@ test("§15.2 multi-copy cascade: a change to an already verified copy while a la
   }
 });
 
-test("§15.2 multi-copy cascade: two unchanged copies are both archived after the phase-2 re-verification", async () => {
+test("§15.2 multi-copy cascade: a late change to a not-yet-archived copy is caught by that copy's release-time proof", async () => {
+  let orphanX = "";
+  const cases: {
+    label: string;
+    e1Kind: "superseded" | "zero";
+    mutate: (p: string) => void;
+    reason: string;
+    orphan?: boolean;
+  }[] = [
+    {
+      label: "mc-late-reflog",
+      e1Kind: "superseded",
+      mutate: (p) => {
+        const a = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["checkout", "-q", "--detach"]);
+        git(p, ["commit", "--allow-empty", "-m", "race: late orphan"]);
+        orphanX = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["reset", "-q", "--hard", a]);
+      },
+      reason: "unpushed-commits",
+      orphan: true,
+    },
+    {
+      label: "mc-late-zero-untracked",
+      e1Kind: "zero",
+      mutate: (p) => writeFileSync(join(p, "late-untracked.txt"), "late\n"),
+      reason: "tree-changed",
+    },
+  ];
+  for (const c of cases) {
+    orphanX = "";
+    // The mutation fires inside E2's last git proof. In the rejected
+    // cascade-wide phase-2 design E1's proof was already complete at this
+    // point; with release-time proofs E1 has not been finally checked yet,
+    // so its own archive is off.
+    const { repo, e1, e2, w, rootThread, childThread, isArmed } =
+      twoCopyCascadeWorld(c.label, c.e1Kind, c.mutate, "e2-final-proof");
+    const res = await w.jan.run();
+    assert.equal(isArmed(), false, `${c.label}: mutation must have fired`);
+    assert.equal(res.removedCopies, 0, c.label);
+    assert.equal(res.archivedThreads, 0, c.label);
+    assert.deepEqual(w.archivedCalls, [childThread], c.label);
+    assert.deepEqual(w.unarchivedCalls, [childThread], c.label);
+    assert.equal(w.janitor.item(e1.id)!.reason, c.reason, c.label);
+    assert.equal(w.janitor.item(e2.id)!.reason, `cascade:${c.reason}`, c.label);
+    assert.equal(w.janitor.pendingBranches().length, 0, c.label);
+    assert.ok(existsSync(e1.path), c.label);
+    assert.ok(existsSync(e2.path), c.label);
+    assert.equal(rescueRefsOf(repo, childThread).length, 1, c.label);
+    if (c.e1Kind === "superseded") {
+      assert.equal(rescueRefsOf(repo, rootThread).length, 1, c.label);
+    }
+    if (c.orphan) {
+      assert.ok(orphanX, c.label);
+      git(repo, ["cat-file", "-e", orphanX]);
+    }
+    assert.deepEqual(w.sent, [], c.label);
+  }
+});
+
+test("§15.2 multi-copy cascade: two unchanged copies are both archived after the release-time re-verification", async () => {
   for (const kind of ["superseded", "zero"] as const) {
     const label = `mc-ok-${kind}`;
     const { w, rootThread, childThread } = twoCopyCascadeWorld(
