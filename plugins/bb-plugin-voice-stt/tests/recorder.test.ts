@@ -13,7 +13,7 @@ import {
   type RecorderDeps,
   type RecorderSock,
 } from "../src/ui/recorder.js";
-import { RPC_SHORT_TIMEOUT_MS, rpc, setCustomRpcHandler } from "../src/ui/rpc.js";
+import { RPC_FALLBACK_TIMEOUT_MS, RPC_SHORT_TIMEOUT_MS, rpc, setCustomRpcHandler } from "../src/ui/rpc.js";
 
 class FakeSock implements RecorderSock {
   readyState = 0;
@@ -1232,5 +1232,316 @@ describe("zero-loss dictation v0.1.29 (§3.2, §3.3, §4.1, §4.3а, §4.3б, P1
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("late liveFallback from cancelled recording does not insert or clobber next recording snapshot", async () => {
+    // 1. PCM-путь (fileFallback): запись №1 висит в liveFallback → Esc → запись №2 → Стоп (finishing) →
+    // поздний ответ №1 игнорируется, снимок №2 цел и доставляется через retry().
+    let fbCall = 0;
+    let resolveFb1!: (v: unknown) => void;
+    let resolveFb2!: (v: unknown) => void;
+    const composer = new FakeComposer();
+    const r = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-gen" };
+        if (method === "liveFallback") {
+          fbCall += 1;
+          if (fbCall === 1) {
+            return await new Promise((res) => {
+              resolveFb1 = res;
+            });
+          }
+          if (fbCall === 2) {
+            return await new Promise((res) => {
+              resolveFb2 = res;
+            });
+          }
+          return { ok: true, text: "текст второй записи", engine: "codex" };
+        }
+        return {};
+      },
+    });
+
+    // Запись №1 (hello не уходил → на stop() сразу fileFallback).
+    r.recorder.pressStart(composer);
+    r.capture.emit(3200);
+    r.recorder.stop();
+    await flush(10);
+    expect(fbCall).toBe(1);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Esc отменяет запись №1, пользователь сразу делает запись №2 и жмёт Стоп.
+    r.recorder.cancel("esc");
+    expect(r.recorder.getSnapshot().phase).toBe("idle");
+
+    r.recorder.pressStart(composer);
+    r.capture.emit(4800);
+    r.recorder.stop();
+    await flush(10);
+    expect(fbCall).toBe(2);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Приходит поздний успешный ответ записи №1 — обязан быть отброшен.
+    resolveFb1({ ok: true, text: "отменённый текст 1", engine: "codex" });
+    await flush(10);
+    expect(composer.inserted).toHaveLength(0);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Ответ записи №2 падает → снимок №2 НЕ стёрт, canRetry: true, retry() доставляет речь №2.
+    resolveFb2({ ok: false, code: "request_failed", message: "временный сбой" });
+    await flush(10);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+
+    r.recorder.retry();
+    await flush(10);
+    expect(fbCall).toBe(3);
+    expect(composer.inserted).toEqual([{ text: "текст второй записи", at: "end" }]);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+
+    // 2. Файловая ветка stop() (recMode): поздний ответ отменённой файловой записи не портит запись №2.
+    let fileFbCall = 0;
+    let resolveFileFb1!: (v: unknown) => void;
+    let resolveFileFb2!: (v: unknown) => void;
+    const composerFile = new FakeComposer();
+    const rFile = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-fgen" };
+        if (method === "liveFallback") {
+          fileFbCall += 1;
+          if (fileFbCall === 1) {
+            return await new Promise((res) => {
+              resolveFileFb1 = res;
+            });
+          }
+          return await new Promise((res) => {
+            resolveFileFb2 = res;
+          });
+        }
+        return {};
+      },
+    });
+
+    rFile.recorder.pressStart(composerFile);
+    rFile.capture.fireFallback();
+    rFile.capture.recording = {
+      bytes: new Uint8Array([1, 2, 3]),
+      mimeType: "audio/mp4",
+      filename: "live-dictation.m4a",
+    };
+    rFile.recorder.stop();
+    await flush(10);
+    expect(fileFbCall).toBe(1);
+
+    rFile.recorder.cancel("esc");
+    rFile.recorder.pressStart(composerFile);
+    rFile.capture.fireFallback();
+    rFile.capture.recording = {
+      bytes: new Uint8Array([4, 5, 6, 7]),
+      mimeType: "audio/mp4",
+      filename: "live-dictation.m4a",
+    };
+    rFile.recorder.stop();
+    await flush(10);
+    expect(fileFbCall).toBe(2);
+
+    resolveFileFb1({ ok: true, text: "старый файл", engine: "codex" });
+    await flush(10);
+    expect(composerFile.inserted).toHaveLength(0);
+    expect(rFile.recorder.getSnapshot().phase).toBe("finishing");
+
+    resolveFileFb2({ ok: true, text: "новый файл", engine: "codex" });
+    await flush(10);
+    expect(composerFile.inserted).toEqual([{ text: "новый файл", at: "end" }]);
+    expect(rFile.recorder.getSnapshot().phase).toBe("done");
+  });
+
+  it("double onerror+onclose in openReplay and finish watchdog trigger only one fileFallback", async () => {
+    vi.useFakeTimers();
+
+    // 1. В openReplay() приходят onerror и сразу onclose → ровно один liveFallback (a.dead + single-flight).
+    let fbCalls = 0;
+    let resolveFb!: (v: unknown) => void;
+    const composer = new FakeComposer();
+    const r = makeRecorder({
+      finalTimeoutMs: 50,
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-rep" };
+        if (method === "liveFallback") {
+          fbCalls += 1;
+          return await new Promise((res) => {
+            resolveFb = res;
+          });
+        }
+        return {};
+      },
+    });
+    r.recorder.pressStart(composer);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(10);
+    r.capture.emit(3200);
+    r.socks[0].simulateClose();
+    expect(r.recorder.getSnapshot().phase).toBe("reconnecting");
+
+    r.recorder.stop(); // запускает replayAndFinish() → socks[1]
+    expect(r.socks).toHaveLength(2);
+    const replaySock = r.socks[1];
+    replaySock.onerror?.({});
+    replaySock.simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(200); // > reconnectTimeoutMs (80) и > finalTimeoutMs (50)
+    expect(fbCalls).toBe(1);
+
+    resolveFb({ ok: true, text: "один фоллбэк", engine: "codex" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(composer.inserted).toEqual([{ text: "один фоллбэк", at: "end" }]);
+
+    // 2. Сторож финала по умолчанию не срабатывает раньше RPC_FALLBACK_TIMEOUT_MS (70 с).
+    let defaultFbCalls = 0;
+    const rDefault = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-wd" };
+        if (method === "liveFallback") {
+          defaultFbCalls += 1;
+          return { ok: true, text: "по сторожу", engine: "codex" };
+        }
+        return {};
+      },
+    });
+    rDefault.recorder.pressStart(new FakeComposer());
+    rDefault.socks[0].open();
+    await vi.advanceTimersByTimeAsync(10);
+    rDefault.capture.emit(3200);
+    rDefault.recorder.stop();
+    await vi.advanceTimersByTimeAsync(RPC_FALLBACK_TIMEOUT_MS);
+    expect(defaultFbCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(defaultFbCalls).toBe(1);
+  });
+
+  it("late stale response does not break retry()", async () => {
+    vi.useFakeTimers();
+
+    let fbCall = 0;
+    let resolveFirst!: (v: unknown) => void;
+    let rejectFirst!: (e: unknown) => void;
+    let resolveRetry!: (v: unknown) => void;
+    const composer = new FakeComposer();
+    const r = makeRecorder({
+      rpc: async (method) => {
+        if (method === "liveToken") return { token: "tok-rt" };
+        if (method === "liveFallback") {
+          fbCall += 1;
+          if (fbCall === 1) {
+            return await new Promise((res, rej) => {
+              resolveFirst = res;
+              rejectFirst = rej;
+            });
+          }
+          if (fbCall === 2) {
+            return { ok: false, code: "request_failed", message: "fail 2" };
+          }
+          return await new Promise((res) => {
+            resolveRetry = res;
+          });
+        }
+        return {};
+      },
+    });
+
+    // Запись №1: liveFallback завис, пользователь отменил.
+    r.recorder.pressStart(composer);
+    r.capture.emit(3200);
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fbCall).toBe(1);
+    r.recorder.cancel("esc");
+
+    // Запись №2: liveFallback сразу падает → error + canRetry: true → retry() в полёте.
+    r.recorder.pressStart(composer);
+    r.capture.emit(3200);
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fbCall).toBe(2);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+
+    r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fbCall).toBe(3);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Поздний отказ от записи №1 прилетает во время retry() — не должен ронять retry().
+    void resolveFirst;
+    rejectFirst(new Error("late failure from recording 1"));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+
+    // Сам retry() успешно завершается и доставляет текст.
+    resolveRetry({ ok: true, text: "текст после retry", engine: "codex" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+    expect(composer.inserted).toEqual([{ text: "текст после retry", at: "end" }]);
+  });
+
+  it("prime in error+canRetry releases mic on drag/dismiss and allows next prime", async () => {
+    const makeErrorCanRetry = async () => {
+      const r = makeRecorder({
+        rpc: async (method) => {
+          if (method === "liveToken") return { token: "tok-pr" };
+          if (method === "liveFallback") return { ok: false, code: "request_failed", message: "net" };
+          return {};
+        },
+      });
+      r.recorder.pressStart(new FakeComposer());
+      r.capture.emit(3200);
+      r.recorder.stop();
+      await flush(10);
+      expect(r.recorder.getSnapshot().phase).toBe("error");
+      expect(r.recorder.getSnapshot().canRetry).toBe(true);
+      return r;
+    };
+
+    // 1. Сценарий переноса FAB в error+canRetry: prime() → unprime() → dismiss() → микрофон припаркован,
+    // standby сброшен, следующий prime() снова запускает захват.
+    const r1 = await makeErrorCanRetry();
+    const startsBefore = r1.capture.started;
+    const parksBefore = r1.capture.parked;
+
+    // unprime() без предварительного prime() — no-op.
+    r1.recorder.unprime();
+    expect(r1.capture.parked).toBe(parksBefore);
+
+    r1.recorder.prime();
+    expect(r1.capture.started).toBe(startsBefore + 1);
+    r1.capture.emit(1600);
+
+    // Перенос FAB (RecordingOverlay: unprime() затем dismiss()).
+    r1.recorder.unprime();
+    expect(r1.capture.parked).toBe(parksBefore + 1);
+    expect(dragDiscardsRetry(r1.recorder.getSnapshot())).toBe(true);
+    r1.recorder.dismiss();
+    expect(r1.recorder.getSnapshot().phase).toBe("idle");
+    expect(r1.recorder.getSnapshot().canRetry).toBe(false);
+    // Повторного park() в dismiss() быть не должно (standby уже снят в unprime).
+    expect(r1.capture.parked).toBe(parksBefore + 1);
+
+    // Следующий prime() в idle работает (не заблокирован утёкшим standby).
+    r1.recorder.prime();
+    expect(r1.capture.started).toBe(startsBefore + 2);
+    r1.recorder.unprime();
+    expect(r1.capture.parked).toBe(parksBefore + 2);
+
+    // 2. Прямой dismiss() (например Esc) во время активного prime() в error+canRetry тоже гасит предзахват.
+    const r2 = await makeErrorCanRetry();
+    const starts2 = r2.capture.started;
+    const parks2 = r2.capture.parked;
+    r2.recorder.prime();
+    expect(r2.capture.started).toBe(starts2 + 1);
+    r2.recorder.dismiss();
+    expect(r2.capture.parked).toBe(parks2 + 1);
+    expect(r2.recorder.getSnapshot().phase).toBe("idle");
+    r2.recorder.prime();
+    expect(r2.capture.started).toBe(starts2 + 2);
+    r2.recorder.unprime();
   });
 });

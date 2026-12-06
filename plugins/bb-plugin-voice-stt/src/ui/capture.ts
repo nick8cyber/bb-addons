@@ -875,6 +875,9 @@ export class MicCapture implements MicCaptureLike {
     let timedOut = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const runFinal = async (): Promise<void> => {
+      // Сбрасываем decodeDirty ДО ожидания decodeBusy, чтобы .finally() не запустил
+      // параллельный decodeOnce(false), который обновит lastDecodedSamples и даст ложный finalDecodeFailed.
+      this.decodeDirty = false;
       if (this.decodeBusy !== null) {
         await this.decodeBusy.catch(() => {});
       }

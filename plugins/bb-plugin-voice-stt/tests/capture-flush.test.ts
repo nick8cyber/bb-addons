@@ -384,4 +384,61 @@ describe("capture WebKit hardening (§4.3б, §8.0, P3, P4, P11)", () => {
     const retryBytes = new Uint8Array(await new Blob(take2!.parts, { type: take2!.mimeType }).arrayBuffer());
     expect(Array.from(retryBytes)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
+
+  it("flushStream clears decodeDirty before awaiting decodeBusy to avoid false finalDecodeFailed", async () => {
+    const cap = new MicCapture();
+    const c = cap as unknown as Record<string, unknown>;
+    const owned: Blob[] = [new Blob([new Uint8Array(30).fill(1)])];
+    const sent: number[] = [];
+    let decodeCalls = 0;
+    let releaseFirstDecode!: () => void;
+
+    const mr = new StoppableFakeRecorder((r) => {
+      // requestData отдаёт хвост синхронно
+      r.ondataavailable?.({ data: new Blob([new Uint8Array(10).fill(3)]) });
+    });
+
+    c.mode = "recorder";
+    c.mr = mr;
+    c.mrMime = "audio/mp4";
+    c.streaming = true;
+    c.mrChunks = owned;
+    c.sentSamples = 0;
+    c.onChunk = (pcm: Uint8Array) => sent.push(pcm.byteLength / 2);
+    c.decodeCtx = {
+      decodeAudioData: async (buf: ArrayBuffer) => {
+        decodeCalls += 1;
+        const n = new Uint8Array(buf).length * 100;
+        if (decodeCalls === 1) {
+          await new Promise<void>((res) => {
+            releaseFirstDecode = res;
+          });
+        }
+        return { getChannelData: () => new Float32Array(n) } as unknown as AudioBuffer;
+      },
+    };
+
+    // 1. Запускаем нефинальный decode по первому куску (держится в decodeBusy).
+    const p1 = (c.scheduleDecode as (final: boolean) => Promise<void>).call(cap, false);
+    // 2. Во время decodeBusy приходит второй кусок → scheduleDecode выставляет decodeDirty = true.
+    owned.push(new Blob([new Uint8Array(20).fill(2)]));
+    void (c.scheduleDecode as (final: boolean) => Promise<void>).call(cap, false);
+    expect(c.decodeDirty).toBe(true);
+
+    // 3. Пользователь нажимает Стоп → flushStream() должен сбросить decodeDirty ДО ожидания decodeBusy.
+    const flushP = cap.flushStream();
+    // Даём arrayBuffer() внутри decodeOnce(false) дойти до decodeAudioData и ждём microtask.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(c.decodeDirty).toBe(false);
+
+    // 4. Первый decode завершается — параллельный decodeOnce(false) не стартует, идёт только decodeOnce(true).
+    releaseFirstDecode();
+    await p1;
+    await flushP;
+
+    expect(decodeCalls).toBe(2);
+    expect(c.finalDecodeFailed).toBe(false);
+    expect(cap.hasUndecodedTail()).toBe(false);
+    expect(sent.reduce((a, b) => a + b, 0)).toBe(60 * 100);
+  });
 });

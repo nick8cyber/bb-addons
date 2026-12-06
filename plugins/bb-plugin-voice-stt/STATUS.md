@@ -52,7 +52,7 @@
   `RetryPayload` и одиночный `retry()` на плашке ошибки (`canRetry`);
   однократный серверный ретрай отключения хоста (`withHostRetry`);
   идемпотентный `mkdir(tempDir, { recursive: true })` в `chain.ts`.
-- Тесты: 194 (`npx vitest run`), `npx tsc --noEmit`, `bb plugin build .`.
+- Тесты: 199 (`npx vitest run`), `npx tsc --noEmit`, `bb plugin build .`.
 
 Проверено 07.11: эмуляция WebKit (iPhone 15, десктоп 1440×900) и
 Chromium (iPhone 15, «мёртвый» Web Audio); реальные записи с iPhone и
