@@ -98,13 +98,20 @@ export function loadSettings(stateDir, projectId) {
   const maxTotalBytes = setting(input.context?.maxTotalBytes, DEFAULT_TOTAL, 1, "context.maxTotalBytes");
   const optionalBytesRaw = setting(input.context?.optionalAttachmentBytes, 240_000, 0, "context.optionalAttachmentBytes");
   const optionalAttachmentBytes = Math.min(optionalBytesRaw, maxTotalBytes);
+  const stateRetentionMs = setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs");
+  // §9 r22: сессии с ходом failed хранятся дольше — только для разбора.
+  // Нижняя граница — state.retentionMs; нечисловое, дробное, отрицательное — ошибка.
+  const failedRetentionMs = Math.max(
+    setting(input.state?.failedRetentionMs, 604_800_000, 0, "state.failedRetentionMs"),
+    stateRetentionMs);
   return Object.freeze({
     innerAgent: agentSettings(input.innerAgent, setting),
     maxTotalBytes,
     optionalAttachmentBytes,
     maxRepairRounds: setting(input.apply?.maxRepairRounds, 2, 0, "apply.maxRepairRounds"),
     progressIntervalMs: setting(input.progressIntervalMs, 15_000, 1, "progressIntervalMs"),
-    stateRetentionMs: setting(input.state?.retentionMs, 86_400_000, 1, "state.retentionMs"),
+    stateRetentionMs,
+    failedRetentionMs,
     mask(text) {
       let value = String(text);
       for (const { type, re } of compiled) value = value.replace(re, () => "[скрыто: " + type + "]");
@@ -401,6 +408,52 @@ function isServiceOnlyStatusText(text) {
     .filter(Boolean);
   if (!lines.length) return false;
   return lines.every((line) => /^(?:searching the web|thinking|ищу в интернете|поиск в интернете|думаю)(?:\.\.\.)?$/iu.test(line));
+}
+
+// inner-agent §6 r22 «Не-ответ модели»: заготовленный отказ или текст ошибки
+// веб-модели вместо работы. Каждое предложение ответа обязано целиком совпасть
+// с выражением одного из списков; списки расширяются только ревизией спеки.
+export const REFUSAL_SENTENCES = Object.freeze([
+  /^я (просто|всего лишь) (языковая модель|ии|искусственный интеллект)(, работающий с текстом)?(, и у меня нет нужных данных и возможностей)?$/u,
+  /^я не могу (вам )?(с этим )?помочь( вам)?( с этим)?$/u,
+  /^(к сожалению, )?с такими вопросами я помочь не могу$/u,
+  /^эта задача не для меня$/u,
+  /^в моей программе нет таких возможностей$/u,
+  /^я просто генерирую текст$/u,
+  /^i('m| am) (just|only) an? (large )?(language model|text-based ai|ai)(,? and (i )?(can't|cannot|don't have) .{0,80})?$/u,
+  /^i('m| am) having a hard time fulfilling (your|this) request$/u,
+  /^can i help you with something else( instead)?$/u,
+  /^i can('t|not) (help|assist) (you )?with (that|this)$/u,
+]);
+
+export const ERROR_SENTENCES = Object.freeze([
+  /^sorry, something went wrong$/u,
+  /^please try your request again$/u,
+  /^i seem to be encountering an error$/u,
+  /^can i try something else for you$/u,
+  /^произошла ошибка$/u,
+  /^что-то пошло не так$/u,
+  /^повторите (запрос|попытку)( позже)?$/u,
+]);
+
+export function nonAnswer(text) {
+  if (typeof text !== "string") return null;
+  const lowered = text.toLowerCase()
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033]/g, '"');
+  const flat = lowered.replace(/\s+/g, " ").trim();
+  if (!flat || flat.length > 400 || flat.includes("<tool") || lowered.includes("```") ||
+      /"format"\s*:\s*"web-gemini-files-v/.test(flat) || /\bbbg-\S+-(?:envelope|close)\b/.test(flat)) return null;
+  const sentences = lowered.split(/[.!?\n]+/)
+    .map((part) => part.replace(/\s+/g, " ").trim().replace(/[\s.,;:!?\u2026]+$/u, "").trim())
+    .filter(Boolean);
+  if (sentences.length < 1 || sentences.length > 4) return null;
+  let refused = false;
+  for (const sentence of sentences) {
+    if (REFUSAL_SENTENCES.some((re) => re.test(sentence))) refused = true;
+    else if (!ERROR_SENTENCES.some((re) => re.test(sentence))) return null;
+  }
+  return refused ? "refused" : "errored";
 }
 
 export function checkedAnswer(context, response) {

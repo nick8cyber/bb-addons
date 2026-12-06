@@ -6,7 +6,9 @@ const STUDIO = "WEB_GEMINI_AISTUDIO_";
 const rows = new Map([
   [STUDIO + "UNAVAILABLE", ["site-unavailable", "site unavailable", 0, true]],
   [STUDIO + "SITE_LIMIT", ["site-limit", "site limit reached", 0, true, "site-limit"]],
-  [STUDIO + "MODEL_MISSING", ["model-locked", "model not offered", 0, true]],
+  // provider-argon §3.4 r38: кулдаун запрошенной модели на аккаунте (6 ч)
+  // пишет сервер; аккаунт не паркуется.
+  [STUDIO + "MODEL_MISSING", ["model-missing", "model not offered", 0, true]],
   [STUDIO + "LEVEL_MISSING", ["request-unsupported", "thinking level not offered"]],
   [STUDIO + "MODEL_UNKNOWN", ["request-unsupported", "model has no site id"]],
   [STUDIO + "AUTH", ["auth-dead", "sign-in required", 7 * 24 * HOUR, true, "auth-dead"]],
@@ -42,7 +44,7 @@ export function classifyStudioFailure(err, parseReset, now = Date.now()) {
   }
   return {
     category, cooldownMs, untilMs: cooldownMs ? now + cooldownMs : 0, rotatable, parkedReason,
-    ...(category === "model-locked" && err.lockedModel ? { lockedModel: err.lockedModel } : {}),
+
   };
 }
 

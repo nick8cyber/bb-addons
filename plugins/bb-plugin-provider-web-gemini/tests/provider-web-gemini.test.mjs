@@ -3284,7 +3284,8 @@ test("19. PLUG-286: driver/page failures are transient — never model-unavailab
   assert.equal(navErr.parkedReason, null);
 
   // DOM-proven signs still classify as before: upsell/lock → model-locked
-  // (no park, lockedModels entry); missing item → model-unavailable + 6h.
+  // (no park, lockedModels entry); missing item → model-missing (r38: model
+  // cooldown on the account, no park).
   const locked = new ModelUnavailable("model", "neon locked: paid upgrade required");
   locked.isLocked = true;
   locked.lockedModel = "neon";
@@ -3294,9 +3295,11 @@ test("19. PLUG-286: driver/page failures are transient — never model-unavailab
 
   const missing = new ModelUnavailable("model", "neon not in picker");
   const cMissing = classifyFailure(missing);
-  assert.equal(cMissing.category, "model-unavailable");
-  assert.equal(cMissing.parkedReason, "model-unavailable");
-  assert.equal(cMissing.cooldownMs, 6 * 3600_000);
+  assert.equal(cMissing.category, "model-missing");
+  assert.equal(cMissing.parkedReason, null);
+  assert.equal(cMissing.cooldownMs, 0);
+  assert.equal(cMissing.cooledModel, "neon");
+  assert.equal(cMissing.modelCooldownMs, 6 * 3600_000);
 
   const ruMissing = classifyFailure(new Error("модель временно недоступна для этого аккаунта"));
   assert.equal(ruMissing.category, "model-unavailable");

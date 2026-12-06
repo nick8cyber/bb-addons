@@ -24,8 +24,10 @@ function ledger(t, initial) {
 test("account health is tracked per site", async (t) => {
   const web = { tier: "ultra", cooldownUntilMs: 42, parkedReason: "auth-dead", lockedModels: ["neon"], lastError: "web" };
   const state = ledger(t, { accounts: { a: web }, leases: {} });
-  const denied = classifyFailure({ name: "AiStudioError", code: "WEB_GEMINI_AISTUDIO_MODEL_MISSING", lockedModel: "carbon" });
-  await settleBackend("a", "s", denied.untilMs, "not offered", denied.parkedReason, denied.lockedModel, state.file, state.lock, "aistudio");
+  // r38: a missing model is model-missing (model cooldown); lockedModels stays per site.
+  const denied = classifyFailure({ name: "AiStudioError", code: "WEB_GEMINI_AISTUDIO_MODEL_MISSING" });
+  assert.equal(denied.category, "model-missing");
+  await settleBackend("a", "s", denied.untilMs, "not offered", denied.parkedReason, "carbon", state.file, state.lock, "aistudio");
   const locked = state.read().accounts.a;
   assert.deepEqual(locked.sites.aistudio, { cooldownUntilMs: 0, parkedReason: null, lockedModels: ["carbon"], lastError: "not offered" });
   const next = Date.now() + 60_000;
