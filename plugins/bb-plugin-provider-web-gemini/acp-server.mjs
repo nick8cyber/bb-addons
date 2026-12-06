@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as webTools from "./src/web-tools.mjs";
-import { checkedAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
+import { checkedAnswer, nonAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import * as journal from "./src/turn-journal.mjs";
@@ -66,6 +66,7 @@ function studioMs(key, fallback, min = 1) {
 }
 const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
 const FILE_CAPTURE_MARKER_BYTES = 64;
+const DELIVERY_PREFIX_BYTES = Buffer.byteLength("BBG_DELIVERY_" + "0".repeat(32) + "\n\n");
 const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
 
@@ -325,6 +326,20 @@ export function loadState(ledgerPath = LEDGER_FILE) {
           if (Array.isArray(health?.lockedModels)) {
             health.lockedModels = [...new Set(health.lockedModels.map((m) => resolveModelId(m) || m))];
           }
+          // r38: кулдаун модели — ключи нормализуются как lockedModels,
+          // истёкшие и нечисловые записи удаляются при загрузке.
+          if (health && Object.hasOwn(health, "modelCooldowns")) {
+            const cooled = Object.create(null);
+            if (health.modelCooldowns && typeof health.modelCooldowns === "object" && !Array.isArray(health.modelCooldowns)) {
+              const loadedAt = Date.now();
+              for (const [model, until] of Object.entries(health.modelCooldowns)) {
+                if (!Number.isFinite(until) || until <= loadedAt) continue;
+                const key = resolveModelId(model) || String(model).toLowerCase();
+                cooled[key] = Math.max(cooled[key] ?? 0, until);
+              }
+            }
+            health.modelCooldowns = { ...cooled };
+          }
         }
       }
       state.leases = Object.assign(Object.create(null), raw.leases || {});
@@ -412,6 +427,13 @@ export function siteHealth(entry, site, create = false) {
   if (!create) return entry.sites?.[site];
   entry.sites ??= {};
   return entry.sites[site] ??= { cooldownUntilMs: 0, parkedReason: null, lockedModels: [], lastError: null };
+}
+
+// r38 (provider-argon §3.4 «Модели нет в выборе»): модель на аккаунте
+// недоступна, пока modelCooldowns[<модель>] в будущем.
+export function modelCooldownUntil(health, model, now = Date.now()) {
+  const until = model ? health?.modelCooldowns?.[model] : 0;
+  return Number.isFinite(until) && until > now ? until : 0;
 }
 
 export function getAccountTier(b, state) {
@@ -962,9 +984,18 @@ export function appendThoughtLog(filePath, eventType, payload) {
   } catch {}
 }
 
+export const MODEL_COOLDOWN_MS = 6 * 3600_000;
+
 export function classifyFailure(err, authHint = null) {
   if (err?.name === "AiStudioError") return classifyStudioFailure(err, parseResetTimeMs);
   const message = (err?.message || String(err || "")).trim();
+
+  // site-error (provider-argon §3.4 r38, inner-agent §7.4.6): the page showed
+  // an error block in the response and one retry did not help. No cooldown,
+  // no parking; rotation only for a new chat by the general rule.
+  if (err?.code === "WEB_GEMINI_SITE_ERROR") {
+    return { category: "site-error", cooldownMs: 0, untilMs: 0, rotatable: true, parkedReason: null };
+  }
 
   // 0. unknown-dialog
   if (
@@ -1052,6 +1083,26 @@ export function classifyFailure(err, authHint = null) {
     };
   }
 
+  // 5a. model-missing (r38): DOM proof that the open, non-empty picker has no
+  // item for the requested model. Cools the model on the account for 6 h;
+  // the account itself is neither parked nor cooled. Lock and limit errors
+  // with kind "model" are matched above (model-locked, rate-limit).
+  if (
+    err && (err.code === "WEB_GEMINI_MODEL_UNAVAILABLE" || err.code === "ARGON_MODEL_UNAVAILABLE") &&
+    err.kind === "model" && !err.isLocked && (err.modelMissing || /not in picker/i.test(message))
+  ) {
+    const rawModel = err.missingModel || message.match(/^model-unavailable:\s*(\S+)\s+not in picker/i)?.[1] || null;
+    return {
+      category: "model-missing",
+      cooldownMs: 0,
+      untilMs: 0,
+      rotatable: true,
+      parkedReason: null,
+      cooledModel: rawModel ? (resolveModelId(rawModel) || String(rawModel).toLowerCase()) : null,
+      modelCooldownMs: MODEL_COOLDOWN_MS,
+    };
+  }
+
   // 5. model-unavailable — DOM proof only (PLUG-286): the driver raises
   // ModelUnavailable (code) solely on proven absence — item missing from the
   // picker, level disabled/locked, upsell dialog confirmed by the §3.4
@@ -1083,7 +1134,7 @@ export function classifyFailure(err, authHint = null) {
   };
 }
 
-export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE, site = SITE) {
+export async function settleBackend(backendId, sessionId, untilMs, message, parkedReason, lockedModel = null, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE, site = SITE, modelCooldown = null) {
   const owner = `${process.pid}:${sessionId}`;
   return withStateLock((state) => {
     if (state.leases && state.leases[backendId] && state.leases[backendId].pid === process.pid) {
@@ -1105,6 +1156,11 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
       if (site === "gemini" && canonical === "carbon") {
         e.tier = "pro";
       }
+    }
+    if (modelCooldown?.model && modelCooldown.untilMs > Date.now()) {
+      const canonical = resolveModelId(modelCooldown.model) || String(modelCooldown.model).toLowerCase();
+      if (!e.modelCooldowns || typeof e.modelCooldowns !== "object" || Array.isArray(e.modelCooldowns)) e.modelCooldowns = {};
+      e.modelCooldowns[canonical] = Math.max(e.modelCooldowns[canonical] ?? 0, modelCooldown.untilMs);
     }
     if (parkedReason) {
       const enabled = BACKENDS.filter((b) => getAccountPriority(b, state) > 0).length;
@@ -1176,6 +1232,7 @@ export function formatStallOutcomeReason(branch, rec, maskFn = webTools?.maskFor
     "deadline": "deadline exceeded:",
     "dialog": "unknown dialog:",
     "no-start": "generation did not start:",
+    "site-error": "site error:",
   };
   const prefix = branchPrefixes[branch] ?? `stalled (${branch}):`;
 
@@ -1624,6 +1681,7 @@ export function modelSupportedOnAccount(model, b, state, site = SITE) {
   const st = state || { accounts: Object.create(null) };
   const e = siteHealth(accEntry(st, b.id), site);
   if (e?.lockedModels?.includes(req)) return false;
+  if (modelCooldownUntil(e, req)) return false;
   if (site === "gemini" && req === "carbon" && getAccountTier(b, st) !== "ultra") return false;
   return true;
 }
@@ -1734,6 +1792,29 @@ function enqueue(fn) {
 }
 
 class TaskTurnError extends Error {}
+// inner-agent §6 r22: ответ модели — заготовленный отказ или текст ошибки.
+// Ловится сервером до разбора инструментов, конверта и checkedAnswer.
+class NonAnswerError extends Error {
+  constructor(kind, { chars, generationMs, rounds }) {
+    super("model non-answer: " + kind);
+    this.kind = kind;
+    this.chars = chars;
+    this.generationMs = generationMs;
+    this.rounds = rounds;
+  }
+}
+
+// Строка исхода не-ответа (§6 «Реакция»): шаг 2 фильтра §7.4.6 повторяется,
+// пока текст меняется.
+export function formatNonAnswerReason(kind, { chars = 0, generationMs = 0, rounds = 0, retried = false } = {}) {
+  const lead = kind === "errored" ? "site error: source=answer" : "model refused:";
+  let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"} evidence=none`;
+  for (let previous = null; previous !== line;) {
+    previous = line;
+    line = replaceWatchdogPatterns(line);
+  }
+  return line;
+}
 // BB's host projector can coalesce updates within 500 ms of opening or
 // updating the same item and drop a coalesced update when the item closes.
 const BB_PROGRESS_WINDOW_MS = 600;
@@ -1935,9 +2016,15 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       if (reqModel && e?.lockedModels?.includes(reqModel)) {
         return { error: `account "${b.id}" does not support model "${reqModel}" (locked: paid upgrade required)` };
       }
+      const modelCool = modelCooldownUntil(e, reqModel, now);
+      if (modelCool) {
+        return { error: `account "${b.id}" does not offer model "${reqModel}" until ${new Date(modelCool).toISOString()}`,
+          unavailable: { reason: "cooldown", until: modelCool } };
+      }
       const cool = e?.cooldownUntilMs ?? 0;
       if (cool > now) {
-        return { error: `account "${b.id}" is in cooldown until ${new Date(cool).toISOString()}` };
+        return { error: `account "${b.id}" is in cooldown until ${new Date(cool).toISOString()}`,
+          unavailable: { reason: e?.parkedReason ? "parked" : "cooldown", until: cool } };
       }
       const busyUntil = leasedUntil(state, b, owner, now);
       if (busyUntil) return { busyUntil, account: b.id };
@@ -1958,7 +2045,8 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
     if (s.backend) {
       const e = siteHealth(accEntry(state, s.backend.id), site);
       const tier = getAccountTier(s.backend, state);
-      const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || (site === "gemini" && reqModel === "carbon" && tier !== "ultra");
+      const modelCool = modelCooldownUntil(e, reqModel, now);
+      const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCool) || (site === "gemini" && reqModel === "carbon" && tier !== "ultra");
       const cool = e?.cooldownUntilMs ?? 0;
       const busy = leasedUntil(state, s.backend, owner, now);
       const reapUntil = reapingBusyUntil(STATE_DIR, s.backend.cdp, now);
@@ -1972,8 +2060,13 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       if (s.convId) {
         if (busy) return { busyUntil: busy, account: prev };
         if (reaping) return { busyUntil: reapUntil, account: prev };
+        if (modelCool) {
+          return { error: `account "${prev}" does not offer model "${reqModel}" until ${new Date(modelCool).toISOString()}; this conversation is pinned to it`,
+            unavailable: { reason: "cooldown", until: modelCool } };
+        }
         if (isLocked) return { error: `account "${prev}" does not support model "${reqModel}" (tier: ${tier}); this conversation is pinned to it` };
-        return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()}; this conversation is pinned to it` };
+        return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()}; this conversation is pinned to it`,
+          unavailable: { reason: e?.parkedReason ? "parked" : "cooldown", until: cool } };
       }
       const r = pickBackendFromState(state, prev, owner, now, reqModel, BACKENDS, STATE_DIR, site);
       if (r.backend) {
@@ -2011,7 +2104,7 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
         const e = same ? siteHealth(accEntry(state, same.id), site) : null;
         const tier = same ? getAccountTier(same, state) : null;
         const sameLocked = Boolean(same) && (
-          (reqModel && e?.lockedModels?.includes(reqModel)) ||
+          (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCooldownUntil(e, reqModel, now)) ||
           (site === "gemini" && reqModel === "carbon" && tier !== "ultra")
         );
         if (same && !sameLocked && (e?.cooldownUntilMs ?? 0) <= now && leasedUntil(state, same, owner, now) === 0) {
@@ -2226,6 +2319,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       const waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
       let attempts = 0;
       let stallRetries = 0;
+      let refusalRestarted = false;
       let excludeBackendId = null;
       let lastErr = null;
       let streamedAny = false;
@@ -2304,6 +2398,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let resumedConv = Boolean(task?.resume?.convId);
       let convVerify = resumedConv;
       let resumeFallbackDone = false;
+      // inner-agent §6 r23: байты последней доставки пакета хода — перед повтором
+      // после не-ответа они возвращаются в contextBytes, чтобы повторная
+      // отправка того же пакета не списывалась второй раз.
+      let packageCharge = null;
       // Повторная доставка «продолжай»: сохранённый пакет целиком + обмены
       // хода + поручение. При переполнении лимита пакет+обмены уходят
       // spill-файлом, поручение обязано поместиться (§5.2).
@@ -2312,7 +2410,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const isLight = context.research && !write;
         let prior;
         try {
-          prior = journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo)
+          const exchanges = journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo);
+          // §6 r22: после повтора хода в новом чате прежние обмены не в счёт.
+          const restartAt = exchanges.findLastIndex((entry) => entry.kind === "restart");
+          prior = exchanges.slice(restartAt + 1).filter((entry) => typeof entry.text === "string")
             .map((entry) => isLight ? context.settings.maskResearch(entry.text, context.key) : context.settings.mask(entry.text))
             .filter(Boolean).join("\n");
         } catch {
@@ -2457,7 +2558,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       while (true) {
         if (s.cancelled || task?.signal.aborted) return { cancelled: true };
         const bound = await bindBackend(s, sessionId, profile, {
-          allowSameBackend: !STUDIO && stallRetries > 0,
+          allowSameBackend: !STUDIO && (stallRetries > 0 || refusalRestarted),
           excludeId: STUDIO ? usedStudioBackends : excludeBackendId,
         });
         if (bound.error) {
@@ -2467,13 +2568,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           slog("bind:error", { sessionId, error: bound.error });
-          throw (STUDIO && lastErr) || new Error(bound.error);
+          // AI Studio §8: отказ сервера до драйвера — строка account
+          // unavailable / provider error без driverCode, не site error.
+          throw (STUDIO && lastErr) || Object.assign(new Error(bound.error), {
+            serverRefusal: true, ...(bound.unavailable ? { accountUnavailable: bound.unavailable } : {}),
+          });
         }
         if (bound.busyUntil) {
           task?.ping("queue");
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
           if (Date.now() >= waitDeadline) {
-            throw new Error(`account "${bound.account || "picked"}" is busy until ${new Date(bound.busyUntil).toISOString()}`);
+            throw Object.assign(new Error(`account "${bound.account || "picked"}" is busy until ${new Date(bound.busyUntil).toISOString()}`), {
+              serverRefusal: true, accountUnavailable: { reason: "busy", until: bound.busyUntil },
+            });
           }
           slog("bind:busy", { sessionId, account: bound.account, busyUntil: new Date(bound.busyUntil).toISOString() });
           const wakeAt = Math.min(Date.now() + Math.max(bound.busyUntil - Date.now() + 500, 3000), Date.now() + 15_000);
@@ -2571,6 +2678,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 // Charge before the driver can submit. A crash during generation
                 // must not let the next attempt spend the same budget again.
                 budgets.contextBytes += outboundBytes;
+                if (!delivered) packageCharge = outboundBytes;
                 persistJournal();
                 task.ping("delivery");
               }
@@ -2704,12 +2812,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               const openSearchToolCalls = [];
               let res;
+              let sendStartedAt = Date.now();
               try {
                 s.geminiTurnCount = (s.geminiTurnCount ?? 0) + 1;
                 if (tj?.turn) {
                   tj.turn.sendCount = (tj.turn.sendCount ?? 0) + 1;
                   persistJournal();
                 }
+                sendStartedAt = Date.now();
                 res = await sendWebPrompt(request);
                 flushThoughts();
 
@@ -2855,7 +2965,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               if (tj && res) {
                 const reply = res.rawText?.trim() ? res.rawText : res.text;
-                if (reply && (!write || fileEnvelope.isFileToolReply(reply))) {
+                // §6: перед записью restart в журнале есть reply — и для не-ответа
+                // в режиме записи, где обычные ответы без конверта не пишутся.
+                if (reply && (!write || fileEnvelope.isFileToolReply(reply) || nonAnswer(reply))) {
                   recordExchange({ kind: "reply", text: context.settings.mask(reply) });
                 }
                 tj.turn.delivered = true;
@@ -2870,6 +2982,22 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
+              // inner-agent §6 r22: не-ответ модели ловится до разбора вызовов
+              // инструментов, файлового конверта и checkedAnswer — в любом режиме
+              // хода задачи. Обычный чат видит ответ как есть.
+              if (task && res && !res.files?.length && !res.hasGeneratedFile &&
+                  !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
+                const raw = typeof res.rawText === "string" && res.rawText.trim() ? res.rawText : null;
+                const replyText = String(raw ?? res.text ?? "");
+                const kind = nonAnswer(replyText);
+                if (kind) {
+                  throw new NonAnswerError(kind, {
+                    chars: replyText.trim().length,
+                    generationMs: Date.now() - sendStartedAt,
+                    rounds: budgets?.toolRounds ?? 0,
+                  });
+                }
+              }
               return res;
             };
             let loop;
@@ -3112,6 +3240,62 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             recordStallEvidence(err.stallEvidence);
           }
           if (STUDIO && err?.code === "WEB_GEMINI_CONVERSATION_LOST") clearStudioConversation(s, tj);
+          if (err instanceof NonAnswerError) {
+            // inner-agent §6 r22 «Реакция»: без запроса исправления, без
+            // кулдауна и парковки; один повтор хода в новом чате с первым
+            // сохранённым пакетом, повторный не-ответ — failed.
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            if (write) recordFirstResponse({ outcome: "rejected", code: "refused" });
+            const retried = (budgets?.refusalRetries ?? 0) >= 1;
+            const pkg = !retried && tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
+            const canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
+            slog("task:refused", {
+              sessionId, kind: err.kind, chars: err.chars, generationMs: err.generationMs,
+              rounds: err.rounds, retried: retried ? "yes" : "no", account: backend.id,
+            });
+            if (!canRestart) {
+              throw new TaskTurnError(formatNonAnswerReason(err.kind, { ...err, retried }));
+            }
+            budgets.refusalRetries = (budgets.refusalRetries ?? 0) + 1;
+            budgets.toolRounds = 0;
+            budgets.repairRounds = 0;
+            // §6 r23: повтор не списывает байты первой доставки второй раз. Если
+            // пакет доставлен в прежнем процессе (восстановление), берётся размер
+            // сохранённого пакета с обёрткой файлового ответа.
+            const refund = packageCharge ?? (pkg.totalBytes + (write ? DELIVERY_PREFIX_BYTES : 0));
+            budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - refund);
+            packageCharge = null;
+            recordExchange({ kind: "restart", reason: err.kind });
+            s.convId = null;
+            s.backend = null;
+            tj.turn.convId = null;
+            tj.turn.backendId = null;
+            persistJournal();
+            resumedConv = false;
+            convVerify = false;
+            resumeFallbackDone = true;
+            packed = { message: pkg.message, files: pkg.files, packageSha256: pkg.packageSha256, totalBytes: pkg.totalBytes };
+            task.packageSha256 = pkg.packageSha256;
+            // Аккаунт не-ответа исключается, если в пуле есть другой свободный.
+            let otherFree = false;
+            try {
+              const exclude = STUDIO ? new Set([...usedStudioBackends]) : backend.id;
+              otherFree = Boolean(pickBackendFromState(loadState(), exclude, `${process.pid}:${sessionId}`, Date.now(), profile.model).backend);
+            } catch {}
+            if (STUDIO) {
+              if (!otherFree) usedStudioBackends.delete(backend.id);
+            } else {
+              excludeBackendId = otherFree ? backend.id : null;
+            }
+            refusalRestarted = true;
+            slog("task:restart", { sessionId, reason: err.kind, excludedAccount: otherFree ? backend.id : null });
+            task.ping("delivery");
+            continue;
+          }
           lastErr = err;
           const studioErrorText = STUDIO
             ? (context?.settings.maskResponse ?? webTools.maskForWeb)(err?.message ?? String(err))
@@ -3166,13 +3350,17 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           const studioError = STUDIO && err?.name === "AiStudioError";
           const lockedModel = cls.lockedModel ?? (studioError && cls.category === "model-locked" ? profile.model : null);
+          // r38: модели нет в выборе — кулдаун модели на аккаунте, не парковка.
+          const modelCooldown = cls.category === "model-missing"
+            ? { model: cls.cooledModel ?? profile.model, untilMs: Date.now() + (cls.modelCooldownMs ?? MODEL_COOLDOWN_MS) }
+            : null;
           let cooled;
           if (studioError && cls.category === "request-unsupported") {
             await releaseLease(backend.id);
           } else {
             cooled = await settleBackend(backend.id, sessionId, cls.untilMs,
               STUDIO ? studioErrorText : task ? "task request failed" : hint || err.message,
-              cls.parkedReason, lockedModel);
+              cls.parkedReason, lockedModel, LEDGER_FILE, LOCK_FILE, SITE, modelCooldown);
           }
           activeBackendId = null;
           activeAbort = null;
@@ -3319,6 +3507,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const isNoStart = Boolean(
           err && /generation did not start within 120s/i.test(err.message || "")
         );
+        const isSiteError = err?.code === "WEB_GEMINI_SITE_ERROR";
         const isDeadline = task.signal.reason === "deadline exceeded" || err?.cancelReason === "deadline" || /turn exceeded.*deadline|turn exceeded.*cap/i.test(err?.message || "");
 
         const maskFn = (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb;
@@ -3326,9 +3515,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         let driverCode;
         if (STUDIO) {
           driverCode = task.signal.reason === "deadline exceeded" || err?.cancelReason === "deadline"
-            ? "WEB_GEMINI_STREAM_TIMEOUT" : err?.code;
-          reason = err instanceof TaskTurnError && !driverCode ? err.message
-            : studioOutcomeReason(driverCode === err?.code ? err : { code: driverCode }, stallRecord, studioStats);
+            ? "WEB_GEMINI_STREAM_TIMEOUT" : err?.serverRefusal ? undefined : err?.code;
+          reason = (!driverCode && studioRefusalReason(err)) || (err instanceof TaskTurnError && !driverCode ? err.message
+            : studioOutcomeReason(driverCode === err?.code ? err : { code: driverCode }, stallRecord, studioStats));
         } else if (err?.message?.startsWith("recovery_required:")) {
           reason = err.message;
         } else if (isStalled) {
@@ -3338,6 +3527,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           reason = formatStallOutcomeReason("cap", stallRecord, maskFn);
         } else if (isNoStart) {
           reason = formatStallOutcomeReason("no-start", stallRecord, maskFn);
+        } else if (isSiteError) {
+          reason = formatStallOutcomeReason("site-error", stallRecord, maskFn);
         } else if (isDialogError) {
           reason = formatStallOutcomeReason("dialog", stallRecord, maskFn);
         } else if (isDeadline) {
@@ -3353,10 +3544,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         await task.finish("failed", reason);
         turnError(id, "failed", reason, task.stage, driverCode);
       } else if (STUDIO) {
-        const reason = studioOutcomeReason(err, err.stallEvidence && { ...err.stallEvidence.record, evidence: err.stallEvidence.path }, studioStats);
+        const reason = studioRefusalReason(err) ||
+          studioOutcomeReason(err, err.stallEvidence && { ...err.stallEvidence.record, evidence: err.stallEvidence.path }, studioStats);
         const detail = webTools.maskForWeb(err.message ?? "");
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: detail ? reason + "\n" + detail : reason,
-          data: { outcome: "failed", reason, stage: "generation", ...(err.code ? { driverCode: err.code } : {}) } } });
+          data: { outcome: "failed", reason, stage: "generation", ...(err.code && !err.serverRefusal ? { driverCode: err.code } : {}) } } });
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {
@@ -3368,6 +3560,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   } finally {
     if (task && s.activeTask === task) s.activeTask = null;
   }
+}
+
+// AI Studio §8: отказ сервера до драйвера (закреплённый или явно выбранный
+// аккаунт недоступен, прочий отказ выбора аккаунта) — свои строки исхода,
+// без driverCode. Для остальных ошибок — null.
+export function studioRefusalReason(err) {
+  if (!err?.serverRefusal) return null;
+  const unavailable = err.accountUnavailable;
+  if (unavailable && ["cooldown", "parked", "busy"].includes(unavailable.reason)) {
+    const until = Number.isFinite(unavailable.until) && unavailable.until > 0 ? new Date(unavailable.until).toISOString() : "-";
+    return `account unavailable: reason=${unavailable.reason} until=${until} evidence=none`;
+  }
+  return "provider error: evidence=none";
 }
 
 /* ---------- shutdown handlers ---------- */
@@ -3510,18 +3715,32 @@ function sessionRecordExpired(record) {
     !journal.unfinishedTurns(STATE_DIR, journal.sessionKey(record.sessionId)).some((turn) => turn.record?.write);
 }
 
+// inner-agent §7.3 r23: запись старше state.retentionMs, которую держит только
+// state.failedRetentionMs (в сессии есть ход failed, §7.4.7), хранится лишь для
+// разбора — она не ищется для session/new и пути записи, не блокирует и не
+// продолжается; новая задача в том же треде и каталоге начинается с чистой сессии.
+function sessionForensicOnly(entry) {
+  if (!entry?.record || entry.corrupt || !sessionRecordExpired(entry.record)) return false;
+  try {
+    return journal.listTurns(STATE_DIR, entry.key).some((turn) => turn.record?.outcome === "failed");
+  } catch {
+    return false;
+  }
+}
+
 function taskSessionsForWorktree(fingerprint) {
   if (!fingerprint) return [];
   return journal.listSessionRecords(STATE_DIR).filter((entry) =>
     entry.record?.version === journal.JOURNAL_VERSION &&
-    entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint));
+    entry.record.threadId === BB_THREAD_ID && journal.fingerprintEqual(entry.record.fingerprint, fingerprint) &&
+    !sessionForensicOnly(entry));
 }
 
-function loadSettingsRetention(projectId) {
+function loadSettingsRetention(projectId, field = "stateRetentionMs") {
   try {
-    return loadSettings(STATE_DIR, projectId).stateRetentionMs;
+    return loadSettings(STATE_DIR, projectId)[field];
   } catch {
-    return 86_400_000;
+    return field === "failedRetentionMs" ? 604_800_000 : 86_400_000;
   }
 }
 
@@ -4205,6 +4424,7 @@ export function startServer({ webDriver } = {}) {
   try {
     journal.pruneJournal(STATE_DIR, {
       retentionFor: (entry) => loadSettingsRetention(entry.record?.projectId),
+      failedRetentionFor: (entry) => loadSettingsRetention(entry.record?.projectId, "failedRetentionMs"),
     });
   } catch (error) {
     slog("journal:prune-error", { error: String(error?.message || error) });
@@ -4277,7 +4497,8 @@ if (process.argv[2] === "unpark") {
 }
 
 // Ops unlock subcommand: `node acp-server.mjs unlock <id|all> [model]`.
-// Clears lockedModels entries recorded by the lock detector — PLUG-282:
+// Clears lockedModels entries recorded by the lock detector and model
+// cooldowns (modelCooldowns, r38) — PLUG-282:
 // false-positive locks previously had no CLI undo, only manual state edits.
 // Removing "carbon" also drops the persisted tier downgrade so
 // getAccountTier falls back to the pool-configured tier again.
@@ -4290,6 +4511,11 @@ if (process.argv[2] === "unlock") {
     const ids = target === "all" ? Object.keys(state.accounts) : [target];
     for (const id of ids) {
       const e = siteHealth(accEntry(state, id), opsSite);
+      // r38: unlock снимает и кулдаун модели (modelCooldowns).
+      if (e?.modelCooldowns && typeof e.modelCooldowns === "object") {
+        if (model) delete e.modelCooldowns[model];
+        else e.modelCooldowns = {};
+      }
       if (!e || !Array.isArray(e.lockedModels) || e.lockedModels.length === 0) continue;
       const hadCarbon = e.lockedModels.includes("carbon");
       e.lockedModels = model ? e.lockedModels.filter((x) => x !== model) : [];
@@ -4300,7 +4526,7 @@ if (process.argv[2] === "unlock") {
   process.exit(0);
 }
 
-export { normalizeInput, planTaskTurn, taskInputSha256, taskMandatorySha256 };
+export { normalizeInput, planTaskTurn, sessionForensicOnly, sessionRecordExpired, taskInputSha256, taskMandatorySha256 };
 
 const isMain =
   process.argv[1] &&

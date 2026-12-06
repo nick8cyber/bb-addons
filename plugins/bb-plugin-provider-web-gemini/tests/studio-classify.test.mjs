@@ -14,7 +14,7 @@ const rows = [
   [studio + "UNAVAILABLE", "site-unavailable", 0, true, null, "site unavailable (throttled):", "throttled"],
   [studio + "UNAVAILABLE", "site-unavailable", 0, true, null, "site unavailable (internal):", "internal"],
   [studio + "SITE_LIMIT", "site-limit", minute, true, "site-limit", "site limit reached:"],
-  [studio + "MODEL_MISSING", "model-locked", 0, true, null, "model not offered:"],
+  [studio + "MODEL_MISSING", "model-missing", 0, true, null, "model not offered:"],
   [studio + "LEVEL_MISSING", "request-unsupported", 0, false, null, "thinking level not offered:"],
   [studio + "MODEL_UNKNOWN", "request-unsupported", 0, false, null, "model has no site id:"],
   [studio + "AUTH", "auth-dead", 7 * day, true, "auth-dead", "sign-in required:"],
