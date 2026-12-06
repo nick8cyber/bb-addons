@@ -1500,3 +1500,200 @@ test("review #4902: asleep thread with a model-only profile wakes on an owner tu
   assert.ok(ctx.contextCalls.length > contextCallsBefore, "the snapshot was read");
   assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.wake" && e.payload.includes('"reason":"turn"')));
 });
+
+// ---------------------------------------------------------------------------
+// §36.12 п.42: the shared budget of 20 threads.context() reads per pass,
+// including the sleep branch (§36.6 п.2 cases «а», «б», «в»).
+// ---------------------------------------------------------------------------
+
+const P42 = { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 };
+const P42_FAST = { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 };
+
+function seedAsleep42(
+  ctx: ReturnType<typeof createCtx>,
+  id: string,
+  opts: { profileKey: string | null; reason: "limit" | "no-open-work"; asleepAt: number; openWork: boolean; contextCheckedAt?: number | null },
+) {
+  const turnEnd = opts.asleepAt - 10 * MIN;
+  ctx.store.setThreadRole(id, "orchestrator", "owner");
+  ctx.addThread(id, { providerId: "prov-alpha" });
+  ctx.addEvents(id, [ev(1, "turn/completed", turnEnd, { status: "completed" }, `t-${id}`)]);
+  if (opts.openWork) {
+    ctx.store.insertTask({ taskKey: `K-${id}`, projectId: "project-a", coordinatorThreadId: id, route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, opts.asleepAt - 20 * MIN);
+  }
+  ctx.store.keepAliveUpsert({
+    thread_id: id, role: "orchestrator", project_id: "project-a", project_checked_at: ctx.now(),
+    mode: "asleep", asleep_at: opts.asleepAt, sleep_reason: opts.reason,
+    sleep_window: opts.reason === "limit" ? "five-hour" : null, sleep_resets_at: null,
+    turn_end_at: turnEnd, last_event_at: turnEnd, profile_key: opts.profileKey, journal_seq: "1",
+    ...(opts.contextCheckedAt != null ? { context_checked_at: opts.contextCheckedAt } : {}),
+  }, opts.asleepAt);
+}
+
+/** Fresh limits snapshot: both windows reset; one carries `model` (§36.6 п.3г). */
+function setResetUsage42(ctx: ReturnType<typeof createCtx>) {
+  ctx.service.setUsageCache({
+    "prov-alpha": { status: "ok", fetchedAt: ctx.now() - MIN, windows: [
+      { label: "five-hour", key: "five-hour", usedPercent: 10, resetsAtMs: null },
+      { label: "cap", key: "cap", usedPercent: 10, resetsAtMs: null, model: "fast" },
+    ] },
+  });
+}
+
+function limitResetSends(ctx: ReturnType<typeof createCtx>) {
+  const header = t("keepalive.limitResetHeader");
+  return ctx.sends.filter((s) => s.text.includes(header));
+}
+
+function wakeLimitResetThreads(ctx: ReturnType<typeof createCtx>) {
+  return ctx.store.eventsForSummary(0)
+    .filter((e) => e.kind === "keepalive.wake" && e.payload.includes('"reason":"limit-reset"'))
+    .map((e) => (JSON.parse(e.payload) as { threadId: string }).threadId);
+}
+
+test("§36.12 (42) L3: 25 limit-asleep threads — 20 snapshot reads and 20 limit-reset messages, the other 5 first on the next pass", async () => {
+  const ctx = createCtx({ profiles: { "prov-alpha": P42 } });
+  const ids = Array.from({ length: 25 }, (_, i) => `l3-${String(i).padStart(2, "0")}`);
+  ids.forEach((id, i) => {
+    seedAsleep42(ctx, id, { profileKey: "prov-alpha", reason: "limit", asleepAt: T0 - 30 * MIN - i * 1000, openWork: true });
+    ctx.snapshotModels.set(id, "fast");
+  });
+  setResetUsage42(ctx);
+
+  await ctx.service.keepAlivePass();
+  const pass1Reads = [...ctx.contextCalls];
+  assert.equal(pass1Reads.length, 20, "exactly 20 threads.context() calls on the first pass");
+  assert.equal(new Set(pass1Reads).size, 20, "one read per thread");
+  const sent1 = limitResetSends(ctx).map((s) => s.threadId);
+  assert.equal(sent1.length, 20, "exactly 20 keepalive.limitReset messages");
+  assert.deepEqual([...sent1].sort(), [...pass1Reads].sort(), "only threads with a read snapshot get the message");
+  assert.deepEqual(wakeLimitResetThreads(ctx).sort(), [...pass1Reads].sort());
+  const deferred = ids.filter((id) => !pass1Reads.includes(id));
+  assert.equal(deferred.length, 5);
+  for (const id of deferred) {
+    const st = ctx.store.keepAliveGet(id)!;
+    assert.equal(st.mode, "asleep", `${id} stays asleep`);
+    assert.equal(st.sleep_reason, "limit", `${id} keeps sleep_reason=limit`);
+    assert.equal(st.last_limit_reset_sleep_at, null, `${id}: L3 not decided`);
+  }
+
+  ctx.advance(MIN);
+  ctx.contextCalls.length = 0;
+  await ctx.service.keepAlivePass();
+  assert.deepEqual([...ctx.contextCalls].sort(), [...deferred].sort(), "the 5 deferred threads are read first, 5 calls");
+  const sent2 = limitResetSends(ctx).map((s) => s.threadId).slice(20);
+  assert.deepEqual([...sent2].sort(), [...deferred].sort(), "exactly 5 more limit-reset messages");
+  assert.equal(limitResetSends(ctx).length, 25, "no repeat message to the 20 already woken threads");
+});
+
+test("§36.12 (42) sleep-branch profile re-selection: 25 asleep threads — ≤20 reads, the rest keep profile_key until the next pass", async () => {
+  const ctx = createCtx({ profiles: { "prov-alpha/fast": P42_FAST } });
+  const ids = Array.from({ length: 25 }, (_, i) => `rs-${String(i).padStart(2, "0")}`);
+  ids.forEach((id, i) => {
+    // Half with NULL, half with another provider's key.
+    seedAsleep42(ctx, id, { profileKey: i % 2 ? "prov-beta" : null, reason: "no-open-work", asleepAt: T0 - 30 * MIN - i * 1000, openWork: false });
+    ctx.snapshotModels.set(id, "fast");
+  });
+
+  await ctx.service.keepAlivePass();
+  const pass1Reads = [...ctx.contextCalls];
+  assert.ok(pass1Reads.length <= 20, `at most 20 reads, got ${pass1Reads.length}`);
+  assert.equal(pass1Reads.length, 20);
+  for (const id of pass1Reads) assert.equal(ctx.store.keepAliveGet(id)!.profile_key, "prov-alpha/fast");
+  const deferred = ids.filter((id) => !pass1Reads.includes(id));
+  assert.equal(deferred.length, 5);
+  for (const id of deferred) {
+    const i = ids.indexOf(id);
+    assert.equal(ctx.store.keepAliveGet(id)!.profile_key, i % 2 ? "prov-beta" : null, `${id}: profile_key neither changed nor reset`);
+  }
+  assert.equal(ctx.store.eventsForSummary(0).filter((e) => e.kind.startsWith("keepalive.")).length, 0, "no events");
+
+  ctx.advance(MIN);
+  ctx.contextCalls.length = 0;
+  await ctx.service.keepAlivePass();
+  assert.deepEqual([...ctx.contextCalls].sort(), [...deferred].sort(), "the 5 deferred threads are read on the next pass");
+  for (const id of deferred) assert.equal(ctx.store.keepAliveGet(id)!.profile_key, "prov-alpha/fast");
+});
+
+test("§36.12 (42) mix: 10 L3 + 10 sleep re-selection + 10 warm rule-10 + 1 busy model-profile thread — ≤20 reads, busy read counts", async () => {
+  const ctx = createCtx({ profiles: { "prov-alpha": P42, "prov-alpha/fast": P42_FAST } });
+  // The busy thread first, with NULL context_checked_at — it lands in pass 1.
+  const busy = "busy";
+  ctx.store.setThreadRole(busy, "orchestrator", "owner");
+  ctx.addThread(busy, { providerId: "prov-alpha", status: "running" });
+  ctx.snapshotModels.set(busy, "fast");
+  ctx.addEvents(busy, [ev(1, "turn/completed", T0 - 26 * MIN, { status: "completed" }, "t-busy")]);
+
+  const l3 = Array.from({ length: 10 }, (_, i) => `mx-l3-${i}`);
+  const rs = Array.from({ length: 10 }, (_, i) => `mx-rs-${i}`);
+  const warm = Array.from({ length: 10 }, (_, i) => `mx-warm-${i}`);
+  l3.forEach((id, i) => {
+    seedAsleep42(ctx, id, { profileKey: "prov-alpha", reason: "limit", asleepAt: T0 - 30 * MIN - i * 1000, openWork: true, contextCheckedAt: 1 });
+    ctx.snapshotModels.set(id, "fast");
+  });
+  rs.forEach((id, i) => {
+    seedAsleep42(ctx, id, { profileKey: "prov-beta", reason: "no-open-work", asleepAt: T0 - 30 * MIN - i * 1000, openWork: false, contextCheckedAt: 1 });
+    ctx.snapshotModels.set(id, "fast");
+  });
+  warm.forEach((id) => {
+    const turnEnd = T0 - 10 * MIN;
+    ctx.store.setThreadRole(id, "orchestrator", "owner");
+    ctx.addThread(id, { providerId: "prov-alpha" });
+    ctx.options.set(id, { model: "slow" }); // model known → profile "prov-alpha", no rule-8 read
+    ctx.contexts.set(id, 500); // context-small: stays warm, re-read every pass
+    ctx.addEvents(id, [ev(1, "turn/completed", turnEnd, { status: "completed" }, `t-${id}`)]);
+    ctx.store.keepAliveUpsert({
+      thread_id: id, role: "orchestrator", project_id: "project-a", project_checked_at: ctx.now(),
+      mode: "warm", warm_since: turnEnd, turn_end_at: turnEnd, last_event_at: turnEnd,
+      journal_seq: "1", context_checked_at: 1,
+    }, turnEnd);
+  });
+  setResetUsage42(ctx);
+
+  await ctx.service.keepAlivePass();
+  const pass1Reads = [...ctx.contextCalls];
+  assert.equal(pass1Reads.length, 20, "the shared budget caps the pass at 20 reads");
+  assert.equal(new Set(pass1Reads).size, pass1Reads.length, "one read per thread");
+  assert.ok(pass1Reads.includes(busy), "the busy thread's rule-8 read is in the budget");
+  assert.equal(ctx.store.keepAliveGet(busy)!.profile_key, "prov-alpha/fast");
+  assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.skip" && e.payload.includes(`"threadId":"${busy}"`) && e.payload.includes('"reason":"thread-busy"')));
+  const all = [busy, ...l3, ...rs, ...warm];
+  const deferred = all.filter((id) => !pass1Reads.includes(id));
+  assert.equal(deferred.length, 11);
+  for (const id of deferred.filter((x) => l3.includes(x))) {
+    assert.equal(ctx.store.keepAliveGet(id)!.mode, "asleep");
+    assert.ok(!limitResetSends(ctx).some((s) => s.threadId === id), `${id}: L3 deferred`);
+  }
+  for (const id of deferred.filter((x) => rs.includes(x))) {
+    assert.equal(ctx.store.keepAliveGet(id)!.profile_key, "prov-beta", `${id}: profile not decided yet`);
+  }
+
+  ctx.advance(MIN);
+  ctx.contextCalls.length = 0;
+  await ctx.service.keepAlivePass();
+  assert.ok(ctx.contextCalls.length <= 20, `≤20 reads on pass 2, got ${ctx.contextCalls.length}`);
+  assert.deepEqual([...ctx.contextCalls.slice(0, deferred.length)].sort(), [...deferred].sort(), "deferred threads get the budget first");
+});
+
+test("§36.12 (42) one read per thread: sleep re-selection to a model-less key reuses the snapshot for L3; warm rule 8 reuses it on rule 10", async () => {
+  const ctx = createCtx({ profiles: { "prov-alpha": P42, "prov-alpha/fast": P42_FAST } });
+  seedAsleep42(ctx, "sleeper", { profileKey: "prov-beta", reason: "limit", asleepAt: T0 - 30 * MIN, openWork: true });
+  ctx.snapshotModels.set("sleeper", "slow"); // → model-less key "prov-alpha"
+  setResetUsage42(ctx);
+
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(ctx.contextCalls, ["sleeper"], "exactly 1 threads.context() call for the sleeper");
+  assert.equal(ctx.store.keepAliveGet("sleeper")!.profile_key, "prov-alpha");
+  assert.equal(limitResetSends(ctx).length, 1, "L3 decided from the same snapshot");
+
+  const warmCtx = createCtx({ profiles: { "prov-alpha/fast": P42_FAST } });
+  warmCtx.store.setThreadRole("warm", "orchestrator", "owner");
+  warmCtx.addThread("warm", { providerId: "prov-alpha" });
+  warmCtx.snapshotModels.set("warm", "fast");
+  warmCtx.addEvents("warm", [ev(1, "turn/completed", T0, { status: "completed" }, "t-warm")]);
+  warmCtx.store.insertTask({ taskKey: "W-42", projectId: "project-a", coordinatorThreadId: "warm", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
+  warmCtx.advance(25 * MIN);
+  await warmCtx.service.keepAlivePass();
+  assert.deepEqual(warmCtx.contextCalls, ["warm"], "rule-8 snapshot reused on rule 10");
+  assert.equal(warmCtx.sends.length, 1, "the warm ping is sent");
+});

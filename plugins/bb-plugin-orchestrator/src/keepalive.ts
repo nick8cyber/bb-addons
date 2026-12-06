@@ -1081,12 +1081,17 @@ export class KeepAliveService {
         const ownsKey = (key: string | null): key is string =>
           !!key && !!providerId && (key === providerId || key.startsWith(`${providerId}/`));
         let sleepKey: string | null = null;
+        // §36.6 п.2: at most one threads.context() read per thread per pass —
+        // a snapshot read for the profile (case «б») is reused by L3 (case «в»).
+        let sleepOptsModel: string | null | undefined;
+        let sleepSnapshotModel: string | null | undefined;
         if (providerId && Object.keys(profiles).some(ownsKey)) {
           if (ownsKey(state.profile_key) && profiles[state.profile_key]) {
             sleepKey = state.profile_key;
           } else {
             let sleepModel: string | null = null;
             try { sleepModel = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+            sleepOptsModel = sleepModel;
             // §36.2 п.1: model unknown from the last turn's options → the
             // threads.context() snapshot, same as the warm branch, within the
             // per-pass budget (§36.6 п.2). Budget exhausted → the profile is
@@ -1095,6 +1100,7 @@ export class KeepAliveService {
               if (contextBudget <= 0) continue;
               contextBudget--;
               ({ model: sleepModel } = await this.readSnapshotModel(threadId, role, nowMs));
+              sleepSnapshotModel = sleepModel;
             }
             sleepKey = selectProfile(profiles, providerId, sleepModel)?.key ?? null;
           }
@@ -1133,9 +1139,23 @@ export class KeepAliveService {
           if (entry && entry.status === "ok" && entry.fetchedAt > (state.asleep_at ?? 0) && nowMs - entry.fetchedAt <= USAGE_STALE_MS) {
             let threadModel: string | null = profileModel;
             if (!threadModel && entry.windows.some((w) => w.model)) {
-              try { threadModel = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+              if (sleepOptsModel !== undefined) {
+                threadModel = sleepOptsModel;
+              } else {
+                try { threadModel = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+              }
               if (!threadModel) {
-                try { threadModel = (await this.deps.threads.context({ threadId }))?.usage?.snapshot?.model ?? null; } catch {}
+                if (sleepSnapshotModel !== undefined) {
+                  // Case «б» already read the snapshot this pass — no second call.
+                  threadModel = sleepSnapshotModel;
+                } else {
+                  // §36.6 п.2в: the L3 snapshot read shares the per-pass budget.
+                  // Exhausted → L3 is not decided this pass: no message, no
+                  // wake, the thread stays asleep/limit until the next pass.
+                  if (contextBudget <= 0) continue;
+                  contextBudget--;
+                  ({ model: threadModel } = await this.readSnapshotModel(threadId, role, nowMs));
+                }
               }
             }
             const windows = applicableWindows(entry, threadModel);
@@ -1186,6 +1206,9 @@ export class KeepAliveService {
       try { opts = await this.deps.threads.defaultExecutionOptions({ threadId }); } catch {}
       model = opts?.model ?? null;
       let cachedContext: KeepAliveThreadContextResult | null = null;
+      // §36.6 п.2а: a rule-8 snapshot read is reused on rule 10 (even when it
+      // failed) — at most one threads.context() call per thread per pass.
+      let contextRead = false;
       if (!model && dto.providerId) {
         const ttlCandidates = Object.entries(profiles)
           .filter(([key]) => key === dto.providerId || key.startsWith(`${dto.providerId}/`))
@@ -1200,6 +1223,7 @@ export class KeepAliveService {
           if (contextBudget <= 0) continue;
           contextBudget--;
           ({ context: cachedContext, model } = await this.readSnapshotModel(threadId, role, nowMs));
+          contextRead = true;
         }
       }
 
@@ -1219,7 +1243,7 @@ export class KeepAliveService {
       }
 
       let ctx = cachedContext;
-      if (!ctx) {
+      if (!contextRead) {
         if (contextBudget <= 0) continue;
         contextBudget--;
         try { ctx = await this.deps.threads.context({ threadId }); } catch { ctx = null; }
