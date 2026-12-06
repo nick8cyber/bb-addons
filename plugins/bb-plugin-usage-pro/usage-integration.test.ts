@@ -2672,4 +2672,409 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     }
   });
 
+  // D9: usage-pro allows acp-devin from provider-devin while blocking acp-antigravity, acp-opencode, acp-cursor
+  it("PLUG-496: usage-pro fetches and renders acp-devin while blocking acp-antigravity, acp-opencode and acp-cursor", async () => {
+    const devinKey = "cognition:devin:org-devin-1:usr-devin-1";
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [
+        { pluginId: "provider-devin", displayName: "Devin provider" },
+        { pluginId: "source-acp", displayName: "Other ACP Sources" },
+      ],
+      inventories: {
+        "provider-devin": {
+          resources: [
+            {
+              id: "host-primary:acp-devin",
+              label: "Devin",
+              providerId: "acp-devin",
+              scope: { kind: "host", hostId: "host-primary", hostName: "Primary" },
+              accountKey: devinKey,
+            },
+          ],
+        },
+        "source-acp": {
+          resources: [
+            {
+              id: "res-acp-ag",
+              label: "ACP Antigravity",
+              providerId: "acp-antigravity",
+              scope: { kind: "host", hostId: "host-primary", hostName: "Primary" },
+              accountKey: null,
+            },
+            {
+              id: "res-acp-oc",
+              label: "ACP OpenCode",
+              providerId: "acp-opencode",
+              scope: { kind: "host", hostId: "host-primary", hostName: "Primary" },
+              accountKey: null,
+            },
+            {
+              id: "res-acp-cur",
+              label: "ACP Cursor",
+              providerId: "acp-cursor",
+              scope: { kind: "host", hostId: "host-primary", hostName: "Primary" },
+              accountKey: null,
+            },
+          ],
+        },
+      },
+      measurements: {
+        "provider-devin:host-primary:acp-devin": {
+          accountKey: devinKey,
+          observedAt: 1_700_000_005_000,
+          usage: {
+            status: "ok",
+            plan: { id: "max", multiplier: null },
+            accountEmail: "dev@example.test",
+            planLabel: "Max",
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly limit",
+                usedPercent: 15,
+                resetsAt: "2026-12-10T00:00:00.000Z",
+                model: null,
+                cost: null,
+              },
+            ],
+          },
+        },
+      },
+      providers: [
+        { id: "acp-devin", displayName: "Devin", logoUrl: null },
+        { id: "acp-antigravity", displayName: "Google Antigravity", logoUrl: null },
+        { id: "acp-opencode", displayName: "OpenCode", logoUrl: null },
+        { id: "acp-cursor", displayName: "Cursor", logoUrl: null },
+      ],
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snap = await h.registeredRpc.getUsage({
+      force: true,
+      machineIds: null,
+      providerId: null,
+      maxAgeMs: 0,
+    });
+
+    const fetchCalls = h.rpcCalls.filter((c) => c.method === usageFetchMethod);
+    expect(fetchCalls).toEqual([
+      { pluginId: "provider-devin", method: usageFetchMethod, resourceId: "host-primary:acp-devin" },
+    ]);
+
+    const primary = snap.machines.find((m: any) => m.id === "host-primary");
+    expect(primary.providers.map((p: any) => p.providerId)).toEqual(["acp-devin"]);
+    expect(primary.providers[0].accountKey).toBe(devinKey);
+    expect(primary.providers[0].observedAt).toBe(1_700_000_005_000);
+    expect(primary.providers[0].usage.status).toBe("ok");
+    expect(primary.providers[0].usage.planLabel).toBe("Max");
+    expect(primary.providers[0].usage.windows[0].usedPercent).toBe(15);
+  });
+
+  // D10: shared accountKey deduplicates across machines with freshest observedAt; distinct key stays separate; not_installed hidden
+  it("PLUG-496: acp-devin deduplicates shared accountKey across machines, isolates distinct key and hides not_installed", async () => {
+    const sharedKey = "cognition:devin:org-shared:usr-shared";
+    const distinctKey = "cognition:devin:personal:usr-other";
+
+    const h = setupHarness({
+      hosts: [
+        { id: "host-a", name: "Main", status: "connected" },
+        { id: "host-b", name: "Worker B", status: "connected" },
+        { id: "host-c", name: "Worker C", status: "connected" },
+        { id: "host-d", name: "Worker D", status: "connected" },
+      ],
+      primaryHostId: "host-a",
+      sources: [{ pluginId: "provider-devin", displayName: "Devin provider" }],
+      inventories: {
+        "provider-devin": {
+          resources: [
+            {
+              id: "host-a:acp-devin",
+              label: "Devin",
+              providerId: "acp-devin",
+              scope: { kind: "host", hostId: "host-a", hostName: "Main" },
+              accountKey: sharedKey,
+            },
+            {
+              id: "host-b:acp-devin",
+              label: "Devin",
+              providerId: "acp-devin",
+              scope: { kind: "host", hostId: "host-b", hostName: "Worker B" },
+              accountKey: sharedKey,
+            },
+            {
+              id: "host-c:acp-devin",
+              label: "Devin",
+              providerId: "acp-devin",
+              scope: { kind: "host", hostId: "host-c", hostName: "Worker C" },
+              accountKey: distinctKey,
+            },
+            {
+              id: "host-d:acp-devin",
+              label: "Devin",
+              providerId: "acp-devin",
+              scope: { kind: "host", hostId: "host-d", hostName: "Worker D" },
+              accountKey: null,
+            },
+          ],
+        },
+      },
+      measurements: {
+        "provider-devin:host-a:acp-devin": {
+          accountKey: sharedKey,
+          observedAt: 1_700_000_001_000,
+          usage: {
+            status: "ok",
+            plan: { id: "max", multiplier: null },
+            accountEmail: "shared@example.test",
+            planLabel: "Max",
+            windows: [
+              { id: "weekly", kind: "weekly", label: "Weekly limit", usedPercent: 40, resetsAt: "2026-12-10T00:00:00.000Z", model: null, cost: null },
+            ],
+          },
+        },
+        "provider-devin:host-b:acp-devin": {
+          accountKey: sharedKey,
+          observedAt: 1_700_000_009_000,
+          usage: {
+            status: "ok",
+            plan: { id: "max", multiplier: null },
+            accountEmail: "shared@example.test",
+            planLabel: "Max",
+            windows: [
+              { id: "weekly", kind: "weekly", label: "Weekly limit", usedPercent: 25, resetsAt: "2026-12-10T00:00:00.000Z", model: null, cost: null },
+            ],
+          },
+        },
+        "provider-devin:host-c:acp-devin": {
+          accountKey: distinctKey,
+          observedAt: 1_700_000_005_000,
+          usage: {
+            status: "ok",
+            plan: { id: "pro", multiplier: null },
+            accountEmail: "other@example.test",
+            planLabel: "Pro",
+            windows: [
+              { id: "weekly", kind: "weekly", label: "Weekly limit", usedPercent: 70, resetsAt: "2026-12-10T00:00:00.000Z", model: null, cost: null },
+            ],
+          },
+        },
+        "provider-devin:host-d:acp-devin": {
+          accountKey: null,
+          observedAt: null,
+          usage: {
+            status: "not_installed",
+            plan: null,
+            accountEmail: null,
+            planLabel: null,
+          },
+        },
+      },
+      providers: [{ id: "acp-devin", displayName: "Devin", logoUrl: null }],
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snap = await h.registeredRpc.getUsage({
+      force: true,
+      machineIds: null,
+      providerId: null,
+      maxAgeMs: 0,
+    });
+
+    // Feed real getUsage output into the bundle's buildLogicalQuotas
+    const bundle = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "app.bundle.js"), "utf8");
+    const extractFn = (name: string) => {
+      const marker = `function ${name}(`;
+      const start = bundle.indexOf(marker);
+      let paren = 0;
+      let argsEnd = -1;
+      for (let i = start + marker.length - 1; i < bundle.length; i += 1) {
+        if (bundle[i] === "(") paren += 1;
+        else if (bundle[i] === ")") { paren -= 1; if (paren === 0) { argsEnd = i; break; } }
+      }
+      const braceStart = bundle.indexOf("{", argsEnd);
+      let depth = 0;
+      let quote = "";
+      let escaped = false;
+      for (let i = braceStart; i < bundle.length; i += 1) {
+        const c = bundle[i];
+        if (quote) {
+          if (escaped) escaped = false;
+          else if (c === "\\") escaped = true;
+          else if (c === quote) quote = "";
+          continue;
+        }
+        if (c === '"' || c === "'" || c === "`") quote = c;
+        else if (c === "{") depth += 1;
+        else if (c === "}") { depth -= 1; if (depth === 0) return bundle.slice(start, i + 1); }
+      }
+      throw new Error(`unterminated ${name}`);
+    };
+    const fnNames = [
+      "configuredMachines",
+      "logicalMachines",
+      "machineProviderAccounts",
+      "normalizeLogicalAccountKey",
+      "machineSpecificPlanLabel",
+      "nonMachinePlanLabel",
+      "logicalWindowsForRow",
+      "logicalEntryUsable",
+      "compareLogicalObservations",
+      "logicalQuotaPlanLabel",
+      "completeLogicalQuota",
+      "buildLogicalQuotas",
+    ];
+    const helpers = new Function(`${fnNames.map(extractFn).join("\n")}; return { buildLogicalQuotas };`)();
+    const quotas = helpers.buildLogicalQuotas(snap.machines, "acp-devin", false);
+
+    expect(quotas).toHaveLength(2);
+    expect(quotas[0].key).toBe(`known:${JSON.stringify(["acp-devin", sharedKey])}`);
+    expect(quotas[0].entries.map((e: any) => e.machine.id)).toEqual(["host-a", "host-b"]);
+    expect(quotas[0].windows[0].usedPercent).toBe(25); // freshest observedAt (host-b)
+
+    expect(quotas[1].key).toBe(`known:${JSON.stringify(["acp-devin", distinctKey])}`);
+    expect(quotas[1].entries.map((e: any) => e.machine.id)).toEqual(["host-c"]);
+    expect(quotas[1].windows[0].usedPercent).toBe(70);
+
+    // host-d with not_installed is hidden
+    const allEntryMachineIds = quotas.flatMap((q: any) => q.entries.map((e: any) => e.machine.id));
+    expect(allEntryMachineIds).not.toContain("host-d");
+  });
+
+  // D11: providerOrder places acp-devin before acp-argon and normalizes Devin model window labels for formatWindowLabel
+  it("PLUG-496: providerOrder places acp-devin before acp-argon and normalizes Devin model window labels for formatWindowLabel", async () => {
+    const argonDir = path.join(tmpUserHome, ".bb", "plugins", "provider-argon");
+    fs.mkdirSync(argonDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(argonDir, "accounts-usage.json"),
+      JSON.stringify({
+        accounts: {
+          "argon-acc": {
+            daily: { percent: 10, resetEpochSec: 1_800_000_000 },
+            weekly: { percent: 20, resetEpochSec: 1_800_100_000 },
+            tier: "pro",
+            updatedAt: currentTime,
+            stale: false,
+          },
+        },
+      }),
+    );
+
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [
+        { pluginId: "source-codex", displayName: "Codex" },
+        { pluginId: "source-claude", displayName: "Claude" },
+        { pluginId: "provider-devin", displayName: "Devin" },
+      ],
+      inventories: {
+        "source-codex": {
+          resources: [
+            { id: "res-codex", label: "Codex", providerId: "codex", scope: { kind: "host", hostId: "host-primary", hostName: "Primary" }, accountKey: "openai:chatgpt:acc-1" },
+          ],
+        },
+        "source-claude": {
+          resources: [
+            { id: "res-claude", label: "Claude", providerId: "claude-code", scope: { kind: "host", hostId: "host-primary", hostName: "Primary" }, accountKey: "anthropic:account:acc-1" },
+          ],
+        },
+        "provider-devin": {
+          resources: [
+            { id: "host-primary:acp-devin", label: "Devin", providerId: "acp-devin", scope: { kind: "host", hostId: "host-primary", hostName: "Primary" }, accountKey: "cognition:devin:org-1:usr-1" },
+          ],
+        },
+      },
+      measurements: {
+        "source-codex:res-codex": {
+          accountKey: "openai:chatgpt:acc-1",
+          observedAt: currentTime,
+          usage: { status: "ok", plan: { id: "plus", multiplier: null }, accountEmail: "c@example.test", planLabel: "Plus", windows: [{ id: "w1", kind: "weekly", label: "Weekly limit", usedPercent: 10, resetsAt: null, model: null, cost: null }] },
+        },
+        "source-claude:res-claude": {
+          accountKey: "anthropic:account:acc-1",
+          observedAt: currentTime,
+          usage: { status: "ok", plan: { id: "max", multiplier: null }, accountEmail: "cl@example.test", planLabel: "Max", windows: [{ id: "w1", kind: "weekly", label: "Weekly limit", usedPercent: 15, resetsAt: null, model: null, cost: null }] },
+        },
+        "provider-devin:host-primary:acp-devin": {
+          accountKey: "cognition:devin:org-1:usr-1",
+          observedAt: currentTime,
+          usage: {
+            status: "ok",
+            plan: { id: "max", multiplier: null },
+            accountEmail: "dev@example.test",
+            planLabel: "Max",
+            windows: [
+              { id: "daily", kind: "daily", label: "Daily limit", usedPercent: 10, resetsAt: null, model: null, cost: null },
+              { id: "weekly", kind: "weekly", label: "Weekly limit", usedPercent: 20, resetsAt: null, model: null, cost: null },
+              { id: "model:daily:swe-2-1", kind: "daily", label: "Daily · SWE-2.1", usedPercent: 30, resetsAt: null, model: "SWE-2.1", cost: null },
+              { id: "model:weekly:swe-2-1", kind: "weekly", label: "Weekly · SWE-2.1", usedPercent: 40, resetsAt: null, model: "SWE-2.1", cost: null },
+              { id: "billing-cycle", kind: "custom", label: "Billing cycle", usedPercent: 50, resetsAt: null, model: null, cost: { usedUsdCents: 500, limitUsdCents: 1000 } },
+              { id: "acu-limit", kind: "custom", label: "ACU limit", usedPercent: 60, resetsAt: null, model: null, cost: null },
+              { id: "extra-usage", kind: "custom", label: "Extra usage", usedPercent: 70, resetsAt: null, model: null, cost: null },
+              { id: "prompt-credits", kind: "custom", label: "Prompt credits", usedPercent: 80, resetsAt: null, model: null, cost: null },
+              { id: "flow-credits", kind: "custom", label: "Flow credits", usedPercent: 90, resetsAt: null, model: null, cost: null },
+            ],
+          },
+        },
+      },
+      providers: [
+        { id: "acp-argon", displayName: "Gemini Web", logoUrl: null },
+        { id: "acp-devin", displayName: "Devin", logoUrl: null },
+        { id: "claude-code", displayName: "Claude", logoUrl: null },
+        { id: "codex", displayName: "Codex", logoUrl: null },
+      ],
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snap = await h.registeredRpc.getUsage({
+      force: true,
+      machineIds: null,
+      providerId: null,
+      maxAgeMs: 0,
+    });
+
+    const primary = snap.machines.find((m: any) => m.id === "host-primary");
+    expect(primary.providers.map((p: any) => p.providerId)).toEqual([
+      "codex",
+      "claude-code",
+      "acp-devin",
+      "acp-argon",
+    ]);
+
+    const devinCard = primary.providers.find((p: any) => p.providerId === "acp-devin");
+    const normalizedLabels = devinCard.usage.windows.map((w: any) => w.label);
+    // Verify normalizeUsageMeasurement rewrote daily/weekly model labels as documented
+    expect(normalizedLabels).toEqual([
+      "Daily limit",
+      "Weekly limit",
+      "Daily limit · SWE-2.1",
+      "Weekly · SWE-2.1",
+      "Billing cycle",
+      "ACU limit",
+      "Extra usage",
+      "Prompt credits",
+      "Flow credits",
+    ]);
+
+    // Verify real chain: normalizeUsageMeasurement -> formatWindowLabel (from app.bundle.js)
+    const bundle = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "app.bundle.js"), "utf8");
+    const start = bundle.indexOf("function formatWindowLabel(");
+    const end = bundle.indexOf("function sortUsageWindows(", start);
+    const { formatWindowLabel } = new Function(`${bundle.slice(start, end)}; return { formatWindowLabel };`)();
+    expect(normalizedLabels.map(formatWindowLabel)).toEqual([
+      "Дневной лимит",
+      "Недельный лимит",
+      "День (SWE-2.1)",
+      "Неделя (SWE-2.1)",
+      "Лимит цикла",
+      "Лимит ACU",
+      "Доп. баланс (Extra usage)",
+      "Кредиты запросов",
+      "Кредиты действий",
+    ]);
+  });
+
 });

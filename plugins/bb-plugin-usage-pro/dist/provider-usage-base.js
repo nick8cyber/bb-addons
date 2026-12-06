@@ -12,6 +12,7 @@ import {
   createArgonUsage,
   formatArgonAge
 } from "../argon-usage.js";
+const ALLOWED_ACP_SOURCE_PROVIDER_IDS = new Set(["acp-devin"]);
 const require = __createRequire(import.meta.url);
 const __bbUserHome = require("node:os").homedir();
 const __bbToolPath = [`${__bbUserHome}/.local/bin`, `${__bbUserHome}/.npm-global/bin`, "/usr/local/bin", "/usr/bin", "/bin"].join(":");
@@ -16602,7 +16603,7 @@ function providerUsagePlugin(bb, options = {}) {
 
     const selected = [...inventories.values()].flatMap(
       (source) => source.resources.filter((resource) => {
-        if (resource.providerId.startsWith("acp-")) return false;
+        if (resource.providerId.startsWith("acp-") && !ALLOWED_ACP_SOURCE_PROVIDER_IDS.has(resource.providerId)) return false;
         const machineId = resource.scope.kind === "shared" ? (hosts[0]?.id ?? `source:${source.pluginId}`) : resource.scope.hostId;
         return (request.providerId === null || resource.providerId === request.providerId) &&
                (request.machineIds === null || request.machineIds.includes(machineId)) &&
@@ -16723,7 +16724,7 @@ function providerUsagePlugin(bb, options = {}) {
         const sourceName = source.label ?? sources.find((item) => item.pluginId === source.pluginId)?.displayName ?? source.pluginId;
 
         for (const resource of source.resources) {
-          if (resource.providerId.startsWith("acp-")) continue;
+          if (resource.providerId.startsWith("acp-") && !ALLOWED_ACP_SOURCE_PROVIDER_IDS.has(resource.providerId)) continue;
 
           const machineId = resource.scope.kind === "shared" ? (hosts[0]?.id ?? `source:${source.pluginId}`) : resource.scope.hostId;
           if (machineId !== machine.id) continue;
@@ -16907,14 +16908,15 @@ function providerUsagePlugin(bb, options = {}) {
         }
       }
       machine.providers = machine.providers.filter((p) =>
-        !p.providerId.startsWith("acp-") || p.providerId === ARGON_PROVIDER_ID);
+        !p.providerId.startsWith("acp-") || p.providerId === ARGON_PROVIDER_ID || ALLOWED_ACP_SOURCE_PROVIDER_IDS.has(p.providerId));
     }
 
     const providerOrder = new Map([
       ["codex", 0],
       ["claude-code", 1],
       ["agy", 2],
-      ["acp-argon", 3]
+      ["acp-devin", 3],
+      ["acp-argon", 4]
     ]);
     for (const machine of machines) {
       machine.providers.sort(
