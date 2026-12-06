@@ -1027,7 +1027,7 @@ export const EN: Record<string, string> = {
   "jn.rescueNotDelivered": "{reason}{err} — {ref} {path}",
   "jn.failLine": "[orchestrator] thread {id} {reason} with unsaved work, the snapshot FAILED ({step}: {error}) — copy {path} goes under BB cleanup within ≤5 minutes, check manually",
   "jn.partialSuffix": " (the snapshot is partial — some files were not saved)",
-  "jn.rescueLine": "[orchestrator] executor {id} {reason} with unsaved work{partial} — snapshot: {ref}. Restore into a new copy: git -C {repo} worktree add {dir} {ref}^1 && git -C {dir} stash apply {ref}",
+  "jn.rescueLine": "[orchestrator] executor {id} {reason} with unsaved work{partial} — snapshot: {ref}. Restore into a new copy: git -C {repo} worktree add {dir} {ref}^1 && git -C {dir} stash apply --index {ref}",
   "cli.cancelUsage": "usage: bb orchestrator cancel <delegationId|threadId>",
   "cli.mergeUsage": "usage: bb orchestrator merge <KEY|delegationId> [--into <branch>] [--no-autofix] [--dry-run]",
   "cli.mergeNoThread": "merge works only from a bb thread (BB_THREAD_ID is absent)",

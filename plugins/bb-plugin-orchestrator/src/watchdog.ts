@@ -850,6 +850,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   const finishReleaseAuditWithoutSuccessor = (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
+    chainReason = "not-reissuable",
   ) => {
     if (
       row.level === RELEASE_AUDIT_LEVEL &&
@@ -858,7 +859,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // Active rows end the stop-wait hold; terminal pre-spawn rows already
       // have their outcome and this same transactional write removes the
       // marker while giving them the required finished_at terminal stamp.
-      store.finishReissuePending(row.id, outcomeTerminalStatus(outcome));
+      store.finalizeChain(row.id, outcomeTerminalStatus(outcome), chainReason, now());
     } else {
       store.clearSetupError(row.id, "reissue-pending");
     }
@@ -1230,8 +1231,33 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   // ── Outcomes (§5.3, §5.4) ────────────────────────────────────────────
 
+  /**
+   * §5.4: rows whose reissue decision is being made by a live path right
+   * now (ref-counted: `afterOutcomeStatus` nests `outcomeAndMaybeReissue`).
+   * The `reissue-decision-pending` reconcile pass skips them — the marker
+   * is already in the row while the live path awaits the stop, and a
+   * second decision would send a duplicate coordinator message.
+   */
+  const decisionInFlight = new Map<number, number>();
+  const withDecision = async <R>(id: number, fn: () => Promise<R>): Promise<R> => {
+    decisionInFlight.set(id, (decisionInFlight.get(id) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const n = (decisionInFlight.get(id) ?? 1) - 1;
+      if (n > 0) decisionInFlight.set(id, n);
+      else decisionInFlight.delete(id);
+    }
+  };
+
   /** §5.4: report the outcome, and auto-reissue when the level allows. */
-  const outcomeAndMaybeReissue = async (
+  const outcomeAndMaybeReissue = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "unavailable" | "failed",
+    detail: string,
+  ) => withDecision(row.id, () => outcomeAndMaybeReissueInner(row, outcome, detail));
+
+  const outcomeAndMaybeReissueInner = async (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
@@ -1413,6 +1439,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           if (!contract || !contract.approvalId || !contract.approvalId.startsWith("appr:")) {
             const errMsg = `spec-gate-violation: задача ${row.task_key} не имеет согласованного договора спецификации`;
             store.addSetupError(row.id, "spec-before-code-gate", errMsg);
+            store.finalizeChain(
+              row.id,
+              outcomeTerminalStatus(outcome),
+              "not-reissuable",
+              now(),
+            );
             await report(
               row,
               t("wd.reissueRefused", {
@@ -1446,7 +1478,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         if (!readReleaseAuditInput(store, current, t)) {
           store.inTransaction(() => {
             store.setSetupError(current.id, "audit-input-lost", t("rel.auditInputLost"));
-            store.finishReissuePending(current.id, "failed");
+            store.markFailedFinal(current.id, "excluded:audit-input-lost", now());
           });
           return;
         }
@@ -1468,7 +1500,12 @@ export function createWatchdog(deps: WatchdogDeps) {
         const current = store.get(row.id) ?? row;
         // ADR-0049: the insert itself failed — no successor is coming,
         // the hold must end so the pump can finish the release.
-        finishReleaseAuditWithoutSuccessor(row, outcome);
+        store.finalizeChain(
+          row.id,
+          outcomeTerminalStatus(outcome),
+          "manual-active",
+          now(),
+        );
         if (!hasSetupError(current, "reissue-conflict")) {
           store.addSetupError(row.id, "reissue-conflict", message(e));
           await report(
@@ -1569,7 +1606,12 @@ export function createWatchdog(deps: WatchdogDeps) {
         store.setSetupError(row.id, error.code, JSON.stringify({
           message: error.message, hint: error.hint, details: error.details,
         }));
-        finishReleaseAuditWithoutSuccessor(current, outcome);
+        store.finalizeChain(
+          current.id,
+          outcomeTerminalStatus(outcome),
+          "not-reissuable",
+          now(),
+        );
         return true;
       });
       if (recorded && (row.level !== RELEASE_AUDIT_LEVEL || !isZeroLeakRefusal(error))) {
@@ -1582,9 +1624,23 @@ export function createWatchdog(deps: WatchdogDeps) {
       : nextName
         ? t("wd.rowGone")
         : t("wd.noRoute");
+    const chainReason = !info.level?.autoFallback
+      ? "auto-fallback-off"
+      : hasSetupError(row, "audit-input-lost")
+        ? "excluded:audit-input-lost"
+        : hasSetupError(row, "review-verdict-unreadable")
+          ? "excluded:review-verdict-unreadable"
+          : !nextName
+            ? "no-next-route"
+            : "not-reissuable";
     // ADR-0049: no successor will be inserted (refused, no route, row
     // gone) — the hold ends here; the pump reads the terminal outcome.
-    finishReleaseAuditWithoutSuccessor(row, outcome);
+    store.finalizeChain(
+      row.id,
+      outcomeTerminalStatus(outcome),
+      chainReason,
+      now(),
+    );
     await report(
       row,
       t("wd.reissueCoordinator", {
@@ -1601,7 +1657,13 @@ export function createWatchdog(deps: WatchdogDeps) {
    * stands, the coordinator hears about it once, and the §7 reconcile
    * retries the stop (rows with a `watchdog-stop` setup error).
    */
-  const afterOutcomeStatus = async (
+  const afterOutcomeStatus = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "failed",
+    detail: string,
+  ) => withDecision(row.id, () => afterOutcomeStatusInner(row, outcome, detail));
+
+  const afterOutcomeStatusInner = async (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "failed",
     detail: string,
@@ -1693,7 +1755,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
       markReleaseAuditReissuePending(fresh, "stalled");
     } else {
-      store.setStatus(fresh.id, "stalled"); // status first, stop second (§5.3)
+      store.setOutcomeStatus(fresh.id, "stalled", now()); // status + reissue-decision-pending (§5.4)
     }
     clearMarks(fresh.id);
     await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "stalled", detail);
@@ -1708,7 +1770,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
       markReleaseAuditReissuePending(fresh, "quota");
     } else {
-      store.setStatus(fresh.id, "quota"); // status first, stop second (§5.3)
+      store.setOutcomeStatus(fresh.id, "quota", now()); // status + reissue-decision-pending (§5.4)
     }
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
@@ -1718,7 +1780,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     for (const group of await info.quotaGroups()) {
       store.hold(group, now() + holdMs, detail.slice(0, 200));
     }
-    await afterOutcomeStatus(fresh, "quota", detail);
+    await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "quota", detail);
   };
 
   /**
@@ -1737,7 +1799,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
       markReleaseAuditReissuePending(fresh, "unavailable");
     } else {
-      store.setStatus(fresh.id, "stalled"); // §5.3: unavailable lands as stalled
+      store.setOutcomeStatus(fresh.id, "stalled", now()); // §5.3/§5.4: unavailable lands as stalled
     }
     clearMarks(fresh.id);
     const reason = t("wd.unavailableReason", { detail: detail.slice(0, 180) });
@@ -1746,7 +1808,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       (p3?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
     store.hold(fresh.route, now() + holdMs, reason);
     store.addSetupError(fresh.id, "outcome-detail", reason);
-    await outcomeAndMaybeReissue(fresh, "unavailable", detail);
+    await outcomeAndMaybeReissue(store.get(fresh.id) ?? fresh, "unavailable", detail);
   };
 
   /**
@@ -1779,7 +1841,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     ) {
       markReleaseAuditReissuePending(curBefore, "unavailable");
     }
-    store.setStatus(row.id, "stalled");
+    store.setOutcomeStatus(row.id, "stalled", now());
     store.hold(row.route, now() + holdMs, reason);
     store.addSetupError(row.id, "outcome-detail", reason);
     await outcomeAndMaybeReissue(store.get(row.id) ?? row, "unavailable", text);
@@ -1789,38 +1851,57 @@ export function createWatchdog(deps: WatchdogDeps) {
   const toFailed = async (row: DelegationRow, errorText: string) => {
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status)) return;
-    if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
-      markReleaseAuditReissuePending(fresh, "failed");
-    } else {
-      store.setStatus(fresh.id, "failed"); // status first, stop second (§5.3)
-    }
-    clearMarks(fresh.id);
     const info = await routeInfo(fresh);
-    // §5.4 r23: `failed` reissues through the same confirmed-stop gate —
-    // without it a dead executor stayed `failed` forever (503 UNAVAILABLE
-    // on a review route was the live case that motivated ADR-0024).
-    if (info.level?.autoFallback) {
-      await afterOutcomeStatus(fresh, "failed", errorText);
+    const cur = store.get(fresh.id);
+    if (!cur || !isActive(cur.status)) return;
+    const exclCode = hasSetupError(cur, "audit-input-lost")
+      ? "audit-input-lost"
+      : hasSetupError(cur, "review-verdict-unreadable")
+        ? "review-verdict-unreadable"
+        : hasSetupError(cur, "spec-code-violation")
+          ? "spec-code-violation"
+          : null;
+    if (cur.level === RELEASE_AUDIT_LEVEL && isActive(cur.status) && !exclCode) {
+      markReleaseAuditReissuePending(cur, "failed");
+      clearMarks(cur.id);
+      await afterOutcomeStatus(store.get(cur.id) ?? cur, "failed", errorText);
       return;
     }
+    // §5.4 r23/r34.38: `failed` with autoFallback reissues through the
+    // confirmed-stop gate (`reissue-decision-pending` in the same UPDATE).
+    // Without autoFallback (or with an exclusion code), `markFailedFinal`
+    // stamps `status = 'failed'`, `finished_at` and `chain-exhausted` in
+    // one single UPDATE — no undecided intermediate state exists.
+    if (info.level?.autoFallback && !exclCode) {
+      if (!store.setOutcomeStatus(cur.id, "failed", now())) return;
+      clearMarks(cur.id);
+      await afterOutcomeStatus(store.get(cur.id) ?? cur, "failed", errorText);
+      return;
+    }
+    const finalReason = exclCode
+      ? `excluded:${exclCode}`
+      : "auto-fallback-off";
+    if (!store.markFailedFinal(cur.id, finalReason, now())) return;
+    clearMarks(cur.id);
+    const updated = store.get(cur.id) ?? cur;
     // §16.1/PLUG-184: a final `failed` without autoFallback still owns a
     // stop — the queued BB auto-retry is cancelled first so the dead
     // executor cannot lift back; a failed cancel retries through the
     // §7 watchdog-stop loop.
-    const cancelled = await ensureRetryCancelled(fresh);
+    const cancelled = await ensureRetryCancelled(updated);
     if (cancelled !== true) {
       store.addSetupError(
-        fresh.id,
+        updated.id,
         "watchdog-stop",
         t("wd.stopNotConfirmed", { cancelled }),
       );
     }
     await report(
-      fresh,
+      updated,
       t("wd.failedReport", {
-        task: fresh.task_key,
-        route: fresh.route,
-        thread: fresh.thread_id ?? "—",
+        task: updated.task_key,
+        route: updated.route,
+        thread: updated.thread_id ?? "—",
         error: errorText.slice(0, 300),
       }),
     );
@@ -3421,7 +3502,12 @@ ${specNextStep}` : ""),
                 "review-verdict-unreadable",
                 `verdict unreadable after ${count} ticks`,
               );
-              transitioned = store.setStatusIf(row.id, "running", "failed");
+              transitioned = store.markFailedFinal(
+                row.id,
+                "excluded:review-verdict-unreadable",
+                now(),
+                ["running"],
+              );
             });
             if (transitioned) {
               clearMarks(row.id);
@@ -3567,8 +3653,17 @@ ${specNextStep}` : ""),
         const specDiff = await specRoundCodePaths(row);
         if (specDiff.codePaths.length > 0) {
           const files = specDiff.codePaths.slice(0, 5).join(", ");
-          store.addSetupError(row.id, "spec-code-violation", files);
-          if (!store.setStatusIf(row.id, "running", "failed")) return;
+          let moved = false;
+          store.inTransaction(() => {
+            store.addSetupError(row.id, "spec-code-violation", files);
+            moved = store.markFailedFinal(
+              row.id,
+              "excluded:spec-code-violation",
+              now(),
+              ["running"],
+            );
+          });
+          if (!moved) return;
           clearMarks(row.id);
           const failed = store.get(row.id) ?? row;
           await report(
@@ -5659,6 +5754,7 @@ ${specNextStep}` : ""),
       if (row.level !== RELEASE_AUDIT_LEVEL) continue;
       if (!hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "watchdog-stop")) continue;
+      if (decisionInFlight.has(row.id)) continue;
       summary.scanned++;
       try {
         const cur = store.get(row.id) ?? row;
@@ -5691,12 +5787,19 @@ ${specNextStep}` : ""),
       }
     }
 
-    // §5.4 rev 13/23: stalled/quota/failed rows whose stop never confirmed
-    // get the stop retried; once confirmed, the reissue decision runs as
-    // usual. §7: bounded by retry_count — exhausted rows stop retrying.
+    // §5.4 rev 13/23 & r34.38: stalled/quota/failed rows whose stop never
+    // confirmed (`watchdog-stop`) or whose §5.4 reissue decision crashed
+    // before completing (`reissue-decision-pending`) get finished here.
+    // §7: bounded by retry_count — exhausted rows stop retrying.
     for (const row of store.listByStatuses(["stalled", "quota", "failed"])) {
-      if (!hasSetupError(row, "watchdog-stop")) continue;
+      const hasStop = hasSetupError(row, "watchdog-stop");
+      const hasPendingDecision = hasSetupError(row, "reissue-decision-pending");
+      if (!hasStop && !hasPendingDecision) continue;
+      // A live outcome path is deciding this row right now (§5.4).
+      if (decisionInFlight.has(row.id)) continue;
+      if (row.level === RELEASE_AUDIT_LEVEL && hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "retry-exhausted")) continue;
+      if (hasSetupError(row, "coordinator-cancel") || hasSetupError(row, "coordinator-cancel-pending")) continue;
       summary.scanned++;
       try {
         if (await confirmStop(row)) {
@@ -5709,7 +5812,7 @@ ${specNextStep}` : ""),
           // PLUG-190: `failed` on a level without autoFallback was already
           // reported by toFailed — the retry only owed the auto-retry
           // cancel, not a second «завершился с ошибкой» message.
-          if (cur.status === "failed") {
+          if (cur.status === "failed" && !hasSetupError(cur, "reissue-decision-pending")) {
             const info = await routeInfo(cur);
             if (!info.level?.autoFallback) continue;
           }

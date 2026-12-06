@@ -7530,6 +7530,7 @@ export async function createPlugin(
                       `removed ${res.removedCopies} copies, ` +
                       `${res.removedBranches} branches, ` +
                       `${res.archivedThreads} threads, ` +
+                      `${res.emptyShellsRemoved} empty shells, ` +
                       `freed ${Math.round(res.freedKb / 1024)} MB, ` +
                       `ready ${res.ready}` +
                       (res.orphanBranches
