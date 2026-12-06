@@ -4414,6 +4414,7 @@ async function runReleaseSteps(
       cmd: deps.cmd,
       repoRoot: repo,
       publishedSha: postSyncSha,
+      remoteBaseSha,
       project,
       policy: ctx.policyLoad.policy,
       workGraphMode: effectiveWorkGraphMode,
