@@ -111,6 +111,12 @@ function git(cwd: string, args: string[]): string {
 interface StubPluginSpec {
   name: string;
   testScript: string;
+  /**
+   * Body of a stub `tsc` in `node_modules/.bin` plus a `tsconfig.json`, so the
+   * scenario also runs `tsc --noEmit` (r11.22 §4: the lock interval covers
+   * `npm test` + `tsc`).
+   */
+  tscBody?: string;
 }
 
 interface TempRepoFixture {
@@ -120,6 +126,22 @@ interface TempRepoFixture {
   commonDir: string;
   lockFile: string;
   cleanup: () => void;
+}
+
+/**
+ * Prepares the plugin's `node_modules` so `deps_ok` is satisfied (no `npm ci`)
+ * and installs a stub `tsc` when a `tsc` script body is given. `tsconfig.json`
+ * is tracked so the scenario sees `has_tsc=1`.
+ */
+function installStubDeps(dir: string, tscBody?: string): void {
+  mkdirSync(join(dir, "node_modules"), { recursive: true });
+  if (tscBody === undefined) return;
+  const binDir = join(dir, "node_modules", ".bin");
+  mkdirSync(binDir, { recursive: true });
+  const tsc = join(binDir, "tsc");
+  writeFileSync(tsc, `#!/bin/sh\nexec node -e '${tscBody}'\n`);
+  chmodSync(tsc, 0o755);
+  writeFileSync(join(dir, "tsconfig.json"), "{}\n");
 }
 
 function makeTempRepo(plugins: StubPluginSpec[]): TempRepoFixture {
@@ -164,7 +186,7 @@ function makeTempRepo(plugins: StubPluginSpec[]): TempRepoFixture {
   for (const p of plugins) {
     const dir = join(wt1, "plugins", p.name);
     writeFileSync(join(dir, "index.js"), "export const v = 1;\n");
-    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    installStubDeps(dir, p.tscBody);
   }
   git(wt1, ["add", "."]);
   git(wt1, ["commit", "-m", "feat-1"]);
@@ -174,7 +196,7 @@ function makeTempRepo(plugins: StubPluginSpec[]): TempRepoFixture {
   for (const p of plugins) {
     const dir = join(wt2, "plugins", p.name);
     writeFileSync(join(dir, "index.js"), "export const v = 2;\n");
-    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    installStubDeps(dir, p.tscBody);
   }
   git(wt2, ["add", "."]);
   git(wt2, ["commit", "-m", "feat-2"]);
@@ -253,8 +275,13 @@ test(
     const logFile = join(logDir, "intervals.jsonl");
     const releaseFile = join(logDir, "release-r1");
     // r1 waits for releaseFile (written once r2 prints "waiting for run lock"), with a 8s safety ceiling.
-    const testScript = `node -e 'const fs=require("fs");const id=process.env.RUN_ID;const log=${JSON.stringify(logFile)};const gate=${JSON.stringify(releaseFile)};fs.appendFileSync(log,JSON.stringify({id,ev:"start",t:Date.now()})+"\\n");const finish=()=>{fs.appendFileSync(log,JSON.stringify({id,ev:"end",t:Date.now()})+"\\n");process.exit(0);};if(id!=="r1"){setTimeout(finish,50);}else{const dl=Date.now()+8000;const iv=setInterval(()=>{if(fs.existsSync(gate)||Date.now()>dl){clearInterval(iv);finish();}},20);}'`;
-    const fix = makeTempRepo([{ name: "stub-a", testScript }]);
+    // Both r1 and r2 log `test.start` / `test.end` from npm test; the stub tsc
+    // then logs `tsc.start` / `tsc.end` after a visible sleep. The full lock
+    // interval is [test.start … tsc.end]: it must not overlap between runs.
+    const logFns = `const fs=require("fs");const id=process.env.RUN_ID;const log=${JSON.stringify(logFile)};const mark=(ev)=>fs.appendFileSync(log,JSON.stringify({id,ev,t:Date.now()})+"\\n");`;
+    const testScript = `node -e '${logFns}mark("test.start");const gate=${JSON.stringify(releaseFile)};const finish=()=>{mark("test.end");process.exit(0);};if(id!=="r1"){setTimeout(finish,50);}else{const dl=Date.now()+8000;const iv=setInterval(()=>{if(fs.existsSync(gate)||Date.now()>dl){clearInterval(iv);finish();}},20);}'`;
+    const tscBody = `${logFns}mark("tsc.start");setTimeout(()=>{mark("tsc.end");process.exit(0);},300);`;
+    const fix = makeTempRepo([{ name: "stub-a", testScript, tscBody }]);
     try {
       const p1 = runScript(fix.wt1, ["main"], { RUN_ID: "r1" });
       // Wait until r1 has entered npm test (and holds the lock) before launching r2.
@@ -290,16 +317,42 @@ test(
       assert.match(r2.stdout, /run lock acquired after \d+s/);
       assert.doesNotMatch(r1.stderr, /run queue busy/);
       assert.doesNotMatch(r2.stderr, /run queue busy/);
+      // The scenario must have actually run tsc in both worktrees, otherwise
+      // the lock held across tsc is not exercised at all.
+      assert.match(r1.stdout, /npx --no-install tsc --noEmit/);
+      assert.match(r2.stdout, /npx --no-install tsc --noEmit/);
 
       const events = readFileSync(logFile, "utf8")
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l) as { id: string; ev: string; t: number });
-      const r1End = events.find((e) => e.id === "r1" && e.ev === "end")!.t;
-      const r2Start = events.find((e) => e.id === "r2" && e.ev === "start")!.t;
+      const at = (id: string, ev: string): number => {
+        const e = events.find((x) => x.id === id && x.ev === ev);
+        assert.ok(e, `missing ${id}/${ev} marker in ${JSON.stringify(events)}`);
+        return e!.t;
+      };
+      const fullInterval = (id: string): [number, number] => {
+        const start = at(id, "test.start");
+        const end = at(id, "tsc.end");
+        assert.ok(end > start, `${id}: tsc.end must follow test.start`);
+        return [start, end];
+      };
+      for (const id of ["r1", "r2"]) {
+        // tsc begins only after npm test ended inside the same run.
+        assert.ok(
+          at(id, "tsc.start") >= at(id, "test.end"),
+          `${id}: tsc.start must follow test.end`,
+        );
+      }
+      const [r1Start, r1End] = fullInterval("r1");
+      const [r2Start, r2End] = fullInterval("r2");
+      // Full lock intervals must not overlap at all: releasing the lock between
+      // npm test and tsc would let the other run's npm test start inside this
+      // interval and fail this assertion.
       assert.ok(
-        r1End <= r2Start,
-        `expected non-overlapping runs: r1.end=${r1End} <= r2.start=${r2Start}`,
+        r1End <= r2Start || r2End <= r1Start,
+        `expected non-overlapping [npm test … tsc] intervals: ` +
+          `r1=[${r1Start}..${r1End}], r2=[${r2Start}..${r2End}]`,
       );
     } finally {
       fix.cleanup();
