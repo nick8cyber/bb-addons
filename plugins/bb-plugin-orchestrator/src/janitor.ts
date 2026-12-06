@@ -7192,23 +7192,6 @@ export function createJanitor(deps: JanitorDeps) {
         continue;
       }
 
-      // §15.2 п.1: pre-archive re-read of visibility gate right before archive.
-      const freshThreads = await listThreads();
-      if (freshThreads === null) {
-        keepEnv(envId, "threads-unknown");
-        continue;
-      }
-      const freshEnvThreads = freshThreads.filter(
-        (x) => x.environmentId === envId && liveThread(x),
-      );
-      const freshVisBlocked = taskVisibilityBlocked(
-        cascadeThreadsForEnv(freshEnvThreads, freshThreads),
-      );
-      if (freshVisBlocked) {
-        keepEnv(envId, freshVisBlocked);
-        continue;
-      }
-
       // Вершины — в журнал и базу ДО архива (сбой ниже оставляет SHA).
       const tip = tipSha ?? headSha ?? null;
       log.info?.(
@@ -7222,31 +7205,142 @@ export function createJanitor(deps: JanitorDeps) {
           projectId: env?.projectId ?? null,
           path,
           branch: envBranch,
-          threadId: freshEnvThreads[0]?.id ?? null,
+          threadId: envThreads[0]?.id ?? null,
           state: "kept",
           reason: "removing",
           tipSha: tip,
         },
         at,
       );
-      // Архив живых тредов среды (каскад детей делает BB). Отказ —
-      // разархив уже заархивированных, копия остаётся.
+      // §15.2 п.1/§22 п.5: every archive call gets its own fresh gate —
+      // a thread may become visible, active, delegated or gain a pending
+      // interaction while the previous archive is running. Children go
+      // before parents; a late refusal rolls the whole series back.
       const done: string[] = [];
-      let archiveFailed = false;
-      for (const x of freshEnvThreads) {
-        const res = await deps.bbCli.run(["thread", "archive", x.id]);
-        if (res.exitCode !== 0) {
-          archiveFailed = true;
-          for (const u of done) {
-            await deps.bbCli.run(["thread", "unarchive", u]);
+      const doneSet = new Set<string>();
+      const liveInSeries = (x: ThreadDto) =>
+        liveThread(x) && !doneSet.has(x.id);
+      const rollbackArchived = async () => {
+        for (const u of [...done].reverse()) {
+          const back = await deps.bbCli.run(["thread", "unarchive", u]);
+          if (back.exitCode !== 0) {
+            log.warn?.(
+              `orchestrator janitor: unarchive ${u} failed: ` +
+                (back.stderr.trim() || `exit ${back.exitCode}`),
+            );
+          } else {
+            summary.threadsArchived -= 1;
           }
+        }
+      };
+      let archiveBlock: string | null = null;
+      for (;;) {
+        const freshThreads = await listThreads();
+        if (freshThreads === null) {
+          archiveBlock = "threads-unknown";
           break;
         }
-        done.push(x.id);
+        const remaining = freshThreads.filter(
+          (x) => x.environmentId === envId && liveInSeries(x),
+        );
+        if (remaining.length === 0) break;
+        const cascade = cascadeThreadsForEnv(remaining, freshThreads).map(
+          (x) =>
+            doneSet.has(x.id) && x.archivedAt == null
+              ? { ...x, archivedAt: 1 }
+              : x,
+        );
+        const liveCascade = cascade.filter(liveInSeries);
+        const visBlocked = taskVisibilityBlocked(cascade);
+        if (visBlocked) {
+          archiveBlock = visBlocked;
+          break;
+        }
+        const coordBinding = deps.worktrees?.byEnv(envId);
+        if (
+          (coordBinding && coordBinding.state !== "removed") ||
+          liveCascade.some(
+            (x) => deps.store.threadRole(x.id)?.role === "orchestrator",
+          )
+        ) {
+          archiveBlock = "coordinator-live";
+          break;
+        }
+        const liveCascadeIds = new Set(liveCascade.map((x) => x.id));
+        const activeDelegation = deps.store
+          .listActive()
+          .some(
+            (d) =>
+              d.result_env_id === envId ||
+              (d.thread_id != null && liveCascadeIds.has(d.thread_id)),
+          );
+        if (activeDelegation) {
+          archiveBlock = "delegation-active";
+          break;
+        }
+        const busy = liveCascade.some(
+          (x) =>
+            !QUIESCENT_THREAD_STATUSES.has(x.status ?? "") ||
+            x.queuedWork !== "none",
+        );
+        if (busy) {
+          archiveBlock = "threads-active";
+          break;
+        }
+        let pending = false;
+        for (const x of liveCascade) {
+          const p =
+            typeof x.hasPendingInteraction === "boolean"
+              ? x.hasPendingInteraction
+              : await hasPendingInteraction(x.id);
+          if (p) {
+            pending = true;
+            break;
+          }
+        }
+        if (pending) {
+          archiveBlock = "interactions-pending";
+          break;
+        }
+
+        const cascadeIds = new Set(cascade.map((x) => x.id));
+        const childrenOf = new Map<string, ThreadDto[]>();
+        for (const x of cascade) {
+          for (const p of [x.parentThreadId, x.sourceThreadId]) {
+            if (!p || !cascadeIds.has(p)) continue;
+            const list = childrenOf.get(p) ?? [];
+            list.push(x);
+            childrenOf.set(p, list);
+          }
+        }
+        const ordered: ThreadDto[] = [];
+        const visited = new Set<string>();
+        const visiting = new Set<string>();
+        const visit = (x: ThreadDto) => {
+          if (visited.has(x.id) || visiting.has(x.id)) return;
+          visiting.add(x.id);
+          for (const child of childrenOf.get(x.id) ?? []) visit(child);
+          visiting.delete(x.id);
+          visited.add(x.id);
+          ordered.push(x);
+        };
+        for (const x of cascade) visit(x);
+        const next = ordered.find(
+          (x) => x.environmentId === envId && liveInSeries(x),
+        );
+        if (!next) break;
+        const res = await deps.bbCli.run(["thread", "archive", next.id]);
+        if (res.exitCode !== 0) {
+          archiveBlock = "archive-failed";
+          break;
+        }
+        done.push(next.id);
+        doneSet.add(next.id);
         summary.threadsArchived += 1;
       }
-      if (archiveFailed) {
-        keepEnv(envId, "archive-failed");
+      if (archiveBlock) {
+        await rollbackArchived();
+        keepEnv(envId, archiveBlock);
         continue;
       }
       const clean = await deps.bbCli.run([

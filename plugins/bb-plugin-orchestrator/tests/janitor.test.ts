@@ -6421,6 +6421,54 @@ test("release §2 п.2: taskCleanup держит копию с живым про
   assert.deepEqual(w.cleanedUp, []);
 });
 
+test("release §2 п.2: taskCleanup visibility flip between archive calls blocks the series and rolls back", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "tcvis");
+  commitIn(env.path, "a.txt", "feat: cleanup probe");
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const clock = { t: Date.now() };
+  const first = { ...idle(clock, env.id), id: "thr_tcvis_first" };
+  const second = { ...idle(clock, env.id), id: "thr_tcvis_second" };
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [first, second] },
+    clock,
+  });
+  bindDelegation(w, "T-TCVIS", env, tip);
+  publishTask(w, "T-TCVIS", repo, published);
+
+  const baseRun = w.deps.bbCli.run;
+  let flipped = false;
+  w.deps.bbCli.run = async (args: string[]) => {
+    const out = await baseRun(args);
+    if (args.join(" ") === `thread archive ${first.id}`) {
+      second.visibility = "visible";
+      flipped = true;
+    }
+    return out;
+  };
+
+  const res = await w.jan.taskCleanup({
+    taskKey: "T-TCVIS",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.equal(flipped, true, "probe did not flip visibility between archive calls");
+  assert.deepEqual(w.archivedCalls, [first.id]);
+  assert.deepEqual(w.unarchivedCalls, [first.id]);
+  assert.equal(res.threadsArchived, 0);
+  assert.equal(res.envsRemoved, 0);
+  assert.deepEqual(res.kept, [
+    { kind: "env", id: env.id, reason: "visible-thread" },
+  ]);
+  assert.deepEqual(w.cleanedUp, []);
+  assert.ok(existsSync(env.path));
+});
+
 test("§34.2 (ADR-0037): isServiceWorktreePath and evaluateServiceWorktreePrunable identify and prune service worktrees", async () => {
   // Pattern matching
   assert.equal(isServiceWorktreePath("/repo/wt/release").isService, true);
