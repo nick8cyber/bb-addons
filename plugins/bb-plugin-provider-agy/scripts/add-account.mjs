@@ -36,7 +36,9 @@ import {
 const args = process.argv.slice(2);
 const value = (name) => {
   const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const next = args[i + 1];
+  return next !== undefined && !next.startsWith("--") ? next : undefined;
 };
 
 const dataDir =
@@ -185,7 +187,11 @@ checkpoint("staged");
 const writeBinding = () => {
   const state = readAccountsState(dataDir);
   if (!Object.hasOwn(state.accounts, label)) {
-    state.accounts[label] = {};
+    state.accounts[label] = {
+      cooldownUntilMs: 0,
+      lastUsedMs: 0,
+      lastError: null,
+    };
   }
   state.accounts[label].install = binding.field;
   writeJsonAtomic(statePath, state);

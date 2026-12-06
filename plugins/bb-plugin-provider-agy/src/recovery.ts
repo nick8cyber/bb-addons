@@ -131,23 +131,42 @@ export function nativeErrorInfo(
 
 /**
  * agy's quota messages say when the window reopens: "Resets in 1h13m29s.",
- * "Resets in 47m42s.", "Resets in 8m11s.". bb's native rate-limit snapshot
- * takes that as a clock time.
+ * "Resets in 47m42s.", "Resets in 2h.", "Resets in 2 hours". bb's native
+ * rate-limit snapshot takes that as a clock time.
  */
-const RESETS_IN = /resets? in (?:(\d+)h)?(?:(\d+)m)?(\d+)s?\b/iu;
+const RESETS_IN_CLAUSE =
+  /resets?\s+in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\b|(?=\d))(?:,\s*|\s+and\s+|\s*))+)/iu;
+const RESETS_IN_PART =
+  /(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\b|(?=\d))/giu;
 
 export function quotaResetAtMs(message: string): number | null {
-  const m = RESETS_IN.exec(message);
+  const m = RESETS_IN_CLAUSE.exec(message);
   if (m === null) {
     return null;
   }
-  const h = m[1] === undefined ? 0 : Number(m[1]);
-  const min = m[2] === undefined ? 0 : Number(m[2]);
-  const s = Number(m[3]);
-  if (h === 0 && min === 0 && s === 0) {
+  let totalSeconds = 0;
+  RESETS_IN_PART.lastIndex = 0;
+  let part: RegExpExecArray | null;
+  while ((part = RESETS_IN_PART.exec(m[1])) !== null) {
+    const n = Number(part[1]);
+    if (!Number.isFinite(n) || n < 0) {
+      continue;
+    }
+    const unit = part[2].toLowerCase();
+    if (unit.startsWith("d")) {
+      totalSeconds += n * 86_400;
+    } else if (unit.startsWith("h")) {
+      totalSeconds += n * 3_600;
+    } else if (unit.startsWith("m")) {
+      totalSeconds += n * 60;
+    } else {
+      totalSeconds += n;
+    }
+  }
+  if (totalSeconds <= 0) {
     return null;
   }
-  return Date.now() + (h * 3600 + min * 60 + s) * 1000;
+  return Date.now() + totalSeconds * 1000;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,12 +476,17 @@ export function resolveCliproxyRelay(dataDir: string): CliproxyRelay | null {
 /** Overlay keys a session's envVars passthrough may not override. */
 export const PROTECTED_CHILD_ENV = new Set([
   "HOME",
+  "ELECTRON_RUN_AS_NODE",
   "GEMINI_API_KEY",
   "GOOGLE_GEMINI_BASE_URL",
   "HTTPS_PROXY",
   "https_proxy",
   "HTTP_PROXY",
   "http_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -500,11 +524,11 @@ export const ZERO_USAGE: TokenBreakdown = {
 
 export function acpUsageToBreakdown(usage: AcpUsage): TokenBreakdown {
   return {
-    totalTokens: usage.totalTokens,
-    inputTokens: usage.inputTokens,
+    totalTokens: usage.totalTokens ?? 0,
+    inputTokens: usage.inputTokens ?? 0,
     cachedInputTokens: usage.cachedReadTokens ?? 0,
-    outputTokens: usage.outputTokens,
-    reasoningOutputTokens: usage.thoughtTokens,
+    outputTokens: usage.outputTokens ?? 0,
+    reasoningOutputTokens: usage.thoughtTokens ?? 0,
   };
 }
 
