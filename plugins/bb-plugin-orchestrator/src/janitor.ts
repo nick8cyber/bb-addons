@@ -139,6 +139,7 @@ const TRANSIENT_KEEPS = new Set([
   "unpushed-unknown",
   "archive-failed",
   "cascade-env-external",
+  "cascade-changed",
   "interactions-pending",
   "submodules-unknown",
   "nested-unknown",
@@ -3258,6 +3259,94 @@ export function createJanitor(deps: JanitorDeps) {
     };
 
     /**
+     * §15 «Действие» / §15.2 п.1: archive a verified cascade only through
+     * a fresh gate immediately before every `bb thread archive` call. The
+     * expensive copy checks above are minutes old by then; visibility,
+     * quiescence, cascade membership and the delegation state are therefore
+     * proven again against a freshly rebuilt graph. A newly appeared member
+     * was never copy-checked, so it cancels the whole series; already
+     * archived members roll back exactly like an archive failure.
+     */
+    const archiveCascadeGuarded = async (
+      root: ThreadDto,
+      verifiedMembers: ThreadDto[],
+      verifiedEnvs: Map<string, EnvDto>,
+    ): Promise<
+      | { ok: true }
+      | { ok: false; reason: string; env: string | null }
+    > => {
+      const verifiedIds = new Set(verifiedMembers.map((t) => t.id));
+      const done: string[] = [];
+      const rollback = async () => {
+        for (const u of done) {
+          const back = await deps.bbCli.run(["thread", "unarchive", u]);
+          if (back.exitCode !== 0) {
+            log.warn?.(
+              `orchestrator janitor: unarchive ${u} failed: ` +
+                (back.stderr.trim() || `exit ${back.exitCode}`),
+            );
+          } else {
+            // The thread is live again — a stale id in `archivedNow`
+            // would let the settle below write «removed» for an env
+            // whose threads are alive (PLUG-204).
+            archivedNow.delete(u);
+            summary.archivedThreads -= 1;
+          }
+        }
+      };
+      const fail = async (
+        reason: string,
+        env: string | null,
+      ): Promise<{ ok: false; reason: string; env: string | null }> => {
+        await rollback();
+        return { ok: false, reason, env };
+      };
+
+      for (;;) {
+        const fresh = await fetchGraph();
+        latestGraph = fresh;
+        if (fresh.all === null) return fail("threads-unknown", null);
+        const freshRoot = fresh.byId.get(root.id);
+        if (!freshRoot) return fail("threads-unknown", null);
+        const cascade = cascadeOf(fresh, freshRoot);
+        const liveCascade = cascade.filter(
+          (t) => !t.archivedAt && !archivedNow.has(t.id),
+        );
+        if (liveCascade.some((t) => !verifiedIds.has(t.id))) {
+          return fail("cascade-changed", null);
+        }
+        for (const t of liveCascade) {
+          const eid = t.environmentId;
+          if (!eid) continue;
+          if (!envById.has(eid)) {
+            return fail("cascade-env-external", null);
+          }
+          if (!verifiedEnvs.has(eid)) {
+            return fail("cascade-changed", eid);
+          }
+        }
+        const coordBlock = coordCascadeBlock(liveCascade, verifiedEnvs);
+        if (coordBlock) return fail(coordBlock.reason, coordBlock.env);
+        const cond = cond4Threads(liveCascade, verifiedEnvs, fresh);
+        const blocked = await checkCond4(cond, activeDelegations());
+        if (blocked) return fail(blocked.reason, blocked.env);
+        const visibility = checkVisibilityGate(cond);
+        if (visibility) return fail(visibility.reason, visibility.env);
+
+        const liveIds = new Set(liveCascade.map((t) => t.id));
+        const next = [...cascade].reverse().find((t) => liveIds.has(t.id));
+        if (!next) return { ok: true };
+        const res = await deps.bbCli.run(["thread", "archive", next.id]);
+        if (res.exitCode !== 0) {
+          return fail("archive-failed", root.environmentId ?? null);
+        }
+        done.push(next.id);
+        archivedNow.add(next.id);
+        summary.archivedThreads += 1;
+      }
+    };
+
+    /**
      * §16.3: evaluate one cascade — every unarchived member's env must
      * pass conditions 1–5 and no member may have a blocking status, an
      * active delegation or a pending request. A pass archives all
@@ -3542,34 +3631,14 @@ export function createJanitor(deps: JanitorDeps) {
         }
       }
 
-      const done: string[] = [];
-      for (const t of [...freshMembers].reverse()) {
-        const res = await deps.bbCli.run(["thread", "archive", t.id]);
-        if (res.exitCode !== 0) {
-          // §15: a failed archive rolls the members already archived
-          // back and leaves every copy of the cascade alone.
-          for (const u of done) {
-            const back = await deps.bbCli.run(["thread", "unarchive", u]);
-            if (back.exitCode !== 0) {
-              log.warn?.(
-                `orchestrator janitor: unarchive ${u} failed: ` +
-                  (back.stderr.trim() || `exit ${back.exitCode}`),
-              );
-            } else {
-              // The thread is live again — a stale id in `archivedNow`
-              // would let the settle below write «removed» for an env
-              // (blamed only via the run-start member set) whose threads
-              // are alive (PLUG-204).
-              archivedNow.delete(u);
-              summary.archivedThreads -= 1;
-            }
-          }
-          note("archive-failed", root.environmentId ?? null);
-          return;
-        }
-        done.push(t.id);
-        archivedNow.add(t.id);
-        summary.archivedThreads += 1;
+      const archived = await archiveCascadeGuarded(
+        root,
+        freshMembers,
+        freshEnvs,
+      );
+      if (!archived.ok) {
+        note(archived.reason, archived.env);
+        return;
       }
     };
 
@@ -3612,6 +3681,7 @@ export function createJanitor(deps: JanitorDeps) {
      * evidence. Rows from before r34.38 deliberately fail closed. */
     const delegationFinality = (
       row: (typeof allDelegationRows)[number] | undefined,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): DelegationFinality => {
       if (!row) return { ok: false, reason: "delegation-unknown" };
       if (activeStatus(row.status)) {
@@ -3626,7 +3696,7 @@ export function createJanitor(deps: JanitorDeps) {
         return { ok: false, reason: "reissue-undecided", row };
       }
       if (
-        allDelegationRows.some(
+        rows.some(
           (r) => r.reissue_of === row.id && activeStatus(r.status),
         )
       ) {
@@ -3672,9 +3742,10 @@ export function createJanitor(deps: JanitorDeps) {
     const delegationForEnv = (
       env: EnvDto,
       g: ThreadGraph,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): ((typeof allDelegationRows)[number] | undefined) => {
       const threadIds = new Set((g.byEnv.get(env.id) ?? []).map((t) => t.id));
-      return allDelegationRows.find(
+      return rows.find(
         (r) =>
           r.result_env_id === env.id ||
           (r.thread_id !== null && threadIds.has(r.thread_id)),
@@ -3683,9 +3754,10 @@ export function createJanitor(deps: JanitorDeps) {
     const activeDelegationForEnv = (
       env: EnvDto,
       g: ThreadGraph,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): boolean => {
       const threadIds = new Set((g.byEnv.get(env.id) ?? []).map((t) => t.id));
-      return allDelegationRows.some(
+      return rows.some(
         (r) =>
           activeStatus(r.status) &&
           (r.result_env_id === env.id ||
@@ -3796,10 +3868,11 @@ export function createJanitor(deps: JanitorDeps) {
     const evaluateZeroFast = async (
       env: EnvDto,
       g: ThreadGraph,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
-      const del = delegationForEnv(env, g);
+      const del = delegationForEnv(env, g, rows);
       if (!del) return fastNo("not-fast-path");
       const curBranch = (
         await gitOut(deps.cmd, env.path!, ["branch", "--show-current"])
@@ -3815,9 +3888,9 @@ export function createJanitor(deps: JanitorDeps) {
       ) {
         return fastNo("not-fast-path");
       }
-      const fin = delegationFinality(del);
+      const fin = delegationFinality(del, rows);
       if (!fin.ok) return fastNo(fin.reason);
-      if (activeDelegationForEnv(env, g)) return fastNo("delegation-active");
+      if (activeDelegationForEnv(env, g, rows)) return fastNo("delegation-active");
       const branch = env.branchName?.trim() || basics.ownBranch?.trim();
       const proof = await reflogProof(env.path!, branch);
       if (proof !== "ok") return fastNo(proof);
@@ -3871,10 +3944,11 @@ export function createJanitor(deps: JanitorDeps) {
       env: EnvDto,
       g: ThreadGraph,
       readOnly = false,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
-      const del = delegationForEnv(env, g);
+      const del = delegationForEnv(env, g, rows);
       if (!del) return fastNo("not-fast-path");
       const taskKey = del.task_key;
       const rel = supersededByTask.get(taskKey);
@@ -3899,13 +3973,13 @@ export function createJanitor(deps: JanitorDeps) {
         (del.turn_started_at != null && del.turn_started_at > completedAt) ||
         env.createdAt == null ||
         env.createdAt >= completedAt ||
-        allDelegationRows.some(
+        rows.some(
           (r) => r.task_key === taskKey && r.created_at >= completedAt,
         )
       ) {
         return fastNo("not-fast-path");
       }
-      if (activeDelegationForEnv(env, g)) return fastNo("delegation-active");
+      if (activeDelegationForEnv(env, g, rows)) return fastNo("delegation-active");
       const basics = await gitBasicsForFast(env, repo);
       if (!basics.ok) return fastNo(basics.reason);
       const branchName = env.branchName?.trim();
@@ -3916,7 +3990,7 @@ export function createJanitor(deps: JanitorDeps) {
       ) {
         return fastNo("not-fast-path");
       }
-      const fin = delegationFinality(del);
+      const fin = delegationFinality(del, rows);
       if (!fin.ok) return fastNo(fin.reason);
       if (fin.row.finished_at == null || fin.row.finished_at > completedAt) {
         return fastNo("not-fast-path");
@@ -3975,10 +4049,11 @@ export function createJanitor(deps: JanitorDeps) {
       env: EnvDto,
       g: ThreadGraph,
       readOnly = false,
+      rows: typeof allDelegationRows = allDelegationRows,
     ): Promise<FastEval> => {
-      const zero = await evaluateZeroFast(env, g);
+      const zero = await evaluateZeroFast(env, g, rows);
       if (zero.ready) return zero;
-      const superseded = await evaluateSupersededFast(env, g, readOnly);
+      const superseded = await evaluateSupersededFast(env, g, readOnly, rows);
       if (superseded.ready) return superseded;
       // Clean zero-commit rounds keep their more specific 1h verdict;
       // otherwise the superseded verdict explains the 48h path.
@@ -4108,6 +4183,171 @@ export function createJanitor(deps: JanitorDeps) {
       const nowFp = await snapshotFingerprint(env.path!);
       if (!nowFp || !sameFingerprint(nowFp, fp)) return "tree-changed";
       return { ...fe, fingerprint: fp, coverRefs };
+    };
+
+    /** §15.2 п.4: after insurance, every covered tip must be reachable
+     * either from the release target or from an already written, unchanged
+     * rescue ref of this thread. A missing or moved ref proves nothing. */
+    const coverRefsProven = async (
+      env: EnvDto,
+      fe: FastEval,
+    ): Promise<boolean> => {
+      if (!fe.release) return false;
+      const target = `origin/${fe.release.targetBranch}`;
+      const refs: string[] = [];
+      for (const c of fe.coverRefs ?? []) {
+        if (c.target !== target) return false;
+        const sha = await revParse(env.path!, c.ref);
+        if (sha !== c.sha) return false;
+        refs.push(c.ref);
+      }
+      for (const tip of fe.coveredTips ?? []) {
+        if (
+          await gitOk(deps.cmd, env.path!, [
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            target,
+          ])
+        ) {
+          continue;
+        }
+        let covered = false;
+        for (const ref of refs) {
+          if (
+            await gitOk(deps.cmd, env.path!, [
+              "merge-base",
+              "--is-ancestor",
+              tip,
+              ref,
+            ])
+          ) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered) return false;
+      }
+      return true;
+    };
+
+    /**
+     * §15.2 п.4 «Пре-архивная перепроверка»: insurance itself takes time,
+     * so the whole safety matrix is proven again only after the rescue
+     * refs exist. In particular `nothingLost` is meaningful only once the
+     * `coveredTips` exclusions are backed by those refs; the delegation
+     * rows are read fresh too — a reissue or revival during the snapshot
+     * cancels the archive.
+     */
+    const recheckSupersededFinal = async (
+      env: EnvDto,
+      insured: FastEval,
+      g: ThreadGraph,
+    ): Promise<
+      | { ok: true; fe: FastEval }
+      | { ok: false; reason: string }
+    > => {
+      if (!insured.delegation || !insured.release) {
+        return { ok: false, reason: "rescue-failed" };
+      }
+      const freshRows = deps.store.list();
+      const again = await evaluateSupersededFast(env, g, false, freshRows);
+      if (!again.ready || again.kind !== "superseded") {
+        return {
+          ok: false,
+          reason: again.reason === "not-fast-path" ? "tree-changed" : again.reason,
+        };
+      }
+      if (
+        again.delegation?.id !== insured.delegation.id ||
+        again.release?.id !== insured.release.id
+      ) {
+        return { ok: false, reason: "delegation-unknown" };
+      }
+      if (!(await coverRefsProven(env, insured))) {
+        return { ok: false, reason: "rescue-failed" };
+      }
+      const fp = await snapshotFingerprint(env.path!);
+      if (!sameFingerprint(fp, insured.fingerprint ?? null)) {
+        return { ok: false, reason: "tree-changed" };
+      }
+      if (
+        again.headSha !== insured.headSha ||
+        again.envBranchSha !== insured.envBranchSha
+      ) {
+        return { ok: false, reason: "head-changed" };
+      }
+
+      // The fingerprint does not describe reflogs or processes. Repeat
+      // those after it as well: `A → X → A` keeps HEAD and every tree
+      // component unchanged, so only this last reflog scan sees `X`.
+      const repo = repoByEnv.get(env.id);
+      if (!repo || !repo.fetched) return { ok: false, reason: "fetch-failed" };
+      const head = (
+        await gitOut(deps.cmd, env.path!, ["rev-parse", "--verify", "HEAD"])
+      )?.trim();
+      const envBranch = env.branchName?.trim();
+      const envBranchSha = envBranch
+        ? (
+            await gitOut(deps.cmd, repo.root, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `refs/heads/${envBranch}`,
+            ])
+          )?.trim() || null
+        : null;
+      if (
+        !head ||
+        head !== insured.headSha ||
+        envBranchSha !== insured.envBranchSha
+      ) {
+        return { ok: false, reason: "head-changed" };
+      }
+      const ownBranch = (
+        await gitOut(deps.cmd, env.path!, ["branch", "--show-current"])
+      )?.trim();
+      const proof = await reflogProof(
+        env.path!,
+        envBranch || ownBranch?.trim(),
+      );
+      if (proof !== "ok") return { ok: false, reason: proof };
+      const target = `origin/${insured.release.targetBranch}`;
+      const targets = [
+        ...new Set([
+          ...(await targetRefs(env, repo.root, repo.protectedTargets)),
+          target,
+        ]),
+      ];
+      const lost = await nothingLost(
+        env,
+        env.path!,
+        ownBranch,
+        repo.root,
+        targets,
+        insured.coveredTips ?? [],
+      );
+      if (lost !== "ok") {
+        return {
+          ok: false,
+          reason: lost === "lost" ? "unpushed-commits" : "unpushed-unknown",
+        };
+      }
+      const proc = await hasProcessIn(env.path!);
+      if (proc !== false) {
+        return {
+          ok: false,
+          reason: proc === null ? "process-unknown" : "process-inside",
+        };
+      }
+      return {
+        ok: true,
+        fe: {
+          ...insured,
+          delegation: again.delegation ?? insured.delegation,
+          fingerprint: fp,
+        },
+      };
     };
 
     const fastCompleted = new Map<string, EnvFacts & { branchQueued?: boolean }>();
@@ -4245,7 +4485,7 @@ export function createJanitor(deps: JanitorDeps) {
             return true;
           }
         }
-        const fe = await evaluateFast(e, fresh);
+        const fe = await evaluateFast(e, fresh, false, deps.store.list());
         if (!fe.ready) {
           note(fe.reason === "not-fast-path" ? "tree-changed" : fe.reason, e.id);
           return true;
@@ -4293,12 +4533,12 @@ export function createJanitor(deps: JanitorDeps) {
             note("rescue-failed", e.id);
             return true;
           }
-          const fp = await snapshotFingerprint(e.path!);
-          if (!sameFingerprint(fp, insured.fingerprint ?? null)) {
-            note("tree-changed", e.id);
+          const rechecked = await recheckSupersededFinal(e, insured, fresh);
+          if (!rechecked.ok) {
+            note(rechecked.reason, e.id);
             return true;
           }
-          finalEvals.set(e.id, insured);
+          finalEvals.set(e.id, rechecked.fe);
           continue;
         }
         finalEvals.set(e.id, fe);
@@ -4364,28 +4604,14 @@ export function createJanitor(deps: JanitorDeps) {
         }
       }
 
-      const done: string[] = [];
-      for (const t of [...freshMembers].reverse()) {
-        const res = await deps.bbCli.run(["thread", "archive", t.id]);
-        if (res.exitCode !== 0) {
-          for (const u of done) {
-            const back = await deps.bbCli.run(["thread", "unarchive", u]);
-            if (back.exitCode !== 0) {
-              log.warn?.(
-                `orchestrator janitor: unarchive ${u} failed: ` +
-                  (back.stderr.trim() || `exit ${back.exitCode}`),
-              );
-            } else {
-              archivedNow.delete(u);
-              summary.archivedThreads -= 1;
-            }
-          }
-          note("archive-failed", root.environmentId ?? null);
-          return true;
-        }
-        done.push(t.id);
-        archivedNow.add(t.id);
-        summary.archivedThreads += 1;
+      const archived = await archiveCascadeGuarded(
+        root,
+        freshMembers,
+        freshEnvs,
+      );
+      if (!archived.ok) {
+        note(archived.reason, archived.env);
+        return true;
       }
 
       // All archive calls succeeded — now the queue rows (see above).

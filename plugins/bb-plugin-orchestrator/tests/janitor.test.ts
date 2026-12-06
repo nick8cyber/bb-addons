@@ -8375,8 +8375,12 @@ function supersededWorld(
   label: string,
   prep: (envPath: string) => void,
   opts: {
-    mutateAfterSnapshot?: (envPath: string) => void;
+    mutateAfterSnapshot?: (
+      envPath: string,
+      world: ReturnType<typeof makeWorld>,
+    ) => void;
     extraThreads?: (env: EnvSpec) => ThreadSpec[];
+    onThreadListCall?: (call: number) => void;
   } = {},
 ) {
   const { repo, base } = makeRepo();
@@ -8391,6 +8395,7 @@ function supersededWorld(
   git(repo, ["push", "origin", "main"]);
   const pubSha = git(repo, ["rev-parse", "origin/main"]);
   let armed = !!opts.mutateAfterSnapshot;
+  let worldForMutation: ReturnType<typeof makeWorld> | undefined;
   const cmd: CmdRunner = {
     ...realCmd,
     run: async (f, a, o) => {
@@ -8402,23 +8407,28 @@ function supersededWorld(
         a.some((x) => x.startsWith("refs/orchestrator/rescue/"))
       ) {
         armed = false;
-        opts.mutateAfterSnapshot!(e.path);
+        opts.mutateAfterSnapshot!(e.path, worldForMutation!);
       }
       return r;
     },
   };
   const delegThread = `thr_${e.id}`;
+  const mainThread = idle({ t: clock.t }, e.id);
   const w = makeWorld({
     envs: [e],
     threads: {
       [e.id]: [
         ...(opts.extraThreads?.(e) ?? []),
-        idle({ t: clock.t }, e.id),
+        mainThread,
       ],
     },
     clock,
     cmd,
+    ...(opts.onThreadListCall
+      ? { onThreadListCall: opts.onThreadListCall }
+      : {}),
   });
+  worldForMutation = w;
   addPlainDelegation(w, {
     taskKey: `T-${label.toUpperCase()}`,
     env: e,
@@ -8443,7 +8453,7 @@ function supersededWorld(
     completedAt,
     rel.id,
   );
-  return { repo, e, w, clock, delegThread };
+  return { repo, e, w, clock, delegThread, mainThread };
 }
 
 const rescueRefsOf = (repo: string, threadId: string) =>
@@ -8525,6 +8535,96 @@ test("§15.2 supersededAfterTaskDone: tree-changed for every snapshot part betwe
     );
     assert.deepEqual(w.sent, [], c.label);
   }
+});
+
+test("§15.2 visibilityGate: visibility flip after superseded insurance cancels the archive series and rolls back", async () => {
+  const childId = "thr_child_vis_after_insurance";
+  let mainThreadRef: ThreadSpec | undefined;
+  const { repo, e, w, delegThread, mainThread } = supersededWorld(
+    "vis-after-insurance",
+    (p) => writeFileSync(join(p, "u.txt"), "unsaved\n"),
+    {
+      extraThreads: (env) => [
+        {
+          id: childId,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: 1_700_000_000_000 - 60_000,
+          parentThreadId: `thr_${env.id}`,
+          environmentId: env.id,
+        },
+      ],
+      onThreadListCall: (call) => {
+        // Calls 1-2 are the run-start list, 3-4 the pre-archive re-read,
+        // 5-6 the guarded check before the child archive and 7-8 the
+        // repeated guarded check before the root archive. The flip is
+        // therefore strictly after insurance and the first archive call.
+        if (mainThreadRef && call === 7) mainThreadRef.visibility = "visible";
+      },
+    },
+  );
+  mainThreadRef = mainThread;
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.equal(res.archivedThreads, 0);
+  assert.deepEqual(w.archivedCalls, [childId]);
+  assert.deepEqual(w.unarchivedCalls, [childId]);
+  assert.equal(w.janitor.item(e.id)!.reason, "visible-thread");
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
+  assert.equal(w.janitor.pendingBranches().length, 0);
+});
+
+test("§15.2 supersededAfterTaskDone: A->X->A during insurance is caught by the post-insurance reflog scan", async () => {
+  let orphanX = "";
+  const { repo, e, w } = supersededWorld(
+    "reflog-race",
+    (p) => writeFileSync(join(p, "u.txt"), "unsaved\n"),
+    {
+      mutateAfterSnapshot: (p) => {
+        const a = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["commit", "--allow-empty", "-m", "race: orphan"]);
+        orphanX = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["reset", "--hard", a]);
+      },
+    },
+  );
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "unpushed-commits");
+  assert.ok(orphanX);
+  git(repo, ["cat-file", "-e", orphanX]);
+
+  // The next run sees the same reflog orphan and keeps the copy too.
+  const res2 = await w.jan.run();
+  assert.equal(res2.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "unpushed-commits");
+});
+
+test("§15.2 supersededAfterTaskDone: a delegation row revived during insurance blocks archive", async () => {
+  const { repo, e, w, delegThread } = supersededWorld(
+    "deleg-revival",
+    (p) => writeFileSync(join(p, "u.txt"), "unsaved\n"),
+    {
+      mutateAfterSnapshot: (_p, world) => {
+        const db = (world.store as unknown as {
+          db: import("better-sqlite3").Database;
+        }).db;
+        db.prepare(
+          `UPDATE delegations SET status = 'running' WHERE result_env_id = ?`,
+        ).run(world.envSpecs[0]!.id);
+      },
+    },
+  );
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "delegation-active");
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
 });
 
 test("§15.2 supersededAfterTaskDone: PR opened a week ago and merged today (fresh pr.merged) → superseded-wait", async () => {
