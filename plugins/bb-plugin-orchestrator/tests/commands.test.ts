@@ -796,3 +796,43 @@ test("§18.5 (ревью Н6): сбои до spawn — битая специфи
   assert.equal(store.commandRunByKey("pp:1:b")!.status, "failed");
   assert.deepEqual(fins, ["a:failed:127", "b:failed:127"]);
 });
+
+test("PLUG-483: defaultSpawner unsetEnv удаляет ключ из process.env и spec.env; без unsetEnv значение наследуется", async () => {
+  const prev = process.env.BB_CHECK_LOCK_HELD;
+  process.env.BB_CHECK_LOCK_HELD = "/tmp/inherited-lock-path";
+  try {
+    const cmd = 'printf %s "${BB_CHECK_LOCK_HELD-unset}"';
+
+    // 1. unsetEnv removes inherited process.env key
+    const r1 = await defaultSpawner({
+      argv: ["/bin/sh", "-c", cmd],
+      cwd: process.cwd(),
+      env: {},
+      unsetEnv: ["BB_CHECK_LOCK_HELD"],
+    }).done;
+    assert.equal(r1.code, 0);
+    assert.equal(r1.stdout, "unset");
+
+    // 2. Same key present in both spec.env and unsetEnv -> unsetEnv wins
+    const r2 = await defaultSpawner({
+      argv: ["/bin/sh", "-c", cmd],
+      cwd: process.cwd(),
+      env: { BB_CHECK_LOCK_HELD: "/tmp/override-lock-path" },
+      unsetEnv: ["BB_CHECK_LOCK_HELD"],
+    }).done;
+    assert.equal(r2.code, 0);
+    assert.equal(r2.stdout, "unset");
+
+    // 3. Without unsetEnv -> inherited value reaches command as before
+    const r3 = await defaultSpawner({
+      argv: ["/bin/sh", "-c", cmd],
+      cwd: process.cwd(),
+      env: {},
+    }).done;
+    assert.equal(r3.code, 0);
+    assert.equal(r3.stdout, "/tmp/inherited-lock-path");
+  } finally {
+    if (prev === undefined) delete process.env.BB_CHECK_LOCK_HELD;
+    else process.env.BB_CHECK_LOCK_HELD = prev;
+  }
+});
