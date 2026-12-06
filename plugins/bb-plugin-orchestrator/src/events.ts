@@ -49,6 +49,12 @@ export const EVENT_KINDS = [
   "task.alarm_triggered",
   "task.blocked",
   "setting.changed",
+  "setting.card_stale",
+  "keepalive.ping",
+  "keepalive.compact",
+  "keepalive.sleep",
+  "keepalive.wake",
+  "keepalive.skip",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

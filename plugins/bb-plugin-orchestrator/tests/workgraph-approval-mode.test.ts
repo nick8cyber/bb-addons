@@ -1028,3 +1028,58 @@ test("§32.3: latestCoordinatorThreadId & orchestratorThreadIds ordering and saf
   const orchs = store.orchestratorThreadIds();
   assert.deepEqual(orchs, ["thr_orch_2", "thr_orch_1"]);
 });
+
+test("§36.11 keepalive critical cards: short title, payload values, keep writes accepted copy", async () => {
+  const host = await createTestHost({ cacheProfiles: "" });
+  const longProfile = JSON.stringify({
+    "provider-one": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12, compactAtTokens: 300000 },
+    "provider-two/model-with-a-very-long-realistic-name": { ttlMinutes: 120, marginMinutes: 10, minContextTokens: 200000, maxWarmHours: 24, compactAtTokens: 400000, compactOnSleep: false },
+  });
+  await host.harness.setSettings({ cacheProfiles: longProfile });
+  await flushSettingsAlert();
+  assert.equal(host.harness.pendingInteractions.length, 1);
+  const card = host.harness.pendingInteractions[0]!;
+  assert.ok(card.title.length <= 160, `title is ${card.title.length} chars`);
+  const cardPayload = card.payload as Record<string, unknown>;
+  assert.equal(cardPayload.setting, "cacheProfiles");
+  assert.equal(cardPayload.newValue, longProfile);
+  assert.equal(cardPayload.revision, 1);
+  assert.match(String(cardPayload.newValueHash), /^[0-9a-f]{64}$/);
+
+  host.harness.submitInteraction(card.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const db = host.bb.storage.database();
+  const accepted = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get() as { value: string } | undefined;
+  assert.equal(accepted?.value, longProfile);
+});
+
+test("§36.11 keepalive critical cards: first answer after two edits is stale and rejected", async () => {
+  const host = await createTestHost({ keepAlive: "" });
+  const first = JSON.stringify({ enabled: true, limitCompactPercent: 85 });
+  const second = JSON.stringify({ enabled: true, limitCompactPercent: null, limitSkipPercent: 90 });
+  await host.harness.setSettings({ keepAlive: first });
+  await flushSettingsAlert();
+  const firstCard = host.harness.pendingInteractions[0]!;
+  await host.harness.setSettings({ keepAlive: second });
+  await flushSettingsAlert();
+  const secondCard = host.harness.pendingInteractions.find((x) => x.id !== firstCard.id)!;
+  assert.equal((firstCard.payload as Record<string, unknown>).revision, 1);
+  assert.equal((secondCard.payload as Record<string, unknown>).revision, 2);
+
+  const staleDesc = await firstCard.describeSubmission?.({ action: "keep" });
+  assert.match(String(staleDesc?.title ?? ""), /устарела|stale/i);
+  host.harness.submitInteraction(firstCard.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const db = host.bb.storage.database();
+  const stale = db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'").get() as { n: number };
+  assert.equal(stale.n, 1);
+  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
+  assert.notEqual(acceptedBefore?.value, first);
+
+  const freshDesc = await secondCard.describeSubmission?.({ action: "keep" });
+  assert.equal(freshDesc?.title, undefined);
+  host.harness.submitInteraction(secondCard.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
+  assert.equal(acceptedAfter?.value, second);
+});

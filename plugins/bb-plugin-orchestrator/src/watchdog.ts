@@ -205,6 +205,7 @@ const TRACKER_COMMENT_PREFIX = "New comment on task ";
  * and automation pings. */
 const COORD_SYS_PREFIXES = [
   "[orchestrator]",
+  "[orchestrator:keepalive]",
   "[orchestrator:alert]",
   "[bb system]",
   "[bb message from thread:",
@@ -3671,7 +3672,12 @@ ${specNextStep}` : ""),
       const w = isCoordinatorThread(thread.id)
         ? store.coordinatorWatchdogGet(thread.id)
         : undefined;
-      if (w && w.idle_since != null && w.nudge_count === 0) {
+      if (
+        w &&
+        w.idle_since != null &&
+        w.nudge_count === 0 &&
+        !store.keepAlivePingInFlight(thread.id)
+      ) {
         store.coordinatorWatchdogPatch(thread.id, { idle_since: null });
       }
       return;
@@ -3696,6 +3702,9 @@ ${specNextStep}` : ""),
       // move the anchor (the cumulative schedule measures the whole
       // spell), so only a missing anchor is (re-)armed here.
       if (isCoordinatorThread(thread.id)) {
+        if (store.keepAlivePingInFlight(thread.id)) {
+          return;
+        }
         const w = store.coordinatorWatchdogGet(thread.id);
         if (!w || w.idle_since == null) {
           store.coordinatorWatchdogPatch(thread.id, {
@@ -4570,7 +4579,11 @@ ${specNextStep}` : ""),
           // An active turn ends the quiet epoch — but a nudge-woken
           // turn must not move the anchor: the cumulative N/3N/7N/11N
           // targets measure the whole quiet spell (§5.6 п.4).
-          if (w?.idle_since != null && w.nudge_count === 0) {
+          if (
+            w?.idle_since != null &&
+            w.nudge_count === 0 &&
+            !store.keepAlivePingInFlight(threadId)
+          ) {
             store.coordinatorWatchdogPatch(threadId, { idle_since: null });
           }
           continue;
@@ -5379,6 +5392,18 @@ ${specNextStep}` : ""),
       ).split(":");
       const latestKind =
         latest.type === COMPACTION_EVENT_TYPE ? "compacted" : "item";
+      const keepaliveCompactAt = Number(
+        store.metaGet(`keepalive_compact:${coordId}`) ?? 0,
+      );
+      if (
+        keepaliveCompactAt > 0 &&
+        latest.createdAt >= keepaliveCompactAt &&
+        latest.createdAt <= keepaliveCompactAt + 10 * 60 * 1000
+      ) {
+        store.metaSet(remindedKey, `${latest.seq}:${latestKind}`);
+        store.metaSet(key, String(tail ? scannedTip : latest.seq));
+        continue;
+      }
       if (
         remindedKind !== undefined &&
         remindedKind !== latestKind &&
@@ -5795,6 +5820,7 @@ ${specNextStep}` : ""),
      * nudge schedule. Synchronous on purpose: callers inside `enqueue`
      * (delegate/merge) must not re-enter it. */
     markCoordinatorAction,
+    trackerTaskClosed,
   };
 }
 

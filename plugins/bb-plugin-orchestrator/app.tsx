@@ -813,6 +813,21 @@ function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
       >
         <span>{titleText}</span>
       </div>
+      {(oldValue || newValue) && (
+        <div
+          style={{
+            fontSize: 13,
+            marginBottom: 8,
+            wordBreak: "break-all",
+            opacity: 0.9,
+            maxHeight: 160,
+            overflowY: "auto",
+          }}
+        >
+          <div><b>Было:</b> <code>{oldValue || "—"}</code></div>
+          <div><b>Стало:</b> <code>{newValue || "—"}</code></div>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button
           type="button"
