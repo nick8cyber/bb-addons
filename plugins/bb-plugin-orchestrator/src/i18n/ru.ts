@@ -1267,4 +1267,11 @@ export const RU: Record<string, string> = {
   "keepalive.line.coordinatorIdle": "координатор {coord} простаивает при открытой работе",
   "keepalive.settingCard.title": "⚠️ Настройка {setting} оркестратора изменена вне меню плагина — проверьте и подтвердите",
   "keepalive.settingCard.stale": "устарела: настройку меняли после этой карточки",
+  "keepalive.status.header": "будильник (keepalive):",
+  "keepalive.status.threadLine": "  thread={thread} ({role}): {status}",
+  "keepalive.status.noProfile": "без профиля",
+  "keepalive.status.asleep": "спит с {time}",
+  "keepalive.status.asleepLimit": "спит до сброса лимита с {time}",
+  "keepalive.status.smallContext": "мало контекста",
+  "keepalive.status.warmUntil": "тёплый до {time}",
 };

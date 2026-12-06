@@ -5539,6 +5539,7 @@ export async function createPlugin(
         store.metaGet("keepalive_accepted:keepAlive"),
         store.metaGet("keepalive_accepted:cacheProfiles"),
         keepAliveService.getUsageErrors(),
+        t,
       ),
     };
   };
@@ -6755,9 +6756,9 @@ export async function createPlugin(
             out += t("status.noDelegations") + "\n";
           // §19.6: the helpers block — id, caller, preset, status, age.
           if (res.keepAlive?.threads?.length) {
-            out += "keepalive:\n";
+            out += t("keepalive.status.header") + "\n";
             for (const kt of res.keepAlive.threads) {
-              out += `  thread=${kt.threadId} (${kt.role}): ${kt.statusText}\n`;
+              out += t("keepalive.status.threadLine", { thread: kt.threadId, role: kt.role, status: kt.statusText }) + "\n";
             }
           }
           if (res.helpers.length) {

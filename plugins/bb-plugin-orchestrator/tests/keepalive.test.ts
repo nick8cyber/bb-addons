@@ -157,8 +157,8 @@ function createCtx(opts: {
   const service = new KeepAliveService({
     store,
     threads: mockThreads as never,
-    usageLimits: async (args?: { refresh?: boolean; providerId?: string; signal?: AbortSignal }) => {
-      usageCalls.push({ refresh: args?.refresh, providerId: args?.providerId, hasSignal: Boolean(args?.signal) });
+    usageLimits: async (args?: { refresh?: boolean; signal?: AbortSignal }) => {
+      usageCalls.push({ refresh: args?.refresh, providerId: (args as { providerId?: string } | undefined)?.providerId, hasSignal: Boolean(args?.signal) });
       if (!currentUsage) throw new Error("usage unavailable");
       return currentUsage;
     },
@@ -1325,7 +1325,7 @@ test("§36.12 (17,20) watchdog idle_since preservation and compactionReminders s
   assert.equal(sends.length, 1, "compactionReminders must not send after keepalive compaction");
 });
 
-test("§36.12 (41) usageLimits({ refresh: true, providerId }) only for providers with profile, expiry & error resilience", async () => {
+test("§36.12 (41) one usageLimits({ refresh: true }) per pass, cached only for providers with profile, expiry & error resilience", async () => {
   const ctx = createCtx({
     profiles: { pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 } },
     usage: {
@@ -1342,7 +1342,7 @@ test("§36.12 (41) usageLimits({ refresh: true, providerId }) only for providers
   assert.equal(ctx.usageCalls.length, 0, "keepAlivePass must never call usageLimits");
   await ctx.service.keepAliveUsageRefresh();
   assert.equal(ctx.usageCalls.length, 1);
-  assert.deepEqual(ctx.usageCalls[0], { refresh: true, providerId: "pa", hasSignal: true });
+  assert.deepEqual(ctx.usageCalls[0], { refresh: true, providerId: undefined, hasSignal: true });
   assert.ok(ctx.service.getUsageCache()?.pa);
   assert.equal(ctx.service.getUsageCache()?.pb, undefined);
 
@@ -1374,4 +1374,89 @@ test("§36.12 (41) usageLimits({ refresh: true, providerId }) only for providers
   await noProf.service.keepAlivePass();
   await noProf.service.keepAliveUsageRefresh();
   assert.equal(noProf.usageCalls.length, 0);
+});
+
+test("review #4881: limit-asleep thread whose profile was removed from accepted cacheProfiles — no L3 message, profile_key NULL, no usageLimits", async () => {
+  const asleepAt = T0;
+  const ctx = createCtx({
+    profiles: {},
+    usage: { pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 10, resetsAt: null }] } },
+  });
+  ctx.store.setThreadRole("coord", "orchestrator", "owner");
+  ctx.addThread("coord");
+  ctx.store.insertTask({ taskKey: "X-4881", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, asleepAt);
+  ctx.store.keepAliveUpsert({
+    thread_id: "coord", role: "orchestrator", mode: "asleep", asleep_at: asleepAt,
+    sleep_reason: "limit", sleep_window: "five-hour", sleep_resets_at: asleepAt + 10 * MIN,
+    turn_end_at: asleepAt - MIN, profile_key: "pa", journal_seq: "0",
+  }, asleepAt);
+  // The window has reset (fresh snapshot after asleep_at, everything far below the threshold).
+  ctx.service.setUsageCache({
+    pa: { status: "ok", fetchedAt: asleepAt + 11 * MIN, windows: [
+      { label: "five-hour", key: "five-hour", usedPercent: 10, resetsAtMs: asleepAt + 10 * MIN },
+    ] },
+  });
+  ctx.advance(11 * MIN);
+
+  await ctx.service.keepAliveUsageRefresh();
+  assert.equal(ctx.usageCalls.length, 0, "a stale profile_key of a removed provider does not trigger usageLimits");
+
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.sends.length, 0, "no limit-reset message without a profile (§36.1 п.2, §36.4 rule 3)");
+  assert.equal(ctx.compacts.length, 0);
+  const state = ctx.store.keepAliveGet("coord")!;
+  assert.equal(state.profile_key, null, "profile_key reset to NULL");
+  assert.equal(ctx.store.eventsForSummary(0).filter((e) => e.kind.startsWith("keepalive.")).length, 0, "rule 3: no events");
+
+  // Later passes and refreshes stay silent too.
+  ctx.advance(10 * MIN);
+  await ctx.service.keepAliveUsageRefresh();
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.usageCalls.length, 0);
+  assert.equal(ctx.sends.length, 0);
+});
+
+test("review #4881: usageLimits is one call per refresh even with two profiled providers", async () => {
+  const ctx = createCtx({
+    profiles: {
+      "prov-alpha": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 },
+      "prov-beta": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 },
+    },
+    usage: {
+      "prov-alpha": { status: "ok", windows: [{ label: "w", usedPercent: 10, resetsAt: null }] },
+      "prov-beta": { status: "ok", windows: [{ label: "w", usedPercent: 20, resetsAt: null }] },
+      "prov-gamma": { status: "ok", windows: [{ label: "w", usedPercent: 30, resetsAt: null }] },
+    },
+  });
+  for (const [id, prov] of [["coord-a", "prov-alpha"], ["coord-b", "prov-beta"]] as const) {
+    ctx.store.setThreadRole(id, "orchestrator", "owner");
+    ctx.addThread(id, { providerId: prov });
+    ctx.addEvents(id, [ev(1, "turn/completed", T0, {}, `t-${id}`)]);
+  }
+  await ctx.service.keepAlivePass();
+  await ctx.service.keepAliveUsageRefresh();
+  assert.equal(ctx.usageCalls.length, 1);
+  assert.deepEqual(ctx.usageCalls[0], { refresh: true, providerId: undefined, hasSignal: true });
+  const cache = ctx.service.getUsageCache()!;
+  assert.deepEqual(Object.keys(cache).sort(), ["prov-alpha", "prov-beta"]);
+});
+
+test("review #4881: status texts are localized via keepalive.status.* (§18.1)", () => {
+  const store = makeStore();
+  store.keepAliveUpsert({ thread_id: "no-prof", role: "orchestrator", profile_key: null }, T0);
+  store.keepAliveUpsert({ thread_id: "sleepy", role: "orchestrator", profile_key: "pa", mode: "asleep", sleep_reason: "limit", asleep_at: T0 }, T0);
+  store.keepAliveUpsert({ thread_id: "warm", role: "architect", profile_key: "pa", mode: "warm", turn_end_at: T0, context_tokens: 200000 }, T0);
+  const profiles = JSON.stringify({ pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 } });
+  const byId = (lang: "ru" | "en") => Object.fromEntries(
+    getKeepAliveStatus(store, JSON.stringify({ enabled: true }), profiles, [], createT(lang)).threads.map((x) => [x.threadId, x.statusText]),
+  );
+  const en = byId("en");
+  assert.equal(en["no-prof"], "no profile");
+  assert.match(en["sleepy"]!, /^asleep until limit reset since \d\d:\d\d$/);
+  assert.match(en["warm"]!, /^warm until \d\d:\d\d$/);
+  const ru = byId("ru");
+  assert.equal(ru["no-prof"], "без профиля");
+  assert.match(ru["sleepy"]!, /^спит до сброса лимита с \d\d:\d\d$/);
+  assert.match(ru["warm"]!, /^тёплый до \d\d:\d\d$/);
+  assert.equal(createT("en")("keepalive.status.header"), "keepalive:");
 });

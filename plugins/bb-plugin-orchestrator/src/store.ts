@@ -601,6 +601,8 @@ export const MIGRATIONS: readonly string[] = [
    ALTER TABLE releases ADD COLUMN restore_owner TEXT`,
   `ALTER TABLE releases ADD COLUMN host_id TEXT`,
   `ALTER TABLE releases ADD COLUMN common_dir TEXT`,
+  // Zero-Leak §3.2 п.1 (PLUG-460): quota and sandbox holds per route.
+  ROUTE_HOLDS_SCOPE_MIGRATION,
   // §36.9 (PLUG-433, ADR-0057): keepalive state per coordinator/architect thread.
   `CREATE TABLE IF NOT EXISTS keepalive_state (
     thread_id TEXT PRIMARY KEY,
@@ -637,8 +639,6 @@ export const MIGRATIONS: readonly string[] = [
     last_skip_key TEXT,
     updated_at INTEGER NOT NULL
   )`,
-  // Zero-Leak §3.2 п.1 (PLUG-460): quota and sandbox holds per route.
-  ROUTE_HOLDS_SCOPE_MIGRATION,
 ];
 
 export type CommandRunStatus =

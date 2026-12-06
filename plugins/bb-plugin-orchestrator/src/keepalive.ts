@@ -1,6 +1,6 @@
 /** §36 (PLUG-433, ADR-0057): provider-cache aware keepalive. */
 import type { DelegationStore, KeepAliveStateRow } from "./store.js";
-import type { T } from "./i18n/index.js";
+import { createT, type T } from "./i18n/index.js";
 
 export interface KeepAliveConfig {
   enabled: boolean;
@@ -78,7 +78,7 @@ export interface KeepAliveThreadsArea {
 export interface KeepAliveDeps {
   store: DelegationStore;
   threads: KeepAliveThreadsArea;
-  usageLimits?: (args?: { refresh?: boolean; providerId?: string; signal?: AbortSignal }) => Promise<Record<string, KeepAliveProviderUsage>>;
+  usageLimits?: (args?: { refresh?: boolean; signal?: AbortSignal }) => Promise<Record<string, KeepAliveProviderUsage>>;
   trackerTaskClosed: (taskKey: string) => boolean;
   t: T;
   now?: () => number;
@@ -468,6 +468,10 @@ export class KeepAliveService {
       const idx = key.indexOf("/");
       return idx >= 0 ? key.slice(0, idx) : key;
     };
+    // §36.6 п.3: only providers that have a key in the ACCEPTED cacheProfiles —
+    // a stale profile_key left in keepalive_state does not count.
+    const profileProviders = new Set(Object.keys(profiles).map(providerOfKey).filter(Boolean));
+    if (profileProviders.size === 0) return;
     const states = this.store().keepAliveList();
     let targetProviders: string[] = [];
     const activeStates = states.filter((s) => s.profile_key != null || s.sleep_reason === "limit");
@@ -475,12 +479,12 @@ export class KeepAliveService {
       targetProviders = [...new Set(
         activeStates
           .map((s) => (s.profile_key ? providerOfKey(s.profile_key) : ""))
-          .filter(Boolean),
+          .filter((p) => p && profileProviders.has(p)),
       )];
     } else if (states.length === 0) {
       const roles = this.store().listThreadRoles?.() ?? [];
       if (roles.some((r) => r.role === "orchestrator" || r.role === "architect")) {
-        targetProviders = [...new Set(Object.keys(profiles).map(providerOfKey).filter(Boolean))];
+        targetProviders = [...profileProviders];
       }
     }
     if (targetProviders.length === 0) return;
@@ -490,44 +494,40 @@ export class KeepAliveService {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
+      // §36.6 п.3а: exactly one usageLimits({ refresh: true, signal }) per pass;
+      // failure (throw/timeout/abort) leaves usageCache untouched (п.3б).
+      let data: Record<string, KeepAliveProviderUsage> | null | undefined;
+      try {
+        data = await this.deps.usageLimits({ refresh: true, signal: controller.signal });
+      } catch (e) {
+        this.deps.log?.warn?.(`keepalive: usageLimits refresh failed: ${describeError(e)}`);
+        return;
+      }
+      const fetchedAt = this.now();
       const normalized: UsageCacheState = {};
       const errors: string[] = [];
-      let anySuccess = false;
       for (const providerId of targetProviders) {
-        try {
-          const data = await this.deps.usageLimits({ refresh: true, providerId, signal: controller.signal });
-          const fetchedAt = this.now();
-          anySuccess = true;
-          const usage = data?.[providerId];
-          if (usage) {
-            const windows = (usage.windows ?? []).map((w) => {
-              let resetsAtMs: number | null = null;
-              if (w.resetsAt != null) {
-                resetsAtMs = parseResetsAt(w.resetsAt);
-                if (resetsAtMs == null) errors.push(`usageLimits.${providerId}.${usageWindowKey(w)}.resetsAt: invalid`);
-              }
-              return {
-                label: w.label,
-                key: usageWindowKey(w),
-                usedPercent: w.usedPercent,
-                resetsAtMs,
-                ...(w.kind !== undefined ? { kind: w.kind } : {}),
-                ...(w.model !== undefined ? { model: w.model } : {}),
-              };
-            });
-            normalized[providerId] = { status: usage.status, windows, fetchedAt };
+        const usage = data?.[providerId];
+        if (!usage) continue;
+        const windows = (usage.windows ?? []).map((w) => {
+          let resetsAtMs: number | null = null;
+          if (w.resetsAt != null) {
+            resetsAtMs = parseResetsAt(w.resetsAt);
+            if (resetsAtMs == null) errors.push(`usageLimits.${providerId}.${usageWindowKey(w)}.resetsAt: invalid`);
           }
-        } catch (e) {
-          this.deps.log?.warn?.(`keepalive: usageLimits refresh failed (${providerId}): ${describeError(e)}`);
-          if (this.usageCache?.[providerId]) {
-            normalized[providerId] = this.usageCache[providerId]!;
-          }
-        }
+          return {
+            label: w.label,
+            key: usageWindowKey(w),
+            usedPercent: w.usedPercent,
+            resetsAtMs,
+            ...(w.kind !== undefined ? { kind: w.kind } : {}),
+            ...(w.model !== undefined ? { model: w.model } : {}),
+          };
+        });
+        normalized[providerId] = { status: usage.status, windows, fetchedAt };
       }
-      if (anySuccess) {
-        this.usageCache = normalized;
-        this.usageErrors = errors;
-      }
+      this.usageCache = normalized;
+      this.usageErrors = errors;
     } finally {
       clearTimeout(timer);
       this.usageRefreshing = false;
@@ -1056,6 +1056,27 @@ export class KeepAliveService {
       state = await this.scanCompact(threadId, state, nowMs);
 
       if (state.mode === "asleep") {
+        // §36.4 rule 3 before 6а/6б (§36.1 п.2): the profile is re-selected
+        // against the ACCEPTED cacheProfiles; no profile → profile_key = NULL,
+        // nothing else (no wake bookkeeping, no limit-reset message).
+        const providerId = dto.providerId ?? null;
+        const ownsKey = (key: string | null): key is string =>
+          !!key && !!providerId && (key === providerId || key.startsWith(`${providerId}/`));
+        let sleepKey: string | null = null;
+        if (providerId && Object.keys(profiles).some(ownsKey)) {
+          if (ownsKey(state.profile_key) && profiles[state.profile_key]) {
+            sleepKey = state.profile_key;
+          } else {
+            let sleepModel: string | null = null;
+            try { sleepModel = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+            sleepKey = selectProfile(profiles, providerId, sleepModel)?.key ?? null;
+          }
+        }
+        if (!sleepKey) {
+          if (state.profile_key !== null) this.patch(threadId, role, { profile_key: null }, nowMs);
+          continue;
+        }
+        if (state.profile_key !== sleepKey) state = this.patch(threadId, role, { profile_key: sleepKey }, nowMs);
         const reals = await this.findRealRequests(threadId, state, state.asleep_at ?? 0, false);
         if (reals.length > 0) {
           const firstReal = reals[0]!;
@@ -1365,6 +1386,7 @@ export function getKeepAliveStatus(
   acceptedKeepAliveRaw: string | undefined,
   acceptedCacheProfilesRaw: string | undefined,
   usageErrors: string[] = [],
+  t: T = createT("ru"),
 ): {
   enabled: boolean;
   limitCompactPercent: number | null;
@@ -1389,10 +1411,14 @@ export function getKeepAliveStatus(
     const profile = s.profile_key ? profiles[s.profile_key] : null;
     const warmUntil = profile && s.turn_end_at != null ? s.turn_end_at + profile.ttlMinutes * 60_000 : null;
     let statusText: string;
-    if (s.profile_key == null) statusText = "без профиля";
-    else if (s.mode === "asleep") statusText = s.sleep_reason === "limit" ? `спит до сброса лимита с ${formatHHMM(s.asleep_at)}` : `спит с ${formatHHMM(s.asleep_at)}`;
-    else if (profile && s.context_tokens != null && s.context_tokens < profile.minContextTokens) statusText = "мало контекста";
-    else statusText = `тёплый до ${formatHHMM(warmUntil)}`;
+    // §18.1: status texts come from the dictionaries (keepalive.status.*).
+    if (s.profile_key == null) statusText = t("keepalive.status.noProfile");
+    else if (s.mode === "asleep") {
+      statusText = s.sleep_reason === "limit"
+        ? t("keepalive.status.asleepLimit", { time: formatHHMM(s.asleep_at) })
+        : t("keepalive.status.asleep", { time: formatHHMM(s.asleep_at) });
+    } else if (profile && s.context_tokens != null && s.context_tokens < profile.minContextTokens) statusText = t("keepalive.status.smallContext");
+    else statusText = t("keepalive.status.warmUntil", { time: formatHHMM(warmUntil) });
     return {
       threadId: s.thread_id,
       role: s.role,
