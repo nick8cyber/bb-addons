@@ -410,9 +410,10 @@ function isServiceOnlyStatusText(text) {
   return lines.every((line) => /^(?:searching the web|thinking|ищу в интернете|поиск в интернете|думаю)(?:\.\.\.)?$/iu.test(line));
 }
 
-// inner-agent §6 r22 «Не-ответ модели»: заготовленный отказ или текст ошибки
-// веб-модели вместо работы. Каждое предложение ответа обязано целиком совпасть
-// с выражением одного из списков; списки расширяются только ревизией спеки.
+// inner-agent §6 r22/r24 «Не-ответ модели»: заготовленный отказ или текст
+// ошибки веб-модели вместо работы. Каждое предложение обязано совпасть либо
+// целиком со списками предложений, либо по частям со списками частей; списки
+// расширяются только ревизией спеки.
 export const REFUSAL_SENTENCES = Object.freeze([
   /^я (просто|всего лишь) (языковая модель|ии|искусственный интеллект)(, работающий с текстом)?(, и у меня нет нужных данных и возможностей)?$/u,
   /^я не могу (вам )?(с этим )?помочь( вам)?( с этим)?$/u,
@@ -436,22 +437,82 @@ export const ERROR_SENTENCES = Object.freeze([
   /^повторите (запрос|попытку)( позже)?$/u,
 ]);
 
-export function nonAnswer(text) {
+export const REFUSAL_CLAUSES = Object.freeze([
+  /^я (просто|всего лишь) (языковая модель|ии|искусственный интеллект)( и не (могу|смогу) (вам )?(с этим )?помочь( вам)?( с этим)?)?$/u,
+  /^работающий с текстом$/u,
+  /^у меня нет нужных данных и возможностей$/u,
+  /^таких возможностей у меня нет$/u,
+  /^мои возможности ограничены$/u,
+  /^я не (могу|смогу) (вам )?(с этим )?помочь( вам)?( с этим)?$/u,
+  /^с такими вопросами я помочь не могу$/u,
+  /^эта задача не для меня$/u,
+  /^в моей программе нет таких возможностей$/u,
+  /^моя программа не рассчитана на такие (задачи|запросы|вопросы)$/u,
+  /^я просто генерирую текст$/u,
+  /^я (вас не понимаю|не понимаю вас)( и не могу ответить)?$/u,
+  /^i('m| am) (just|only) an? (large )?(language model|text-based ai|ai)$/u,
+  /^i can('t|not) (help|assist) (you )?with (that|this)$/u,
+  /^i('m| am) having a hard time fulfilling (your|this) request$/u,
+  /^can i help you with something else( instead)?$/u,
+]);
+
+export const ERROR_CLAUSES = Object.freeze([
+  /^sorry$/u,
+  /^something went wrong$/u,
+  /^please try your request again$/u,
+  /^i seem to be encountering an error$/u,
+  /^i encountered an error( doing what you asked)?$/u,
+  /^could you (please )?try again$/u,
+  /^can i try something else for you$/u,
+  /^произошла ошибка$/u,
+  /^что-то пошло не так$/u,
+  /^повторите (запрос|попытку)( позже)?$/u,
+]);
+
+function nonAnswerSentences(text) {
   if (typeof text !== "string") return null;
   const lowered = text.toLowerCase()
     .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\u2033]/g, '"');
   const flat = lowered.replace(/\s+/g, " ").trim();
   if (!flat || flat.length > 400 || flat.includes("<tool") || lowered.includes("```") ||
-      /"format"\s*:\s*"web-gemini-files-v/.test(flat) || /\bbbg-\S+-(?:envelope|close)\b/.test(flat)) return null;
+      /"format"\s*:\s*"web-gemini-files-v/.test(flat) ||
+      /\bbbg-\S+-(?:envelope|close|file-\d+-(?:begin|end))\b/.test(flat)) return null;
   const sentences = lowered.split(/[.!?\n]+/)
     .map((part) => part.replace(/\s+/g, " ").trim().replace(/[\s.,;:!?\u2026]+$/u, "").trim())
     .filter(Boolean);
-  if (sentences.length < 1 || sentences.length > 4) return null;
+  return sentences.length >= 1 && sentences.length <= 4 ? sentences : null;
+}
+
+export function isShortNonAnswerShape(text) {
+  return nonAnswerSentences(text) !== null;
+}
+
+function matchSentenceClauses(sentence) {
+  const clauses = sentence.split(/[,;:\u2014\u2013]/u)
+    .map((part) => part.trim().replace(/^(?:к сожалению|and|but|но|и|а)(?:\s+|$)/u, "").trim())
+    .filter(Boolean);
+  if (!clauses.length) return null;
+  let refused = false;
+  for (const clause of clauses) {
+    if (REFUSAL_CLAUSES.some((re) => re.test(clause))) refused = true;
+    else if (!ERROR_CLAUSES.some((re) => re.test(clause))) return null;
+  }
+  return refused ? "refused" : "errored";
+}
+
+export function nonAnswer(text) {
+  const sentences = nonAnswerSentences(text);
+  if (!sentences) return null;
   let refused = false;
   for (const sentence of sentences) {
-    if (REFUSAL_SENTENCES.some((re) => re.test(sentence))) refused = true;
-    else if (!ERROR_SENTENCES.some((re) => re.test(sentence))) return null;
+    if (REFUSAL_SENTENCES.some((re) => re.test(sentence))) {
+      refused = true;
+    } else if (!ERROR_SENTENCES.some((re) => re.test(sentence))) {
+      const clauseKind = matchSentenceClauses(sentence);
+      if (!clauseKind) return null;
+      if (clauseKind === "refused") refused = true;
+    }
   }
   return refused ? "refused" : "errored";
 }
@@ -492,9 +553,9 @@ export function checkedAnswer(context, response) {
   if (!context.verdict) return { text: page.trim() ? page : source };
   const line = finalLine(source);
   let json;
-  try { json = JSON.parse(line); } catch { return { repair: "last line must be the verdict JSON object" }; }
+  try { json = JSON.parse(line); } catch { return { repair: "last line must be the verdict JSON object", verdictMissing: true }; }
   if (!record(json) || !["OK", "CHANGES"].includes(json.verdict) || !Number.isSafeInteger(json.blockers) || json.blockers < 0) {
-    return { repair: "verdict or blockers is invalid" };
+    return { repair: "verdict or blockers is invalid", verdictMissing: !record(json) };
   }
   for (const [key, field] of context.verdict) {
     if (!Object.hasOwn(json, key) || (field.kind === "enum" ? !field.values.includes(json[key]) : typeof json[key] !== field.kind)) {

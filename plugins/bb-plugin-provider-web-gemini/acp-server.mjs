@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as webTools from "./src/web-tools.mjs";
-import { checkedAnswer, nonAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
+import { checkedAnswer, isShortNonAnswerShape, nonAnswer, collectTask, collectTaskAttachments, filterServiceLines, formatTaskToolResult, loadSettings, packTask, prepareTask, SEARCH_DIRECTIVE, taskInstruction, taskThread, taskTool } from "./src/inner-context.mjs";
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import * as journal from "./src/turn-journal.mjs";
@@ -1792,12 +1792,13 @@ function enqueue(fn) {
 }
 
 class TaskTurnError extends Error {}
-// inner-agent §6 r22: ответ модели — заготовленный отказ или текст ошибки.
-// Ловится сервером до разбора инструментов, конверта и checkedAnswer.
+// inner-agent §6 r22/r24: ответ модели — заготовленный отказ/текст ошибки
+// (match=phrase) либо короткий ответ без вердикта в задаче с вердиктом (match=shape).
 class NonAnswerError extends Error {
-  constructor(kind, { chars, generationMs, rounds }) {
+  constructor(kind, { match = "phrase", chars, generationMs, rounds }) {
     super("model non-answer: " + kind);
     this.kind = kind;
+    this.match = kind === "errored" ? "phrase" : match;
     this.chars = chars;
     this.generationMs = generationMs;
     this.rounds = rounds;
@@ -1806,9 +1807,10 @@ class NonAnswerError extends Error {
 
 // Строка исхода не-ответа (§6 «Реакция»): шаг 2 фильтра §7.4.6 повторяется,
 // пока текст меняется.
-export function formatNonAnswerReason(kind, { chars = 0, generationMs = 0, rounds = 0, retried = false } = {}) {
+export function formatNonAnswerReason(kind, { match = "phrase", chars = 0, generationMs = 0, rounds = 0, retried = false } = {}) {
   const lead = kind === "errored" ? "site error: source=answer" : "model refused:";
-  let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"} evidence=none`;
+  const matchPart = kind === "errored" ? "" : ` match=${match === "shape" ? "shape" : "phrase"}`;
+  let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"}${matchPart} evidence=none`;
   for (let previous = null; previous !== line;) {
     previous = line;
     line = replaceWatchdogPatterns(line);
@@ -2629,6 +2631,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             let delivered = resumedConv;
             const toolLimit = Math.min(webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
             const contract = task ? taskInstruction(context) : "";
+            let lastSendGenerationMs = 0;
             // §3 Tool Loop: все раунды — в том же convId на том же бэкенде,
             // лиз удерживается до конца хода.
             const sendOnce = async (message, canRepack = true) => {
@@ -2982,9 +2985,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
-              // inner-agent §6 r22: не-ответ модели ловится до разбора вызовов
-              // инструментов, файлового конверта и checkedAnswer — в любом режиме
-              // хода задачи. Обычный чат видит ответ как есть.
+              const generationMs = Date.now() - sendStartedAt;
+              lastSendGenerationMs = generationMs;
+              // inner-agent §6 r22/r24: не-ответ модели по фразе ловится до разбора
+              // вызовов инструментов, файлового конверта и checkedAnswer — в любом
+              // режиме хода задачи. Обычный чат видит ответ как есть.
               if (task && res && !res.files?.length && !res.hasGeneratedFile &&
                   !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
                 const raw = typeof res.rawText === "string" && res.rawText.trim() ? res.rawText : null;
@@ -2992,8 +2997,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 const kind = nonAnswer(replyText);
                 if (kind) {
                   throw new NonAnswerError(kind, {
+                    match: "phrase",
                     chars: replyText.trim().length,
-                    generationMs: Date.now() - sendStartedAt,
+                    generationMs,
                     rounds: budgets?.toolRounds ?? 0,
                   });
                 }
@@ -3116,6 +3122,23 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   return { text };
                 }
                 if (final.denied) throw new TaskTurnError(final.denied);
+                // inner-agent §6 r24: в задаче с обязательным вердиктом короткий ответ
+                // без строки вердикта не получает запрос исправления — один перезапуск
+                // в новом чате с match=shape. В режиме записи, без вердикта и в research
+                // правило не действует.
+                if (!write && context.verdict && !context.research && final.verdictMissing &&
+                    !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
+                  const raw = typeof candidate?.rawText === "string" && candidate.rawText.trim() ? candidate.rawText : null;
+                  const replyText = String(raw ?? candidate?.text ?? "");
+                  if (isShortNonAnswerShape(replyText)) {
+                    throw new NonAnswerError("refused", {
+                      match: "shape",
+                      chars: replyText.trim().length,
+                      generationMs: lastSendGenerationMs,
+                      rounds: budgets?.toolRounds ?? 0,
+                    });
+                  }
+                }
                 if ((budgets.repairRounds ?? 0) >= maxRepairRounds) throw new TaskTurnError(final.repair);
                 task.ping("request_more");
                 const isLightResearch = context.research && !write;
@@ -3254,7 +3277,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             const pkg = !retried && tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
             const canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
             slog("task:refused", {
-              sessionId, kind: err.kind, chars: err.chars, generationMs: err.generationMs,
+              sessionId, kind: err.kind, match: err.match, chars: err.chars, generationMs: err.generationMs,
               rounds: err.rounds, retried: retried ? "yes" : "no", account: backend.id,
             });
             if (!canRestart) {
@@ -3269,7 +3292,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             const refund = packageCharge ?? (pkg.totalBytes + (write ? DELIVERY_PREFIX_BYTES : 0));
             budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - refund);
             packageCharge = null;
-            recordExchange({ kind: "restart", reason: err.kind });
+            recordExchange({ kind: "restart", reason: err.kind, match: err.match });
             s.convId = null;
             s.backend = null;
             tj.turn.convId = null;
@@ -3292,7 +3315,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               excludeBackendId = otherFree ? backend.id : null;
             }
             refusalRestarted = true;
-            slog("task:restart", { sessionId, reason: err.kind, excludedAccount: otherFree ? backend.id : null });
+            slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: otherFree ? backend.id : null });
             task.ping("delivery");
             continue;
           }

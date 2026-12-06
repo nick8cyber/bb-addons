@@ -1,7 +1,8 @@
-// PLUG-470 D1–D7: inner-agent §6 r22 «Не-ответ модели» — a canned refusal or
-// error text is never an answer: one restart in a new chat with the first
-// saved package, a repeated non-answer fails the turn without touching the
-// account.
+// PLUG-470 D1–D7, D18–D22: inner-agent §6 r24 «Не-ответ модели» — a canned
+// refusal or error text (by full sentence or clauses) or a short reply without
+// the required verdict is never an answer: one restart in a new chat with the
+// first saved package, a repeated non-answer fails the turn without touching
+// the account.
 import "./fixtures/test-watchdog.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -127,7 +128,10 @@ test("the restart resends only the first package", async (t) => {
     const log = exchanges(dir);
     const restartAt = log.findIndex((entry) => entry.kind === "restart");
     assert.ok(restartAt > 0, JSON.stringify(log));
-    assert.deepEqual({ kind: log[restartAt].kind, reason: log[restartAt].reason }, { kind: "restart", reason: "errored" });
+    assert.deepEqual(
+      { kind: log[restartAt].kind, reason: log[restartAt].reason, match: log[restartAt].match },
+      { kind: "restart", reason: "errored", match: "phrase" },
+    );
     assert.ok(log.slice(0, restartAt).some((entry) => entry.kind === "reply"));
   }
 });
@@ -163,14 +167,14 @@ test("restart budgets are reset and the retry is counted once", async (t) => {
   const loaded = await secondRun.load(sessionId);
   assert.ok(loaded.result, JSON.stringify(loaded.error));
   const resumed = await secondRun.prompt(sessionId, "продолжай");
-  assert.match(resumed.error?.message ?? "", /^\[web-gemini:failed\] model refused: .* retried=yes evidence=none$/, JSON.stringify(resumed));
+  assert.match(resumed.error?.message ?? "", /^\[web-gemini:failed\] model refused: .* retried=yes match=phrase evidence=none$/, JSON.stringify(resumed));
   assert.equal(secondRun.requests().length, 1, "no second restart after restore");
   assert.doesNotMatch(secondRun.requests()[0].prompt, /Я не могу вам с этим помочь/, "pre-restart exchanges are not redelivered");
 });
 
 test("a repeated non-answer fails the turn without touching the account", async (t) => {
   for (const [first, second, pattern] of [
-    [REFUSAL, REFUSED[2], /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes evidence=none$/],
+    [REFUSAL, REFUSED[2], /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes match=phrase evidence=none$/],
     [ERRORED[0], ERRORED[1], /^site error: source=answer chars=\d+ generation=\d+m\d+s rounds=0 retried=yes evidence=none$/],
   ]) {
     const ws = workspace(t);
@@ -188,8 +192,9 @@ test("a repeated non-answer fails the turn without touching the account", async 
     }
     const events = logLines(ws, "task:refused");
     assert.equal(events.length, 2);
-    for (const field of ["kind", "chars", "generationMs", "rounds", "retried", "account"]) assert.ok(field in events[1], field);
+    for (const field of ["kind", "match", "chars", "generationMs", "rounds", "retried", "account"]) assert.ok(field in events[1], field);
     assert.deepEqual(events.map(({ retried }) => retried), ["no", "yes"]);
+    assert.deepEqual(events.map(({ match }) => match), ["phrase", "phrase"]);
     assert.equal(turnRecord(ws).turn.outcome, "failed");
   }
 });
@@ -236,4 +241,174 @@ test("a refusal retry does not charge the package twice", async (t) => {
   const { turn } = turnRecord(ws);
   assert.equal(turn.outcome, "passed");
   assert.equal(turn.budgets.refusalRetries, 1);
+});
+
+test("live non-answers of 5-6 December are recognised by clauses", () => {
+  const decRefused = [
+    "Моя программа не рассчитана на такие задачи.",
+    "Я просто языковая модель, мои возможности ограничены. Эта задача не для меня.",
+    "Я вас не понимаю. Я просто языковая модель и не смогу вам с этим помочь.",
+    "Я не могу помочь вам с этим, я просто языковая модель.",
+    "Я не понимаю вас и не могу ответить. Я просто языковая модель, и таких возможностей у меня нет.",
+  ];
+  const decErrored = [
+    "I encountered an error doing what you asked. Could you try again?",
+  ];
+  for (const text of decRefused) assert.equal(nonAnswer(text), "refused", text);
+  for (const text of decErrored) assert.equal(nonAnswer(text), "errored", text);
+  for (const text of REFUSED) assert.equal(nonAnswer(text), "refused", text);
+  for (const text of ERRORED) assert.equal(nonAnswer(text), "errored", text);
+
+  const notNonAnswers = [
+    "Я не могу помочь вам с этим, файл не найден.",
+    "Я просто языковая модель, но замечание одно: в строке 12 опечатка.",
+    "Sorry, the diff is empty.",
+    "Замечаний нет.",
+    "К сожалению.",
+  ];
+  for (const text of notNonAnswers) assert.equal(nonAnswer(text), null, text);
+});
+
+test("a short reply without the verdict is restarted, not repaired", async (t) => {
+  const shortReply = "Не знаю, что с этим делать.";
+  assert.equal(nonAnswer(shortReply), null, "not in phrase lists");
+
+  // match=shape: short reply without verdict in a verdict task restarts once and fails on repeat.
+  const ws = workspace(t, ["a", "b"]);
+  const app = provider(ws, `() => ({ text: ${JSON.stringify(shortReply)} })`);
+  const response = await app.prompt(await app.session(), VERDICT_TASK);
+  assert.ok(response.error, JSON.stringify(response));
+  assert.equal(response.error.data.outcome, "failed");
+  assert.match(
+    response.error.data.reason,
+    /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes match=shape evidence=none$/,
+  );
+  assert.equal(response.error.message, "[web-gemini:failed] " + response.error.data.reason);
+  const [first, restart] = app.requests();
+  assert.equal(app.requests().length, 2);
+  assert.ok(!app.requests().some(({ prompt }) => isRepair(prompt)), "no repair request sent");
+  assert.equal(restart.prompt, first.prompt, "restarted with the first saved package");
+  assert.equal(restart.convId, null);
+  assert.equal(restart.isNewChat, true);
+  assert.equal(restart.accountId, "b", "non-answer account excluded when another is free");
+  const { turn, dir } = turnRecord(ws);
+  assert.equal(turn.budgets.repairRounds, 0);
+  assert.equal(turn.budgets.refusalRetries, 1);
+  assert.equal(turn.outcome, "failed");
+  const log = exchanges(dir);
+  const restartEntry = log.find((entry) => entry.kind === "restart");
+  assert.deepEqual(
+    { kind: restartEntry?.kind, reason: restartEntry?.reason, match: restartEntry?.match },
+    { kind: "restart", reason: "refused", match: "shape" },
+  );
+  const shapeEvents = logLines(ws, "task:refused");
+  assert.equal(shapeEvents.length, 2);
+  assert.deepEqual(shapeEvents.map(({ retried }) => retried), ["no", "yes"]);
+  assert.deepEqual(shapeEvents.map(({ match }) => match), ["shape", "shape"]);
+
+  // match=phrase: phrase from lists carries match=phrase in line, events and restart record.
+  const pws = workspace(t, ["a", "b"]);
+  const papp = provider(pws, `() => ({ text: ${JSON.stringify("Моя программа не рассчитана на такие задачи.")} })`);
+  const pres = await papp.prompt(await papp.session(), VERDICT_TASK);
+  assert.ok(pres.error, JSON.stringify(pres));
+  assert.match(
+    pres.error.data.reason,
+    /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes match=phrase evidence=none$/,
+  );
+  const plog = exchanges(turnRecord(pws).dir);
+  const prestart = plog.find((entry) => entry.kind === "restart");
+  assert.deepEqual(
+    { kind: prestart?.kind, reason: prestart?.reason, match: prestart?.match },
+    { kind: "restart", reason: "refused", match: "phrase" },
+  );
+  const phraseEvents = logLines(pws, "task:refused");
+  assert.equal(phraseEvents.length, 2);
+  assert.deepEqual(phraseEvents.map(({ retried }) => retried), ["no", "yes"]);
+  assert.deepEqual(phraseEvents.map(({ match }) => match), ["phrase", "phrase"]);
+});
+
+test("the short-reply rule leaves valid, long and write-mode answers alone", async (t) => {
+  // 1. Reply longer than 400 chars without verdict receives repair as before.
+  const longNoVerdict = "Подробный разбор документа без строки вердикта. ".repeat(10);
+  assert.ok(longNoVerdict.length > 400);
+  const lws = workspace(t);
+  const lapp = provider(lws, `(options, count) => ({ text: count === 1 ? ${JSON.stringify(longNoVerdict)} : ${JSON.stringify(ANSWER)} })`);
+  const lres = await lapp.prompt(await lapp.session(), VERDICT_TASK);
+  assert.equal(lres.result?.stopReason, "end_turn", JSON.stringify(lres.error));
+  assert.equal(lapp.requests().length, 2);
+  assert.ok(isRepair(lapp.requests()[1].prompt), "long reply without verdict gets a repair request");
+  assert.equal(turnRecord(lws).turn.budgets.repairRounds, 1);
+  assert.equal(turnRecord(lws).turn.budgets.refusalRetries ?? 0, 0);
+
+  // 2. Single-line verdict passes immediately.
+  const vws = workspace(t);
+  const vapp = provider(vws, `() => ({ text: '{"verdict":"OK","blockers":0}' })`);
+  const vres = await vapp.prompt(await vapp.session(), VERDICT_TASK);
+  assert.equal(vres.result?.stopReason, "end_turn", JSON.stringify(vres.error));
+  assert.equal(vapp.requests().length, 1);
+  assert.equal(turnRecord(vws).turn.outcome, "passed");
+
+  // 3. "Да." in a task without verdict is returned as the answer.
+  const tws = workspace(t);
+  const tapp = provider(tws, `() => ({ text: "Да." })`);
+  const tres = await tapp.prompt(await tapp.session(), TEXT_TASK);
+  assert.equal(tres.result?.stopReason, "end_turn", JSON.stringify(tres.error));
+  assert.equal(tapp.requests().length, 1);
+  assert.equal(turnRecord(tws).turn.outcome, "passed");
+  assert.equal(readFileSync(join(turnRecord(tws).dir, "answer.txt"), "utf8"), "Да.");
+
+  // 4. Write mode: short non-phrase reply without envelope or tool gets repair per §8, no restart.
+  const wws = workspace(t);
+  const wapp = provider(wws, `(options, count, { envelope }) => count === 1
+    ? { text: "Не знаю, что с этим делать.", fileResponse: { dom: null } }
+    : { text: "rendered", fileResponse: envelope(options.fileCapture.nonce) }`, { mode: "write" });
+  const wres = await wapp.prompt(await wapp.session(), WRITE_TASK);
+  assert.equal(wres.result?.stopReason, "end_turn", JSON.stringify(wres.error));
+  assert.equal(wapp.requests().length, 2);
+  assert.ok(isRepair(wapp.requests()[1].prompt), "write mode short reply without envelope gets repair");
+  const wturn = turnRecord(wws);
+  assert.equal(wturn.turn.budgets.repairRounds, 1);
+  assert.equal(wturn.turn.budgets.refusalRetries ?? 0, 0);
+  assert.ok(!exchanges(wturn.dir).some((entry) => entry.kind === "restart"), "no restart in write mode");
+});
+
+test("non-answer lines carry the same fields on AI Studio", async (t) => {
+  const fieldNames = (reason) => [...reason.matchAll(/\b([a-z]+)=/g)].map(([, name]) => name);
+  const cases = [
+    {
+      label: "refused-phrase",
+      reply: REFUSAL,
+      prefix: "model refused:",
+      fields: ["chars", "generation", "rounds", "retried", "match", "evidence"],
+      recordPattern: /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes match=phrase evidence=none$/,
+    },
+    {
+      label: "refused-shape",
+      reply: "Не знаю, что с этим делать.",
+      prefix: "model refused:",
+      fields: ["chars", "generation", "rounds", "retried", "match", "evidence"],
+      recordPattern: /^model refused: chars=\d+ generation=\d+m\d+s rounds=0 retried=yes match=shape evidence=none$/,
+    },
+    {
+      label: "errored",
+      reply: ERRORED[0],
+      prefix: "site error: source=answer",
+      fields: ["source", "chars", "generation", "rounds", "retried", "evidence"],
+      recordPattern: /^site error: source=answer chars=\d+ generation=\d+m\d+s rounds=0 retried=yes evidence=none$/,
+    },
+  ];
+  for (const item of cases) {
+    const ws = workspace(t, ["a", "b"]);
+    const app = provider(ws, `() => ({ text: ${JSON.stringify(item.reply)} })`,
+      { env: { WEB_GEMINI_SITE: "aistudio" } });
+    const response = await app.prompt(await app.session(), VERDICT_TASK);
+    assert.ok(response.error, item.label + ": " + JSON.stringify(response));
+    assert.equal(response.error.data.outcome, "failed", item.label);
+    assert.equal(response.error.data.driverCode, undefined, item.label + ": no driverCode for server non-answer");
+    const { turn } = turnRecord(ws);
+    assert.match(turn.reason, item.recordPattern, item.label + " turn.reason: " + turn.reason);
+    assert.ok(response.error.data.reason.startsWith(item.prefix + " "), item.label + " client reason: " + response.error.data.reason);
+    assert.deepEqual(fieldNames(response.error.data.reason), item.fields, item.label + " client fields");
+    assert.deepEqual(fieldNames(turn.reason), item.fields, item.label + " record fields");
+  }
 });
