@@ -20,7 +20,7 @@ const workspace = join(root, "ws");
 mkdirSync(workspace, { recursive: true });
 const shim = join(root, "agy-bin");
 const fake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
 chmodSync(shim, 0o755);
 process.env.AGY_PATH = shim;
 process.env.AGY_CLIPROXY = "0";
@@ -226,6 +226,21 @@ await waitFor(() => cws("t2").length >= 5, 20000, "artifact+nudge cw deltas");
   const want = l ? Math.round((l.inputTokens + l.cachedInputTokens) / 2 + l.outputTokens + l.reasoningOutputTokens) : -1;
   check("pool/context-window-steps", cw?.used === want && cw?.used < (l?.inputTokens ?? 0) + (l?.cachedInputTokens ?? 0),
     `used=${cw?.used} want=${want} us=${JSON.stringify(usages("t2").map((u) => u.last?.inputTokens))} cws=${JSON.stringify(cws("t2").map((c) => c.used))}`);
+}
+{
+  const nudgesBeforeFp = prompts("a4").filter((p) => ptxt(p).includes("ArtifactMetadata")).length;
+  const boundsBeforeFp = boundaries("t2").length;
+  turn(31, "t2", "[[artifact-read-fp]] inspect source comments");
+  await waitFor(() => boundaries("t2").length >= boundsBeforeFp + 1, 20000, "artifact-read-fp turn");
+  await sleep(250);
+  const nudgesAfterFp = prompts("a4").filter((p) => ptxt(p).includes("ArtifactMetadata")).length;
+  check("artifact/no-false-positive-on-read-or-exec", nudgesAfterFp === nudgesBeforeFp, `before=${nudgesBeforeFp} after=${nudgesAfterFp}`);
+
+  turn(32, "t2", "[[artifact-loop]] write loop.txt");
+  await waitFor(() => prompts("a4").filter((p) => ptxt(p).includes("/loop.txt on disk now")).length >= 1, 20000, "artifact-loop first nudge");
+  await sleep(400);
+  const loopNudges = prompts("a4").filter((p) => ptxt(p).includes("/loop.txt on disk now")).length;
+  check("artifact/long-prefix-path-and-single-retry-cap", loopNudges === 1, `loopNudges=${loopNudges}`);
 }
 
 // --- scenario 8: hanging interaction resolved on release -------------------

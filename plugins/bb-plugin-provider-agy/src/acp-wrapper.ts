@@ -588,6 +588,9 @@ function handleShimEvent(event: ShimEvent): void {
     case "tool-refusal": {
       const text = event.text ?? "";
       if (
+        session.bridgeTurnBusy &&
+        !session.rotating &&
+        session.compact === null &&
         ARTIFACT_PATH_REFUSAL.test(text) &&
         session.artifactRetries < MAX_ARTIFACT_RETRIES &&
         !session.artifactNudgeQueued
@@ -3351,6 +3354,8 @@ function drainQueue(session: WSession): void {
           effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) > Date.now();
         if (ownerEntry?.parkedReason !== undefined || cooledForNext) {
           session.queue.shift();
+          session.artifactRetries = 0;
+          session.artifactNudgeQueued = false;
           session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
           if (queuedSel.modelId !== undefined) {
             session.model = queuedSel.modelId;
@@ -3391,6 +3396,8 @@ function drainQueue(session: WSession): void {
         }
       }
       session.queue.shift();
+      session.artifactRetries = 0;
+      session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
       params.options = rewriteOptions(session, rawTurnOpts);
       session.lastTurnPrompt = promptText(params.input as PromptItem[]);
@@ -3427,6 +3434,9 @@ function drainQueue(session: WSession): void {
       return;
     }
     session.queue.shift();
+    if (head.tag === "artifact-nudge") {
+      session.artifactNudgeQueued = false;
+    }
     // Internal turn: minted request id, response swallowed; its boundary
     // drives the next automaton step via onSettled.
     internalIdCounter -= 1;
@@ -4874,8 +4884,15 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
   const status = typeof delta.status === "string" ? delta.status : "failed";
   session.bridgeTurnBusy = false;
   session.daemonTurnOpen = false;
-  session.artifactRetries = 0;
-  session.artifactNudgeQueued = false;
+  if (status === "cancelled" || status === "interrupted") {
+    session.queue = session.queue.filter(
+      (q) => !(q.kind === "internal" && q.tag === "artifact-nudge"),
+    );
+    session.artifactNudgeQueued = false;
+    session.artifactRetries = 0;
+  } else if (!session.artifactNudgeQueued) {
+    session.artifactRetries = 0;
+  }
   const settled = session.settledInternal;
   session.settledInternal = null;
   if (status === "completed") {
