@@ -58,12 +58,12 @@ tags: [bb, plugins, ui, links, remote-pills]
    - **Критичное ограничение BB:** `ThreadDetailView` сверяет `thread.projectId` с `projectId` из URL (для `/threads/:threadId` роутер подставляет `"proj_personal"`). Если перейти по `/threads/<threadId>` на тред из другого проекта, BB покажет **`Not found`**. Поэтому перед переходом необходимо знать реальный `projectId` треда.
 2. **Резолв `projectId` и заголовка (`label`):**
    - штатный клиент BB использует `POST /api/v1/threads/resolve-mentions` с телом `{ threadIds: string[] }` (до 32 ID за запрос, каждый ID валидируется сервером по схеме `^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$`), возвращающий `Array<{ threadId, projectId, label }>`.
-   - для ID, уже присутствующих в DOM (например, в боковом списке ссылок `a[href*="/threads/thr_..."]`), `projectId` (и опционально заголовок) доступны синхронно без сетевого запроса.
+   - плагин использует тот же endpoint с кэшем в памяти (без чтения `projectId` из ссылок DOM, чтобы исключить подстановку проекта из чужих или невалидных ссылок).
 3. **Скролл к `#msg=<N>`:** `SearchMessageLocationProvider` в `ThreadDetailView` читает `pathname + search + hash` из React Router location (и `location.key`) и автоматически прокручивает таймлайн к сообщению `seq = N` с подсветкой.
 4. **SPA-переход на десктопе и мобильном клиенте:**
    - И веб-версия, и Electron-десктоп, и мобильный клиент (PWA и iOS/Android WebView поверх того же React SPA) используют `BrowserRouter` (`createBrowserHistory`).
    - Внутренний обработчик ссылок BB для компонентов плагина (`data-bb-plugin` обёртка слотов) перехватывает клик по `a[href]` на том же `origin`, проверяет допустимость маршрута (включая `/threads/:threadId` и `/projects/:projectId/threads/:threadId`), сохраняет `#msg=<N>`, вызывает SPA-навигацию (`navigate(path)` — `PUSH` в историю роутера с сохранением стека назад/вперёд BB) и поддерживает `Cmd/Ctrl + клик` (`openInSplit(path)` на десктопе).
-   - Простое `history.pushState` + `PopStateEvent("popstate")` переводит `BrowserRouter` в режим `POP`, из-за чего внутренний стек истории BB сбрасывается и кнопка «Назад» в интерфейсе теряет историю.
+   - Простое `history.pushState` + `PopStateEvent("popstate")` переводит `BrowserRouter` в режим `POP`, из-за чего внутренний стек истории BB сбрасывается и кнопка «Назад» в интерфейсе теряет историю; поэтому такой fallback в плагине **запрещён**.
 
 ### 5.3. Правила распознавания (`pills.ts`)
 
@@ -85,13 +85,24 @@ tags: [bb, plugins, ui, links, remote-pills]
    - `<code>` с дочерними HTML-элементами (`code.childElementCount > 0`), чтобы не трогать структурно размеченный код;
    - `<code>`, чей текст не прошёл `parseInlineThreadMention`.
 3. **Резолв метаданных треда (`projectId`, `label`):**
-   - **Шаг 1 (DOM-кэш):** поиск существующей ссылки `a[href*="/threads/<threadId>"]` на странице — извлечение `projectId` из `/projects/<projectId>/threads/<threadId>` (или `"proj_personal"` для `/threads/<threadId>`).
-   - **Шаг 2 (кэш в памяти + батч API):** для ещё не разрешённых `threadId`, удовлетворяющих серверной схеме `^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$`, выполняется батч-запрос `POST /api/v1/threads/resolve-mentions` (порциями до 32 ID, `credentials: "same-origin"`). Это предотвращает HTTP 400 на всю пачку из-за невалидного/примерного ID.
-   - Положительные результаты (`{ projectId, label }`) кэшируются в `Map`; отсутствующие в ответе HTTP 200 ID помечаются в краткоживущем negative-кэше (TTL 30 с) и **остаются обычным `<code>`** (чтобы не превращать примеры вроде `` `@thread:thr_abc123` `` или удалённые/внешние ID в битые ссылки на `"Not found"`). При сетевой ошибке negative-кэш не выставляется.
-   - Для разрешённого треда строится целевой путь:
-     - `base = projectId === "proj_personal" ? `/threads/${threadId}` : `/projects/${projectId}/threads/${threadId}``
-     - `path = messageSeq !== null ? `${base}#msg=${messageSeq}` : base`
-     - `label = messageSeq !== null ? `${resolved.label} · #${messageSeq}` : resolved.label`
+   - DOM-кэш ссылок **не используется**: `projectId` и `label` получаются исключительно из кэша в памяти и серверного ответа `POST /api/v1/threads/resolve-mentions`.
+   - **Фильтрация схемы ID:** к резолву допускаются только `threadId`, прошедшие точную проверку `^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$`. Неподходящие значения (например, `` `@thread:thr_abc123` `` или `` `@thread:thr_demo01` ``) отсеиваются локально без сетевого запроса и остаются обычным `<code>` (предотвращает HTTP 400 на всю пачку и не превращает примеры в ссылки).
+   - **Кэш в памяти и защита от повторных запросов:**
+     - `resolvedCache: Map<string, ResolvedThreadMeta>` — положительный кэш (`{ projectId, label }`).
+     - `negativeCache: Map<string, number>` — краткоживущий negative-кэш (`TTL = 30 с`), куда `threadId` попадает **только** при ответе HTTP 200, если этот ID отсутствует в массиве ответа. Такие ID остаются обычным `<code>`, чтобы не превращать удалённые/чужие треды в битые ссылки на `"Not found"`.
+     - `inFlight: Map<string, Promise<ResolvedThreadMeta | null>>` — трекинг активных запросов по `threadId` с объединением ожидателей: пока запрос для `threadId` выполняется, повторные проходы `scan()` (от `MutationObserver` при стриминге или прочих DOM-мутациях) **не ставят** этот ID в новый запрос, а используют уже существующий in-flight `Promise` и пересканируют DOM только после его завершения (если не вызван `abort`).
+     - `backoffMap: Map<string, { attempts: number; retryAfterMs: number }>` — короткий экспоненциальный backoff (например, `2 с → 4 с → 8 с → макс. 30 с`, сбрасывается при успешном ответе) на случай сетевой ошибки или неуспешного HTTP-ответа (кроме `AbortError` при выгрузке плагина). При сетевой ошибке **negative-кэш не ставится**, а backoff не даёт `MutationObserver` спамить одинаковыми батчами в офлайне.
+   - **Батч-запрос:** оставшиеся неразрешённые `threadId` (не в кэше, не в `inFlight`, вне активного `backoff`) отправляются порциями до 32 ID через `POST /api/v1/threads/resolve-mentions` (`credentials: "same-origin"`, с `AbortController`, связанным с `signal` монтирования).
+   - Для разрешённого треда целевые значения вычисляются так:
+     ```ts
+     const base =
+       projectId === "proj_personal"
+         ? `/threads/${threadId}`
+         : `/projects/${projectId}/threads/${threadId}`;
+     const path = messageSeq !== null ? `${base}#msg=${messageSeq}` : base;
+     const label =
+       messageSeq !== null ? `${resolved.label} · #${messageSeq}` : resolved.label;
+     ```
 4. **Атрибутное декорирование без мутации React-узлов:**
    - Никакой перестановки или обёртывания `<code>` в `<a>` (рантайм BB блокирует перенос React-узлов из родителя). Дочерний текстовый узел `<code>` не изменяется.
    - На `<code>` выставляются:
@@ -101,22 +112,23 @@ tags: [bb, plugins, ui, links, remote-pills]
      - `role="link"` и `tabindex="0"`
    - Внутренняя `Map<HTMLElement, DecoratedCodeRecord>` хранит `targetPath`, а также исходные значения `title`, `role` и `tabindex`.
 5. **`MutationObserver` и снятие разметки:**
-   - `MutationObserver` на `document.body` подписывается на `{ childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] }`, чтобы подхватывать как уже отрисованные и новые сообщения, так и дописывание текста `<code>` во время стриминга ответа.
+   - `MutationObserver` на `document.body` подписывается на `{ childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] }` (`attributeFilter: ["href"]` сохраняется для внешних ссылок `a[href*="/threads/thr_"]`, а `characterData: true` подхватывает дописывание текста `<code>` во время стриминга ответа).
    - Если текст `<code>` изменился и перестал совпадать с упоминанием (или элемент вышел из области), разметка снимается немедленно.
-   - При выгрузке плагина (`signal` `abort`) отключается `MutationObserver`, снимаются делегированные обработчики событий, и у всех декорированных `<code>` удаляются `data-bb-remote-pill*` и восстанавливаются исходные `title`, `role` и `tabindex` (только если атрибут всё ещё равен значению, выставленному плагином).
+   - При выгрузке плагина (`signal` `abort`) отключается `MutationObserver`, отменяются активные `fetch`-запросы резолвера, сбрасывается отложенный переход моста, снимаются делегированные обработчики событий, и у всех декорированных `<code>` удаляются `data-bb-remote-pill*` и восстанавливаются исходные `title`, `role` и `tabindex` (только если атрибут всё ещё равен значению, выставленному плагином).
 
-### 5.5. Способ перехода и работа на мобильном/десктопном клиенте (`app.tsx`, `browser.ts`)
+### 5.5. Способ перехода, версия хоста и работа на мобильном/десктопном клиенте (`app.tsx`, `browser.ts`, `package.json`)
 
-1. **Навигационный мост (`app.tsx`):** плагин дополнительно регистрирует невидимый слот `app.slots.experimental_appOverlay` (`id: "remote-thread-pills-nav"`), рендерящий единственный скрытый `<a hidden aria-hidden="true" tabIndex={-1} />` внутри стандартной обёртки плагина `[data-bb-plugin]`.
-2. **Активация в 1 клик / тап (`browser.ts`):**
+1. **Минимальная версия BB (`package.json`):** слот `app.slots.experimental_appOverlay`, обработчик ссылок на `[data-bb-plugin]` и `POST /api/v1/threads/resolve-mentions` проверены только в BB `0.50.1` (поддержка слота в версиях `0.46.0–0.50.0` не подтверждена). Вместе с реализацией этого раздела в манифесте `plugins/bb-plugin-remote-pills/package.json` необходимо поднять `engines.bb` с `>=0.46.0` до `>=0.50.1`. Дополнительно в `app.tsx` проверяется `typeof app.slots?.experimental_appOverlay === "function"`: если слот отсутствует, инлайн-декорирование `<code>` не активируется (декорирование обычных удалённых `<a>` продолжает работать).
+2. **Навигационный мост (`app.tsx`):** плагин регистрирует невидимый слот `app.slots.experimental_appOverlay` (`id: "remote-thread-pills-nav"`), рендерящий единственный скрытый `<a hidden aria-hidden="true" tabIndex={-1} />` внутри стандартной обёртки плагина `[data-bb-plugin]`.
+3. **Активация в 1 клик / тап (`browser.ts`):**
    - На `document` (с тем же `AbortSignal`, что и `mount`) вешается один делегированный обработчик `click` и `keydown` для `code[data-bb-remote-pill="mention"]`.
    - При клике:
      - игнорировать не-основную кнопку (`e.button !== 0`), модификаторы `Alt`/`Shift` и не-схлопнутое выделение текста (`!selection.isCollapsed`, чтобы не ломать копирование);
      - вызвать `e.preventDefault()` и `e.stopPropagation()`;
-     - если мост `<a>` смонтирован: записать `bridgeAnchor.setAttribute("href", targetPath)` и диспетчеризовать на `bridgeAnchor` синтетический `MouseEvent("click", { bubbles: true, cancelable: true, button: 0, metaKey: e.metaKey, ctrlKey: e.ctrlKey })`. Обработчик BB на `[data-bb-plugin]` выполнит нативный SPA `navigate(targetPath)` (сохраняя историю «Назад/Вперёд» и `#msg=<N>`) либо `openInSplit(targetPath)` при `Cmd/Ctrl + клик` на десктопе.
-     - fallback (если мост ещё не смонтирован): `window.history.pushState({ usr: null, key: randomKey, idx: (window.history.state?.idx ?? 0) + 1 }, "", targetPath)` + `window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }))`.
-   - При `keydown` (`Enter` или `Space` на сфокусированном чипе): `e.preventDefault()` и тот же переход.
-3. **Мобильный клиент:** одиночный тап по чипу генерирует `click` (`button: 0`); на `code[data-bb-remote-pill="mention"]` задаётся `touch-action: manipulation` (без задержки 300 мс и случайного зума) и приглушённый `:active` отклик через `--pill-surface-selected`, т.к. `:hover` на тач-экранах отсутствует.
+     - если мост `<a>` смонтирован (`bridgeAnchor !== null && bridgeAnchor.isConnected`): записать `bridgeAnchor.setAttribute("href", targetPath)` и диспетчеризовать на `bridgeAnchor` синтетический `MouseEvent("click", { bubbles: true, cancelable: true, button: 0, metaKey: e.metaKey, ctrlKey: e.ctrlKey })`. Обработчик BB на `[data-bb-plugin]` выполнит нативный SPA `navigate(targetPath)` (сохраняя историю «Назад/Вперёд» и `#msg=<N>`) либо `openInSplit(targetPath)` при `Cmd/Ctrl + клик` на десктопе.
+     - если мост `<a>` ещё не смонтирован (например, в окне первичного монтирования React): **не вызывать** `history.pushState` / `PopStateEvent("popstate")` (это разрушает стек Back/Forward BB). Вместо этого сохраняется **ровно один** отложенный переход (`pendingNavigation = { targetPath, metaKey: e.metaKey, ctrlKey: e.ctrlKey }`, перезаписывающий предыдущий), который автоматически выполняется один раз при монтировании `bridgeAnchor` и очищается при `abort`.
+   - При `keydown` (`Enter` или `Space` на сфокусированном чипе): `e.preventDefault()` и тот же переход через мост.
+4. **Мобильный клиент:** одиночный тап по чипу генерирует `click` (`button: 0`); на `code[data-bb-remote-pill="mention"]` задаётся `touch-action: manipulation` (без задержки 300 мс и случайного зума) и приглушённый `:active` отклик через `--pill-surface-selected`, т.к. `:hover` на тач-экранах отсутствует.
 
 ### 5.6. Стилизация (`app.css`)
 
@@ -131,12 +143,13 @@ tags: [bb, plugins, ui, links, remote-pills]
    - отказ на частичном совпадении (`see @thread:thr_demo01`, `@thread:thr_demo01 tail`, `bb thread log @thread:thr_demo01`);
    - отказ на неверном формате (`@thread:`, `@thread:thr_`, `@thread:proj_demo01`, `#msg=01`, `#msg=`, `?q=1`, пустая строка);
    - вспомогательный построитель маршрута (`proj_personal` → `/threads/<id>`, иной `projectId` → `/projects/<projectId>/threads/<id>`, добавление `#msg=<N>`).
-2. **DOM-тесты жизненного цикла (`browser.ts` + лёгкий DOM-стенд, например JSDOM / минимальный mock DOM):**
+2. **DOM-тесты жизненного цикла и моста (`browser.ts` + лёгкий DOM-стенд, например JSDOM / минимальный mock DOM):**
    - декорирование inline `<code>` в `[data-timeline-row-id]` и `[data-markdown-preview]`, отказ внутри `<pre><code>`, внутри `<a><code>`, внутри `[data-app-composer]` и `.prompt-mention-pill`;
    - реакция `MutationObserver` на добавление нового сообщения и обновление текста `<code>` (стриминг);
    - полное снятие атрибутов (`data-bb-remote-pill*`, восстановление `title`, `role`, `tabindex`) при `abort`, без изменения дочернего текстового узла `<code>`;
-   - батчинг `resolve-mentions` только для ID формата `^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$` и negative-кэш для ненайденных ID.
-3. **Проверка сборки и вёрстки:**
-   - обновление `plugins/bb-plugin-remote-pills/README.md` (поведение для inline-кода `@thread:…`);
+   - отсутствие чтения `projectId` из DOM-ссылок, батчинг `resolve-mentions` только для ID формата `^thr_[23456789abcdefghijkmnpqrstuvwxyz]{10}$`, объединение повторных сканов через `inFlight`, negative-кэш (TTL 30 с) только на HTTP 200 и экспоненциальный backoff при сетевой ошибке без negative-кэша;
+   - навигация через мост `experimental_appOverlay` без `history.pushState`/`popstate`: при клике до монтирования сохраняется не более одного отложенного перехода, выполняется ровно один раз при монтировании моста и сбрасывается при `abort`.
+3. **Проверка сборки, манифеста и вёрстки:**
+   - обновление `plugins/bb-plugin-remote-pills/package.json` (`engines.bb` → `">=0.50.1"`) и `plugins/bb-plugin-remote-pills/README.md` (поведение для inline-кода `@thread:…`);
    - `npm run verify` (`tsc --noEmit`, `node --experimental-strip-types --test`, `bb plugin build .`) и `scripts/check-changed-plugins.sh`;
    - визуальная и интерактивная приёмка в реальном окне BB (десктоп и узкий мобильный viewport): чип в строке рядом с нативным `.prompt-mention-pill`, переход в тред того же и другого проекта, переход к `#msg=<N>`, сохранение кнопки «Назад», поведение при выгрузке плагина.
