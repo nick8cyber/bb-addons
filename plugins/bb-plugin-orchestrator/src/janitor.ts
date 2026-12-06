@@ -791,8 +791,13 @@ async function updateRefDeleteTransaction(
     await write("prepare");
     // §15.2: a refused `prepare` makes git die (exit 128) with the
     // reason on stderr and nothing on stdout — the reply wait then
-    // rejects on close. Either channel is classified, so a moved
-    // branch reads as `branch-moved`, not a generic failure.
+    // rejects on close. Either channel is classified: only an
+    // old-value mismatch (`... is at X but expected Y`) means the
+    // branch moved (`branch-moved`). A lock held by another git
+    // process (`cannot lock ref ...: Unable to create '...lock': File
+    // exists`) is transient — it stays `failed` so the queue row keeps
+    // `pending` / `branch-delete-failed` until the next pass
+    // («Удаление» п.4).
     let prepareLine = "";
     try {
       prepareLine = await nextLine();
@@ -804,7 +809,7 @@ async function updateRefDeleteTransaction(
       endStdin();
       await finish;
       const detail = [prepareLine, stderr.trim()].filter(Boolean).join("\n");
-      if (/but expected|cannot lock ref|is at/.test(detail)) {
+      if (/but expected/.test(detail)) {
         return { status: "branch-moved", detail };
       }
       return { status: "failed", detail: detail || "prepare failed" };

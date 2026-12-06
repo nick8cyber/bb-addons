@@ -8719,6 +8719,62 @@ test("§15.2 ref transaction: prepare refused by a moved branch (stderr, exit 12
   );
 });
 
+test("§15.2 ref transaction: prepare refused by a lock held by another git process → pending branch-delete-failed, next pass deletes", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "tx-locked", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  const lockPath = join(repo, ".git", "refs", "heads", `${env.branchName}.lock`);
+  let locked = false;
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforePrepare: ({ branch }) => {
+        if (branch !== env.branchName || locked) return;
+        locked = true;
+        // Another git process is mid-update of this very ref: git
+        // refuses `prepare` with «cannot lock ref … Unable to create
+        // '….lock': File exists» — the branch itself has NOT moved.
+        mkdirSync(join(lockPath, ".."), { recursive: true });
+        writeFileSync(lockPath, "");
+      },
+    },
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-TX-LOCKED",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  const res = await w.jan.run();
+  assert.ok(locked);
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "pending");
+  assert.equal(row.reason, "branch-delete-failed");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip);
+  // The foreign lock is not ours to remove — it is still there.
+  assert.equal(existsSync(lockPath), true);
+  // The other process finishes and drops its lock: the next pass
+  // deletes the branch normally.
+  rmSync(lockPath);
+  const res2 = await w.jan.run();
+  assert.equal(res2.removedBranches, 1);
+  assert.equal(w.janitor.pendingBranches().length, 0);
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", `refs/heads/${env.branchName}`]),
+    "",
+  );
+});
+
 test("§15.2 deferred branch queue: repo_common_dir resolving to another repository → repo-unknown, branch untouched", async () => {
   const clock = { t: 1_700_000_000_000 };
   // A queued row whose recorded common dir now sits inside a DIFFERENT

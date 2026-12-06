@@ -1230,7 +1230,6 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   // ── Outcomes (§5.3, §5.4) ────────────────────────────────────────────
 
-  /** §5.4: report the outcome, and auto-reissue when the level allows. */
   /**
    * §5.4: rows whose reissue decision is being made by a live path right
    * now (ref-counted: `afterOutcomeStatus` nests `outcomeAndMaybeReissue`).
@@ -1250,6 +1249,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
+  /** §5.4: report the outcome, and auto-reissue when the level allows. */
   const outcomeAndMaybeReissue = (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",

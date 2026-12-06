@@ -91,6 +91,9 @@ function makeHarness(
     /** §35.8: strict/shadow mode seam for spec-review next steps. */
     workGraphMode?: WatchdogDeps["workGraphMode"];
     fs?: WatchdogDeps["fs"];
+    /** §5.4: replace the serial delegate queue (decision-guard tests run
+     * a reconcile pass truly concurrently with a live decision). */
+    enqueue?: WatchdogDeps["enqueue"];
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
@@ -336,7 +339,7 @@ function makeHarness(
   const statusAtStop: (string | undefined)[] = [];
 
   let nowVal = T0;
-  const enqueue = createDelegateQueue();
+  const enqueue = opts.enqueue ?? createDelegateQueue();
   const stepsDeps = {
     store,
     bbCli: cli,
@@ -8246,8 +8249,9 @@ test("§5.4: a live reissue decision and a queued reconcile do not decide twice 
     return origStop(a);
   };
   // The live outcome path (awaiting the stop) and a reconcile tick arrive
-  // together: both go through the watchdog's serial queue, and the
-  // in-flight guard keeps the reconcile pass off the row regardless.
+  // together. Both go through the watchdog's serial queue, so here the
+  // reconcile simply runs after the live decision; the in-flight guard
+  // itself is exercised by the next test, which bypasses the queue.
   const live = h.wd.onThreadFailed(dto("thr_live_dec", "error"), "provider blew up");
   const rec = h.wd.reconcile();
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
@@ -8261,6 +8265,63 @@ test("§5.4: a live reissue decision and a queued reconcile do not decide twice 
   const cur = h.store.get(row.id)!;
   assert.equal(cur.status, "reissued");
   assert.doesNotMatch(cur.setup_errors, /reissue-decision-pending/);
+  const texts = h.sends
+    .filter((s) => s.threadId === row.coordinator_thread_id)
+    .map((s) => JSON.stringify(s.input));
+  assert.equal(new Set(texts).size, texts.length);
+});
+
+test("§5.4: decisionInFlight — a reconcile pass running concurrently with a live decision skips the row", async () => {
+  // No serial queue: the reconcile pass really runs while the live
+  // outcome path is parked inside its decision (awaiting the stop) with
+  // `reissue-decision-pending` already in the row. Only the in-flight
+  // guard keeps the pass from deciding the same row a second time.
+  const h = makeHarness({
+    dispatchThreadId: "thr_next_par",
+    enqueue: <T>(fn: () => Promise<T>) => fn(),
+  });
+  const row = h.insertActive({ threadId: "thr_par_dec", route: "simple" });
+  h.threadDtos.set("thr_par_dec", dto("thr_par_dec", "error"));
+  const origStop = h.threads.stop;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let parked!: () => void;
+  const parkedP = new Promise<void>((r) => (parked = r));
+  let stopCalls = 0;
+  h.threads.stop = async (a: { threadId: string }) => {
+    if (a.threadId === "thr_par_dec") {
+      stopCalls++;
+      if (stopCalls === 1) {
+        parked();
+        await gate;
+      }
+    }
+    return origStop(a);
+  };
+  const live = h.wd.onThreadFailed(dto("thr_par_dec", "error"), "provider blew up");
+  await parkedP;
+  // The live path is mid-decision: terminal status + pending marker.
+  const mid = h.store.get(row.id)!;
+  assert.equal(mid.status, "failed");
+  assert.match(mid.setup_errors, /"step":"reissue-decision-pending"/);
+  // The concurrent reconcile completes while the live path is parked —
+  // and does not touch the row: no second stop, no successor yet.
+  await h.wd.reconcile();
+  assert.equal(stopCalls, 1);
+  assert.equal(h.store.listActive().length, 0);
+  assert.equal(h.store.get(row.id)!.status, "failed");
+  release();
+  await live;
+  // The live decision alone produced exactly one successor.
+  assert.equal(h.store.listActive().length, 1);
+  assert.equal(h.store.listActive()[0]!.reissue_of, row.id);
+  const cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "reissued");
+  assert.doesNotMatch(cur.setup_errors, /reissue-decision-pending/);
+  // A later pass (guard released) finds nothing left to decide.
+  await h.wd.reconcile();
+  assert.equal(h.store.listActive().length, 1);
+  assert.equal(h.store.listByStatuses(["reissued"]).length, 1);
   const texts = h.sends
     .filter((s) => s.threadId === row.coordinator_thread_id)
     .map((s) => JSON.stringify(s.input));
