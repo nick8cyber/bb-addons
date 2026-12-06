@@ -603,6 +603,42 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE releases ADD COLUMN common_dir TEXT`,
   // Zero-Leak §3.2 п.1 (PLUG-460): quota and sandbox holds per route.
   ROUTE_HOLDS_SCOPE_MIGRATION,
+  // §36.9 (PLUG-433, ADR-0057): keepalive state per coordinator/architect thread.
+  `CREATE TABLE IF NOT EXISTS keepalive_state (
+    thread_id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    project_id TEXT,
+    project_checked_at INTEGER,
+    profile_key TEXT,
+    mode TEXT NOT NULL DEFAULT 'warm' CHECK (mode IN ('warm', 'asleep')),
+    sleep_reason TEXT CHECK (sleep_reason IS NULL OR sleep_reason IN ('no-open-work', 'max-warm', 'limit')),
+    sleep_window TEXT,
+    sleep_resets_at INTEGER,
+    turn_end_at INTEGER,
+    last_event_at INTEGER,
+    warm_since INTEGER,
+    last_ping_at INTEGER,
+    last_ping_turn_end INTEGER,
+    last_limit_reset_sleep_at INTEGER,
+    ping_in_flight INTEGER NOT NULL DEFAULT 0,
+    was_read INTEGER,
+    ping_changed INTEGER,
+    asleep_at INTEGER,
+    compact_requested_at INTEGER,
+    compact_pre_seq TEXT,
+    compact_request_id TEXT,
+    compact_turn_id TEXT,
+    episode_pre_seq TEXT,
+    episode_request_ids TEXT,
+    last_compact_turn_end INTEGER,
+    context_tokens INTEGER,
+    context_checked_at INTEGER,
+    summary_event_id INTEGER NOT NULL DEFAULT 0,
+    summary_transition_id INTEGER NOT NULL DEFAULT 0,
+    journal_seq TEXT,
+    last_skip_key TEXT,
+    updated_at INTEGER NOT NULL
+  )`,
 ];
 
 export type CommandRunStatus =
@@ -1052,6 +1088,42 @@ export interface TaskTransitionRow {
   reason: string;
   payload: string | null;
   created_at: number;
+}
+
+export interface KeepAliveStateRow {
+  thread_id: string;
+  role: string;
+  project_id: string | null;
+  project_checked_at: number | null;
+  profile_key: string | null;
+  mode: "warm" | "asleep";
+  sleep_reason: "no-open-work" | "max-warm" | "limit" | null;
+  sleep_window: string | null;
+  sleep_resets_at: number | null;
+  turn_end_at: number | null;
+  last_event_at: number | null;
+  warm_since: number | null;
+  last_ping_at: number | null;
+  last_ping_turn_end: number | null;
+  last_limit_reset_sleep_at: number | null;
+  ping_in_flight: number;
+  was_read: number | null;
+  ping_changed: number | null;
+  asleep_at: number | null;
+  compact_requested_at: number | null;
+  compact_pre_seq: string | null;
+  compact_request_id: string | null;
+  compact_turn_id: string | null;
+  episode_pre_seq: string | null;
+  episode_request_ids: string | null;
+  last_compact_turn_end: number | null;
+  context_tokens: number | null;
+  context_checked_at: number | null;
+  summary_event_id: number;
+  summary_transition_id: number;
+  journal_seq: string | null;
+  last_skip_key: string | null;
+  updated_at: number;
 }
 
 export interface TaskSpecContractRow {
@@ -6719,6 +6791,19 @@ export class DelegationStore {
         );
 
       const updated = this.getTask(key)!;
+      if (input.toStatus === "blocked") {
+        this.recordTaskEvent(
+          "task.blocked",
+          {
+            task: updated.task_key,
+            taskKey: updated.task_key,
+            coordinatorThreadId: updated.coordinator_thread_id,
+            project: updated.project_id,
+            reason: input.reason ?? null,
+          },
+          now,
+        );
+      }
       return {
         ok: true,
         task: updated,
@@ -7449,6 +7534,161 @@ export class DelegationStore {
         `SELECT worktree_path FROM coordinator_worktrees WHERE state != 'removed'`,
       )
       .all() as Array<{ worktree_path: string | null }>;
+  }
+
+  // ── §36 (PLUG-433): keepalive state and summaries ─────────────────────
+
+  keepAliveGet(threadId: string): KeepAliveStateRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM keepalive_state WHERE thread_id = ?`)
+      .get(threadId) as KeepAliveStateRow | undefined;
+    return row ?? null;
+  }
+
+  keepAlivePingInFlight(threadId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT ping_in_flight FROM keepalive_state WHERE thread_id = ?`)
+      .get(threadId) as { ping_in_flight: number } | undefined;
+    return Boolean(row?.ping_in_flight);
+  }
+
+  keepAliveList(): KeepAliveStateRow[] {
+    return this.db
+      .prepare(`SELECT * FROM keepalive_state ORDER BY updated_at DESC`)
+      .all() as KeepAliveStateRow[];
+  }
+
+  keepAliveDelete(threadId: string): void {
+    this.db.prepare(`DELETE FROM keepalive_state WHERE thread_id = ?`).run(threadId);
+    this.db.prepare(`DELETE FROM plugin_meta WHERE key = ?`).run(`keepalive_compact_rids:${threadId}`);
+  }
+
+  keepAliveResetAll(): void {
+    this.db.prepare(`DELETE FROM keepalive_state`).run();
+    this.db.prepare(`DELETE FROM plugin_meta WHERE key LIKE 'keepalive_compact_rids:%'`).run();
+  }
+
+  keepAliveUpsert(
+    row: Partial<KeepAliveStateRow> & { thread_id: string; role?: string },
+    now: number = Date.now(),
+  ): void {
+    const existing = this.keepAliveGet(row.thread_id);
+    if (!existing) {
+      if (!row.role) {
+        throw new Error(`cannot insert keepalive_state without role for ${row.thread_id}`);
+      }
+      const full: KeepAliveStateRow = {
+        thread_id: row.thread_id,
+        role: row.role,
+        project_id: row.project_id ?? null,
+        project_checked_at: row.project_checked_at ?? null,
+        profile_key: row.profile_key ?? null,
+        mode: row.mode ?? "warm",
+        sleep_reason: row.sleep_reason ?? null,
+        sleep_window: row.sleep_window ?? null,
+        sleep_resets_at: row.sleep_resets_at ?? null,
+        turn_end_at: row.turn_end_at ?? null,
+        last_event_at: row.last_event_at ?? null,
+        warm_since: row.warm_since ?? null,
+        last_ping_at: row.last_ping_at ?? null,
+        last_ping_turn_end: row.last_ping_turn_end ?? null,
+        last_limit_reset_sleep_at: row.last_limit_reset_sleep_at ?? null,
+        ping_in_flight: row.ping_in_flight ?? 0,
+        was_read: row.was_read ?? null,
+        ping_changed: row.ping_changed ?? null,
+        asleep_at: row.asleep_at ?? null,
+        compact_requested_at: row.compact_requested_at ?? null,
+        compact_pre_seq: row.compact_pre_seq ?? null,
+        compact_request_id: row.compact_request_id ?? null,
+        compact_turn_id: row.compact_turn_id ?? null,
+        episode_pre_seq: row.episode_pre_seq ?? null,
+        episode_request_ids: row.episode_request_ids ?? null,
+        last_compact_turn_end: row.last_compact_turn_end ?? null,
+        context_tokens: row.context_tokens ?? null,
+        context_checked_at: row.context_checked_at ?? null,
+        summary_event_id: row.summary_event_id ?? 0,
+        summary_transition_id: row.summary_transition_id ?? 0,
+        journal_seq: row.journal_seq ?? null,
+        last_skip_key: row.last_skip_key ?? null,
+        updated_at: now,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO keepalive_state (
+            thread_id, role, project_id, project_checked_at, profile_key, mode,
+            sleep_reason, sleep_window, sleep_resets_at, turn_end_at, last_event_at,
+            warm_since, last_ping_at, last_ping_turn_end, last_limit_reset_sleep_at,
+            ping_in_flight, was_read, ping_changed, asleep_at, compact_requested_at,
+            compact_pre_seq, compact_request_id, compact_turn_id, episode_pre_seq,
+            episode_request_ids, last_compact_turn_end, context_tokens, context_checked_at,
+            summary_event_id, summary_transition_id, journal_seq, last_skip_key, updated_at
+          ) VALUES (
+            :thread_id, :role, :project_id, :project_checked_at, :profile_key, :mode,
+            :sleep_reason, :sleep_window, :sleep_resets_at, :turn_end_at, :last_event_at,
+            :warm_since, :last_ping_at, :last_ping_turn_end, :last_limit_reset_sleep_at,
+            :ping_in_flight, :was_read, :ping_changed, :asleep_at, :compact_requested_at,
+            :compact_pre_seq, :compact_request_id, :compact_turn_id, :episode_pre_seq,
+            :episode_request_ids, :last_compact_turn_end, :context_tokens, :context_checked_at,
+            :summary_event_id, :summary_transition_id, :journal_seq, :last_skip_key, :updated_at
+          )`,
+        )
+        .run(full);
+      return;
+    }
+
+    const setClauses: string[] = ["updated_at = :updated_at"];
+    const params: Record<string, unknown> = {
+      thread_id: row.thread_id,
+      updated_at: now,
+    };
+    for (const [k, v] of Object.entries(row)) {
+      if (k !== "thread_id" && k !== "updated_at" && v !== undefined) {
+        setClauses.push(`${k} = :${k}`);
+        params[k] = v;
+      }
+    }
+    this.db
+      .prepare(`UPDATE keepalive_state SET ${setClauses.join(", ")} WHERE thread_id = :thread_id`)
+      .run(params);
+  }
+
+  maxEventId(): number {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM events`).get() as { m: number };
+    return row?.m ?? 0;
+  }
+
+  maxTaskTransitionId(): number {
+    const row = this.db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM task_transitions`).get() as { m: number };
+    return row?.m ?? 0;
+  }
+
+  eventsForSummary(sinceId: number): Array<{ id: number; kind: string; payload: string; created_at: number }> {
+    return this.db
+      .prepare(`SELECT id, kind, payload, created_at FROM events WHERE id > ? ORDER BY id ASC`)
+      .all(sinceId) as Array<{ id: number; kind: string; payload: string; created_at: number }>;
+  }
+
+  taskTransitionsForSummary(sinceId: number): Array<{
+    id: number;
+    task_key: string;
+    from_status: string;
+    to_status: string;
+    reason: string | null;
+    created_at: number;
+  }> {
+    return this.db
+      .prepare(
+        `SELECT id, task_key, from_status, to_status, reason, created_at
+         FROM task_transitions WHERE id > ? AND to_status = 'blocked' ORDER BY id ASC`,
+      )
+      .all(sinceId) as Array<{
+        id: number;
+        task_key: string;
+        from_status: string;
+        to_status: string;
+        reason: string | null;
+        created_at: number;
+      }>;
   }
 }
 

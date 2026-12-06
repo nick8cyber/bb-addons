@@ -16,6 +16,8 @@ import {
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createPlugin } from "../server.js";
 import { makeTempDir } from "./helpers/temp.js";
+import { KeepAliveService } from "../src/keepalive.js";
+import { createT } from "../src/i18n/index.js";
 
 function createStore(): DelegationStore {
   const db = new Database(":memory:");
@@ -1028,3 +1030,203 @@ test("§32.3: latestCoordinatorThreadId & orchestratorThreadIds ordering and saf
   const orchs = store.orchestratorThreadIds();
   assert.deepEqual(orchs, ["thr_orch_2", "thr_orch_1"]);
 });
+
+test("§36.11 keepalive critical cards: short title, payload values, keep writes accepted copy", async () => {
+  const host = await createTestHost({ cacheProfiles: "" });
+  const longProfile = JSON.stringify({
+    "provider-one": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12, compactAtTokens: 300000 },
+    "provider-two/model-with-a-very-long-realistic-name": { ttlMinutes: 120, marginMinutes: 10, minContextTokens: 200000, maxWarmHours: 24, compactAtTokens: 400000, compactOnSleep: false },
+  });
+  await host.harness.setSettings({ cacheProfiles: longProfile });
+  await flushSettingsAlert();
+  assert.equal(host.harness.pendingInteractions.length, 1);
+  const card = host.harness.pendingInteractions[0]!;
+  assert.ok(card.title.length <= 160, `title is ${card.title.length} chars`);
+  const cardPayload = card.payload as Record<string, unknown>;
+  assert.equal(cardPayload.setting, "cacheProfiles");
+  assert.equal(cardPayload.newValue, longProfile);
+  assert.equal(cardPayload.revision, 1);
+  assert.match(String(cardPayload.newValueHash), /^[0-9a-f]{64}$/);
+
+  host.harness.submitInteraction(card.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const db = host.bb.storage.database();
+  const accepted = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get() as { value: string } | undefined;
+  assert.equal(accepted?.value, longProfile);
+});
+
+test("§36.11 keepalive critical cards: first answer after two edits is stale and rejected", async () => {
+  const host = await createTestHost({ keepAlive: "" });
+  const first = JSON.stringify({ enabled: true, limitCompactPercent: 85 });
+  const second = JSON.stringify({ enabled: true, limitCompactPercent: null, limitSkipPercent: 90 });
+  await host.harness.setSettings({ keepAlive: first });
+  await flushSettingsAlert();
+  const firstCard = host.harness.pendingInteractions[0]!;
+  await host.harness.setSettings({ keepAlive: second });
+  await flushSettingsAlert();
+  const secondCard = host.harness.pendingInteractions.find((x) => x.id !== firstCard.id)!;
+  assert.equal((firstCard.payload as Record<string, unknown>).revision, 1);
+  assert.equal((secondCard.payload as Record<string, unknown>).revision, 2);
+
+  const staleDesc = await firstCard.describeSubmission?.({ action: "keep" });
+  assert.match(String(staleDesc?.title ?? ""), /устарела|stale/i);
+  host.harness.submitInteraction(firstCard.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const db = host.bb.storage.database();
+  const stale = db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'").get() as { n: number };
+  assert.equal(stale.n, 1);
+  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
+  assert.notEqual(acceptedBefore?.value, first);
+
+  const freshDesc = await secondCard.describeSubmission?.({ action: "keep" });
+  assert.equal(freshDesc?.title, undefined);
+  host.harness.submitInteraction(secondCard.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
+  assert.equal(acceptedAfter?.value, second);
+});
+
+/** §36.12 (23/31): a real KeepAliveService over the plugin's own DB with
+ * stub thread seams — one idle orchestrator thread with open work. */
+function keepAliveOnHostDb(db: Database.Database, clock: { now: number }) {
+  const store = new DelegationStore(db);
+  const threadId = "thr_test_coordinator";
+  const turnEnd = clock.now;
+  const sends: string[] = [];
+  store.insertTask({ taskKey: "KA-23", projectId: "project-a", coordinatorThreadId: threadId, route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, turnEnd);
+  const service = new KeepAliveService({
+    store,
+    threads: {
+      get: async () => ({
+        id: threadId, status: "idle", providerId: "prov-alpha", projectId: "project-a",
+        queuedMessageCount: 0, archivedAt: null, deletedAt: null, lastReadAt: turnEnd, latestAttentionAt: turnEnd,
+      }),
+      context: async () => ({ usage: { usedTokens: 150_000, snapshot: {} } }),
+      defaultExecutionOptions: async () => null,
+      compact: async () => ({}),
+      markRead: async () => ({}),
+      send: async (a: { input: Array<{ text: string }> }) => { sends.push(a.input[0]?.text ?? ""); return {}; },
+      events: {
+        list: async (a: { types?: string[]; afterSeq?: string }) => {
+          const all = [{ seq: 1, type: "turn/completed", createdAt: turnEnd, data: { status: "completed" }, scope: { kind: "turn", turnId: "turn-1" } }];
+          return all.filter((e) => (!a.types?.length || a.types.includes(e.type)) && (a.afterSeq == null || e.seq > Number(a.afterSeq)));
+        },
+      },
+    } as never,
+    trackerTaskClosed: () => false,
+    t: createT("ru"),
+    now: () => clock.now,
+  });
+  return { store, service, sends, threadId };
+}
+
+const KA_PROFILES = JSON.stringify({
+  "prov-alpha": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12 },
+});
+
+test("§36.12 (23) keepAlive changed outside the menu: the alarm runs on the old accepted copy until «Оставить»", async () => {
+  const MIN = 60_000;
+  const oldValue = JSON.stringify({ enabled: true });
+  const host = await createTestHost({ keepAlive: oldValue, cacheProfiles: KA_PROFILES });
+  const db = host.bb.storage.database();
+  const clock = { now: Date.now() };
+  const ka = keepAliveOnHostDb(db, clock);
+  await ka.service.keepAlivePass(clock.now); // lesson 8: start tracking, nothing sent
+  assert.equal(ka.sends.length, 0);
+  // Re-anchor installation before the seeded turn so the turn counts.
+  ka.store.metaSet("keepalive_installed_at", String(clock.now - MIN));
+
+  const newValue = JSON.stringify({ enabled: false });
+  await host.harness.setSettings({ keepAlive: newValue });
+  await flushSettingsAlert();
+  const changed = db.prepare("SELECT payload FROM events WHERE kind = 'setting.changed'").all() as { payload: string }[];
+  assert.ok(changed.some((r) => r.payload.includes('"keepAlive"') && r.payload.includes("outside_menu")), "setting.changed outside_menu recorded");
+  const card = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "keepAlive")!;
+  assert.ok(card, "keepAlive card created");
+  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string };
+  assert.equal(acceptedBefore.value, oldValue, "accepted copy is still the old value before «Оставить»");
+
+  // Alarm pass BEFORE «Оставить»: the old accepted copy (enabled: true) still pings at 55 min.
+  clock.now += 55 * MIN;
+  await ka.service.keepAlivePass(clock.now);
+  assert.equal(ka.sends.length, 1, "pass before «Оставить» works by the old accepted copy");
+  assert.ok(ka.sends[0]!.startsWith("[orchestrator:keepalive]"));
+
+  host.harness.submitInteraction(card.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 50));
+  const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string };
+  assert.equal(acceptedAfter.value, newValue);
+
+  // After «Оставить»: the new accepted copy (enabled: false) — zero actions.
+  ka.store.keepAliveUpsert({ thread_id: ka.threadId, role: "orchestrator", ping_in_flight: 0, last_ping_turn_end: null }, clock.now);
+  clock.now += 60 * MIN;
+  await ka.service.keepAlivePass(clock.now);
+  assert.equal(ka.sends.length, 1, "after «Оставить» the alarm follows the new accepted copy");
+  assert.equal(ka.store.metaGet("keepalive_enabled_last"), "false");
+});
+
+for (const setting of ["keepAlive", "cacheProfiles"] as const) {
+  for (const staleAction of ["keep", "revert"] as const) {
+  test(`§36.12 (31) ${setting}: two edits in a row — «${staleAction === "keep" ? "Оставить" : "Вернуть прежнее значение"}» in stale card 1 is rejected, card 2 keeps C`, async () => {
+    const values = setting === "keepAlive"
+      ? [
+          JSON.stringify({ enabled: false }),
+          JSON.stringify({ enabled: true, limitCompactPercent: 85 }),
+          JSON.stringify({ enabled: true, limitCompactPercent: null, limitSkipPercent: 90 }),
+        ]
+      : [
+          KA_PROFILES,
+          JSON.stringify({
+            "prov-alpha": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12, compactAtTokens: 300000 },
+            "prov-beta": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 50000, maxWarmHours: 6 },
+            "prov-beta/model-with-a-long-name": { ttlMinutes: 1440, marginMinutes: 10, minContextTokens: 50000, maxWarmHours: 24, compactOnSleep: false },
+          }),
+          JSON.stringify({ "prov-beta": { ttlMinutes: 45, marginMinutes: 5, minContextTokens: 80000, maxWarmHours: 8 } }),
+        ];
+    const [a, b, c] = values as [string, string, string];
+    const host = await createTestHost({ [setting]: a });
+    const db = host.bb.storage.database();
+    const accepted = () =>
+      (db.prepare(`SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:${setting}'`).get() as { value: string }).value;
+    const staleRows = () =>
+      db.prepare("SELECT payload FROM events WHERE kind = 'setting.card_stale' ORDER BY id").all() as { payload: string }[];
+    const currentValue = async () => String((await host.getSettings() as Record<string, unknown>)[setting]);
+    assert.equal(accepted(), a);
+
+    await host.harness.setSettings({ [setting]: b });
+    await flushSettingsAlert();
+    const card1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === setting)!;
+    await host.harness.setSettings({ [setting]: c });
+    await flushSettingsAlert();
+    const card2 = host.harness.pendingInteractions.find((x) => x.id !== card1.id && (x.payload as Record<string, unknown>).setting === setting)!;
+    const p1 = card1.payload as Record<string, unknown>;
+    const p2 = card2.payload as Record<string, unknown>;
+    assert.equal(p2.revision, Number(p1.revision) + 1);
+    for (const card of [card1, card2]) {
+      assert.ok(card.title.length <= 160);
+      const p = card.payload as Record<string, string>;
+      assert.ok(!p.oldValue || !card.title.includes(p.oldValue));
+      assert.ok(!card.title.includes(p.newValue!));
+    }
+
+    // Both answers in the stale card 1 are described as stale.
+    for (const action of ["keep", "revert"]) {
+      const desc = await card1.describeSubmission?.({ action });
+      assert.match(String(desc?.title ?? ""), /устарела|stale/i, `${action} in card 1 is stale`);
+    }
+    host.harness.submitInteraction(card1.id, { action: staleAction });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(staleRows().length, 1);
+    assert.match(staleRows()[0]!.payload, new RegExp(`"action":"${staleAction}"`));
+    assert.equal(accepted(), a, "accepted copy unchanged");
+    assert.equal(await currentValue(), c, "the setting value stays C");
+
+    // «Оставить» in card 2 → accepted copy = C.
+    host.harness.submitInteraction(card2.id, { action: "keep" });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(accepted(), c);
+    assert.equal(await currentValue(), c);
+    assert.equal(staleRows().length, 1);
+  });
+  }
+}

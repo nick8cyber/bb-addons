@@ -315,3 +315,12 @@ test("§19 (аудит выкладки PLUG-269): role.body.executor keeps the 
     /Не коммить и не отчитывайся о готовности, пока твои помощники не вернули итог\./,
   );
 });
+
+test("§18.1 review #4902: setting card old/new labels come from the dictionary (ru/en)", () => {
+  assert.equal(createT("ru")("keepalive.settingCard.old"), "Было:");
+  assert.equal(createT("ru")("keepalive.settingCard.new"), "Стало:");
+  assert.equal(createT("en")("keepalive.settingCard.old"), "Was:");
+  assert.equal(createT("en")("keepalive.settingCard.new"), "Now:");
+  const app = readFileSync(join(pluginDir, "app.tsx"), "utf8");
+  assert.doesNotMatch(app, /<b>(Было|Стало):<\/b>/, "no hard-coded old/new labels in the card");
+});

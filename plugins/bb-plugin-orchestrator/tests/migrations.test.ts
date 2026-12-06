@@ -655,7 +655,8 @@ test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy
   const db = new Database(":memory:");
   const idx = MIGRATIONS.findIndex((m) => m.includes("route_holds_scoped"));
   assert.ok(idx > 0, "the scope migration is appended");
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  // 74 in main; later migrations (PLUG-433 keepalive_state = 75) append after it.
+  assert.equal(idx, 74, "recorded as migration 74");
   for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
   const until = Date.now() + 60_000;
   db.prepare(`INSERT INTO route_holds (quota_group, until, reason) VALUES (?, ?, ?)`)
@@ -673,4 +674,78 @@ test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy
   store.hold("pub", until + 1, "quota: weekly");
   assert.equal(store.listHolds(Date.now()).filter((h) => h.quota_group === "pub").length, 2);
   assert.equal(store.getHold("pub", Date.now(), "sandbox")?.until, until);
+});
+
+/**
+ * PLUG-433 (review #4881 blocker 1): `main` recorded MIGRATIONS[0..74]
+ * (74 = Zero-Leak `route_holds` scope, PLUG-460). The keepalive table is
+ * appended as 75 — a database migrated on `main` must upgrade without the
+ * SDK's "migration N does not match the recorded statement" abort.
+ */
+const MAIN_MIGRATION_HASHES_55_74: readonly string[] = [
+  "a5df83a6755037263de47c92dcbf5b70a8a9ee463962805a73686187937eb592", // 55
+  "97848c5133d79ed30dc02a27f8ecf56be2a1c80cc92977d5f11ba678a776217a", // 56
+  "f0f9dc9da206b7bed6ddf6733149821138f5499bccc63414f3f26f77de2fcda1", // 57
+  "74ad9bb28de1c2639bf1bbbd3605051cfb027fc7e875a5e42e2b557bd9218552", // 58
+  "0a8e32d8ba83471575dba32ba17ed246831c9052ed513cc7165f08fb8a8738b2", // 59
+  "bdb5b295189d2733c1fb0d183bfeb02e707f3a84791950c20a8e17532723fa27", // 60
+  "219f21f5228a0cc3bb60afd5e746f0fc8b729e6fbdabfe2ca04f1f0fef9391cc", // 61
+  "f62bf5626f8eb4dc882603287ec742701df10d33da7a7b44b6abf701929739d5", // 62
+  "d8ef91e44f502db4b9f0211f4e3d9717842b99a1702174b39414d0b0109ee5e0", // 63
+  "8dd9693a7be88830ddb884fded1067d166839832539e8ed45d3fc1c1bac5079a", // 64
+  "089dc78fb92c9bcf5078006b7fe4169bb6d57d7f82417bc0647e535612ec2e52", // 65
+  "17980f616fad7ab2e25d2d87046d353164a7f9da7f2292d03eb23638c04468b0", // 66
+  "110eb211568dead19c6ba0a3d20e28d523085d267235c16be33d6c6eefcb0b55", // 67
+  "d7854c8fb29cf8a4693c7bdab02f10ba819111d891d0eba7d255c2f9f61a2500", // 68
+  "82f6543157482f72b616320cb88e0fa32ee2087c632275bac32d395541e39660", // 69
+  "490955795088b4ee41a82cfde1beebe2e8a414b80b154ba99edfce3318200616", // 70
+  "b1dc77fac7c4b9c7ed1dff345b7ce7efdd04f3bbf670be1387b08b3b77f4587c", // 71
+  "d22dc2454191f9e656fb468e188199b105b72485f552563531d76d7cbb7550b7", // 72
+  "5a697216000a05086c7bdf66b707ea1fd485b2306c5aced1838dc4da64442174", // 73
+  "ece83877a3ff235a3fd6f52b888403d9f070e0b4fb00170e665f4542b140f00b", // 74: route_holds scope (PLUG-460)
+];
+
+test("PLUG-433: a db that recorded main's 0–74 upgrades to keepalive_state (75) without a hash mismatch", () => {
+  const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  const mainList = MIGRATIONS.slice(0, 75);
+  for (let i = 0; i < EXPECTED_MIGRATION_HASHES_0_54.length; i++) {
+    assert.equal(hash(mainList[i]!), EXPECTED_MIGRATION_HASHES_0_54[i], `MIGRATIONS[${i}] differs from main`);
+  }
+  MAIN_MIGRATION_HASHES_55_74.forEach((h, k) => {
+    assert.equal(hash(mainList[55 + k]!), h, `MIGRATIONS[${55 + k}] differs from main`);
+  });
+  assert.match(MIGRATIONS[74]!, /route_holds_scoped/, "migration 74 stays route_holds scope");
+  assert.match(MIGRATIONS[75]!, /CREATE TABLE IF NOT EXISTS keepalive_state/, "keepalive_state is appended as 75");
+
+  const db = new Database(":memory:");
+  db.exec(`CREATE TABLE _bb_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER, statement_hash TEXT)`);
+  // Verbatim SDK runPluginStorageMigrations: recorded hashes must match,
+  // unrecorded statements apply in order.
+  const migrate = (statements: readonly string[]) => {
+    const rows = db
+      .prepare(`SELECT id, statement_hash FROM _bb_migrations ORDER BY id`)
+      .all() as { id: number; statement_hash: string | null }[];
+    const applied = new Map(rows.map((r) => [r.id, r.statement_hash]));
+    statements.map(hash).forEach((sh, i) => {
+      const rec = applied.get(i);
+      if (rec != null && rec !== sh) throw new Error(`migration ${i} does not match the recorded statement`);
+    });
+    db.transaction(() => {
+      statements.forEach((s, i) => {
+        if (applied.has(i)) return;
+        db.exec(s);
+        db.prepare(`INSERT INTO _bb_migrations (id, applied_at, statement_hash) VALUES (?,?,?)`).run(i, Date.now(), hash(s));
+      });
+    })();
+  };
+  migrate(mainList);
+  assert.equal(
+    (db.prepare(`SELECT count(*) n FROM sqlite_master WHERE name = 'keepalive_state'`).get() as { n: number }).n,
+    0,
+  );
+  assert.doesNotThrow(() => migrate([...MIGRATIONS]));
+  const recorded = db.prepare(`SELECT count(*) n FROM _bb_migrations`).get() as { n: number };
+  assert.equal(recorded.n, MIGRATIONS.length);
+  const cols = (db.prepare(`PRAGMA table_info(keepalive_state)`).all() as { name: string }[]).map((c) => c.name);
+  assert.ok(cols.includes("profile_key") && cols.includes("mode"), "keepalive_state created");
 });
