@@ -19,9 +19,19 @@ import {
   chmodSync,
   renameSync,
 } from "node:fs";
-import { realpath } from "node:fs/promises";
+import {
+  access,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { hostname as osHostname } from "node:os";
+import {
+  getPriority as osGetPriority,
+  hostname as osHostname,
+  setPriority as osSetPriority,
+} from "node:os";
 import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
 import { OrchestratorError } from "./errors.js";
@@ -98,6 +108,7 @@ import {
   type CommandRunner,
   type CommandSpawner,
   type SpawnedCommand,
+  type SpawnResult,
 } from "./commands.js";
 import {
   isSpecLevel,
@@ -356,6 +367,8 @@ export interface ReleaseDeps {
   sleep?: (ms: number) => Promise<void>;
   /** §2 r11.18: срок таймаута проверок напрямую в мс для тестов. */
   checkTimeoutMs?: number;
+  /** §2 r11.22 (PLUG-483): доступ к cgroup v2 и приоритету проверок шага 3. */
+  checkIsolation?: CheckIsolationDeps;
   /** §18.2: срок хранения записей журнала, дни (default 30). */
   commandRetentionDays?: () => number;
   /** §18.1 (PLUG-247a): catalog lookup — default the historical (ru)
@@ -1818,13 +1831,328 @@ async function clearReleaseWorktreeAfterChecks(
   }
 }
 
+export const CHECK_LOCK_TIMEOUT_MAX_SEC = 7200;
+const CHECKS_QUEUE_BUSY_PREFIX = "check-changed-plugins: run queue busy";
+const OUTPUT_WRITE_WINDOW_MS = 5_000;
+
+/** §2 r11.22 (PLUG-483): бюджет ожидания общего замка проверок (с) — половина
+ * checksMinutes, но не выше верхней границы сценария (7200 с). */
+export function checksLockTimeoutSec(checksMinutes: number): number {
+  const raw = Math.floor(checksMinutes * 30);
+  if (!Number.isFinite(raw) || raw < 0) return 0;
+  return Math.min(raw, CHECK_LOCK_TIMEOUT_MAX_SEC);
+}
+
+/** §2 r11.22 (PLUG-483): окружение команд `checks` — бюджет ожидания замка и
+ * удаление унаследованного BB_CHECK_LOCK_HELD (плагин замок не держит). */
+export function checksLockEnv(checksMinutes: number): {
+  env: Record<string, string>;
+  unsetEnv: readonly string[];
+} {
+  return {
+    env: {
+      BB_CHECK_LOCK_TIMEOUT_SEC: String(checksLockTimeoutSec(checksMinutes)),
+    },
+    unsetEnv: ["BB_CHECK_LOCK_HELD"],
+  };
+}
+
+function lastNonEmptyLine(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed !== "") return trimmed;
+  }
+  return "";
+}
+
+/** §2 r11.22 (PLUG-483): сигнал отказа по очереди проверок — по последней
+ * непустой строке stderr (при пустом stderr — по сведённому output). */
+export function isChecksQueueBusy(
+  res: Pick<SpawnResult, "output" | "stderr">,
+): boolean {
+  const stderr = res.stderr ?? "";
+  const source = stderr.trim() !== "" ? stderr : res.output;
+  return lastNonEmptyLine(source).startsWith(CHECKS_QUEUE_BUSY_PREFIX);
+}
+
+export interface CheckIsolationDeps {
+  platform?: NodeJS.Platform;
+  cgroupRoot?: string;
+  readFile?: (path: string) => Promise<string>;
+  access?: (path: string, mode: number) => Promise<void>;
+  writeProcs?: (path: string, content: string) => Promise<void>;
+  listGroupPids?: (
+    pgid: number,
+  ) => Promise<{ pids: string[]; complete: boolean }>;
+  findNice?: () => Promise<string | null> | string | null;
+  getPriority?: (pid?: number) => number;
+  setPriority?: (pid: number, priority: number) => void;
+}
+
+export type ChecksCgroupDetection =
+  | {
+      enabled: true;
+      serverGroupPath: string;
+      agentsProcsPath: string;
+    }
+  | {
+      enabled: false;
+      reason:
+        | "not-linux"
+        | "no-cgroup-v2"
+        | "not-server-group"
+        | "agents-group-missing"
+        | "agents-group-not-writable";
+    };
+
+function parseCgroupV2Path(content: string): string | null {
+  const raw = content.replace(/\r?\n$/, "");
+  const lines = raw === "" ? [] : raw.split(/\r?\n/);
+  if (lines.length !== 1 || !lines[0].startsWith("0::")) return null;
+  return lines[0].slice(3);
+}
+
+function parseProcStat(
+  content: string,
+): { state: string; pgid: number; startTime: string } | null {
+  const idx = content.lastIndexOf(")");
+  if (idx < 0) return null;
+  const after = content.slice(idx + 1).trim().split(/\s+/);
+  if (after.length < 20) return null;
+  const pgid = Number(after[2]);
+  const startTime = after[19];
+  if (!Number.isFinite(pgid) || !startTime) return null;
+  return { state: after[0], pgid, startTime };
+}
+
+async function defaultFindNice(): Promise<string | null> {
+  if (process.platform === "win32") return null;
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, "nice");
+    try {
+      const st = await stat(candidate);
+      if (!st.isFile()) continue;
+      await access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // keep searching PATH
+    }
+  }
+  return null;
+}
+
+/** §2 r11.22 (PLUG-483): построение argv команды checks с nice -n (19 − prio). */
+export function niceCheckArgv(
+  baseArgv: readonly string[],
+  niceBin: string | null,
+  currentPriority: number,
+): string[] {
+  const delta = 19 - currentPriority;
+  if (!niceBin || !Number.isFinite(delta) || delta <= 0) {
+    return [...baseArgv];
+  }
+  return [niceBin, "-n", String(Math.trunc(delta)), ...baseArgv];
+}
+
+/** §2 r11.22 (PLUG-483): определение доступности переноса проверок из серверной
+ * cgroup v2 (`…/server`) в соседнюю `../agents/cgroup.procs`. */
+export async function detectChecksCgroup(
+  deps?: CheckIsolationDeps,
+): Promise<ChecksCgroupDetection> {
+  const platform = deps?.platform ?? process.platform;
+  if (platform !== "linux") {
+    return { enabled: false, reason: "not-linux" };
+  }
+  const readFileFn = deps?.readFile ?? ((p: string) => readFile(p, "utf8"));
+  const accessFn = deps?.access ?? access;
+
+  let selfCgroupContent: string;
+  try {
+    selfCgroupContent = await readFileFn("/proc/self/cgroup");
+  } catch {
+    return { enabled: false, reason: "no-cgroup-v2" };
+  }
+  const groupPath = parseCgroupV2Path(selfCgroupContent);
+  if (groupPath === null) {
+    return { enabled: false, reason: "no-cgroup-v2" };
+  }
+  if (!groupPath.startsWith("/") || /[\x00-\x1f\x7f]/.test(groupPath)) {
+    return { enabled: false, reason: "not-server-group" };
+  }
+  const segments = groupPath.slice(1).split("/");
+  if (
+    segments.length === 0 ||
+    segments[segments.length - 1] !== "server" ||
+    segments.some((s) => s === "" || s === "." || s === "..")
+  ) {
+    return { enabled: false, reason: "not-server-group" };
+  }
+
+  const cgroupRoot = (deps?.cgroupRoot ?? "/sys/fs/cgroup").replace(/\/+$/, "");
+  try {
+    await accessFn(`${cgroupRoot}/cgroup.controllers`, fsConstants.F_OK);
+  } catch {
+    return { enabled: false, reason: "no-cgroup-v2" };
+  }
+
+  const parentSegments = segments.slice(0, -1);
+  const parentPath =
+    parentSegments.length > 0 ? `/${parentSegments.join("/")}` : "";
+  const agentsProcsPath = `${cgroupRoot}${parentPath}/agents/cgroup.procs`;
+  try {
+    await accessFn(agentsProcsPath, fsConstants.W_OK);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { enabled: false, reason: "agents-group-missing" };
+    }
+    return { enabled: false, reason: "agents-group-not-writable" };
+  }
+
+  return {
+    enabled: true,
+    serverGroupPath: groupPath,
+    agentsProcsPath,
+  };
+}
+
+export interface MoveToChecksCgroupParams {
+  pid: number;
+  pgid: number;
+  leaderProcStart: string | null;
+  serverGroupPath: string;
+  agentsProcsPath: string;
+}
+
+export interface MoveToChecksCgroupResult {
+  movedPids: number[];
+  degradedError: string | null;
+}
+
+/** §2 r11.22 (PLUG-483): перенос лидера и до трёх сверок членов pgid из
+ * серверной группы в `../agents/cgroup.procs` с перечитыванием /proc/<pid>/stat
+ * непосредственно перед каждой записью. */
+export async function moveToChecksCgroup(
+  params: MoveToChecksCgroupParams,
+  deps?: CheckIsolationDeps,
+): Promise<MoveToChecksCgroupResult> {
+  const { pid, pgid, leaderProcStart, serverGroupPath, agentsProcsPath } =
+    params;
+  const readFileFn = deps?.readFile ?? ((p: string) => readFile(p, "utf8"));
+  const writeProcsFn =
+    deps?.writeProcs ??
+    ((p: string, content: string) => writeFile(p, content, "utf8"));
+  const listGroupPidsFn = deps?.listGroupPids ?? liveGroupMembers;
+
+  const movedPids: number[] = [];
+  const movedSet = new Set<number>();
+  if (pgid <= 0) return { movedPids, degradedError: null };
+
+  const writePidVerified = async (
+    targetPid: number,
+    expectedStart: string,
+  ): Promise<"moved" | "skipped" | { error: string }> => {
+    let statContent: string;
+    try {
+      statContent = await readFileFn(`/proc/${targetPid}/stat`);
+    } catch {
+      return "skipped";
+    }
+    const parsed = parseProcStat(statContent);
+    if (
+      !parsed ||
+      parsed.pgid !== pgid ||
+      parsed.state === "Z" ||
+      parsed.state === "X" ||
+      parsed.startTime !== expectedStart
+    ) {
+      return "skipped";
+    }
+    try {
+      await writeProcsFn(agentsProcsPath, `${targetPid}\n`);
+      movedPids.push(targetPid);
+      movedSet.add(targetPid);
+      return "moved";
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code === "ESRCH") return "skipped";
+      return { error: code || message(e) };
+    }
+  };
+
+  if (pid > 0 && leaderProcStart !== null) {
+    const leaderRes = await writePidVerified(pid, leaderProcStart);
+    if (typeof leaderRes === "object") {
+      return { movedPids, degradedError: leaderRes.error };
+    }
+  }
+
+  for (let sweep = 0; sweep < 3; sweep++) {
+    let pids: string[];
+    try {
+      ({ pids } = await listGroupPidsFn(pgid));
+    } catch {
+      break;
+    }
+    let foundServerMember = false;
+    for (const pidStr of pids) {
+      const memberPid = Number(pidStr);
+      if (!Number.isFinite(memberPid) || memberPid <= 0) continue;
+      if (movedSet.has(memberPid)) continue;
+
+      let memberCgroup: string | null = null;
+      try {
+        memberCgroup = parseCgroupV2Path(
+          await readFileFn(`/proc/${memberPid}/cgroup`),
+        );
+      } catch {
+        continue;
+      }
+      if (memberCgroup !== serverGroupPath) continue;
+
+      let memberStat: {
+        state: string;
+        pgid: number;
+        startTime: string;
+      } | null = null;
+      try {
+        memberStat = parseProcStat(await readFileFn(`/proc/${memberPid}/stat`));
+      } catch {
+        continue;
+      }
+      if (
+        !memberStat ||
+        memberStat.pgid !== pgid ||
+        memberStat.state === "Z" ||
+        memberStat.state === "X"
+      ) {
+        continue;
+      }
+      foundServerMember = true;
+
+      const writeRes = await writePidVerified(memberPid, memberStat.startTime);
+      if (typeof writeRes === "object") {
+        return { movedPids, degradedError: writeRes.error };
+      }
+    }
+    if (!foundServerMember) break;
+  }
+
+  return { movedPids, degradedError: null };
+}
+
 async function runProjectChecks(
   deps: ReleaseDeps,
   repo: string,
   checks: readonly string[],
   checksMinutes: number,
   releaseId: number,
+  taskKey: string,
 ): Promise<void> {
+  if (checks.length === 0) return;
+
   const t = deps.t ?? T_RU;
   const now = deps.now ?? (() => Date.now());
   const spawner = deps.spawn ?? defaultSpawner;
@@ -1837,6 +2165,48 @@ async function runProjectChecks(
     deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const outputCap = 16 * 1024 * 1024;
   const checkCwd = await canonicalizeFuturePath(repo);
+
+  const iso = deps.checkIsolation;
+  const cgroupInfo = await detectChecksCgroup(iso);
+  let cgroupEnabled = cgroupInfo.enabled;
+  let cgroupWarned = false;
+
+  let niceMode: "19" | "setPriority" | "off" = "off";
+  let niceBin: string | null = null;
+  let currentPriority: number | null = null;
+  let setPriorityEnabled = false;
+  let niceWarned = false;
+  const getPriorityFn = iso?.getPriority ?? osGetPriority;
+  const setPriorityFn = iso?.setPriority ?? osSetPriority;
+  const findNiceFn = iso?.findNice ?? defaultFindNice;
+
+  try {
+    currentPriority = getPriorityFn();
+    if (currentPriority >= 19) {
+      niceMode = "19";
+    } else {
+      niceBin = await findNiceFn();
+      if (niceBin) {
+        niceMode = "19";
+      } else {
+        niceMode = "setPriority";
+        setPriorityEnabled = true;
+      }
+    }
+  } catch {
+    niceMode = "off";
+  }
+
+  const cgroupLabel = cgroupInfo.enabled
+    ? "agents"
+    : `off:${cgroupInfo.reason}`;
+  deps.log?.info?.(
+    `orchestrator: release checks isolation: cgroup=${cgroupLabel}, nice=${niceMode}`,
+  );
+
+  const lockEnv = checksLockEnv(checksMinutes);
+  const lockTimeoutSec = checksLockTimeoutSec(checksMinutes);
+
   const confirmCleanup = (
     active: SpawnedCommand,
     procStart: string | null,
@@ -1880,7 +2250,11 @@ async function runProjectChecks(
     if (!trans.ok) throw stoppedError();
 
     const runKey = `${releaseId}:check:${i + 1}`;
-    const argv = ["/bin/sh", "-c", check];
+    const recordArgv = ["/bin/sh", "-c", check];
+    const spawnArgv =
+      currentPriority !== null
+        ? niceCheckArgv(recordArgv, niceBin, currentPriority)
+        : recordArgv;
     const runRow = deps.store.startCheckCommandRun(
       releaseId,
       trans.stageVersion,
@@ -1888,7 +2262,7 @@ async function runProjectChecks(
         source: "check",
         runKey,
         name: `check ${i + 1}/${checks.length}`,
-        argv,
+        argv: recordArgv,
         cwd: checkCwd,
         timeoutSec: checksMinutes * 60,
       },
@@ -1899,8 +2273,17 @@ async function runProjectChecks(
     let collectedOutput = "";
     let stdout = "";
     let stderr = "";
-    let lastOutputWrite = 0;
+    let lastOutputWrite: number | null = null;
+    let lastWrittenOutputLine = "";
     let lastOutputLine = "";
+    let outputFlushTimer: NodeJS.Timeout | undefined;
+    let commandFinished = false;
+    const clearOutputFlushTimer = (): void => {
+      if (outputFlushTimer !== undefined) {
+        clearTimeout(outputFlushTimer);
+        outputFlushTimer = undefined;
+      }
+    };
     const outputDecoders = {
       stdout: new TextDecoder("utf-8"),
       stderr: new TextDecoder("utf-8"),
@@ -1944,6 +2327,19 @@ async function runProjectChecks(
       cmd?: SpawnedCommand;
       procStart: string | null;
     } = { procStart: null };
+    const writeOutputLineNow = (line: string, nowMs: number): void => {
+      lastOutputWrite = nowMs;
+      lastWrittenOutputLine = line;
+      const ok = deps.store.updateReleaseOutputLine(
+        releaseId,
+        line,
+        trans.stageVersion,
+      );
+      if (!ok) {
+        clearOutputFlushTimer();
+        (spawned ?? runningProc.cmd)?.killGroup("SIGTERM");
+      }
+    };
     let cleanupPromise: Promise<boolean> | null = null;
     const beginCleanup = (): Promise<boolean> | null => {
       const cmd = runningProc.cmd;
@@ -1968,14 +2364,17 @@ async function runProjectChecks(
     };
     try {
       spawned = spawner({
-        argv,
+        argv: spawnArgv,
         cwd: checkCwd,
-        env: {},
+        env: { ...lockEnv.env },
+        unsetEnv: lockEnv.unsetEnv,
         resolveOnExit: true,
         closeOutputDelayMs: 5_000,
         outputCap,
         onExit: () => {
           leaderExited = true;
+          commandFinished = true;
+          clearOutputFlushTimer();
           if (timeoutTimer) clearTimeout(timeoutTimer);
           // Уборка оставшейся группы идёт параллельно с добором вывода:
           // потомок, удерживающий stdout, не откладывает SIGTERM на срок
@@ -1986,22 +2385,40 @@ async function runProjectChecks(
           const text = outputDecoders[stream].decode(chunk, { stream: true });
           handleOutput(text, stream);
 
-          if (lastOutputLine) {
+          if (!commandFinished && lastOutputLine) {
             const lastLine = cleanOutputLine(lastOutputLine);
             const nowMs = now();
-            if (nowMs - lastOutputWrite >= 5000) {
-              lastOutputWrite = nowMs;
-              const ok = deps.store.updateReleaseOutputLine(
-                releaseId,
-                lastLine,
-                trans.stageVersion,
+            const elapsed =
+              lastOutputWrite === null
+                ? OUTPUT_WRITE_WINDOW_MS
+                : nowMs - lastOutputWrite;
+            if (elapsed >= OUTPUT_WRITE_WINDOW_MS) {
+              clearOutputFlushTimer();
+              writeOutputLineNow(lastLine, nowMs);
+            } else if (
+              outputFlushTimer === undefined &&
+              lastLine !== lastWrittenOutputLine
+            ) {
+              const remainingMs = Math.max(
+                0,
+                OUTPUT_WRITE_WINDOW_MS - elapsed,
               );
-              if (!ok) spawned?.killGroup("SIGTERM");
+              outputFlushTimer = setTimeout(() => {
+                outputFlushTimer = undefined;
+                if (commandFinished || !lastOutputLine) return;
+                const latest = cleanOutputLine(lastOutputLine);
+                if (latest !== lastWrittenOutputLine) {
+                  writeOutputLineNow(latest, now());
+                }
+              }, remainingMs);
+              outputFlushTimer.unref?.();
             }
           }
         },
       });
     } catch (e) {
+      commandFinished = true;
+      clearOutputFlushTimer();
       const tail = maskCommandOutput((e as Error).message);
       deps.store.finishCommandRun(runRow.id, "failed", 127, tail, now());
       deps.store.failReleaseIfAuditing(releaseId, tail);
@@ -2024,6 +2441,8 @@ async function runProjectChecks(
       pStart,
     );
     if (!attached) {
+      commandFinished = true;
+      clearOutputFlushTimer();
       active.killGroup("SIGTERM");
       const stopped = await (beginCleanup() ?? confirmCleanup(active, pStart));
       if (stopped) {
@@ -2040,6 +2459,8 @@ async function runProjectChecks(
     timeoutTimer = setTimeout(() => {
       if (leaderExited) return;
       timedOut = true;
+      commandFinished = true;
+      clearOutputFlushTimer();
       // SIGKILL делегирован confirmGroupStopped: он перед сигналом заново
       // доказывает, что pgid всё ещё принадлежит этой проверке.
       beginCleanup();
@@ -2054,8 +2475,65 @@ async function runProjectChecks(
       stderr?: string;
     };
     try {
+      if (setPriorityEnabled && active.pid > 0) {
+        try {
+          setPriorityFn(active.pid, 19);
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException)?.code;
+          if (code !== "ESRCH") {
+            setPriorityEnabled = false;
+            if (!niceWarned) {
+              niceWarned = true;
+              deps.log?.warn?.(
+                `orchestrator: release checks isolation: nice degraded for ${taskKey}: ${code || message(e)}`,
+              );
+            }
+          }
+        }
+      }
+      if (
+        cgroupEnabled &&
+        cgroupInfo.enabled &&
+        active.pid > 0 &&
+        active.pgid > 0
+      ) {
+        try {
+          const moveRes = await moveToChecksCgroup(
+            {
+              pid: active.pid,
+              pgid: active.pgid,
+              leaderProcStart: pStart,
+              serverGroupPath: cgroupInfo.serverGroupPath,
+              agentsProcsPath: cgroupInfo.agentsProcsPath,
+            },
+            iso,
+          );
+          if (moveRes.degradedError) {
+            cgroupEnabled = false;
+            if (!cgroupWarned) {
+              cgroupWarned = true;
+              deps.log?.warn?.(
+                `orchestrator: release checks isolation: cgroup degraded for ${taskKey}: ${moveRes.degradedError}`,
+              );
+            }
+          }
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException)?.code;
+          if (code !== "ESRCH") {
+            cgroupEnabled = false;
+            if (!cgroupWarned) {
+              cgroupWarned = true;
+              deps.log?.warn?.(
+                `orchestrator: release checks isolation: cgroup degraded for ${taskKey}: ${code || message(e)}`,
+              );
+            }
+          }
+        }
+      }
       res = await active.done;
     } finally {
+      commandFinished = true;
+      clearOutputFlushTimer();
       clearTimeout(timeoutTimer);
     }
     for (const stream of ["stdout", "stderr"] as const) {
@@ -2107,12 +2585,36 @@ async function runProjectChecks(
         header,
       );
     };
-    const failureError = (): string =>
-      formatCheckFailure(t, check, {
-        stdout: stdout !== "" ? stdout : (res.stdout ?? stdout),
-        stderr: stderr !== "" ? stderr : (res.stderr ?? stderr),
-        exitCode: res.code,
+    const failureError = (): string => {
+      const effectiveStdout = stdout !== "" ? stdout : (res.stdout ?? "");
+      const effectiveStderr = stderr !== "" ? stderr : (res.stderr ?? "");
+      const queueBusy = isChecksQueueBusy({
+        output: finalRaw,
+        stderr: effectiveStderr,
       });
+      const customHeader = queueBusy
+        ? t("rel.checksQueueBusy", {
+            command: check,
+            sec: lockTimeoutSec,
+          })
+        : undefined;
+      const tailStderr =
+        effectiveStderr !== ""
+          ? effectiveStderr
+          : effectiveStdout === "" && finalRaw !== ""
+            ? finalRaw
+            : "";
+      return formatCheckFailure(
+        t,
+        check,
+        {
+          stdout: effectiveStdout,
+          stderr: tailStderr,
+          exitCode: res.code,
+        },
+        customHeader,
+      );
+    };
 
     if (!stopped) {
       // Без доказанной остановки группы запись остаётся running, а путь
@@ -4431,6 +4933,7 @@ async function runReleaseSteps(
       project.checks,
       project.timing.checksMinutes,
       release.id,
+      input.taskKey,
     );
 
     const trailerTrans = deps.store.transitionReleaseStage(
