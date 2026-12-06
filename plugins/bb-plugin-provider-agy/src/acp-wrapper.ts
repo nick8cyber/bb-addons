@@ -31,6 +31,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
   fstatSync,
   mkdirSync,
@@ -522,16 +523,24 @@ function drainShimEvents(): void {
     }
     // Cheap size probe first — the 1s timer calls this mostly to find
     // nothing, so skip the 1 MiB alloc when the file hasn't grown.
-    if (fstatSync(eventsFd).size <= eventsOffset) {
+    let size = fstatSync(eventsFd).size;
+    if (size < eventsOffset) {
+      eventsOffset = 0;
+      eventsTail = "";
+    }
+    if (size <= eventsOffset) {
       return;
     }
     const buf = Buffer.alloc(1 << 20);
-    const read = readSync(eventsFd, buf, 0, buf.length, eventsOffset);
-    if (read <= 0) {
-      return;
+    for (let iter = 0; iter < 16 && eventsOffset < size; iter += 1) {
+      const read = readSync(eventsFd, buf, 0, buf.length, eventsOffset);
+      if (read <= 0) {
+        break;
+      }
+      eventsOffset += read;
+      eventsTail += buf.subarray(0, read).toString("utf8");
+      size = fstatSync(eventsFd).size;
     }
-    eventsOffset += read;
-    eventsTail += buf.subarray(0, read).toString("utf8");
     for (;;) {
       const nl = eventsTail.indexOf("\n");
       if (nl === -1) {
@@ -808,6 +817,8 @@ interface QueuedDaemonTurn {
   kind: "daemon";
   requestId: JsonRpcId;
   params: Record<string, unknown>;
+  /** True when turn/steer already answered requestId on receipt. */
+  alreadyAcked?: boolean;
 }
 
 interface QueuedInternalTurn {
@@ -858,6 +869,8 @@ interface WSession {
   restoring: boolean;
   /** Session is reconciling a quota cooldown via `agy -p /usage`. */
   quotaProbing: boolean;
+  /** Daemon thread/start or thread/resume id awaiting async pre-bridge probes. */
+  pendingInitId: JsonRpcId | null;
   rotationCause: RotationCause | null;
   armedError: ArmedError | null;
   waitTimer: NodeJS.Timeout | null;
@@ -935,6 +948,7 @@ function newSession(threadId: string, cwd: string): WSession {
     rotating: false,
     restoring: false,
     quotaProbing: false,
+    pendingInitId: null,
     rotationCause: null,
     armedError: null,
     waitTimer: null,
@@ -1021,6 +1035,8 @@ function loadThreadRecords(): Record<string, ThreadRecord> {
   }
 }
 
+let threadsTmpSeq = 0;
+
 function writeThreadRecords(records: Record<string, ThreadRecord>): void {
   if (dataDir === "") {
     return;
@@ -1040,7 +1056,7 @@ function writeThreadRecords(records: Record<string, ThreadRecord>): void {
     }
   }
   const target = join(dataDir, THREADS_STATE_FILE);
-  const tmp = `${target}.${process.pid}.tmp`;
+  const tmp = `${target}.${process.pid}.${++threadsTmpSeq}.tmp`;
   try {
     writeFileSync(
       tmp,
@@ -1258,7 +1274,18 @@ function isOrphanProcess(pid: number): boolean {
   return ppid === 1 || procComm(ppid) === "systemd";
 }
 
+function procStartTime(pid: number): string | null {
+  const stat = readProcText(`/proc/${pid}/stat`);
+  if (stat === null) return null;
+  const idx = stat.lastIndexOf(")");
+  if (idx === -1) return null;
+  const fields = stat.slice(idx + 2).trim().split(/\s+/);
+  // Field 22 in /proc/<pid>/stat (starttime) sits at index 19 after "(comm) ".
+  return fields[19] ?? null;
+}
+
 function reapOrphanShim(pid: number): void {
+  const startTime = procStartTime(pid);
   const environ = readProcText(`/proc/${pid}/environ`);
   const threadId =
     environ
@@ -1278,6 +1305,12 @@ function reapOrphanShim(pid: number): void {
   // the shim's children are taken down explicitly — collect them BEFORE the
   // kill or agy's tree re-orphans, the same leak class this removes.
   const killTimer = setTimeout(() => {
+    if (startTime !== null && procStartTime(pid) !== startTime) {
+      return;
+    }
+    if (startTime === null && !isAcpShimProcess(pid)) {
+      return;
+    }
     const descendants = procDescendants(pid);
     try {
       process.kill(pid, "SIGKILL");
@@ -1298,13 +1331,21 @@ function reapOrphanShim(pid: number): void {
  * child.kill("SIGKILL") they used left `agy acp` behind on stdin EOF. */
 function killProcessTreeGracefully(child: ChildProcess): void {
   const pid = child.pid;
+  const startTime = pid !== undefined ? procStartTime(pid) : null;
+  let exited = child.exitCode !== null || child.signalCode !== null;
   try {
     child.kill("SIGTERM");
   } catch {}
-  if (pid === undefined) {
+  if (pid === undefined || exited) {
     return;
   }
   const killTimer = setTimeout(() => {
+    if (exited) {
+      return;
+    }
+    if (startTime !== null && procStartTime(pid) !== startTime) {
+      return;
+    }
     const descendants = procDescendants(pid);
     try {
       child.kill("SIGKILL");
@@ -1316,12 +1357,21 @@ function killProcessTreeGracefully(child: ChildProcess): void {
     }
   }, REAPER_TERM_GRACE_MS);
   killTimer.unref?.();
+  child.once("exit", () => {
+    exited = true;
+    clearTimeout(killTimer);
+  });
 }
 
 function newestMtimeMs(dir: string, budget: { left: number }): number {
-  let newest = 0;
   if (budget.left <= 0) {
-    return newest;
+    return Number.POSITIVE_INFINITY;
+  }
+  let newest = 0;
+  try {
+    newest = statSync(dir).mtimeMs;
+  } catch {
+    return 0;
   }
   let names: string[] = [];
   try {
@@ -1330,7 +1380,9 @@ function newestMtimeMs(dir: string, budget: { left: number }): number {
     return newest;
   }
   for (const name of names) {
-    if (budget.left <= 0) break;
+    if (budget.left <= 0) {
+      return Number.POSITIVE_INFINITY;
+    }
     budget.left -= 1;
     const path = join(dir, name);
     let st;
@@ -1715,6 +1767,27 @@ function splitModelEffort(model: string): {
   return base.length > 0 ? { model: base, effort: match[1] } : null;
 }
 
+function familySupportsXhigh(family: string): boolean {
+  return /^gemini-\d+-(?:neon|hydrogen)$/iu.test(family);
+}
+
+function normalizeFamilyEffort(
+  family: string | undefined,
+  effort: string | undefined,
+): string | undefined {
+  if (effort === undefined) {
+    return undefined;
+  }
+  if (
+    family !== undefined &&
+    !familySupportsXhigh(family) &&
+    /^(?:xhigh|ultra|ultracode|max)$/iu.test(effort)
+  ) {
+    return "high";
+  }
+  return effort;
+}
+
 /**
  * Where an inbound model choice lands on the wire: the family goes to the
  * session's model config option, the effort to `thought_level` — per spec §8
@@ -1730,9 +1803,15 @@ function resolveModelSelection(
   }
   const split = splitModelEffort(model);
   if (split !== null) {
-    return { modelId: split.model, reasoningLevel: split.effort };
+    return {
+      modelId: split.model,
+      reasoningLevel: normalizeFamilyEffort(split.model, split.effort),
+    };
   }
-  return { modelId: model, reasoningLevel };
+  return {
+    modelId: model,
+    reasoningLevel: normalizeFamilyEffort(model, reasoningLevel),
+  };
 }
 
 /**
@@ -1905,6 +1984,13 @@ function deepMergeSettings(
  * pick and launch loses to the same strict check here.
  */
 function buildLaunch(session: WSession): string | null {
+  const resolution = sessionInstall(session);
+  if (
+    resolution.kind === "unavailable" ||
+    resolution.kind === "broken"
+  ) {
+    return resolution.reason;
+  }
   session.nonce = randomUUID().replaceAll("-", "").slice(0, 12);
   session.controlFile = join(
     shimDir(),
@@ -1916,13 +2002,6 @@ function buildLaunch(session: WSession): string | null {
   try {
     appendFileSync(session.controlFile, "");
   } catch {}
-  const resolution = sessionInstall(session);
-  if (
-    resolution.kind === "unavailable" ||
-    resolution.kind === "broken"
-  ) {
-    return resolution.reason;
-  }
   const realBin =
     resolution.kind === "bin"
       ? resolution.bin
@@ -1939,15 +2018,6 @@ function buildLaunch(session: WSession): string | null {
   const memoryOn = memoryEnabledFor(session);
   env.AGY_DISABLE_MEMORY = memoryOn ? "0" : "1";
   const args: string[] = [materializeShim(), "acp"];
-  let relayHome: string | null = null;
-  if (dataDir !== "") {
-    const relay = resolveCliproxyRelay(dataDir);
-    if (relay !== null) {
-      relayHome = relay.home;
-      env.GEMINI_API_KEY = relay.apiKey;
-      env.GOOGLE_GEMINI_BASE_URL = relay.baseUrl;
-    }
-  }
   let geminiDir: string | null = null;
   if (session.accountLabel !== null && dataDir !== "") {
     const account = accountByLabel(
@@ -1971,8 +2041,13 @@ function buildLaunch(session: WSession): string | null {
       );
     }
   }
-  if (geminiDir === null && relayHome !== null) {
-    geminiDir = join(relayHome, ".gemini");
+  if (geminiDir === null && dataDir !== "") {
+    const relay = resolveCliproxyRelay(dataDir);
+    if (relay !== null) {
+      geminiDir = join(relay.home, ".gemini");
+      env.GEMINI_API_KEY = relay.apiKey;
+      env.GOOGLE_GEMINI_BASE_URL = relay.baseUrl;
+    }
   }
   if (geminiDir !== null) {
     stampProviderConfig(geminiDir, subagentsOn, memoryOn);
@@ -2017,6 +2092,7 @@ function filterEnvVars(
   for (const [key, value] of Object.entries(optionsRecord(envVars))) {
     if (
       PROTECTED_CHILD_ENV.has(key) ||
+      key.startsWith("AGY_") ||
       (dropSsh && key === "SSH_CONNECTION") ||
       typeof value !== "string"
     ) {
@@ -2265,11 +2341,13 @@ const EFFORT_ORDER = [
 /** Levels `thought_level` accepts — shared with nativeReasoning in the launch spec. */
 const THOUGHT_LEVELS = ["low", "medium", "high"];
 
-function buildModelListResult(): {
+function buildModelListResult(
+  rawOverride?: { id: string; displayName: string }[],
+): {
   models: Record<string, unknown>[];
   selectedOnlyModels: string[];
 } {
-  const raw = modelCatalog?.raw ?? [];
+  const raw = rawOverride ?? modelCatalog?.raw ?? [];
   const families = new Map<
     string,
     { displayName: string; variants: Map<string, string>; explicit: boolean }
@@ -2308,7 +2386,9 @@ function buildModelListResult(): {
       ? [...fam.variants.keys()].sort(
           (a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b),
         )
-      : THOUGHT_LEVELS;
+      : familySupportsXhigh(id)
+        ? [...THOUGHT_LEVELS, "xhigh"]
+        : THOUGHT_LEVELS;
     return {
       id,
       model: id,
@@ -2694,24 +2774,27 @@ function runModelProbe(account: AccountHome, done: () => void): void {
   try {
     // §2.3 п.1 (ревизия 13.2): --gemini-dir exists only on `agy acp`;
     // `agy models` is addressed through the account's HOME (plus its proxy).
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(resolution.kind === "bin" ? resolution.env : {}),
+      ...fileTokenStorageEnv(process.env), // §2.3 п.14
+      HOME: account.home,
+      ...(account.proxy !== null
+        ? {
+            HTTPS_PROXY: account.proxy,
+            https_proxy: account.proxy,
+            HTTP_PROXY: account.proxy,
+            http_proxy: account.proxy,
+          }
+        : {}),
+    };
+    delete childEnv.GEMINI_API_KEY;
+    delete childEnv.GOOGLE_GEMINI_BASE_URL;
     child = spawn(
       bin,
       ["models"],
       {
-        env: {
-          ...process.env,
-          ...(resolution.kind === "bin" ? resolution.env : {}),
-          ...fileTokenStorageEnv(process.env), // §2.3 п.14
-          HOME: account.home,
-          ...(account.proxy !== null
-            ? {
-                HTTPS_PROXY: account.proxy,
-                https_proxy: account.proxy,
-                HTTP_PROXY: account.proxy,
-                http_proxy: account.proxy,
-              }
-            : {}),
-        },
+        env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -2746,6 +2829,15 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     // An empty or failed answer never overwrites a previous valid record.
     if (raw.length > 0) {
       saveAccountModelRecord(dataDir, account.label, raw);
+      if (
+        modelCatalog !== null &&
+        raw.some((r) => !modelCatalog!.raw.some((m) => m.id === r.id))
+      ) {
+        modelCatalog = null;
+        try {
+          unlinkSync(modelDiskCachePath());
+        } catch {}
+      }
       log(`models catalog for ${account.label}: ${raw.length} entries`);
     } else {
       log(
@@ -2950,12 +3042,19 @@ function handleModelList(id: JsonRpcId): void {
     if (raw.length > 0) {
       modelCatalog = { raw, atMs: Date.now() };
       saveModelDiskCache();
-    } else if (modelCatalog === null) {
-      // Nothing to serve and nothing cached: report one honest default.
-      modelCatalog = {
-        raw: [{ id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash" }],
-        atMs: Date.now(),
-      };
+      sendResult(id, buildModelListResult());
+      return;
+    }
+    if (modelCatalog === null) {
+      // Nothing to serve and nothing cached: report one honest default
+      // without poisoning modelCatalog for 6h so the next model/list retries.
+      sendResult(
+        id,
+        buildModelListResult([
+          { id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash" },
+        ]),
+      );
+      return;
     }
     sendResult(id, buildModelListResult());
   })().catch((error: unknown) => {
@@ -2990,6 +3089,36 @@ function internalRequest(
 // ---------------------------------------------------------------------------
 // Rate-limit snapshots
 // ---------------------------------------------------------------------------
+
+const MAX_SET_TIMEOUT_MS = 2_147_000_000;
+
+function armRateLimitUnblockTimer(session: WSession): void {
+  if (session.unblockTimer !== null) {
+    clearTimeout(session.unblockTimer);
+    session.unblockTimer = null;
+  }
+  const targetAt =
+    session.blockedResetsAtMs ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+  const remainingMs = Math.max(0, targetAt - Date.now());
+  const delay = Math.min(remainingMs, MAX_SET_TIMEOUT_MS);
+  session.unblockTimer = setTimeout(() => {
+    session.unblockTimer = null;
+    if (session.stopped || sessions.get(session.threadId) !== session) {
+      return;
+    }
+    const left =
+      (session.blockedResetsAtMs ?? 0) - Date.now();
+    if (left > 0) {
+      armRateLimitUnblockTimer(session);
+      return;
+    }
+    session.rateLimitsBlocked = false;
+    session.blockedResetsAtMs = null;
+    emitRateLimits(session, "allowed", null, null);
+    drainQueue(session);
+  }, delay);
+  session.unblockTimer.unref?.();
+}
 
 function emitRateLimits(
   session: WSession,
@@ -3028,9 +3157,10 @@ function emitRateLimits(
   session.rateLimitsBlocked = status === "blocked";
   session.blockedResetsAtMs = status === "blocked" ? effectiveResetsAtMs : null;
 
-  if (status === "blocked" && session.accountLabel === null) {
+  if (status === "blocked") {
     // §2.3 п.13 (ревизия 18): all daemon turns currently in session.queue
     // immediately fail with honest rate-limit refusal (HTTP 429, settlesTurn: true)
+    // instead of hanging unanswered behind rateLimitsBlocked.
     const retryMsg =
       reason ?? "⚠ Rate limit reached (429): slow down and try again later.";
     const info = {
@@ -3041,6 +3171,15 @@ function emitRateLimits(
     const remaining: QueuedTurn[] = [];
     for (const item of session.queue) {
       if (item.kind === "daemon") {
+        if (
+          item.alreadyAcked &&
+          typeof item.params.clientRequestId === "string"
+        ) {
+          emitDeltas(session.threadId, {
+            kind: "input.accepted",
+            clientRequestId: item.params.clientRequestId,
+          });
+        }
         emitDeltas(session.threadId, {
           kind: "provider.error",
           message: retryMsg,
@@ -3048,33 +3187,15 @@ function emitRateLimits(
           category: info.category,
           settlesTurn: true,
         });
-        sendError(item.requestId, -32000, retryMsg);
+        if (!item.alreadyAcked) {
+          sendError(item.requestId, -32000, retryMsg);
+        }
       } else {
         remaining.push(item);
       }
     }
     session.queue = remaining;
-
-    if (session.unblockTimer !== null) {
-      clearTimeout(session.unblockTimer);
-      session.unblockTimer = null;
-    }
-    const delay = Math.max(
-      0,
-      (effectiveResetsAtMs ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS) -
-        Date.now(),
-    );
-    session.unblockTimer = setTimeout(() => {
-      session.unblockTimer = null;
-      if (session.stopped || sessions.get(session.threadId) !== session) {
-        return;
-      }
-      session.rateLimitsBlocked = false;
-      session.blockedResetsAtMs = null;
-      emitRateLimits(session, "allowed", null, null);
-      drainQueue(session);
-    }, delay);
-    session.unblockTimer.unref?.();
+    armRateLimitUnblockTimer(session);
   } else if (status === "allowed") {
     if (session.unblockTimer !== null) {
       clearTimeout(session.unblockTimer);
@@ -3100,6 +3221,84 @@ function clearRateLimit(session: WSession): void {
 // wrapper serializes daemon turns and its own synthesized turns here.
 // ---------------------------------------------------------------------------
 
+const pendingDaemonTurns = new Map<
+  JsonRpcId,
+  { session: WSession; turn: QueuedDaemonTurn }
+>();
+
+function hasPendingDaemonSession(session: WSession): boolean {
+  for (const pending of pendingDaemonSessions.values()) {
+    if (pending.session === session && pending.synthesized !== true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyRotationCause(errorText: string): RotationCause | null {
+  const category = classifyError(errorText);
+  if (isTosDisabled(errorText)) {
+    return "tos-disabled";
+  }
+  if (category === "rate-limit") {
+    return "quota";
+  }
+  if (isValidationRequired(errorText)) {
+    return "validation-required";
+  }
+  if (isAuthDead(errorText)) {
+    return "auth-dead";
+  }
+  if (isModelRefusal(errorText)) {
+    return "model";
+  }
+  if (isAccountIneligible(errorText)) {
+    return "ineligible";
+  }
+  return null;
+}
+
+function handlePreOpenTurnError(
+  session: WSession,
+  turn: QueuedDaemonTurn,
+  errorText: string,
+  rawLine: string | null,
+): void {
+  if (!session.daemonTurnOpen) {
+    session.bridgeTurnBusy = false;
+  }
+  const cause = classifyRotationCause(errorText);
+  if (cause !== null && !session.stopped) {
+    if (!turn.alreadyAcked) {
+      session.pendingConsume = turn;
+    }
+    if (
+      cause === "model" &&
+      dataDir !== "" &&
+      session.accountLabel !== null &&
+      session.model !== undefined
+    ) {
+      markAccountModelUnsupported(
+        dataDir,
+        session.accountLabel,
+        session.model,
+      );
+    }
+    handleClassifiedError(session, cause, errorText);
+    return;
+  }
+  if (rawLine !== null) {
+    rawWrite(`${rawLine}\n`);
+  } else if (!turn.alreadyAcked) {
+    sendError(turn.requestId, -32000, errorText);
+  }
+  queueMicrotask(() => {
+    if (sessions.get(session.threadId) === session && !session.stopped) {
+      drainQueue(session);
+    }
+  });
+}
+
 function enqueueDaemonTurn(
   session: WSession,
   requestId: JsonRpcId,
@@ -3112,6 +3311,8 @@ function drainQueue(session: WSession): void {
   for (;;) {
     if (
       session.stopped ||
+      session.pendingInitId !== null ||
+      hasPendingDaemonSession(session) ||
       session.bridgeTurnBusy ||
       session.restoring ||
       session.quotaProbing ||
@@ -3128,11 +3329,94 @@ function drainQueue(session: WSession): void {
     ) {
       return;
     }
-    session.queue.shift();
     if (head.kind === "daemon") {
       const params = head.params;
-      params.options = rewriteOptions(session, optionsRecord(params.options));
+      const rawTurnOpts = optionsRecord(params.options);
+      const queuedSel = resolveModelSelection(
+        typeof rawTurnOpts.model === "string" ? rawTurnOpts.model : undefined,
+        typeof rawTurnOpts.reasoningLevel === "string"
+          ? rawTurnOpts.reasoningLevel
+          : undefined,
+      );
+      const nextModel = queuedSel.modelId ?? session.model;
+      if (
+        !head.alreadyAcked &&
+        dataDir !== "" &&
+        accountsEnabled(process.env) &&
+        session.accountLabel !== null
+      ) {
+        const ledger = loadLedger(dataDir);
+        const ownerEntry = ledger.accounts[session.accountLabel];
+        const cooledForNext =
+          effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) > Date.now();
+        if (ownerEntry?.parkedReason !== undefined || cooledForNext) {
+          session.queue.shift();
+          session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+          if (queuedSel.modelId !== undefined) {
+            session.model = queuedSel.modelId;
+          }
+          if (queuedSel.reasoningLevel !== undefined) {
+            session.reasoningLevel = queuedSel.reasoningLevel;
+          }
+          session.pendingConsume = head;
+          const isActiveEligibilityCool =
+            ownerEntry?.ineligibleAtMs !== undefined &&
+            (ownerEntry.cooldownUntilMs ?? 0) > Date.now() &&
+            (isAccountIneligible(ownerEntry.lastError ?? "") ||
+              Date.now() - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
+          const rotCause: RotationCause =
+            ownerEntry?.parkedReason === "auth-dead"
+              ? "auth-dead"
+              : ownerEntry?.parkedReason === "tos-disabled"
+                ? "tos-disabled"
+                : ownerEntry?.parkedReason === "validation-required"
+                  ? "validation-required"
+                  : isActiveEligibilityCool
+                    ? "ineligible"
+                    : "quota";
+          startRotation(
+            session,
+            rotCause,
+            rotCause === "auth-dead"
+              ? "account lost its Google sign-in (auth_required)"
+              : rotCause === "tos-disabled"
+                ? "account disabled by Google (Terms of Service)"
+                : rotCause === "validation-required"
+                  ? "account needs Google account verification"
+                  : rotCause === "ineligible"
+                    ? "account parked after eligibility refusal"
+                    : "account in quota cooldown",
+          );
+          return;
+        }
+      }
+      session.queue.shift();
+      session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+      params.options = rewriteOptions(session, rawTurnOpts);
       session.lastTurnPrompt = promptText(params.input as PromptItem[]);
+      session.bridgeTurnBusy = true;
+      if (head.alreadyAcked) {
+        internalIdCounter -= 1;
+        const turnReqId = internalIdCounter;
+        internalWaiters.set(turnReqId, (ok, _r, error) => {
+          if (!ok) {
+            handlePreOpenTurnError(
+              session,
+              head,
+              errorMessageOf(error),
+              null,
+            );
+          }
+        });
+        feedLine({
+          jsonrpc: "2.0",
+          id: turnReqId,
+          method: "turn/start",
+          params,
+        });
+        return;
+      }
+      pendingDaemonTurns.set(head.requestId, { session, turn: head });
       feedLine({
         jsonrpc: "2.0",
         id: head.requestId,
@@ -3142,6 +3426,7 @@ function drainQueue(session: WSession): void {
       // The bridge answers this request id itself when the prompt is accepted.
       return;
     }
+    session.queue.shift();
     // Internal turn: minted request id, response swallowed; its boundary
     // drives the next automaton step via onSettled.
     internalIdCounter -= 1;
@@ -3149,17 +3434,36 @@ function drainQueue(session: WSession): void {
     const params: Record<string, unknown> = {
       threadId: session.threadId,
       input: head.input,
-      options: {
-        providerOptions: providerOptionsFor(session),
-        envVars: session.envVars,
-        ...mapPermissionMode(session.declaredMode).policy,
-      },
+      options: rewriteOptions(session, { ...session.baseOptions }),
     };
     internalWaiters.set(id, (ok, _r, error) => {
       if (!ok) {
+        const errMsg = errorMessageOf(error);
         log(
-          `internal turn/start rejected for ${session.threadId} (${head.tag}): ${JSON.stringify(error)?.slice(0, 400)}`,
+          `internal turn/start rejected for ${session.threadId} (${head.tag}): ${errMsg.slice(0, 400)}`,
         );
+        if (!session.daemonTurnOpen) {
+          session.bridgeTurnBusy = false;
+        }
+        session.suppressOpenNext = false;
+        session.suppressAcceptedNext = false;
+        session.armedError = {
+          message: errMsg,
+          atMs: Date.now(),
+          handled: false,
+        };
+        const settled = session.settledInternal;
+        session.settledInternal = null;
+        queueMicrotask(() => {
+          if (sessions.get(session.threadId) !== session || session.stopped) {
+            return;
+          }
+          if (settled !== null) {
+            settled(session, "failed");
+          } else {
+            drainQueue(session);
+          }
+        });
       }
     });
     params.providerThreadId = session.providerThreadId ?? session.threadId;
@@ -3183,6 +3487,7 @@ function drainQueue(session: WSession): void {
     log(
       `injecting internal turn ${head.tag} on ${session.threadId} (queue left ${session.queue.length})`,
     );
+    session.bridgeTurnBusy = true;
     feedLine({ jsonrpc: "2.0", id, method: "turn/start", params });
     return;
   }
@@ -3273,21 +3578,24 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
         : resolveAgyCommand(process.env);
     let child: ChildProcess;
     try {
+      const usageEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(resolution.kind === "bin" ? resolution.env : {}),
+        ...fileTokenStorageEnv(process.env),
+        HOME: account.home,
+        ...(account.proxy !== null
+          ? {
+              HTTPS_PROXY: account.proxy,
+              https_proxy: account.proxy,
+              HTTP_PROXY: account.proxy,
+              http_proxy: account.proxy,
+            }
+          : {}),
+      };
+      delete usageEnv.GEMINI_API_KEY;
+      delete usageEnv.GOOGLE_GEMINI_BASE_URL;
       child = spawn(bin, ["--output-format", "json", "-p", "/usage"], {
-        env: {
-          ...process.env,
-          ...(resolution.kind === "bin" ? resolution.env : {}),
-          ...fileTokenStorageEnv(process.env),
-          HOME: account.home,
-          ...(account.proxy !== null
-            ? {
-                HTTPS_PROXY: account.proxy,
-                https_proxy: account.proxy,
-                HTTP_PROXY: account.proxy,
-                http_proxy: account.proxy,
-              }
-            : {}),
-        },
+        env: usageEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch {
@@ -3327,6 +3635,15 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
         return;
       }
       const freshLedger = loadLedger(dataDir);
+      const beforeEntry = freshLedger.accounts[label];
+      const beforeGeminiCool = effectiveCooldownUntilMs(
+        beforeEntry,
+        "gemini-4-neon",
+      );
+      const before3pCool = effectiveCooldownUntilMs(
+        beforeEntry,
+        "claude-opus-5-5",
+      );
       const changed = reconcileAccountQuotaCooldown(
         freshLedger,
         label,
@@ -3337,7 +3654,17 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
       if (changed) {
         saveLedger(dataDir, freshLedger);
         const afterEntry = freshLedger.accounts[label];
-        if ((afterEntry?.cooldownUntilMs ?? 0) <= finishNow) {
+        const geminiLifted =
+          beforeGeminiCool > finishNow &&
+          effectiveCooldownUntilMs(afterEntry, "gemini-4-neon") <= finishNow;
+        const threePartyLifted =
+          before3pCool > finishNow &&
+          effectiveCooldownUntilMs(afterEntry, "claude-opus-5-5") <= finishNow;
+        if (
+          (afterEntry?.cooldownUntilMs ?? 0) <= finishNow ||
+          geminiLifted ||
+          threePartyLifted
+        ) {
           log(`quota probe for ${label}: cooldown lifted via live /usage`);
           // Subscription upgrade may also unlock Ultra/3P models — allow a
           // fresh catalog probe if the existing record predates the lift.
@@ -3679,7 +4006,11 @@ function failOut(
   }
   session.rotating = false;
   session.rotationCause = null;
-  drainQueue(session);
+  queueMicrotask(() => {
+    if (sessions.get(session.threadId) === session && !session.stopped) {
+      drainQueue(session);
+    }
+  });
 }
 
 /**
@@ -3827,7 +4158,15 @@ function startRotation(
     // same split covers the eligibility family (ревизия 15).
     const parkedCause = internalRefusalCauseOf(errorText);
     if (dataDir !== "" && parkedCause !== null) {
-      coolSessionAccount(session, parkedCause, errorText.slice(0, 300));
+      const cooled = coolSessionAccount(
+        session,
+        parkedCause,
+        errorText.slice(0, 300),
+      );
+      if (cooled === "breaker") {
+        failOut(session, errorText.slice(0, 300));
+        return;
+      }
       startRotation(session, cause, message);
       return;
     }
@@ -3851,7 +4190,7 @@ function scheduleWaitRetry(
   cause: RotationCause,
   message: string,
 ): void {
-  const waitMs = session.waitUntilMs;
+  const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
   session.rotating = true;
   session.rotationCause = cause;
   session.waitTimer = setTimeout(() => {
@@ -3909,8 +4248,8 @@ function handleCompactClassifiedError(
         failOut(session, poolExhaustedText(cause, message));
         return;
       }
-      const { account } = freeSibling(session, session.accountLabel);
-      if (account !== null) {
+      let { account } = freeSibling(session, session.accountLabel);
+      while (account !== null) {
         const movedFrom = session.accountLabel;
         session.accountLabel = account.label;
         session.envVars = filterEnvVars(
@@ -3922,28 +4261,35 @@ function handleCompactClassifiedError(
           markAccountUse(ledger, account.label);
           saveLedger(dataDir, ledger);
         }
-        buildLaunch(session);
+        const launchErr = buildLaunch(session);
+        if (launchErr !== null) {
+          log(
+            `thread ${session.threadId}: compaction sibling ${account.label} cannot launch: ${launchErr}`,
+          );
+          ({ account } = freeSibling(session, account.label));
+          continue;
+        }
         log(
           `thread ${session.threadId}: move ${movedFrom ?? "none"} → ${account.label} (compaction ${cause})`,
         );
         runCompactSeed(session);
-      } else {
-        session.compact = null;
-        session.settledInternal = null;
-        failOut(
-          session,
-          cause === "validation-required"
-            ? `account ${session.accountLabel ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
-            : cause === "tos-disabled"
-              ? `account ${session.accountLabel ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
-              : poolExhaustedText(cause, message),
-        );
+        return;
       }
+      session.compact = null;
+      session.settledInternal = null;
+      failOut(
+        session,
+        cause === "validation-required"
+          ? `account ${session.accountLabel ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
+          : cause === "tos-disabled"
+            ? `account ${session.accountLabel ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
+            : poolExhaustedText(cause, message),
+      );
       return;
     }
     case "wait": {
       session.settledInternal = null;
-      const waitMs = session.waitUntilMs;
+      const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
       session.waitTimer = setTimeout(() => {
         session.waitTimer = null;
         if (session.stopped || sessions.get(session.threadId) !== session) {
@@ -3953,7 +4299,12 @@ function handleCompactClassifiedError(
           `thread ${session.threadId}: compaction wait elapsed; running compact seed on cooled account`,
         );
         if (session.compact !== null) {
-          buildLaunch(session);
+          const launchErr = buildLaunch(session);
+          if (launchErr !== null) {
+            session.compact = null;
+            failOut(session, `agy cannot launch: ${launchErr}`);
+            return;
+          }
           runCompactSeed(session);
         } else {
           drainQueue(session);
@@ -4120,6 +4471,12 @@ function runCompactSeed(session: WSession): void {
       const parkedCause =
         dataDir !== "" ? internalRefusalCauseOf(errorText) : null;
       if (parkedCause !== null) {
+        if (compact.seedAttempts >= COMPACT_SEED_MAX_ATTEMPTS) {
+          coolSessionAccount(session, parkedCause, errorText.slice(0, 300));
+          session.compact = null;
+          failOut(session, errorText.slice(0, 300));
+          return;
+        }
         compactParked(session, parkedCause, errorText);
         return;
       }
@@ -4134,7 +4491,7 @@ function runCompactSeed(session: WSession): void {
       kind: "internal",
       tag: "compact-seed",
       input: [{ type: "text", text: compact.seedPromptText }],
-      suppressOpen: false,
+      suppressOpen: session.daemonTurnOpen,
       suppressAccepted: true,
       onSettled: (s, status) => {
         if (status === "completed") {
@@ -4236,39 +4593,51 @@ function compactParked(
   cause: "validation-required" | "tos-disabled" | "ineligible",
   errorText: string,
 ): void {
-  coolSessionAccount(session, cause, errorText.slice(0, 300));
-  const { account } = freeSibling(session, session.accountLabel);
-  if (account === null) {
-    const owner = session.accountLabel;
+  const cooled = coolSessionAccount(session, cause, errorText.slice(0, 300));
+  if (cooled === "breaker") {
     session.compact = null;
-    failOut(
-      session,
-      cause === "validation-required"
-        ? `account ${owner ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
-        : cause === "tos-disabled"
-          ? `account ${owner ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
-          : `account ${owner ?? "?"} failed Google's Antigravity eligibility check and no free pool account can take over the compaction fallback`,
+    failOut(session, errorText.slice(0, 300));
+    return;
+  }
+  let { account } = freeSibling(session, session.accountLabel);
+  while (account !== null) {
+    const movedFrom = session.accountLabel;
+    session.accountLabel = account.label;
+    session.envVars = filterEnvVars(
+      session.baseOptions.envVars,
+      session.accountLabel !== null,
     );
+    const ledger = loadLedger(dataDir);
+    markAccountUse(ledger, account.label);
+    saveLedger(dataDir, ledger);
+    const launchErr = buildLaunch(session);
+    if (launchErr !== null) {
+      log(
+        `thread ${session.threadId}: compaction sibling ${account.label} cannot launch: ${launchErr}`,
+      );
+      ({ account } = freeSibling(session, account.label));
+      continue;
+    }
+    log(
+      `thread ${session.threadId}: move ${movedFrom ?? "none"} → ${account.label} (${cause})`,
+    );
+    if (session.compact === null) {
+      drainQueue(session);
+      return;
+    }
+    runCompactSeed(session);
     return;
   }
-  const movedFrom = session.accountLabel;
-  session.accountLabel = account.label;
-  session.envVars = filterEnvVars(
-    session.baseOptions.envVars,
-    session.accountLabel !== null,
+  const owner = session.accountLabel;
+  session.compact = null;
+  failOut(
+    session,
+    cause === "validation-required"
+      ? `account ${owner ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
+      : cause === "tos-disabled"
+        ? `account ${owner ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
+        : `account ${owner ?? "?"} failed Google's Antigravity eligibility check and no free pool account can take over the compaction fallback`,
   );
-  const ledger = loadLedger(dataDir);
-  markAccountUse(ledger, account.label);
-  saveLedger(dataDir, ledger);
-  buildLaunch(session);
-  log(
-    `thread ${session.threadId}: move ${movedFrom ?? "none"} → ${account.label} (${cause})`,
-  );
-  if (session.compact === null) {
-    drainQueue(session);
-    return;
-  }
-  runCompactSeed(session);
 }
 
 // ---------------------------------------------------------------------------
@@ -4548,16 +4917,33 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
     if (
       wasCompactInFlight &&
       status === "failed" &&
-      !session.rotating &&
-      compactFallbackEnabled()
+      !session.rotating
     ) {
-      const message =
+      const armed = session.armedError;
+      const armedText =
+        armed !== null && !armed.handled && Date.now() - armed.atMs < 60_000
+          ? armed.message
+          : "";
+      if (armed !== null) {
+        armed.handled = true;
+      }
+      const deltaMsg =
         typeof delta.error === "object" && delta.error !== null
           ? String((delta.error as { message?: unknown }).message ?? "")
           : "";
+      const message =
+        armedText !== "" && deltaMsg !== ""
+          ? `${deltaMsg}\n${armedText}`
+          : armedText || deltaMsg;
+      const rotCause = classifyRotationCause(message);
+      if (rotCause !== null && rotCause !== "model") {
+        coolSessionAccount(session, rotCause, message.slice(0, 300));
+      }
       const category = classifyError(message);
       // Billing and auth are not "Google cannot compact"; quota rides rotation.
       if (
+        compactFallbackEnabled() &&
+        rotCause === null &&
         category !== "billing" &&
         category !== "unauthorized" &&
         category !== "rate-limit"
@@ -4981,6 +5367,21 @@ function interceptOutbound(line: string): void {
       }
     }
     const sink = internalAnswers.get(msg.id as JsonRpcId);
+    const pendingTurn = pendingDaemonTurns.get(msg.id as JsonRpcId);
+    if (pendingTurn !== undefined) {
+      pendingDaemonTurns.delete(msg.id as JsonRpcId);
+      if ("error" in msg) {
+        handlePreOpenTurnError(
+          pendingTurn.session,
+          pendingTurn.turn,
+          errorMessageOf(msg.error),
+          line,
+        );
+        return;
+      }
+      rawWrite(`${line}\n`);
+      return;
+    }
     const pending = pendingDaemonSessions.get(msg.id as JsonRpcId);
     if (pending === undefined) {
       if (sink !== undefined) {
@@ -5056,9 +5457,35 @@ function interceptOutbound(line: string): void {
     if (sink !== undefined) {
       internalAnswers.delete(msg.id as JsonRpcId);
       sink(errorText === null, msg.result, msg.error);
+      if (errorText === null) {
+        queueMicrotask(() => {
+          if (
+            sessions.get(pending.session.threadId) === pending.session &&
+            !pending.session.stopped
+          ) {
+            drainQueue(pending.session);
+          }
+        });
+      }
       return;
     }
     rawWrite(`${line}\n`);
+    if (errorText === null) {
+      queueMicrotask(() => {
+        if (
+          sessions.get(pending.session.threadId) === pending.session &&
+          !pending.session.stopped
+        ) {
+          drainQueue(pending.session);
+        }
+      });
+    } else {
+      for (const queued of pending.session.queue.splice(0)) {
+        if (queued.kind === "daemon" && !queued.alreadyAcked) {
+          sendError(queued.requestId, -32000, errorText);
+        }
+      }
+    }
     return;
   }
   // Outbound requests (the bridge asks the daemon: interaction/request etc.).
@@ -5336,16 +5763,15 @@ function resumeOnSibling(
       ) {
         markAccountModelUnsupported(dataDir, account.label, session.model);
         maybeProbeCatalog(account.label);
-        // §2.3 п.12 (ревизия 14): the no-carrier refusal is journaled —
-        // thread, model, reason.
+        const resetsAt = nearestCooldownEnd(session);
+        const modelErr =
+          resetsAt !== null
+            ? `model ${session.model} is cooling on every pool account that offers it; earliest window reopens at ${new Date(resetsAt).toISOString()}`
+            : `model ${session.model} is not offered by any pool account`;
         log(
-          `thread ${session.threadId}: thread/resume refused (model ${session.model ?? "default"}): model ${session.model} is not offered by any pool account`,
+          `thread ${session.threadId}: thread/resume refused (model ${session.model ?? "default"}): ${modelErr}`,
         );
-        sendError(
-          id,
-          -32000,
-          `model ${session.model} is not offered by any pool account`,
-        );
+        sendError(id, -32000, modelErr);
         return;
       }
       // §2.3 п.11 (ревизия 13.1): the sibling itself refuses with
@@ -5353,7 +5779,19 @@ function resumeOnSibling(
       // free account instead of a bare error.
       const parkedCause = internalRefusalCauseOf(errorText);
       if (dataDir !== "" && parkedCause !== null) {
-        coolSessionAccount(session, parkedCause, errorText.slice(0, 300));
+        const cooled = coolSessionAccount(
+          session,
+          parkedCause,
+          errorText.slice(0, 300),
+        );
+        if (cooled === "breaker") {
+          const honest = `account ${account.label} failed Google's Antigravity eligibility check`;
+          log(
+            `thread ${session.threadId}: thread/resume refused (model ${session.model ?? "default"}): ${honest} (breaker open)`,
+          );
+          sendError(id, -32000, honest);
+          return;
+        }
         const { account: next } = freeSibling(session, account.label);
         if (next === null) {
           const honest =
@@ -5461,16 +5899,17 @@ function retryDaemonSession(
     if (session.accountLabel !== null) {
       maybeProbeCatalog(session.accountLabel);
     }
+    const resetsAt = nearestCooldownEnd(session);
+    const modelErr =
+      resetsAt !== null
+        ? `model ${family ?? "?"} is cooling on every pool account that offers it; earliest window reopens at ${new Date(resetsAt).toISOString()}`
+        : `model ${family ?? "?"} is not offered by any pool account`;
     // §2.3 п.12 (ревизия 14): the no-carrier refusal is journaled —
     // thread, model, reason.
     log(
-      `thread ${session.threadId}: ${pending.kind === "resume" ? "thread/resume" : "thread/start"} refused (model ${family ?? "default"}): model ${family ?? "?"} is not offered by any pool account`,
+      `thread ${session.threadId}: ${pending.kind === "resume" ? "thread/resume" : "thread/start"} refused (model ${family ?? "default"}): ${modelErr}`,
     );
-    sendError(
-      id,
-      -32000,
-      `model ${family ?? "?"} is not offered by any pool account`,
-    );
+    sendError(id, -32000, modelErr);
   };
   if (pending.kind === "resume") {
     const providerThreadId =
@@ -5549,6 +5988,7 @@ function retryDaemonSession(
       ({ ok, result, error }) => {
         if (ok) {
           sendResult(id, result);
+          drainQueue(session);
           return;
         }
         const errorText = errorMessageOf(error);
@@ -5599,7 +6039,18 @@ function retryDaemonSessionParked(
         : `account ${owner ?? "?"} failed Google's Antigravity eligibility check`;
   // The ledger mark wants the refusal text (it feeds the verify-request
   // split and lastError); the caller-facing answer stays honest-only.
-  coolSessionAccount(session, cause, (errorText ?? honest).slice(0, 300));
+  const cooled = coolSessionAccount(
+    session,
+    cause,
+    (errorText ?? honest).slice(0, 300),
+  );
+  if (cooled === "breaker") {
+    log(
+      `thread ${session.threadId}: ${pending.kind === "resume" ? "thread/resume" : "thread/start"} refused (model ${session.model ?? "default"}): ${honest} (breaker open)`,
+    );
+    sendError(id, -32000, honest);
+    return;
+  }
   let { account } = freeSibling(session, owner);
   if (account === null) {
     // §2.3 п.12 (ревизия 14): journal the refusal — thread, model, reason.
@@ -5614,12 +6065,18 @@ function retryDaemonSessionParked(
       typeof pending.params.providerThreadId === "string"
         ? pending.params.providerThreadId
         : session.providerThreadId ?? "";
+    const parkedLabel =
+      cause === "validation-required"
+        ? "needs Google account verification"
+        : cause === "tos-disabled"
+          ? "was disabled by Google (Terms of Service)"
+          : "failed Google's Antigravity eligibility check";
     resumeOnSibling(
       session,
       id,
       providerThreadId,
       account,
-      `resumed conversation ${providerThreadId} belongs to an account that ${cause === "validation-required" ? "needs Google account verification" : "was disabled by Google (Terms of Service)"}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+      `resumed conversation ${providerThreadId} belongs to an account that ${parkedLabel}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
     );
     return;
   }
@@ -5659,12 +6116,17 @@ function retryDaemonSessionParked(
   void internalRequest("thread/start", params).then(({ ok, result, error }) => {
     if (ok) {
       sendResult(id, result);
+      drainQueue(session);
       return;
     }
     // §2.3 п.11 (ревизия 15): the sibling refuses the internal start
     // the same way — park it too and drive the request on the next free
     // account; only a non-parking error reaches the caller verbatim.
     const errorText = errorMessageOf(error);
+    if (isModelRefusal(errorText) && session.model !== undefined) {
+      retryDaemonSession(id, pending, {});
+      return;
+    }
     const parkedCause = internalRefusalCauseOf(errorText);
     if (dataDir !== "" && parkedCause !== null) {
       retryDaemonSessionParked(id, pending, parkedCause, errorText);
@@ -5693,13 +6155,29 @@ function discardSession(session: WSession): void {
   session.quotaRefusalText = null;
   session.validationRefusal = false;
   session.quotaProbing = false;
+  if (session.pendingInitId !== null) {
+    const initId = session.pendingInitId;
+    session.pendingInitId = null;
+    sendError(initId, -32000, "thread stopped");
+  }
   if (session.pendingConsume !== null) {
-    sendError(session.pendingConsume.requestId, -32000, "thread stopped");
+    if (!session.pendingConsume.alreadyAcked) {
+      sendError(session.pendingConsume.requestId, -32000, "thread stopped");
+    }
     session.pendingConsume = null;
   }
   for (const queued of session.queue.splice(0)) {
-    if (queued.kind === "daemon") {
+    if (queued.kind === "daemon" && !queued.alreadyAcked) {
       sendError(queued.requestId, -32000, "thread stopped");
+    }
+  }
+  for (const [reqId, pt] of pendingDaemonTurns) {
+    if (pt.session === session) {
+      pendingDaemonTurns.delete(reqId);
+      if (!pt.turn.alreadyAcked) {
+        sendError(reqId, -32000, "thread stopped");
+      }
+      rememberSwallowedLateAnswer(reqId);
     }
   }
   for (const [id, pending] of pendingDaemonSessions) {
@@ -5768,10 +6246,12 @@ function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void
     log(
       `thread ${threadId}: cold start — no account catalog names ${session.model}; waiting on agy models probes`,
     );
+    session.pendingInitId = id;
     void waitModelProbesBounded().then(() => {
       if (sessions.get(threadId) !== session || session.stopped) {
         return;
       }
+      session.pendingInitId = null;
       finishThreadStart(session, id, params);
     });
     return;
@@ -5787,7 +6267,7 @@ function quotaCooledStartCandidates(family: string | undefined): string[] {
   const ledger = loadLedger(dataDir);
   const accounts = listAccounts(dataDir);
   const catalog = loadAccountModels(dataDir);
-  const suitable = accounts.filter(
+  let suitable = accounts.filter(
     (a) =>
       accountPriority(ledger.accounts[a.label]) > 0 &&
       ledger.accounts[a.label]?.parkedReason === undefined &&
@@ -5801,6 +6281,19 @@ function quotaCooledStartCandidates(family: string | undefined): string[] {
   );
   if (suitable.length === 0) {
     return [];
+  }
+  if (family !== undefined) {
+    const knownSupport = suitable.filter(
+      (a) =>
+        accountModelState(
+          Object.hasOwn(catalog, a.label) ? catalog[a.label] : undefined,
+          family,
+          now,
+        ) === "supports",
+    );
+    if (knownSupport.length > 0) {
+      suitable = knownSupport;
+    }
   }
   if (
     suitable.some(
@@ -5846,11 +6339,13 @@ function finishThreadStart(
   const probeTargets = quotaCooledStartCandidates(session.model);
   if (probeTargets.length > 0) {
     session.quotaProbing = true;
+    session.pendingInitId = id;
     void reconcileStartCandidatesIfAllCooling(session.model).then(() => {
       session.quotaProbing = false;
       if (sessions.get(session.threadId) !== session || session.stopped) {
         return;
       }
+      session.pendingInitId = null;
       finishThreadStartAfterReconcile(session, id, params);
     });
     return;
@@ -5969,11 +6464,13 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
     canProbeQuotaUsage(session.accountLabel)
   ) {
     session.quotaProbing = true;
+    session.pendingInitId = id;
     void reconcileCooledAccountViaUsage(session.accountLabel).then(() => {
       session.quotaProbing = false;
       if (sessions.get(threadId) !== session || session.stopped) {
         return;
       }
+      session.pendingInitId = null;
       finishThreadResume(session, id, params, providerThreadId);
     });
     return;
@@ -6090,6 +6587,10 @@ function finishThreadResume(
       discardSession(session);
       return;
     }
+    session.envVars = filterEnvVars(
+      session.baseOptions.envVars,
+      session.accountLabel !== null,
+    );
     const launchError = buildLaunch(session);
     if (launchError !== null) {
       sendError(id, -32000, `agy cannot launch: ${launchError}`);
@@ -6287,24 +6788,33 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
       ? turnOptions.reasoningLevel
       : undefined,
   );
-  if (incoming.modelId !== undefined && incoming.modelId !== session.model) {
+  const sessionIdle =
+    !session.bridgeTurnBusy &&
+    !session.rotating &&
+    !session.stopped &&
+    !session.restoring &&
+    !session.quotaProbing &&
+    session.pendingInitId === null &&
+    !hasPendingDaemonSession(session) &&
+    session.compact === null &&
+    session.queue.length === 0;
+  if (
+    sessionIdle &&
+    incoming.modelId !== undefined &&
+    incoming.modelId !== session.model
+  ) {
     // The new model rides every later session build (rotation included)
     // via baseOptions — the generic bridge only applies it at session
-    // construction.
+    // construction. When busy, drainQueue updates session.model when this
+    // queued turn reaches the head of the queue.
     session.model = incoming.modelId;
     session.baseOptions = { ...session.baseOptions, model: turnOptions.model };
   }
   // §7: a turn on a cooled account rotates first, then replays as handoff;
   // §2.3: a turn whose options name a model the session's account does not
-  // offer rotates the same way, with the "model" cause. A restoring session
-  // already ran those checks inside its rebuild — turns just queue on it.
-  if (
-    !session.rotating &&
-    !session.stopped &&
-    !session.restoring &&
-    !session.quotaProbing &&
-    session.compact === null
-  ) {
+  // offer rotates the same way, with the "model" cause. A busy or restoring
+  // session queues the turn and runs the same check in drainQueue.
+  if (sessionIdle) {
     const { cooled } = sessionAccountCooled(session);
     // §2.3 п.7: parked counts on parkedReason alone — an expired cooldown
     // must not let a turn through to a banned home.
@@ -6315,8 +6825,9 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     if (cooled || ownerEntry?.parkedReason !== undefined) {
       const isActiveEligibilityCool =
         ownerEntry?.ineligibleAtMs !== undefined &&
-        isAccountIneligible(ownerEntry.lastError ?? "") &&
-        (ownerEntry.cooldownUntilMs ?? 0) > Date.now();
+        (ownerEntry.cooldownUntilMs ?? 0) > Date.now() &&
+        (isAccountIneligible(ownerEntry.lastError ?? "") ||
+          Date.now() - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
       const cause: RotationCause =
         ownerEntry?.parkedReason === "auth-dead"
           ? "auth-dead"
@@ -6482,29 +6993,27 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   session.agentMessageText = "";
   session.quotaRefusalText = null;
   session.validationRefusal = false;
-  if (session.restoring || session.quotaProbing) {
-    // The rebuild / quota probe lands the steered input as a fresh turn afterwards.
+  if (
+    session.restoring ||
+    session.quotaProbing ||
+    session.pendingInitId !== null ||
+    hasPendingDaemonSession(session)
+  ) {
+    // The rebuild / init / quota probe lands the steered input as a fresh turn afterwards.
     enqueueDaemonTurn(session, id, params);
     drainQueue(session);
     return;
   }
-  if (session.rotating && !session.bridgeTurnBusy) {
-    // Nothing for the steer to land on yet: it becomes a queued turn that
-    // runs on the new session right after the handoff. The request is
-    // answered now; the turn's own accepted arrives when it is injected.
+  if ((session.rotating && !session.bridgeTurnBusy) || session.compact !== null) {
+    // Nothing for the steer to land on yet (or compaction is replacing the
+    // session): it becomes a queued daemon turn held behind rotating/compact.
+    // The request is answered now; the turn's own accepted arrives when injected.
     sendResult(id, { threadId });
     session.queue.push({
-      kind: "internal",
-      tag: "artifact-nudge", // plain internal turn; tag is cosmetic
-      input:
-        (params.input as { type: string; text: string }[] | undefined) ?? [],
-      suppressOpen: false,
-      suppressAccepted: true,
-      consumeClientRequestId:
-        typeof params.clientRequestId === "string"
-          ? params.clientRequestId
-          : undefined,
-      onSettled: null,
+      kind: "daemon",
+      requestId: id,
+      params,
+      alreadyAcked: true,
     });
     return;
   }
@@ -6657,10 +7166,26 @@ export const experimental_providerBridge = {
     // would re-emit stale usage/errors into live threads — skip to EOF once,
     // before any session of this instance can produce events.
     try {
+      if (eventsFd !== null) {
+        try {
+          closeSync(eventsFd);
+        } catch {}
+        eventsFd = null;
+      }
+      eventsTail = "";
       const file = eventsFilePath();
       if (existsSync(file)) {
+        if (
+          sessions.size === 0 &&
+          stoppingSessions.size === 0 &&
+          statSync(file).size > 16 * 1024 * 1024
+        ) {
+          writeFileSync(file, "");
+        }
         eventsFd = openSync(file, "r");
         eventsOffset = fstatSync(eventsFd).size;
+      } else {
+        eventsOffset = 0;
       }
     } catch {}
     ensureStarted();

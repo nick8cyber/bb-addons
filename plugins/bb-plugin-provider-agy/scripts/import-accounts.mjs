@@ -50,7 +50,9 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const value = (name) => {
   const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const next = args[i + 1];
+  return next !== undefined && !next.startsWith("--") ? next : undefined;
 };
 
 const dataDir =
@@ -87,7 +89,11 @@ const statePath = accountsStatePath(dataDir);
 const writeBinding = (label, field) => {
   const state = readAccountsState(dataDir);
   if (!Object.hasOwn(state.accounts, label)) {
-    state.accounts[label] = {};
+    state.accounts[label] = {
+      cooldownUntilMs: 0,
+      lastUsedMs: 0,
+      lastError: null,
+    };
   }
   if (field === null) {
     delete state.accounts[label].install;
@@ -223,14 +229,33 @@ function importBoundAccount(label, refreshToken) {
   // home. A home the import itself created rolls back whole (§4.1 step 5).
   let keptHome = false;
   let visible = false;
+  const priorTokenBytes = existsSync(destToken)
+    ? readFileSync(destToken)
+    : null;
+  const initialAccountsState = readAccountsState(dataDir);
+  const hadPriorStateEntry = Object.hasOwn(initialAccountsState.accounts, label);
+  const priorStateEntry = hadPriorStateEntry
+    ? structuredClone(initialAccountsState.accounts[label])
+    : undefined;
   const rollback = () => {
     if (keptHome) {
-      rmSync(destToken, { force: true });
+      if (priorTokenBytes !== null) {
+        try {
+          mkdirSync(dirname(destToken), { recursive: true });
+          writeFileSync(destToken, priorTokenBytes, { mode: 0o600 });
+        } catch {}
+      } else {
+        rmSync(destToken, { force: true });
+      }
     } else {
       rmSync(accountDir, { recursive: true, force: true });
     }
     const state = readAccountsState(dataDir);
-    delete state.accounts[label];
+    if (hadPriorStateEntry) {
+      state.accounts[label] = priorStateEntry;
+    } else {
+      delete state.accounts[label];
+    }
     try {
       writeJsonAtomic(statePath, state);
     } catch {}

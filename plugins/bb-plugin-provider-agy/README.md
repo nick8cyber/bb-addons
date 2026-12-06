@@ -423,11 +423,13 @@ not block Gemini on the same account and vice versa, and:
   cooldown`, the ACP wrapper probes native `agy --output-format json -p /usage`
   on that account's own `HOME` (singleflight, throttled by
   `AGY_QUOTA_PROBE_TTL_MS`, default 30s; `AGY_QUOTA_PROBE=0` disables). When
-  `remaining_fraction > 0` for the requested model's group (for example right
-  after a subscription renewal or tier upgrade), the stale cooldown is cleared
-  in both `accounts-state.json` and `accounts-overlay.json` via
-  `cooldownReconciledAtMs`, live `session.rateLimitsBlocked` state is lifted
-  immediately, and the turn runs without losing conversation context;
+  `remaining_fraction >= 0.01` (`>= 1%`) for the requested model's group (for
+  example right after a subscription renewal or tier upgrade), the stale
+  cooldown is cleared in both `accounts-state.json` and `accounts-overlay.json`
+  via `cooldownReconciledAtMs`, live `session.rateLimitsBlocked` state is lifted
+  immediately, and the turn runs without losing conversation context; manual
+  lowering or zeroing of `cooldownUntilMs` in `accounts-state.json` likewise
+  clamps `quotaCooldowns` automatically;
 
 - **another healthy account exists** — the turn re-runs on it immediately,
   on a FRESH conversation (a conversation belongs to the account that made

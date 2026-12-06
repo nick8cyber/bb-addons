@@ -479,6 +479,7 @@ function main() {
     return n.length === 0 ? null : n.slice(-160);
   }
   let modeApplied = INITIAL_MODE.length === 0;
+  let pendingMode = INITIAL_MODE.length > 0 ? INITIAL_MODE : null;
   let modeSettleTimer = null;
   const ownRequestIds = new Set();
   /** client request id → {method, sessionId} for sniffing prompt responses. */
@@ -519,7 +520,9 @@ function main() {
       modeApplied = true;
       // Apply after the session settles: the agent may answer set_mode more
       // reliably right after session/new|load than in the same tick.
-      const mode = INITIAL_MODE;
+      const mode = pendingMode ?? INITIAL_MODE;
+      pendingMode = null;
+      if (!mode) return;
       modeSettleTimer = setTimeout(() => {
         modeSettleTimer = null;
         sendSetMode(mode);
@@ -546,7 +549,17 @@ function main() {
       try {
         const cmd = JSON.parse(line);
         if (cmd && cmd.cmd === "set_mode" && typeof cmd.mode === "string") {
-          sendSetMode(cmd.mode);
+          if (sessionId === null) {
+            pendingMode = cmd.mode;
+            modeApplied = cmd.mode.length === 0;
+          } else {
+            if (modeSettleTimer !== null) {
+              clearTimeout(modeSettleTimer);
+              modeSettleTimer = null;
+            }
+            pendingMode = null;
+            sendSetMode(cmd.mode);
+          }
         }
       } catch {}
     }

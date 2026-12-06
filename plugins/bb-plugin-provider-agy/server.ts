@@ -54,8 +54,8 @@ export default function plugin(bb: BbPluginApi) {
       // permissionCli mapping in the generic bridge, and the daemon rejects
       // it at thread.start even when declared — so it is not offered here.
       permissionModes: ["full", "accept-edits"],
-      // agy's own ladder; the model list encodes the effort in the model id.
-      reasoningLevels: ["low", "medium", "high"],
+      // agy's own ladder; Gemini 4 Pro/Hydrogen also offer xhigh.
+      reasoningLevels: ["low", "medium", "high", "xhigh"],
     },
     // What bb says when a host has no working agy. The CLI has no `login`
     // subcommand: running `agy` once is the sign-in, because that is what
@@ -90,7 +90,10 @@ export default function plugin(bb: BbPluginApi) {
         command: "agy",
         args: ["acp"],
         env: {},
-        permissionCli: { full: ["--dangerously-skip-permissions"] },
+        permissionCli: {
+          full: ["--dangerously-skip-permissions"],
+          insertAfterArgs: 1,
+        },
       },
       acpDialect: "generic",
     },
