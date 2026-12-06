@@ -8367,3 +8367,457 @@ test("§15.2 deferred queue & shells edge cases: branch-moved, prunable wait, re
   assert.equal(existsSync(symShell), true);
   assert.equal(existsSync(realTarget), true);
 });
+
+// ── PLUG-474 review #4882 follow-ups ────────────────────────────────────
+
+/** §15.2 п.4: one superseded round of a pushed task, 60 h after release. */
+function supersededWorld(
+  label: string,
+  prep: (envPath: string) => void,
+  opts: {
+    mutateAfterSnapshot?: (envPath: string) => void;
+    extraThreads?: (env: EnvSpec) => ThreadSpec[];
+  } = {},
+) {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const completedAt = clock.t - 60 * 3_600_000;
+  const e = addEnv(repo, base, `sup-${label}`, {
+    createdAt: clock.t - 100 * 3_600_000,
+  });
+  commitIn(e.path, `${label}.txt`, `feat: ${label} round`);
+  prep(e.path);
+  commitIn(repo, `final-${label}.txt`, "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+  let armed = !!opts.mutateAfterSnapshot;
+  const cmd: CmdRunner = {
+    ...realCmd,
+    run: async (f, a, o) => {
+      const r = await realCmd.run(f, a, o);
+      if (
+        armed &&
+        r.exitCode === 0 &&
+        a.includes("update-ref") &&
+        a.some((x) => x.startsWith("refs/orchestrator/rescue/"))
+      ) {
+        armed = false;
+        opts.mutateAfterSnapshot!(e.path);
+      }
+      return r;
+    },
+  };
+  const delegThread = `thr_${e.id}`;
+  const w = makeWorld({
+    envs: [e],
+    threads: {
+      [e.id]: [
+        ...(opts.extraThreads?.(e) ?? []),
+        idle({ t: clock.t }, e.id),
+      ],
+    },
+    clock,
+    cmd,
+  });
+  addPlainDelegation(w, {
+    taskKey: `T-${label.toUpperCase()}`,
+    env: e,
+    threadId: delegThread,
+    status: "done",
+    createdAt: completedAt - 30 * 3_600_000,
+    finishedAt: completedAt - 20 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: `T-${label.toUpperCase()}`,
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    completedAt,
+    rel.id,
+  );
+  return { repo, e, w, clock, delegThread };
+}
+
+const rescueRefsOf = (repo: string, threadId: string) =>
+  git(repo, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    `refs/orchestrator/rescue/${threadId}`,
+    `refs/orchestrator/rescue/${threadId}-*`,
+  ])
+    .split("\n")
+    .filter(Boolean);
+
+test("§15.2 supersededAfterTaskDone: tree-changed for every snapshot part between snapshot and archive, new snapshot next run", async () => {
+  const dirtyTracked = (p: string) => writeFileSync(join(p, "f.txt"), "dirty\n");
+  const cases: {
+    label: string;
+    prep: (p: string) => void;
+    mutate: (p: string) => void;
+  }[] = [
+    {
+      label: "tc-tracked",
+      prep: dirtyTracked,
+      mutate: (p) => writeFileSync(join(p, "f.txt"), "dirty again\n"),
+    },
+    {
+      label: "tc-untracked",
+      prep: dirtyTracked,
+      mutate: (p) => writeFileSync(join(p, "late-untracked.txt"), "late\n"),
+    },
+    {
+      label: "tc-both",
+      prep: (p) => {
+        dirtyTracked(p);
+        writeFileSync(join(p, "u.txt"), "u0\n");
+      },
+      mutate: (p) => {
+        writeFileSync(join(p, "f.txt"), "dirty both\n");
+        writeFileSync(join(p, "u.txt"), "u1\n");
+      },
+    },
+    {
+      label: "tc-skipwt",
+      prep: dirtyTracked,
+      mutate: (p) => {
+        git(p, ["update-index", "--skip-worktree", "tc-skipwt.txt"]);
+        writeFileSync(join(p, "tc-skipwt.txt"), "hidden race\n");
+      },
+    },
+    {
+      label: "tc-head",
+      prep: dirtyTracked,
+      mutate: (p) => {
+        git(p, ["commit", "--allow-empty", "-m", "race: head moved"]);
+      },
+    },
+  ];
+  for (const c of cases) {
+    const { repo, e, w, delegThread } = supersededWorld(c.label, c.prep, {
+      mutateAfterSnapshot: c.mutate,
+    });
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 0, c.label);
+    assert.deepEqual(w.archivedCalls, [], c.label);
+    assert.equal(w.janitor.item(e.id)!.reason, "tree-changed", c.label);
+    assert.deepEqual(w.sent, [], c.label);
+    const first = rescueRefsOf(repo, delegThread);
+    assert.equal(first.length, 1, c.label);
+    // Next run over the (now unchanged) tree: a NEW snapshot ref, the
+    // old one stays as it was; the copy is archived.
+    const res2 = await w.jan.run();
+    assert.equal(res2.removedCopies, 1, c.label);
+    assert.deepEqual(w.archivedCalls, [delegThread], c.label);
+    const second = rescueRefsOf(repo, delegThread);
+    assert.equal(second.length, 2, c.label);
+    assert.ok(second.includes(first[0]!), c.label);
+    assert.ok(
+      second.some((r) => r.startsWith(`refs/orchestrator/rescue/${delegThread}-2 `)),
+      c.label,
+    );
+    assert.deepEqual(w.sent, [], c.label);
+  }
+});
+
+test("§15.2 supersededAfterTaskDone: PR opened a week ago and merged today (fresh pr.merged) → superseded-wait", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const e = addEnv(repo, base, "sup-prweek", {
+    createdAt: clock.t - 10 * 24 * 3_600_000,
+  });
+  commitIn(e.path, "pw.txt", "feat: pr round");
+  writeFileSync(join(e.path, "pw-wip.txt"), "unsaved\n");
+  commitIn(repo, "final-pw.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+  const w = makeWorld({
+    envs: [e],
+    threads: { [e.id]: [idle({ t: clock.t }, e.id)] },
+    clock,
+  });
+  const weekAgo = clock.t - 7 * 24 * 3_600_000;
+  addPlainDelegation(w, {
+    taskKey: "T-PRWEEK",
+    env: e,
+    threadId: `thr_${e.id}`,
+    status: "done",
+    createdAt: weekAgo - 3_600_000,
+    finishedAt: weekAgo - 1_800_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: "T-PRWEEK",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "bb/pr-week-final",
+    targetAction: "pr",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET pr_state = 'open' WHERE id = ?`).run(rel.id);
+  assert.equal(w.store.transitionPrState(rel.id, ["open"], "merged"), true);
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const mergedAt = clock.t - 3_600_000;
+  // The PR itself (and every other release timestamp) is a week old;
+  // only the merge — the retained pr.merged event — is from today.
+  db.prepare(
+    `UPDATE releases SET created_at = ?, updated_at = ?, terminal_at = ?, pr_closed_at = ? WHERE id = ?`,
+  ).run(weekAgo, weekAgo, weekAgo, mergedAt, rel.id);
+  const ev = db
+    .prepare(`UPDATE events SET created_at = ? WHERE kind = 'pr.merged'`)
+    .run(mergedAt);
+  assert.equal(ev.changes, 1);
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "superseded-wait");
+  assert.equal(rescueRefsOf(repo, `thr_${e.id}`).length, 0);
+});
+
+test("§15.2 supersededAfterTaskDone: snapshot goes under the delegation thread even when a child thread is listed first", async () => {
+  const { repo, e, w, delegThread } = supersededWorld(
+    "child-first",
+    (p) => writeFileSync(join(p, "f.txt"), "dirty\n"),
+    {
+      extraThreads: (env) => [
+        {
+          id: `thr_child_${env.id}`,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: 1_700_000_000_000 - 60_000,
+          parentThreadId: `thr_${env.id}`,
+          environmentId: env.id,
+        },
+      ],
+    },
+  );
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 1);
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
+  assert.equal(rescueRefsOf(repo, `thr_child_${e.id}`).length, 0);
+  // The archive hook of the delegation thread matches the snapshot:
+  // no second ref, no line to the coordinator.
+  await w.jan.onThreadArchived({
+    id: delegThread,
+    environmentId: e.id,
+    parentThreadId: "c_1",
+  });
+  assert.deepEqual(w.sent, []);
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
+});
+
+test("§15.2 ref transaction: commit timeout / exception after prepare: ok leaves the branch and no .lock", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  for (const mode of ["stall", "throw"] as const) {
+    const env = addEnv(repo, base, `tx-${mode}`, {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    const tip = git(env.path, ["rev-parse", "HEAD"]);
+    let calls = 0;
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      branchDeleteHooks: {
+        lineTimeoutMs: 300,
+        beforeCommit: ({ branch, commonDir }) => {
+          if (branch !== env.branchName) return;
+          calls++;
+          // git holds the ref lock right now.
+          assert.equal(
+            existsSync(join(commonDir, "refs", "heads", `${branch}.lock`)),
+            true,
+          );
+          if (mode === "throw") throw new Error("boom after prepare");
+          return "stall";
+        },
+      },
+    });
+    addPlainDelegation(w, {
+      taskKey: `T-TX-${mode}`,
+      env,
+      threadId: `thr_${env.id}`,
+      status: "done",
+      createdAt: clock.t - 2 * 3_600_000,
+      finishedAt: clock.t - 2 * 3_600_000,
+    });
+    await w.jan.run();
+    git(repo, ["worktree", "remove", "--force", env.path]);
+    const res = await w.jan.run();
+    assert.equal(calls, 1, mode);
+    assert.equal(res.removedBranches, 0, mode);
+    const row = w.janitor.branchPendingRows()[0]!;
+    assert.equal(row.state, "pending", mode);
+    assert.equal(row.reason, "branch-delete-failed", mode);
+    assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip, mode);
+    assert.equal(
+      existsSync(join(repo, ".git", "refs", "heads", `${env.branchName}.lock`)),
+      false,
+      mode,
+    );
+    // The released lock lets an ordinary ref update through.
+    git(repo, ["update-ref", `refs/heads/${env.branchName}`, tip, tip]);
+  }
+});
+
+test("§15.2 ref transaction: prepare refused by a moved branch (stderr, exit 128) → held branch-moved", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "tx-moved", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  let moved = "";
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforePrepare: ({ branch }) => {
+        if (branch !== env.branchName || moved) return;
+        moved = git(repo, [
+          "commit-tree",
+          git(repo, ["rev-parse", "HEAD^{tree}"]),
+          "-p",
+          tip,
+          "-m",
+          "moved under prepare",
+        ]);
+        git(repo, ["update-ref", `refs/heads/${branch}`, moved, tip]);
+      },
+    },
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-TX-MOVED",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  await w.jan.run();
+  assert.ok(moved);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "held");
+  assert.equal(row.reason, "branch-moved");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), moved);
+  assert.equal(
+    existsSync(join(repo, ".git", "refs", "heads", `${env.branchName}.lock`)),
+    false,
+  );
+});
+
+test("§15.2 deferred branch queue: repo_common_dir resolving to another repository → repo-unknown, branch untouched", async () => {
+  const clock = { t: 1_700_000_000_000 };
+  // A queued row whose recorded common dir now sits inside a DIFFERENT
+  // repository: `rev-parse --git-common-dir` there answers that repo's
+  // .git, so the row's own repository is not proven.
+  const other = makeRepo("jan-other-");
+  git(other.repo, ["branch", "bb/foreign"]);
+  const tip = git(other.repo, ["rev-parse", "refs/heads/bb/foreign"]);
+  const foreignDir = join(other.repo, "nested");
+  mkdirSync(foreignDir, { recursive: true });
+  const w = makeWorld({ envs: [], threads: {}, clock });
+  w.janitor.addBranchPending(
+    {
+      envId: "e_foreign",
+      threadId: "t_foreign",
+      taskKey: "T-QF",
+      repoCommonDir: foreignDir,
+      repoRoot: other.repo,
+      branch: "bb/foreign",
+      tipSha: tip,
+      reflogCount: 1,
+      reflogTop: `${tip} 0 branch: Created`,
+      reflogBase: `${tip} 0 branch: Created`,
+      coverRefs: [],
+    },
+    clock.t,
+  );
+  const res = await w.jan.run();
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "pending");
+  assert.equal(row.reason, "repo-unknown");
+  assert.equal(git(other.repo, ["rev-parse", "refs/heads/bb/foreign"]), tip);
+});
+
+test("§15.2 deferred branch queue: core.logAllRefUpdates=false set after queueing → held reflog-unknown", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "q-nolog", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-QNL",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  assert.equal(w.janitor.pendingBranches().length, 1);
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  git(repo, ["config", "core.logAllRefUpdates", "false"]);
+  const res = await w.jan.run();
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "held");
+  assert.equal(row.reason, "reflog-unknown");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip);
+});
+
+test("release §2 п.2: taskCleanup keeps a clean-looking copy whose hidden-files check failed (hidden-unknown)", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "tc-hidunk");
+  commitIn(env.path, "w.txt", "feat: work");
+  const envTip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final version");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: Date.now() }, env.id)] },
+    cmd: {
+      ...realCmd,
+      run: async (f, a, o) =>
+        a.includes("ls-files") && a.includes("-v") && a.includes(env.path)
+          ? { exitCode: 128, stdout: "", stderr: "fatal: index unreadable" }
+          : realCmd.run(f, a, o),
+    },
+  });
+  bindDelegation(w, "PLUG-474H", env, envTip);
+  publishTask(w, "PLUG-474H", repo, published);
+  const res = await w.jan.taskCleanup({
+    taskKey: "PLUG-474H",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.equal(res.envsRemoved, 0);
+  assert.equal(res.threadsArchived, 0);
+  assert.deepEqual(res.kept, [
+    { kind: "env", id: env.id, reason: "hidden-unknown" },
+  ]);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.ok(existsSync(env.path));
+});

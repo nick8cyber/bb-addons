@@ -5558,7 +5558,6 @@ export class DelegationStore {
    * (после squash-merge вершина ветки PR не предок целевой — берётся
    * коммит влития).
    */
-  /** §15 (r33.7): published releases for `task-merged` checks. */
   publishedReleases(): {
     taskKey: string;
     publishedSha: string;

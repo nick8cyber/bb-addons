@@ -241,11 +241,18 @@ export interface JanitorDeps {
       branch: string;
       tipSha: string;
     }) => Promise<void> | void;
+    /**
+     * `true` drops stdin without `commit`; `"stall"` skips writing
+     * `commit` yet waits for its reply, so the line timeout fires
+     * after `prepare: ok` (the git-held lock must still be released).
+     */
     beforeCommit?: (ctx: {
       commonDir: string;
       branch: string;
       tipSha: string;
-    }) => Promise<boolean | void> | boolean | void;
+    }) => Promise<boolean | "stall" | void> | boolean | "stall" | void;
+    /** Overrides the per-line reply timeout (default 15 s). */
+    lineTimeoutMs?: number;
   };
 }
 
@@ -741,13 +748,24 @@ async function updateRefDeleteTransaction(
       }
       const timer = setTimeout(() => {
         reject(new Error("timed out waiting for update-ref transaction"));
-      }, 15_000);
+      }, hooks?.lineTimeoutMs ?? 15_000);
       waiters.push({ resolve, reject, timer });
     });
   const write = (line: string) =>
     new Promise<void>((resolve, reject) => {
       child.stdin.write(`${line}\n`, (e) => (e ? reject(e) : resolve()));
     });
+  // A write racing git's exit surfaces as EPIPE on the stream; the
+  // reply wait already reports the failure.
+  child.stdin.on("error", () => {});
+  const endStdin = () => {
+    try {
+      child.stdin.end();
+    } catch {
+      // already closed
+    }
+  };
+  let prepared = false;
   try {
     await write("start");
     let startLine = "";
@@ -771,26 +789,40 @@ async function updateRefDeleteTransaction(
     }
     await write(`delete refs/heads/${branch} ${tipSha}`);
     await write("prepare");
-    const prepareLine = await nextLine();
-    if (!/^prepare: ok/.test(prepareLine)) {
-      child.stdin.end();
-      await finish;
-      if (/but expected|cannot lock ref|is at/.test(prepareLine)) {
-        return { status: "branch-moved", detail: prepareLine };
-      }
-      return { status: "failed", detail: prepareLine || stderr.trim() || "prepare failed" };
+    // §15.2: a refused `prepare` makes git die (exit 128) with the
+    // reason on stderr and nothing on stdout — the reply wait then
+    // rejects on close. Either channel is classified, so a moved
+    // branch reads as `branch-moved`, not a generic failure.
+    let prepareLine = "";
+    try {
+      prepareLine = await nextLine();
+    } catch (e) {
+      prepareLine = "";
+      if (!closed) throw e;
     }
+    if (!/^prepare: ok/.test(prepareLine)) {
+      endStdin();
+      await finish;
+      const detail = [prepareLine, stderr.trim()].filter(Boolean).join("\n");
+      if (/but expected|cannot lock ref|is at/.test(detail)) {
+        return { status: "branch-moved", detail };
+      }
+      return { status: "failed", detail: detail || "prepare failed" };
+    }
+    prepared = true;
     const verdict = await verifyUnderLock();
     if (verdict.action === "commit") {
+      let stall = false;
       if (hooks?.beforeCommit) {
         const drop = await hooks.beforeCommit({ commonDir, branch, tipSha });
         if (drop === true) {
-          child.stdin.end();
+          endStdin();
           await finish;
           return { status: "aborted" };
         }
+        stall = drop === "stall";
       }
-      await write("commit");
+      if (!stall) await write("commit");
       const line = await nextLine();
       child.stdin.end();
       await finish;
@@ -803,10 +835,29 @@ async function updateRefDeleteTransaction(
     await finish;
     return { status: "verify-aborted", outcome: verdict.outcome, reason: verdict.reason };
   } catch (e) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already gone
+    // §15.2 «Удаление» п.4: after `prepare: ok` git holds
+    // `refs/heads/<branch>.lock`. Killing it outright would leave that
+    // lock behind (and block every later ref update of the branch), so
+    // stdin is closed without `commit` — git aborts the open
+    // transaction itself and removes the lock. SIGKILL only if it does
+    // not exit on its own.
+    endStdin();
+    if (!closed) {
+      let timer: NodeJS.Timeout | undefined;
+      const exited = await Promise.race([
+        finish.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), prepared ? 10_000 : 2_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (!exited) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
     }
     return { status: "failed", detail: message(e) || stderr.trim() || "transaction failed" };
   }
@@ -3969,9 +4020,12 @@ export function createJanitor(deps: JanitorDeps) {
     const insureSuperseded = async (
       env: EnvDto,
       fe: FastEval,
-    ): Promise<FastEval | null> => {
+    ): Promise<FastEval | "tree-changed" | null> => {
       if (!fe.release) return null;
-      const threadId = pickThreadId(env) ?? fe.delegation?.thread_id ?? env.id;
+      // §16.4: the snapshot lives under the delegation's thread (the
+      // cascade root) — the archive hook of that thread then matches it.
+      // A child or fork listed first on the env must not pull it aside.
+      const threadId = fe.delegation?.thread_id ?? pickThreadId(env) ?? env.id;
       const build = await buildSnapshot(env.path!, threadId);
       if (build.partial) return null;
       const coverRefs: { ref: string; sha: string; target: string }[] = [];
@@ -4044,9 +4098,10 @@ export function createJanitor(deps: JanitorDeps) {
           );
         }
       }
-      // The tree must be byte-for-byte the state we just insured.
+      // The tree must be byte-for-byte the state we just insured
+      // (§15.2 п.4 «tree-changed»): refs stay, the next run starts over.
       const nowFp = await snapshotFingerprint(env.path!);
-      if (!sameFingerprint(nowFp, fp)) return null;
+      if (!nowFp || !sameFingerprint(nowFp, fp)) return "tree-changed";
       return { ...fe, fingerprint: fp, coverRefs };
     };
 
@@ -4225,6 +4280,10 @@ export function createJanitor(deps: JanitorDeps) {
           }
         } else {
           const insured = await insureSuperseded(e, fe);
+          if (insured === "tree-changed") {
+            note("tree-changed", e.id);
+            return true;
+          }
           if (!insured) {
             note("rescue-failed", e.id);
             return true;
@@ -4240,8 +4299,15 @@ export function createJanitor(deps: JanitorDeps) {
         finalEvals.set(e.id, fe);
       }
 
-      // Ledger/journal SHAs and the branch watermark are written before
-      // the first archive call; a crash after it must not lose either.
+      // Ledger/journal SHAs are written before the first archive call; a
+      // crash after it must not lose them. The branch watermark is only
+      // *measured* here (it proves the pre-archive reflog) — the queue
+      // row itself is persisted after every archive call succeeded,
+      // because a failed archive is rolled back (unarchive) and must not
+      // leave a row that would delete the branch of a live copy. A crash
+      // between the archive and the row leaves the branch in place: no
+      // row means no deletion, and the ordinary branch sweep below only
+      // removes merged branches after its own reflog check.
       const queueSeeds: {
         env: EnvDto;
         fe: FastEval;
@@ -4317,6 +4383,7 @@ export function createJanitor(deps: JanitorDeps) {
         summary.archivedThreads += 1;
       }
 
+      // All archive calls succeeded — now the queue rows (see above).
       for (const seed of queueSeeds) {
         let commonReal = seed.repo.commonDir;
         let rootReal = seed.repo.root;
@@ -6662,8 +6729,14 @@ export function createJanitor(deps: JanitorDeps) {
       }
       let dirty = statusText.trim().length > 0;
       if (!dirty) {
+        // An unproven hidden-files check cannot call the copy clean —
+        // it is kept, not archived (§15.2 «hidden-unknown»).
         const hidden = await hiddenChangedFiles(path);
-        dirty = !!hidden && (hidden.changed.length > 0 || hidden.deleted.length > 0);
+        if (!hidden) {
+          keepEnv(envId, "hidden-unknown");
+          continue;
+        }
+        dirty = hidden.changed.length > 0 || hidden.deleted.length > 0;
       }
       if (dirty) {
         const threadRef =

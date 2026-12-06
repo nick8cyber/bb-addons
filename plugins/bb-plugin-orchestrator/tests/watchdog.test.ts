@@ -8232,3 +8232,37 @@ test("§5.4/§15.2: crash-before-reissue via setOutcomeStatus converges in recon
   assert.doesNotMatch(cur2Revived.setup_errors, /chain-exhausted/);
   assert.match(cur2Revived.setup_errors, /reissue-decision-pending/);
 });
+
+test("§5.4: a live reissue decision and a queued reconcile do not decide twice — one successor, no duplicate message", async () => {
+  const h = makeHarness({ dispatchThreadId: "thr_next_live" });
+  const row = h.insertActive({ threadId: "thr_live_dec", route: "simple" });
+  h.threadDtos.set("thr_live_dec", dto("thr_live_dec", "error"));
+  const origStop = h.threads.stop;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let gatedCalls = 0;
+  h.threads.stop = async (a: { threadId: string }) => {
+    if (a.threadId === "thr_live_dec" && gatedCalls++ === 0) await gate;
+    return origStop(a);
+  };
+  // The live outcome path (awaiting the stop) and a reconcile tick arrive
+  // together: both go through the watchdog's serial queue, and the
+  // in-flight guard keeps the reconcile pass off the row regardless.
+  const live = h.wd.onThreadFailed(dto("thr_live_dec", "error"), "provider blew up");
+  const rec = h.wd.reconcile();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  release();
+  await Promise.all([live, rec]);
+  await h.wd.reconcile();
+  // Exactly one successor: a second decision would add another row.
+  assert.equal(h.store.listActive().length, 1);
+  assert.equal(h.store.listActive()[0]!.reissue_of, row.id);
+  assert.equal(h.store.listByStatuses(["reissued"]).length, 1);
+  const cur = h.store.get(row.id)!;
+  assert.equal(cur.status, "reissued");
+  assert.doesNotMatch(cur.setup_errors, /reissue-decision-pending/);
+  const texts = h.sends
+    .filter((s) => s.threadId === row.coordinator_thread_id)
+    .map((s) => JSON.stringify(s.input));
+  assert.equal(new Set(texts).size, texts.length);
+});

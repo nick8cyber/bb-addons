@@ -1231,7 +1231,32 @@ export function createWatchdog(deps: WatchdogDeps) {
   // ── Outcomes (§5.3, §5.4) ────────────────────────────────────────────
 
   /** §5.4: report the outcome, and auto-reissue when the level allows. */
-  const outcomeAndMaybeReissue = async (
+  /**
+   * §5.4: rows whose reissue decision is being made by a live path right
+   * now (ref-counted: `afterOutcomeStatus` nests `outcomeAndMaybeReissue`).
+   * The `reissue-decision-pending` reconcile pass skips them — the marker
+   * is already in the row while the live path awaits the stop, and a
+   * second decision would send a duplicate coordinator message.
+   */
+  const decisionInFlight = new Map<number, number>();
+  const withDecision = async <R>(id: number, fn: () => Promise<R>): Promise<R> => {
+    decisionInFlight.set(id, (decisionInFlight.get(id) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const n = (decisionInFlight.get(id) ?? 1) - 1;
+      if (n > 0) decisionInFlight.set(id, n);
+      else decisionInFlight.delete(id);
+    }
+  };
+
+  const outcomeAndMaybeReissue = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "unavailable" | "failed",
+    detail: string,
+  ) => withDecision(row.id, () => outcomeAndMaybeReissueInner(row, outcome, detail));
+
+  const outcomeAndMaybeReissueInner = async (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
@@ -1631,7 +1656,13 @@ export function createWatchdog(deps: WatchdogDeps) {
    * stands, the coordinator hears about it once, and the §7 reconcile
    * retries the stop (rows with a `watchdog-stop` setup error).
    */
-  const afterOutcomeStatus = async (
+  const afterOutcomeStatus = (
+    row: DelegationRow,
+    outcome: "stalled" | "quota" | "failed",
+    detail: string,
+  ) => withDecision(row.id, () => afterOutcomeStatusInner(row, outcome, detail));
+
+  const afterOutcomeStatusInner = async (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "failed",
     detail: string,
@@ -5698,6 +5729,7 @@ ${specNextStep}` : ""),
       if (row.level !== RELEASE_AUDIT_LEVEL) continue;
       if (!hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "watchdog-stop")) continue;
+      if (decisionInFlight.has(row.id)) continue;
       summary.scanned++;
       try {
         const cur = store.get(row.id) ?? row;
@@ -5738,6 +5770,8 @@ ${specNextStep}` : ""),
       const hasStop = hasSetupError(row, "watchdog-stop");
       const hasPendingDecision = hasSetupError(row, "reissue-decision-pending");
       if (!hasStop && !hasPendingDecision) continue;
+      // A live outcome path is deciding this row right now (§5.4).
+      if (decisionInFlight.has(row.id)) continue;
       if (row.level === RELEASE_AUDIT_LEVEL && hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "retry-exhausted")) continue;
       if (hasSetupError(row, "coordinator-cancel") || hasSetupError(row, "coordinator-cancel-pending")) continue;
