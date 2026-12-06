@@ -9,7 +9,7 @@
 | Часть | Зачем |
 |---|---|
 | `server.ts` | Объявление провайдера `acp-devin`, регистрация центральных настроек и discoverable RPC источника квот `provider-usage.v1` (`listResources` / `getResource`) |
-| `src/devin-usage.mjs` | Локальное чтение `credentials.toml`, клиент `SeatManagementService/GetUserStatus` (ProtoJSON + фолбэк `application/proto`) и нормализация окон лимитов Devin |
+| `src/devin-usage.mjs` | Локальное чтение `credentials.toml`, клиент `SeatManagementService/GetUserStatus` (бинарный `application/proto`, `Authorization: Basic`) и нормализация окон лимитов Devin |
 | `src/resolve-devin-bin.mjs` | Динамический выбор бинарника и автоматический откат с `KNOWN_BAD_VERSIONS`, включая `3000.12.57`, на старшую здоровую сборку в `~/.local/share/devin/cli/_versions/<ver>/bin/devin` |
 | `host.ts` + `src/vendor/acp-bridge.js` | ACP-мост из `@get-bb/plugin-sdk` (собирается `npm run vendor`) с диалектом `devin`: фазовый вотчдог хода, двухступенчатое самовосстановление сессии (`Stage 1` с сохранением контекста через `session/load` и `Stage 2` через `~/.local/state/bb-devin/wedged-sessions.json` + `session/new`), мягкая очередь для `[bb system]` / `[orchestrator]`, синхронизация `permissionMode` (`full` → `bypass`, `accept-edits` → `accept-edits`) и сохранение правил bb треда в `~/.local/state/bb-devin/instructions/<thr>.md` |
 | `devin-hooks/` | Хуки Devin CLI: правила bb возвращаются после сжатия и при восстановлении сессии; защита конфигов (`~/.config/devin`, `~/.claude`, хуки); запрет блокирующего ожидания (если он есть у Claude пользователя). Раздача задач и привязка тредов — через плагин `orchestrator` (`bb orchestrator delegate`) |

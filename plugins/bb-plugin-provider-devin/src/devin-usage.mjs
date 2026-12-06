@@ -5,6 +5,9 @@ import { resolveDevinBin } from "./resolve-devin-bin.mjs";
 
 const GET_USER_STATUS_PATH = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const DEFAULT_EXTENSION_VERSION = "3000.12.43";
+const DEFAULT_METADATA_IDE_NAME = "chisel";
+const DEFAULT_METADATA_EXTENSION_NAME = "chisel";
+const DEFAULT_METADATA_LOCALE = "en";
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 const UINT64_MAX_STR = "18446744073709551615";
 const UINT64_MAX_BIGINT = 18446744073709551615n;
@@ -296,19 +299,34 @@ function concatBytes(chunks) {
   return out;
 }
 
+function resolveDevinMetadataOs(platform) {
+  if (platform === "darwin") return "macos";
+  if (platform === "win32") return "windows";
+  return "linux";
+}
+
 /**
- * Encodes GetUserStatusRequest { metadata: { ide_name(1), extension_version(2), api_key(3) } }.
+ * Encodes GetUserStatusRequest { metadata: exa.codeium_common_pb.Metadata } with all 7 string fields:
+ * 1 ide_name, 2 extension_version, 3 api_key, 4 locale, 5 os, 7 ide_version, 12 extension_name.
  */
 export function encodeGetUserStatusRequestProto(input = {}) {
   const meta = input?.metadata && typeof input.metadata === "object" ? input.metadata : input;
-  const ideName = meta?.ideName ?? meta?.ide_name ?? "devin-cli";
+  const ideName = meta?.ideName ?? meta?.ide_name ?? DEFAULT_METADATA_IDE_NAME;
   const extensionVersion = meta?.extensionVersion ?? meta?.extension_version ?? DEFAULT_EXTENSION_VERSION;
   const apiKey = meta?.apiKey ?? meta?.api_key ?? "";
+  const locale = meta?.locale ?? DEFAULT_METADATA_LOCALE;
+  const os = meta?.os ?? "linux";
+  const ideVersion = meta?.ideVersion ?? meta?.ide_version ?? extensionVersion;
+  const extensionName = meta?.extensionName ?? meta?.extension_name ?? DEFAULT_METADATA_EXTENSION_NAME;
 
   const metaBytes = concatBytes([
     encodeStringField(1, String(ideName)),
     encodeStringField(2, String(extensionVersion)),
     encodeStringField(3, String(apiKey)),
+    encodeStringField(4, String(locale)),
+    encodeStringField(5, String(os)),
+    encodeStringField(7, String(ideVersion)),
+    encodeStringField(12, String(extensionName)),
   ]);
   if (metaBytes.length === 0) {
     return new Uint8Array(0);
@@ -523,7 +541,7 @@ export function decodeGetUserStatusResponseProto(buffer) {
 // Sanitization & Fetch
 // -------------------------------------------------------------
 
-function sanitizeErrorMessage(errorOrMessage, apiKey) {
+export function sanitizeErrorMessage(errorOrMessage, apiKey) {
   let msg = errorOrMessage instanceof Error
     ? errorOrMessage.message
     : typeof errorOrMessage === "string"
@@ -540,9 +558,9 @@ function sanitizeErrorMessage(errorOrMessage, apiKey) {
 
   // Strip query strings and fragments from any URLs
   msg = msg.replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/giu, "$1");
-  // Strip any bearer/key header or key-value secret leaks (including windsurf_api_key and api_key)
+  // Strip any bearer/basic/key header or key-value secret leaks (including windsurf_api_key and api_key)
   msg = msg.replace(
-    /["']?\b(authorization|windsurf[_-]?api[_-]?key|api[_-]?key)["']?\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|\[redacted\]|[^\s,;}\]]+)/giu,
+    /["']?\b(authorization|windsurf[_-]?api[_-]?key|api[_-]?key)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|\[redacted\]|[^\s,;}\])]+)/giu,
     "$1=[redacted]",
   );
   msg = msg.replace(/\s+/gu, " ").trim();
@@ -597,28 +615,46 @@ function getHeaderCaseInsensitive(headers, name) {
   return "";
 }
 
-async function parseErrorResponseForUnauthenticated(response) {
+export async function parseConnectErrorResponse(response) {
   try {
-    const ct = getHeaderCaseInsensitive(response.headers, "content-type").toLowerCase();
+    const ct = getHeaderCaseInsensitive(response?.headers, "content-type").toLowerCase();
     if (ct.includes("application/json") || ct === "") {
-      if (typeof response.text === "function") {
+      let parsed = null;
+      if (typeof response?.text === "function") {
         const text = await response.text();
-        if (text) {
-          const parsed = JSON.parse(text);
-          return isConnectUnauthenticatedPayload(parsed);
+        if (typeof text === "string" && text.trim().length > 0) {
+          parsed = JSON.parse(text);
         }
-      } else if (typeof response.json === "function") {
-        const parsed = await response.json();
-        return isConnectUnauthenticatedPayload(parsed);
+      } else if (typeof response?.json === "function") {
+        parsed = await response.json();
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const isUnauthenticated = isConnectUnauthenticatedPayload(parsed);
+        const codeStr = typeof parsed.code === "string"
+          ? parsed.code.trim()
+          : typeof parsed.code === "number" && Number.isFinite(parsed.code)
+            ? String(parsed.code)
+            : "";
+        const messageStr = typeof parsed.message === "string" ? parsed.message.trim() : "";
+        const parts = [];
+        if (codeStr.length > 0) parts.push(codeStr);
+        if (messageStr.length > 0) parts.push(messageStr);
+        return {
+          isUnauthenticated,
+          detail: parts.join(" "),
+        };
       }
     }
   } catch {}
-  return false;
+  return {
+    isUnauthenticated: false,
+    detail: "",
+  };
 }
 
 /**
- * Fetches GetUserStatus via ProtoJSON with automatic fallback to binary application/proto
- * on HTTP 415, or direct proto decoding when the server responds with Content-Type: application/proto.
+ * Fetches GetUserStatus via binary application/proto with raw Basic auth
+ * and decodes successful responses by response Content-Type (proto or JSON).
  */
 export async function fetchDevinUserStatus(credentials, options = {}) {
   const apiKey = resolveDevinApiKey(credentials);
@@ -634,6 +670,16 @@ export async function fetchDevinUserStatus(credentials, options = {}) {
 
   const url = `${apiServerUrl}${GET_USER_STATUS_PATH}`;
   const extensionVersion = resolveDevinExtensionVersion(options);
+  const metadataOs = resolveDevinMetadataOs(options.platform ?? process.platform);
+  const protoBody = encodeGetUserStatusRequestProto({
+    ideName: DEFAULT_METADATA_IDE_NAME,
+    extensionVersion,
+    apiKey,
+    locale: DEFAULT_METADATA_LOCALE,
+    os: metadataOs,
+    ideVersion: extensionVersion,
+    extensionName: DEFAULT_METADATA_EXTENSION_NAME,
+  });
   const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : DEFAULT_FETCH_TIMEOUT_MS;
@@ -643,20 +689,15 @@ export async function fetchDevinUserStatus(credentials, options = {}) {
     : undefined);
 
   try {
-    let response = await fetchFn(url, {
+    const response = await fetchFn(url, {
       method: "POST",
       headers: {
         "Connect-Protocol-Version": "1",
-        "Content-Type": "application/json",
-        Accept: "application/json",
+        "Content-Type": "application/proto",
+        Accept: "application/proto",
+        Authorization: `Basic ${apiKey}`,
       },
-      body: JSON.stringify({
-        metadata: {
-          ideName: "devin-cli",
-          extensionVersion,
-          apiKey,
-        },
-      }),
+      body: protoBody,
       signal: makeSignal(),
     });
 
@@ -664,61 +705,24 @@ export async function fetchDevinUserStatus(credentials, options = {}) {
       return { kind: "expired" };
     }
 
-    if (response.status === 415) {
-      const protoBody = encodeGetUserStatusRequestProto({
-        ideName: "devin-cli",
-        extensionVersion,
-        apiKey,
-      });
-      response = await fetchFn(url, {
-        method: "POST",
-        headers: {
-          "Connect-Protocol-Version": "1",
-          "Content-Type": "application/proto",
-          Accept: "application/proto",
-        },
-        body: protoBody,
-        signal: makeSignal(),
-      });
-      if (response.status === 401 || response.status === 403) {
-        return { kind: "expired" };
-      }
-      if (!response.ok) {
-        if (await parseErrorResponseForUnauthenticated(response)) {
-          return { kind: "expired" };
-        }
-        return {
-          kind: "error",
-          message: sanitizeErrorMessage(`Devin usage request failed (HTTP ${response.status}).`, apiKey),
-        };
-      }
-      const ct2 = getHeaderCaseInsensitive(response.headers, "content-type").toLowerCase();
-      const decoded = ct2.includes("application/json")
-        ? await response.json()
-        : decodeGetUserStatusResponseProto(new Uint8Array(await response.arrayBuffer()));
-      if (isConnectUnauthenticatedPayload(decoded)) {
-        return { kind: "expired" };
-      }
-      if (!decoded || typeof decoded !== "object" || !(decoded.userStatus || decoded.user_status)) {
-        return { kind: "error", message: "Devin usage response did not include userStatus." };
-      }
-      return { kind: "ok", data: decoded };
-    }
-
     if (!response.ok) {
-      if (await parseErrorResponseForUnauthenticated(response)) {
+      const errInfo = await parseConnectErrorResponse(response);
+      if (errInfo.isUnauthenticated) {
         return { kind: "expired" };
       }
+      const rawMessage = errInfo.detail
+        ? `Devin usage request failed (HTTP ${response.status}: ${errInfo.detail}).`
+        : `Devin usage request failed (HTTP ${response.status}).`;
       return {
         kind: "error",
-        message: sanitizeErrorMessage(`Devin usage request failed (HTTP ${response.status}).`, apiKey),
+        message: sanitizeErrorMessage(rawMessage, apiKey),
       };
     }
 
     const contentType = getHeaderCaseInsensitive(response.headers, "content-type").toLowerCase();
-    const data = contentType.includes("application/proto")
-      ? decodeGetUserStatusResponseProto(new Uint8Array(await response.arrayBuffer()))
-      : await response.json();
+    const data = contentType.includes("application/json")
+      ? await response.json()
+      : decodeGetUserStatusResponseProto(new Uint8Array(await response.arrayBuffer()));
 
     if (isConnectUnauthenticatedPayload(data)) {
       return { kind: "expired" };

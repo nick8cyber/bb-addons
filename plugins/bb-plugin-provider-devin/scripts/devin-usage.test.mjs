@@ -11,10 +11,12 @@ import {
   encodeGetUserStatusRequestProto,
   fetchDevinUserStatus,
   normalizeDevinUserStatus,
+  parseConnectErrorResponse,
   parseDevinCredentialsToml,
   readDevinAccount,
   readDevinUsage,
   resolveDevinCredentialsPath,
+  sanitizeErrorMessage,
 } from "../src/devin-usage.mjs";
 import { devinUsageSourceRpcContract, registerDevinUsageSource } from "../server.ts";
 
@@ -44,8 +46,9 @@ function loadBridgeUsageSchemas() {
 const { providerUsageWindowSchema, providerUsageSchema, providerUsageResultSchema } =
   loadBridgeUsageSchemas();
 
-// Minimal protobuf wire encoder helpers for constructing D4 binary fixtures
+// Minimal protobuf wire encoder/decoder helpers for constructing binary fixtures and inspecting requests
 const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder();
 function pbVarint(v) {
   let n = typeof v === "bigint" ? v : BigInt(v);
   if (n < 0n) n = BigInt.asUintN(64, n);
@@ -76,6 +79,46 @@ function pbFieldBytes(field, payload) {
 }
 function pbFieldString(field, str) {
   return pbFieldBytes(field, utf8Enc.encode(str));
+}
+function pbReadVarint(bytes, pos) {
+  let val = 0;
+  let shift = 0;
+  while (pos < bytes.length) {
+    const b = bytes[pos++];
+    val |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { val, pos };
+    shift += 7;
+  }
+  throw new Error("truncated varint in proto request");
+}
+function decodeProtoRequestMetadata(bytes) {
+  assert.ok(bytes instanceof Uint8Array, "request body must be Uint8Array");
+  const outerTag = pbReadVarint(bytes, 0);
+  assert.equal(outerTag.val, 0x0a, "GetUserStatusRequest outer field 1 tag must be 0x0a");
+  const outerLen = pbReadVarint(bytes, outerTag.pos);
+  assert.equal(outerLen.pos + outerLen.val, bytes.length, "outer length must match request byteLength");
+  const fields = new Map();
+  let pos = outerLen.pos;
+  const end = outerLen.pos + outerLen.val;
+  while (pos < end) {
+    const tag = pbReadVarint(bytes, pos);
+    const fieldNum = tag.val >> 3;
+    const wireType = tag.val & 7;
+    assert.equal(wireType, 2, `Metadata field ${fieldNum} must have wireType 2`);
+    const len = pbReadVarint(bytes, tag.pos);
+    fields.set(fieldNum, utf8Dec.decode(bytes.subarray(len.pos, len.pos + len.val)));
+    pos = len.pos + len.val;
+  }
+  return {
+    ide_name: fields.get(1),
+    extension_version: fields.get(2),
+    api_key: fields.get(3),
+    locale: fields.get(4),
+    os: fields.get(5),
+    ide_version: fields.get(7),
+    extension_name: fields.get(12),
+    fieldNumbers: [...fields.keys()],
+  };
 }
 
 function makeTempDir(prefix) {
@@ -264,14 +307,21 @@ test("Max plan with hideDailyQuota=true emits only Weekly limit", async () => {
     const result = await readDevinUsage({
       env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
       extensionVersion: "3000.12.43",
+      platform: "linux",
       fetch: async (url, init) => {
         assert.equal(url, "https://api.example.test/exa.seat_management_pb.SeatManagementService/GetUserStatus");
         assert.equal(init.headers["Connect-Protocol-Version"], "1");
-        assert.equal(init.headers["Content-Type"], "application/json");
-        const body = JSON.parse(init.body);
-        assert.equal(body.metadata.ideName, "devin-cli");
-        assert.equal(body.metadata.extensionVersion, "3000.12.43");
-        assert.equal(body.metadata.apiKey, "test-api-key-d2");
+        assert.equal(init.headers["Content-Type"], "application/proto");
+        assert.equal(init.headers["Accept"], "application/proto");
+        assert.equal(init.headers["Authorization"], "Basic test-api-key-d2");
+        const meta = decodeProtoRequestMetadata(init.body);
+        assert.equal(meta.ide_name, "chisel");
+        assert.equal(meta.extension_version, "3000.12.43");
+        assert.equal(meta.api_key, "test-api-key-d2");
+        assert.equal(meta.locale, "en");
+        assert.equal(meta.os, "linux");
+        assert.equal(meta.ide_version, "3000.12.43");
+        assert.equal(meta.extension_name, "chisel");
         return {
           ok: true,
           status: 200,
@@ -360,9 +410,9 @@ test("Pro plan treats omitted dailyQuotaRemainingPercent with reset>0 as usedPer
   assert.equal(providerUsageSchema.safeParse(usage).success, true);
 });
 
-// D4 (1): HTTP 415 fallback
-test("HTTP 415 falls back to binary application/proto and decodes UserStatus", async () => {
-  const tmp = makeTempDir("devin-d4-415-");
+// D4 (1): Binary application/proto request & response decoding (no 415 fallback)
+test("binary application/proto request decodes UserStatus and preserves uint64::MAX without 415 fallback", async () => {
+  const tmp = makeTempDir("devin-d4-proto-");
   try {
     const credPath = writeCredFile(
       tmp,
@@ -401,21 +451,23 @@ test("HTTP 415 falls back to binary application/proto and decodes UserStatus", a
     const result = await readDevinUsage({
       env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
       extensionVersion: "3000.12.99",
+      platform: "linux",
       fetch: async (_url, init) => {
-        calls.push({ contentType: init.headers["Content-Type"], body: init.body });
-        if (calls.length === 1) {
-          return {
-            ok: false,
-            status: 415,
-            headers: new Headers({ "content-type": "application/json" }),
-            text: async () => '{"code":"unimplemented"}',
-          };
-        }
+        calls.push({
+          contentType: init.headers["Content-Type"],
+          accept: init.headers["Accept"],
+          authorization: init.headers["Authorization"],
+          body: init.body,
+        });
         assert.ok(init.body instanceof Uint8Array);
         const expectedReq = encodeGetUserStatusRequestProto({
-          ideName: "devin-cli",
+          ideName: "chisel",
           extensionVersion: "3000.12.99",
           apiKey: "proto-key-1",
+          locale: "en",
+          os: "linux",
+          ideVersion: "3000.12.99",
+          extensionName: "chisel",
         });
         assert.deepEqual(init.body, expectedReq);
         return {
@@ -427,9 +479,10 @@ test("HTTP 415 falls back to binary application/proto and decodes UserStatus", a
       },
     });
 
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].contentType, "application/json");
-    assert.equal(calls[1].contentType, "application/proto");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].contentType, "application/proto");
+    assert.equal(calls[0].accept, "application/proto");
+    assert.equal(calls[0].authorization, "Basic proto-key-1");
     assert.equal(result.usage.status, "ok");
     assert.equal(result.usage.accountKey, "cognition:devin:org-proto-1:usr-proto-9");
     assert.equal(result.usage.planLabel, "Max");
@@ -443,6 +496,25 @@ test("HTTP 415 falls back to binary application/proto and decodes UserStatus", a
     const decoded = decodeGetUserStatusResponseProto(responseBytes);
     assert.equal(decoded.userStatus.planStatus.planInfo.monthlyPromptCredits, "18446744073709551615");
     assert.equal(decoded.userStatus.planStatus.planInfo.hideDailyQuota, true);
+
+    // HTTP 415 does NOT issue a second fallback request
+    let calls415 = 0;
+    const res415 = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      extensionVersion: "3000.12.99",
+      fetch: async () => {
+        calls415 += 1;
+        return {
+          ok: false,
+          status: 415,
+          headers: new Headers({ "content-type": "application/json" }),
+          text: async () => '{"code":"unimplemented","message":"unsupported media type"}',
+        };
+      },
+    });
+    assert.equal(calls415, 1);
+    assert.equal(res415.usage.status, "error");
+    assert.equal(res415.usage.message, "Devin usage request failed (HTTP 415: unimplemented unsupported media type).");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -482,8 +554,11 @@ test("direct application/proto response decodes without second request", async (
     let fetchCount = 0;
     const result = await readDevinUsage({
       env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
-      fetch: async () => {
+      fetch: async (_url, init) => {
         fetchCount += 1;
+        assert.equal(init.headers["Content-Type"], "application/proto");
+        assert.equal(init.headers["Accept"], "application/proto");
+        assert.equal(init.headers["Authorization"], "Basic proto-direct-key");
         return {
           ok: true,
           status: 200,
@@ -1060,7 +1135,7 @@ test("windsurf_api_key fixture yields status ok in readDevinUsage and local acco
     assert.equal(globalFetchCalls, 0);
     assert.equal(JSON.stringify(account).includes(syntheticKey), false);
 
-    // 3. readDevinUsage sends normalized apiKey in metadata.apiKey and returns schema-valid ok usage
+    // 3. readDevinUsage sends normalized apiKey in proto Metadata.api_key and Authorization Basic header
     const resetUnix = 1797100000;
     let capturedApiKey = null;
     const result = await readDevinUsage({
@@ -1068,8 +1143,13 @@ test("windsurf_api_key fixture yields status ok in readDevinUsage and local acco
       extensionVersion: "3000.12.43",
       fetch: async (url, init) => {
         assert.equal(url, "https://api.example.test/exa.seat_management_pb.SeatManagementService/GetUserStatus");
-        const body = JSON.parse(init.body);
-        capturedApiKey = body.metadata.apiKey;
+        assert.equal(init.headers["Content-Type"], "application/proto");
+        assert.equal(init.headers["Accept"], "application/proto");
+        assert.equal(init.headers["Authorization"], `Basic ${syntheticKey}`);
+        const meta = decodeProtoRequestMetadata(init.body);
+        assert.equal(meta.ide_name, "chisel");
+        assert.equal(meta.extension_name, "chisel");
+        capturedApiKey = meta.api_key;
         return {
           ok: true,
           status: 200,
@@ -1130,7 +1210,11 @@ test("api_key takes priority over windsurf_api_key regardless of key order and f
     };
 
     const makeOkFetch = (sentKeys) => async (_url, init) => {
-      sentKeys.push(JSON.parse(init.body).metadata.apiKey);
+      assert.equal(init.headers["Content-Type"], "application/proto");
+      assert.equal(init.headers["Accept"], "application/proto");
+      const meta = decodeProtoRequestMetadata(init.body);
+      assert.equal(init.headers["Authorization"], `Basic ${meta.api_key}`);
+      sentKeys.push(meta.api_key);
       return {
         ok: true,
         status: 200,
@@ -1330,6 +1414,488 @@ test("windsurf_api_key secret and key-value fragments are redacted from error me
       "fail https://api.example.test/s windsurf_api_key=[redacted] windsurf_api_key=[redacted]",
     );
     assert.equal(providerUsageResultSchema.safeParse(rNetExtra).success, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// P1 (PLUG-499)
+test("fetchDevinUserStatus always sends binary application/proto with raw Basic auth and decodes both proto and JSON responses", async () => {
+  const tmp = makeTempDir("devin-p1-");
+  try {
+    const syntheticKey = "fake-key-01";
+    const credPath = writeCredFile(
+      tmp,
+      ["credentials.toml"],
+      `windsurf_api_key = "${syntheticKey}"\napi_server_url = "https://api.example.test"\n`,
+    );
+    const weeklyReset = 1797300000;
+    const expectedBody = encodeGetUserStatusRequestProto({
+      ideName: "chisel",
+      extensionVersion: "3000.12.43",
+      apiKey: syntheticKey,
+      locale: "en",
+      os: "linux",
+      ideVersion: "3000.12.43",
+      extensionName: "chisel",
+    });
+
+    // Build binary GetUserStatusResponse
+    const planInfoBytes = pbConcat([
+      pbFieldString(2, "Pro"),
+      pbFieldVarint(35, 2),
+      pbFieldVarint(36, 0),
+      pbFieldVarint(37, 0),
+    ]);
+    const planStatusBytes = pbConcat([
+      pbFieldBytes(1, planInfoBytes),
+      pbFieldVarint(15, 65),
+      pbFieldVarint(18, weeklyReset),
+    ]);
+    const userStatusBytes = pbConcat([
+      pbFieldString(7, "p1-proto@example.test"),
+      pbFieldBytes(13, planStatusBytes),
+      pbFieldString(36, "usr-p1-proto"),
+    ]);
+    const protoResponseBytes = pbFieldBytes(1, userStatusBytes);
+
+    const assertOutgoingRequest = (url, init) => {
+      assert.equal(url, "https://api.example.test/exa.seat_management_pb.SeatManagementService/GetUserStatus");
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers["Connect-Protocol-Version"], "1");
+      assert.equal(init.headers["Content-Type"], "application/proto");
+      assert.equal(init.headers["Accept"], "application/proto");
+      assert.equal(init.headers["Authorization"], `Basic ${syntheticKey}`);
+      assert.ok(init.body instanceof Uint8Array);
+      assert.deepEqual(init.body, expectedBody);
+    };
+
+    // 1. Binary application/proto response (plain and with charset parameter)
+    for (const ct of ["application/proto", "application/proto; charset=utf-8"]) {
+      let fetchCalls = 0;
+      const resProto = await readDevinUsage({
+        env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+        extensionVersion: "3000.12.43",
+        platform: "linux",
+        fetch: async (url, init) => {
+          fetchCalls += 1;
+          assertOutgoingRequest(url, init);
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": ct }),
+            arrayBuffer: async () =>
+              protoResponseBytes.buffer.slice(
+                protoResponseBytes.byteOffset,
+                protoResponseBytes.byteOffset + protoResponseBytes.byteLength,
+              ),
+          };
+        },
+      });
+      assert.equal(fetchCalls, 1);
+      assert.equal(resProto.supported, true);
+      assert.equal(resProto.usage.status, "ok");
+      assert.equal(resProto.usage.planLabel, "Pro");
+      assert.equal(resProto.usage.accountEmail, "p1-proto@example.test");
+      assert.equal(resProto.usage.accountKey, "cognition:devin:personal:usr-p1-proto");
+      assert.equal(resProto.usage.windows.length, 1);
+      assert.equal(resProto.usage.windows[0].usedPercent, 35);
+      assert.equal(providerUsageResultSchema.safeParse(resProto).success, true);
+    }
+
+    // 2. JSON response (for compatibility and JSON test stubs)
+    let jsonFetchCalls = 0;
+    const resJson = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      extensionVersion: "3000.12.43",
+      platform: "linux",
+      fetch: async (url, init) => {
+        jsonFetchCalls += 1;
+        assertOutgoingRequest(url, init);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json; charset=utf-8" }),
+          json: async () => ({
+            userStatus: {
+              userId: "usr-p1-json",
+              email: "p1-json@example.test",
+              planStatus: {
+                planInfo: { planName: "max", billingStrategy: 2, hideDailyQuota: true },
+                weeklyQuotaRemainingPercent: 90,
+                weeklyQuotaResetAtUnix: weeklyReset,
+              },
+            },
+          }),
+        };
+      },
+    });
+    assert.equal(jsonFetchCalls, 1);
+    assert.equal(resJson.supported, true);
+    assert.equal(resJson.usage.status, "ok");
+    assert.equal(resJson.usage.planLabel, "Max");
+    assert.equal(resJson.usage.accountEmail, "p1-json@example.test");
+    assert.equal(resJson.usage.accountKey, "cognition:devin:personal:usr-p1-json");
+    assert.equal(resJson.usage.windows.length, 1);
+    assert.equal(resJson.usage.windows[0].usedPercent, 10);
+    assert.equal(providerUsageResultSchema.safeParse(resJson).success, true);
+
+    // 3. Direct fetchDevinUserStatus on HTTP 415 makes strictly 1 call (no fallback retry)
+    let calls415 = 0;
+    const fetched415 = await fetchDevinUserStatus(
+      { windsurf_api_key: syntheticKey, api_server_url: "https://api.example.test" },
+      {
+        extensionVersion: "3000.12.43",
+        platform: "linux",
+        fetch: async (url, init) => {
+          calls415 += 1;
+          assertOutgoingRequest(url, init);
+          return {
+            ok: false,
+            status: 415,
+            headers: new Headers({ "content-type": "application/json" }),
+            text: async () => '{"code":"unimplemented","message":"no fallback"}',
+          };
+        },
+      },
+    );
+    assert.equal(calls415, 1);
+    assert.equal(fetched415.kind, "error");
+    assert.equal(fetched415.message, "Devin usage request failed (HTTP 415: unimplemented no fallback).");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// P2 (PLUG-499)
+test("Authorization Basic header is sent without base64 and sanitizer redacts Basic and Bearer secrets", async () => {
+  const tmp = makeTempDir("devin-p2-");
+  try {
+    const activeKey = "fake-key-01";
+    const otherBasicSecret = "fake-basic-other-01";
+    const otherBearerSecret = "fake-bearer-other-02";
+    const otherWsKey = "fake-ws-other-03";
+    const otherApiKey = "fake-api-other-04";
+    const allSecrets = [activeKey, otherBasicSecret, otherBearerSecret, otherWsKey, otherApiKey];
+
+    const credPath = writeCredFile(
+      tmp,
+      ["credentials.toml"],
+      `windsurf_api_key = "${activeKey}"\napi_server_url = "https://api.example.test"\n`,
+    );
+
+    // 1. Authorization header is literally "Basic " + apiKey without base64
+    let capturedAuth = null;
+    const okRes = await fetchDevinUserStatus(
+      { windsurf_api_key: activeKey, api_server_url: "https://api.example.test" },
+      {
+        fetch: async (_url, init) => {
+          capturedAuth = init.headers["Authorization"];
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              userStatus: { userId: "usr-p2-1", planStatus: { planInfo: { planName: "Free" } } },
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(okRes.kind, "ok");
+    assert.equal(capturedAuth, `Basic ${activeKey}`);
+    assert.notEqual(capturedAuth, `Basic ${Buffer.from(activeKey).toString("base64")}`);
+    assert.notEqual(capturedAuth, `Basic ${Buffer.from(`:${activeKey}`).toString("base64")}`);
+
+    // 2. Direct sanitizeErrorMessage redacts Basic, Bearer, windsurf_api_key, api_key (with : and =, case-insensitive)
+    const directSanitized = sanitizeErrorMessage(
+      `Authorization: Basic ${otherBasicSecret}, Authorization: Bearer ${otherBearerSecret}, authorization=Basic ${activeKey}, AUTHORIZATION=Bearer ${otherBearerSecret}, windsurf_api_key=${otherWsKey}, api_key:${otherApiKey}`,
+      activeKey,
+    );
+    for (const secret of allSecrets) {
+      assert.equal(directSanitized.includes(secret), false, `sanitized message must not contain ${secret}`);
+    }
+    assert.equal(/\bBasic\b/iu.test(directSanitized), false, "Basic scheme must be redacted");
+    assert.equal(/\bBearer\b/iu.test(directSanitized), false, "Bearer scheme must be redacted");
+    assert.equal(
+      directSanitized,
+      "Authorization=[redacted], Authorization=[redacted], authorization=[redacted], AUTHORIZATION=[redacted], windsurf_api_key=[redacted], api_key=[redacted]",
+    );
+
+    // 3. Redaction on Connect JSON error response
+    const rConnectErr = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 400,
+        headers: new Headers({ "content-type": "application/json; charset=utf-8" }),
+        text: async () =>
+          JSON.stringify({
+            code: "invalid_argument",
+            message: `rejected Authorization: Basic ${otherBasicSecret} and Authorization: Bearer ${otherBearerSecret} and authorization=Basic ${activeKey} windsurf_api_key=${otherWsKey} api_key=${otherApiKey}`,
+          }),
+      }),
+    });
+    assert.equal(rConnectErr.usage.status, "error");
+    for (const secret of allSecrets) {
+      assert.equal(rConnectErr.usage.message.includes(secret), false, `Connect error must not leak ${secret}`);
+    }
+    assert.equal(/\bBasic\b/iu.test(rConnectErr.usage.message), false);
+    assert.equal(/\bBearer\b/iu.test(rConnectErr.usage.message), false);
+    assert.equal(
+      rConnectErr.usage.message,
+      "Devin usage request failed (HTTP 400: invalid_argument rejected Authorization=[redacted] and Authorization=[redacted] and authorization=[redacted] windsurf_api_key=[redacted] api_key=[redacted]).",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rConnectErr).success, true);
+
+    // 4. Redaction on network fetch exception
+    const rNetworkErr = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => {
+        throw new Error(
+          `connect failed Authorization: Basic ${otherBasicSecret}; Authorization: Bearer ${otherBearerSecret}; authorization=Basic ${activeKey}; windsurf_api_key:${otherWsKey}; api_key=${otherApiKey}`,
+        );
+      },
+    });
+    assert.equal(rNetworkErr.usage.status, "error");
+    for (const secret of allSecrets) {
+      assert.equal(rNetworkErr.usage.message.includes(secret), false, `Network error must not leak ${secret}`);
+    }
+    assert.equal(/\bBasic\b/iu.test(rNetworkErr.usage.message), false);
+    assert.equal(/\bBearer\b/iu.test(rNetworkErr.usage.message), false);
+    assert.equal(
+      rNetworkErr.usage.message,
+      "connect failed Authorization=[redacted]; Authorization=[redacted]; authorization=[redacted]; windsurf_api_key=[redacted]; api_key=[redacted]",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rNetworkErr).success, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// P3 (PLUG-499)
+test("encodeGetUserStatusRequestProto produces exact wire bytes for all 7 Metadata fields and maps platform to os", async () => {
+  const encoded = encodeGetUserStatusRequestProto({
+    apiKey: "fake-key-01",
+    extensionVersion: "3000.12.43",
+  });
+
+  // Hand-built byte-for-byte expected payload:
+  // Outer field 1 (metadata): tag 0x0a, length 0x40 (64 bytes)
+  // Inside Metadata (7 string fields):
+  //   field 1  (0x0a) ide_name          = "chisel"      (6 bytes)
+  //   field 2  (0x12) extension_version = "3000.12.43"  (10 bytes)
+  //   field 3  (0x1a) api_key           = "fake-key-01" (11 bytes)
+  //   field 4  (0x22) locale            = "en"          (2 bytes)
+  //   field 5  (0x2a) os                = "linux"       (5 bytes)
+  //   field 7  (0x3a) ide_version       = "3000.12.43"  (10 bytes)
+  //   field 12 (0x62) extension_name    = "chisel"      (6 bytes)
+  const expectedInner = Uint8Array.from([
+    0x0a, 0x06, ...utf8Enc.encode("chisel"),
+    0x12, 0x0a, ...utf8Enc.encode("3000.12.43"),
+    0x1a, 0x0b, ...utf8Enc.encode("fake-key-01"),
+    0x22, 0x02, ...utf8Enc.encode("en"),
+    0x2a, 0x05, ...utf8Enc.encode("linux"),
+    0x3a, 0x0a, ...utf8Enc.encode("3000.12.43"),
+    0x62, 0x06, ...utf8Enc.encode("chisel"),
+  ]);
+  assert.equal(expectedInner.length, 64);
+  const expectedOuter = Uint8Array.from([0x0a, 0x40, ...expectedInner]);
+
+  assert.deepEqual(encoded, expectedOuter);
+
+  // Snake-case wrapped metadata input produces identical wire bytes
+  const encodedWrapped = encodeGetUserStatusRequestProto({
+    metadata: {
+      api_key: "fake-key-01",
+      extension_version: "3000.12.43",
+    },
+  });
+  assert.deepEqual(encodedWrapped, expectedOuter);
+
+  // Verify fetchDevinUserStatus maps options.platform -> os and copies extensionVersion to ide_version
+  const platformCases = [
+    { platform: "linux", expectedOs: "linux" },
+    { platform: "darwin", expectedOs: "macos" },
+    { platform: "win32", expectedOs: "windows" },
+    { platform: "freebsd", expectedOs: "linux" },
+  ];
+
+  for (const { platform, expectedOs } of platformCases) {
+    let capturedBody = null;
+    const res = await fetchDevinUserStatus(
+      { api_key: "fake-key-01", api_server_url: "https://api.example.test" },
+      {
+        platform,
+        extensionVersion: "3000.12.88",
+        fetch: async (_url, init) => {
+          capturedBody = init.body;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              userStatus: { userId: "usr-p3-1", planStatus: { planInfo: { planName: "Pro" } } },
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(res.kind, "ok");
+    const meta = decodeProtoRequestMetadata(capturedBody);
+    assert.deepEqual(meta.fieldNumbers, [1, 2, 3, 4, 5, 7, 12]);
+    assert.equal(meta.ide_name, "chisel");
+    assert.equal(meta.extension_version, "3000.12.88");
+    assert.equal(meta.api_key, "fake-key-01");
+    assert.equal(meta.locale, "en");
+    assert.equal(meta.os, expectedOs);
+    assert.equal(meta.ide_version, "3000.12.88");
+    assert.equal(meta.extension_name, "chisel");
+  }
+});
+
+// P4 (PLUG-499)
+test("Connect JSON error responses map unauthenticated to expired and include sanitized code and message", async () => {
+  const tmp = makeTempDir("devin-p4-");
+  try {
+    const activeKey = "fake-err-key-01";
+    const otherSecret = "fake-err-other-02";
+    const credPath = writeCredFile(
+      tmp,
+      ["credentials.toml"],
+      `api_key = "${activeKey}"\napi_server_url = "https://api.example.test"\n`,
+    );
+
+    // 1. Connect unauthenticated variants (unauthenticated / UNAUTHENTICATED / 16) on HTTP 400 and 500 -> expired
+    for (const [status, code] of [
+      [400, "unauthenticated"],
+      [500, "UNAUTHENTICATED"],
+      [400, 16],
+    ]) {
+      const res = await readDevinUsage({
+        env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+        fetch: async () => ({
+          ok: false,
+          status,
+          headers: new Headers({ "content-type": "application/json; charset=utf-8" }),
+          text: async () => JSON.stringify({ code, message: "session expired" }),
+        }),
+      });
+      assert.deepEqual(res, { supported: true, usage: { status: "expired" } });
+      assert.equal(providerUsageResultSchema.safeParse(res).success, true);
+    }
+
+    // 2. JSON error with code and message (including charset parameter)
+    const rInvalidArg = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 400,
+        headers: new Headers({ "content-type": "application/json; charset=utf-8" }),
+        text: async () => JSON.stringify({ code: "invalid_argument", message: "missing ide_name" }),
+      }),
+    });
+    assert.equal(rInvalidArg.usage.status, "error");
+    assert.equal(rInvalidArg.usage.planLabel, null);
+    assert.equal(rInvalidArg.usage.accountEmail, null);
+    assert.equal(
+      rInvalidArg.usage.message,
+      "Devin usage request failed (HTTP 400: invalid_argument missing ide_name).",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rInvalidArg).success, true);
+
+    // 3. Code-only and message-only JSON errors (no trailing/leading extra spaces)
+    const rCodeOnly = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 400,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ code: "failed_precondition", message: "   " }),
+      }),
+    });
+    assert.equal(rCodeOnly.usage.message, "Devin usage request failed (HTTP 400: failed_precondition).");
+    assert.equal(providerUsageResultSchema.safeParse(rCodeOnly).success, true);
+
+    const rMsgOnly = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 503,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ code: "", message: "backend unavailable" }),
+      }),
+    });
+    assert.equal(rMsgOnly.usage.message, "Devin usage request failed (HTTP 503: backend unavailable).");
+    assert.equal(providerUsageResultSchema.safeParse(rMsgOnly).success, true);
+
+    // 4. Secret inside JSON error message is masked via sanitizeErrorMessage
+    const rLeakyJson = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 400,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () =>
+          JSON.stringify({
+            code: "invalid_argument",
+            message: `bad key ${activeKey} and Authorization: Basic ${otherSecret}`,
+          }),
+      }),
+    });
+    assert.equal(rLeakyJson.usage.status, "error");
+    assert.equal(rLeakyJson.usage.message.includes(activeKey), false);
+    assert.equal(rLeakyJson.usage.message.includes(otherSecret), false);
+    assert.equal(/\bBasic\b/iu.test(rLeakyJson.usage.message), false);
+    assert.equal(
+      rLeakyJson.usage.message,
+      "Devin usage request failed (HTTP 400: invalid_argument bad key [redacted] and Authorization=[redacted]).",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rLeakyJson).success, true);
+
+    // 5. Non-JSON (text/plain), empty body, malformed JSON, and empty code/message -> plain HTTP <status>
+    const fallbackCases = [
+      {
+        status: 502,
+        headers: new Headers({ "content-type": "text/plain" }),
+        text: async () => `Bad gateway ${activeKey}`,
+      },
+      {
+        status: 500,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => "",
+      },
+      {
+        status: 400,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => "{not-json",
+      },
+      {
+        status: 400,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ code: "  ", message: "" }),
+      },
+    ];
+    for (const resp of fallbackCases) {
+      const r = await readDevinUsage({
+        env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+        fetch: async () => ({ ok: false, ...resp }),
+      });
+      assert.equal(r.usage.status, "error");
+      assert.equal(r.usage.message, `Devin usage request failed (HTTP ${resp.status}).`);
+      assert.equal(r.usage.message.includes(activeKey), false);
+      assert.equal(providerUsageResultSchema.safeParse(r).success, true);
+    }
+
+    // 6. Direct parseConnectErrorResponse check
+    const parsedDirect = await parseConnectErrorResponse({
+      headers: new Headers({ "content-type": "application/json" }),
+      text: async () => JSON.stringify({ code: "invalid_argument", message: "bad field" }),
+    });
+    assert.deepEqual(parsedDirect, {
+      isUnauthenticated: false,
+      detail: "invalid_argument bad field",
+    });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
