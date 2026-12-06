@@ -43,6 +43,10 @@ export interface JanitorConfig {
   deleteBranches: boolean;
   scope: JanitorScope;
   serviceWorktreeTimeoutMs: number;
+  /** §15.2: terminal zero-commit rounds go after this delay. */
+  afterZeroCommitFinishMs: number;
+  /** §15.2: superseded rounds of a published task go after this delay. */
+  supersededAfterTaskDoneMs: number;
 }
 
 export interface JanitorConfigLoad {
@@ -114,6 +118,8 @@ export function parseJanitorConfig(
     "deleteBranches",
     "scope",
     "serviceWorktreeTimeout",
+    "afterZeroCommitFinish",
+    "supersededAfterTaskDone",
   ]);
   for (const key of Object.keys(raw)) {
     if (!KNOWN_KEYS.has(key)) {
@@ -221,6 +227,26 @@ export function parseJanitorConfig(
     }
   }
 
+  let afterZeroCommitFinishMs = 3_600_000;
+  if (raw.afterZeroCommitFinish !== undefined) {
+    const ms = parseDurationMs(raw.afterZeroCommitFinish);
+    if (ms === undefined || ms < 15 * 60_000) {
+      err("afterZeroCommitFinish", "must be <n>m|h|d, at least 15m");
+    } else {
+      afterZeroCommitFinishMs = ms;
+    }
+  }
+
+  let supersededAfterTaskDoneMs = 48 * 3_600_000;
+  if (raw.supersededAfterTaskDone !== undefined) {
+    const ms = parseDurationMs(raw.supersededAfterTaskDone);
+    if (ms === undefined || ms < 3_600_000) {
+      err("supersededAfterTaskDone", "must be <n>m|h|d, at least 1h");
+    } else {
+      supersededAfterTaskDoneMs = ms;
+    }
+  }
+
   if (errors.length > 0) return { config: null, errors };
   return {
     config: {
@@ -234,6 +260,8 @@ export function parseJanitorConfig(
       deleteBranches,
       scope,
       serviceWorktreeTimeoutMs,
+      afterZeroCommitFinishMs,
+      supersededAfterTaskDoneMs,
     },
     errors,
   };
