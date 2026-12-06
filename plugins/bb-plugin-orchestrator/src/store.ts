@@ -603,6 +603,31 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE releases ADD COLUMN common_dir TEXT`,
   // Zero-Leak §3.2 п.1 (PLUG-460): quota and sandbox holds per route.
   ROUTE_HOLDS_SCOPE_MIGRATION,
+  // §15.2 (r34.38, PLUG-474): durable deferred branch deletion queue.
+  // A branch cannot be removed while its just-archived copy still exists;
+  // the row carries the repository identity and the branch reflog watermark
+  // needed to re-prove «nothing is lost» under the update-ref transaction.
+  `CREATE TABLE IF NOT EXISTS janitor_branch_pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    env_id TEXT,
+    thread_id TEXT,
+    task_key TEXT,
+    repo_common_dir TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    tip_sha TEXT NOT NULL,
+    reflog_count INTEGER NOT NULL,
+    reflog_top TEXT NOT NULL,
+    reflog_base TEXT NOT NULL,
+    cover_refs TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('pending','deleted','held','repo-gone')),
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    last_checked_at INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS janitor_branch_pending_active_idx
+    ON janitor_branch_pending(repo_common_dir, branch)
+    WHERE state = 'pending'`,
 ];
 
 export type CommandRunStatus =
@@ -1548,6 +1573,134 @@ export class DelegationStore {
     return moved;
   }
 
+  /** Parse setup_errors defensively; corrupt JSON means no positive proof. */
+  private setupErrorsOf(row: DelegationRow): SetupError[] | null {
+    try {
+      const parsed = JSON.parse(row.setup_errors) as unknown;
+      return Array.isArray(parsed) ? (parsed as SetupError[]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** §5.4/§15.2: terminal statuses whose reissue decision is still in
+   * flight get the durable negative marker in the SAME UPDATE as the
+   * status move. Explicit final paths use finalizeChain/markFailedFinal. */
+  private withReissueDecisionPending(row: DelegationRow): string {
+    const parsed = this.setupErrorsOf(row) ?? [];
+    const kept = parsed.filter(
+      (e) =>
+        e?.step !== "reissue-decision-pending" &&
+        e?.step !== "chain-exhausted",
+    );
+    kept.push({ step: "reissue-decision-pending", message: "watchdog" });
+    return JSON.stringify(kept);
+  }
+
+  /** §5.4 r34.38: mark a terminal outcome as reissue-undecided in one
+   * conditional UPDATE with the status/finished_at transition. */
+  setOutcomeStatus(
+    id: number,
+    status: "stalled" | "quota" | "failed",
+    at = Date.now(),
+  ): boolean {
+    const allowedFrom =
+      status === "failed"
+        ? ["running", "dispatching"]
+        : ["running", "dispatching", "failed"];
+    let wasActive = false;
+    const moved = this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || !allowedFrom.includes(row.status)) {
+        return false;
+      }
+      wasActive = row.status === "running" || row.status === "dispatching";
+      const errors = this.withReissueDecisionPending(row);
+      const marks = allowedFrom.map(() => "?").join(",");
+      const info = this.db
+        .prepare(
+          `UPDATE delegations SET status = ?, updated_at = ?, finished_at = ?,
+             setup_errors = ?
+           WHERE id = ? AND status IN (${marks})`,
+        )
+        .run(status, at, at, errors, id, ...allowedFrom);
+      if (info.changes === 0) return false;
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, status, at);
+      return true;
+    })();
+    if (moved && wasActive) {
+      this.onDelegationFinished?.(id, status);
+    }
+    return moved;
+  }
+
+  /** §5.4 r34.38: one durable finality marker. The row keeps its terminal
+   * status; the decision timestamp is embedded as `<reason>@<unix-ms>`. */
+  finalizeChain(
+    id: number,
+    status: "stalled" | "quota" | "failed",
+    reason: string,
+    at = Date.now(),
+    allowedFrom: readonly DelegationStatus[] = [
+      "running",
+      "dispatching",
+      "stalled",
+      "quota",
+      "failed",
+    ],
+  ): boolean {
+    let wasActive = false;
+    const moved = this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || !allowedFrom.includes(row.status)) {
+        return false;
+      }
+      if (this.findSetupError(row, "coordinator-cancel") ||
+          this.findSetupError(row, "coordinator-cancel-pending")) {
+        return false;
+      }
+      wasActive = row.status === "running" || row.status === "dispatching";
+      const parsed = this.setupErrorsOf(row) ?? [];
+      const kept = parsed.filter(
+        (e) =>
+          e?.step !== "reissue-pending" &&
+          e?.step !== "reissue-decision-pending" &&
+          e?.step !== "chain-exhausted",
+      );
+      kept.push({ step: "chain-exhausted", message: `${reason}@${at}` });
+      const marks = allowedFrom.map(() => "?").join(",");
+      const info = this.db
+        .prepare(
+          `UPDATE delegations SET status = ?, updated_at = ?,
+             finished_at = COALESCE(finished_at, ?), setup_errors = ?
+           WHERE id = ? AND status IN (${marks})
+             AND setup_errors NOT LIKE '%"step":"coordinator-cancel"%'
+             AND setup_errors NOT LIKE '%"step":"coordinator-cancel-pending"%'`,
+        )
+        .run(status, at, at, JSON.stringify(kept), id, ...allowedFrom);
+      if (info.changes === 0) return false;
+      const fresh = this.get(id);
+      if (fresh) this.emitDelegationTransition(fresh, status, at);
+      return true;
+    })();
+    if (moved && wasActive) {
+      this.onDelegationFinished?.(id, status);
+    }
+    return moved;
+  }
+
+  /** §5.4 r34.38: failed without autoFallback is final in the same UPDATE
+   * that can still own the row — no intermediate «undecided» state. */
+  markFailedFinal(
+    id: number,
+    reason = "auto-fallback-off",
+    at = Date.now(),
+    allowedFrom?: readonly DelegationStatus[],
+  ): boolean {
+    return this.finalizeChain(id, "failed", reason, at, allowedFrom);
+  }
+
   /**
    * §20.1 п.5 (r34.4): park/unpark a `dispatching` row behind a busy
    * `maxActive` route — `queued_at` keeps the first-come order across
@@ -1781,6 +1934,11 @@ export class DelegationStore {
         hint: error.hint,
         details: error.details,
       }));
+      if (error.code === "audit-input-lost") {
+        return this.markFailedFinal(id, "excluded:audit-input-lost", Date.now(), [
+          "dispatching",
+        ]);
+      }
       return this.setStatusIf(id, "dispatching", "failed");
     })();
   }
@@ -3032,7 +3190,9 @@ export class DelegationStore {
           const parsed = JSON.parse(row.setup_errors) as unknown;
           if (Array.isArray(parsed)) {
             const kept = (parsed as { step?: string }[]).filter(
-              (e) => e?.step !== "reissue-pending",
+              (e) =>
+                e?.step !== "reissue-pending" &&
+                e?.step !== "reissue-decision-pending",
             );
             if (kept.length !== parsed.length) {
               this.db
@@ -4843,6 +5003,13 @@ export class DelegationStore {
           args.push((fields as Record<string, unknown>)[key]);
         }
       }
+      // §15.2 (PLUG-474): the merge time is immutable evidence for the
+      // janitor. Fill it on the transition itself without moving
+      // `updated_at` (this method intentionally never touches that column).
+      if (to === "merged" && !(fields && "prClosedAt" in fields)) {
+        sets.push("pr_closed_at = COALESCE(pr_closed_at, ?)");
+        args.push(Date.now());
+      }
       const marks = from.map(() => "?").join(",");
       const info = this.db
         .prepare(
@@ -5402,7 +5569,7 @@ export class DelegationStore {
         `SELECT task_key, COALESCE(pr_merge_sha, published_sha) AS published_sha,
                 target_branch, repo_path
          FROM releases
-         WHERE status = 'published'
+         WHERE (status = 'published' OR (target_action = 'pr' AND pr_state = 'merged'))
            AND COALESCE(pr_merge_sha, published_sha) IS NOT NULL
          ORDER BY id`,
       )
@@ -5412,10 +5579,14 @@ export class DelegationStore {
       target_branch: string;
       repo_path: string;
     }[];
-    // ORDER BY id ASC — последняя запись задачи перезаписывает прежние.
     const byTask = new Map<
       string,
-      { taskKey: string; publishedSha: string; targetBranch: string; repoPath: string }
+      {
+        taskKey: string;
+        publishedSha: string;
+        targetBranch: string;
+        repoPath: string;
+      }
     >();
     for (const r of rows) {
       byTask.set(r.task_key, {
@@ -5426,6 +5597,101 @@ export class DelegationStore {
       });
     }
     return [...byTask.values()];
+  }
+
+  /** §15.2 п.4 (PLUG-474): completed releases with strict completion proof
+   * and immutable completion timestamps for `supersededAfterTaskDone`. */
+  completedReleases(): {
+    id: number;
+    taskKey: string;
+    publishedSha: string;
+    targetBranch: string;
+    repoPath: string;
+    branch: string | null;
+    headSha: string | null;
+    targetAction: "push" | "pr";
+    completedAt: number | null;
+  }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, task_key, COALESCE(pr_merge_sha, published_sha) AS published_sha,
+                target_branch, repo_path, branch, head_sha, target_action,
+                terminal_at, pr_closed_at,
+                (SELECT MAX(e.created_at) FROM events e
+                  WHERE e.kind = 'pr.merged'
+                    AND json_extract(e.payload, '$.releaseId') = releases.id) AS pr_merged_event_at
+         FROM releases
+         WHERE (
+           target_action = 'push' AND status = 'published'
+           AND published_sha IS NOT NULL
+         ) OR (
+           target_action = 'pr' AND pr_state = 'merged'
+           AND COALESCE(pr_merge_sha, published_sha) IS NOT NULL
+         )
+         ORDER BY id`,
+      )
+      .all() as {
+      id: number;
+      task_key: string;
+      published_sha: string;
+      target_branch: string;
+      repo_path: string;
+      branch: string | null;
+      head_sha: string | null;
+      target_action: "push" | "pr";
+      terminal_at: number | null;
+      pr_closed_at: number | null;
+      pr_merged_event_at: number | null;
+    }[];
+    // ORDER BY id ASC — последняя запись задачи перезаписывает прежние.
+    const byTask = new Map<
+      string,
+      {
+        id: number;
+        taskKey: string;
+        publishedSha: string;
+        targetBranch: string;
+        repoPath: string;
+        branch: string | null;
+        headSha: string | null;
+        targetAction: "push" | "pr";
+        completedAt: number | null;
+      }
+    >();
+    for (const r of rows) {
+      // §15.2: push timing is ONLY immutable terminal_at; PR timing is the
+      // retained pr.merged event or the immutable close-time backfill —
+      // never mutable updated_at.
+      const completedAt =
+        r.target_action === "push"
+          ? r.terminal_at
+          : (r.pr_merged_event_at ?? r.pr_closed_at);
+      byTask.set(r.task_key, {
+        id: r.id,
+        taskKey: r.task_key,
+        publishedSha: r.published_sha,
+        targetBranch: r.target_branch,
+        repoPath: r.repo_path,
+        branch: r.branch,
+        headSha: r.head_sha,
+        targetAction: r.target_action,
+        completedAt,
+      });
+    }
+    return [...byTask.values()];
+  }
+
+  /** §15.2: conservative one-time close-time backfill for old merged PRs.
+   * Never moves `updated_at`; returns true only when this call wrote it. */
+  backfillPrClosedAt(releaseId: number, at: number): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE releases SET pr_closed_at = COALESCE(pr_closed_at, ?)
+         WHERE id = ? AND target_action = 'pr' AND pr_state = 'merged'
+           AND pr_closed_at IS NULL`,
+      )
+      .run(at, releaseId);
+    return info.changes > 0;
   }
 
   /** Latest release-audit delegation of a task (§3): the chain reissue
@@ -7498,6 +7764,28 @@ export interface JanitorRescueRow {
   created_at: number;
 }
 
+export type JanitorBranchPendingState = "pending" | "deleted" | "held" | "repo-gone";
+
+/** §15.2 (PLUG-474): durable deferred branch deletion row. */
+export interface JanitorBranchPendingRow {
+  id: number;
+  env_id: string | null;
+  thread_id: string | null;
+  task_key: string | null;
+  repo_common_dir: string;
+  repo_root: string;
+  branch: string;
+  tip_sha: string;
+  reflog_count: number;
+  reflog_top: string;
+  reflog_base: string;
+  cover_refs: string;
+  state: JanitorBranchPendingState;
+  reason: string | null;
+  created_at: number;
+  last_checked_at: number | null;
+}
+
 export class JanitorStore {
   private readonly db: Database;
 
@@ -7673,6 +7961,86 @@ export class JanitorStore {
     return this.db
       .prepare(`SELECT * FROM janitor_rescues ORDER BY id`)
       .all() as JanitorRescueRow[];
+  }
+
+  /** §15.2: enqueue a branch for deletion after its copy disappears.
+   * The partial unique index makes a repeated enqueue a no-op. */
+  addBranchPending(
+    row: {
+      envId?: string | null;
+      threadId?: string | null;
+      taskKey?: string | null;
+      repoCommonDir: string;
+      repoRoot: string;
+      branch: string;
+      tipSha: string;
+      reflogCount: number;
+      reflogTop: string;
+      reflogBase: string;
+      coverRefs: { ref: string; sha: string; target: string }[];
+    },
+    at: number,
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO janitor_branch_pending (
+          env_id, thread_id, task_key, repo_common_dir, repo_root, branch,
+          tip_sha, reflog_count, reflog_top, reflog_base, cover_refs,
+          state, reason, created_at, last_checked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+      )
+      .run(
+        row.envId ?? null,
+        row.threadId ?? null,
+        row.taskKey ?? null,
+        row.repoCommonDir,
+        row.repoRoot,
+        row.branch,
+        row.tipSha,
+        row.reflogCount,
+        row.reflogTop,
+        row.reflogBase,
+        JSON.stringify(row.coverRefs),
+        at,
+      );
+    return info.changes > 0;
+  }
+
+  pendingBranches(): JanitorBranchPendingRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM janitor_branch_pending WHERE state = 'pending' ORDER BY id`,
+      )
+      .all() as JanitorBranchPendingRow[];
+  }
+
+  branchPendingRows(): JanitorBranchPendingRow[] {
+    return this.db
+      .prepare(`SELECT * FROM janitor_branch_pending ORDER BY id`)
+      .all() as JanitorBranchPendingRow[];
+  }
+
+  setBranchPendingState(
+    id: number,
+    state: JanitorBranchPendingState,
+    reason: string | null,
+    at: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE janitor_branch_pending SET state = ?, reason = ?, last_checked_at = ?
+         WHERE id = ?`,
+      )
+      .run(state, reason, at, id);
+  }
+
+  touchBranchPending(id: number, reason: string | null, at: number): void {
+    this.db
+      .prepare(
+        `UPDATE janitor_branch_pending SET reason = ?, last_checked_at = ?
+         WHERE id = ? AND state = 'pending'`,
+      )
+      .run(reason, at, id);
   }
 
   meta(key: string): string | undefined {

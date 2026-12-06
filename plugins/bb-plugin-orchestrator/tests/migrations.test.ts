@@ -654,8 +654,7 @@ test("PLUG-448 / ADR-0049: audit chain columns exist and backfill root/leaf", ()
 test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy sandbox rows move to `sandbox`", () => {
   const db = new Database(":memory:");
   const idx = MIGRATIONS.findIndex((m) => m.includes("route_holds_scoped"));
-  assert.ok(idx > 0, "the scope migration is appended");
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  assert.ok(idx > 54, "the scope migration is appended after existing migrations");
   for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
   const until = Date.now() + 60_000;
   db.prepare(`INSERT INTO route_holds (quota_group, until, reason) VALUES (?, ?, ?)`)
@@ -673,4 +672,26 @@ test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy
   store.hold("pub", until + 1, "quota: weekly");
   assert.equal(store.listHolds(Date.now()).filter((h) => h.quota_group === "pub").length, 2);
   assert.equal(store.getHold("pub", Date.now(), "sandbox")?.until, until);
+});
+
+test("§15.2 (PLUG-474): janitor_branch_pending migration is appended at the tail", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("CREATE TABLE IF NOT EXISTS janitor_branch_pending"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  for (const m of MIGRATIONS) db.exec(m);
+  const cols = (
+    db.prepare(`PRAGMA table_info(janitor_branch_pending)`).all() as {
+      name: string;
+    }[]
+  ).map((c) => c.name);
+  assert.ok(cols.includes("repo_common_dir"));
+  assert.ok(cols.includes("cover_refs"));
+  const indexes = (
+    db.prepare(`PRAGMA index_list(janitor_branch_pending)`).all() as {
+      name: string;
+    }[]
+  ).map((i) => i.name);
+  assert.ok(indexes.includes("janitor_branch_pending_active_idx"));
 });

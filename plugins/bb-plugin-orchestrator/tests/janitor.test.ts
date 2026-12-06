@@ -26,6 +26,10 @@ import {
   defaultHasProcessIn,
   isServiceWorktreePath,
   evaluateServiceWorktreePrunable,
+  UPDATE_INDEX_CLEAR_FLAGS_ARGS,
+  UPDATE_INDEX_ADD_REMOVE_ARGS,
+  UPDATE_INDEX_FORCE_REMOVE_ARGS,
+  UPDATE_INDEX_ADD_ARGS,
   type JanitorDeps,
 } from "../src/janitor.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
@@ -211,6 +215,11 @@ function makeWorld(opts: {
   roles?: Record<string, string>;
   /** §18.1: the language catalog under test (default — ru). */
   t?: T;
+  /** §15.2: default visibility injected into thread DTOs unless the thread
+   * spec explicitly defines `visibility` (set false to simulate old BB). */
+  defaultVisibility?: string | null | false;
+  worktreesRoot?: string;
+  branchDeleteHooks?: JanitorDeps["branchDeleteHooks"];
 }) {
   const clock = opts.clock ?? { t: Date.now() };
   const db = new Database(":memory:");
@@ -239,15 +248,23 @@ function makeWorld(opts: {
     limit?: number;
     offset?: number;
   }[] = [];
+  const defaultVis =
+    opts.defaultVisibility === undefined ? "hidden" : opts.defaultVisibility;
+  const withDefaultVis = <T extends ThreadSpec>(t: T) => {
+    if ("visibility" in t || defaultVis === false) return t;
+    return { ...t, visibility: defaultVis };
+  };
   const allThreads = () => {
     const all = Object.entries(threads).flatMap(([envId, list]) =>
-      list.map((t) => ({
-        environmentId: envId,
-        queuedWork: "none",
-        ...t,
-      })),
+      list.map((t) =>
+        withDefaultVis({
+          environmentId: envId,
+          queuedWork: "none",
+          ...t,
+        }),
+      ),
     );
-    return [...all, ...(opts.extraThreads ?? [])];
+    return [...all, ...(opts.extraThreads ?? []).map(withDefaultVis)];
   };
   const bbCli: BbCli = {
     run: async (args) => {
@@ -263,7 +280,7 @@ function makeWorld(opts: {
         opts.onThreadListCall?.(threadListCalls);
         if (args.includes("--environment")) {
           const envId = args[args.indexOf("--environment") + 1]!;
-          return ok(JSON.stringify(threads[envId] ?? []));
+          return ok(JSON.stringify((threads[envId] ?? []).map(withDefaultVis)));
         }
         // global list (§16.3) — env-attached + cross-env extras
         return ok(JSON.stringify(allThreads()));
@@ -346,6 +363,10 @@ function makeWorld(opts: {
     hasProcessIn: opts.hasProcessIn ?? (async () => false),
     localHostId: () => opts.localHostId ?? "",
     worktrees,
+    ...(opts.worktreesRoot ? { worktreesRoot: opts.worktreesRoot } : {}),
+    ...(opts.branchDeleteHooks
+      ? { branchDeleteHooks: opts.branchDeleteHooks }
+      : {}),
     ...(opts.t ? { t: opts.t } : {}),
   };
   return {
@@ -1494,7 +1515,7 @@ test("archived executor with a dirty copy gets a rescue ref + coordinator line",
   assert.equal(w.sent.length, 1);
   assert.equal(w.sent[0]!.threadId, "thr_coord");
   const m =
-    /worktree add '([^']+)' \S+\^1 && git -C '([^']+)' stash apply \S+/.exec(
+    /worktree add '([^']+)' \S+\^1 && git -C '([^']+)' stash apply --index \S+/.exec(
       w.sent[0]!.text,
     );
   assert.ok(m, `restore command missing: ${w.sent[0]!.text}`);
@@ -1502,7 +1523,7 @@ test("archived executor with a dirty copy gets a rescue ref + coordinator line",
   assert.match(rescueDir, /rescue-thr_w$/);
   // the advertised command actually restores both kinds of work
   git(repo, ["worktree", "add", rescueDir!, `${ref}^1`]);
-  git(rescueDir!, ["stash", "apply", ref]);
+  git(rescueDir!, ["stash", "apply", "--index", ref]);
   assert.equal(readFileSync(join(rescueDir!, "f.txt"), "utf8"), "dirty\n");
   assert.equal(readFileSync(join(rescueDir!, "new.txt"), "utf8"), "untracked\n");
   git(repo, ["worktree", "remove", "--force", rescueDir!]);
@@ -1532,7 +1553,7 @@ test("rescue restore command is shell-quoted — a space in the path still runs 
   // every path is single-quoted…
   assert.match(
     line,
-    /^git -C '[^']+' worktree add '[^']+' \S+\^1 && git -C '[^']+' stash apply \S+$/,
+    /^git -C '[^']+' worktree add '[^']+' \S+\^1 && git -C '[^']+' stash apply --index \S+$/,
   );
   // …and the advertised command really restores the work under sh
   execFileSync("sh", ["-c", line]);
@@ -2063,7 +2084,9 @@ test("an incomplete or failed rescue tells the coordinator (PLUG-185 M7)", async
   // the untracked add fails → best-effort ref on `stash create`, flagged
   const partialCmd: CmdRunner = {
     run: async (f, a, o) =>
-      a.includes("--pathspec-file-nul") ? fail("add") : realCmd.run(f, a, o),
+      a.includes("update-index") && a.includes("--add")
+        ? fail("add")
+        : realCmd.run(f, a, o),
   };
   const w = makeWorld({
     envs: [env],
@@ -2083,7 +2106,7 @@ test("an incomplete or failed rescue tells the coordinator (PLUG-185 M7)", async
   writeFileSync(join(env2.path, "f.txt"), "dirty\n");
   const failCmd: CmdRunner = {
     run: async (f, a, o) =>
-      a.includes("stash") || a.includes("--pathspec-file-nul")
+      a.includes("stash") || (a.includes("update-index") && a.includes("--add"))
         ? fail("boom")
         : realCmd.run(f, a, o),
   };
@@ -4547,10 +4570,10 @@ test("rescue §16.4 covers hidden-flagged edits — they ride the untracked comm
   });
   const ref = "refs/orchestrator/rescue/thr_a";
   const sha = git(repo, ["rev-parse", "--verify", ref]);
-  // the third parent of the stash-shaped commit holds the flagged file
-  const uSha = git(repo, ["rev-parse", `${sha}^3`]);
+  // r34.38 §16.4: hidden-flagged edits of tracked files live in the main snapshot tree S^{tree}
   const blob = git(env.path, ["hash-object", "cfg.txt"]);
-  assert.ok(git(repo, ["ls-tree", uSha, "cfg.txt"]).includes(blob));
+  assert.ok(git(repo, ["ls-tree", `${sha}^{tree}`, "cfg.txt"]).includes(blob));
+  assert.throws(() => git(repo, ["rev-parse", "--verify", `${sha}^3`]));
   assert.equal(w.sent.length, 1);
   assert.equal(w.sent[0]!.threadId, "thr_coord");
   assert.match(w.sent[0]!.text, /несохранённой работой/);
@@ -6655,4 +6678,2202 @@ test("§16.9 п.1: taskCleanup keeps an env with a live coordinator thread — n
   assert.doesNotThrow(() =>
     git(repo, ["rev-parse", "--verify", coord.branchName]),
   );
+});
+
+// ── §15.2 (r34.38, PLUG-474): 3 blind spots + visibility invariant ───
+
+function addShellEnv(
+  repo: string,
+  shellsRoot: string,
+  shellName: string,
+  repoDirName: string,
+  branchName: string,
+  envId: string,
+): EnvSpec {
+  const shellDir = join(shellsRoot, shellName);
+  mkdirSync(shellDir, { recursive: true });
+  const wtPath = join(shellDir, repoDirName);
+  git(repo, ["worktree", "add", wtPath, "-b", branchName]);
+  return {
+    id: envId,
+    path: wtPath,
+    branchName,
+    projectId: "p_1",
+    mergeBaseBranch: "origin/main",
+  };
+}
+
+function addPlainDelegation(
+  w: ReturnType<typeof makeWorld>,
+  opts: {
+    taskKey: string;
+    env: EnvSpec;
+    threadId: string;
+    status: "done" | "reissued" | "cancelled" | "stalled" | "quota" | "failed" | "running";
+    createdAt: number;
+    finishedAt?: number | null;
+    turnStartedAt?: number | null;
+    setupErrors?: { step: string; message: string }[];
+    reissueOf?: number | null;
+  },
+): number {
+  const d = w.store.insert({
+    taskKey: opts.taskKey,
+    coordinatorThreadId: "c_1",
+    level: "simple",
+    route: "r",
+    preset: "p",
+    provider: "p",
+  });
+  w.store.setThreadInfo(d.id, opts.threadId);
+  w.store.setRoundResult(d.id, {
+    envId: opts.env.id,
+    branch: opts.env.branchName,
+    sha: git(opts.env.path, ["rev-parse", "HEAD"]),
+    commits: 0,
+    dirty: false,
+  });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(
+    `UPDATE delegations
+     SET status = ?, created_at = ?, updated_at = ?, finished_at = ?,
+         turn_started_at = ?, setup_errors = ?, reissue_of = ?
+     WHERE id = ?`,
+  ).run(
+    opts.status,
+    opts.createdAt,
+    opts.finishedAt ?? opts.createdAt,
+    opts.finishedAt === undefined ? opts.createdAt : opts.finishedAt,
+    opts.turnStartedAt ?? null,
+    JSON.stringify(opts.setupErrors ?? []),
+    opts.reissueOf ?? null,
+    d.id,
+  );
+  return d.id;
+}
+
+test("§15.2 config: afterZeroCommitFinish and supersededAfterTaskDone defaults, bounds and validation", () => {
+  const def = parseJanitorConfig(JSON.stringify({ enabled: true })).config!;
+  assert.equal(def.afterZeroCommitFinishMs, 3_600_000);
+  assert.equal(def.supersededAfterTaskDoneMs, 48 * 3_600_000);
+
+  const mins = parseJanitorConfig(
+    JSON.stringify({
+      enabled: true,
+      afterZeroCommitFinish: "15m",
+      supersededAfterTaskDone: "1h",
+    }),
+  ).config!;
+  assert.equal(mins.afterZeroCommitFinishMs, 15 * 60_000);
+  assert.equal(mins.supersededAfterTaskDoneMs, 3_600_000);
+
+  const lowZero = parseJanitorConfig(
+    JSON.stringify({ enabled: true, afterZeroCommitFinish: "14m" }),
+  );
+  assert.equal(lowZero.config, null);
+  assert.ok(lowZero.errors.some((e) => e.path === "afterZeroCommitFinish"));
+
+  const lowSup = parseJanitorConfig(
+    JSON.stringify({ enabled: true, supersededAfterTaskDone: "59m" }),
+  );
+  assert.equal(lowSup.config, null);
+  assert.ok(lowSup.errors.some((e) => e.path === "supersededAfterTaskDone"));
+
+  const badFmt = parseJanitorConfig(
+    JSON.stringify({
+      enabled: true,
+      afterZeroCommitFinish: "abc",
+      supersededAfterTaskDone: "-1h",
+    }),
+  );
+  assert.equal(badFmt.config, null);
+  assert.ok(badFmt.errors.some((e) => e.path === "afterZeroCommitFinish"));
+  assert.ok(badFmt.errors.some((e) => e.path === "supersededAfterTaskDone"));
+});
+
+test("§15.2 visibilityGate: visible and unknown-visibility threads are never auto-archived across all paths", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  // 1. Visible root chat with scope: "all", 0 own commits, idle > abandonedAfter -> visible-thread
+  const eRoot = addEnv(repo, base, "vis-root", { createdAt: clock.t - 20 * 86_400_000 });
+  const tRoot: ThreadSpec = {
+    id: "t_vis_root",
+    status: "idle",
+    archivedAt: null,
+    updatedAt: clock.t - 15 * 86_400_000,
+    visibility: "visible",
+  };
+
+  // 2. Visible thread on afterZeroCommitFinish -> visible-thread
+  const eZero = addEnv(repo, base, "vis-zero", { createdAt: clock.t - 2 * 3_600_000 });
+  const tZero: ThreadSpec = {
+    id: "t_vis_zero",
+    status: "idle",
+    archivedAt: null,
+    updatedAt: clock.t - 2 * 3_600_000,
+    parentThreadId: "c_1",
+    visibility: "visible",
+  };
+
+  // 3. Visible thread on supersededAfterTaskDone -> visible-thread
+  const eSup = addEnv(repo, base, "vis-sup", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eSup.path, "wip.txt", "feat: unmerged attempt");
+  writeFileSync(join(eSup.path, "dirty.txt"), "unsaved\n");
+  const tSup: ThreadSpec = {
+    id: "t_vis_sup",
+    status: "idle",
+    archivedAt: null,
+    updatedAt: clock.t - 80 * 3_600_000,
+    parentThreadId: "c_1",
+    visibility: "visible",
+  };
+
+  commitIn(repo, "pub.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+
+  const w = makeWorld({
+    envs: [eRoot, eZero, eSup],
+    threads: {
+      [eRoot.id]: [tRoot],
+      [eZero.id]: [tZero],
+      [eSup.id]: [tSup],
+    },
+    clock,
+    config: CFG({ scope: "all", afterZeroCommitFinish: "1h", supersededAfterTaskDone: "48h" }),
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-VIS-Z",
+    env: eZero,
+    threadId: tZero.id,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-VIS-S",
+    env: eSup,
+    threadId: tSup.id,
+    status: "done",
+    createdAt: clock.t - 100 * 3_600_000,
+    finishedAt: clock.t - 90 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: "T-VIS-S",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    clock.t - 60 * 3_600_000,
+    rel.id,
+  );
+
+  await w.jan.run();
+  w.clock.t += 20 * 60_000;
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.equal(res.archivedThreads, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(eRoot.id)!.reason, "visible-thread");
+  assert.equal(w.janitor.item(eZero.id)!.reason, "visible-thread");
+  assert.equal(w.janitor.item(eSup.id)!.reason, "visible-thread");
+  assert.equal(w.janitor.pendingBranches().length, 0);
+  assert.equal(w.janitor.rescues().length, 0);
+
+  // taskCleanup also refuses visible thread
+  const tc = await w.jan.taskCleanup({
+    taskKey: "T-VIS-S",
+    repoPath: repo,
+    publishedSha: pubSha,
+    targetBranch: "main",
+  });
+  assert.equal(tc.envsRemoved, 0);
+  assert.equal(tc.threadsArchived, 0);
+  assert.ok(tc.kept.some((k) => k.id === eSup.id && k.reason === "visible-thread"));
+});
+
+test("§15.2 visibilityGate: missing/null/unknown visibility → visibility-unknown everywhere; owner-archived visible thread allowed", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  const eMerge = addEnv(repo, base, "unk-merge", { createdAt: clock.t - 3_600_000 });
+  commitIn(eMerge.path, "m.txt", "feat: m");
+  mergeEnv(repo, eMerge);
+
+  const eZero = addEnv(repo, base, "unk-zero", { createdAt: clock.t - 2 * 3_600_000 });
+  const eSup = addEnv(repo, base, "unk-sup", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eSup.path, "s.txt", "feat: s");
+
+  const eCascade = addEnv(repo, base, "unk-casc", { createdAt: clock.t - 3_600_000 });
+  commitIn(eCascade.path, "c.txt", "feat: c");
+  mergeEnv(repo, eCascade);
+
+  const eArchVis = addEnv(repo, base, "arch-vis", { createdAt: clock.t - 2 * 3_600_000 });
+
+  commitIn(repo, "fin.txt", "feat: fin");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+
+  const w = makeWorld({
+    envs: [eMerge, eZero, eSup, eCascade, eArchVis],
+    defaultVisibility: false,
+    threads: {
+      [eMerge.id]: [{ id: "t_um", status: "idle", archivedAt: null, updatedAt: clock.t - 15 * 86_400_000 }],
+      [eZero.id]: [{ id: "t_uz", status: "idle", archivedAt: null, updatedAt: clock.t - 2 * 3_600_000, parentThreadId: "c_1", visibility: null }],
+      [eSup.id]: [{ id: "t_us", status: "idle", archivedAt: null, updatedAt: clock.t - 80 * 3_600_000, parentThreadId: "c_1", visibility: "weird" }],
+      [eCascade.id]: [
+        { id: "t_cp", status: "idle", archivedAt: null, updatedAt: clock.t - 60_000, parentThreadId: "c_1", visibility: "hidden" },
+        { id: "t_cc", status: "idle", archivedAt: null, updatedAt: clock.t - 60_000, parentThreadId: "t_cp" },
+      ],
+      [eArchVis.id]: [
+        { id: "t_av_old", status: "idle", archivedAt: clock.t - 5000, updatedAt: clock.t - 5000, parentThreadId: "c_1", visibility: "visible" },
+        { id: "t_av_hid", status: "idle", archivedAt: null, updatedAt: clock.t - 2 * 3_600_000, parentThreadId: "c_1", visibility: "hidden" },
+      ],
+    },
+    clock,
+    config: CFG({ scope: "all" }),
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-UZ",
+    env: eZero,
+    threadId: "t_uz",
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-US",
+    env: eSup,
+    threadId: "t_us",
+    status: "done",
+    createdAt: clock.t - 100 * 3_600_000,
+    finishedAt: clock.t - 90 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-AV",
+    env: eArchVis,
+    threadId: "t_av_hid",
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: "T-US",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    clock.t - 60 * 3_600_000,
+    rel.id,
+  );
+
+  await w.jan.run();
+  w.clock.t += 20 * 60_000;
+  const res = await w.jan.run();
+  // Only eArchVis (owner-archived visible + hidden live) is removed!
+  assert.equal(res.removedCopies, 1);
+  assert.deepEqual([...new Set(w.archivedCalls)], ["t_av_hid"]);
+  assert.equal(w.janitor.item(eMerge.id)!.reason, "visibility-unknown");
+  assert.equal(w.janitor.item(eZero.id)!.reason, "visibility-unknown");
+  assert.equal(w.janitor.item(eSup.id)!.reason, "visibility-unknown");
+  assert.equal(w.janitor.item(eCascade.id)!.reason, "visibility-unknown");
+
+  const tc = await w.jan.taskCleanup({
+    taskKey: "T-US",
+    repoPath: repo,
+    publishedSha: pubSha,
+    targetBranch: "main",
+  });
+  assert.equal(tc.envsRemoved, 0);
+  assert.ok(tc.kept.some((k) => k.id === eSup.id && k.reason === "visibility-unknown"));
+});
+
+test("§15.2 visibilityGate: thread becoming visible between scan and pre-archive re-read blocks archive", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const eZero = addEnv(repo, base, "race-vis", { createdAt: clock.t - 2 * 3_600_000 });
+  const t: ThreadSpec = {
+    id: "t_race",
+    status: "idle",
+    archivedAt: null,
+    updatedAt: clock.t - 2 * 3_600_000,
+    parentThreadId: "c_1",
+    visibility: "hidden",
+  };
+  let calls = 0;
+  const w = makeWorld({
+    envs: [eZero],
+    threads: { [eZero.id]: [t] },
+    clock,
+    onThreadListCall: (c) => {
+      calls = c;
+      // After initial double-pass (calls 1..2), flip to visible before pre-archive re-read
+      if (c >= 3) t.visibility = "visible";
+    },
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-RV",
+    env: eZero,
+    threadId: t.id,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  const res = await w.jan.run();
+  assert.ok(calls >= 3);
+  assert.equal(res.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(eZero.id)!.reason, "visible-thread");
+});
+
+test("§15.2 afterZeroCommitFinish: terminal zero-commit rounds archive after 1h and defer branch deletion", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  const eDone = addEnv(repo, base, "z-done", { createdAt: clock.t - 2 * 3_600_000 });
+  const eWait = addEnv(repo, base, "z-wait", { createdAt: clock.t - 30 * 60_000 });
+  const eQuota = addEnv(repo, base, "z-quota", { createdAt: clock.t - 3 * 3_600_000 });
+  const eUndecided = addEnv(repo, base, "z-undec", { createdAt: clock.t - 3 * 3_600_000 });
+  const eCorrupt = addEnv(repo, base, "z-corrupt", { createdAt: clock.t - 3 * 3_600_000 });
+
+  const w = makeWorld({
+    envs: [eDone, eWait, eQuota, eUndecided, eCorrupt],
+    threads: {
+      [eDone.id]: [idle({ t: clock.t }, eDone.id)],
+      [eWait.id]: [idle({ t: clock.t }, eWait.id)],
+      [eQuota.id]: [idle({ t: clock.t }, eQuota.id)],
+      [eUndecided.id]: [idle({ t: clock.t }, eUndecided.id)],
+      [eCorrupt.id]: [idle({ t: clock.t }, eCorrupt.id)],
+    },
+    clock,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZD",
+    env: eDone,
+    threadId: `thr_${eDone.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZW",
+    env: eWait,
+    threadId: `thr_${eWait.id}`,
+    status: "cancelled",
+    createdAt: clock.t - 30 * 60_000,
+    finishedAt: clock.t - 30 * 60_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZQ",
+    env: eQuota,
+    threadId: `thr_${eQuota.id}`,
+    status: "quota",
+    createdAt: clock.t - 3 * 3_600_000,
+    finishedAt: clock.t - 3 * 3_600_000,
+    setupErrors: [{ step: "chain-exhausted", message: `no-next-route@${clock.t - 2 * 3_600_000}` }],
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZU",
+    env: eUndecided,
+    threadId: `thr_${eUndecided.id}`,
+    status: "quota",
+    createdAt: clock.t - 3 * 3_600_000,
+    finishedAt: clock.t - 3 * 3_600_000,
+    setupErrors: [{ step: "reissue-decision-pending", message: "watchdog" }],
+  });
+  const badId = addPlainDelegation(w, {
+    taskKey: "T-ZC",
+    env: eCorrupt,
+    threadId: `thr_${eCorrupt.id}`,
+    status: "stalled",
+    createdAt: clock.t - 3 * 3_600_000,
+    finishedAt: clock.t - 3 * 3_600_000,
+  });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE delegations SET setup_errors = '{bad' WHERE id = ?`).run(badId);
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 2);
+  assert.equal(res.removedBranches, 0);
+  assert.deepEqual(w.cleanedUp, []);
+  assert.deepEqual(w.archivedCalls.sort(), [`thr_${eDone.id}`, `thr_${eQuota.id}`].sort());
+  assert.equal(w.janitor.item(eDone.id)!.reason, "branch-delete-pending");
+  assert.equal(w.janitor.item(eWait.id)!.reason, "zero-commit-wait");
+  assert.equal(w.janitor.item(eUndecided.id)!.reason, "reissue-undecided");
+  assert.equal(w.janitor.item(eCorrupt.id)!.reason, "delegation-unknown");
+  assert.equal(w.janitor.pendingBranches().length, 2);
+
+  // Grace period passes -> BB removes worktrees -> next run deletes branches via transaction
+  git(repo, ["worktree", "remove", "--force", eDone.path]);
+  git(repo, ["worktree", "remove", "--force", eQuota.path]);
+  const res2 = await w.jan.run();
+  assert.equal(res2.removedBranches, 2);
+  assert.equal(w.janitor.pendingBranches().length, 0);
+  assert.equal(w.janitor.item(eDone.id)!.reason, "branch-deleted");
+  assert.throws(() => git(repo, ["rev-parse", "--verify", eDone.branchName]));
+  assert.throws(() => git(repo, ["rev-parse", "--verify", eQuota.branchName]));
+});
+
+test("§15.2 afterZeroCommitFinish: hidden files or untracked file between scan and archive hold copy", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const eHid = addEnv(repo, base, "z-hid", { createdAt: clock.t - 2 * 3_600_000 });
+  const eUntracked = addEnv(repo, base, "z-ut", { createdAt: clock.t - 2 * 3_600_000 });
+
+  const wHid = makeWorld({
+    envs: [eHid],
+    threads: { [eHid.id]: [idle({ t: clock.t }, eHid.id)] },
+    clock,
+    onThreadListCall: (c) => {
+      if (c === 3) {
+        git(eHid.path, ["update-index", "--skip-worktree", "f.txt"]);
+        writeFileSync(join(eHid.path, "f.txt"), "hidden race\n");
+      }
+    },
+  });
+  addPlainDelegation(wHid, {
+    taskKey: "T-ZH",
+    env: eHid,
+    threadId: `thr_${eHid.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  const resHid = await wHid.jan.run();
+  assert.equal(resHid.removedCopies, 0);
+  assert.deepEqual(wHid.archivedCalls, []);
+  assert.equal(wHid.janitor.item(eHid.id)!.reason, "hidden-changes");
+
+  const wUt = makeWorld({
+    envs: [eUntracked],
+    threads: { [eUntracked.id]: [idle({ t: clock.t }, eUntracked.id)] },
+    clock,
+    onThreadListCall: (c) => {
+      if (c === 3) {
+        writeFileSync(join(eUntracked.path, "new-untracked.txt"), "race\n");
+      }
+    },
+  });
+  addPlainDelegation(wUt, {
+    taskKey: "T-ZU2",
+    env: eUntracked,
+    threadId: `thr_${eUntracked.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+
+  const resUt = await wUt.jan.run();
+  assert.equal(resUt.removedCopies, 0);
+  assert.deepEqual(wUt.archivedCalls, []);
+  assert.equal(wUt.janitor.item(eUntracked.id)!.reason, "tree-changed");
+});
+
+test("§15.2 reflogProof: disabled reflog (A->X->A) keeps copy on both fast paths without queue row", async () => {
+  const { repo, base } = makeRepo();
+  git(repo, ["config", "core.logAllRefUpdates", "false"]);
+  const e = addEnv(repo, base, "no-reflog", { createdAt: 1_700_000_000_000 - 100 * 3_600_000 });
+  // Create commit X then reset back to A while reflog is disabled
+  const tipA = git(e.path, ["rev-parse", "HEAD"]);
+  commitIn(e.path, "x.txt", "feat: commit X");
+  const tipX = git(e.path, ["rev-parse", "HEAD"]);
+  git(e.path, ["reset", "--hard", tipA]);
+
+  commitIn(repo, "pub.txt", "feat: pub");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+
+  const clock = { t: 1_700_000_000_000 };
+  const w = makeWorld({
+    envs: [e],
+    threads: { [e.id]: [idle({ t: clock.t }, e.id)] },
+    clock,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-NR",
+    env: e,
+    threadId: `thr_${e.id}`,
+    status: "done",
+    createdAt: clock.t - 90 * 3_600_000,
+    finishedAt: clock.t - 80 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: "T-NR",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    clock.t - 60 * 3_600_000,
+    rel.id,
+  );
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.equal(w.janitor.item(e.id)!.reason, "reflog-disabled");
+  assert.equal(w.janitor.pendingBranches().length, 0);
+  assert.equal(w.janitor.rescues().length, 0);
+  git(repo, ["cat-file", "-e", tipX]);
+});
+
+test("§15.2 supersededAfterTaskDone: intermediate round insured silently, PR timing/backfill, and comment wake vs real revive", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  // Round 1 (superseded, detached HEAD A, branch on unmerged B, dirty + hidden edit)
+  const e1 = addEnv(repo, base, "sup-1", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(e1.path, "b.txt", "feat: branch B");
+  const tipB = git(e1.path, ["rev-parse", "HEAD"]);
+  git(e1.path, ["checkout", "--detach", "HEAD~1"]);
+  commitIn(e1.path, "a.txt", "feat: detached A");
+  const tipA = git(e1.path, ["rev-parse", "HEAD"]);
+  writeFileSync(join(e1.path, "dirty.txt"), "unsaved\n");
+
+  // Round 2 (clean detached A, unmerged B)
+  const e2 = addEnv(repo, base, "sup-2", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(e2.path, "c2.txt", "feat: clean B");
+  git(e2.path, ["checkout", "--detach", "HEAD~1"]);
+  commitIn(e2.path, "a2.txt", "feat: clean A");
+
+  // PR backfill env (no pr_closed_at and no pr.merged event; dirty so ordinary afterMerge skips it)
+  const ePrOld = addEnv(repo, base, "sup-pr", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(ePrOld.path, "p.txt", "feat: pr attempt");
+  writeFileSync(join(ePrOld.path, "pr-wip.txt"), "unsaved\n");
+
+  // Revived env after release (turn_started_at > completedAt) with dirty WIP -> NOT superseded
+  const eRev = addEnv(repo, base, "sup-rev", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eRev.path, "r.txt", "feat: revived");
+  writeFileSync(join(eRev.path, "rev-wip.txt"), "revived-wip\n");
+
+  commitIn(repo, "final.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+
+  const t1: ThreadSpec = {
+    id: "t_sup1",
+    status: "idle",
+    archivedAt: null,
+    // Tracker comment bumped updatedAt AFTER release — must still be superseded!
+    updatedAt: clock.t - 1_000,
+    parentThreadId: "c_1",
+    visibility: "hidden",
+  };
+  const w = makeWorld({
+    envs: [e1, e2, ePrOld, eRev],
+    threads: {
+      [e1.id]: [t1],
+      [e2.id]: [idle({ t: clock.t }, e2.id)],
+      [ePrOld.id]: [idle({ t: clock.t }, ePrOld.id)],
+      [eRev.id]: [idle({ t: clock.t }, eRev.id)],
+    },
+    clock,
+  });
+
+  const completedAt = clock.t - 60 * 3_600_000;
+  addPlainDelegation(w, {
+    taskKey: "T-SUP-1",
+    env: e1,
+    threadId: t1.id,
+    status: "done",
+    createdAt: completedAt - 30 * 3_600_000,
+    finishedAt: completedAt - 20 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-SUP-1",
+    env: e2,
+    threadId: `thr_${e2.id}`,
+    status: "done",
+    createdAt: completedAt - 25 * 3_600_000,
+    finishedAt: completedAt - 15 * 3_600_000,
+  });
+  const rel1 = w.store.insertRelease({
+    taskKey: "T-SUP-1",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel1.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  // Delete release.published event and shift updated_at forward — only terminal_at counts!
+  db.prepare(`DELETE FROM events WHERE kind = 'release.published'`).run();
+  db.prepare(`UPDATE releases SET terminal_at = ?, updated_at = ? WHERE id = ?`).run(
+    completedAt,
+    clock.t - 1_000,
+    rel1.id,
+  );
+
+  // Old merged PR without pr_closed_at or pr.merged event
+  addPlainDelegation(w, {
+    taskKey: "T-SUP-PR",
+    env: ePrOld,
+    threadId: `thr_${ePrOld.id}`,
+    status: "done",
+    createdAt: clock.t - 90 * 3_600_000,
+    finishedAt: clock.t - 80 * 3_600_000,
+  });
+  const relPr = w.store.insertRelease({
+    taskKey: "T-SUP-PR",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "bb/pr-final",
+    targetAction: "pr",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  db.prepare(`UPDATE releases SET pr_state = 'open' WHERE id = ?`).run(relPr.id);
+  assert.equal(w.store.transitionPrState(relPr.id, ["open"], "merged"), true);
+  w.store.updateRelease(relPr.id, { status: "published", publishedSha: pubSha });
+  db.prepare(`DELETE FROM events WHERE kind = 'pr.merged'`).run();
+  db.prepare(`UPDATE releases SET pr_closed_at = NULL WHERE id = ?`).run(relPr.id);
+
+  // Revived after release
+  addPlainDelegation(w, {
+    taskKey: "T-SUP-REV",
+    env: eRev,
+    threadId: `thr_${eRev.id}`,
+    status: "done",
+    createdAt: completedAt - 20 * 3_600_000,
+    finishedAt: completedAt - 10 * 3_600_000,
+    turnStartedAt: completedAt + 60_000,
+  });
+  const relRev = w.store.insertRelease({
+    taskKey: "T-SUP-REV",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(relRev.id, { status: "published", publishedSha: pubSha });
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(completedAt, relRev.id);
+
+  // Dry-run does NOT backfill pr_closed_at and writes NO refs
+  const dryRes = await w.jan.run({ dryRun: true });
+  assert.equal(dryRes.removedCopies, 0);
+  assert.equal(w.store.getRelease(relPr.id)!.pr_closed_at, null);
+  assert.equal(w.janitor.rescues().length, 0);
+  assert.ok(dryRes.readyItems.some((i) => i.envId === e1.id && i.reason === "superseded-ready"));
+
+  // Apply run: e1 and e2 archived + insured silently; ePrOld gets pr_closed_at backfilled & waits; eRev not superseded
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 2);
+  assert.deepEqual(w.sent, []);
+  assert.equal(w.store.getRelease(relPr.id)!.pr_closed_at, clock.t);
+  assert.equal(w.janitor.item(ePrOld.id)!.reason, "superseded-wait");
+  assert.notEqual(w.janitor.item(eRev.id)!.reason, "superseded-ready");
+
+  // Verify refs for e1 (dirty -> rescue + rescue-tip for B) and e2 (clean -> two rescue-tip refs)
+  const snapRef1 = `refs/orchestrator/rescue/${t1.id}`;
+  assert.equal(git(repo, ["rev-parse", `${snapRef1}^1`]), tipA);
+  git(repo, ["rev-parse", "--verify", `refs/orchestrator/rescue-tip/${t1.id}/${tipB}`]);
+  const e2Tips = git(repo, ["for-each-ref", "--format=%(refname)", `refs/orchestrator/rescue-tip/thr_${e2.id}/`]);
+  assert.equal(e2Tips.split("\n").filter(Boolean).length, 2);
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", `refs/orchestrator/rescue/thr_${e2.id}`]),
+    "",
+  );
+  assert.ok(w.janitor.rescues().every((r) => r.notified === 1));
+
+  // Archive hook firing right after janitor on e1 is a silent no-op!
+  await w.jan.onThreadArchived({
+    id: t1.id,
+    environmentId: e1.id,
+    parentThreadId: "c_1",
+  });
+  assert.deepEqual(w.sent, []);
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", `refs/orchestrator/rescue/${t1.id}`]).split("\n").filter(Boolean).length,
+    1,
+  );
+
+  // 48h later ePrOld becomes superseded too (while revived dirty eRev is kept "dirty")
+  const wLate = makeWorld({
+    envs: [ePrOld, eRev],
+    threads: {
+      [ePrOld.id]: [idle({ t: clock.t }, ePrOld.id)],
+      [eRev.id]: [idle({ t: clock.t }, eRev.id)],
+    },
+    clock: { t: clock.t + 48 * 3_600_000 + 1000 },
+  });
+  const jLate = createJanitor({
+    ...wLate.deps,
+    janitor: new JanitorStore(db),
+    store: new DelegationStore(db),
+  });
+  const resPr = await jLate.run();
+  assert.equal(resPr.removedCopies, 1);
+  assert.deepEqual(wLate.archivedCalls, [`thr_${ePrOld.id}`]);
+  assert.equal(new JanitorStore(db).item(eRev.id)!.reason, "abandoned-dirty");
+});
+
+test("§15.2 snapshot + hiddenChangedFiles e2e on real git: skip-worktree, staged-only, deleted hidden, symlink, sparse-checkout, intent-to-add, update-index forms", async () => {
+  const { repo, base } = makeRepo();
+
+  // Regression check: normative update-index constants (--stdin is always last; wrong order exits 129)
+  for (const args of [
+    UPDATE_INDEX_CLEAR_FLAGS_ARGS,
+    UPDATE_INDEX_ADD_REMOVE_ARGS,
+    UPDATE_INDEX_FORCE_REMOVE_ARGS,
+    UPDATE_INDEX_ADD_ARGS,
+  ]) {
+    assert.equal(args[args.length - 1], "--stdin");
+  }
+  const tmpRepo = makeTempDir("jan-ui-");
+  execFileSync("git", ["init", "-b", "main", tmpRepo]);
+  git(tmpRepo, ["config", "user.name", "A"]);
+  git(tmpRepo, ["config", "user.email", "a@x.io"]);
+  writeFileSync(join(tmpRepo, "a.txt"), "1\n");
+  writeFileSync(join(tmpRepo, "del.txt"), "2\n");
+  symlinkSync("target1", join(tmpRepo, "lnk"));
+  git(tmpRepo, ["add", "."]);
+  git(tmpRepo, ["commit", "-m", "init"]);
+  const baseTree = git(tmpRepo, ["rev-parse", "HEAD^{tree}"]);
+  const tmpIdx = join(makeTempDir("jan-idx-"), "idx");
+  execFileSync("git", ["-C", tmpRepo, "read-tree", baseTree], {
+    env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+  });
+  writeFileSync(join(tmpRepo, "a.txt"), "1-mod\n");
+  rmSync(join(tmpRepo, "del.txt"));
+  rmSync(join(tmpRepo, "lnk"));
+  symlinkSync("target2", join(tmpRepo, "lnk"));
+  execFileSync("git", ["-C", tmpRepo, ...UPDATE_INDEX_CLEAR_FLAGS_ARGS], {
+    env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+    input: "a.txt\0del.txt\0lnk\0",
+  });
+  execFileSync("git", ["-C", tmpRepo, ...UPDATE_INDEX_ADD_REMOVE_ARGS], {
+    env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+    input: "a.txt\0del.txt\0lnk\0",
+  });
+  writeFileSync(join(tmpRepo, "extra.txt"), "e\n");
+  execFileSync("git", ["-C", tmpRepo, ...UPDATE_INDEX_ADD_ARGS], {
+    env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+    input: "extra.txt\0",
+  });
+  execFileSync("git", ["-C", tmpRepo, ...UPDATE_INDEX_FORCE_REMOVE_ARGS], {
+    env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+    input: "extra.txt\0",
+  });
+  assert.throws(
+    () =>
+      execFileSync("git", ["-C", tmpRepo, "update-index", "-z", "--stdin", "--add", "--remove"], {
+        env: { ...process.env, GIT_INDEX_FILE: tmpIdx },
+        input: "a.txt\0",
+        stdio: "pipe",
+      }),
+    (err: { status?: number }) => err.status === 129,
+  );
+
+  // Full snapshot/restore tests across (а)..(ж)
+  // Setup tracked files for hidden/staged/symlink/ita tests
+  writeFileSync(join(repo, "hid.txt"), "hid-base\n");
+  writeFileSync(join(repo, "staged.txt"), "staged-base\n");
+  writeFileSync(join(repo, "delhid.txt"), "del-base\n");
+  writeFileSync(join(repo, "target-a.txt"), "target-a\n");
+  symlinkSync("target-a.txt", join(repo, "sym"));
+  mkdirSync(join(repo, "sub"), { recursive: true });
+  writeFileSync(join(repo, "sub", "incone.txt"), "incone\n");
+  mkdirSync(join(repo, "outside"), { recursive: true });
+  writeFileSync(join(repo, "outside", "out.txt"), "out\n");
+  writeFileSync(join(repo, ".gitignore"), "ignored.tmp\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "feat: fixtures"]);
+  git(repo, ["push", "origin", "main"]);
+
+  // (б)+(в)+(г)+(д)+(ж) combined in envSnap:
+  const envSnap = addEnv(repo, base, "snap-e2e");
+  // (а)/(б) skip-worktree edit
+  git(envSnap.path, ["update-index", "--skip-worktree", "hid.txt"]);
+  writeFileSync(join(envSnap.path, "hid.txt"), "hid-edited\n");
+  // (в) staged-only: stage new content, then restore worktree to base
+  writeFileSync(join(envSnap.path, "staged.txt"), "stagedmod\n");
+  git(envSnap.path, ["add", "staged.txt"]);
+  writeFileSync(join(envSnap.path, "staged.txt"), "staged-base\n");
+  // (г) deleted hidden file (sparse-checkout off)
+  git(envSnap.path, ["update-index", "--skip-worktree", "delhid.txt"]);
+  rmSync(join(envSnap.path, "delhid.txt"));
+  // (д) symlink with skip-worktree target changed
+  git(envSnap.path, ["update-index", "--skip-worktree", "sym"]);
+  rmSync(join(envSnap.path, "sym"));
+  symlinkSync("target-b.txt", join(envSnap.path, "sym"));
+  // (ж) intent-to-add: normal newf, ignored with -N -f, and deleted ita
+  writeFileSync(join(envSnap.path, "newf.txt"), "ita-newf\n");
+  git(envSnap.path, ["add", "-N", "newf.txt"]);
+  writeFileSync(join(envSnap.path, "ignored.tmp"), "ita-ignored\n");
+  git(envSnap.path, ["add", "-N", "-f", "ignored.tmp"]);
+  writeFileSync(join(envSnap.path, "gone-ita.txt"), "gone\n");
+  git(envSnap.path, ["add", "-N", "gone-ita.txt"]);
+  rmSync(join(envSnap.path, "gone-ita.txt"));
+  // untracked file
+  writeFileSync(join(envSnap.path, "untracked.txt"), "untracked-data\n");
+
+  const idxBeforeFiles = git(envSnap.path, ["ls-files", "-s", "-v"]);
+  const idxBeforeDebug = git(envSnap.path, ["ls-files", "--debug"]);
+
+  const w = makeWorld({
+    envs: [envSnap],
+    threads: {
+      [envSnap.id]: [
+        { ...idle({ t: Date.now() }, envSnap.id), archivedAt: Date.now() },
+      ],
+    },
+  });
+  await w.jan.onThreadArchived({
+    id: "t_e2e",
+    environmentId: envSnap.id,
+    parentThreadId: "c_1",
+  });
+  // Real index entries and flags must not be altered by snapshot
+  assert.equal(git(envSnap.path, ["ls-files", "-s", "-v"]), idxBeforeFiles);
+  assert.equal(git(envSnap.path, ["ls-files", "--debug"]), idxBeforeDebug);
+
+  const ref = "refs/orchestrator/rescue/t_e2e";
+  const restoreDir = join(base, "restored-e2e");
+  git(repo, ["worktree", "add", restoreDir, `${ref}^1`]);
+  git(restoreDir, ["stash", "apply", "--index", ref]);
+  assert.equal(readFileSync(join(restoreDir, "hid.txt"), "utf8"), "hid-edited\n");
+  assert.equal(git(restoreDir, ["show", ":staged.txt"]), "stagedmod");
+  assert.match(git(restoreDir, ["status", "--short"]), /MM staged\.txt/);
+  assert.equal(existsSync(join(restoreDir, "delhid.txt")), false);
+  assert.equal(execFileSync("readlink", [join(restoreDir, "sym")], { encoding: "utf8" }).trim(), "target-b.txt");
+  assert.equal(readFileSync(join(restoreDir, "newf.txt"), "utf8"), "ita-newf\n");
+  assert.equal(readFileSync(join(restoreDir, "ignored.tmp"), "utf8"), "ita-ignored\n");
+  assert.equal(readFileSync(join(restoreDir, "untracked.txt"), "utf8"), "untracked-data\n");
+  assert.equal(existsSync(join(restoreDir, "gone-ita.txt")), false);
+  git(repo, ["worktree", "remove", "--force", restoreDir]);
+
+  // (е) Cone sparse-checkout outside cone = clean (not deleted)
+  const envSparse = addEnv(repo, base, "sparse");
+  git(envSparse.path, ["sparse-checkout", "init", "--cone"]);
+  git(envSparse.path, ["sparse-checkout", "set", "sub"]);
+  assert.equal(existsSync(join(envSparse.path, "outside", "out.txt")), false);
+  const wSparse = makeWorld({
+    envs: [envSparse],
+    threads: {
+      [envSparse.id]: [
+        { ...idle({ t: Date.now() }, envSparse.id), archivedAt: Date.now() },
+      ],
+    },
+  });
+  await wSparse.jan.onThreadArchived({
+    id: "t_sparse",
+    environmentId: envSparse.id,
+    parentThreadId: "c_1",
+  });
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", "refs/orchestrator/rescue/t_sparse"]),
+    "",
+  );
+  // Deleting inside cone is a real hidden change -> saved
+  git(envSparse.path, ["update-index", "--skip-worktree", "sub/incone.txt"]);
+  rmSync(join(envSparse.path, "sub", "incone.txt"));
+  await wSparse.jan.onThreadArchived({
+    id: "t_sparse2",
+    environmentId: envSparse.id,
+    parentThreadId: "c_1",
+  });
+  git(repo, ["rev-parse", "--verify", "refs/orchestrator/rescue/t_sparse2"]);
+
+  // (з) stash create nonzero exit with empty stdout -> partial / rescue-failed
+  const envFailStash = addEnv(repo, base, "fail-stash");
+  writeFileSync(join(envFailStash.path, "hid.txt"), "dirty\n");
+  const wFail = makeWorld({
+    envs: [envFailStash],
+    threads: {
+      [envFailStash.id]: [
+        { ...idle({ t: Date.now() }, envFailStash.id), archivedAt: Date.now() },
+      ],
+    },
+    cmd: {
+      run: async (f, a, o) =>
+        a.includes("stash") && a.includes("create")
+          ? { exitCode: 1, stdout: "", stderr: "" }
+          : realCmd.run(f, a, o),
+    },
+  });
+  await wFail.jan.onThreadArchived({
+    id: "t_stash_fail",
+    environmentId: envFailStash.id,
+    parentThreadId: "c_1",
+  });
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", "refs/orchestrator/rescue/t_stash_fail"]),
+    "",
+  );
+  assert.match(wFail.sent[0]!.text, /НЕ удался/);
+});
+
+test("§15.2 deferred branch queue: A->X->A races, restart with 0 envs, prunable wait, and held in report", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  // 1. Race (a): A -> X -> A between watermark check and prepare -> abort, held branch-reflog-changed
+  const eRaceA = addEnv(repo, base, "race-a", { createdAt: clock.t - 2 * 3_600_000 });
+  const tipA = git(eRaceA.path, ["rev-parse", "HEAD"]);
+  let raceATriggered = false;
+  const wA = makeWorld({
+    envs: [eRaceA],
+    threads: { [eRaceA.id]: [idle({ t: clock.t }, eRaceA.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforePrepare: ({ commonDir, branch }) => {
+        if (raceATriggered || branch !== eRaceA.branchName) return;
+        raceATriggered = true;
+        writeFileSync(join(repo, "rx.txt"), "rx\n");
+        const t = git(repo, ["rev-parse", "HEAD^{tree}"]);
+        const xSha = git(repo, ["commit-tree", t, "-p", tipA, "-m", "race X"]);
+        git(repo, ["update-ref", `refs/heads/${branch}`, xSha, tipA]);
+        git(repo, ["update-ref", `refs/heads/${branch}`, tipA, xSha]);
+        assert.ok(commonDir.length > 0);
+      },
+    },
+  });
+  addPlainDelegation(wA, {
+    taskKey: "T-RA",
+    env: eRaceA,
+    threadId: `thr_${eRaceA.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wA.jan.run();
+  assert.equal(wA.janitor.pendingBranches().length, 1);
+  git(repo, ["worktree", "remove", "--force", eRaceA.path]);
+  await wA.jan.run();
+  const rowA = wA.janitor.branchPendingRows()[0]!;
+  assert.equal(rowA.state, "held");
+  assert.equal(rowA.reason, "branch-reflog-changed");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${eRaceA.branchName}`]), tipA);
+  const repA = await wA.jan.report();
+  assert.ok(repA.abandoned.some((i) => i.branch === eRaceA.branchName && i.reason === "branch-reflog-changed"));
+
+  // 2. Race (b): attempt update-ref while prepare holds lock -> cannot lock ref; commit succeeds
+  const eRaceB = addEnv(repo, base, "race-b", { createdAt: clock.t - 2 * 3_600_000 });
+  const tipB = git(eRaceB.path, ["rev-parse", "HEAD"]);
+  let lockDenied = false;
+  const wB = makeWorld({
+    envs: [eRaceB],
+    threads: { [eRaceB.id]: [idle({ t: clock.t }, eRaceB.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforeCommit: ({ branch }) => {
+        if (branch !== eRaceB.branchName) return;
+        const xSha = git(repo, ["commit-tree", git(repo, ["rev-parse", "HEAD^{tree}"]), "-p", tipB, "-m", "locked X"]);
+        try {
+          execFileSync("git", ["-C", repo, "update-ref", `refs/heads/${branch}`, xSha], { stdio: "pipe" });
+        } catch (err) {
+          const msg = String((err as { stderr?: Buffer }).stderr ?? "");
+          assert.match(msg, /cannot lock ref/i);
+          lockDenied = true;
+        }
+      },
+    },
+  });
+  addPlainDelegation(wB, {
+    taskKey: "T-RB",
+    env: eRaceB,
+    threadId: `thr_${eRaceB.id}`,
+    status: "cancelled",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wB.jan.run();
+  git(repo, ["worktree", "remove", "--force", eRaceB.path]);
+  // New janitor instance with 0 envs and empty repoRoots -> processes via repo_common_dir
+  const wB2 = makeWorld({
+    envs: [],
+    threads: {},
+    clock,
+    branchDeleteHooks: wB.deps.branchDeleteHooks,
+  });
+  const dbB = (wB.store as unknown as { db: import("better-sqlite3").Database }).db;
+  const jB2 = createJanitor({
+    ...wB2.deps,
+    janitor: new JanitorStore(dbB),
+    store: new DelegationStore(dbB),
+  });
+  const resB2 = await jB2.run();
+  assert.equal(lockDenied, true);
+  assert.equal(resB2.removedBranches, 1);
+  assert.equal(new JanitorStore(dbB).branchPendingRows()[0]!.state, "deleted");
+  assert.throws(() => git(repo, ["rev-parse", "--verify", eRaceB.branchName]));
+
+  // 3. Race (c): drop stdin after prepare without commit -> branch & reflog intact, no .lock left, row stays pending
+  const eRaceC = addEnv(repo, base, "race-c", { createdAt: clock.t - 2 * 3_600_000 });
+  const wC = makeWorld({
+    envs: [eRaceC],
+    threads: { [eRaceC.id]: [idle({ t: clock.t }, eRaceC.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforeCommit: () => true,
+    },
+  });
+  addPlainDelegation(wC, {
+    taskKey: "T-RC",
+    env: eRaceC,
+    threadId: `thr_${eRaceC.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wC.jan.run();
+  git(repo, ["worktree", "remove", "--force", eRaceC.path]);
+  await wC.jan.run();
+  assert.equal(wC.janitor.branchPendingRows()[0]!.state, "pending");
+  git(repo, ["rev-parse", "--verify", eRaceC.branchName]);
+  assert.equal(existsSync(join(repo, ".git", "refs", "heads", `${eRaceC.branchName}.lock`)), false);
+});
+
+test("§15.2 empty shells: rmdir removes old empty thr_<id>-<n> shells, even at 0 envs; protects live/young/non-empty/non-matching", async () => {
+  const { repo, base } = makeRepo();
+  const shellsRoot = join(base, "wt-shells");
+  mkdirSync(shellsRoot, { recursive: true });
+  const clock = { t: 1_700_000_000_000 };
+
+  const eDone = addShellEnv(repo, shellsRoot, "thr_abc1-1", "repo", "bb/sh1", "e_sh1");
+  const eLive = addShellEnv(repo, shellsRoot, "thr_abc2-1", "repo", "bb/sh2", "e_sh2");
+  const nonEmptyShell = join(shellsRoot, "thr_abc3-2");
+  mkdirSync(nonEmptyShell, { recursive: true });
+  writeFileSync(join(nonEmptyShell, "keep.txt"), "data\n");
+  const youngShell = join(shellsRoot, "thr_abc4-1");
+  mkdirSync(youngShell, { recursive: true });
+  const foreignDir = join(shellsRoot, "not-a-shell");
+  mkdirSync(foreignDir, { recursive: true });
+
+  // Backdate mtime > 15m for old shells; keep youngShell fresh (< 15m)
+  const oldSec = (clock.t - 20 * 60_000) / 1000;
+  utimesSync(join(shellsRoot, "thr_abc1-1"), oldSec, oldSec);
+  utimesSync(nonEmptyShell, oldSec, oldSec);
+  utimesSync(foreignDir, oldSec, oldSec);
+  const youngSec = (clock.t - 5 * 60_000) / 1000;
+  utimesSync(youngShell, youngSec, youngSec);
+
+  const w = makeWorld({
+    envs: [eDone, eLive],
+    threads: {
+      [eDone.id]: [idle({ t: clock.t }, eDone.id)],
+      [eLive.id]: [{ ...idle({ t: clock.t }, eLive.id), status: "active" }],
+    },
+    clock,
+    worktreesRoot: shellsRoot,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-SH1",
+    env: eDone,
+    threadId: `thr_${eDone.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+
+  // First run archives eDone and saves worktreesRoots
+  await w.jan.run();
+  // Simulate BB retiring eDone's nested repo dir, leaving empty thr_abc1-1
+  git(repo, ["worktree", "remove", "--force", eDone.path]);
+  utimesSync(join(shellsRoot, "thr_abc1-1"), oldSec, oldSec);
+
+  // Second run: even with 0 envs returned by BB, saved worktreesRoots triggers rmdir of thr_abc1-1!
+  const w0 = createJanitor({
+    ...w.deps,
+    bbCli: {
+      run: async (args) => {
+        if (args.join(" ").startsWith("environment list")) return ok("[]");
+        return w.deps.bbCli.run(args);
+      },
+    },
+  });
+  const res0 = await w0.run();
+  assert.equal(res0.emptyShellsRemoved, 1);
+  assert.equal(existsSync(join(shellsRoot, "thr_abc1-1")), false);
+  assert.equal(existsSync(nonEmptyShell), true);
+  assert.equal(existsSync(youngShell), true);
+  assert.equal(existsSync(foreignDir), true);
+
+  // If environment list fails, empty shells are NOT touched (fail-closed)
+  const preEmpty = join(shellsRoot, "thr_abc5-1");
+  mkdirSync(preEmpty, { recursive: true });
+  utimesSync(preEmpty, oldSec, oldSec);
+  const wFailEnv = createJanitor({
+    ...w.deps,
+    bbCli: {
+      run: async (args) => {
+        if (args.join(" ").startsWith("environment list")) return fail("api down");
+        return w.deps.bbCli.run(args);
+      },
+    },
+  });
+  const resFail = await wFailEnv.run();
+  assert.equal(resFail.emptyShellsRemoved, 0);
+  assert.equal(existsSync(preEmpty), true);
+
+  // Corrupt worktreesRoots skips shell cleanup without overwriting meta
+  w.janitor.setMeta("worktreesRoots", "{corrupt");
+  const resCorrupt = await w0.run();
+  assert.equal(resCorrupt.emptyShellsRemoved, 0);
+  assert.equal(existsSync(preEmpty), true);
+  assert.equal(w.janitor.meta("worktreesRoots"), "{corrupt");
+});
+
+test("§15.2 afterZeroCommitFinish: crash-before-reissue, markFailedFinal, reissued, stalled-with-successor, deleted hidden, head-changed, expired reflog", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  const eCrash = addEnv(repo, base, "zc-crash", { createdAt: clock.t - 4 * 3_600_000 });
+  const eFail = addEnv(repo, base, "zc-fail", { createdAt: clock.t - 4 * 3_600_000 });
+  const eReissued = addEnv(repo, base, "zc-reis", { createdAt: clock.t - 4 * 3_600_000 });
+  const eSucc = addEnv(repo, base, "zc-succ", { createdAt: clock.t - 4 * 3_600_000 });
+  const eSuccChild = addEnv(repo, base, "zc-succ-c", { createdAt: clock.t - 4 * 3_600_000 });
+  const eDelHid = addEnv(repo, base, "zc-delh", { createdAt: clock.t - 4 * 3_600_000 });
+  git(eDelHid.path, ["update-index", "--skip-worktree", "f.txt"]);
+  rmSync(join(eDelHid.path, "f.txt"));
+  const eHeadMove = addEnv(repo, base, "zc-hmov", { createdAt: clock.t - 4 * 3_600_000 });
+  const eExpired = addEnv(repo, base, "zc-exp", { createdAt: clock.t - 4 * 3_600_000 });
+  git(eExpired.path, ["reflog", "expire", "--expire=now", `refs/heads/${eExpired.branchName}`]);
+
+  let headMoved = false;
+  const w = makeWorld({
+    envs: [eCrash, eFail, eReissued, eSucc, eSuccChild, eDelHid, eExpired],
+    threads: {
+      [eCrash.id]: [idle({ t: clock.t }, eCrash.id)],
+      [eFail.id]: [idle({ t: clock.t }, eFail.id)],
+      [eReissued.id]: [idle({ t: clock.t }, eReissued.id)],
+      [eSucc.id]: [idle({ t: clock.t }, eSucc.id)],
+      [eSuccChild.id]: [{ ...idle({ t: clock.t }, eSuccChild.id), status: "active" }],
+      [eDelHid.id]: [idle({ t: clock.t }, eDelHid.id)],
+      [eExpired.id]: [idle({ t: clock.t }, eExpired.id)],
+    },
+    clock,
+  });
+
+  // 1. crash-before-reissue: setOutcomeStatus writes reissue-decision-pending, then finalizeChain sets decidedAt
+  const dCrash = addPlainDelegation(w, {
+    taskKey: "T-ZC1",
+    env: eCrash,
+    threadId: `thr_${eCrash.id}`,
+    status: "running",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: null,
+  });
+  w.store.setOutcomeStatus(dCrash, "quota", clock.t - 3 * 3_600_000);
+
+  // 2. markFailedFinal
+  const dFail = addPlainDelegation(w, {
+    taskKey: "T-ZC2",
+    env: eFail,
+    threadId: `thr_${eFail.id}`,
+    status: "running",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: null,
+  });
+  w.store.markFailedFinal(dFail, "auto-fallback-off", clock.t - 2 * 3_600_000);
+
+  // 3. reissued
+  addPlainDelegation(w, {
+    taskKey: "T-ZC3",
+    env: eReissued,
+    threadId: `thr_${eReissued.id}`,
+    status: "reissued",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+
+  // 4. stalled with chain-exhausted BUT active reissue_of successor
+  const dSucc = addPlainDelegation(w, {
+    taskKey: "T-ZC4",
+    env: eSucc,
+    threadId: `thr_${eSucc.id}`,
+    status: "stalled",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 3 * 3_600_000,
+    setupErrors: [{ step: "chain-exhausted", message: `stale@${clock.t - 2 * 3_600_000}` }],
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZC4",
+    env: eSuccChild,
+    threadId: `thr_${eSuccChild.id}`,
+    status: "running",
+    createdAt: clock.t - 30 * 60_000,
+    finishedAt: null,
+    reissueOf: dSucc,
+  });
+
+  // 5. deleted hidden sole change & 6. expired reflog
+  addPlainDelegation(w, {
+    taskKey: "T-ZC5",
+    env: eDelHid,
+    threadId: `thr_${eDelHid.id}`,
+    status: "done",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-ZC6",
+    env: eExpired,
+    threadId: `thr_${eExpired.id}`,
+    status: "done",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+
+  const res1 = await w.jan.run();
+  assert.equal(res1.removedCopies, 2);
+  assert.deepEqual(w.archivedCalls.sort(), [`thr_${eFail.id}`, `thr_${eReissued.id}`].sort());
+  assert.equal(w.janitor.item(eCrash.id)!.reason, "reissue-undecided");
+  assert.equal(w.janitor.item(eSucc.id)!.reason, "reissue-undecided");
+  assert.notEqual(w.janitor.item(eDelHid.id)!.reason, "zero-commit-ready");
+  assert.equal(w.janitor.item(eExpired.id)!.reason, "reflog-unknown");
+
+  // finalizeChain decides at current clock.t -> waits 1h from decidedAt, then removes
+  w.store.finalizeChain(dCrash, "quota", "exhausted", w.clock.t);
+  const wCrashOnly = makeWorld({
+    envs: [eCrash],
+    threads: { [eCrash.id]: [idle({ t: w.clock.t }, eCrash.id)] },
+    clock: w.clock,
+  });
+  const dbCrash = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  const jCrashOnly = createJanitor({
+    ...wCrashOnly.deps,
+    janitor: new JanitorStore(dbCrash),
+    store: new DelegationStore(dbCrash),
+  });
+  const resMid = await jCrashOnly.run();
+  assert.equal(resMid.removedCopies, 0);
+  assert.equal(new JanitorStore(dbCrash).item(eCrash.id)!.reason, "zero-commit-wait");
+
+  w.clock.t += 61 * 60_000;
+  const resAfterDecided = await jCrashOnly.run();
+  assert.equal(resAfterDecided.removedCopies, 1);
+
+  // HEAD moved between scan and pre-archive re-read -> head-changed
+  const wHead = makeWorld({
+    envs: [eHeadMove],
+    threads: { [eHeadMove.id]: [idle({ t: clock.t }, eHeadMove.id)] },
+    clock,
+    onThreadListCall: (c) => {
+      if (c === 3 && !headMoved) {
+        headMoved = true;
+        commitIn(eHeadMove.path, "race-head.txt", "feat: head moved");
+      }
+    },
+  });
+  addPlainDelegation(wHead, {
+    taskKey: "T-ZHM",
+    env: eHeadMove,
+    threadId: `thr_${eHeadMove.id}`,
+    status: "done",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  const resHead = await wHead.jan.run();
+  assert.equal(resHead.removedCopies, 0);
+  assert.equal(wHead.janitor.item(eHeadMove.id)!.reason, "head-changed");
+});
+
+test("§15.2 supersededAfterTaskDone: final/post-release/unfinalized/orphan/unfinished/null-terminal/hidden-only/sparse/symlink/pathspec edge cases", async () => {
+  const { repo, base } = makeRepo();
+  writeFileSync(join(repo, ".gitignore"), "ignored.log\n");
+  writeFileSync(join(repo, "ignored.log"), "v1\n");
+  symlinkSync("ignored.log", join(repo, "sym-link"));
+  writeFileSync(join(repo, ":colon.txt"), "c0\n");
+  writeFileSync(join(repo, "star*name.txt"), "s0\n");
+  git(repo, ["--literal-pathspecs", "add", ".gitignore", "sym-link", ":colon.txt", "star*name.txt"]);
+  git(repo, ["commit", "-m", "feat: base fixtures"]);
+  git(repo, ["push", "origin", "main"]);
+
+  const clock = { t: 1_700_000_000_000 };
+  const completedAt = clock.t - 60 * 3_600_000;
+
+  // A: Final round (branch === rel.branch) and post-release delegation are NEVER superseded
+  const eFinal = addEnv(repo, base, "sup-fin", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eFinal.path, "fin.txt", "feat: final branch");
+  git(repo, ["push", "origin", eFinal.branchName]);
+  const finSha = git(eFinal.path, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "main"]);
+  git(repo, ["merge", "--ff-only", eFinal.branchName]);
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+
+  const ePost = addEnv(repo, base, "sup-post", { createdAt: completedAt + 1_000 });
+  commitIn(ePost.path, "post.txt", "feat: after release");
+  writeFileSync(join(ePost.path, "post-wip.txt"), "after-release\n");
+
+  // B: Stalled without chain-exhausted -> reissue-undecided; reflog orphan -> unpushed-commits; null terminal_at -> superseded-time-unknown
+  const eUnfinDel = addEnv(repo, base, "sup-udel", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eUnfinDel.path, "ud.txt", "feat: stalled no marker");
+  const eOrphan = addEnv(repo, base, "sup-orph", { createdAt: clock.t - 100 * 3_600_000 });
+  const baseOrph = git(eOrphan.path, ["rev-parse", "HEAD"]);
+  commitIn(eOrphan.path, "lost.txt", "feat: orphan work");
+  git(eOrphan.path, ["reset", "--hard", baseOrph]);
+  commitIn(eOrphan.path, "top.txt", "feat: new tip");
+
+  // C: Hidden-only superseded + pre-existing rescue gaps (<id> and <id>-3 -> picks <id>-4)
+  const eHidOnly = addEnv(repo, base, "sup-hidonly", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eHidOnly.path, "h1.txt", "feat: hidden commit");
+  git(eHidOnly.path, ["update-index", "--skip-worktree", ":colon.txt"]);
+  writeFileSync(join(eHidOnly.path, ":colon.txt"), "c1\n");
+  git(eHidOnly.path, ["update-index", "--assume-unchanged", "star*name.txt"]);
+  writeFileSync(join(eHidOnly.path, "star*name.txt"), "s1\n");
+
+  const fakeTree = git(repo, ["rev-parse", "HEAD^{tree}"]);
+  const fakeParent = git(repo, ["rev-parse", "HEAD"]);
+  const fakeCommit1 = git(repo, ["commit-tree", fakeTree, "-p", fakeParent, "-p", fakeParent, "-m", "old rescue 1"]);
+  const fakeCommit3 = git(repo, ["commit-tree", fakeTree, "-p", fakeParent, "-p", fakeParent, "-m", "old rescue 3"]);
+  git(repo, ["update-ref", `refs/orchestrator/rescue/thr_${eHidOnly.id}`, fakeCommit1]);
+  git(repo, ["update-ref", `refs/orchestrator/rescue/thr_${eHidOnly.id}-3`, fakeCommit3]);
+
+  const w = makeWorld({
+    envs: [eFinal, ePost, eUnfinDel, eOrphan, eHidOnly],
+    threads: {
+      [eFinal.id]: [idle({ t: clock.t }, eFinal.id)],
+      [ePost.id]: [idle({ t: clock.t }, ePost.id)],
+      [eUnfinDel.id]: [idle({ t: clock.t }, eUnfinDel.id)],
+      [eOrphan.id]: [idle({ t: clock.t }, eOrphan.id)],
+      [eHidOnly.id]: [idle({ t: clock.t }, eHidOnly.id)],
+    },
+    clock,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-SF",
+    env: eFinal,
+    threadId: `thr_${eFinal.id}`,
+    status: "done",
+    createdAt: completedAt - 10 * 3_600_000,
+    finishedAt: completedAt - 5 * 3_600_000,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-SF",
+    env: ePost,
+    threadId: `thr_${ePost.id}`,
+    status: "done",
+    createdAt: completedAt + 2_000,
+    finishedAt: completedAt + 3_000,
+  });
+  const relFin = w.store.insertRelease({
+    taskKey: "T-SF",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: eFinal.branchName,
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(relFin.id, { status: "published", publishedSha: pubSha, headSha: finSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(completedAt, relFin.id);
+
+  // Separate tasks with no post-release delegations
+  addPlainDelegation(w, {
+    taskKey: "T-SUD",
+    env: eUnfinDel,
+    threadId: `thr_${eUnfinDel.id}`,
+    status: "stalled",
+    createdAt: completedAt - 10 * 3_600_000,
+    finishedAt: completedAt - 5 * 3_600_000,
+  });
+  const relSud = w.store.insertRelease({
+    taskKey: "T-SUD",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(relSud.id, { status: "published", publishedSha: pubSha });
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(completedAt, relSud.id);
+
+  addPlainDelegation(w, {
+    taskKey: "T-SO",
+    env: eOrphan,
+    threadId: `thr_${eOrphan.id}`,
+    status: "failed",
+    createdAt: completedAt - 10 * 3_600_000,
+    finishedAt: completedAt - 5 * 3_600_000,
+    setupErrors: [{ step: "chain-exhausted", message: `auto-fallback-off@${completedAt - 4 * 3_600_000}` }],
+  });
+  const relSo = w.store.insertRelease({
+    taskKey: "T-SO",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(relSo.id, { status: "published", publishedSha: pubSha });
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(completedAt, relSo.id);
+
+  addPlainDelegation(w, {
+    taskKey: "T-SHO",
+    env: eHidOnly,
+    threadId: `thr_${eHidOnly.id}`,
+    status: "failed",
+    createdAt: completedAt - 10 * 3_600_000,
+    finishedAt: completedAt - 5 * 3_600_000,
+    setupErrors: [{ step: "chain-exhausted", message: `auto-fallback-off@${completedAt - 4 * 3_600_000}` }],
+  });
+  const relSho = w.store.insertRelease({
+    taskKey: "T-SHO",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(relSho.id, { status: "published", publishedSha: pubSha });
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(completedAt, relSho.id);
+
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 1);
+  assert.deepEqual(w.archivedCalls, [`thr_${eHidOnly.id}`]);
+  assert.equal(w.janitor.item(eUnfinDel.id)!.reason, "reissue-undecided");
+  assert.equal(w.janitor.item(eOrphan.id)!.reason, "unpushed-commits");
+  assert.notEqual(w.janitor.item(ePost.id)!.reason, "superseded-ready");
+  // Advance past afterMergeMs (15m) checking only ePost: post-release dirty copy stays "dirty" (never superseded)
+  const wPostOnly = makeWorld({
+    envs: [ePost],
+    threads: { [ePost.id]: [idle({ t: clock.t }, ePost.id)] },
+    clock: { t: clock.t + 20 * 60_000 },
+  });
+  const jPostOnly = createJanitor({
+    ...wPostOnly.deps,
+    janitor: new JanitorStore(db),
+    store: new DelegationStore(db),
+  });
+  const resPost = await jPostOnly.run();
+  assert.equal(resPost.removedCopies, 0);
+  assert.equal(new JanitorStore(db).item(ePost.id)!.reason, "dirty");
+  // Picked -4 (never filled gap -2) and restored :colon.txt + star*name.txt cleanly
+  const rescueRef = `refs/orchestrator/rescue/thr_${eHidOnly.id}-4`;
+  git(repo, ["rev-parse", "--verify", rescueRef]);
+  const rDir = join(base, "r-hidonly");
+  git(repo, ["worktree", "add", rDir, `${rescueRef}^1`]);
+  git(rDir, ["stash", "apply", "--index", rescueRef]);
+  assert.equal(readFileSync(join(rDir, ":colon.txt"), "utf8"), "c1\n");
+  assert.equal(readFileSync(join(rDir, "star*name.txt"), "utf8"), "s1\n");
+  git(repo, ["worktree", "remove", "--force", rDir]);
+
+  // Symlink whose target text stayed equal while ignored target file changed -> clean (no rescue!)
+  const eSym = addEnv(repo, base, "sym-target");
+  git(eSym.path, ["update-index", "--skip-worktree", "sym-link"]);
+  writeFileSync(join(eSym.path, "ignored.log"), "v2-modified-target\n");
+  const wSym = makeWorld({
+    envs: [eSym],
+    threads: { [eSym.id]: [{ ...idle({ t: clock.t }, eSym.id), archivedAt: clock.t }] },
+    clock,
+  });
+  await wSym.jan.onThreadArchived({ id: "t_sym_clean", environmentId: eSym.id, parentThreadId: "c_1" });
+  assert.equal(git(repo, ["for-each-ref", "--format=%(refname)", "refs/orchestrator/rescue/t_sym_clean"]), "");
+  assert.deepEqual(wSym.sent, []);
+
+  // Non-cone sparse-checkout with deleted skip-worktree file -> hidden-unknown (fail-closed)
+  const eNonCone = addEnv(repo, base, "noncone", { createdAt: clock.t - 4 * 3_600_000 });
+  git(eNonCone.path, ["config", "core.sparseCheckout", "true"]);
+  git(eNonCone.path, ["config", "core.sparseCheckoutCone", "false"]);
+  git(eNonCone.path, ["update-index", "--skip-worktree", ":colon.txt"]);
+  rmSync(join(eNonCone.path, ":colon.txt"));
+  const wNonCone = makeWorld({
+    envs: [eNonCone],
+    threads: { [eNonCone.id]: [idle({ t: clock.t }, eNonCone.id)] },
+    clock,
+  });
+  addPlainDelegation(wNonCone, {
+    taskKey: "T-NC",
+    env: eNonCone,
+    threadId: `thr_${eNonCone.id}`,
+    status: "done",
+    createdAt: clock.t - 4 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  const resNc = await wNonCone.jan.run();
+  assert.equal(resNc.removedCopies, 0);
+  assert.equal(wNonCone.janitor.item(eNonCone.id)!.reason, "hidden-unknown");
+
+  // Release with terminal_at IS NULL -> superseded-time-unknown (does not touch terminal_at)
+  const eNullTerm = addEnv(repo, base, "sup-nullt", { createdAt: clock.t - 100 * 3_600_000 });
+  commitIn(eNullTerm.path, "nt.txt", "feat: null terminal_at");
+  const wNt = makeWorld({
+    envs: [eNullTerm],
+    threads: { [eNullTerm.id]: [idle({ t: clock.t }, eNullTerm.id)] },
+    clock,
+  });
+  addPlainDelegation(wNt, {
+    taskKey: "T-NT",
+    env: eNullTerm,
+    threadId: `thr_${eNullTerm.id}`,
+    status: "done",
+    createdAt: completedAt - 10 * 3_600_000,
+    finishedAt: completedAt - 5 * 3_600_000,
+  });
+  const relNt = wNt.store.insertRelease({
+    taskKey: "T-NT",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  wNt.store.updateRelease(relNt.id, { status: "published", publishedSha: pubSha });
+  const dbNt = (wNt.store as unknown as { db: import("better-sqlite3").Database }).db;
+  dbNt.prepare(`UPDATE releases SET terminal_at = NULL WHERE id = ?`).run(relNt.id);
+  const resNt = await wNt.jan.run();
+  assert.equal(resNt.removedCopies, 0);
+  assert.equal(wNt.janitor.item(eNullTerm.id)!.reason, "superseded-time-unknown");
+  assert.equal(wNt.store.getRelease(relNt.id)!.terminal_at, null);
+});
+
+test("§15.2 deferred queue & shells edge cases: branch-moved, prunable wait, repo-gone, expired reflog, held notify, symlink shell", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+
+  // 1. branch-moved before queue dequeue -> held branch-moved
+  const eMoved = addEnv(repo, base, "dq-moved", { createdAt: clock.t - 2 * 3_600_000 });
+  const wM = makeWorld({
+    envs: [eMoved],
+    threads: { [eMoved.id]: [idle({ t: clock.t }, eMoved.id)] },
+    clock,
+  });
+  addPlainDelegation(wM, {
+    taskKey: "T-DQM",
+    env: eMoved,
+    threadId: `thr_${eMoved.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wM.jan.run();
+  const oldTip = git(eMoved.path, ["rev-parse", "HEAD"]);
+  git(repo, ["worktree", "remove", "--force", eMoved.path]);
+  const newTip = git(repo, ["commit-tree", git(repo, ["rev-parse", "HEAD^{tree}"]), "-p", oldTip, "-m", "moved"]);
+  git(repo, ["update-ref", `refs/heads/${eMoved.branchName}`, newTip, oldTip]);
+  const resM = await wM.jan.run();
+  assert.equal(resM.removedBranches, 0);
+  assert.equal(wM.janitor.branchPendingRows()[0]!.state, "held");
+  assert.equal(wM.janitor.branchPendingRows()[0]!.reason, "branch-moved");
+  assert.ok(resM.reported.some((r) => r.reason === "branch-moved"));
+  assert.ok(wM.sent.length > 0);
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${eMoved.branchName}`]), newTip);
+
+  // 2. prunable worktree keeps branch pending ("branch-open") without running git worktree prune
+  const ePrun = addEnv(repo, base, "dq-prun", { createdAt: clock.t - 2 * 3_600_000 });
+  const wP = makeWorld({
+    envs: [ePrun],
+    threads: { [ePrun.id]: [idle({ t: clock.t }, ePrun.id)] },
+    clock,
+  });
+  addPlainDelegation(wP, {
+    taskKey: "T-DQP",
+    env: ePrun,
+    threadId: `thr_${ePrun.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wP.jan.run();
+  rmSync(ePrun.path, { recursive: true, force: true }); // dir gone, metadata remains -> prunable!
+  const resP = await wP.jan.run();
+  assert.equal(resP.removedBranches, 0);
+  assert.equal(wP.janitor.branchPendingRows()[0]!.state, "pending");
+  assert.equal(wP.janitor.branchPendingRows()[0]!.reason, "branch-open");
+  git(repo, ["rev-parse", "--verify", ePrun.branchName]);
+
+  // 3. expired reflog on queued branch -> held reflog-unknown
+  const eExpQ = addEnv(repo, base, "dq-exp", { createdAt: clock.t - 2 * 3_600_000 });
+  const wE = makeWorld({
+    envs: [eExpQ],
+    threads: { [eExpQ.id]: [idle({ t: clock.t }, eExpQ.id)] },
+    clock,
+  });
+  addPlainDelegation(wE, {
+    taskKey: "T-DQE",
+    env: eExpQ,
+    threadId: `thr_${eExpQ.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await wE.jan.run();
+  git(repo, ["worktree", "remove", "--force", eExpQ.path]);
+  git(repo, ["reflog", "expire", "--expire=now", `refs/heads/${eExpQ.branchName}`]);
+  await wE.jan.run();
+  assert.equal(wE.janitor.branchPendingRows()[0]!.state, "held");
+  assert.equal(wE.janitor.branchPendingRows()[0]!.reason, "reflog-unknown");
+
+  // 4. missing repo_common_dir -> state = repo-gone
+  wP.janitor.addBranchPending(
+    {
+      envId: "e_gone",
+      threadId: "t_gone",
+      taskKey: "T-GONE",
+      repoCommonDir: join(base, "missing-repo-dir", ".git"),
+      repoRoot: join(base, "missing-repo-dir"),
+      branch: "bb/gone",
+      tipSha: oldTip,
+      reflogCount: 1,
+      reflogTop: `${oldTip} 0 branch: Created`,
+      reflogBase: `${oldTip} 0 branch: Created`,
+      coverRefs: [],
+    },
+    clock.t,
+  );
+  git(repo, ["worktree", "prune"]);
+  await wP.jan.run();
+  assert.equal(wP.janitor.branchPendingRows().find((r) => r.branch === "bb/gone")!.state, "repo-gone");
+
+  // 5. symlink shell matching /^thr_[a-z0-9]+-\d+$/ in worktreesRoot is NOT removed
+  const shellsRoot = join(base, "sym-shells");
+  const realTarget = join(base, "real-empty-target");
+  mkdirSync(shellsRoot, { recursive: true });
+  mkdirSync(realTarget, { recursive: true });
+  const symShell = join(shellsRoot, "thr_sym1-1");
+  symlinkSync(realTarget, symShell);
+  const wSymSh = makeWorld({ envs: [], threads: {}, clock, worktreesRoot: shellsRoot });
+  const resSymSh = await wSymSh.jan.run();
+  assert.equal(resSymSh.emptyShellsRemoved, 0);
+  assert.equal(existsSync(symShell), true);
+  assert.equal(existsSync(realTarget), true);
+});
+
+// ── PLUG-474 review #4882 follow-ups ────────────────────────────────────
+
+/** §15.2 п.4: one superseded round of a pushed task, 60 h after release. */
+function supersededWorld(
+  label: string,
+  prep: (envPath: string) => void,
+  opts: {
+    mutateAfterSnapshot?: (envPath: string) => void;
+    extraThreads?: (env: EnvSpec) => ThreadSpec[];
+  } = {},
+) {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const completedAt = clock.t - 60 * 3_600_000;
+  const e = addEnv(repo, base, `sup-${label}`, {
+    createdAt: clock.t - 100 * 3_600_000,
+  });
+  commitIn(e.path, `${label}.txt`, `feat: ${label} round`);
+  prep(e.path);
+  commitIn(repo, `final-${label}.txt`, "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+  let armed = !!opts.mutateAfterSnapshot;
+  const cmd: CmdRunner = {
+    ...realCmd,
+    run: async (f, a, o) => {
+      const r = await realCmd.run(f, a, o);
+      if (
+        armed &&
+        r.exitCode === 0 &&
+        a.includes("update-ref") &&
+        a.some((x) => x.startsWith("refs/orchestrator/rescue/"))
+      ) {
+        armed = false;
+        opts.mutateAfterSnapshot!(e.path);
+      }
+      return r;
+    },
+  };
+  const delegThread = `thr_${e.id}`;
+  const w = makeWorld({
+    envs: [e],
+    threads: {
+      [e.id]: [
+        ...(opts.extraThreads?.(e) ?? []),
+        idle({ t: clock.t }, e.id),
+      ],
+    },
+    clock,
+    cmd,
+  });
+  addPlainDelegation(w, {
+    taskKey: `T-${label.toUpperCase()}`,
+    env: e,
+    threadId: delegThread,
+    status: "done",
+    createdAt: completedAt - 30 * 3_600_000,
+    finishedAt: completedAt - 20 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: `T-${label.toUpperCase()}`,
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    completedAt,
+    rel.id,
+  );
+  return { repo, e, w, clock, delegThread };
+}
+
+const rescueRefsOf = (repo: string, threadId: string) =>
+  git(repo, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    `refs/orchestrator/rescue/${threadId}`,
+    `refs/orchestrator/rescue/${threadId}-*`,
+  ])
+    .split("\n")
+    .filter(Boolean);
+
+test("§15.2 supersededAfterTaskDone: tree-changed for every snapshot part between snapshot and archive, new snapshot next run", async () => {
+  const dirtyTracked = (p: string) => writeFileSync(join(p, "f.txt"), "dirty\n");
+  const cases: {
+    label: string;
+    prep: (p: string) => void;
+    mutate: (p: string) => void;
+  }[] = [
+    {
+      label: "tc-tracked",
+      prep: dirtyTracked,
+      mutate: (p) => writeFileSync(join(p, "f.txt"), "dirty again\n"),
+    },
+    {
+      label: "tc-untracked",
+      prep: dirtyTracked,
+      mutate: (p) => writeFileSync(join(p, "late-untracked.txt"), "late\n"),
+    },
+    {
+      label: "tc-both",
+      prep: (p) => {
+        dirtyTracked(p);
+        writeFileSync(join(p, "u.txt"), "u0\n");
+      },
+      mutate: (p) => {
+        writeFileSync(join(p, "f.txt"), "dirty both\n");
+        writeFileSync(join(p, "u.txt"), "u1\n");
+      },
+    },
+    {
+      label: "tc-skipwt",
+      prep: dirtyTracked,
+      mutate: (p) => {
+        git(p, ["update-index", "--skip-worktree", "tc-skipwt.txt"]);
+        writeFileSync(join(p, "tc-skipwt.txt"), "hidden race\n");
+      },
+    },
+    {
+      label: "tc-head",
+      prep: dirtyTracked,
+      mutate: (p) => {
+        git(p, ["commit", "--allow-empty", "-m", "race: head moved"]);
+      },
+    },
+  ];
+  for (const c of cases) {
+    const { repo, e, w, delegThread } = supersededWorld(c.label, c.prep, {
+      mutateAfterSnapshot: c.mutate,
+    });
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 0, c.label);
+    assert.deepEqual(w.archivedCalls, [], c.label);
+    assert.equal(w.janitor.item(e.id)!.reason, "tree-changed", c.label);
+    assert.deepEqual(w.sent, [], c.label);
+    const first = rescueRefsOf(repo, delegThread);
+    assert.equal(first.length, 1, c.label);
+    // Next run over the (now unchanged) tree: a NEW snapshot ref, the
+    // old one stays as it was; the copy is archived.
+    const res2 = await w.jan.run();
+    assert.equal(res2.removedCopies, 1, c.label);
+    assert.deepEqual(w.archivedCalls, [delegThread], c.label);
+    const second = rescueRefsOf(repo, delegThread);
+    assert.equal(second.length, 2, c.label);
+    assert.ok(second.includes(first[0]!), c.label);
+    assert.ok(
+      second.some((r) => r.startsWith(`refs/orchestrator/rescue/${delegThread}-2 `)),
+      c.label,
+    );
+    assert.deepEqual(w.sent, [], c.label);
+  }
+});
+
+test("§15.2 supersededAfterTaskDone: PR opened a week ago and merged today (fresh pr.merged) → superseded-wait", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const e = addEnv(repo, base, "sup-prweek", {
+    createdAt: clock.t - 10 * 24 * 3_600_000,
+  });
+  commitIn(e.path, "pw.txt", "feat: pr round");
+  writeFileSync(join(e.path, "pw-wip.txt"), "unsaved\n");
+  commitIn(repo, "final-pw.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+  const w = makeWorld({
+    envs: [e],
+    threads: { [e.id]: [idle({ t: clock.t }, e.id)] },
+    clock,
+  });
+  const weekAgo = clock.t - 7 * 24 * 3_600_000;
+  addPlainDelegation(w, {
+    taskKey: "T-PRWEEK",
+    env: e,
+    threadId: `thr_${e.id}`,
+    status: "done",
+    createdAt: weekAgo - 3_600_000,
+    finishedAt: weekAgo - 1_800_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: "T-PRWEEK",
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "bb/pr-week-final",
+    targetAction: "pr",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET pr_state = 'open' WHERE id = ?`).run(rel.id);
+  assert.equal(w.store.transitionPrState(rel.id, ["open"], "merged"), true);
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const mergedAt = clock.t - 3_600_000;
+  // The PR itself (and every other release timestamp) is a week old;
+  // only the merge — the retained pr.merged event — is from today.
+  db.prepare(
+    `UPDATE releases SET created_at = ?, updated_at = ?, terminal_at = ?, pr_closed_at = ? WHERE id = ?`,
+  ).run(weekAgo, weekAgo, weekAgo, mergedAt, rel.id);
+  const ev = db
+    .prepare(`UPDATE events SET created_at = ? WHERE kind = 'pr.merged'`)
+    .run(mergedAt);
+  assert.equal(ev.changes, 1);
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 0);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.equal(w.janitor.item(e.id)!.reason, "superseded-wait");
+  assert.equal(rescueRefsOf(repo, `thr_${e.id}`).length, 0);
+});
+
+test("§15.2 supersededAfterTaskDone: snapshot goes under the delegation thread even when a child thread is listed first", async () => {
+  const { repo, e, w, delegThread } = supersededWorld(
+    "child-first",
+    (p) => writeFileSync(join(p, "f.txt"), "dirty\n"),
+    {
+      extraThreads: (env) => [
+        {
+          id: `thr_child_${env.id}`,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: 1_700_000_000_000 - 60_000,
+          parentThreadId: `thr_${env.id}`,
+          environmentId: env.id,
+        },
+      ],
+    },
+  );
+  const res = await w.jan.run();
+  assert.equal(res.removedCopies, 1);
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
+  assert.equal(rescueRefsOf(repo, `thr_child_${e.id}`).length, 0);
+  // The archive hook of the delegation thread matches the snapshot:
+  // no second ref, no line to the coordinator.
+  await w.jan.onThreadArchived({
+    id: delegThread,
+    environmentId: e.id,
+    parentThreadId: "c_1",
+  });
+  assert.deepEqual(w.sent, []);
+  assert.equal(rescueRefsOf(repo, delegThread).length, 1);
+});
+
+test("§15.2 ref transaction: commit timeout / exception after prepare: ok leaves the branch and no .lock", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  for (const mode of ["stall", "throw"] as const) {
+    const env = addEnv(repo, base, `tx-${mode}`, {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    const tip = git(env.path, ["rev-parse", "HEAD"]);
+    let calls = 0;
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      branchDeleteHooks: {
+        lineTimeoutMs: 300,
+        beforeCommit: ({ branch, commonDir }) => {
+          if (branch !== env.branchName) return;
+          calls++;
+          // git holds the ref lock right now.
+          assert.equal(
+            existsSync(join(commonDir, "refs", "heads", `${branch}.lock`)),
+            true,
+          );
+          if (mode === "throw") throw new Error("boom after prepare");
+          return "stall";
+        },
+      },
+    });
+    addPlainDelegation(w, {
+      taskKey: `T-TX-${mode}`,
+      env,
+      threadId: `thr_${env.id}`,
+      status: "done",
+      createdAt: clock.t - 2 * 3_600_000,
+      finishedAt: clock.t - 2 * 3_600_000,
+    });
+    await w.jan.run();
+    git(repo, ["worktree", "remove", "--force", env.path]);
+    const res = await w.jan.run();
+    assert.equal(calls, 1, mode);
+    assert.equal(res.removedBranches, 0, mode);
+    const row = w.janitor.branchPendingRows()[0]!;
+    assert.equal(row.state, "pending", mode);
+    assert.equal(row.reason, "branch-delete-failed", mode);
+    assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip, mode);
+    assert.equal(
+      existsSync(join(repo, ".git", "refs", "heads", `${env.branchName}.lock`)),
+      false,
+      mode,
+    );
+    // The released lock lets an ordinary ref update through.
+    git(repo, ["update-ref", `refs/heads/${env.branchName}`, tip, tip]);
+  }
+});
+
+test("§15.2 ref transaction: prepare refused by a moved branch (stderr, exit 128) → held branch-moved", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "tx-moved", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  let moved = "";
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforePrepare: ({ branch }) => {
+        if (branch !== env.branchName || moved) return;
+        moved = git(repo, [
+          "commit-tree",
+          git(repo, ["rev-parse", "HEAD^{tree}"]),
+          "-p",
+          tip,
+          "-m",
+          "moved under prepare",
+        ]);
+        git(repo, ["update-ref", `refs/heads/${branch}`, moved, tip]);
+      },
+    },
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-TX-MOVED",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  await w.jan.run();
+  assert.ok(moved);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "held");
+  assert.equal(row.reason, "branch-moved");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), moved);
+  assert.equal(
+    existsSync(join(repo, ".git", "refs", "heads", `${env.branchName}.lock`)),
+    false,
+  );
+});
+
+test("§15.2 ref transaction: prepare refused by a lock held by another git process → pending branch-delete-failed, next pass deletes", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "tx-locked", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  const lockPath = join(repo, ".git", "refs", "heads", `${env.branchName}.lock`);
+  let locked = false;
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+    branchDeleteHooks: {
+      beforePrepare: ({ branch }) => {
+        if (branch !== env.branchName || locked) return;
+        locked = true;
+        // Another git process is mid-update of this very ref: git
+        // refuses `prepare` with «cannot lock ref … Unable to create
+        // '….lock': File exists» — the branch itself has NOT moved.
+        mkdirSync(join(lockPath, ".."), { recursive: true });
+        writeFileSync(lockPath, "");
+      },
+    },
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-TX-LOCKED",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  const res = await w.jan.run();
+  assert.ok(locked);
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "pending");
+  assert.equal(row.reason, "branch-delete-failed");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip);
+  // The foreign lock is not ours to remove — it is still there.
+  assert.equal(existsSync(lockPath), true);
+  // The other process finishes and drops its lock: the next pass
+  // deletes the branch normally.
+  rmSync(lockPath);
+  const res2 = await w.jan.run();
+  assert.equal(res2.removedBranches, 1);
+  assert.equal(w.janitor.pendingBranches().length, 0);
+  assert.equal(
+    git(repo, ["for-each-ref", "--format=%(refname)", `refs/heads/${env.branchName}`]),
+    "",
+  );
+});
+
+test("§15.2 deferred branch queue: repo_common_dir resolving to another repository → repo-unknown, branch untouched", async () => {
+  const clock = { t: 1_700_000_000_000 };
+  // A queued row whose recorded common dir now sits inside a DIFFERENT
+  // repository: `rev-parse --git-common-dir` there answers that repo's
+  // .git, so the row's own repository is not proven.
+  const other = makeRepo("jan-other-");
+  git(other.repo, ["branch", "bb/foreign"]);
+  const tip = git(other.repo, ["rev-parse", "refs/heads/bb/foreign"]);
+  const foreignDir = join(other.repo, "nested");
+  mkdirSync(foreignDir, { recursive: true });
+  const w = makeWorld({ envs: [], threads: {}, clock });
+  w.janitor.addBranchPending(
+    {
+      envId: "e_foreign",
+      threadId: "t_foreign",
+      taskKey: "T-QF",
+      repoCommonDir: foreignDir,
+      repoRoot: other.repo,
+      branch: "bb/foreign",
+      tipSha: tip,
+      reflogCount: 1,
+      reflogTop: `${tip} 0 branch: Created`,
+      reflogBase: `${tip} 0 branch: Created`,
+      coverRefs: [],
+    },
+    clock.t,
+  );
+  const res = await w.jan.run();
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "pending");
+  assert.equal(row.reason, "repo-unknown");
+  assert.equal(git(other.repo, ["rev-parse", "refs/heads/bb/foreign"]), tip);
+});
+
+test("§15.2 deferred branch queue: core.logAllRefUpdates=false set after queueing → held reflog-unknown", async () => {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "q-nolog", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+    clock,
+  });
+  addPlainDelegation(w, {
+    taskKey: "T-QNL",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 2 * 3_600_000,
+    finishedAt: clock.t - 2 * 3_600_000,
+  });
+  await w.jan.run();
+  assert.equal(w.janitor.pendingBranches().length, 1);
+  git(repo, ["worktree", "remove", "--force", env.path]);
+  git(repo, ["config", "core.logAllRefUpdates", "false"]);
+  const res = await w.jan.run();
+  assert.equal(res.removedBranches, 0);
+  const row = w.janitor.branchPendingRows()[0]!;
+  assert.equal(row.state, "held");
+  assert.equal(row.reason, "reflog-unknown");
+  assert.equal(git(repo, ["rev-parse", `refs/heads/${env.branchName}`]), tip);
+});
+
+test("release §2 п.2: taskCleanup keeps a clean-looking copy whose hidden-files check failed (hidden-unknown)", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "tc-hidunk");
+  commitIn(env.path, "w.txt", "feat: work");
+  const envTip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final version");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: Date.now() }, env.id)] },
+    cmd: {
+      ...realCmd,
+      run: async (f, a, o) =>
+        a.includes("ls-files") && a.includes("-v") && a.includes(env.path)
+          ? { exitCode: 128, stdout: "", stderr: "fatal: index unreadable" }
+          : realCmd.run(f, a, o),
+    },
+  });
+  bindDelegation(w, "PLUG-474H", env, envTip);
+  publishTask(w, "PLUG-474H", repo, published);
+  const res = await w.jan.taskCleanup({
+    taskKey: "PLUG-474H",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.equal(res.envsRemoved, 0);
+  assert.equal(res.threadsArchived, 0);
+  assert.deepEqual(res.kept, [
+    { kind: "env", id: env.id, reason: "hidden-unknown" },
+  ]);
+  assert.deepEqual(w.archivedCalls, []);
+  assert.ok(existsSync(env.path));
 });
