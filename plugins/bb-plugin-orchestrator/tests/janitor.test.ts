@@ -3,16 +3,15 @@ import test from "node:test";
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
 import { execFileSync, spawn } from "node:child_process";
@@ -9671,7 +9670,7 @@ type Plug500Event = {
   args?: string[];
   cwd?: string;
   exitCode?: number;
-  fn?: "realpathSync" | "lstatSync";
+  fn?: "realpath" | "lstat";
   path?: string;
   outcome?: string;
   action?: string;
@@ -9700,30 +9699,30 @@ function plug500EventLog() {
     return nextSeq;
   };
   const pathFs: NonNullable<JanitorDeps["pathFs"]> = {
-    realpathSync(path: string): string {
+    async realpath(path: string): Promise<string> {
       try {
-        const out = realpathSync(path) as string;
-        push({ kind: "fs", fn: "realpathSync", path, outcome: "ok" });
+        const out = (await realpath(path)) as string;
+        push({ kind: "fs", fn: "realpath", path, outcome: "ok" });
         return out;
       } catch (e) {
         push({
           kind: "fs",
-          fn: "realpathSync",
+          fn: "realpath",
           path,
           outcome: plug500ErrorCode(e),
         });
         throw e;
       }
     },
-    lstatSync(path: string) {
+    async lstat(path: string): Promise<unknown> {
       try {
-        const out = lstatSync(path);
-        push({ kind: "fs", fn: "lstatSync", path, outcome: "ok" });
+        const out = await lstat(path);
+        push({ kind: "fs", fn: "lstat", path, outcome: "ok" });
         return out;
       } catch (e) {
         push({
           kind: "fs",
-          fn: "lstatSync",
+          fn: "lstat",
           path,
           outcome: plug500ErrorCode(e),
         });
@@ -9985,7 +9984,7 @@ async function plug500RunP1b(pathKind: "fast" | "cascade") {
     const postArchiveLstat = log.events.find(
       (e) =>
         e.kind === "fs" &&
-        e.fn === "lstatSync" &&
+        e.fn === "lstat" &&
         e.path === victim &&
         e.outcome === "ok" &&
         e.seq > hookSeq &&
@@ -10001,18 +10000,18 @@ async function plug500RunP1b(pathKind: "fast" | "cascade") {
     const realMissing: Plug500Event | undefined = log.events.find(
       (e) =>
         e.kind === "fs" &&
-        e.fn === "realpathSync" &&
+        e.fn === "realpath" &&
         e.path === victim &&
         e.outcome === "ENOENT" &&
         e.seq > rmEvent.seq &&
         e.seq < boundary,
     );
-    assert.ok(realMissing, `realpathSync(${victim}) after removal not seen`);
+    assert.ok(realMissing, `realpath(${victim}) after removal not seen`);
     const nextEvent: Plug500Event | undefined = log.events.find(
       (e) => e.seq === realMissing.seq + 1,
     );
     assert.equal(nextEvent?.kind, "fs");
-    assert.equal(nextEvent?.fn, "lstatSync");
+    assert.equal(nextEvent?.fn, "lstat");
     assert.equal(nextEvent?.path, victim);
     assert.equal(nextEvent?.outcome, "ENOENT");
   }
@@ -10026,7 +10025,7 @@ test("PLUG-500 P1b: deferred copy dir deletion after post-archive lstat does not
   await plug500RunP1b("cascade");
 });
 
-test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent error, EACCES, ELOOP, broken symlinks)", () => {
+test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent error, EACCES, ELOOP, broken symlinks)", async () => {
   const err = (code: string) => Object.assign(new Error(code), { code });
   const fileStat = { isSymbolicLink: () => false };
   const linkStat = { isSymbolicLink: () => true };
@@ -10034,17 +10033,24 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
     real?: Record<string, string | Error>;
     lst?: Record<string, Error | { isSymbolicLink(): boolean }>;
   }) => {
-    const calls = { realpathSync: 0, lstatSync: 0 };
+    const calls = {
+      realpath: 0,
+      lstat: 0,
+      realPaths: [] as string[],
+      lstatPaths: [] as string[],
+    };
     const fsOps: NonNullable<JanitorDeps["pathFs"]> = {
-      realpathSync(path: string): string {
-        calls.realpathSync += 1;
+      async realpath(path: string): Promise<string> {
+        calls.realpath += 1;
+        calls.realPaths.push(path);
         const v = over.real?.[path];
         if (v instanceof Error) throw v;
         if (typeof v === "string") return v;
         return path;
       },
-      lstatSync(path: string) {
-        calls.lstatSync += 1;
+      async lstat(path: string): Promise<unknown> {
+        calls.lstat += 1;
+        calls.lstatPaths.push(path);
         const v = over.lst?.[path];
         if (v instanceof Error) throw v;
         return v ?? fileStat;
@@ -10061,14 +10067,22 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
     });
     const checker = createPathInsideChecker(fsOps);
     const vanished = new Set<string>();
-    assert.equal(checker.pathInside("/parent", missing, vanished), false);
+    assert.equal(await checker.pathInside("/parent", missing, vanished), false);
     assert.ok(vanished.has(missing));
   }
 
   for (const code of ["EACCES", "ENOENT"]) {
-    const { fsOps } = makeOps({ real: { "/parent": err(code) } });
+    const { calls, fsOps } = makeOps({
+      real: { "/parent": err(code), "/anything": "/anything" },
+    });
     const checker = createPathInsideChecker(fsOps);
-    assert.equal(checker.pathInside("/parent", "/anything"), true);
+    assert.equal(await checker.pathInside("/parent", "/anything"), true);
+    assert.equal(await checker.anyInside("/parent", ["/anything"]), true);
+    assert.equal(
+      calls.realPaths.filter((path) => path === "/anything").length,
+      0,
+      "parent failure must fail closed before reading children",
+    );
   }
 
   for (const code of ["EACCES", "ELOOP"]) {
@@ -10078,9 +10092,9 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
       lst: { [child]: fileStat },
     });
     const checker = createPathInsideChecker(fsOps);
-    assert.equal(checker.pathInside("/parent", child), true);
-    assert.equal(checker.pathInside("/parent", child), true);
-    assert.equal(calls.realpathSync, 3, `${code} must not be cached`);
+    assert.equal(await checker.pathInside("/parent", child), true);
+    assert.equal(await checker.pathInside("/parent", child), true);
+    assert.equal(calls.realpath, 3, `${code} must not be cached`);
   }
 
   {
@@ -10089,7 +10103,10 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
       real: { "/parent": "/parent", [child]: err("ENOENT") },
       lst: { [child]: err("EACCES") },
     });
-    assert.equal(createPathInsideChecker(fsOps).pathInside("/parent", child), true);
+    assert.equal(
+      await createPathInsideChecker(fsOps).pathInside("/parent", child),
+      true,
+    );
   }
 
   {
@@ -10103,7 +10120,7 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
     });
     const checker = createPathInsideChecker(fsOps);
     const vanished = new Set<string>();
-    assert.equal(checker.pathInside("/parent", child, vanished), true);
+    assert.equal(await checker.pathInside("/parent", child, vanished), true);
     assert.equal(vanished.size, 0);
   }
 
@@ -10119,9 +10136,9 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
     });
     const checker = createPathInsideChecker(fsOps);
     const vanished = new Set<string>();
-    assert.equal(checker.pathInside("/parent", child, vanished), false);
+    assert.equal(await checker.pathInside("/parent", child, vanished), false);
     assert.equal(vanished.size, 0);
-    assert.equal(checker.pathInside("/other", child, vanished), false);
+    assert.equal(await checker.pathInside("/other", child, vanished), false);
   }
 
   {
@@ -10134,7 +10151,35 @@ test("PLUG-500 P3a: createPathInsideChecker unit table (ENOENT, ENOTDIR, parent 
       },
       lst: { [child]: linkStat },
     });
-    assert.equal(createPathInsideChecker(fsOps).pathInside("/parent", child), true);
+    assert.equal(
+      await createPathInsideChecker(fsOps).pathInside("/parent", child),
+      true,
+    );
+  }
+
+  for (const code of ["ENOENT", "ENOTDIR"]) {
+    const missing = `/missing-entry-${code}`;
+    const { fsOps } = makeOps({ lst: { [missing]: err(code) } });
+    assert.equal(
+      await createPathInsideChecker(fsOps).isEntryMissing(missing),
+      true,
+    );
+  }
+  {
+    const present = "/present-entry";
+    const { fsOps } = makeOps({ lst: { [present]: fileStat } });
+    assert.equal(
+      await createPathInsideChecker(fsOps).isEntryMissing(present),
+      false,
+    );
+  }
+  {
+    const inaccessible = "/inaccessible-entry";
+    const { fsOps } = makeOps({ lst: { [inaccessible]: err("EACCES") } });
+    assert.equal(
+      await createPathInsideChecker(fsOps).isEntryMissing(inaccessible),
+      false,
+    );
   }
 });
 
@@ -10199,7 +10244,7 @@ test("PLUG-500 P2: externally vanished sibling worktree does not block and is pr
   const realMissing = log.events.find(
     (e) =>
       e.kind === "fs" &&
-      e.fn === "realpathSync" &&
+      e.fn === "realpath" &&
       e.path === sibling &&
       e.outcome === "ENOENT" &&
       e.seq > rmEvent.seq,
@@ -10207,12 +10252,12 @@ test("PLUG-500 P2: externally vanished sibling worktree does not block and is pr
   assert.ok(realMissing, "first nested check did not probe the missing sibling");
   const nextEvent = log.events.find((e) => e.seq === realMissing.seq + 1);
   assert.equal(nextEvent?.kind, "fs");
-  assert.equal(nextEvent?.fn, "lstatSync");
+  assert.equal(nextEvent?.fn, "lstat");
   assert.equal(nextEvent?.path, sibling);
   assert.equal(nextEvent?.outcome, "ENOENT");
   assert.equal(
     log.events.filter(
-      (e) => e.kind === "fs" && e.fn === "lstatSync" && e.path === sibling,
+      (e) => e.kind === "fs" && e.fn === "lstat" && e.path === sibling,
     ).length,
     1,
   );
@@ -10237,7 +10282,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     const realCalls = new Map<string, number>();
     let lstatCalls = 0;
     const fsOps: NonNullable<JanitorDeps["pathFs"]> = {
-      realpathSync(path: string): string {
+      async realpath(path: string): Promise<string> {
         realCalls.set(path, (realCalls.get(path) ?? 0) + 1);
         if (path.startsWith("/links/b")) throw err("ENOENT");
         if (path.startsWith("/p")) return `/rp/${path}`;
@@ -10245,7 +10290,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
         if (path === "/links") return "/resolved-links";
         return path;
       },
-      lstatSync(path: string) {
+      async lstat(path: string): Promise<unknown> {
         lstatCalls += 1;
         if (path.startsWith("/links/b")) return linkStat;
         return fileStat;
@@ -10263,7 +10308,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     const checker = createPathInsideChecker(f.fsOps);
     for (let p = 0; p < 20; p += 1) {
       for (const child of f.records) {
-        assert.equal(checker.pathInside(`/p${p}`, child), false);
+        assert.equal(await checker.pathInside(`/p${p}`, child), false);
       }
     }
     const total = [...f.realCalls.values()].reduce((a, b) => a + b, 0);
@@ -10271,7 +10316,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     assert.equal(f.getLstatCalls(), 0);
     const before = f.realCalls.get("/c0") ?? 0;
     checker.forget("/c0");
-    assert.equal(checker.pathInside("/p0", "/c0"), false);
+    assert.equal(await checker.pathInside("/p0", "/c0"), false);
     assert.equal(f.realCalls.get("/c0"), before + 1);
   }
 
@@ -10281,7 +10326,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     let nested = 0;
     for (let p = 0; p < 20; p += 1) {
       for (const child of f.records) {
-        if (checker.pathInside(`/p${p}`, child)) nested += 1;
+        if (await checker.pathInside(`/p${p}`, child)) nested += 1;
       }
     }
     const total = [...f.realCalls.values()].reduce((a, b) => a + b, 0);
@@ -10300,10 +10345,10 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
         f.realCalls.get(child) ?? 0,
       ]),
     );
-    const expectFreshPass = (round: number) => {
+    const expectFreshPass = async (round: number) => {
       const parentBefore = parentCalls();
       const totalBefore = totalRealCalls();
-      assert.equal(nocache.anyInside("/p0", children), false);
+      assert.equal(await nocache.anyInside("/p0", children), false);
       assert.equal(
         parentCalls() - parentBefore,
         1,
@@ -10322,8 +10367,8 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
         );
       }
     };
-    expectFreshPass(1);
-    expectFreshPass(2);
+    await expectFreshPass(1);
+    await expectFreshPass(2);
   }
 
   {
@@ -10366,7 +10411,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
     const missingLstat = log.events.find(
       (e) =>
         e.kind === "fs" &&
-        e.fn === "lstatSync" &&
+        e.fn === "lstat" &&
         e.path === envs[0]!.path &&
         e.outcome === "ENOENT" &&
         e.seq > (hookSeqs.get(envs[0]!.path) ?? 0),
@@ -10376,7 +10421,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
       log.events.filter(
         (e) =>
           e.kind === "fs" &&
-          e.fn === "realpathSync" &&
+          e.fn === "realpath" &&
           e.path === envs[0]!.path &&
           e.seq > missingLstat.seq,
       ).length,
@@ -10391,7 +10436,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
       log.events.some(
         (e) =>
           e.kind === "fs" &&
-          e.fn === "lstatSync" &&
+          e.fn === "lstat" &&
           e.path === retained &&
           e.outcome === "ok" &&
           e.seq > retainedHook,
@@ -10403,7 +10448,7 @@ test("PLUG-500 P4: realpath is cached per primary pass (≤ 2N calls), broken sy
       log.events.some(
         (e) =>
           e.kind === "fs" &&
-          e.fn === "realpathSync" &&
+          e.fn === "realpath" &&
           e.path === retained &&
           e.seq > retainedHook &&
           e.seq < wt3RemovingSeq,

@@ -90,7 +90,6 @@
 import {
   copyFileSync,
   existsSync,
-  lstatSync,
   mkdtempSync,
   readlinkSync,
   realpathSync,
@@ -98,7 +97,14 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { lstat, readdir, readlink as readlinkP, rmdir, stat as statP } from "node:fs/promises";
+import {
+  lstat,
+  readdir,
+  readlink as readlinkP,
+  realpath,
+  rmdir,
+  stat as statP,
+} from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -204,24 +210,38 @@ export const UPDATE_INDEX_ADD_ARGS = [
 ];
 
 export interface PathInsideFsOps {
-  realpathSync(path: string): string;
-  lstatSync(path: string): { isSymbolicLink(): boolean };
+  realpath?(path: string): Promise<string>;
+  lstat?(path: string): Promise<unknown>;
 }
 
 export interface PathInsideChecker {
-  pathInside(parent: string, child: string, vanished?: Set<string>): boolean;
+  pathInside(
+    parent: string,
+    child: string,
+    vanished?: Set<string>,
+  ): Promise<boolean>;
   anyInside(
     parent: string,
     children: readonly string[],
     vanished?: Set<string>,
-  ): boolean;
+  ): Promise<boolean>;
+  isEntryMissing(path: string): Promise<boolean>;
   forget(path: string): void;
 }
 
-const defaultPathInsideFs: PathInsideFsOps = {
-  realpathSync: (path) => realpathSync(path) as string,
-  lstatSync: (path) => lstatSync(path),
+type RequiredPathInsideFsOps = Required<PathInsideFsOps>;
+
+const defaultPathInsideFs: RequiredPathInsideFsOps = {
+  realpath: (path) => realpath(path) as Promise<string>,
+  lstat: (path) => lstat(path),
 };
+
+const pathInsideFsOps = (
+  fsOps: PathInsideFsOps = {},
+): RequiredPathInsideFsOps => ({
+  realpath: fsOps.realpath ?? defaultPathInsideFs.realpath,
+  lstat: fsOps.lstat ?? defaultPathInsideFs.lstat,
+});
 
 const fsErrorCode = (e: unknown): string | undefined =>
   typeof e === "object" && e !== null && "code" in e
@@ -233,10 +253,22 @@ const isVanishedFsError = (e: unknown): boolean => {
   return code === "ENOENT" || code === "ENOTDIR";
 };
 
+const isSymbolicLinkStat = (value: unknown): boolean => {
+  if (typeof value !== "object" || value === null) return false;
+  const fn = (value as { isSymbolicLink?: unknown }).isSymbolicLink;
+  if (typeof fn !== "function") return false;
+  try {
+    return Boolean((fn as () => boolean).call(value));
+  } catch {
+    return false;
+  }
+};
+
 export function createPathInsideChecker(
-  fsOps: PathInsideFsOps = defaultPathInsideFs,
+  fsOps: PathInsideFsOps = {},
   options: { cache?: boolean } = {},
 ): PathInsideChecker {
+  const ops = pathInsideFsOps(fsOps);
   const cacheEnabled = options.cache !== false;
   const cache = new Map<
     string,
@@ -249,41 +281,42 @@ export function createPathInsideChecker(
   ) => {
     if (cacheEnabled) cache.set(path, { resolved, kind });
   };
-  const resolveParent = (parent: string): string | null => {
+  const resolveParent = async (parent: string): Promise<string | null> => {
     if (cacheEnabled) {
       const hit = cache.get(parent);
       if (hit?.kind === "realpath") return hit.resolved;
     }
     try {
-      const rp = fsOps.realpathSync(parent);
+      const rp = await ops.realpath(parent);
       remember(parent, rp, "realpath");
       return rp;
     } catch {
       return null;
     }
   };
-  const resolveChild = (
+  const resolveChild = async (
     child: string,
     vanished?: Set<string>,
-  ):
+  ): Promise<
     | { outcome: "resolved"; resolved: string }
     | { outcome: "missing" }
-    | { outcome: "fail-closed" } => {
+    | { outcome: "fail-closed" }
+  > => {
     if (cacheEnabled) {
       const hit = cache.get(child);
       if (hit) return { outcome: "resolved", resolved: hit.resolved };
     }
     let realpathError: unknown;
     try {
-      const rc = fsOps.realpathSync(child);
+      const rc = await ops.realpath(child);
       remember(child, rc, "realpath");
       return { outcome: "resolved", resolved: rc };
     } catch (e) {
       realpathError = e;
     }
-    let lst;
+    let lst: unknown;
     try {
-      lst = fsOps.lstatSync(child);
+      lst = await ops.lstat(child);
     } catch (e) {
       if (isVanishedFsError(e)) {
         vanished?.add(child);
@@ -291,10 +324,10 @@ export function createPathInsideChecker(
       }
       return { outcome: "fail-closed" };
     }
-    if (lst.isSymbolicLink() && fsErrorCode(realpathError) === "ENOENT") {
+    if (isSymbolicLinkStat(lst) && fsErrorCode(realpathError) === "ENOENT") {
       let dirReal: string;
       try {
-        dirReal = fsOps.realpathSync(dirname(child));
+        dirReal = await ops.realpath(dirname(child));
       } catch {
         return { outcome: "fail-closed" };
       }
@@ -304,31 +337,39 @@ export function createPathInsideChecker(
     }
     return { outcome: "fail-closed" };
   };
-  const resolvedChildInside = (
+  const resolvedChildInside = async (
     rp: string,
     child: string,
     vanished?: Set<string>,
-  ): boolean => {
-    const childResolution = resolveChild(child, vanished);
+  ): Promise<boolean> => {
+    const childResolution = await resolveChild(child, vanished);
     if (childResolution.outcome === "missing") return false;
     if (childResolution.outcome === "fail-closed") return true;
     const prefix = rp.endsWith("/") ? rp : `${rp}/`;
     return childResolution.resolved.startsWith(prefix);
   };
   return {
-    pathInside(parent, child, vanished) {
-      const rp = resolveParent(parent);
+    async pathInside(parent, child, vanished) {
+      const rp = await resolveParent(parent);
       if (rp === null) return true;
       return resolvedChildInside(rp, child, vanished);
     },
-    anyInside(parent, children, vanished) {
-      const rp = resolveParent(parent);
+    async anyInside(parent, children, vanished) {
+      const rp = await resolveParent(parent);
       if (rp === null) return true;
       let inside = false;
       for (const child of children) {
-        if (resolvedChildInside(rp, child, vanished)) inside = true;
+        if (await resolvedChildInside(rp, child, vanished)) inside = true;
       }
       return inside;
+    },
+    async isEntryMissing(path) {
+      try {
+        await ops.lstat(path);
+        return false;
+      } catch (e) {
+        return isVanishedFsError(e);
+      }
     },
     forget(path) {
       cache.delete(path);
@@ -1009,7 +1050,7 @@ export function createJanitor(deps: JanitorDeps) {
   const log = deps.log ?? {};
   const t = deps.t ?? T_RU;
   const hasProcessIn = deps.hasProcessIn ?? defaultHasProcessIn;
-  const pathFs = deps.pathFs ?? defaultPathInsideFs;
+  const pathFs = pathInsideFsOps(deps.pathFs);
   // §15 (ревизия 25): «--dry-run и mode: report не ставят first_seen_at
   // и не меняют состояние копий; служебные отметки отчёта (janitor_meta)
   // пишутся». The merged-sighting streak and the daily-notify watermark
@@ -2909,30 +2950,24 @@ export function createJanitor(deps: JanitorDeps) {
       for (const path of vanished) repo.worktreeBranches.delete(path);
       recomputeOpenBranches(repo);
     };
-    const nestedInRepoWorktrees = (
+    const nestedInRepoWorktrees = async (
       repo: RepoInfo,
       parent: string,
       checker: PathInsideChecker = primaryPathChecker,
-    ): boolean => {
+    ): Promise<boolean> => {
       const snapshot = [...repo.worktreePaths];
       const vanished = new Set<string>();
-      const nested = checker.anyInside(parent, snapshot, vanished);
+      const nested = await checker.anyInside(parent, snapshot, vanished);
       pruneRepoWorktreePaths(repo, vanished);
       return nested;
     };
-    const pruneArchivedMemberEnvs = (memberEnvs: Map<string, EnvDto>) => {
+    const pruneArchivedMemberEnvs = async (memberEnvs: Map<string, EnvDto>) => {
       const vanishedByRepo = new Map<RepoInfo, Set<string>>();
       for (const env of memberEnvs.values()) {
         const path = env.path;
         if (!path) continue;
         primaryPathChecker.forget(path);
-        let missing = false;
-        try {
-          pathFs.lstatSync(path);
-        } catch (e) {
-          missing = isVanishedFsError(e);
-        }
-        if (!missing) continue;
+        if (!(await primaryPathChecker.isEntryMissing(path))) continue;
         const repo = repoByEnv.get(env.id);
         if (!repo) continue;
         const list = vanishedByRepo.get(repo) ?? new Set<string>();
@@ -3220,7 +3255,7 @@ export function createJanitor(deps: JanitorDeps) {
       // bare structure the filesystem walk finds keeps the copy; a
       // failed probe proves nothing.
       if (repo.worktreeListFailed) return after("nested-unknown");
-      if (nestedInRepoWorktrees(repo, path)) {
+      if (await nestedInRepoWorktrees(repo, path)) {
         return after(
           abandoned ? "abandoned-nested-worktree" : "nested-worktree",
           abandoned,
@@ -3813,7 +3848,7 @@ export function createJanitor(deps: JanitorDeps) {
           .worktrees.filter((w) => !w.prunable && existsSync(w.path))
           .map((w) => w.path);
         const nestedChecker = freshPathChecker();
-        if (nestedChecker.anyInside(e.path!, freshWtPaths)) {
+        if (await nestedChecker.anyInside(e.path!, freshWtPaths)) {
           note("nested-worktree", e.id);
           return;
         }
@@ -3898,7 +3933,7 @@ export function createJanitor(deps: JanitorDeps) {
         note(archived.reason, archived.env);
         return;
       }
-      pruneArchivedMemberEnvs(freshEnvs);
+      await pruneArchivedMemberEnvs(freshEnvs);
     };
 
     // ── §15.2 fast paths: zero-commit finish and superseded rounds ─────
@@ -4084,7 +4119,7 @@ export function createJanitor(deps: JanitorDeps) {
         };
       }
       if (repo.worktreeListFailed) return { ok: false, reason: "nested-unknown" };
-      if (nestedInRepoWorktrees(repo, path, checker)) {
+      if (await nestedInRepoWorktrees(repo, path, checker)) {
         return { ok: false, reason: "nested-worktree" };
       }
       const submodules = await copyHasSubmodules(path, gitDir);
@@ -4974,7 +5009,7 @@ export function createJanitor(deps: JanitorDeps) {
         note(archived.reason, archived.env);
         return true;
       }
-      pruneArchivedMemberEnvs(freshEnvs);
+      await pruneArchivedMemberEnvs(freshEnvs);
 
       // All archive calls succeeded — now the queue rows (see above).
       for (const seed of queueSeeds) {
