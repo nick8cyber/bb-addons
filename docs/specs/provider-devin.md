@@ -420,7 +420,7 @@ ACP-мост SDK уже вызывает `dialect.presentModel` при форм�
    Выбранное значение нормализуется в единственное поле: `api_key` в возвращаемом объекте `parseDevinCredentialsToml` (`{ api_key, api_server_url, devin_api_url, devin_webapp_host, org_id }`) и единое внутреннее поле `apiKey` в `readDevinUsage` / `fetchDevinUserStatus` (и в `GetUserStatusRequest.metadata.apiKey`), проходя далее тот же санитайзер ошибок.
 3. **Валидация и отсутствие учётных данных:** если файл не найден, не читается, итоговый секрет (`api_key ?? windsurf_api_key`) пуст или `api_server_url` некорректен (допускается только схема `https:`, плюс `http://127.0.0.1` и `http://localhost` для локальных тестовых стабов), `readDevinUsage` сразу возвращает `{ supported: true, usage: { status: "unauthenticated" } }` без сетевых вызовов.
 4. **Локальная проверка аккаунта (`readDevinAccount`):** выполняется строго локально без сети и без `fetch` (по образцу `CURSOR_ACP_MAINTENANCE.readAccount` в `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js`): при наличии читаемого `credentials.toml` с валидными непустым секретом (`api_key ?? windsurf_api_key` по приоритету из п. 2) и допустимым `api_server_url` возвращает `{ email: null }` (без `api_key`, `windsurf_api_key`, `apiKey` и других учётных данных в возвращаемом объекте), иначе возвращает `null`.
-5. **Защита секрета:** `api_key` и `windsurf_api_key` — синонимы секрета; выбранное значение (`apiKey`) проходит единый санитайзер ошибок, а само значение и фрагменты вида `api_key=...` / `windsurf_api_key=...` никогда не попадают в `readDevinAccount`, логи, `stderr`, сообщения об ошибках и ответы RPC.
+5. **Защита секрета:** `api_key` и `windsurf_api_key` — синонимы секрета; выбранное значение (`apiKey`) проходит единый санитайзер ошибок (`sanitizeErrorMessage`) и никогда не попадает в `readDevinAccount`, логи, `stderr`, сообщения об ошибках и ответы RPC. Пары ключ-значение и для `api_key`, и для `windsurf_api_key` (с разделителями `=` и `:`) никогда не попадают в сообщения об ошибках незамаскированными: они маскируются единым санитайзером в формате `<ключ>=[redacted]` (имя ключа может остаться, значение — никогда).
 
 ### 12.2. Запрос квоты и бинарный фолбэк (`fetchDevinUserStatus`)
 
@@ -441,7 +441,7 @@ ACP-мост SDK уже вызывает `dialect.presentModel` при форм�
 3. **Классификация ошибок:**
    - бинарник CLI не найден (`resolveExecutablePath(args.command) === null` в `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js`) → `{ supported: true, usage: { status: "not_installed" } }`;
    - HTTP `401` / `403` либо Connect-ошибка с кодом `unauthenticated` → `{ supported: true, usage: { status: "expired" } }`;
-   - прочие HTTP-ошибки, сетевые сбои, таймаут либо тело ответа без `userStatus` → `{ supported: true, usage: { status: "error", message, planLabel: null, accountEmail: null } }`, где `message` санитизирован (без query-строки, заголовков, значения секрета и фрагментов `api_key=...` / `windsurf_api_key=...`).
+   - прочие HTTP-ошибки, сетевые сбои, таймаут либо тело ответа без `userStatus` → `{ supported: true, usage: { status: "error", message, planLabel: null, accountEmail: null } }`, где `message` санитизирован (без query-строки, заголовков и значения секрета; пары `api_key` и `windsurf_api_key` с разделителями `=` и `:` никогда не попадают незамаскированными — они маскируются единым санитайзером в формате `<ключ>=[redacted]`, то есть имя ключа может остаться, значение — никогда).
 
 ### 12.3. Нормализация идентичности, тарифа и окон (`normalizeDevinUserStatus`)
 
