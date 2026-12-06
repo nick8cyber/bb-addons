@@ -15,7 +15,7 @@ description: Полный порядок работы координатора �
 2. Проверь спеку: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
 3. Раздай реализацию от проверенного коммита: `bb orchestrator delegate <KEY> --level <уровень> --from <head>`.
 
-Не переключай ветки в общей копии проекта. Если нужна собственная копия, открой её командой `bb orchestrator worktree create` и работай там.
+Не переключай ветки в общей копии проекта. Проверки, слияние и выкладку веди штатными командами плагина (`delegate` / `merge` / `release`) — координатор не создаёт себе соседние треды-клоны.
 
 ### `workGraph: strict` — работа через очередь
 

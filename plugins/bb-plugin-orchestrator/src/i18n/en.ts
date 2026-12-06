@@ -20,7 +20,7 @@ export const EN: Record<string, string> = {
     "Order: 1) `bb orchestrator delegate <KEY> --level spec`; " +
     "2) `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`; " +
     "3) `bb orchestrator delegate <KEY> --level <level> --from <head>`. " +
-    "Do not switch branches in the shared project checkout; your own copy: `bb orchestrator worktree create`.",
+    "Do not switch branches in the shared project checkout; run checks, merges, and releases via `delegate` / `merge` / `release`.",
   "instr.flowStrict":
     "strict mode: enqueue work — `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <level>`; " +
     "run-queue drives the nodes. Direct delegate/merge/release are blocked (graph-managed), except recovery: " +
@@ -63,7 +63,8 @@ export const EN: Record<string, string> = {
 
   // ── commands.ts — journal outcome tails (§18.5, PLUG-245) ─────────
   "chk.ownCopy": "work in your own copy: {path}",
-  "chk.ownCopyOrchestrator": "open a coordinator thread in a separate worktree: bb orchestrator worktree create",
+  "chk.ownCopyOrchestrator":
+    "do not switch branches in the shared project checkout; run checks, merges, and releases via delegate / merge / release",
   "chk.ownCopyExecutor": "do not switch branches in the shared project checkout; request a dedicated worktree dispatch from the coordinator",
   "chk.callerOwnCopy": "({thread}'s own copy: {path})",
   "chk.callerNoCopy": "({thread} has no separate copy)",
@@ -204,6 +205,10 @@ export const EN: Record<string, string> = {
   "del.spawnNoId": "threads.spawn returned no thread id",
   "wt.spawnNoThread": "threads.spawn returned no thread id",
   "wt.spawnNoThreadHint": "the coordinator thread was not created",
+  "wt.spawnNoEnv":
+    "threads.spawn created thread {threadId} without environmentId and getThread is unavailable",
+  "wt.spawnNoEnvHint":
+    "the coordinator thread was stopped and archived; retry with thread-polling support",
   "wt.baseMissing": "worktree create: no base sha for project {project}",
   "wt.baseMissingHint":
     "worktree create: pass --target <branch> or resolve a published origin/<branch>",
@@ -1041,15 +1046,25 @@ export const EN: Record<string, string> = {
   "cli.unknownSub": "unknown subcommand \"{cmd}\"",
   "cli.commandsHint": "commands: delegate, status, show, cancel, merge, helper, role, policy, instructions, reconcile, janitor",
   "cli.worktreeUsage":
-    "usage: bb orchestrator worktree create [--target <branch>] [--json]",
+    "usage: bb orchestrator worktree create [--project <id>] [--target <branch>] [--json]",
   "cli.worktreeCreateOut":
     "coordinator thread {threadId} created on branch {branch} (env {envId}) at {path}",
+  "cli.worktreeDisabled":
+    "worktree create is disabled: coordinatorWorktrees is not set to \"on\"",
+  "cli.worktreeDisabledHint":
+    "enable coordinatorWorktrees=on in plugin settings (owner-only)",
   "cli.worktreeNoThread":
     "worktree create works only from a bb thread (BB_THREAD_ID is absent)",
   "cli.worktreeTargetInvalid":
     "worktree create: --target must be a non-empty branch name without leading dashes",
+  "cli.worktreeProjectInvalid":
+    "worktree create: --project must be a non-empty project id without leading dashes",
   "cli.worktreeNoProject":
-    "worktree create: the calling thread has no bb project bound",
+    "worktree create: bb project not resolved; pass --project <id> or run from the project directory",
+  "cli.worktreeRepoMismatch":
+    "worktree create: current git root ({repoRoot}) does not match project {projectId} local path ({projectRepoRoot})",
+  "cli.worktreeRepoMismatchHint":
+    "run from the target project directory or pass the matching --project <id>",
   "cli.worktreeNoHost":
     "worktree create: no local bb host is bound to this machine",
   "cli.helpWorktreeS":

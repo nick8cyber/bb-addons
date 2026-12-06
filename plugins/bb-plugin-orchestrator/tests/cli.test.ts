@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { makeTempDir } from "./helpers/temp.js";
@@ -290,252 +290,792 @@ test("CLI delegate without a calling thread is refused", async () => {
   assert.equal(body.error.code, "no-caller-thread");
 });
 
-test("PLUG-406 r2: CLI worktree create --target must be a non-empty branch name", async () => {
-  const host = await hostWith(
-    {},
-    fakeCli().cli,
-    {
-      threads: {
-        get: async () => ({
-          id: "thr_coord",
-          parentThreadId: null,
-          title: "coordinator",
-          titleFallback: null,
-          originPluginId: null,
-          projectId: "proj_main",
-        }),
-      },
-    },
-  );
-  const res = await host.harness.runCli(
-    ["worktree", "create", "--target", "", "--json"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(res.exitCode, 1);
-  const body = JSON.parse(res.stdout) as {
-    ok: boolean;
-    error: { code: string };
-  };
-  assert.equal(body.ok, false);
-  assert.equal(body.error.code, "invalid-arguments");
-});
+async function asOwner<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    return await fn();
+  } finally {
+    if (prev !== undefined) process.env.BB_THREAD_ID = prev;
+    else delete process.env.BB_THREAD_ID;
+  }
+}
 
-test("PLUG-406 r2: CLI worktree create --target refuses option-like branch names", async () => {
-  const host = await hostWith(
-    {},
-    fakeCli().cli,
-    {
-      threads: {
-        get: async () => ({
-          id: "thr_coord",
-          parentThreadId: null,
-          title: "coordinator",
-          titleFallback: null,
-          originPluginId: null,
-          projectId: "proj_main",
-        }),
-      },
-    },
-  );
-  const res = await host.harness.runCli(
-    ["worktree", "create", "--target", "-bad-branch", "--json"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(res.exitCode, 1);
-  const body = JSON.parse(res.stdout) as {
-    ok: boolean;
-    error: { code: string };
-  };
-  assert.equal(body.ok, false);
-  assert.equal(body.error.code, "invalid-arguments");
-});
+function makeRealGitRepo(prefix: string): { root: string; repo: string; bare: string } {
+  const root = makeTempDir(prefix);
+  const bare = join(root, "origin.git");
+  const repo = join(root, "repo");
+  mkdirSync(bare, { recursive: true });
+  execFileSync("git", ["init", "--bare", "-b", "main", bare], { stdio: "ignore" });
+  execFileSync("git", ["init", "-b", "main", repo], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "config", "user.name", "Test"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+  writeFileSync(join(repo, "README.md"), "hello\n");
+  execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "commit", "-m", "init"], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", bare], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "push", "-u", "origin", "main"], { stdio: "ignore" });
+  return { root, repo: realpathSync(repo), bare };
+}
 
-test("PLUG-406 r3: CLI worktree create --target without a value is refused", async () => {
-  const spawned: { prompt?: string }[] = [];
-  const host = await hostWith(
-    {},
-    fakeCli().cli,
-    {
-      threads: {
-        get: async () => ({
-          id: "thr_coord",
-          parentThreadId: null,
-          title: "coordinator",
-          titleFallback: null,
-          originPluginId: null,
-          projectId: "proj_main",
-        }),
-        spawn: async (a: { prompt?: string }) => {
-          spawned.push(a);
-          return { id: "thr_new", environmentId: "env_new" };
-        },
-        list: async () => [],
-        update: async () => ({}),
-      },
-    },
-  );
-  const res = await host.harness.runCli(
-    ["worktree", "create", "--target"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(res.exitCode, 1);
-  assert.match(res.stderr ?? "", /invalid-arguments/);
-  assert.equal(spawned.length, 0, "refusal happens before any spawn");
-});
-
-const WORKTREE_FAKE_GIT: CmdRunner = {
-  run: async (file, args) => {
-    const line = args.join(" ");
-    if (line.includes("check-ref-format")) {
-      return { exitCode: 0, stdout: "", stderr: "" };
-    }
-    if (line.includes("fetch")) {
-      return { exitCode: 0, stdout: "", stderr: "" };
-    }
-    if (line.includes("show-toplevel")) {
-      return { exitCode: 0, stdout: "/tmp/bb-cli-wt-fake\n", stderr: "" };
-    }
-    if (line.includes("rev-parse")) {
-      return { exitCode: 0, stdout: "a".repeat(40) + "\n", stderr: "" };
-    }
-    return { exitCode: 0, stdout: "", stderr: "" };
-  },
-};
-
-const coordinatorThreadsGet = {
-  id: "thr_coord",
-  parentThreadId: null,
-  title: "coordinator",
-  titleFallback: null,
-  originPluginId: null,
-  environmentId: null,
-  projectId: "proj_main",
-};
-
-test("PLUG-406 r3: CLI worktree create error details reach the text output and --json", async () => {
-  const host = await hostWith(
-    {},
-    fakeCli((args) => {
-      const key = args.join(" ");
-      if (key === "environment show env_new --json") {
-        // the structured «env removed» answer — the provisioning wait
-        // refuses with env-gone (threadId/envId in the details).
-        return {
-          exitCode: 1,
-          stdout: JSON.stringify({
-            ok: false,
-            error: { code: "environment_not_found" },
-          }),
-          stderr: "",
-        };
+function makeCountingRealGit(): { cmd: CmdRunner; fetchCalls: string[][] } {
+  const fetchCalls: string[][] = [];
+  const cmd: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (file === "git" && args.includes("fetch")) {
+        fetchCalls.push([...args]);
       }
-      return undefined;
-    }).cli,
-    {
-      threads: {
-        get: async () => coordinatorThreadsGet,
-        spawn: async () => ({ id: "thr_new", environmentId: "env_new" }),
-        list: async () => [],
-        update: async () => ({}),
-      },
-      system: { config: async () => ({ primaryHostId: "host_1" }) },
+      const res = spawnSync(file, args, {
+        cwd: opts?.cwd,
+        encoding: "utf8",
+        input: opts?.stdin,
+      });
+      return {
+        exitCode: res.status ?? 1,
+        stdout: res.stdout ?? "",
+        stderr: res.stderr ?? "",
+      };
     },
-    undefined,
-    WORKTREE_FAKE_GIT,
-  );
-  const res = await host.harness.runCli(["worktree", "create"], {
-    threadId: "thr_coord",
+  };
+  return { cmd, fetchCalls };
+}
+
+function projectEntry(id: string, path: string, hostId = "host_1") {
+  return {
+    id,
+    name: id,
+    sources: [{ type: "local_path", path, hostId, isDefault: true }],
+  };
+}
+
+test("PLUG-406 r2 / PLUG-495: CLI worktree create --target must be a non-empty branch name", async () => {
+  await asOwner(async () => {
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {},
+    );
+    const res = await host.harness.runCli(
+      ["worktree", "create", "--target", "", "--json"],
+      {},
+    );
+    assert.equal(res.exitCode, 1);
+    const body = JSON.parse(res.stdout) as {
+      ok: boolean;
+      error: { code: string };
+    };
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, "invalid-arguments");
   });
-  assert.equal(res.exitCode, 1);
-  assert.match(res.stderr ?? "", /env-gone/);
-  // the failed round's thread/env ids must reach the TEXT output too —
-  // without --json the caller has no other way to find the thread.
-  assert.match(res.stderr ?? "", /threadId: thr_new/);
-  assert.match(res.stderr ?? "", /envId: env_new/);
-
-  const resJson = await host.harness.runCli(
-    ["worktree", "create", "--json"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(resJson.exitCode, 1);
-  const body = JSON.parse(resJson.stdout) as {
-    ok: boolean;
-    error: { code: string; details?: { threadId?: string; envId?: string } };
-  };
-  assert.equal(body.ok, false);
-  assert.equal(body.error.code, "env-gone");
-  assert.equal(body.error.details?.threadId, "thr_new");
-  assert.equal(body.error.details?.envId, "env_new");
 });
 
-test("PLUG-406 r3: CLI worktree create end-to-end spawns the coordinator and writes the orchestrator role", async () => {
-  const dir = makeTempDir("orch-cli-wt-");
-  const spawned: { prompt?: string }[] = [];
-  const host = await hostWith(
-    {},
-    fakeCli((args) => {
-      const key = args.join(" ");
-      if (key === "environment show env_new --json") {
-        return ok(
-          JSON.stringify({
-            id: "env_new",
-            projectId: "proj_1",
-            hostId: "host_1",
-            path: dir,
-            branchName: "bb/coordinator-thr_new",
-            mergeBaseBranch: "origin/main",
-            status: "ready",
-            managed: true,
-            environmentProviderId: "git-worktree",
-            lifecycle: { phase: "active" },
-          }),
-        );
-      }
-      return undefined;
-    }).cli,
-    {
-      threads: {
-        get: async () => coordinatorThreadsGet,
-        spawn: async (a: { prompt?: string }) => {
-          spawned.push(a);
-          return { id: "thr_new", environmentId: "env_new" };
-        },
-        list: async () => [],
-        update: async () => ({}),
-      },
-      system: { config: async () => ({ primaryHostId: "host_1" }) },
-    },
-    undefined,
-    WORKTREE_FAKE_GIT,
-  );
-  const res = await host.harness.runCli(
-    ["worktree", "create", "--json"],
-    { threadId: "thr_coord" },
-  );
-  assert.equal(res.exitCode, 0, res.stderr || res.stdout);
-  const body = JSON.parse(res.stdout) as {
-    ok: boolean;
-    threadId: string;
-    envId: string;
-    branch: string;
-    baseSha: string;
-    worktreePath: string;
-  };
-  assert.equal(body.ok, true);
-  assert.equal(body.threadId, "thr_new");
-  assert.equal(body.envId, "env_new");
-  assert.equal(body.branch, "bb/coordinator-thr_new");
-  assert.equal(body.baseSha, "a".repeat(40));
-  assert.equal(body.worktreePath, dir);
-  assert.equal(spawned.length, 1, "the coordinator copy was spawned");
+test("PLUG-406 r2 / PLUG-495: CLI worktree create --target refuses option-like branch names", async () => {
+  await asOwner(async () => {
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {},
+    );
+    const res = await host.harness.runCli(
+      ["worktree", "create", "--target", "-bad-branch", "--json"],
+      {},
+    );
+    assert.equal(res.exitCode, 1);
+    const body = JSON.parse(res.stdout) as {
+      ok: boolean;
+      error: { code: string };
+    };
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, "invalid-arguments");
+  });
+});
 
-  // the spawned coordinator copy must run as the orchestrator — the
-  // CLI writes the manual role right after the successful create.
-  const roleRes = (await host.harness.callRpc("threadRole", {
-    threadId: "thr_new",
-  })) as { role?: string; source?: string | null };
-  assert.equal(roleRes.role, "orchestrator");
-  assert.equal(roleRes.source, "delegate");
+test("PLUG-406 r3 / PLUG-495: CLI worktree create --target without a value is refused", async () => {
+  await asOwner(async () => {
+    const spawned: { prompt?: string }[] = [];
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        threads: {
+          spawn: async (a: { prompt?: string }) => {
+            spawned.push(a);
+            return { id: "thr_new", environmentId: "env_new" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+      },
+    );
+    const res = await host.harness.runCli(["worktree", "create", "--target"], {});
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr ?? "", /invalid-arguments/);
+    assert.equal(spawned.length, 0, "refusal happens before any spawn");
+  });
+});
+
+test("PLUG-406 r3 / PLUG-495: CLI worktree create error details reach text and --json and roll back thread via stop+archive", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-err-");
+    const { cmd } = makeCountingRealGit();
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli((args) => {
+        const key = args.join(" ");
+        if (key === "environment show env_new --json") {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              error: { code: "environment_not_found" },
+            }),
+            stderr: "",
+          };
+        }
+        return undefined;
+      }).cli,
+      {
+        projects: { list: async () => [projectEntry("proj_main", repo)] },
+        threads: {
+          spawn: async () => ({ id: "thr_new", environmentId: "env_new" }),
+          stop: async (a: { threadId: string }) => {
+            stopped.push(a.threadId);
+          },
+          archive: async (a: { threadId: string }) => {
+            archived.push(a.threadId);
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+
+    const res = await host.harness.runCli(["worktree", "create"], { cwd: repo });
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr ?? "", /env-gone/);
+    assert.match(res.stderr ?? "", /threadId: thr_new/);
+    assert.match(res.stderr ?? "", /envId: env_new/);
+    assert.deepEqual(stopped, ["thr_new"]);
+    assert.deepEqual(archived, ["thr_new"]);
+
+    const resJson = await host.harness.runCli(["worktree", "create", "--json"], {
+      cwd: repo,
+    });
+    assert.equal(resJson.exitCode, 1);
+    const body = JSON.parse(resJson.stdout) as {
+      ok: boolean;
+      error: { code: string; details?: { threadId?: string; envId?: string } };
+    };
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, "env-gone");
+    assert.equal(body.error.details?.threadId, "thr_new");
+    assert.equal(body.error.details?.envId, "env_new");
+    assert.deepEqual(stopped, ["thr_new", "thr_new"]);
+    assert.deepEqual(archived, ["thr_new", "thr_new"]);
+  });
+});
+
+test("PLUG-406 r3 / PLUG-495: CLI worktree create end-to-end spawns the coordinator and writes the orchestrator role", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-e2e-");
+    const wtDir = join(makeTempDir("orch-cli-wt-copy-"), "wt");
+    execFileSync("git", ["-C", repo, "worktree", "add", "-b", "bb/coordinator-thr_new", wtDir, "origin/main"], {
+      stdio: "ignore",
+    });
+    const headSha = execFileSync("git", ["-C", repo, "rev-parse", "origin/main"], {
+      encoding: "utf8",
+    }).trim();
+    const { cmd } = makeCountingRealGit();
+    const spawned: { prompt?: string }[] = [];
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli((args) => {
+        const key = args.join(" ");
+        if (key === "environment show env_new --json") {
+          return ok(
+            JSON.stringify({
+              id: "env_new",
+              projectId: "proj_main",
+              hostId: "host_1",
+              path: wtDir,
+              branchName: "bb/coordinator-thr_new",
+              mergeBaseBranch: "origin/main",
+              status: "ready",
+              managed: true,
+              environmentProviderId: "git-worktree",
+              lifecycle: { phase: "active" },
+            }),
+          );
+        }
+        return undefined;
+      }).cli,
+      {
+        projects: { list: async () => [projectEntry("proj_main", repo)] },
+        threads: {
+          spawn: async (a: { prompt?: string }) => {
+            spawned.push(a);
+            return { id: "thr_new", environmentId: "env_new" };
+          },
+          stop: async () => ({}),
+          archive: async () => ({}),
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+    const res = await host.harness.runCli(["worktree", "create", "--json"], {
+      cwd: repo,
+    });
+    assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+    const body = JSON.parse(res.stdout) as {
+      ok: boolean;
+      threadId: string;
+      envId: string;
+      branch: string;
+      baseSha: string;
+      worktreePath: string;
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.threadId, "thr_new");
+    assert.equal(body.envId, "env_new");
+    assert.equal(body.branch, "bb/coordinator-thr_new");
+    assert.equal(body.baseSha, headSha);
+    assert.equal(body.worktreePath, wtDir);
+    assert.equal(spawned.length, 1, "the coordinator copy was spawned");
+
+    const roleRes = (await host.harness.callRpc("threadRole", {
+      threadId: "thr_new",
+    })) as { role?: string; source?: string | null };
+    assert.equal(roleRes.role, "orchestrator");
+    assert.equal(roleRes.source, "delegate");
+  });
+});
+
+// ── §35.9 (PLUG-495, ADR-0066): worktree create hardening tests ────
+
+test("PLUG-495 §35.9: coordinatorWorktrees=off (default) rejects worktree create for owner and agent before git fetch/spawn", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-off-");
+    const { cmd, fetchCalls } = makeCountingRealGit();
+    let spawnCalls = 0;
+    const host = await hostWith(
+      {}, // default coordinatorWorktrees === "off"
+      fakeCli().cli,
+      {
+        projects: { list: async () => [projectEntry("proj_main", repo)] },
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_bad", environmentId: "env_bad" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+
+    for (const ctx of [{ cwd: repo }, { cwd: repo, threadId: "thr_agent" }]) {
+      const res = await host.harness.runCli(["worktree", "create", "--json"], ctx);
+      assert.equal(res.exitCode, 1);
+      const body = JSON.parse(res.stdout) as { ok: boolean; error: { code: string } };
+      assert.equal(body.ok, false);
+      assert.equal(body.error.code, "coordinator-worktrees-disabled");
+    }
+    assert.equal(spawnCalls, 0);
+    assert.equal(fetchCalls.length, 0);
+  });
+});
+
+test("PLUG-495 §35.9: coordinatorWorktrees=on rejects agent calls (ctx.threadId and BB_THREAD_ID) with permission-denied: owner-only before git fetch/spawn", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-owner-");
+    const { cmd, fetchCalls } = makeCountingRealGit();
+    let spawnCalls = 0;
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        projects: { list: async () => [projectEntry("proj_main", repo)] },
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_bad", environmentId: "env_bad" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+
+    // 1) ctx.threadId set
+    const resCtx = await host.harness.runCli(["worktree", "create", "--json"], {
+      cwd: repo,
+      threadId: "thr_coord",
+    });
+    assert.equal(resCtx.exitCode, 1);
+    const bodyCtx = JSON.parse(resCtx.stdout) as {
+      ok: boolean;
+      error: { code: string; message: string };
+    };
+    assert.equal(bodyCtx.error.code, "permission-denied");
+    assert.equal(bodyCtx.error.message, "owner-only");
+
+    // 2) process.env.BB_THREAD_ID set
+    process.env.BB_THREAD_ID = "thr_env_agent";
+    try {
+      const resEnv = await host.harness.runCli(["worktree", "create", "--json"], {
+        cwd: repo,
+      });
+      assert.equal(resEnv.exitCode, 1);
+      const bodyEnv = JSON.parse(resEnv.stdout) as {
+        ok: boolean;
+        error: { code: string; message: string };
+      };
+      assert.equal(bodyEnv.error.code, "permission-denied");
+      assert.equal(bodyEnv.error.message, "owner-only");
+    } finally {
+      delete process.env.BB_THREAD_ID;
+    }
+
+    assert.equal(spawnCalls, 0);
+    assert.equal(fetchCalls.length, 0);
+  });
+});
+
+test("PLUG-495 §35.9: --project validation rejects missing, empty, or dash-prefixed values before SDK/git", async () => {
+  await asOwner(async () => {
+    let projectsListCalls = 0;
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        projects: {
+          list: async () => {
+            projectsListCalls += 1;
+            return [];
+          },
+        },
+      },
+    );
+
+    for (const argv of [
+      ["worktree", "create", "--project"],
+      ["worktree", "create", "--project", "", "--json"],
+      ["worktree", "create", "--project", "-bad", "--json"],
+      ["worktree", "create", "--project", "--json"],
+    ]) {
+      const res = await host.harness.runCli(argv, {});
+      assert.equal(res.exitCode, 1, `expected failure for ${argv.join(" ")}`);
+      const out = res.stdout || res.stderr || "";
+      assert.match(out, /invalid-arguments/);
+    }
+    assert.equal(projectsListCalls, 0);
+  });
+});
+
+test("PLUG-495 §35.9: nested git repo (umbrella git or plain dir) and foreign git repo fail with project-repo-mismatch before fetch/spawn", async () => {
+  await asOwner(async () => {
+    // Case A: umbrella is a git repo with a nested git repo inside
+    const { repo: umbrellaGit } = makeRealGitRepo("orch-cli-wt-umb-git-");
+    const nestedInGit = join(umbrellaGit, "nested-repo");
+    mkdirSync(nestedInGit, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", nestedInGit], { stdio: "ignore" });
+    const nestedInGitReal = realpathSync(nestedInGit);
+
+    // Case B: umbrella is a plain directory containing a nested git repo
+    const umbrellaPlain = realpathSync(makeTempDir("orch-cli-wt-umb-plain-"));
+    const nestedInPlain = join(umbrellaPlain, "sub-repo");
+    mkdirSync(nestedInPlain, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", nestedInPlain], { stdio: "ignore" });
+    const nestedInPlainReal = realpathSync(nestedInPlain);
+
+    // Case C: unrelated foreign git repo
+    const { repo: foreignRepo } = makeRealGitRepo("orch-cli-wt-foreign-");
+
+    const { cmd, fetchCalls } = makeCountingRealGit();
+    let spawnCalls = 0;
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        projects: {
+          list: async () => [
+            projectEntry("proj_umb_git", umbrellaGit),
+            projectEntry("proj_umb_plain", umbrellaPlain),
+          ],
+        },
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_bad", environmentId: "env_bad" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+
+    const cases = [
+      {
+        name: "nested repo inside git umbrella",
+        projectId: "proj_umb_git",
+        cwd: nestedInGit,
+        expectedRepoRoot: nestedInGitReal,
+        expectedProjectRepoRoot: umbrellaGit,
+      },
+      {
+        name: "nested repo inside plain umbrella dir",
+        projectId: "proj_umb_plain",
+        cwd: nestedInPlain,
+        expectedRepoRoot: nestedInPlainReal,
+        expectedProjectRepoRoot: umbrellaPlain,
+      },
+      {
+        name: "foreign git repo with explicit --project",
+        projectId: "proj_umb_git",
+        cwd: foreignRepo,
+        expectedRepoRoot: foreignRepo,
+        expectedProjectRepoRoot: umbrellaGit,
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = await host.harness.runCli(
+        ["worktree", "create", "--project", tc.projectId, "--json"],
+        { cwd: tc.cwd },
+      );
+      assert.equal(res.exitCode, 1, tc.name);
+      const body = JSON.parse(res.stdout) as {
+        ok: boolean;
+        error: {
+          code: string;
+          details?: {
+            projectId?: string;
+            repoRoot?: string;
+            projectRepoRoot?: string;
+          };
+        };
+      };
+      assert.equal(body.ok, false, tc.name);
+      assert.equal(body.error.code, "project-repo-mismatch", tc.name);
+      assert.deepEqual(
+        body.error.details,
+        {
+          projectId: tc.projectId,
+          repoRoot: tc.expectedRepoRoot,
+          projectRepoRoot: tc.expectedProjectRepoRoot,
+        },
+        tc.name,
+      );
+    }
+    assert.equal(spawnCalls, 0);
+    assert.equal(fetchCalls.length, 0);
+  });
+});
+
+test("PLUG-495 §35.9: owner call from symlink, subdirectory (auto-detect & --project), and non-git dir with --project succeeds", async () => {
+  await asOwner(async () => {
+    const { root, repo } = makeRealGitRepo("orch-cli-wt-match-");
+    const subDir = join(repo, "packages", "sub");
+    mkdirSync(subDir, { recursive: true });
+    const symlinkDir = join(root, "repo-link");
+    symlinkSync(repo, symlinkDir);
+    const outsideDir = makeTempDir("orch-cli-wt-outside-");
+
+    let seq = 0;
+    const { cmd } = makeCountingRealGit();
+    const envPaths = new Map<string, { path: string; branch: string }>();
+
+    const host = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli((args) => {
+        if (args[0] === "environment" && args[1] === "show" && args[3] === "--json") {
+          const envId = args[2]!;
+          const info = envPaths.get(envId);
+          if (!info) return undefined;
+          return ok(
+            JSON.stringify({
+              id: envId,
+              projectId: "proj_match",
+              hostId: "host_1",
+              path: info.path,
+              branchName: info.branch,
+              mergeBaseBranch: "origin/main",
+              status: "ready",
+              managed: true,
+              environmentProviderId: "git-worktree",
+              lifecycle: { phase: "active" },
+            }),
+          );
+        }
+        return undefined;
+      }).cli,
+      {
+        projects: { list: async () => [projectEntry("proj_match", repo)] },
+        threads: {
+          spawn: async () => {
+            seq += 1;
+            const threadId = `thr_ok_${seq}`;
+            const envId = `env_ok_${seq}`;
+            const branch = `bb/coordinator-${threadId}`;
+            const wtDir = join(makeTempDir(`orch-cli-wt-copy-${seq}-`), "wt");
+            execFileSync("git", ["-C", repo, "worktree", "add", "-b", branch, wtDir, "origin/main"], {
+              stdio: "ignore",
+            });
+            envPaths.set(envId, { path: wtDir, branch });
+            return { id: threadId, environmentId: envId };
+          },
+          stop: async () => ({}),
+          archive: async () => ({}),
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+
+    const scenarios: Array<{ name: string; argv: string[]; cwd: string }> = [
+      { name: "symlink auto-detect", argv: ["worktree", "create", "--json"], cwd: symlinkDir },
+      { name: "symlink with --project", argv: ["worktree", "create", "--project", "proj_match", "--json"], cwd: symlinkDir },
+      { name: "subdirectory auto-detect", argv: ["worktree", "create", "--json"], cwd: subDir },
+      { name: "outside non-git dir with --project", argv: ["worktree", "create", "--project", "proj_match", "--json"], cwd: outsideDir },
+    ];
+
+    for (const sc of scenarios) {
+      const res = await host.harness.runCli(sc.argv, { cwd: sc.cwd });
+      assert.equal(res.exitCode, 0, `${sc.name}: ${res.stderr || res.stdout}`);
+      const body = JSON.parse(res.stdout) as { ok: boolean; threadId: string };
+      assert.equal(body.ok, true, sc.name);
+      const roleRes = (await host.harness.callRpc("threadRole", {
+        threadId: body.threadId,
+      })) as { role?: string };
+      assert.equal(roleRes.role, "orchestrator", sc.name);
+    }
+  });
+});
+
+test("PLUG-495 §35.9: projects.list failure or missing project local path fails closed with no-repo (no cwd fallback, no spawn)", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-norepo-");
+    const { cmd, fetchCalls } = makeCountingRealGit();
+    let spawnCalls = 0;
+
+    // 1) projects.list throws
+    const hostListFail = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        projects: {
+          list: async () => {
+            throw new Error("projects service unavailable");
+          },
+        },
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_bad", environmentId: "env_bad" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+    const res1 = await hostListFail.harness.runCli(
+      ["worktree", "create", "--project", "proj_main", "--json"],
+      { cwd: repo },
+    );
+    assert.equal(res1.exitCode, 1);
+    assert.equal(JSON.parse(res1.stdout).error.code, "no-repo");
+
+    // 2) project exists without a local_path on this host
+    const hostNoPath = await hostWith(
+      { coordinatorWorktrees: "on" },
+      fakeCli().cli,
+      {
+        projects: {
+          list: async () => [{ id: "proj_remote", name: "remote", sources: [] }],
+        },
+        threads: {
+          spawn: async () => {
+            spawnCalls += 1;
+            return { id: "thr_bad", environmentId: "env_bad" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+        },
+        system: { config: async () => ({ primaryHostId: "host_1" }) },
+      },
+      undefined,
+      cmd,
+    );
+    const res2 = await hostNoPath.harness.runCli(
+      ["worktree", "create", "--project", "proj_remote", "--json"],
+      { cwd: repo },
+    );
+    assert.equal(res2.exitCode, 1);
+    assert.equal(JSON.parse(res2.stdout).error.code, "no-repo");
+
+    assert.equal(spawnCalls, 0);
+    assert.equal(fetchCalls.length, 0);
+  });
+});
+
+test("PLUG-495 §35.9: CLI end-to-end async spawn (environmentId: null) succeeds via threads.get polling and rolls back on env-gone", async () => {
+  await asOwner(async () => {
+    const { repo } = makeRealGitRepo("orch-cli-wt-async-");
+    const wtDir = join(makeTempDir("orch-cli-wt-async-copy-"), "wt");
+    execFileSync(
+      "git",
+      ["-C", repo, "worktree", "add", "-b", "bb/coordinator-thr_async", wtDir, "origin/main"],
+      { stdio: "ignore" },
+    );
+    const { cmd } = makeCountingRealGit();
+
+    // Part A: async spawn succeeds on 2nd threads.get poll
+    {
+      let getCalls = 0;
+      const stopped: string[] = [];
+      const archived: string[] = [];
+      const host = await hostWith(
+        { coordinatorWorktrees: "on" },
+        fakeCli((args) => {
+          if (args.join(" ") === "environment show env_async --json") {
+            return ok(
+              JSON.stringify({
+                id: "env_async",
+                projectId: "proj_main",
+                hostId: "host_1",
+                path: wtDir,
+                branchName: "bb/coordinator-thr_async",
+                mergeBaseBranch: "origin/main",
+                status: "ready",
+                managed: true,
+                environmentProviderId: "git-worktree",
+                lifecycle: { phase: "active" },
+              }),
+            );
+          }
+          return undefined;
+        }).cli,
+        {
+          projects: { list: async () => [projectEntry("proj_main", repo)] },
+          threads: {
+            spawn: async () => ({ id: "thr_async", environmentId: null }),
+            get: async (a: { threadId: string }) => {
+              assert.equal(a.threadId, "thr_async");
+              getCalls += 1;
+              if (getCalls === 1) {
+                return { id: "thr_async", environmentId: null, status: "running" };
+              }
+              return { id: "thr_async", environmentId: "env_async", status: "running" };
+            },
+            stop: async (a: { threadId: string }) => {
+              stopped.push(a.threadId);
+            },
+            archive: async (a: { threadId: string }) => {
+              archived.push(a.threadId);
+            },
+            list: async () => [],
+            update: async () => ({}),
+          },
+          system: { config: async () => ({ primaryHostId: "host_1" }) },
+        },
+        undefined,
+        cmd,
+      );
+
+      const res = await host.harness.runCli(["worktree", "create", "--json"], {
+        cwd: repo,
+      });
+      assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+      const body = JSON.parse(res.stdout) as { ok: boolean; threadId: string; envId: string };
+      assert.equal(body.ok, true);
+      assert.equal(body.threadId, "thr_async");
+      assert.equal(body.envId, "env_async");
+      assert.equal(getCalls, 2);
+      assert.deepEqual(stopped, []);
+      assert.deepEqual(archived, []);
+
+      const roleRes = (await host.harness.callRpc("threadRole", {
+        threadId: "thr_async",
+      })) as { role?: string };
+      assert.equal(roleRes.role, "orchestrator");
+    }
+
+    // Part B: async spawn where thread fails provisioning -> stop + archive + threadId/envId in text and --json
+    {
+      const stopped: string[] = [];
+      const archived: string[] = [];
+      const host = await hostWith(
+        { coordinatorWorktrees: "on" },
+        fakeCli().cli,
+        {
+          projects: { list: async () => [projectEntry("proj_main", repo)] },
+          threads: {
+            spawn: async () => ({ id: "thr_async_fail", environmentId: null }),
+            get: async () => ({
+              id: "thr_async_fail",
+              environmentId: "env_async_fail",
+              status: "error",
+            }),
+            stop: async (a: { threadId: string }) => {
+              stopped.push(a.threadId);
+            },
+            archive: async (a: { threadId: string }) => {
+              archived.push(a.threadId);
+            },
+            list: async () => [],
+            update: async () => ({}),
+          },
+          system: { config: async () => ({ primaryHostId: "host_1" }) },
+        },
+        undefined,
+        cmd,
+      );
+
+      const resText = await host.harness.runCli(["worktree", "create"], { cwd: repo });
+      assert.equal(resText.exitCode, 1);
+      assert.match(resText.stderr ?? "", /env-gone/);
+      assert.match(resText.stderr ?? "", /threadId: thr_async_fail/);
+      assert.match(resText.stderr ?? "", /envId: env_async_fail/);
+
+      const resJson = await host.harness.runCli(["worktree", "create", "--json"], {
+        cwd: repo,
+      });
+      assert.equal(resJson.exitCode, 1);
+      const body = JSON.parse(resJson.stdout) as {
+        ok: boolean;
+        error: { code: string; details?: { threadId?: string; envId?: string } };
+      };
+      assert.equal(body.error.code, "env-gone");
+      assert.equal(body.error.details?.threadId, "thr_async_fail");
+      assert.equal(body.error.details?.envId, "env_async_fail");
+      assert.deepEqual(stopped, ["thr_async_fail", "thr_async_fail"]);
+      assert.deepEqual(archived, ["thr_async_fail", "thr_async_fail"]);
+    }
+  });
 });
 
 test("CLI delegate end-to-end through the fake host", async () => {
