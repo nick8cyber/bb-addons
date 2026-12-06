@@ -9,6 +9,7 @@ import {
   cleanDevinModelLabel,
   decodeGetUserStatusResponseProto,
   encodeGetUserStatusRequestProto,
+  fetchDevinUserStatus,
   normalizeDevinUserStatus,
   parseDevinCredentialsToml,
   readDevinAccount,
@@ -1018,4 +1019,318 @@ test("registerDevinUsageSource lists resources without network, polls via system
     () => getHandler({ resourceId: "host-b:acp-devin", refresh: false }),
     /Usage resource no longer exists\./,
   );
+});
+
+// W1 (PLUG-497)
+test("windsurf_api_key fixture yields status ok in readDevinUsage and local account in readDevinAccount", async () => {
+  const tmp = makeTempDir("devin-w1-");
+  const originalFetch = globalThis.fetch;
+  let globalFetchCalls = 0;
+  globalThis.fetch = async () => {
+    globalFetchCalls += 1;
+    throw new Error("unexpected global fetch");
+  };
+  try {
+    const syntheticKey = "fake-windsurf-key-w1-0000";
+    const toml = [
+      `windsurf_api_key = "${syntheticKey}"`,
+      'api_server_url = "https://api.example.test"',
+      'devin_webapp_host = "app.example.test"',
+      'devin_api_url = "https://devin-api.example.test"',
+      'org_id = "org-w1-synthetic"',
+      "",
+    ].join("\n");
+
+    // 1. parseDevinCredentialsToml normalizes windsurf_api_key into api_key with exact 5-field shape
+    const parsed = parseDevinCredentialsToml(toml);
+    assert.deepEqual(parsed, {
+      api_key: syntheticKey,
+      api_server_url: "https://api.example.test",
+      devin_api_url: "https://devin-api.example.test",
+      devin_webapp_host: "app.example.test",
+      org_id: "org-w1-synthetic",
+    });
+    assert.equal("windsurf_api_key" in parsed, false);
+
+    const credPath = writeCredFile(tmp, ["credentials.toml"], toml);
+
+    // 2. readDevinAccount works strictly locally without fetch and without leaking secret
+    const account = await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: credPath } });
+    assert.deepEqual(account, { email: null });
+    assert.equal(globalFetchCalls, 0);
+    assert.equal(JSON.stringify(account).includes(syntheticKey), false);
+
+    // 3. readDevinUsage sends normalized apiKey in metadata.apiKey and returns schema-valid ok usage
+    const resetUnix = 1797100000;
+    let capturedApiKey = null;
+    const result = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      extensionVersion: "3000.12.43",
+      fetch: async (url, init) => {
+        assert.equal(url, "https://api.example.test/exa.seat_management_pb.SeatManagementService/GetUserStatus");
+        const body = JSON.parse(init.body);
+        capturedApiKey = body.metadata.apiKey;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            userStatus: {
+              userId: "usr-w1-1",
+              email: "w1@example.test",
+              planStatus: {
+                planInfo: {
+                  planName: "max",
+                  billingStrategy: "BILLING_STRATEGY_QUOTA",
+                  hideDailyQuota: true,
+                  hideWeeklyQuota: false,
+                  devinInfo: { orgId: "org-w1-synthetic" },
+                },
+                weeklyQuotaRemainingPercent: 88,
+                weeklyQuotaResetAtUnix: resetUnix,
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    assert.equal(capturedApiKey, syntheticKey);
+    assert.equal(result.supported, true);
+    assert.equal(result.usage.status, "ok");
+    assert.equal(result.usage.planLabel, "Max");
+    assert.equal(result.usage.accountEmail, "w1@example.test");
+    assert.equal(result.usage.accountKey, "cognition:devin:org-w1-synthetic:usr-w1-1");
+    assert.equal(result.usage.windows.length, 1);
+    assert.equal(result.usage.windows[0].id, "weekly");
+    assert.equal(result.usage.windows[0].usedPercent, 12);
+    assert.equal(providerUsageSchema.safeParse(result.usage).success, true);
+    assert.equal(providerUsageResultSchema.safeParse(result).success, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// W2 (PLUG-497)
+test("api_key takes priority over windsurf_api_key regardless of key order and falls back when api_key is empty", async () => {
+  const tmp = makeTempDir("devin-w2-");
+  try {
+    const primaryKey = "fake-primary-api-key-w2-0000";
+    const windsurfKey = "fake-windsurf-api-key-w2-1111";
+    const okPayload = {
+      userStatus: {
+        userId: "usr-w2-1",
+        planStatus: {
+          planInfo: { planName: "Pro", billingStrategy: 2 },
+          weeklyQuotaRemainingPercent: 70,
+          weeklyQuotaResetAtUnix: 1797200000,
+        },
+      },
+    };
+
+    const makeOkFetch = (sentKeys) => async (_url, init) => {
+      sentKeys.push(JSON.parse(init.body).metadata.apiKey);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => okPayload,
+      };
+    };
+
+    // 1a. Both non-empty: api_key above windsurf_api_key
+    const tomlApiFirst = `api_key = "${primaryKey}"\nwindsurf_api_key = "${windsurfKey}"\napi_server_url = "https://api.example.test"\n`;
+    assert.equal(parseDevinCredentialsToml(tomlApiFirst).api_key, primaryKey);
+    const pathApiFirst = writeCredFile(tmp, ["api-first.toml"], tomlApiFirst);
+    assert.deepEqual(await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: pathApiFirst } }), { email: null });
+    const keysApiFirst = [];
+    const resApiFirst = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: pathApiFirst },
+      fetch: makeOkFetch(keysApiFirst),
+    });
+    assert.equal(resApiFirst.usage.status, "ok");
+    assert.deepEqual(keysApiFirst, [primaryKey]);
+
+    // 1b. Both non-empty: windsurf_api_key above api_key (key order must not matter)
+    const tomlWsFirst = `windsurf_api_key = "${windsurfKey}"\napi_key = "${primaryKey}"\napi_server_url = "https://api.example.test"\n`;
+    assert.equal(parseDevinCredentialsToml(tomlWsFirst).api_key, primaryKey);
+    const pathWsFirst = writeCredFile(tmp, ["ws-first.toml"], tomlWsFirst);
+    assert.deepEqual(await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: pathWsFirst } }), { email: null });
+    const keysWsFirst = [];
+    const resWsFirst = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: pathWsFirst },
+      fetch: makeOkFetch(keysWsFirst),
+    });
+    assert.equal(resWsFirst.usage.status, "ok");
+    assert.deepEqual(keysWsFirst, [primaryKey]);
+
+    // 1c. Direct fetchDevinUserStatus with both keys -> chooses api_key
+    const keysDirectBoth = [];
+    const directBoth = await fetchDevinUserStatus(
+      { api_key: primaryKey, windsurf_api_key: windsurfKey, api_server_url: "https://api.example.test" },
+      { fetch: makeOkFetch(keysDirectBoth) },
+    );
+    assert.equal(directBoth.kind, "ok");
+    assert.deepEqual(keysDirectBoth, [primaryKey]);
+
+    // 2a. Empty or whitespace api_key in TOML -> falls back to windsurf_api_key (both orders)
+    const tomlEmptyApiFirst = `api_key = "   "\nwindsurf_api_key = "${windsurfKey}"\napi_server_url = "https://api.example.test"\n`;
+    const tomlEmptyApiSecond = `windsurf_api_key = "${windsurfKey}"\napi_key = ""\napi_server_url = "https://api.example.test"\n`;
+    assert.equal(parseDevinCredentialsToml(tomlEmptyApiFirst).api_key, windsurfKey);
+    assert.equal(parseDevinCredentialsToml(tomlEmptyApiSecond).api_key, windsurfKey);
+
+    const pathEmptyApi = writeCredFile(tmp, ["empty-api.toml"], tomlEmptyApiFirst);
+    assert.deepEqual(await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: pathEmptyApi } }), { email: null });
+    const keysEmptyApi = [];
+    const resEmptyApi = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: pathEmptyApi },
+      fetch: makeOkFetch(keysEmptyApi),
+    });
+    assert.equal(resEmptyApi.usage.status, "ok");
+    assert.deepEqual(keysEmptyApi, [windsurfKey]);
+
+    // 2b. Direct fetchDevinUserStatus with only windsurf_api_key
+    const keysDirectWsOnly = [];
+    const directWsOnly = await fetchDevinUserStatus(
+      { windsurf_api_key: windsurfKey, api_server_url: "https://api.example.test" },
+      { fetch: makeOkFetch(keysDirectWsOnly) },
+    );
+    assert.equal(directWsOnly.kind, "ok");
+    assert.deepEqual(keysDirectWsOnly, [windsurfKey]);
+
+    // 2c. Direct fetchDevinUserStatus with whitespace api_key + windsurf_api_key
+    const keysDirectWsFallback = [];
+    const directWsFallback = await fetchDevinUserStatus(
+      { api_key: "   ", windsurf_api_key: windsurfKey, api_server_url: "https://api.example.test" },
+      { fetch: makeOkFetch(keysDirectWsFallback) },
+    );
+    assert.equal(directWsFallback.kind, "ok");
+    assert.deepEqual(keysDirectWsFallback, [windsurfKey]);
+
+    // 3. Both keys missing or empty/whitespace -> unauthenticated / null without any network calls
+    let unexpectedFetchCalls = 0;
+    const failFetch = async () => {
+      unexpectedFetchCalls += 1;
+      throw new Error("fetch must not be called when both keys are absent/empty");
+    };
+
+    const tomlBothEmpty = 'api_key = "  "\nwindsurf_api_key = ""\napi_server_url = "https://api.example.test"\n';
+    const tomlBothMissing = 'api_server_url = "https://api.example.test"\norg_id = "org-empty"\n';
+    assert.equal(parseDevinCredentialsToml(tomlBothEmpty).api_key, null);
+    assert.equal(parseDevinCredentialsToml(tomlBothMissing).api_key, null);
+
+    const pathBothEmpty = writeCredFile(tmp, ["both-empty.toml"], tomlBothEmpty);
+    assert.equal(await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: pathBothEmpty } }), null);
+    assert.deepEqual(
+      await readDevinUsage({ env: { BB_DEVIN_CREDENTIALS_PATH: pathBothEmpty }, fetch: failFetch }),
+      { supported: true, usage: { status: "unauthenticated" } },
+    );
+
+    assert.deepEqual(
+      await fetchDevinUserStatus(
+        { api_key: "  ", windsurf_api_key: " ", api_server_url: "https://api.example.test" },
+        { fetch: failFetch },
+      ),
+      { kind: "unauthenticated" },
+    );
+    assert.deepEqual(
+      await fetchDevinUserStatus({ api_server_url: "https://api.example.test" }, { fetch: failFetch }),
+      { kind: "unauthenticated" },
+    );
+    assert.equal(unexpectedFetchCalls, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// W3 (PLUG-497)
+test("windsurf_api_key secret and key-value fragments are redacted from error messages and readDevinAccount", async () => {
+  const tmp = makeTempDir("devin-w3-");
+  try {
+    const activeSecret = "fake-active-ws-secret-w3-0000";
+    const otherWsEq = "fake-other-ws-eq-w3-1111";
+    const otherWsColon = "fake-other-ws-colon-w3-2222";
+    const otherApiEq = "fake-other-api-eq-w3-3333";
+    const otherApiColon = "fake-other-api-colon-w3-4444";
+    const allSecrets = [activeSecret, otherWsEq, otherWsColon, otherApiEq, otherApiColon];
+
+    const credPath = writeCredFile(
+      tmp,
+      ["credentials.toml"],
+      `windsurf_api_key = "${activeSecret}"\napi_server_url = "https://api.example.test"\n`,
+    );
+
+    // 1. readDevinAccount returns no api_key, windsurf_api_key, or apiKey
+    const account = await readDevinAccount({ env: { BB_DEVIN_CREDENTIALS_PATH: credPath } });
+    assert.deepEqual(account, { email: null });
+    assert.equal("api_key" in account, false);
+    assert.equal("windsurf_api_key" in account, false);
+    assert.equal("apiKey" in account, false);
+    assert.equal(JSON.stringify(account).includes(activeSecret), false);
+
+    // 2. HTTP 500 with body containing active apiKey and other key-value pairs -> none appear in usage.message
+    const r500 = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => ({
+        ok: false,
+        status: 500,
+        headers: new Headers({ "content-type": "text/plain" }),
+        text: async () =>
+          `err ${activeSecret} windsurf_api_key=${otherWsEq} windsurf_api_key:${otherWsColon} api_key=${otherApiEq} api_key:${otherApiColon}`,
+      }),
+    });
+    assert.equal(r500.usage.status, "error");
+    assert.equal(r500.usage.planLabel, null);
+    assert.equal(r500.usage.accountEmail, null);
+    for (const secret of allSecrets) {
+      assert.equal(r500.usage.message.includes(secret), false, `HTTP 500 message must not contain ${secret}`);
+    }
+    assert.equal(providerUsageResultSchema.safeParse(r500).success, true);
+
+    // 3. Network error with active apiKey and distinct synthetic values for both keys & both separators (= and :)
+    const rNet = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => {
+        throw new Error(
+          `net ${activeSecret} windsurf_api_key=${otherWsEq} windsurf_api_key:${otherWsColon} api_key=${otherApiEq} api_key:${otherApiColon}`,
+        );
+      },
+    });
+    assert.equal(rNet.usage.status, "error");
+    assert.equal(rNet.usage.planLabel, null);
+    assert.equal(rNet.usage.accountEmail, null);
+    for (const secret of allSecrets) {
+      assert.equal(rNet.usage.message.includes(secret), false, `Network error message must not contain ${secret}`);
+    }
+    assert.equal(rNet.usage.message.includes("windsurf_api_key=[redacted]"), true);
+    assert.equal(rNet.usage.message.includes("api_key=[redacted]"), true);
+    assert.equal(
+      rNet.usage.message,
+      "net [redacted] windsurf_api_key=[redacted] windsurf_api_key=[redacted] api_key=[redacted] api_key=[redacted]",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rNet).success, true);
+
+    // 4. Network error with spaced colon, quoted value, URL query and active key paired with windsurf_api_key=
+    const rNetExtra = await readDevinUsage({
+      env: { BB_DEVIN_CREDENTIALS_PATH: credPath },
+      fetch: async () => {
+        throw new Error(
+          `fail https://api.example.test/s?k=${activeSecret} windsurf_api_key=${activeSecret} windsurf_api_key: "${otherWsColon}"`,
+        );
+      },
+    });
+    assert.equal(rNetExtra.usage.status, "error");
+    assert.equal(rNetExtra.usage.message.includes(activeSecret), false);
+    assert.equal(rNetExtra.usage.message.includes(otherWsColon), false);
+    assert.equal(rNetExtra.usage.message.includes("?k="), false);
+    assert.equal(rNetExtra.usage.message.includes("]]"), false);
+    assert.equal(
+      rNetExtra.usage.message,
+      "fail https://api.example.test/s windsurf_api_key=[redacted] windsurf_api_key=[redacted]",
+    );
+    assert.equal(providerUsageResultSchema.safeParse(rNetExtra).success, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
