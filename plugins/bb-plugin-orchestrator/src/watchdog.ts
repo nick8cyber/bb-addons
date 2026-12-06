@@ -90,6 +90,12 @@ import {
 } from "./spec-gate.js";
 import { resolveTaskProjectId } from "./workgraph.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
+import { existsSync } from "node:fs";
+import {
+  parseTrackerTaskKey,
+  readLocalTrackerTaskStatus,
+  resolveTasksDbPath,
+} from "./shadow-reconcile.js";
 
 /** §5.2 built-in quota text patterns; `routes.*.quotaPatterns` extends. */
 export const BUILTIN_QUOTA_PATTERNS = [
@@ -501,6 +507,10 @@ export interface WatchdogDeps {
   /** §18.6: the handoff path for the §16.5 compaction reminder —
    * read lazily so a settings change applies without a reload. */
   handoffPath?(): string;
+  /** §5.6 п. 1.1 (PLUG-453): optional path to SQLite tasks database. */
+  tasksDbPath?: string;
+  /** §5.6 п. 1.1 (PLUG-453): bb.server.experimental_dataDir if available. */
+  experimentalDataDir?: string;
   now?: () => number;
   fs?: {
     unlink?(path: string): Promise<void> | void;
@@ -4180,12 +4190,12 @@ ${specNextStep}` : ""),
   /**
    * Tracker statuses of pending tasks — `done`/`canceled` tasks drop
    * out of the watchdog's pending set for TRACKER_CACHE_TTL_MS.
-   * Stale-on-error: a failed `bb tasks show` keeps the previous answer
+   * Stale-on-error: a failed tracker read keeps the previous answer
    * (TTL refreshed), so a tracker outage never re-arms nudges.
    */
   const trackerTaskStatusCache = new Map<
     string,
-    { status: string; at: number }
+    { status: string | null; error?: boolean; at: number }
   >();
   /** §5.6 (r34.1): nudges wait for the FIRST reconcileUpstreamPass
    * attempt (error or success) — a cold start must not fire reminders
@@ -4194,14 +4204,28 @@ ${specNextStep}` : ""),
 
   const trackerTaskClosed = (taskKey: string): boolean => {
     const hit = trackerTaskStatusCache.get(taskKey);
-    if (!hit || now() - hit.at > TRACKER_CACHE_TTL_MS) return false;
+    if (!hit || now() - hit.at >= TRACKER_CACHE_TTL_MS) return false;
     return hit.status === "done" || hit.status === "canceled";
   };
 
-  /** `bb tasks show <key> --json` → the task's tracker status. */
+  /** §5.6 п. 1.1 (PLUG-453, r34.32): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
   const trackerTaskStatus = async (
     taskKey: string,
   ): Promise<string | null> => {
+    if (!parseTrackerTaskKey(taskKey)) return null;
+    const dbPath = resolveTasksDbPath(
+      deps.tasksDbPath,
+      deps.experimentalDataDir,
+    );
+    if (existsSync(dbPath)) {
+      try {
+        return readLocalTrackerTaskStatus(taskKey, dbPath);
+      } catch (e) {
+        log.warn?.(
+          `orchestrator: direct sqlite tracker read failed for ${taskKey}, falling back to CLI: ${message(e)}`,
+        );
+      }
+    }
     const res = await deps.bbCli.run(
       ["tasks", "show", taskKey, "--json"],
       { timeoutMs: 15_000 },
@@ -4378,6 +4402,7 @@ ${specNextStep}` : ""),
         Number(store.metaGet(META_INSTALLED_AT) ?? 0) || 0;
       const byProject = new Map<string | null, DelegationRow[]>();
       const seen = new Set<number>();
+      const seenTaskKeys = new Set<string>();
       for (const threadId of store.orchestratorThreadIds()) {
         for (const row of store.coordinatorPendingDelegations(
           threadId,
@@ -4386,21 +4411,49 @@ ${specNextStep}` : ""),
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           trackerChecked++;
-          // 1) tracker status — every pending task is checked.
-          try {
-            const status = await trackerTaskStatus(row.task_key);
-            if (status != null) {
-              trackerTaskStatusCache.set(row.task_key, {
-                status,
-                at: now(),
-              });
+          // 1) tracker status — deduplicated by seenTaskKeys per pass.
+          if (!seenTaskKeys.has(row.task_key)) {
+            seenTaskKeys.add(row.task_key);
+            const cached = trackerTaskStatusCache.get(row.task_key);
+            const isFresh =
+              cached != null && now() - cached.at < TRACKER_CACHE_TTL_MS;
+            const isTerminal =
+              cached != null &&
+              (cached.status === "done" || cached.status === "canceled");
+            // TTL пропуск — строго для терминальных статусов (done/canceled) или свежих ошибок (backoff).
+            // Нетерминальные статусы (backlog, todo, in_progress, in_review) перечитываются каждый фоновый проход.
+            const skipQuery =
+              isFresh && (isTerminal || cached.error === true);
+
+            if (!skipQuery) {
+              try {
+                const status = await trackerTaskStatus(row.task_key);
+                trackerTaskStatusCache.set(row.task_key, {
+                  status,
+                  error: false,
+                  at: now(),
+                });
+              } catch (e) {
+                if (
+                  cached &&
+                  (cached.status === "done" || cached.status === "canceled")
+                ) {
+                  // Stale-on-error: терминальный статус сохраняется
+                  cached.error = true;
+                  cached.at = now();
+                } else {
+                  // Backoff при ошибке без терминального статуса: { status: null, error: true, at }
+                  trackerTaskStatusCache.set(row.task_key, {
+                    status: null,
+                    error: true,
+                    at: now(),
+                  });
+                }
+                log.warn?.(
+                  `orchestrator: tracker check ${row.task_key}: ${message(e)}`,
+                );
+              }
             }
-          } catch (e) {
-            const hit = trackerTaskStatusCache.get(row.task_key);
-            if (hit) hit.at = now();
-            log.warn?.(
-              `orchestrator: tracker check ${row.task_key}: ${message(e)}`,
-            );
           }
           if (trackerTaskClosed(row.task_key)) continue;
           // 2) git upstream check — `done` rows with commits only.

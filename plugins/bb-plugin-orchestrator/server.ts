@@ -3698,7 +3698,9 @@ export async function createPlugin(
   };
 
   // ── §32.5 (PLUG-398): наблюдатель-сверка shadow ─────────────────────
-  const getTrackerStatus = trackerStatusViaCli(bbCli);
+  const getTrackerStatus = trackerStatusViaCli(bbCli, {
+    experimentalDataDir: bb.server?.experimental_dataDir,
+  });
   const shadowSyncLastChecked = new Map<string, number>();
   store.eventObserver = (kind, doc) =>
     shadowObserveStoreEvent(store, kind, doc, {
@@ -4232,6 +4234,7 @@ export async function createPlugin(
     cmd,
     approvalMode: getApprovalMode,
     policy: () => policyLoad.policy,
+    experimentalDataDir: bb.server?.experimental_dataDir,
     enqueue,
     handoffPath,
     log: bb.log,

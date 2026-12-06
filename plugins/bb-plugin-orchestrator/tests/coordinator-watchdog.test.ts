@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir, homedir } from "node:os";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { Policy, PolicyLoad } from "../src/policy.js";
@@ -12,7 +15,13 @@ import {
   type WatchdogThreadDto,
   type WatchdogThreadEvent,
 } from "../src/watchdog.js";
+import {
+  readLocalTrackerTaskStatus,
+  resolveTasksDbPath,
+  trackerStatusViaCli,
+} from "../src/shadow-reconcile.js";
 import { makeTempDir } from "./helpers/temp.js";
+import { INVALID_TASK_KEYS } from "./helpers/tracker-task-keys.js";
 
 /** §5.6 (r33.11): the coordinator watchdog — idle reminders at
  * cumulative N/3N/7N from the idle anchor, the owner escalation at
@@ -45,16 +54,18 @@ function makeHarness(
     limits?: Policy["limits"];
     workGraphMode?: string | ((projectId?: string | null) => string);
     upstream?: WatchdogDeps["upstream"];
+    tasksDbPath?: string;
+    experimentalDataDir?: string;
   } = {},
 ) {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
-  const cliCalls: string[][] = [];
+  const cliCalls: (string[] & { opts?: { timeoutMs?: number } })[] = [];
   const taskStatuses = new Map<string, string>();
   const cli: BbCli = {
-    run: async (args) => {
-      cliCalls.push(args);
+    run: async (args, opts) => {
+      cliCalls.push(Object.assign([...args], { opts }));
       const key = args.join(" ");
       if (key.startsWith("tasks project list")) {
         return ok(
@@ -171,6 +182,13 @@ function makeHarness(
     retrySetup: async () => [],
     enqueue: async (fn) => fn(),
     now: () => nowMs,
+    tasksDbPath:
+      opts.tasksDbPath !== undefined
+        ? opts.tasksDbPath
+        : join(tmpdir(), "nonexistent-tasks-watchdog-mock.db"),
+    ...(opts.experimentalDataDir !== undefined
+      ? { experimentalDataDir: opts.experimentalDataDir }
+      : {}),
     ...(opts.workGraphMode
       ? {
           workGraphMode:
@@ -1160,4 +1178,402 @@ test("§5.6 (r34.1): an owner message after 24h inactivity un-gates the thread",
   h.advance(NUDGE_MIN * 60_000 + 1);
   await h.watchdog.checkTimers();
   assert.equal(h.sends.length, 1, "nudge fires after un-gating");
+});
+
+test("§5.6 (r34.32, PLUG-453) test 19: прямое чтение статуса трекера из SQLite и цепочка путей", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bb-test19-tasks-"));
+  const dbPath = join(dir, "tasks.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE projects (id TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE COLLATE NOCASE);
+    CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL);
+    CREATE TABLE task_key_aliases (prefix TEXT NOT NULL COLLATE NOCASE, number INTEGER NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY (prefix, number));
+    INSERT INTO projects VALUES ('p1', 'PLUG');
+    INSERT INTO tasks VALUES ('t1', 'p1', 1, 'done');
+    INSERT INTO tasks VALUES ('t2', 'p1', 2, 'in_progress');
+    INSERT INTO tasks VALUES ('t3', 'p1', 3, 'canceled');
+    INSERT INTO task_key_aliases VALUES ('ALIASPLUG', 1, 't1');
+  `);
+  db.close();
+
+  try {
+    // 1. Статусы по основному префиксу и псевдонимам
+    assert.equal(readLocalTrackerTaskStatus("PLUG-1", dbPath), "done");
+    assert.equal(readLocalTrackerTaskStatus("  PLUG-1\t", dbPath), "done");
+    assert.equal(readLocalTrackerTaskStatus("PLUG-2", dbPath), "in_progress");
+    assert.equal(readLocalTrackerTaskStatus("PLUG-3", dbPath), "canceled");
+    assert.equal(readLocalTrackerTaskStatus("ALIASPLUG-1", dbPath), "done");
+    assert.equal(readLocalTrackerTaskStatus("PLUG-999", dbPath), null);
+    assert.equal(readLocalTrackerTaskStatus("UNKNOWN-1", dbPath), null);
+
+    // 1.1. Канонический anchored-формат: невалидные ключи отсекаются на парсинге.
+    for (const bogus of INVALID_TASK_KEYS) {
+      assert.equal(
+        readLocalTrackerTaskStatus(bogus, dbPath),
+        null,
+        `невалидный ключ ${JSON.stringify(bogus)} должен давать null`,
+      );
+    }
+
+    // 2. Дескриптор базы закрывается в finally (повторные чтения не блокируют файл)
+    for (let i = 0; i < 10; i++) {
+      assert.equal(readLocalTrackerTaskStatus("PLUG-1", dbPath), "done");
+    }
+
+    // 3. Каноническая цепочка разрешения
+    const origTasksDb = process.env.BB_TASKS_DB_PATH;
+    const origDataDir = process.env.BB_DATA_DIR;
+    try {
+      delete process.env.BB_TASKS_DB_PATH;
+      delete process.env.BB_DATA_DIR;
+      // явный параметр
+      assert.equal(resolveTasksDbPath("/explicit/tasks.db"), "/explicit/tasks.db");
+      // BB_TASKS_DB_PATH
+      process.env.BB_TASKS_DB_PATH = "/env/tasks.db";
+      assert.equal(resolveTasksDbPath(), "/env/tasks.db");
+      assert.equal(
+        resolveTasksDbPath(undefined, "/exp/data"),
+        "/env/tasks.db",
+        "BB_TASKS_DB_PATH приоритетнее experimental_dataDir",
+      );
+      delete process.env.BB_TASKS_DB_PATH;
+      // experimental_dataDir
+      assert.equal(
+        resolveTasksDbPath(undefined, "/exp/data"),
+        join("/exp/data", "plugins", "tasks", "data.db"),
+      );
+      // BB_DATA_DIR
+      process.env.BB_DATA_DIR = "/env/data-dir";
+      assert.equal(
+        resolveTasksDbPath(undefined, "/exp/data"),
+        join("/exp/data", "plugins", "tasks", "data.db"),
+        "experimental_dataDir приоритетнее BB_DATA_DIR",
+      );
+      assert.equal(
+        resolveTasksDbPath(),
+        join("/env/data-dir", "plugins", "tasks", "data.db"),
+      );
+      delete process.env.BB_DATA_DIR;
+      // дефолтный путь
+      assert.equal(
+        resolveTasksDbPath(),
+        join(homedir(), ".bb", "plugins", "tasks", "data.db"),
+      );
+    } finally {
+      if (origTasksDb !== undefined) process.env.BB_TASKS_DB_PATH = origTasksDb;
+      else delete process.env.BB_TASKS_DB_PATH;
+      if (origDataDir !== undefined) process.env.BB_DATA_DIR = origDataDir;
+      else delete process.env.BB_DATA_DIR;
+    }
+
+    // 4. Негативная проверка: 0 вызовов bb tasks show при существующей читаемой SQLite базе
+    const h = makeHarness({ tasksDbPath: dbPath });
+    h.coordinator("thr_c");
+    h.doneDelegation("thr_c", "PLUG-1");
+    h.doneDelegation("thr_c", "PLUG-999");
+    await h.warm();
+    // предусловие: координатор и его строка реально участвуют в проходе,
+    // иначе проверка «0 вызовов» ниже была бы пустой
+    assert.equal(
+      h.store.orchestratorThreadIds().length,
+      1,
+      "в проходе должен быть ровно один координатор thr_c",
+    );
+    const tasksShowCalls = h.cliCalls.filter(
+      (c) => c[0] === "tasks" && c[1] === "show",
+    );
+    assert.equal(
+      tasksShowCalls.length,
+      0,
+      "assertion: строго 0 вызовов cli.run (bb tasks show) при читаемой SQLite БД",
+    );
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test("§5.6 (r34.32, PLUG-453) test 20: фоллбэк на CLI при отсутствии или ошибке БД трекера", async () => {
+  // 1. Отсутствие файла БД -> прозрачный фоллбэк на CLI с сохранением таймаута 15 с в watchdog
+  const hMissing = makeHarness({
+    tasksDbPath: join(tmpdir(), "nonexistent-tasks-db-" + Date.now() + ".db"),
+  });
+  hMissing.coordinator("thr_c");
+  hMissing.taskStatuses.set("PLUG-1", "done");
+  hMissing.doneDelegation("thr_c", "PLUG-1");
+  await hMissing.warm();
+  const showMissing = hMissing.cliCalls.find(
+    (c) => c[0] === "tasks" && c[1] === "show" && c[2] === "PLUG-1",
+  );
+  assert.ok(showMissing, "CLI called on missing SQLite db");
+  assert.equal(
+    showMissing.opts?.timeoutMs,
+    15_000,
+    "Timeout in watchdog CLI fallback must be 15 000 ms",
+  );
+
+  // 2. Сбой/ошибка чтения БД -> прозрачный фоллбэк на CLI без прерывания сторожа
+  const dir = mkdtempSync(join(tmpdir(), "bb-corrupt-watchdog-"));
+  const corruptDb = join(dir, "corrupt.db");
+  writeFileSync(corruptDb, "corrupted content not sqlite");
+  try {
+    const hCorrupt = makeHarness({ tasksDbPath: corruptDb });
+    hCorrupt.coordinator("thr_c");
+    hCorrupt.taskStatuses.set("PLUG-1", "done");
+    hCorrupt.doneDelegation("thr_c", "PLUG-1");
+    await hCorrupt.warm();
+    const showCorrupt = hCorrupt.cliCalls.find(
+      (c) => c[0] === "tasks" && c[1] === "show" && c[2] === "PLUG-1",
+    );
+    assert.ok(showCorrupt, "CLI called on corrupted SQLite db");
+    assert.equal(
+      showCorrupt.opts?.timeoutMs,
+      15_000,
+      "Timeout in watchdog CLI fallback must be 15 000 ms",
+    );
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  // 3. Таймаут 10 с в shadow-reconcile
+  const srCalls: { args: string[]; opts?: { timeoutMs?: number } }[] = [];
+  const srCli = {
+    run: async (args: string[], opts?: { timeoutMs?: number }) => {
+      srCalls.push({ args, opts });
+      return { exitCode: 0, stdout: JSON.stringify({ task: { status: "sr_ok" } }) };
+    },
+  };
+  const srFn = trackerStatusViaCli(srCli as any, {
+    tasksDbPath: join(tmpdir(), "nonexistent-sr-" + Date.now() + ".db"),
+  });
+  const srStatus = await srFn("PLUG-1");
+  assert.equal(srStatus, "sr_ok");
+  assert.equal(
+    srCalls[0]?.opts?.timeoutMs,
+    10_000,
+    "Timeout in shadow-reconcile CLI fallback must be 10 000 ms",
+  );
+});
+
+test("§5.6 (r34.32, PLUG-453) test 20b: watchdog не вызывает CLI для невалидных ключей при missing/corrupt SQLite", async () => {
+  const rows = INVALID_TASK_KEYS.map((taskKey, index) => ({
+    id: 500 + index,
+    task_key: taskKey,
+    status: "failed",
+    coordinator_thread_id: "thr_c",
+    project_id: null,
+    result_sha: null,
+    result_commits: 0,
+  }) as any);
+
+  const missingDir = makeTempDir("trk-missing-");
+  const hMissing = makeHarness({
+    tasksDbPath: join(missingDir, "missing.db"),
+  });
+  hMissing.coordinator("thr_c");
+  hMissing.store.coordinatorPendingDelegations = () => rows;
+  await hMissing.watchdog.reconcileUpstream();
+  assert.equal(
+    hMissing.cliCalls.filter((c) => c[0] === "tasks" && c[1] === "show").length,
+    0,
+    "missing SQLite: invalid keys must stop at parsing before CLI fallback",
+  );
+
+  const corruptDir = makeTempDir("trk-corrupt-");
+  const corruptDb = join(corruptDir, "corrupt.db");
+  writeFileSync(corruptDb, "not sqlite");
+  const hCorrupt = makeHarness({ tasksDbPath: corruptDb });
+  hCorrupt.coordinator("thr_c");
+  hCorrupt.store.coordinatorPendingDelegations = () => rows;
+  await hCorrupt.watchdog.reconcileUpstream();
+  assert.equal(
+    hCorrupt.cliCalls.filter((c) => c[0] === "tasks" && c[1] === "show").length,
+    0,
+    "corrupt SQLite: invalid keys must stop at parsing before CLI fallback",
+  );
+});
+
+test("§5.6 (r34.32, PLUG-453) test 21: watchdog.reconcile-upstream-storm — дедупликация, TTL терминальных и backoff в reconcileUpstreamPass", async () => {
+  const h = makeHarness();
+  const c = h.coordinator("thr_c");
+
+  // 1. Дедупликация seenTaskKeys: мокаем coordinatorPendingDelegations, чтобы проход
+  // реально видел несколько строк с одинаковым task_key (в БД coordinatorPendingSelect
+  // фильтрует d.id = MAX(id), но несколько координаторов или разные строки с одним ключом
+  // должны дедуплицироваться по seenTaskKeys в рамках одного такта reconcileUpstreamPass).
+  h.doneDelegation("thr_c", "PLUG-901", "failed");
+  h.taskStatuses.set("PLUG-901", "in_progress");
+
+  h.store.coordinatorPendingDelegations = (threadId: string, installedAt = 0) => {
+    return [
+      { id: 101, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 102, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
+      { id: 103, task_key: "PLUG-901", status: "failed", coordinator_thread_id: threadId } as any,
+    ];
+  };
+
+  const passRes = await h.watchdog.reconcileUpstream();
+  assert.equal(passRes.trackerChecked, 3, "All 3 pending rows were seen in the pass");
+  const dedupCalls = h.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-901",
+  );
+  assert.equal(
+    dedupCalls.length,
+    1,
+    "seenTaskKeys deduplication: exactly 1 tracker query per pass across all matching delegations",
+  );
+
+  // 2. TTL только для терминальных статусов (done/canceled) vs перечитывание нетерминальных
+  const h2 = makeHarness();
+  h2.coordinator("thr_c");
+  h2.doneDelegation("thr_c", "PLUG-902", "done");
+  h2.doneDelegation("thr_c", "PLUG-903", "failed");
+  h2.doneDelegation("thr_c", "PLUG-907", "failed");
+  h2.taskStatuses.set("PLUG-902", "done");
+  h2.taskStatuses.set("PLUG-903", "in_progress");
+  h2.taskStatuses.set("PLUG-907", "canceled");
+
+  // Первый проход: опрашиваются все три ключа
+  await h2.watchdog.reconcileUpstream();
+  const termCalls1 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-902",
+  ).length;
+  const activeCalls1 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-903",
+  ).length;
+  const canceledCalls1 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-907",
+  ).length;
+  assert.equal(termCalls1, 1);
+  assert.equal(activeCalls1, 1);
+  assert.equal(canceledCalls1, 1);
+
+  // Второй проход через 60 с (моложе TTL 10 мин):
+  // PLUG-902/PLUG-907 (done/canceled, терминальные) пропускаются;
+  // PLUG-903 (in_progress, нетерминальный) перечитывается на каждом проходе!
+  h2.advance(60_000);
+  await h2.watchdog.reconcileUpstream();
+  const termCalls2 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-902",
+  ).length;
+  const activeCalls2 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-903",
+  ).length;
+  const canceledCalls2 = h2.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-907",
+  ).length;
+  assert.equal(termCalls2, 1, "terminal done status is skipped via TTL");
+  assert.equal(
+    activeCalls2,
+    2,
+    "non-terminal status (in_progress) is re-queried on every pass",
+  );
+  assert.equal(canceledCalls2, 1, "terminal canceled status is skipped via TTL");
+
+  // 3. Тест backoff при ошибке: ошибка опроса создает { status: null, error: true, at }
+  // и свежая error-запись блокирует повторный опрос на следующем 60-секундном такте
+  const h3 = makeHarness();
+  h3.coordinator("thr_c");
+  h3.doneDelegation("thr_c", "PLUG-904", "failed");
+  h3.taskStatuses.set("PLUG-904", "in_progress");
+  h3.trackerDown.v = true;
+
+  // Такт 1: опрос падает с ошибкой, создаётся запись с error: true
+  await h3.watchdog.reconcileUpstream();
+  const errCalls1 = h3.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
+  ).length;
+  assert.equal(errCalls1, 1, "first poll fails with error");
+
+  // Такт 2: через 60 секунд свежая error-запись пропускает опрос (backoff активен)
+  h3.advance(60_000);
+  await h3.watchdog.reconcileUpstream();
+  const errCalls2 = h3.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
+  ).length;
+  assert.equal(
+    errCalls2,
+    1,
+    "backoff: fresh error record skips poll on next 60s pass",
+  );
+
+  // Такт 3: после истечения TTL (10 мин) повторный опрос разрешён
+  h3.advance(10 * 60_000 + 1000);
+  await h3.watchdog.reconcileUpstream();
+  const errCalls3 = h3.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-904",
+  ).length;
+  assert.equal(
+    errCalls3,
+    2,
+    "backoff expires after TTL: tracker poll is retried",
+  );
+
+  // 4. Stale-on-error: предшествующий терминальный статус сохраняется при ошибке
+  const h4 = makeHarness();
+  const c4 = h4.coordinator("thr_c");
+  h4.doneDelegation("thr_c", "PLUG-905", "done");
+  h4.taskStatuses.set("PLUG-905", "done");
+
+  // Шаг 1: успешный опрос кэширует терминальный "done"
+  await h4.warm();
+
+  // Шаг 2: время уходит за TTL (11 минут), следующий опрос ломается
+  h4.advance(11 * 60_000);
+  h4.trackerDown.v = true;
+  await h4.watchdog.reconcileUpstream(); // падает с ошибкой
+
+  // Проверяем: статус "done" сохранён в кэше (stale-on-error), координатор не получает лишних напоминаний
+  await h4.watchdog.onThreadIdle(c4);
+  await h4.watchdog.checkTimers();
+  h4.advance(NUDGE_MIN * 60_000 + 1);
+  await h4.watchdog.checkTimers();
+  assert.equal(
+    h4.sends.length,
+    0,
+    "stale-on-error: cached done still closes task despite failed refresh",
+  );
+});
+
+test("§5.6 (r34.32, PLUG-453) test 22: backoff пропускает только опрос трекера, git-проверка merged-upstream продолжается", async () => {
+  const repo = makeTempDir("up-");
+  // Ни ancestor, ни tree-equal: строка остаётся невлитой и потому должна
+  // снова попасть в git-проверку на следующем такте.
+  const up = fakeUpstream({ repo });
+  const h = makeHarness({ upstream: up.dep });
+  h.bbProjects.push(up.projectItem);
+  h.coordinator("thr_c");
+  h.doneDelegation("thr_c", "PLUG-906", "done", {
+    projectId: "proj_bb",
+    resultSha: SHA_A,
+    commits: 1,
+  });
+  h.taskStatuses.set("PLUG-906", "in_progress");
+  h.trackerDown.v = true;
+
+  await h.watchdog.reconcileUpstream();
+  const trackerCallsAfterFirst = h.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-906",
+  ).length;
+  const gitCallsAfterFirst = up.gitCalls.length;
+  assert.equal(trackerCallsAfterFirst, 1, "first pass polls the tracker and fails into backoff");
+  assert.ok(gitCallsAfterFirst > 0, "first pass still reaches the git upstream check");
+
+  h.advance(60_000);
+  await h.watchdog.reconcileUpstream();
+  const trackerCallsAfterSecond = h.cliCalls.filter(
+    (a) => a[0] === "tasks" && a[1] === "show" && a[2] === "PLUG-906",
+  ).length;
+  assert.equal(
+    trackerCallsAfterSecond,
+    trackerCallsAfterFirst,
+    "backoff skips only the tracker poll inside TTL",
+  );
+  assert.ok(
+    up.gitCalls.length > gitCallsAfterFirst,
+    "backoff must not block the merged-upstream git check of the same row",
+  );
 });
