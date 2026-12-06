@@ -1564,3 +1564,80 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
   });
 
 });
+
+describe("PLUG-496 Devin (acp-devin) multi-machine, tab ordering and labels", () => {
+  const bundle = fs.readFileSync(path.join(pluginDir, "app.bundle.js"), "utf8");
+
+  it("PLUG-496: acp-devin is treated as multi-machine in machinesNeedingStatusRows and MachineSectionAll", () => {
+    const offlineRemote = machine("worker-offline", [], "disconnected", { server: false, updatedAtMs: null });
+    const errorRemote = machine("worker-err", [], "connected", { server: false, error: "host unreachable" });
+    const healthyServer = machine(
+      "main",
+      [{ ...okAccount("acp-devin", [win("Weekly limit", 12)], "Max", "main:acp-devin"), accountKey: "cognition:devin:org-1:usr-1", observedAt: 2000 }],
+      "connected",
+      { server: true },
+    );
+    const machines = [healthyServer, offlineRemote, errorRemote];
+    const quotas = H.buildLogicalQuotas(machines, "acp-devin", false);
+
+    // Unlike server-only agy / acp-argon, acp-devin keeps remote machines in status rows
+    expect(H.machinesNeedingStatusRows(machines, quotas, "acp-devin").map((m: any) => m.id)).toEqual([
+      "worker-offline",
+      "worker-err",
+    ]);
+    expect(H.machinesNeedingStatusRows(machines, [], "agy")).toEqual([]);
+    expect(H.machinesNeedingStatusRows(machines, [], "acp-argon")).toEqual([]);
+
+    // MachineSectionAll renders status section for non-server machine on acp-devin
+    const srcMachineProviderAccounts = extractFunctionSource(bundle, "machineProviderAccounts");
+    const srcMachineSectionAll = extractFunctionSource(bundle, "MachineSectionAll");
+    const { MachineSectionAll } = new Function(`
+      const p = (type, props) => ({ type, props });
+      const MachineStatusRow = (props) => ({ type: "MachineStatusRow", props });
+      ${srcMachineProviderAccounts}
+      ${srcMachineSectionAll}
+      return { MachineSectionAll };
+    `)();
+
+    expect(MachineSectionAll({ machine: offlineRemote, providerId: "acp-devin", snapshot: {} })).not.toBeNull();
+    expect(MachineSectionAll({ machine: errorRemote, providerId: "acp-devin", snapshot: {} })).not.toBeNull();
+    expect(MachineSectionAll({ machine: offlineRemote, providerId: "agy", snapshot: {} })).toBeNull();
+    expect(MachineSectionAll({ machine: offlineRemote, providerId: "acp-argon", snapshot: {} })).toBeNull();
+  });
+
+  it("PLUG-496: providerTabsFor orders acp-devin before acp-argon and formatWindowLabel translates normalized Devin windows", () => {
+    const srcProviderTabsFor = extractFunctionSource(bundle, "providerTabsFor");
+    const { providerTabsFor } = new Function(`${srcProviderTabsFor}; return { providerTabsFor };`)();
+
+    const machines = [
+      machine("main", [
+        okAccount("acp-argon", [win("Gemini 5h", 10)], "Pro", "argon-1"),
+        okAccount("acp-devin", [win("Weekly limit", 20)], "Max", "devin-1"),
+        okAccount("agy", [win("Gemini 5h", 30)], "Pro", "agy-1"),
+        okAccount("claude-code", [win("Weekly limit", 40)], "Max", "claude-1"),
+        okAccount("codex", [win("Weekly limit", 50)], "Team", "codex-1"),
+      ], "connected", { server: true }),
+    ];
+
+    expect(providerTabsFor(machines).map((t: any) => t.id)).toEqual([
+      "codex",
+      "claude-code",
+      "agy",
+      "acp-devin",
+      "acp-argon",
+    ]);
+
+    expect(H.formatWindowLabel("Daily limit")).toBe("Дневной лимит");
+    expect(H.formatWindowLabel("Weekly limit")).toBe("Недельный лимит");
+    expect(H.formatWindowLabel("Weekly · Fable")).toBe("Неделя (Fable)");
+    expect(H.formatWindowLabel("Billing cycle")).toBe("Лимит цикла");
+    expect(H.formatWindowLabel("ACU limit")).toBe("Лимит ACU");
+    expect(H.formatWindowLabel("Extra usage")).toBe("Доп. баланс (Extra usage)");
+    expect(H.formatWindowLabel("Prompt credits")).toBe("Кредиты запросов");
+    expect(H.formatWindowLabel("Flow credits")).toBe("Кредиты действий");
+    expect(H.formatWindowLabel("Daily · SWE-2.1")).toBe("День (SWE-2.1)");
+    expect(H.formatWindowLabel("Daily limit · SWE-2.1")).toBe("День (SWE-2.1)");
+    expect(H.formatWindowLabel("Weekly · SWE-2.1")).toBe("Неделя (SWE-2.1)");
+    expect(H.formatWindowLabel("Weekly limit · SWE-2.1")).toBe("Неделя (SWE-2.1)");
+  });
+});

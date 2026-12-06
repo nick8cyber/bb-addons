@@ -123,7 +123,7 @@ test("the rule's last line is the footer text — for en and ru (§18.1)", () =>
   }
 });
 
-test("§35.8 routing rule covers direct and strict modes in RU/EN within the budget", () => {
+test("§35.8/§35.9 routing rule covers direct and strict modes in RU/EN within the budget without worktree create", () => {
   for (const [lang, strictNeedles, directNeedles] of [
     [
       "ru",
@@ -140,7 +140,8 @@ test("§35.8 routing rule covers direct and strict modes in RU/EN within the bud
       [
         "delegate <KEY> --level spec",
         "--kind spec_review --base-sha <base> --from <head>",
-        "bb orchestrator worktree create",
+        "Не переключай ветки в общей копии проекта",
+        "`delegate` / `merge` / `release`",
       ],
     ],
     [
@@ -158,7 +159,8 @@ test("§35.8 routing rule covers direct and strict modes in RU/EN within the bud
       [
         "delegate <KEY> --level spec",
         "--kind spec_review --base-sha <base> --from <head>",
-        "bb orchestrator worktree create",
+        "Do not switch branches in the shared project checkout",
+        "`delegate` / `merge` / `release`",
       ],
     ],
   ] as const) {
@@ -166,12 +168,14 @@ test("§35.8 routing rule covers direct and strict modes in RU/EN within the bud
     assert.ok(strict.length <= ROUTING_RULE_MAX, `${lang} strict len=${strict.length}`);
     for (const needle of strictNeedles) assert.ok(strict.includes(needle), `${lang} strict missing ${needle}`);
     assert.ok(!strict.includes("2) `bb orchestrator delegate <KEY> --level review"), `${lang} strict must not use the direct flow`);
+    assert.doesNotMatch(strict, /worktree create/, `${lang} strict must not recommend worktree create`);
 
     for (const mode of ["shadow", "off"] as const) {
       const direct = generateRoutingRule(POLICY, createT(lang), { workGraphMode: mode });
       assert.ok(direct.length <= ROUTING_RULE_MAX, `${lang} ${mode} len=${direct.length}`);
       for (const needle of directNeedles) assert.ok(direct.includes(needle), `${lang} ${mode} missing ${needle}`);
       assert.ok(!direct.includes("graph-managed"), `${lang} ${mode} must not use the strict flow`);
+      assert.doesNotMatch(direct, /worktree create/, `${lang} ${mode} must not recommend worktree create`);
     }
   }
 });

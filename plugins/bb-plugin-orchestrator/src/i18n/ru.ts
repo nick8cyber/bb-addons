@@ -17,7 +17,7 @@ export const RU: Record<string, string> = {
     "Порядок: 1) `bb orchestrator delegate <KEY> --level spec`; " +
     "2) `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`; " +
     "3) `bb orchestrator delegate <KEY> --level <уровень> --from <head>`. " +
-    "Не переключай ветки в общей копии проекта; своя копия: `bb orchestrator worktree create`.",
+    "Не переключай ветки в общей копии проекта; проверки, вливание и выкладку веди через `delegate` / `merge` / `release`.",
   "instr.flowStrict":
     "Режим strict: постановка — `bb orchestrator enqueue <KEY> --route <feature|fix|docs|simple|research> --level <уровень>`; " +
     "узлы ведёт run-queue. Прямые delegate/merge/release заблокированы (graph-managed), кроме восстановления: " +
@@ -64,7 +64,8 @@ export const RU: Record<string, string> = {
 
   // ── commands.ts ───────────────────────────────────────────────────
   "chk.ownCopy": "работай в своей копии: {path}",
-  "chk.ownCopyOrchestrator": "открой тред координатора в отдельной копии: bb orchestrator worktree create",
+  "chk.ownCopyOrchestrator":
+    "не переключай ветки в общей копии проекта; проверки, вливание и выкладку веди через delegate / merge / release",
   "chk.ownCopyExecutor": "не переключай общую копию проекта; для работы в отдельной копии запроси новую раздачу с worktree у координатора",
   "chk.callerOwnCopy": "(собственная копия {thread}: {path})",
   "chk.callerNoCopy": "(у {thread} нет отдельной копии)",
@@ -205,6 +206,10 @@ export const RU: Record<string, string> = {
   "del.spawnNoId": "threads.spawn returned no thread id",
   "wt.spawnNoThread": "threads.spawn не вернул id треда",
   "wt.spawnNoThreadHint": "тред координатора не был создан",
+  "wt.spawnNoEnv":
+    "threads.spawn создал тред {threadId} без environmentId, а getThread недоступен",
+  "wt.spawnNoEnvHint":
+    "тред координатора остановлен и заархивирован; повтори запуск с поддержкой ожидания среды",
   "wt.baseMissing": "worktree create: нет sha базы для проекта {project}",
   "wt.baseMissingHint":
     "worktree create: укажи --target <ветка> или опубликуй существующий origin/<ветка>",
@@ -297,6 +302,8 @@ export const RU: Record<string, string> = {
     "проверка проекта упала: {check} (exit {code})",
   "rel.checkTimeout":
     "проверка «{command}» не уложилась в {min} мин — процессы проверки остановлены",
+  "rel.checksQueueBusy":
+    "очередь проверок занята другой выкладкой: проверка «{command}» не дождалась замка проверок за {sec} с — повторите release",
   "rel.procLeftoverWarn":
     "проверка «{command}» оставила процессы ({count}) — остановлены",
   "rel.checkStdout":
@@ -1051,15 +1058,25 @@ export const RU: Record<string, string> = {
   "cli.unknownSub": "unknown subcommand \"{cmd}\"",
   "cli.commandsHint": "commands: delegate, status, show, cancel, merge, helper, role, policy, instructions, reconcile, janitor",
   "cli.worktreeUsage":
-    "usage: bb orchestrator worktree create [--target <ветка>] [--json]",
+    "usage: bb orchestrator worktree create [--project <id>] [--target <ветка>] [--json]",
   "cli.worktreeCreateOut":
     "координатор: тред {threadId} создан в ветке {branch} (env {envId}) по пути {path}",
+  "cli.worktreeDisabled":
+    "worktree create отключён: настройка coordinatorWorktrees не равна \"on\"",
+  "cli.worktreeDisabledHint":
+    "включи coordinatorWorktrees=on в настройках плагина (только владелец)",
   "cli.worktreeNoThread":
     "команда worktree create работает только из треда bb (BB_THREAD_ID отсутствует)",
   "cli.worktreeTargetInvalid":
     "worktree create: --target должен быть непустым именем ветки без ведущих тире",
+  "cli.worktreeProjectInvalid":
+    "worktree create: --project должен быть непустым id проекта без ведущих тире",
   "cli.worktreeNoProject":
-    "worktree create: у треда-вызывающего нет привязанного bb проекта",
+    "worktree create: проект bb не определён; передай --project <id> или запусти команду из каталога проекта",
+  "cli.worktreeRepoMismatch":
+    "worktree create: корень репозитория текущей папки ({repoRoot}) не совпадает с локальным путём проекта {projectId} ({projectRepoRoot})",
+  "cli.worktreeRepoMismatchHint":
+    "запусти команду из каталога целевого проекта или передай корректный --project <id>",
   "cli.worktreeNoHost":
     "worktree create: локальный bb-хост не привязан к этой машине",
   "cli.helpWorktreeS":

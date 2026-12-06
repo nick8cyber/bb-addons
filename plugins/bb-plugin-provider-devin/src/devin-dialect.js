@@ -59,10 +59,17 @@ function devinPresentModel(model) {
   return { ...model, displayName: DEVIN_SWE_2_1_DISPLAY_NAME };
 }
 
+var DEVIN_ACP_MAINTENANCE = {
+  loginCommand: "devin auth login",
+  readAccount: readDevinAccount,
+  readUsage: readDevinUsage
+};
+
 var DEVIN_ACP_DIALECT = {
   id: "devin",
   classifyToolCall: devinClassifyToolCall,
-  presentModel: devinPresentModel
+  presentModel: devinPresentModel,
+  maintenance: DEVIN_ACP_MAINTENANCE
 };
 
 class DevinAcpConfigError extends Error {

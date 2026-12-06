@@ -4488,34 +4488,38 @@ test("PLUG-457: переезд дочернего треда не запраши
   assert.equal(counts.environmentsGet.get("env_e1") ?? 0, 0);
 });
 
-test("§35.8 ownCopyHint: orchestrator whose environmentPath is the shared copy gets worktree create", async () => {
-  const tmp = makeTempDir("orch-cn-442-");
-  const repo = join(tmp, "repo");
-  initRepo(repo);
-  const { host } = await hostWith({
-    threads: {
-      thr_src: live("thr_src", {
-        projectId: "proj_a",
-        environmentId: "env_src",
-        environmentPath: repo,
-        environmentHostId: "h1",
-      }),
-      thr_coord: live("thr_coord", { projectId: "proj_a" }),
-    },
-    environments: {
-      env_src: { id: "env_src", path: repo, hostId: "h1" },
-    },
-    projects: [project("proj_a", repo)],
-  });
-  setRole(host, "thr_src");
-  insertDelegation(host, { projectId: "proj_a", coordinator: "thr_coord" });
+test("§35.8/§35.9 ownCopyHint: orchestrator without a separate copy gets delegate/merge/release hint (no worktree create) in both coordinatorWorktrees modes", async () => {
+  for (const mode of ["off", "on"] as const) {
+    const tmp = makeTempDir(`orch-cn-495-${mode}-`);
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const { host } = await hostWith({
+      settings: { coordinatorWorktrees: mode },
+      threads: {
+        thr_src: live("thr_src", {
+          projectId: "proj_a",
+          environmentId: "env_src",
+          environmentPath: repo,
+          environmentHostId: "h1",
+        }),
+        thr_coord: live("thr_coord", { projectId: "proj_a" }),
+      },
+      environments: {
+        env_src: { id: "env_src", path: repo, hostId: "h1" },
+      },
+      projects: [project("proj_a", repo)],
+    });
+    setRole(host, "thr_src");
+    insertDelegation(host, { projectId: "proj_a", coordinator: "thr_coord" });
 
-  const { out } = await runNotice(host, "thr_src", repo);
-  assert.equal(out.delivered, true);
-  assert.equal(
-    out.ownCopyHint,
-    "открой тред координатора в отдельной копии: bb orchestrator worktree create",
-  );
+    const { out } = await runNotice(host, "thr_src", repo);
+    assert.equal(out.delivered, true);
+    assert.equal(
+      out.ownCopyHint,
+      "не переключай ветки в общей копии проекта; проверки, вливание и выкладку веди через delegate / merge / release",
+    );
+    assert.doesNotMatch(out.ownCopyHint ?? "", /worktree create/);
+  }
 });
 
 test("§35.8 ownCopyHint: executor without a separate copy is not offered worktree create; caller text is factual", async () => {

@@ -72,6 +72,7 @@ import {
   createCoordinatorWorktree,
   environmentShowVerdict,
   type CoordinatorEnvDto,
+  type CoordinatorThreadSnapshot,
 } from "./src/coordinator-worktrees.js";
 import {
   createBbCli,
@@ -6037,7 +6038,7 @@ export async function createPlugin(
         name: "worktree",
         summary: t("cli.helpWorktreeS"),
         usage:
-          "bb orchestrator worktree create [--target <branch>] [--json]",
+          "bb orchestrator worktree create [--project <id>] [--target <branch>] [--json]",
       },
     ],
     async run(argv, ctx: PluginCliContext) {
@@ -6112,7 +6113,6 @@ export async function createPlugin(
             "approve",
             "release-note",
             "run-queue",
-            "worktree",
           ].includes(cmd)
         ) {
           watchdog.markCoordinatorAction(ctx.threadId);
@@ -6194,6 +6194,9 @@ export async function createPlugin(
         }
 
         if (cmd === "worktree") {
+          // §35.9 п.2 (PLUG-495, ADR-0066): strict pre-git / pre-spawn gate order:
+          // 1) subcommand → 2) coordinatorWorktrees === "on" → 3) owner-only →
+          // 4) --target / --project validation → 5) project-repo-mismatch check.
           const sub = positional[1];
           if (sub !== "create") {
             throw new OrchestratorError(
@@ -6201,57 +6204,42 @@ export async function createPlugin(
               t("cli.worktreeUsage"),
             );
           }
-          if (!ctx.threadId) {
+          if (currentSettings.coordinatorWorktrees !== "on") {
             throw new OrchestratorError(
-              "no-caller-thread",
-              t("cli.worktreeNoThread"),
+              "coordinator-worktrees-disabled",
+              t("cli.worktreeDisabled"),
+              t("cli.worktreeDisabledHint"),
             );
           }
-          // §13.5 п.1 (PLUG-406): the new coordinator copy is based on
-          // the project's published target — `--target` overrides, else
-          // the release-config target, else `main`.
-          const callerThreadId = ctx.threadId ?? undefined;
-          const callerThread = callerThreadId
-            ? ((await bb.sdk.threads.get({ threadId: callerThreadId })) as {
-                projectId?: string | null;
-              })
-            : null;
-          const projectId = callerThread?.projectId ?? null;
-          const releaseCfg = releaseConfig.config;
-          const targetFlag = flag("--target");
+          const isOwner = !ctx.threadId && !process.env.BB_THREAD_ID;
+          if (!isOwner) {
+            throw new OrchestratorError("permission-denied", "owner-only");
+          }
           const targetFlagPresent = argv.includes("--target");
-          const target =
-            targetFlagPresent && targetFlag === undefined
-              ? undefined
-              : targetFlag ??
-                (projectId && releaseCfg
-                  ? resolveProject(releaseCfg, projectId)?.target?.branch
-                  : undefined) ??
-              "main";
-          // §13.5 (PLUG-406, r2): `--target` is a branch NAME — refuse an
-          // empty value or anything option-like before it reaches a git
-          // refspec; validate the name itself (`git check-ref-format
-          // --branch`) before any spawn/fetch happens. A flag WITHOUT a
-          // value (`worktree create --target`) is a usage error — it must
-          // not silently fall back to the default target.
-          if (targetFlagPresent && targetFlag === undefined) {
+          const targetFlag = flag("--target");
+          if (
+            targetFlagPresent &&
+            (!targetFlag || !targetFlag.trim() || targetFlag.startsWith("-"))
+          ) {
             throw new OrchestratorError(
               "invalid-arguments",
-              t("cli.worktreeTargetInvalid", { target: "" }),
+              t("cli.worktreeTargetInvalid", { target: targetFlag ?? "" }),
             );
           }
-          if (!target || target.startsWith("-")) {
+          const projectFlagPresent = argv.includes("--project");
+          const projectFlag = flag("--project");
+          if (
+            projectFlagPresent &&
+            (!projectFlag || !projectFlag.trim() || projectFlag.startsWith("-"))
+          ) {
             throw new OrchestratorError(
               "invalid-arguments",
-              t("cli.worktreeTargetInvalid", { target: target ?? "" }),
+              t("cli.worktreeProjectInvalid", { project: projectFlag ?? "" }),
             );
           }
-          if (!projectId) {
-            throw new OrchestratorError(
-              "invalid-arguments",
-              t("cli.worktreeNoProject"),
-            );
-          }
+
+          // §35.9 п.3: resolve host, project list (fail-closed), and canonical
+          // git root of callCwd strictly before git fetch / threads.spawn.
           const hostId = String((await localHostId()) ?? "");
           if (!hostId) {
             throw new OrchestratorError(
@@ -6259,18 +6247,157 @@ export async function createPlugin(
               t("cli.worktreeNoHost"),
             );
           }
-          const wtCtx = await resolveWorktreeContext(
-            callerThreadId,
-            projectId ?? undefined,
-            process.cwd(),
-          ).catch(() => null);
-          const repoRoot = wtCtx?.repoRoot;
-          if (!repoRoot) {
+          const callCwd = ctx.cwd ?? process.cwd();
+          let projects: BbProjectListItem[];
+          try {
+            const listed = await bb.sdk.projects.list();
+            if (!Array.isArray(listed)) {
+              throw new Error("projects.list returned a non-array");
+            }
+            projects = listed as BbProjectListItem[];
+          } catch (e) {
             throw new OrchestratorError(
               "no-repo",
-              `no-repo: локальный репозиторий проекта не найден для создания worktree`,
+              `no-repo: projects.list failed (${describeError(e)})`,
             );
           }
+          const cwdProbe = await resolveGitWorktreeRoot(cmdRunner, callCwd);
+
+          let projectId: string;
+          if (projectFlag) {
+            projectId = projectFlag;
+          } else if (cwdProbe.failed) {
+            throw new OrchestratorError(
+              "project-repo-mismatch",
+              t("cli.worktreeRepoMismatch", {
+                projectId: "",
+                repoRoot: callCwd,
+                projectRepoRoot: "",
+              }),
+              t("cli.worktreeRepoMismatchHint"),
+              {
+                projectId: "",
+                repoRoot: callCwd,
+                projectRepoRoot: "",
+              },
+            );
+          } else if (cwdProbe.notRepo || !cwdProbe.repoRoot) {
+            throw new OrchestratorError(
+              "invalid-arguments",
+              t("cli.worktreeNoProject"),
+            );
+          } else {
+            const matchedIds: string[] = [];
+            for (const p of projects) {
+              if (!p?.id) continue;
+              const rawPath = projectRepoPath(projects, p.id, hostId, hostId);
+              if (!rawPath) continue;
+              const canonical = await realpathFs(rawPath).catch(() => null);
+              if (canonical && canonical === cwdProbe.repoRoot) {
+                matchedIds.push(p.id);
+              }
+            }
+            if (matchedIds.length === 0) {
+              throw new OrchestratorError(
+                "invalid-arguments",
+                t("cli.worktreeNoProject"),
+              );
+            }
+            if (matchedIds.length > 1) {
+              const joined = matchedIds.join(",");
+              throw new OrchestratorError(
+                "project-repo-mismatch",
+                t("cli.worktreeRepoMismatch", {
+                  projectId: joined,
+                  repoRoot: cwdProbe.repoRoot,
+                  projectRepoRoot: cwdProbe.repoRoot,
+                }),
+                t("cli.worktreeRepoMismatchHint"),
+                {
+                  projectId: joined,
+                  repoRoot: cwdProbe.repoRoot,
+                  projectRepoRoot: cwdProbe.repoRoot,
+                },
+              );
+            }
+            projectId = matchedIds[0]!;
+          }
+
+          // Verify local repo path of the target project and compare against cwd.
+          const rawProjectRepo = projectRepoPath(
+            projects,
+            projectId,
+            hostId,
+            hostId,
+          );
+          if (!rawProjectRepo) {
+            throw new OrchestratorError(
+              "no-repo",
+              `no-repo: локальный репозиторий проекта ${projectId} не найден для создания worktree`,
+            );
+          }
+          let projectRepoRoot: string;
+          try {
+            projectRepoRoot = await realpathFs(rawProjectRepo);
+          } catch (e) {
+            throw new OrchestratorError(
+              "no-repo",
+              `no-repo: не удалось канонизировать путь проекта ${projectId} (${describeError(e)})`,
+            );
+          }
+          if (
+            cwdProbe.failed ||
+            (cwdProbe.repoRoot && cwdProbe.repoRoot !== projectRepoRoot)
+          ) {
+            const repoRootDetail = cwdProbe.repoRoot ?? callCwd;
+            throw new OrchestratorError(
+              "project-repo-mismatch",
+              t("cli.worktreeRepoMismatch", {
+                projectId,
+                repoRoot: repoRootDetail,
+                projectRepoRoot,
+              }),
+              t("cli.worktreeRepoMismatchHint"),
+              {
+                projectId,
+                repoRoot: repoRootDetail,
+                projectRepoRoot,
+              },
+            );
+          }
+          const projProbe = await resolveGitWorktreeRoot(
+            cmdRunner,
+            projectRepoRoot,
+          );
+          if (
+            projProbe.failed ||
+            projProbe.notRepo ||
+            projProbe.repoRoot !== projectRepoRoot
+          ) {
+            throw new OrchestratorError(
+              "no-repo",
+              `no-repo: локальный путь проекта ${projectId} (${projectRepoRoot}) не является корнем git-репозитория`,
+            );
+          }
+          const repoRoot = projectRepoRoot;
+
+          // §13.5 п.1 (PLUG-406): the new coordinator copy is based on
+          // the project's published target — `--target` overrides, else
+          // the release-config target, else `main`.
+          const releaseCfg = releaseConfig.config;
+          const target =
+            targetFlag ??
+            (releaseCfg
+              ? resolveProject(releaseCfg, projectId)?.target?.branch
+              : undefined) ??
+            "main";
+          if (!target || target.startsWith("-")) {
+            throw new OrchestratorError(
+              "invalid-arguments",
+              t("cli.worktreeTargetInvalid", { target: target ?? "" }),
+            );
+          }
+
           const checkRefRes = await cmdRunner.run("git", [
             "-C",
             repoRoot,
@@ -6314,13 +6441,33 @@ export async function createPlugin(
             );
           }
           const res = await createCoordinatorWorktree({
-            projectId: projectId ?? "",
+            projectId,
             baseSha,
             spawn: async (args) =>
               (await bb.sdk.threads.spawn(args)) as {
                 id?: string | null;
                 environmentId?: string | null;
               },
+            getThread: async (threadId) => {
+              try {
+                const thr = (await bb.sdk.threads.get({
+                  threadId,
+                })) as CoordinatorThreadSnapshot | null;
+                return thr ?? null;
+              } catch (e) {
+                if (
+                  typeof e === "object" &&
+                  e !== null &&
+                  (e as { code?: unknown }).code === "not_found"
+                ) {
+                  return null;
+                }
+                throw e;
+              }
+            },
+            stopThread: async (threadId) => bb.sdk.threads.stop({ threadId }),
+            archiveThread: async (threadId) =>
+              bb.sdk.threads.archive({ threadId }),
             showEnvironment: async (envId) => {
               const showRes = await bbCli.run([
                 "environment",
@@ -6343,8 +6490,10 @@ export async function createPlugin(
               coordWorktrees.register(bind, opts ?? {}),
             cmd: cmdRunner,
             hostId,
-            prompt: instructionsText(),
+            prompt: instructionsText(projectId),
             targetBranch: target,
+            log: bb.log,
+            t,
           });
           // §13.5 (PLUG-406, r2): the spawned coordinator copy must run as
           // the orchestrator — a freshly spawned BB thread defaults to the
