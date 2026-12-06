@@ -1,10 +1,10 @@
 ---
-title: ADR-0056 — прямое read-only чтение статуса задач трекера из SQLite в orchestrator
+title: ADR-0058 — прямое read-only чтение статуса задач трекера из SQLite в orchestrator
 status: accepted
 date: 2026-12-05
 ---
 
-# ADR-0056: Прямое read-only чтение статуса задач трекера из SQLite в orchestrator (PLUG-453)
+# ADR-0058: Прямое read-only чтение статуса задач трекера из SQLite в orchestrator (PLUG-453)
 
 - Связанные спеки: [orchestrator.md §5.6 п. 1.1 и §7](../specs/orchestrator.md) (ревизия 34.32).
 
