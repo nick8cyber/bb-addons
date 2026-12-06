@@ -2567,7 +2567,7 @@ export function createJanitor(deps: JanitorDeps) {
       g?: ThreadGraph,
     ): ThreadDto[] =>
       ((g ?? latestGraph).byEnv.get(envId) ?? []).filter(
-        (t) => !t.archivedAt && !archivedNow.has(t.id),
+        (t) => !t.archivedAt,
       );
 
     const pickThreadId = (env: EnvDto): string | null => {
@@ -3139,7 +3139,6 @@ export function createJanitor(deps: JanitorDeps) {
     // unarchived candidate ancestor already covers it.
     const isCandidate = (t: ThreadDto): boolean =>
       !t.archivedAt &&
-      !archivedNow.has(t.id) &&
       !processedThreads.has(t.id) &&
       !!t.environmentId &&
       envById.has(t.environmentId) &&
@@ -3283,8 +3282,22 @@ export function createJanitor(deps: JanitorDeps) {
     > => {
       const verifiedIds = new Set(verifiedMembers.map((t) => t.id));
       const done: string[] = [];
+      const doneSet = new Set<string>();
+      let rollbackGraph: ThreadGraph | null = null;
       const rollback = async () => {
-        for (const u of done) {
+        const rolledBack = (u: string) => {
+          doneSet.delete(u);
+          // The refresh below proves the rollback before the settle pass;
+          // keep the run-local archive bookkeeping in step (PLUG-204).
+          archivedNow.delete(u);
+          summary.archivedThreads -= 1;
+        };
+        for (const u of [...done].reverse()) {
+          const seen = rollbackGraph?.byId.get(u);
+          if (seen && seen.archivedAt == null) {
+            rolledBack(u);
+            continue;
+          }
           const back = await deps.bbCli.run(["thread", "unarchive", u]);
           if (back.exitCode !== 0) {
             log.warn?.(
@@ -3292,12 +3305,13 @@ export function createJanitor(deps: JanitorDeps) {
                 (back.stderr.trim() || `exit ${back.exitCode}`),
             );
           } else {
-            // The thread is live again — a stale id in `archivedNow`
-            // would let the settle below write «removed» for an env
-            // whose threads are alive (PLUG-204).
-            archivedNow.delete(u);
-            summary.archivedThreads -= 1;
+            rolledBack(u);
           }
+        }
+        if (done.length > 0) {
+          const refreshed = await fetchGraph();
+          latestGraph = refreshed;
+          rollbackGraph = refreshed;
         }
       };
       const fail = async (
@@ -3322,7 +3336,7 @@ export function createJanitor(deps: JanitorDeps) {
         if (!freshRoot) return { ok: false, reason: "threads-unknown", env: null };
         const cascade = cascadeOf(g, freshRoot);
         const liveCascade = cascade.filter(
-          (t) => !t.archivedAt && !archivedNow.has(t.id),
+          (t) => !t.archivedAt,
         );
         if (liveCascade.some((t) => !verifiedIds.has(t.id))) {
           return { ok: false, reason: "cascade-changed", env: null };
@@ -3348,6 +3362,9 @@ export function createJanitor(deps: JanitorDeps) {
         if (visibility) {
           return { ok: false, reason: visibility.reason, env: visibility.env };
         }
+        if (liveCascade.some((t) => doneSet.has(t.id))) {
+          return { ok: false, reason: "cascade-changed", env: null };
+        }
         const liveIds = new Set(liveCascade.map((t) => t.id));
         const next = [...cascade].reverse().find((t) => liveIds.has(t.id)) ?? null;
         return { ok: true, cascade, liveCascade, next };
@@ -3356,6 +3373,7 @@ export function createJanitor(deps: JanitorDeps) {
       for (;;) {
         const fresh = await fetchGraph();
         latestGraph = fresh;
+        rollbackGraph = fresh;
         const gate = await readArchiveGate(fresh);
         if (!gate.ok) return fail(gate.reason, gate.env);
         let next = gate.next;
@@ -3368,7 +3386,7 @@ export function createJanitor(deps: JanitorDeps) {
         let proofRan = false;
         if (nextEnvId && preReleaseCheck && verifiedEnvs.has(nextEnvId)) {
           const envLive = (fresh.byEnv.get(nextEnvId) ?? []).filter(
-            (t) => !t.archivedAt && !t.deletedAt && !archivedNow.has(t.id),
+            (t) => !t.archivedAt && !t.deletedAt,
           );
           if (envLive.length === 1 && envLive[0]?.id === next.id) {
             const proven = await preReleaseCheck(nextEnvId, fresh);
@@ -3383,6 +3401,7 @@ export function createJanitor(deps: JanitorDeps) {
           // interaction or revived a delegation while git was running.
           const postProof = await fetchGraph();
           latestGraph = postProof;
+          rollbackGraph = postProof;
           const postGate = await readArchiveGate(postProof);
           if (!postGate.ok) return fail(postGate.reason, postGate.env);
           if (
@@ -3399,6 +3418,7 @@ export function createJanitor(deps: JanitorDeps) {
           return fail("archive-failed", root.environmentId ?? null);
         }
         done.push(next.id);
+        doneSet.add(next.id);
         archivedNow.add(next.id);
         summary.archivedThreads += 1;
       }
@@ -3414,7 +3434,7 @@ export function createJanitor(deps: JanitorDeps) {
      */
     const evalCascade = async (root: ThreadDto): Promise<void> => {
       const members = cascadeOf(graph, root).filter(
-        (t) => !t.archivedAt && !archivedNow.has(t.id),
+        (t) => !t.archivedAt,
       );
       for (const t of members) processedThreads.add(t.id);
       const memberEnvs = new Map<string, EnvDto>();
@@ -3474,12 +3494,12 @@ export function createJanitor(deps: JanitorDeps) {
       const fresh = await fetchGraph();
       latestGraph = fresh;
       const freshRoot = fresh.all === null ? undefined : fresh.byId.get(root.id);
-      if (!freshRoot || freshRoot.archivedAt || archivedNow.has(root.id)) {
+      if (!freshRoot || freshRoot.archivedAt) {
         note("threads-unknown", null);
         return;
       }
       const freshMembers = cascadeOf(fresh, freshRoot).filter(
-        (t) => !t.archivedAt && !archivedNow.has(t.id),
+        (t) => !t.archivedAt,
       );
       for (const t of freshMembers) processedThreads.add(t.id);
       const freshEnvs = new Map<string, EnvDto>();
@@ -4475,7 +4495,7 @@ export function createJanitor(deps: JanitorDeps) {
     /** §15.2: evaluate and archive one cascade through a fast path. */
     const evalFastCascade = async (root: ThreadDto): Promise<boolean> => {
       const members = cascadeOf(graph, root).filter(
-        (t) => !t.archivedAt && !archivedNow.has(t.id),
+        (t) => !t.archivedAt,
       );
       const memberEnvs = new Map<string, EnvDto>();
       for (const t of members) {
@@ -4524,12 +4544,12 @@ export function createJanitor(deps: JanitorDeps) {
       const fresh = await fetchGraph();
       latestGraph = fresh;
       const freshRoot = fresh.all === null ? undefined : fresh.byId.get(root.id);
-      if (!freshRoot || freshRoot.archivedAt || archivedNow.has(root.id)) {
+      if (!freshRoot || freshRoot.archivedAt) {
         note("threads-unknown", null);
         return true;
       }
       const freshMembers = cascadeOf(fresh, freshRoot).filter(
-        (t) => !t.archivedAt && !archivedNow.has(t.id),
+        (t) => !t.archivedAt,
       );
       const freshEnvs = new Map<string, EnvDto>();
       for (const t of freshMembers) {
@@ -4892,7 +4912,7 @@ export function createJanitor(deps: JanitorDeps) {
       // root chats under `scope: workers`, or members of a cascade that
       // already failed (they stay `processed` but unarchived).
       const unhandled = envThreadList.filter(
-        (t) => !t.archivedAt && !processedThreads.has(t.id) && !archivedNow.has(t.id),
+        (t) => !t.archivedAt && !processedThreads.has(t.id),
       );
       if (envThreadList.length === 0) {
         writeKept(env, "no-threads", facts.firstSeenAt);
@@ -7218,10 +7238,18 @@ export function createJanitor(deps: JanitorDeps) {
       // before parents; a late refusal rolls the whole series back.
       const done: string[] = [];
       const doneSet = new Set<string>();
-      const liveInSeries = (x: ThreadDto) =>
-        liveThread(x) && !doneSet.has(x.id);
+      let rollbackThreads: ThreadDto[] | null = null;
       const rollbackArchived = async () => {
+        const rolledBack = (u: string) => {
+          doneSet.delete(u);
+          summary.threadsArchived -= 1;
+        };
         for (const u of [...done].reverse()) {
+          const seen = rollbackThreads?.find((x) => x.id === u);
+          if (seen && seen.archivedAt == null) {
+            rolledBack(u);
+            continue;
+          }
           const back = await deps.bbCli.run(["thread", "unarchive", u]);
           if (back.exitCode !== 0) {
             log.warn?.(
@@ -7229,28 +7257,24 @@ export function createJanitor(deps: JanitorDeps) {
                 (back.stderr.trim() || `exit ${back.exitCode}`),
             );
           } else {
-            summary.threadsArchived -= 1;
+            rolledBack(u);
           }
         }
       };
       let archiveBlock: string | null = null;
       for (;;) {
         const freshThreads = await listThreads();
+        rollbackThreads = freshThreads;
         if (freshThreads === null) {
           archiveBlock = "threads-unknown";
           break;
         }
         const remaining = freshThreads.filter(
-          (x) => x.environmentId === envId && liveInSeries(x),
+          (x) => x.environmentId === envId && liveThread(x),
         );
         if (remaining.length === 0) break;
-        const cascade = cascadeThreadsForEnv(remaining, freshThreads).map(
-          (x) =>
-            doneSet.has(x.id) && x.archivedAt == null
-              ? { ...x, archivedAt: 1 }
-              : x,
-        );
-        const liveCascade = cascade.filter(liveInSeries);
+        const cascade = cascadeThreadsForEnv(remaining, freshThreads);
+        const liveCascade = cascade.filter(liveThread);
         const visBlocked = taskVisibilityBlocked(cascade);
         if (visBlocked) {
           archiveBlock = visBlocked;
@@ -7302,6 +7326,10 @@ export function createJanitor(deps: JanitorDeps) {
           archiveBlock = "interactions-pending";
           break;
         }
+        if (liveCascade.some((x) => doneSet.has(x.id))) {
+          archiveBlock = "cascade-changed";
+          break;
+        }
 
         const cascadeIds = new Set(cascade.map((x) => x.id));
         const childrenOf = new Map<string, ThreadDto[]>();
@@ -7326,7 +7354,7 @@ export function createJanitor(deps: JanitorDeps) {
         };
         for (const x of cascade) visit(x);
         const next = ordered.find(
-          (x) => x.environmentId === envId && liveInSeries(x),
+          (x) => x.environmentId === envId && liveThread(x),
         );
         if (!next) break;
         const res = await deps.bbCli.run(["thread", "archive", next.id]);

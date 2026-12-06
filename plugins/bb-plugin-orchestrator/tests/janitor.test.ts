@@ -266,6 +266,16 @@ function makeWorld(opts: {
     );
     return [...all, ...(opts.extraThreads ?? []).map(withDefaultVis)];
   };
+  const setSpecArchivedAt = (threadId: string, archivedAt: number | null) => {
+    for (const list of Object.values(threads)) {
+      for (const t of list) {
+        if (t.id === threadId) t.archivedAt = archivedAt;
+      }
+    }
+    for (const t of opts.extraThreads ?? []) {
+      if (t.id === threadId) t.archivedAt = archivedAt;
+    }
+  };
   const bbCli: BbCli = {
     run: async (args) => {
       const key = args.join(" ");
@@ -299,12 +309,14 @@ function makeWorld(opts: {
       if (key.startsWith("thread archive")) {
         const tid = args[2]!;
         if (opts.archiveFailFor?.has(tid)) return fail("cannot archive");
+        setSpecArchivedAt(tid, clock.t);
         archivedCalls.push(tid);
         return ok();
       }
       if (key.startsWith("thread unarchive")) {
         const tid = args[2]!;
         if (opts.unarchiveFailFor?.has(tid)) return fail("cannot unarchive");
+        setSpecArchivedAt(tid, null);
         unarchivedCalls.push(tid);
         return ok();
       }
@@ -915,6 +927,78 @@ test("a failed thread archive rolls the cascade back", async () => {
   assert.deepEqual(w.cleanedUp, []);
   assert.ok(existsSync(env.path));
   assert.equal(w.janitor.item(env.id)!.reason, "archive-failed");
+});
+
+function mergedCascadeArchiveProbe(
+  label: string,
+  revive: (child: ThreadSpec) => void,
+) {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, label);
+  commitIn(env.path, "w.txt", "feat: work");
+  mergeEnv(repo, env);
+  const clock = { t: Date.now() };
+  const root: ThreadSpec = {
+    id: `thr_${label}_root`,
+    status: "idle",
+    archivedAt: null,
+    updatedAt: clock.t - 60_000,
+    parentThreadId: "thr_coord",
+  };
+  const child: ThreadSpec = {
+    ...root,
+    id: `thr_${label}_child`,
+    parentThreadId: root.id,
+  };
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [root, child] },
+    clock,
+  });
+  const baseRun = w.deps.bbCli.run;
+  let revived = false;
+  w.deps.bbCli.run = async (args: string[]) => {
+    const out = await baseRun(args);
+    if (out.exitCode === 0 && args.join(" ") === `thread archive ${child.id}`) {
+      revive(child);
+      revived = true;
+    }
+    return out;
+  };
+  return { env, w, child, isRevived: () => revived };
+}
+
+test("§15.2 guarded cascade: external unarchive as visible before the next archive stops the series", async () => {
+  const probe = mergedCascadeArchiveProbe("unarchvis", (child) => {
+    child.archivedAt = null;
+    child.visibility = "visible";
+  });
+  await probe.w.jan.run();
+  probe.w.clock.t += 16 * 60_000;
+  const res = await probe.w.jan.run();
+  assert.equal(probe.isRevived(), true, "probe did not revive the child between archive calls");
+  assert.equal(res.removedCopies, 0);
+  assert.equal(res.archivedThreads, 0);
+  assert.deepEqual(probe.w.archivedCalls, [probe.child.id]);
+  assert.deepEqual(probe.w.unarchivedCalls, []);
+  assert.equal(probe.w.janitor.item(probe.env.id)!.reason, "visible-thread");
+  assert.ok(existsSync(probe.env.path));
+});
+
+test("§15.2 guarded cascade: external hidden unarchive cancels conservatively without re-archiving", async () => {
+  const probe = mergedCascadeArchiveProbe("unarchhidden", (child) => {
+    child.archivedAt = null;
+  });
+  await probe.w.jan.run();
+  probe.w.clock.t += 16 * 60_000;
+  const res = await probe.w.jan.run();
+  assert.equal(probe.isRevived(), true, "probe did not revive the child between archive calls");
+  assert.equal(res.removedCopies, 0);
+  assert.equal(res.archivedThreads, 0);
+  assert.deepEqual(probe.w.archivedCalls, [probe.child.id]);
+  assert.deepEqual(probe.w.unarchivedCalls, []);
+  assert.equal(probe.w.janitor.item(probe.env.id)!.reason, "cascade-changed");
+  assert.ok(existsSync(probe.env.path));
 });
 
 test("a rolled-back cascade member leaves archivedNow — its env is not «removed» (PLUG-204)", async () => {
@@ -6469,6 +6553,105 @@ test("release §2 п.2: taskCleanup visibility flip between archive calls blocks
   assert.ok(existsSync(env.path));
 });
 
+test("release §2 п.2: taskCleanup external unarchive as visible blocks the series without a redundant unarchive", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "tcunvis");
+  commitIn(env.path, "a.txt", "feat: cleanup probe");
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const clock = { t: Date.now() };
+  const first = { ...idle(clock, env.id), id: "thr_tcunvis_first" };
+  const second = { ...idle(clock, env.id), id: "thr_tcunvis_second" };
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [first, second] },
+    clock,
+  });
+  bindDelegation(w, "T-TCUNVIS", env, tip);
+  publishTask(w, "T-TCUNVIS", repo, published);
+
+  const baseRun = w.deps.bbCli.run;
+  let revived = false;
+  w.deps.bbCli.run = async (args: string[]) => {
+    const out = await baseRun(args);
+    if (out.exitCode === 0 && args.join(" ") === `thread archive ${first.id}`) {
+      first.archivedAt = null;
+      first.visibility = "visible";
+      revived = true;
+    }
+    return out;
+  };
+
+  const res = await w.jan.taskCleanup({
+    taskKey: "T-TCUNVIS",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.equal(revived, true, "probe did not revive the first thread between archive calls");
+  assert.deepEqual(w.archivedCalls, [first.id]);
+  assert.deepEqual(w.unarchivedCalls, []);
+  assert.equal(res.threadsArchived, 0);
+  assert.equal(res.envsRemoved, 0);
+  assert.deepEqual(res.kept, [
+    { kind: "env", id: env.id, reason: "visible-thread" },
+  ]);
+  assert.deepEqual(w.cleanedUp, []);
+  assert.ok(existsSync(env.path));
+});
+
+test("release §2 п.2: taskCleanup rollback skips the externally revived member and unarchives the rest", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "tcunroll");
+  commitIn(env.path, "a.txt", "feat: cleanup probe");
+  const tip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const clock = { t: Date.now() };
+  const zero = { ...idle(clock, env.id), id: "thr_tcunroll_zero" };
+  const one = { ...idle(clock, env.id), id: "thr_tcunroll_one" };
+  const two = { ...idle(clock, env.id), id: "thr_tcunroll_two" };
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [zero, one, two] },
+    clock,
+  });
+  bindDelegation(w, "T-TCUNROLL", env, tip);
+  publishTask(w, "T-TCUNROLL", repo, published);
+
+  const baseRun = w.deps.bbCli.run;
+  let revived = false;
+  w.deps.bbCli.run = async (args: string[]) => {
+    const out = await baseRun(args);
+    if (out.exitCode === 0 && args.join(" ") === `thread archive ${one.id}`) {
+      one.archivedAt = null;
+      one.visibility = "visible";
+      revived = true;
+    }
+    return out;
+  };
+
+  const res = await w.jan.taskCleanup({
+    taskKey: "T-TCUNROLL",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.equal(revived, true, "probe did not revive the second archived thread");
+  assert.deepEqual(w.archivedCalls, [zero.id, one.id]);
+  assert.deepEqual(w.unarchivedCalls, [zero.id]);
+  assert.equal(res.threadsArchived, 0);
+  assert.equal(res.envsRemoved, 0);
+  assert.deepEqual(res.kept, [
+    { kind: "env", id: env.id, reason: "visible-thread" },
+  ]);
+  assert.deepEqual(w.cleanedUp, []);
+  assert.ok(existsSync(env.path));
+});
+
 test("§34.2 (ADR-0037): isServiceWorktreePath and evaluateServiceWorktreePrunable identify and prune service worktrees", async () => {
   // Pattern matching
   assert.equal(isServiceWorktreePath("/repo/wt/release").isService, true);
@@ -7010,8 +7193,8 @@ test("§15.2 visibilityGate: missing/null/unknown visibility → visibility-unkn
     env: eArchVis,
     threadId: "t_av_hid",
     status: "done",
-    createdAt: clock.t - 2 * 3_600_000,
-    finishedAt: clock.t - 2 * 3_600_000,
+    createdAt: clock.t - 50 * 60_000,
+    finishedAt: clock.t - 50 * 60_000,
   });
   const rel = w.store.insertRelease({
     taskKey: "T-US",
