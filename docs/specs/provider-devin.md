@@ -1,8 +1,8 @@
 ---
 title: Провайдер Devin (bb-plugin-provider-devin)
 status: implemented
-date: 2026-11-28
-revision: 1.9 (вводная — модель субагентов описана как действующая с PLUG-438, а не как целевая, по аудиту выкладки; 1.8 — §11 — статус implemented: описание поведения до PLUG-438 переведено в прошедшее время по аудиту выкладки; вводная §11 — контракт реализован в PLUG-438; §11.1 — external-compact и скрытый ревьюер advisor описаны как реализованные, интерфейс настроек advisor сохраняет max для acp-devin / swe-2-1-medium сразу при выборе; §11.2 п. 1 — подтверждённый стартовый ID --model swe-2-1-medium без условия; §11.2 п. 5 — шаг 0 выполнен, ACP подтверждает оба поля; фикстура теста 13 — замена на model-a / model-b выполнена; 1.7 — §11.2 п. 4 — итог шага 0: ACP подтверждает оба поля, SDK 0.6.132 не даёт доступа к ответам вне моста; решение координатора — проверка внутри моста расширением генератора scripts/vendor-acp-bridge.mjs; 1.6 — §11.1 и §11.4 — гейт ревьюера advisor на acp-devin проверяет и модель swe-2-1-medium, а не только max; единая серверная проверка пригодности и поле selectionIssue в modelConfiguration; явный уровень advisorReasoning сверяется с каталогом провайдера ревьюера; свежее чтение reasoning в общем пути runReview; 1.5 — §11.1 и §11.4 — reasoning основного треда для ревьюера advisor читается свежим при каждом обзоре, не из кэша; наследование и гейт max только для acp-devin, остальные провайдеры без изменений; модель ревьюера хоста acp-devin без пары swe-2-1-medium + max отклоняется при сохранении, запись до миграции помечается непригодной; 1.4 — §11.1 и §11.4 — скрытый ревьюер advisor на acp-devin только с max, иначе unavailable; отказ external-compact до выгрузки истории и Gemini; голосовые start_thread/handoff_thread Live Call — интерактивные треды; 1.3 — §11.1–§11.4 — мост сверяет «применено == запрошено» для всех тредов, max обеспечивают вызывающие, фикстура теста 13; 1.2 — §11 контракт миграции Devin-субагентов, PLUG-438)
+date: 2026-12-06
+revision: 1.10 (2026-12-06 — §12: трекинг подписки и лимитов Devin через provider/usage и provider-usage.v1, PLUG-496, ADR-0067; 1.9 — вводная: модель субагентов описана как действующая с PLUG-438, а не как целевая, по аудиту выкладки; 1.8 — §11 — статус implemented: описание поведения до PLUG-438 переведено в прошедшее время по аудиту выкладки; вводная §11 — контракт реализован в PLUG-438; §11.1 — external-compact и скрытый ревьюер advisor описаны как реализованные, интерфейс настроек advisor сохраняет max для acp-devin / swe-2-1-medium сразу при выборе; §11.2 п. 1 — подтверждённый стартовый ID --model swe-2-1-medium без условия; §11.2 п. 5 — шаг 0 выполнен, ACP подтверждает оба поля; фикстура теста 13 — замена на model-a / model-b выполнена; 1.7 — §11.2 п. 4 — итог шага 0: ACP подтверждает оба поля, SDK 0.6.132 не даёт доступа к ответам вне моста; решение координатора — проверка внутри моста расширением генератора scripts/vendor-acp-bridge.mjs; 1.6 — §11.1 и §11.4 — гейт ревьюера advisor на acp-devin проверяет и модель swe-2-1-medium, а не только max; единая серверная проверка пригодности и поле selectionIssue в modelConfiguration; явный уровень advisorReasoning сверяется с каталогом провайдера ревьюера; свежее чтение reasoning в общем пути runReview; 1.5 — §11.1 и §11.4 — reasoning основного треда для ревьюера advisor читается свежим при каждом обзоре, не из кэша; наследование и гейт max только для acp-devin, остальные провайдеры без изменений; модель ревьюера хоста acp-devin без пары swe-2-1-medium + max отклоняется при сохранении, запись до миграции помечается непригодной; 1.4 — §11.1 и §11.4 — скрытый ревьюер advisor на acp-devin только с max, иначе unavailable; отказ external-compact до выгрузки истории и Gemini; голосовые start_thread/handoff_thread Live Call — интерактивные треды; 1.3 — §11.1–§11.4 — мост сверяет «применено == запрошено» для всех тредов, max обеспечивают вызывающие, фикстура теста 13; 1.2 — §11 контракт миграции Devin-субагентов, PLUG-438)
 plugin: bb-plugin-provider-devin
 ---
 
@@ -397,3 +397,89 @@ ACP-мост SDK уже вызывает `dialect.presentModel` при форм�
 Фикстура теста 13 в [acp-bridge-e2e.test.mjs](../../plugins/bb-plugin-provider-devin/scripts/acp-bridge-e2e.test.mjs) («thread/resume with permissionMode: full preserves returned bypass configOptions») проверяет режим прав, а не выбор модели. До PLUG-438 она использовала `swe-2` как текущую модель восстановленной сессии и `swe-1.5` как запрошенную; в PLUG-438 значения заменены на нейтральные синтетические ID, не совпадающие ни с одним реальным поколением Devin (`model-a` / `model-b`). Проверяемое поведение режима прав при этом не изменилось. Сценарии со старым поколением остаются только в отдельных негативных тестах из строки «Нативное состояние ACP».
 
 Документный этап PLUG-438 проверял формулировки, ссылки и инвентаризацию; проверки argv, настройки ACP и задержки относятся к этапу реализации PLUG-438 и сверяются по таблице приёмки выше.
+
+## 12. Трекинг подписки и лимитов (`provider/usage` и `provider-usage.v1`)
+
+> [!IMPORTANT]
+> Контракт PLUG-496 ([ADR-0067](../adr/0067-devin-usage-tracking.md)). Каждая машина опрашивает свой Devin CLI локально через `host.ts` (`provider/usage`), а `plugins/bb-plugin-provider-devin/server.ts` публикует источник `provider-usage.v1` для `bb settings usage` и `bb-plugin-usage-pro`. Сервер BB никогда не читает чужие учётные данные ([`usage-pro-all-machines.md`](usage-pro-all-machines.md) §2).
+
+### 12.1. Поиск и разбор учётных данных (`resolveDevinCredentialsPath`)
+
+Модуль `plugins/bb-plugin-provider-devin/src/devin-usage.mjs` [new] читает локальный файл `credentials.toml` (`0600`), в котором Devin CLI хранит статический `api_key` и `api_server_url` (без OAuth refresh), а также опциональные `devin_api_url`, `devin_webapp_host` и `org_id`.
+
+1. **`resolveDevinCredentialsPath(options?)` [new]** возвращает путь первого существующего непустого обычного файла (`isFile() && size > 0`) в следующем порядке:
+   1. `env.BB_DEVIN_CREDENTIALS_PATH` [new] — если переменная задана (непустая строка), проверяется **только** указанный путь, без фолбэка на домашний каталог (строгая изоляция тестов);
+   2. `XDG_DATA_HOME/devin/credentials.toml` (если задан `XDG_DATA_HOME`), иначе `~/.local/share/devin/credentials.toml`;
+   3. на `darwin`: `~/Library/Application Support/devin/credentials.toml`;
+   4. на `win32`: `%LOCALAPPDATA%\devin\credentials.toml`, затем `%APPDATA%\devin\credentials.toml`.
+2. **`parseDevinCredentialsToml(text)` [new]** извлекает `api_key`, `api_server_url` и опциональные `devin_api_url`, `devin_webapp_host`, `org_id`.
+3. **Валидация и отсутствие учётных данных:** если файл не найден, не читается, `api_key` пуст или `api_server_url` некорректен (допускается только схема `https:`, плюс `http://127.0.0.1` и `http://localhost` для локальных тестовых стабов), `readDevinUsage` [new] сразу возвращает `{ supported: true, usage: { status: "unauthenticated" } }` без сетевых вызовов, а `readDevinAccount` [new] возвращает `null`.
+4. **Защита секрета:** значение `api_key` никогда не попадает в логи, `stderr`, сообщения об ошибках и ответы RPC.
+
+### 12.2. Запрос квоты и бинарный фолбэк (`fetchDevinUserStatus`)
+
+1. **Эндпоинт и JSON-запрос (`fetchDevinUserStatus` [new]):**
+   - URL: `POST <api_server_url>/exa.seat_management_pb.SeatManagementService/GetUserStatus`;
+   - заголовки: `Connect-Protocol-Version: 1`, `Content-Type: application/json`, `Accept: application/json`;
+   - тело: `{"metadata":{"ideName":"devin-cli","extensionVersion":"<version>","apiKey":"<api_key>"}}`;
+   - таймаут: `10 000` мс;
+   - `<version>` извлекается из раскрытого пути бинарника, возвращённого `resolveDevinBin()` (сегмент вида `\d+\.\d+\.\d+`), фолбэк — `"3000.12.43"`.
+2. **Бинарный фолбэк `application/proto`:** если сервер вернул HTTP `415` (Unsupported Media Type) или ответ пришёл с `Content-Type: application/proto`, выполняется повторный запрос с `Content-Type: application/proto` / `Accept: application/proto` и телом из `encodeGetUserStatusRequestProto` [new], а бинарный ответ разбирается через `decodeGetUserStatusResponseProto` [new]. Номера полей protobuf:
+   - `GetUserStatusResponse`: `.1 = userStatus`;
+   - `UserStatus`: `.5 = teamId`, `.7 = email`, `.13 = planStatus`, `.36 = userId`;
+   - `PlanStatus`: `.1 = planInfo`, `.2 = planStart`, `.3 = planEnd`, `.14 = dailyQuotaRemainingPercent`, `.15 = weeklyQuotaRemainingPercent`, `.17 = dailyQuotaResetAtUnix`, `.18 = weeklyQuotaResetAtUnix`;
+   - `PlanInfo`: `.2 = planName`, `.9 = monthlyPromptCredits`, `.10 = monthlyFlowCredits`, `.33 = devinInfo` (внутри `.4 = orgId`), `.35 = billingStrategy`, `.36 = hideDailyQuota`, `.37 = hideWeeklyQuota`.
+3. **Классификация ошибок:**
+   - бинарник CLI не найден (`resolveExecutablePath(args.command) === null` в `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js`) → `{ supported: true, usage: { status: "not_installed" } }`;
+   - HTTP `401` / `403` либо Connect-ошибка с кодом `unauthenticated` → `{ supported: true, usage: { status: "expired" } }`;
+   - прочие HTTP-ошибки, сетевые сбои, таймаут либо тело ответа без `userStatus` → `{ supported: true, usage: { status: "error", message, planLabel: null, accountEmail: null } }`, где `message` санитизирован (без query-строки, заголовков и `api_key`).
+
+### 12.3. Нормализация идентичности, тарифа и окон (`normalizeDevinUserStatus`)
+
+Функция `normalizeDevinUserStatus(raw)` [new] строит каноническую структуру `ok` для `provider/usage`, совместимую со строгими схемами `providerUsageSchema` и `providerUsageWindowSchema` в `@get-bb/plugin-sdk@0.6.132` (`plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js`):
+
+1. **Ключ идентичности (`accountKey`):**
+   - формат: `cognition:devin:<scopeId>:<userId>`;
+   - `userId` — непустой `user_status.user_id` (`userId`); если `userId` пуст или отсутствует, `accountKey = null`;
+   - `scopeId = encodeURIComponent(orgId || teamId || "personal")`, где `orgId = plan_info.devin_info.org_id`, `teamId = user_status.team_id`;
+   - `primary_org_id` и `api_url` **не используются** (одинаковы у разных личных аккаунтов); email, имя и токены в ключ не входят.
+2. **Тариф и почта:**
+   - `planLabel` — нормализованный `planName`: известные тарифы `Free`, `Pro`, `Max`, `Teams`, `Enterprise`, для прочих непустых строк — первая буква заглавная; пустое или отсутствующее значение → `null`;
+   - `plan = planName ? { id: planName.trim().toLowerCase(), multiplier: null } : null`;
+   - `accountEmail` — строка, проходящая `/^[^\s@]+@[^\s@]+\.[^\s@]+$/`, иначе `null` (`providerUsageSchema` требует `z.string().email().nullable()`).
+3. **Окна квот (`windows`):** для каждого окна `usedPercent` зажимается в `[0, 100]`, `resetsAt` — ISO-строка или `null`, ключ `cost` включается в объект окна `readDevinUsage` **только** при конечном `limitUsdCents >= 1` (и целых неотрицательных `usedUsdCents`), а при отсутствии стоимости ключ `cost` **опускается** (`providerUsageWindowSchema` объявляет `cost` как `.optional()`, не `.nullable()`; при публикации через `provider-usage.v1` в `server.ts` передаётся `w.cost ?? null`). Сентинел «без лимита» `18446744073709551615` (`uint64::MAX` / `-1` в `int64`) никогда не создаёт окон. Порядок построения окон:
+   1. **`Daily limit`** (`kind: "daily"`, `model: null`) — строится, если активен квотный режим (`billingStrategy === 2` / `"BILLING_STRATEGY_QUOTA"`, либо `dailyQuotaResetAtUnix > 0`, либо `dailyQuotaRemainingPercent !== undefined`), `hideDailyQuota !== true` и (`dailyQuotaResetAtUnix > 0` или `dailyQuotaRemainingPercent !== undefined`). На `Max` сервер выставляет `hideDailyQuota = true` — дневное окно не строится. **Ловушка Proto3:** при остатке `0%` поле `dailyQuotaRemainingPercent` опускается на проводе и в ProtoJSON при `dailyQuotaResetAtUnix > 0`; отсутствующий процент в таком случае трактуется как `0%` остатка → `usedPercent = 100`.
+   2. **`Weekly limit`** (`kind: "weekly"`, `model: null`) — строится по тем же правилам по `hideWeeklyQuota`, `weeklyQuotaRemainingPercent` и `weeklyQuotaResetAtUnix` (включая правило Proto3 для опущенного процента при `weeklyQuotaResetAtUnix > 0` → `usedPercent = 100`).
+   3. **`Billing cycle` / `ACU limit`** (`kind: "custom"`, `model: null`) — если задан конечный `dollarsLimit > 0` (< сентинела), строится окно `Billing cycle` с `cost: { usedUsdCents, limitUsdCents }` и сбросом `planEnd.seconds`; иначе если задан конечный `acuLimit > 0` (< сентинела), строится окно `ACU limit` с `usedPercent = clamp(acuConsumed / acuLimit * 100, 0, 100)` и сбросом `planEnd.seconds`.
+   4. **`Extra usage`** (`kind: "custom"`, `model: null`) — при `topUpStatus.topUpEnabled === true` и конечном `monthlyTopUpAmount > 0` (< сентинела) строится окно `Extra usage` с долей `topUpSpent / monthlyTopUpAmount` и сбросом `planEnd.seconds`. Поле `overageBalanceMicros` без верхнего лимита как полоса **не рендерится** (иначе искажает расчёт худшего окна машины и индикатор вкладки).
+   5. **Модельные окна** (`Daily · <Model>` с `kind: "daily"` / `Weekly · <Model>` с `kind: "weekly"`, поле `model`) — если в ответе присутствуют модельные или групповые квоты с конечным процентом и `hideQuota !== true`, строятся окна с именем, пропущенным через `cleanDevinModelLabel(name)` [new]. `cleanDevinModelLabel` заменяет `/\bSWE-2\.1\s+Medium\b/giu` на `"SWE-2.1"`: строка `"SWE-2.1 Medium"` никогда не попадает ни в `label`, ни в `model` ([ADR-0047](../adr/0047-devin-swe-2-1-subagents.md)).
+   6. **Кредитный фолбэк** (`Prompt credits` / `Flow credits`, `kind: "custom"`, `model: null`) — добавляется **только** при `windows.length === 0` и конечном значении `monthlyPromptCredits > 0` (< сентинела) для `Prompt credits` (и аналогично `monthlyFlowCredits > 0` для `Flow credits`).
+
+### 12.4. Встраивание в диалект и публикация `provider-usage.v1`
+
+1. **Диалект и вендорный мост:**
+   - в `plugins/bb-plugin-provider-devin/src/devin-dialect.js` добавляется `DEVIN_ACP_MAINTENANCE` [new] = `{ loginCommand: "devin auth login", readAccount: readDevinAccount, readUsage: readDevinUsage }`, подключаемый в `DEVIN_ACP_DIALECT.maintenance`;
+   - в `plugins/bb-plugin-provider-devin/scripts/vendor-acp-bridge.mjs` добавляется верхнеуровневый импорт `{ readDevinAccount, readDevinUsage }` из `../devin-usage.mjs` рядом с `resolveDevinBin`, а `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js` пересобирается командой `npm run vendor`;
+   - в `plugins/bb-plugin-provider-devin/scripts/devin-dialect.test.mjs` при вычислении `plugins/bb-plugin-provider-devin/src/devin-dialect.js` через `new Function` передаются тестовые заглушки `readDevinAccount` и `readDevinUsage`;
+   - поскольку `getAcpProviderUsage` и `getAcpProviderHealth` в `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js` вызывают `readUsage()` и `readAccount()` без аргументов, `readDevinUsage(options?)` и `readDevinAccount(options?)` по умолчанию читают `process.env`, `process.platform`, `homedir()`, глобальный `fetch` и `resolveDevinBin()`, принимая `options` для изолированных тестов.
+2. **Серверная часть и `provider-usage.v1` (`plugins/bb-plugin-provider-devin/server.ts`):**
+   - в `bb.providers.register` выставляется `maintenance: { health: true, usage: true, installation: false }`;
+   - функция `registerDevinUsageSource` [new] регистрирует discoverable RPC `provider-usage.v1.listResources` и `provider-usage.v1.getResource` по образцу встроенных провайдеров (`provider-codex` / `provider-acp`):
+     - **`listResources`:** собирает инвентарь по `bb.sdk.hosts.list()` × `bb.sdk.providers.list({ hostId, capability: "usage" })` для `pluginId === "provider-devin" && id === "acp-devin"` без сетевых запросов к Devin; на каждый подходящий хост публикуется ресурс со стабильным `id` (по `[hostId, "acp-devin"]`), `providerId: "acp-devin"` и `scope: { kind: "host", hostId, hostName }`;
+     - **`getResource({ resourceId, refresh })`:**
+       - если хост или ресурс исчезли из инвентаря, RPC завершается ошибкой `"Usage resource no longer exists."`;
+       - для отключённой машины (`status !== "connected"`) ошибка локализуется в возвращаемом измерении `usage: { status: "error", message, plan: null, accountEmail: null, planLabel: null }` без падения RPC;
+       - параллельные запросы к одному `resourceId` объединяются in-flight дедупликацией;
+       - успешное измерение (`status === "ok"`) кэшируется на `60_000` мс при `refresh === false` и перечитывается при `refresh === true`;
+       - сохраняется `observedAt` последнего успешного опроса (epoch мс; `null`, если успешных опросов не было);
+       - при адаптации результата `provider/usage` к схеме `provider-usage.v1` окна передаются с `cost: w.cost ?? null`, а все ветки статуса несут поля `plan`, `accountEmail`, `planLabel`.
+3. **Тесты:** модульные и интеграционные тесты выносятся в `plugins/bb-plugin-provider-devin/scripts/devin-usage.test.mjs` [new] и подключаются в скрипт `"test"` файла `plugins/bb-plugin-provider-devin/package.json` (без запуска реального `devin` CLI и без чтения реального `credentials.toml`, строго на фикстурах и DI-стабах `fetch`/`fs`; матрица приёмки — [`docs/specs/acceptance/PLUG-496.md`](acceptance/PLUG-496.md)).
+
+### Новые сущности
+
+- `docs/adr/0067-devin-usage-tracking.md` [new], `docs/specs/acceptance/PLUG-496.md` [new]
+- `plugins/bb-plugin-provider-devin/src/devin-usage.mjs` [new]: `resolveDevinCredentialsPath`, `parseDevinCredentialsToml`, `cleanDevinModelLabel`, `encodeGetUserStatusRequestProto`, `decodeGetUserStatusResponseProto`, `fetchDevinUserStatus`, `normalizeDevinUserStatus`, `readDevinUsage`, `readDevinAccount`, `BB_DEVIN_CREDENTIALS_PATH`, `../devin-usage.mjs`
+- `plugins/bb-plugin-provider-devin/src/devin-dialect.js`: `DEVIN_ACP_MAINTENANCE` [new]
+- `plugins/bb-plugin-provider-devin/server.ts`: `registerDevinUsageSource` [new]
+- `plugins/bb-plugin-provider-devin/scripts/devin-usage.test.mjs` [new]
+- Протокольные поля, тарифы и константы `SeatManagementService/GetUserStatus` (внешний wire-контракт Devin, отсутствуют в базовой кодовой базе): `GetUserStatus`, `GetUserStatusRequest`, `GetUserStatusResponse`, `UserStatus`, `PlanStatus`, `PlanInfo`, `Teams`, `api_key`, `api_server_url`, `devin_api_url`, `devin_webapp_host`, `org_id`, `team_id`, `user_id`, `primary_org_id`, `api_url`, `ide_name`, `extension_version`, `credit_multiplier`, `hide_daily_quota`, `hide_weekly_quota`, `daily_quota_remaining_percent`, `weekly_quota_remaining_percent`, `daily_quota_reset_at_unix`, `weekly_quota_reset_at_unix`, `billing_strategy`, `dollars_limit`, `acu_limit`, `acu_consumed`, `top_up_status`, `top_up_enabled`, `monthly_top_up_amount`, `top_up_spent`, `overage_balance_micros`, `monthly_prompt_credits`, `monthly_flow_credits`, `plan_info`, `devin_info`, `plan_end`, `user_status`, `userStatus`, `teamId`, `planStatus`, `planInfo`, `planStart`, `planEnd`, `dailyQuotaRemainingPercent`, `weeklyQuotaRemainingPercent`, `dailyQuotaResetAtUnix`, `weeklyQuotaResetAtUnix`, `monthlyPromptCredits`, `monthlyFlowCredits`, `devinInfo`, `orgId`, `billingStrategy`, `hideDailyQuota`, `hideWeeklyQuota`, `dollarsLimit`, `acuLimit`, `acuConsumed`, `topUpStatus`, `topUpEnabled`, `monthlyTopUpAmount`, `topUpSpent`, `overageBalanceMicros`, `hideQuota`, `scopeId`, `machineWorstPct`, `credentials.toml`, `XDG_DATA_HOME`, `LOCALAPPDATA`, `APPDATA`, `BILLING_STRATEGY_QUOTA`
