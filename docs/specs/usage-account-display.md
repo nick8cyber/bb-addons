@@ -152,8 +152,9 @@ Live: у основного хоста один healthy Codex account (Team) с 
    - `"Extra usage"` → «Доп. баланс (Extra usage)»;
    - `"Prompt credits"` → «Кредиты запросов»;
    - `"Flow credits"` → «Кредиты действий»;
-   - шаблон `/^Weekly · (.+)$/` → «Неделя ($1)»;
-   - шаблон `/^Daily · (.+)$/` → «День ($1)».
+   - шаблон `/^Weekly(?: limit)? · (.+)$/` → «Неделя ($1)» (сохраняя `"Weekly · Fable"` → «Неделя (Fable)»);
+   - шаблон `/^Daily(?: limit)? · (.+)$/` → «День ($1)».
+   Функция `normalizeUsageMeasurement` (`plugins/bb-plugin-usage-pro/dist/provider-usage-base.js`) **не изменяется**: для `kind !== "custom"` с непустым `model` она переписывает `daily`-окно в `"Daily limit · <Model>"` (`windowLabels.daily = "Daily limit"`), а `weekly`-окно — в `"Weekly · <Model>"`; расширенные шаблоны в `formatWindowLabel` переводят оба варианта в реальной цепочке `normalizeUsageMeasurement` → `formatWindowLabel`.
 4. **Мультимашинность и дедупликация.** В `machinesNeedingStatusRows` и `MachineSectionAll` (`plugins/bb-plugin-usage-pro/app.bundle.js`) провайдер `acp-devin` является мультимашинным наравне с `codex` и `claude-code` (не зажимается проверкой `server === true`, как локальные `agy` и `acp-argon`). Дедупликация в режиме «Все машины» идёт по каноническому ключу `cognition:devin:<scopeId>:<userId>` ([`usage-pro-all-machines.md`](usage-pro-all-machines.md) §4.2); машины с `not_installed` скрываются.
 5. **Сборка и паритет strict-схем.** Новых ключей в ответе `getUsage` не добавляется; паритет серверной и клиентской strict-схем подтверждается тестом `plugins/bb-plugin-usage-pro/usage-app-schema.test.ts`. Сборка `bb-plugin-usage-pro` выполняется строго командой `npm run build` (`plugins/bb-plugin-usage-pro/scripts/build.mjs`: `plugins/bb-plugin-usage-pro/scripts/patch-zod-locales.mjs` + `bb plugin build .` + `plugins/bb-plugin-usage-pro/scripts/normalize-sourcemaps.mjs`).
 
