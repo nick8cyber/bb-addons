@@ -4232,6 +4232,79 @@ export function createJanitor(deps: JanitorDeps) {
     };
 
     /**
+     * §15.2 п.3–4: the mutable git state that no fingerprint describes —
+     * HEAD and the env branch tip, the per-worktree reflogs, reflog
+     * orphans outside the targets (`nothingLost`, with the `coveredTips`
+     * exclusions of the evaluation) and live processes. Always run after
+     * the fingerprint comparison, so a change between the two is seen.
+     */
+    const finalGitProof = async (
+      env: EnvDto,
+      expected: FastEval,
+      extraTarget: string | null,
+    ): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      const repo = repoByEnv.get(env.id);
+      if (!repo || !repo.fetched) return { ok: false, reason: "fetch-failed" };
+      const head = (
+        await gitOut(deps.cmd, env.path!, ["rev-parse", "--verify", "HEAD"])
+      )?.trim();
+      const envBranch = env.branchName?.trim();
+      const envBranchSha = envBranch
+        ? (
+            await gitOut(deps.cmd, repo.root, [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              `refs/heads/${envBranch}`,
+            ])
+          )?.trim() || null
+        : null;
+      if (
+        !head ||
+        head !== expected.headSha ||
+        envBranchSha !== (expected.envBranchSha ?? null)
+      ) {
+        return { ok: false, reason: "head-changed" };
+      }
+      const ownBranch = (
+        await gitOut(deps.cmd, env.path!, ["branch", "--show-current"])
+      )?.trim();
+      const proof = await reflogProof(
+        env.path!,
+        envBranch || ownBranch?.trim(),
+      );
+      if (proof !== "ok") return { ok: false, reason: proof };
+      const targets = [
+        ...new Set([
+          ...(await targetRefs(env, repo.root, repo.protectedTargets)),
+          ...(extraTarget ? [extraTarget] : []),
+        ]),
+      ];
+      const lost = await nothingLost(
+        env,
+        env.path!,
+        ownBranch,
+        repo.root,
+        targets,
+        expected.kind === "superseded" ? (expected.coveredTips ?? []) : [],
+      );
+      if (lost !== "ok") {
+        return {
+          ok: false,
+          reason: lost === "lost" ? "unpushed-commits" : "unpushed-unknown",
+        };
+      }
+      const proc = await hasProcessIn(env.path!);
+      if (proc !== false) {
+        return {
+          ok: false,
+          reason: proc === null ? "process-unknown" : "process-inside",
+        };
+      }
+      return { ok: true };
+    };
+
+    /**
      * §15.2 п.4 «Пре-архивная перепроверка»: insurance itself takes time,
      * so the whole safety matrix is proven again only after the rescue
      * refs exist. In particular `nothingLost` is meaningful only once the
@@ -4281,65 +4354,12 @@ export function createJanitor(deps: JanitorDeps) {
       // The fingerprint does not describe reflogs or processes. Repeat
       // those after it as well: `A → X → A` keeps HEAD and every tree
       // component unchanged, so only this last reflog scan sees `X`.
-      const repo = repoByEnv.get(env.id);
-      if (!repo || !repo.fetched) return { ok: false, reason: "fetch-failed" };
-      const head = (
-        await gitOut(deps.cmd, env.path!, ["rev-parse", "--verify", "HEAD"])
-      )?.trim();
-      const envBranch = env.branchName?.trim();
-      const envBranchSha = envBranch
-        ? (
-            await gitOut(deps.cmd, repo.root, [
-              "rev-parse",
-              "--verify",
-              "--quiet",
-              `refs/heads/${envBranch}`,
-            ])
-          )?.trim() || null
-        : null;
-      if (
-        !head ||
-        head !== insured.headSha ||
-        envBranchSha !== insured.envBranchSha
-      ) {
-        return { ok: false, reason: "head-changed" };
-      }
-      const ownBranch = (
-        await gitOut(deps.cmd, env.path!, ["branch", "--show-current"])
-      )?.trim();
-      const proof = await reflogProof(
-        env.path!,
-        envBranch || ownBranch?.trim(),
-      );
-      if (proof !== "ok") return { ok: false, reason: proof };
-      const target = `origin/${insured.release.targetBranch}`;
-      const targets = [
-        ...new Set([
-          ...(await targetRefs(env, repo.root, repo.protectedTargets)),
-          target,
-        ]),
-      ];
-      const lost = await nothingLost(
+      const proven = await finalGitProof(
         env,
-        env.path!,
-        ownBranch,
-        repo.root,
-        targets,
-        insured.coveredTips ?? [],
+        insured,
+        `origin/${insured.release.targetBranch}`,
       );
-      if (lost !== "ok") {
-        return {
-          ok: false,
-          reason: lost === "lost" ? "unpushed-commits" : "unpushed-unknown",
-        };
-      }
-      const proc = await hasProcessIn(env.path!);
-      if (proc !== false) {
-        return {
-          ok: false,
-          reason: proc === null ? "process-unknown" : "process-inside",
-        };
-      }
+      if (!proven.ok) return proven;
       return {
         ok: true,
         fe: {
@@ -4348,6 +4368,45 @@ export function createJanitor(deps: JanitorDeps) {
           fingerprint: fp,
         },
       };
+    };
+
+    /**
+     * §15.2 п.3 «Пре-архивная перепроверка» for a zero-commit copy: the
+     * evaluation is repeated on fresh delegation rows, its fingerprint
+     * must equal the one the decision was made on, and the git state the
+     * fingerprint does not cover is proven once more after it.
+     */
+    const recheckZeroFinal = async (
+      env: EnvDto,
+      expected: FastEval,
+      g: ThreadGraph,
+    ): Promise<
+      | { ok: true; fe: FastEval }
+      | { ok: false; reason: string }
+    > => {
+      if (!expected.delegation) return { ok: false, reason: "delegation-unknown" };
+      const again = await evaluateZeroFast(env, g, deps.store.list());
+      if (!again.ready || again.kind !== "zero") {
+        return {
+          ok: false,
+          reason: again.reason === "not-fast-path" ? "tree-changed" : again.reason,
+        };
+      }
+      if (again.delegation?.id !== expected.delegation.id) {
+        return { ok: false, reason: "delegation-unknown" };
+      }
+      if (!sameFingerprint(again.fingerprint ?? null, expected.fingerprint ?? null)) {
+        return { ok: false, reason: "tree-changed" };
+      }
+      if (
+        again.headSha !== expected.headSha ||
+        (again.envBranchSha ?? null) !== (expected.envBranchSha ?? null)
+      ) {
+        return { ok: false, reason: "head-changed" };
+      }
+      const proven = await finalGitProof(env, expected, null);
+      if (!proven.ok) return proven;
+      return { ok: true, fe: { ...expected, delegation: again.delegation } };
     };
 
     const fastCompleted = new Map<string, EnvFacts & { branchQueued?: boolean }>();
@@ -4542,6 +4601,27 @@ export function createJanitor(deps: JanitorDeps) {
           continue;
         }
         finalEvals.set(e.id, fe);
+      }
+
+      // Phase 2 (§15.2 п.3–4 «непосредственно перед архивацией»): the
+      // loop above insures copies one by one, and insuring a later copy
+      // (a full snapshot) can take minutes. A copy verified earlier in
+      // that loop may have changed meanwhile, so every copy of the
+      // cascade is proven again in one tight pass right before the
+      // ledger and the archive calls — fresh delegation rows, HEAD and
+      // branch tip, the fingerprint the decision was made on, reflogs,
+      // `nothingLost` (with proven cover refs) and processes.
+      for (const e of freshEnvs.values()) {
+        const fe = finalEvals.get(e.id)!;
+        const rechecked =
+          fe.kind === "superseded"
+            ? await recheckSupersededFinal(e, fe, fresh)
+            : await recheckZeroFinal(e, fe, fresh);
+        if (!rechecked.ok) {
+          note(rechecked.reason, e.id);
+          return true;
+        }
+        finalEvals.set(e.id, rechecked.fe);
       }
 
       // Ledger/journal SHAs are written before the first archive call; a

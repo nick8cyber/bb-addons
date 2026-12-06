@@ -8977,3 +8977,196 @@ test("release §2 п.2: taskCleanup keeps a clean-looking copy whose hidden-file
   assert.deepEqual(w.archivedCalls, []);
   assert.ok(existsSync(env.path));
 });
+
+// ── PLUG-474 review: multi-copy cascade, phase-2 re-verification ───────
+
+/**
+ * §15.2 п.3–4: a cascade of two copies — E1 (root thread) and E2 (a child
+ * thread with its own copy). E2 is always a superseded round of a pushed
+ * task; E1 is either another superseded round or a zero-commit round.
+ * `mutateE1` runs once, right after E2's snapshot ref is written, i.e.
+ * after E1 has already passed its own checks in the insurance loop.
+ */
+function twoCopyCascadeWorld(
+  label: string,
+  e1Kind: "superseded" | "zero",
+  mutateE1: (e1Path: string) => void,
+) {
+  const { repo, base } = makeRepo();
+  const clock = { t: 1_700_000_000_000 };
+  const completedAt = clock.t - 60 * 3_600_000;
+  const e1 = addEnv(repo, base, `c2a-${label}`, {
+    createdAt: clock.t - 100 * 3_600_000,
+  });
+  const e2 = addEnv(repo, base, `c2b-${label}`, {
+    createdAt: clock.t - 100 * 3_600_000,
+  });
+  if (e1Kind === "superseded") {
+    commitIn(e1.path, `${label}-a.txt`, `feat: ${label} round a`);
+    writeFileSync(join(e1.path, "u.txt"), "unsaved a\n");
+  }
+  commitIn(e2.path, `${label}-b.txt`, `feat: ${label} round b`);
+  writeFileSync(join(e2.path, "u.txt"), "unsaved b\n");
+  commitIn(repo, `final-${label}.txt`, "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const pubSha = git(repo, ["rev-parse", "origin/main"]);
+  const rootThread = `thr_${e1.id}`;
+  const childThread = `thr_${e2.id}`;
+  let armed = true;
+  const cmd: CmdRunner = {
+    ...realCmd,
+    run: async (f, a, o) => {
+      const r = await realCmd.run(f, a, o);
+      if (
+        armed &&
+        r.exitCode === 0 &&
+        a.includes("update-ref") &&
+        a.some((x) => x.startsWith(`refs/orchestrator/rescue/${childThread}`))
+      ) {
+        armed = false;
+        mutateE1(e1.path);
+      }
+      return r;
+    },
+  };
+  const w = makeWorld({
+    envs: [e1, e2],
+    threads: {
+      [e1.id]: [idle({ t: clock.t }, e1.id)],
+      [e2.id]: [
+        {
+          id: childThread,
+          status: "idle",
+          archivedAt: null,
+          updatedAt: clock.t - 60_000,
+          parentThreadId: rootThread,
+        },
+      ],
+    },
+    clock,
+    cmd,
+  });
+  const supKey = `T-${label.toUpperCase()}`;
+  if (e1Kind === "superseded") {
+    addPlainDelegation(w, {
+      taskKey: supKey,
+      env: e1,
+      threadId: rootThread,
+      status: "done",
+      createdAt: completedAt - 40 * 3_600_000,
+      finishedAt: completedAt - 35 * 3_600_000,
+    });
+  } else {
+    addPlainDelegation(w, {
+      taskKey: `${supKey}-RO`,
+      env: e1,
+      threadId: rootThread,
+      status: "done",
+      createdAt: clock.t - 3 * 3_600_000,
+      finishedAt: clock.t - 2 * 3_600_000,
+    });
+  }
+  addPlainDelegation(w, {
+    taskKey: supKey,
+    env: e2,
+    threadId: childThread,
+    status: "done",
+    createdAt: completedAt - 30 * 3_600_000,
+    finishedAt: completedAt - 20 * 3_600_000,
+  });
+  const rel = w.store.insertRelease({
+    taskKey: supKey,
+    projectId: "p_1",
+    coordinatorThreadId: "c_1",
+    repoPath: repo,
+    branch: "main",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+  const db = (w.store as unknown as { db: import("better-sqlite3").Database }).db;
+  db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+    completedAt,
+    rel.id,
+  );
+  return { repo, e1, e2, w, rootThread, childThread, isArmed: () => armed };
+}
+
+test("§15.2 multi-copy cascade: a change to an already verified copy while a later copy is insured cancels the archive", async () => {
+  const cases: {
+    label: string;
+    e1Kind: "superseded" | "zero";
+    mutate: (p: string) => void;
+    reason: string;
+    orphan?: boolean;
+  }[] = [
+    {
+      label: "mc-reflog",
+      e1Kind: "superseded",
+      mutate: (p) => {
+        const a = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["checkout", "-q", "--detach"]);
+        git(p, ["commit", "--allow-empty", "-m", "race: orphan"]);
+        orphanX = git(p, ["rev-parse", "HEAD"]);
+        git(p, ["reset", "-q", "--hard", a]);
+      },
+      reason: "unpushed-commits",
+      orphan: true,
+    },
+    {
+      label: "mc-untracked",
+      e1Kind: "superseded",
+      mutate: (p) => writeFileSync(join(p, "late-untracked.txt"), "late\n"),
+      reason: "tree-changed",
+    },
+    {
+      label: "mc-zero-untracked",
+      e1Kind: "zero",
+      mutate: (p) => writeFileSync(join(p, "late-untracked.txt"), "late\n"),
+      reason: "tree-changed",
+    },
+  ];
+  let orphanX = "";
+  for (const c of cases) {
+    orphanX = "";
+    const { repo, e1, e2, w, rootThread, childThread, isArmed } =
+      twoCopyCascadeWorld(c.label, c.e1Kind, c.mutate);
+    const res = await w.jan.run();
+    assert.equal(isArmed(), false, `${c.label}: mutation must have fired`);
+    assert.equal(res.removedCopies, 0, c.label);
+    assert.equal(res.archivedThreads, 0, c.label);
+    assert.deepEqual(w.archivedCalls, [], c.label);
+    assert.equal(w.janitor.item(e1.id)!.reason, c.reason, c.label);
+    assert.equal(w.janitor.item(e2.id)!.reason, `cascade:${c.reason}`, c.label);
+    assert.equal(w.janitor.pendingBranches().length, 0, c.label);
+    assert.ok(existsSync(e1.path), c.label);
+    assert.ok(existsSync(e2.path), c.label);
+    // E2's insurance stays; E1's too when it was a superseded round.
+    assert.equal(rescueRefsOf(repo, childThread).length, 1, c.label);
+    if (c.e1Kind === "superseded") {
+      assert.equal(rescueRefsOf(repo, rootThread).length, 1, c.label);
+    }
+    if (c.orphan) {
+      assert.ok(orphanX, c.label);
+      git(repo, ["cat-file", "-e", orphanX]);
+    }
+    assert.deepEqual(w.sent, [], c.label);
+  }
+});
+
+test("§15.2 multi-copy cascade: two unchanged copies are both archived after the phase-2 re-verification", async () => {
+  for (const kind of ["superseded", "zero"] as const) {
+    const label = `mc-ok-${kind}`;
+    const { w, rootThread, childThread } = twoCopyCascadeWorld(
+      label,
+      kind,
+      () => {},
+    );
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 2, label);
+    assert.deepEqual([...w.archivedCalls].sort(), [childThread, rootThread].sort(), label);
+    assert.deepEqual(w.unarchivedCalls, [], label);
+    assert.deepEqual(w.sent, [], label);
+  }
+});
