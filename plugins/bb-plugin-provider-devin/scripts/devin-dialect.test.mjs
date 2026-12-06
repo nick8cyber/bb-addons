@@ -22,9 +22,12 @@ const delegationPresentation = (args) => ({
   title: args.label,
   ...(args.detail === undefined ? {} : { detail: args.detail }),
 });
+const stubReadDevinAccount = async () => null;
+const stubReadDevinUsage = async () => ({ supported: true, usage: { status: "unauthenticated" } });
 const {
   devinClassifyToolCall,
   DEVIN_ACP_DIALECT,
+  DEVIN_ACP_MAINTENANCE,
   persistDevinBbInstructions,
   isBbSystemNotice,
   applyDevinAcpSessionMode,
@@ -38,9 +41,11 @@ const {
   "devinOs",
   "devinPath",
   "resolveDevinBin",
+  "readDevinAccount",
+  "readDevinUsage",
   "delegationPresentation",
-  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE, devinRecordAcpState, devinSelectAndVerifyNativeModel, findDevinAcpThoughtLevelOption };`,
-)(fsSync, fsPromises, fakeOs, path, () => "devin", delegationPresentation);
+  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, DEVIN_ACP_MAINTENANCE, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE, devinRecordAcpState, devinSelectAndVerifyNativeModel, findDevinAcpThoughtLevelOption };`,
+)(fsSync, fsPromises, fakeOs, path, () => "devin", stubReadDevinAccount, stubReadDevinUsage, delegationPresentation);
 
 // Реальное событие из bb (<thread> seq 2346), до выключения субагентов.
 const backgroundSubagent = {
@@ -90,6 +95,11 @@ test("read shell / exec / other tools stay generic", () => {
 test("dialect id", () => {
   assert.equal(DEVIN_ACP_DIALECT.id, "devin");
   assert.equal(typeof DEVIN_ACP_DIALECT.classifyToolCall, "function");
+  assert.equal(DEVIN_ACP_DIALECT.maintenance, DEVIN_ACP_MAINTENANCE);
+  assert.equal(DEVIN_ACP_MAINTENANCE.loginCommand, "devin auth login");
+  assert.equal(DEVIN_ACP_MAINTENANCE.readAccount, stubReadDevinAccount);
+  assert.equal(DEVIN_ACP_MAINTENANCE.readUsage, stubReadDevinUsage);
+  assert.equal("installer" in DEVIN_ACP_MAINTENANCE, false);
 });
 
 test("bb instructions persisted per thread, 0600, dir 0700, junk ids ignored", () => {

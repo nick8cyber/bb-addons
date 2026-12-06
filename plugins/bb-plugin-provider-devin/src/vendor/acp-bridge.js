@@ -5,6 +5,7 @@ import * as devinFsPromises from "node:fs/promises";
 import * as devinOs from "node:os";
 import * as devinPath from "node:path";
 import { resolveDevinBin } from "../resolve-devin-bin.mjs";
+import { readDevinAccount, readDevinUsage } from "../devin-usage.mjs";
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -13216,7 +13217,7 @@ function readAccountEmail() {
   }
 }
 function healthResult(args) {
-  const maintained = args.maintenance !== void 0;
+  const maintained = typeof args.maintenance?.installer === "function";
   return {
     supported: true,
     health: {
@@ -13291,7 +13292,7 @@ async function getAcpProviderInstallationStatus(args) {
   const resolvedExecutable = args.command === null ? null : await resolveExecutablePath(args.command);
   const installed = resolvedExecutable !== null;
   const currentVersion = installed && args.command !== null ? await readAcpCliVersion(args.command) : null;
-  const installAction = args.maintenance !== void 0 && !installed ? {
+  const installAction = typeof args.maintenance?.installer === "function" && !installed ? {
     kind: "install",
     label: "Install",
     command: args.maintenance.installer().displayCommand
@@ -13316,7 +13317,7 @@ async function getAcpProviderInstallationRun(args) {
   return buildAcpProviderInstallationRun(status, args);
 }
 function buildAcpProviderInstallationRun(status, args) {
-  if (status.installAction?.kind !== args.action || args.maintenance === void 0) {
+  if (status.installAction?.kind !== args.action || typeof args.maintenance?.installer !== "function") {
     return {
       available: false,
       message: `${args.command ?? "This ACP agent"} ${args.action} is not available on this host.`
@@ -14401,10 +14402,17 @@ function devinPresentModel(model) {
   return { ...model, displayName: DEVIN_SWE_2_1_DISPLAY_NAME };
 }
 
+var DEVIN_ACP_MAINTENANCE = {
+  loginCommand: "devin auth login",
+  readAccount: readDevinAccount,
+  readUsage: readDevinUsage
+};
+
 var DEVIN_ACP_DIALECT = {
   id: "devin",
   classifyToolCall: devinClassifyToolCall,
-  presentModel: devinPresentModel
+  presentModel: devinPresentModel,
+  maintenance: DEVIN_ACP_MAINTENANCE
 };
 
 class DevinAcpConfigError extends Error {

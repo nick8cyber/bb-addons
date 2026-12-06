@@ -1633,3 +1633,136 @@ test("25. reasoning change between turns is verified; unconfirmed change fails t
     await harness.cleanup();
   }
 });
+
+test("DEVIN_ACP_MAINTENANCE without installer keeps canInstall/canUpdate false and installation RPCs do not throw", async () => {
+  const tmpInstalled = mkdtempSync(join(tmpdir(), "devin-e2e-d7a-installed-"));
+  const fakeVersionScript = `#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log("3000.12.43"); process.exit(0); }\n`;
+  const missingCreds = join(tmpInstalled, "no-such-credentials.toml");
+  const harnessInstalled = new BridgeTestHarness(tmpInstalled, fakeVersionScript, {
+    BB_DEVIN_CREDENTIALS_PATH: missingCreds,
+  });
+  try {
+    const providerOptions = {
+      acpDialect: "devin",
+      acpLaunchSpec: {
+        displayName: "Devin",
+        command: harnessInstalled.fakeAgentPath,
+        args: [],
+        env: {},
+      },
+    };
+    const healthUnauth = await harnessInstalled.send("provider/health", {
+      providerId: "acp-devin",
+      providerOptions,
+    });
+    assert.equal(healthUnauth.supported, true);
+    assert.equal(healthUnauth.health.status, "unauthenticated");
+    assert.equal(healthUnauth.health.canInstall, false);
+    assert.equal(healthUnauth.health.canUpdate, false);
+    assert.equal(healthUnauth.health.loginCommand, "devin auth login");
+
+    // With valid local credentials.toml fixture -> ready, still canInstall/canUpdate false
+    writeFileSync(missingCreds, 'api_key = "d7a-local-key"\napi_server_url = "https://api.example.test"\n', {
+      mode: 0o600,
+    });
+    const healthReady = await harnessInstalled.send("provider/health", {
+      providerId: "acp-devin",
+      providerOptions,
+    });
+    assert.equal(healthReady.supported, true);
+    assert.equal(healthReady.health.status, "ready");
+    assert.equal(healthReady.health.canInstall, false);
+    assert.equal(healthReady.health.canUpdate, false);
+    assert.equal(healthReady.health.loginCommand, "devin auth login");
+  } finally {
+    await harnessInstalled.cleanup();
+  }
+
+  // When Devin CLI is not installed (nonexistent absolute command path — never searches PATH or runs real devin),
+  // provider/installation/status and provider/installation/run must NOT throw TypeError despite DEVIN_ACP_MAINTENANCE
+  // having no installer.
+  const tmpMissing = mkdtempSync(join(tmpdir(), "devin-e2e-d7a-missing-"));
+  const bridgeUrl = new URL("../src/vendor/acp-bridge.js", import.meta.url).href;
+  const directBridgePath = join(tmpMissing, "direct-bridge.mjs");
+  writeFileSync(
+    directBridgePath,
+    `export { experimental_acpProviderBridge as experimental_providerBridge } from ${JSON.stringify(bridgeUrl)};\n`,
+  );
+  const missingBinaryPath = join(tmpMissing, "nonexistent-devin-cli");
+  const missingEnv = {
+    ...process.env,
+    BB_DEVIN_CREDENTIALS_PATH: join(tmpMissing, "absent.toml"),
+  };
+  const proc = spawn("node", ["--experimental-strip-types", workerEntryPath, directBridgePath, "acp-devin", tmpMissing], {
+    env: missingEnv,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pending = new Map();
+  let nextId = 1;
+  const rl = readline.createInterface({ input: proc.stdout, terminal: false });
+  rl.on("line", (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve: res, reject: rej } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else res(msg.result);
+      }
+    } catch {}
+  });
+  proc.stderr.on("data", () => {});
+  const sendDirect = (method, params) => {
+    const id = nextId++;
+    return new Promise((res, rej) => {
+      pending.set(id, { resolve: res, reject: rej });
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  };
+  try {
+    const providerOptions = {
+      acpDialect: "devin",
+      acpLaunchSpec: {
+        displayName: "Devin",
+        command: missingBinaryPath,
+        args: [],
+        env: {},
+      },
+    };
+    const healthMissing = await sendDirect("provider/health", {
+      providerId: "acp-devin",
+      providerOptions,
+    });
+    assert.equal(healthMissing.supported, true);
+    assert.equal(healthMissing.health.status, "not_installed");
+    assert.equal(healthMissing.health.canInstall, false);
+    assert.equal(healthMissing.health.canUpdate, false);
+    assert.equal(healthMissing.health.loginCommand, "devin auth login");
+
+    const usageMissing = await sendDirect("provider/usage", {
+      providerId: "acp-devin",
+      providerOptions,
+    });
+    assert.deepEqual(usageMissing, { supported: true, usage: { status: "not_installed" } });
+
+    const installStatus = await sendDirect("provider/installation/status", {
+      providerId: "acp-devin",
+      providerOptions,
+    });
+    assert.equal(installStatus.installed, false);
+    assert.equal(installStatus.installAction, null);
+
+    const installRun = await sendDirect("provider/installation/run", {
+      providerId: "acp-devin",
+      providerOptions,
+      action: "install",
+    });
+    assert.equal(installRun.available, false);
+    assert.equal(typeof installRun.message, "string");
+    assert.ok(installRun.message.length > 0);
+  } finally {
+    rl.close();
+    proc.kill();
+    rmSync(tmpMissing, { recursive: true, force: true });
+  }
+});

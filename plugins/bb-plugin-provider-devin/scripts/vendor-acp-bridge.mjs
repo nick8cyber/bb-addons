@@ -24,12 +24,13 @@ function replaceOnce(anchor, replacement) {
   code = code.replace(anchor, replacement);
 }
 
-// 1. Top-level own imports (§5.2)
+// 1. Top-level own imports (§5.2, §12.4)
 code = `import * as devinFsSync from "node:fs";
 import * as devinFsPromises from "node:fs/promises";
 import * as devinOs from "node:os";
 import * as devinPath from "node:path";
 import { resolveDevinBin } from "../resolve-devin-bin.mjs";
+import { readDevinAccount, readDevinUsage } from "../devin-usage.mjs";
 ${code}`;
 
 // 2. Register Devin ACP dialect and add to DIALECT_IDS_BY_COMMAND (§5.2)
@@ -747,6 +748,23 @@ replaceOnce(
 replaceOnce(
   `if (process.platform === "darwin") fallbacks.push("/o` + `pt/homebrew/bin");`,
   `if (process.platform === "darwin") fallbacks.push(["", "opt", "homebrew", "bin"].join("/"));`
+);
+
+// 27. Guard maintenance.installer checks so DEVIN_ACP_MAINTENANCE without installer
+// keeps canInstall/canUpdate false and installation RPCs do not throw (§12.4 п.1, PLUG-496)
+replaceOnce(
+  `function healthResult(args) {\n  const maintained = args.maintenance !== void 0;`,
+  `function healthResult(args) {\n  const maintained = typeof args.maintenance?.installer === "function";`
+);
+
+replaceOnce(
+  `  const installAction = args.maintenance !== void 0 && !installed ? {\n    kind: "install",\n    label: "Install",\n    command: args.maintenance.installer().displayCommand\n  } : null;`,
+  `  const installAction = typeof args.maintenance?.installer === "function" && !installed ? {\n    kind: "install",\n    label: "Install",\n    command: args.maintenance.installer().displayCommand\n  } : null;`
+);
+
+replaceOnce(
+  `function buildAcpProviderInstallationRun(status, args) {\n  if (status.installAction?.kind !== args.action || args.maintenance === void 0) {`,
+  `function buildAcpProviderInstallationRun(status, args) {\n  if (status.installAction?.kind !== args.action || typeof args.maintenance?.installer !== "function") {`
 );
 
 const out = join(root, "src", "vendor", "acp-bridge.js");
