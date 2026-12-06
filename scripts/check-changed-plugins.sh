@@ -24,6 +24,17 @@ cd "$(dirname "$0")/.." || exit 1
 # gitignored.
 LOCK_FILE="$(git rev-parse --show-toplevel)/.deps-install.lock"
 
+# Resolve the canonical cross-checkout run lock path in the shared Git common
+# directory so all worktrees of the same repository serialize npm test + tsc.
+resolve_run_lock_file() {
+  local common_dir canon_dir
+  common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || \
+    common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
+  [ -n "$common_dir" ] || return 1
+  canon_dir=$(cd -- "$common_dir" 2>/dev/null && pwd -P) || return 1
+  printf '%s/check-changed-plugins-run.lock\n' "$canon_dir"
+}
+
 if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
   echo "check-changed-plugins: base ref '$BASE' not found (fetch first?)" >&2
   exit 1
@@ -44,16 +55,60 @@ CHANGED=$(git diff --name-only "$BASE"...HEAD) || {
   exit 1
 }
 
+SCRIPT_CHANGED=0
+if printf '%s\n' "$CHANGED" | grep -qx 'scripts/check-changed-plugins.sh'; then
+  SCRIPT_CHANGED=1
+fi
+
 PLUGIN_DIRS=()
 while IFS= read -r dir; do
   [ -n "$dir" ] && PLUGIN_DIRS+=("$dir")
 done <<EOF
-$(printf '%s\n' "$CHANGED" | sed -n 's|^plugins/\([^/]*\)/.*$|plugins/\1|p' | sort -u)
+$(
+  {
+    printf '%s\n' "$CHANGED" | sed -n 's|^plugins/\([^/]*\)/.*$|plugins/\1|p'
+    if [ "$SCRIPT_CHANGED" -eq 1 ] && [ -d "plugins/bb-plugin-orchestrator" ]; then
+      printf '%s\n' "plugins/bb-plugin-orchestrator"
+    fi
+  } | sort -u
+)
 EOF
 
 if [ "${#PLUGIN_DIRS[@]}" -eq 0 ]; then
   echo "check-changed-plugins: no plugins affected vs $BASE — nothing to check"
   exit 0
+fi
+
+# Validate total run-lock wait budget for this invocation (0..7200s, default 1800s).
+LOCK_BUDGET_SEC=1800
+if [ -n "${BB_CHECK_LOCK_TIMEOUT_SEC:-}" ]; then
+  raw_budget="$BB_CHECK_LOCK_TIMEOUT_SEC"
+  if [[ "$raw_budget" =~ ^[0-9]+$ ]]; then
+    trimmed_budget="${raw_budget#"${raw_budget%%[!0]*}"}"
+    [ -z "$trimmed_budget" ] && trimmed_budget=0
+    if [ "${#trimmed_budget}" -le 4 ] && [ "$trimmed_budget" -le 7200 ]; then
+      LOCK_BUDGET_SEC="$trimmed_budget"
+    else
+      echo "check-changed-plugins: invalid BB_CHECK_LOCK_TIMEOUT_SEC='$raw_budget' — using 1800" >&2
+    fi
+  else
+    echo "check-changed-plugins: invalid BB_CHECK_LOCK_TIMEOUT_SEC='$raw_budget' — using 1800" >&2
+  fi
+fi
+
+# Determine whether to hold the cross-checkout run lock.
+USE_RUN_LOCK=0
+RUN_LOCK_FILE=""
+if [ "${BB_CHECK_NO_LOCK:-}" = "1" ]; then
+  echo "check-changed-plugins: BB_CHECK_NO_LOCK=1 — running checks without the cross-checkout lock" >&2
+elif ! RUN_LOCK_FILE=$(resolve_run_lock_file); then
+  echo "check-changed-plugins: git common dir not found — running checks without the cross-checkout lock" >&2
+elif [ -n "${BB_CHECK_LOCK_HELD:-}" ] && [ "$BB_CHECK_LOCK_HELD" = "$RUN_LOCK_FILE" ]; then
+  USE_RUN_LOCK=0
+elif ! command -v flock >/dev/null 2>&1; then
+  echo "check-changed-plugins: flock not found — running checks without the cross-checkout lock" >&2
+else
+  USE_RUN_LOCK=1
 fi
 
 # node_modules is usable only as a real directory where every binary the
@@ -81,8 +136,11 @@ deps_ok() {
 
 failed=()
 failed_tests=()
+TOTAL_LOCK_WAIT_SEC=0
+LOCK_BUSY=0
 
-for dir in "${PLUGIN_DIRS[@]}"; do
+for (( idx=0; idx<${#PLUGIN_DIRS[@]}; idx++ )); do
+  dir="${PLUGIN_DIRS[$idx]}"
   name="${dir#plugins/}"
   if [ ! -f "$dir/package.json" ]; then
     echo "==> $name: no package.json — skipped"
@@ -112,10 +170,66 @@ for dir in "${PLUGIN_DIRS[@]}"; do
     ) 200>"$LOCK_FILE" || ok=0
   fi
 
+  has_test=0
   if [ "$ok" -eq 1 ] && [ -n "$(cd "$dir" && npm pkg get scripts.test 2>/dev/null | grep -v '^{}')" ]; then
+    has_test=1
+  fi
+  has_tsc=0
+  if [ "$ok" -eq 1 ] && [ -f "$dir/tsconfig.json" ]; then
+    has_tsc=1
+  fi
+
+  run_lock_acquired=0
+  if [ "$ok" -eq 1 ] && [ "$USE_RUN_LOCK" -eq 1 ] && { [ "$has_test" -eq 1 ] || [ "$has_tsc" -eq 1 ]; }; then
+    if exec 9>>"$RUN_LOCK_FILE"; then
+      if flock -n 9; then
+        run_lock_acquired=1
+      else
+        remaining=$((LOCK_BUDGET_SEC - TOTAL_LOCK_WAIT_SEC))
+        if [ "$remaining" -le 0 ]; then
+          remaining=0
+          echo "    $name: run lock not acquired in ${remaining}s"
+          failed_tests+=("$name: run lock timeout (${remaining}s)")
+          LOCK_BUSY=1
+          ok=0
+          exec 9>&-
+        else
+          echo "    waiting for run lock (another checkout is running checks, up to ${remaining}s)"
+          wait_start=$SECONDS
+          if flock -w "$remaining" 9; then
+            waited=$((SECONDS - wait_start))
+            TOTAL_LOCK_WAIT_SEC=$((TOTAL_LOCK_WAIT_SEC + waited))
+            echo "    run lock acquired after ${waited}s"
+            run_lock_acquired=1
+          else
+            waited=$((SECONDS - wait_start))
+            if [ "$waited" -lt "$remaining" ]; then
+              waited="$remaining"
+            fi
+            TOTAL_LOCK_WAIT_SEC=$((TOTAL_LOCK_WAIT_SEC + waited))
+            echo "    $name: run lock not acquired in ${remaining}s"
+            failed_tests+=("$name: run lock timeout (${remaining}s)")
+            LOCK_BUSY=1
+            ok=0
+            exec 9>&-
+          fi
+        fi
+      fi
+    else
+      echo "check-changed-plugins: failed to open run lock — running checks without the cross-checkout lock" >&2
+    fi
+  fi
+
+  if [ "$ok" -eq 1 ] && [ "$has_test" -eq 1 ]; then
     echo "    npm test"
     test_log=$(mktemp "${TMPDIR:-/tmp}/check-plugins-test-XXXXXX.log")
-    if (cd "$dir" && nice -n 19 npm test) >"$test_log" 2>&1; then
+    if [ "$run_lock_acquired" -eq 1 ]; then
+      (cd "$dir" && BB_CHECK_LOCK_HELD="$RUN_LOCK_FILE" nice -n 19 npm test) 9>&- >"$test_log" 2>&1
+    else
+      (cd "$dir" && nice -n 19 npm test) >"$test_log" 2>&1
+    fi
+    test_rc=$?
+    if [ "$test_rc" -eq 0 ]; then
       cat "$test_log"
     else
       ok=0
@@ -132,9 +246,18 @@ EOF2
     rm -f "$test_log"
   fi
 
-  if [ "$ok" -eq 1 ] && [ -f "$dir/tsconfig.json" ]; then
+  if [ "$ok" -eq 1 ] && [ "$has_tsc" -eq 1 ]; then
     echo "    npx --no-install tsc --noEmit"
-    (cd "$dir" && nice -n 19 npx --no-install tsc --noEmit) || ok=0
+    if [ "$run_lock_acquired" -eq 1 ]; then
+      (cd "$dir" && BB_CHECK_LOCK_HELD="$RUN_LOCK_FILE" nice -n 19 npx --no-install tsc --noEmit) 9>&- || ok=0
+    else
+      (cd "$dir" && nice -n 19 npx --no-install tsc --noEmit) || ok=0
+    fi
+  fi
+
+  if [ "$run_lock_acquired" -eq 1 ]; then
+    exec 9>&-
+    run_lock_acquired=0
   fi
 
   if [ "$ok" -eq 1 ]; then
@@ -143,6 +266,20 @@ EOF2
     echo "    $name: FAILED"
     failed+=("$name")
   fi
+
+  if [ "$LOCK_BUSY" -eq 1 ]; then
+    for (( rem=idx+1; rem<${#PLUGIN_DIRS[@]}; rem++ )); do
+      rem_dir="${PLUGIN_DIRS[$rem]}"
+      rem_name="${rem_dir#plugins/}"
+      if [ ! -f "$rem_dir/package.json" ]; then
+        continue
+      fi
+      echo "==> $rem_name: not checked (run queue busy)"
+      failed+=("$rem_name")
+      failed_tests+=("$rem_name: not checked (run queue busy)")
+    done
+    break
+  fi
 done
 
 if [ "${#failed[@]}" -gt 0 ]; then
@@ -150,6 +287,9 @@ if [ "${#failed[@]}" -gt 0 ]; then
   if [ "${#failed_tests[@]}" -gt 0 ]; then
     echo "check-changed-plugins: failed tests:" >&2
     printf '    %s\n' "${failed_tests[@]}" >&2
+  fi
+  if [ "$LOCK_BUSY" -eq 1 ]; then
+    echo "check-changed-plugins: run queue busy — another checkout or release holds the run lock (waited ${TOTAL_LOCK_WAIT_SEC}s); retry" >&2
   fi
   exit 1
 fi

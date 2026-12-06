@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { getPriority, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
@@ -30,6 +30,12 @@ import {
   runPostPublish,
   pumpReleases,
   canonicalizeFuturePath,
+  checksLockEnv,
+  isChecksQueueBusy,
+  detectChecksCgroup,
+  moveToChecksCgroup,
+  niceCheckArgv,
+  type CheckIsolationDeps,
   type ReleaseDeps,
 } from "../src/release.js";
 import { OrchestratorError } from "../src/errors.js";
@@ -37,7 +43,7 @@ import { acquireCopyLock, MERGE_LOCK_NAME } from "../src/merge.js";
 import { parsePolicy } from "../src/policy.js";
 import { evaluateServiceWorktreePrunable } from "../src/janitor.js";
 import { archiveAndCleanupTaskBranch } from "../src/workgraph.js";
-import { T_RU } from "../src/i18n/index.js";
+import { createT, T_RU } from "../src/i18n/index.js";
 import type { ThreadFacts } from "../src/agent-config.js";
 
 const COORD: ThreadFacts = {
@@ -2207,3 +2213,977 @@ test("PLUG-443 37: SIGTERM уходит сразу по exit лидера пар
     cleanup();
   }
 });
+
+// ── PLUG-483 (r11.22, ADR-0064): CPU starvation guards in release checks ──
+
+function makeProcStat(pid: number, pgid: number, startTime: string, state = "S"): string {
+  // Fields 1..22: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
+  return `${pid} (node) ${state} 1 ${pgid} ${pgid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${startTime} 0 0`;
+}
+
+test("PLUG-483: checksLockEnv, isChecksQueueBusy, niceCheckArgv — чистые контракты", () => {
+  assert.deepEqual(checksLockEnv(25), {
+    env: { BB_CHECK_LOCK_TIMEOUT_SEC: "750" },
+    unsetEnv: ["BB_CHECK_LOCK_HELD"],
+  });
+  assert.deepEqual(checksLockEnv(1440), {
+    env: { BB_CHECK_LOCK_TIMEOUT_SEC: "7200" },
+    unsetEnv: ["BB_CHECK_LOCK_HELD"],
+  });
+
+  // stderr takes precedence over combined output
+  assert.equal(
+    isChecksQueueBusy({
+      stderr: "some line\ncheck-changed-plugins: run queue busy — another checkout holds lock (waited 12s); retry\n\n",
+      output: "check-changed-plugins: run queue busy\nlate stdout line\n",
+    }),
+    true,
+  );
+  // fallback to output only when stderr is empty/absent
+  assert.equal(
+    isChecksQueueBusy({
+      stderr: "",
+      output: "==> a\ncheck-changed-plugins: run queue busy — waited 5s; retry\n",
+    }),
+    true,
+  );
+  assert.equal(
+    isChecksQueueBusy({
+      output: "check-changed-plugins: run queue busy — waited 5s; retry\n",
+    }),
+    true,
+  );
+  // busy line earlier in stderr or only in stdout when stderr is non-empty -> false
+  assert.equal(
+    isChecksQueueBusy({
+      stderr: "check-changed-plugins: run queue busy — waited 5s; retry\nother error\n",
+      output: "check-changed-plugins: run queue busy\n",
+    }),
+    false,
+  );
+  assert.equal(
+    isChecksQueueBusy({
+      stderr: "normal stderr error\n",
+      output: "check-changed-plugins: run queue busy — waited 5s; retry\n",
+    }),
+    false,
+  );
+
+  // niceCheckArgv
+  assert.deepEqual(
+    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", -5),
+    ["nice", "-n", "24", "/bin/sh", "-c", "echo ok"],
+  );
+  assert.deepEqual(
+    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", 19),
+    ["/bin/sh", "-c", "echo ok"],
+  );
+  assert.deepEqual(
+    niceCheckArgv(["/bin/sh", "-c", "echo ok"], null, 0),
+    ["/bin/sh", "-c", "echo ok"],
+  );
+});
+
+test("PLUG-483: detectChecksCgroup — включение и все причины выключения", async () => {
+  const okDeps: CheckIsolationDeps = {
+    platform: "linux",
+    cgroupRoot: "/sys/fs/cgroup",
+    readFile: async (p) => {
+      if (p === "/proc/self/cgroup") return "0::/x/server\n";
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    access: async () => {},
+  };
+  assert.deepEqual(await detectChecksCgroup(okDeps), {
+    enabled: true,
+    serverGroupPath: "/x/server",
+    agentsProcsPath: "/sys/fs/cgroup/x/agents/cgroup.procs",
+  });
+
+  // 1. not-linux
+  assert.deepEqual(
+    await detectChecksCgroup({ ...okDeps, platform: "darwin" }),
+    { enabled: false, reason: "not-linux" },
+  );
+
+  // 2. no-cgroup-v2: missing file, hybrid/v1, missing cgroup.controllers
+  assert.deepEqual(
+    await detectChecksCgroup({
+      ...okDeps,
+      readFile: async () => {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+    }),
+    { enabled: false, reason: "no-cgroup-v2" },
+  );
+  assert.deepEqual(
+    await detectChecksCgroup({
+      ...okDeps,
+      readFile: async () => "12:memory:/x/server\n0::/x/server\n",
+    }),
+    { enabled: false, reason: "no-cgroup-v2" },
+  );
+  assert.deepEqual(
+    await detectChecksCgroup({
+      ...okDeps,
+      access: async (p) => {
+        if (p.endsWith("/cgroup.controllers")) {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+      },
+    }),
+    { enabled: false, reason: "no-cgroup-v2" },
+  );
+
+  // 3. not-server-group: wrong tail, "..", relative, control chars
+  for (const badPath of [
+    "0::/x/worker\n",
+    "0::/x/../server\n",
+    "0::x/server\n",
+    "0::/x/ser\x07ver\n",
+  ]) {
+    assert.deepEqual(
+      await detectChecksCgroup({
+        ...okDeps,
+        readFile: async () => badPath,
+      }),
+      { enabled: false, reason: "not-server-group" },
+      `expected not-server-group for ${JSON.stringify(badPath)}`,
+    );
+  }
+
+  // 4. agents-group-missing vs agents-group-not-writable
+  assert.deepEqual(
+    await detectChecksCgroup({
+      ...okDeps,
+      access: async (p) => {
+        if (p.endsWith("/agents/cgroup.procs")) {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+      },
+    }),
+    { enabled: false, reason: "agents-group-missing" },
+  );
+  assert.deepEqual(
+    await detectChecksCgroup({
+      ...okDeps,
+      access: async (p) => {
+        if (p.endsWith("/agents/cgroup.procs")) {
+          throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        }
+      },
+    }),
+    { enabled: false, reason: "agents-group-not-writable" },
+  );
+});
+
+test("PLUG-483: moveToChecksCgroup — сверка pgid+starttime при перечитывании, пропуск чужих и ESRCH", async () => {
+  const writes: string[] = [];
+  const statReads = new Map<string, number>();
+
+  const res = await moveToChecksCgroup(
+    {
+      pid: 100,
+      pgid: 100,
+      leaderProcStart: "1000",
+      serverGroupPath: "/x/server",
+      agentsProcsPath: "/sys/fs/cgroup/x/agents/cgroup.procs",
+    },
+    {
+      listGroupPids: async () => ({
+        pids: ["100", "101", "102", "103", "104", "105"],
+        complete: true,
+      }),
+      readFile: async (p) => {
+        if (p === "/proc/100/stat") return makeProcStat(100, 100, "1000");
+        if (p === "/proc/100/cgroup") return "0::/x/agents\n";
+        // 101: valid member in server group
+        if (p === "/proc/101/cgroup") return "0::/x/server\n";
+        if (p === "/proc/101/stat") return makeProcStat(101, 100, "1010");
+        // 102: already in agents group -> untouched
+        if (p === "/proc/102/cgroup") return "0::/x/agents\n";
+        if (p === "/proc/102/stat") return makeProcStat(102, 100, "1020");
+        // 103: pgid changes on re-read -> skipped without error
+        if (p === "/proc/103/cgroup") return "0::/x/server\n";
+        if (p === "/proc/103/stat") {
+          const n = (statReads.get(p) ?? 0) + 1;
+          statReads.set(p, n);
+          return n === 1
+            ? makeProcStat(103, 100, "1030")
+            : makeProcStat(103, 999, "1030");
+        }
+        // 104: startTime changes on re-read (pid reused) -> skipped without error
+        if (p === "/proc/104/cgroup") return "0::/x/server\n";
+        if (p === "/proc/104/stat") {
+          const n = (statReads.get(p) ?? 0) + 1;
+          statReads.set(p, n);
+          return makeProcStat(104, 100, String(1040 + n));
+        }
+        // 105: ESRCH on write -> ignored, no degradation
+        if (p === "/proc/105/cgroup") return "0::/x/server\n";
+        if (p === "/proc/105/stat") return makeProcStat(105, 100, "1050");
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      writeProcs: async (_p, content) => {
+        if (content === "105\n") {
+          throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+        }
+        writes.push(content.trim());
+      },
+    },
+  );
+
+  assert.equal(res.degradedError, null);
+  assert.deepEqual(writes, ["100", "101"]);
+  assert.deepEqual(res.movedPids, [100, 101]);
+});
+
+test("PLUG-483: окружение checks (бюджет 750/7200, перекрытие process.env, unsetEnv BB_CHECK_LOCK_HELD)", async () => {
+  const prevTimeout = process.env.BB_CHECK_LOCK_TIMEOUT_SEC;
+  process.env.BB_CHECK_LOCK_TIMEOUT_SEC = "9999";
+  try {
+    for (const [checksMinutes, expectedSec] of [
+      [25, "750"],
+      [1440, "7200"],
+    ] as const) {
+      const { repo, cleanup } = makeRepo();
+      const captured: {
+        env: Record<string, string>;
+        unsetEnv?: readonly string[];
+      }[] = [];
+      const { deps } = setupHarness(repo, {
+        releaseText: JSON.stringify({
+          defaults: {
+            target: { action: "push", branch: "main" },
+            timing: { prepareMinutes: 30, checksMinutes },
+          },
+          projects: { proj_main: { checks: ["echo ok"] } },
+        }),
+        spawn: (spec: any) => {
+          captured.push({ env: spec.env, unsetEnv: spec.unsetEnv });
+          return {
+            pid: 7001,
+            pgid: 7001,
+            killGroup: () => {},
+            done: Promise.resolve({
+              code: 0,
+              signal: null,
+              output: "ok\n",
+              stdout: "ok\n",
+              stderr: "",
+            }),
+          };
+        },
+      });
+      deps.alive = () => false;
+      deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+      try {
+        const res = await runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+        assert.equal(res.ok, true);
+        assert.equal(captured.length, 1);
+        assert.equal(captured[0].env.BB_CHECK_LOCK_TIMEOUT_SEC, expectedSec);
+        assert.deepEqual(captured[0].unsetEnv, ["BB_CHECK_LOCK_HELD"]);
+      } finally {
+        cleanup();
+      }
+    }
+  } finally {
+    if (prevTimeout === undefined) delete process.env.BB_CHECK_LOCK_TIMEOUT_SEC;
+    else process.env.BB_CHECK_LOCK_TIMEOUT_SEC = prevTimeout;
+  }
+});
+
+test("PLUG-483: отказ rel.checksQueueBusy по stderr (даже при позднем stdout), fallback на output, и обычный отказ иначе", async () => {
+  // Case 1: stderr ends with run queue busy, stdout arrives later -> rel.checksQueueBusy with budget 750 (RU & EN)
+  for (const [lang, t, expectedPhrase] of [
+    ["ru", T_RU, "очередь проверок занята другой выкладкой"],
+    ["en", createT("en"), "checks queue is busy with another release"],
+  ] as const) {
+    const { repo, cleanup } = makeRepo();
+    let seenStage: string | null = null;
+    let seenDetail: string | null = null;
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 30, checksMinutes: 25 },
+        },
+        projects: { proj_main: { checks: ["scripts/check-changed-plugins.sh"] } },
+      }),
+      spawn: (spec: any) => {
+        const rel = store.activeReleaseByTask("PLUG-443");
+        seenStage = rel?.stage ?? null;
+        seenDetail = rel?.stage_detail ?? null;
+        spec.onOutput?.(
+          Buffer.from(
+            "check-changed-plugins: run queue busy — another checkout holds lock (waited 12s); retry\n",
+          ),
+          "stderr",
+        );
+        spec.onOutput?.(Buffer.from("late stdout line\n"), "stdout");
+        return {
+          pid: 7010,
+          pgid: 7010,
+          killGroup: () => {},
+          done: Promise.resolve({
+            code: 1,
+            signal: null,
+            output:
+              "check-changed-plugins: run queue busy — another checkout holds lock (waited 12s); retry\nlate stdout line\n",
+            stdout: "late stdout line\n",
+            stderr:
+              "check-changed-plugins: run queue busy — another checkout holds lock (waited 12s); retry\n",
+          }),
+        };
+      },
+    });
+    deps.t = t;
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    try {
+      await assert.rejects(
+        () => runRelease({ taskKey: "PLUG-443", caller: COORD }, deps),
+        (err: unknown) => {
+          assert.ok(err instanceof OrchestratorError);
+          assert.ok(
+            err.message.includes(expectedPhrase),
+            `[${lang}] expected queue busy message, got: ${err.message}`,
+          );
+          assert.ok(err.message.includes("750"), `[${lang}] expected budget 750 in: ${err.message}`);
+          assert.ok(
+            err.message.includes("run queue busy"),
+            `[${lang}] expected output tail in: ${err.message}`,
+          );
+          return true;
+        },
+      );
+      assert.equal(seenStage, "checks");
+      assert.equal(seenDetail, "1/1 scripts/check-changed-plugins.sh");
+      const rel = store.latestReleaseByTask("PLUG-443");
+      assert.ok(rel?.error?.includes(expectedPhrase));
+      assert.ok(rel?.error?.includes("750"));
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Case 2: empty stderr, run queue busy last in output -> rel.checksQueueBusy
+  {
+    const { repo, cleanup } = makeRepo();
+    const { deps } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 30, checksMinutes: 25 },
+        },
+        projects: { proj_main: { checks: ["scripts/check-changed-plugins.sh"] } },
+      }),
+      spawn: () => ({
+        pid: 7011,
+        pgid: 7011,
+        killGroup: () => {},
+        done: Promise.resolve({
+          code: 1,
+          signal: null,
+          output: "==> a\ncheck-changed-plugins: run queue busy — waited 750s; retry\n",
+        }),
+      }),
+    });
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    try {
+      await assert.rejects(
+        () => runRelease({ taskKey: "PLUG-443", caller: COORD }, deps),
+        (err: unknown) =>
+          err instanceof OrchestratorError &&
+          err.message.includes("очередь проверок занята другой выкладкой") &&
+          err.message.includes("750"),
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Case 3: run queue busy NOT last in stderr (or only in stdout with non-empty stderr) -> ordinary failure
+  for (const resPayload of [
+    {
+      code: 1,
+      signal: null,
+      output: "check-changed-plugins: run queue busy\nreal error\n",
+      stdout: "",
+      stderr: "check-changed-plugins: run queue busy\nreal error\n",
+    },
+    {
+      code: 1,
+      signal: null,
+      output: "real stderr\ncheck-changed-plugins: run queue busy\n",
+      stdout: "check-changed-plugins: run queue busy\n",
+      stderr: "real stderr\n",
+    },
+  ]) {
+    const { repo, cleanup } = makeRepo();
+    const { deps } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 30, checksMinutes: 25 },
+        },
+        projects: { proj_main: { checks: ["scripts/check-changed-plugins.sh"] } },
+      }),
+      spawn: () => ({
+        pid: 7012,
+        pgid: 7012,
+        killGroup: () => {},
+        done: Promise.resolve(resPayload),
+      }),
+    });
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    try {
+      await assert.rejects(
+        () => runRelease({ taskKey: "PLUG-443", caller: COORD }, deps),
+        (err: unknown) =>
+          err instanceof OrchestratorError &&
+          err.message.includes("проверка проекта упала") &&
+          !err.message.includes("очередь проверок занята другой выкладкой"),
+      );
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test("PLUG-483: отложенная запись last_output_line по заднему фронту (ожидание замка, 3-я строка, передний фронт, выход, false→SIGTERM)", async (t) => {
+  // Subcase 1: line 1 immediately, line 2 after 100ms -> written at 5000ms; line 3 inside window updates latest without rescheduling
+  {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100_000 });
+    const { repo, cleanup } = makeRepo();
+    const writes: { at: number; line: string }[] = [];
+    let emitOut!: (chunk: Buffer, stream: "stdout" | "stderr") => void;
+    let resolveDone!: (r: any) => void;
+    let markSpawned!: () => void;
+    const spawnerReady = new Promise<void>((r) => {
+      markSpawned = r;
+    });
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo test"] } },
+      }),
+      now: () => Date.now(),
+      spawn: (spec: any) => {
+        emitOut = spec.onOutput;
+        markSpawned();
+        return {
+          pid: 7020,
+          pgid: 7020,
+          killGroup: () => {},
+          done: new Promise((r) => {
+            resolveDone = r;
+          }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    const origUpdate = store.updateReleaseOutputLine.bind(store);
+    (store as any).updateReleaseOutputLine = (
+      id: number,
+      line: string,
+      ver: number,
+    ) => {
+      writes.push({ at: Date.now(), line });
+      return origUpdate(id, line, ver);
+    };
+
+    try {
+      const releasePromise = runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      await spawnerReady;
+      assert.ok(emitOut, "spawner did not start");
+
+      // t = 100_000: leading edge writes line 1 immediately
+      emitOut(Buffer.from("==> bb-plugin-orchestrator\n"), "stdout");
+      assert.deepEqual(writes, [
+        { at: 100_000, line: "==> bb-plugin-orchestrator" },
+      ]);
+
+      // t = 100_100: line 2 arrives inside 5s window -> deferred for 4900ms
+      t.mock.timers.tick(100);
+      emitOut(
+        Buffer.from("    waiting for run lock (another checkout is running checks, up to 300s)\n"),
+        "stdout",
+      );
+      assert.equal(writes.length, 1);
+
+      // t = 104_999: still not fired
+      t.mock.timers.tick(4_899);
+      assert.equal(writes.length, 1);
+
+      // t = 105_000: trailing timer fires with waiting line
+      t.mock.timers.tick(1);
+      assert.equal(writes.length, 2);
+      assert.equal(writes[1].at, 105_000);
+      assert.match(writes[1].line, /waiting for run lock/);
+      assert.match(
+        store.activeReleaseByTask("PLUG-443")?.last_output_line ?? "",
+        /waiting for run lock/,
+      );
+
+      // Window 2: line at t=105_100 schedules timer for 110_000; 3rd line at t=106_000 must NOT reschedule and writes latest at 110_000
+      t.mock.timers.tick(100);
+      emitOut(Buffer.from("line 2 inside window\n"), "stdout");
+      t.mock.timers.tick(900);
+      emitOut(Buffer.from("line 3 latest inside window\n"), "stdout");
+      assert.equal(writes.length, 2);
+      t.mock.timers.tick(3_999);
+      assert.equal(writes.length, 2);
+      t.mock.timers.tick(1);
+      assert.equal(writes.length, 3);
+      assert.equal(writes[2].at, 110_000);
+      assert.equal(writes[2].line, "line 3 latest inside window");
+
+      // Window 3: leading-edge write after window clears any pending timer (no extra write)
+      t.mock.timers.tick(200);
+      emitOut(Buffer.from("pending before jump\n"), "stdout");
+      assert.equal(writes.length, 3);
+      // Advance clock directly via mock date/tick? Wait: tick(4799) leaves 1ms; emit at t=115_000 via fake now jump:
+      // Instead test leading-edge after window via Date jump while timer sits at 4800ms:
+      t.mock.timers.setTime(115_000);
+      emitOut(Buffer.from("leading-edge clears timer\n"), "stdout");
+      assert.equal(writes.length, 4);
+      assert.equal(writes[3].line, "leading-edge clears timer");
+      // Advancing timers past original 115_000 slot must NOT produce an extra write
+      t.mock.timers.tick(6_000);
+      assert.equal(writes.length, 4);
+
+      resolveDone({ code: 0, signal: null, output: "done\n", stdout: "done\n", stderr: "" });
+      const res = await releasePromise;
+      assert.equal(res.ok, true);
+    } finally {
+      t.mock.timers.reset();
+      cleanup();
+    }
+  }
+
+  // Subcase 2: command exits before trailing timer fires -> no delayed write after exit
+  {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 200_000 });
+    const { repo, cleanup } = makeRepo();
+    const writes: { at: number; line: string }[] = [];
+    let emitOut!: (chunk: Buffer, stream: "stdout" | "stderr") => void;
+    let emitExit!: () => void;
+    let resolveDone!: (r: any) => void;
+    let markSpawned!: () => void;
+    const spawnerReady = new Promise<void>((r) => {
+      markSpawned = r;
+    });
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo quick"] } },
+      }),
+      now: () => Date.now(),
+      spawn: (spec: any) => {
+        emitOut = spec.onOutput;
+        emitExit = spec.onExit;
+        markSpawned();
+        return {
+          pid: 7021,
+          pgid: 7021,
+          killGroup: () => {},
+          done: new Promise((r) => {
+            resolveDone = r;
+          }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    const origUpdate = store.updateReleaseOutputLine.bind(store);
+    (store as any).updateReleaseOutputLine = (
+      id: number,
+      line: string,
+      ver: number,
+    ) => {
+      writes.push({ at: Date.now(), line });
+      return origUpdate(id, line, ver);
+    };
+
+    try {
+      const releasePromise = runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      await spawnerReady;
+
+      emitOut(Buffer.from("==> p1\n"), "stdout");
+      t.mock.timers.tick(100);
+      emitOut(Buffer.from("waiting for run lock\n"), "stdout");
+      assert.equal(writes.length, 1);
+
+      // Leader exits before timer fires
+      t.mock.timers.tick(400);
+      emitExit();
+      // Even before active.done settles, advancing past 5000ms must NOT trigger delayed write
+      t.mock.timers.tick(6_000);
+      assert.equal(writes.length, 1);
+
+      resolveDone({ code: 0, signal: null, output: "done\n", stdout: "done\n", stderr: "" });
+      const res = await releasePromise;
+      assert.equal(res.ok, true);
+      const writesAfterDone = writes.length;
+      t.mock.timers.tick(10_000);
+      assert.equal(writes.length, writesAfterDone);
+    } finally {
+      t.mock.timers.reset();
+      cleanup();
+    }
+  }
+
+  // Subcase 3: updateReleaseOutputLine returns false during delayed write -> SIGTERM sent to group
+  {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 300_000 });
+    const { repo, cleanup } = makeRepo();
+    const signals: string[] = [];
+    let emitOut!: (chunk: Buffer, stream: "stdout" | "stderr") => void;
+    let resolveDone!: (r: any) => void;
+    let markSpawned!: () => void;
+    const spawnerReady = new Promise<void>((r) => {
+      markSpawned = r;
+    });
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo slow"] } },
+      }),
+      now: () => Date.now(),
+      spawn: (spec: any) => {
+        emitOut = spec.onOutput;
+        markSpawned();
+        return {
+          pid: 7022,
+          pgid: 7022,
+          killGroup: (sig: string) => {
+            signals.push(sig);
+          },
+          done: new Promise((r) => {
+            resolveDone = r;
+          }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.checkIsolation = { platform: "darwin", findNice: () => null, getPriority: () => 19 };
+    let callCount = 0;
+    const origUpdate = store.updateReleaseOutputLine.bind(store);
+    (store as any).updateReleaseOutputLine = (
+      id: number,
+      line: string,
+      ver: number,
+    ) => {
+      callCount += 1;
+      if (callCount === 2) return false;
+      return origUpdate(id, line, ver);
+    };
+
+    try {
+      const releasePromise = runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      await spawnerReady;
+
+      emitOut(Buffer.from("==> p1\n"), "stdout");
+      t.mock.timers.tick(100);
+      emitOut(Buffer.from("waiting for run lock\n"), "stdout");
+      assert.deepEqual(signals, []);
+
+      t.mock.timers.tick(4_900);
+      assert.deepEqual(signals, ["SIGTERM"]);
+
+      resolveDone({ code: 1, signal: "SIGTERM", output: "", stdout: "", stderr: "" });
+      await assert.rejects(() => releasePromise);
+    } finally {
+      t.mock.timers.reset();
+      cleanup();
+    }
+  }
+});
+
+test("PLUG-483: изоляция проверок в release — cgroup перенос, EACCES деградация, ESRCH без warn, nice -n, setPriority, чистые command_runs/stage_detail", async () => {
+  // 1. Happy path: linux, 0::/x/server, writable agents -> leader + server member moved, info log without paths, getPriority=-5 -> nice -n 24, command_runs without nice prefix
+  {
+    const { repo, cleanup } = makeRepo();
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const writtenPids: string[] = [];
+    const spawnedArgvs: string[][] = [];
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo step1"] } },
+      }),
+      spawn: (spec: any) => {
+        spawnedArgvs.push(spec.argv);
+        return {
+          pid: 8001,
+          pgid: 8001,
+          killGroup: () => {},
+          done: Promise.resolve({ code: 0, signal: null, output: "ok\n", stdout: "ok\n", stderr: "" }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.procStart = (pid) => (pid === 8001 ? "5555" : null);
+    deps.log = {
+      info: (m) => infos.push(m),
+      warn: (m) => warns.push(m),
+    };
+    deps.checkIsolation = {
+      platform: "linux",
+      cgroupRoot: "/sys/fs/cgroup",
+      readFile: async (p) => {
+        if (p === "/proc/self/cgroup") return "0::/x/server\n";
+        if (p === "/proc/8001/stat") return makeProcStat(8001, 8001, "5555");
+        if (p === "/proc/8001/cgroup") return "0::/x/agents\n";
+        if (p === "/proc/8002/stat") return makeProcStat(8002, 8001, "5556");
+        if (p === "/proc/8002/cgroup") return "0::/x/server\n";
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      access: async () => {},
+      listGroupPids: async () => ({ pids: ["8001", "8002"], complete: true }),
+      writeProcs: async (_p, content) => {
+        writtenPids.push(content.trim());
+      },
+      findNice: () => "nice",
+      getPriority: () => -5,
+    };
+
+    try {
+      const res = await runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      assert.equal(res.ok, true);
+      assert.deepEqual(writtenPids, ["8001", "8002"]);
+      assert.deepEqual(spawnedArgvs[0], ["nice", "-n", "24", "/bin/sh", "-c", "echo step1"]);
+      assert.ok(
+        infos.some((m) => m === "orchestrator: release checks isolation: cgroup=agents, nice=19"),
+        `unexpected infos: ${JSON.stringify(infos)}`,
+      );
+      assert.equal(warns.length, 0);
+      // Paths must never leak into logs
+      assert.ok(infos.every((m) => !m.includes("/sys/fs/cgroup") && !m.includes("/x/server")));
+      // command_runs keeps command without nice prefix
+      const rel = store.latestReleaseByTask("PLUG-443")!;
+      const run = store.commandRunByKey(`${rel.id}:check:1`)!;
+      assert.deepEqual(JSON.parse(run.argv!), ["/bin/sh", "-c", "echo step1"]);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 2. EACCES on first command -> single warn, second command does not attempt write; check still succeeds
+  {
+    const { repo, cleanup } = makeRepo();
+    const warns: string[] = [];
+    let writeCalls = 0;
+    let nextPid = 8100;
+    const { deps } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo c1", "echo c2"] } },
+      }),
+      spawn: () => {
+        const pid = ++nextPid;
+        return {
+          pid,
+          pgid: pid,
+          killGroup: () => {},
+          done: Promise.resolve({ code: 0, signal: null, output: "ok\n", stdout: "ok\n", stderr: "" }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.procStart = (pid) => String(pid * 10);
+    deps.log = { warn: (m) => warns.push(m) };
+    deps.checkIsolation = {
+      platform: "linux",
+      cgroupRoot: "/sys/fs/cgroup",
+      readFile: async (p) => {
+        if (p === "/proc/self/cgroup") return "0::/x/server\n";
+        const m = p.match(/^\/proc\/(\d+)\/stat$/);
+        if (m) return makeProcStat(Number(m[1]), Number(m[1]), String(Number(m[1]) * 10));
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      access: async () => {},
+      listGroupPids: async () => ({ pids: [], complete: true }),
+      writeProcs: async () => {
+        writeCalls += 1;
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      },
+      findNice: () => "nice",
+      getPriority: () => 19,
+    };
+
+    try {
+      const res = await runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      assert.equal(res.ok, true);
+      assert.equal(writeCalls, 1, "second command must not retry cgroup write after degradation");
+      assert.equal(warns.length, 1);
+      assert.equal(
+        warns[0],
+        "orchestrator: release checks isolation: cgroup degraded for PLUG-443: EACCES",
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 3. ESRCH on write -> no warn, not degraded; nice not found -> setPriority(pid, 19)
+  {
+    const { repo, cleanup } = makeRepo();
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const setPrioCalls: [number, number][] = [];
+    const spawnedArgvs: string[][] = [];
+    let writeCalls = 0;
+    let nextPid = 8200;
+    const { deps } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: { proj_main: { checks: ["echo c1", "echo c2"] } },
+      }),
+      spawn: (spec: any) => {
+        spawnedArgvs.push(spec.argv);
+        const pid = ++nextPid;
+        return {
+          pid,
+          pgid: pid,
+          killGroup: () => {},
+          done: Promise.resolve({ code: 0, signal: null, output: "ok\n", stdout: "ok\n", stderr: "" }),
+        };
+      },
+    });
+    deps.alive = () => false;
+    deps.procStart = (pid) => String(pid * 10);
+    deps.log = {
+      info: (m) => infos.push(m),
+      warn: (m) => warns.push(m),
+    };
+    deps.checkIsolation = {
+      platform: "linux",
+      cgroupRoot: "/sys/fs/cgroup",
+      readFile: async (p) => {
+        if (p === "/proc/self/cgroup") return "0::/x/server\n";
+        const m = p.match(/^\/proc\/(\d+)\/stat$/);
+        if (m) return makeProcStat(Number(m[1]), Number(m[1]), String(Number(m[1]) * 10));
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      access: async () => {},
+      listGroupPids: async () => ({ pids: [], complete: true }),
+      writeProcs: async () => {
+        writeCalls += 1;
+        throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+      },
+      findNice: () => null,
+      getPriority: () => 0,
+      setPriority: (pid, prio) => setPrioCalls.push([pid, prio]),
+    };
+
+    try {
+      const res = await runRelease({ taskKey: "PLUG-443", caller: COORD }, deps);
+      assert.equal(res.ok, true);
+      assert.equal(warns.length, 0);
+      assert.equal(writeCalls, 2, "ESRCH must not degrade cgroup for subsequent commands");
+      assert.deepEqual(setPrioCalls, [
+        [8201, 19],
+        [8202, 19],
+      ]);
+      assert.deepEqual(spawnedArgvs[0], ["/bin/sh", "-c", "echo c1"]);
+      assert.ok(
+        infos.includes("orchestrator: release checks isolation: cgroup=agents, nice=setPriority"),
+      );
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test(
+  "PLUG-483: реальный процесс на Linux через nice — niceness 19, pid+proc_start совпадают с command_runs, уборка по таймауту",
+  { skip: process.platform !== "linux" ? "Linux-only real nice/proc test" : false },
+  async () => {
+    const { repo, cleanup } = makeRepo();
+    const { deps, store } = setupHarness(repo, {
+      releaseText: JSON.stringify({
+        defaults: {
+          target: { action: "push", branch: "main" },
+          timing: { prepareMinutes: 20, checksMinutes: 10 },
+        },
+        projects: {
+          proj_main: {
+            checks: ["node -e 'setInterval(()=>{}, 1000)'"],
+          },
+        },
+      }),
+      killGraceMs: 250,
+    });
+    deps.checkTimeoutMs = 600;
+
+    let observedPid = -1;
+    let observedPgid = -1;
+    let observedNice: number | null = null;
+    let observedStart: string | null = null;
+
+    deps.spawn = (spec) => {
+      const child = defaultSpawner(spec);
+      observedPid = child.pid;
+      observedPgid = child.pgid;
+      // Poll briefly for exec into sh/node and read niceness + proc_start
+      setTimeout(() => {
+        try {
+          if (observedPid > 0) {
+            observedNice = getPriority(observedPid);
+            observedStart = procStartTime(observedPid, observedPgid);
+          }
+        } catch {}
+      }, 100);
+      return child;
+    };
+
+    try {
+      await assert.rejects(
+        () => runRelease({ taskKey: "PLUG-443", caller: COORD }, deps),
+        (err: unknown) =>
+          err instanceof OrchestratorError &&
+          err.message.includes("не уложилась в 10 мин"),
+      );
+      assert.ok(observedPid > 0);
+      assert.equal(observedNice, 19, `expected niceness 19, got ${observedNice}`);
+      const rel = store.latestReleaseByTask("PLUG-443")!;
+      const run = store.commandRunByKey(`${rel.id}:check:1`)!;
+      assert.equal(run.status, "timeout");
+      assert.equal(run.pid, observedPid);
+      assert.equal(run.proc_start, observedStart);
+      assert.deepEqual(JSON.parse(run.argv!), [
+        "/bin/sh",
+        "-c",
+        "node -e 'setInterval(()=>{}, 1000)'",
+      ]);
+      assert.equal(groupAlive(observedPgid), false);
+    } finally {
+      if (observedPgid > 0) killGroupOf(observedPgid, "SIGKILL");
+      cleanup();
+    }
+  },
+);

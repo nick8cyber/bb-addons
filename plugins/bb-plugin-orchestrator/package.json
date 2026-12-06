@@ -26,7 +26,7 @@
     "build": "bb plugin build",
     "postbuild": "node --experimental-strip-types -e 'import(\"./src/build-check.ts\").then(m => m.writeBuildInfo())'",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --import ./tests/register-hooks.ts --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --import ./tests/register-hooks.ts --test --test-concurrency=2 tests/*.test.ts"
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.132",

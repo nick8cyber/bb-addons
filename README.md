@@ -357,13 +357,32 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 `scripts/check-changed-plugins.sh [base-ref]` — release gate: runs `npm test`
 and `tsc --noEmit` only in the `plugins/` directories changed vs the base ref
 (default `origin/main`); exits non-zero on any failure, exits 0 when no plugin
-is affected. Requires a clean working tree (untracked files are ignored) — only
-committed changes are checked. A plugin's `node_modules` must be a real
-directory carrying every `devDependencies` binary under `.bin`: a symlink
-(shared store) is unlinked with `rm -f` first, and a missing binary (e.g.
-`tsc`) also makes `npm ci` run again. `npm ci` run by this script holds an
-exclusive `flock` on `.deps-install.lock` in the repository root, so concurrent
-runs of the script cannot race installs or wipe `node_modules/.bin` mid-check. On
-failure the tail of the output lists the failed test names per plugin — TAP
+is affected. Changing `scripts/check-changed-plugins.sh` itself also selects
+`bb-plugin-orchestrator` (when present) so the script's lock tests run.
+Requires a clean working tree (untracked files are ignored) — only committed
+changes are checked. A plugin's `node_modules` must be a real directory
+carrying every `devDependencies` binary under `.bin`: a symlink (shared store)
+is unlinked with `rm -f` first, and a missing binary (e.g. `tsc`) also makes
+`npm ci` run again. `npm ci` run by this script holds an exclusive `flock` on
+`.deps-install.lock` in the repository root, so concurrent runs of the script
+cannot race installs or wipe `node_modules/.bin` mid-check.
+
+To prevent CPU starvation across concurrent worktrees on smaller hosts:
+- `npm test` and `tsc --noEmit` for each plugin hold an exclusive `flock` on
+  `check-changed-plugins-run.lock` inside the shared Git common directory
+  (`--git-common-dir`), serializing full check runs across all worktrees of the
+  same repository. Wait time is bounded across the invocation by
+  `BB_CHECK_LOCK_TIMEOUT_SEC` (default `1800`, range `0..7200`; under
+  `release`, set to half of `checksMinutes`, capped at `7200`). Nested calls in
+  the same repository skip re-locking via `BB_CHECK_LOCK_HELD=<canonical lock
+  path>`; `BB_CHECK_NO_LOCK=1` disables the run lock for one manual run with a
+  warning, and hosts without `flock` fall back to running without the lock with
+  a warning.
+- `bb-plugin-orchestrator` runs `node --test` with `--test-concurrency=2`, and
+  its step-3 release checks run at niceness 19 (and, on Linux cgroup v2 when
+  the host runs the server in a `…/server` cgroup with a writable sibling
+  `../agents/cgroup.procs`, best-effort move check processes into `../agents`).
+
+On failure the tail of the output lists the failed test names per plugin — TAP
 `not ok` and vitest `FAIL`/`×` lines — because the release journal keeps only
 the tail.

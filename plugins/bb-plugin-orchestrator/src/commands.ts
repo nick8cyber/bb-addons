@@ -119,6 +119,9 @@ export type CommandSpawner = (spec: {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  /** §2 r11.22 (PLUG-483): имена переменных, удаляемых из окружения команды
+   * после сборки (применяется последним — побеждает process.env и spec.env). */
+  unsetEnv?: readonly string[];
   stdin?: string;
   onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void;
   onExit?: () => void;
@@ -136,9 +139,15 @@ export type CommandSpawner = (spec: {
  */
 export const defaultSpawner: CommandSpawner = (spec) => {
   const argv = spec.argv;
+  const env: NodeJS.ProcessEnv = { ...process.env, ...spec.env };
+  if (spec.unsetEnv) {
+    for (const key of spec.unsetEnv) {
+      delete env[key];
+    }
+  }
   const child = spawn(argv[0], argv.slice(1), {
     cwd: spec.cwd,
-    env: { ...process.env, ...spec.env },
+    env,
     detached: true,
     stdio: [spec.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
   });
