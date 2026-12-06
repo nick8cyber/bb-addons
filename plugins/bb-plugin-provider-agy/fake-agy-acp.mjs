@@ -496,6 +496,22 @@ async function runPrompt(id, text) {
       upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-art", status: "failed",
         content: [{ type: "content", content: { type: "text", text: `${process.cwd()}/out.txt is not a valid artifact path; artifacts must be in ~/.gemini/antigravity-cli/brain/x/` } }] });
     }
+    if (text.includes("[[artifact-read-fp]]")) {
+      upd({ sessionUpdate: "tool_call", toolCallId: "tc-rfp", title: "read_file", kind: "read", status: "in_progress" });
+      upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-rfp", status: "completed",
+        content: [{ type: "content", content: { type: "text", text: `${process.cwd()}/fp1.txt is not a valid artifact path; artifacts must be in ~/.gemini/antigravity-cli/brain/x/` } }] });
+      upd({ sessionUpdate: "tool_call", toolCallId: "tc-efp", title: "run_command", kind: "execute", status: "in_progress" });
+      upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-efp", status: "failed",
+        rawOutput: `${process.cwd()}/fp2.txt is not a valid artifact path; artifacts must be in ~/.gemini/antigravity-cli/brain/x/` });
+      upd({ sessionUpdate: "tool_call", toolCallId: "tc-pfp", title: "write_to_file", kind: "edit", status: "in_progress" });
+      upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-pfp", status: "failed",
+        rawOutput: `quoted comment: something is not a valid artifact path without suffix` });
+    }
+    if (text.includes("[[artifact-loop]]") || (text.includes("/loop.txt on disk now") && once("art-loop-nudge"))) {
+      upd({ sessionUpdate: "tool_call", toolCallId: `tc-art-loop-${++seq}`, title: "write_to_file", kind: "edit", status: "in_progress" });
+      upd({ sessionUpdate: "tool_call_update", toolCallId: `tc-art-loop-${seq}`, status: "failed",
+        content: [{ type: "content", content: { type: "text", text: `${"x".repeat(2400)}\nArtifactMetadata was provided but ${process.cwd()}/loop.txt is not a valid artifact path; artifacts must be in ~/.gemini/antigravity-cli/brain/x/` } }] });
+    }
     if (text.includes("[[tool]]")) {
       upd({ sessionUpdate: "tool_call", toolCallId: "tc-1", title: "run_command", kind: "execute", status: "in_progress", rawInput: { command: "ls" } });
       upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "ok" });

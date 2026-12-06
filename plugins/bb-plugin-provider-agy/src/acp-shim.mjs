@@ -484,6 +484,8 @@ function main() {
   const ownRequestIds = new Set();
   /** client request id → {method, sessionId} for sniffing prompt responses. */
   const pendingClientRequests = new Map();
+  /** toolCallId → {kind, title} for active prompts so read/exec never emit tool-refusal. */
+  const toolCallMeta = new Map();
   /** sessionIds already mode-set this construction. */
   const modesApplied = new Set();
   let acceptingClientInput = true;
@@ -669,6 +671,9 @@ function main() {
                 error: msg.error ? { code: msg.error.code ?? null, message: msg.error.message ?? String(msg.error) } : null,
               });
               promptToolCalls.delete(msg.id);
+              if (promptToolCalls.size === 0) {
+                toolCallMeta.clear();
+              }
               if (activePromptId === msg.id) {
                 const keys = [...promptToolCalls.keys()];
                 activePromptId = keys.length === 0 ? null : keys[keys.length - 1];
@@ -728,25 +733,59 @@ function main() {
                 return; // replayed history: swallowed, never reaches the bridge
               }
             }
-            if (kind === "tool_call" && activePromptId !== null && promptToolCalls.has(activePromptId)) {
-              promptToolCalls.set(activePromptId, promptToolCalls.get(activePromptId) + 1);
-            }
-            if (update?.sessionUpdate === "tool_call_update") {
-              const texts = [];
-              if (typeof update.title === "string") texts.push(update.title);
-              for (const c of update.content ?? []) {
-                if (c?.type === "content" && typeof c?.content?.text === "string") {
-                  texts.push(c.content.text);
-                }
+            if (kind === "tool_call") {
+              if (activePromptId !== null && promptToolCalls.has(activePromptId)) {
+                promptToolCalls.set(activePromptId, promptToolCalls.get(activePromptId) + 1);
               }
-              if (typeof update.rawOutput === "string") texts.push(update.rawOutput);
-              const hit = texts.find((t) => /is not a valid artifact path/u.test(t));
-              if (hit !== undefined) {
-                emitEvent({
-                  t: "tool-refusal",
-                  sessionId: msg.params?.sessionId ?? sessionId,
-                  text: hit.slice(0, 2000),
+              if (typeof update.toolCallId === "string") {
+                if (toolCallMeta.size >= 512) {
+                  toolCallMeta.delete(toolCallMeta.keys().next().value);
+                }
+                toolCallMeta.set(update.toolCallId, {
+                  kind: typeof update.kind === "string" ? update.kind : null,
+                  title: typeof update.title === "string" ? update.title : null,
                 });
+              }
+            }
+            if (update?.sessionUpdate === "tool_call_update" && update.status === "failed") {
+              const meta =
+                typeof update.toolCallId === "string"
+                  ? toolCallMeta.get(update.toolCallId)
+                  : undefined;
+              const effKind =
+                typeof update.kind === "string" ? update.kind : (meta?.kind ?? null);
+              const effTitle =
+                typeof update.title === "string" ? update.title : (meta?.title ?? null);
+              const nonWriteKind =
+                effKind !== null &&
+                effKind !== "edit" &&
+                effKind !== "write" &&
+                effKind !== "other";
+              const nonWriteTitle =
+                effTitle !== null &&
+                /\b(?:read_file|run_command|grep|search|bash|zsh|sh)\b/iu.test(effTitle);
+              if (!nonWriteKind && !nonWriteTitle) {
+                const texts = [];
+                if (typeof update.title === "string") texts.push(update.title);
+                for (const c of update.content ?? []) {
+                  if (c?.type === "content" && typeof c?.content?.text === "string") {
+                    texts.push(c.content.text);
+                  }
+                }
+                if (typeof update.rawOutput === "string") texts.push(update.rawOutput);
+                const refusalRe = /is not a valid artifact path;\s*artifacts must be in\b/u;
+                for (const t of texts) {
+                  const m = refusalRe.exec(t);
+                  if (m !== null) {
+                    const start = Math.max(0, m.index - 500);
+                    emitEvent({
+                      t: "tool-refusal",
+                      sessionId: msg.params?.sessionId ?? sessionId,
+                      text: t.slice(start, start + 2000),
+                    });
+                    break;
+                  }
+                }
               }
             }
           }

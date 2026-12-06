@@ -2625,7 +2625,8 @@ function closeOpenItems(session: Session, turn: Turn): void {
  * thing it can: re-drive the turn with the field named, and keep naming it for
  * the rest of the session.
  */
-const ARTIFACT_PATH_REFUSAL = /is not a valid artifact path/u;
+const ARTIFACT_PATH_REFUSAL =
+  /is not a valid artifact path;\s*artifacts must be in\b/u;
 
 /**
  * Re-drives per turn. One, not more: the re-drive exists to make the model
@@ -2662,7 +2663,10 @@ function writeRetryNudge(path: string | null): string {
 
 /** The path agy named in the refusal, so the nudge can point at it. */
 function artifactRefusalPath(message: string | null): string | null {
-  const match = /(\S+) is not a valid artifact path/u.exec(message ?? "");
+  const match =
+    /(\S+) is not a valid artifact path;\s*artifacts must be in\b/u.exec(
+      message ?? "",
+    );
   return match?.[1] ?? null;
 }
 
