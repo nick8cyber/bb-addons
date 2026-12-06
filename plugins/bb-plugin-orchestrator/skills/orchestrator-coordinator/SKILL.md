@@ -15,7 +15,7 @@ You do not do the work yourself: you decompose, dispatch, verify, and merge. See
 2. Review the spec: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
 3. Dispatch implementation from the reviewed commit: `bb orchestrator delegate <KEY> --level <level> --from <head>`.
 
-Never switch branches in the shared project checkout. If you need your own copy, open it with `bb orchestrator worktree create` and work there.
+Never switch branches in the shared project checkout. Run checks, merges, and releases through the standard plugin commands (`delegate` / `merge` / `release`) — a coordinator does not spawn sibling clone threads.
 
 ### `workGraph: strict` — queue-managed flow
 

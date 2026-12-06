@@ -748,6 +748,16 @@ export interface CoordinatorWorktreeSpawnArgs {
   };
 }
 
+/** §35.9 п.4 (PLUG-495, ADR-0066): snapshot of the spawned coordinator thread
+ * used during Phase 1 while waiting for async managed-worktree `environmentId`. */
+export interface CoordinatorThreadSnapshot {
+  id?: string | null;
+  environmentId?: string | null;
+  status?: string | null;
+  archivedAt?: string | number | null;
+  deletedAt?: string | number | null;
+}
+
 export interface CoordinatorWorktreeCreateDeps {
   /** The bb project the new coordinator copy is created in. */
   projectId: string;
@@ -764,6 +774,14 @@ export interface CoordinatorWorktreeCreateDeps {
   spawn: (
     args: CoordinatorWorktreeSpawnArgs,
   ) => Promise<{ id?: string | null; environmentId?: string | null }>;
+  /** §35.9 п.4: read spawned thread state during Phase 1 when `spawn`
+   * returns `environmentId: null`. Returns `null` when the thread is
+   * definitively gone; throws on transient errors. */
+  getThread?: (threadId: string) => Promise<CoordinatorThreadSnapshot | null>;
+  /** §35.9 п.4: best-effort stop of the spawned thread on rollback. */
+  stopThread?: (threadId: string) => Promise<unknown>;
+  /** §35.9 п.4: best-effort archive of the spawned thread on rollback. */
+  archiveThread?: (threadId: string) => Promise<unknown>;
   /** `bb environment show <id> --json` — `null` only when gone. */
   showEnvironment: (envId: string) => Promise<CoordinatorEnvDto | null>;
   /** §7 binding registration — writes the `active` row. */
@@ -794,12 +812,40 @@ export interface CoordinatorWorktreeCreateResult {
   baseSha: string;
 }
 
+/** §35.9 п.4 (PLUG-495): best-effort rollback of a spawned coordinator thread
+ * (`stopThread` → `archiveThread`) in separate try/catch blocks so a stop
+ * failure never blocks archiving and never masks the original error. */
+async function cleanupSpawnedThread(
+  threadId: string,
+  deps: Pick<CoordinatorWorktreeCreateDeps, "stopThread" | "archiveThread" | "log">,
+): Promise<void> {
+  if (deps.stopThread) {
+    try {
+      await deps.stopThread(threadId);
+    } catch (e) {
+      deps.log?.warn?.(
+        `orchestrator: worktree create rollback stopThread(${threadId}) failed: ${message(e)}`,
+      );
+    }
+  }
+  if (deps.archiveThread) {
+    try {
+      await deps.archiveThread(threadId);
+    } catch (e) {
+      deps.log?.warn?.(
+        `orchestrator: worktree create rollback archiveThread(${threadId}) failed: ${message(e)}`,
+      );
+    }
+  }
+}
+
 /**
- * §13.5 п.1 (PLUG-406): `bb orchestrator worktree create` — spawn a new
- * coordinator thread on a dedicated BB Worktree, wait for the
- * provisioning to finish, register the binding (`active`). The copy is
- * based on the fresh `origin/<target>` SHA; a base the local repo is
- * ahead of refuses `base-unpublished` at registration.
+ * §13.5 п.1 (PLUG-406) / §35.9 п.4 (PLUG-495): `bb orchestrator worktree create`
+ * — spawn a new coordinator thread on a dedicated BB Worktree, wait for async
+ * `environmentId` (Phase 1) and env readiness (Phase 2) within one shared
+ * deadline, register the binding (`active`), and guarantee best-effort
+ * `stopThread` + `archiveThread` rollback on any failure after `threadId` is
+ * returned.
  */
 export async function createCoordinatorWorktree(
   deps: CoordinatorWorktreeCreateDeps,
@@ -835,31 +881,108 @@ export async function createCoordinatorWorktree(
     },
   });
   const threadId = spawned?.id ?? null;
-  const envId = spawned?.environmentId ?? null;
-  if (!threadId || !envId) {
+  let envId: string | null = spawned?.environmentId ?? null;
+  if (!threadId) {
     throw new OrchestratorError(
       "spawn-failed",
-      t("wt.spawnNoThread", { threadId: threadId ?? "" }),
+      t("wt.spawnNoThread", { threadId: "" }),
       t("wt.spawnNoThreadHint"),
     );
   }
-  const deadline = now() + timeoutMs;
-  let env: CoordinatorEnvDto | null | undefined;
-  for (;;) {
-    let next: CoordinatorEnvDto | null | undefined;
-    let transient = false;
-    try {
-      next = await deps.showEnvironment(envId);
-    } catch {
-      // §7: a transient `bb environment show` failure keeps the
-      // property — retry until the provisioning deadline instead of
-      // aborting the wait.
-      transient = true;
+  try {
+    const deadline = now() + timeoutMs;
+
+    // Phase 1 (§35.9 п.4): wait for async environmentId when spawn returns null.
+    if (!envId) {
+      if (!deps.getThread) {
+        throw new OrchestratorError(
+          "spawn-failed",
+          t("wt.spawnNoEnv", { threadId }),
+          t("wt.spawnNoEnvHint"),
+          { threadId },
+        );
+      }
+      for (;;) {
+        let thr: CoordinatorThreadSnapshot | null | undefined;
+        let transient = false;
+        try {
+          thr = await deps.getThread(threadId);
+        } catch {
+          transient = true;
+        }
+        if (thr) {
+          // Terminal failure MUST be checked before extracting environmentId
+          // so a failed provisioning with an assigned envId aborts immediately.
+          if (
+            thr.archivedAt != null ||
+            thr.deletedAt != null ||
+            thr.status === "error" ||
+            thr.status === "failed"
+          ) {
+            const thrEnvId = thr.environmentId ?? "";
+            if (thrEnvId) envId = thrEnvId;
+            throw new OrchestratorError(
+              "env-gone",
+              t("wt.envGone", { envId: thrEnvId, threadId }),
+              t("wt.envGoneHint"),
+              { threadId, ...(thrEnvId ? { envId: thrEnvId } : {}) },
+            );
+          }
+          if (thr.environmentId) {
+            envId = thr.environmentId;
+            break;
+          }
+        } else if (!transient) {
+          throw new OrchestratorError(
+            "env-gone",
+            t("wt.envGone", { envId: "", threadId }),
+            t("wt.envGoneHint"),
+            { threadId },
+          );
+        }
+        if (now() >= deadline) {
+          throw new OrchestratorError(
+            "provisioning-timeout",
+            t("wt.provisioningTimeout", { envId: "", threadId, timeoutMs }),
+            t("wt.provisioningTimeoutHint"),
+            { threadId },
+          );
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
+      }
     }
-    env = next;
-    if (env) {
-      if (env.status === "ready" && env.path && env.branchName) break;
-      if (envGone(env)) {
+
+    // Phase 2 (§35.9 п.4): wait for showEnvironment(envId) → ready within the
+    // same shared deadline.
+    let env: CoordinatorEnvDto | null | undefined;
+    for (;;) {
+      let next: CoordinatorEnvDto | null | undefined;
+      let transient = false;
+      try {
+        next = await deps.showEnvironment(envId);
+      } catch {
+        // §7: a transient `bb environment show` failure keeps the
+        // property — retry until the provisioning deadline instead of
+        // aborting the wait.
+        transient = true;
+      }
+      env = next;
+      if (env) {
+        if (env.status === "ready" && env.path && env.branchName) break;
+        if (
+          envGone(env) ||
+          env.status === "error" ||
+          env.status === "failed"
+        ) {
+          throw new OrchestratorError(
+            "env-gone",
+            t("wt.envGone", { envId, threadId }),
+            t("wt.envGoneHint"),
+            { threadId, envId },
+          );
+        }
+      } else if (!transient) {
+        // `null` — the structured BB answer: the env is definitively gone.
         throw new OrchestratorError(
           "env-gone",
           t("wt.envGone", { envId, threadId }),
@@ -867,43 +990,35 @@ export async function createCoordinatorWorktree(
           { threadId, envId },
         );
       }
-    } else if (!transient) {
-      // `null` — the structured BB answer: the env is definitively gone.
-      throw new OrchestratorError(
-        "env-gone",
-        t("wt.envGone", { envId, threadId }),
-        t("wt.envGoneHint"),
-        { threadId, envId },
-      );
+      if (now() >= deadline) {
+        throw new OrchestratorError(
+          "provisioning-timeout",
+          t("wt.provisioningTimeout", { envId, threadId, timeoutMs }),
+          t("wt.provisioningTimeoutHint"),
+          { threadId, envId },
+        );
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
     }
-    if (now() >= deadline) {
-      throw new OrchestratorError(
-        "provisioning-timeout",
-        t("wt.provisioningTimeout", { envId, threadId, timeoutMs }),
-        t("wt.provisioningTimeoutHint"),
-        { threadId, envId },
-      );
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
-  }
-  const path = env!.path!;
-  const branch = env!.branchName!;
-  const repoRoot = deps.cmd
-    ? (
-        await deps.cmd.run("git", [
-          "-C",
-          path,
-          "rev-parse",
-          "--git-common-dir",
-        ])
-      ).stdout.trim() || null
-    : null;
-  const tipSha = deps.cmd
-    ? (
-        await deps.cmd.run("git", ["-C", path, "rev-parse", "--verify", "HEAD"])
-      ).stdout.trim() || null
-    : null;
-  try {
+
+    const path = env!.path!;
+    const branch = env!.branchName!;
+    const repoRoot = deps.cmd
+      ? (
+          await deps.cmd.run("git", [
+            "-C",
+            path,
+            "rev-parse",
+            "--git-common-dir",
+          ])
+        ).stdout.trim() || null
+      : null;
+    const tipSha = deps.cmd
+      ? (
+          await deps.cmd.run("git", ["-C", path, "rev-parse", "--verify", "HEAD"])
+        ).stdout.trim() || null
+      : null;
+
     await deps.register(
       {
         projectId: deps.projectId,
@@ -921,32 +1036,33 @@ export async function createCoordinatorWorktree(
       // not the env's recorded merge-base guess.
       { targetBranch: deps.targetBranch },
     );
+
+    return {
+      threadId,
+      envId,
+      branch,
+      worktreePath: path,
+      baseSha: deps.baseSha,
+    };
   } catch (e) {
+    await cleanupSpawnedThread(threadId, deps);
     // The ids travel with the error — the caller (CLI / `--json`) must be
     // able to see which thread/env the failed round belonged to. A raw
     // failure (e.g. a SQLite error in the store) is wrapped into the same
     // structured error so its `details` survive to the CLI output.
-    const err =
-      e instanceof OrchestratorError
-        ? e
-        : new OrchestratorError(
-            "internal-error",
-            message(e),
-            undefined,
-            { threadId, envId },
-          );
+    const details: Record<string, unknown> = {
+      ...(e instanceof OrchestratorError ? e.details : undefined),
+      threadId,
+      ...(envId ? { envId } : {}),
+    };
+    if (e instanceof OrchestratorError) {
+      throw new OrchestratorError(e.code, e.message, e.hint, details);
+    }
     throw new OrchestratorError(
-      err.code,
-      err.message,
-      err.hint,
-      { threadId, envId },
+      "internal-error",
+      message(e),
+      undefined,
+      details,
     );
   }
-  return {
-    threadId,
-    envId,
-    branch,
-    worktreePath: path,
-    baseSha: deps.baseSha,
-  };
 }

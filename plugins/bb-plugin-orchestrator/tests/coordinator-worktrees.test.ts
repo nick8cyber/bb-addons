@@ -999,8 +999,10 @@ test("worktree create: refuses bad args before spawning", async () => {
   );
 });
 
-test("worktree create: spawn without a thread/env is refused", async () => {
+test("worktree create: spawn without a thread id is refused without rollback", async () => {
   const w = makeWorld();
+  const stopped: string[] = [];
+  const archived: string[] = [];
   await assert.rejects(
     createCoordinatorWorktree({
       projectId: "proj_1",
@@ -1008,10 +1010,18 @@ test("worktree create: spawn without a thread/env is refused", async () => {
       spawn: async () => ({}),
       showEnvironment: async () => null,
       register: async (bind, opts) => w.store.register(bind, w.clock.t),
+      stopThread: async (id) => {
+        stopped.push(id);
+      },
+      archiveThread: async (id) => {
+        archived.push(id);
+      },
     }),
     (e: unknown) =>
       e instanceof OrchestratorError && e.code === "spawn-failed",
   );
+  assert.deepEqual(stopped, []);
+  assert.deepEqual(archived, []);
 });
 
 test("worktree create: waits for the provisioning, spawns the coordinator on the fresh base and registers the binding as active", async () => {
@@ -1234,6 +1244,8 @@ test("worktree create: an env that never becomes ready refuses with provisioning
     [env.id!, { ...env, status: "creating" }],
   ]);
   const world = makeWorld({ envs });
+  const stopped: string[] = [];
+  const archived: string[] = [];
   await assert.rejects(
     createCoordinatorWorktree({
       projectId: "proj_1",
@@ -1241,6 +1253,12 @@ test("worktree create: an env that never becomes ready refuses with provisioning
       spawn: async () => ({ id: "thr_new", environmentId: env.id! }),
       showEnvironment: async (id) => envs.get(id) ?? null,
       register: async (bind, opts) => world.store.register(bind, world.clock.t),
+      stopThread: async (id) => {
+        stopped.push(id);
+      },
+      archiveThread: async (id) => {
+        archived.push(id);
+      },
       cmd: realCmd,
       timeoutMs: 150,
       pollIntervalMs: 5,
@@ -1251,4 +1269,376 @@ test("worktree create: an env that never becomes ready refuses with provisioning
       String(e.details?.threadId) === "thr_new" &&
       String(e.details?.envId) === env.id,
   );
+  assert.deepEqual(stopped, ["thr_new"]);
+  assert.deepEqual(archived, ["thr_new"]);
+});
+
+// ── §35.9 п.4 (PLUG-495, ADR-0066): async environmentId wait & rollback ──
+
+test("PLUG-495 §35.9: async spawn (environmentId: null) polls getThread through null + transient error, then waits for ready and registers active", async () => {
+  const { repo, base } = makeRepo("coord-create-async-");
+  const env = addEnv(repo, base, "w");
+  const world = makeWorld({ envs: new Map([[env.id, env]]) });
+  let threadPolls = 0;
+  let envPolls = 0;
+  const stopped: string[] = [];
+  const archived: string[] = [];
+
+  const created = await createCoordinatorWorktree({
+    projectId: "proj_1",
+    baseSha: git(env.path!, ["rev-parse", "origin/main"]),
+    spawn: async () => ({ id: "thr_async", environmentId: null }),
+    getThread: async (id) => {
+      assert.equal(id, "thr_async");
+      threadPolls += 1;
+      if (threadPolls === 1) return { id, environmentId: null, status: "running" };
+      if (threadPolls === 2) throw new Error("transient network glitch");
+      return { id, environmentId: env.id, status: "running" };
+    },
+    showEnvironment: async (id) => {
+      assert.equal(id, env.id);
+      envPolls += 1;
+      if (envPolls === 1) return { ...env, status: "creating" };
+      return env;
+    },
+    register: async (bind, opts) => world.store.register(bind, world.clock.t),
+    stopThread: async (id) => {
+      stopped.push(id);
+    },
+    archiveThread: async (id) => {
+      archived.push(id);
+    },
+    cmd: realCmd,
+    pollIntervalMs: 5,
+    timeoutMs: 5_000,
+  });
+
+  assert.equal(created.threadId, "thr_async");
+  assert.equal(created.envId, env.id);
+  assert.equal(threadPolls, 3);
+  assert.equal(envPolls, 2);
+  const row = world.store.byThread("thr_async");
+  assert.ok(row);
+  assert.equal(row!.state, "active");
+  assert.deepEqual(stopped, []);
+  assert.deepEqual(archived, []);
+});
+
+test("PLUG-495 §35.9: spawn with environmentId: null and no getThread fails with spawn-failed and rolls back", async () => {
+  const world = makeWorld();
+  const stopped: string[] = [];
+  const archived: string[] = [];
+  await assert.rejects(
+    createCoordinatorWorktree({
+      projectId: "proj_1",
+      baseSha: "a".repeat(40),
+      spawn: async () => ({ id: "thr_no_get", environmentId: null }),
+      showEnvironment: async () => null,
+      register: async (bind, opts) => world.store.register(bind, world.clock.t),
+      stopThread: async (id) => {
+        stopped.push(id);
+      },
+      archiveThread: async (id) => {
+        archived.push(id);
+      },
+    }),
+    (e: unknown) =>
+      e instanceof OrchestratorError &&
+      e.code === "spawn-failed" &&
+      String(e.details?.threadId) === "thr_no_get",
+  );
+  assert.deepEqual(stopped, ["thr_no_get"]);
+  assert.deepEqual(archived, ["thr_no_get"]);
+});
+
+test("PLUG-495 §35.9: Phase 1 terminal thread states (error/failed/archived/deleted/null, even with envId) abort with env-gone and roll back", async () => {
+  const cases: Array<{
+    name: string;
+    snap: {
+      id?: string | null;
+      environmentId?: string | null;
+      status?: string | null;
+      archivedAt?: string | number | null;
+      deletedAt?: string | number | null;
+    } | null;
+    expectedEnvId?: string;
+  }> = [
+    { name: "status=error no env", snap: { id: "thr_f", environmentId: null, status: "error" } },
+    {
+      name: "status=error WITH envId",
+      snap: { id: "thr_f", environmentId: "env_broken", status: "error" },
+      expectedEnvId: "env_broken",
+    },
+    { name: "status=failed", snap: { id: "thr_f", environmentId: null, status: "failed" } },
+    { name: "archivedAt", snap: { id: "thr_f", environmentId: "env_arch", archivedAt: 12345 } },
+    { name: "deletedAt", snap: { id: "thr_f", environmentId: null, deletedAt: "2026-12-06T00:00:00Z" } },
+    { name: "null (gone)", snap: null },
+  ];
+
+  for (const tc of cases) {
+    const world = makeWorld();
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    let showCalls = 0;
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: "a".repeat(40),
+        spawn: async () => ({ id: "thr_f", environmentId: null }),
+        getThread: async () => tc.snap,
+        showEnvironment: async () => {
+          showCalls += 1;
+          return null;
+        },
+        register: async (bind, opts) => world.store.register(bind, world.clock.t),
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        timeoutMs: 5_000,
+        pollIntervalMs: 5,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "env-gone" &&
+        String(e.details?.threadId) === "thr_f" &&
+        (tc.expectedEnvId
+          ? String(e.details?.envId) === tc.expectedEnvId
+          : true),
+      `case ${tc.name}`,
+    );
+    assert.equal(showCalls, 0, `${tc.name}: Phase 2 must not be entered`);
+    assert.deepEqual(stopped, ["thr_f"], `${tc.name}: stopThread called`);
+    assert.deepEqual(archived, ["thr_f"], `${tc.name}: archiveThread called`);
+  }
+});
+
+test("PLUG-495 §35.9: Phase 1 timeout and shared-deadline Phase 2 timeout refuse with provisioning-timeout and roll back", async () => {
+  // Phase 1 timeout: environmentId never arrives within timeoutMs
+  {
+    const world = makeWorld();
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    let t = 1_000;
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: "a".repeat(40),
+        spawn: async () => ({ id: "thr_t1", environmentId: null }),
+        getThread: async () => {
+          t += 60;
+          return { id: "thr_t1", environmentId: null, status: "running" };
+        },
+        showEnvironment: async () => null,
+        register: async (bind, opts) => world.store.register(bind, world.clock.t),
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        now: () => t,
+        timeoutMs: 100,
+        pollIntervalMs: 1,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "provisioning-timeout" &&
+        String(e.details?.threadId) === "thr_t1",
+    );
+    assert.deepEqual(stopped, ["thr_t1"]);
+    assert.deepEqual(archived, ["thr_t1"]);
+  }
+
+  // Phase 2 timeout sharing the SAME deadline after Phase 1 consumes part of the budget
+  {
+    const { repo, base } = makeRepo("coord-create-t2-");
+    const env = addEnv(repo, base, "w");
+    const world = makeWorld({ envs: new Map([[env.id, env]]) });
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    let t = 1_000;
+    let p1 = 0;
+    let p2 = 0;
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: "a".repeat(40),
+        spawn: async () => ({ id: "thr_t2", environmentId: null }),
+        getThread: async () => {
+          p1 += 1;
+          t += 70; // consumes 70ms of the 100ms shared budget
+          return { id: "thr_t2", environmentId: env.id, status: "running" };
+        },
+        showEnvironment: async () => {
+          p2 += 1;
+          t += 40; // exceeds the shared 100ms deadline on the very first Phase 2 poll
+          return { ...env, status: "creating" };
+        },
+        register: async (bind, opts) => world.store.register(bind, world.clock.t),
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        now: () => t,
+        timeoutMs: 100,
+        pollIntervalMs: 1,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "provisioning-timeout" &&
+        String(e.details?.threadId) === "thr_t2" &&
+        String(e.details?.envId) === env.id,
+    );
+    assert.equal(p1, 1);
+    assert.equal(p2, 1, "shared deadline is not doubled for Phase 2");
+    assert.deepEqual(stopped, ["thr_t2"]);
+    assert.deepEqual(archived, ["thr_t2"]);
+  }
+});
+
+test("PLUG-495 §35.9: Phase 2 error status and register failures (base-unpublished + SQLite error) preserve error code/details and roll back", async () => {
+  // Phase 2 env.status === "error"
+  {
+    const { repo, base } = makeRepo("coord-create-p2err-");
+    const env = addEnv(repo, base, "w");
+    const world = makeWorld({ envs: new Map([[env.id, env]]) });
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: "a".repeat(40),
+        spawn: async () => ({ id: "thr_p2e", environmentId: env.id }),
+        showEnvironment: async () => ({ ...env, status: "error" }),
+        register: async (bind, opts) => world.store.register(bind, world.clock.t),
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        pollIntervalMs: 5,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "env-gone" &&
+        String(e.details?.threadId) === "thr_p2e" &&
+        String(e.details?.envId) === env.id,
+    );
+    assert.deepEqual(stopped, ["thr_p2e"]);
+    assert.deepEqual(archived, ["thr_p2e"]);
+  }
+
+  // register fails with base-unpublished
+  {
+    const { repo, base } = makeRepo("coord-create-reg-unpub-");
+    const env = addEnv(repo, base, "w");
+    commitIn(env.path!, "unpub.txt", "wip: unpublished");
+    const world = makeWorld({ envs: new Map([[env.id, env]]) });
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: git(env.path!, ["rev-parse", "HEAD"]),
+        targetBranch: "main",
+        spawn: async () => ({ id: "thr_reg1", environmentId: env.id }),
+        showEnvironment: async () => env,
+        register: async (bind, opts) => world.wt.register(bind, opts ?? {}),
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        cmd: realCmd,
+        pollIntervalMs: 5,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "base-unpublished" &&
+        String(e.details?.threadId) === "thr_reg1" &&
+        String(e.details?.envId) === env.id,
+    );
+    assert.deepEqual(stopped, ["thr_reg1"]);
+    assert.deepEqual(archived, ["thr_reg1"]);
+  }
+
+  // register fails with raw SQLite error -> wrapped into internal-error with threadId/envId + rollback
+  {
+    const { repo, base } = makeRepo("coord-create-reg-sql-");
+    const env = addEnv(repo, base, "w");
+    const world = makeWorld({ envs: new Map([[env.id, env]]) });
+    const stopped: string[] = [];
+    const archived: string[] = [];
+    await assert.rejects(
+      createCoordinatorWorktree({
+        projectId: "proj_1",
+        baseSha: git(env.path!, ["rev-parse", "origin/main"]),
+        spawn: async () => ({ id: "thr_reg2", environmentId: env.id }),
+        showEnvironment: async () => env,
+        register: async () => {
+          throw new Error("SQLITE_BUSY: database is locked");
+        },
+        stopThread: async (id) => {
+          stopped.push(id);
+        },
+        archiveThread: async (id) => {
+          archived.push(id);
+        },
+        cmd: realCmd,
+        pollIntervalMs: 5,
+      }),
+      (e: unknown) =>
+        e instanceof OrchestratorError &&
+        e.code === "internal-error" &&
+        /SQLITE_BUSY/.test(e.message) &&
+        String(e.details?.threadId) === "thr_reg2" &&
+        String(e.details?.envId) === env.id,
+    );
+    assert.deepEqual(stopped, ["thr_reg2"]);
+    assert.deepEqual(archived, ["thr_reg2"]);
+  }
+});
+
+test("PLUG-495 §35.9: stopThread throwing does not block archiveThread and does not mask original error", async () => {
+  const { repo, base } = makeRepo("coord-create-stoperr-");
+  const env = addEnv(repo, base, "w");
+  const world = makeWorld({ envs: new Map([[env.id, env]]) });
+  const archived: string[] = [];
+  const warnings: string[] = [];
+
+  await assert.rejects(
+    createCoordinatorWorktree({
+      projectId: "proj_1",
+      baseSha: "a".repeat(40),
+      spawn: async () => ({ id: "thr_stopfail", environmentId: env.id }),
+      showEnvironment: async () => null,
+      register: async (bind, opts) => world.store.register(bind, world.clock.t),
+      stopThread: async () => {
+        throw new Error("stop rpc blew up");
+      },
+      archiveThread: async (id) => {
+        archived.push(id);
+      },
+      log: {
+        warn: (msg) => {
+          warnings.push(msg);
+        },
+      },
+      pollIntervalMs: 5,
+    }),
+    (e: unknown) =>
+      e instanceof OrchestratorError &&
+      e.code === "env-gone" &&
+      String(e.details?.threadId) === "thr_stopfail" &&
+      String(e.details?.envId) === env.id,
+  );
+  assert.deepEqual(archived, ["thr_stopfail"]);
+  assert.ok(warnings.some((w) => w.includes("stopThread(thr_stopfail)")));
 });

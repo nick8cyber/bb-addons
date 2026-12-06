@@ -17,7 +17,13 @@ import {
   saveFabRatio,
   type FabRatio,
 } from "./fabPosition.js";
-import { DEFAULT_WARM_MS, voiceRecorder, type ComposerTarget, type RecorderView } from "./recorder.js";
+import {
+  DEFAULT_WARM_MS,
+  dragDiscardsRetry,
+  voiceRecorder,
+  type ComposerTarget,
+  type RecorderView,
+} from "./recorder.js";
 
 type ComposerList = readonly (ComposerTarget & { scope?: { kind?: string } })[];
 
@@ -307,6 +313,9 @@ function FloatingMic() {
           if (g.mode === "pending") {
             clearTimer(g);
             voiceRecorder.unprime();
+            if (dragDiscardsRetry(voiceRecorder.getSnapshot())) {
+              voiceRecorder.dismiss();
+            }
             setPressed(false);
           }
           g.mode = "drag";
@@ -375,6 +384,10 @@ function onCardTap(view: RecorderView): void {
     return;
   }
   if (view.phase === "finishing") return;
+  if (view.phase === "error" && view.canRetry) {
+    voiceRecorder.retry();
+    return;
+  }
   if (view.phase === "done" && view.finalText !== null) {
     const text = view.finalText;
     void navigator.clipboard
@@ -396,7 +409,11 @@ function cardHint(view: RecorderView): string | null {
   }
   if (view.phase === "finishing") return view.notice;
   if (view.phase === "done" && view.finalText !== null) return "Нажмите — скопировать";
-  if (view.phase === "error") return "Запись отменена. Проверьте настройки плагина.";
+  if (view.phase === "error") {
+    return view.canRetry
+      ? "Запись сохранена. Нажмите — повторить отправку (Esc — закрыть)"
+      : "Запись отменена. Проверьте настройки плагина.";
+  }
   return null;
 }
 
@@ -414,12 +431,13 @@ export function RecordingOverlay() {
     return () => clearInterval(t);
   }, [active]);
 
-  // Ошибка не должна вечно висеть поверх ввода — уходит сама через 8 с.
+  // Ошибка без сохранённой записи не должна вечно висеть поверх ввода — уходит через 8 с.
+  // При canRetry запись сохранена для ручного повтора — авто-скрытие не взводим (§3.2).
   useEffect(() => {
-    if (view.phase !== "error") return;
+    if (view.phase !== "error" || view.canRetry) return;
     const t = setTimeout(() => voiceRecorder.dismiss(), 8000);
     return () => clearTimeout(t);
-  }, [view.phase]);
+  }, [view.phase, view.canRetry]);
 
   const recording = view.phase === "recording" || view.phase === "reconnecting";
   const hint = cardHint(view);
@@ -456,7 +474,13 @@ export function RecordingOverlay() {
           <button
             type="button"
             className={`vsl-card vsl-card--tap${view.ignorePulse % 2 === 1 ? " vsl-card--shake" : ""}`}
-            aria-label={recording ? "Завершить диктовку и вставить" : "Закрыть"}
+            aria-label={
+              recording
+                ? "Завершить диктовку и вставить"
+                : view.phase === "error" && view.canRetry
+                  ? "Повторить отправку записи"
+                  : "Закрыть"
+            }
             onClick={() => onCardTap(view)}
           >
             <span className="vsl-row vsl-row--head">

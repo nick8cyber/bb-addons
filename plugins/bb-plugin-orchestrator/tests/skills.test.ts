@@ -121,7 +121,8 @@ test("§35.8 coordinator skills document direct and strict modes in both languag
     assert.match(text, /bb orchestrator status <KEY>/, `${name} missing status <KEY>`);
     assert.match(text, /reject <KEY> --target spec --reason/, `${name} missing reject contract`);
     assert.match(text, /resume <KEY>/, `${name} missing resume contract`);
-    assert.match(text, /bb orchestrator worktree create/, `${name} missing coordinator worktree command`);
+    assert.doesNotMatch(text, /bb orchestrator worktree create/, `${name} must not suggest coordinator worktree create`);
+    assert.match(text, /`delegate` \/ `merge` \/ `release`/, `${name} missing delegate/merge/release rule`);
     assert.match(text, /--kind spec_review --base-sha <base> --from <head>/, `${name} missing spec review command`);
   }
   assert.match(ru, /Не переключай ветки в общей копии проекта/);

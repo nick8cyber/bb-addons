@@ -10,19 +10,29 @@
  * файловая цепочка через RPC liveFallback.
  */
 import { pcmToWav } from "../wav.js";
-import { MicCapture, type CaptureEvent, type MicCaptureLike } from "./capture.js";
-import { rpc, type LiveFallbackResult, type LiveTokenResult } from "./rpc.js";
+import {
+  MicCapture,
+  RECORDER_STOP_TIMEOUT_MS,
+  type CaptureEvent,
+  type MicCaptureLike,
+} from "./capture.js";
+import { RPC_FALLBACK_TIMEOUT_MS, rpc, type LiveFallbackResult, type LiveTokenResult } from "./rpc.js";
 
 const WS_PATH = "/api/v1/plugins/voice-stt/http/live-voice";
 const HOLD_MS = 400;
 const MAX_RECORD_MS = 5 * 60_000;
-const READY_TIMEOUT_MS = 5_000;
-const RECONNECT_TIMEOUT_MS = 5_000;
+const READY_TIMEOUT_MS = 8_000;
+const RECONNECT_TIMEOUT_MS = 2_000;
 const DONE_DISMISS_MS = 1_600;
 /** По умолчанию микрофон остаётся тёплым 30 с после записи. */
 export const DEFAULT_WARM_MS = 30_000;
-/** Вачдог финала (§4.4/§5): settle ≤6 c + фоллбэк codex→groq ≤30 c + запас. */
-const FINAL_TIMEOUT_MS = 40_000;
+/** Вачдог финала (§4.4/§5): больше RPC_FALLBACK_TIMEOUT_MS, чтобы не срабатывать раньше таймаута RPC. */
+const FINAL_TIMEOUT_MS = RPC_FALLBACK_TIMEOUT_MS + 5_000;
+
+/** Сохранённый снимок записи для ручного повтора при сбое доставки (§4.3б). */
+export type RetryPayload =
+  | { kind: "pcm"; wav: Uint8Array }
+  | { kind: "file"; parts: Blob[]; mimeType: string; filename: string };
 
 export type RecorderPhase =
   | "idle"
@@ -44,6 +54,8 @@ export interface RecorderView {
   degraded: boolean;
   inserted: boolean;
   error: string | null;
+  /** Снимок аудио сохранён после ошибки — тап по плашке повторит отправку (§3.2, §4.3б). */
+  canRetry: boolean;
   level: number;
   /** Пришёл первый звук с микрофона — можно говорить (до этого «включаю микрофон»). */
   micLive: boolean;
@@ -51,6 +63,14 @@ export interface RecorderView {
   holdArmed: boolean;
   /** Счётчик проигнорированных нажатий во время busy — визуальный фидбэк. */
   ignorePulse: number;
+}
+
+/**
+ * Перенос FAB сбрасывает сохранённую запись ровно в состоянии `error` с `canRetry` (§4.3а).
+ * Вынесено в чистую функцию для юнит-тестирования (P14).
+ */
+export function dragDiscardsRetry(view: Pick<RecorderView, "phase" | "canRetry">): boolean {
+  return view.phase === "error" && view.canRetry;
 }
 
 const IDLE_VIEW: RecorderView = {
@@ -63,6 +83,7 @@ const IDLE_VIEW: RecorderView = {
   degraded: false,
   inserted: false,
   error: null,
+  canRetry: false,
   level: 0,
   micLive: false,
   holdArmed: false,
@@ -189,9 +210,27 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   let pcm: Uint8Array[] = [];
   let timers: Array<ReturnType<typeof setTimeout>> = [];
   let lastLevelAt = 0;
-  let keysAttached = false;
+  let keydownAttached = false;
+  let pointerReleaseAttached = false;
+  let pagehideAttached = false;
   let readySeen = false;
+  /** Имеет смысл пробовать реплей при мёртвом сокете (hello уходил, старт не деградировал), §4.3а. */
+  let canReplay = false;
+  /** Снимок записи в памяти вкладки на время finishing/error (§4.3б). */
+  let retryPayload: RetryPayload | null = null;
+  /** Опция stop({ warm }): false гасит микрофон без прогрева после flush/finish (§3.3). */
+  let stopWarm = true;
+  /** Монотонное поколение завершения: отсекает поздние ответы отменённых/предыдущих liveFallback. */
+  let finishGen = 0;
+  /** Поколение текущего in-flight fileFallback (single-flight). */
+  let fileFallbackActiveGen: number | null = null;
   let lastReleaseStamp = -1;
+
+  const hasRetryAudio = (payload: RetryPayload | null): boolean => {
+    if (payload === null) return false;
+    if (payload.kind === "pcm") return payload.wav.byteLength > 0;
+    return payload.parts.some((part) => part.size > 0);
+  };
   /**
    * Физически удерживаемый пресс и его pointerId (§3.3): window pointerup
    * кончает запись только пока исходный пресс ещё нажат. Без этого ЛЮБОЕ
@@ -205,8 +244,9 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     timers.push(setTimeout(fn, ms));
   };
   const armFinishWatchdog = (): void => {
+    const gen = finishGen;
     arm(() => {
-      if (view.phase === "finishing") void fileFallback();
+      if (gen === finishGen && view.phase === "finishing") void fileFallback();
     }, finalTimeoutMs);
   };
   /**
@@ -239,10 +279,15 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      recorder.cancel("esc");
+      if (view.phase === "error" || view.phase === "done") {
+        recorder.dismiss();
+      } else {
+        recorder.cancel("esc");
+      }
       return;
     }
     if (ev.key === "Enter") {
+      if (view.phase !== "recording" && view.phase !== "reconnecting") return;
       // Enter в оверлее → end + вставка; submit черновика — НИКОГДА (§3.3).
       ev.preventDefault();
       ev.stopPropagation();
@@ -255,32 +300,62 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     recorder.pressEnd(ev as PointerEvent);
   };
 
+  const attachKeyHook = (): void => {
+    if (typeof window === "undefined") return;
+    if (listenKeys && !keydownAttached) {
+      window.addEventListener("keydown", onKeyDown, true);
+      keydownAttached = true;
+    }
+  };
+  const detachNonKeyHooks = (): void => {
+    if (typeof window === "undefined") return;
+    if (pointerReleaseAttached) {
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("pointercancel", onWindowRelease);
+      pointerReleaseAttached = false;
+    }
+    if (pagehideAttached) {
+      window.removeEventListener("pagehide", onPageHide);
+      pagehideAttached = false;
+    }
+  };
   const attachWindowHooks = (): void => {
     if (typeof window === "undefined") return;
-    if (listenKeys && !keysAttached) {
-      window.addEventListener("keydown", onKeyDown, true);
+    attachKeyHook();
+    if (listenKeys && !pointerReleaseAttached) {
       window.addEventListener("pointerup", onWindowRelease);
       window.addEventListener("pointercancel", onWindowRelease);
-      keysAttached = true;
+      pointerReleaseAttached = true;
     }
-    if (listenPagehide) {
-      window.addEventListener("pagehide", onPageHide, { once: true });
+    if (listenPagehide && !pagehideAttached) {
+      window.addEventListener("pagehide", onPageHide);
+      pagehideAttached = true;
     }
   };
   const detachWindowHooks = (): void => {
     if (typeof window === "undefined") return;
-    if (keysAttached) {
+    if (keydownAttached) {
       window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("pointerup", onWindowRelease);
-      window.removeEventListener("pointercancel", onWindowRelease);
-      keysAttached = false;
+      keydownAttached = false;
     }
-    if (listenPagehide) {
-      window.removeEventListener("pagehide", onPageHide);
-    }
+    detachNonKeyHooks();
   };
   const onPageHide = (): void => {
-    recorder.cancel("pagehide");
+    if (view.phase === "finishing") {
+      // Распознавание уже летит — не отменяем, гасим только микрофон (§3.3).
+      capture.stop();
+      return;
+    }
+    if (view.phase === "recording" || view.phase === "reconnecting") {
+      if (pcm.length > 0 || recMode || capture.isRecorderMode?.()) {
+        // Непустая запись — авто-завершение без синхронного capture.stop() до flush/finish (§3.3).
+        recorder.stop({ warm: false });
+        return;
+      }
+      recorder.cancel("pagehide");
+      capture.stop();
+      return;
+    }
     capture.stop();
   };
 
@@ -450,12 +525,19 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     }
   };
 
-  const teardown = (): void => {
+  const teardown = (opts?: { stopMic?: boolean; keepKeys?: boolean }): void => {
+    finishGen += 1;
+    fileFallbackActiveGen = null;
     const a = attempt;
     attempt = null;
     clearTimers();
     clearDismiss();
-    detachWindowHooks();
+    if (opts?.keepKeys) {
+      detachNonKeyHooks();
+      attachKeyHook();
+    } else {
+      detachWindowHooks();
+    }
     if (a) {
       a.dead = true;
       try {
@@ -464,12 +546,18 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         // уже закрыт
       }
     }
-    capture.park(warmMs); // тёплый микрофон — следующая запись стартует мгновенно
+    if (opts?.stopMic || !stopWarm) {
+      capture.stop();
+    } else {
+      capture.park(warmMs); // тёплый микрофон — следующая запись стартует мгновенно
+    }
     standby = null;
     standbyOn = false;
     recMode = false;
     flushing = false;
     flushed = false;
+    canReplay = false;
+    stopWarm = true;
     preroll = [];
     prerollBytes = 0;
   };
@@ -480,8 +568,25 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     // Причина — в лог сервера (диагностика «то работает, то нет»).
     const a = attempt;
     if (a && !a.dead && a.helloSent) sendJson(a, { type: "cancel", reason: `client error: ${message}` });
+    retryPayload = null;
     teardown();
-    patch({ phase: "error", error: message, notice: null, holdArmed: false });
+    patch({ phase: "error", error: message, notice: null, holdArmed: false, canRetry: false });
+  };
+
+  /**
+   * Ошибка во время finishing (§4.3б п.5): при непустом снимке аудио сохраняется,
+   * микрофон гасится, хук Esc остаётся подключён, `canRetry: true`.
+   */
+  const failOnFinishing = (message: string): void => {
+    if (view.phase !== "finishing") return;
+    if (hasRetryAudio(retryPayload)) {
+      teardown({ stopMic: true, keepKeys: true });
+      patch({ phase: "error", error: message, notice: null, holdArmed: false, canRetry: true });
+      return;
+    }
+    retryPayload = null;
+    teardown({ stopMic: true });
+    patch({ phase: "error", error: message, notice: null, holdArmed: false, canRetry: false });
   };
 
   /**
@@ -497,6 +602,8 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       return;
     }
     const via = `${engine}${degraded ? " (fallback)" : ""}${recMode ? " [recorder]" : ""}`;
+    // Любой успешный deliver всегда обнуляет снимок до перехода в done (§4.3б п.7).
+    retryPayload = null;
     teardown();
     if (engine === "silence" || text.trim() === "") {
       reportDiag(`deliver: empty via ${via}`);
@@ -508,6 +615,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         degraded,
         inserted: false,
         finalText: null,
+        canRetry: false,
         holdArmed: false,
       });
       armDismiss();
@@ -538,6 +646,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       inserted,
       finalText: inserted ? null : text,
       notice: inserted ? "вставлено в черновик" : "композер недоступен — текст ниже",
+      canRetry: false,
       holdArmed: false,
     });
     if (inserted) {
@@ -549,26 +658,47 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   const fileFallback = async (): Promise<void> => {
     if (view.phase !== "finishing") return; // двойной запуск не нужен
     if (recMode) return; // запасной режим отдаёт свой файл, PCM нет
+    if (fileFallbackActiveGen === finishGen) return; // single-flight на текущее поколение
+    clearTimers();
+    const a = attempt;
+    if (a && !a.dead) {
+      a.dead = true;
+      try {
+        a.sock?.close();
+      } catch {
+        // уже закрыт
+      }
+    }
+    const gen = ++finishGen;
+    fileFallbackActiveGen = gen;
+    const pcmBytes = concatPcm(pcm);
+    const wav = retryPayload?.kind === "pcm" ? retryPayload.wav : pcmToWav(pcmBytes);
+    if (retryPayload === null && pcmBytes.byteLength > 0) {
+      retryPayload = { kind: "pcm", wav };
+    }
     patch({ notice: "фоллбэк на файловую цепочку…" });
     try {
-      const wav = pcmToWav(concatPcm(pcm));
-      const res = await callRpc("liveFallback", {
+      const res = (await callRpc("liveFallback", {
         audioBase64: u8ToBase64(wav),
         filename: "live-dictation.wav",
-      }) as LiveFallbackResult;
+      })) as LiveFallbackResult;
+      if (gen !== finishGen || view.phase !== "finishing") return;
       if (res.ok) {
         deliver(res.text, res.engine, true);
       } else {
-        fail(`фоллбэк не сработал: ${res.message}`);
+        failOnFinishing(`фоллбэк не сработал: ${res.message}`);
       }
     } catch (e) {
-      fail(`фоллбэк не сработал: ${e instanceof Error ? e.message : String(e)}`);
+      if (gen !== finishGen || view.phase !== "finishing") return;
+      failOnFinishing(`фоллбэк не сработал: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (fileFallbackActiveGen === gen) fileFallbackActiveGen = null;
     }
   };
 
   /**
    * Мёртвый сокет на отпускании (§4.3а): новая сессия, реплей всего PCM
-   * (эквивалент файлового blast), end сразу за ним. Не удалось за 5 с →
+   * (эквивалент файлового blast), end сразу за ним. Не удалось за 2 с →
    * файловая цепочка.
    */
   const replayAndFinish = (): void => {
@@ -587,7 +717,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     const snapshot = pcm;
     let busyRetries = 0;
     arm(() => {
-      if (attempt === a && !a.helloSent) {
+      if (attempt === a && !a.dead && !a.helloSent) {
         a.dead = true;
         try {
           a.sock?.close();
@@ -602,14 +732,18 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       try {
         sock = wsFactory(wsUrl());
       } catch {
+        a.dead = true;
         void fileFallback();
         return;
       }
       a.sock = sock;
+      // Параллельно с открытием WS запрашиваем токен (§4.1); гасим unhandled без подмены.
+      const tokenP = callRpc("liveToken", {}) as Promise<LiveTokenResult>;
+      tokenP.catch(() => {});
       sock.onopen = () => {
         void (async () => {
           try {
-            const res = (await callRpc("liveToken", {})) as LiveTokenResult;
+            const res = await tokenP;
             if (a.dead) return;
             sock.send(JSON.stringify({ type: "hello", token: res.token }));
             a.helloSent = true;
@@ -617,7 +751,15 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
             sock.send(JSON.stringify({ type: "end" }));
             armFinishWatchdog();
           } catch {
-            if (!a.dead) void fileFallback();
+            if (!a.dead) {
+              a.dead = true;
+              try {
+                a.sock?.close();
+              } catch {
+                // уже закрыт
+              }
+              void fileFallback();
+            }
           }
         })();
       };
@@ -627,15 +769,23 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         // Сервер ещё не успел снести старое соединение — пара ретраев (§4.3а-гонка).
         if (ev.code === 4009 && busyRetries < 2) {
           busyRetries += 1;
-          setTimeout(() => {
-            if (!a.dead) openReplay();
+          arm(() => {
+            if (!a.dead && attempt === a) openReplay();
           }, 250);
           return;
         }
+        a.dead = true;
         void fileFallback();
       };
       sock.onerror = () => {
-        if (!a.dead) void fileFallback();
+        if (a.dead) return;
+        a.dead = true;
+        try {
+          a.sock?.close();
+        } catch {
+          // уже закрыт
+        }
+        void fileFallback();
       };
     };
     openReplay();
@@ -694,32 +844,64 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     const a: Attempt = { sock: null, helloSent: false, dead: false };
     attempt = a;
     arm(() => {
-      // §8: без ready дольше 5 с → error + отмена.
+      // §4.3а / §8: отсутствие ready сверх readyTimeoutMs не обрывает запись —
+      // закрываем только сокет и пишем локально в pcm[].
       if (attempt === a && !a.dead && view.phase === "recording" && !readySeen) {
-        fail("сервер живого ввода не ответил за 5 с");
+        if (a.helloSent) sendJson(a, { type: "cancel", reason: "ready timeout → local buffer" });
+        a.dead = true;
+        canReplay = false;
+        try {
+          a.sock?.close();
+        } catch {
+          // уже закрыт
+        }
+        reportDiag("ready timeout → local buffer");
+        patch({ phase: "reconnecting", notice: "сервер занят — пишу локально, распознаю в конце" });
       }
     }, readyTimeoutMs);
     let sock: RecorderSock;
     try {
       sock = wsFactory(wsUrl());
     } catch (e) {
-      fail(`не удалось открыть сокет: ${e instanceof Error ? e.message : String(e)}`);
+      a.dead = true;
+      canReplay = false;
+      reportDiag(`ws open failed → local buffer: ${e instanceof Error ? e.message : String(e)}`);
+      patch({ phase: "reconnecting", notice: "сервер занят — пишу локально, распознаю в конце" });
       return;
     }
     a.sock = sock;
+    // Параллельно с открытием WS запрашиваем liveToken (§4.1); исходный промис
+    // сохраняется, чтобы отличить «живой ввод выключен» от транзиентной ошибки.
+    const tokenP = callRpc("liveToken", {}) as Promise<LiveTokenResult>;
+    tokenP.catch(() => {});
     sock.onopen = () => {
       void (async () => {
         try {
-          const res = (await callRpc("liveToken", {})) as LiveTokenResult;
+          const res = await tokenP;
           if (a.dead || attempt !== a) return;
           // hello → сразу поток PCM, ready не ждём (§4.2): сервер буферит.
           sock.send(JSON.stringify({ type: "hello", token: res.token }));
           a.helloSent = true;
+          canReplay = true;
           for (const chunk of pcm) sock.send(chunk);
           flushDiag(a);
         } catch (e) {
-          if (!a.dead && attempt === a) {
-            fail(`сервер живого ввода недоступен: ${e instanceof Error ? e.message : String(e)}`);
+          if (a.dead || attempt !== a) return;
+          const msg = e instanceof Error ? e.message : String(e);
+          if (/живой ввод выключен/i.test(msg)) {
+            fail(`сервер живого ввода недоступен: ${msg}`);
+            return;
+          }
+          a.dead = true;
+          canReplay = false;
+          try {
+            a.sock?.close();
+          } catch {
+            // уже закрыт
+          }
+          reportDiag(`liveToken failed → local buffer: ${msg}`);
+          if (view.phase === "recording" || view.phase === "reconnecting") {
+            patch({ phase: "reconnecting", notice: "сервер занят — пишу локально, распознаю в конце" });
           }
         }
       })();
@@ -734,7 +916,8 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         return;
       }
       if (view.phase === "finishing") {
-        void replayAndFinish();
+        if (canReplay) void replayAndFinish();
+        else void fileFallback();
       }
     };
     sock.onerror = () => {
@@ -743,7 +926,8 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       if (view.phase === "recording") {
         patch({ phase: "reconnecting", notice: "переподключение…" });
       } else if (view.phase === "finishing") {
-        void replayAndFinish();
+        if (canReplay) void replayAndFinish();
+        else void fileFallback();
       } else {
         fail("не удалось подключиться к серверу живого ввода");
       }
@@ -774,9 +958,11 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     },
     /** Выключить тёплый микрофон (смена устройства в настройках). */
     releaseMic(): void {
-      if (view.phase === "idle") {
+      if (view.phase === "idle" || isSettled()) {
         standby = null;
         standbyOn = false;
+        preroll = [];
+        prerollBytes = 0;
         capture.stop();
       }
     },
@@ -803,7 +989,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
      */
     /** Касание FAB: только AudioContext в жесте (iOS), микрофон не трогаем. */
     wake(): void {
-      if (view.phase === "idle") capture.unlock();
+      if (view.phase === "idle" || isSettled()) capture.unlock();
     },
     /** Касание держится без сдвига — поднимаем микрофон заранее (pre-roll). */
     prime(touchAt?: number): void {
@@ -824,7 +1010,8 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     },
     /** Касание оказалось переносом — предзахват и контекст гасим. */
     unprime(): void {
-      if (view.phase !== "idle") return;
+      if (view.phase !== "idle" && !isSettled()) return;
+      if (standby === null && !standbyOn) return;
       capture.park(warmMs); // перенос — тёплый микрофон не гасим
       standby = null;
       standbyOn = false;
@@ -844,14 +1031,21 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         return;
       }
       if (isSettled()) {
-        // Плашка результата ещё висит — закрываем и начинаем новую запись.
+        // Плашка результата/ошибки ещё висит — явный отказ: сбрасываем снимок и начинаем новую запись.
+        retryPayload = null;
         clearDismiss();
+        detachWindowHooks();
         patch({ ...IDLE_VIEW, ignorePulse: view.ignorePulse });
       }
       if (view.phase !== "idle") {
         patch({ ignorePulse: view.ignorePulse + 1 });
         return;
       }
+      finishGen += 1;
+      fileFallbackActiveGen = null;
+      retryPayload = null;
+      canReplay = false;
+      stopWarm = true;
       pressHeld = pointerId !== undefined;
       activePointerId = pointerId ?? null;
       clearDismiss(); // протухший авто-скрыватель не должен жить в новой сессии
@@ -964,15 +1158,19 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     },
 
     /** Отпускание/Enter: конец записи → final → вставка (§3.3). */
-    stop(): void {
+    stop(opts?: { warm?: boolean }): void {
+      if (opts?.warm === false) stopWarm = false;
       if (view.phase !== "recording" && view.phase !== "reconnecting") return;
       if (!recMode && !flushing && !flushed && capture.isStreaming?.() && capture.flushStream) {
-        // Потоковый запасной захват: дослать хвост звука в сессию, потом end.
+        // Потоковый запасной захват: дослать хвост звука в сессию, потом end (§8.0).
+        const flushGen = finishGen;
         flushing = true;
+        patch({ notice: "завершаю запись…" });
         void capture
           .flushStream()
           .catch(() => {})
           .finally(() => {
+            if (flushGen !== finishGen) return;
             flushing = false;
             flushed = true;
             recorder.stop();
@@ -980,68 +1178,234 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         return;
       }
       if (flushing) return;
+      if (!recMode && capture.hasUndecodedTail?.() === true) {
+        // Недокодированный хвост или провал финального decode → полный файл (§8.0).
+        const a = attempt;
+        if (a && !a.dead) {
+          if (a.helloSent) sendJson(a, { type: "cancel", reason: "stream tail undecoded → full recorder file" });
+          a.dead = true;
+          try {
+            a.sock?.close();
+          } catch {
+            // уже закрыт
+          }
+        }
+        recMode = true;
+      }
       if (recMode && capture.finishRecording) {
-        patch({ phase: "finishing", notice: "распознаю запись…", holdArmed: false });
+        clearTimers();
+        const gen = ++finishGen;
+        fileFallbackActiveGen = null;
+        // §4.3б п.4.1: в одном синхронном такте takeRecording() → retryPayload, finishing, finishRecording().
+        const take = capture.takeRecording?.() ?? null;
+        retryPayload =
+          take !== null
+            ? {
+                kind: "file",
+                parts: take.parts,
+                mimeType: take.mimeType,
+                filename: take.filename,
+              }
+            : null;
+        patch({ phase: "finishing", notice: "распознаю запись…", holdArmed: false, canRetry: false });
         const finish = capture.finishRecording;
+        const finishStartedAt = Date.now();
         void (async () => {
           try {
             const rec = await finish.call(capture);
-            capture.park(warmMs);
-            if (view.phase !== "finishing") {
+            // §4.3б п.4.4: микрофон гасится/паркуется только ПОСЛЕ finishRecording().
+            if (gen === finishGen) {
+              if (stopWarm) capture.park(warmMs);
+              else capture.stop();
+            }
+            if (gen !== finishGen || view.phase !== "finishing") {
               reportDiag(`recorder file dropped: phase ${view.phase}`);
               return; // отменили, пока собирали файл
             }
-            reportDiag(`recorder file ${rec === null ? "EMPTY" : `${Math.round(rec.bytes.byteLength / 1024)} KB ${rec.mimeType}`}`);
+            reportDiag(
+              `recorder file ${rec === null ? "EMPTY" : `${Math.round(rec.bytes.byteLength / 1024)} KB ${rec.mimeType}`}`,
+            );
             if (rec === null) {
-              deliver("", "silence", true);
+              // §4.3б п.4.6: пустой массив — WAV из pcm[], иначе честная ошибка, НЕ «тишина».
+              const pcmBytes = concatPcm(pcm);
+              if (pcmBytes.byteLength > 0) {
+                const wav = pcmToWav(pcmBytes);
+                retryPayload = { kind: "pcm", wav };
+                const res = (await callRpc("liveFallback", {
+                  audioBase64: u8ToBase64(wav),
+                  filename: "live-dictation.wav",
+                })) as LiveFallbackResult;
+                if (gen !== finishGen || view.phase !== "finishing") return;
+                if (res.ok) deliver(res.text, res.engine, true);
+                else {
+                  reportDiag(`recorder pcm fallback failed: ${res.message}`);
+                  failOnFinishing(`распознавание не удалось: ${res.message}`);
+                }
+                return;
+              }
+              const stopReason =
+                Date.now() - finishStartedAt >= RECORDER_STOP_TIMEOUT_MS ? "stop timeout" : "onstop";
+              reportDiag(`recorder produced no data: ${stopReason}`);
+              retryPayload = null;
+              teardown({ stopMic: true });
+              patch({
+                phase: "error",
+                error: "браузер не отдал запись — повторите диктовку",
+                notice: null,
+                holdArmed: false,
+                canRetry: false,
+              });
               return;
+            }
+            if (retryPayload === null) {
+              retryPayload = {
+                kind: "file",
+                parts: [new Blob([new Uint8Array(rec.bytes)], { type: rec.mimeType })],
+                mimeType: rec.mimeType,
+                filename: rec.filename,
+              };
             }
             const res = (await callRpc("liveFallback", {
               audioBase64: u8ToBase64(rec.bytes),
               filename: rec.filename,
               mimeType: rec.mimeType,
             })) as LiveFallbackResult;
+            if (gen !== finishGen || view.phase !== "finishing") return;
             if (res.ok) deliver(res.text, res.engine, true);
             else {
               reportDiag(`recorder file failed: ${res.message}`);
-              fail(`распознавание не удалось: ${res.message}`);
+              failOnFinishing(`распознавание не удалось: ${res.message}`);
             }
           } catch (e) {
+            if (gen !== finishGen || view.phase !== "finishing") return;
             const m = e instanceof Error ? e.message : String(e);
-            reportDiag(`recorder file request failed: ${m}`);
-            fail(`распознавание не удалось: ${m}`);
+            if (hasRetryAudio(retryPayload)) {
+              reportDiag(`recorder file failed after non-empty chunks: ${m}`);
+            } else {
+              reportDiag(`recorder file request failed: ${m}`);
+            }
+            failOnFinishing(`распознавание не удалось: ${m}`);
           }
         })();
         return;
       }
-      patch({ phase: "finishing", notice: "обработка…", holdArmed: false });
-      capture.park(warmMs); // отпустили — в запись больше не пишем, микрофон тёплый
+      const pcmBytes = concatPcm(pcm);
+      retryPayload = pcmBytes.byteLength > 0 ? { kind: "pcm", wav: pcmToWav(pcmBytes) } : null;
+      patch({ phase: "finishing", notice: "обработка…", holdArmed: false, canRetry: false });
+      if (stopWarm) capture.park(warmMs); // отпустили — в запись больше не пишем, микрофон тёплый
+      else capture.stop();
       const a = attempt;
       if (a && !a.dead && a.helloSent && a.sock?.readyState === SOCK_OPEN) {
         sendJson(a, { type: "end" });
         // Вачдог финала: тишина от сервера сверх бюджета → WAV-фоллбэк.
         armFinishWatchdog();
-      } else {
-        // Сокет мёртв/не поднялся — реплей всей записи в новую сессию (§4.3а).
+      } else if (canReplay) {
+        // Сокет оборвался после hello — реплей всей записи в новую сессию (§4.3а).
         void replayAndFinish();
+      } else {
+        // hello не уходил, таймаут ready или сбой liveToken — сразу WAV-фоллбэк (§4.3а).
+        if (a && !a.dead) {
+          a.dead = true;
+          try {
+            a.sock?.close();
+          } catch {
+            // уже закрыт
+          }
+        }
+        void fileFallback();
       }
     },
 
-    /** Esc/уход со страницы: без вставки и без отправки на движки (§3.3). */
+    /** Повторная отправка сохранённой записи после ошибки (одиночный, §4.3б п.6). */
+    retry(): void {
+      if (view.phase !== "error" || !hasRetryAudio(retryPayload)) return;
+      const payload = retryPayload!;
+      const gen = ++finishGen;
+      fileFallbackActiveGen = null;
+      clearTimers();
+      clearDismiss();
+      stopWarm = false;
+      patch({
+        phase: "finishing",
+        error: null,
+        notice: "повторяю отправку…",
+        holdArmed: false,
+        canRetry: false,
+      });
+      attachWindowHooks();
+      void (async () => {
+        try {
+          let audioBase64: string;
+          let filename: string;
+          let mimeType: string | undefined;
+          if (payload.kind === "pcm") {
+            audioBase64 = u8ToBase64(payload.wav);
+            filename = "live-dictation.wav";
+          } else {
+            const blob = new Blob(payload.parts, { type: payload.mimeType });
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            if (gen !== finishGen || view.phase !== "finishing") return;
+            if (bytes.byteLength === 0) {
+              retryPayload = null;
+              teardown({ stopMic: true });
+              patch({
+                phase: "error",
+                error: "браузер не отдал запись — повторите диктовку",
+                notice: null,
+                holdArmed: false,
+                canRetry: false,
+              });
+              return;
+            }
+            audioBase64 = u8ToBase64(bytes);
+            filename = payload.filename;
+            mimeType = payload.mimeType;
+          }
+          const input: Record<string, unknown> = { audioBase64, filename };
+          if (mimeType !== undefined) input.mimeType = mimeType;
+          const res = (await callRpc("liveFallback", input)) as LiveFallbackResult;
+          if (gen !== finishGen || view.phase !== "finishing") return;
+          if (res.ok) {
+            deliver(res.text, res.engine, true);
+          } else {
+            failOnFinishing(`фоллбэк не сработал: ${res.message}`);
+          }
+        } catch (e) {
+          if (gen !== finishGen || view.phase !== "finishing") return;
+          failOnFinishing(`фоллбэк не сработал: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      })();
+    },
+
+    /** Esc/явная отмена: без вставки и без отправки на движки (§3.3). */
     cancel(reason = "user"): void {
+      finishGen += 1;
+      fileFallbackActiveGen = null;
       const a = attempt;
       if (a && !a.dead && a.helloSent) sendJson(a, { type: "cancel", reason });
+      retryPayload = null;
       teardown();
       patch({ ...IDLE_VIEW, ignorePulse: view.ignorePulse });
     },
 
-    /** Закрыть оверлей результата/ошибки. */
+    /** Закрыть оверлей результата/ошибки (в error+canRetry — явный отказ, §4.3а). */
     dismiss(): void {
       if (view.phase === "recording" || view.phase === "reconnecting" || view.phase === "finishing") {
         recorder.cancel("dismiss");
         return;
       }
+      finishGen += 1;
+      fileFallbackActiveGen = null;
+      if (standby !== null || standbyOn) {
+        capture.park(warmMs);
+        standby = null;
+        standbyOn = false;
+        preroll = [];
+        prerollBytes = 0;
+      }
+      retryPayload = null;
       clearDismiss();
+      detachWindowHooks();
       patch({ ...IDLE_VIEW, ignorePulse: view.ignorePulse });
     },
   };

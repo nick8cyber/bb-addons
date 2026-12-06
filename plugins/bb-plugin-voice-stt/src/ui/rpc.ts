@@ -5,6 +5,10 @@
  */
 
 export const RPC_ENDPOINT = "/api/v1/plugins/voice-stt/rpc";
+/** Таймаут коротких RPC-вызовов (liveToken, clientLog), §4.1. */
+export const RPC_SHORT_TIMEOUT_MS = 10_000;
+/** Таймаут файлового фоллбэка liveFallback (включая серверный ретрай хоста), §4.1. */
+export const RPC_FALLBACK_TIMEOUT_MS = 70_000;
 
 export interface LiveTokenResult {
   token: string;
@@ -25,16 +29,48 @@ export async function rpc<Output>(method: string, input: object = {}): Promise<O
   if (customRpcHandler) {
     return (await customRpcHandler(method, input)) as Output;
   }
-  const response = await fetch(`${RPC_ENDPOINT}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const body = (await response.json()) as {
-    ok: boolean;
-    result?: Output;
-    error?: { message?: string };
-  };
-  if (!body.ok) throw new Error(body.error?.message ?? "запрос не удался");
-  return body.result as Output;
+  const timeoutMs = method === "liveFallback" ? RPC_FALLBACK_TIMEOUT_MS : RPC_SHORT_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`RPC ${method} timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  try {
+    const response = await fetch(`${RPC_ENDPOINT}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+      signal: controller.signal,
+    });
+    const raw = await response.text();
+    type RpcEnvelope = {
+      ok?: boolean;
+      result?: Output;
+      error?: { message?: string };
+    };
+    let body: RpcEnvelope | null = null;
+    if (raw !== "") {
+      try {
+        body = JSON.parse(raw) as RpcEnvelope;
+      } catch {
+        body = null;
+      }
+    }
+    if (!response.ok) {
+      throw new Error(body?.error?.message ?? `HTTP ${response.status}`);
+    }
+    if (body === null || typeof body !== "object") {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    if (!body.ok) throw new Error(body.error?.message ?? "запрос не удался");
+    return body.result as Output;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`RPC ${method} timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
