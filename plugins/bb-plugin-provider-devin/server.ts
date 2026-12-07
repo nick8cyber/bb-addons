@@ -325,11 +325,15 @@ export function registerDevinUsageSource(
     return entries;
   }
 
+  function isPublishedEntry(entry: { resourceId: string; hostStatus: string }): boolean {
+    return entry.hostStatus === "connected" || lastObservedAt.has(entry.resourceId);
+  }
+
   bb.rpc.register(
     devinUsageSourceRpcContract,
     {
       [USAGE_LIST_METHOD]: async () => {
-        const inventory = await listInventory();
+        const inventory = (await listInventory()).filter(isPublishedEntry);
         return {
           resources: inventory.map((entry) => ({
             id: entry.resourceId,
@@ -346,7 +350,9 @@ export function registerDevinUsageSource(
       },
       [USAGE_FETCH_METHOD]: async ({ resourceId, refresh }): Promise<UsageMeasurement> => {
         const inventory = await listInventory();
-        const entry = inventory.find((item) => item.resourceId === resourceId);
+        const entry = inventory.find(
+          (item) => item.resourceId === resourceId && isPublishedEntry(item),
+        );
         if (!entry) {
           okCache.delete(resourceId);
           lastKnownAccountKey.delete(resourceId);

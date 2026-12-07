@@ -940,11 +940,13 @@ test("registerDevinUsageSource lists resources without network, polls via system
   let hosts = [
     { id: "host-a", name: "Main", status: "connected", type: "persistent" },
     { id: "host-b", name: "Worker", status: "disconnected", type: "persistent" },
+    { id: "host-c", name: "Secondary", status: "connected", type: "persistent" },
   ];
 
   const providersByHost = {
     "host-a": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
-    "host-b": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "" }],
+    "host-b": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+    "host-c": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "" }],
   };
 
   let usageLimitsCalls = 0;
@@ -1021,7 +1023,7 @@ test("registerDevinUsageSource lists resources without network, polls via system
   const listHandler = registeredHandlers["provider-usage.v1.listResources"];
   const getHandler = registeredHandlers["provider-usage.v1.getResource"];
 
-  // 1. listResources makes no usageLimits calls and satisfies contract
+  // 1. listResources makes no usageLimits calls, skips unobserved disconnected host-b, and satisfies contract
   const listed = await listHandler({});
   assert.equal(usageLimitsCalls, 0);
   const parsedList = devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(listed);
@@ -1034,7 +1036,8 @@ test("registerDevinUsageSource lists resources without network, polls via system
     accountKey: null,
     scope: { kind: "host", hostId: "host-a", hostName: "Main" },
   });
-  assert.equal(parsedList.resources[1].label, "Devin"); // fallback when displayName empty
+  assert.equal(parsedList.resources[1].id, "host-c:acp-devin");
+  assert.equal(parsedList.resources[1].label, "Devin"); // fallback when displayName empty on connected host
 
   // 2. Parallel getResource calls deduplicate in-flight
   let resolveGate;
@@ -1080,18 +1083,20 @@ test("registerDevinUsageSource lists resources without network, polls via system
   assert.equal(usageLimitsCalls, 3);
   assert.equal(mAfterTtl.observedAt, nowMs);
 
-  // 6. Disconnected host returns local status: "error" without calling usageLimits or throwing
-  const mDisconnected = await getHandler({ resourceId: "host-b:acp-devin", refresh: false });
+  // 6. Disconnected host with prior successful observation returns local status: "error" without calling usageLimits or throwing
+  hosts = hosts.map((h) => (h.id === "host-a" ? { ...h, status: "disconnected" } : h));
+  const mDisconnected = await getHandler({ resourceId: "host-a:acp-devin", refresh: false });
   assert.equal(usageLimitsCalls, 3);
   const parsedDisc = devinUsageSourceRpcContract["provider-usage.v1.getResource"].output.parse(mDisconnected);
   assert.equal(parsedDisc.usage.status, "error");
-  assert.equal(parsedDisc.accountKey, null);
-  assert.equal(parsedDisc.observedAt, null);
+  assert.equal(parsedDisc.usage.message, 'Host "Main" is disconnected.');
+  assert.equal(parsedDisc.accountKey, "cognition:devin:org-1:usr-1");
+  assert.equal(parsedDisc.observedAt, nowMs);
 
   // 7. Removed host throws "Usage resource no longer exists."
-  hosts = hosts.filter((h) => h.id !== "host-b");
+  hosts = hosts.filter((h) => h.id !== "host-a");
   await assert.rejects(
-    () => getHandler({ resourceId: "host-b:acp-devin", refresh: false }),
+    () => getHandler({ resourceId: "host-a:acp-devin", refresh: false }),
     /Usage resource no longer exists\./,
   );
 });
@@ -1898,5 +1903,361 @@ test("Connect JSON error responses map unauthenticated to expired and include sa
     });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// L1 (PLUG-502)
+test("listResources hides disconnected host without successful observation and getResource throws", async () => {
+  let hosts = [
+    { id: "host-online", name: "Online Node", status: "connected", type: "persistent" },
+    { id: "host-offline", name: "Offline Node", status: "disconnected", type: "persistent" },
+  ];
+  const providersByHost = {
+    "host-online": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+    "host-offline": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+  };
+
+  let usageLimitsCalls = 0;
+  let nextStatusPayload = { "acp-devin": { status: "unauthenticated" } };
+  let registeredHandlers = null;
+
+  const mockBb = {
+    rpc: {
+      register(_contract, handlers) {
+        registeredHandlers = handlers;
+      },
+    },
+    sdk: {
+      hosts: { list: async () => hosts },
+      providers: {
+        list: async ({ hostId, capability }) => {
+          assert.equal(capability, "usage");
+          return providersByHost[hostId] ?? [];
+        },
+      },
+      system: {
+        usageLimits: async ({ providerId }) => {
+          usageLimitsCalls += 1;
+          assert.equal(providerId, "acp-devin");
+          return nextStatusPayload;
+        },
+      },
+    },
+  };
+
+  registerDevinUsageSource(mockBb, { now: () => 1_700_000_000_000 });
+  const listHandler = registeredHandlers["provider-usage.v1.listResources"];
+  const getHandler = registeredHandlers["provider-usage.v1.getResource"];
+
+  // 1. Initial listResources returns only the connected host with 0 usageLimits calls
+  const initialList = await listHandler({});
+  assert.equal(usageLimitsCalls, 0);
+  const parsedInitial = devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(initialList);
+  assert.equal(parsedInitial.resources.length, 1);
+  assert.equal(parsedInitial.resources[0].id, "host-online:acp-devin");
+
+  // 2. getResource for disconnected unobserved host throws for both refresh=false and refresh=true without calling usageLimits
+  for (const refresh of [false, true]) {
+    await assert.rejects(
+      () => getHandler({ resourceId: "host-offline:acp-devin", refresh }),
+      /Usage resource no longer exists\./,
+    );
+  }
+  assert.equal(usageLimitsCalls, 0);
+
+  // 3. A connected host that only ever returned non-ok statuses disappears upon disconnecting
+  const nonOkPayloads = [
+    { status: "unauthenticated" },
+    { status: "expired" },
+    { status: "not_installed" },
+    { status: "error", message: "temporary backend failure" },
+  ];
+
+  for (const payload of nonOkPayloads) {
+    hosts = hosts.map((h) => (h.id === "host-online" ? { ...h, status: "connected" } : h));
+    nextStatusPayload = { "acp-devin": payload };
+
+    const callsBeforePoll = usageLimitsCalls;
+    const measured = await getHandler({ resourceId: "host-online:acp-devin", refresh: true });
+    assert.equal(usageLimitsCalls, callsBeforePoll + 1);
+    const parsedMeasured = devinUsageSourceRpcContract["provider-usage.v1.getResource"].output.parse(measured);
+    assert.equal(parsedMeasured.usage.status, payload.status);
+    assert.equal(parsedMeasured.observedAt, null);
+
+    // Transition host to disconnected -> disappears from listResources and getResource throws without polling
+    hosts = hosts.map((h) => (h.id === "host-online" ? { ...h, status: "disconnected" } : h));
+    const listAfterDisconnect = await listHandler({});
+    const parsedAfterDisconnect =
+      devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(listAfterDisconnect);
+    assert.deepEqual(parsedAfterDisconnect.resources, []);
+    assert.equal(usageLimitsCalls, callsBeforePoll + 1);
+
+    for (const refresh of [false, true]) {
+      await assert.rejects(
+        () => getHandler({ resourceId: "host-online:acp-devin", refresh }),
+        /Usage resource no longer exists\./,
+      );
+    }
+    assert.equal(usageLimitsCalls, callsBeforePoll + 1);
+  }
+});
+
+// L2 (PLUG-502)
+test("disconnected host with prior successful observation stays listed and preserves accountKey and observedAt until plugin reload", async () => {
+  const t1 = 1_700_000_100_000;
+  const t2 = 1_700_000_200_000;
+  let nowMs = t1;
+  let hosts = [
+    { id: "host-with-key", name: "Node A", status: "connected", type: "persistent" },
+    { id: "host-null-key", name: "Node B", status: "connected", type: "persistent" },
+  ];
+  const providersByHost = {
+    "host-with-key": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+    "host-null-key": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+  };
+
+  let usageLimitsCalls = 0;
+  const payloadsByHost = {
+    "host-with-key": {
+      "acp-devin": {
+        status: "ok",
+        accountKey: "cognition:devin:org-1:usr-1",
+        accountEmail: "node-a@example.test",
+        planLabel: "Pro",
+        plan: { id: "pro", multiplier: null },
+        windows: [],
+      },
+    },
+    "host-null-key": {
+      "acp-devin": {
+        status: "ok",
+        accountKey: null,
+        accountEmail: null,
+        planLabel: "Free",
+        plan: { id: "free", multiplier: null },
+        windows: [],
+      },
+    },
+  };
+
+  const makeMockBb = () => {
+    let handlers = null;
+    const bb = {
+      rpc: {
+        register(_contract, registered) {
+          handlers = registered;
+        },
+      },
+      sdk: {
+        hosts: { list: async () => hosts },
+        providers: {
+          list: async ({ hostId, capability }) => {
+            assert.equal(capability, "usage");
+            return providersByHost[hostId] ?? [];
+          },
+        },
+        system: {
+          usageLimits: async ({ hostId, providerId }) => {
+            usageLimitsCalls += 1;
+            assert.equal(providerId, "acp-devin");
+            return payloadsByHost[hostId];
+          },
+        },
+      },
+    };
+    return { bb, getHandlers: () => handlers };
+  };
+
+  const firstInstance = makeMockBb();
+  registerDevinUsageSource(firstInstance.bb, { now: () => nowMs });
+  const listHandler = firstInstance.getHandlers()["provider-usage.v1.listResources"];
+  const getHandler = firstInstance.getHandlers()["provider-usage.v1.getResource"];
+
+  // 1. Observe status: "ok" on both hosts (one with accountKey, one with accountKey: null)
+  const okWithKey = await getHandler({ resourceId: "host-with-key:acp-devin", refresh: false });
+  assert.equal(okWithKey.usage.status, "ok");
+  assert.equal(okWithKey.accountKey, "cognition:devin:org-1:usr-1");
+  assert.equal(okWithKey.observedAt, t1);
+
+  nowMs = t2;
+  const okNullKey = await getHandler({ resourceId: "host-null-key:acp-devin", refresh: false });
+  assert.equal(okNullKey.usage.status, "ok");
+  assert.equal(okNullKey.accountKey, null);
+  assert.equal(okNullKey.observedAt, t2);
+  assert.equal(usageLimitsCalls, 2);
+
+  // 2. Both hosts disconnect -> both remain listed and getResource returns local error with preserved accountKey/observedAt
+  hosts = hosts.map((h) => ({ ...h, status: "disconnected" }));
+
+  const listedOffline = await listHandler({});
+  assert.equal(usageLimitsCalls, 2);
+  const parsedOfflineList = devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(listedOffline);
+  assert.equal(parsedOfflineList.resources.length, 2);
+  assert.deepEqual(parsedOfflineList.resources[0], {
+    id: "host-with-key:acp-devin",
+    providerId: "acp-devin",
+    label: "Devin",
+    accountKey: "cognition:devin:org-1:usr-1",
+    scope: { kind: "host", hostId: "host-with-key", hostName: "Node A" },
+  });
+  assert.deepEqual(parsedOfflineList.resources[1], {
+    id: "host-null-key:acp-devin",
+    providerId: "acp-devin",
+    label: "Devin",
+    accountKey: null,
+    scope: { kind: "host", hostId: "host-null-key", hostName: "Node B" },
+  });
+
+  for (const refresh of [false, true]) {
+    const offlineWithKey = await getHandler({ resourceId: "host-with-key:acp-devin", refresh });
+    const parsedWithKey = devinUsageSourceRpcContract["provider-usage.v1.getResource"].output.parse(offlineWithKey);
+    assert.deepEqual(parsedWithKey, {
+      accountKey: "cognition:devin:org-1:usr-1",
+      observedAt: t1,
+      usage: {
+        status: "error",
+        message: 'Host "Node A" is disconnected.',
+        plan: null,
+        accountEmail: null,
+        planLabel: null,
+      },
+    });
+
+    const offlineNullKey = await getHandler({ resourceId: "host-null-key:acp-devin", refresh });
+    const parsedNullKey = devinUsageSourceRpcContract["provider-usage.v1.getResource"].output.parse(offlineNullKey);
+    assert.deepEqual(parsedNullKey, {
+      accountKey: null,
+      observedAt: t2,
+      usage: {
+        status: "error",
+        message: 'Host "Node B" is disconnected.',
+        plan: null,
+        accountEmail: null,
+        planLabel: null,
+      },
+    });
+  }
+  assert.equal(usageLimitsCalls, 2);
+
+  // 3. Re-registering registerDevinUsageSource (plugin reload) drops in-memory observation maps -> both hidden and throw
+  const reloadedInstance = makeMockBb();
+  registerDevinUsageSource(reloadedInstance.bb, { now: () => nowMs });
+  const reloadedList = reloadedInstance.getHandlers()["provider-usage.v1.listResources"];
+  const reloadedGet = reloadedInstance.getHandlers()["provider-usage.v1.getResource"];
+
+  const listedAfterReload = await reloadedList({});
+  const parsedAfterReload =
+    devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(listedAfterReload);
+  assert.deepEqual(parsedAfterReload.resources, []);
+
+  for (const resourceId of ["host-with-key:acp-devin", "host-null-key:acp-devin"]) {
+    for (const refresh of [false, true]) {
+      await assert.rejects(
+        () => reloadedGet({ resourceId, refresh }),
+        /Usage resource no longer exists\./,
+      );
+    }
+  }
+  assert.equal(usageLimitsCalls, 2);
+});
+
+// L3 (PLUG-502)
+test("connected hosts remain listed including unauthenticated and listResources stays deterministic without network", async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error("listResources must never call fetch");
+  };
+
+  try {
+    const hosts = [
+      { id: "host-unauth", name: "Auth Node", status: "connected", type: "persistent" },
+      { id: "host-empty-label", name: "Fallback Node", status: "connected", type: "persistent" },
+      { id: "host-ephemeral", name: "Ephemeral Node", status: "connected", type: "ephemeral" },
+    ];
+    const providersByHost = {
+      "host-unauth": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+      "host-empty-label": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "   " }],
+      "host-ephemeral": [{ id: "acp-devin", pluginId: "provider-devin", displayName: "Devin" }],
+    };
+
+    let usageLimitsCalls = 0;
+    let registeredHandlers = null;
+
+    const mockBb = {
+      rpc: {
+        register(_contract, handlers) {
+          registeredHandlers = handlers;
+        },
+      },
+      sdk: {
+        hosts: { list: async () => hosts },
+        providers: {
+          list: async ({ hostId, capability }) => {
+            assert.equal(capability, "usage");
+            return providersByHost[hostId] ?? [];
+          },
+        },
+        system: {
+          usageLimits: async ({ hostId, providerId }) => {
+            usageLimitsCalls += 1;
+            assert.equal(providerId, "acp-devin");
+            assert.equal(hostId, "host-unauth");
+            return { "acp-devin": { status: "unauthenticated" } };
+          },
+        },
+      },
+    };
+
+    registerDevinUsageSource(mockBb, { now: () => 1_700_000_300_000 });
+    const listHandler = registeredHandlers["provider-usage.v1.listResources"];
+    const getHandler = registeredHandlers["provider-usage.v1.getResource"];
+
+    // 1. Before first poll: connected hosts listed (including empty displayName -> "Devin"), ephemeral skipped, 0 network/usageLimits calls
+    const listFirst = await listHandler({});
+    const listSecond = await listHandler({});
+    assert.equal(usageLimitsCalls, 0);
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(listFirst, listSecond);
+
+    const parsedList = devinUsageSourceRpcContract["provider-usage.v1.listResources"].output.parse(listFirst);
+    assert.equal(parsedList.label, undefined);
+    assert.deepEqual(parsedList.resources, [
+      {
+        id: "host-unauth:acp-devin",
+        providerId: "acp-devin",
+        label: "Devin",
+        accountKey: null,
+        scope: { kind: "host", hostId: "host-unauth", hostName: "Auth Node" },
+      },
+      {
+        id: "host-empty-label:acp-devin",
+        providerId: "acp-devin",
+        label: "Devin",
+        accountKey: null,
+        scope: { kind: "host", hostId: "host-empty-label", hostName: "Fallback Node" },
+      },
+    ]);
+
+    // 2. Poll connected unauthenticated host -> returns unauthenticated with accountKey: null and observedAt: null
+    const unauthMeasurement = await getHandler({ resourceId: "host-unauth:acp-devin", refresh: false });
+    assert.equal(usageLimitsCalls, 1);
+    assert.equal(fetchCalls, 0);
+    const parsedUnauth =
+      devinUsageSourceRpcContract["provider-usage.v1.getResource"].output.parse(unauthMeasurement);
+    assert.equal(parsedUnauth.usage.status, "unauthenticated");
+    assert.equal(parsedUnauth.accountKey, null);
+    assert.equal(parsedUnauth.observedAt, null);
+
+    // 3. Connected unauthenticated host remains listed and repeated listResources calls remain deterministic without usageLimits/fetch
+    const listAfterPoll1 = await listHandler({});
+    const listAfterPoll2 = await listHandler({});
+    assert.equal(usageLimitsCalls, 1);
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(listAfterPoll1, listFirst);
+    assert.deepEqual(listAfterPoll2, listFirst);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
