@@ -1567,6 +1567,7 @@ test("PLUG-432: acceptance-contract edit in an amendment is rule 13 and keeps th
   git(["config", "user.email", "test@example.com"]);
   mkdirSync(join(dir, "docs/specs/acceptance"), { recursive: true });
   mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/base.md"), "# Base spec\n");
   writeFileSync(join(dir, "src.txt"), "code\n");
   git(["add", "."]); git(["commit", "-qm", "feat: delivered code"]);
   const preSha = git(["rev-parse", "HEAD"]);

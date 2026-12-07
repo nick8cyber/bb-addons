@@ -7902,29 +7902,67 @@ async function advanceActiveTask(
             ...detected,
           ]),
         ];
-        const mergedSpecFiles = preSpecAmendSha
+        const filterPathsExistingInCommit = async (
+          paths: string[],
+        ): Promise<{ ok: true; paths: string[] } | { ok: false }> => {
+          if (!deps.cmd || !specSha || specSha.startsWith("sha-") || paths.length === 0) {
+            return { ok: true, paths };
+          }
+          const kept: string[] = [];
+          for (const docPath of paths) {
+            const exists = await deps.cmd
+              .run("git", ["rev-parse", "--verify", "--quiet", `${specSha}:${docPath}`], { cwd: repoRoot })
+              .catch(() => null);
+            if (!exists || exists.timedOut || (exists.exitCode !== 0 && exists.exitCode !== 1)) {
+              return { ok: false };
+            }
+            if (exists.exitCode === 0) kept.push(docPath);
+          }
+          return { ok: true, paths: kept };
+        };
+        let mergedSpecFiles = preSpecAmendSha
           ? unionDocPaths(payload.spec_path, detectedSpecFiles)
           : detectedSpecFiles;
-        const mergedAdrFiles = preSpecAmendSha
+        let mergedAdrFiles = preSpecAmendSha
           ? unionDocPaths(payload.adr_path, detectedAdrFiles)
           : detectedAdrFiles;
+        const shouldFilterExistingAmendPaths = Boolean(
+          preSpecAmendSha && deps.cmd && specSha && !specSha.startsWith("sha-"),
+        );
+        if (shouldFilterExistingAmendPaths) {
+          const filteredSpecs = await filterPathsExistingInCommit(mergedSpecFiles);
+          if (!filteredSpecs.ok) return false;
+          const filteredAdrs = await filterPathsExistingInCommit(mergedAdrFiles);
+          if (!filteredAdrs.ok) return false;
+          mergedSpecFiles = filteredSpecs.paths;
+          mergedAdrFiles = filteredAdrs.paths;
+        }
+        const nextPayload: Record<string, unknown> = {
+          ...payload,
+          ...(resolution.action?.setPayload ?? {}),
+          spec_sha: specSha,
+          is_architectural: mergedAdrFiles.length > 0,
+          last_executor_route: specRoute,
+          last_executor_provider: specProvider,
+          last_executor_model: specModel,
+          spec_done: false,
+          consumed_delegations: consumed,
+          nudge_count: 0,
+          last_nudge_at: null,
+        };
+        if (mergedSpecFiles.length > 0) {
+          nextPayload.spec_path = mergedSpecFiles.join(", ");
+        } else if (shouldFilterExistingAmendPaths) {
+          delete nextPayload.spec_path;
+        }
+        if (mergedAdrFiles.length > 0) {
+          nextPayload.adr_path = mergedAdrFiles.join(", ");
+        } else if (shouldFilterExistingAmendPaths) {
+          delete nextPayload.adr_path;
+        }
         const updates: Partial<TaskQueueRow> = {
           spec_sha: specSha,
-          payload: JSON.stringify({
-            ...payload,
-            ...(resolution.action?.setPayload ?? {}),
-            spec_sha: specSha,
-            ...(mergedSpecFiles.length > 0 ? { spec_path: mergedSpecFiles.join(", ") } : {}),
-            ...(mergedAdrFiles.length > 0 ? { adr_path: mergedAdrFiles.join(", ") } : {}),
-            is_architectural: detectedAdrFiles.length > 0,
-            last_executor_route: specRoute,
-            last_executor_provider: specProvider,
-            last_executor_model: specModel,
-            spec_done: false,
-            consumed_delegations: consumed,
-            nudge_count: 0,
-            last_nudge_at: null,
-          }),
+          payload: JSON.stringify(nextPayload),
         };
         if (resolution.counterUpdates) {
           Object.assign(updates, resolution.counterUpdates);

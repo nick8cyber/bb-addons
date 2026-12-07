@@ -15,6 +15,8 @@ import {
   findVerifiedCodeTip,
   inspectSpecReviewRange,
   isAdmissibleAmendBase,
+  materializeSpecReviewContractOnVerdict,
+  resolveRepoIdentity,
 } from "../src/spec-gate.js";
 import { recoverSpecAmendState, specAmendNextStep } from "../src/spec-amend-recovery.js";
 import { runReject, runResume, runRunQueue } from "../src/workgraph.js";
@@ -646,4 +648,291 @@ test("PLUG-480 acceptance 15: --no-renames exposes both paths of an ADR rename i
   assert.equal(range.ok, true);
   assert.ok(range.specPaths.includes("docs/adr/0001-old.md"));
   assert.ok(range.specPaths.includes("docs/adr/0002-new.md"));
+});
+
+test("PLUG-480 acceptance 15: materializeSpecReviewContractOnVerdict syncs payload.adr_path on ADR rename and clean deletion", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-adr-sync-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "docs/adr"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/T.md"), "# Accepted spec\n");
+  writeFileSync(join(dir, "docs/adr/0001-old.md"), "# ADR\n\naccept the old decision\n");
+  run(["add", "docs"]);
+  run(["commit", "-qm", "docs: accepted spec and adr"]);
+  const s1 = run(["rev-parse", "HEAD"]).trim();
+
+  const codeBase = commitFile(run, dir, "src/app.ts", "export const v = 1;\n", "feat: implementation");
+  const repoId = (await resolveRepoIdentity(cmd, dir))!;
+
+  // 1) ADR rename (git mv with high similarity): contract and payload.adr_path update to new ADR
+  run(["checkout", "-qb", "adr-rename", codeBase]);
+  run(["mv", "docs/adr/0001-old.md", "docs/adr/0002-new.md"]);
+  writeFileSync(join(dir, "docs/adr/0002-new.md"), "# ADR\n\naccept the old decision, renamed\n");
+  run(["add", "docs/adr"]);
+  run(["commit", "-qm", "docs: rename adr"]);
+  const renameSha = run(["rev-parse", "HEAD"]).trim();
+
+  const renameRange = await inspectSpecReviewRange(cmd, dir, codeBase, renameSha);
+  assert.equal(renameRange.ok, true);
+  assert.ok(renameRange.specPaths.includes("docs/adr/0001-old.md"));
+  assert.ok(renameRange.specPaths.includes("docs/adr/0002-new.md"));
+
+  const store = makeStore();
+  const renameTaskRef = "PLUG-480-15R";
+  store.saveSpecContract({
+    taskKey: renameTaskRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    adrPath: "docs/adr/0001-old.md",
+    isArchitectural: true,
+    specSha: s1,
+    approvalId: "appr:proj_test:PLUG-480-15R:1",
+  });
+  addTask(
+    store,
+    renameTaskRef,
+    {
+      spec_path: "docs/specs/T.md",
+      adr_path: "docs/adr/0001-old.md",
+      pre_spec_amend_sha: codeBase,
+      previous_spec_sha: s1,
+    },
+    { node: "spec_review", status: "running", resultSha: codeBase },
+  );
+  const renameReview = store.insert({
+    taskKey: renameTaskRef,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review",
+    preset: "review",
+    provider: "p",
+    noCode: true,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: renameTaskRef,
+      projectId: "proj_test",
+      repo: repoId,
+      baseSha: codeBase,
+      headSha: renameSha,
+      specPaths: renameRange.specPaths,
+    }),
+  });
+  store.setStatus(renameReview.id, "running");
+  store.setStatusIf(renameReview.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  });
+
+  const renameOk = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(renameReview.id)!,
+    cmd,
+    approvalMode: "auto",
+    policy: POLICY,
+    project: { id: "proj_test" },
+    workGraphMode: "shadow",
+  });
+  assert.equal(renameOk, true);
+  assert.equal(store.getSpecContract(renameTaskRef)!.adr_path, "docs/adr/0002-new.md");
+  assert.equal(store.getSpecContract(renameTaskRef)!.spec_path, "docs/specs/T.md");
+  const renamePayload = JSON.parse(store.getTask(renameTaskRef)!.payload ?? "{}");
+  assert.equal(renamePayload.adr_path, "docs/adr/0002-new.md");
+  assert.equal(renamePayload.spec_path, "docs/specs/T.md");
+
+  // 2) Clean ADR deletion: contract gets adr_path = "" and payload.adr_path is removed
+  run(["checkout", "-qb", "adr-delete", codeBase]);
+  run(["rm", "-q", "docs/adr/0001-old.md"]);
+  writeFileSync(join(dir, "docs/specs/T.md"), "# Accepted spec without ADR\n");
+  run(["add", "docs"]);
+  run(["commit", "-qm", "docs: remove obsolete adr"]);
+  const deleteSha = run(["rev-parse", "HEAD"]).trim();
+
+  const deleteRange = await inspectSpecReviewRange(cmd, dir, codeBase, deleteSha);
+  assert.equal(deleteRange.ok, true);
+  assert.ok(deleteRange.specPaths.includes("docs/adr/0001-old.md"));
+
+  const deleteTaskRef = "PLUG-480-15D";
+  store.saveSpecContract({
+    taskKey: deleteTaskRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    adrPath: "docs/adr/0001-old.md",
+    isArchitectural: true,
+    specSha: s1,
+    approvalId: "appr:proj_test:PLUG-480-15D:1",
+  });
+  addTask(
+    store,
+    deleteTaskRef,
+    {
+      spec_path: "docs/specs/T.md",
+      adr_path: "docs/adr/0001-old.md",
+      pre_spec_amend_sha: codeBase,
+      previous_spec_sha: s1,
+    },
+    { node: "spec_review", status: "running", resultSha: codeBase },
+  );
+  const deleteReview = store.insert({
+    taskKey: deleteTaskRef,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level: "review",
+    route: "review",
+    preset: "review",
+    provider: "p",
+    noCode: true,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey: deleteTaskRef,
+      projectId: "proj_test",
+      repo: repoId,
+      baseSha: codeBase,
+      headSha: deleteSha,
+      specPaths: deleteRange.specPaths,
+    }),
+  });
+  store.setStatus(deleteReview.id, "running");
+  store.setStatusIf(deleteReview.id, "running", "done", {
+    reviewVerdict: { verdict: "OK", blockers: 0 },
+  });
+
+  const deleteOk = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(deleteReview.id)!,
+    cmd,
+    approvalMode: "auto",
+    policy: POLICY,
+    project: { id: "proj_test" },
+    workGraphMode: "shadow",
+  });
+  assert.equal(deleteOk, true);
+  assert.equal(store.getSpecContract(deleteTaskRef)!.adr_path, "");
+  assert.equal(store.getSpecContract(deleteTaskRef)!.spec_path, "docs/specs/T.md");
+  const deletePayload = JSON.parse(store.getTask(deleteTaskRef)!.payload ?? "{}");
+  assert.equal("adr_path" in deletePayload, false, "payload.adr_path must be deleted when ADR is removed");
+  assert.equal(deletePayload.adr_path, undefined);
+  assert.equal(deletePayload.spec_path, "docs/specs/T.md");
+});
+
+test("PLUG-480 acceptance 15: spec node filters deleted ADR and spec paths from payload during post-code amendment", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-spec-node-adr-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  mkdirSync(join(dir, "docs/adr"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/T.md"), "# Main spec\n");
+  writeFileSync(join(dir, "docs/specs/old-spec.md"), "# Old spec\n");
+  writeFileSync(join(dir, "docs/adr/0001-old.md"), "# Old ADR\n\naccept the old decision\n");
+  run(["add", "docs"]);
+  run(["commit", "-qm", "docs: accepted spec and adr"]);
+  const s1 = run(["rev-parse", "HEAD"]).trim();
+
+  const codeBase = commitFile(run, dir, "src/app.ts", "export const v = 1;\n", "feat: implementation");
+
+  // 1) ADR rename (detected with --no-renames): deleted old ADR must not remain in payload.adr_path
+  run(["checkout", "-qb", "node-adr-rename", codeBase]);
+  run(["mv", "docs/adr/0001-old.md", "docs/adr/0002-new.md"]);
+  writeFileSync(join(dir, "docs/adr/0002-new.md"), "# Old ADR\n\naccept the old decision, renamed\n");
+  run(["add", "docs/adr"]);
+  run(["commit", "-qm", "docs: rename adr"]);
+  const renameSha = run(["rev-parse", "HEAD"]).trim();
+
+  const store = makeStore();
+  const nodeRenameRef = "PLUG-480-15NR";
+  store.saveSpecContract({
+    taskKey: nodeRenameRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    adrPath: "docs/adr/0001-old.md",
+    specSha: s1,
+    approvalId: "appr:proj_test:PLUG-480-15NR:1",
+  });
+  addTask(
+    store,
+    nodeRenameRef,
+    {
+      pre_spec_amend_sha: codeBase,
+      previous_spec_sha: s1,
+      spec_path: "docs/specs/T.md",
+      adr_path: "docs/adr/0001-old.md",
+    },
+    { node: "spec", status: "running", resultSha: codeBase },
+  );
+  const nowMs = Date.now();
+  addDoneDelegation(store, nodeRenameRef, "complex", codeBase, nowMs - 5000);
+  const renameWriterId = addDoneDelegation(store, nodeRenameRef, "spec", renameSha, nowMs + 1000);
+  (store as any).db.prepare("UPDATE delegations SET result_commits = 1 WHERE id = ?").run(renameWriterId);
+
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    cmd,
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    policy: POLICY,
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+  } as any);
+
+  const renamedTask = store.getTask(nodeRenameRef)!;
+  assert.equal(renamedTask.node, "spec_review");
+  const renamedPayload = JSON.parse(renamedTask.payload ?? "{}");
+  assert.equal(renamedPayload.adr_path, "docs/adr/0002-new.md");
+  assert.equal(renamedPayload.spec_path, "docs/specs/T.md");
+  assert.equal(renamedPayload.is_architectural, true);
+
+  // 2) Clean ADR deletion + old spec deletion: adr_path is removed from payload, old spec is filtered out
+  run(["checkout", "-qb", "node-adr-delete", codeBase]);
+  run(["rm", "-q", "docs/adr/0001-old.md"]);
+  run(["rm", "-q", "docs/specs/old-spec.md"]);
+  writeFileSync(join(dir, "docs/specs/T.md"), "# Main spec updated\n");
+  run(["add", "docs"]);
+  run(["commit", "-qm", "docs: delete old adr and old spec"]);
+  const deleteSha = run(["rev-parse", "HEAD"]).trim();
+
+  const nodeDeleteRef = "PLUG-480-15ND";
+  store.saveSpecContract({
+    taskKey: nodeDeleteRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md,docs/specs/old-spec.md",
+    adrPath: "docs/adr/0001-old.md",
+    specSha: s1,
+    approvalId: "appr:proj_test:PLUG-480-15ND:1",
+  });
+  addTask(
+    store,
+    nodeDeleteRef,
+    {
+      pre_spec_amend_sha: codeBase,
+      previous_spec_sha: s1,
+      spec_path: "docs/specs/T.md, docs/specs/old-spec.md",
+      adr_path: "docs/adr/0001-old.md",
+    },
+    { node: "spec", status: "running", resultSha: codeBase },
+  );
+  addDoneDelegation(store, nodeDeleteRef, "complex", codeBase, nowMs - 5000);
+  const deleteWriterId = addDoneDelegation(store, nodeDeleteRef, "spec", deleteSha, nowMs + 1000);
+  (store as any).db.prepare("UPDATE delegations SET result_commits = 1 WHERE id = ?").run(deleteWriterId);
+
+  await runRunQueue({
+    store,
+    workGraphMode: "strict",
+    cmd,
+    repoRoot: dir,
+    mergeBaseBranch: "main",
+    policy: POLICY,
+    dispatchNode: async () => ({ ok: true }),
+    verifySpecReferences: async () => ({ valid: true }),
+  } as any);
+
+  const deletedTask = store.getTask(nodeDeleteRef)!;
+  assert.equal(deletedTask.node, "spec_review");
+  const deletedPayload = JSON.parse(deletedTask.payload ?? "{}");
+  assert.equal("adr_path" in deletedPayload, false, "deleted ADR must not remain in payload");
+  assert.equal(deletedPayload.adr_path, undefined);
+  assert.equal(deletedPayload.is_architectural, false);
+  assert.equal(deletedPayload.spec_path, "docs/specs/T.md");
 });

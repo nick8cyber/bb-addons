@@ -3064,6 +3064,11 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
         plObj.approval_id = approvalId;
         plObj.spec_sha = att.headSha;
         plObj.spec_path = specPath;
+        if (adrPath && adrPath.trim()) {
+          plObj.adr_path = adrPath;
+        } else {
+          delete plObj.adr_path;
+        }
         store.updateTask(freshTaskRow.task_key, {
           spec_sha: att.headSha,
           payload: JSON.stringify(plObj),
