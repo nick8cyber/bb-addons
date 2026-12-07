@@ -749,3 +749,26 @@ test("PLUG-433: a db that recorded main's 0–74 upgrades to keepalive_state (75
   const cols = (db.prepare(`PRAGMA table_info(keepalive_state)`).all() as { name: string }[]).map((c) => c.name);
   assert.ok(cols.includes("profile_key") && cols.includes("mode"), "keepalive_state created");
 });
+
+test("§15.2 (PLUG-474): janitor_branch_pending migration is appended at the tail", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("CREATE TABLE IF NOT EXISTS janitor_branch_pending"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  assert.equal(idx, 76, "janitor_branch_pending follows keepalive_state as migration 76");
+  for (const m of MIGRATIONS) db.exec(m);
+  const cols = (
+    db.prepare(`PRAGMA table_info(janitor_branch_pending)`).all() as {
+      name: string;
+    }[]
+  ).map((c) => c.name);
+  assert.ok(cols.includes("repo_common_dir"));
+  assert.ok(cols.includes("cover_refs"));
+  const indexes = (
+    db.prepare(`PRAGMA index_list(janitor_branch_pending)`).all() as {
+      name: string;
+    }[]
+  ).map((i) => i.name);
+  assert.ok(indexes.includes("janitor_branch_pending_active_idx"));
+});

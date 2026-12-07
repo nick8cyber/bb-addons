@@ -12,12 +12,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import * as journal from "../src/turn-journal.mjs";
+import { EN } from "../../bb-plugin-orchestrator/src/i18n/en.ts";
+import { RU } from "../../bb-plugin-orchestrator/src/i18n/ru.ts";
 
 const isolatedServer = new URL("./fixtures/isolated-server.mjs", import.meta.url).href;
 const threadId = "t" + "hr_" + "fixture456";
 const projectId = "p" + "roj_" + "fixture456";
 const key = "EX" + "AMPLE-" + "77";
 const digest = (text) => createHash("sha256").update(text).digest("hex");
+const interpolate = (template, values) => {
+  let result = String(template);
+  for (const key of Object.keys(values)) result = result.split("{" + key + "}").join(String(values[key]));
+  return result;
+};
 const blockText = (text) => ({ type: "text", text });
 const FINAL = "Report body\n{\"verdict\":\"OK\",\"blockers\":0}";
 
@@ -605,7 +612,7 @@ test("restart carries forward the absolute deadline and outgoing context budget"
 test("a repair requested before restart still consumes the saved round limit", async (t) => {
   const repo = setup(t);
   const first = fixture(t, repo, (request) => request.count === 1
-    ? { text: "Incomplete review without a verdict" }
+    ? { text: "Incomplete review without a verdict. " + "Detailed review note explaining the change in docs/notes.txt. ".repeat(7) }
     : new Promise(() => {}), { settings: { apply: { maxRepairRounds: 1 } } });
   const sessionId = await first.newSession();
   first.notifyPrompt(sessionId, task("Review the change", { ref: "review" }));
@@ -614,7 +621,7 @@ test("a repair requested before restart still consumes the saved round limit", a
   first.kill();
   await once(first.child, "exit");
 
-  const app = fixture(t, repo, () => ({ text: "Still missing a verdict" }), { stateDir: first.state });
+  const app = fixture(t, repo, () => ({ text: "Still missing a verdict. " + "Detailed follow-up note without the final JSON line. ".repeat(8) }), { stateDir: first.state });
   assert.ok((await app.loadSession(sessionId)).result);
   const reply = await app.prompt(sessionId, "Continue");
   assert.equal(reply.error?.data?.outcome, "failed");
@@ -651,6 +658,76 @@ test("continuation detection recognizes stock watchdog messages and preserves ne
     "Проверь, почему был прерван экспорт",
     "Implement automatic resume on interrupt",
   ]) assert.equal(journal.isContinueText(text), false, text);
+});
+
+test("watchdog reminders from the orchestrator dictionaries are continuations", () => {
+  const cases = [
+    ["wd.verdictNudgeReview", RU, {}],
+    ["wd.verdictNudgeRelease", RU, {}],
+    ["wd.resumeInterrupt", RU, { reason: "внешняя отмена" }],
+    ["wd.resumeErrored", RU, { text: "provider unavailable" }],
+    ["wd.verdictNudgeReview", EN, {}],
+    ["wd.verdictNudgeRelease", EN, {}],
+    ["wd.resumeInterrupt", EN, { reason: "external cancel" }],
+    ["wd.resumeErrored", EN, { text: "the provider went away" }],
+  ];
+  for (const [key, catalog, values] of cases) {
+    const text = interpolate(catalog[key], values);
+    assert.equal(journal.isContinueText("[orchestrator] " + text), true, text);
+    assert.equal(journal.isContinueText(text), true, text);
+  }
+});
+
+test("the verdict nudge tolerates extra fields only inside the template", () => {
+  const nudge = (json) => "[orchestrator] заверши вердиктом: дождись проверок в этом же ходе (не фоном) и закончи строкой JSON " + json;
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N}')), true, "old two-field template");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"}')), true, "nudge with target");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec","note":"x"}')), true, "nudge with extra fields");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N} trailing words')), false, "text after closing brace");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec')), false, "no closing brace");
+  const withBreak = '{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(10) + '"extra":"y"}';
+  assert.equal(journal.isContinueText(nudge(withBreak)), false, "newline inside template");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"APPROVE"|"REJECT","findings":[…],"extra":"y"}')), false, "release variant with extra field");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N junk}')), false, "junk after blockers without comma");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(13) + '"extra":"y"}')), false, "CR inside template");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(8232) + '"extra":"y"}')), false, "Unicode line separator inside template");
+  const nudgeWithoutJson = "[orchestrator] заверши вердиктом: дождись проверок в этом же ходе (не фоном) и закончи строкой JSON";
+  assert.equal(journal.isContinueText(nudgeWithoutJson), false, "nudge without JSON");
+});
+
+test("a verdict nudge with target resumes the saved review turn", async (t) => {
+  const repo = setup(t);
+  const first = fixture(t, repo, (request) => request.count === 1
+    ? { text: '<tool name="read_file" path="docs/notes.txt"/>' }
+    : new Promise(() => {}));
+  const sessionId = await first.newSession();
+  first.notifyPrompt(sessionId, task("Review the change", { ref: "review" }));
+  await waitFor(() => first.requests().length >= 2);
+  first.kill();
+  await waitFor(() => first.child.exitCode !== null || first.child.signalCode !== null);
+
+  const recs = records(first.state);
+  const turn = turns(first.state, recs[0].key)[0].record;
+  assert.equal(turn.outcome, null);
+
+  const app = fixture(t, repo, `() => ({ text: ${JSON.stringify(FINAL)} })`, { stateDir: first.state });
+  const loaded = await app.loadSession(sessionId);
+  assert.ok(loaded.result, JSON.stringify(loaded.error));
+  assert.equal(loaded.result.sessionId, sessionId);
+  await app.send("session/set_model", { sessionId, modelId: "neon" });
+  await app.send("session/set_config_option", { sessionId, configId: "thinking", value: "low" });
+  await app.send("session/set_config_option", { sessionId, configId: "account", value: "auto" });
+
+  const response = await app.prompt(sessionId, "[orchestrator] " + interpolate(RU["wd.verdictNudgeReview"], {}));
+  assert.equal(response.result?.stopReason, "end_turn", JSON.stringify(response.error));
+
+  const done = turns(first.state, recs[0].key)[0].record;
+  assert.equal(done.outcome, "passed");
+  assert.equal(done.packageSha256, turn.packageSha256);
+  const sent = app.requests();
+  assert.ok(sent.length >= 1, "expected the verdict nudge to reach the model");
+  const last = sent[sent.length - 1];
+  assert.equal(last.verify, true, "the resumed prompt went through full-delivery verification");
 });
 
 test("a bare continue without a saved turn is rejected instead of starting an empty task", async (t) => {

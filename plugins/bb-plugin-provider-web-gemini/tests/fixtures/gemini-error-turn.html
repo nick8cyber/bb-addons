@@ -1,0 +1,93 @@
+<!doctype html>
+<!--
+  Gemini Web turn with a site error (inner-agent §7.4.6 r22, PLUG-470).
+  Built from the screenshot of 4 Dec 2026 (stall evidence a1-dialog of the
+  failed Neon turn): the live markup was not captured, so these selectors are
+  NOT confirmed by live markup. Error block: "Произошла ошибка." with the
+  "Повторить" button inside the model response; notice: the snack-bar
+  "Что-то пошло не так. (1) · Подробнее · Отправить отзыв" in a CDK overlay pane.
+  data-scenario on <body> selects what the retry button does:
+    success   — generation restarts and an answer is rendered;
+    again     — generation restarts and the error block comes back;
+    ignored   — the click is not accepted (nothing changes).
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Gemini</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  main { padding: 24px; }
+  .error-block { display: flex; gap: 12px; align-items: center; padding: 12px; }
+  .cdk-overlay-container { position: fixed; inset: 0; pointer-events: none; z-index: 1000; }
+  .cdk-global-overlay-wrapper { position: absolute; inset: 0; display: flex; justify-content: flex-end; align-items: flex-start; }
+  .cdk-overlay-pane { position: static; pointer-events: auto; margin: 24px; }
+  .cdk-overlay-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, .3); }
+</style>
+</head>
+<body data-scenario="success">
+<main class="conversation-container">
+  <user-query><div class="query-text">PROMPT</div></user-query>
+  <model-response>
+    <div class="response-container">
+      <message-content class="model-response-text">
+        <div class="markdown error-block" id="error-block">
+          <mat-icon class="mat-icon material-symbols-outlined" aria-hidden="true">info</mat-icon>
+          <span>Произошла ошибка.</span>
+          <button class="mdc-button retry-button" type="button" id="retry">Повторить</button>
+        </div>
+      </message-content>
+    </div>
+  </model-response>
+</main>
+<div class="cdk-overlay-container">
+  <div class="cdk-global-overlay-wrapper">
+    <div class="cdk-overlay-pane" id="notice-pane">
+      <mat-snack-bar-container class="mat-mdc-snack-bar-container">
+        <div aria-live="polite">
+          <div role="status">
+            <simple-snack-bar>
+              <span>Что-то пошло не так. (1)</span>
+              <button type="button">Подробнее</button>
+              <button type="button">Отправить отзыв</button>
+            </simple-snack-bar>
+          </div>
+        </div>
+      </mat-snack-bar-container>
+    </div>
+  </div>
+</div>
+<script>
+  window.retryClicks = 0;
+  const content = document.querySelector('message-content');
+  const errorHtml = content.innerHTML;
+  const stop = () => {
+    const button = document.createElement('button');
+    button.setAttribute('aria-label', 'Stop response');
+    button.className = 'stop-button';
+    button.textContent = 'stop';
+    document.querySelector('main').appendChild(button);
+    return button;
+  };
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#retry')) return;
+    window.retryClicks += 1;
+    const scenario = document.body.dataset.scenario;
+    if (scenario === 'ignored') return;
+    content.innerHTML = '';
+    const running = stop();
+    setTimeout(() => {
+      running.remove();
+      if (scenario === 'again') {
+        content.innerHTML = errorHtml;
+        return;
+      }
+      content.innerHTML = '<div class="markdown"><p>Final answer after retry.</p></div>';
+      const actions = document.createElement('message-actions');
+      actions.innerHTML = '<button aria-label="Copy response" data-test-id="copy-button">content_copy</button>';
+      document.querySelector('model-response .response-container').appendChild(actions);
+    }, 800);
+  });
+</script>
+</body>
+</html>

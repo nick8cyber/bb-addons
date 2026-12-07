@@ -1037,7 +1037,7 @@ export const RU: Record<string, string> = {
   "jn.rescueNotDelivered": "{reason}{err} — {ref} {path}",
   "jn.failLine": "[orchestrator] тред {id} {reason} с несохранённой работой, снимок НЕ удался ({step}: {error}) — копия {path} уходит под уборку BB через ≤5 минут, проверь вручную",
   "jn.partialSuffix": " (снимок неполный — часть файлов не сохранилась)",
-  "jn.rescueLine": "[orchestrator] исполнитель {id} {reason} с несохранённой работой{partial} — снимок: {ref}. Восстановление в новую копию: git -C {repo} worktree add {dir} {ref}^1 && git -C {dir} stash apply {ref}",
+  "jn.rescueLine": "[orchestrator] исполнитель {id} {reason} с несохранённой работой{partial} — снимок: {ref}. Восстановление в новую копию: git -C {repo} worktree add {dir} {ref}^1 && git -C {dir} stash apply --index {ref}",
   "cli.cancelUsage": "usage: bb orchestrator cancel <delegationId|threadId>",
   "cli.mergeUsage": "usage: bb orchestrator merge <KEY|delegationId> [--into <ветка>] [--no-autofix] [--dry-run]",
   "cli.mergeNoThread": "merge works only from a bb thread (BB_THREAD_ID is absent)",

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { findStudioTab, makeStudioPage } from "./fixtures/studio-page.mjs";
 
 let fixture;
@@ -59,6 +59,21 @@ test("driver tests cannot be skipped", () => {
   assert.doesNotMatch(browser, /\bskip\s*:/);
   assert.match(browser, /GEMINI_CHROME_BIN \|\| process\.env\.CHROME_BIN \|\| chromium\.executablePath\(\)/);
   assert.match(browser, /fs\.accessSync\(browserPath, fs\.constants\.X_OK\)/);
+});
+
+test("fixtures resolve the browser library like the driver", () => {
+  // provider-argon §6 п. 35 (r37): fixtures take playwright through the
+  // driver's getPlaywright(), so the tests run in a copy without node_modules
+  // when the library is in the server's external directory.
+  const dir = new URL("./fixtures/", import.meta.url);
+  for (const name of readdirSync(dir).filter((file) => /\.(?:c|m)?js$/.test(file))) {
+    const source = readFileSync(new URL(name, dir), "utf8");
+    assert.doesNotMatch(source, /require\(\s*["'`]playwright(?:-core)?["'`]\s*\)/, name);
+    assert.doesNotMatch(source, /\bfrom\s+["'`]playwright(?:-core)?["'`]/, name);
+    assert.doesNotMatch(source, /import\(\s*["'`]playwright(?:-core)?["'`]\s*\)/, name);
+  }
+  const page = readFileSync(new URL("studio-page.mjs", dir), "utf8");
+  assert.match(page, /require\("\.\.\/\.\.\/src\/aistudio-driver\.js"\)\.getPlaywright\(\)/);
 });
 
 test("idle cleanup expires old tabs and keeps no more than three", async (t) => {
