@@ -91,6 +91,9 @@ export const SECRET_RULES = [
   ["api-key", /\bAKIA[0-9A-Z]{16}\b/g],
   ["api-key", /\bAIza[0-9A-Za-z_-]{20,}\b/g],
   ["api-key", /\bya29\.[0-9A-Za-z_-]{10,}/g],
+  ["api-key", /\bnpm_[A-Za-z0-9]{36}\b/g],
+  ["api-key", /\bpypi-AgEI[A-Za-z0-9_-]{40,}\b/g],
+  ["api-key", /\bsk_live_[A-Za-z0-9]{20,}\b/g],
   ["vpn-private-key", /PrivateKey\s*=\s*\S+/g],
 ];
 

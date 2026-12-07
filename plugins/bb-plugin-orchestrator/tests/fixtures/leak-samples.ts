@@ -57,6 +57,15 @@ export const IP_VERSION_LIKE = "172.16.0";
 export const synthetic = (prefix: string, len: number): string =>
   prefix + "x".repeat(len);
 
+/** §4 r11.1 synthetic samples for `npm_`, `pypi-AgEI` and `sk_live_` forms.
+ * Short non-token prefix literals keep them invisible to pre-update scanners;
+ * `npm_` matches `SECRET_PREFIX_RE` (`EXAMPLE` and repeated-char body), while
+ * `pypi-AgEI` and `sk_live_` rely on the `EXAMPLE` marker only. */
+export const SYNTHETIC_NPM_EXAMPLE_TOKEN = synthetic("npm_EXAMPLE", 29);
+export const SYNTHETIC_NPM_REPEATED_TOKEN = synthetic("npm_", 36);
+export const SYNTHETIC_PYPI_EXAMPLE_TOKEN = synthetic("pypi-AgEIEXAMPLE", 40);
+export const SYNTHETIC_STRIPE_LIVE_EXAMPLE_TOKEN = synthetic("sk_live_EXAMPLE", 20);
+
 /** Transition step 1 helper for the category-2 sample: the WHOLE
  * address comes from one fixture function — the `EXAMPLE` marker plus
  * the `domain` — with no concatenation at the call site (release §4

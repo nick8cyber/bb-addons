@@ -31,6 +31,12 @@ import {
   MACHINE_RULES,
   BB_ID_RULES,
 } from "../src/web-tools.mjs";
+import {
+  SYNTHETIC_NPM_EXAMPLE_TOKEN,
+  SYNTHETIC_NPM_REPEATED_TOKEN,
+  SYNTHETIC_PYPI_EXAMPLE_TOKEN,
+  SYNTHETIC_STRIPE_LIVE_EXAMPLE_TOKEN,
+} from "../../bb-plugin-orchestrator/tests/fixtures/leak-samples.ts";
 
 // Литералы идентификаторов bb запрещены гигиеной репозитория — собираем.
 const T = "t" + "hr_";
@@ -512,6 +518,24 @@ test("5. maskForWeb: токены и ключи заменяются на [ск�
   assert.match(maskForWeb(`${HOME_P}/alice/secret`), /\[скрыто: home-path\]/);
   assert.match(maskForWeb(`${OPT_P}/tools`), /\[скрыто: opt-path\]/);
   assert.match(maskForWeb("host 192.168.1.10"), /\[скрыто: private-ip\]/);
+});
+
+test("5. maskForWeb: формы npm_, pypi-AgEI и sk_live_ маскируются как [скрыто: api-key], короткие не-токены не трогаются", () => {
+  for (const token of [
+    SYNTHETIC_NPM_EXAMPLE_TOKEN,
+    SYNTHETIC_NPM_REPEATED_TOKEN,
+    SYNTHETIC_PYPI_EXAMPLE_TOKEN,
+    SYNTHETIC_STRIPE_LIVE_EXAMPLE_TOKEN,
+  ]) {
+    assert.equal(maskForWeb(token), "[скрыто: api-key]");
+    const masked = maskForWeb(`secret: ${token}`);
+    assert.equal(masked, "secret: [скрыто: api-key]");
+    assert.ok(!masked.includes(token));
+  }
+
+  for (const shortNonToken of ["npm_short", "pypi-AgEIshort", "sk_live_short"]) {
+    assert.equal(maskForWeb(shortNonToken), shortNonToken);
+  }
 });
 
 test("5. executeTool: секреты в результате маскируются", () => {

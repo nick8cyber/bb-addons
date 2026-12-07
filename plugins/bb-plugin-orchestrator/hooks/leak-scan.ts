@@ -83,6 +83,9 @@ const SECRET_VALUE_RES = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{20,}\b/g,
   /\bya29\.[0-9A-Za-z_-]{10,}/g,
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\bpypi-AgEI[A-Za-z0-9_-]{40,}\b/g,
+  /\bsk_live_[A-Za-z0-9]{20,}\b/g,
   /PrivateKey\s*=\s*\S+/g,
 ];
 
