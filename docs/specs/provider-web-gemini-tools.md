@@ -2,8 +2,8 @@
 title: provider-web-gemini-tools — Инструменты чтения для веб-провайдера Gemini
 status: approved
 owner: coordinator
-date: 2026-11-24
-revision: 11 (r11 — исключение чистого research-пакета §4.6 из главного принципа инструментов и §2 п.1; PLUG-404)
+date: 2026-12-07
+revision: 12 (r12 — §6 п.1: явное зеркалирование форм токенов `npm_`, `pypi-AgEI`, `sk_live_` в `SECRET_RULES` с типом `api-key` строго между `ya29\.` и `PrivateKey`; PLUG-503)
 tags: [bb, plugins, provider-web-gemini, provider-argon, acp, gemini, tools]
 ---
 
@@ -155,7 +155,7 @@ flowchart TD
 1. **Маскировка секретов (зеркалирование правил утечек):**
    - Модуль маскировки зеркалит регулярные выражения категорий 1–4 из `plugins/bb-plugin-orchestrator/hooks/leak-scan.ts` (таблицы `SECRET_VALUE_RES`/`PLUGIN_SECRET_RULES`/`PERSONAL_EMAIL_RE`/`MACHINE_RULES`/`BB_ID_RULES` не экспортируются из `scan.ts` в пригодной форме, а `maskSecrets` там выдаёт формат `prefix…***`, отличный от требуемого `[скрыто: <тип>]`).
    - Идентификаторы тредов `thr_…` и ключи задач осознанно НЕ маскируются — это рабочие сущности пайплайна и аргументы инструментов `bb_*`.
-   - Любые токены (API ключи, `ghp_...`, `sk-...`, `AIza...`), приватные ключи (`-----BEGIN EXAMPLE PRIVATE KEY-----`), VLESS URI заменяются на `[скрыто: <тип>]`.
+   - Любые токены (API ключи, `ghp_...`, `sk-...`, `AIza...`, `npm_...`, `pypi-AgEI...`, `sk_live_...`), приватные ключи (`-----BEGIN EXAMPLE PRIVATE KEY-----`), VLESS URI заменяются на `[скрыто: <тип>]`. Формы `npm_`, `pypi-AgEI` и `sk_live_` добавляются в `SECRET_RULES` с типом `api-key` строго между правилами `ya29\.` и `PrivateKey\s*=\s*\S+`, сохраняя позиционное соответствие с `SECRET_VALUE_RES` в `plugins/bb-plugin-orchestrator/hooks/leak-scan.ts`.
 2. **Черный список файлов (немедленный отказ инструмента):**
    - Файлы, соответствующие паттернам: `.env*`, `secrets/*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`.
    - При попытке `read_file` или `grep` по таким путям инструмент не читает файл с диска и возвращает отказ:
