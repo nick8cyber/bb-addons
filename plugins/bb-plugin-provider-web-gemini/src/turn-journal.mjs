@@ -610,7 +610,7 @@ export function pruneJournal(stateDir, { retentionMs = DEFAULT_RETENTION_MS, max
 const BARE_CONTINUE = /^(?:продолжай(?: задачу)?|продолжи(?: задачу)?|continue(?: the task)?|resume(?: the task)?)[.!]?$/i;
 // Stock watchdog messages from the orchestrator, including its transport prefix.
 const INTERRUPTED = /^(?:ход прерван \([\s\S]{1,300}\), продолжай задачу|turn interrupted \([\s\S]{1,300}\), continue the task|ход оборвался ошибкой: [\s\S]{1,300}\. Продолжай задачу|the turn died on an error: [\s\S]{1,300}\. Continue the task)$/i;
-const VERDICT_NUDGE = /^(?:заверши вердиктом: дождись проверок в этом же ходе \(не фоном\) и закончи строкой JSON|finish with a verdict: wait for the checks in this same turn \(not in the background\) and end with the JSON line) \{"verdict":(?:"OK"\|"CHANGES","blockers":N|"APPROVE"\|"REJECT","findings":\[…\])\}$/i;
+const VERDICT_NUDGE = /^(?:заверши вердиктом: дождись проверок в этом же ходе \(не фоном\) и закончи строкой JSON|finish with a verdict: wait for the checks in this same turn \(not in the background\) and end with the JSON line) \{"verdict":(?:"OK"\|"CHANGES","blockers":N|"APPROVE"\|"REJECT","findings":\[…\])[^\}\n]*\}$/i;
 
 export function isContinueText(text) {
   const value = String(text ?? "").trim();
