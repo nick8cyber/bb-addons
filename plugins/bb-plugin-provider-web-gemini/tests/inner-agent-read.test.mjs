@@ -1011,6 +1011,21 @@ test("only the role phrase enables the auditor contract", async (t) => {
   noContract();
 });
 
+test("auditor tail without closing brace and hundreds of commas completes fast without verdict contract", async (t) => {
+  const repo = setup(t);
+  const malformed = 'End the report with the JSON line {"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>,' + ",".repeat(300);
+  const app = fixture(t, repo, () => ({ text: 'Report\n{"verdict":"OK","blockers":0}' }));
+  const session = await app.newSession();
+  const started = Date.now();
+  const result = await app.prompt(session, task("Malformed auditor tail review text", EN), [blockText("<system_instructions>\nSERVICE TEXT\n" + malformed + "\n</system_instructions>")]);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, "auditor tail without closing brace and hundreds of commas must not backtrack catastrophically");
+  assert.equal(result.result?.stopReason, "end_turn", JSON.stringify(result.error));
+  assert.equal(app.requests().length, 1);
+  assert.doesNotMatch(app.requests()[0].prompt, /Договор вердикта \/ Verdict contract/);
+  assert.equal(replyText(app.messages), 'Report\n{"verdict":"OK","blockers":0}');
+});
+
 test("tool-round limit requests a final answer and a continuing tool response fails", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, () => ({ text: '<tool name="read_file" path="docs/notes.txt"/>' }), {
