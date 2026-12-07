@@ -2,7 +2,7 @@
 
 - **Статус:** Принято
 - **Дата:** 2026-12-05
-- **Связанная спецификация:** нормативно — [docs/specs/orchestrator-graph.md §31.9, подраздел «Восстановление цикла правки при потерянной кодовой вершине (PLUG-480)»](../specs/orchestrator-graph.md); кратко — [docs/specs/orchestrator.md §31.9 п. 9, §35.9](../specs/orchestrator.md) (r34.38); дополнение к [ADR-0055](0055-orchestrator-post-code-spec-amend-and-review-round-cap.md)
+- **Связанная спецификация:** нормативно — [docs/specs/orchestrator-graph.md §31.9, подраздел «Восстановление цикла правки при потерянной кодовой вершине (PLUG-480)»](../specs/orchestrator-graph.md); кратко — [docs/specs/orchestrator.md §31.9 п. 9, §35.10](../specs/orchestrator.md) (r34.38); дополнение к [ADR-0055](0055-orchestrator-post-code-spec-amend-and-review-round-cap.md)
 
 ## Контекст
 
@@ -25,7 +25,7 @@
 
 4. **Однозначный следующий шаг (`specAmendNextStep`).** Ревью спеки предлагается, только если последний коммит писателя `S2` — чистый docs-потомок восстановленной базы (`inspectSpecReviewRange(C, S2).ok`); иначе — переписывание спеки от `C` (`shadow` и `strict` на `spec` — `delegate --level spec --from <C>`; `strict` на `spec_review` — `reject --target spec` по правилу 83, затем та же раздача). Этим же источником пользуются отказы `runDelegate` после автовосстановления, поэтому ошибочный `S2` поверх неродственной `M` не предлагается в ревью повторно и цикл `not-ancestor` не возникает.
 
-5. **Нормативный контракт — в графовом документе.** Как и для PLUG-432, программный контракт PLUG-480 записан в `orchestrator-graph.md` §31.9 и синхронно отражён в уточнениях `beginSpecAmend`, `runRejectInner`, подсказок гейта, раздачи и следования зеркала §32.5.2; `orchestrator.md` §35.9 — краткое изложение.
+5. **Нормативный контракт — в графовом документе.** Как и для PLUG-432, программный контракт PLUG-480 записан в `orchestrator-graph.md` §31.9 и синхронно отражён в уточнениях `beginSpecAmend`, `runRejectInner`, подсказок гейта, раздачи и следования зеркала §32.5.2; `orchestrator.md` §35.10 — краткое изложение.
 
 6. **Переименование и замена ADR без ложного `drift`.** Net diff `inspectSpecReviewRange` выполняется с `--no-renames`, как `git log`, `computeSpecDriftPaths` и `contractPathState`: при замене ADR поверх базы `C`, содержащей старый ADR, ревью видит удалённый старый и новый путь, `reviewedContractPaths` не переносит удалённый путь, договор получает новый `adr_path` (или пустой при чистом удалении), `payload.adr_path` синхронизируется.
 
