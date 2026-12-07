@@ -4445,10 +4445,20 @@ export async function createPlugin(
           run(live(() => watchdog.onInteractionPending(thread, interaction))),
         );
         bb.events.on("thread.archived", ({ thread }) =>
-          run(live(() => watchdog.onThreadGone(thread, "archived"))),
+          run(
+            live(async () => {
+              await watchdog.onThreadGone(thread, "archived");
+              await enqueue(() => keepAliveService.onThreadGone(thread));
+            }),
+          ),
         );
         bb.events.on("thread.deleted", ({ thread }) =>
-          run(live(() => watchdog.onThreadGone(thread, "deleted"))),
+          run(
+            live(async () => {
+              await watchdog.onThreadGone(thread, "deleted");
+              await enqueue(() => keepAliveService.onThreadGone(thread));
+            }),
+          ),
         );
         // §19.1 (r33): the helper watchdog rides the same events — its
         // rows live in `helpers`, disjoint from `delegations`.

@@ -24,6 +24,10 @@ export interface KeepAliveThreadDto {
   status: string;
   archivedAt?: number | null;
   deletedAt?: number | null;
+  visibility?: string | null;
+  parentThreadId?: string | null;
+  sourceThreadId?: string | null;
+  originPluginId?: string | null;
   queuedMessageCount?: number;
   lastReadAt?: number | null;
   latestAttentionAt?: number | null;
@@ -227,7 +231,7 @@ export function parseCacheProfiles(raw: string | undefined): { profiles: CachePr
     if (typeof p.marginMinutes !== "number" || !Number.isInteger(p.marginMinutes) || p.marginMinutes < 1 || p.marginMinutes >= p.ttlMinutes) { bad(`marginMinutes must be integer 1..${p.ttlMinutes - 1}`); continue; }
     if (typeof p.minContextTokens !== "number" || !Number.isInteger(p.minContextTokens) || p.minContextTokens < 0) { bad("minContextTokens must be integer >= 0"); continue; }
     if (typeof p.maxWarmHours !== "number" || !Number.isFinite(p.maxWarmHours) || p.maxWarmHours < 1 || p.maxWarmHours > 168) { bad("maxWarmHours must be number 1..168"); continue; }
-    let compactAtTokens: number | null = 300000;
+    let compactAtTokens: number | null = 700000;
     if (p.compactAtTokens !== undefined) {
       if (p.compactAtTokens === null) compactAtTokens = null;
       else if (typeof p.compactAtTokens === "number" && Number.isInteger(p.compactAtTokens) && p.compactAtTokens > p.minContextTokens) compactAtTokens = p.compactAtTokens;
@@ -262,6 +266,44 @@ export function selectProfile(
   }
   if (profiles[providerId]) return { key: providerId, profile: profiles[providerId] };
   return null;
+}
+
+const CLASS_A_ROLES = new Set(["orchestrator", "architect"]);
+const VISIBLE_ROOT_ROLES = new Set([
+  "orchestrator",
+  "architect",
+  "executor",
+  "auditor",
+  "researcher",
+  "none",
+]);
+
+function isClassARole(role: string): boolean {
+  return CLASS_A_ROLES.has(role);
+}
+
+/** §36.1 п.2 (PLUG-504): stage 1 local SQLite filter for visible root threads (0 SDK calls). */
+export function resolveLocalRootRole(store: DelegationStore, threadId: string): string | null {
+  const roleRow = store.threadRole(threadId);
+  if (roleRow?.source === "delegate") return null;
+  const role = roleRow?.role ?? "none";
+  if (!VISIBLE_ROOT_ROLES.has(role)) return null;
+  if (store.byThreadId(threadId) != null) return null;
+  if (store.helperByThreadId(threadId) != null) return null;
+  return role;
+}
+
+/** §36.1 п.2 (PLUG-504): stage 2 thread DTO filter for visible root sidebar threads. */
+export function isVisibleRootDto(dto: KeepAliveThreadDto | null | undefined): boolean {
+  if (!dto) return false;
+  return (
+    dto.archivedAt == null &&
+    dto.deletedAt == null &&
+    dto.visibility !== "hidden" &&
+    dto.parentThreadId == null &&
+    dto.sourceThreadId == null &&
+    dto.originPluginId == null
+  );
 }
 
 /** §36.3: open-work detection, SQLite/memory only. */
@@ -474,7 +516,11 @@ export class KeepAliveService {
     if (profileProviders.size === 0) return;
     const states = this.store().keepAliveList();
     let targetProviders: string[] = [];
-    const activeStates = states.filter((s) => s.profile_key != null || s.sleep_reason === "limit");
+    const activeStates = states.filter((s) =>
+      isClassARole(s.role)
+        ? (s.profile_key != null || s.sleep_reason === "limit")
+        : (s.mode === "warm" && s.profile_key != null),
+    );
     if (activeStates.length > 0) {
       targetProviders = [...new Set(
         activeStates
@@ -483,7 +529,7 @@ export class KeepAliveService {
       )];
     } else if (states.length === 0) {
       const roles = this.store().listThreadRoles?.() ?? [];
-      if (roles.some((r) => r.role === "orchestrator" || r.role === "architect")) {
+      if (roles.some((r) => isClassARole(r.role) && resolveLocalRootRole(this.store(), r.thread_id) != null)) {
         targetProviders = [...profileProviders];
       }
     }
@@ -863,7 +909,7 @@ export class KeepAliveService {
     const projectId = threadDto.projectId ?? state.project_id ?? null;
     let fresh: KeepAliveThreadDto;
     try { fresh = await this.deps.threads.get({ threadId }); } catch { return { outcome: "cancelled" }; }
-    if (fresh.archivedAt != null || fresh.deletedAt != null) return { outcome: "cancelled" };
+    if (!isVisibleRootDto(fresh)) return { outcome: "cancelled" };
     if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return { outcome: "cancelled" };
     if ((fresh.providerId ?? null) !== (threadDto.providerId ?? null)) return { outcome: "cancelled" };
 
@@ -1033,24 +1079,53 @@ export class KeepAliveService {
     const installedAt = Number(store.metaGet("keepalive_installed_at") ?? nowMs);
     const { profiles } = this.acceptedProfiles();
     const roles = new Map<string, string>();
-    for (const r of store.listThreadRoles?.() ?? []) {
-      if (r.role === "orchestrator" || r.role === "architect") roles.set(r.thread_id, r.role);
+    const existingByThread = new Map<string, KeepAliveStateRow>();
+    for (const r of [
+      ...(store.listThreadRoles?.({ role: "orchestrator" }) ?? []),
+      ...(store.listThreadRoles?.({ role: "architect" }) ?? []),
+    ]) {
+      const localRole = resolveLocalRootRole(store, r.thread_id);
+      if (localRole && isClassARole(localRole)) roles.set(r.thread_id, localRole);
     }
     for (const st of store.keepAliveList()) {
-      if (!roles.has(st.thread_id)) store.keepAliveDelete(st.thread_id);
+      const localRole = resolveLocalRootRole(store, st.thread_id);
+      if (!localRole) {
+        store.keepAliveDelete(st.thread_id);
+        continue;
+      }
+      if (st.role !== localRole) {
+        const synced = this.patch(st.thread_id, localRole, {}, nowMs);
+        existingByThread.set(st.thread_id, synced);
+      } else {
+        existingByThread.set(st.thread_id, st);
+      }
+      roles.set(st.thread_id, localRole);
     }
+    const rolePriority = (role: string): number =>
+      role === "orchestrator" ? 0 : role === "architect" ? 1 : 2;
     const candidates = [...roles.entries()].sort(([a, roleA], [b, roleB]) => {
-      const ca = store.keepAliveGet(a)?.context_checked_at ?? 0;
-      const cb = store.keepAliveGet(b)?.context_checked_at ?? 0;
+      const ca = existingByThread.get(a)?.context_checked_at ?? 0;
+      const cb = existingByThread.get(b)?.context_checked_at ?? 0;
       if (ca !== cb) return ca - cb;
-      return (roleA === "orchestrator" ? 0 : 1) - (roleB === "orchestrator" ? 0 : 1);
+      return rolePriority(roleA) - rolePriority(roleB);
     });
     let contextBudget = 20;
 
     for (const [threadId, role] of candidates) {
+      const classA = isClassARole(role);
+      const existingState = existingByThread.get(threadId) ?? store.keepAliveGet(threadId);
+      if (!classA && existingState?.mode === "asleep") {
+        if (existingState.compact_requested_at != null) {
+          await this.scanCompact(threadId, existingState, nowMs);
+        }
+        continue;
+      }
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId }); } catch { continue; }
-      if (dto.archivedAt != null || dto.deletedAt != null) continue;
+      if (!isVisibleRootDto(dto)) {
+        if (existingState) store.keepAliveDelete(threadId);
+        continue;
+      }
       let state = await this.ensureState(threadId, role, dto, nowMs);
       const projectId = dto.projectId ?? state.project_id ?? null;
       const needProjectCheck = !state.project_checked_at || nowMs - state.project_checked_at > 10 * 60_000;
@@ -1074,6 +1149,7 @@ export class KeepAliveService {
       state = await this.scanCompact(threadId, state, nowMs);
 
       if (state.mode === "asleep") {
+        if (!classA) continue;
         // §36.4 rule 3 before 6а/6б (§36.1 п.2): the profile is re-selected
         // against the ACCEPTED cacheProfiles; no profile → profile_key = NULL,
         // nothing else (no wake bookkeeping, no limit-reset message).
@@ -1216,6 +1292,7 @@ export class KeepAliveService {
         const maxTtl = ttlCandidates.length ? Math.max(...ttlCandidates) : 0;
         if (maxTtl && nowMs >= turnEnd + maxTtl) {
           this.emitSkip(state, "cache-expired", nowMs);
+          if (!classA) store.keepAliveDelete(threadId);
           continue;
         }
         const needsModel = Object.keys(profiles).some((k) => k.startsWith(`${dto.providerId}/`));
@@ -1229,14 +1306,22 @@ export class KeepAliveService {
 
       const match = selectProfile(profiles, dto.providerId, model);
       if (!match) {
-        if (state.profile_key !== null) state = this.patch(threadId, role, { profile_key: null }, nowMs);
+        if (!classA) {
+          store.keepAliveDelete(threadId);
+        } else if (state.profile_key !== null) {
+          state = this.patch(threadId, role, { profile_key: null }, nowMs);
+        }
         continue;
       }
       if (state.profile_key !== match.key) state = this.patch(threadId, role, { profile_key: match.key }, nowMs);
       const profile = match.profile;
       const due = turnEnd + (profile.ttlMinutes - profile.marginMinutes) * 60_000;
       const cold = turnEnd + profile.ttlMinutes * 60_000;
-      if (nowMs >= cold) { this.emitSkip(state, "cache-expired", nowMs); continue; }
+      if (nowMs >= cold) {
+        this.emitSkip(state, "cache-expired", nowMs);
+        if (!classA) store.keepAliveDelete(threadId);
+        continue;
+      }
       if (dto.status !== "idle" || (dto.queuedMessageCount ?? 0) > 0) {
         if (nowMs >= due) this.emitSkip(state, "thread-busy", nowMs);
         continue;
@@ -1288,32 +1373,42 @@ export class KeepAliveService {
         }
       }
 
-      if (profile.compactAtTokens != null && usedTokens >= profile.compactAtTokens && state.last_compact_turn_end !== turnEnd) {
-        await this.requestCompaction(threadId, state, "size", usedTokens, {}, nowMs, true);
-        continue;
-      }
+      // §36.4 rule 12 (PLUG-504): silence window strictly [due, cold); no L2 before due.
       if (nowMs < due) continue;
 
-      const open = keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id);
-      const summary = buildKeepAliveSummary(store, threadId, role, {
-        summaryEventId: state.summary_event_id,
-        summaryTransitionId: state.summary_transition_id,
-        lastPingAt: state.last_ping_at,
-      }, this.deps.t);
-      const effectiveLastEvent = Math.max(state.last_event_at ?? turnEnd, summary.maxEventAt);
+      const open = classA
+        ? keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id)
+        : false;
+      const summary = open
+        ? buildKeepAliveSummary(store, threadId, role, {
+            summaryEventId: state.summary_event_id,
+            summaryTransitionId: state.summary_transition_id,
+            lastPingAt: state.last_ping_at,
+          }, this.deps.t)
+        : null;
+      const effectiveLastEvent = Math.max(state.last_event_at ?? turnEnd, summary?.maxEventAt ?? 0);
       const maxWarm = nowMs - effectiveLastEvent >= profile.maxWarmHours * 3_600_000;
+
+      // §36.4 rule 13 (PLUG-504): sleep check runs BEFORE L2 inside [due, cold).
       if (!open || maxWarm) {
         const reason = !open ? "no-open-work" as const : "max-warm" as const;
         let compactRequested = false;
         let sleepSeq: number | undefined;
         if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
-          const res = await this.requestCompaction(threadId, state, reason, usedTokens, {}, nowMs, false);
+          const res = await this.requestCompaction(threadId, state, reason, usedTokens, {}, nowMs, true);
           compactRequested = res.requested;
           sleepSeq = res.preSeq;
         }
         await this.transitionSleep(state, reason, compactRequested, nowMs, { journalSeq: sleepSeq });
         continue;
       }
+
+      // §36.4 rule 14 (PLUG-504): L2 size compaction strictly inside [due, cold) for warm Class A with open work.
+      if (profile.compactAtTokens != null && usedTokens >= profile.compactAtTokens && state.last_compact_turn_end !== turnEnd) {
+        await this.requestCompaction(threadId, state, "size", usedTokens, {}, nowMs, true);
+        continue;
+      }
+
       if (state.last_ping_turn_end === turnEnd) continue;
       await this.sendKeepAliveMessage({
         threadId,
@@ -1326,22 +1421,56 @@ export class KeepAliveService {
         usedPercent: usageMax?.maxPercent ?? null,
         nowMs,
         decisionTurnEnd: turnEnd,
-        prebuiltSummary: summary,
+        prebuiltSummary: summary ?? undefined,
       });
     }
   }
 
   /** §36.5 п.3/§36.8: idle handler runs strictly after the coordinator watchdog. */
   async onThreadIdle(thread: { id: string }): Promise<void> {
-    const roleRow = this.store().threadRole(thread.id);
-    if (!roleRow || (roleRow.role !== "orchestrator" && roleRow.role !== "architect")) return;
-    let state = this.store().keepAliveGet(thread.id);
-    if (!state) return;
+    const store = this.store();
+    const localRole = resolveLocalRootRole(store, thread.id);
+    if (!localRole) {
+      if (store.keepAliveGet(thread.id)) store.keepAliveDelete(thread.id);
+      return;
+    }
+    const classA = isClassARole(localRole);
+    let state = store.keepAliveGet(thread.id);
     const nowMs = this.now();
+    let matchedProfileKey: string | null = null;
+
+    if (!classA) {
+      const { config } = this.acceptedKeepAlive();
+      if (!config.enabled) return;
+      let dto: KeepAliveThreadDto;
+      try { dto = await this.deps.threads.get({ threadId: thread.id }); } catch { return; }
+      const { profiles } = this.acceptedProfiles();
+      const providerId = dto.providerId ?? null;
+      const hasProviderProfile = Boolean(
+        providerId && Object.keys(profiles).some((k) => k === providerId || k.startsWith(`${providerId}/`)),
+      );
+      if (!isVisibleRootDto(dto) || !hasProviderProfile) {
+        if (state) store.keepAliveDelete(thread.id);
+        return;
+      }
+      let model: string | null = null;
+      try { model = (await this.deps.threads.defaultExecutionOptions({ threadId: thread.id }))?.model ?? null; } catch {}
+      matchedProfileKey = selectProfile(profiles, providerId, model)?.key ?? null;
+      if (!state) {
+        state = await this.ensureState(thread.id, localRole, dto, nowMs);
+        if (matchedProfileKey != null && state.profile_key !== matchedProfileKey) {
+          this.patch(thread.id, localRole, { profile_key: matchedProfileKey }, nowMs);
+        }
+        return;
+      }
+    } else if (!state) {
+      return;
+    }
+
     state = await this.scanCompact(thread.id, state, nowMs);
     const { turnEnd, closeEpisode } = await this.computeTurnEndWithEpisode(thread.id, state);
 
-    const installedAt = Number(this.store().metaGet("keepalive_installed_at") ?? 0);
+    const installedAt = Number(store.metaGet("keepalive_installed_at") ?? 0);
     const afterAt = state.mode === "asleep" ? (state.asleep_at ?? 0) : installedAt;
     const reals = await this.findRealRequests(thread.id, state, afterAt, state.mode !== "asleep");
     const firstReal = reals[0] ?? null;
@@ -1350,6 +1479,7 @@ export class KeepAliveService {
       turn_end_at: turnEnd,
       ...(lastReal ? { journal_seq: String(lastReal.seq) } : {}),
       ...(closeEpisode ? { episode_pre_seq: null } : {}),
+      ...(!classA && matchedProfileKey != null && state.profile_key !== matchedProfileKey ? { profile_key: matchedProfileKey } : {}),
     };
     if (lastReal) {
       patch.last_event_at = Math.max(state.last_event_at ?? 0, lastReal.createdAt);
@@ -1365,23 +1495,33 @@ export class KeepAliveService {
           sleep_resets_at: null,
           ping_in_flight: 0,
         });
-        this.patch(thread.id, state.role, patch, nowMs);
+        this.patch(thread.id, localRole, patch, nowMs);
         this.event("keepalive.wake", thread.id, state.project_id, { reason: "turn", turnSeq: firstReal.seq }, nowMs);
-      } else if (closeEpisode) {
-        this.patch(thread.id, state.role, { episode_pre_seq: null }, nowMs);
+      } else if (closeEpisode || state.role !== localRole) {
+        this.patch(thread.id, localRole, { ...(closeEpisode ? { episode_pre_seq: null } : {}) }, nowMs);
       }
       return;
     }
 
-    const trigger = this.store().metaGet(`keepalive_ping_trigger:${thread.id}`);
-    if (state.ping_in_flight === 1 && state.was_read === 1 && state.ping_changed === 0 && trigger === "warm") {
-      try { await this.deps.threads.markRead({ threadId: thread.id }); } catch (e) {
-        this.deps.log?.warn?.(`keepalive: markRead failed: ${describeError(e)}`);
+    if (classA) {
+      const trigger = store.metaGet(`keepalive_ping_trigger:${thread.id}`);
+      if (state.ping_in_flight === 1 && state.was_read === 1 && state.ping_changed === 0 && trigger === "warm") {
+        try { await this.deps.threads.markRead({ threadId: thread.id }); } catch (e) {
+          this.deps.log?.warn?.(`keepalive: markRead failed: ${describeError(e)}`);
+        }
       }
+      Object.assign(patch, { ping_in_flight: 0, was_read: 0, ping_changed: 0 });
+      store.metaSet(`keepalive_ping_trigger:${thread.id}`, "");
     }
-    Object.assign(patch, { ping_in_flight: 0, was_read: 0, ping_changed: 0 });
-    this.patch(thread.id, state.role, patch, nowMs);
-    this.store().metaSet(`keepalive_ping_trigger:${thread.id}`, "");
+    this.patch(thread.id, localRole, patch, nowMs);
+  }
+
+  /** §36.5 п.3 (PLUG-504): remove keepalive state on thread.archived / thread.deleted. */
+  async onThreadGone(thread: { id: string }): Promise<void> {
+    if (!thread?.id) return;
+    if (this.store().keepAliveGet(thread.id)) {
+      this.store().keepAliveDelete(thread.id);
+    }
   }
 
   /** §36.8 п.4в/§36.5 п.3: failed ping/compaction never leaves a stuck flight flag. */
