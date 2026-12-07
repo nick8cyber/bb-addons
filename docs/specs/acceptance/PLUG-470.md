@@ -38,8 +38,8 @@ D19–D22 добавлены ревизией r24 inner-agent §6 по свер�
 Размеченного блока команд для узла `checks` нет намеренно: пока не сделана PLUG-464, машина не может выполнить команду для каталога плагина. Из каталога `plugins/bb-plugin-provider-web-gemini`:
 
 ```text
-env -u WEB_GEMINI_STATE_DIR -u ARGON_STATE_DIR NODE_ENV=test HOME=$(mktemp -d) PLAYWRIGHT_BROWSERS_PATH=/home/ubuntu/.cache/ms-playwright npm test
-WEB_GEMINI_STATE_DIR=$(mktemp -d) PLAYWRIGHT_BROWSERS_PATH=/home/ubuntu/.cache/ms-playwright node --test --test-timeout=240000 tests/model-refusal.test.mjs tests/site-error-turn.test.mjs tests/failed-retention.test.mjs tests/studio-capture.test.mjs tests/model-cooldown.test.mjs
+env -u WEB_GEMINI_STATE_DIR -u ARGON_STATE_DIR NODE_ENV=test HOME=$(mktemp -d) PLAYWRIGHT_BROWSERS_PATH=<каталог браузеров playwright> npm test
+WEB_GEMINI_STATE_DIR=$(mktemp -d) PLAYWRIGHT_BROWSERS_PATH=<каталог браузеров playwright> node --test --test-timeout=240000 tests/model-refusal.test.mjs tests/site-error-turn.test.mjs tests/failed-retention.test.mjs tests/studio-capture.test.mjs tests/model-cooldown.test.mjs
 ```
 
 Обе команды: упавших и пропущенных тестов нет. Вторая до кода падает: файлов нет; после кода все названные в таблице тесты есть в её выводе со статусом `ok`.
