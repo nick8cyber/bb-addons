@@ -84,7 +84,12 @@ import {
   computeSpecDriftPaths,
   type SpecContract,
   type SpecReviewRangeResult,
+  resolveSpecAmendBaselineSha,
+  isAdmissibleAmendBase,
+  collectSpecPostCodeEvidence,
+  synthesizeSpecEvidenceTask,
 } from "./spec-gate.js";
+import { recoverSpecAmendState, specAmendNextStep } from "./spec-amend-recovery.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
   attachPresetSnapshot,
@@ -753,6 +758,7 @@ function specReviewInvalidRangeError(args: {
   baseSha?: string;
   headSha?: string;
   rangeResult?: SpecReviewRangeResult;
+  nextCommand?: string;
 }): OrchestratorError {
   const range = args.baseSha && args.headSha
     ? ` диапазона ${args.baseSha}..${args.headSha}`
@@ -760,9 +766,9 @@ function specReviewInvalidRangeError(args: {
   const orderedBlocking = args.rangeResult
     ? [...new Set([...args.rangeResult.codePaths, ...args.rangeResult.blockingPaths])]
     : [];
-  const hint = args.reason === "blocking-paths" || args.reason === "no-spec-files"
+  const hint = args.nextCommand ?? (args.reason === "blocking-paths" || args.reason === "no-spec-files"
     ? `подготовь чистый документационный диапазон только с нормативной спецификацией/ADR; при необходимости выпусти отдельный коммит спецификации: bb orchestrator delegate ${args.taskKey} --level spec`
-    : `передай существующие коммиты одного репозитория в --base-sha и --from; диапазон обязан содержать нормативные файлы спецификации/ADR и не содержать код`;
+    : `передай существующие коммиты одного репозитория в --base-sha и --from; диапазон обязан содержать нормативные файлы спецификации/ADR и не содержать код`);
   const blockingDetail = orderedBlocking.length
     ? `; блокирующие пути: ${limitedSpecReviewPaths(orderedBlocking)}`
     : "";
@@ -778,6 +784,7 @@ function specReviewInvalidRangeError(args: {
     hint,
     {
       reason: args.reason,
+      ...(args.nextCommand ? { nextCommand: args.nextCommand } : {}),
       ...(args.rangeResult
         ? {
             rangeReason: args.rangeResult.reason,
@@ -986,12 +993,92 @@ export async function runDelegate(
 
   const held = store.heldGroups(Date.now(), sandbox.holdScope);
   const role = roleForLevel(level, policy);
-  const taskRow = store.getTask?.(taskKey);
+  let taskRow = store.getTask?.(taskKey);
 
-  const taskPayload = delegatePayloadObject(taskRow?.payload);
-  const preSpecAmendSha =
+  // PLUG-480 §31.9 п.6.2: repair a stuck amendment before any base check.
+  // The write is deliberately limited to the recovery CAS self-transition;
+  // refusal happens before store.insert/spawn below.
+  const delegateProjectId = params.projectId ?? taskRow?.project_id ?? params.caller.projectId;
+  const delegateGraphMode = typeof deps.workGraphMode === "function"
+    ? deps.workGraphMode(delegateProjectId)
+    : deps.workGraphMode;
+  const canRecoverSpecAmend = Boolean(
+    taskRow && deps.cmd && deps.repoRoot && delegateGraphMode && delegateGraphMode !== "off" &&
+    (isSpecLevel(policy, level) || role === "auditor" || params.kind === "spec_review"),
+  );
+  if (canRecoverSpecAmend && taskRow) {
+    const recovery = await recoverSpecAmendState(
+      {
+        store,
+        cmd: deps.cmd!,
+        repoRoot: deps.repoRoot!,
+        policy,
+        mode: delegateGraphMode === "strict" ? "strict" : "shadow",
+        now: deps.now,
+      },
+      taskRow,
+      { actor: `delegate:${params.caller.threadId}` },
+    );
+    if (!recovery.ok) {
+      throw new OrchestratorError(
+        recovery.reason,
+        `${recovery.reason}: ${recovery.nextStep}`,
+        recovery.nextCommand,
+        recovery.candidates ? { candidates: recovery.candidates } : undefined,
+      );
+    }
+    taskRow = recovery.task;
+  }
+
+  let taskPayload = delegatePayloadObject(taskRow?.payload);
+  let preSpecAmendSha =
     typeof taskPayload.pre_spec_amend_sha === "string" ? taskPayload.pre_spec_amend_sha : null;
-  if (level === "spec" && preSpecAmendSha) {
+  // PLUG-480 review: evidence survives in task_spec_contracts/delegations even
+  // when replant lost task_queue.  Use a synthetic read-only view for the same
+  // opening gate instead of treating the first shadow adoption as pre-code.
+  // §31.9 PLUG-480 п.3.3 applies only with an active work graph (shadow /
+  // strict) and an accepted contract S1; graph mode `off` keeps r33 (§32.1)
+  // behaviour untouched — no opening probe and no git-error refusal.
+  const specAmendGraphActive = Boolean(delegateGraphMode && delegateGraphMode !== "off");
+  const specOpeningApplies = specAmendGraphActive && isSpecLevel(policy, level) && !preSpecAmendSha;
+  const specPostCodeEvidence = specOpeningApplies
+    ? collectSpecPostCodeEvidence(store, taskKey, policy, taskRow)
+    : null;
+  const synthesizedSpecEvidence = specOpeningApplies && !taskRow && specPostCodeEvidence?.anyEvidence
+    ? synthesizeSpecEvidenceTask(store, taskKey, {
+        policy,
+        projectId: params.projectId ?? params.caller.projectId ?? null,
+        coordinatorThreadId: params.caller.threadId,
+      })
+    : null;
+  const specOpeningTask = specOpeningApplies ? taskRow ?? synthesizedSpecEvidence?.task ?? null : null;
+  const specOpeningBaseline = specOpeningTask
+    ? resolveSpecAmendBaselineSha(store, specOpeningTask)
+    : null;
+  if (specOpeningTask && specOpeningBaseline && (!deps.cmd || !deps.repoRoot)) {
+    throw new OrchestratorError(
+      "git-error",
+      `git-error: невозможно проверить post-code evidence задачи ${taskKey}: git runner или корень репозитория недоступен; раздача отклонена до записи`,
+      "Восстанови контекст репозитория проекта и повтори раздачу; задача не была передана исполнителю",
+    );
+  }
+  const specAmendAmbiguousError = (candidates: string[] | undefined): OrchestratorError => {
+    const list = candidates ?? [];
+    const recoverCommands = list.map(
+      (sha) => `bb orchestrator recover-spec-amend ${taskKey} --code-tip ${sha}`,
+    );
+    const enqueuePrefix = taskRow ? "" : `bb orchestrator enqueue ${taskKey}, затем `;
+    const choice = recoverCommands.length
+      ? `; выбери проверенную вершину (новейшие первыми): ${enqueuePrefix}${recoverCommands.join("; ")}`
+      : "";
+    return new OrchestratorError(
+      "spec-amend-code-tip-ambiguous",
+      `spec-amend-code-tip-ambiguous: у задачи ${taskKey} расходящиеся завершённые кодовые вершины${list.length ? ` ${list.join(", ")}` : ""}${choice}`,
+      recoverCommands.length ? `${enqueuePrefix}${recoverCommands.join("; ")}` : undefined,
+      { candidates: list },
+    );
+  };
+  if (isSpecLevel(policy, level) && preSpecAmendSha) {
     if (params.fresh) {
       const fallback = await resolveSpecAmendBase(store, deps.cmd, deps.repoRoot, taskRow!, null);
       const base = fallback.ok ? fallback.baseSha : preSpecAmendSha;
@@ -1008,6 +1095,99 @@ export async function runDelegate(
       );
     }
     continueFrom = amendBase.baseSha;
+  } else if (specOpeningTask && specOpeningBaseline && deps.cmd && deps.repoRoot) {
+    // PLUG-480 §31.9 п.3.3: without an open cycle a spec writer may still be
+    // post-code whenever an accepted contract S1 and a proven code tip C exist.
+    const baseline = specOpeningBaseline;
+    if (baseline) {
+      const candidateBase = params.from ?? continueFrom;
+      const candidateForCheck = candidateBase;
+      if (params.fresh) {
+        const tip = await isAdmissibleAmendBase(store, deps.cmd, deps.repoRoot, specOpeningTask, policy, baseline, { baselineSha: baseline });
+        // The SHA above is only a probe for tip discovery; its admissibility is irrelevant.
+        if (!tip.ok && tip.reason === "ambiguous") {
+          throw specAmendAmbiguousError(tip.candidates);
+        }
+        if (!tip.ok) {
+          throw new OrchestratorError(
+            "spec-amend-base-mismatch",
+            `spec-amend-base-mismatch: git-error при поиске доказанной кодовой вершины; раздача отклонена до записи`,
+          );
+        }
+        if (tip.ok && tip.codeTip) {
+          throw new OrchestratorError(
+            "spec-amend-base-mismatch",
+            `spec-amend-base-mismatch: --fresh запрещён при наличии доказанной кодовой вершины после принятой спецификации. Используй: bb orchestrator delegate ${taskKey} --level spec --from ${tip.codeTip}`,
+          );
+        }
+      } else if (candidateForCheck) {
+        let resolvedBase = candidateForCheck;
+        try {
+          const rev = await deps.cmd.run("git", ["rev-parse", "--verify", `${candidateForCheck}^{commit}`], { cwd: deps.repoRoot });
+          if (rev.timedOut || rev.exitCode !== 0 || rev.stdout.trim().length !== 40) resolvedBase = "";
+          else resolvedBase = rev.stdout.trim();
+        } catch {
+          resolvedBase = "";
+        }
+        if (!resolvedBase) {
+          if (!params.from) {
+            const probe = await isAdmissibleAmendBase(store, deps.cmd, deps.repoRoot, specOpeningTask, policy, baseline, { baselineSha: baseline });
+            if (probe.ok && probe.codeTip) {
+              continueFrom = probe.codeTip;
+            } else if (!probe.ok && probe.reason === "ambiguous") {
+              throw specAmendAmbiguousError(probe.candidates);
+            } else if (!probe.ok) {
+              throw new OrchestratorError(
+                "spec-amend-base-mismatch",
+                `spec-amend-base-mismatch: git-error при поиске доказанной кодовой вершины; раздача отклонена до записи`,
+              );
+            }
+          } else {
+            throw new OrchestratorError(
+              "spec-amend-base-mismatch",
+              `spec-amend-base-mismatch: база ${candidateForCheck} не является коммитом (git-error); передай --from явно после проверки репозитория`,
+            );
+          }
+        }
+        if (resolvedBase) {
+        const admissible = await isAdmissibleAmendBase(store, deps.cmd, deps.repoRoot, specOpeningTask, policy, resolvedBase, { baselineSha: baseline });
+        if (!admissible.ok) {
+          if (admissible.reason === "ambiguous") {
+            throw specAmendAmbiguousError(admissible.candidates);
+          }
+          throw new OrchestratorError(
+            "spec-amend-base-mismatch",
+            `spec-amend-base-mismatch: git-error при проверке базы правки спецификации; раздача отклонена до записи`,
+          );
+        }
+        if (admissible.codeTip && !admissible.admissible) {
+          if (!params.from) {
+            continueFrom = admissible.codeTip;
+          } else {
+            throw new OrchestratorError(
+              "spec-amend-base-mismatch",
+              `spec-amend-base-mismatch: база ${resolvedBase} не содержит доказанную кодовую вершину ${admissible.codeTip} или содержит код поверх неё. Используй: bb orchestrator delegate ${taskKey} --level spec --from ${admissible.codeTip}`,
+            );
+          }
+        }
+        if (admissible.codeTip && admissible.admissible) {
+          continueFrom = resolvedBase;
+        }
+        }
+      } else {
+        const probe = await isAdmissibleAmendBase(store, deps.cmd, deps.repoRoot, specOpeningTask, policy, baseline, { baselineSha: baseline });
+        if (!probe.ok && probe.reason === "ambiguous") {
+          throw specAmendAmbiguousError(probe.candidates);
+        }
+        if (!probe.ok) {
+          throw new OrchestratorError(
+            "spec-amend-base-mismatch",
+            `spec-amend-base-mismatch: git-error при поиске доказанной кодовой вершины; раздача отклонена до записи`,
+          );
+        }
+        if (probe.ok && probe.codeTip) continueFrom = probe.codeTip;
+      }
+    }
   } else if (
     role === "executor" &&
     !params.from &&
@@ -1365,6 +1545,37 @@ export async function runDelegate(
       return { firstFailure };
     };
 
+    const throwIfSpecReviewAmendBaseMismatch = async (
+      rangeResult?: SpecReviewRangeResult,
+    ): Promise<void> => {
+      if (!preSpecAmendSha || !specBaseSha || specBaseSha === preSpecAmendSha) return;
+      const step = taskRow && deps.cmd && deps.repoRoot
+        ? await specAmendNextStep(
+            {
+              store,
+              cmd: deps.cmd,
+              repoRoot: deps.repoRoot,
+              policy,
+              mode: delegateGraphMode === "strict" ? "strict" : "shadow",
+              now: deps.now,
+            },
+            taskRow,
+            "recovered",
+            preSpecAmendSha,
+          )
+        : { nextCommand: undefined, nextStep: "" };
+      const nextCommand = step.nextCommand ?? `bb orchestrator delegate ${taskKey} --level spec --from ${preSpecAmendSha}`;
+      throw specReviewInvalidRangeError({
+        taskKey,
+        reason: "amend-base-mismatch",
+        detail: `в цикле правки спецификации baseSha обязан равняться восстановленной pre_spec_amend_sha ${preSpecAmendSha}; используй: ${nextCommand}`,
+        baseSha: specBaseSha,
+        headSha: specHeadSha,
+        rangeResult,
+        nextCommand,
+      });
+    };
+
     let inferredSpecReview = false;
     if (isExplicitSpecReview) {
       repoIdentity = await resolveRepoIdentity(deps.cmd, deps.repoRoot);
@@ -1403,17 +1614,8 @@ export async function runDelegate(
       const rangeCheck = resolved!.range!;
       specPaths = [...rangeCheck.specPaths];
 
+      await throwIfSpecReviewAmendBaseMismatch(rangeCheck);
       if (preSpecAmendSha) {
-        if (specBaseSha !== preSpecAmendSha) {
-          throw specReviewInvalidRangeError({
-            taskKey,
-            reason: "amend-base-mismatch",
-            detail: `в цикле правки спецификации baseSha обязан равняться pre_spec_amend_sha ${preSpecAmendSha}; используй: bb orchestrator delegate ${taskKey} --level review --kind spec_review --base-sha ${preSpecAmendSha} --from ${specHeadSha}`,
-            baseSha: specBaseSha,
-            headSha: specHeadSha,
-            rangeResult: rangeCheck,
-          });
-        }
         const baseline = resolveSpecContractBaseline(store, taskKey);
         if (baseline) {
           const drift = await computeSpecDriftPaths(deps.cmd!, deps.repoRoot!, baseline.specSha, specBaseSha!);
@@ -1455,6 +1657,7 @@ export async function runDelegate(
             specBaseSha = resolved.baseSha;
             specPaths = [...resolved.range.specPaths];
             repoIdentity = identity;
+            await throwIfSpecReviewAmendBaseMismatch(resolved.range);
             const baseline = resolveSpecContractBaseline(store, taskKey);
             if (baseline && specBaseSha && baseline.specSha !== specBaseSha) {
               const drift = await computeSpecDriftPaths(deps.cmd, deps.repoRoot, baseline.specSha, specBaseSha).catch(() => null);

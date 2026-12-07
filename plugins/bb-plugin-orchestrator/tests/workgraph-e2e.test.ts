@@ -113,8 +113,14 @@ function fakeCmd(
         if (c === "git" && a[0] === "rev-parse" && a[1]?.startsWith("refs/heads/")) {
           return { exitCode: 0, stdout: "3333333333333333333333333333333333333333", stderr: "" };
         }
-        if (c === "git" && a[0] === "rev-parse" && a[1] === "--verify") {
-          return { exitCode: 0, stdout: "0000000000000000000000000000000000000001", stderr: "" };
+        if (c === "git" && a[0] === "rev-parse" && a.includes("--verify")) {
+          const rev = a.at(-1) ?? "";
+          const commit = rev.replace(/\^\{commit\}$/, "");
+          return {
+            exitCode: 0,
+            stdout: /^[0-9a-f]{40}$/i.test(commit) ? commit : "0000000000000000000000000000000000000001",
+            stderr: "",
+          };
         }
         if (c === "git" && a[0] === "merge-base" && a[1] === "--is-ancestor") {
           return { exitCode: 0, stdout: "", stderr: "" };
@@ -1200,10 +1206,13 @@ test("PLUG-432 full auto amendment cycle: review target spec → amended spec re
     acceptance_sha: "a".repeat(40),
   } as any);
 
+  const cmd = createCmd();
   const rejected = await runReject(key, "spec", "review-target-spec", {
     store,
     ctx: {} as any,
     workGraphMode: "strict",
+    cmd,
+    repoRoot: dir,
   });
   assert.equal(rejected.ok, true);
   assert.equal(rejected.task.node, "spec");
@@ -1223,7 +1232,6 @@ test("PLUG-432 full auto amendment cycle: review target spec → amended spec re
   store.setStatusIf(specWriter.id, "running", "done");
   (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(newSpecSha, specWriter.id);
 
-  const cmd = createCmd();
   const tddCalls: unknown[] = [];
   const queueDeps = {
     policy: LEGACY_REVIEW_POLICY,
@@ -1362,10 +1370,13 @@ for (const variant of ["no-contract", "drift"] as const) {
       spec_sha: contractSha,
       acceptance_sha: "a".repeat(40),
     } as any);
+    const cmd = createCmd();
     const rejected = await runReject(key, "spec", "review-target-spec", {
       store,
       ctx: {} as any,
       workGraphMode: "strict",
+      cmd,
+      repoRoot: dir,
     });
     assert.equal(rejected.task.node, "spec");
 
@@ -1382,7 +1393,6 @@ for (const variant of ["no-contract", "drift"] as const) {
     store.setStatusIf(specWriter.id, "running", "done");
     (store as any).db.prepare("UPDATE delegations SET result_sha = ?, result_commits = 1 WHERE id = ?").run(newSpecSha, specWriter.id);
 
-    const cmd = createCmd();
     const queueDeps = {
       policy: LEGACY_REVIEW_POLICY,
       store,

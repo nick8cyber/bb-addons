@@ -602,6 +602,8 @@ test("§29.2: owner gate reject at pre_release can route to code, spec, or desig
     store,
     ctx: {},
     workGraphMode: "strict",
+    cmd: fakeCmd(),
+    repoRoot: "/tmp",
   });
   assert.equal(rejSpec.task.node, "spec");
   assert.equal(rejSpec.task.status, "running");
