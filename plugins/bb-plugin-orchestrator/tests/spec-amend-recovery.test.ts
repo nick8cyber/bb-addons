@@ -1,0 +1,649 @@
+// Regression tests for PLUG-480 §31.9: recovery of a post-code spec amendment
+// when task_queue.result_sha was lost.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { makeTempDir } from "./helpers/temp.js";
+import type { CmdRunner } from "../src/cmd.js";
+import { DelegationStore, MIGRATIONS, type TaskQueueRow } from "../src/store.js";
+import { parsePolicy, type Policy } from "../src/policy.js";
+import {
+  findVerifiedCodeTip,
+  inspectSpecReviewRange,
+  isAdmissibleAmendBase,
+} from "../src/spec-gate.js";
+import { recoverSpecAmendState, specAmendNextStep } from "../src/spec-amend-recovery.js";
+import { runReject, runResume, runRunQueue } from "../src/workgraph.js";
+
+const POLICY: Policy = parsePolicy(JSON.stringify({
+  version: 1,
+  levels: {
+    complex: { chain: ["complex"] },
+    spec: { role: "spec", chain: ["spec"] },
+    review: { role: "auditor", chain: ["review"] },
+  },
+  routes: {
+    complex: { preset: "complex", provider: "p" },
+    spec: { preset: "spec", provider: "p" },
+    review: { preset: "review", provider: "p" },
+  },
+})).policy!;
+
+function gitRepo(prefix = "plug480-"): {
+  dir: string;
+  run: (args: string[]) => string;
+  cmd: CmdRunner;
+} {
+  const dir = makeTempDir(prefix);
+  const run = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  run(["init", "-q", "-b", "main"]);
+  run(["config", "user.name", "Tester"]);
+  run(["config", "user.email", "test@test.local"]);
+  const cmd: CmdRunner = {
+    run: async (file, args, opts) => {
+      try {
+        const stdout = execFileSync(file, args, {
+          cwd: opts?.cwd ?? dir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { exitCode: 0, stdout, stderr: "" };
+      } catch (e: any) {
+        return {
+          exitCode: e.status ?? 1,
+          stdout: e.stdout ?? "",
+          stderr: e.stderr ?? "",
+        };
+      }
+    },
+  };
+  return { dir, run, cmd };
+}
+
+function commitFile(run: (args: string[]) => string, dir: string, file: string, text: string, message: string): string {
+  mkdirSync(join(dir, file.split("/").slice(0, -1).join("/") || "."), { recursive: true });
+  writeFileSync(join(dir, file), text);
+  run(["add", file]);
+  run(["commit", "-qm", message]);
+  return run(["rev-parse", "HEAD"]).trim();
+}
+
+function makeStore(): DelegationStore {
+  const db = new Database(":memory:");
+  for (const migration of MIGRATIONS) db.exec(migration);
+  return new DelegationStore(db);
+}
+
+function addTask(
+  store: DelegationStore,
+  key: string,
+  payload: Record<string, unknown> = {},
+  opts: { node?: string; status?: string; resultSha?: string | null } = {},
+): TaskQueueRow {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+    payload: JSON.stringify(payload),
+  });
+  store.updateTask(key, {
+    node: (opts.node ?? "spec") as any,
+    status: (opts.status ?? "running") as any,
+    result_sha: opts.resultSha ?? null,
+  } as any);
+  return store.getTask(key)!;
+}
+
+function addDoneDelegation(
+  store: DelegationStore,
+  key: string,
+  level: string,
+  resultSha: string,
+  at: number,
+): number {
+  const row = store.insert({
+    taskKey: key,
+    projectId: "proj_test",
+    coordinatorThreadId: "thr_coord",
+    level,
+    route: level,
+    preset: level,
+    provider: "p",
+    now: at,
+  });
+  store.setStatus(row.id, "running");
+  store.setStatusIf(row.id, "running", "done");
+  (store as any).db.prepare(
+    "UPDATE delegations SET result_sha = ?, created_at = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+  ).run(resultSha, at, at, at, row.id);
+  return row.id;
+}
+
+function fixtureWithCode(key = "PLUG-480T") {
+  const { dir, run, cmd } = gitRepo();
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  run(["checkout", "-qb", "task-code", s1]);
+  const c = commitFile(run, dir, "src/code.ts", "export const c = 1;\n", "feat: code tip");
+  run(["checkout", "-q", "main"]);
+  const m = commitFile(run, dir, "docs/specs/MAIN.md", "main without code\n", "docs: main after S1");
+  const store = makeStore();
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    specSha: s1,
+    approvalId: "appr:test",
+  });
+  return { dir, run, cmd, store, key, s1, c, m };
+}
+
+test("PLUG-480 acceptance 1: lost result_sha is recovered from a done code delegation", async () => {
+  const fx = fixtureWithCode("PLUG-480-1");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, { resultSha: null });
+  const delegationId = addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const task = fx.store.getTask(fx.key)!;
+  const tip = await findVerifiedCodeTip(fx.store, fx.cmd, fx.dir, task, POLICY);
+  assert.deepEqual(tip, {
+    ok: true,
+    sha: fx.c,
+    source: "delegation",
+    delegationId,
+    candidates: [fx.c],
+  });
+});
+
+test("PLUG-480 acceptance 2: the ancestry maximum wins over spec_amended_sha in both directions", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-max-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  run(["checkout", "-qb", "a", s1]);
+  const a = commitFile(run, dir, "src/a.ts", "export const a = 1;\n", "feat: a");
+  const c2 = commitFile(run, dir, "src/c2.ts", "export const c2 = 1;\n", "feat: c2");
+  const store = makeStore();
+  const key = "PLUG-480-2";
+  store.saveSpecContract({ taskKey: key, projectId: "proj_test", kind: "behavior_change", specSha: s1, approvalId: "appr:test" });
+  addTask(store, key, { spec_amended_sha: a }, { resultSha: null });
+  addDoneDelegation(store, key, "complex", c2, 1000);
+  let tip = await findVerifiedCodeTip(store, cmd, dir, store.getTask(key)!, POLICY);
+  assert.equal(tip.ok, true);
+  if (tip.ok) assert.equal(tip.sha, c2);
+
+  // Reverse order: the amendment commit itself is the newer descendant and wins.
+  const key2 = "PLUG-480-2R";
+  store.saveSpecContract({ taskKey: key2, projectId: "proj_test", kind: "behavior_change", specSha: s1, approvalId: "appr:test" });
+  addTask(store, key2, { spec_amended_sha: c2 }, { resultSha: null });
+  addDoneDelegation(store, key2, "complex", a, 2000);
+  tip = await findVerifiedCodeTip(store, cmd, dir, store.getTask(key2)!, POLICY);
+  assert.equal(tip.ok, true);
+  if (tip.ok) assert.equal(tip.sha, c2);
+});
+
+test("PLUG-480 acceptance 3: divergent tips are ambiguous; --code-tip selects and a non-candidate is invalid", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-diverge-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  run(["checkout", "-qb", "a", s1]);
+  const a = commitFile(run, dir, "src/a.ts", "export const a = 1;\n", "feat: a");
+  run(["checkout", "-qb", "c2", s1]);
+  const c2 = commitFile(run, dir, "src/c2.ts", "export const c2 = 1;\n", "feat: c2");
+  const store = makeStore();
+  const key = "PLUG-480-3";
+  store.saveSpecContract({ taskKey: key, projectId: "proj_test", kind: "behavior_change", specSha: s1, approvalId: "appr:test" });
+  addTask(store, key, { pre_spec_amend_sha: s1, previous_spec_sha: s1 }, { resultSha: null });
+  addDoneDelegation(store, key, "complex", a, 1000);
+  addDoneDelegation(store, key, "complex", c2, 2000);
+  const stuck = store.getTask(key)!;
+  const tip = await findVerifiedCodeTip(store, cmd, dir, stuck, POLICY);
+  assert.equal(tip.ok, false);
+  if (!tip.ok) {
+    assert.equal(tip.reason, "ambiguous");
+    assert.deepEqual(new Set(tip.candidates), new Set([a, c2]));
+  }
+
+  const invalid = await recoverSpecAmendState(
+    { store, cmd, repoRoot: dir, policy: POLICY, mode: "shadow", now: () => 5000 },
+    stuck,
+    { actor: "test", codeTip: s1 },
+  );
+  assert.equal(invalid.ok, false);
+  if (!invalid.ok) assert.equal(invalid.reason, "code-tip-invalid");
+
+  const recovered = await recoverSpecAmendState(
+    { store, cmd, repoRoot: dir, policy: POLICY, mode: "shadow", now: () => 5000 },
+    stuck,
+    { actor: "test", codeTip: c2 },
+  );
+  assert.equal(recovered.ok, true);
+  if (recovered.ok) {
+    assert.equal(recovered.outcome, "recovered");
+    assert.equal(recovered.task.result_sha, c2);
+    const payload = JSON.parse(recovered.task.payload ?? "{}");
+    assert.equal(payload.pre_spec_amend_sha, c2);
+    assert.equal(payload.spec_amend_code_tip.sha, c2);
+    assert.deepEqual(payload.spec_amend_code_tip.rejected, [a]);
+  }
+  const selectionTransition = store.listTransitions(key).find((row) => row.reason === "spec-amend-code-tip-selected");
+  assert.ok(selectionTransition, "human code-tip selection must keep its safety-critical audit reason");
+  assert.ok(!store.listTransitions(key).some((row) => row.reason === "spec-amend-base-recovered"));
+  const selectionAudit = JSON.parse(selectionTransition!.payload ?? "{}");
+  assert.equal(selectionAudit.event, "spec_amend_code_tip_selected");
+  assert.equal(selectionAudit.validation_outcome, "recovered");
+  assert.equal(selectionAudit.recovery_event, "spec_amend_recovered");
+  assert.equal(selectionAudit.invalid_pre_spec_amend_sha, s1);
+  assert.equal(selectionAudit.recovered_pre_spec_amend_sha, c2);
+});
+
+test("PLUG-480 review regression: --code-tip keeps its audit reason when the selected cycle is already valid", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-diverge-valid-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  run(["checkout", "-qb", "a", s1]);
+  const a = commitFile(run, dir, "src/a.ts", "export const a = 1;\n", "feat: a");
+  run(["checkout", "-qb", "c2", s1]);
+  const c2 = commitFile(run, dir, "src/c2.ts", "export const c2 = 1;\n", "feat: c2");
+  const store = makeStore();
+  const taskRef = "PLUG-480-VALID-TIP";
+  addTask(store, taskRef, { pre_spec_amend_sha: c2, previous_spec_sha: s1 }, { resultSha: null });
+  store.saveSpecContract({ taskKey: taskRef, projectId: store.getTask(taskRef)!.project_id, kind: "behavior_change", specSha: s1, approvalId: "appr:test" });
+  addDoneDelegation(store, taskRef, "complex", a, 1000);
+  addDoneDelegation(store, taskRef, "complex", c2, 2000);
+
+  const res = await recoverSpecAmendState(
+    { store, cmd, repoRoot: dir, policy: POLICY, mode: "shadow", now: () => 5000 },
+    store.getTask(taskRef)!,
+    { actor: "test", codeTip: c2 },
+  );
+
+  assert.equal(res.ok, true);
+  if (res.ok) assert.equal(res.outcome, "already-valid");
+  const row = store.listTransitions(taskRef).find((transition) => transition.reason === "spec-amend-code-tip-selected");
+  assert.ok(row, "explicit human selection must be audited even when validation is already-valid");
+  assert.ok(!store.listTransitions(taskRef).some((transition) => transition.reason === "spec-amend-base-recovered"));
+  const audit = JSON.parse(row!.payload ?? "{}");
+  assert.equal(audit.event, "spec_amend_code_tip_selected");
+  assert.equal(audit.validation_outcome, "already-valid");
+  assert.equal(audit.recovery_event, undefined);
+});
+
+test("PLUG-480 review regression: production opening picks newer done delegation C2 over stale task.result_sha A", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-open-c2-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  const a = commitFile(run, dir, "src/a.ts", "export const a = 1;\n", "feat: old code tip");
+  const c2 = commitFile(run, dir, "src/c2.ts", "export const c2 = 1;\n", "feat: newer code tip");
+  const store = makeStore();
+  const key = "PLUG-480-OPEN-C2";
+  addTask(store, key, { previous_spec_sha: s1 }, {
+    node: "review",
+    status: "running",
+    resultSha: a,
+  });
+  store.saveSpecContract({ taskKey: key, projectId: store.getTask(key)!.project_id, kind: "behavior_change", specSha: s1, approvalId: "appr:test" });
+  addDoneDelegation(store, key, "complex", c2, 2000);
+
+  const res = await runReject(key, "spec", "spec amendment", {
+    store,
+    ctx: { threadId: store.getTask(key)!.coordinator_thread_id } as any,
+    workGraphMode: "strict",
+    policy: POLICY,
+    cmd,
+    repoRoot: dir,
+    now: () => 7000,
+  });
+  const payload = JSON.parse(res.task.payload ?? "{}");
+  assert.equal(res.task.node, "spec");
+  assert.equal(payload.pre_spec_amend_sha, c2);
+});
+
+test("PLUG-480 review regression: production resume without repoRoot refuses before CAS and changes nothing", async () => {
+  const fx = fixtureWithCode("PLUG-480-NO-REPO");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, {
+    node: "review",
+    status: "blocked",
+    resultSha: fx.c,
+  });
+  const before = fx.store.getTask(fx.key)!;
+  const beforeTransitions = fx.store.listTransitions(fx.key).length;
+  const hadThreadId = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    const err = await runResume(fx.key, "spec", {
+      store: fx.store,
+      ctx: {} as any,
+      workGraphMode: "strict",
+      policy: POLICY,
+    }).then(() => null, (e) => e as any);
+    assert.equal(err?.code, "git-error");
+  } finally {
+    if (hadThreadId === undefined) delete process.env.BB_THREAD_ID;
+    else process.env.BB_THREAD_ID = hadThreadId;
+  }
+  assert.deepEqual(fx.store.getTask(fx.key), before);
+  assert.equal(fx.store.listTransitions(fx.key).length, beforeTransitions);
+});
+
+test("PLUG-480 acceptance 4: pre-S1 candidates are dropped and git timeout is fail-closed", async () => {
+  const fx = fixtureWithCode("PLUG-480-4");
+  // A commit before S1: branch the root commit, then make the task's only candidate there.
+  fx.run(["checkout", "-qb", "before-s1", `${fx.s1}^`]);
+  const before = commitFile(fx.run, fx.dir, "src/old.ts", "old\n", "old code");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, { resultSha: null });
+  addDoneDelegation(fx.store, fx.key, "complex", before, 1000);
+  let tip = await findVerifiedCodeTip(fx.store, fx.cmd, fx.dir, fx.store.getTask(fx.key)!, POLICY);
+  assert.deepEqual(tip, { ok: true, sha: null, candidates: [] });
+
+  const timingOut: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (args[0] === "merge-base") return { exitCode: 1, stdout: "", stderr: "timeout", timedOut: true };
+      return fx.cmd.run(file, args, opts);
+    },
+  };
+  tip = await findVerifiedCodeTip(fx.store, timingOut, fx.dir, fx.store.getTask(fx.key)!, POLICY);
+  assert.equal(tip.ok, false);
+  if (!tip.ok) assert.equal(tip.reason, "git-error");
+});
+
+test("PLUG-480 acceptance 5: S1 ancestor of M is insufficient when C is missing from M", async () => {
+  const fx = fixtureWithCode("PLUG-480-5");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, { resultSha: null });
+  addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const admissible = await isAdmissibleAmendBase(
+    fx.store,
+    fx.cmd,
+    fx.dir,
+    fx.store.getTask(fx.key)!,
+    POLICY,
+    fx.m,
+  );
+  assert.equal(admissible.ok, true);
+  if (admissible.ok) {
+    assert.equal(admissible.admissible, false);
+    assert.equal(admissible.reason, "not-descendant");
+    assert.equal(admissible.codeTip, fx.c);
+  }
+});
+
+test("PLUG-480 acceptance 8: strict reject uses the proven delegation tip and ambiguity refuses before transition", async () => {
+  const fx = fixtureWithCode("PLUG-480-8");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, {
+    node: "review",
+    status: "running",
+    resultSha: null,
+  });
+  addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const res = await runReject(fx.key, "spec", "spec amendment", {
+    store: fx.store,
+    ctx: { threadId: "thr_coord" } as any,
+    workGraphMode: "strict",
+    policy: POLICY,
+    cmd: fx.cmd,
+    repoRoot: fx.dir,
+    now: () => 7000,
+  });
+  assert.equal(res.task.node, "spec");
+  const payload = JSON.parse(res.task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, fx.c);
+  assert.equal(payload.previous_spec_sha, fx.s1);
+
+  const ambKey = "PLUG-480-8A";
+  fx.run(["checkout", "-qb", "amended", fx.c]);
+  const amended = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# amended\n", "docs: amended");
+  fx.run(["checkout", "-qb", "new-code", fx.c]);
+  const newerCode = commitFile(fx.run, fx.dir, "src/newer.ts", "export const n = 1;\n", "feat: divergent newer code");
+  fx.store.saveSpecContract({ taskKey: ambKey, projectId: "proj_test", kind: "behavior_change", specSha: fx.s1, approvalId: "appr:test" });
+  addTask(fx.store, ambKey, { previous_spec_sha: fx.s1, spec_amended_sha: amended }, {
+    node: "review",
+    status: "running",
+    resultSha: null,
+  });
+  addDoneDelegation(fx.store, ambKey, "complex", newerCode, 2000);
+  const before = fx.store.getTask(ambKey)!;
+  const err = await runReject(ambKey, "spec", "spec amendment", {
+    store: fx.store,
+    ctx: { threadId: "thr_coord" } as any,
+    workGraphMode: "strict",
+    policy: POLICY,
+    cmd: fx.cmd,
+    repoRoot: fx.dir,
+  }).then(() => null, (e) => e as any);
+  assert.equal(err?.code, "spec-amend-code-tip-ambiguous");
+  assert.deepEqual(fx.store.getTask(ambKey), before);
+});
+
+test("PLUG-480 acceptance 9/10: stuck spec/running recovers pre and result_sha without touching entered_at or dequeue", async () => {
+  const fx = fixtureWithCode("PLUG-480-9");
+  addTask(fx.store, fx.key, {
+    pre_spec_amend_sha: fx.m,
+    previous_spec_sha: fx.s1,
+    spec_gate_error: "stale",
+    spec_review_verdict: "CHANGES",
+  }, { node: "spec", status: "running", resultSha: null });
+  addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const before = fx.store.getTask(fx.key)!;
+  const enteredAt = before.entered_at;
+  const recovered = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow", now: () => 5000 },
+    before,
+    { actor: "test" },
+  );
+  assert.equal(recovered.ok, true);
+  if (!recovered.ok) return;
+  assert.equal(recovered.outcome, "recovered");
+  assert.equal(recovered.preSpecAmendSha, fx.c);
+  assert.equal(recovered.task.result_sha, fx.c);
+  assert.equal(recovered.task.entered_at, enteredAt);
+  assert.equal(recovered.task.node, "spec");
+  assert.equal(recovered.nextCommand, `bb orchestrator delegate ${fx.key} --level spec --from ${fx.c}`);
+  const payload = JSON.parse(recovered.task.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, fx.c);
+  assert.equal(payload.spec_gate_error, undefined);
+  assert.equal(payload.spec_review_verdict, undefined);
+  assert.equal(payload.spec_amend_history.at(-1).outcome, "recovered");
+  assert.ok(fx.store.listTransitions(fx.key).some((row) => row.reason === "spec-amend-base-recovered"));
+});
+
+test("PLUG-480 acceptance 9 e2e: strict run-queue recovers stuck spec and spec_review before delivery logic", async () => {
+  for (const [node, key] of [["spec", "PLUG-480-RQ-S"], ["spec_review", "PLUG-480-RQ-R"]] as const) {
+    const fx = fixtureWithCode(key);
+    addTask(fx.store, fx.key, {
+      pre_spec_amend_sha: fx.m,
+      previous_spec_sha: fx.s1,
+      spec_amend_started_at: 100,
+      node_entered_at: 5000,
+    }, { node, status: "running", resultSha: null });
+    addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+    const before = fx.store.getTask(fx.key)!;
+    const enteredAt = before.entered_at;
+    const transitionsBefore = fx.store.listTransitions(fx.key).length;
+
+    await runRunQueue({
+      store: fx.store,
+      workGraphMode: "strict",
+      cmd: fx.cmd,
+      repoRoot: fx.dir,
+      mergeBaseBranch: "main",
+      policy: POLICY,
+      now: () => 6000,
+    });
+
+    const after = fx.store.getTask(fx.key)!;
+    const payload = JSON.parse(after.payload ?? "{}");
+    assert.equal(after.node, node, `${node}: recovery must not move the task`);
+    assert.equal(after.status, "running", `${node}: recovery must not dequeue or block the task`);
+    assert.equal(after.entered_at, enteredAt, `${node}: CAS self-transition must preserve entered_at`);
+    assert.equal(after.result_sha, fx.c, `${node}: lost result_sha must be restored`);
+    assert.equal(payload.pre_spec_amend_sha, fx.c, `${node}: invalid base M must be replaced by C`);
+    const transitions = fx.store.listTransitions(fx.key);
+    assert.ok(transitions.length > transitionsBefore, `${node}: recovery audit transition must be written`);
+    assert.ok(transitions.some((row) => row.reason === "spec-amend-base-recovered"), `${node}: missing spec-amend-base-recovered audit`);
+    assert.ok(!transitions.some((row) => row.reason === "dequeue" || row.actor === "dequeue"), `${node}: destructive dequeue must not run`);
+  }
+});
+
+test("PLUG-480 acceptance 11: an invalid S2 is never offered again; a valid S2 is offered for spec_review", async () => {
+  const fx = fixtureWithCode("PLUG-480-11");
+  // Bad writer commit: docs on top of the wrong M base.
+  fx.run(["checkout", "-qb", "bad-writer", fx.m]);
+  const badS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# bad rewrite\n", "docs: bad rewrite");
+  addTask(fx.store, fx.key, {
+    pre_spec_amend_sha: fx.m,
+    previous_spec_sha: fx.s1,
+    spec_amend_started_at: 100,
+  }, { node: "spec", status: "running", resultSha: null });
+  addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  addDoneDelegation(fx.store, fx.key, "spec", badS2, 2000);
+  let task = fx.store.getTask(fx.key)!;
+  let step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow" },
+    task,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, `bb orchestrator delegate ${fx.key} --level spec --from ${fx.c}`);
+
+  // Good writer commit: clean docs-only descendant of C.
+  fx.run(["checkout", "-qb", "good-writer", fx.c]);
+  const goodS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# good rewrite\n", "docs: good rewrite");
+  addDoneDelegation(fx.store, fx.key, "spec", goodS2, 3000);
+  task = fx.store.getTask(fx.key)!;
+  step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow" },
+    task,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, `bb orchestrator delegate ${fx.key} --level review --kind spec_review --base-sha ${fx.c} --from ${goodS2}`);
+});
+
+test("PLUG-480 acceptance 12: strict next steps follow the spec/spec_review table", async () => {
+  const fx = fixtureWithCode("PLUG-480-12");
+  addTask(fx.store, fx.key, {
+    pre_spec_amend_sha: fx.c,
+    previous_spec_sha: fx.s1,
+    spec_amend_started_at: 100,
+  }, { node: "spec", status: "running", resultSha: null });
+  let task = fx.store.getTask(fx.key)!;
+  let step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+    task,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, `bb orchestrator delegate ${fx.key} --level spec --from ${fx.c}`);
+
+  fx.run(["checkout", "-qb", "strict-good-writer", fx.c]);
+  const goodS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# strict good rewrite\n", "docs: strict good rewrite");
+  addDoneDelegation(fx.store, fx.key, "spec", goodS2, 2000);
+  step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+    fx.store.getTask(fx.key)!,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, "bb orchestrator run-queue");
+
+  fx.store.updateTask(fx.key, { node: "spec_review" } as any);
+  step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+    fx.store.getTask(fx.key)!,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, "bb orchestrator run-queue");
+
+  const badKey = "PLUG-480-12B";
+  fx.store.saveSpecContract({ taskKey: badKey, projectId: "proj_test", kind: "behavior_change", specSha: fx.s1, approvalId: "appr:test" });
+  addTask(fx.store, badKey, {
+    pre_spec_amend_sha: fx.c,
+    previous_spec_sha: fx.s1,
+    spec_amend_started_at: 100,
+  }, { node: "spec_review", status: "running", resultSha: null });
+  fx.run(["checkout", "-qb", "strict-bad-writer", fx.m]);
+  const badS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# strict bad rewrite\n", "docs: strict bad rewrite");
+  addDoneDelegation(fx.store, badKey, "spec", badS2, 2000);
+  step = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+    fx.store.getTask(badKey)!,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(step.nextCommand, `bb orchestrator reject ${badKey} --target spec --reason spec-amend-base-recovered`);
+  assert.match(step.nextStep, new RegExp(`delegate ${badKey} --level spec --from ${fx.c}`));
+});
+
+test("PLUG-480 acceptance 13: reset, already-valid, and not-active are distinct non-destructive outcomes", async () => {
+  const fx = fixtureWithCode("PLUG-480-13");
+  const unrelatedBase = fx.run(["rev-parse", `${fx.s1}^`]).trim();
+  addTask(fx.store, fx.key, { pre_spec_amend_sha: unrelatedBase, previous_spec_sha: fx.s1 }, { resultSha: null });
+  const stuck = fx.store.getTask(fx.key)!;
+  const reset = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow", now: () => 6000 },
+    stuck,
+    { actor: "test" },
+  );
+  assert.equal(reset.ok, true);
+  if (reset.ok) {
+    assert.equal(reset.outcome, "reset");
+    assert.equal(reset.nextCommand, `bb orchestrator delegate ${fx.key} --level spec`);
+    const payload = JSON.parse(reset.task.payload ?? "{}");
+    assert.equal(payload.pre_spec_amend_sha, undefined);
+    assert.equal(payload.spec_amend_history.at(-1).outcome, "reset");
+  }
+  assert.equal(fx.store.getSpecContract(fx.key)!.spec_sha, fx.s1);
+  assert.ok(fx.store.listTransitions(fx.key).some((row) => row.reason === "spec-amend-cycle-reset"));
+
+  const validKey = "PLUG-480-13V";
+  fx.store.saveSpecContract({ taskKey: validKey, projectId: "proj_test", kind: "behavior_change", specSha: fx.s1, approvalId: "appr:test" });
+  addTask(fx.store, validKey, { pre_spec_amend_sha: fx.c, previous_spec_sha: fx.s1 }, { resultSha: null });
+  addDoneDelegation(fx.store, validKey, "complex", fx.c, 1000);
+  const beforeTransitions = fx.store.listTransitions(validKey).length;
+  const valid = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow" },
+    fx.store.getTask(validKey)!,
+    { actor: "test" },
+  );
+  assert.equal(valid.ok, true);
+  if (valid.ok) assert.equal(valid.outcome, "already-valid");
+  assert.equal(fx.store.listTransitions(validKey).length, beforeTransitions);
+
+  const inactiveKey = "PLUG-480-13N";
+  addTask(fx.store, inactiveKey, {}, { resultSha: null });
+  const inactive = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow" },
+    fx.store.getTask(inactiveKey)!,
+    { actor: "test" },
+  );
+  assert.equal(inactive.ok, true);
+  if (inactive.ok) {
+    assert.equal(inactive.outcome, "not-active");
+    assert.equal(inactive.nextCommand, undefined);
+  }
+});
+
+test("PLUG-480 acceptance 15: --no-renames exposes both paths of an ADR rename in the net diff", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-rename-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  mkdirSync(join(dir, "docs/adr"), { recursive: true });
+  writeFileSync(join(dir, "docs/adr/0001-old.md"), "# ADR\n\naccept the old decision\n");
+  run(["add", "docs/adr/0001-old.md"]);
+  run(["commit", "-qm", "docs: old adr"]);
+  const c = run(["rev-parse", "HEAD"]).trim();
+  run(["mv", "docs/adr/0001-old.md", "docs/adr/0002-new.md"]);
+  writeFileSync(join(dir, "docs/adr/0002-new.md"), "# ADR\n\naccept the old decision, renamed\n");
+  run(["add", "docs/adr"]);
+  run(["commit", "-qm", "docs: rename adr"]);
+  const s2 = run(["rev-parse", "HEAD"]).trim();
+  const range = await inspectSpecReviewRange(cmd, dir, c, s2);
+  assert.equal(range.ok, true);
+  assert.ok(range.specPaths.includes("docs/adr/0001-old.md"));
+  assert.ok(range.specPaths.includes("docs/adr/0002-new.md"));
+});

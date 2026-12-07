@@ -40,6 +40,9 @@ import {
   resolveHasSpecPath,
   resolveSpecContractBaseline,
   computeSpecDriftPaths,
+  isRealResultSha,
+  findVerifiedCodeTip,
+  collectSpecPostCodeEvidence,
   reviewedContractPaths,
   isDocOrSpecPath,
   splitDocPaths,
@@ -81,6 +84,10 @@ import {
   type PolicyChecksConfig,
 } from "./policy.js";
 import {
+  recoverSpecAmendState,
+  specAmendNextStep,
+} from "./spec-amend-recovery.js";
+import {
   TRANSITION_TABLE,
   resolveTransition,
   extractCounters,
@@ -92,6 +99,8 @@ import {
 } from "./transition-matrix.js";
 
 export {
+  recoverSpecAmendState,
+  specAmendNextStep,
   TRANSITION_TABLE,
   resolveTransition,
   extractCounters,
@@ -1655,6 +1664,12 @@ export async function runDequeue(
     resolution,
     now,
     actor: "owner",
+    verifiedCodeTip: await verifiedCodeTipForSpecTransition(
+      { store: deps.store, cmd: deps.cmd, repoRoot: deps.repoRoot },
+      task,
+      payloadObj,
+      resolution,
+    ),
   });
   payloadObj = transitionPayload;
   const res = deps.store.transitionTask(
@@ -1855,6 +1870,14 @@ export async function runReject(
     workGraphMode: WorkGraphMode;
     now?: () => number;
     policy?: Policy | null;
+    cmd?: CmdRunner;
+    repoRoot?: string;
+    /**
+     * PLUG-480: verified repository of the task for the code-tip proof on a
+     * transition into `spec`.  When supplied it is authoritative: `null`
+     * fails closed with `git-error` and `repoRoot` is never used instead.
+     */
+    resolveTaskRepoContext?: SpecTransitionRepoResolver;
     dispatchNode?: (
       task: TaskQueueRow,
       node: TaskNode,
@@ -1975,6 +1998,7 @@ async function runRejectInner(
       resolution,
       now,
       actor: "owner",
+      verifiedCodeTip: await verifiedCodeTipForSpecTransition(deps, task, rejectPayload, resolution),
     });
 
     const updates: Partial<TaskQueueRow> = {
@@ -2068,6 +2092,15 @@ async function runRejectInner(
     delete rejectPayload.spec_review_blockers;
     delete rejectPayload.spec_gate_error;
     delete rejectPayload.spec_gate_hint;
+    const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
+      store: deps.store,
+      task,
+      payload: rejectPayload,
+      resolution,
+      now,
+      actor: isOwner ? "owner" : "coordinator",
+      verifiedCodeTip: await verifiedCodeTipForSpecTransition(deps, task, rejectPayload, resolution),
+    });
 
     const res = deps.store.transitionTask(
       {
@@ -2079,7 +2112,7 @@ async function runRejectInner(
         actor: isOwner ? "owner" : "coordinator",
         reason: reason ?? "rejected",
         now,
-        updates: { payload: JSON.stringify(rejectPayload) },
+        updates: { payload: JSON.stringify(transitionPayload) },
       },
       now,
     );
@@ -2157,6 +2190,7 @@ async function runRejectInner(
       resolution,
       now,
       actor: isOwner ? "owner" : "coordinator",
+      verifiedCodeTip: await verifiedCodeTipForSpecTransition(deps, task, rejectPayload, resolution),
     });
     const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
     applyRouteEscalationUpdate(updates, transitionPayload);
@@ -2248,6 +2282,7 @@ async function runRejectInner(
       resolution,
       now,
       actor: isOwner ? "owner" : "coordinator",
+      verifiedCodeTip: await verifiedCodeTipForSpecTransition(deps, task, rejectPayload, resolution),
     });
     const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
     applyRouteEscalationUpdate(updates, transitionPayload);
@@ -2298,6 +2333,12 @@ export async function runResume(
     reopen?: boolean;
     cmd?: CmdRunner;
     repoRoot?: string;
+    /**
+     * PLUG-480: verified repository of the task for the code-tip proof on a
+     * transition into `spec`.  When supplied it is authoritative: `null`
+     * fails closed with `git-error` and `repoRoot` is never used instead.
+     */
+    resolveTaskRepoContext?: SpecTransitionRepoResolver;
     dispatchNode?: (
       task: TaskQueueRow,
       node: TaskNode,
@@ -2515,6 +2556,7 @@ export async function runResume(
       resolution,
       now,
       actor: "owner",
+      verifiedCodeTip: await verifiedCodeTipForSpecTransition(deps, task, blockedPayload, resolution),
     });
     const updates: Partial<TaskQueueRow> = { payload: JSON.stringify(transitionPayload) };
     applyRouteEscalationUpdate(updates, transitionPayload);
@@ -2626,6 +2668,11 @@ export async function runApprove(
     now?: () => number;
     /** §32.5 (PLUG-398): роли уровней для следования зеркала */
     policy?: Policy | null;
+    cmd?: CmdRunner;
+    repoRoot?: string;
+    resolveTaskRepoContext?: (
+      task: TaskQueueRow,
+    ) => Promise<{ repoRoot: string } | null> | { repoRoot: string } | null;
   },
 ): Promise<{ ok: boolean; task: TaskQueueRow }> {
   assertOwnerOnly(deps.ctx);
@@ -2671,29 +2718,78 @@ export async function runApprove(
   // write itself happens below, before finishSpecAmend state is committed.
   let amendmentContract: SpecContract | null = null;
   let amendmentApprovalId: string | undefined;
-  const amendPreSha =
+  let amendPreSha =
     typeof payloadObj.pre_spec_amend_sha === "string" ? payloadObj.pre_spec_amend_sha : null;
   if (task.node === "owner_gate" && gateStage === "pre_code" && amendPreSha) {
-    const baseline = resolveSpecContractBaseline(deps.store, key);
-    const headSha = task.spec_sha ?? (typeof payloadObj.spec_sha === "string" ? payloadObj.spec_sha : null);
+    let baseline = resolveSpecContractBaseline(deps.store, key);
+    let headSha = task.spec_sha ?? (typeof payloadObj.spec_sha === "string" ? payloadObj.spec_sha : null);
     if (!baseline || !headSha) {
       throw new OrchestratorError(
         "spec-gate-violation",
         `spec-gate-violation: правка спецификации задачи ${key} не имеет доказанной базы или вершины`,
       );
     }
-    const tRepo = (deps as any).resolveTaskRepoContext
+    const hasScopedRepoResolver = typeof (deps as any).resolveTaskRepoContext === "function";
+    const tRepo = hasScopedRepoResolver
       ? await Promise.resolve((deps as any).resolveTaskRepoContext(task)).catch(() => null)
       : null;
     const proj = task.project_id && (deps as any).resolveProject
       ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
       : (deps as any).project ?? null;
-    const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.ctx?.cwd;
+    const repoRoot = hasScopedRepoResolver
+      ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+      : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd);
     const cmdRunner: CmdRunner | undefined = (deps as any).cmd ?? (deps.ctx as any)?.cmd;
     if (!cmdRunner || !repoRoot) {
       throw new OrchestratorError(
         "spec-gate-violation",
         `spec-gate-violation: git недоступен для проверки правки спецификации задачи ${key}`,
+      );
+    }
+    // PLUG-480 §31.9 п.6.2: owner approval is an active consumer and repairs
+    // a stuck amendment before drift is computed.  A refusal leaves both the
+    // gate and the contract untouched.
+    const recovery = await recoverSpecAmendState(
+      {
+        store: deps.store,
+        cmd: cmdRunner,
+        repoRoot,
+        policy: deps.policy,
+        mode: deps.workGraphMode,
+        now: deps.now,
+      },
+      task,
+      { actor: "approve:owner" },
+    );
+    if (!recovery.ok) {
+      throw new OrchestratorError(
+        recovery.reason,
+        `${recovery.reason}: ${recovery.nextStep}`,
+        recovery.nextCommand,
+        recovery.candidates ? { candidates: recovery.candidates } : undefined,
+      );
+    }
+    if (recovery.task !== task) {
+      try {
+        payloadObj = recovery.task.payload ? JSON.parse(recovery.task.payload) : {};
+      } catch {
+        payloadObj = {};
+      }
+      amendPreSha = typeof payloadObj.pre_spec_amend_sha === "string" ? payloadObj.pre_spec_amend_sha : null;
+      headSha = recovery.task.spec_sha ?? (typeof payloadObj.spec_sha === "string" ? payloadObj.spec_sha : null);
+      if (!amendPreSha) {
+        throw new OrchestratorError(
+          "spec-gate-violation",
+          `spec-gate-violation: ошибочный цикл правки спецификации задачи ${key} был сброшен; повтори approve после штатного докодового порядка`,
+          recovery.nextCommand,
+        );
+      }
+    }
+    baseline = resolveSpecContractBaseline(deps.store, key);
+    if (!baseline || !headSha) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: правка спецификации задачи ${key} не имеет доказанной базы или вершины`,
       );
     }
     const drift = await computeSpecDriftPaths(cmdRunner, repoRoot, baseline.specSha, amendPreSha);
@@ -2949,7 +3045,7 @@ export async function runApprove(
         const proj = task.project_id && (deps as any).resolveProject
           ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
           : (deps as any).project ?? null;
-        const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.ctx?.cwd;
+        const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
         const cmdRunner = (deps as any).cmd ?? (deps.ctx as any)?.cmd;
         if (cmdRunner && repoRoot) {
           try {
@@ -4589,10 +4685,6 @@ function parsePayload(raw: string | null | undefined): Record<string, unknown> {
   }
 }
 
-function isRealResultSha(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) && !value.startsWith("sha-code-");
-}
-
 function clearSpecAmendCycleFields(payload: Record<string, unknown>): void {
   for (const key of [
     "pre_spec_amend_sha", "previous_spec_sha", "spec_amend_origin",
@@ -4663,13 +4755,17 @@ function applySpecAmendLifecycleToPayload(opts: {
   now: number;
   actor?: string;
   contractSpecSha?: string | null;
+  verifiedCodeTip?: string | null;
 }): void {
   const { task, payload, resolution, now, actor } = opts;
   if (resolution.action?.setPayload) Object.assign(payload, resolution.action.setPayload);
-  if (resolution.toNode === "spec" && !payload.pre_spec_amend_sha && isRealResultSha(task.result_sha)) {
+  const openingCodeTip = opts.verifiedCodeTip !== undefined
+    ? opts.verifiedCodeTip
+    : (isRealResultSha(task.result_sha) ? task.result_sha : null);
+  if (resolution.toNode === "spec" && !payload.pre_spec_amend_sha && isRealResultSha(openingCodeTip)) {
     const previous = opts.contractSpecSha ?? opts.store?.getSpecContract(task.task_key)?.spec_sha ?? task.spec_sha ??
       (typeof payload.spec_sha === "string" ? payload.spec_sha : null);
-    payload.pre_spec_amend_sha = typeof payload.spec_amended_sha === "string" ? payload.spec_amended_sha : task.result_sha;
+    payload.pre_spec_amend_sha = openingCodeTip;
     if (previous) payload.previous_spec_sha = previous;
     payload.spec_amend_origin = (resolution.action?.setPayload?.spec_amend_origin as string | undefined) ?? payload.spec_amend_origin ?? "reject";
     payload.spec_amend_from_node = task.node;
@@ -4783,6 +4879,78 @@ function applyRouteEscalationUpdate(
   if (payload.route_escalated === "feature") updates.route = "feature";
 }
 
+export type SpecTransitionRepoResolver = (
+  task: TaskQueueRow,
+) => Promise<{ repoRoot: string } | null> | { repoRoot: string } | null;
+
+async function verifiedCodeTipForSpecTransition(
+  deps: {
+    store: DelegationStore;
+    cmd?: CmdRunner;
+    repoRoot?: string;
+    policy?: Policy | null;
+    resolveTaskRepoContext?: SpecTransitionRepoResolver;
+  },
+  task: TaskQueueRow,
+  payload: Record<string, unknown>,
+  resolution: TransitionResolution,
+): Promise<string | null | undefined> {
+  if (resolution.ruleId === "rule-75-dequeue") return null;
+  if (resolution.toNode !== "spec") return undefined;
+  if (payload.pre_spec_amend_sha) return undefined;
+  // PLUG-480 §31.9 п.3.1: production transitions fail closed when the git
+  // evidence needed for findVerifiedCodeTip is unavailable.  The legacy
+  // task.result_sha fallback exists only inside the pure lifecycle helper for
+  // isolated unit tests, never as a production substitute.
+  // A scoped resolver (owner RPC / CLI) is authoritative: an unconfirmed
+  // repository is a git-error, never a silent fallback to process.cwd() or a
+  // foreign caller cwd.
+  let repoRoot = deps.repoRoot;
+  if (typeof deps.resolveTaskRepoContext === "function") {
+    // No candidate at all (same filters as findVerifiedCodeTip) → `sha: null`
+    // without any git call; a return into spec before the first code result
+    // needs no repository.
+    const evidence = collectSpecPostCodeEvidence(deps.store, task.task_key, deps.policy, task);
+    if (!evidence.executorEvidence && !evidence.taskEvidence) return null;
+    const scoped = await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null);
+    repoRoot = scoped?.repoRoot || undefined;
+    if (!repoRoot) {
+      throw new OrchestratorError(
+        "git-error",
+        `git-error: невозможно доказать кодовую вершину задачи ${task.task_key}: репозиторий задачи не подтверждён (рабочая копия координатора не найдена или текущий каталог принадлежит другому репозиторию)`,
+        "Переход в spec не выполнен; повтори команду из рабочей копии репозитория задачи",
+      );
+    }
+  }
+  if (!deps.cmd || !repoRoot) {
+    throw new OrchestratorError(
+      "git-error",
+      `git-error: невозможно доказать кодовую вершину задачи ${task.task_key}: git runner или корень репозитория недоступен`,
+      "Переход в spec не выполнен; повтори команду из рабочей копии репозитория или восстанови контекст репозитория",
+    );
+  }
+  const tip = await findVerifiedCodeTip(deps.store, deps.cmd, repoRoot, task, deps.policy);
+  if (!tip.ok) {
+    if (tip.reason === "git-error") {
+      throw new OrchestratorError(
+        "git-error",
+        `git-error: не удалось доказать кодовую вершину задачи ${task.task_key}: ${tip.detail}`,
+        "Повтори команду после восстановления git; переход не выполнен",
+      );
+    }
+    const commands = tip.candidates
+      .map((sha) => `bb orchestrator recover-spec-amend ${task.task_key} --code-tip ${sha}`)
+      .join("; ");
+    throw new OrchestratorError(
+      "spec-amend-code-tip-ambiguous",
+      `spec-amend-code-tip-ambiguous: у задачи ${task.task_key} расходящиеся завершённые кодовые вершины: ${tip.candidates.join(", ")}`,
+      `Выбери доказанную вершину: ${commands}`,
+      { candidates: tip.candidates },
+    );
+  }
+  return tip.sha;
+}
+
 function transitionPayloadWithSpecAmendLifecycle(opts: {
   store: DelegationStore;
   task: TaskQueueRow;
@@ -4790,6 +4958,7 @@ function transitionPayloadWithSpecAmendLifecycle(opts: {
   resolution: TransitionResolution;
   now: number;
   actor?: string;
+  verifiedCodeTip?: string | null;
 }): Record<string, unknown> {
   const nextPayload = { ...opts.payload };
   applySpecAmendLifecycleToPayload({ ...opts, payload: nextPayload });
@@ -5353,8 +5522,21 @@ export async function runRunQueue(
             advancedCount++;
           }
         } catch (e) {
-          if ((e as any)?.code === "spec-gate-violation") {
+          if ((e as any)?.code === "spec-amend-code-tip-ambiguous") {
+            // PLUG-480 §31.9 п.6.2: strict run-queue records the ambiguity as
+            // gate diagnostics and waits for an explicit recover --code-tip;
+            // it must not perform the transition or crash the whole pass.
+            const current = deps.store.getTask(task.task_key);
+            if (current) {
+              const diagnostics = parsePayload(current.payload);
+              diagnostics.spec_gate_error = "spec-amend-code-tip-ambiguous";
+              diagnostics.spec_gate_hint = (e as any).hint ?? (e as any).message;
+              deps.store.updateTask(task.task_key, { payload: JSON.stringify(diagnostics) });
+            }
+          } else if ((e as any)?.code === "spec-gate-violation") {
             deps.log?.warn?.(`orchestrator: task ${task.task_key} failed spec-before-code gate: ${(e as any).message}`);
+          } else if ((e as any)?.code === "git-error") {
+            deps.log?.warn?.(`orchestrator: task ${task.task_key} failed verified code tip check: ${(e as any).message}`);
           }
         }
       }
@@ -6834,12 +7016,51 @@ async function advanceActiveTask(
   transitions: TaskTransitionRow[],
 ): Promise<boolean> {
   const normKey = normalizeTaskKey(task.task_key);
-  const payload = parsePayload(task.payload);
+  let payload = parsePayload(task.payload);
   const taskProject = await resolveWorkgraphProject(task, deps, repoRoot);
   const acceptanceDir = resolveWorkgraphAcceptanceDir(taskProject);
   const delegations = deps.store.delegationsByTask(task.task_key);
   const latestDelegation = getActiveDelegationForTask(task, delegations, deps.store);
   const now = deps.now ? deps.now() : Date.now();
+
+  // PLUG-480 §31.9 п.6.2: run-queue repairs a stuck amendment before the
+  // spec/spec_review delivery logic compares ranges.  Shadow reconciliation
+  // uses dryRun only and never writes SQLite from the read-only pass.
+  if ((task.node === "spec" || task.node === "spec_review") && payload.pre_spec_amend_sha && deps.cmd) {
+    const taskMode = deps.getWorkGraphMode
+      ? deps.getWorkGraphMode(task.project_id)
+      : resolveWorkGraphMode(task.project_id, deps.workGraphMode, deps.workGraphProjects);
+    const recovery = await recoverSpecAmendState(
+      {
+        store: deps.store,
+        cmd: deps.cmd,
+        repoRoot,
+        policy: deps.policy,
+        mode: taskMode,
+        now: deps.now,
+      },
+      task,
+      { actor: "run-queue", dryRun: taskMode === "shadow" },
+    );
+    if (!recovery.ok) {
+      if (recovery.reason === "git-error") return false;
+      if (!taskMode || taskMode !== "shadow") {
+        const diagnostics = {
+          ...payload,
+          spec_gate_error: recovery.reason,
+          spec_gate_hint: recovery.nextStep,
+        };
+        deps.store.updateTask(task.task_key, { payload: JSON.stringify(diagnostics) });
+        payload = diagnostics;
+        task.payload = JSON.stringify(diagnostics);
+      }
+      return false;
+    }
+    if (recovery.task !== task && recovery.outcome !== "already-valid" && recovery.outcome !== "not-active") {
+      task = recovery.task;
+      payload = parsePayload(task.payload);
+    }
+  }
 
   // §28.2 п. 5: Сброс будильника узла при получении нового доказательства:
   // 1) Новый коммит в ветке задачи task.branch
@@ -7999,10 +8220,10 @@ async function advanceActiveTask(
           };
         }
 
-        const buildSpecReviewUpdates = (lifecycleTask: TaskQueueRow): {
+        const buildSpecReviewUpdates = async (lifecycleTask: TaskQueueRow): Promise<{
           updates: Partial<TaskQueueRow>;
           transitionPayload: Record<string, unknown>;
-        } => {
+        }> => {
           const transitionPayload = transitionPayloadWithSpecAmendLifecycle({
             store: deps.store,
             task: lifecycleTask,
@@ -8010,6 +8231,12 @@ async function advanceActiveTask(
             resolution,
             now,
             actor: "run-queue",
+            verifiedCodeTip: await verifiedCodeTipForSpecTransition(
+              { store: deps.store, cmd: deps.cmd, repoRoot, policy: deps.policy },
+              lifecycleTask,
+              payload,
+              resolution,
+            ),
           });
           const updates: Partial<TaskQueueRow> = {
             payload: JSON.stringify({
@@ -8032,7 +8259,7 @@ async function advanceActiveTask(
           applyRouteEscalationUpdate(updates, transitionPayload);
           return { updates, transitionPayload };
         };
-        let { updates } = buildSpecReviewUpdates(task);
+        let { updates } = await buildSpecReviewUpdates(task);
 
         // §31.9 (PLUG-441, заход 7, заход 13): проверка гейта спеки выполняется до
         // CAS-перехода в code. В auto-режиме не создаём синтетический approvalId
@@ -8087,7 +8314,7 @@ async function advanceActiveTask(
           // the revoked contract stays revoked and the cycle stays open.
           if (typeof payload.pre_spec_amend_sha === "string") {
             const freshTask = deps.store.getTask(task.task_key) ?? task;
-            const rebuilt = buildSpecReviewUpdates(freshTask);
+            const rebuilt = await buildSpecReviewUpdates(freshTask);
             if (typeof rebuilt.transitionPayload.pre_spec_amend_sha === "string") {
               await recordSpecGateRefusal({
                 deps,
@@ -8675,6 +8902,12 @@ async function advanceActiveTask(
           resolution,
           now,
           actor: "run-queue",
+          verifiedCodeTip: await verifiedCodeTipForSpecTransition(
+            { store: deps.store, cmd: deps.cmd, repoRoot, policy: deps.policy },
+            task,
+            payload,
+            resolution,
+          ),
         });
         const updates: Partial<TaskQueueRow> = {
           payload: JSON.stringify({
@@ -8858,6 +9091,12 @@ async function advanceActiveTask(
           resolution,
           now,
           actor: "run-queue",
+          verifiedCodeTip: await verifiedCodeTipForSpecTransition(
+            { store: deps.store, cmd: deps.cmd, repoRoot, policy: deps.policy },
+            task,
+            payload,
+            resolution,
+          ),
         });
         const updates: Partial<TaskQueueRow> = {
           payload: JSON.stringify({

@@ -5845,6 +5845,12 @@ function setupPlug441SpecBranch(key: string): {
   return { dir, run, cmd, branch, baseSha, headSha, specPath };
 }
 
+function noGitEvidenceCmd(): CmdRunner {
+  return {
+    run: async () => ({ exitCode: 128, stdout: "", stderr: "unexpected git use in lifecycle-only test" }),
+  };
+}
+
 function createPlug441Store(): DelegationStore {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
@@ -6638,6 +6644,8 @@ test("§31.9 PLUG-441 review 2870: strict active spec_review refusal keeps state
           store,
           ctx: { threadId: "thr_other" } as any,
           workGraphMode: "strict",
+          cmd,
+          repoRoot: dir,
         },
       ),
     /owner-or-coordinator-only/,
@@ -6652,6 +6660,8 @@ test("§31.9 PLUG-441 review 2870: strict active spec_review refusal keeps state
       store,
       ctx: { threadId: "thr_coord" } as any,
       workGraphMode: "strict",
+      cmd,
+      repoRoot: dir,
       dispatchNode: async (_task, node) => {
         recoveryDispatches.push(node);
         return { ok: true, delegationId: 777 };
@@ -6697,6 +6707,8 @@ test("§31.9 PLUG-441 review 2870: strict reject recovers a legacy false code/ru
       store,
       ctx: { threadId: "thr_coord" } as any,
       workGraphMode: "strict",
+      cmd: noGitEvidenceCmd(),
+      repoRoot: "/tmp",
       dispatchNode: async (_task, node) => {
         recoveryDispatches.push(node);
         return { ok: true, delegationId: 778 };
@@ -7931,6 +7943,8 @@ test("§31.9 PLUG-461 strict release drift hints: feature/docs/fix/simple and re
       store: feature.store,
       ctx: { threadId: "thr_coord" } as any,
       workGraphMode: "strict",
+      cmd: feature.cmd,
+      repoRoot: feature.dir,
     },
   );
   assert.equal(recovered.ok, true);
@@ -8273,8 +8287,7 @@ test("§31.9 PLUG-432: a git timeout while computing amendment drift refuses spe
     },
     plug461DelegateDeps(fx.store, flaky, fx.dir, spawned),
   ));
-  assert.equal(err.code, "spec-review-invalid-range");
-  assert.equal((err as any).details?.reason, "git-error");
+  assert.equal(err.code, "git-error");
   assert.equal(fx.store.list().length, 0, "git-error refusal happens before store.insert");
   assert.equal(spawned.length, 0);
 });
@@ -8470,7 +8483,7 @@ test("§31.9 PLUG-432 П2: an open amendment with code on top of pre restarts th
   assert.equal(err.code, "spec-gate-violation");
   assert.equal(
     err.hint,
-    `сначала создай коммит спецификации поверх кода: bb orchestrator delegate ${key} --level spec --from ${codeSha}`,
+    `bb orchestrator delegate ${key} --level spec --from ${codeSha}`,
   );
 });
 

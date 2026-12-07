@@ -3045,6 +3045,275 @@ test("PLUG-432: runDelegate uses validated amendment bases and rejects invalid b
   }
 });
 
+test("PLUG-480: opening a post-code spec amendment rejects a base without the proven code tip before insert", async () => {
+  const dir = makeTempDir("plug480-open-delegate-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(dir, "README.md"), "root\n");
+  git(["add", "."]);
+  git(["commit", "-qm", "initial"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# S1\n");
+  git(["add", "docs/specs/spec.md"]);
+  git(["commit", "-qm", "docs: accepted spec"]);
+  const s1 = git(["rev-parse", "HEAD"]);
+  git(["checkout", "-qb", "task-code", s1]);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const delivered = true;\n");
+  git(["add", "src/code.ts"]);
+  git(["commit", "-qm", "feat: delivered code"]);
+  const c = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# S1\n\nrewrite docs only\n");
+  git(["commit", "-qam", "docs: clean rewrite"]);
+  const docsDescendant = git(["rev-parse", "HEAD"]);
+  git(["checkout", "-q", "main"]);
+  writeFileSync(join(dir, "docs/specs/main.md"), "main after S1 without C\n");
+  git(["add", "docs/specs/main.md"]);
+  git(["commit", "-qm", "docs: unrelated task code is absent"]);
+  const m = git(["rev-parse", "HEAD"]);
+
+  const makeTask = (key: string) => {
+    const { deps, store } = makeDeps({
+      cmd: createCmd(),
+      repoRoot: dir,
+      policyText: specPolicyText(),
+    });
+    // §31.9 PLUG-480 п.3.3 applies with an active work graph only; `off`
+    // keeps r33 behaviour (review #4879).
+    deps.workGraphMode = "shadow";
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+    } as any);
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_main",
+      kind: "behavior_change",
+      specPath: "docs/specs/spec.md",
+      specSha: s1,
+      approvalId: `appr:${key}`,
+    });
+    store.updateTask(key, {
+      result_sha: null,
+      payload: JSON.stringify({ previous_spec_sha: s1 }),
+    } as any);
+    const codeRow = store.insert({
+      taskKey: key,
+      coordinatorThreadId: "thr_coord",
+      projectId: "proj_main",
+      level: "complex",
+      route: "simple",
+      preset: "simple",
+      provider: "p",
+      now: 100,
+    });
+    store.setStatus(codeRow.id, "done");
+    (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(c, codeRow.id);
+    return { deps, store };
+  };
+
+  {
+    const key = "P480-OPEN-BAD";
+    const { deps, store } = makeTask(key);
+    const before = store.delegationsByTask(key).length;
+    const err = await runDelegate(
+      { taskKey: key, level: "spec", caller: COORDINATOR, from: m },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+    assert.equal(err?.code, "spec-amend-base-mismatch");
+    assert.match(err!.message, new RegExp(`--from ${c}`));
+    assert.equal(store.delegationsByTask(key).length, before);
+  }
+
+  for (const [key, from, expected] of [
+    ["P480-OPEN-C", c, c],
+    ["P480-OPEN-DOCS", docsDescendant, docsDescendant],
+  ] as const) {
+    const { deps, store } = makeTask(key);
+    const res = await runDelegate(
+      { taskKey: key, level: "spec", caller: COORDINATOR, from },
+      deps,
+    );
+    assert.equal(res.ok, true);
+    assert.equal(store.get(res.delegationId)!.continue_from, expected);
+  }
+});
+
+function setupPlug480ReviewRepo() {
+  const dir = makeTempDir("plug480-review-delegate-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(dir, "README.md"), "root\n");
+  git(["add", "."]);
+  git(["commit", "-qm", "initial"]);
+  mkdirSync(join(dir, "docs/specs"), { recursive: true });
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# S1\n");
+  git(["add", "docs/specs/spec.md"]);
+  git(["commit", "-qm", "docs: accepted spec"]);
+  const s1 = git(["rev-parse", "HEAD"]);
+
+  git(["checkout", "-qb", "task-code", s1]);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/code.ts"), "export const delivered = true;\n");
+  git(["add", "src/code.ts"]);
+  git(["commit", "-qm", "feat: delivered code"]);
+  const c = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# S2\n\nvalid rewrite\n");
+  git(["commit", "-qam", "docs: valid rewrite"]);
+  const s2 = git(["rev-parse", "HEAD"]);
+
+  git(["checkout", "-q", "main"]);
+  writeFileSync(join(dir, "docs/specs/main.md"), "main after S1 without C\n");
+  git(["add", "docs/specs/main.md"]);
+  git(["commit", "-qm", "docs: main without task code"]);
+  const m = git(["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, "docs/specs/spec.md"), "# bad S2\n\nrewrite from wrong base\n");
+  git(["commit", "-qam", "docs: wrong-base rewrite"]);
+  const badS2 = git(["rev-parse", "HEAD"]);
+  const remoteBase = makeTempDir("plug480-review-origin-");
+  const origin = join(remoteBase, "origin.git");
+  execFileSync("git", ["init", "--bare", origin]);
+  git(["remote", "add", "origin", origin]);
+  git(["push", "-q", "-u", "origin", "main"]);
+  execFileSync("git", ["-C", origin, "symbolic-ref", "HEAD", "refs/heads/main"]);
+  return { dir, s1, c, s2, m, badS2 };
+}
+
+function insertPlug480StuckTask(
+  store: DelegationStore,
+  key: string,
+  repo: ReturnType<typeof setupPlug480ReviewRepo>,
+  node: "spec" | "spec_review",
+) {
+  const linkedProjectId = JSON.parse(taskShowJson(key)).project.linkedBbProjectId as string;
+  store.insertTask({
+    taskKey: key,
+    projectId: linkedProjectId,
+    coordinatorThreadId: COORDINATOR.threadId,
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: linkedProjectId,
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key}`,
+  });
+  store.updateTask(key, {
+    node,
+    status: "running",
+    result_sha: null,
+    payload: JSON.stringify({
+      pre_spec_amend_sha: repo.m,
+      previous_spec_sha: repo.s1,
+      spec_amend_started_at: 100,
+    }),
+  } as any);
+  insertDoneExecutorResult(store, key, repo.c);
+}
+
+function plug480ReviewDeps(repo: ReturnType<typeof setupPlug480ReviewRepo>) {
+  const made = specReviewDeps(repo.dir);
+  made.deps.workGraphMode = "shadow";
+  return made;
+}
+
+test("PLUG-480 review regression: bare review auto-promoted to spec_review cannot bypass the amendment base invariant", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-BARE-BASE-M";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480StuckTask(store, key, repo, "spec");
+  const beforeDelegations = store.delegationsByTask(key).length;
+
+  const err = await runDelegate(
+    {
+      taskKey: key,
+      level: "review",
+      caller: COORDINATOR,
+      baseSha: repo.m,
+      from: repo.badS2,
+    },
+    deps,
+  ).then(() => null, (e) => e as OrchestratorError);
+
+  assert.equal(err?.code, "spec-review-invalid-range");
+  assert.equal(err?.details?.reason, "amend-base-mismatch");
+  assert.equal(err?.details?.nextCommand, `bb orchestrator delegate ${key} --level spec --from ${repo.c}`);
+  assert.match(err!.message, /baseSha обязан равняться восстановленной pre_spec_amend_sha/);
+  assert.equal(store.delegationsByTask(key).length, beforeDelegations, "refusal must happen before store.insert");
+  assert.ok(store.listTransitions(key).some((row) => row.reason === "spec-amend-base-recovered"), "the stuck base must be recovered before the invariant is enforced");
+});
+
+test("PLUG-480 acceptance 9 e2e: delegate --level spec automatically recovers a stuck amendment before insert", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-AUTO-SPEC";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480StuckTask(store, key, repo, "spec");
+  const before = store.getTask(key)!;
+  const enteredAt = before.entered_at;
+
+  const res = await runDelegate(
+    { taskKey: key, level: "spec", caller: COORDINATOR },
+    deps,
+  );
+
+  assert.equal(res.ok, true);
+  const after = store.getTask(key)!;
+  const payload = JSON.parse(after.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, repo.c);
+  assert.equal(after.result_sha, repo.c);
+  assert.equal(after.entered_at, enteredAt);
+  assert.equal(after.node, "spec");
+  assert.equal(after.status, "running");
+  assert.equal(store.get(res.delegationId)!.continue_from, repo.c);
+  assert.ok(store.listTransitions(key).some((row) => row.reason === "spec-amend-base-recovered"));
+  assert.ok(!store.listTransitions(key).some((row) => row.reason === "dequeue" || row.actor === "dequeue"));
+});
+
+test("PLUG-480 acceptance 9 e2e: delegate --level review --kind spec_review automatically recovers a stuck amendment", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-AUTO-SPEC-REVIEW";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480StuckTask(store, key, repo, "spec_review");
+  const before = store.getTask(key)!;
+  const enteredAt = before.entered_at;
+
+  const res = await runDelegate(
+    {
+      taskKey: key,
+      level: "review",
+      kind: "spec_review",
+      caller: COORDINATOR,
+      baseSha: repo.c,
+      from: repo.s2,
+    },
+    deps,
+  );
+
+  assert.equal(res.ok, true);
+  const after = store.getTask(key)!;
+  const payload = JSON.parse(after.payload ?? "{}");
+  assert.equal(payload.pre_spec_amend_sha, repo.c);
+  assert.equal(after.result_sha, repo.c);
+  assert.equal(after.entered_at, enteredAt);
+  const row = store.get(res.delegationId)!;
+  const attach = attachOf(row);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal(attach.baseSha, repo.c);
+  assert.equal(attach.headSha, repo.s2);
+  assert.ok(store.listTransitions(key).some((transition) => transition.reason === "spec-amend-base-recovered"));
+  assert.ok(!store.listTransitions(key).some((transition) => transition.reason === "dequeue" || transition.actor === "dequeue"));
+});
+
 test("PLUG-432: after amendment abort the next code delegation continues from the pre-code base", async () => {
   const repo = setupSpecAmendRepo();
   const { deps, store } = makeDeps({
@@ -3406,4 +3675,254 @@ test("§35.8 node-derived spec_review hard-fails invalid ranges instead of degra
     assert.equal(err?.code, "spec-review-invalid-range", `${variant}: ${err?.message}`);
     assert.equal(store.list().length, before, `${variant}: refusal happened before store.insert`);
   }
+});
+
+test("PLUG-480 review regression: first shadow admission with surviving contract/code evidence validates --from before insert", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-FIRST-SHADOW-BAD-BASE";
+  const { deps, store } = plug480ReviewDeps(repo);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key}`,
+  });
+  insertDoneExecutorResult(store, key, repo.c);
+  const beforeDelegations = store.delegationsByTask(key).length;
+
+  const err = await runDelegate(
+    { taskKey: key, level: "spec", caller: COORDINATOR, from: repo.m },
+    deps,
+  ).then(() => null, (e) => e as OrchestratorError);
+
+  assert.equal(err?.code, "spec-amend-base-mismatch");
+  assert.match(err!.message, /не содержит доказанную кодовую вершину/);
+  assert.equal(store.delegationsByTask(key).length, beforeDelegations, "invalid base must be rejected before store.insert");
+  assert.equal(store.getTask(key), null, "the read-only evidence view must not materialize task_queue");
+});
+
+test("PLUG-480 review regression: first shadow admission accepts the proven code tip as the amendment base", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-FIRST-SHADOW-GOOD-BASE";
+  const { deps, store } = plug480ReviewDeps(repo);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key}`,
+  });
+  insertDoneExecutorResult(store, key, repo.c);
+  const beforeDelegations = store.delegationsByTask(key).length;
+
+  const res = await runDelegate(
+    { taskKey: key, level: "spec", caller: COORDINATOR, from: repo.c },
+    deps,
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(store.delegationsByTask(key).length, beforeDelegations + 1);
+  assert.equal(store.get(res.delegationId)!.continue_from, repo.c);
+  assert.equal(store.getTask(key), null, "delegate itself still does not create the shadow task row");
+});
+
+test("PLUG-480 review regression: missing git context rejects post-code spec opening before insert", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-MISSING-GIT-CONTEXT";
+  const { deps, store } = plug480ReviewDeps(repo);
+  deps.cmd = undefined;
+  deps.repoRoot = undefined;
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key}`,
+  });
+  insertDoneExecutorResult(store, key, repo.c);
+  const beforeDelegations = store.delegationsByTask(key).length;
+
+  const err = await runDelegate(
+    { taskKey: key, level: "spec", caller: COORDINATOR, from: repo.c },
+    deps,
+  ).then(() => null, (e) => e as OrchestratorError);
+
+  assert.equal(err?.code, "git-error");
+  assert.match(err!.message, /post-code evidence/);
+  assert.equal(store.delegationsByTask(key).length, beforeDelegations, "git-error must happen before store.insert");
+  assert.equal(store.getTask(key), null);
+});
+
+test("PLUG-480 review regression: a spec task with no surviving post-code evidence may open without git context", async () => {
+  const { deps, store } = makeDeps({ policyText: specPolicyText() });
+  const key = "P480-PRE-CODE-NO-GIT";
+  const res = await runDelegate(
+    { taskKey: key, level: "spec", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.ok, true);
+  assert.equal(store.get(res.delegationId)!.task_key, key);
+});
+
+function addDivergentCodeTip(repo: ReturnType<typeof setupPlug480ReviewRepo>, name: string): string {
+  const git = (args: string[]) => execFileSync("git", args, { cwd: repo.dir, encoding: "utf8" }).trim();
+  const current = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  git(["checkout", "-qb", name, repo.s1]);
+  mkdirSync(join(repo.dir, "src"), { recursive: true });
+  writeFileSync(join(repo.dir, "src", `${name}.ts`), `export const ${name.replace(/[^a-z0-9]/gi, "_")} = 1;\n`);
+  git(["add", "."]);
+  git(["commit", "-qm", `feat: divergent ${name}`]);
+  const sha = git(["rev-parse", "HEAD"]);
+  git(["checkout", "-q", current]);
+  return sha;
+}
+
+function insertPlug480AcceptedTask(store: DelegationStore, key: string, s1: string, route = "feature") {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route,
+    level: "complex",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: s1,
+    approvalId: `appr:${key}`,
+  });
+  store.updateTask(key, { node: "review", status: "running", result_sha: null, payload: null } as any);
+}
+
+test("PLUG-480 review #4879: graph mode off keeps r33 spec delegation — completed code + --from <main> passes", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-OFF-FROM-MAIN";
+  const { deps, store } = specReviewDeps(repo.dir);
+  deps.workGraphMode = "off";
+  insertPlug480AcceptedTask(store, key, repo.s1);
+  insertDoneExecutorResult(store, key, repo.c);
+  const before = store.getTask(key)!;
+
+  const res = await runDelegate({ taskKey: key, level: "spec", caller: COORDINATOR, from: repo.m }, deps);
+
+  assert.equal(res.ok, true);
+  assert.equal(store.get(res.delegationId)!.continue_from, repo.m, "off mode does not rewrite --from to the code tip");
+  const after = store.getTask(key)!;
+  assert.equal(after.payload, before.payload, "off mode writes no amendment/recovery payload");
+  assert.ok(!store.listTransitions(key).some((row) => row.reason.startsWith("spec-amend")));
+});
+
+test("PLUG-480 review #4879: graph mode off with diverging completed code tips does not refuse spec delegation", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const taskRef = "P480-OFF-DIVERGENT";
+  const c2 = addDivergentCodeTip(repo, "off-divergent");
+  const { deps, store } = specReviewDeps(repo.dir);
+  deps.workGraphMode = "off";
+  insertPlug480AcceptedTask(store, taskRef, repo.s1);
+  insertDoneExecutorResult(store, taskRef, repo.c);
+  insertDoneExecutorResult(store, taskRef, c2);
+
+  const res = await runDelegate({ taskKey: taskRef, level: "spec", caller: COORDINATOR }, deps);
+
+  assert.equal(res.ok, true, "no spec-amend-code-tip-ambiguous in off mode");
+  assert.equal(store.get(res.delegationId)!.level, "spec");
+});
+
+test("PLUG-480 review #4879: graph mode off skips the git-error pre-check even without git context", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const key = "P480-OFF-NO-GIT";
+  const { deps, store } = specReviewDeps(repo.dir);
+  deps.workGraphMode = "off";
+  deps.cmd = undefined;
+  deps.repoRoot = undefined;
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key}`,
+  });
+  insertDoneExecutorResult(store, key, repo.c);
+
+  const res = await runDelegate({ taskKey: key, level: "spec", caller: COORDINATOR }, deps);
+  assert.equal(res.ok, true);
+});
+
+test("PLUG-480 review #4879: shadow task without an accepted contract S1 delegates spec from main after code", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const taskRef = "P480-SHADOW-NO-S1";
+  const { deps, store } = plug480ReviewDeps(repo);
+  store.insertTask({
+    taskKey: taskRef,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: "fix",
+    level: "complex",
+  } as any);
+  store.updateTask(taskRef, { node: "review", status: "running", result_sha: null } as any);
+  insertDoneExecutorResult(store, taskRef, repo.c);
+  const c2 = addDivergentCodeTip(repo, "no-s1-divergent");
+  insertDoneExecutorResult(store, taskRef, c2);
+
+  const res = await runDelegate({ taskKey: taskRef, level: "spec", caller: COORDINATOR, from: repo.m }, deps);
+
+  assert.equal(res.ok, true, "без S1 проверка открытия правки после кода не применяется (§31.9 PLUG-480 п. 3.3)");
+  assert.equal(store.get(res.delegationId)!.continue_from, repo.m);
+  assert.equal(JSON.parse(store.getTask(taskRef)!.payload ?? "{}").pre_spec_amend_sha, undefined);
+});
+
+test("PLUG-480 review #4879: ambiguous code tips list recover-spec-amend per candidate (and enqueue without a queue row)", async () => {
+  const repo = setupPlug480ReviewRepo();
+  const c2 = addDivergentCodeTip(repo, "ambig-divergent");
+
+  // Queue row present: recover commands only.
+  const key = "P480-AMBIG-HINT";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480AcceptedTask(store, key, repo.s1);
+  insertDoneExecutorResult(store, key, repo.c);
+  insertDoneExecutorResult(store, key, c2);
+  const before = store.delegationsByTask(key).length;
+  const err = await runDelegate({ taskKey: key, level: "spec", caller: COORDINATOR, from: repo.c }, deps)
+    .then(() => null, (e) => e as OrchestratorError);
+  assert.equal(err?.code, "spec-amend-code-tip-ambiguous");
+  const candidates = (err!.details as any).candidates as string[];
+  assert.deepEqual([...candidates].sort(), [repo.c, c2].sort());
+  for (const sha of candidates) {
+    assert.ok(err!.message.includes(`bb orchestrator recover-spec-amend ${key} --code-tip ${sha}`), sha);
+    assert.ok(String(err!.hint).includes(`bb orchestrator recover-spec-amend ${key} --code-tip ${sha}`), sha);
+  }
+  assert.equal(
+    err!.message.indexOf(`--code-tip ${candidates[0]}`) < err!.message.indexOf(`--code-tip ${candidates[1]}`),
+    true,
+    "commands keep the candidate order (newest first)",
+  );
+  assert.ok(!err!.message.includes("bb orchestrator enqueue"));
+  assert.equal(store.delegationsByTask(key).length, before, "refusal before store.insert");
+
+  // No queue row: enqueue precedes recover-spec-amend.
+  const key2 = "P480-AMBIG-NO-ROW";
+  store.saveSpecContract({
+    taskKey: key2,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: repo.s1,
+    approvalId: `appr:${key2}`,
+  });
+  insertDoneExecutorResult(store, key2, repo.c);
+  insertDoneExecutorResult(store, key2, c2);
+  const err2 = await runDelegate({ taskKey: key2, level: "spec", caller: COORDINATOR }, deps)
+    .then(() => null, (e) => e as OrchestratorError);
+  assert.equal(err2?.code, "spec-amend-code-tip-ambiguous");
+  const enqueueAt = err2!.message.indexOf(`bb orchestrator enqueue ${key2}`);
+  const recoverAt = err2!.message.indexOf(`bb orchestrator recover-spec-amend ${key2} --code-tip`);
+  assert.ok(enqueueAt >= 0 && recoverAt > enqueueAt, err2!.message);
+  assert.equal(store.getTask(key2), null);
 });
