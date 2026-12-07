@@ -938,48 +938,77 @@ test("repairs missing or invalid verdicts, validates additional fields, and stop
 
 test("the auditor role line is recognised with extra fields and they stay optional", async (t) => {
   const repo = setup(t);
-  const app = fixture(t, repo, (request) => request.count === 1
-    ? { text: 'Report\n{"verdict":"OK","blockers":0}' }
-    : (request.count === 2
-      ? { text: 'Report\n{"verdict":"CHANGES","blockers":1,"target":"spec"}' }
-      : { text: 'Report\n{"verdict":"OK","blockers":0}' }));
+  const app = fixture(t, repo, (request) => ({
+    text: ['Report\n{"verdict":"OK","blockers":0}',
+      'Report\n{"verdict":"CHANGES","blockers":1,"target":"spec"}',
+      'Report\n{"verdict":"OK","blockers":0}',
+      'Report\n{"verdict":"OK","blockers":0}'][request.count - 1],
+  }));
   const session = await app.newSession();
-  const system = (dict) => blockText("<system_instructions>\nSERVICE TEXT\n" + dict["role.mand.auditor"] + "\n</system_instructions>");
-  const legacy = await app.prompt(session, task("Legacy auditor review text", EN), [blockText(
-    "<system_instructions>\nSERVICE TEXT\nEnd the report with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":<number of blocking findings>} — the release pipeline reads it.\n</system_instructions>",
+  const wrap = (line) => blockText("<system_instructions>\nSERVICE TEXT\n" + line + "\n</system_instructions>");
+  const contractOn = () => {
+    assert.match(app.requests().at(-1).prompt, /Договор вердикта \/ Verdict contract/);
+    // поля из строки роли не становятся обязательными (orchestrator-graph §28.1)
+    assert.doesNotMatch(app.requests().at(-1).prompt, /Verdict contract[^\n]*"target":/);
+  };
+  const legacy = await app.prompt(session, task("Legacy auditor review text", EN), [wrap(
+    'End the report with the JSON line {"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>} — the release pipeline reads it.',
   )]);
   assert.equal(legacy.result?.stopReason, "end_turn", JSON.stringify(legacy.error));
   assert.equal(app.requests().length, 1);
   assert.equal(replyText(app.messages), 'Report\n{"verdict":"OK","blockers":0}');
-  const optional = await app.prompt(session, task("Optional target auditor review text", EN), [system(EN)]);
+  contractOn();
+  const optional = await app.prompt(session, task("Optional auditor review text", EN), [wrap(EN["role.mand.auditor"])]);
   assert.equal(optional.result?.stopReason, "end_turn", JSON.stringify(optional.error));
   assert.equal(app.requests().length, 2);
-  assert.match(replyText(app.messages), /Report\n\{"verdict":"CHANGES","blockers":1,"target":"spec"\}$/);
-  const withoutExtra = await app.prompt(session, task("Optional target auditor review two text", EN), [system(EN)]);
-  assert.equal(withoutExtra.result?.stopReason, "end_turn", JSON.stringify(withoutExtra.error));
+  assert.match(replyText(app.messages), /\{"verdict":"CHANGES","blockers":1,"target":"spec"\}$/);
+  contractOn();
+  const noExtraReply = await app.prompt(session, task("Plain reply auditor review text", EN), [wrap(EN["role.mand.auditor"])]);
+  assert.equal(noExtraReply.result?.stopReason, "end_turn", JSON.stringify(noExtraReply.error));
   assert.equal(app.requests().length, 3);
   assert.match(replyText(app.messages), /Report\n\{"verdict":"OK","blockers":0\}$/);
+  contractOn();
+  const twoExtra = await app.prompt(session, task("Two extra fields auditor review text", EN), [wrap(
+    'End the report with the JSON line {"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>,"target":"code"|"spec","scope":"diff"} — the release pipeline reads it.',
+  )]);
+  assert.equal(twoExtra.result?.stopReason, "end_turn", JSON.stringify(twoExtra.error));
+  assert.equal(app.requests().length, 4);
+  assert.match(replyText(app.messages), /Report\n\{"verdict":"OK","blockers":0\}$/);
+  contractOn();
 });
 
 test("only the role phrase enables the auditor contract", async (t) => {
   const repo = setup(t);
   const app = fixture(t, repo, () => ({ text: 'Report\n{"verdict":"BOGUS","blockers":-1}' }));
   const session = await app.newSession();
-  const plain = () => blockText("<system_instructions>\nSERVICE TEXT\nNo auditor line here\n</system_instructions>");
-  const noPhrase = await app.prompt(session, task("No phrase auditor review text", EN), [plain()]);
+  const wrap = (body) => blockText("<system_instructions>\nSERVICE TEXT\n" + body + "\n</system_instructions>");
+  const noContract = () =>
+    assert.doesNotMatch(app.requests().at(-1).prompt, /Договор вердикта \/ Verdict contract/);
+  const noPhrase = await app.prompt(session, task("No phrase auditor review text", EN), [wrap(
+    '{"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>,"target":"code"|"spec"}',
+  )]);
   assert.equal(noPhrase.result?.stopReason, "end_turn", JSON.stringify(noPhrase.error));
   assert.equal(app.requests().length, 1);
   assert.equal(replyText(app.messages), 'Report\n{"verdict":"BOGUS","blockers":-1}');
-  const newlineIn = await app.prompt(session, task("Newline auditor review text", EN), [blockText(
-    "<system_instructions>\nSERVICE TEXT\nEnd the report with the JSON line\n{\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":<number of blocking findings>}\n</system_instructions>",
+  noContract();
+  const newlineInTemplate = await app.prompt(session, task("Newline in template auditor review text", EN), [wrap(
+    'End the report with the JSON line {"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>\n,"target":"code"|"spec"} — the release pipeline reads it.',
   )]);
-  assert.equal(newlineIn.result?.stopReason, "end_turn", JSON.stringify(newlineIn.error));
+  assert.equal(newlineInTemplate.result?.stopReason, "end_turn", JSON.stringify(newlineInTemplate.error));
   assert.equal(app.requests().length, 2);
-  const noClosingBrace = await app.prompt(session, task("No closing brace auditor review text", EN), [blockText(
-    "<system_instructions>\nSERVICE TEXT\nEnd the report with the JSON line {\"verdict\":\"OK\"|\"CHANGES\",\"blockers\":<number of blocking findings>\n</system_instructions>",
+  noContract();
+  const newlineBefore = await app.prompt(session, task("Newline auditor review text", EN), [wrap(
+    'End the report with the JSON line\n{"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>}\n',
+  )]);
+  assert.equal(newlineBefore.result?.stopReason, "end_turn", JSON.stringify(newlineBefore.error));
+  assert.equal(app.requests().length, 3);
+  noContract();
+  const noClosingBrace = await app.prompt(session, task("No closing brace auditor review text", EN), [wrap(
+    'End the report with the JSON line {"verdict":"OK"|"CHANGES","blockers":<number of blocking findings>',
   )]);
   assert.equal(noClosingBrace.result?.stopReason, "end_turn", JSON.stringify(noClosingBrace.error));
-  assert.equal(app.requests().length, 3);
+  assert.equal(app.requests().length, 4);
+  noContract();
 });
 
 test("tool-round limit requests a final answer and a continuing tool response fails", async (t) => {
