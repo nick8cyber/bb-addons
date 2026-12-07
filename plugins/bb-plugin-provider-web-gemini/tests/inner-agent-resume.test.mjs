@@ -687,6 +687,12 @@ test("the verdict nudge tolerates extra fields only inside the template", () => 
   assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec')), false, "no closing brace");
   const withBreak = '{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(10) + '"extra":"y"}';
   assert.equal(journal.isContinueText(nudge(withBreak)), false, "newline inside template");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"APPROVE"|"REJECT","findings":[…],"extra":"y"}')), false, "release variant with extra field");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N junk}')), false, "junk after blockers without comma");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(13) + '"extra":"y"}')), false, "CR inside template");
+  assert.equal(journal.isContinueText(nudge('{"verdict":"OK"|"CHANGES","blockers":N,"target":"code"|"spec"},' + String.fromCharCode(8232) + '"extra":"y"}')), false, "Unicode line separator inside template");
+  const nudgeWithoutJson = "[orchestrator] заверши вердиктом: дождись проверок в этом же ходе (не фоном) и закончи строкой JSON";
+  assert.equal(journal.isContinueText(nudgeWithoutJson), false, "nudge without JSON");
 });
 
 test("a verdict nudge with target resumes the saved review turn", async (t) => {
