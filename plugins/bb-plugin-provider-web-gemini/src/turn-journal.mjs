@@ -29,6 +29,8 @@ const runFile = promisify(execFile);
 export const JOURNAL_VERSION = 1;
 const DEFAULT_RETENTION_MS = 86_400_000;
 const DEFAULT_MAX_RECORDS = 200;
+// §7.4.7 r22: сессия с хотя бы одним ходом failed хранится дольше — для разбора.
+const DEFAULT_FAILED_RETENTION_MS = 7 * 86_400_000;
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 
 export const journalPaths = (stateDir) => ({
@@ -372,6 +374,8 @@ export function readExchanges(stateDir, sessKey, turnNo) {
   const file = join(turnDir(stateDir, sessKey, turnNo), "exchanges.jsonl");
   return readExchangeLog(file).split("\n").filter(Boolean).map((line) => {
     const entry = JSON.parse(line);
+    // inner-agent §6 r22: запись restart (повтор хода после не-ответа) без текста.
+    if (entry?.kind === "restart" && entry.text === undefined) return entry;
     if (typeof entry?.text !== "string") throw new Error("saved exchange log is invalid");
     return entry;
   });
@@ -513,7 +517,13 @@ export function collectProtectedPaths(stateDir) {
 // незавершённые ходы защищены от чистки. Сверх maxRecords уходят самые старые
 // сессии без незавершённых ходов. retentionFor(entry) может дать срок хранения
 // по projectId записи (inner-agent.json state.retentionMs).
-export function pruneJournal(stateDir, { retentionMs = DEFAULT_RETENTION_MS, maxRecords = DEFAULT_MAX_RECORDS, now = Date.now(), retentionFor = null } = {}) {
+// §7.4.7 r22: сессия, в которой есть ход с исходом failed, живёт
+// failedRetentionMs (failedRetentionFor(entry) — по проекту) от updatedAt
+// записи сессии, но не меньше обычного срока. maxRecords действует как раньше.
+export function pruneJournal(stateDir, {
+  retentionMs = DEFAULT_RETENTION_MS, maxRecords = DEFAULT_MAX_RECORDS, now = Date.now(), retentionFor = null,
+  failedRetentionMs = DEFAULT_FAILED_RETENTION_MS, failedRetentionFor = null,
+} = {}) {
   const stats = { removedSessions: 0, keptActive: 0 };
   const survivors = [];
   const remove = (entry) => {
@@ -535,6 +545,14 @@ export function pruneJournal(stateDir, { retentionMs = DEFAULT_RETENTION_MS, max
     try {
       ttl = retentionFor?.(entry) ?? retentionMs;
     } catch {}
+    if (!entry.corrupt && now - updatedAt > ttl &&
+        listTurns(stateDir, entry.key).some((turn) => turn.record?.outcome === "failed")) {
+      let failedTtl = failedRetentionMs;
+      try {
+        failedTtl = failedRetentionFor?.(entry) ?? failedRetentionMs;
+      } catch {}
+      ttl = Math.max(ttl, failedTtl);
+    }
     if (entry.corrupt || now - updatedAt > ttl) {
       remove(entry);
       continue;

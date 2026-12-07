@@ -612,7 +612,7 @@ test("restart carries forward the absolute deadline and outgoing context budget"
 test("a repair requested before restart still consumes the saved round limit", async (t) => {
   const repo = setup(t);
   const first = fixture(t, repo, (request) => request.count === 1
-    ? { text: "Incomplete review without a verdict" }
+    ? { text: "Incomplete review without a verdict. " + "Detailed review note explaining the change in docs/notes.txt. ".repeat(7) }
     : new Promise(() => {}), { settings: { apply: { maxRepairRounds: 1 } } });
   const sessionId = await first.newSession();
   first.notifyPrompt(sessionId, task("Review the change", { ref: "review" }));
@@ -621,7 +621,7 @@ test("a repair requested before restart still consumes the saved round limit", a
   first.kill();
   await once(first.child, "exit");
 
-  const app = fixture(t, repo, () => ({ text: "Still missing a verdict" }), { stateDir: first.state });
+  const app = fixture(t, repo, () => ({ text: "Still missing a verdict. " + "Detailed follow-up note without the final JSON line. ".repeat(8) }), { stateDir: first.state });
   assert.ok((await app.loadSession(sessionId)).result);
   const reply = await app.prompt(sessionId, "Continue");
   assert.equal(reply.error?.data?.outcome, "failed");
