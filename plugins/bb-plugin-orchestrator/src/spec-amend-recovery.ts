@@ -82,6 +82,11 @@ function normalRecoveredStep(task: TaskQueueRow): string {
   return `база цикла восстановлена; узел ${task.node}/${task.status} продолжает штатный порядок${blocked}; bb orchestrator status ${task.task_key}`;
 }
 
+function resetFallbackStep(task: TaskQueueRow): string {
+  const blocked = task.status === "blocked" ? "; blocked — resume владельца" : "";
+  return `ошибочный цикл правки сброшен; узел ${task.node}/${task.status} продолжает штатный порядок${blocked}; bb orchestrator status ${task.task_key}`;
+}
+
 async function gitCommitExists(
   cmd: CmdRunner,
   repoRoot: string,
@@ -160,7 +165,10 @@ export async function specAmendNextStep(
         nextStep: "выбранная кодовая вершина записана; перепиши спецификацию от неё",
       };
     }
-    if (["code", "checks", "review", "design_check"].includes(task.node)) {
+    if (
+      ["code", "checks", "review", "design_check"].includes(task.node) &&
+      (task.status === "running" || task.status === "stalled")
+    ) {
       return {
         nextCommand: `bb orchestrator reject ${key} --target spec --reason spec-amend-code-tip-selected`,
         nextStep: `выбранная кодовая вершина записана; верни задачу в spec, затем выполни bb orchestrator delegate ${key} --level spec --from ${codeTip}`,
@@ -169,19 +177,19 @@ export async function specAmendNextStep(
     return { nextStep: normalRecoveredStep(task) };
   }
   if (outcome === "reset") {
-    if (mode === "strict" && task.node === "spec_review") {
-      return {
-        nextCommand: "bb orchestrator run-queue",
-        nextStep: "ошибочный цикл правки сброшен; конвейер продолжит докодовый порядок",
-      };
-    }
-    if (task.node === "spec") {
+    if (mode === "shadow" || (task.node === "spec" && task.status === "running")) {
       return {
         nextCommand: `bb orchestrator delegate ${key} --level spec`,
         nextStep: "ошибочный цикл правки сброшен; продолжи спецификацию докодовым порядком без --from",
       };
     }
-    return { nextStep: normalRecoveredStep(task) };
+    if (mode === "strict" && task.node === "spec_review" && task.status === "running") {
+      return {
+        nextCommand: "bb orchestrator run-queue",
+        nextStep: "ошибочный цикл правки сброшен; конвейер продолжит докодовый порядок",
+      };
+    }
+    return { nextStep: resetFallbackStep(task) };
   }
 
   const pre = preSha ?? null;
@@ -209,7 +217,7 @@ export async function specAmendNextStep(
     };
   }
 
-  if (task.node === "spec") {
+  if (task.node === "spec" && task.status === "running") {
     if (usableS2) {
       return {
         nextCommand: "bb orchestrator run-queue",
@@ -222,16 +230,19 @@ export async function specAmendNextStep(
     };
   }
   if (task.node === "spec_review") {
-    if (usableS2) {
+    if (usableS2 && task.status === "running") {
       return {
         nextCommand: "bb orchestrator run-queue",
         nextStep: "база цикла восстановлена; конвейер продолжит проверку правки",
       };
     }
-    return {
-      nextCommand: `bb orchestrator reject ${key} --target spec --reason spec-amend-base-recovered`,
-      nextStep: `база цикла восстановлена, но результат писателя не является чистым docs-потомком; после возврата выполни bb orchestrator delegate ${key} --level spec --from ${pre}`,
-    };
+    if (!usableS2 && (task.status === "running" || task.status === "stalled")) {
+      return {
+        nextCommand: `bb orchestrator reject ${key} --target spec --reason spec-amend-base-recovered`,
+        nextStep: `база цикла восстановлена, но результат писателя не является чистым docs-потомком; после возврата выполни bb orchestrator delegate ${key} --level spec --from ${pre}`,
+      };
+    }
+    return { nextStep: normalRecoveredStep(task) };
   }
   return { nextStep: normalRecoveredStep(task) };
 }
@@ -257,7 +268,7 @@ export async function recoverSpecAmendState(
   // §31.9 п.4.1: without an open cycle there is nothing to repair.  In
   // particular, opening a new post-code amendment must not be blocked by
   // unrelated candidate verification before `pre` exists.
-  if (!pre && !opts.codeTip) {
+  if (!pre && opts.codeTip === undefined) {
     return {
       ok: true,
       outcome: "not-active",
@@ -332,6 +343,13 @@ export async function recoverSpecAmendState(
         nextStep: `--code-tip обязан быть одним из кандидатов: ${tip.candidates.join(", ")}`,
       };
     }
+  } else if (opts.codeTip !== undefined) {
+    return {
+      ok: false,
+      reason: "code-tip-invalid",
+      ...(tip.candidates.length > 0 ? { candidates: tip.candidates } : {}),
+      nextStep: "--code-tip допускается только при расходящихся кодовых вершинах (ambiguous); расхождения нет, состояние не изменено",
+    };
   }
 
   let selectedTip: string | null = null;
@@ -400,7 +418,10 @@ export async function recoverSpecAmendState(
         }
         legacyValid = ancestor === "yes";
       }
-      if (!legacyValid) outcome = "reset";
+      if (!legacyValid) {
+        outcome = "reset";
+        effectivePre = null;
+      }
     }
   } else if (selectedTip) {
     outcome = "code-tip-selected";

@@ -4277,6 +4277,89 @@ export async function createPlugin(
     return null;
   };
 
+  /**
+   * PLUG-480 §31.9 п.6.1: common handler for CLI and RPC `recover-spec-amend`
+   * (following the `runReroute` §29.9 pattern). Normalizes the key, validates
+   * graph mode, caller role, active delegation, and repository binding, and
+   * returns the unified camelCase payload without undefined keys.
+   */
+  const runRecoverSpecAmend = async (input: {
+    taskKey: string;
+    codeTip?: string;
+    callerThreadId?: string | null;
+    projectId?: string | null;
+    callCwd?: string | null;
+  }) => {
+    const taskKey = normalizeTaskKey(input.taskKey);
+    const task = store.getTask(taskKey);
+    if (!task) {
+      throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
+    }
+    const taskPid =
+      (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ??
+      input.projectId ??
+      undefined;
+    const mode = getWorkGraphMode(taskPid);
+    if (mode === "off") {
+      throw new OrchestratorError(
+        "graph-disabled",
+        "graph-disabled: управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
+      );
+    }
+    const callerThreadId = input.callerThreadId ?? null;
+    const isOwner = callerThreadId === null;
+    if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
+      throw new OrchestratorError("permission-denied", "permission-denied: owner-or-coordinator-only");
+    }
+    const active = store.activeByTaskKey(taskKey);
+    if (active) {
+      throw new OrchestratorError(
+        "task-busy",
+        `task-busy: по задаче ${taskKey} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
+      );
+    }
+    const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
+      task,
+      taskPid ?? null,
+      input.callCwd ?? null,
+    );
+    if (!recoveryRepoCtx?.repoRoot) {
+      throw new OrchestratorError(
+        "git-error",
+        `git-error: невозможно восстановить amendment задачи ${taskKey}: репозиторий проекта недоступен или cwd не подтверждён как репозиторий задачи; восстановление не выполнялось`,
+        `Запусти команду из подтверждённой рабочей копии проекта задачи или восстанови координаторский worktree и повтори: bb orchestrator recover-spec-amend ${taskKey}; запись не выполнялась`,
+      );
+    }
+    let previousPreSpecAmendSha: string | undefined;
+    try {
+      const payload = task.payload ? JSON.parse(task.payload) : null;
+      if (payload && typeof payload.pre_spec_amend_sha === "string") {
+        previousPreSpecAmendSha = payload.pre_spec_amend_sha;
+      }
+    } catch {}
+    const result = await recoverSpecAmendState(
+      { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyLoad.policy, mode, now },
+      task,
+      { actor: isOwner ? "owner" : `coordinator:${callerThreadId}`, codeTip: input.codeTip },
+    );
+    if (!result.ok) {
+      throw new OrchestratorError(
+        result.reason,
+        result.nextStep,
+        result.nextCommand,
+        result.candidates ? { candidates: result.candidates } : undefined,
+      );
+    }
+    return {
+      ok: true as const,
+      outcome: result.outcome,
+      ...(result.preSpecAmendSha ? { preSpecAmendSha: result.preSpecAmendSha } : {}),
+      ...(previousPreSpecAmendSha ? { previousPreSpecAmendSha } : {}),
+      ...(result.nextCommand ? { nextCommand: result.nextCommand } : {}),
+      nextStep: result.nextStep,
+    };
+  };
+
   // §14 merge — deliberately NOT on the `delegate` queue (§16.8): the
   // autofix path calls `delegate`, which is queued itself; queuing the
   // outer merge would deadlock. The per-copy lock lives in merge.ts.
@@ -5218,64 +5301,12 @@ export async function createPlugin(
       };
     },
     async "recover-spec-amend"(input) {
-      const taskKey = normalizeTaskKey(input.taskKey);
-      const task = store.getTask(taskKey);
-      if (!task) {
-        throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
-      }
-      const taskPid = await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log });
-      const mode = getWorkGraphMode(taskPid);
-      if (mode === "off") {
-        throw new OrchestratorError(
-          "graph-disabled",
-          "управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
-        );
-      }
-      const callerThreadId = input.callerThreadId ?? null;
-      const isOwner = callerThreadId === null;
-      if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
-        throw new OrchestratorError("permission-denied", "permission-denied: owner-or-coordinator-only");
-      }
-      const active = store.activeByTaskKey(taskKey);
-      if (active) {
-        throw new OrchestratorError(
-          "task-busy",
-          `task-busy: по задаче ${taskKey} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
-        );
-      }
-      const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
-        task,
-        taskPid,
-        null,
-      );
-      if (!recoveryRepoCtx?.repoRoot) {
-        throw new OrchestratorError(
-          "git-error",
-          `git-error: невозможно восстановить amendment задачи ${taskKey}: подтверждённый репозиторий проекта недоступен; восстановление не выполнялось`,
-          "Восстанови рабочую копию проекта задачи или запусти CLI из подтверждённой рабочей копии; запись не выполнялась",
-        );
-      }
-      let previousPreSpecAmendSha: string | undefined;
-      try {
-        const payload = task.payload ? JSON.parse(task.payload) : null;
-        if (payload && typeof payload.pre_spec_amend_sha === "string") previousPreSpecAmendSha = payload.pre_spec_amend_sha;
-      } catch {}
-      const result = await recoverSpecAmendState(
-        { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyLoad.policy, mode, now },
-        task,
-        { actor: isOwner ? "owner" : `coordinator:${callerThreadId}`, codeTip: input.codeTip },
-      );
-      if (!result.ok) {
-        throw new OrchestratorError(result.reason, result.nextStep, result.nextCommand, result.candidates ? { candidates: result.candidates } : undefined);
-      }
-      return {
-        ok: true as const,
-        outcome: result.outcome,
-        ...(result.preSpecAmendSha ? { preSpecAmendSha: result.preSpecAmendSha } : {}),
-        ...(previousPreSpecAmendSha ? { previousPreSpecAmendSha } : {}),
-        ...(result.nextCommand ? { nextCommand: result.nextCommand } : {}),
-        nextStep: result.nextStep,
-      };
+      return runRecoverSpecAmend({
+        taskKey: input.taskKey,
+        codeTip: input.codeTip,
+        callerThreadId: input.callerThreadId ?? null,
+        callCwd: null,
+      });
     },
     async taskDetails(input) {
       const task = store.getTask(input.taskKey);
@@ -6188,7 +6219,7 @@ export async function createPlugin(
       },
       {
         name: "recover-spec-amend",
-        summary: "Восстановить цикл правки спецификации после кода",
+        summary: t("cli.helpRecoverSpecAmendS"),
         usage: "bb orchestrator recover-spec-amend <KEY> [--code-tip <sha>] [--json]",
       },
       {
@@ -6276,7 +6307,7 @@ export async function createPlugin(
           argv[i - 1] !== "--depends-on" && argv[i - 1] !== "--reason" &&
           argv[i - 1] !== "--target" && argv[i - 1] !== "--comment" &&
           argv[i - 1] !== "--project" && argv[i - 1] !== "--since" &&
-          argv[i - 1] !== "--privacy",
+          argv[i - 1] !== "--privacy" && argv[i - 1] !== "--code-tip",
       );
       /** §33.0 п.3: `--privacy` without a value is invalid, never «normal». */
       const privacyFlag = (): string | undefined => {
@@ -8066,98 +8097,31 @@ abandoned: ${res.reported
         }
 
         if (cmd === "recover-spec-amend") {
-          const taskKey = positional[1]?.toUpperCase();
+          const rawTaskKey = positional[1];
+          const taskKey = rawTaskKey ? normalizeTaskKey(rawTaskKey) : "";
           if (!taskKey) {
             throw new OrchestratorError(
               "invalid-arguments",
               "укажи ключ задачи: bb orchestrator recover-spec-amend <KEY> [--code-tip <sha>] [--json]",
             );
           }
-          const task = store.getTask(taskKey);
-          if (!task) {
-            throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
-          }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
-          const mode = getWorkGraphMode(taskProjId);
-          if (mode === "off") {
-            throw new OrchestratorError(
-              "graph-disabled",
-              "управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
-            );
-          }
-          const callerThreadId = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
-          const isOwner = !callerThreadId;
-          if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
-            throw new OrchestratorError("permission-denied", "permission-denied: owner-or-coordinator-only");
-          }
-          const active = store.activeByTaskKey(taskKey);
-          if (active) {
-            throw new OrchestratorError(
-              "task-busy",
-              `task-busy: по задаче ${taskKey} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
-            );
-          }
-          const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
-            task,
-            taskProjId,
-            ctx.cwd ?? null,
-          );
-          if (!recoveryRepoCtx?.repoRoot) {
-            throw new OrchestratorError(
-              "git-error",
-              `git-error: невозможно восстановить amendment задачи ${taskKey}: репозиторий проекта недоступен или cwd не подтверждён как репозиторий задачи; восстановление не выполнялось`,
-              "Запусти команду из рабочей копии проекта задачи или восстанови координаторский worktree; запись не выполнялась",
-            );
-          }
-          const repoRoot = recoveryRepoCtx.repoRoot;
-          let previousPreSpecAmendSha: string | null = null;
-          try {
-            const payload = task.payload ? JSON.parse(task.payload) : null;
-            if (payload && typeof payload.pre_spec_amend_sha === "string") previousPreSpecAmendSha = payload.pre_spec_amend_sha;
-          } catch {}
-          const result = await recoverSpecAmendState(
-            {
-              store,
-              cmd: cmdRunner,
-              repoRoot,
-              policy: policyLoad.policy,
-              mode,
-              now,
-            },
-            task,
-            {
-              actor: isOwner ? "owner" : `coordinator:${callerThreadId}`,
-              codeTip: flag("--code-tip"),
-            },
-          );
-          if (!result.ok) {
-            throw new OrchestratorError(
-              result.reason,
-              result.nextStep,
-              result.nextCommand,
-              result.candidates ? { candidates: result.candidates } : undefined,
-            );
-          }
-          const body = {
-            ok: true,
-            outcome: result.outcome,
-            pre_spec_amend_sha: result.preSpecAmendSha ?? null,
-            previous_pre_spec_amend_sha: previousPreSpecAmendSha,
-            nextCommand: result.nextCommand ?? null,
-            nextStep: result.nextStep,
-          };
+          const body = await runRecoverSpecAmend({
+            taskKey,
+            codeTip: flag("--code-tip"),
+            callerThreadId: ctx.threadId ?? process.env.BB_THREAD_ID ?? null,
+            projectId: ctx.projectId,
+            callCwd: ctx.cwd ?? null,
+          });
           return json
             ? jsonOk(body)
             : {
                 exitCode: 0,
                 stdout:
-                  `recover-spec-amend ${taskKey}: ${result.outcome}` +
-                  `${result.preSpecAmendSha ? `, pre=${result.preSpecAmendSha}` : ""}
-` +
-                  `${result.nextStep}
-` +
-                  `${result.nextCommand ? `${result.nextCommand}
-` : ""}`,
+                  `recover-spec-amend ${taskKey}: ${body.outcome}` +
+                  `${body.previousPreSpecAmendSha ? `, prev=${body.previousPreSpecAmendSha}` : ""}` +
+                  `${body.preSpecAmendSha ? `, pre=${body.preSpecAmendSha}` : ""}\n` +
+                  `${body.nextStep}\n` +
+                  `${body.nextCommand ? `${body.nextCommand}\n` : ""}`,
               };
         }
 

@@ -1232,6 +1232,7 @@ export const RU: Record<string, string> = {
   "cli.helpRerouteS": "Смена маршрута fix|simple → feature на месте координатором своей задачи в auto до кода (§29.9)",
   "cli.helpDeferS": "Отложить задачу (только владелец)",
   "cli.helpRejectS": "Возврат узла на доработку",
+  "cli.helpRecoverSpecAmendS": "Восстановить цикл правки спецификации после кода",
   "cli.helpResumeS": "Возобновить задачу из deferred/blocked/stalled",
   "cli.helpApproveS": "Одобрение перехода owner_gate в режиме manual",
   "cli.helpReleaseNoteS": "Передать заметку релиза при статусе waiting_release_note",

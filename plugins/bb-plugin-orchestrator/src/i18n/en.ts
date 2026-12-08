@@ -1220,6 +1220,7 @@ export const EN: Record<string, string> = {
   "cli.helpRerouteS": "Reroute task fix|simple → feature in-place by coordinator of own task in auto before code (§29.9)",
   "cli.helpDeferS": "Defer a task (owner-only)",
   "cli.helpRejectS": "Reject task node for rework",
+  "cli.helpRecoverSpecAmendS": "Recover a post-code spec amendment cycle",
   "cli.helpResumeS": "Resume task from deferred/blocked/stalled",
   "cli.helpApproveS": "Approve owner_gate transition in manual mode",
   "cli.helpReleaseNoteS": "Provide release note when waiting_release_note",

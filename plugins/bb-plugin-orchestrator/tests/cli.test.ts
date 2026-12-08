@@ -2714,28 +2714,75 @@ test("PLUG-480 acceptance 9/13: recover-spec-amend CLI and RPC repair a stuck cy
 
   insertStuck("PLUG-480-CLI");
   const cliRes = await host.harness.runCli(
-    ["recover-spec-amend", "PLUG-480-CLI", "--json"],
+    ["recover-spec-amend", " plug-480-cli ", "--json"],
     { threadId: "thr_coord" },
   );
   assert.equal(cliRes.exitCode, 0, `${cliRes.stdout} ${cliRes.stderr}`);
   const cliBody = JSON.parse(cliRes.stdout);
+  assert.equal(cliBody.ok, true);
   assert.equal(cliBody.outcome, "recovered");
-  assert.equal(cliBody.pre_spec_amend_sha, c);
+  assert.equal(cliBody.preSpecAmendSha, c);
+  assert.equal(cliBody.previousPreSpecAmendSha, m);
   assert.equal(cliBody.nextCommand, `bb orchestrator delegate PLUG-480-CLI --level spec --from ${c}`);
+  assert.equal(typeof cliBody.nextStep, "string");
+  assert.equal("pre_spec_amend_sha" in cliBody, false, "CLI --json uses camelCase matching RPC");
+  assert.equal("previous_pre_spec_amend_sha" in cliBody, false, "CLI --json uses camelCase matching RPC");
   const cliTask = store.getTask("PLUG-480-CLI")!;
   assert.equal(cliTask.result_sha, c);
   assert.ok(store.listTransitions("PLUG-480-CLI").some((row) => row.reason === "spec-amend-base-recovered"));
 
+  insertStuck("PLUG-480-TEXT");
+  const textRes = await host.harness.runCli(
+    ["recover-spec-amend", "plug-480-text"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(textRes.exitCode, 0, `${textRes.stdout} ${textRes.stderr}`);
+  assert.ok(textRes.stdout.includes("recover-spec-amend PLUG-480-TEXT: recovered"), textRes.stdout);
+  assert.ok(textRes.stdout.includes(`prev=${m}`), textRes.stdout);
+  assert.ok(textRes.stdout.includes(`pre=${c}`), textRes.stdout);
+  assert.ok(textRes.stdout.includes(`bb orchestrator delegate PLUG-480-TEXT --level spec --from ${c}`), textRes.stdout);
+
   insertStuck("PLUG-480-RPC");
   const rpcBody = await host.harness.callRpc("recover-spec-amend", {
-    taskKey: "PLUG-480-RPC",
+    taskKey: " plug-480-rpc ",
     callerThreadId: "thr_coord",
   }) as any;
   assert.equal(rpcBody.ok, true);
   assert.equal(rpcBody.outcome, "recovered");
   assert.equal(rpcBody.preSpecAmendSha, c);
+  assert.equal(rpcBody.previousPreSpecAmendSha, m);
+  assert.equal(rpcBody.nextCommand, `bb orchestrator delegate PLUG-480-RPC --level spec --from ${c}`);
+  assert.deepEqual(Object.keys(cliBody).sort(), Object.keys(rpcBody).sort(), "CLI --json and RPC share the exact same schema");
   assert.equal(store.getTask("PLUG-480-RPC")!.result_sha, c);
   assert.ok(store.listTransitions("PLUG-480-RPC").some((row) => row.reason === "spec-amend-base-recovered"));
+
+  // Acceptance 13: active delegation -> task-busy with cancel <id> (CLI and RPC)
+  insertStuck("PLUG-480-BUSY");
+  const activeRow = store.insert({
+    taskKey: "PLUG-480-BUSY",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    level: "spec",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+    now: 200,
+  });
+  store.setStatus(activeRow.id, "running");
+  const busyCli = await host.harness.runCli(
+    ["recover-spec-amend", "PLUG-480-BUSY", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.notEqual(busyCli.exitCode, 0);
+  assert.match(`${busyCli.stdout} ${busyCli.stderr}`, /task-busy/);
+  assert.match(`${busyCli.stdout} ${busyCli.stderr}`, new RegExp(`bb orchestrator cancel ${activeRow.id}`));
+  await assert.rejects(
+    host.harness.callRpc("recover-spec-amend", {
+      taskKey: "PLUG-480-BUSY",
+      callerThreadId: "thr_coord",
+    }),
+    new RegExp(`task-busy.*bb orchestrator cancel ${activeRow.id}`),
+  );
 
   insertStuck("PLUG-480-DENIED");
   const denied = await host.harness.runCli(
@@ -2744,6 +2791,35 @@ test("PLUG-480 acceptance 9/13: recover-spec-amend CLI and RPC repair a stuck cy
   );
   assert.notEqual(denied.exitCode, 0);
   assert.match(`${denied.stdout} ${denied.stderr}`, /permission-denied/);
+
+  // Acceptance 13: workGraph=off -> graph-disabled (CLI and RPC) + English --help i18n
+  const offHost = await hostWith({ workGraph: "off", language: "en" }, cli);
+  const offStore = new DelegationStore(offHost.bb.storage.database());
+  offStore.insertTask({
+    taskKey: "PLUG-480-OFF",
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_c",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  } as any);
+  const offCli = await offHost.harness.runCli(
+    ["recover-spec-amend", "PLUG-480-OFF", "--json"],
+    { threadId: "thr_c" },
+  );
+  assert.notEqual(offCli.exitCode, 0);
+  assert.match(`${offCli.stdout} ${offCli.stderr}`, /graph-disabled/);
+  await assert.rejects(
+    offHost.harness.callRpc("recover-spec-amend", {
+      taskKey: "PLUG-480-OFF",
+      callerThreadId: "thr_c",
+    }),
+    /graph-disabled/,
+  );
+  const recoverCmdEn = offHost.harness.registrations.cli?.commands.find((entry) => entry.name === "recover-spec-amend");
+  assert.equal(recoverCmdEn?.summary, "Recover a post-code spec amendment cycle");
+  const recoverCmdRu = host.harness.registrations.cli?.commands.find((entry) => entry.name === "recover-spec-amend");
+  assert.equal(recoverCmdRu?.summary, "Восстановить цикл правки спецификации после кода");
 });
 
 test("PLUG-480 review regression: server delegate path rejects post-code spec opening when repo context is unavailable before insert", async () => {
@@ -2915,7 +2991,8 @@ test("PLUG-480 review regression: recover-spec-amend rejects wrong cwd and missi
   assert.equal(confirmed.exitCode, 0, `${confirmed.stdout} ${confirmed.stderr}`);
   const confirmedBody = JSON.parse(confirmed.stdout);
   assert.equal(confirmedBody.outcome, "recovered");
-  assert.equal(confirmedBody.pre_spec_amend_sha, c);
+  assert.equal(confirmedBody.preSpecAmendSha, c);
+  assert.equal(confirmedBody.previousPreSpecAmendSha, m);
   assert.equal(store.getTask("P480-CONFIRMED-CWD")!.result_sha, c);
 
   insertStuck("P480-RPC-NO-REPO");

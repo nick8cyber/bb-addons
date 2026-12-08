@@ -2928,6 +2928,44 @@ test("PLUG-432: resolveSpecAmendBase accepts only the pre-tip or clean docs desc
   assert.equal(mixedDescendant.ok, false);
   assert.equal(mixedDescendant.reason, "base-mismatch");
   assert.equal(mixedDescendant.baseSha, v1);
+
+  // PLUG-480 §31.9 п.6.1: custom spec level (role: "spec") is recognized via isSpecLevel(policy, row.level)
+  const customTaskRef = "AMEND-CUSTOM-SPEC";
+  store.insertTask({
+    taskKey: customTaskRef,
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.updateTask(customTaskRef, {
+    payload: JSON.stringify({ pre_spec_amend_sha: pre, spec_amend_started_at: 100 }),
+  } as any);
+  const customRow = store.insert({
+    taskKey: customTaskRef,
+    coordinatorThreadId: "thr_c",
+    projectId: "proj_m",
+    level: "doc_spec",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+    now: 200,
+  });
+  store.setStatus(customRow.id, "done");
+  db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(v1, customRow.id);
+  const customPolicy = {
+    version: 1,
+    levels: {
+      doc_spec: { role: "spec", chain: ["simple"] },
+      complex: { chain: ["simple"] },
+    },
+    routes: { simple: { preset: "simple", provider: "p" } },
+  } as any;
+  const customTask = store.getTask(customTaskRef)!;
+  assert.deepEqual(
+    await resolveSpecAmendBase(store, cmd, dir, customTask, null, customPolicy),
+    { ok: true, baseSha: v1 },
+  );
 });
 
 
@@ -3925,4 +3963,108 @@ test("PLUG-480 review #4879: ambiguous code tips list recover-spec-amend per can
   const recoverAt = err2!.message.indexOf(`bb orchestrator recover-spec-amend ${key2} --code-tip`);
   assert.ok(enqueueAt >= 0 && recoverAt > enqueueAt, err2!.message);
   assert.equal(store.getTask(key2), null);
+});
+
+test("PLUG-480 §31.9 п.3.3: opening proves C first before validating non-commit --from", async () => {
+  const repo = setupPlug480ReviewRepo();
+
+  // With proven C: --from <non-commit> fails with spec-amend-base-mismatch naming --from <C> (not git-error).
+  const postRef = "P480-OPEN-NONCOMMIT-POST";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480AcceptedTask(store, postRef, repo.s1);
+  insertDoneExecutorResult(store, postRef, repo.c);
+  const beforePost = store.delegationsByTask(postRef).length;
+  const postErr = await runDelegate(
+    { taskKey: postRef, level: "spec", caller: COORDINATOR, from: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" },
+    deps,
+  ).then(() => null, (e) => e as OrchestratorError);
+  assert.equal(postErr?.code, "spec-amend-base-mismatch");
+  assert.ok(
+    postErr!.message.includes(`bb orchestrator delegate ${postRef} --level spec --from ${repo.c}`),
+    postErr!.message,
+  );
+  assert.ok(!postErr!.message.includes("(git-error)"), postErr!.message);
+  assert.equal(store.delegationsByTask(postRef).length, beforePost);
+
+  // Without proven C (sha: null): pre-code rules apply, non-commit --from is not blocked by post-code opening.
+  const preRef = "P480-OPEN-NONCOMMIT-PRE";
+  insertPlug480AcceptedTask(store, preRef, repo.s1);
+  const preRes = await runDelegate(
+    { taskKey: preRef, level: "spec", caller: COORDINATOR, from: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" },
+    deps,
+  );
+  assert.equal(preRes.ok, true);
+});
+
+test("PLUG-480 §31.9 п.6.2: ordinary code review does not run spec-amend auto-recovery, while auto-detected spec_review does", async () => {
+  const repo = setupPlug480ReviewRepo();
+
+  // 1) Explicit code review (--kind review) on a task with stuck pre=M: no CAS write, no recovery transition
+  const codeRevRef = "P480-CODE-REV-NO-REC";
+  const { deps, store } = plug480ReviewDeps(repo);
+  insertPlug480AcceptedTask(store, codeRevRef, repo.s1);
+  store.updateTask(codeRevRef, {
+    node: "review",
+    status: "running",
+    result_sha: null,
+    payload: JSON.stringify({ pre_spec_amend_sha: repo.m, previous_spec_sha: repo.s1, spec_amend_started_at: 100 }),
+  } as any);
+  insertDoneExecutorResult(store, codeRevRef, repo.c);
+  const beforeCodeRevPayload = store.getTask(codeRevRef)!.payload;
+  const beforeCodeRevTr = store.listTransitions(codeRevRef).length;
+  const codeRevRes = await runDelegate(
+    { taskKey: codeRevRef, level: "review", kind: "review", caller: COORDINATOR, from: repo.c },
+    deps,
+  );
+  assert.equal(codeRevRes.ok, true);
+  assert.equal(store.getTask(codeRevRef)!.payload, beforeCodeRevPayload, "explicit code review must not run spec-amend recovery");
+  assert.equal(store.listTransitions(codeRevRef).length, beforeCodeRevTr);
+
+  // 2) Bare code review (--level review --from C where C has code changes): no CAS write, no recovery transition
+  const bareCodeRef = "P480-BARE-CODE-NO-REC";
+  insertPlug480AcceptedTask(store, bareCodeRef, repo.s1);
+  store.updateTask(bareCodeRef, {
+    node: "review",
+    status: "running",
+    result_sha: null,
+    payload: JSON.stringify({ pre_spec_amend_sha: repo.m, previous_spec_sha: repo.s1, spec_amend_started_at: 100 }),
+  } as any);
+  insertDoneExecutorResult(store, bareCodeRef, repo.c);
+  const beforeBarePayload = store.getTask(bareCodeRef)!.payload;
+  const beforeBareTr = store.listTransitions(bareCodeRef).length;
+  const bareCodeRes = await runDelegate(
+    { taskKey: bareCodeRef, level: "review", caller: COORDINATOR, from: repo.c },
+    deps,
+  );
+  assert.equal(bareCodeRes.ok, true);
+  assert.equal(store.getTask(bareCodeRef)!.payload, beforeBarePayload, "bare code review must not run spec-amend recovery");
+  assert.equal(store.listTransitions(bareCodeRef).length, beforeBareTr);
+
+  // 3) Auto-detected spec_review (bare --level review --from cleanS2 on top of C while pre=M is stuck): recovers pre=C and dispatches spec_review
+  gitR(repo.dir, ["checkout", "-qb", "auto-spec-rev", repo.c]);
+  writeFileSync(join(repo.dir, "docs/specs/spec.md"), "# S2 clean amend\n");
+  gitR(repo.dir, ["add", "docs/specs/spec.md"]);
+  gitR(repo.dir, ["commit", "-qm", "docs: clean amend on C"]);
+  const cleanS2 = gitR(repo.dir, ["rev-parse", "HEAD"]);
+
+  const autoSrRef = "P480-AUTO-SR-REC";
+  insertPlug480AcceptedTask(store, autoSrRef, repo.s1);
+  store.updateTask(autoSrRef, {
+    node: "spec",
+    status: "running",
+    result_sha: null,
+    payload: JSON.stringify({ pre_spec_amend_sha: repo.m, previous_spec_sha: repo.s1, spec_amend_started_at: 100 }),
+  } as any);
+  insertDoneExecutorResult(store, autoSrRef, repo.c);
+  const autoSrRes = await runDelegate(
+    { taskKey: autoSrRef, level: "review", caller: COORDINATOR, from: cleanS2 },
+    deps,
+  );
+  assert.equal(autoSrRes.ok, true);
+  const autoSrAttach = attachOf(store.get(autoSrRes.delegationId)!);
+  assert.equal(autoSrAttach.kind, "spec_review");
+  assert.equal(autoSrAttach.baseSha, repo.c);
+  assert.equal(autoSrAttach.headSha, cleanS2);
+  assert.equal(JSON.parse(store.getTask(autoSrRef)!.payload ?? "{}").pre_spec_amend_sha, repo.c);
+  assert.ok(store.listTransitions(autoSrRef).some((row) => row.reason === "spec-amend-base-recovered"));
 });

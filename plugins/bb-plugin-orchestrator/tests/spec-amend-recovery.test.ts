@@ -1205,12 +1205,152 @@ test("PLUG-480 regression: missing 40-hex and non-SHA pre in draftWithoutContrac
       return cmd.run(file, args, opts);
     },
   };
+  const beforeErrTr = storeErr.listTransitions(errRef).length;
   const errRes = await recoverSpecAmendState(
     { store: storeErr, cmd: failingCmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
     storeErr.getTask(errRef)!,
     { actor: "coordinator" },
   );
   assert.equal(errRes.ok, false);
-  if (!errRes.ok) assert.equal(errRes.reason, "git-error");
+  if (!errRes.ok) {
+    assert.equal(errRes.reason, "git-error");
+    assert.equal(errRes.nextCommand, `bb orchestrator recover-spec-amend ${errRef}`);
+  }
   assert.equal(JSON.parse(storeErr.getTask(errRef)!.payload ?? "{}").pre_spec_amend_sha, realMissingSha);
+  assert.equal(storeErr.listTransitions(errRef).length, beforeErrTr);
+});
+
+test("PLUG-480 §31.9 п.4.4: --code-tip returns code-tip-invalid when findVerifiedCodeTip is not ambiguous", async () => {
+  const fx = fixtureWithCode("PLUG-480-CT-UNAMBIG");
+  // Case A: no open cycle (!pre), single verified tip C -> code-tip-invalid, no write
+  addTask(fx.store, fx.key, {}, { node: "review", status: "running", resultSha: null });
+  addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const beforeNoPre = fx.store.listTransitions(fx.key).length;
+  const resNoPre = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow", now: () => 3000 },
+    fx.store.getTask(fx.key)!,
+    { actor: "coordinator", codeTip: fx.c },
+  );
+  assert.equal(resNoPre.ok, false);
+  if (!resNoPre.ok) assert.equal(resNoPre.reason, "code-tip-invalid");
+  assert.equal(fx.store.listTransitions(fx.key).length, beforeNoPre, "no write when not ambiguous");
+  assert.equal(JSON.parse(fx.store.getTask(fx.key)!.payload ?? "{}").spec_amend_code_tip, undefined);
+
+  // Case B: open cycle (pre set), single verified tip C -> code-tip-invalid, no write
+  const openRef = "PLUG-480-CT-OPEN";
+  fx.store.saveSpecContract({ taskKey: openRef, projectId: "proj_t", kind: "behavior_change", specSha: fx.s1, approvalId: "appr:open" });
+  addTask(fx.store, openRef, { pre_spec_amend_sha: fx.m, previous_spec_sha: fx.s1 }, { node: "spec", status: "running", resultSha: null });
+  addDoneDelegation(fx.store, openRef, "complex", fx.c, 1000);
+  const beforeOpen = fx.store.getTask(openRef)!.payload;
+  const beforeOpenTr = fx.store.listTransitions(openRef).length;
+  const resOpen = await recoverSpecAmendState(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow", now: () => 3000 },
+    fx.store.getTask(openRef)!,
+    { actor: "coordinator", codeTip: "f".repeat(40) },
+  );
+  assert.equal(resOpen.ok, false);
+  if (!resOpen.ok) assert.equal(resOpen.reason, "code-tip-invalid");
+  assert.equal(fx.store.getTask(openRef)!.payload, beforeOpen, "open cycle must not be modified on code-tip-invalid");
+  assert.equal(fx.store.listTransitions(openRef).length, beforeOpenTr);
+});
+
+test("PLUG-480 §31.9 п.5.2–5.3: specAmendNextStep enforces strict status guards and shadow/strict reset rules", async () => {
+  const fx = fixtureWithCode("PLUG-480-STEP-GUARD");
+  fx.run(["checkout", "-qb", "guard-good-s2", fx.c]);
+  const goodS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# good\n", "docs: good");
+  fx.run(["checkout", "-qb", "guard-bad-s2", fx.m]);
+  const badS2 = commitFile(fx.run, fx.dir, "docs/specs/T.md", "# bad\n", "docs: bad");
+
+  const makeRow = (ref: string, node: string, status: string, writerSha?: string) => {
+    addTask(fx.store, ref, {
+      pre_spec_amend_sha: fx.c,
+      previous_spec_sha: fx.s1,
+      spec_amend_started_at: 100,
+    }, { node, status, resultSha: null });
+    if (writerSha) addDoneDelegation(fx.store, ref, "spec", writerSha, 2000);
+    return fx.store.getTask(ref)!;
+  };
+
+  // strict spec on blocked/stalled/deferred -> no nextCommand
+  for (const status of ["blocked", "stalled", "deferred"]) {
+    const row = makeRow(`PLUG-480-SP-${status.toUpperCase()}`, "spec", status, goodS2);
+    const step = await specAmendNextStep(
+      { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+      row,
+      "recovered",
+      fx.c,
+    );
+    assert.equal(step.nextCommand, undefined, `strict spec/${status} must not suggest executable command`);
+    if (status === "blocked") assert.match(step.nextStep, /blocked — resume владельца/);
+  }
+
+  // strict spec_review with usable S2: running -> run-queue, stalled/blocked/deferred -> no nextCommand
+  for (const status of ["stalled", "blocked", "deferred"]) {
+    const row = makeRow(`PLUG-480-SRG-${status.toUpperCase()}`, "spec_review", status, goodS2);
+    const step = await specAmendNextStep(
+      { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+      row,
+      "recovered",
+      fx.c,
+    );
+    assert.equal(step.nextCommand, undefined, `strict spec_review/${status} with usable S2 must have no nextCommand`);
+  }
+
+  // strict spec_review with unusable S2: stalled -> reject, blocked/deferred -> no nextCommand
+  const stalledBad = makeRow("PLUG-480-SRB-STALLED", "spec_review", "stalled", badS2);
+  const stalledStep = await specAmendNextStep(
+    { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+    stalledBad,
+    "recovered",
+    fx.c,
+  );
+  assert.equal(stalledStep.nextCommand, `bb orchestrator reject PLUG-480-SRB-STALLED --target spec --reason spec-amend-base-recovered`);
+
+  for (const status of ["blocked", "deferred"]) {
+    const row = makeRow(`PLUG-480-SRB-${status.toUpperCase()}`, "spec_review", status, badS2);
+    const step = await specAmendNextStep(
+      { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+      row,
+      "recovered",
+      fx.c,
+    );
+    assert.equal(step.nextCommand, undefined, `strict spec_review/${status} with unusable S2 must have no nextCommand`);
+  }
+
+  // reset: shadow on any node (spec_review, review) -> delegate --level spec
+  for (const node of ["spec_review", "review"]) {
+    const row = makeRow(`PLUG-480-RST-SH-${node.toUpperCase()}`, node, "running");
+    const step = await specAmendNextStep(
+      { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "shadow" },
+      row,
+      "reset",
+      null,
+    );
+    assert.equal(step.nextCommand, `bb orchestrator delegate ${row.task_key} --level spec`);
+  }
+
+  // reset: strict spec/running -> delegate --level spec; spec_review/running -> run-queue;
+  // strict spec/blocked and spec_review/blocked -> no nextCommand + reset message (not "база цикла восстановлена")
+  const strictSpecRun = makeRow("PLUG-480-RST-ST-SPR", "spec", "running");
+  assert.equal(
+    (await specAmendNextStep({ store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" }, strictSpecRun, "reset", null)).nextCommand,
+    `bb orchestrator delegate PLUG-480-RST-ST-SPR --level spec`,
+  );
+  const strictSrRun = makeRow("PLUG-480-RST-ST-SRR", "spec_review", "running");
+  assert.equal(
+    (await specAmendNextStep({ store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" }, strictSrRun, "reset", null)).nextCommand,
+    "bb orchestrator run-queue",
+  );
+  for (const [node, status] of [["spec", "blocked"], ["spec_review", "blocked"], ["code", "running"]] as const) {
+    const row = makeRow(`PLUG-480-RST-FB-${node}-${status}`, node, status);
+    const step = await specAmendNextStep(
+      { store: fx.store, cmd: fx.cmd, repoRoot: fx.dir, policy: POLICY, mode: "strict" },
+      row,
+      "reset",
+      null,
+    );
+    assert.equal(step.nextCommand, undefined);
+    assert.match(step.nextStep, /ошибочный цикл правки сброшен/);
+    assert.ok(!step.nextStep.includes("база цикла восстановлена"), step.nextStep);
+  }
 });
