@@ -684,9 +684,10 @@ export async function runMerge(
       }
     }
 
-    // §16.2: the recorded result must still be the executor copy's HEAD —
-    // a revived thread that kept working makes the snapshot stale.
-    await checkStaleResult(row, resultSha, deps);
+    // §16.2 & §6.3 п.4 (PLUG-486): the recorded result must still match —
+    // local delegations check the executor worktree HEAD; remote delegations
+    // check `refs/heads/<result_branch>` and `task_remote_epochs` locally.
+    await checkStaleResult(row, resultSha, deps, repo);
 
     // The result must exist in the coordinator's repository (executor
     // worktrees share the object store; a foreign repo would not see it).
@@ -1265,8 +1266,68 @@ async function checkStaleResult(
   row: DelegationRow,
   resultSha: string,
   deps: MergeDeps,
+  repo?: string,
 ): Promise<void> {
   const t = deps.t ?? T_RU;
+  // §6.3 п.4 (PLUG-486, ADR-0070): remote delegations NEVER look up local
+  // `deps.environment`/`deps.environmentById` or run `deps.git(env.path, ...)`.
+  // Verify against `refs/heads/<result_branch>` in the coordinator's local repo
+  // and `task_remote_epochs.last_pulled_sha` instead.
+  if (row.remote_host_id != null || row.remote_epoch != null) {
+    if (row.result_branch && repo) {
+      const ref = `refs/heads/${row.result_branch}`;
+      const exists = await deps.git(repo, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        ref,
+      ]);
+      if (exists.exitCode === 0) {
+        const rev = await deps.git(repo, [
+          "rev-parse",
+          "--verify",
+          `${ref}^{commit}`,
+        ]);
+        if (rev.exitCode !== 0) {
+          throw new OrchestratorError(
+            "stale-check-failed",
+            t("mg.readHeadFailed", {
+              path: repo,
+              detail: (rev.stderr || rev.stdout).trim() || "no output",
+            }),
+          );
+        }
+        const tip = rev.stdout.trim();
+        if (tip !== resultSha) {
+          throw new OrchestratorError(
+            "stale-result",
+            t("mg.staleResult", {
+              head: tip.slice(0, 7),
+              sha: sha7(resultSha),
+            }),
+            t("mg.staleResultHint"),
+          );
+        }
+      }
+    }
+    const epochRow = deps.store.getRemoteEpoch(row.task_key);
+    if (
+      epochRow &&
+      epochRow.active_delegation_id === row.id &&
+      epochRow.last_pulled_sha &&
+      epochRow.last_pulled_sha !== resultSha
+    ) {
+      throw new OrchestratorError(
+        "stale-result",
+        t("mg.staleResult", {
+          head: epochRow.last_pulled_sha.slice(0, 7),
+          sha: sha7(resultSha),
+        }),
+        t("mg.staleResultHint"),
+      );
+    }
+    return;
+  }
   const lookup = row.result_env_id
     ? () => deps.environmentById?.(row.result_env_id as string)
     : row.thread_id

@@ -772,12 +772,11 @@ test("§15.2 (PLUG-474): janitor_branch_pending migration is appended at the tai
   assert.ok(indexes.includes("janitor_branch_pending_active_idx"));
 });
 
-test("§36.9 (PLUG-509): keepalive_state.last_human_turn_at migration is appended at the tail", () => {
+test("§36.9 (PLUG-509): keepalive_state.last_human_turn_at migration is appended at index 77", () => {
   const db = new Database(":memory:");
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("ALTER TABLE keepalive_state ADD COLUMN last_human_turn_at"),
   );
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
   assert.equal(idx, 77, "last_human_turn_at follows janitor_branch_pending as migration 77");
   for (const m of MIGRATIONS) db.exec(m);
   const cols = db.prepare(`PRAGMA table_info(keepalive_state)`).all() as Array<{
@@ -788,4 +787,35 @@ test("§36.9 (PLUG-509): keepalive_state.last_human_turn_at migration is appende
   const col = cols.find((c) => c.name === "last_human_turn_at");
   assert.ok(col, "last_human_turn_at column exists on keepalive_state");
   assert.equal(col.type, "INTEGER");
+});
+
+test("§6.1 п.2 (PLUG-486): task_remote_epochs and delegations.remote_* migration is appended at the tail", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("CREATE TABLE IF NOT EXISTS task_remote_epochs"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  assert.equal(idx, 78, "task_remote_epochs follows last_human_turn_at as migration 78");
+  for (const m of MIGRATIONS) db.exec(m);
+  const epochCols = (
+    db.prepare(`PRAGMA table_info(task_remote_epochs)`).all() as { name: string }[]
+  ).map((c) => c.name);
+  assert.ok(epochCols.includes("task_key"));
+  assert.ok(epochCols.includes("active_epoch"));
+  assert.ok(epochCols.includes("promoting_sha"));
+  assert.ok(epochCols.includes("promoted_branch"));
+  const delCols = (
+    db.prepare(`PRAGMA table_info(delegations)`).all() as { name: string }[]
+  ).map((c) => c.name);
+  for (const col of [
+    "remote_host_id",
+    "remote_node_id",
+    "remote_epoch",
+    "remote_workspace_path",
+    "remote_base_sha",
+    "remote_last_pulled_sha",
+    "remote_boot_id",
+  ]) {
+    assert.ok(delCols.includes(col), `missing column delegations.${col}`);
+  }
 });

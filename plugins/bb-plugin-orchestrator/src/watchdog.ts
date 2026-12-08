@@ -15,6 +15,16 @@
  */
 import { delegationAdmissionContext, launchZeroLeakInputs, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
 import { unlink } from "node:fs/promises";
+import {
+  cleanupRemoteDelegationBestEffort,
+  pullRemoteDelegationIntoQuarantine,
+  reportRemoteDelegationToTracker,
+  runGitAsync as runRemoteGitAsync,
+  startDelegationCheckpointLoop,
+  type DelegationCheckpointHandle,
+} from "./remote-delegate.js";
+import { SHA40_RE } from "./worker-pool-contract.js";
+import type { WorkerPoolHealth } from "./worker-pool.js";
 import { OrchestratorError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import { isZeroLeakRefusal, zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
@@ -512,6 +522,12 @@ export interface WatchdogDeps {
   tasksDbPath?: string;
   /** §5.6 п. 1.1 (PLUG-453): bb.server.experimental_dataDir if available. */
   experimentalDataDir?: string;
+  /** §6.2–§6.4 (PLUG-486): external worker pool health service for remote quarantine pulls and checkpoints. */
+  workerPoolHealth?: WorkerPoolHealth;
+  /** Optional checkpoint interval override (default `DELEGATION_CHECKPOINT_INTERVAL_MS = 45_000`). */
+  remoteCheckpointIntervalMs?: number;
+  /** Test seam to allow sub-30 s checkpoint intervals in unit tests. */
+  allowUnclampedCheckpointIntervalForTest?: boolean;
   now?: () => number;
   fs?: {
     unlink?(path: string): Promise<void> | void;
@@ -1760,6 +1776,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const toStalled = async (row: DelegationRow, detail: string) => {
+    await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
     if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
@@ -1772,6 +1789,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const toQuota = async (row: DelegationRow, detail: string) => {
+    await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     // A typed `turn.failed` category may upgrade a premature `failed`.
     if (!fresh || !(isActive(fresh.status) || fresh.status === "failed")) {
@@ -1800,6 +1818,7 @@ export function createWatchdog(deps: WatchdogDeps) {
    * hold for 15 minutes.
    */
   const toUnavailable = async (row: DelegationRow, detail: string) => {
+    await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     // A start-failure signal may upgrade a premature `failed` — same
     // precedence the typed quota category has (§5.3 before `failed`).
@@ -1858,7 +1877,150 @@ export function createWatchdog(deps: WatchdogDeps) {
     return true;
   };
 
+  const remoteCheckpointLoops = new Map<number, DelegationCheckpointHandle>();
+
+  const isRemoteDelegationRow = (row: DelegationRow): boolean =>
+    row.remote_host_id != null || row.remote_epoch != null;
+
+  const isAuditorDelegationRow = (row: DelegationRow): boolean => {
+    if (row.level === "review" || row.level === RELEASE_AUDIT_LEVEL) return true;
+    const pol = deps.policy?.() ?? null;
+    if (pol && levelRole(pol, row.level) === "auditor") return true;
+    const role = row.thread_id ? store.threadRole(row.thread_id)?.role : null;
+    return role === "auditor" || role === "release-auditor";
+  };
+
+  const stopRemoteCheckpointLoop = async (delegationId: number): Promise<void> => {
+    const handle = remoteCheckpointLoops.get(delegationId);
+    if (!handle) return;
+    remoteCheckpointLoops.delete(delegationId);
+    await handle.stopAndWait();
+  };
+
+  const stopAllRemoteCheckpointLoops = async (): Promise<void> => {
+    const handles = [...remoteCheckpointLoops.values()];
+    remoteCheckpointLoops.clear();
+    await Promise.all(handles.map((h) => h.stopAndWait().catch(() => {})));
+  };
+
+  const cleanupRemoteRowBestEffort = async (row: DelegationRow): Promise<void> => {
+    if (!row.remote_host_id || !row.remote_epoch) return;
+    const hostClient = deps.workerPoolHealth?.getHostClient();
+    if (!hostClient) return;
+    const nodeLookup = deps.workerPoolHealth?.getNodeByHostId(row.remote_host_id);
+    await cleanupRemoteDelegationBestEffort(hostClient, {
+      hostId: row.remote_host_id,
+      delegationId: row.id,
+      epoch: row.remote_epoch,
+      cacheRoot: nodeLookup?.node.cacheRoot,
+      log,
+    });
+  };
+
+  const resolveRemoteContinueFromSha = async (
+    repoPath: string,
+    row: DelegationRow,
+  ): Promise<string | null> => {
+    const raw = row.continue_from?.trim();
+    if (!raw) return null;
+    if (SHA40_RE.test(raw)) return raw;
+    const rev = await runRemoteGitAsync(repoPath, [
+      "rev-parse",
+      "--verify",
+      `${raw}^{commit}`,
+    ]);
+    const sha = rev.stdout.trim();
+    return rev.exitCode === 0 && SHA40_RE.test(sha) ? sha : null;
+  };
+
+  const startRemoteCheckpoints = (row: DelegationRow): void => {
+    // §6.2 п.1 & spec_review note 3: checkpoint loop runs ONLY for active non-auditor remote delegations.
+    if (
+      row.status !== "running" ||
+      !row.remote_host_id ||
+      !row.remote_epoch ||
+      !row.remote_base_sha ||
+      isAuditorDelegationRow(row)
+    ) {
+      return;
+    }
+    if (remoteCheckpointLoops.has(row.id)) return;
+    const pool = deps.workerPoolHealth;
+    const hostClient = pool?.getHostClient();
+    if (!pool || !hostClient || !deps.resolveRepoRoot) return;
+    const delegationId = row.id;
+
+    const handle = startDelegationCheckpointLoop({
+      intervalMs: deps.remoteCheckpointIntervalMs,
+      allowUnclampedIntervalForTest: deps.allowUnclampedCheckpointIntervalForTest,
+      runPull: async () => {
+        const cur = store.get(delegationId);
+        if (
+          !cur ||
+          cur.status !== "running" ||
+          !cur.remote_host_id ||
+          !cur.remote_epoch ||
+          !cur.remote_base_sha
+        ) {
+          return {
+            ok: false,
+            kind: "stale-epoch",
+            code: "stale-epoch",
+            message: "delegation no longer running",
+          };
+        }
+        const repoPath = await deps.resolveRepoRoot?.(cur);
+        if (!repoPath) {
+          return {
+            ok: false,
+            kind: "transport",
+            code: "repo-root-unavailable",
+            message: "canonical repo root unavailable",
+          };
+        }
+        const policyNow = await currentPolicy();
+        const attachNow = parseRowAttach(cur);
+        const isSpecOnly =
+          isSpecLevel(policyNow, cur.level) || attachNow?.specOnly === true;
+        const continueFromSha = await resolveRemoteContinueFromSha(repoPath, cur);
+        const nodeLookup = pool.getNodeByHostId(cur.remote_host_id);
+        return pullRemoteDelegationIntoQuarantine({
+          store,
+          hostClient,
+          repoPath,
+          delegationId: cur.id,
+          taskKey: cur.task_key,
+          threadId: cur.thread_id,
+          hostId: cur.remote_host_id,
+          nodeId: cur.remote_node_id ?? nodeLookup?.node.id ?? cur.remote_host_id,
+          epoch: cur.remote_epoch,
+          baseSha: cur.remote_base_sha,
+          continueFromSha,
+          bundleMaxBytes: pool.getConfig().bundleMaxBytes,
+          cacheRoot: nodeLookup?.node.cacheRoot,
+          final: false,
+          isSpecOnly,
+          recordEvent: (kind, payload) => store.recordTaskEvent(kind, payload, now()),
+        });
+      },
+      onResult: (res) => {
+        if (!res.ok && res.kind === "stale-epoch") {
+          if (remoteCheckpointLoops.get(delegationId) === handle) {
+            remoteCheckpointLoops.delete(delegationId);
+          }
+        }
+      },
+      onError: (err) => {
+        log.warn?.(
+          `orchestrator: remote checkpoint #${delegationId}: ${message(err)}`,
+        );
+      },
+    });
+    remoteCheckpointLoops.set(delegationId, handle);
+  };
+
   const toFailed = async (row: DelegationRow, errorText: string) => {
+    await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status)) return;
     const info = await routeInfo(fresh);
@@ -1870,7 +2032,9 @@ export function createWatchdog(deps: WatchdogDeps) {
         ? "review-verdict-unreadable"
         : hasSetupError(cur, "spec-code-violation")
           ? "spec-code-violation"
-          : null;
+          : hasSetupError(cur, "remote-pull-failed")
+            ? "remote-pull-failed"
+            : null;
     if (cur.level === RELEASE_AUDIT_LEVEL && isActive(cur.status) && !exclCode) {
       markReleaseAuditReissuePending(cur, "failed");
       clearMarks(cur.id);
@@ -1915,12 +2079,17 @@ export function createWatchdog(deps: WatchdogDeps) {
         error: errorText.slice(0, 300),
       }),
     );
+    if (isRemoteDelegationRow(updated)) {
+      await cleanupRemoteRowBestEffort(updated);
+    }
   };
 
   const toCancelled = async (row: DelegationRow, reason: string) => {
+    await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status) || hasSetupError(fresh, "coordinator-cancel-pending")) return;
     store.setStatus(fresh.id, "cancelled");
+    deps.workerPoolHealth?.releaseDelegateSlot(fresh.id);
     clearMarks(fresh.id);
     // §16.1/PLUG-184: a cancelled row's queued auto-retry would lift the
     // stopped thread back — drop it best-effort (the thread is already
@@ -1947,6 +2116,9 @@ export function createWatchdog(deps: WatchdogDeps) {
     const finished = store.get(fresh.id) ?? fresh;
     await collectRoundResult(finished);
     await deliverResult(finished);
+    if (isRemoteDelegationRow(finished)) {
+      await cleanupRemoteRowBestEffort(finished);
+    }
   };
 
   // ── Event stream (§5.1) ──────────────────────────────────────────────
@@ -2263,6 +2435,9 @@ export function createWatchdog(deps: WatchdogDeps) {
    * in `round-result`, never in the outcome.
    */
   const collectRoundResult = async (row: DelegationRow) => {
+    // §6.2 п.1, §6.4 п.3 (PLUG-486): remote delegations NEVER query local
+    // `deps.round.environment(row.thread_id)` (the worker path lives on a remote host).
+    if (isRemoteDelegationRow(row)) return;
     if (!deps.round || !row.thread_id) return;
     if (row.level === "review") return;
     const role = store.threadRole(row.thread_id)?.role;
@@ -2975,6 +3150,9 @@ export function createWatchdog(deps: WatchdogDeps) {
   const specRoundCodePaths = async (
     row: DelegationRow,
   ): Promise<{ checked: boolean; codePaths: string[] }> => {
+    // §6.2 п.1, §6.2 п.4 (PLUG-486): remote spec rounds run `specRoundCodePaths`
+    // inside `pullRemoteDelegationIntoQuarantine` against the canonical repo.
+    if (isRemoteDelegationRow(row)) return { checked: false, codePaths: [] };
     if (!deps.round || !row.thread_id) return { checked: false, codePaths: [] };
     try {
       const env = await deps.round.environment(row.thread_id);
@@ -3634,6 +3812,9 @@ ${specNextStep}` : ""),
           // The one r31 line IS the outcome — §16.5's own delivery does
           // not ride alongside.
           store.setResultNotified(finished.id, "plugin");
+          if (isRemoteDelegationRow(finished)) {
+            await cleanupRemoteRowBestEffort(finished);
+          }
           return;
         }
         if (r31Role === "auditor" && verdictCheck.verdict) {
@@ -3651,15 +3832,232 @@ ${specNextStep}` : ""),
         }
         // verdict present — the ordinary done path below
       }
+      // §6.2 п.1, §6.4 п.3 (PLUG-486, ADR-0070): for remote non-auditor delegations,
+      // stop checkpoints, read output via `threads.output`, execute final quarantine pull
+      // + `specRoundCodePaths` + two-phase CAS STRICTLY BEFORE `setStatusIf("running", "done")`.
+      const policyForSpec = await currentPolicy();
+      const attachForSpec = parseRowAttach(row);
+      const isSpecOnlyRound =
+        isSpecLevel(policyForSpec, row.level) ||
+        attachForSpec?.specOnly === true;
+
+      if (
+        isRemoteDelegationRow(row) &&
+        r31Role !== "auditor" &&
+        r31Role !== "release-audit"
+      ) {
+        await stopRemoteCheckpointLoop(row.id);
+
+        // Step 2 (§6.4 п.3): read final agent message via `threads.output`
+        let agentOutput: string | null = null;
+        if (row.thread_id) {
+          try {
+            const outRes = await deps.threads.output({ threadId: row.thread_id });
+            agentOutput = outRes?.output ?? null;
+          } catch {
+            agentOutput = null;
+          }
+        }
+        if (!agentOutput) {
+          const fallbackText = (thread as { lastAssistantText?: string | null })
+            .lastAssistantText;
+          if (typeof fallbackText === "string" && fallbackText.trim()) {
+            agentOutput = fallbackText;
+          }
+        }
+
+        const pool = deps.workerPoolHealth;
+        const hostClient = pool?.getHostClient();
+        const repoPath = await deps.resolveRepoRoot?.(row);
+
+        if (
+          !pool ||
+          !hostClient ||
+          !repoPath ||
+          !row.remote_host_id ||
+          !row.remote_epoch ||
+          !row.remote_base_sha
+        ) {
+          const reason = "remote-pull-context-unavailable";
+          if (row.remote_node_id) {
+            pool?.reportNodeFailure(row.remote_node_id, reason);
+          }
+          await toFailed(row, reason);
+          return;
+        }
+
+        const continueFromSha = await resolveRemoteContinueFromSha(repoPath, row);
+        const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
+        const pullRes = await pullRemoteDelegationIntoQuarantine({
+          store,
+          hostClient,
+          repoPath,
+          delegationId: row.id,
+          taskKey: row.task_key,
+          threadId: row.thread_id,
+          hostId: row.remote_host_id,
+          nodeId: row.remote_node_id ?? nodeLookup?.node.id ?? row.remote_host_id,
+          epoch: row.remote_epoch,
+          baseSha: row.remote_base_sha,
+          continueFromSha,
+          bundleMaxBytes: pool.getConfig().bundleMaxBytes,
+          cacheRoot: nodeLookup?.node.cacheRoot,
+          final: true,
+          isSpecOnly: isSpecOnlyRound,
+          recordEvent: (kind, payload) =>
+            store.recordTaskEvent(kind, payload, now()),
+        });
+
+        if (!pullRes.ok) {
+          if (pullRes.kind === "spec-code-violation") {
+            const files = (pullRes.codePaths ?? []).slice(0, 5).join(", ");
+            let moved = false;
+            store.inTransaction(() => {
+              store.addSetupError(row.id, "spec-code-violation", files);
+              moved = store.markFailedFinal(
+                row.id,
+                "excluded:spec-code-violation",
+                now(),
+                ["running"],
+              );
+            });
+            if (!moved) return;
+            clearMarks(row.id);
+            const failed = store.get(row.id) ?? row;
+            await report(
+              failed,
+              t("wd.specCodeViolation", {
+                task: failed.task_key,
+                id: failed.id,
+                files,
+              }),
+            );
+            await cleanupRemoteRowBestEffort(failed);
+            return;
+          }
+          if (pullRes.kind === "stale-epoch") {
+            // Stale worker a<N-1>: never flip to done, never update tracker or deliverResult
+            return;
+          }
+          if (pullRes.kind === "integrity") {
+            const detail = `${pullRes.code}: ${pullRes.message}`;
+            let moved = false;
+            store.inTransaction(() => {
+              store.addSetupError(row.id, "remote-pull-failed", detail);
+              moved = store.markFailedFinal(
+                row.id,
+                "excluded:remote-pull-failed",
+                now(),
+                ["running"],
+              );
+            });
+            if (!moved) return;
+            clearMarks(row.id);
+            const failed = store.get(row.id) ?? row;
+            await report(
+              failed,
+              t("wd.remotePullFailed", {
+                task: failed.task_key,
+                id: failed.id,
+                reason: detail.slice(0, 300),
+              }),
+            );
+            await cleanupRemoteRowBestEffort(failed);
+            return;
+          }
+          // Transport / RPC failure: degrade only this node and invoke standard toFailed (autoFallback -> a<N+1>)
+          const reason = `${pullRes.code}: ${pullRes.message}`;
+          if (row.remote_node_id) {
+            pool.reportNodeFailure(row.remote_node_id, reason);
+          }
+          await toFailed(row, reason);
+          return;
+        }
+
+        // Step 5 (§6.4 п.3): final pull & epoch CAS succeeded — NOW transition running -> done
+        if (!store.setStatusIf(row.id, "running", "done")) {
+          return;
+        }
+        clearMarks(row.id);
+        const finished = store.get(row.id) ?? row;
+
+        // Record round-problems (without false wd.wrongBranch) and §24.2 staged feature on canonicalRepo
+        const problems: string[] = [];
+        if (finished.no_code) {
+          if (pullRes.commits > 0) {
+            problems.push(t("wd.noCodeCommits", { n: pullRes.commits }));
+          }
+        } else if (pullRes.commits === 0) {
+          problems.push(t("wd.noCommits"));
+        }
+        if (pullRes.dirty) problems.push(t("wd.dirtyCopy"));
+        if (problems.length) {
+          store.addSetupError(finished.id, "round-problems", problems.join("; "));
+        } else {
+          store.clearSetupError(finished.id, "round-problems");
+        }
+
+        try {
+          const filesBase = continueFromSha ?? row.remote_base_sha;
+          if (filesBase && pullRes.headSha && filesBase !== pullRes.headSha) {
+            const diffRes = await runRemoteGitAsync(repoPath, [
+              "diff",
+              "--name-only",
+              filesBase,
+              pullRes.headSha,
+            ]);
+            const changed =
+              diffRes.exitCode === 0
+                ? diffRes.stdout.split("\n").filter(Boolean)
+                : [];
+            if (changed.length > 0) {
+              const uiFiles = changed.filter(isPluginUiFile);
+              store.recordStagedFeature({
+                taskKey: finished.task_key,
+                projectId: finished.project_id,
+                pluginName: pluginNameForPaths(
+                  uiFiles.length ? uiFiles : changed,
+                  repoPath,
+                ),
+                branchName: pullRes.promotedBranch,
+                resultSha: pullRes.headSha,
+                uiTouched: uiFiles.length > 0,
+                uiFiles,
+              });
+            }
+          }
+        } catch (e) {
+          log.warn?.(
+            `orchestrator: remote staged feature ${finished.task_key}: ${message(e)}`,
+          );
+        }
+
+        await reportRemoteDelegationToTracker({
+          store,
+          bbCli: deps.bbCli,
+          row: finished,
+          agentOutput,
+          promotedBranch: pullRes.promotedBranch,
+          headSha: pullRes.headSha,
+          commits: pullRes.commits,
+          dirty: pullRes.dirty,
+          isAuditor: false,
+          log,
+        }).catch((e) => {
+          log.warn?.(
+            `orchestrator: remote tracker bridge ${finished.task_key} #${finished.id}: ${message(e)}`,
+          );
+        });
+
+        await deliverResult(store.get(finished.id) ?? finished);
+        await cleanupRemoteRowBestEffort(finished);
+        return;
+      }
+
       // §35.8 п.6: a spec writer never gets a code diff accepted. The
       // check runs before the conditional `done` transition, so neither
       // `result_sha` nor the autoFallback chain can credit the round.
-      const policyForSpec = await currentPolicy();
-      const attachForSpec = parseRowAttach(row);
-      if (
-        isSpecLevel(policyForSpec, row.level) ||
-        attachForSpec?.specOnly === true
-      ) {
+      if (isSpecOnlyRound) {
         const specDiff = await specRoundCodePaths(row);
         if (specDiff.codePaths.length > 0) {
           const files = specDiff.codePaths.slice(0, 5).join(", ");
@@ -3732,6 +4130,10 @@ ${specNextStep}` : ""),
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
       await deliverResult(finished);
+      // spec_review note 3: best-effort cleanup also after remote review/audit delegations
+      if (isRemoteDelegationRow(finished)) {
+        await cleanupRemoteRowBestEffort(finished);
+      }
     }
   };
 
@@ -5082,9 +5484,19 @@ ${specNextStep}` : ""),
         const actor =
           store.findSetupError(row, "coordinator-cancel-pending")?.message ??
           "cli";
-        if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
+        if (store.completeCoordinatorCancel(row.id, actor)) {
+          deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+          await stopRemoteCheckpointLoop(row.id);
+          if (isRemoteDelegationRow(row)) {
+            await cleanupRemoteRowBestEffort(row);
+          }
+          s.cancelled++;
+        }
       }
       return;
+    }
+    if (isRemoteDelegationRow(row) && !isAuditorDelegationRow(row)) {
+      startRemoteCheckpoints(row);
     }
     if (!row.thread_id) {
       // «Результат раздачи неизвестен»: release-audit uses the canonical
@@ -5251,6 +5663,11 @@ ${specNextStep}` : ""),
           return;
         }
         store.remove(row.id);
+        deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+        await stopRemoteCheckpointLoop(row.id);
+        if (isRemoteDelegationRow(row)) {
+          await cleanupRemoteRowBestEffort(row);
+        }
         s.removed++;
         await commentOnTask(
           row,
@@ -5269,7 +5686,14 @@ ${specNextStep}` : ""),
           const actor =
             store.findSetupError(row, "coordinator-cancel-pending")?.message ??
             "cli";
-          if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
+          if (store.completeCoordinatorCancel(row.id, actor)) {
+            deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+            await stopRemoteCheckpointLoop(row.id);
+            if (isRemoteDelegationRow(linked)) {
+              await cleanupRemoteRowBestEffort(linked);
+            }
+            s.cancelled++;
+          }
         }
         return;
       }
@@ -5298,9 +5722,19 @@ ${specNextStep}` : ""),
         const actor =
           store.findSetupError(row, "coordinator-cancel-pending")?.message ??
           "cli";
-        if (store.completeCoordinatorCancel(row.id, actor)) s.cancelled++;
+        if (store.completeCoordinatorCancel(row.id, actor)) {
+          deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+          await stopRemoteCheckpointLoop(row.id);
+          if (isRemoteDelegationRow(row)) {
+            await cleanupRemoteRowBestEffort(row);
+          }
+          s.cancelled++;
+        }
       }
       return;
+    }
+    if (isRemoteDelegationRow(row) && !isAuditorDelegationRow(row)) {
+      startRemoteCheckpoints(row);
     }
     const thread = await getThread(row.thread_id);
     if (!thread) {
@@ -5977,6 +6411,15 @@ ${specNextStep}` : ""),
      * (delegate/merge) must not re-enter it. */
     markCoordinatorAction,
     trackerTaskClosed,
+    /** §6.2 п.1 (PLUG-486): start periodic checkpoints for a running remote delegation. */
+    startRemoteCheckpoints,
+    /** Stop one remote delegation's checkpoint loop and await any in-flight pull. */
+    stopRemoteCheckpointLoop,
+    /** Whether a remote checkpoint loop is currently registered for `delegationId`. */
+    hasRemoteCheckpointLoop: (delegationId: number) =>
+      remoteCheckpointLoops.has(delegationId),
+    /** Stop all active remote checkpoint loops cleanly on plugin dispose. */
+    stopAllRemoteCheckpoints: stopAllRemoteCheckpointLoops,
   };
 }
 

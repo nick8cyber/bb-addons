@@ -57,6 +57,16 @@ import {
   type EgressTrustLevel,
   filterOutboundResponse,
 } from "./zero-leak-egress.js";
+import {
+  MAX_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
+  MIN_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
+  REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
+  WORKER_POOL_PROTOCOL_VERSION,
+} from "./worker-pool-contract.js";
+import {
+  WORKER_POOL_RPC_TIMEOUTS,
+  type WorkerPoolHealth,
+} from "./worker-pool.js";
 
 // ── Constants (§3.2 п.1–2) ──────────────────────────────────────────
 
@@ -440,11 +450,26 @@ let sandboxProbeState: SandboxProbeState | null = null;
 export interface SandboxProbeTarget {
   targetHostId?: string | null;
   unresolved?: boolean;
+  /** BB project identifier for the `allowRemoteWorkers` fail-closed gate (§5.2). */
+  projectId?: string | null;
+  /** `true` at launch admission (`preSpawnGate`/`sandboxAdmission`) to bypass selection cache (§5.3). */
+  bypassCache?: boolean;
 }
 
 export type SandboxProber = (target: SandboxProbeTarget) => Promise<SandboxProbeResult>;
 
+export type RemoteSandboxProber = (target: {
+  hostId: string;
+  projectId: string | null;
+  bypassCache: boolean;
+}) => Promise<SandboxProbeResult>;
+
+export interface ProbeSandboxForTargetOptions {
+  remoteProber?: RemoteSandboxProber | null;
+}
+
 let sandboxProber: SandboxProber | null = null;
+let registeredLocalHostId: string | null = null;
 
 /** Reason prefix of the fail-closed result for an unverifiable host. */
 export const SANDBOX_REMOTE_HOST_REASON_PREFIX =
@@ -463,23 +488,206 @@ export function isRemoteSandboxTarget(
   return !local || local !== wanted;
 }
 
-/** Zero-Leak §3.2 п.1 / Б4: the preflight is bound to the launch host.
- * The plugin can run the canonical bwrap vector only on its own host, so
- * a different (or unresolvable) target host is a fail-closed
- * `sandbox-unavailable` — never a local result standing in for it. */
+/**
+ * Create a remote `bb.host` sandbox prober backed by `WorkerPoolHealth` (§5.2–§5.3, ADR-0070).
+ *
+ * Enforces the triple fail-closed gate before any RPC:
+ * 1) non-empty `hostId`;
+ * 2) `allowRemoteWorkers[projectId] === true` from accepted `plugin_meta` copy (0 RPC otherwise);
+ * 3) `workerPool.enabled === true`, available `hostClient`, and enabled node in accepted `workerPool.nodes`.
+ *
+ * Supports monotonic 30–60 s selection cache (`bypassCache !== true`) bound to
+ * `(hostId, sandboxBootId)`, live preflight (`bypassCache === true`), and per-node
+ * failure isolation via `reportNodeFailure` without touching global `route_holds`.
+ */
+export function createRemoteSandboxProber(
+  workerPoolHealth: Pick<
+    WorkerPoolHealth,
+    | "getConfig"
+    | "getHostClient"
+    | "isProjectAllowed"
+    | "getNodeByHostId"
+    | "getCachedSandboxProbe"
+    | "setCachedSandboxProbe"
+    | "invalidateSandboxProbeCache"
+    | "reportNodeFailure"
+  >,
+  opts: { cacheTtlMs?: number } = {},
+): RemoteSandboxProber {
+  const rawTtl = opts.cacheTtlMs ?? REMOTE_SANDBOX_PROBE_CACHE_TTL_MS;
+  const cacheTtlMs = Math.min(
+    MAX_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
+    Math.max(MIN_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS, Math.trunc(rawTtl)),
+  );
+
+  return async (target): Promise<SandboxProbeResult> => {
+    const hostId = target.hostId.trim();
+    if (!hostId) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} (unresolved)`,
+        stderr: "",
+      };
+    }
+
+    // Gate 1: per-project `allowRemoteWorkers` fail-closed gate (0 RPC)
+    if (!workerPoolHealth.isProjectAllowed(target.projectId)) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: "remote-workers-disallowed-for-project",
+        stderr: "",
+      };
+    }
+
+    // Gate 2: accepted `workerPool.enabled`, `hostClient`, and accepted `workerPool.nodes` whitelist (0 RPC)
+    const cfg = workerPoolHealth.getConfig();
+    const client = workerPoolHealth.getHostClient();
+    const lookup = workerPoolHealth.getNodeByHostId(hostId);
+    if (
+      !cfg.enabled ||
+      !client ||
+      !lookup ||
+      !lookup.node.enabled ||
+      lookup.state === "disabled"
+    ) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} ${hostId}`,
+        stderr: "",
+      };
+    }
+
+    // Selection cache (30–60 s monotonic, bound to (hostId, sandboxBootId))
+    if (!target.bypassCache) {
+      const cached = workerPoolHealth.getCachedSandboxProbe(hostId, cacheTtlMs);
+      if (cached) return cached;
+    }
+
+    let res: {
+      protocolVersion: number;
+      available: boolean;
+      code?: "sandbox-unavailable";
+      reason?: string;
+      stderr: string;
+      sandboxBootId: string;
+      loopbackIsolated: boolean;
+    };
+    try {
+      res = await client.call(
+        "worker-pool.probeSandbox",
+        { includeLoopbackCheck: true },
+        {
+          hostId,
+          timeoutMs: WORKER_POOL_RPC_TIMEOUTS.probeSandboxMs,
+        },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const reason = `remote-probe-error: ${msg || "rpc failed"}`;
+      workerPoolHealth.invalidateSandboxProbeCache(hostId);
+      workerPoolHealth.reportNodeFailure(lookup.node.id, reason);
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason,
+        stderr: sanitizeStderr(msg),
+      };
+    }
+
+    if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+      const reason = `protocol-version-mismatch: got ${res.protocolVersion}, expected ${WORKER_POOL_PROTOCOL_VERSION}`;
+      workerPoolHealth.invalidateSandboxProbeCache(hostId);
+      workerPoolHealth.reportNodeFailure(lookup.node.id, reason);
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: "protocol-version-mismatch",
+        stderr: "",
+      };
+    }
+
+    const respBootId = typeof res.sandboxBootId === "string" ? res.sandboxBootId.trim() : "";
+    if (!respBootId) {
+      const reason = "invalid-sandbox-boot-id";
+      workerPoolHealth.invalidateSandboxProbeCache(hostId);
+      workerPoolHealth.reportNodeFailure(lookup.node.id, reason);
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason,
+        stderr: sanitizeStderr(res.stderr || ""),
+      };
+    }
+
+    if (lookup.sandboxBootId && respBootId !== lookup.sandboxBootId) {
+      const reason = "sandbox-boot-id-changed";
+      workerPoolHealth.invalidateSandboxProbeCache(hostId);
+      workerPoolHealth.reportNodeFailure(lookup.node.id, reason);
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason,
+        stderr: sanitizeStderr(res.stderr || ""),
+      };
+    }
+
+    if (!res.available || res.loopbackIsolated !== true) {
+      const reason =
+        res.loopbackIsolated !== true && (res.available || !res.reason)
+          ? "loopback-isolation-failed"
+          : res.reason || "sandbox-unavailable";
+      workerPoolHealth.invalidateSandboxProbeCache(hostId);
+      workerPoolHealth.reportNodeFailure(lookup.node.id, reason);
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason,
+        stderr: sanitizeStderr(res.stderr || ""),
+      };
+    }
+
+    const ok: SandboxProbeResult = { available: true };
+    workerPoolHealth.setCachedSandboxProbe(hostId, respBootId, ok);
+    return ok;
+  };
+}
+
+/** Zero-Leak §3.2 п.1 / Б4 & §7 (PLUG-486): the preflight is bound to the launch host.
+ * Local targets execute the local canonical `bwrap` vector; remote targets delegate
+ * to `opts.remoteProber` (or fail closed when no remote prober is supplied or the
+ * host cannot be resolved). */
 export async function probeSandboxForTarget(
   target: SandboxProbeTarget | null | undefined,
   localHostId: string | null | undefined,
   probe: () => Promise<SandboxProbeResult> = () => probeSandbox(),
+  opts?: ProbeSandboxForTargetOptions,
 ): Promise<SandboxProbeResult> {
   if (isRemoteSandboxTarget(target, localHostId)) {
-    const host = target?.unresolved ? "(unresolved)" : target!.targetHostId!.trim();
-    return {
-      available: false,
-      code: "sandbox-unavailable",
-      reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} ${host}`,
-      stderr: "",
-    };
+    const wanted = target?.unresolved ? "" : (target?.targetHostId?.trim() ?? "");
+    if (!wanted) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} (unresolved)`,
+        stderr: "",
+      };
+    }
+    if (!opts?.remoteProber) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: `${SANDBOX_REMOTE_HOST_REASON_PREFIX} ${wanted}`,
+        stderr: "",
+      };
+    }
+    return opts.remoteProber({
+      hostId: wanted,
+      projectId: target?.projectId?.trim() || null,
+      bypassCache: target?.bypassCache === true,
+    });
   }
   return probe();
 }
@@ -504,8 +712,10 @@ export function currentSandboxProbe(): SandboxProbeResult | null {
  * itself — there is no cached fallback. */
 export function registerSandboxProber(
   prober: SandboxProber | null,
+  opts?: { localHostId?: string | null },
 ): void {
   sandboxProber = prober;
+  registeredLocalHostId = prober === null ? null : (opts?.localHostId ?? null);
 }
 
 /** One live preflight run for the launch host `target` — never a cached
@@ -527,7 +737,9 @@ export async function runLiveSandboxProbe(
       stderr: sanitizeStderr(e instanceof Error ? e.message : String(e)),
     };
   }
-  recordSandboxProbe(result);
+  if (!isRemoteSandboxTarget(target, registeredLocalHostId)) {
+    recordSandboxProbe(result);
+  }
   return result;
 }
 
@@ -588,17 +800,41 @@ export interface SandboxAdmission {
 export async function sandboxAdmission(
   store: (SandboxHoldStore & SandboxHoldReader) | null | undefined,
   policy: Pick<Policy, "routes"> | null | undefined,
-  opts: { implemented?: boolean; now?: () => number; target?: SandboxProbeTarget | null } = {},
+  opts: {
+    implemented?: boolean;
+    now?: () => number;
+    target?: SandboxProbeTarget | null;
+    localHostId?: string | null;
+  } = {},
 ): Promise<SandboxAdmission> {
   const implemented = opts.implemented ?? zeroLeakSandboxImplemented();
   if (!implemented) {
     return { implemented, probe: null, available: () => false, holdScope: "quota" };
   }
-  const probe = await runLiveSandboxProbe(opts.target ?? {});
-  if (probe.available === false && probe.reason.startsWith(SANDBOX_REMOTE_HOST_REASON_PREFIX)) {
-    // A per-launch refusal for an unverifiable target host is not a
-    // state of this host's bwrap: no route-wide `sandbox` hold for it.
-    return { implemented, probe, available: () => false, holdScope: undefined };
+  const liveTarget: SandboxProbeTarget = {
+    ...(opts.target ?? {}),
+    bypassCache: true,
+  };
+  const probe = await runLiveSandboxProbe(liveTarget);
+  const effectiveLocalHostId =
+    opts.localHostId !== undefined ? opts.localHostId : registeredLocalHostId;
+  const isRemoteByHost =
+    effectiveLocalHostId !== null
+      ? isRemoteSandboxTarget(liveTarget, effectiveLocalHostId)
+      : Boolean(liveTarget.unresolved) ||
+        (probe.available === false &&
+          (probe.reason.startsWith(SANDBOX_REMOTE_HOST_REASON_PREFIX) ||
+            probe.reason === "remote-workers-disallowed-for-project"));
+  if (isRemoteByHost) {
+    // §5.3 п.2 & spec_review note 2: a remote worker probe (whether failed
+    // or succeeded) NEVER calls `syncSandboxRouteHolds` and NEVER reads or
+    // clears local `sandboxHeldRoutes` of the primary server.
+    return {
+      implemented,
+      probe,
+      available: () => probe.available === true,
+      holdScope: undefined,
+    };
   }
   const now = opts.now?.() ?? Date.now();
   if (store) {
@@ -623,7 +859,12 @@ export async function liveSandboxAvailable(
   store: (SandboxHoldStore & SandboxHoldReader) | null | undefined,
   policy: Pick<Policy, "routes"> | null | undefined,
   routeName: string,
-  opts: { implemented?: boolean; now?: () => number; target?: SandboxProbeTarget | null } = {},
+  opts: {
+    implemented?: boolean;
+    now?: () => number;
+    target?: SandboxProbeTarget | null;
+    localHostId?: string | null;
+  } = {},
 ): Promise<boolean> {
   const admission = await sandboxAdmission(store, policy, opts);
   return admission.available(routeName);

@@ -1009,6 +1009,7 @@ export const EN: Record<string, string> = {
   "wd.specNextStrictReturn": "Next step (strict): run-queue will process the verdict and return {key} to spec; check node: bb orchestrator status {key} (while the feature task stays in spec_review/running, manual return is allowed: bb orchestrator reject {key} --target spec --reason \"…\")",
   "wd.specNextStrictNeutral": "Next step (strict): run-queue will process the verdict per graph rules (at the round cap an automatic return to spec/design or a move to blocked is possible); check actual node: bb orchestrator status {key} (leaving blocked via resume is an owner-only action)",
   "wd.specCodeViolation": "the spec executor tried to submit code: task {task}, delegation #{id}; code files: {files}. The delegation is rejected and the commit is not credited as a spec — return it to document work",
+  "wd.remotePullFailed": "remote commit pull rejected: task {task}, delegation #{id}; reason: {reason}. The canonical repository was not modified",
   "wd.doubtSuffix": ", doubtful result: {doubt}",
   "wd.deliverResult": "result delivery to the coordinator",
   "wd.verdictNudgeRelease": "finish with a verdict: wait for the checks in this same turn (not in the background) and end with the JSON line {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]}",

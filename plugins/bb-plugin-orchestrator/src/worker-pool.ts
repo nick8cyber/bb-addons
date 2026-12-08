@@ -14,6 +14,7 @@ import {
   COOLDOWN_STEPS_MS,
   FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
   MAX_HOST_RPC_TIMEOUT_MS,
+  REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
   SHA40_RE,
   WORKER_POOL_PROTOCOL_VERSION,
   isProjectAllowedRemoteWorkers,
@@ -95,6 +96,31 @@ export interface AcquiredCheckSlot {
   release: () => void;
 }
 
+export interface AcquiredDelegateNode {
+  node: WorkerPoolNodeConfig;
+  bootId: string;
+}
+
+export interface WorkerPoolNodeLookup {
+  node: WorkerPoolNodeConfig;
+  state: WorkerNodeState;
+  sandboxBootId: string | null;
+}
+
+export type CachedSandboxProbeResult =
+  | { available: true }
+  | {
+      available: false;
+      code: "sandbox-unavailable";
+      reason: string;
+      stderr: string;
+    };
+
+export interface ActiveRemoteDelegationRef {
+  id: number;
+  remote_node_id: string | null;
+}
+
 export interface WorkerPoolHealthDeps {
   /** Typed `bb.host` client from `bb.hosts.experimental_client({ contract })`, or null when SDK/runtime lacks it. */
   hostClient: WorkerPoolHostClient | null;
@@ -107,6 +133,8 @@ export interface WorkerPoolHealthDeps {
     workerPool?: string;
     allowRemoteWorkers?: string;
   };
+  /** Optional SQLite source of active remote delegations (`dispatching|running`) for startup & `reloadConfig()` recovery (§6.1 п.1). */
+  listActiveRemoteDelegations?: () => ReadonlyArray<ActiveRemoteDelegationRef>;
   /** Optional event sink (e.g. `store.recordTaskEvent`). */
   recordEvent?: (kind: string, payload: Record<string, unknown>) => void;
   /** Monotonic clock in milliseconds (default: `process.hrtime.bigint() / 1_000_000n`). */
@@ -128,7 +156,8 @@ export interface WorkerPoolHealthDeps {
 interface InternalNodeRuntime {
   config: WorkerPoolNodeConfig;
   activeCheckSlots: number;
-  activeDelegateSlots: number;
+  activeDelegationIds: Set<number>;
+  manualDelegateReservations: number;
   lastRttMs: number | null;
   lastHealthyPingMonoMs: number | null;
   freeRamMb: number | null;
@@ -147,6 +176,12 @@ interface InternalNodeRuntime {
   cooldownUntilMonoMs: number;
   consecutiveHealthyPings: number;
   lastError: string | null;
+}
+
+interface SandboxProbeCacheEntry {
+  result: CachedSandboxProbeResult;
+  bootId: string;
+  cachedAtMonoMs: number;
 }
 
 interface QueueWaiter {
@@ -175,6 +210,7 @@ export class WorkerPoolHealth {
     workerPool?: string;
     allowRemoteWorkers?: string;
   };
+  private readonly listActiveRemoteDelegations?: () => ReadonlyArray<ActiveRemoteDelegationRef>;
   private readonly recordEvent?: (kind: string, payload: Record<string, unknown>) => void;
   private readonly monotonicNowMs: () => number;
   private readonly setTimeoutFn: typeof setTimeout;
@@ -187,6 +223,8 @@ export class WorkerPoolHealth {
   private config: WorkerPoolConfig;
   private configErrors: string[] = [];
   private readonly nodes = new Map<string, InternalNodeRuntime>();
+  private readonly delegationNodeMap = new Map<number, string>();
+  private readonly sandboxProbeCache = new Map<string, SandboxProbeCacheEntry>();
   private readonly queue: QueueWaiter[] = [];
   private readonly bootChangeListeners = new Map<string, Set<(newBootId: string | null) => void>>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -197,6 +235,7 @@ export class WorkerPoolHealth {
     this.readAcceptedPoolRaw = deps.readAcceptedPoolRaw;
     this.readAcceptedAllowRaw = deps.readAcceptedAllowRaw;
     this.readCurrentSettingsRaw = deps.readCurrentSettingsRaw;
+    this.listActiveRemoteDelegations = deps.listActiveRemoteDelegations;
     this.recordEvent = deps.recordEvent;
     this.monotonicNowMs = deps.monotonicNowMs ?? defaultMonotonicNowMs;
     this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
@@ -210,6 +249,9 @@ export class WorkerPoolHealth {
     this.config = parsed.config;
     this.configErrors = parsed.errors;
     this.syncNodesFromConfig();
+    if (this.listActiveRemoteDelegations) {
+      this.syncActiveDelegations(this.listActiveRemoteDelegations());
+    }
   }
 
   get sdkTransportAvailable(): boolean {
@@ -238,6 +280,9 @@ export class WorkerPoolHealth {
     this.config = parsed.config;
     this.configErrors = parsed.errors;
     this.syncNodesFromConfig();
+    if (this.listActiveRemoteDelegations) {
+      this.syncActiveDelegations(this.listActiveRemoteDelegations());
+    }
     this.drainQueue();
     if (this.pollTimer) {
       this.stopPolling();
@@ -245,10 +290,18 @@ export class WorkerPoolHealth {
     }
   }
 
+  private activeDelegateCount(node: InternalNodeRuntime): number {
+    return node.activeDelegationIds.size + node.manualDelegateReservations;
+  }
+
   private syncNodesFromConfig(): void {
     const nextIds = new Set(this.config.nodes.map((n) => n.id));
-    for (const id of [...this.nodes.keys()]) {
+    for (const [id, removed] of [...this.nodes.entries()]) {
       if (!nextIds.has(id)) {
+        this.invalidateSandboxProbeCache(removed.config.hostId);
+        for (const delId of removed.activeDelegationIds) {
+          this.delegationNodeMap.delete(delId);
+        }
         this.notifyBootChanged(id, null);
         this.nodes.delete(id);
       }
@@ -256,10 +309,13 @@ export class WorkerPoolHealth {
     for (const nodeCfg of this.config.nodes) {
       const existing = this.nodes.get(nodeCfg.id);
       if (existing) {
-        const hostChanged = existing.config.hostId !== nodeCfg.hostId;
+        const prevHostId = existing.config.hostId;
+        const hostChanged = prevHostId !== nodeCfg.hostId;
         const disabledNow = !this.config.enabled || !nodeCfg.enabled;
         existing.config = nodeCfg;
         if (hostChanged || disabledNow) {
+          this.invalidateSandboxProbeCache(prevHostId);
+          this.invalidateSandboxProbeCache(nodeCfg.hostId);
           if (disabledNow) {
             this.notifyBootChanged(nodeCfg.id, null);
           }
@@ -279,7 +335,8 @@ export class WorkerPoolHealth {
         this.nodes.set(nodeCfg.id, {
           config: nodeCfg,
           activeCheckSlots: 0,
-          activeDelegateSlots: 0,
+          activeDelegationIds: new Set<number>(),
+          manualDelegateReservations: 0,
           lastRttMs: null,
           lastHealthyPingMonoMs: null,
           freeRamMb: null,
@@ -396,7 +453,7 @@ export class WorkerPoolHealth {
         node.activeCheckSlots >= node.config.maxCheckSlots) ||
       (node.config.maxCheckSlots === 0 &&
         node.config.maxDelegateSlots > 0 &&
-        node.activeDelegateSlots >= node.config.maxDelegateSlots)
+        this.activeDelegateCount(node) >= node.config.maxDelegateSlots)
     ) {
       return "busy";
     }
@@ -408,6 +465,7 @@ export class WorkerPoolHealth {
     reason: string,
     nowMono: number,
   ): void {
+    this.invalidateSandboxProbeCache(node.config.hostId);
     // §2.3 п.3–4: While inside an unexpired cooldown window, do NOT escalate
     // cooldownStep or push out cooldownUntilMonoMs — only refresh lastError.
     if (node.inCooldown && nowMono < node.cooldownUntilMonoMs) {
@@ -445,7 +503,7 @@ export class WorkerPoolHealth {
   }
 
   /**
-   * Independent delegate slot accounting (§2.1, used by tests in Ф1 and delegate in Ф3А).
+   * Independent delegate slot accounting (§2.1, used by tests in Ф1).
    */
   tryAcquireDelegateSlot(nodeId: string): (() => void) | null {
     const node = this.nodes.get(nodeId);
@@ -453,14 +511,184 @@ export class WorkerPoolHealth {
     const nowMono = this.monotonicNowMs();
     const state = this.computeState(node, nowMono);
     if (state !== "healthy" && state !== "busy") return null;
-    if (node.activeDelegateSlots >= node.config.maxDelegateSlots) return null;
-    node.activeDelegateSlots += 1;
+    if (this.activeDelegateCount(node) >= node.config.maxDelegateSlots) return null;
+    node.manualDelegateReservations += 1;
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      node.activeDelegateSlots = Math.max(0, node.activeDelegateSlots - 1);
+      node.manualDelegateReservations = Math.max(0, node.manualDelegateReservations - 1);
     };
+  }
+
+  /**
+   * Synchronously select and reserve a delegate slot by `delegationId` (§6.1 п.1).
+   * Idempotent for the same `delegationId` on an eligible node; releases any
+   * prior reservation when cascading to another node. Permits both `"healthy"`
+   * and `"busy"` (full `checkSlots` never blocks free `delegateSlots`, §2.1).
+   */
+  acquireDelegateNode(
+    delegationId: number,
+    excludeNodeIds?: ReadonlySet<string>,
+  ): AcquiredDelegateNode | null {
+    if (!this.config.enabled || !this.hostClient) return null;
+    const nowMono = this.monotonicNowMs();
+
+    const prevNodeId = this.delegationNodeMap.get(delegationId);
+    if (prevNodeId !== undefined) {
+      const prevNode = this.nodes.get(prevNodeId);
+      if (prevNode && !excludeNodeIds?.has(prevNodeId)) {
+        const prevState = this.computeState(prevNode, nowMono);
+        if (
+          prevNode.config.enabled &&
+          !prevNode.config.draining &&
+          prevNode.config.maxDelegateSlots > 0 &&
+          (prevState === "healthy" || prevState === "busy")
+        ) {
+          return {
+            node: prevNode.config,
+            bootId: prevNode.activeBootId ?? "",
+          };
+        }
+      }
+      this.releaseDelegateSlot(delegationId);
+    }
+
+    const candidates: InternalNodeRuntime[] = [];
+    for (const node of this.nodes.values()) {
+      if (excludeNodeIds?.has(node.config.id)) continue;
+      if (!node.config.enabled || node.config.draining) continue;
+      if (node.config.maxDelegateSlots <= 0) continue;
+      const state = this.computeState(node, nowMono);
+      if (
+        (state === "healthy" || state === "busy") &&
+        this.activeDelegateCount(node) < node.config.maxDelegateSlots
+      ) {
+        candidates.push(node);
+      }
+    }
+    if (candidates.length === 0) return null;
+
+    candidates.sort((a, b) => {
+      const loadA = this.activeDelegateCount(a) / a.config.maxDelegateSlots;
+      const loadB = this.activeDelegateCount(b) / b.config.maxDelegateSlots;
+      if (loadA !== loadB) return loadA - loadB;
+      const rttA = a.lastRttMs ?? Number.MAX_SAFE_INTEGER;
+      const rttB = b.lastRttMs ?? Number.MAX_SAFE_INTEGER;
+      if (rttA !== rttB) return rttA - rttB;
+      return a.config.id < b.config.id ? -1 : a.config.id > b.config.id ? 1 : 0;
+    });
+
+    const chosen = candidates[0]!;
+    chosen.activeDelegationIds.add(delegationId);
+    this.delegationNodeMap.set(delegationId, chosen.config.id);
+    return {
+      node: chosen.config,
+      bootId: chosen.activeBootId ?? "",
+    };
+  }
+
+  /**
+   * Idempotently release any delegate slot reserved for `delegationId` (§6.1 п.1).
+   */
+  releaseDelegateSlot(delegationId: number): boolean {
+    const nodeId = this.delegationNodeMap.get(delegationId);
+    if (nodeId === undefined) return false;
+    this.delegationNodeMap.delete(delegationId);
+    const node = this.nodes.get(nodeId);
+    if (node) {
+      node.activeDelegationIds.delete(delegationId);
+    }
+    return true;
+  }
+
+  /**
+   * Reconcile per-node `activeDelegateSlots` strictly from active SQLite rows
+   * (`status IN ('dispatching','running') AND remote_node_id IS NOT NULL`, §6.1 п.1).
+   */
+  syncActiveDelegations(
+    activeRows: ReadonlyArray<ActiveRemoteDelegationRef>,
+  ): void {
+    for (const node of this.nodes.values()) {
+      node.activeDelegationIds.clear();
+    }
+    this.delegationNodeMap.clear();
+    for (const row of activeRows) {
+      const nodeId = row.remote_node_id?.trim();
+      if (!nodeId) continue;
+      const node = this.nodes.get(nodeId);
+      if (!node) continue;
+      node.activeDelegationIds.add(row.id);
+      this.delegationNodeMap.set(row.id, nodeId);
+    }
+  }
+
+  /** Lookup an accepted pool node by its BB `hostId` (§5.2 п.2). */
+  getNodeByHostId(hostId: string): WorkerPoolNodeLookup | null {
+    const target = hostId.trim();
+    if (!target) return null;
+    const nowMono = this.monotonicNowMs();
+    for (const node of this.nodes.values()) {
+      if (node.config.hostId === target) {
+        return {
+          node: node.config,
+          state: this.computeState(node, nowMono),
+          sandboxBootId: node.activeBootId,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** Read monotonic selection cache for `probeSandbox` bound to `(hostId, sandboxBootId)` (§5.3 п.1). */
+  getCachedSandboxProbe(
+    hostId: string,
+    ttlMs: number = REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
+  ): CachedSandboxProbeResult | null {
+    const key = hostId.trim();
+    if (!key) return null;
+    const lookup = this.getNodeByHostId(key);
+    if (!lookup || !lookup.node.enabled || lookup.state === "disabled" || lookup.state === "cooldown") {
+      this.sandboxProbeCache.delete(key);
+      return null;
+    }
+    const entry = this.sandboxProbeCache.get(key);
+    if (!entry) return null;
+    if (lookup.sandboxBootId && entry.bootId !== lookup.sandboxBootId) {
+      this.sandboxProbeCache.delete(key);
+      return null;
+    }
+    const nowMono = this.monotonicNowMs();
+    if (nowMono - entry.cachedAtMonoMs >= ttlMs) {
+      this.sandboxProbeCache.delete(key);
+      return null;
+    }
+    return entry.result;
+  }
+
+  /** Store selection cache entry for `probeSandbox` bound to `(hostId, sandboxBootId)` (§5.3 п.1). */
+  setCachedSandboxProbe(
+    hostId: string,
+    bootId: string,
+    result: CachedSandboxProbeResult,
+  ): void {
+    const key = hostId.trim();
+    const cleanBoot = bootId.trim();
+    if (!key || !cleanBoot) return;
+    this.sandboxProbeCache.set(key, {
+      result,
+      bootId: cleanBoot,
+      cachedAtMonoMs: this.monotonicNowMs(),
+    });
+  }
+
+  /** Invalidate cached `probeSandbox` entry for one `hostId` or the whole pool (§5.3 п.1). */
+  invalidateSandboxProbeCache(hostId?: string): void {
+    if (hostId === undefined) {
+      this.sandboxProbeCache.clear();
+      return;
+    }
+    this.sandboxProbeCache.delete(hostId.trim());
   }
 
   /**
@@ -602,6 +830,7 @@ export class WorkerPoolHealth {
     if (!failReason && wasActiveHealthy && node.activeBootId && bootId !== node.activeBootId) {
       const prevBootId = node.activeBootId;
       node.activeBootId = null;
+      this.invalidateSandboxProbeCache(node.config.hostId);
       this.notifyBootChanged(node.config.id, bootId);
       this.recordEvent?.("worker-pool.boot-changed", {
         nodeId: node.config.id,
@@ -974,7 +1203,7 @@ export class WorkerPoolHealth {
           max: node.config.maxCheckSlots,
         },
         delegateSlots: {
-          active: node.activeDelegateSlots,
+          active: this.activeDelegateCount(node),
           max: node.config.maxDelegateSlots,
         },
         cooldownStep: node.cooldownStep,
@@ -997,13 +1226,19 @@ export class WorkerPoolHealth {
   }
 }
 
-/** Explicit RPC timeout constants exposed for callers and verification (§1.1 п.4). */
+/** Explicit RPC timeout constants exposed for callers and verification (§1.1 п.4, §5.1 п.3). */
 export const WORKER_POOL_RPC_TIMEOUTS = {
   cacheTipsMs: 15_000,
   bundleChunkMs: 30_000,
   finalBundleChunkMs: FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
   leaseRenewMs: 10_000,
   cancelCheckMs: 15_000,
+  probeSandboxMs: 10_000,
+  prepareDelegationMs: 60_000,
+  pullSnapshotMs: 60_000,
+  pullBundleChunkMs: 30_000,
+  pullBundleCloseMs: 10_000,
+  cleanupDelegationMs: 15_000,
 } as const;
 
 // ── Streaming incremental Git bundle delivery (§3.1) ──────────────────────
