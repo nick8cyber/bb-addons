@@ -5,9 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import * as fsp from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { OrchestratorError } from "./errors.js";
 import { createT, type T } from "./i18n/index.js";
 import type { DelegationStore, ReleaseRow } from "./store.js";
@@ -65,6 +63,105 @@ function runGitAsync(
   });
 }
 
+function runGitBufferAsync(
+  repoPath: string,
+  args: readonly string[],
+): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn("git", ["-C", repoPath, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => out.push(d));
+    child.stderr?.on("data", (d: Buffer) => err.push(d));
+    child.once("error", (e) => {
+      resolvePromise({ exitCode: 127, stdout: Buffer.alloc(0), stderr: e.message });
+    });
+    child.once("close", (code) => {
+      resolvePromise({
+        exitCode: code,
+        stdout: Buffer.concat(out),
+        stderr: Buffer.concat(err).toString("utf8"),
+      });
+    });
+  });
+}
+
+interface GitTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+}
+
+async function listGitTreeEntries(
+  repoPath: string,
+  commitRef: string,
+): Promise<Map<string, GitTreeEntry>> {
+  const res = await runGitBufferAsync(repoPath, ["ls-tree", "-r", "-z", commitRef]);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ls-tree ${commitRef} failed: ${res.stderr.trim()}`);
+  }
+  const map = new Map<string, GitTreeEntry>();
+  const raw = res.stdout.toString("utf8");
+  for (const record of raw.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const meta = record.slice(0, tabIdx).split(" ");
+    const relPath = record.slice(tabIdx + 1);
+    if (meta.length >= 3 && relPath) {
+      map.set(relPath, { mode: meta[0]!, type: meta[1]!, oid: meta[2]! });
+    }
+  }
+  return map;
+}
+
+function assertNoSymlinkPrefix(
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): void {
+  const parts = relPath.split("/").filter(Boolean);
+  let prefix = "";
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    const entry = treeMap.get(prefix);
+    if (entry && entry.mode === "120000") {
+      throw new Error(`symlink forbidden in commit tree at ${prefix}`);
+    }
+  }
+}
+
+async function readRegularBlobFromTree(
+  repoPath: string,
+  commitRef: string,
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): Promise<Buffer | null> {
+  assertNoSymlinkPrefix(treeMap, relPath);
+  const entry = treeMap.get(relPath);
+  if (!entry) return null;
+  if (
+    entry.type !== "blob" ||
+    (entry.mode !== "100644" && entry.mode !== "100755")
+  ) {
+    throw new Error(
+      `symlink or non-regular git entry forbidden at ${relPath} (mode ${entry.mode})`,
+    );
+  }
+  const blobRes = await runGitBufferAsync(repoPath, [
+    "cat-file",
+    "blob",
+    `${commitRef}:${relPath}`,
+  ]);
+  if (blobRes.exitCode !== 0) {
+    throw new Error(
+      `git cat-file blob ${commitRef}:${relPath} failed: ${blobRes.stderr.trim()}`,
+    );
+  }
+  return blobRes.stdout;
+}
+
 export interface ExpectedCheckBinding {
   candidateSha: string;
   expectedTreeDigest: string;
@@ -74,7 +171,9 @@ export interface ExpectedCheckBinding {
 
 /**
  * Compute the expected cryptographic binding tuple on the primary server
- * before dispatching a check command to a worker (§4.1 п.1).
+ * strictly from the Git commit object `candidateSha` (`git ls-tree -r -z` +
+ * raw `git cat-file blob` Buffers, never reading the working tree and
+ * rejecting symlinks mode `120000`) (§4.1 п.1).
  */
 export async function computeExpectedCheckBinding(
   repoPath: string,
@@ -92,39 +191,48 @@ export async function computeExpectedCheckBinding(
     );
   }
   const expectedTreeDigest = treeRes.stdout.trim();
+  const treeMap = await listGitTreeEntries(repoPath, candidateSha);
 
   const localScriptPath = extractLocalCheckScriptPath(command);
   let scriptContent: Buffer | null = null;
   if (localScriptPath) {
-    const showRes = await runGitAsync(repoPath, [
-      "show",
-      `${candidateSha}:${localScriptPath}`,
-    ]);
-    if (showRes.exitCode === 0) {
-      scriptContent = Buffer.from(showRes.stdout, "utf8");
-    } else if (existsSync(join(repoPath, localScriptPath))) {
-      scriptContent = await fsp.readFile(join(repoPath, localScriptPath));
-    }
+    scriptContent = await readRegularBlobFromTree(
+      repoPath,
+      candidateSha,
+      treeMap,
+      localScriptPath,
+    );
   }
   const checkScriptSha256 = computeCheckScriptDigest(command, scriptContent);
 
-  const lsRes = await runGitAsync(repoPath, [
-    "ls-files",
-    "package-lock.json",
-    "**/package-lock.json",
-  ]);
-  const lockPaths =
-    lsRes.exitCode === 0
-      ? lsRes.stdout
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean)
-      : [];
+  const lockPaths: string[] = [];
+  for (const [relPath, entry] of treeMap.entries()) {
+    if (
+      relPath === "package-lock.json" ||
+      relPath.endsWith("/package-lock.json")
+    ) {
+      if (
+        entry.type !== "blob" ||
+        (entry.mode !== "100644" && entry.mode !== "100755")
+      ) {
+        throw new Error(
+          `symlink or non-regular package-lock.json forbidden at ${relPath}`,
+        );
+      }
+      lockPaths.push(relPath);
+    }
+  }
+  lockPaths.sort();
+
   const entries: { relPath: string; sha256: string }[] = [];
   for (const rel of lockPaths) {
-    const abs = join(repoPath, rel);
-    if (existsSync(abs)) {
-      const bytes = await fsp.readFile(abs);
+    const bytes = await readRegularBlobFromTree(
+      repoPath,
+      candidateSha,
+      treeMap,
+      rel,
+    );
+    if (bytes !== null) {
       entries.push({ relPath: rel, sha256: sha256Hex(bytes) });
     }
   }
@@ -197,7 +305,12 @@ export async function diffHasNativeArtifacts(
             .filter(Boolean)
         : [];
   } else {
-    const ls = await runGitAsync(repoPath, ["ls-files"]);
+    const ls = await runGitAsync(repoPath, [
+      "ls-tree",
+      "-r",
+      "--name-only",
+      candidateSha,
+    ]);
     files =
       ls.exitCode === 0
         ? ls.stdout
@@ -227,7 +340,11 @@ export async function diffHasNativeArtifacts(
             "--",
             pkgFile,
           ])
-        : await runGitAsync(repoPath, ["show", `${candidateSha}:${pkgFile}`]);
+        : await runGitAsync(repoPath, [
+            "cat-file",
+            "blob",
+            `${candidateSha}:${pkgFile}`,
+          ]);
     if (diffRes.exitCode === 0 && NATIVE_OPTIONAL_DEPS_HINT_RE.test(diffRes.stdout)) {
       return true;
     }
@@ -334,11 +451,39 @@ export class RemoteCheckRunner {
       callAbort.abort();
     };
     args.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (args.signal?.aborted) {
+      callAbort.abort();
+    }
 
-    const unsubBoot = this.pool.onNodeBootChanged(node.id, () => {
-      leaseFailureReason = "sandbox-boot-id-changed";
+    const unsubBoot = this.pool.onNodeBootChanged(node.id, (newBootId) => {
+      leaseFailureReason =
+        newBootId === null ? "worker-node-disabled" : "sandbox-boot-id-changed";
       callAbort.abort();
     });
+
+    let leaseExpireTimer: ReturnType<typeof setTimeout> | null = null;
+    const armLeaseExpireTimer = () => {
+      if (leaseExpireTimer) {
+        clearTimeout(leaseExpireTimer);
+        leaseExpireTimer = null;
+      }
+      if (callAbort.signal.aborted) return;
+      const elapsed = this.monotonicNowMs() - lastAckMonoMs;
+      const remaining = Math.max(0, this.serverLeaseExpireMs - elapsed);
+      leaseExpireTimer = setTimeout(() => {
+        leaseExpireTimer = null;
+        if (callAbort.signal.aborted) return;
+        const nowElapsed = this.monotonicNowMs() - lastAckMonoMs;
+        if (nowElapsed >= this.serverLeaseExpireMs) {
+          leaseFailureReason = `server-lease-expired (${nowElapsed}ms >= ${this.serverLeaseExpireMs}ms)`;
+          callAbort.abort();
+        } else {
+          armLeaseExpireTimer();
+        }
+      }, remaining);
+      leaseExpireTimer.unref?.();
+    };
+    armLeaseExpireTimer();
 
     const renewTimer = setInterval(() => {
       if (callAbort.signal.aborted) return;
@@ -370,6 +515,7 @@ export class RemoteCheckRunner {
           }
           if (res.alive) {
             lastAckMonoMs = this.monotonicNowMs();
+            armLeaseExpireTimer();
           } else {
             leaseFailureReason = "worker-lease-not-alive";
             callAbort.abort();
@@ -385,8 +531,9 @@ export class RemoteCheckRunner {
     }, this.leaseRenewIntervalMs);
 
     const rpcTimeoutMs = computeRunCheckRpcTimeoutMs(args.checksTimeoutMs);
+    let removeRaceAbort: (() => void) | undefined;
     try {
-      const res = await hostClient.call(
+      const runCallPromise = hostClient.call(
         "worker-pool.runCheck",
         {
           leaseId,
@@ -407,9 +554,33 @@ export class RemoteCheckRunner {
           signal: callAbort.signal,
         },
       );
+      // Prevent unhandled rejection when abortPromise wins Promise.race on a wedged call
+      runCallPromise.catch(() => {});
+
+      const abortPromise = new Promise<never>((_, rejectAbort) => {
+        const rejectNow = () => {
+          rejectAbort(
+            new Error(
+              leaseFailureReason ??
+                (args.signal?.aborted ? "aborted" : "worker-run-check-aborted"),
+            ),
+          );
+        };
+        if (callAbort.signal.aborted) {
+          rejectNow();
+          return;
+        }
+        callAbort.signal.addEventListener("abort", rejectNow, { once: true });
+        removeRaceAbort = () =>
+          callAbort.signal.removeEventListener("abort", rejectNow);
+      });
+
+      const res = await Promise.race([runCallPromise, abortPromise]);
 
       if (leaseFailureReason) {
-        this.pool.reportNodeFailure(node.id, leaseFailureReason);
+        if (leaseFailureReason !== "worker-node-disabled") {
+          this.pool.reportNodeFailure(node.id, leaseFailureReason);
+        }
         return { kind: "node-failure", nodeId: node.id, reason: leaseFailureReason };
       }
 
@@ -443,8 +614,13 @@ export class RemoteCheckRunner {
 
       return { kind: "passed", verdict: res.verdict, binding };
     } catch (err) {
-      if (args.signal?.aborted) {
-        // External release cancellation -> attempt best-effort cancelCheck on worker
+      // Best-effort worker-pool.cancelCheck on any abort (external, lease expiry, disabled)
+      // except when the worker already rebooted (sandbox-boot-id-changed).
+      if (
+        (args.signal?.aborted || callAbort.signal.aborted) &&
+        leaseFailureReason !== "sandbox-boot-id-changed" &&
+        leaseFailureReason !== "lease-renew-boot-changed"
+      ) {
         void hostClient
           .call(
             "worker-pool.cancelCheck",
@@ -455,14 +631,20 @@ export class RemoteCheckRunner {
             },
           )
           .catch(() => {});
+      }
+      if (args.signal?.aborted) {
         throw err;
       }
       const reason =
         leaseFailureReason ?? `transport-error: ${(err as Error).message || "failed"}`;
-      this.pool.reportNodeFailure(node.id, reason);
+      if (leaseFailureReason !== "worker-node-disabled") {
+        this.pool.reportNodeFailure(node.id, reason);
+      }
       return { kind: "node-failure", nodeId: node.id, reason };
     } finally {
       clearInterval(renewTimer);
+      if (leaseExpireTimer) clearTimeout(leaseExpireTimer);
+      removeRaceAbort?.();
       unsubBoot();
       args.signal?.removeEventListener("abort", onExternalAbort);
     }
@@ -629,6 +811,14 @@ export async function runReleaseChecksWithPool(
           checksTimeoutMs,
           signal: input.signal,
         });
+      } catch (err) {
+        if (input.signal?.aborted || input.isStopped?.()) {
+          throw new OrchestratorError(
+            "release-refused",
+            "release cancelled during remote checks",
+          );
+        }
+        throw err;
       } finally {
         slot.release();
       }

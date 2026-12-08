@@ -175,6 +175,28 @@ const ZERO_SHA = "0000000000000000000000000000000000000000";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
+ * PLUG-485 (§4.3 п.2): active `AbortController`s for in-flight remote release
+ * checks (queue wait and `worker-pool.runCheck`) so watchdog interruption or
+ * plugin shutdown immediately cancels the queue waiter and calls `cancelCheck`.
+ */
+const activeRemoteCheckAborts = new Map<number, AbortController>();
+
+export function abortActiveReleaseChecks(releaseId?: number): void {
+  if (releaseId !== undefined) {
+    const ac = activeRemoteCheckAborts.get(releaseId);
+    if (ac) {
+      activeRemoteCheckAborts.delete(releaseId);
+      ac.abort();
+    }
+    return;
+  }
+  for (const [, ac] of [...activeRemoteCheckAborts.entries()]) {
+    ac.abort();
+  }
+  activeRemoteCheckAborts.clear();
+}
+
+/**
  * r11.18 п.0: canonical key for a path that may not exist yet — realpath
  * of the nearest existing parent plus the untouched relative tail.
  */
@@ -4935,34 +4957,42 @@ async function runReleaseSteps(
     // when the checks finish.
 
     // Step 3 — проверки проекта (PLUG-485: пул внешних воркеров с очередью 60с и фоллбэком на PLUG-483).
-    await runReleaseChecksWithPool({
-      pool: deps.workerPoolHealth,
-      store: deps.store,
-      repo,
-      repoRoot: targetLock.repoRoot,
-      settingsProjectId: ctx.settingsProjectId,
-      checks: project.checks,
-      checksMinutes: project.timing.checksMinutes,
-      releaseId: release.id,
-      taskKey: input.taskKey,
-      candidateSha: postSyncSha,
-      baseSha: remoteBaseSha ?? undefined,
-      targetBranch: project.target.branch,
-      runLocalChecks: (remaining) =>
-        runProjectChecks(
-          deps,
-          repo,
-          remaining,
-          project.timing.checksMinutes,
-          release.id,
-          input.taskKey,
-        ),
-      formatCheckFailure,
-      t,
-      now,
-      isStopped: () => Boolean(deps.commandRunner?.isStopped?.()),
-      log: deps.log,
-    });
+    const checksAbort = new AbortController();
+    activeRemoteCheckAborts.set(release.id, checksAbort);
+    if (deps.commandRunner?.isStopped?.()) checksAbort.abort();
+    try {
+      await runReleaseChecksWithPool({
+        pool: deps.workerPoolHealth,
+        store: deps.store,
+        repo,
+        repoRoot: targetLock.repoRoot,
+        settingsProjectId: ctx.settingsProjectId,
+        checks: project.checks,
+        checksMinutes: project.timing.checksMinutes,
+        releaseId: release.id,
+        taskKey: input.taskKey,
+        candidateSha: postSyncSha,
+        baseSha: remoteBaseSha ?? undefined,
+        targetBranch: project.target.branch,
+        runLocalChecks: (remaining) =>
+          runProjectChecks(
+            deps,
+            repo,
+            remaining,
+            project.timing.checksMinutes,
+            release.id,
+            input.taskKey,
+          ),
+        formatCheckFailure,
+        t,
+        now,
+        signal: checksAbort.signal,
+        isStopped: () => Boolean(deps.commandRunner?.isStopped?.()),
+        log: deps.log,
+      });
+    } finally {
+      activeRemoteCheckAborts.delete(release.id);
+    }
 
     const trailerTrans = deps.store.transitionReleaseStage(
       release.id,
@@ -6145,6 +6175,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
 
             if (watchdogRes.ok) {
               s.failed++;
+              abortActiveReleaseChecks(row.id);
               const runningChecks = deps.store.runningChecksForRelease(row.id);
               for (const cr of runningChecks) {
                 scheduleCheckRunCleanup(deps, row.id, cr);

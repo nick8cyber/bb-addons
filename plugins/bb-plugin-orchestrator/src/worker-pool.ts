@@ -114,6 +114,8 @@ export interface WorkerPoolHealthDeps {
   /** Optional timer scheduler override for tests. */
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
+  /** Optional poll interval override for tests (never used in production). */
+  pollIntervalOverrideMs?: number;
   log?: {
     info?(msg: string): void;
     warn?(msg: string): void;
@@ -174,6 +176,7 @@ export class WorkerPoolHealth {
   private readonly monotonicNowMs: () => number;
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
+  private readonly pollIntervalOverrideMs?: number;
   private readonly log?: { info?(msg: string): void; warn?(msg: string): void };
 
   private config: WorkerPoolConfig;
@@ -193,6 +196,7 @@ export class WorkerPoolHealth {
     this.monotonicNowMs = deps.monotonicNowMs ?? defaultMonotonicNowMs;
     this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
     this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
+    this.pollIntervalOverrideMs = deps.pollIntervalOverrideMs;
     this.log = deps.log;
 
     const parsed = parseWorkerPoolConfig(this.readAcceptedPoolRaw());
@@ -297,19 +301,25 @@ export class WorkerPoolHealth {
     if (!this.config.enabled || !this.hostClient || this.config.nodes.length === 0) {
       return;
     }
-    const interval = this.config.thresholds.pollIntervalMs;
-    this.pollTimer = setInterval(() => {
+    const interval =
+      this.pollIntervalOverrideMs && this.pollIntervalOverrideMs > 0
+        ? this.pollIntervalOverrideMs
+        : this.config.thresholds.pollIntervalMs;
+    const triggerPoll = () => {
       if (this.pollInFlight) return;
       this.pollInFlight = true;
-      void this.pingAll()
+      void this.pingAll(undefined, { skipActiveCooldown: true })
         .catch((e) => {
           this.log?.warn?.(`orchestrator: worker-pool poll error: ${(e as Error).message}`);
         })
         .finally(() => {
           this.pollInFlight = false;
         });
-    }, interval);
+    };
+    this.pollTimer = setInterval(triggerPoll, interval);
     this.pollTimer.unref?.();
+    // Run an immediate initial poll cycle on start (§2.3 / architect review)
+    triggerPoll();
   }
 
   stopPolling(): void {
@@ -390,6 +400,14 @@ export class WorkerPoolHealth {
     reason: string,
     nowMono: number,
   ): void {
+    // §2.3 п.3–4: While inside an unexpired cooldown window, do NOT escalate
+    // cooldownStep or push out cooldownUntilMonoMs — only refresh lastError.
+    if (node.inCooldown && nowMono < node.cooldownUntilMonoMs) {
+      node.consecutiveHealthyPings = 0;
+      node.recoveryBootId = null;
+      node.lastError = reason;
+      return;
+    }
     if (node.inCooldown || !node.stabilizedAfterRecovery) {
       node.cooldownStep = Math.min(
         node.cooldownStep + 1,
@@ -723,7 +741,10 @@ export class WorkerPoolHealth {
     };
   }
 
-  async pingAll(nodeId?: string): Promise<WorkerPingOutcome[]> {
+  async pingAll(
+    nodeId?: string,
+    opts?: { skipActiveCooldown?: boolean },
+  ): Promise<WorkerPingOutcome[]> {
     if (nodeId) {
       if (!this.nodes.has(nodeId)) {
         throw Object.assign(new Error(`worker node not found: ${nodeId}`), {
@@ -732,8 +753,19 @@ export class WorkerPoolHealth {
       }
       return [await this.pingNode(nodeId)];
     }
+    const nowMono = this.monotonicNowMs();
     const enabledIds = [...this.nodes.values()]
-      .filter((n) => this.config.enabled && n.config.enabled)
+      .filter((n) => {
+        if (!this.config.enabled || !n.config.enabled) return false;
+        if (
+          opts?.skipActiveCooldown &&
+          n.inCooldown &&
+          nowMono < n.cooldownUntilMonoMs
+        ) {
+          return false;
+        }
+        return true;
+      })
       .map((n) => n.config.id);
     return Promise.all(enabledIds.map((id) => this.pingNode(id)));
   }
@@ -1122,26 +1154,28 @@ export async function streamGitBundle(
   }> => {
     const transferId = `tr-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const tempRefs: string[] = [];
-    let bundleRef: string;
+    let bundleRef: string | undefined;
     let baseBundleRef: string | undefined;
 
     try {
       const bundleRefs: string[] = [];
-      if (headSha === input.candidateSha) {
-        bundleRef = "HEAD";
-      } else {
-        bundleRef = `refs/bb-bundle/${transferId}`;
-        const mk = await runGitAsync(input.repoPath, [
-          "update-ref",
-          bundleRef,
-          input.candidateSha,
-        ]);
-        if (mk.exitCode !== 0) {
-          throw new Error(`git update-ref ${bundleRef} failed: ${mk.stderr.trim()}`);
+      if (!incremental || !candidateCached) {
+        if (headSha === input.candidateSha) {
+          bundleRef = "HEAD";
+        } else {
+          bundleRef = `refs/bb-bundle/${transferId}`;
+          const mk = await runGitAsync(input.repoPath, [
+            "update-ref",
+            bundleRef,
+            input.candidateSha,
+          ]);
+          if (mk.exitCode !== 0) {
+            throw new Error(`git update-ref ${bundleRef} failed: ${mk.stderr.trim()}`);
+          }
+          tempRefs.push(bundleRef);
         }
-        tempRefs.push(bundleRef);
+        bundleRefs.push(bundleRef);
       }
-      bundleRefs.push(bundleRef);
 
       if (
         input.baseSha &&
@@ -1180,6 +1214,8 @@ export async function streamGitBundle(
         child.once("error", rejectExit);
         child.once("close", (code) => resolveExit(code));
       });
+      // Prevent unhandled rejection if `for await` exits early before awaiting exitPromise
+      exitPromise.catch(() => {});
 
       const onAbort = () => {
         try {
@@ -1224,7 +1260,7 @@ export async function streamGitBundle(
                 transferId,
                 repoKey: input.repoKey,
                 candidateSha: input.candidateSha,
-                bundleRef,
+                ...(bundleRef ? { bundleRef } : {}),
                 ...(input.baseSha && baseBundleRef
                   ? { baseSha: input.baseSha, baseBundleRef }
                   : {}),
@@ -1275,7 +1311,7 @@ export async function streamGitBundle(
             transferId,
             repoKey: input.repoKey,
             candidateSha: input.candidateSha,
-            bundleRef,
+            ...(bundleRef ? { bundleRef } : {}),
             ...(input.baseSha && baseBundleRef
               ? { baseSha: input.baseSha, baseBundleRef }
               : {}),
