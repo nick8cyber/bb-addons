@@ -1019,6 +1019,7 @@ export const RU: Record<string, string> = {
   "wd.specNextStrictReturn": "Следующий шаг (strict): run-queue обработает вердикт и вернёт {key} в spec; проверь узел: bb orchestrator status {key} (пока задача feature остаётся в spec_review/running, допустим ручной возврат: bb orchestrator reject {key} --target spec --reason \"…\")",
   "wd.specNextStrictNeutral": "Следующий шаг (strict): run-queue обработает вердикт по правилам графа (при потолке кругов возможны автовозврат в spec/design или переход в blocked); проверь фактический узел: bb orchestrator status {key} (выход из blocked через resume — действие владельца)",
   "wd.specCodeViolation": "исполнитель спеки попытался сдать код: задача {task}, делегирование #{id}; кодовые файлы: {files}. Раздача отклонена, коммит не засчитан как спека — верни её в доработку документов",
+  "wd.remotePullFailed": "удалённая вытяжка коммитов отклонена: задача {task}, делегирование #{id}; причина: {reason}. Канонический репозиторий не изменён",
   "wd.doubtSuffix": ", итог сомнителен: {doubt}",
   "wd.deliverResult": "доставка итога координатору",
   "wd.verdictNudgeRelease": "заверши вердиктом: дождись проверок в этом же ходе (не фоном) и закончи строкой JSON {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[…]}",

@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import * as fsp from "node:fs/promises";
+import * as net from "node:net";
 import { freemem, hostname as osHostname } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
@@ -33,7 +34,9 @@ import {
   BACKING_DISK_STATUS_MAX_AGE_MS,
   BUNDLE_CHUNK_BYTES,
   DEFAULT_BUNDLE_MAX_BYTES,
+  QUARANTINE_TASK_KEY_RE,
   REMOTE_CHECK_STREAM_CAP_BYTES,
+  REMOTE_DIRTY_FILES_CAP,
   SHA40_RE,
   SHA64_RE,
   WORKER_LEASE_KILL_MS,
@@ -41,6 +44,7 @@ import {
   computeCheckScriptDigest,
   computeLockfileBundleDigest,
   extractLocalCheckScriptPath,
+  isSafeBranchName,
   isSafeIdentifier,
   isValidAbsoluteSafePath,
   sha256Hex,
@@ -50,6 +54,9 @@ import {
   type RemoteCheckVerdict,
   type WorkerHeartbeatResponse,
 } from "./worker-pool-contract.js";
+import { sanitizeStderr } from "./zero-leak-dlp.js";
+
+export { isSafeBranchName };
 
 const BWRAP_PROBE_CACHE_MS = 30_000;
 const MAX_CACHE_TIPS = 32;
@@ -63,28 +70,6 @@ const ALLOWED_EXTRA_ENV_KEYS = new Set([
   "NODE_OPTIONS",
   "FORCE_COLOR",
 ]);
-
-export function isSafeBranchName(branch: string): boolean {
-  if (typeof branch !== "string" || branch.length === 0 || branch.length > 200) {
-    return false;
-  }
-  if (!/^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$/.test(branch)) return false;
-  if (branch.startsWith("-") || branch.startsWith("/") || branch.endsWith("/")) {
-    return false;
-  }
-  if (
-    branch.includes("//") ||
-    branch.includes("..") ||
-    branch.includes("@{") ||
-    branch.includes("/.") ||
-    branch.endsWith(".") ||
-    branch.endsWith(".lock") ||
-    branch.includes(".lock/")
-  ) {
-    return false;
-  }
-  return true;
-}
 
 function assertPathInsideDir(
   parentDir: string,
@@ -394,6 +379,15 @@ export interface HostRuntimeOptions {
   daemonInstanceId?: string;
   kernelBootId?: string;
   probeBwrap?: () => Promise<boolean>;
+  probeSandboxDetailed?: (args: {
+    includeLoopbackCheck: boolean;
+  }) => Promise<{
+    available: boolean;
+    code?: "sandbox-unavailable";
+    reason?: string;
+    stderr: string;
+    loopbackIsolated: boolean;
+  }>;
   readMemAvailableMb?: () => Promise<number>;
   readGuestDiskMb?: (dir: string) => Promise<number>;
   checkExecutables?: () => Promise<boolean>;
@@ -440,6 +434,215 @@ export function resolveEphemeralWorktreeDir(
     join(worktreesRoot, leaseId),
     "ephemeralWorktree",
   );
+}
+
+/**
+ * Resolve persistent delegation workspace directory strictly inside `<cacheRoot>/delegations`
+ * (backed by `experimental_paths.dataDir`, NEVER `tempDir` — §6.1 п.4, ADR-0069).
+ */
+export function resolveDelegationWorkspaceDir(
+  cacheRoot: string,
+  delegationId: number,
+  epoch: number,
+): string {
+  if (!Number.isInteger(delegationId) || delegationId < 1) {
+    throw new Error(`Invalid delegationId: ${String(delegationId)}`);
+  }
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`Invalid epoch: ${String(epoch)}`);
+  }
+  const delegationsRoot = resolve(cacheRoot, "delegations");
+  return assertPathInsideDir(
+    delegationsRoot,
+    join(delegationsRoot, `${delegationId}-a${epoch}`),
+    "delegationWorkspace",
+  );
+}
+
+/**
+ * Build canonical `bwrap --unshare-all` probe arguments for `worker-pool.probeSandbox` (§5.2 п.3).
+ */
+export function buildRemoteSandboxProbeBwrapArgs(opts: {
+  hasLib64?: boolean;
+  hasEtcAlternatives?: boolean;
+  extraNodeDir?: string | null;
+  command: readonly string[];
+}): string[] {
+  const hasLib64 = opts.hasLib64 ?? existsSync("/lib64");
+  const hasEtcAlternatives =
+    opts.hasEtcAlternatives ?? existsSync("/etc/alternatives");
+  const args: string[] = [
+    "--unshare-all",
+    "--die-with-parent",
+    "--new-session",
+    "--clearenv",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind",
+    "/bin",
+    "/bin",
+    "--ro-bind",
+    "/lib",
+    "/lib",
+  ];
+  if (hasLib64) {
+    args.push("--ro-bind", "/lib64", "/lib64");
+  }
+  if (hasEtcAlternatives) {
+    args.push("--ro-bind", "/etc/alternatives", "/etc/alternatives");
+  }
+  let pathEnv = buildSafePathEnv();
+  if (opts.extraNodeDir) {
+    args.push("--ro-bind", opts.extraNodeDir, "/bb-node");
+    pathEnv = `/bb-node:${pathEnv}`;
+  }
+  args.push(
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--setenv",
+    "PATH",
+    pathEnv,
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--",
+    ...opts.command,
+  );
+  return args;
+}
+
+/**
+ * Canonical `bwrap --unshare-all` + host loopback `127.0.0.1:0` isolation probe (§5.2 п.3).
+ */
+export async function defaultProbeSandboxDetailed(args: {
+  includeLoopbackCheck: boolean;
+}): Promise<{
+  available: boolean;
+  code?: "sandbox-unavailable";
+  reason?: string;
+  stderr: string;
+  loopbackIsolated: boolean;
+}> {
+  if (!args.includeLoopbackCheck) {
+    const bwrapArgs = buildRemoteSandboxProbeBwrapArgs({ command: ["true"] });
+    const res = await runCommandAsync("bwrap", bwrapArgs, { timeoutMs: 5_000 });
+    if (res.exitCode === 0 && !res.timedOut) {
+      return { available: true, stderr: "", loopbackIsolated: false };
+    }
+    return {
+      available: false,
+      code: "sandbox-unavailable",
+      reason: res.timedOut
+        ? "preflight probe timed out"
+        : `bwrap preflight failed (exit ${res.exitCode ?? "unknown"})`,
+      stderr: sanitizeStderr(res.stderr),
+      loopbackIsolated: false,
+    };
+  }
+
+  let accepted = 0;
+  const server = net.createServer((sock) => {
+    accepted += 1;
+    sock.destroy();
+  });
+
+  let port: number;
+  try {
+    port = await new Promise<number>((resolvePort, rejectPort) => {
+      server.once("error", rejectPort);
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (!addr || typeof addr === "string" || !addr.port) {
+          rejectPort(new Error("failed to bind ephemeral 127.0.0.1 listener"));
+          return;
+        }
+        resolvePort(addr.port);
+      });
+    });
+  } catch (err) {
+    try {
+      server.close();
+    } catch {}
+    return {
+      available: false,
+      code: "sandbox-unavailable",
+      reason: "loopback-listener-failed",
+      stderr: sanitizeStderr((err as Error).message),
+      loopbackIsolated: false,
+    };
+  }
+
+  try {
+    const execDir = resolve(dirname(process.execPath));
+    const inSystem = execDir.startsWith("/usr/") || execDir.startsWith("/bin/");
+    const nodeBin = inSystem ? process.execPath : "/bb-node/node";
+    const probeScript = [
+      `const net = require("node:net");`,
+      `const s = net.createConnection({ host: "127.0.0.1", port: ${port} });`,
+      `const t = setTimeout(() => { s.destroy(); process.exit(0); }, 2000);`,
+      `s.once("connect", () => { clearTimeout(t); s.destroy(); process.exit(42); });`,
+      `s.once("error", (err) => {`,
+      `  clearTimeout(t);`,
+      `  const c = err && err.code;`,
+      `  if (c === "ENETUNREACH" || c === "ECONNREFUSED" || c === "EPERM" || c === "EACCES" || c === "EHOSTUNREACH" || c === "ETIMEDOUT") process.exit(0);`,
+      `  process.stderr.write(String(c || err));`,
+      `  process.exit(2);`,
+      `});`,
+    ].join("\n");
+    const bwrapArgs = buildRemoteSandboxProbeBwrapArgs({
+      extraNodeDir: inSystem ? null : execDir,
+      command: [nodeBin, "-e", probeScript],
+    });
+    const res = await runCommandAsync("bwrap", bwrapArgs, { timeoutMs: 5_000 });
+
+    if (accepted > 0 || res.exitCode === 42) {
+      return {
+        available: false,
+        code: "sandbox-unavailable",
+        reason: "loopback-isolation-failed",
+        stderr: sanitizeStderr(res.stderr),
+        loopbackIsolated: false,
+      };
+    }
+    if (res.exitCode === 0 && !res.timedOut) {
+      return {
+        available: true,
+        stderr: "",
+        loopbackIsolated: true,
+      };
+    }
+    const rawErr = res.stderr || "";
+    const reason = res.timedOut
+      ? "preflight probe timed out"
+      : /setting up uid map|creating new namespace failed|Permission denied/i.test(rawErr)
+        ? "unprivileged userns restricted"
+        : /RTM_NEWADDR|loopback/i.test(rawErr)
+          ? "network namespace restricted"
+          : `bwrap preflight failed (exit ${res.exitCode ?? "unknown"})`;
+    return {
+      available: false,
+      code: "sandbox-unavailable",
+      reason,
+      stderr: sanitizeStderr(rawErr),
+      loopbackIsolated: false,
+    };
+  } finally {
+    await new Promise<void>((resolveClose) => {
+      try {
+        server.close(() => resolveClose());
+      } catch {
+        resolveClose();
+      }
+    });
+  }
 }
 
 export async function readKernelBootId(): Promise<string> {
@@ -1362,6 +1565,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   let bwrapCache: { value: boolean; monoMs: number } | null = null;
 
   const transfers = new Map<string, TransferState>();
+  const pulls = new Map<
+    string,
+    { path: string; totalBytes: number; lastAccessMonoMs: number }
+  >();
   const activeLeases = new Map<string, ActiveCheckLease>();
   let leaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   let transferSweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -1376,7 +1583,14 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         removed += 1;
       }
     }
-    if (transfers.size === 0 && transferSweepTimer) {
+    for (const [id, state] of [...pulls.entries()]) {
+      if (nowMono - state.lastAccessMonoMs >= transferTtlMs) {
+        pulls.delete(id);
+        await fsp.rm(state.path, { force: true }).catch(() => {});
+        removed += 1;
+      }
+    }
+    if (transfers.size === 0 && pulls.size === 0 && transferSweepTimer) {
       clearInterval(transferSweepTimer);
       transferSweepTimer = null;
     }
@@ -1744,6 +1958,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       await fsp.rm(state.path, { force: true }).catch(() => {});
     }
     transfers.clear();
+    for (const [, state] of pulls) {
+      await fsp.rm(state.path, { force: true }).catch(() => {});
+    }
+    pulls.clear();
     const toRelease = retainedLease;
     retainedLease = null;
     if (toRelease) {
@@ -2730,6 +2948,680 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
         cancelled: true,
       };
+    },
+
+    // ── Phase 3A handlers (PLUG-486, §5.2, §6.1, §6.2, ADR-0069) ──
+
+    "worker-pool.probeSandbox": async (
+      input: { includeLoopbackCheck?: boolean },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const sandboxBootId = await getSandboxBootId();
+      const includeLoopbackCheck = input.includeLoopbackCheck !== false;
+      const probe = await (
+        opts.probeSandboxDetailed ?? defaultProbeSandboxDetailed
+      )({ includeLoopbackCheck });
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        available: probe.available,
+        ...(probe.code ? { code: probe.code } : {}),
+        ...(probe.reason ? { reason: probe.reason } : {}),
+        stderr: sanitizeStderr(probe.stderr || ""),
+        sandboxBootId,
+        loopbackIsolated: probe.loopbackIsolated,
+      };
+    },
+
+    "worker-pool.prepareDelegation": async (
+      input: {
+        delegationId: number;
+        taskKey: string;
+        epoch: number;
+        repoKey: string;
+        baseSha: string;
+        continueFromSha?: string;
+        branchName: string;
+        targetBranch?: string;
+        cacheRoot?: string;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const sandboxBootId = await getSandboxBootId();
+      if (
+        !Number.isInteger(input.delegationId) ||
+        input.delegationId < 1 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1 ||
+        !QUARANTINE_TASK_KEY_RE.test(input.taskKey) ||
+        !SHA64_RE.test(input.repoKey) ||
+        !SHA40_RE.test(input.baseSha) ||
+        (input.continueFromSha !== undefined && !SHA40_RE.test(input.continueFromSha)) ||
+        !isSafeBranchName(input.branchName) ||
+        (input.targetBranch !== undefined && !isSafeBranchName(input.targetBranch))
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          sandboxBootId,
+          errorCode: "invalid-prepare-input",
+          errorMessage: "invalid prepareDelegation parameters",
+        };
+      }
+
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const workspacePath = resolveDelegationWorkspaceDir(
+        cacheRoot,
+        input.delegationId,
+        input.epoch,
+      );
+
+      // Fail-closed: never overwrite an existing delegation workspace (§6.1 п.4(1))
+      const alreadyExists = await fsp
+        .lstat(workspacePath)
+        .then(() => true)
+        .catch(() => false);
+      if (alreadyExists) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          sandboxBootId,
+          errorCode: "workspace-already-exists",
+          errorMessage: `delegation workspace ${input.delegationId}-a${input.epoch} already exists`,
+        };
+      }
+
+      let created = false;
+      try {
+        await fsp.mkdir(dirname(workspacePath), { recursive: true });
+        const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
+
+        created = true;
+        const cloneRes = await runCommandAsync("git", [
+          "clone",
+          "--shared",
+          "--no-checkout",
+          "-q",
+          bareRepo,
+          workspacePath,
+        ]);
+        if (cloneRes.exitCode !== 0) {
+          throw Object.assign(
+            new Error(cloneRes.stderr.trim() || "git clone --shared failed"),
+            { code: "worktree-clone-failed" },
+          );
+        }
+
+        const startSha = input.continueFromSha ?? input.baseSha;
+        const coRes = await runCommandAsync("git", [
+          "-C",
+          workspacePath,
+          "checkout",
+          "-q",
+          "-b",
+          input.branchName,
+          startSha,
+        ]);
+        if (coRes.exitCode !== 0) {
+          throw Object.assign(
+            new Error(coRes.stderr.trim() || "git checkout -b failed"),
+            { code: "worktree-checkout-failed" },
+          );
+        }
+
+        if (input.targetBranch) {
+          const refRes = await runCommandAsync("git", [
+            "-C",
+            workspacePath,
+            "update-ref",
+            `refs/remotes/origin/${input.targetBranch}`,
+            input.baseSha,
+          ]);
+          if (refRes.exitCode !== 0) {
+            throw Object.assign(
+              new Error(refRes.stderr.trim() || "git update-ref targetBranch failed"),
+              { code: "worktree-base-ref-failed" },
+            );
+          }
+        }
+
+        // §6.1 п.4(5): unset remote.origin.url & remote.origin.pushurl;
+        // exit code 5 (CONFIG_NOTHING_TO_UNSET) is expected and ignored.
+        for (const key of ["remote.origin.url", "remote.origin.pushurl"]) {
+          const unsetRes = await runCommandAsync("git", [
+            "-C",
+            workspacePath,
+            "config",
+            "--unset-all",
+            key,
+          ]);
+          if (unsetRes.exitCode !== 0 && unsetRes.exitCode !== 5) {
+            throw Object.assign(
+              new Error(
+                unsetRes.stderr.trim() ||
+                  `git config --unset-all ${key} exited ${unsetRes.exitCode}`,
+              ),
+              { code: "worktree-config-failed" },
+            );
+          }
+        }
+
+        const gcRes = await runCommandAsync("git", [
+          "-C",
+          workspacePath,
+          "config",
+          "gc.auto",
+          "0",
+        ]);
+        if (gcRes.exitCode !== 0) {
+          throw Object.assign(
+            new Error(gcRes.stderr.trim() || "git config gc.auto 0 failed"),
+            { code: "worktree-config-failed" },
+          );
+        }
+
+        const headRes = await runCommandAsync("git", [
+          "-C",
+          workspacePath,
+          "rev-parse",
+          "--verify",
+          "HEAD^{commit}",
+        ]);
+        const headSha = headRes.stdout.trim();
+        if (headRes.exitCode !== 0 || !SHA40_RE.test(headSha)) {
+          throw Object.assign(
+            new Error(headRes.stderr.trim() || "failed to resolve HEAD"),
+            { code: "worktree-head-failed" },
+          );
+        }
+
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          workspacePath,
+          headSha,
+          branchName: input.branchName,
+          sandboxBootId,
+        };
+      } catch (err) {
+        if (created) {
+          await chmodWritableRecursiveForRemoval(workspacePath).catch(() => {});
+          await fsp
+            .rm(workspacePath, { recursive: true, force: true })
+            .catch(() => {});
+        }
+        const e = err as Error & { code?: string };
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          sandboxBootId,
+          errorCode: e.code ?? "prepare-delegation-failed",
+          errorMessage: sanitizeStderr(e.message || "prepareDelegation failed"),
+        };
+      }
+    },
+
+    "worker-pool.pullSnapshot": async (
+      input: {
+        pullId: string;
+        delegationId: number;
+        taskKey: string;
+        epoch: number;
+        baseSha: string;
+        lastPulledSha?: string;
+        bundleMaxBytes: number;
+        cacheRoot?: string;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      await sweepAbandonedTransfers();
+      const sandboxBootId = await getSandboxBootId();
+      if (
+        !isSafeIdentifier(input.pullId) ||
+        !Number.isInteger(input.delegationId) ||
+        input.delegationId < 1 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1 ||
+        !QUARANTINE_TASK_KEY_RE.test(input.taskKey) ||
+        !SHA40_RE.test(input.baseSha) ||
+        (input.lastPulledSha !== undefined && !SHA40_RE.test(input.lastPulledSha))
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          hasBundle: false,
+          sandboxBootId,
+          errorCode: "invalid-pull-input",
+          errorMessage: "invalid pullSnapshot parameters",
+        };
+      }
+
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const workspacePath = resolveDelegationWorkspaceDir(
+        cacheRoot,
+        input.delegationId,
+        input.epoch,
+      );
+      const wsExists = await fsp
+        .lstat(workspacePath)
+        .then((st) => st.isDirectory())
+        .catch(() => false);
+      if (!wsExists) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          hasBundle: false,
+          sandboxBootId,
+          errorCode: "workspace-not-found",
+          errorMessage: `delegation workspace ${input.delegationId}-a${input.epoch} not found`,
+        };
+      }
+
+      const headRes = await runCommandAsync("git", [
+        "-C",
+        workspacePath,
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+      ]);
+      const headSha = headRes.stdout.trim();
+      if (headRes.exitCode !== 0 || !SHA40_RE.test(headSha)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          hasBundle: false,
+          sandboxBootId,
+          errorCode: "workspace-head-failed",
+          errorMessage: sanitizeStderr(headRes.stderr || "cannot read HEAD"),
+        };
+      }
+
+      const branchRes = await runCommandAsync("git", [
+        "-C",
+        workspacePath,
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      ]);
+      const branchName =
+        branchRes.exitCode === 0 && branchRes.stdout.trim()
+          ? branchRes.stdout.trim()
+          : null;
+
+      // §6.2 п.2: dirty status with PLUG-250 untracked `node_modules` exclusion
+      const statusRes = await runCommandAsync("git", [
+        "-C",
+        workspacePath,
+        "status",
+        "--porcelain",
+      ]);
+      const dirtyPaths: string[] = [];
+      if (statusRes.exitCode === 0) {
+        for (const rawLine of statusRes.stdout.split("\n")) {
+          const line = rawLine.replace(/\r$/, "");
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          if (trimmed.startsWith("?? ")) {
+            const f = trimmed.slice(3).replace(/\/$/, "");
+            if (f === "node_modules" || f.endsWith("/node_modules")) continue;
+          }
+          const pathPart = line.length >= 3 ? line.slice(3).trim() : trimmed;
+          dirtyPaths.push(pathPart || trimmed);
+        }
+      }
+      const dirty = dirtyPaths.length > 0;
+      const dirtyTruncated = dirtyPaths.length > REMOTE_DIRTY_FILES_CAP;
+      const dirtyFiles = dirtyPaths.slice(0, REMOTE_DIRTY_FILES_CAP);
+
+      const expectedPrev = input.lastPulledSha ?? input.baseSha;
+      if (headSha === expectedPrev) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          hasBundle: false,
+          headSha,
+          branchName,
+          dirty,
+          dirtyFiles,
+          dirtyTruncated,
+          totalBytes: 0,
+          totalSha256: null,
+          sandboxBootId,
+        };
+      }
+
+      // Determine bundle exclusion anchor (§6.2 п.2)
+      let anchor: string | null = null;
+      if (input.lastPulledSha) {
+        const anc = await runCommandAsync("git", [
+          "-C",
+          workspacePath,
+          "merge-base",
+          "--is-ancestor",
+          input.lastPulledSha,
+          "HEAD",
+        ]);
+        if (anc.exitCode === 0) {
+          anchor = input.lastPulledSha;
+        }
+      }
+      if (!anchor) {
+        const baseAnc = await runCommandAsync("git", [
+          "-C",
+          workspacePath,
+          "merge-base",
+          "--is-ancestor",
+          input.baseSha,
+          "HEAD",
+        ]);
+        if (baseAnc.exitCode === 0) {
+          anchor = input.baseSha;
+        }
+      }
+
+      const pullsDir = resolve(context.experimental_paths.tempDir, "pulls");
+      await fsp.mkdir(pullsDir, { recursive: true });
+      const tmpBundle = assertPathInsideDir(
+        pullsDir,
+        join(pullsDir, `${input.pullId}.bundle`),
+        "pull bundle",
+      );
+      const prevSession = pulls.get(input.pullId);
+      if (prevSession) {
+        pulls.delete(input.pullId);
+        await fsp.rm(prevSession.path, { force: true }).catch(() => {});
+      }
+
+      const bundleArgs = [
+        "-C",
+        workspacePath,
+        "bundle",
+        "create",
+        "-",
+        "HEAD",
+        ...(anchor ? ["--not", anchor] : []),
+      ];
+
+      let fh: fsp.FileHandle | null = null;
+      let totalBytes = 0;
+      let exceeded = false;
+      const sha = createHash("sha256");
+      const stderrChunks: Buffer[] = [];
+
+      try {
+        fh = await fsp.open(tmpBundle, "w", 0o600);
+        const child = spawn("git", bundleArgs, {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.stderr?.on("data", (d: Buffer) => stderrChunks.push(d));
+        const exitPromise = new Promise<number | null>((resExit, rejExit) => {
+          child.once("error", rejExit);
+          child.once("close", (code) => resExit(code));
+        });
+        exitPromise.catch(() => {});
+
+        try {
+          for await (const raw of child.stdout!) {
+            const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+            totalBytes += buf.length;
+            if (totalBytes > input.bundleMaxBytes) {
+              exceeded = true;
+              try {
+                child.kill("SIGTERM");
+              } catch {}
+              break;
+            }
+            sha.update(buf);
+            await fh.write(buf);
+          }
+        } finally {
+          if (exceeded && child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+          }
+        }
+
+        const exitCode = await exitPromise;
+        await fh.close();
+        fh = null;
+
+        if (exceeded) {
+          await fsp.rm(tmpBundle, { force: true }).catch(() => {});
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            hasBundle: false,
+            headSha,
+            branchName,
+            dirty,
+            dirtyFiles,
+            dirtyTruncated,
+            sandboxBootId,
+            errorCode: "bundle-too-large",
+            errorMessage: `pull bundle exceeds quota ${input.bundleMaxBytes} bytes`,
+          };
+        }
+
+        if (exitCode !== 0) {
+          await fsp.rm(tmpBundle, { force: true }).catch(() => {});
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            hasBundle: false,
+            headSha,
+            branchName,
+            dirty,
+            dirtyFiles,
+            dirtyTruncated,
+            sandboxBootId,
+            errorCode: "pull-bundle-create-failed",
+            errorMessage: sanitizeStderr(
+              Buffer.concat(stderrChunks).toString("utf8") ||
+                `git bundle create exited ${exitCode}`,
+            ),
+          };
+        }
+
+        const totalSha256 = sha.digest("hex");
+        pulls.set(input.pullId, {
+          path: tmpBundle,
+          totalBytes,
+          lastAccessMonoMs: monotonicNowMs(),
+        });
+        ensureTransferSweepTimer();
+
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          hasBundle: true,
+          pullId: input.pullId,
+          headSha,
+          branchName,
+          bundleRef: "HEAD",
+          dirty,
+          dirtyFiles,
+          dirtyTruncated,
+          totalBytes,
+          totalSha256,
+          sandboxBootId,
+        };
+      } catch (err) {
+        if (fh) await fh.close().catch(() => {});
+        await fsp.rm(tmpBundle, { force: true }).catch(() => {});
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          hasBundle: false,
+          headSha,
+          branchName,
+          dirty,
+          dirtyFiles,
+          dirtyTruncated,
+          sandboxBootId,
+          errorCode: "pull-bundle-create-failed",
+          errorMessage: sanitizeStderr((err as Error).message),
+        };
+      }
+    },
+
+    "worker-pool.pullBundleChunk": async (
+      input: { pullId: string; offset: number; maxBytes: number },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      await sweepAbandonedTransfers();
+      if (
+        !isSafeIdentifier(input.pullId) ||
+        !Number.isInteger(input.offset) ||
+        input.offset < 0 ||
+        !Number.isInteger(input.maxBytes) ||
+        input.maxBytes < 1 ||
+        input.maxBytes > BUNDLE_CHUNK_BYTES
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          offset: input.offset,
+          dataBase64: "",
+          eof: true,
+          errorCode: "invalid-pull-chunk-input",
+          errorMessage: "invalid pullBundleChunk parameters",
+        };
+      }
+
+      const session = pulls.get(input.pullId);
+      if (!session) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          offset: input.offset,
+          dataBase64: "",
+          eof: true,
+          errorCode: "pull-session-not-found",
+          errorMessage: `pull session ${input.pullId} not found`,
+        };
+      }
+      session.lastAccessMonoMs = monotonicNowMs();
+
+      if (input.offset >= session.totalBytes) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          offset: input.offset,
+          dataBase64: "",
+          eof: true,
+        };
+      }
+
+      const toRead = Math.min(input.maxBytes, session.totalBytes - input.offset);
+      const buf = Buffer.allocUnsafe(toRead);
+      let fh: fsp.FileHandle | null = null;
+      try {
+        fh = await fsp.open(session.path, "r");
+        const { bytesRead } = await fh.read(buf, 0, toRead, input.offset);
+        const eof = input.offset + bytesRead >= session.totalBytes;
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          offset: input.offset,
+          dataBase64: buf.subarray(0, bytesRead).toString("base64"),
+          eof,
+        };
+      } catch (err) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          offset: input.offset,
+          dataBase64: "",
+          eof: true,
+          errorCode: "pull-chunk-read-failed",
+          errorMessage: sanitizeStderr((err as Error).message),
+        };
+      } finally {
+        if (fh) await fh.close().catch(() => {});
+      }
+    },
+
+    "worker-pool.pullBundleClose": async (
+      input: { pullId: string },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      if (!isSafeIdentifier(input.pullId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          closed: false,
+        };
+      }
+      const session = pulls.get(input.pullId);
+      if (!session) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          closed: false,
+        };
+      }
+      pulls.delete(input.pullId);
+      await fsp.rm(session.path, { force: true }).catch(() => {});
+      if (transfers.size === 0 && pulls.size === 0 && transferSweepTimer) {
+        clearInterval(transferSweepTimer);
+        transferSweepTimer = null;
+      }
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        closed: true,
+      };
+    },
+
+    "worker-pool.cleanupDelegation": async (
+      input: { delegationId: number; epoch: number; cacheRoot?: string },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      if (
+        !Number.isInteger(input.delegationId) ||
+        input.delegationId < 1 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          removed: false,
+          errorMessage: "invalid delegationId or epoch",
+        };
+      }
+      try {
+        const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+        const workspacePath = resolveDelegationWorkspaceDir(
+          cacheRoot,
+          input.delegationId,
+          input.epoch,
+        );
+        const existed = await fsp
+          .lstat(workspacePath)
+          .then(() => true)
+          .catch(() => false);
+        if (!existed) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            removed: false,
+          };
+        }
+        await chmodWritableRecursiveForRemoval(workspacePath).catch(() => {});
+        await fsp.rm(workspacePath, { recursive: true, force: true });
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          removed: true,
+        };
+      } catch (err) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          removed: false,
+          errorMessage: sanitizeStderr((err as Error).message),
+        };
+      }
     },
   };
 
