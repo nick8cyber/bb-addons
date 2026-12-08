@@ -15,6 +15,7 @@ import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { CmdRunner } from "../src/cmd.js";
 import hostEntry, {
   createWorkerHostRuntime,
+  isSafeBranchName,
   readBackingDiskStatus,
   resolveDefaultCacheRoot,
   resolveEphemeralWorktreeDir,
@@ -30,6 +31,7 @@ import {
   WORKER_POOL_PROTOCOL_VERSION,
   formatQuarantineRef,
   isProjectAllowedRemoteWorkers,
+  isSafeIdentifier,
   isWorkerPoolSettingPendingApproval,
   parseAllowRemoteWorkers,
   parseQuarantineRef,
@@ -982,33 +984,42 @@ test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally clea
   let maxInFlight = 0;
   let maxChunkBytes = 0;
   const observedTimeouts: Array<{ method: string; eof?: boolean; timeoutMs?: number }> = [];
-  let forcePrereqErrorOnce = false;
+  let staleAdvertisedTipOnce: string | null = null;
+  const realBundleChunkErrors: string[] = [];
 
   const client: WorkerPoolHostClient = {
     call: async (method, input, options) => {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
+        if (method === "worker-pool.cacheTips" && staleAdvertisedTipOnce) {
+          const staleTip = staleAdvertisedTipOnce;
+          staleAdvertisedTipOnce = null;
+          observedTimeouts.push({ method, timeoutMs: options.timeoutMs });
+          // Advertise a real ancestor commit that is NOT present in the target bare cache yet,
+          // so the server generates a real incremental bundle and the worker hits real
+          // `git fetch` -> `Repository lacks these prerequisite commits` -> `bundle-missing-prerequisites`.
+          await runtime.handlers[method](input as never, hostCtx as never);
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            tips: [staleTip],
+          } as never;
+        }
         if (method === "worker-pool.bundleChunk") {
           const bInput = input as { dataBase64: string; eof: boolean };
           const len = Buffer.from(bInput.dataBase64, "base64").length;
           maxChunkBytes = Math.max(maxChunkBytes, len);
           observedTimeouts.push({ method, eof: bInput.eof, timeoutMs: options.timeoutMs });
-          if (bInput.eof && forcePrereqErrorOnce) {
-            forcePrereqErrorOnce = false;
-            // Still clean up transfer on host by returning prerequisite error
-            await runtime.handlers[method](input as never, hostCtx as never);
-            return {
-              protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
-              ok: false,
-              errorCode: "bundle-missing-prerequisites",
-              errorMessage: "fatal: Repository lacks these prerequisite commits",
-              receivedBytes: 0,
-            } as never;
+          const res = (await runtime.handlers[method](input as never, hostCtx as never)) as {
+            ok: boolean;
+            errorCode?: string;
+          };
+          if (!res.ok && res.errorCode) {
+            realBundleChunkErrors.push(res.errorCode);
           }
-        } else {
-          observedTimeouts.push({ method, timeoutMs: options.timeoutMs });
+          return res as never;
         }
+        observedTimeouts.push({ method, timeoutMs: options.timeoutMs });
         return (await runtime.handlers[method](input as never, hostCtx as never)) as never;
       } finally {
         inFlight -= 1;
@@ -1073,17 +1084,21 @@ test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally clea
   assert.equal(hitRes.chunksSent, 0);
   assert.equal(capturedBundleArgvs.length, 0, "git bundle create skipped on cache hit");
 
-  // (d) Incremental transfer -> bundle-missing-prerequisites -> 1 automatic full retry (no cooldown!)
+  // (d) REAL git fetch -> lacks prerequisite commits -> bundle-missing-prerequisites -> 1 automatic full retry
   writeFileSync(join(srcRepo, "app.txt"), "candidate v3\n");
   gitSync(srcRepo, ["add", "."]);
   gitSync(srcRepo, ["commit", "-q", "-m", "candidate v3"]);
   const v3Sha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
 
+  // Use a fresh bare repo key with empty object store while advertising `candidateSha` as tip once,
+  // forcing a REAL incremental bundle whose prerequisite is missing in the worker's bare cache.
+  const repoKeyPrereq = sha256Hex("repo:synthetic-prereq-fallback-test");
   capturedBundleArgvs.length = 0;
-  forcePrereqErrorOnce = true;
+  realBundleChunkErrors.length = 0;
+  staleAdvertisedTipOnce = candidateSha;
   const fallbackRes = await streamGitBundle({
     repoPath: srcRepo,
-    repoKey,
+    repoKey: repoKeyPrereq,
     hostId: "worker-a",
     hostClient: client,
     candidateSha: v3Sha,
@@ -1094,10 +1109,17 @@ test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally clea
   assert.equal(fallbackRes.cacheHit, false);
   assert.equal(fallbackRes.mode, "full-fallback");
   assert.equal(fallbackRes.retriedFull, true);
+  assert.deepEqual(
+    realBundleChunkErrors,
+    ["bundle-missing-prerequisites"],
+    "worker host must produce real bundle-missing-prerequisites from git fetch",
+  );
   assert.equal(capturedBundleArgvs.length, 2);
   assert.ok(capturedBundleArgvs[0]!.includes("--not"), "first attempt incremental with --not");
   assert.ok(!capturedBundleArgvs[1]!.includes("--not"), "second attempt full without --not");
   assert.equal(gitSync(srcRepo, ["for-each-ref", "refs/bb-bundle/"]), "");
+  const prereqBare = join(dataDir, "worker-pool", "repos", `${repoKeyPrereq}.git`);
+  assert.equal(gitSync(prereqBare, ["rev-parse", "--verify", `${v3Sha}^{commit}`]), v3Sha);
 
   // Finally cleanup also runs when bundle exceeds bundleMaxBytes (error path)
   writeFileSync(join(srcRepo, "big.bin"), Buffer.alloc(64_000, 0x55));
@@ -1144,4 +1166,319 @@ test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally clea
   ]) {
     assert.equal(parseQuarantineRef(badRef), null, `must reject ${badRef}`);
   }
+});
+
+test("PLUG-485 (T1) live startPolling immediate first ping and no cooldown escalation during active 30s window", async () => {
+  let monoNow = 100_000;
+  let pingCalls = 0;
+  const pool = new WorkerPoolHealth({
+    hostClient: {
+      call: async () => {
+        pingCalls += 1;
+        throw new Error("worker unreachable");
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }],
+        thresholds: { pollIntervalMs: 3000, heartbeatFreshMs: 30_000 },
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    monotonicNowMs: () => monoNow,
+    pollIntervalOverrideMs: 35,
+  });
+
+  try {
+    pool.startPolling();
+    // Immediate first ping runs without waiting for setInterval
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pingCalls, 1, "startPolling must immediately fire initial ping");
+    const afterFirst = pool.getStatusSnapshot().nodes[0]!;
+    assert.equal(afterFirst.state, "cooldown");
+    assert.equal(afterFirst.cooldownStep, 0, "initial failure enters step 0 (30s)");
+    assert.equal(afterFirst.cooldownRemainingMs, 30_000);
+
+    // Let 3+ real background polling ticks fire while still inside the 30s cooldown window
+    monoNow += 10_000;
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(
+      pingCalls,
+      1,
+      "background polling must skip nodes inside unexpired cooldown window",
+    );
+    const duringWindow = pool.getStatusSnapshot().nodes[0]!;
+    assert.equal(duringWindow.cooldownStep, 0, "cooldownStep must NOT escalate 0->2 during 30s window");
+    assert.equal(duringWindow.cooldownRemainingMs, 20_000, "cooldownUntilMonoMs must NOT be pushed out");
+
+    // Manual diagnostic `pool ping` during active cooldown updates lastError without escalating or shifting timer
+    const manualRes = await pool.pingNode("worker-a");
+    assert.equal(manualRes.ok, false);
+    assert.equal(pingCalls, 2);
+    const afterManual = pool.getStatusSnapshot().nodes[0]!;
+    assert.equal(afterManual.cooldownStep, 0, "manual ping inside unexpired cooldown must not escalate");
+    assert.equal(afterManual.cooldownRemainingMs, 20_000, "manual ping inside unexpired cooldown must not shift timer");
+
+    // Once the 30s window expires, background poll probes again and escalates step 0 -> 1 (120s) on failure
+    monoNow += 20_001;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pingCalls, 3, "background poll must probe after cooldown window expires");
+    const afterEscalation = pool.getStatusSnapshot().nodes[0]!;
+    assert.equal(afterEscalation.cooldownStep, 1, "failed probe after expiry escalates step 0->1 (2m)");
+    assert.equal(afterEscalation.cooldownRemainingMs, 120_000);
+  } finally {
+    pool.stopPolling();
+  }
+});
+
+test("PLUG-485 (bundle) partial cache hit (candidateCached && !baseCached) streams baseBundleRef only without false cooldown", async () => {
+  const root = makeTempDir("orch-partial-hit-");
+  const srcRepo = join(root, "src-repo");
+  const dataDir = join(root, "worker-data");
+  const tempDir = join(root, "worker-temp");
+  mkdirSync(srcRepo, { recursive: true });
+  gitSync(srcRepo, ["init", "-q", "-b", "main"]);
+  gitSync(srcRepo, ["config", "user.email", "agent@bb.local"]);
+  gitSync(srcRepo, ["config", "user.name", "BB Agent"]);
+
+  writeFileSync(join(srcRepo, "a.txt"), "root\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "root"]);
+
+  // Candidate commit on feature branch
+  gitSync(srcRepo, ["checkout", "-q", "-b", "feat"]);
+  writeFileSync(join(srcRepo, "feat.txt"), "candidate\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "candidate"]);
+  const candidateSha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+
+  // Advance main so baseSha is NOT an ancestor of candidateSha and NOT in worker cache
+  gitSync(srcRepo, ["checkout", "-q", "main"]);
+  writeFileSync(join(srcRepo, "main.txt"), "newer base\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "newer main"]);
+  const baseSha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+
+  const repoKey = sha256Hex("repo:partial-cache-hit-test");
+  const runtime = createWorkerHostRuntime({
+    probeBwrap: async () => true,
+    checkExecutables: async () => true,
+    kernelBootId: "boot-ph",
+    daemonInstanceId: "inst-ph",
+  });
+  const hostCtx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => ({ dispose: async () => {} }),
+  };
+  const client: WorkerPoolHostClient = {
+    call: async (method, input) =>
+      (await runtime.handlers[method](input as never, hostCtx as never)) as never,
+  };
+
+  // Seed worker bare cache with candidateSha ONLY (no baseSha)
+  await streamGitBundle({
+    repoPath: srcRepo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+  });
+
+  // Now transfer with candidateSha (already cached) + baseSha (missing in cache)
+  const observedArgvs: Array<readonly string[]> = [];
+  const res = await streamGitBundle({
+    repoPath: srcRepo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha,
+    baseSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+    onGitBundleArgs: (a) => observedArgvs.push(a),
+  });
+  assert.equal(res.cacheHit, false);
+  assert.equal(res.mode, "incremental");
+  assert.equal(res.retriedFull, false, "must succeed cleanly without full-bundle retry or cooldown");
+  assert.equal(observedArgvs.length, 1);
+  const refsPart = observedArgvs[0]!.slice(3, observedArgvs[0]!.indexOf("--not"));
+  assert.equal(refsPart.length, 1, "only baseBundleRef should be passed when candidateCached=true");
+  assert.ok(refsPart[0]!.endsWith("-base"), `expected -base ref, got ${refsPart[0]}`);
+
+  const bareRepo = join(dataDir, "worker-pool", "repos", `${repoKey}.git`);
+  assert.equal(gitSync(bareRepo, ["rev-parse", "--verify", `${candidateSha}^{commit}`]), candidateSha);
+  assert.equal(gitSync(bareRepo, ["rev-parse", "--verify", `${baseSha}^{commit}`]), baseSha);
+  assert.equal(gitSync(srcRepo, ["for-each-ref", "refs/bb-bundle/"]), "");
+
+  await runtime.dispose();
+});
+
+test("PLUG-485 (security) path traversal leaseId/transferId '..' rejected without touching tempDir or cacheRoot, fail-closed totalSha256 and strict branch validation", async () => {
+  const root = makeTempDir("orch-sec-path-");
+  const dataDir = join(root, "worker-data");
+  const tempDir = join(root, "worker-temp");
+  mkdirSync(join(tempDir, "worktrees", "active-peer"), { recursive: true });
+  writeFileSync(join(tempDir, "sentinel.txt"), "keep-me\n");
+  writeFileSync(join(tempDir, "worktrees", "active-peer", "live.txt"), "peer-alive\n");
+
+  // Strict ID validator and resolveEphemeralWorktreeDir reject '..' and invalid IDs
+  for (const badId of ["..", ".", "../x", "a/b", ".hidden", "foo..bar", ""]) {
+    assert.equal(isSafeIdentifier(badId), false, `isSafeIdentifier must reject ${JSON.stringify(badId)}`);
+    assert.throws(() => resolveEphemeralWorktreeDir(tempDir, badId));
+    assert.equal(
+      workerPoolHostContract["worker-pool.runCheck"].input.safeParse({
+        leaseId: badId,
+        repoKey: "a".repeat(64),
+        candidateSha: "b".repeat(40),
+        command: "true",
+        checkScriptSha256: "c".repeat(64),
+        lockfileSha256: "none",
+        checksTimeoutMs: 5_000,
+      }).success,
+      false,
+      `Zod runCheck must reject leaseId ${JSON.stringify(badId)}`,
+    );
+  }
+
+  // First call activates runtime (cleans pre-existing orphans), THEN we plant active peer files
+  const runtime = createWorkerHostRuntime({
+    probeBwrap: async () => true,
+    checkExecutables: async () => true,
+    kernelBootId: "boot-sec",
+    daemonInstanceId: "inst-sec",
+  });
+  const hostCtx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => ({ dispose: async () => {} }),
+  };
+  await runtime.handlers["worker-pool.ping"]({}, hostCtx as never);
+
+  // Recreate sentinel + active peer after startup orphan sweep
+  mkdirSync(join(tempDir, "worktrees", "active-peer"), { recursive: true });
+  writeFileSync(join(tempDir, "sentinel.txt"), "keep-me\n");
+  writeFileSync(join(tempDir, "worktrees", "active-peer", "live.txt"), "peer-alive\n");
+
+  const traversalRun = await runtime.handlers["worker-pool.runCheck"](
+    {
+      leaseId: "..",
+      repoKey: "a".repeat(64),
+      candidateSha: "b".repeat(40),
+      command: "true",
+      checkScriptSha256: "c".repeat(64),
+      lockfileSha256: "none",
+      checksTimeoutMs: 5_000,
+    },
+    hostCtx as never,
+  );
+  assert.equal(traversalRun.ok, false);
+  assert.equal(traversalRun.errorCode, "invalid-lease-id");
+  assert.equal(existsSync(join(tempDir, "sentinel.txt")), true, "tempDir must NOT be deleted on leaseId='..'");
+  assert.equal(
+    existsSync(join(tempDir, "worktrees", "active-peer", "live.txt")),
+    true,
+    "sibling active worktree must remain intact",
+  );
+
+  const traversalTransfer = await runtime.handlers["worker-pool.bundleChunk"](
+    {
+      transferId: "..",
+      repoKey: "a".repeat(64),
+      candidateSha: "b".repeat(40),
+      bundleRef: "HEAD",
+      seq: 0,
+      dataBase64: "",
+      eof: true,
+      totalSha256: sha256Hex(""),
+    },
+    hostCtx as never,
+  );
+  assert.equal(traversalTransfer.ok, false);
+  assert.equal(traversalTransfer.errorCode, "invalid-transfer-id");
+
+  // Missing totalSha256 on eof: true fails closed (both Zod schema and runtime handler)
+  assert.equal(
+    workerPoolHostContract["worker-pool.bundleChunk"].input.safeParse({
+      transferId: "tr-no-sha",
+      repoKey: "a".repeat(64),
+      candidateSha: "b".repeat(40),
+      bundleRef: "HEAD",
+      seq: 0,
+      dataBase64: "",
+      eof: true,
+    }).success,
+    false,
+    "Zod bundleChunk must require totalSha256 when eof=true",
+  );
+  const missingShaRes = await runtime.handlers["worker-pool.bundleChunk"](
+    {
+      transferId: "tr-no-sha",
+      repoKey: "a".repeat(64),
+      candidateSha: "b".repeat(40),
+      bundleRef: "HEAD",
+      seq: 0,
+      dataBase64: "",
+      eof: true,
+    },
+    hostCtx as never,
+  );
+  assert.equal(missingShaRes.ok, false);
+  assert.equal(missingShaRes.errorCode, "bundle-sha256-missing");
+
+  // Strict SAFE_BRANCH_RE validation
+  for (const badBranch of [
+    "-bad",
+    "/main",
+    "main/",
+    "a//b",
+    "main..dev",
+    "main@{0}",
+    "main.lock",
+    "refs/a.lock/b",
+    ".hidden",
+    "a/.hidden",
+    "main.",
+    "",
+  ]) {
+    assert.equal(isSafeBranchName(badBranch), false, `must reject branch ${JSON.stringify(badBranch)}`);
+  }
+  for (const okBranch of ["main", "dev", "release/v1.2", "feat_ok-1"]) {
+    assert.equal(isSafeBranchName(okBranch), true, `must accept branch ${okBranch}`);
+  }
+
+  await runtime.dispose();
+});
+
+test("PLUG-485 (settings) repeated revertCriticalSetting with same value does not leave revertIntents stuck", async () => {
+  const host = await createOrchestratorHost({ language: "ru" });
+  const val1 = JSON.stringify({ enabled: false, nodes: [] });
+  const val2 = JSON.stringify({
+    enabled: true,
+    nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }],
+  });
+  // First normal menu save sets accepted copy to val1
+  await host.harness.callRpc("setSettingIntent", { setting: "workerPool" });
+  await host.harness.setSettings({ workerPool: val1 });
+  await flushAsync();
+
+  // Call revertCriticalSetting twice with the SAME value val1 (second call is a no-op -> onChange does not fire)
+  await host.harness.callRpc("revertCriticalSetting", { setting: "workerPool", oldValue: val1 });
+  await host.harness.callRpc("revertCriticalSetting", { setting: "workerPool", oldValue: val1 });
+
+  // Next normal menu save MUST update the accepted copy (revertIntents must NOT be stuck!)
+  await host.harness.callRpc("setSettingIntent", { setting: "workerPool" });
+  await host.harness.setSettings({ workerPool: val2 });
+  await flushAsync();
+
+  const row = host.db
+    .prepare("SELECT value FROM plugin_meta WHERE key = 'workerpool_accepted:workerPool'")
+    .get() as { value: string } | undefined;
+  assert.equal(row?.value, val2, "menu save after no-op revert must update accepted copy");
 });
