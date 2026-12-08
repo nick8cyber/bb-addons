@@ -81,7 +81,19 @@ afterEach(async () => {
   }
 });
 
-const flushAsync = () => new Promise((r) => setTimeout(r, 25));
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise<void>((r) => setImmediate(r));
+  }
+  if (await predicate()) return;
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
+}
 
 async function createOrchestratorHost(
   settings: Record<string, string | boolean> = {},
@@ -198,7 +210,14 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
 
     // First outside_menu change
     await host.harness.setSettings({ [setting]: val1 });
-    await flushAsync();
+    await waitUntil(
+      () =>
+        rev() === 1 &&
+        host.harness.pendingInteractions.some(
+          (c) => (c.payload as Record<string, unknown>).setting === setting,
+        ),
+      `${setting} outside_menu rev 1 + card1`,
+    );
     assert.equal(rev(), 1);
     assert.equal(accepted(), expectedInit, "accepted copy unchanged before Keep");
     assert.equal(isWorkerPoolSettingPendingApproval(setting, val1, accepted()), true);
@@ -223,7 +242,14 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
 
     // Second outside_menu change makes card1 stale
     await host.harness.setSettings({ [setting]: val2 });
-    await flushAsync();
+    await waitUntil(
+      () =>
+        rev() === 2 &&
+        host.harness.pendingInteractions.some(
+          (c) => c.id !== card1.id && (c.payload as Record<string, unknown>).setting === setting,
+        ),
+      `${setting} outside_menu rev 2 + card2`,
+    );
     assert.equal(rev(), 2);
     const card2 = host.harness.pendingInteractions.find(
       (c) => c.id !== card1.id && (c.payload as Record<string, unknown>).setting === setting,
@@ -235,7 +261,15 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     const staleDesc = await card1.describeSubmission?.({ action: "keep" });
     assert.match(String(staleDesc?.title ?? ""), /устарела|stale/i);
     host.harness.submitInteraction(card1.id, { action: "keep" });
-    await flushAsync();
+    await waitUntil(
+      () =>
+        (
+          host.db
+            .prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'")
+            .get() as { n: number }
+        ).n === 1,
+      `${setting} setting.card_stale event`,
+    );
     assert.equal(accepted(), expectedInit, "stale keep must not update accepted copy");
     const staleCount = host.db
       .prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'")
@@ -244,7 +278,11 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
 
     // Submitting revert on card2 restores oldValue (val1) with source=menu without changing accepted copy
     host.harness.submitInteraction(card2.id, { action: "revert" });
-    await flushAsync();
+    await waitUntil(
+      async () =>
+        String(((await host.getSettings()) as Record<string, unknown>)[setting] ?? "") === val1,
+      `${setting} revert restores val1`,
+    );
     const afterRevertVal = String(((await host.getSettings()) as Record<string, unknown>)[setting] ?? "");
     assert.equal(afterRevertVal, val1);
     assert.equal(accepted(), expectedInit, "revert must not change accepted copy");
@@ -253,7 +291,7 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     const intentRes = (await host.harness.callRpc("setSettingIntent", { setting })) as { ok: true };
     assert.equal(intentRes.ok, true);
     await host.harness.setSettings({ [setting]: val2 });
-    await flushAsync();
+    await waitUntil(() => accepted() === val2, `${setting} menu intent updates accepted to val2`);
     assert.equal(accepted(), val2, "menu intent updates accepted copy");
 
     const revRpcRes = (await host.harness.callRpc("revertCriticalSetting", {
@@ -269,7 +307,16 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
         ? JSON.stringify({ enabled: false, nodes: [] })
         : JSON.stringify({ proj_a: false });
     await host.harness.setSettings({ [setting]: val3 });
-    await flushAsync();
+    await waitUntil(
+      () =>
+        host.harness.pendingInteractions.some(
+          (c) =>
+            c.id !== card1.id &&
+            c.id !== card2.id &&
+            (c.payload as Record<string, unknown>).setting === setting,
+        ),
+      `${setting} outside_menu card3`,
+    );
     const card3 = host.harness.pendingInteractions.find(
       (c) =>
         c.id !== card1.id &&
@@ -278,7 +325,7 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     );
     assert.ok(card3, `card3 created for ${setting}`);
     host.harness.submitInteraction(card3.id, { action: "keep" });
-    await flushAsync();
+    await waitUntil(() => accepted() === val3, `${setting} fresh keep updates accepted to val3`);
     assert.equal(accepted(), val3, "fresh keep updates accepted copy");
   }
 
@@ -1171,6 +1218,32 @@ test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally clea
 test("PLUG-485 (T1) live startPolling immediate first ping and no cooldown escalation during active 30s window", async () => {
   let monoNow = 100_000;
   let pingCalls = 0;
+  let pollTicks = 0;
+  let pollTickWaiters: Array<() => void> = [];
+  const waitForPollTicks = (targetTicks: number, timeoutMs = 5_000) =>
+    pollTicks >= targetTicks
+      ? Promise.resolve()
+      : new Promise<void>((resolve, reject) => {
+          let settled = false;
+          // Keep the event loop ref'd while waiting for the unref'd polling setInterval
+          const guard = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${targetTicks} poll ticks (got ${pollTicks})`));
+          }, timeoutMs);
+          const check = () => {
+            if (settled) return;
+            if (pollTicks >= targetTicks) {
+              settled = true;
+              clearTimeout(guard);
+              resolve();
+            } else {
+              pollTickWaiters.push(check);
+            }
+          };
+          pollTickWaiters.push(check);
+        });
+
   const pool = new WorkerPoolHealth({
     hostClient: {
       call: async () => {
@@ -1186,13 +1259,19 @@ test("PLUG-485 (T1) live startPolling immediate first ping and no cooldown escal
       }),
     readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
     monotonicNowMs: () => monoNow,
-    pollIntervalOverrideMs: 35,
+    pollIntervalOverrideMs: 25,
+    onPollTick: () => {
+      pollTicks += 1;
+      const current = pollTickWaiters;
+      pollTickWaiters = [];
+      for (const fn of current) fn();
+    },
   });
 
   try {
     pool.startPolling();
     // Immediate first ping runs without waiting for setInterval
-    await new Promise((r) => setTimeout(r, 15));
+    await waitForPollTicks(1);
     assert.equal(pingCalls, 1, "startPolling must immediately fire initial ping");
     const afterFirst = pool.getStatusSnapshot().nodes[0]!;
     assert.equal(afterFirst.state, "cooldown");
@@ -1201,7 +1280,8 @@ test("PLUG-485 (T1) live startPolling immediate first ping and no cooldown escal
 
     // Let 3+ real background polling ticks fire while still inside the 30s cooldown window
     monoNow += 10_000;
-    await new Promise((r) => setTimeout(r, 130));
+    const ticksBeforeWindow = pollTicks;
+    await waitForPollTicks(ticksBeforeWindow + 3);
     assert.equal(
       pingCalls,
       1,
@@ -1221,7 +1301,8 @@ test("PLUG-485 (T1) live startPolling immediate first ping and no cooldown escal
 
     // Once the 30s window expires, background poll probes again and escalates step 0 -> 1 (120s) on failure
     monoNow += 20_001;
-    await new Promise((r) => setTimeout(r, 80));
+    const ticksBeforeExpiry = pollTicks;
+    await waitForPollTicks(ticksBeforeExpiry + 1);
     assert.equal(pingCalls, 3, "background poll must probe after cooldown window expires");
     const afterEscalation = pool.getStatusSnapshot().nodes[0]!;
     assert.equal(afterEscalation.cooldownStep, 1, "failed probe after expiry escalates step 0->1 (2m)");
@@ -1466,7 +1547,13 @@ test("PLUG-485 (settings) repeated revertCriticalSetting with same value does no
   // First normal menu save sets accepted copy to val1
   await host.harness.callRpc("setSettingIntent", { setting: "workerPool" });
   await host.harness.setSettings({ workerPool: val1 });
-  await flushAsync();
+  const readAcceptedPool = () =>
+    (
+      host.db
+        .prepare("SELECT value FROM plugin_meta WHERE key = 'workerpool_accepted:workerPool'")
+        .get() as { value: string } | undefined
+    )?.value;
+  await waitUntil(() => readAcceptedPool() === val1, "workerPool accepted updated to val1");
 
   // Call revertCriticalSetting twice with the SAME value val1 (second call is a no-op -> onChange does not fire)
   await host.harness.callRpc("revertCriticalSetting", { setting: "workerPool", oldValue: val1 });
@@ -1475,7 +1562,7 @@ test("PLUG-485 (settings) repeated revertCriticalSetting with same value does no
   // Next normal menu save MUST update the accepted copy (revertIntents must NOT be stuck!)
   await host.harness.callRpc("setSettingIntent", { setting: "workerPool" });
   await host.harness.setSettings({ workerPool: val2 });
-  await flushAsync();
+  await waitUntil(() => readAcceptedPool() === val2, "workerPool accepted updated to val2");
 
   const row = host.db
     .prepare("SELECT value FROM plugin_meta WHERE key = 'workerpool_accepted:workerPool'")

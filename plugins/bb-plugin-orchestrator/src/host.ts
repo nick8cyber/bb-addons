@@ -134,6 +134,19 @@ export interface HostRuntimeOptions {
     npmCacheDir: string;
     policy: DepsInstallScriptsPolicy;
   }) => Promise<ExecResult>;
+  /** Optional lifecycle hooks for deterministic test synchronization (unused in production). */
+  onCheckSpawned?: (info: {
+    leaseId: string;
+    outerPid: number;
+    worktreeDir: string;
+  }) => void;
+  onCheckSandboxReady?: (info: {
+    leaseId: string;
+    outerPid: number;
+    sandboxPid: number | null;
+    worktreeDir: string;
+  }) => void;
+  onLeaseWatchdogTick?: () => void;
 }
 
 function defaultMonotonicNowMs(): number {
@@ -501,6 +514,7 @@ export function buildCheckBwrapArgs(opts: {
   extraEnv?: Record<string, string>;
   hasLib64?: boolean;
   hasEtcAlternatives?: boolean;
+  infoFd?: number;
 }): string[] {
   const hasLib64 = opts.hasLib64 ?? existsSync("/lib64");
   const hasEtcAlternatives =
@@ -575,6 +589,9 @@ export function buildCheckBwrapArgs(opts: {
         args.push("--setenv", k, v);
       }
     }
+  }
+  if (opts.infoFd !== undefined) {
+    args.push("--info-fd", String(opts.infoFd));
   }
   args.push("--", "/bin/sh", "-c", opts.command);
   return args;
@@ -1155,6 +1172,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         clearInterval(leaseWatchdogTimer);
         leaseWatchdogTimer = null;
       }
+      opts.onLeaseWatchdogTick?.();
     }, leaseCheckIntervalMs);
     leaseWatchdogTimer.unref?.();
   };
@@ -1836,41 +1854,12 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         };
       }
 
-      const sandboxBootId = await getSandboxBootId();
-
-      // Mandatory bwrap re-check before launching check (fail-closed, never bare host)
-      const bwrapOk = await probeBwrapFresh();
-      if (!bwrapOk) {
-        return {
-          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
-          ok: false,
-          errorCode: "bwrap-unavailable",
-          errorMessage: "bwrap --unshare-net is unavailable; bare-host execution is forbidden",
-        };
-      }
-
-      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
-      const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
       const ephemeralWorktree = resolveEphemeralWorktreeDir(
         context.experimental_paths.tempDir,
         input.leaseId,
       );
 
-      let childRef: ChildProcess | null = null;
-      const killGroup = () => {
-        const pgid = childRef?.pid;
-        if (!pgid) return;
-        try {
-          process.kill(-pgid, "SIGTERM");
-        } catch {}
-        const t = setTimeout(() => {
-          try {
-            process.kill(-pgid, "SIGKILL");
-          } catch {}
-        }, killGraceMs);
-        t.unref?.();
-      };
-
+      let killActiveProcess: () => void = () => {};
       const lease: ActiveCheckLease = {
         leaseId: input.leaseId,
         lastRenewMonoMs: monotonicNowMs(),
@@ -1879,12 +1868,31 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         cancelled: false,
         pgid: null,
         worktreeDir: ephemeralWorktree,
-        killProcessGroup: killGroup,
+        killProcessGroup: () => killActiveProcess(),
       };
       activeLeases.set(input.leaseId, lease);
       startLeaseWatchdog();
 
+      let worktreeTouched = false;
+
       try {
+        const sandboxBootId = await getSandboxBootId();
+
+        // Mandatory bwrap re-check before launching check (fail-closed, never bare host)
+        const bwrapOk = await probeBwrapFresh();
+        if (!bwrapOk) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bwrap-unavailable",
+            errorMessage: "bwrap --unshare-net is unavailable; bare-host execution is forbidden",
+          };
+        }
+
+        const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+        const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
+
+        worktreeTouched = true;
         await fsp.mkdir(dirname(ephemeralWorktree), { recursive: true });
         await fsp.rm(ephemeralWorktree, { recursive: true, force: true });
 
@@ -2039,19 +2047,26 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         const policy: DepsInstallScriptsPolicy =
           input.depsInstallScripts ?? "ignore";
         const depsMounts: { hostNodeModulesDir: string; relDir: string }[] = [];
-        for (const relDir of targetDepsDirs) {
-          const lockBuf = lockBuffersByDir.get(relDir);
-          if (!lockBuf) continue;
-          const mount = await prepareDepsCache({
-            cacheRoot,
-            worktreeDir: ephemeralWorktree,
-            treeMap,
-            relDir,
-            lockBuf,
-            policy,
-          });
-          await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
-          depsMounts.push(mount);
+        const cancelledBeforeDeps =
+          disposed ||
+          lease.killedByLease ||
+          lease.cancelled ||
+          context.signal?.aborted;
+        if (!cancelledBeforeDeps) {
+          for (const relDir of targetDepsDirs) {
+            const lockBuf = lockBuffersByDir.get(relDir);
+            if (!lockBuf) continue;
+            const mount = await prepareDepsCache({
+              cacheRoot,
+              worktreeDir: ephemeralWorktree,
+              treeMap,
+              relDir,
+              lockBuf,
+              policy,
+            });
+            await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
+            depsMounts.push(mount);
+          }
         }
 
         // Rewrite alternates to in-sandbox `/git-cache-objects` and unset host remote URL
@@ -2103,6 +2118,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           depsMounts,
           command: input.command,
           extraEnv: input.extraEnv,
+          infoFd: 3,
         });
 
         const execResult = await new Promise<
@@ -2119,7 +2135,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           try {
             child = spawn("bwrap", bwrapArgs, {
               detached: true,
-              stdio: ["ignore", "pipe", "pipe"],
+              stdio: ["ignore", "pipe", "pipe", "pipe"],
             });
           } catch (err) {
             resolveExec({
@@ -2131,8 +2147,137 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             });
             return;
           }
-          childRef = child;
-          lease.pgid = child.pid ?? null;
+          const outerPid = child.pid ?? null;
+          lease.pgid = outerPid;
+
+          // Track the inner sandbox PID 1 reported via `--info-fd 3`.
+          // With `--unshare-pid --new-session --die-with-parent`, killing the outer
+          // `bwrap` process before it finishes setup can orphan the inner PID-1
+          // process in its own session (`sid != outerPid`) before `PR_SET_PDEATHSIG`
+          // is armed. Waiting for `--info-fd` (with a bounded startup fallback) and
+          // signaling both `-outerPid` and `-sandboxPid`/`sandboxPid` prevents orphans.
+          let sandboxPid: number | null = null;
+          let infoFdDone = false;
+          let childExited = false;
+          let killRequested = false;
+          let killDispatched = false;
+          let startupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+          const sendKillSignals = (sig: "SIGTERM" | "SIGKILL") => {
+            if (outerPid && !childExited) {
+              try {
+                process.kill(-outerPid, sig);
+              } catch {}
+              try {
+                process.kill(outerPid, sig);
+              } catch {}
+            }
+            if (sandboxPid) {
+              try {
+                process.kill(-sandboxPid, sig);
+              } catch {}
+              try {
+                process.kill(sandboxPid, sig);
+              } catch {}
+            }
+          };
+
+          const dispatchKill = () => {
+            if (killDispatched) return;
+            killDispatched = true;
+            if (startupFallbackTimer) {
+              clearTimeout(startupFallbackTimer);
+              startupFallbackTimer = null;
+            }
+            sendKillSignals("SIGTERM");
+            graceTimer = setTimeout(() => {
+              graceTimer = null;
+              sendKillSignals("SIGKILL");
+            }, killGraceMs);
+            graceTimer.unref?.();
+          };
+
+          const requestKill = () => {
+            killRequested = true;
+            if (infoFdDone || sandboxPid !== null) {
+              dispatchKill();
+            } else if (!startupFallbackTimer) {
+              startupFallbackTimer = setTimeout(() => {
+                startupFallbackTimer = null;
+                dispatchKill();
+              }, Math.max(killGraceMs, 2_000));
+              startupFallbackTimer.unref?.();
+            }
+          };
+
+          killActiveProcess = requestKill;
+
+          const infoStream = child.stdio[3];
+          let infoBuf = "";
+          const finishInfo = () => {
+            if (infoFdDone) return;
+            infoFdDone = true;
+            if (startupFallbackTimer) {
+              clearTimeout(startupFallbackTimer);
+              startupFallbackTimer = null;
+            }
+            try {
+              const parsed = JSON.parse(infoBuf) as Record<string, unknown>;
+              const pidVal = parsed["child-pid"];
+              if (
+                typeof pidVal === "number" &&
+                Number.isSafeInteger(pidVal) &&
+                pidVal > 0
+              ) {
+                sandboxPid = pidVal;
+              }
+            } catch {}
+            opts.onCheckSandboxReady?.({
+              leaseId: input.leaseId,
+              outerPid: outerPid ?? 0,
+              sandboxPid,
+              worktreeDir: ephemeralWorktree,
+            });
+            if (
+              killRequested ||
+              disposed ||
+              lease.cancelled ||
+              lease.killedByLease ||
+              context.signal?.aborted
+            ) {
+              killRequested = true;
+              if (!killDispatched) {
+                dispatchKill();
+              } else if (sandboxPid) {
+                try {
+                  process.kill(-sandboxPid, "SIGKILL");
+                } catch {}
+                try {
+                  process.kill(sandboxPid, "SIGKILL");
+                } catch {}
+              }
+            }
+          };
+
+          if (infoStream && "on" in infoStream) {
+            infoStream.on("data", (d: Buffer) => {
+              if (infoBuf.length < 4096) {
+                infoBuf += d.toString("utf8");
+              }
+            });
+            infoStream.once("end", finishInfo);
+            infoStream.once("close", finishInfo);
+            infoStream.once("error", finishInfo);
+          } else {
+            infoFdDone = true;
+          }
+
+          opts.onCheckSpawned?.({
+            leaseId: input.leaseId,
+            outerPid: outerPid ?? 0,
+            worktreeDir: ephemeralWorktree,
+          });
 
           const pushBounded = (arr: Buffer[], isOut: boolean, chunk: Buffer) => {
             arr.push(chunk);
@@ -2163,7 +2308,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           const onAbort = () => {
             lease.cancelled = true;
             lease.leaseAliveAtFinish = false;
-            killGroup();
+            requestKill();
           };
           if (disposed || lease.cancelled || lease.killedByLease || context.signal?.aborted) {
             onAbort();
@@ -2173,13 +2318,38 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
 
           const timeoutTimer = setTimeout(() => {
             timedOut = true;
-            killGroup();
+            requestKill();
           }, input.checksTimeoutMs);
           timeoutTimer.unref?.();
 
-          child.once("error", (err) => {
+          const cleanupTimers = () => {
             clearTimeout(timeoutTimer);
+            if (startupFallbackTimer) {
+              clearTimeout(startupFallbackTimer);
+              startupFallbackTimer = null;
+            }
+            if (graceTimer) {
+              clearTimeout(graceTimer);
+              graceTimer = null;
+            }
+            killActiveProcess = () => {};
             context.signal?.removeEventListener("abort", onAbort);
+          };
+
+          child.once("exit", () => {
+            childExited = true;
+            if (killRequested && sandboxPid) {
+              try {
+                process.kill(-sandboxPid, "SIGKILL");
+              } catch {}
+              try {
+                process.kill(sandboxPid, "SIGKILL");
+              } catch {}
+            }
+          });
+
+          child.once("error", (err) => {
+            cleanupTimers();
             resolveExec({
               exitCode: null,
               stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -2190,8 +2360,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           });
 
           child.once("close", (code) => {
-            clearTimeout(timeoutTimer);
-            context.signal?.removeEventListener("abort", onAbort);
+            cleanupTimers();
             resolveExec({
               exitCode: code,
               stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -2245,8 +2414,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         };
       } finally {
         activeLeases.delete(input.leaseId);
-        await chmodWritableRecursiveForRemoval(ephemeralWorktree);
-        await fsp.rm(ephemeralWorktree, { recursive: true, force: true }).catch(() => {});
+        if (worktreeTouched) {
+          await chmodWritableRecursiveForRemoval(ephemeralWorktree);
+          await fsp.rm(ephemeralWorktree, { recursive: true, force: true }).catch(() => {});
+        }
       }
     },
 

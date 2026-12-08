@@ -116,6 +116,9 @@ export interface WorkerPoolHealthDeps {
   clearTimeoutFn?: typeof clearTimeout;
   /** Optional poll interval override for tests (never used in production). */
   pollIntervalOverrideMs?: number;
+  /** Optional lifecycle hooks for deterministic test synchronization (unused in production). */
+  onPollTick?: () => void;
+  onQueueWaiterAdded?: (depth: number) => void;
   log?: {
     info?(msg: string): void;
     warn?(msg: string): void;
@@ -177,6 +180,8 @@ export class WorkerPoolHealth {
   private readonly setTimeoutFn: typeof setTimeout;
   private readonly clearTimeoutFn: typeof clearTimeout;
   private readonly pollIntervalOverrideMs?: number;
+  private readonly onPollTick?: () => void;
+  private readonly onQueueWaiterAdded?: (depth: number) => void;
   private readonly log?: { info?(msg: string): void; warn?(msg: string): void };
 
   private config: WorkerPoolConfig;
@@ -197,6 +202,8 @@ export class WorkerPoolHealth {
     this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
     this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
     this.pollIntervalOverrideMs = deps.pollIntervalOverrideMs;
+    this.onPollTick = deps.onPollTick;
+    this.onQueueWaiterAdded = deps.onQueueWaiterAdded;
     this.log = deps.log;
 
     const parsed = parseWorkerPoolConfig(this.readAcceptedPoolRaw());
@@ -314,6 +321,7 @@ export class WorkerPoolHealth {
         })
         .finally(() => {
           this.pollInFlight = false;
+          this.onPollTick?.();
         });
     };
     this.pollTimer = setInterval(triggerPoll, interval);
@@ -877,6 +885,7 @@ export class WorkerPoolHealth {
 
       this.queue.push(waiter);
       opts.onQueued?.(this.queue.length, budgetMs);
+      this.onQueueWaiterAdded?.(this.queue.length);
     });
   }
 

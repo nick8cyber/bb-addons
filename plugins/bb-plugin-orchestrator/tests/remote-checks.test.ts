@@ -8,8 +8,8 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, sep } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import {
@@ -75,6 +75,43 @@ function gitSync(cwd: string, args: string[]): string {
     encoding: "utf8",
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
   }).trim();
+}
+
+function waitForFile(filePath: string, timeoutMs = 15_000): Promise<void> {
+  if (existsSync(filePath)) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const dir = dirname(filePath);
+    let done = false;
+    let watcher: ReturnType<typeof watch> | null = null;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {}
+        watcher = null;
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`Timed out after ${timeoutMs}ms waiting for ${filePath}`));
+    }, timeoutMs);
+    timer.unref?.();
+    const check = () => {
+      if (existsSync(filePath)) finish();
+    };
+    try {
+      watcher = watch(dir, () => check());
+      watcher.on("error", () => check());
+    } catch {
+      finish(new Error(`Directory missing while watching for ${filePath}: ${dir}`));
+      return;
+    }
+    check();
+  });
 }
 
 function isRealBwrapAvailable(): boolean {
@@ -228,6 +265,10 @@ test("PLUG-485 (P6) sandboxed npm ci --include=dev cache under flock, clone --sh
   const candidateSha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
 
   let installBuildCount = 0;
+  const worktreesDir = join(tempDir, "worktrees");
+  mkdirSync(worktreesDir, { recursive: true });
+  const worktree1Dir = resolveEphemeralWorktreeDir(tempDir, "lease-p6-1");
+  const worktree2Dir = resolveEphemeralWorktreeDir(tempDir, "lease-p6-2");
   const runtime = createWorkerHostRuntime({
     kernelBootId: "boot-p6",
     daemonInstanceId: "inst-p6",
@@ -236,7 +277,11 @@ test("PLUG-485 (P6) sandboxed npm ci --include=dev cache under flock, clone --sh
       installBuildCount += 1;
       const pkg = JSON.parse(readFileSync(join(tmpBuildDir, "package.json"), "utf8")) as Record<string, unknown>;
       assert.equal(pkg.scripts, undefined, "candidate scripts must be stripped before install");
-      await new Promise((r) => setTimeout(r, 80));
+      // Hold flock until both concurrent runs have created their worktrees so both truly overlap on flock
+      await Promise.all([
+        waitForFile(worktree1Dir, 10_000),
+        waitForFile(worktree2Dir, 10_000),
+      ]).catch(() => {});
       mkdirSync(join(tmpBuildDir, "node_modules", "sample-dep"), { recursive: true });
       writeFileSync(join(tmpBuildDir, "node_modules", "sample-dep", "index.js"), "module.exports = 42;\n");
       return { exitCode: 0, stdout: "installed", stderr: "", timedOut: false };
@@ -441,6 +486,35 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
 
   let monoMs = 1_000_000;
   let wallMs = Date.now();
+  const readyByLease = new Map<string, () => void>();
+  const waitForSandboxReady = (leaseId: string) =>
+    new Promise<void>((resolve) => {
+      readyByLease.set(leaseId, resolve);
+    });
+  let watchdogTickWaiters: Array<() => void> = [];
+  const waitForWatchdogTicks = (count: number, timeoutMs = 5_000) =>
+    new Promise<void>((resolve, reject) => {
+      let remaining = count;
+      let settled = false;
+      // Keep the event loop ref'd while waiting for the unref'd lease watchdog setInterval
+      const guard = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${count} lease watchdog ticks`));
+      }, timeoutMs);
+      const onTick = () => {
+        if (settled) return;
+        remaining -= 1;
+        if (remaining <= 0) {
+          settled = true;
+          clearTimeout(guard);
+          resolve();
+        } else {
+          watchdogTickWaiters.push(onTick);
+        }
+      };
+      watchdogTickWaiters.push(onTick);
+    });
 
   const runtime = createWorkerHostRuntime({
     monotonicNowMs: () => monoMs,
@@ -450,6 +524,18 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
     killGraceMs: 100,
     kernelBootId: "boot-p7",
     daemonInstanceId: "inst-p7",
+    onCheckSandboxReady: ({ leaseId }) => {
+      const fn = readyByLease.get(leaseId);
+      if (fn) {
+        readyByLease.delete(leaseId);
+        fn();
+      }
+    },
+    onLeaseWatchdogTick: () => {
+      const current = watchdogTickWaiters;
+      watchdogTickWaiters = [];
+      for (const fn of current) fn();
+    },
   });
   const ctx = {
     signal: new AbortController().signal,
@@ -494,7 +580,10 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
   assert.equal(netRes.verdict?.leaseAliveAtFinish, true);
 
   // (c) Wall-clock jump +10 min while monotonic clock stays < 30s does NOT kill live check
-  const shortSleepCmd = "sleep 0.25 && echo SURVIVED_WALL_JUMP";
+  const jumpWorktree = resolveEphemeralWorktreeDir(tempDir, "lease-jump");
+  const jumpReadyPromise = waitForSandboxReady("lease-jump");
+  const shortSleepCmd =
+    "sh -c 'echo ok > /workspace/.ready.tmp && mv /workspace/.ready.tmp /workspace/.ready && while [ ! -e /workspace/.go ]; do sleep 0.02; done && echo SURVIVED_WALL_JUMP'";
   const jumpPromise = runtime.handlers["worker-pool.runCheck"](
     {
       leaseId: "lease-jump",
@@ -507,9 +596,18 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
     },
     ctx as never,
   );
-  await new Promise((r) => setTimeout(r, 80));
+  await jumpReadyPromise;
+  await waitForFile(join(jumpWorktree, ".ready"));
   wallMs += 10 * 60_000; // +10 minutes wall-clock jump!
   monoMs += 5_000; // only 5s monotonic elapsed (< 30s)
+  // Wait for 2 real watchdog ticks after the +10 min wall-clock jump
+  await waitForWatchdogTicks(2);
+  const stillAliveAfterJump = await runtime.handlers["worker-pool.leaseRenew"](
+    { leaseId: "lease-jump" },
+    ctx as never,
+  );
+  assert.equal(stillAliveAfterJump.alive, true, "lease must stay alive after +10m wall-clock jump");
+  writeFileSync(join(jumpWorktree, ".go"), "1");
   const jumpRes = await jumpPromise;
   assert.equal(jumpRes.ok, true);
   assert.equal(jumpRes.verdict?.exitCode, 0);
@@ -517,7 +615,10 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
   assert.match(jumpRes.verdict?.stdout ?? "", /SURVIVED_WALL_JUMP/);
 
   // (d) Advancing monotonic clock by 30_000 ms without renewal kills process tree and sets leaseAliveAtFinish=false
-  const longSleepCmd = "sleep 30";
+  const expireWorktree = resolveEphemeralWorktreeDir(tempDir, "lease-expire");
+  const expireReadyPromise = waitForSandboxReady("lease-expire");
+  const longSleepCmd =
+    "sh -c 'sleep 30 & echo $! > /workspace/.ready.tmp && mv /workspace/.ready.tmp /workspace/.ready && wait'";
   const killPromise = runtime.handlers["worker-pool.runCheck"](
     {
       leaseId: "lease-expire",
@@ -530,31 +631,23 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
     },
     ctx as never,
   );
-  // Wait deterministically until lease-expire is registered on worker
-  let renewRes = await runtime.handlers["worker-pool.leaseRenew"](
-    { leaseId: "lease-expire" },
-    ctx as never,
-  );
-  for (let attempt = 0; attempt < 80 && !renewRes.alive; attempt++) {
-    await new Promise((r) => setTimeout(r, 25));
-    renewRes = await runtime.handlers["worker-pool.leaseRenew"](
-      { leaseId: "lease-expire" },
-      ctx as never,
-    );
-  }
-  assert.equal(renewRes.alive, true, "lease-expire should be active on worker");
+  // Wait deterministically until bwrap sandbox & child process are live
+  await expireReadyPromise;
+  await waitForFile(join(expireWorktree, ".ready"));
   // First renew at 10s monotonic -> still alive
   monoMs += LEASE_RENEW_INTERVAL_MS;
-  renewRes = await runtime.handlers["worker-pool.leaseRenew"](
+  const renewRes = await runtime.handlers["worker-pool.leaseRenew"](
     { leaseId: "lease-expire" },
     ctx as never,
   );
   assert.equal(renewRes.alive, true);
   assert.equal(renewRes.protocolVersion, WORKER_POOL_PROTOCOL_VERSION);
 
-  // Now advance 30s monotonic without renew -> watchdog kills process group
+  // Now advance 30s monotonic without renew -> watchdog kills live bwrap process group promptly
+  const killStartMs = Date.now();
   monoMs += WORKER_LEASE_KILL_MS;
   const killedRes = await killPromise;
+  assert.ok(Date.now() - killStartMs < 3_000, "lease watchdog must kill live bwrap promptly");
   assert.equal(killedRes.ok, true);
   assert.equal(killedRes.verdict?.leaseAliveAtFinish, false);
 
@@ -1205,6 +1298,7 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
   // (c) Managed FIFO queue: slot freeing mid-wait sends to worker; queue exhaustion falls back to PLUG-483;
   // AbortSignal exits queue immediately without waiting 60s
   const relQueueWin = insertAuditingRelease(store, repo, "TASK-93", candidateSha);
+  let releaseOnQueued: (() => void) | null = null;
   const queuePool = new WorkerPoolHealth({
     hostClient: {
       call: async (method) => {
@@ -1243,11 +1337,16 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
         thresholds: { queueWaitTimeoutMs: 120 },
       }),
     readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    onQueueWaiterAdded: () => {
+      const fn = releaseOnQueued;
+      releaseOnQueued = null;
+      if (fn) queueMicrotask(fn);
+    },
   });
   await queuePool.pingNode("worker-a");
-  // Occupy the single slot so next check enters FIFO queue
+  // Occupy the single slot so next check deterministically enters FIFO queue, then release on enqueue
   const busySlot = queuePool.tryAcquireCheckSlot()!;
-  setTimeout(() => busySlot.release(), 40);
+  releaseOnQueued = () => busySlot.release();
   const queueWinOut = await runReleaseChecksWithPool({
     pool: queuePool,
     store,
@@ -1295,11 +1394,11 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
 
   // AbortSignal immediately dequeues without waiting for queueWaitTimeoutMs
   const ac = new AbortController();
-  setTimeout(() => ac.abort(), 15);
   const t0 = Date.now();
   const abortedSlot = await queuePool.acquireCheckSlot({
     timeoutMs: 60_000,
     signal: ac.signal,
+    onQueued: () => queueMicrotask(() => ac.abort()),
   });
   assert.equal(abortedSlot, null);
   assert.ok(Date.now() - t0 < 1_000, "aborted waiter exited immediately");
@@ -1626,12 +1725,18 @@ test("PLUG-485 (T3) end-to-end runRelease and pumpReleases with WorkerPoolHealth
   gitSync(repo, ["commit", "-q", "-m", "feat: remote checked feature"]);
   const resultSha = gitSync(repo, ["rev-parse", "HEAD"]);
 
+  let onWatchdogSandboxReady: (() => void) | null = null;
   const runtime = createWorkerHostRuntime({
     kernelBootId: "boot-t3",
     daemonInstanceId: "inst-t3",
     killGraceMs: 200,
     readMemAvailableMb: async () => 16_384,
     readGuestDiskMb: async () => 50_000,
+    onCheckSandboxReady: () => {
+      const fn = onWatchdogSandboxReady;
+      onWatchdogSandboxReady = null;
+      fn?.();
+    },
   });
   const hostCtx = {
     signal: new AbortController().signal,
@@ -1959,6 +2064,9 @@ test("PLUG-485 (T3) end-to-end runRelease and pumpReleases with WorkerPoolHealth
     });
     await slowPool.pingNode("worker-a");
     const cancelBefore = remoteCancelCount;
+    const sandboxReadyForWatchdog = new Promise<void>((r) => {
+      onWatchdogSandboxReady = r;
+    });
     const inflight = runReleaseChecksWithPool({
       pool: slowPool,
       store,
@@ -1976,7 +2084,7 @@ test("PLUG-485 (T3) end-to-end runRelease and pumpReleases with WorkerPoolHealth
       signal: ac.signal,
     });
     await runStarted;
-    await new Promise((r) => setTimeout(r, 100));
+    await sandboxReadyForWatchdog;
     ac.abort();
     await assert.rejects(() => inflight, /cancelled/);
     const pendingRun = slowRunPromise as Promise<unknown> | null;
@@ -2300,6 +2408,8 @@ test("PLUG-485 (T6) cancelCheck kills live bwrap process group and cleans epheme
   writeFileSync(staleBundle, "stale-bytes");
 
   let monoNow = 1_000;
+  let onT6SandboxReady: (() => void) | null = null;
+  let onT6Spawned: ((info: { leaseId: string; outerPid: number; worktreeDir: string }) => void) | null = null;
   const runtime = createWorkerHostRuntime({
     monotonicNowMs: () => monoNow,
     transferTtlMs: 300_000,
@@ -2307,6 +2417,14 @@ test("PLUG-485 (T6) cancelCheck kills live bwrap process group and cleans epheme
     killGraceMs: 200,
     kernelBootId: "boot-t6",
     daemonInstanceId: "inst-t6",
+    onCheckSpawned: (info) => {
+      onT6Spawned?.(info);
+    },
+    onCheckSandboxReady: () => {
+      const fn = onT6SandboxReady;
+      onT6SandboxReady = null;
+      fn?.();
+    },
   });
   const hostCtx = {
     signal: new AbortController().signal,
@@ -2367,13 +2485,18 @@ test("PLUG-485 (T6) cancelCheck kills live bwrap process group and cleans epheme
 
   const leaseId = "lease-t6-cancel";
   const worktreeDir = resolveEphemeralWorktreeDir(tempDir, leaseId);
-  const binding = await computeExpectedCheckBinding(repo, candidateSha, "sleep 30");
+  const t6Command =
+    "sh -c 'sleep 30 & echo $$:$! > /workspace/.started.tmp && mv /workspace/.started.tmp /workspace/.started && wait'";
+  const binding = await computeExpectedCheckBinding(repo, candidateSha, t6Command);
+  const sandboxReadyPromise = new Promise<void>((r) => {
+    onT6SandboxReady = r;
+  });
   const runPromise = runtime.handlers["worker-pool.runCheck"](
     {
       leaseId,
       repoKey,
       candidateSha,
-      command: "sh -c 'sleep 30 & wait'",
+      command: t6Command,
       checkScriptSha256: binding.checkScriptSha256,
       lockfileSha256: binding.lockfileSha256,
       checksTimeoutMs: 60_000,
@@ -2381,11 +2504,9 @@ test("PLUG-485 (T6) cancelCheck kills live bwrap process group and cleans epheme
     hostCtx as never,
   );
 
-  // Wait briefly for ephemeralWorktree to appear and bwrap child to start
-  for (let i = 0; i < 40 && !existsSync(worktreeDir); i++) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  await new Promise((r) => setTimeout(r, 80));
+  // Deterministically wait until bwrap sandbox is ready AND inner sh+sleep child wrote its marker
+  await sandboxReadyPromise;
+  await waitForFile(join(worktreeDir, ".started"));
 
   const t0 = Date.now();
   const cancelRes = await runtime.handlers["worker-pool.cancelCheck"]({ leaseId }, hostCtx as never);
@@ -2396,6 +2517,73 @@ test("PLUG-485 (T6) cancelCheck kills live bwrap process group and cleans epheme
   assert.equal(runOut.ok, true);
   assert.equal(runOut.verdict?.leaseAliveAtFinish, false);
   assert.equal(existsSync(worktreeDir), false, "ephemeralWorktree must be cleaned up after cancelCheck");
+
+  // (d) Regression: cancelCheck firing at 0ms right on bwrap spawn (startup race window before
+  //     --info-fd / PR_SET_PDEATHSIG) must NOT orphan the inner --new-session PID namespace
+  const startupRaceLeaseId = "lease-t6-startup-race";
+  const startupRaceWorktree = resolveEphemeralWorktreeDir(tempDir, startupRaceLeaseId);
+  const startupRaceCmd = "sh -c 'sleep 30 & wait'";
+  const startupRaceBinding = await computeExpectedCheckBinding(repo, candidateSha, startupRaceCmd);
+  let startupCancelPromise: Promise<{ cancelled: boolean }> | null = null;
+  let startupCancelStartMs = 0;
+  onT6Spawned = (info) => {
+    if (info.leaseId !== startupRaceLeaseId) return;
+    onT6Spawned = null;
+    startupCancelStartMs = Date.now();
+    startupCancelPromise = runtime.handlers["worker-pool.cancelCheck"](
+      { leaseId: startupRaceLeaseId },
+      hostCtx as never,
+    );
+  };
+  const startupRaceRun = runtime.handlers["worker-pool.runCheck"](
+    {
+      leaseId: startupRaceLeaseId,
+      repoKey,
+      candidateSha,
+      command: startupRaceCmd,
+      checkScriptSha256: startupRaceBinding.checkScriptSha256,
+      lockfileSha256: startupRaceBinding.lockfileSha256,
+      checksTimeoutMs: 60_000,
+    },
+    hostCtx as never,
+  );
+  const startupRaceOut = await startupRaceRun;
+  const pendingStartupCancel = startupCancelPromise as Promise<{ cancelled: boolean }> | null;
+  assert.ok(pendingStartupCancel, "onCheckSpawned must have triggered startup-race cancelCheck");
+  const startupCancelRes = await pendingStartupCancel;
+  assert.equal(startupCancelRes.cancelled, true);
+  assert.ok(
+    Date.now() - startupCancelStartMs < 3_000,
+    "cancelCheck during bwrap startup must not leave orphaned --new-session child hanging",
+  );
+  assert.equal(startupRaceOut.ok, true);
+  assert.equal(startupRaceOut.verdict?.leaseAliveAtFinish, false);
+  assert.equal(existsSync(startupRaceWorktree), false, "ephemeralWorktree must be cleaned after startup-race cancel");
+
+  // (e) Regression: cancelCheck arriving immediately after runCheck invocation (during probeBwrapFresh)
+  const earlyLeaseId = "lease-t6-early-cancel";
+  const earlyWorktree = resolveEphemeralWorktreeDir(tempDir, earlyLeaseId);
+  const earlyRun = runtime.handlers["worker-pool.runCheck"](
+    {
+      leaseId: earlyLeaseId,
+      repoKey,
+      candidateSha,
+      command: startupRaceCmd,
+      checkScriptSha256: startupRaceBinding.checkScriptSha256,
+      lockfileSha256: startupRaceBinding.lockfileSha256,
+      checksTimeoutMs: 60_000,
+    },
+    hostCtx as never,
+  );
+  const earlyCancelRes = await runtime.handlers["worker-pool.cancelCheck"](
+    { leaseId: earlyLeaseId },
+    hostCtx as never,
+  );
+  assert.equal(earlyCancelRes.cancelled, true, "early cancelCheck must find active lease before bwrap probe completes");
+  const earlyOut = await earlyRun;
+  assert.equal(earlyOut.ok, true);
+  assert.equal(earlyOut.verdict?.leaseAliveAtFinish, false);
+  assert.equal(existsSync(earlyWorktree), false, "ephemeralWorktree must be cleaned after early cancel");
 
   await runtime.dispose();
 });
