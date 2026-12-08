@@ -6,11 +6,15 @@
  * with explicit `callOptions.timeoutMs` and monotonic clocks (`process.hrtime.bigint()`).
  * No separate `ssh` driver is permitted.
  */
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import {
+  BUNDLE_CHUNK_BYTES,
   COOLDOWN_RECOVERY_PINGS,
   COOLDOWN_STEPS_MS,
   FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
   MAX_HOST_RPC_TIMEOUT_MS,
+  SHA40_RE,
   WORKER_POOL_PROTOCOL_VERSION,
   isProjectAllowedRemoteWorkers,
   isWorkerPoolSettingPendingApproval,
@@ -961,3 +965,395 @@ export const WORKER_POOL_RPC_TIMEOUTS = {
   leaseRenewMs: 10_000,
   cancelCheckMs: 15_000,
 } as const;
+
+// ── Streaming incremental Git bundle delivery (§3.1) ──────────────────────
+
+export interface StreamGitBundleInput {
+  repoPath: string;
+  repoKey: string;
+  hostId: string;
+  hostClient: WorkerPoolHostClient;
+  candidateSha: string;
+  baseSha?: string;
+  bundleMaxBytes: number;
+  cacheRoot?: string;
+  signal?: AbortSignal;
+  /** Optional observer hook (primarily for tests verifying exact `git bundle create` argv). */
+  onGitBundleArgs?: (args: readonly string[]) => void;
+}
+
+export interface StreamGitBundleResult {
+  cacheHit: boolean;
+  mode: "cache-hit" | "incremental" | "full" | "full-fallback";
+  totalBytes: number;
+  chunksSent: number;
+  retriedFull: boolean;
+}
+
+function runGitAsync(
+  repoPath: string,
+  args: readonly string[],
+  stdinText?: string,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn("git", ["-C", repoPath, ...args], {
+      stdio: [stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => out.push(d));
+    child.stderr?.on("data", (d: Buffer) => err.push(d));
+    child.once("error", (e) => {
+      resolvePromise({ exitCode: 127, stdout: "", stderr: e.message });
+    });
+    child.once("close", (code) => {
+      resolvePromise({
+        exitCode: code,
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8"),
+      });
+    });
+    if (stdinText !== undefined) {
+      child.stdin?.end(stdinText);
+    }
+  });
+}
+
+async function filterExistingCommits(
+  repoPath: string,
+  tips: readonly string[],
+): Promise<string[]> {
+  if (tips.length === 0) return [];
+  const validTips = tips.filter((t) => SHA40_RE.test(t));
+  if (validTips.length === 0) return [];
+  const res = await runGitAsync(
+    repoPath,
+    ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    validTips.join("\n") + "\n",
+  );
+  if (res.exitCode !== 0) return [];
+  const known: string[] = [];
+  for (const line of res.stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(" ");
+    if (parts.length === 2 && SHA40_RE.test(parts[0]!) && parts[1] === "commit") {
+      known.push(parts[0]!);
+    }
+  }
+  return [...new Set(known)];
+}
+
+async function isCommitCachedInTips(
+  repoPath: string,
+  sha: string,
+  knownTips: readonly string[],
+): Promise<boolean> {
+  for (const tip of knownTips) {
+    if (tip === sha) return true;
+    const res = await runGitAsync(repoPath, [
+      "merge-base",
+      "--is-ancestor",
+      sha,
+      tip,
+    ]);
+    if (res.exitCode === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Stream `candidateSha` (and optional `baseSha`) to a worker's bare cache using
+ * named refs (`HEAD` or `refs/bb-bundle/<transferId>`), 256 KiB backpressured
+ * chunks (`inFlight = 1`), `cache hit` short-circuit via `merge-base --is-ancestor`,
+ * unconditional `finally` cleanup of temporary refs, and one automatic full-bundle
+ * retry on `bundle-missing-prerequisites` (§3.1).
+ */
+export async function streamGitBundle(
+  input: StreamGitBundleInput,
+): Promise<StreamGitBundleResult> {
+  const tipsRes = await input.hostClient.call(
+    "worker-pool.cacheTips",
+    {
+      repoKey: input.repoKey,
+      ...(input.cacheRoot ? { cacheRoot: input.cacheRoot } : {}),
+    },
+    {
+      hostId: input.hostId,
+      timeoutMs: WORKER_POOL_RPC_TIMEOUTS.cacheTipsMs,
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  );
+  if (tipsRes.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+    throw new Error(
+      `protocol-version-mismatch in cacheTips: ${tipsRes.protocolVersion}`,
+    );
+  }
+
+  const knownTips = await filterExistingCommits(input.repoPath, tipsRes.tips);
+  const candidateCached = await isCommitCachedInTips(
+    input.repoPath,
+    input.candidateSha,
+    knownTips,
+  );
+  const baseCached =
+    !input.baseSha ||
+    input.baseSha === input.candidateSha ||
+    (await isCommitCachedInTips(input.repoPath, input.baseSha, knownTips));
+
+  if (candidateCached && baseCached) {
+    return {
+      cacheHit: true,
+      mode: "cache-hit",
+      totalBytes: 0,
+      chunksSent: 0,
+      retriedFull: false,
+    };
+  }
+
+  const headRes = await runGitAsync(input.repoPath, ["rev-parse", "--verify", "HEAD"]);
+  const headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : "";
+
+  const sendOnce = async (incremental: boolean): Promise<{
+    ok: boolean;
+    errorCode?: string;
+    errorMessage?: string;
+    totalBytes: number;
+    chunksSent: number;
+  }> => {
+    const transferId = `tr-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const tempRefs: string[] = [];
+    let bundleRef: string;
+    let baseBundleRef: string | undefined;
+
+    try {
+      const bundleRefs: string[] = [];
+      if (headSha === input.candidateSha) {
+        bundleRef = "HEAD";
+      } else {
+        bundleRef = `refs/bb-bundle/${transferId}`;
+        const mk = await runGitAsync(input.repoPath, [
+          "update-ref",
+          bundleRef,
+          input.candidateSha,
+        ]);
+        if (mk.exitCode !== 0) {
+          throw new Error(`git update-ref ${bundleRef} failed: ${mk.stderr.trim()}`);
+        }
+        tempRefs.push(bundleRef);
+      }
+      bundleRefs.push(bundleRef);
+
+      if (
+        input.baseSha &&
+        input.baseSha !== input.candidateSha &&
+        (!incremental || !baseCached)
+      ) {
+        baseBundleRef = `refs/bb-bundle/${transferId}-base`;
+        const mkBase = await runGitAsync(input.repoPath, [
+          "update-ref",
+          baseBundleRef,
+          input.baseSha,
+        ]);
+        if (mkBase.exitCode !== 0) {
+          throw new Error(
+            `git update-ref ${baseBundleRef} failed: ${mkBase.stderr.trim()}`,
+          );
+        }
+        tempRefs.push(baseBundleRef);
+        bundleRefs.push(baseBundleRef);
+      }
+
+      const gitArgs = ["bundle", "create", "-", ...bundleRefs];
+      if (incremental && knownTips.length > 0) {
+        gitArgs.push("--not", ...knownTips);
+      }
+      input.onGitBundleArgs?.(gitArgs);
+
+      const child = spawn("git", ["-C", input.repoPath, ...gitArgs], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const stderrChunks: Buffer[] = [];
+      child.stderr?.on("data", (d: Buffer) => stderrChunks.push(d));
+
+      const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+        child.once("error", rejectExit);
+        child.once("close", (code) => resolveExit(code));
+      });
+
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      };
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const sha = createHash("sha256");
+      let seq = 0;
+      let totalBytes = 0;
+      let chunksSent = 0;
+
+      try {
+        // Strict inFlight = 1 backpressure: `for await` pauses `child.stdout`
+        // while each `bundleChunk` RPC awaits worker acknowledgement.
+        for await (const raw of child.stdout!) {
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          let offset = 0;
+          while (offset < buf.length) {
+            if (input.signal?.aborted) {
+              throw new Error("bundle transfer aborted");
+            }
+            const slice = buf.subarray(
+              offset,
+              Math.min(offset + BUNDLE_CHUNK_BYTES, buf.length),
+            );
+            offset += slice.length;
+            totalBytes += slice.length;
+            if (totalBytes > input.bundleMaxBytes) {
+              try {
+                child.kill("SIGTERM");
+              } catch {}
+              throw new Error(
+                `bundle-too-large: ${totalBytes} exceeds ${input.bundleMaxBytes}`,
+              );
+            }
+            sha.update(slice);
+            const ack = await input.hostClient.call(
+              "worker-pool.bundleChunk",
+              {
+                transferId,
+                repoKey: input.repoKey,
+                candidateSha: input.candidateSha,
+                bundleRef,
+                ...(input.baseSha && baseBundleRef
+                  ? { baseSha: input.baseSha, baseBundleRef }
+                  : {}),
+                seq,
+                dataBase64: slice.toString("base64"),
+                eof: false,
+                bundleMaxBytes: input.bundleMaxBytes,
+                ...(input.cacheRoot ? { cacheRoot: input.cacheRoot } : {}),
+              },
+              {
+                hostId: input.hostId,
+                timeoutMs: WORKER_POOL_RPC_TIMEOUTS.bundleChunkMs,
+                ...(input.signal ? { signal: input.signal } : {}),
+              },
+            );
+            seq += 1;
+            chunksSent += 1;
+            if (ack.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+              throw new Error(
+                `protocol-version-mismatch in bundleChunk: ${ack.protocolVersion}`,
+              );
+            }
+            if (!ack.ok) {
+              try {
+                child.kill("SIGTERM");
+              } catch {}
+              return {
+                ok: false,
+                errorCode: ack.errorCode,
+                errorMessage: ack.errorMessage,
+                totalBytes,
+                chunksSent,
+              };
+            }
+          }
+        }
+
+        const exitCode = await exitPromise;
+        if (exitCode !== 0) {
+          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+          throw new Error(`git bundle create failed (exit ${exitCode}): ${stderrText}`);
+        }
+
+        const totalSha256 = sha.digest("hex");
+        const finalAck = await input.hostClient.call(
+          "worker-pool.bundleChunk",
+          {
+            transferId,
+            repoKey: input.repoKey,
+            candidateSha: input.candidateSha,
+            bundleRef,
+            ...(input.baseSha && baseBundleRef
+              ? { baseSha: input.baseSha, baseBundleRef }
+              : {}),
+            seq,
+            dataBase64: "",
+            eof: true,
+            totalSha256,
+            bundleMaxBytes: input.bundleMaxBytes,
+            ...(input.cacheRoot ? { cacheRoot: input.cacheRoot } : {}),
+          },
+          {
+            hostId: input.hostId,
+            timeoutMs: WORKER_POOL_RPC_TIMEOUTS.finalBundleChunkMs,
+            ...(input.signal ? { signal: input.signal } : {}),
+          },
+        );
+        chunksSent += 1;
+        if (finalAck.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+          throw new Error(
+            `protocol-version-mismatch in final bundleChunk: ${finalAck.protocolVersion}`,
+          );
+        }
+        return {
+          ok: finalAck.ok,
+          errorCode: finalAck.errorCode,
+          errorMessage: finalAck.errorMessage,
+          totalBytes,
+          chunksSent,
+        };
+      } finally {
+        input.signal?.removeEventListener("abort", onAbort);
+        try {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        } catch {}
+      }
+    } finally {
+      for (const ref of tempRefs) {
+        await runGitAsync(input.repoPath, ["update-ref", "-d", ref]).catch(() => {});
+      }
+    }
+  };
+
+  const wantIncremental = knownTips.length > 0;
+  const first = await sendOnce(wantIncremental);
+  if (first.ok) {
+    return {
+      cacheHit: false,
+      mode: wantIncremental ? "incremental" : "full",
+      totalBytes: first.totalBytes,
+      chunksSent: first.chunksSent,
+      retriedFull: false,
+    };
+  }
+
+  // §3.1 п.4: `bundle-missing-prerequisites` is a normal cache miss — retry ONCE
+  // with a full bundle from the same named refs without triggering node cooldown.
+  if (wantIncremental && first.errorCode === "bundle-missing-prerequisites") {
+    const second = await sendOnce(false);
+    if (second.ok) {
+      return {
+        cacheHit: false,
+        mode: "full-fallback",
+        totalBytes: second.totalBytes,
+        chunksSent: second.chunksSent,
+        retriedFull: true,
+      };
+    }
+    throw Object.assign(
+      new Error(
+        second.errorMessage ?? second.errorCode ?? "full bundle retry failed",
+      ),
+      { code: second.errorCode ?? "bundle-transfer-failed" },
+    );
+  }
+
+  throw Object.assign(
+    new Error(first.errorMessage ?? first.errorCode ?? "bundle transfer failed"),
+    { code: first.errorCode ?? "bundle-transfer-failed" },
+  );
+}

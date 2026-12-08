@@ -5,6 +5,7 @@
  */
 import assert from "node:assert/strict";
 import test, { after, afterEach, beforeEach } from "node:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,19 +22,26 @@ import hostEntry, {
 import { createT } from "../src/i18n/index.js";
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+  BUNDLE_CHUNK_BYTES,
+  FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
   REMOTE_CHECK_STREAM_CAP_BYTES,
+  SHA40_RE,
   WORKER_POOL_DEFAULT_ACCEPTED_JSON,
   WORKER_POOL_PROTOCOL_VERSION,
+  formatQuarantineRef,
   isProjectAllowedRemoteWorkers,
   isWorkerPoolSettingPendingApproval,
   parseAllowRemoteWorkers,
+  parseQuarantineRef,
   parseWorkerPoolConfig,
+  sha256Hex,
   truncateUtf8Tail,
   workerPoolHostContract,
   type WorkerHeartbeatResponse,
 } from "../src/worker-pool-contract.js";
 import {
   WorkerPoolHealth,
+  streamGitBundle,
   type WorkerPoolHostClient,
 } from "../src/worker-pool.js";
 import { makeTempDir } from "./helpers/temp.js";
@@ -869,4 +877,224 @@ test("PLUG-485 (P4) anti-flap exponential cooldown, 3-ping recovery with stable 
   const notFoundJson = JSON.parse(notFound.stdout) as { ok: boolean; error: { code: string } };
   assert.equal(notFoundJson.ok, false);
   assert.equal(notFoundJson.error.code, "worker-node-not-found");
+});
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+  }).trim();
+}
+
+test("PLUG-485 (P5) streaming 256KB git bundle from named refs with finally cleanup, cache-hit via merge-base, prerequisite fallback, fsckObjects and quarantine ref", async () => {
+  const root = makeTempDir("orch-wp-bundle-");
+  const srcRepo = join(root, "src-repo");
+  const dataDir = join(root, "worker-data");
+  const tempDir = join(root, "worker-temp");
+  mkdirSync(srcRepo, { recursive: true });
+  gitSync(srcRepo, ["init", "-q", "-b", "main"]);
+  gitSync(srcRepo, ["config", "user.email", "agent@bb.local"]);
+  gitSync(srcRepo, ["config", "user.name", "BB Agent"]);
+
+  // Commit 1 (base) with > 300 KiB incompressible-ish payload to force multiple 256 KiB chunks
+  const blob1 = Buffer.alloc(320_000);
+  for (let i = 0; i < blob1.length; i++) blob1[i] = (i * 31 + 17) & 0xff;
+  writeFileSync(join(srcRepo, "data1.bin"), blob1);
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "base commit"]);
+  const baseSha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+
+  // Commit 2 (candidate)
+  writeFileSync(join(srcRepo, "app.txt"), "candidate v2\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "candidate commit"]);
+  const candidateSha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+
+  // Commit 3 on top so candidateSha !== HEAD (forces temporary refs/bb-bundle/<transferId>)
+  writeFileSync(join(srcRepo, "extra.txt"), "extra commit on top\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "extra tip"]);
+
+  const repoKey = sha256Hex("repo:synthetic-worker-pool-test");
+  const runtime = createWorkerHostRuntime({
+    probeBwrap: async () => true,
+    checkExecutables: async () => true,
+    kernelBootId: "boot-b",
+    daemonInstanceId: "inst-b",
+  });
+  const hostCtx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => ({ dispose: async () => {} }),
+  };
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let maxChunkBytes = 0;
+  const observedTimeouts: Array<{ method: string; eof?: boolean; timeoutMs?: number }> = [];
+  let forcePrereqErrorOnce = false;
+
+  const client: WorkerPoolHostClient = {
+    call: async (method, input, options) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (method === "worker-pool.bundleChunk") {
+          const bInput = input as { dataBase64: string; eof: boolean };
+          const len = Buffer.from(bInput.dataBase64, "base64").length;
+          maxChunkBytes = Math.max(maxChunkBytes, len);
+          observedTimeouts.push({ method, eof: bInput.eof, timeoutMs: options.timeoutMs });
+          if (bInput.eof && forcePrereqErrorOnce) {
+            forcePrereqErrorOnce = false;
+            // Still clean up transfer on host by returning prerequisite error
+            await runtime.handlers[method](input as never, hostCtx as never);
+            return {
+              protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+              ok: false,
+              errorCode: "bundle-missing-prerequisites",
+              errorMessage: "fatal: Repository lacks these prerequisite commits",
+              receivedBytes: 0,
+            } as never;
+          }
+        } else {
+          observedTimeouts.push({ method, timeoutMs: options.timeoutMs });
+        }
+        return (await runtime.handlers[method](input as never, hostCtx as never)) as never;
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  };
+
+  // (a) & (c): Cold full transfer for candidateSha (!= HEAD) + baseSha using named refs + 256KiB cap + backpressure
+  const capturedBundleArgvs: Array<readonly string[]> = [];
+  const firstRes = await streamGitBundle({
+    repoPath: srcRepo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha,
+    baseSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+    onGitBundleArgs: (a) => capturedBundleArgvs.push(a),
+  });
+  assert.equal(firstRes.cacheHit, false);
+  assert.equal(firstRes.mode, "full");
+  assert.equal(firstRes.retriedFull, false);
+  assert.ok(firstRes.totalBytes > 0);
+  assert.equal(maxInFlight, 1, "strict inFlight=1 backpressure");
+  assert.ok(maxChunkBytes <= BUNDLE_CHUNK_BYTES, `chunk ${maxChunkBytes} <= 256KiB`);
+  assert.equal(capturedBundleArgvs.length, 1);
+  // Strictly named refs (never bare 40-hex SHA)
+  const refArgs = capturedBundleArgvs[0]!.slice(3);
+  assert.ok(refArgs.length >= 2);
+  for (const r of refArgs) {
+    assert.ok(!SHA40_RE.test(r), `bundle ref must not be bare SHA: ${r}`);
+    assert.ok(r === "HEAD" || r.startsWith("refs/bb-bundle/"), `expected named ref, got ${r}`);
+  }
+  // Temporary refs/bb-bundle/* cleaned up in finally
+  const leftoverRefs = gitSync(srcRepo, ["for-each-ref", "refs/bb-bundle/"]);
+  assert.equal(leftoverRefs, "", "temp refs/bb-bundle/* must be deleted in finally");
+
+  // Bare cache configured with gc.auto=0 and transfer.fsckObjects=true
+  const bareRepo = join(dataDir, "worker-pool", "repos", `${repoKey}.git`);
+  assert.equal(gitSync(bareRepo, ["config", "--get", "gc.auto"]), "0");
+  assert.equal(gitSync(bareRepo, ["config", "--get", "transfer.fsckObjects"]), "true");
+
+  // Explicit RPC timeouts verified
+  assert.ok(observedTimeouts.some((o) => o.method === "worker-pool.cacheTips" && o.timeoutMs === 15_000));
+  assert.ok(observedTimeouts.some((o) => o.method === "worker-pool.bundleChunk" && o.eof === false && o.timeoutMs === 30_000));
+  assert.ok(observedTimeouts.some((o) => o.method === "worker-pool.bundleChunk" && o.eof === true && o.timeoutMs === FINAL_BUNDLE_CHUNK_TIMEOUT_MS));
+
+  // (b) Cache hit via merge-base --is-ancestor skips git bundle create & chunk transfer
+  capturedBundleArgvs.length = 0;
+  const hitRes = await streamGitBundle({
+    repoPath: srcRepo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha,
+    baseSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+    onGitBundleArgs: (a) => capturedBundleArgvs.push(a),
+  });
+  assert.equal(hitRes.cacheHit, true);
+  assert.equal(hitRes.mode, "cache-hit");
+  assert.equal(hitRes.chunksSent, 0);
+  assert.equal(capturedBundleArgvs.length, 0, "git bundle create skipped on cache hit");
+
+  // (d) Incremental transfer -> bundle-missing-prerequisites -> 1 automatic full retry (no cooldown!)
+  writeFileSync(join(srcRepo, "app.txt"), "candidate v3\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "candidate v3"]);
+  const v3Sha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+
+  capturedBundleArgvs.length = 0;
+  forcePrereqErrorOnce = true;
+  const fallbackRes = await streamGitBundle({
+    repoPath: srcRepo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha: v3Sha,
+    baseSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+    onGitBundleArgs: (a) => capturedBundleArgvs.push(a),
+  });
+  assert.equal(fallbackRes.cacheHit, false);
+  assert.equal(fallbackRes.mode, "full-fallback");
+  assert.equal(fallbackRes.retriedFull, true);
+  assert.equal(capturedBundleArgvs.length, 2);
+  assert.ok(capturedBundleArgvs[0]!.includes("--not"), "first attempt incremental with --not");
+  assert.ok(!capturedBundleArgvs[1]!.includes("--not"), "second attempt full without --not");
+  assert.equal(gitSync(srcRepo, ["for-each-ref", "refs/bb-bundle/"]), "");
+
+  // Finally cleanup also runs when bundle exceeds bundleMaxBytes (error path)
+  writeFileSync(join(srcRepo, "big.bin"), Buffer.alloc(64_000, 0x55));
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "v4"]);
+  const v4Sha = gitSync(srcRepo, ["rev-parse", "HEAD"]);
+  // Detach or commit another so v4Sha != HEAD -> creates temp ref
+  writeFileSync(join(srcRepo, "v5.txt"), "v5\n");
+  gitSync(srcRepo, ["add", "."]);
+  gitSync(srcRepo, ["commit", "-q", "-m", "v5"]);
+  await assert.rejects(
+    () =>
+      streamGitBundle({
+        repoPath: srcRepo,
+        repoKey,
+        hostId: "worker-a",
+        hostClient: client,
+        candidateSha: v4Sha,
+        bundleMaxBytes: 16, // tiny quota triggers abort mid-stream
+      }),
+    /bundle-too-large/,
+  );
+  assert.equal(gitSync(srcRepo, ["for-each-ref", "refs/bb-bundle/"]), "", "temp ref cleaned on error");
+
+  await runtime.dispose();
+
+  // (e) Quarantine ref validator `formatQuarantineRef` / `parseQuarantineRef` (§3.2)
+  assert.equal(formatQuarantineRef("TASK-42", 1), "refs/bb-incoming/TASK-42/a1");
+  assert.equal(formatQuarantineRef("PLUG-485", 12), "refs/bb-incoming/PLUG-485/a12");
+  assert.deepEqual(parseQuarantineRef("refs/bb-incoming/TASK-42/a3"), { taskKey: "TASK-42", epoch: 3 });
+
+  for (const badKey of ["../heads/main", "refs/heads/main", "bad key", "task-1", "A-1", ""]) {
+    assert.throws(() => formatQuarantineRef(badKey, 1));
+  }
+  for (const badEpoch of [0, -1, 1.5, NaN]) {
+    assert.throws(() => formatQuarantineRef("TASK-42", badEpoch));
+  }
+  for (const badRef of [
+    "refs/heads/main",
+    "refs/bb-incoming/../heads/main/a1",
+    "refs/bb-incoming/TASK-42/a0",
+    "refs/bb-incoming/TASK-42/b1",
+    "refs/bb-incoming/TASK-42/a1/extra",
+  ]) {
+    assert.equal(parseQuarantineRef(badRef), null, `must reject ${badRef}`);
+  }
 });
