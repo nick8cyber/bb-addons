@@ -3719,6 +3719,7 @@ export async function createPlugin(
   let janitor: ReturnType<typeof createJanitor> | undefined;
   const releaseDeps = {
     store,
+    workerPoolHealth,
     serverCapabilities,
     bbCli,
     cmd,

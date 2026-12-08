@@ -44,6 +44,10 @@ import {
   streamGitBundle,
   type WorkerPoolHostClient,
 } from "../src/worker-pool.js";
+import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { formatCheckFailure } from "../src/release.js";
+import { runReleaseChecksWithPool } from "../src/release-checks.js";
+import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
 
 const ORIGINAL_BB_THREAD_ID = process.env.BB_THREAD_ID;
@@ -275,6 +279,48 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     await flushAsync();
     assert.equal(accepted(), val3, "fresh keep updates accepted copy");
   }
+
+  // (c) When allowRemoteWorkers[projectId] !== true, runReleaseChecksWithPool runs strictly locally with 0 worker RPCs
+  const gateDb = new Database(":memory:");
+  for (const m of MIGRATIONS) gateDb.exec(m);
+  const gateStore = new DelegationStore(gateDb);
+  let remoteRpcCalls = 0;
+  const gatePool = new WorkerPoolHealth({
+    hostClient: {
+      call: async () => {
+        remoteRpcCalls += 1;
+        return healthyHeartbeat() as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 2 }],
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: false, proj_b: "true" }),
+  });
+  let localCalls = 0;
+  for (const pid of ["proj_a", "proj_b", "proj_c", "", null]) {
+    const out = await runReleaseChecksWithPool({
+      pool: gatePool,
+      store: gateStore,
+      repo: makeTempDir("orch-p1-gate-"),
+      settingsProjectId: pid,
+      checks: ["echo ok"],
+      checksMinutes: 10,
+      releaseId: 1,
+      taskKey: "TASK-1",
+      candidateSha: "a".repeat(40),
+      runLocalChecks: async () => {
+        localCalls += 1;
+      },
+      formatCheckFailure,
+    });
+    assert.equal(out.executed, "local");
+  }
+  assert.equal(localCalls, 5);
+  assert.equal(remoteRpcCalls, 0, "0 remote RPCs when allowRemoteWorkers is false/missing/non-boolean");
+  gateDb.close();
 });
 
 test("PLUG-485 (host-entry): package.json bb.host, experimental_retainWorker lifecycle, dataDir cacheRoot, orphan worktree cleanup, backing disk and 2MiB UTF-8 cap", async () => {
@@ -518,6 +564,7 @@ test("PLUG-485 (P2) bb.host transport validates protocolVersion and SDK compatib
     "../src/worker-pool-contract.ts",
     "../src/worker-pool.ts",
     "../src/host.ts",
+    "../src/release-checks.ts",
   ]) {
     const src = readFileSync(new URL(rel, import.meta.url).pathname, "utf8");
     assert.ok(

@@ -842,7 +842,6 @@ export class WorkerPoolHealth {
       waiter.timer = this.setTimeoutFn(() => {
         removeAndFinish(null);
       }, budgetMs);
-      waiter.timer.unref?.();
 
       this.queue.push(waiter);
       opts.onQueued?.(this.queue.length, budgetMs);

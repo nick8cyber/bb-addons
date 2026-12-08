@@ -11,25 +11,51 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import Database from "better-sqlite3";
 import {
   buildCheckBwrapArgs,
   buildInstallBwrapArgs,
   createWorkerHostRuntime,
+  resolveDefaultCacheRoot,
+  resolveEphemeralWorktreeDir,
   selectDepsDirsForDiff,
   stripPackageJsonScripts,
   validateRegistryOnlyLockfile,
 } from "../src/host.js";
+import { formatCheckFailure } from "../src/release.js";
 import {
+  RemoteCheckRunner,
+  computeExpectedCheckBinding,
+  diffHasNativeArtifacts,
+  runReleaseChecksWithPool,
+  verifyLocalPrePublishIntegrity,
+  verifyRemoteCheckVerdict,
+} from "../src/release-checks.js";
+import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import {
+  FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
   LEASE_RENEW_INTERVAL_MS,
+  MAX_HOST_RPC_TIMEOUT_MS,
+  MAX_REMOTE_CHECKS_MINUTES,
   REMOTE_CHECK_STREAM_CAP_BYTES,
   SERVER_LEASE_EXPIRE_MS,
   WORKER_LEASE_KILL_MS,
   WORKER_POOL_PROTOCOL_VERSION,
   computeCheckScriptDigest,
   computeLockfileBundleDigest,
+  remoteCheckReceiptMetaKey,
   sha256Hex,
+  truncateUtf8Tail,
+  workerPoolHostContract,
+  type RemoteCheckVerdict,
+  type WorkerHeartbeatResponse,
 } from "../src/worker-pool-contract.js";
-import { streamGitBundle, type WorkerPoolHostClient } from "../src/worker-pool.js";
+import {
+  WorkerPoolHealth,
+  computeRunCheckRpcTimeoutMs,
+  streamGitBundle,
+  type WorkerPoolHostClient,
+} from "../src/worker-pool.js";
 import { makeTempDir } from "./helpers/temp.js";
 
 function gitSync(cwd: string, args: string[]): string {
@@ -492,10 +518,22 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
     },
     ctx as never,
   );
-  await new Promise((r) => setTimeout(r, 120));
+  // Wait deterministically until lease-expire is registered on worker
+  let renewRes = await runtime.handlers["worker-pool.leaseRenew"](
+    { leaseId: "lease-expire" },
+    ctx as never,
+  );
+  for (let attempt = 0; attempt < 80 && !renewRes.alive; attempt++) {
+    await new Promise((r) => setTimeout(r, 25));
+    renewRes = await runtime.handlers["worker-pool.leaseRenew"](
+      { leaseId: "lease-expire" },
+      ctx as never,
+    );
+  }
+  assert.equal(renewRes.alive, true, "lease-expire should be active on worker");
   // First renew at 10s monotonic -> still alive
   monoMs += LEASE_RENEW_INTERVAL_MS;
-  const renewRes = await runtime.handlers["worker-pool.leaseRenew"](
+  renewRes = await runtime.handlers["worker-pool.leaseRenew"](
     { leaseId: "lease-expire" },
     ctx as never,
   );
@@ -529,4 +567,881 @@ test("PLUG-485 (P7) bwrap --unshare-net mandatory isolation and monotonic 10s/30
   );
 
   await runtime.dispose();
+});
+
+function initTestStore(dbPath = ":memory:"): { db: InstanceType<typeof Database>; store: DelegationStore } {
+  const db = new Database(dbPath);
+  for (const m of MIGRATIONS) db.exec(m);
+  return { db, store: new DelegationStore(db) };
+}
+
+function openExistingStore(dbPath: string): { db: InstanceType<typeof Database>; store: DelegationStore } {
+  const db = new Database(dbPath);
+  return { db, store: new DelegationStore(db) };
+}
+
+function insertAuditingRelease(
+  store: DelegationStore,
+  repoPath: string,
+  taskKey: string,
+  headSha: string,
+  targetBranch = `main-${taskKey.toLowerCase()}`,
+) {
+  const row = store.insertRelease({
+    taskKey,
+    projectId: "proj_a",
+    coordinatorThreadId: "thr_coord",
+    repoPath,
+    branch: "feat",
+    targetAction: "push",
+    targetBranch,
+    settingsProjectId: "proj_a",
+    repoRoot: repoPath,
+    worktreePath: `${repoPath}-${taskKey.toLowerCase()}`,
+    now: Date.now(),
+  });
+  store.updateRelease(row.id, { headSha });
+  return store.getRelease(row.id)!;
+}
+
+function makeHealthyPing(
+  overrides: Partial<WorkerHeartbeatResponse> = {},
+): WorkerHeartbeatResponse {
+  return {
+    protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+    sandbox_boot_id: "boot-rc:1",
+    runtimeAlive: true,
+    bwrapAvailable: true,
+    freeRamMb: 8192,
+    guestFreeDiskMb: 50_000,
+    hostBackingFreeDiskMb: 40_000,
+    effectiveFreeDiskMb: 40_000,
+    hostBackingDiskError: null,
+    nodeVersion: process.version,
+    arch: "x64",
+    activeCheckLeases: 0,
+    ...overrides,
+  };
+}
+
+function initGitTestRepo(root: string): { repo: string; baseSha: string; candidateSha: string; treeDigest: string } {
+  const repo = join(root, "repo");
+  mkdirSync(repo, { recursive: true });
+  gitSync(repo, ["init", "-q", "-b", "main"]);
+  gitSync(repo, ["config", "user.email", "agent@bb.local"]);
+  gitSync(repo, ["config", "user.name", "BB Agent"]);
+  writeFileSync(join(repo, "index.ts"), "export const v = 1;\n");
+  gitSync(repo, ["add", "."]);
+  gitSync(repo, ["commit", "-q", "-m", "base"]);
+  const baseSha = gitSync(repo, ["rev-parse", "HEAD"]);
+
+  gitSync(repo, ["checkout", "-q", "-b", "feat"]);
+  writeFileSync(join(repo, "index.ts"), "export const v = 2;\n");
+  gitSync(repo, ["add", "."]);
+  gitSync(repo, ["commit", "-q", "-m", "feature js change"]);
+  const candidateSha = gitSync(repo, ["rev-parse", "HEAD"]);
+  const treeDigest = gitSync(repo, ["rev-parse", `${candidateSha}^{tree}`]);
+  return { repo, baseSha, candidateSha, treeDigest };
+}
+
+test("PLUG-485 (P8) verdict binding, step-3 cross-arch control check, persistent plugin_meta receipt and fast step-6 integrity check", async () => {
+  const root = makeTempDir("orch-p8-");
+  const { repo, baseSha, candidateSha, treeDigest } = initGitTestRepo(root);
+  const binding = await computeExpectedCheckBinding(repo, candidateSha, "npm test");
+
+  // (a) Verdict binding rejects tampering with ANY field
+  const validVerdict: RemoteCheckVerdict = {
+    candidateSha,
+    checkScriptSha256: binding.checkScriptSha256,
+    lockfileSha256: binding.lockfileSha256,
+    workerArch: "x64",
+    workerNodeVersion: process.version,
+    sandboxBootId: "boot-rc:1",
+    treeDigest,
+    leaseAliveAtFinish: true,
+    exitCode: 0,
+    timedOut: false,
+    stdout: "ok",
+    stderr: "",
+    durationMs: 120,
+  };
+  assert.equal(verifyRemoteCheckVerdict(validVerdict, binding, "boot-rc:1").ok, true);
+
+  const tamperedCases: Array<[string, Partial<RemoteCheckVerdict>]> = [
+    ["candidateSha", { candidateSha: "b".repeat(40) }],
+    ["checkScriptSha256", { checkScriptSha256: "c".repeat(64) }],
+    ["lockfileSha256", { lockfileSha256: "d".repeat(64) }],
+    ["treeDigest", { treeDigest: "e".repeat(40) }],
+    ["sandboxBootId", { sandboxBootId: "boot-other:2" }],
+    ["leaseAliveAtFinish", { leaseAliveAtFinish: false }],
+    ["workerArch", { workerArch: "" }],
+  ];
+  for (const [label, patch] of tamperedCases) {
+    const check = verifyRemoteCheckVerdict({ ...validVerdict, ...patch }, binding, "boot-rc:1");
+    assert.equal(check.ok, false, `tampered ${label} must be rejected`);
+  }
+
+  // Tampered verdict via RemoteCheckRunner moves node to cooldown
+  const tamperedClient: WorkerPoolHostClient = {
+    call: async (method) => {
+      if (method === "worker-pool.ping") return makeHealthyPing() as never;
+      if (method === "worker-pool.cacheTips") {
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+      }
+      if (method === "worker-pool.runCheck") {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          verdict: { ...validVerdict, checkScriptSha256: "0".repeat(64) },
+        } as never;
+      }
+      return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+    },
+  };
+  const tamperPool = new WorkerPoolHealth({
+    hostClient: tamperedClient,
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({ enabled: true, nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }] }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await tamperPool.pingNode("worker-a");
+  const tamperSlot = tamperPool.tryAcquireCheckSlot()!;
+  const tamperRunner = new RemoteCheckRunner(tamperPool);
+  const tamperOutcome = await tamperRunner.runCommandOnSlot({
+    slot: tamperSlot,
+    repoPath: repo,
+    repoKey: sha256Hex("repo:p8-tamper"),
+    candidateSha,
+    baseSha,
+    command: "npm test",
+    checksTimeoutMs: 10_000,
+  });
+  tamperSlot.release();
+  assert.equal(tamperOutcome.kind, "node-failure");
+  assert.equal(tamperPool.getStatusSnapshot().nodes[0]?.state, "cooldown");
+
+  // (b) Cross-arch (x64 worker vs arm64 primary):
+  // Clean JS/TS diff persists RemoteCheckReceipt in plugin_meta (no local control check)
+  const dbPath = join(root, "orch.db");
+  const { db, store } = initTestStore(dbPath);
+  const relJs = insertAuditingRelease(store, repo, "TASK-80", candidateSha);
+  const okClient: WorkerPoolHostClient = {
+    call: async (method) => {
+      if (method === "worker-pool.ping") return makeHealthyPing({ arch: "x64" }) as never;
+      if (method === "worker-pool.cacheTips") {
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+      }
+      if (method === "worker-pool.runCheck") {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          verdict: { ...validVerdict, workerArch: "x64" },
+        } as never;
+      }
+      return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+    },
+  };
+  const jsPool = new WorkerPoolHealth({
+    hostClient: okClient,
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({ enabled: true, nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }] }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await jsPool.pingNode("worker-a");
+  let localControlRuns = 0;
+  const jsOut = await runReleaseChecksWithPool({
+    pool: jsPool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relJs.id,
+    taskKey: "TASK-80",
+    candidateSha,
+    baseSha,
+    localArch: "arm64",
+    runLocalChecks: async () => {
+      localControlRuns += 1;
+    },
+    formatCheckFailure,
+  });
+  assert.equal(jsOut.executed, "remote");
+  assert.equal(localControlRuns, 0, "clean JS/TS diff skips local control check");
+  assert.ok(store.metaGet(remoteCheckReceiptMetaKey(relJs.id)), "receipt persisted in plugin_meta");
+
+  // (c) Fast step-6 verifyLocalPrePublishIntegrity across simulated server restart,
+  // restored/dirty coordinator copy, and BOTH applyReleaseTrailer paths (amend sibling & 2x --allow-empty)
+  db.close();
+  const { db: dbRestart, store: storeRestart } = openExistingStore(dbPath);
+
+  // Path 1: unpublished branch -> git commit --amend (sibling commit, SAME treeDigest)
+  gitSync(repo, ["commit", "--amend", "-q", "-m", "feature js change\n\nDocs-not-needed: test"]);
+  const amendedSha = gitSync(repo, ["rev-parse", "HEAD"]);
+  assert.notEqual(amendedSha, candidateSha);
+  assert.equal(gitSync(repo, ["rev-parse", `${amendedSha}^{tree}`]), treeDigest);
+  storeRestart.addReleasePipelineShas(relJs.id, [amendedSha]);
+  storeRestart.updateRelease(relJs.id, { headSha: amendedSha, auditHeadSha: amendedSha });
+
+  // Simulate restorePendingReleaseCopy: coordinator working copy switched back to `main` AND dirty!
+  gitSync(repo, ["checkout", "-q", "main"]);
+  writeFileSync(join(repo, "uncommitted-coord-work.txt"), "dirty working tree\n");
+
+  const amendedRow = storeRestart.getRelease(relJs.id)!;
+  const verifyAmend = await verifyLocalPrePublishIntegrity({
+    store: storeRestart,
+    row: amendedRow,
+    repo,
+  });
+  assert.equal(verifyAmend.ok, true);
+  assert.equal(verifyAmend.skipped, false);
+
+  // Path 2: published branch -> 2x --allow-empty trailer commits (SAME treeDigest)
+  gitSync(repo, ["checkout", "-q", "-b", "feat-published", candidateSha]);
+  gitSync(repo, ["commit", "-q", "--allow-empty", "-m", "release: docs not required"]);
+  const empty1 = gitSync(repo, ["rev-parse", "HEAD"]);
+  gitSync(repo, ["commit", "-q", "--allow-empty", "-m", "release: ADR not required"]);
+  const empty2 = gitSync(repo, ["rev-parse", "HEAD"]);
+  assert.equal(gitSync(repo, ["rev-parse", `${empty2}^{tree}`]), treeDigest);
+  storeRestart.addReleasePipelineShas(relJs.id, [empty1, empty2]);
+  storeRestart.updateRelease(relJs.id, { headSha: empty2, auditHeadSha: empty2 });
+  gitSync(repo, ["checkout", "-q", "main"]); // restored copy again
+
+  const verifyEmpty = await verifyLocalPrePublishIntegrity({
+    store: storeRestart,
+    row: storeRestart.getRelease(relJs.id)!,
+    repo,
+  });
+  assert.equal(verifyEmpty.ok, true);
+
+  // Fail-closed negative cases for verifyLocalPrePublishIntegrity
+  // 1) empty / invalid row.head_sha (NO fallback to HEAD)
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: { id: relJs.id, head_sha: null, audit_head_sha: null, pipeline_shas: null },
+        repo,
+      }),
+    /missing or invalid row\.head_sha/,
+  );
+  // 2) non-existent commit in git object DB
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: { id: relJs.id, head_sha: "f".repeat(40), audit_head_sha: "f".repeat(40), pipeline_shas: JSON.stringify(["f".repeat(40)]) },
+        repo,
+      }),
+    /not found in git object DB/,
+  );
+  // 3) head_sha !== audit_head_sha
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: { id: relJs.id, head_sha: empty2, audit_head_sha: candidateSha, pipeline_shas: JSON.stringify([empty1, empty2]) },
+        repo,
+      }),
+    /audit_head_sha/,
+  );
+  // 4) foreign head_sha outside row.pipeline_shas (even with same tree!)
+  gitSync(repo, ["checkout", "-q", "-b", "foreign-empty", candidateSha]);
+  gitSync(repo, ["commit", "-q", "--allow-empty", "-m", "foreign"]);
+  const foreignSha = gitSync(repo, ["rev-parse", "HEAD"]);
+  gitSync(repo, ["checkout", "-q", "main"]);
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: { id: relJs.id, head_sha: foreignSha, audit_head_sha: foreignSha, pipeline_shas: JSON.stringify([amendedSha]) },
+        repo,
+      }),
+    /pipeline_shas/,
+  );
+  // 5) changed treeDigest
+  gitSync(repo, ["checkout", "-q", "-b", "mutated-tree", candidateSha]);
+  writeFileSync(join(repo, "index.ts"), "export const v = 999;\n");
+  gitSync(repo, ["add", "index.ts"]);
+  gitSync(repo, ["commit", "-q", "-m", "mutated tree"]);
+  const mutatedSha = gitSync(repo, ["rev-parse", "HEAD"]);
+  gitSync(repo, ["checkout", "-q", "main"]);
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: { id: relJs.id, head_sha: mutatedSha, audit_head_sha: mutatedSha, pipeline_shas: JSON.stringify([mutatedSha]) },
+        repo,
+      }),
+    /tree digest mismatch/,
+  );
+  // 6) corrupt receipt JSON
+  const savedReceipt = storeRestart.metaGet(remoteCheckReceiptMetaKey(relJs.id))!;
+  storeRestart.metaSet(remoteCheckReceiptMetaKey(relJs.id), "{corrupt-json");
+  await assert.rejects(
+    () =>
+      verifyLocalPrePublishIntegrity({
+        store: storeRestart,
+        row: storeRestart.getRelease(relJs.id)!,
+        repo,
+      }),
+    /corrupt JSON/,
+  );
+  storeRestart.metaSet(remoteCheckReceiptMetaKey(relJs.id), savedReceipt);
+
+  // Terminal status cleanup for published / failed / rejected
+  for (const termStatus of ["published", "failed", "rejected"] as const) {
+    const rTerm = insertAuditingRelease(storeRestart, repo, `TASK-T${termStatus.length}`, candidateSha);
+    storeRestart.metaSet(remoteCheckReceiptMetaKey(rTerm.id), savedReceipt);
+    assert.ok(storeRestart.metaGet(remoteCheckReceiptMetaKey(rTerm.id)));
+    if (termStatus === "published") {
+      storeRestart.updateRelease(rTerm.id, { status: "published" });
+    } else {
+      storeRestart.transitionReleaseStatus(rTerm.id, ["auditing"], termStatus, "done");
+    }
+    assert.equal(
+      storeRestart.metaGet(remoteCheckReceiptMetaKey(rTerm.id)),
+      undefined,
+      `receipt must be deleted on terminal status ${termStatus}`,
+    );
+  }
+
+  // (b2) Cross-arch diff WITH native artifact (binding.gyp) runs local control check on step 3
+  const nativeRoot = makeTempDir("orch-p8-native-");
+  const { repo: nRepo, baseSha: nBase } = initGitTestRepo(nativeRoot);
+  writeFileSync(join(nRepo, "binding.gyp"), '{"targets":[]}\n');
+  gitSync(nRepo, ["add", "binding.gyp"]);
+  gitSync(nRepo, ["commit", "-q", "-m", "add native binding"]);
+  const nCand = gitSync(nRepo, ["rev-parse", "HEAD"]);
+  const nBinding = await computeExpectedCheckBinding(nRepo, nCand, "npm test");
+  assert.equal(await diffHasNativeArtifacts(nRepo, nBase, nCand), true);
+
+  const relNative = insertAuditingRelease(storeRestart, nRepo, "TASK-81", nCand);
+  const nativePool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method) => {
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: "x64" }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [nCand, nBase] } as never;
+        }
+        if (method === "worker-pool.runCheck") {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict: {
+              ...validVerdict,
+              candidateSha: nCand,
+              checkScriptSha256: nBinding.checkScriptSha256,
+              lockfileSha256: nBinding.lockfileSha256,
+              treeDigest: nBinding.expectedTreeDigest,
+              workerArch: "x64",
+            },
+          } as never;
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({ enabled: true, nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }] }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await nativePool.pingNode("worker-a");
+  let nativeLocalRuns = 0;
+  const nativeOut = await runReleaseChecksWithPool({
+    pool: nativePool,
+    store: storeRestart,
+    repo: nRepo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relNative.id,
+    taskKey: "TASK-81",
+    candidateSha: nCand,
+    baseSha: nBase,
+    localArch: "arm64",
+    runLocalChecks: async () => {
+      nativeLocalRuns += 1;
+    },
+    formatCheckFailure,
+  });
+  assert.equal(nativeOut.executed, "remote-plus-local-control");
+  assert.equal(nativeLocalRuns, 1, "native artifact triggers step-3 local control check");
+  assert.equal(storeRestart.metaGet(remoteCheckReceiptMetaKey(relNative.id)), undefined);
+  dbRestart.close();
+});
+
+test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue and transparent local fallback to PLUG-483", async () => {
+  const root = makeTempDir("orch-p9-");
+  const { repo, baseSha, candidateSha, treeDigest } = initGitTestRepo(root);
+  const binding = await computeExpectedCheckBinding(repo, candidateSha, "npm test");
+  const { db, store } = initTestStore();
+
+  // (a) Genuine red test (exitCode != 0, live lease) -> formatCheckFailure, 0 local retries, node stays healthy
+  const relRed = insertAuditingRelease(store, repo, "TASK-90", candidateSha);
+  const redPool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method) => {
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: process.arch }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+        }
+        if (method === "worker-pool.runCheck") {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict: {
+              candidateSha,
+              checkScriptSha256: binding.checkScriptSha256,
+              lockfileSha256: binding.lockfileSha256,
+              workerArch: process.arch,
+              workerNodeVersion: process.version,
+              sandboxBootId: "boot-rc:1",
+              treeDigest,
+              leaseAliveAtFinish: true,
+              exitCode: 1,
+              timedOut: false,
+              stdout: "not ok 1 - broken assertion\n",
+              stderr: "ERR_TEST_FAIL\n",
+              durationMs: 250,
+            },
+          } as never;
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({ enabled: true, nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }] }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await redPool.pingNode("worker-a");
+  let localRetriesOnRed = 0;
+  await assert.rejects(
+    () =>
+      runReleaseChecksWithPool({
+        pool: redPool,
+        store,
+        repo,
+        settingsProjectId: "proj_a",
+        checks: ["npm test"],
+        checksMinutes: 10,
+        releaseId: relRed.id,
+        taskKey: "TASK-90",
+        candidateSha,
+        baseSha,
+        runLocalChecks: async () => {
+          localRetriesOnRed += 1;
+        },
+        formatCheckFailure,
+      }),
+    /ERR_TEST_FAIL/,
+  );
+  assert.equal(localRetriesOnRed, 0, "red test must NOT trigger local retry");
+  assert.equal(redPool.getStatusSnapshot().nodes[0]?.state, "healthy", "node stays healthy on genuine red test");
+
+  // (b) Transport failure on worker-a -> cooldown + 1 retry on healthy worker-b -> succeeds
+  const relRetry = insertAuditingRelease(store, repo, "TASK-91", candidateSha);
+  const runTargets: string[] = [];
+  const retryPool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method, _input, options) => {
+        if (method === "worker-pool.ping") {
+          return makeHealthyPing({
+            arch: process.arch,
+            sandbox_boot_id: `boot-${options.hostId}:1`,
+          }) as never;
+        }
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+        }
+        if (method === "worker-pool.runCheck") {
+          runTargets.push(options.hostId);
+          if (options.hostId === "worker-a") {
+            throw new Error("tunnel disconnected");
+          }
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict: {
+              candidateSha,
+              checkScriptSha256: binding.checkScriptSha256,
+              lockfileSha256: binding.lockfileSha256,
+              workerArch: process.arch,
+              workerNodeVersion: process.version,
+              sandboxBootId: "boot-worker-b:1",
+              treeDigest,
+              leaseAliveAtFinish: true,
+              exitCode: 0,
+              timedOut: false,
+              stdout: "passed on worker-b",
+              stderr: "",
+              durationMs: 100,
+            },
+          } as never;
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [
+          { id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 },
+          { id: "worker-b", hostId: "worker-b", maxCheckSlots: 1 },
+        ],
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await retryPool.pingAll();
+  const retryOut = await runReleaseChecksWithPool({
+    pool: retryPool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relRetry.id,
+    taskKey: "TASK-91",
+    candidateSha,
+    baseSha,
+    runLocalChecks: async () => {
+      throw new Error("should not fall back to local when worker-b succeeds");
+    },
+    formatCheckFailure,
+  });
+  assert.equal(retryOut.executed, "remote");
+  assert.deepEqual(runTargets, ["worker-a", "worker-b"]);
+  assert.equal(
+    retryPool.getStatusSnapshot().nodes.find((n) => n.id === "worker-a")?.state,
+    "cooldown",
+  );
+
+  // (b2) Server lease expiry strictly at >= 60_000 ms monotonic triggers node cooldown + fallback
+  let leaseMono = 1_000;
+  const relLease = insertAuditingRelease(store, repo, "TASK-92", candidateSha);
+  const leasePool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method, _input, options) => {
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: process.arch }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+        }
+        if (method === "worker-pool.leaseRenew") {
+          throw new Error("silent drop");
+        }
+        if (method === "worker-pool.runCheck") {
+          return await new Promise((_, reject) => {
+            options.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({ enabled: true, nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }] }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    monotonicNowMs: () => leaseMono,
+  });
+  await leasePool.pingNode("worker-a");
+  let leaseLocalFallback = 0;
+  const leasePromise = runReleaseChecksWithPool({
+    pool: leasePool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relLease.id,
+    taskKey: "TASK-92",
+    candidateSha,
+    baseSha,
+    runnerOptions: {
+      leaseRenewIntervalMs: 15,
+      serverLeaseExpireMs: SERVER_LEASE_EXPIRE_MS,
+      monotonicNowMs: () => leaseMono,
+    },
+    runLocalChecks: async () => {
+      leaseLocalFallback += 1;
+    },
+    formatCheckFailure,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  leaseMono += 59_999; // still < 60s -> must NOT expire yet
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(leaseLocalFallback, 0, "must not expire before 60s monotonic");
+  leaseMono += 1; // now >= 60_000 ms -> expires & falls back
+  const leaseOut = await leasePromise;
+  assert.equal(leaseOut.executed, "local-fallback");
+  assert.equal(leaseLocalFallback, 1);
+  assert.equal(leasePool.getStatusSnapshot().nodes[0]?.state, "cooldown");
+
+  // (c) Managed FIFO queue: slot freeing mid-wait sends to worker; queue exhaustion falls back to PLUG-483;
+  // AbortSignal exits queue immediately without waiting 60s
+  const relQueueWin = insertAuditingRelease(store, repo, "TASK-93", candidateSha);
+  const queuePool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method) => {
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: process.arch }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
+        }
+        if (method === "worker-pool.runCheck") {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict: {
+              candidateSha,
+              checkScriptSha256: binding.checkScriptSha256,
+              lockfileSha256: binding.lockfileSha256,
+              workerArch: process.arch,
+              workerNodeVersion: process.version,
+              sandboxBootId: "boot-rc:1",
+              treeDigest,
+              leaseAliveAtFinish: true,
+              exitCode: 0,
+              timedOut: false,
+              stdout: "ok after queue",
+              stderr: "",
+              durationMs: 50,
+            },
+          } as never;
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }],
+        thresholds: { queueWaitTimeoutMs: 120 },
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+  await queuePool.pingNode("worker-a");
+  // Occupy the single slot so next check enters FIFO queue
+  const busySlot = queuePool.tryAcquireCheckSlot()!;
+  setTimeout(() => busySlot.release(), 40);
+  const queueWinOut = await runReleaseChecksWithPool({
+    pool: queuePool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relQueueWin.id,
+    taskKey: "TASK-93",
+    candidateSha,
+    baseSha,
+    runLocalChecks: async () => {
+      throw new Error("should have run on worker after slot freed");
+    },
+    formatCheckFailure,
+  });
+  assert.equal(queueWinOut.executed, "remote");
+  const queuedRow = store.getRelease(relQueueWin.id)!;
+  assert.equal(queuedRow.stage, "checks", "no new releases.stage added");
+  assert.match(queuedRow.last_output_line ?? "", /слота|slot/i);
+
+  // Queue timeout -> transparent fallback to local PLUG-483
+  const relQueueTimeout = insertAuditingRelease(store, repo, "TASK-94", candidateSha);
+  const heldSlot = queuePool.tryAcquireCheckSlot()!;
+  let fallbackCalls = 0;
+  const timeoutOut = await runReleaseChecksWithPool({
+    pool: queuePool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 10,
+    releaseId: relQueueTimeout.id,
+    taskKey: "TASK-94",
+    candidateSha,
+    baseSha,
+    runLocalChecks: async () => {
+      fallbackCalls += 1;
+    },
+    formatCheckFailure,
+  });
+  assert.equal(timeoutOut.executed, "local-fallback");
+  assert.equal(timeoutOut.fallbackReason, "pool-queue-timeout");
+  assert.equal(fallbackCalls, 1);
+
+  // AbortSignal immediately dequeues without waiting for queueWaitTimeoutMs
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 15);
+  const t0 = Date.now();
+  const abortedSlot = await queuePool.acquireCheckSlot({
+    timeoutMs: 60_000,
+    signal: ac.signal,
+  });
+  assert.equal(abortedSlot, null);
+  assert.ok(Date.now() - t0 < 1_000, "aborted waiter exited immediately");
+  heldSlot.release();
+  db.close();
+});
+
+test("PLUG-485 (P10) host dataDir cacheRoot, experimental_retainWorker lifecycle, explicit callOptions.timeoutMs, >29m local route and 2MiB stream cap", async () => {
+  // (a) & (b): dataDir cacheRoot, tempDir worktrees + orphan cleanup, experimental_retainWorker + dispose
+  const root = makeTempDir("orch-p10-");
+  const dataDir = join(root, "data");
+  const tempDir = join(root, "temp");
+  const orphan = join(tempDir, "worktrees", "stale-1");
+  mkdirSync(orphan, { recursive: true });
+  writeFileSync(join(orphan, "x"), "1");
+
+  let retained = 0;
+  let disposed = 0;
+  const ctx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => {
+      retained += 1;
+      return { dispose: async () => { disposed += 1; } };
+    },
+  };
+  assert.equal(resolveDefaultCacheRoot(dataDir), join(dataDir, "worker-pool"));
+  assert.equal(resolveEphemeralWorktreeDir(tempDir, "l1"), join(tempDir, "worktrees", "l1"));
+
+  const runtime = createWorkerHostRuntime({
+    probeBwrap: async () => true,
+    checkExecutables: async () => true,
+    readMemAvailableMb: async () => 8192,
+    readGuestDiskMb: async () => 50_000,
+    kernelBootId: "boot-p10",
+    daemonInstanceId: "inst-p10",
+  });
+  await runtime.handlers["worker-pool.ping"]({}, ctx as never);
+  assert.equal(retained, 1);
+  assert.equal(existsSync(orphan), false);
+  await runtime.dispose();
+  assert.equal(disposed, 1);
+
+  // (c) Explicit callOptions.timeoutMs and NO experimental_retryable=true on any method
+  for (const [m, def] of Object.entries(workerPoolHostContract)) {
+    assert.notEqual(def.experimental_retryable, true, `${m} must not be retryable`);
+  }
+  assert.equal(computeRunCheckRpcTimeoutMs(10 * 60_000), 10 * 60_000 + 30_000);
+  assert.equal(computeRunCheckRpcTimeoutMs(29 * 60_000), 29 * 60_000 + 30_000);
+  assert.equal(computeRunCheckRpcTimeoutMs(40 * 60_000), MAX_HOST_RPC_TIMEOUT_MS);
+
+  const { repo, baseSha, candidateSha, treeDigest } = initGitTestRepo(root);
+  const binding = await computeExpectedCheckBinding(repo, candidateSha, "npm test");
+  const seenCalls: Array<{ method: string; timeoutMs?: number; eof?: boolean }> = [];
+  const spyPool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method, input, options) => {
+        seenCalls.push({
+          method,
+          timeoutMs: options.timeoutMs,
+          ...(method === "worker-pool.bundleChunk"
+            ? { eof: (input as { eof: boolean }).eof }
+            : {}),
+        });
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: process.arch }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [] } as never;
+        }
+        if (method === "worker-pool.bundleChunk") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 10 } as never;
+        }
+        if (method === "worker-pool.runCheck") {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict: {
+              candidateSha,
+              checkScriptSha256: binding.checkScriptSha256,
+              lockfileSha256: binding.lockfileSha256,
+              workerArch: process.arch,
+              workerNodeVersion: process.version,
+              sandboxBootId: "boot-rc:1",
+              treeDigest,
+              leaseAliveAtFinish: true,
+              exitCode: 0,
+              timedOut: false,
+              stdout: "ok",
+              stderr: "",
+              durationMs: 10,
+            },
+          } as never;
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }],
+        thresholds: { pingTimeoutMs: 2200 },
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+  });
+
+  await spyPool.pingNode("worker-a");
+  const { db, store } = initTestStore();
+  const rel10 = insertAuditingRelease(store, repo, "TASK-100", candidateSha);
+  await runReleaseChecksWithPool({
+    pool: spyPool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 15,
+    releaseId: rel10.id,
+    taskKey: "TASK-100",
+    candidateSha,
+    baseSha,
+    runLocalChecks: async () => {
+      throw new Error("expected remote execution");
+    },
+    formatCheckFailure,
+  });
+  assert.ok(seenCalls.some((c) => c.method === "worker-pool.ping" && c.timeoutMs === 2200));
+  assert.ok(seenCalls.some((c) => c.method === "worker-pool.cacheTips" && c.timeoutMs === 15_000));
+  assert.ok(
+    seenCalls.some(
+      (c) => c.method === "worker-pool.bundleChunk" && c.eof === true && c.timeoutMs === FINAL_BUNDLE_CHUNK_TIMEOUT_MS,
+    ),
+  );
+  assert.ok(
+    seenCalls.some(
+      (c) => c.method === "worker-pool.runCheck" && c.timeoutMs === 15 * 60_000 + 30_000,
+    ),
+  );
+
+  // (d) checksMinutes > 29 routes immediately to local (0 remote RPCs, node stays healthy)
+  const callsBefore = seenCalls.length;
+  let localOver29 = 0;
+  const infoLogs: string[] = [];
+  const over29Out = await runReleaseChecksWithPool({
+    pool: spyPool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: MAX_REMOTE_CHECKS_MINUTES + 1,
+    releaseId: rel10.id,
+    taskKey: "TASK-100",
+    candidateSha,
+    baseSha,
+    runLocalChecks: async () => {
+      localOver29 += 1;
+    },
+    formatCheckFailure,
+    log: { info: (m) => infoLogs.push(m) },
+  });
+  assert.equal(over29Out.executed, "local");
+  assert.equal(localOver29, 1);
+  assert.equal(seenCalls.length, callsBefore, "0 remote RPCs when checksMinutes > 29");
+  assert.equal(spyPool.getStatusSnapshot().nodes[0]?.state, "healthy");
+  assert.ok(infoLogs.some((l) => l.includes("30m RPC cap")));
+
+  // (e) 2 MiB UTF-8 stream cap
+  const huge = "Я".repeat(REMOTE_CHECK_STREAM_CAP_BYTES);
+  const capped = truncateUtf8Tail(huge, REMOTE_CHECK_STREAM_CAP_BYTES);
+  assert.ok(Buffer.byteLength(capped, "utf8") <= REMOTE_CHECK_STREAM_CAP_BYTES);
+  assert.ok(!capped.includes("\uFFFD"));
+  db.close();
 });
