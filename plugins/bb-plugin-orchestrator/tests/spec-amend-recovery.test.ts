@@ -1044,3 +1044,173 @@ test("PLUG-480 §31.9 п.1: resolveSpecAmendBaselineSha follows contract → pre
   } as any);
   assert.equal(resolveSpecAmendBaselineSha(store, store.getTask(chainRef)!), null, "returns null when only synthetic values exist");
 });
+
+test("PLUG-480 regression: missing 40-hex and non-SHA pre in draftWithoutContract and materializedOnTop recover with code C or reset without code", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-bad-pre-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: spec v1");
+  const codeV1 = commitFile(run, dir, "src/v1.ts", "export const v = 1;\n", "feat: code v1");
+  const s2 = commitFile(run, dir, "docs/specs/T.md", "# S2\n", "docs: spec v2");
+  const codeV2 = commitFile(run, dir, "src/v2.ts", "export const v = 2;\n", "feat: code v2");
+
+  const invalidPreCases = [
+    { label: "missing-40hex", preValue: "d".repeat(40) },
+    { label: "non-sha", preValue: "not-a-sha" },
+  ];
+
+  // 1) draftWithoutContract (no contract, no previous_spec_sha, task.spec_sha = s1)
+  for (const item of invalidPreCases) {
+    // 1a) with valid code C (descendant of s1) -> recovered (pre = C)
+    const storeRec = makeStore();
+    const recRef = `PLUG-480-DR-${item.label === "non-sha" ? "NS" : "MH"}`;
+    addTask(
+      storeRec,
+      recRef,
+      { pre_spec_amend_sha: item.preValue },
+      { node: "spec", status: "running", resultSha: null },
+    );
+    storeRec.updateTask(recRef, { spec_sha: s1 } as any);
+    addDoneDelegation(storeRec, recRef, "complex", codeV1, 1000);
+
+    const recRes = await recoverSpecAmendState(
+      { store: storeRec, cmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
+      storeRec.getTask(recRef)!,
+      { actor: "coordinator" },
+    );
+    assert.equal(recRes.ok, true, `draftWithoutContract (${item.label}) with code must not git-error`);
+    if (recRes.ok) {
+      assert.equal(recRes.outcome, "recovered");
+      assert.equal(recRes.preSpecAmendSha, codeV1);
+      const updated = storeRec.getTask(recRef)!;
+      assert.equal(updated.result_sha, codeV1);
+      const savedPayload = JSON.parse(updated.payload ?? "{}");
+      assert.equal(savedPayload.pre_spec_amend_sha, codeV1);
+    }
+
+    // 1b) without code -> reset
+    const storeReset = makeStore();
+    const resetRef = `PLUG-480-DZ-${item.label === "non-sha" ? "NS" : "MH"}`;
+    addTask(
+      storeReset,
+      resetRef,
+      { pre_spec_amend_sha: item.preValue },
+      { node: "spec", status: "running", resultSha: null },
+    );
+    storeReset.updateTask(resetRef, { spec_sha: s1 } as any);
+
+    const resetRes = await recoverSpecAmendState(
+      { store: storeReset, cmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
+      storeReset.getTask(resetRef)!,
+      { actor: "coordinator" },
+    );
+    assert.equal(resetRes.ok, true, `draftWithoutContract (${item.label}) without code must not git-error`);
+    if (resetRes.ok) {
+      assert.equal(resetRes.outcome, "reset");
+      const savedPayload = JSON.parse(storeReset.getTask(resetRef)!.payload ?? "{}");
+      assert.equal(savedPayload.pre_spec_amend_sha, undefined);
+    }
+  }
+
+  // 2) materializedOnTop (contract = s2, previous_spec_sha = s1)
+  for (const item of invalidPreCases) {
+    // 2a) with valid code C (descendant of materialized s2) -> recovered (pre = C)
+    const storeRec = makeStore();
+    const recRef = `PLUG-480-MR-${item.label === "non-sha" ? "NS" : "MH"}`;
+    storeRec.saveSpecContract({
+      taskKey: recRef,
+      projectId: "proj_test",
+      kind: "behavior_change",
+      specPath: "docs/specs/T.md",
+      specSha: s2,
+      approvalId: `appr:mr:${item.label}`,
+    });
+    addTask(
+      storeRec,
+      recRef,
+      { pre_spec_amend_sha: item.preValue, previous_spec_sha: s1 },
+      { node: "spec_review", status: "running", resultSha: null },
+    );
+    addDoneDelegation(storeRec, recRef, "complex", codeV2, 1000);
+
+    const recRes = await recoverSpecAmendState(
+      { store: storeRec, cmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
+      storeRec.getTask(recRef)!,
+      { actor: "coordinator" },
+    );
+    assert.equal(recRes.ok, true, `materializedOnTop (${item.label}) with code must not git-error`);
+    if (recRes.ok) {
+      assert.equal(recRes.outcome, "recovered");
+      assert.equal(recRes.preSpecAmendSha, codeV2);
+      const updated = storeRec.getTask(recRef)!;
+      assert.equal(updated.result_sha, codeV2);
+      const savedPayload = JSON.parse(updated.payload ?? "{}");
+      assert.equal(savedPayload.pre_spec_amend_sha, codeV2);
+    }
+
+    // 2b) without code -> reset
+    const storeReset = makeStore();
+    const resetRef = `PLUG-480-MZ-${item.label === "non-sha" ? "NS" : "MH"}`;
+    storeReset.saveSpecContract({
+      taskKey: resetRef,
+      projectId: "proj_test",
+      kind: "behavior_change",
+      specPath: "docs/specs/T.md",
+      specSha: s2,
+      approvalId: `appr:mz:${item.label}`,
+    });
+    addTask(
+      storeReset,
+      resetRef,
+      { pre_spec_amend_sha: item.preValue, previous_spec_sha: s1 },
+      { node: "spec_review", status: "running", resultSha: null },
+    );
+
+    const resetRes = await recoverSpecAmendState(
+      { store: storeReset, cmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
+      storeReset.getTask(resetRef)!,
+      { actor: "coordinator" },
+    );
+    assert.equal(resetRes.ok, true, `materializedOnTop (${item.label}) without code must not git-error`);
+    if (resetRes.ok) {
+      assert.equal(resetRes.outcome, "reset");
+      const savedPayload = JSON.parse(storeReset.getTask(resetRef)!.payload ?? "{}");
+      assert.equal(savedPayload.pre_spec_amend_sha, undefined);
+      assert.equal(storeReset.getSpecContract(resetRef)?.spec_sha, s2);
+    }
+  }
+
+  // 3) fail-closed: gitCommitExists error during baseline check returns git-error without modifying state
+  const storeErr = makeStore();
+  const errRef = "PLUG-480-PRE-ERR";
+  const realMissingSha = "e".repeat(40);
+  storeErr.saveSpecContract({
+    taskKey: errRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    specSha: s2,
+    approvalId: "appr:pre-err",
+  });
+  addTask(
+    storeErr,
+    errRef,
+    { pre_spec_amend_sha: realMissingSha, previous_spec_sha: s1 },
+    { node: "spec_review", status: "running", resultSha: null },
+  );
+  const failingCmd: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (file === "git" && args[0] === "rev-parse" && args.includes(`${realMissingSha}^{commit}`)) {
+        return { exitCode: 128, stdout: "", stderr: "fatal: transient git error", timedOut: true };
+      }
+      return cmd.run(file, args, opts);
+    },
+  };
+  const errRes = await recoverSpecAmendState(
+    { store: storeErr, cmd: failingCmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 2000 },
+    storeErr.getTask(errRef)!,
+    { actor: "coordinator" },
+  );
+  assert.equal(errRes.ok, false);
+  if (!errRes.ok) assert.equal(errRes.reason, "git-error");
+  assert.equal(JSON.parse(storeErr.getTask(errRef)!.payload ?? "{}").pre_spec_amend_sha, realMissingSha);
+});

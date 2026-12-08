@@ -279,9 +279,9 @@ export async function recoverSpecAmendState(
     const prevSha = typeof prevRaw === "string" && isRealResultSha(prevRaw) ? prevRaw : null;
     const materializedOnTop = contractSha === baseline && prevSha !== null && prevSha !== baseline;
     const draftWithoutContract = !contractSha && !prevSha;
-    if (materializedOnTop || draftWithoutContract) {
-      const preIsAncestorOfBaseline = await gitIsAncestor(deps.cmd, deps.repoRoot, pre, baseline);
-      if (preIsAncestorOfBaseline === "error") {
+    if ((materializedOnTop || draftWithoutContract) && isRealResultSha(pre)) {
+      const preExists = await gitCommitExists(deps.cmd, deps.repoRoot, pre);
+      if (preExists === "error") {
         return {
           ok: false,
           reason: "git-error",
@@ -289,8 +289,19 @@ export async function recoverSpecAmendState(
           nextStep: "временная ошибка git; состояние не изменено, повтори восстановление",
         };
       }
-      if (preIsAncestorOfBaseline === "yes") {
-        baseline = materializedOnTop ? prevSha : null;
+      if (preExists === "yes") {
+        const preIsAncestorOfBaseline = await gitIsAncestor(deps.cmd, deps.repoRoot, pre, baseline);
+        if (preIsAncestorOfBaseline === "error") {
+          return {
+            ok: false,
+            reason: "git-error",
+            nextCommand: `bb orchestrator recover-spec-amend ${task.task_key}`,
+            nextStep: "временная ошибка git; состояние не изменено, повтори восстановление",
+          };
+        }
+        if (preIsAncestorOfBaseline === "yes") {
+          baseline = materializedOnTop ? prevSha : null;
+        }
       }
     }
   }
