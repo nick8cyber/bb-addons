@@ -136,6 +136,9 @@ import {
 import {
   KeepAliveService,
   getKeepAliveStatus,
+  isClassARole,
+  isVisibleRootDto,
+  type KeepAliveThreadDto,
 } from "./src/keepalive.js";
 import {
   DEFAULT_HANDOFF_PATH,
@@ -1002,6 +1005,61 @@ export async function createPlugin(
     return undefined;
   };
 
+  const ownerThreadIsLive = async (threadId: string): Promise<boolean> => {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      return isVisibleRootDto(thread as KeepAliveThreadDto | null | undefined);
+    } catch {
+      return false;
+    }
+  };
+
+  function isRealOwnerDispatchedEntry(entry: unknown): entry is { threadId: string } {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const e = entry as Record<string, unknown>;
+    if (typeof e.threadId !== "string" || e.threadId.trim().length === 0) return false;
+    if (e.initiator !== "user") return false;
+    if (e.systemNotice != null) return false;
+    if (e.originPluginId != null) return false;
+    const parts = Array.isArray(e.content)
+      ? e.content
+      : Array.isArray(e.input)
+        ? e.input
+        : [];
+    const textChunks: string[] = [];
+    const isCompactMention = (m: unknown): boolean => {
+      if (!m || typeof m !== "object" || Array.isArray(m)) return false;
+      const mo = m as Record<string, unknown>;
+      if (mo.kind === "command" && mo.name === "compact") return true;
+      const res = mo.resource;
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        const ro = res as Record<string, unknown>;
+        if (ro.kind === "command" && ro.name === "compact") return true;
+      }
+      return false;
+    };
+    let hasCompactMention = false;
+    for (const part of parts) {
+      if (!part || typeof part !== "object" || Array.isArray(part)) continue;
+      const p = part as Record<string, unknown>;
+      if (typeof p.text === "string") textChunks.push(p.text);
+      if (Array.isArray(p.mentions) && p.mentions.some(isCompactMention)) {
+        hasCompactMention = true;
+      }
+    }
+    if (Array.isArray(e.mentions) && e.mentions.some(isCompactMention)) {
+      hasCompactMention = true;
+    }
+    if (hasCompactMention) return false;
+    const trimmed = textChunks.join("").trim();
+    if (trimmed.startsWith("[orchestrator")) return false;
+    if (/^\/compact(?:\s|$)/i.test(trimmed)) return false;
+    return true;
+  }
+
+  const isShadowProjectId = (pid: string | null): boolean =>
+    Boolean(pid && getWorkGraphMode(pid) === "shadow");
+
   async function resolveAlertThreadId(
     opts: AlertThreadOpts = {},
   ): Promise<string | undefined> {
@@ -1018,9 +1076,24 @@ export async function createPlugin(
     const eligible = (candidates: readonly string[]): string[] =>
       excluded.size ? candidates.filter((candidate) => !excluded.has(candidate)) : [...candidates];
     const checkLive = opts.isLive ?? threadIsLive;
+    if (!scoped && opts.hostId == null) {
+      const lastOwner = store.metaGet("last_owner_thread_id")?.trim() || "";
+      if (lastOwner && !excluded.has(lastOwner)) {
+        const ownerLive = opts.isLive
+          ? await opts.isLive(lastOwner)
+          : await ownerThreadIsLive(lastOwner);
+        if (ownerLive) return lastOwner;
+      }
+    }
     const activeCandidates =
       opts.activeCandidates ??
-      store.alertActiveCoordinatorThreadIds({ projectId, repoRoot, ...hostScope });
+      store.alertActiveCoordinatorThreadIds({
+        projectId,
+        repoRoot,
+        ...hostScope,
+        now: now(),
+        isShadowProject: isShadowProjectId,
+      });
     const active = await firstLiveThreadId(eligible(activeCandidates), checkLive);
     if (active) return active;
     if (opts.activeOnly === true) return undefined;
@@ -1050,9 +1123,7 @@ export async function createPlugin(
   }
 
   function settingAcceptedMetaKey(setting: CriticalSetting): string {
-    return isWorkerPoolSetting(setting)
-      ? `workerpool_accepted:${setting}`
-      : `keepalive_accepted:${setting}`;
+    return `workerpool_accepted:${setting}`;
   }
 
   function settingRevision(setting: CriticalSetting): number {
@@ -1155,8 +1226,8 @@ export async function createPlugin(
               return;
             }
             if (isKeep) {
-              store.metaSet(settingAcceptedMetaKey(setting), currentValue);
               if (workerPoolSetting) {
+                store.metaSet(settingAcceptedMetaKey(setting), currentValue);
                 workerPoolHealth?.reloadConfig();
                 if (workerPoolHealth?.getConfig().enabled) {
                   workerPoolHealth.startPolling();
@@ -1170,6 +1241,9 @@ export async function createPlugin(
             recordMenuIntent(setting);
             try {
               await settings.experimental_set({ [setting]: oldValStr || null });
+              if (keepaliveSetting) {
+                (currentSettings as Record<string, unknown>)[setting] = oldValStr;
+              }
             } finally {
               revertIntents.delete(setting);
             }
@@ -1224,12 +1298,39 @@ export async function createPlugin(
   const db = bb.storage.database();
   bb.storage.migrate(db, [...MIGRATIONS]);
   const store = new DelegationStore(db);
-  if (store.metaGet("keepalive_accepted:keepAlive") === undefined) {
-    store.metaSet("keepalive_accepted:keepAlive", currentSettings.keepAlive ?? "");
-  }
-  if (store.metaGet("keepalive_accepted:cacheProfiles") === undefined) {
-    store.metaSet("keepalive_accepted:cacheProfiles", currentSettings.cacheProfiles ?? "");
-  }
+  // §35.7 п.2 (PLUG-509): top-level message.dispatched listener records the
+  // owner's latest live visible root thread for global critical alert routing,
+  // and keeps Class A keepalive_state.last_human_turn_at in sync.
+  let ownerDispatchSeq = 0;
+  let appliedOwnerDispatchSeq = 0;
+  bb.events.on("message.dispatched", ({ entry }) => {
+    if (!isRealOwnerDispatchedEntry(entry)) return;
+    const threadId = entry.threadId.trim();
+    const seq = ++ownerDispatchSeq;
+    const at = now();
+    void bb.sdk.threads
+      .get({ threadId })
+      .then((dto) => {
+        if (seq < appliedOwnerDispatchSeq) return;
+        if (!isVisibleRootDto(dto as KeepAliveThreadDto | null | undefined)) return;
+        appliedOwnerDispatchSeq = seq;
+        store.metaSet("last_owner_thread_id", threadId);
+        store.metaSet("last_owner_message_at", String(at));
+        const existingKa = store.keepAliveGet(threadId);
+        if (existingKa && isClassARole(existingKa.role)) {
+          store.keepAliveUpsert(
+            {
+              thread_id: threadId,
+              last_human_turn_at: Math.max(existingKa.last_human_turn_at ?? 0, at),
+            },
+            at,
+          );
+        }
+      })
+      .catch(() => {
+        // best-effort: thread missing or transient read failure
+      });
+  });
   if (store.metaGet("workerpool_accepted:workerPool") === undefined) {
     const rawPool = currentSettings.workerPool ?? "";
     store.metaSet(
@@ -1733,6 +1834,7 @@ export async function createPlugin(
   };
 
   settings.onChange((next: any, prev?: any) => {
+    currentSettings = next;
     // §32.3 (PLUG-360): Отслеживание критических настроек
     for (const key of CRITICAL_SETTINGS) {
       const prevVal =
@@ -1782,7 +1884,6 @@ export async function createPlugin(
       allowRemoteWorkers: next.allowRemoteWorkers ?? "",
     };
 
-    currentSettings = next;
     // §32.5.6 п. 4: срок off не дольше 24 ч от записи.
     try {
       void capOffOverrides().catch((e) =>
@@ -2309,7 +2410,11 @@ export async function createPlugin(
       if (isCoordinator) {
         if (fact.projectId != null && fact.projectId !== projectId) continue;
         projectCoordinators ??= new Set(
-          store.alertActiveCoordinatorThreadIds({ projectId }),
+          store.alertActiveCoordinatorThreadIds({
+            projectId,
+            now: now(),
+            isShadowProject: isShadowProjectId,
+          }),
         );
         if (!projectCoordinators.has(threadId)) continue;
       } else if (fact.projectId !== projectId) {
@@ -3462,6 +3567,8 @@ export async function createPlugin(
           localHostId: copyHostScope.localHostId,
           canonicalPaths: copyHostScope.canonicalPaths ?? null,
           legacyMetaCanonicalPaths: copyHostScope.legacyMetaCanonicalPaths ?? null,
+          now: now(),
+          isShadowProject: isShadowProjectId,
         })
       : [];
     const activeCoordinatorIds = new Set(activeCoordinatorList);
@@ -4729,6 +4836,8 @@ export async function createPlugin(
     },
     usageLimits: (a) => bb.sdk.system.usageLimits(a as never) as Promise<never>,
     trackerTaskClosed: (key) => watchdog.trackerTaskClosed(key),
+    keepAliveRaw: () => currentSettings.keepAlive,
+    cacheProfilesRaw: () => currentSettings.cacheProfiles,
     t,
     now,
     log: bb.log,
@@ -5956,8 +6065,8 @@ export async function createPlugin(
         commitIdentityMissing(releaseConfig.config),
       keepAlive: getKeepAliveStatus(
         store,
-        store.metaGet("keepalive_accepted:keepAlive"),
-        store.metaGet("keepalive_accepted:cacheProfiles"),
+        currentSettings.keepAlive,
+        currentSettings.cacheProfiles,
         keepAliveService.getUsageErrors(),
         t,
       ),

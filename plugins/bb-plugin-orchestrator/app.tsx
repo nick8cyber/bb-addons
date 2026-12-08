@@ -844,7 +844,7 @@ function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
             cursor: "pointer",
           }}
         >
-          {actionInProgress === "keep" ? "..." : "Оставить"}
+          {actionInProgress === "keep" ? "..." : t("keepalive.settingCard.keep")}
         </button>
         <button
           type="button"
@@ -859,7 +859,7 @@ function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
             cursor: "pointer",
           }}
         >
-          {actionInProgress === "revert" ? "..." : "Вернуть прежнее значение"}
+          {actionInProgress === "revert" ? "..." : t("keepalive.settingCard.revert")}
         </button>
       </div>
     </div>

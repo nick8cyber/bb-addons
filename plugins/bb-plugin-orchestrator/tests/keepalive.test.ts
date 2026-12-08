@@ -59,11 +59,11 @@ function createCtx(opts: {
 } = {}) {
   let now = opts.now ?? T0;
   const store = makeStore();
-  store.metaSet("keepalive_accepted:keepAlive", JSON.stringify(opts.keepAlive ?? { enabled: true }));
-  store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify(opts.profiles ?? {
+  let keepAliveRaw: string | undefined = JSON.stringify(opts.keepAlive ?? { enabled: true });
+  let cacheProfilesRaw: string | undefined = JSON.stringify(opts.profiles ?? {
     "pa": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactAtTokens: 300000, compactOnSleep: true },
     "pa/fast": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactAtTokens: 300000 },
-  }));
+  });
   store.metaSet("keepalive_enabled_last", "true");
   store.metaSet("keepalive_installed_at", String(now - 120 * MIN));
 
@@ -165,6 +165,8 @@ function createCtx(opts: {
       return currentUsage;
     },
     trackerTaskClosed: () => false,
+    keepAliveRaw: () => keepAliveRaw,
+    cacheProfilesRaw: () => cacheProfilesRaw,
     t,
     now: () => now,
   });
@@ -191,6 +193,8 @@ function createCtx(opts: {
     setUsage(u: Record<string, KeepAliveProviderUsage> | null) { currentUsage = u; },
     setGetHook(fn: ((threadId: string, callCount: number) => void) | null) { getHook = fn; },
     resetGetCounts() { getCounts.clear(); },
+    setKeepAliveRaw(raw: string | undefined) { keepAliveRaw = raw; },
+    setCacheProfilesRaw(raw: string | undefined) { cacheProfilesRaw = raw; },
   };
 }
 
@@ -322,11 +326,17 @@ test("§36.4 max warm hours uses fresh relevant events and then sleeps", async (
 });
 
 test("§36.4 L1: 85% compacts and sleeps, 95% skips every provider-spending action", async () => {
-  const usage85 = { pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 85, resetsAt: new Date(T0 + 30 * MIN).toISOString() }] } };
+  const usage85 = { pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 85, resetsAt: new Date(T0 + 80 * MIN).toISOString() }] } };
   const ctx = createCtx({ usage: usage85 });
   const turnEnd = T0;
   seedWarm(ctx, "coord", turnEnd);
   ctx.advance(10 * MIN);
+  await ctx.service.keepAliveUsageRefresh();
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 0, "L1 stage 1 must not compact before due");
+  assert.equal(ctx.store.keepAliveGet("coord")?.mode, "warm");
+
+  ctx.advance(45 * MIN);
   await ctx.service.keepAliveUsageRefresh();
   await ctx.service.keepAlivePass();
   assert.equal(ctx.compacts.length, 1);
@@ -493,7 +503,7 @@ test("§36.6 resetsAt accepts ISO/null and invalid values become warnings", asyn
 test("§36.12 (1,32,33) disabled/empty/invalid JSON, null limitCompactPercent and invalid thresholds", async () => {
   for (const raw of ["", "{bad", JSON.stringify({ enabled: false })]) {
     const ctx = createCtx({ keepAlive: raw === "" || raw === "{bad" ? undefined : JSON.parse(raw) });
-    if (raw === "" || raw === "{bad") ctx.store.metaSet("keepalive_accepted:keepAlive", raw);
+    if (raw === "" || raw === "{bad") ctx.setKeepAliveRaw(raw);
     seedWarm(ctx, "coord", T0 - 60 * MIN);
     ctx.store.insertTask({ taskKey: "X-D", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
     for (let h = 0; h < 24; h++) {
@@ -576,6 +586,10 @@ test("§36.12 (1,32,33) disabled/empty/invalid JSON, null limitCompactPercent an
     usage: { pa: { status: "ok", windows: [{ label: "w", usedPercent: 85, resetsAt: null }] } },
   });
   seedWarm(fallbackPass, "coord", T0);
+  await fallbackPass.service.keepAliveUsageRefresh();
+  await fallbackPass.service.keepAlivePass();
+  assert.equal(fallbackPass.compacts.length, 0, "before due L1 stage 1 does not compact");
+  fallbackPass.advance(55 * MIN);
   await fallbackPass.service.keepAliveUsageRefresh();
   await fallbackPass.service.keepAlivePass();
   assert.equal(fallbackPass.compacts.length, 1);
@@ -857,7 +871,13 @@ test("§36.12 (11,34,35) L1 edge cases, compactOnSleep:false on L1, zero-spend s
   await ctx85Big.service.keepAliveUsageRefresh();
   ctx85Big.advance(5 * MIN);
   await ctx85Big.service.keepAlivePass();
+  assert.equal(ctx85Big.compacts.length, 0, "before due L1 stage 1 stays warm with 0 compacts");
+  assert.equal(ctx85Big.store.keepAliveGet("coord")?.mode, "warm");
+  ctx85Big.advance(50 * MIN);
+  await ctx85Big.service.keepAliveUsageRefresh();
+  await ctx85Big.service.keepAlivePass();
   assert.equal(ctx85Big.compacts.length, 1);
+  assert.equal(ctx85Big.store.keepAliveGet("coord")?.mode, "asleep");
   assert.ok(ctx85Big.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"limit"')));
 
   // Test 34: compactOnSleep: false at 85%
@@ -869,6 +889,11 @@ test("§36.12 (11,34,35) L1 edge cases, compactOnSleep:false on L1, zero-spend s
   ctxNoCompact.store.insertTask({ taskKey: "X-34", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
   await ctxNoCompact.service.keepAliveUsageRefresh();
   ctxNoCompact.advance(5 * MIN);
+  await ctxNoCompact.service.keepAlivePass();
+  assert.equal(ctxNoCompact.compacts.length + ctxNoCompact.sends.length, 0);
+  assert.equal(ctxNoCompact.store.keepAliveGet("coord")?.mode, "warm", "before due stays warm");
+  ctxNoCompact.advance(50 * MIN);
+  await ctxNoCompact.service.keepAliveUsageRefresh();
   await ctxNoCompact.service.keepAlivePass();
   assert.equal(ctxNoCompact.compacts.length + ctxNoCompact.sends.length, 0);
   assert.equal(ctxNoCompact.store.keepAliveGet("coord")?.mode, "asleep");
@@ -918,7 +943,7 @@ test("§36.12 (12,29,40) L3 threshold 85% vs 84%, missing/model windows, resetsA
     now: base,
     usage: { pa: { status: "ok", windows: [{ label: "weekly", usedPercent: 86, resetsAt: isoReset }] } },
   });
-  seedWarm(ctx, "coord", base);
+  seedWarm(ctx, "coord", base - 55 * MIN);
   ctx.options.set("coord", { model: "model-z" });
   ctx.store.insertTask({ taskKey: "X-40", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, base);
   await ctx.service.keepAliveUsageRefresh();
@@ -1083,9 +1108,9 @@ test("§36.12 (18) lesson 8 resets state on re-enable and skips pre-install hist
   await ctx.service.keepAlivePass();
   assert.equal(ctx.sends.length + ctx.compacts.length, 0);
 
-  ctx.store.metaSet("keepalive_accepted:keepAlive", JSON.stringify({ enabled: false }));
+  ctx.setKeepAliveRaw(JSON.stringify({ enabled: false }));
   await ctx.service.keepAlivePass();
-  ctx.store.metaSet("keepalive_accepted:keepAlive", JSON.stringify({ enabled: true }));
+  ctx.setKeepAliveRaw(JSON.stringify({ enabled: true }));
   ctx.advance(60 * MIN);
   await ctx.service.keepAlivePass();
   assert.equal(ctx.store.keepAliveGet("coord")?.turn_end_at, T0 - 150 * MIN);
@@ -1341,14 +1366,14 @@ test("§36.12 (17,20) watchdog idle_since preservation and compactionReminders s
     store,
     threads: mockThreads as never,
     trackerTaskClosed: watchdog.trackerTaskClosed,
+    keepAliveRaw: () => JSON.stringify({ enabled: true }),
+    cacheProfilesRaw: () => JSON.stringify({
+      pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 },
+    }),
     t,
     now: () => nowMs,
   });
 
-  store.metaSet("keepalive_accepted:keepAlive", JSON.stringify({ enabled: true }));
-  store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify({
-    pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 },
-  }));
   store.metaSet("keepalive_enabled_last", "true");
   store.metaSet("keepalive_installed_at", String(T0 - 60 * MIN));
   store.setThreadRole("coord", "orchestrator", "owner");
@@ -1537,7 +1562,7 @@ test("review #4902: asleep thread with a model-only profile wakes on an owner tu
   assert.equal(state.profile_key, "pa/fast");
 
   // The owner removes the profile → profile_key NULL (§36.4 rule 3).
-  ctx.store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify({}));
+  ctx.setCacheProfilesRaw(JSON.stringify({}));
   ctx.advance(MIN);
   await ctx.service.keepAlivePass();
   state = ctx.store.keepAliveGet("coord")!;
@@ -1545,7 +1570,7 @@ test("review #4902: asleep thread with a model-only profile wakes on an owner tu
   assert.equal(state.profile_key, null);
 
   // The profile comes back and the owner writes → the thread wakes within 2 passes.
-  ctx.store.metaSet("keepalive_accepted:cacheProfiles", JSON.stringify(fastOnly));
+  ctx.setCacheProfilesRaw(JSON.stringify(fastOnly));
   ctx.advance(MIN);
   ctx.addEvents("coord", [request(10, ctx.now(), "continue", "req-owner")]);
   const contextCallsBefore = ctx.contextCalls.length;
@@ -1936,10 +1961,10 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep");
   }
 
-  // Part 2 (d + e): L1 stage 1 at 88% before due -> 1 compact (reason: limit), asleep;
+  // Part 2 (d + e): L1 stage 1 at 88% fires strictly inside [due, cold) -> 1 compact (reason: limit), asleep;
   // limit reset to 5% -> 0 L3 sends, stays asleep, 0 usageLimits calls while asleep.
   for (const v of variants) {
-    const resetAtIso = new Date(T0 + 30 * MIN).toISOString();
+    const resetAtIso = new Date(T0 + 80 * MIN).toISOString();
     const ctx = createCtx({
       usage: { pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 88, resetsAt: resetAtIso }] } },
     });
@@ -1954,7 +1979,15 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     assert.equal(ctx.usageCalls.length, 1, `${v.id}: warm Class B fetches usage`);
     await ctx.service.keepAlivePass();
 
-    assert.equal(ctx.compacts.length, 1, `${v.id}: L1 stage 1 compacts before due at 88%`);
+    assert.equal(ctx.compacts.length, 0, `${v.id}: L1 stage 1 must NOT compact before due`);
+    assert.equal(ctx.store.keepAliveGet(v.id)?.mode, "warm");
+
+    ctx.advance(45 * MIN);
+    await ctx.service.keepAliveUsageRefresh();
+    const usageCallsBeforeSleep = ctx.usageCalls.length;
+    await ctx.service.keepAlivePass();
+
+    assert.equal(ctx.compacts.length, 1, `${v.id}: L1 stage 1 compacts inside [due, cold) at 88%`);
     assert.equal(ctx.sends.length, 0, `${v.id}: 0 sends on L1`);
     const st = ctx.store.keepAliveGet(v.id)!;
     assert.equal(st.mode, "asleep");
@@ -1962,10 +1995,10 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"limit"')));
 
     // After reset time with 5% usage: asleep Class B does NOT trigger usageLimits and NEVER gets L3
-    ctx.advance(25 * MIN);
+    ctx.advance(30 * MIN);
     ctx.setUsage({ pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 5, resetsAt: resetAtIso }] } });
     await ctx.service.keepAliveUsageRefresh();
-    assert.equal(ctx.usageCalls.length, 1, `${v.id}: asleep Class B with sleep_reason=limit does not poll usageLimits`);
+    assert.equal(ctx.usageCalls.length, usageCallsBeforeSleep, `${v.id}: asleep Class B with sleep_reason=limit does not poll usageLimits`);
 
     // Even if cache already has fresh 5% snapshot (e.g. refreshed for another thread), Class B gets 0 L3 sends
     ctx.service.setUsageCache({
@@ -2191,4 +2224,313 @@ test("PLUG-504 (P4) historical and asleep Class B threads spend zero get/context
   prio.contextCalls.length = 0;
   await prio.service.keepAlivePass();
   assert.ok(prio.contextCalls.slice(0, 5).every((id) => id.startsWith("b-")), "deferred Class B threads served first on next pass");
+});
+
+// ---------------------------------------------------------------------------
+// PLUG-509 acceptance tests (P3, P4, P5)
+// ---------------------------------------------------------------------------
+
+test("PLUG-509 (P3) L1 stage 1 fires strictly inside [due, cold) and never compacts during active dialog before due", async () => {
+  const usage88 = {
+    pa: {
+      status: "ok",
+      windows: [{ label: "weekly", usedPercent: 88, resetsAt: new Date(T0 + 24 * 60 * MIN).toISOString() }],
+    },
+  };
+  const ctx = createCtx({ usage: usage88 });
+  seedWarm(ctx, "coord", T0);
+  ctx.contexts.set("coord", 250_000);
+  ctx.store.insertTask({
+    taskKey: "P3-1",
+    projectId: "project-a",
+    coordinatorThreadId: "coord",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, T0);
+
+  // Ticks before due (1m, 15m, 54m59s) — 0 compacts, stays warm
+  for (const targetMin of [1, 15, 54]) {
+    const delta = T0 + targetMin * MIN - ctx.now();
+    if (delta > 0) ctx.advance(delta);
+    await ctx.service.keepAliveUsageRefresh();
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.compacts.length, 0, `0 compacts at +${targetMin}m (< due)`);
+    assert.equal(ctx.sends.length, 0);
+    assert.equal(ctx.store.keepAliveGet("coord")?.mode, "warm");
+  }
+  ctx.advance(59_000); // 54m59s
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 0, "0 compacts at 54m59s (< due)");
+  assert.equal(ctx.store.keepAliveGet("coord")?.mode, "warm");
+
+  // Active dialog: owner sends a fresh turn before due -> resets turnEnd, still 0 compacts across subsequent ticks < due
+  const turn2At = ctx.now() + 500;
+  ctx.advance(500);
+  ctx.addEvents("coord", [
+    request(10, turn2At, "owner step 2", "req-p3-2"),
+    ev(11, "turn/input/accepted", turn2At + 1, { clientRequestId: "req-p3-2" }, "turn-p3-2"),
+    ev(12, "turn/completed", turn2At + 2, { status: "completed" }, "turn-p3-2"),
+  ]);
+  await ctx.service.onThreadIdle({ id: "coord" });
+  ctx.advance(10 * MIN);
+  await ctx.service.keepAliveUsageRefresh();
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 0, "active dialog turn does not trigger L1 stage 1 before new due");
+  assert.equal(ctx.store.keepAliveGet("coord")?.mode, "warm");
+
+  // Advance to exact new due (turn2At + 2 + 55 * MIN) -> inside [due, cold): exactly 1 compact (reason: limit) + asleep (stage: compact)
+  const due2 = turn2At + 2 + 55 * MIN;
+  ctx.advance(due2 - ctx.now());
+  await ctx.service.keepAliveUsageRefresh();
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 1, "L1 stage 1 fires once inside [due, cold)");
+  assert.equal(ctx.sends.length, 0);
+  const st = ctx.store.keepAliveGet("coord")!;
+  assert.equal(st.mode, "asleep");
+  assert.equal(st.sleep_reason, "limit");
+  assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"limit"')));
+  assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.sleep" && e.payload.includes('"stage":"compact"')));
+
+  // Stage 2 (>= 95%): 0 spending actions both before and at due
+  const usage96 = {
+    pa: {
+      status: "ok",
+      windows: [{ label: "weekly", usedPercent: 96, resetsAt: new Date(T0 + 24 * 60 * MIN).toISOString() }],
+    },
+  };
+  const ctx2 = createCtx({ usage: usage96 });
+  seedWarm(ctx2, "coord-s2", T0);
+  ctx2.contexts.set("coord-s2", 250_000);
+  ctx2.advance(10 * MIN);
+  await ctx2.service.keepAliveUsageRefresh();
+  await ctx2.service.keepAlivePass();
+  assert.equal(ctx2.compacts.length + ctx2.sends.length, 0);
+  assert.equal(ctx2.store.keepAliveGet("coord-s2")?.mode, "warm");
+  assert.ok(ctx2.store.eventsForSummary(0).some((e) => e.kind === "keepalive.skip" && e.payload.includes('"reason":"limit"')));
+
+  ctx2.advance(45 * MIN); // 55m = due
+  await ctx2.service.keepAliveUsageRefresh();
+  await ctx2.service.keepAlivePass();
+  assert.equal(ctx2.compacts.length + ctx2.sends.length, 0, "stage 2 spends 0 calls at due");
+  const st2 = ctx2.store.keepAliveGet("coord-s2")!;
+  assert.equal(st2.mode, "asleep");
+  assert.equal(st2.sleep_reason, "limit");
+  assert.ok(ctx2.store.eventsForSummary(0).some((e) => e.kind === "keepalive.sleep" && e.payload.includes('"stage":"skip"') && e.payload.includes('"compactRequested":false')));
+});
+
+test("PLUG-509 (P4) Class A threads with fresh human turn keep warm pings up to maxWarmHours without local task_queue work and ignore system/ping turns", async () => {
+  const profile45 = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 3,
+      compactAtTokens: 700_000,
+      compactOnSleep: true,
+    },
+  };
+
+  for (const [id, role] of [["t-arch", "architect"], ["t-coord", "orchestrator"]] as const) {
+    const ctx = createCtx({ profiles: profile45 });
+    ctx.store.setThreadRole(id, role, "owner");
+    ctx.addThread(id, { providerId: "prov-alpha" });
+    ctx.contexts.set(id, 150_000);
+    // No tasks in task_queue at all; start from absent keepalive_state (blind spot classA && !state)
+    let seq = 1;
+    ctx.addEvents(id, [
+      request(seq++, T0, "let us discuss the design", "req-human-1"),
+      ev(seq++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-human-1" }, "turn-h1"),
+      ev(seq++, "turn/completed", T0 + 2, { status: "completed" }, "turn-h1"),
+    ]);
+    await ctx.service.onThreadIdle({ id });
+    const initial = ctx.store.keepAliveGet(id);
+    assert.ok(initial, `${id}: onThreadIdle created state for Class A`);
+    assert.equal(initial!.last_human_turn_at, T0, `${id}: initial last_human_turn_at recorded`);
+
+    // 40m, 80m, 120m, 160m pauses (< 3h = 180m): each boundary sends a warm ping (NOT no-open-work sleep/compact)
+    for (let pingIdx = 1; pingIdx <= 4; pingIdx++) {
+      const targetDue = T0 + 2 + pingIdx * 40 * MIN;
+      ctx.advance(targetDue - ctx.now());
+      await ctx.service.keepAlivePass();
+      assert.equal(ctx.sends.length, pingIdx, `${id}: warm ping #${pingIdx} at +${pingIdx * 40}m`);
+      assert.equal(ctx.compacts.length, 0, `${id}: no premature no-open-work compaction at ping #${pingIdx}`);
+      assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm");
+
+      // Simulate ping turn completion — must NOT shift last_human_turn_at
+      const pingTurnEnd = targetDue;
+      ctx.addEvents(id, [
+        request(seq++, pingTurnEnd - 10, "[orchestrator:keepalive] ping", `req-ping-${pingIdx}`),
+        ev(seq++, "turn/input/accepted", pingTurnEnd - 5, { clientRequestId: `req-ping-${pingIdx}` }, `turn-p-${pingIdx}`),
+        ev(seq++, "turn/completed", pingTurnEnd, { status: "completed" }, `turn-p-${pingIdx}`),
+      ]);
+      await ctx.service.onThreadIdle({ id });
+      assert.equal(ctx.store.keepAliveGet(id)?.last_human_turn_at, T0, `${id}: ping does not shift last_human_turn_at`);
+    }
+
+    // System [orchestrator] and inter-agent [bb message from thread:...] messages do NOT shift last_human_turn_at
+    const sysAt = ctx.now() + MIN;
+    ctx.advance(MIN);
+    ctx.addEvents(id, [
+      request(seq++, sysAt, "[orchestrator] watchdog notice", "req-sys-1"),
+      request(seq++, sysAt + 1, "[bb message from thread:peer-1] status update", "req-peer-1"),
+      ev(seq++, "turn/input/accepted", sysAt + 2, { clientRequestId: "req-peer-1" }, "turn-sys"),
+      ev(seq++, "turn/completed", sysAt + 3, { status: "completed" }, "turn-sys"),
+    ]);
+    await ctx.service.onThreadIdle({ id });
+    assert.equal(ctx.store.keepAliveGet(id)?.last_human_turn_at, T0, `${id}: system & inter-agent messages do not shift last_human_turn_at`);
+
+    // Past 3h (maxWarmHours) since T0: on next due without open work, thread sleeps instead of pinging
+    ctx.advance(40 * MIN + 10);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.sends.length, 4, `${id}: no 5th ping after maxWarmHours`);
+    assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep");
+    assert.equal(ctx.compacts.length, 1, `${id}: compacts once on sleep after maxWarmHours`);
+  }
+
+  // Pure max-warm reason check (no intervening system messages that bump last_event_at):
+  const pureCtx = createCtx({ profiles: profile45 });
+  pureCtx.store.setThreadRole("t-arch-pure", "architect", "owner");
+  pureCtx.addThread("t-arch-pure", { providerId: "prov-alpha" });
+  pureCtx.contexts.set("t-arch-pure", 150_000);
+  let pSeq = 1;
+  pureCtx.addEvents("t-arch-pure", [
+    request(pSeq++, T0, "design review", "req-h-pure"),
+    ev(pSeq++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-h-pure" }, "t-hp"),
+    ev(pSeq++, "turn/completed", T0 + 2, { status: "completed" }, "t-hp"),
+  ]);
+  await pureCtx.service.onThreadIdle({ id: "t-arch-pure" });
+  for (let i = 1; i <= 4; i++) {
+    const due = T0 + 2 + i * 40 * MIN;
+    pureCtx.advance(due - pureCtx.now());
+    await pureCtx.service.keepAlivePass();
+    pureCtx.addEvents("t-arch-pure", [
+      request(pSeq++, due - 5, "[orchestrator:keepalive] ping", `req-pp-${i}`),
+      ev(pSeq++, "turn/input/accepted", due - 2, { clientRequestId: `req-pp-${i}` }, `tp-${i}`),
+      ev(pSeq++, "turn/completed", due, { status: "completed" }, `tp-${i}`),
+    ]);
+    await pureCtx.service.onThreadIdle({ id: "t-arch-pure" });
+  }
+  assert.equal(pureCtx.sends.length, 4);
+  pureCtx.advance(40 * MIN); // 200m >= 180m (3h)
+  await pureCtx.service.keepAlivePass();
+  assert.equal(pureCtx.sends.length, 4);
+  const pureSt = pureCtx.store.keepAliveGet("t-arch-pure")!;
+  assert.equal(pureSt.mode, "asleep");
+  assert.equal(pureSt.sleep_reason, "max-warm");
+
+  // Class B unchanged: 0 pings, sleeps with no-open-work on first due even with fresh human turn
+  const ctxB = createCtx({ profiles: profile45 });
+  ctxB.store.setThreadRole("t-class-b", "executor", "owner");
+  ctxB.addThread("t-class-b", { providerId: "prov-alpha" });
+  ctxB.contexts.set("t-class-b", 150_000);
+  ctxB.addEvents("t-class-b", [
+    request(1, T0, "owner chat in class B", "req-b-1"),
+    ev(2, "turn/input/accepted", T0 + 1, { clientRequestId: "req-b-1" }, "turn-b1"),
+    ev(3, "turn/completed", T0 + 2, { status: "completed" }, "turn-b1"),
+  ]);
+  await ctxB.service.onThreadIdle({ id: "t-class-b" });
+  ctxB.advance(40 * MIN + 2);
+  await ctxB.service.keepAlivePass();
+  assert.equal(ctxB.sends.length, 0, "Class B gets 0 pings");
+  assert.equal(ctxB.compacts.length, 1, "Class B compacts on first due");
+  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.mode, "asleep");
+  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.sleep_reason, "no-open-work");
+});
+
+test("PLUG-509 (P5) compactAtTokens null with compactOnSleep false guarantees zero threads.compact calls across all Class A and Class B scenarios", async () => {
+  const noCompactProfiles = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 2,
+      compactAtTokens: null,
+      compactOnSleep: false,
+    },
+  };
+
+  // Scenario 1: Class A — active dialog (< due), warm ping on due, max-warm sleep (all with 900k tokens)
+  const ctxA = createCtx({ profiles: noCompactProfiles });
+  ctxA.store.setThreadRole("a-warm", "architect", "owner");
+  ctxA.addThread("a-warm", { providerId: "prov-alpha" });
+  ctxA.contexts.set("a-warm", 900_000);
+  let seq = 1;
+  ctxA.addEvents("a-warm", [
+    request(seq++, T0, "owner start", "req-p5-a"),
+    ev(seq++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-p5-a" }, "t-p5-a"),
+    ev(seq++, "turn/completed", T0 + 2, { status: "completed" }, "t-p5-a"),
+  ]);
+  await ctxA.service.onThreadIdle({ id: "a-warm" });
+  ctxA.advance(10 * MIN);
+  await ctxA.service.keepAlivePass(); // < due
+  assert.equal(ctxA.compacts.length, 0);
+
+  // Warm pings at 40m and 80m (< 2h = 120m) — even with 900k tokens, compactAtTokens: null => 0 compacts
+  for (let i = 1; i <= 2; i++) {
+    const due = T0 + 2 + i * 40 * MIN;
+    ctxA.advance(due - ctxA.now());
+    await ctxA.service.keepAlivePass();
+    assert.equal(ctxA.sends.length, i);
+    assert.equal(ctxA.compacts.length, 0);
+    ctxA.addEvents("a-warm", [
+      request(seq++, due - 5, "[orchestrator:keepalive] ping", `req-p5-ping-${i}`),
+      ev(seq++, "turn/input/accepted", due - 2, { clientRequestId: `req-p5-ping-${i}` }, `t-p5-p-${i}`),
+      ev(seq++, "turn/completed", due, { status: "completed" }, `t-p5-p-${i}`),
+    ]);
+    await ctxA.service.onThreadIdle({ id: "a-warm" });
+  }
+  // Max-warm sleep at 120m -> asleep without compact
+  ctxA.advance(40 * MIN);
+  await ctxA.service.keepAlivePass();
+  assert.equal(ctxA.store.keepAliveGet("a-warm")?.mode, "asleep");
+  assert.equal(ctxA.store.keepAliveGet("a-warm")?.sleep_reason, "max-warm");
+  assert.equal(ctxA.compacts.length, 0);
+
+  // Scenario 2: Class A no-open-work sleep (no human turn, no tasks) + Class B no-open-work sleep
+  const ctxNoWork = createCtx({ profiles: noCompactProfiles });
+  ctxNoWork.store.setThreadRole("a-nowork", "orchestrator", "owner");
+  ctxNoWork.addThread("a-nowork", { providerId: "prov-alpha" });
+  ctxNoWork.contexts.set("a-nowork", 900_000);
+  ctxNoWork.addEvents("a-nowork", [ev(1, "turn/completed", T0, { status: "completed" }, "t-nw-a")]);
+  ctxNoWork.store.setThreadRole("b-nowork", "executor", "owner");
+  ctxNoWork.addThread("b-nowork", { providerId: "prov-alpha" });
+  ctxNoWork.contexts.set("b-nowork", 900_000);
+  ctxNoWork.addEvents("b-nowork", [ev(1, "turn/completed", T0, { status: "completed" }, "t-nw-b")]);
+  await ctxNoWork.service.onThreadIdle({ id: "b-nowork" });
+  ctxNoWork.advance(40 * MIN);
+  await ctxNoWork.service.keepAlivePass();
+  assert.equal(ctxNoWork.store.keepAliveGet("a-nowork")?.mode, "asleep");
+  assert.equal(ctxNoWork.store.keepAliveGet("b-nowork")?.mode, "asleep");
+  assert.equal(ctxNoWork.compacts.length, 0);
+
+  // Scenario 3: L1 stage 1 (88%) and stage 2 (96%) before and at due for Class A & Class B
+  for (const usedPercent of [88, 96]) {
+    const ctxLim = createCtx({
+      profiles: noCompactProfiles,
+      usage: { "prov-alpha": { status: "ok", windows: [{ label: "weekly", usedPercent, resetsAt: null }] } },
+    });
+    ctxLim.store.setThreadRole("a-lim", "orchestrator", "owner");
+    ctxLim.addThread("a-lim", { providerId: "prov-alpha" });
+    ctxLim.contexts.set("a-lim", 900_000);
+    ctxLim.addEvents("a-lim", [ev(1, "turn/completed", T0, { status: "completed" }, "t-la")]);
+    ctxLim.store.setThreadRole("b-lim", "executor", "owner");
+    ctxLim.addThread("b-lim", { providerId: "prov-alpha" });
+    ctxLim.contexts.set("b-lim", 900_000);
+    ctxLim.addEvents("b-lim", [ev(1, "turn/completed", T0, { status: "completed" }, "t-lb")]);
+    await ctxLim.service.onThreadIdle({ id: "b-lim" });
+
+    ctxLim.advance(10 * MIN);
+    await ctxLim.service.keepAliveUsageRefresh();
+    await ctxLim.service.keepAlivePass();
+    assert.equal(ctxLim.compacts.length, 0, `0 compacts at ${usedPercent}% before due`);
+
+    ctxLim.advance(30 * MIN); // 40m = due
+    await ctxLim.service.keepAliveUsageRefresh();
+    await ctxLim.service.keepAlivePass();
+    assert.equal(ctxLim.store.keepAliveGet("a-lim")?.mode, "asleep");
+    assert.equal(ctxLim.store.keepAliveGet("b-lim")?.mode, "asleep");
+    assert.equal(ctxLim.compacts.length, 0, `0 compacts at ${usedPercent}% at due`);
+  }
 });

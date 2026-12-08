@@ -1357,6 +1357,8 @@ export const EN: Record<string, string> = {
   "keepalive.settingCard.stale": "stale: setting was changed after this card",
   "keepalive.settingCard.old": "Was:",
   "keepalive.settingCard.new": "Now:",
+  "keepalive.settingCard.keep": "Keep",
+  "keepalive.settingCard.revert": "Revert to previous value",
   "keepalive.status.header": "keepalive:",
   "keepalive.status.threadLine": "  thread={thread} ({role}): {status}",
   "keepalive.status.noProfile": "no profile",

@@ -1369,6 +1369,8 @@ export const RU: Record<string, string> = {
   "keepalive.settingCard.stale": "устарела: настройку меняли после этой карточки",
   "keepalive.settingCard.old": "Было:",
   "keepalive.settingCard.new": "Стало:",
+  "keepalive.settingCard.keep": "Оставить",
+  "keepalive.settingCard.revert": "Вернуть прежнее значение",
   "keepalive.status.header": "будильник (keepalive):",
   "keepalive.status.threadLine": "  thread={thread} ({role}): {status}",
   "keepalive.status.noProfile": "без профиля",

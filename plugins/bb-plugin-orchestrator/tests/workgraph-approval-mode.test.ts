@@ -18,6 +18,7 @@ import { createPlugin } from "../server.js";
 import { makeTempDir } from "./helpers/temp.js";
 import { KeepAliveService } from "../src/keepalive.js";
 import { createT } from "../src/i18n/index.js";
+import { saveLiveCheckoutRequest } from "../src/live-checkout.js";
 
 function createStore(): DelegationStore {
   const db = new Database(":memory:");
@@ -714,7 +715,18 @@ const flushSettingsAlert = () => new Promise((resolve) => setTimeout(resolve, 0)
 
 async function createTestHost(
   settings: Record<string, string | boolean> = {},
+  opts?: {
+    threadsGet?: (args: { threadId: string }) => Promise<unknown>;
+    threadsSend?: (args: { threadId: string; input: Array<{ text: string }> }) => Promise<unknown>;
+    now?: () => number;
+  },
 ) {
+  let latestSettings: Record<string, unknown> = {
+    workGraph: "off",
+    approvalMode: "",
+    language: "ru",
+    ...settings,
+  };
   const host = createFakePluginHost({
     pluginId: "orchestrator",
     dataDir: makeTempDir("orch-test-plug360-"),
@@ -726,11 +738,14 @@ async function createTestHost(
     },
     sdk: {
       threads: {
-        get: async (args: { threadId: string }) => ({
-          id: args.threadId,
-          archivedAt: null,
-          deletedAt: null,
-        }),
+        get:
+          opts?.threadsGet ??
+          (async (args: { threadId: string }) => ({
+            id: args.threadId,
+            archivedAt: null,
+            deletedAt: null,
+          })),
+        send: opts?.threadsSend ?? (async () => ({})),
       },
     } as never,
   });
@@ -739,6 +754,12 @@ async function createTestHost(
   const instance = await createPlugin(host.bb, {
     bbCli: fakeCli(),
     cmd: fakeCmd(),
+    ...(opts?.now ? { now: opts.now } : {}),
+  });
+  instance.settings.onChange((next: unknown) => {
+    if (next && typeof next === "object") {
+      latestSettings = { ...latestSettings, ...(next as Record<string, unknown>) };
+    }
   });
 
   // Register a test orchestrator thread so alert cards have a valid target (after migrations create thread_roles)
@@ -750,6 +771,7 @@ async function createTestHost(
   return {
     ...host,
     getSettings: async () => instance.settings.get(),
+    getSettingsSync: () => latestSettings,
   };
 }
 
@@ -1050,11 +1072,13 @@ test("§36.11 keepalive critical cards: short title, payload values, keep writes
   assert.equal(cardPayload.revision, 1);
   assert.match(String(cardPayload.newValueHash), /^[0-9a-f]{64}$/);
 
+  // PLUG-509: direct model — no keepalive_accepted:* copy in plugin_meta, «Оставить» closes without DB/settings mutation.
   host.harness.submitInteraction(card.id, { action: "keep" });
   await new Promise((r) => setTimeout(r, 50));
   const db = host.bb.storage.database();
   const accepted = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get() as { value: string } | undefined;
-  assert.equal(accepted?.value, longProfile);
+  assert.equal(accepted, undefined, "keepalive_accepted:cacheProfiles must not exist");
+  assert.equal((await host.getSettings()).cacheProfiles, longProfile);
 });
 
 test("§36.11 keepalive critical cards: first answer after two edits is stale and rejected", async () => {
@@ -1077,20 +1101,24 @@ test("§36.11 keepalive critical cards: first answer after two edits is stale an
   const db = host.bb.storage.database();
   const stale = db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'").get() as { n: number };
   assert.equal(stale.n, 1);
-  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
-  assert.notEqual(acceptedBefore?.value, first);
+  assert.equal((await host.getSettings()).keepAlive, second);
 
   const freshDesc = await secondCard.describeSubmission?.({ action: "keep" });
   assert.equal(freshDesc?.title, undefined);
   host.harness.submitInteraction(secondCard.id, { action: "keep" });
   await new Promise((r) => setTimeout(r, 50));
   const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
-  assert.equal(acceptedAfter?.value, second);
+  assert.equal(acceptedAfter, undefined, "keepalive_accepted:keepAlive must not be written");
+  assert.equal((await host.getSettings()).keepAlive, second);
 });
 
 /** §36.12 (23/31): a real KeepAliveService over the plugin's own DB with
  * stub thread seams — one idle orchestrator thread with open work. */
-function keepAliveOnHostDb(db: Database.Database, clock: { now: number }) {
+function keepAliveOnHostDb(
+  db: Database.Database,
+  clock: { now: number },
+  readSettings: () => Record<string, unknown>,
+) {
   const store = new DelegationStore(db);
   const threadId = "thr_test_coordinator";
   const turnEnd = clock.now;
@@ -1116,6 +1144,8 @@ function keepAliveOnHostDb(db: Database.Database, clock: { now: number }) {
       },
     } as never,
     trackerTaskClosed: () => false,
+    keepAliveRaw: () => String(readSettings().keepAlive ?? ""),
+    cacheProfilesRaw: () => String(readSettings().cacheProfiles ?? ""),
     t: createT("ru"),
     now: () => clock.now,
   });
@@ -1132,7 +1162,7 @@ test("§36.12 (23) keepAlive changed outside the menu: the alarm runs on the old
   const host = await createTestHost({ keepAlive: oldValue, cacheProfiles: KA_PROFILES });
   const db = host.bb.storage.database();
   const clock = { now: Date.now() };
-  const ka = keepAliveOnHostDb(db, clock);
+  const ka = keepAliveOnHostDb(db, clock, host.getSettingsSync);
   await ka.service.keepAlivePass(clock.now); // lesson 8: start tracking, nothing sent
   assert.equal(ka.sends.length, 0);
   // Re-anchor installation before the seeded turn so the turn counts.
@@ -1145,26 +1175,29 @@ test("§36.12 (23) keepAlive changed outside the menu: the alarm runs on the old
   assert.ok(changed.some((r) => r.payload.includes('"keepAlive"') && r.payload.includes("outside_menu")), "setting.changed outside_menu recorded");
   const card = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "keepAlive")!;
   assert.ok(card, "keepAlive card created");
-  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string };
-  assert.equal(acceptedBefore.value, oldValue, "accepted copy is still the old value before «Оставить»");
+  const acceptedBefore = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get();
+  assert.equal(acceptedBefore, undefined, "no keepalive_accepted shadow copy exists");
 
-  // Alarm pass BEFORE «Оставить»: the old accepted copy (enabled: true) still pings at 55 min.
+  // PLUG-509: outside_menu change applies immediately BEFORE clicking the card (enabled: false -> 0 pings at 55 min).
   clock.now += 55 * MIN;
   await ka.service.keepAlivePass(clock.now);
-  assert.equal(ka.sends.length, 1, "pass before «Оставить» works by the old accepted copy");
-  assert.ok(ka.sends[0]!.startsWith("[orchestrator:keepalive]"));
-
-  host.harness.submitInteraction(card.id, { action: "keep" });
-  await new Promise((r) => setTimeout(r, 50));
-  const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string };
-  assert.equal(acceptedAfter.value, newValue);
-
-  // After «Оставить»: the new accepted copy (enabled: false) — zero actions.
-  ka.store.keepAliveUpsert({ thread_id: ka.threadId, role: "orchestrator", ping_in_flight: 0, last_ping_turn_end: null }, clock.now);
-  clock.now += 60 * MIN;
-  await ka.service.keepAlivePass(clock.now);
-  assert.equal(ka.sends.length, 1, "after «Оставить» the alarm follows the new accepted copy");
+  assert.equal(ka.sends.length, 0, "new setting applies immediately before card response");
   assert.equal(ka.store.metaGet("keepalive_enabled_last"), "false");
+
+  // Clicking «Вернуть прежнее значение» reverts to oldValue via menu (no second card) and alarm pings again on due.
+  const cardsBeforeRevert = host.harness.pendingInteractions.length;
+  host.harness.submitInteraction(card.id, { action: "revert" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await host.getSettings()).keepAlive, oldValue);
+  assert.equal(host.harness.pendingInteractions.length, cardsBeforeRevert - 1, "revert via menu must not open another card");
+  const changedAfterRevert = db.prepare("SELECT payload FROM events WHERE kind = 'setting.changed' ORDER BY id DESC").all() as { payload: string }[];
+  assert.ok(changedAfterRevert[0]!.payload.includes('"source":"menu"'), "revert logged with source: menu");
+
+  await ka.service.keepAlivePass(clock.now); // lesson 8 re-enable
+  ka.store.metaSet("keepalive_installed_at", String(clock.now - 60 * MIN));
+  await ka.service.keepAlivePass(clock.now);
+  assert.equal(ka.sends.length, 1, "after revert alarm pings again on due");
+  assert.ok(ka.sends[0]!.startsWith("[orchestrator:keepalive]"));
 });
 
 for (const setting of ["keepAlive", "cacheProfiles"] as const) {
@@ -1188,12 +1221,12 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
     const [a, b, c] = values as [string, string, string];
     const host = await createTestHost({ [setting]: a });
     const db = host.bb.storage.database();
-    const accepted = () =>
-      (db.prepare(`SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:${setting}'`).get() as { value: string }).value;
+    const acceptedRow = () =>
+      db.prepare(`SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:${setting}'`).get();
     const staleRows = () =>
       db.prepare("SELECT payload FROM events WHERE kind = 'setting.card_stale' ORDER BY id").all() as { payload: string }[];
     const currentValue = async () => String((await host.getSettings() as Record<string, unknown>)[setting]);
-    assert.equal(accepted(), a);
+    assert.equal(acceptedRow(), undefined, "no shadow accepted copy on startup");
 
     await host.harness.setSettings({ [setting]: b });
     await flushSettingsAlert();
@@ -1211,6 +1244,9 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
       assert.ok(!card.title.includes(p.newValue!));
     }
 
+    // C is already effective immediately before answering any card.
+    assert.equal(await currentValue(), c);
+
     // Both answers in the stale card 1 are described as stale.
     for (const action of ["keep", "revert"]) {
       const desc = await card1.describeSubmission?.({ action });
@@ -1220,15 +1256,345 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(staleRows().length, 1);
     assert.match(staleRows()[0]!.payload, new RegExp(`"action":"${staleAction}"`));
-    assert.equal(accepted(), a, "accepted copy unchanged");
+    assert.equal(acceptedRow(), undefined, "no keepalive_accepted shadow copy created");
     assert.equal(await currentValue(), c, "the setting value stays C");
 
-    // «Оставить» in card 2 → accepted copy = C.
+    // «Оставить» in card 2 confirms without DB/settings mutations; C stays active.
     host.harness.submitInteraction(card2.id, { action: "keep" });
     await new Promise((r) => setTimeout(r, 50));
-    assert.equal(accepted(), c);
+    assert.equal(acceptedRow(), undefined);
     assert.equal(await currentValue(), c);
     assert.equal(staleRows().length, 1);
   });
   }
 }
+
+// ---------------------------------------------------------------------------
+// PLUG-509 acceptance tests (P1, P2)
+// ---------------------------------------------------------------------------
+
+test("PLUG-509 (P1) global critical cards route to last_owner_thread_id and stale shadow-reconcile rows do not hijack alertActiveCoordinatorThreadIds", async () => {
+  const nowRef = { value: 1_800_000_000_000 };
+  const threadDtos = new Map<string, Record<string, unknown>>([
+    ["t-owner", { id: "t-owner", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, projectId: "proj-b" }],
+    ["t-coord", { id: "t-coord", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, projectId: "proj-a" }],
+    ["t-hidden", { id: "t-hidden", archivedAt: null, deletedAt: null, visibility: "hidden", parentThreadId: null, sourceThreadId: null, originPluginId: null }],
+    ["t-child", { id: "t-child", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: "t-owner", sourceThreadId: null, originPluginId: null }],
+    ["t-source-child", { id: "t-source-child", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: "t-owner", originPluginId: null }],
+    ["t-plugin", { id: "t-plugin", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: "some-plugin" }],
+    ["t-archived", { id: "t-archived", archivedAt: 100, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null }],
+    ["t-slow", { id: "t-slow", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null }],
+    ["t-fast", { id: "t-fast", archivedAt: null, deletedAt: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null }],
+  ]);
+
+  const slowGate: { release: (() => void) | null } = { release: null };
+  const sentMessages: Array<{ threadId: string; text: string }> = [];
+  const host = await createTestHost(
+    { workGraph: "off" },
+    {
+      now: () => nowRef.value,
+      threadsGet: async ({ threadId }) => {
+        if (threadId === "t-slow") {
+          await new Promise<void>((resolve) => { slowGate.release = resolve; });
+        }
+        const dto = threadDtos.get(threadId);
+        if (!dto) throw new Error(`missing thread ${threadId}`);
+        return { ...dto };
+      },
+      threadsSend: async ({ threadId, input }) => {
+        sentMessages.push({ threadId, text: input[0]?.text ?? "" });
+        return {};
+      },
+    },
+  );
+  const db = host.bb.storage.database();
+  const store = new DelegationStore(db);
+  // Replace default thr_test_coordinator with explicit t-coord (orchestrator) and t-owner (architect)
+  db.prepare("DELETE FROM thread_roles").run();
+  store.setThreadRole("t-coord", "orchestrator", "owner");
+  store.setThreadRole("t-owner", "architect", "owner");
+
+  // (1a) Real user message via entry.content records last_owner_thread_id / last_owner_message_at
+  // Also pre-create a Class A keepalive_state row for t-owner to verify synchronous last_human_turn_at update.
+  store.keepAliveUpsert({ thread_id: "t-owner", role: "architect", mode: "warm", last_human_turn_at: nowRef.value - 5000 }, nowRef.value - 5000);
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: {
+      threadId: "t-owner",
+      initiator: "user",
+      systemNotice: null,
+      originPluginId: null,
+      content: [{ type: "text", text: "let us review architecture", mentions: [] }],
+    },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-owner");
+  assert.equal(store.metaGet("last_owner_message_at"), String(nowRef.value));
+  assert.equal(store.keepAliveGet("t-owner")?.last_human_turn_at, nowRef.value);
+
+  // (1b) Fallback entry.input also works
+  nowRef.value += 1000;
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: {
+      threadId: "t-owner",
+      initiator: "user",
+      input: [{ type: "text", text: "second message via input", mentions: [] }],
+    },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_message_at"), String(nowRef.value));
+
+  // (1c) Ignored entries must NOT overwrite last_owner_thread_id
+  const ignoredEntries = [
+    { threadId: "t-coord", initiator: "user", content: [{ type: "text", text: "[orchestrator] system line", mentions: [] }] },
+    { threadId: "t-coord", initiator: "user", content: [{ type: "text", text: "/compact", mentions: [] }] },
+    { threadId: "t-coord", initiator: "user", content: [{ type: "text", text: "compress please", mentions: [{ kind: "command", name: "compact" }] }] },
+    { threadId: "t-coord", initiator: "user", content: [{ type: "text", text: "compress resource", mentions: [{ resource: { kind: "command", name: "compact" } }] }] },
+    { threadId: "t-coord", initiator: "system", content: [{ type: "text", text: "system msg", mentions: [] }] },
+    { threadId: "t-coord", initiator: "user", systemNotice: { kind: "info" }, content: [{ type: "text", text: "notice", mentions: [] }] },
+    { threadId: "t-coord", initiator: "user", originPluginId: "other-plugin", content: [{ type: "text", text: "plugin msg", mentions: [] }] },
+    { threadId: "t-hidden", initiator: "user", content: [{ type: "text", text: "hidden thread", mentions: [] }] },
+    { threadId: "t-child", initiator: "user", content: [{ type: "text", text: "child thread", mentions: [] }] },
+    { threadId: "t-source-child", initiator: "user", content: [{ type: "text", text: "source child", mentions: [] }] },
+    { threadId: "t-plugin", initiator: "user", content: [{ type: "text", text: "plugin thread", mentions: [] }] },
+    { threadId: "t-archived", initiator: "user", content: [{ type: "text", text: "archived thread", mentions: [] }] },
+  ];
+  for (const entry of ignoredEntries) {
+    nowRef.value += 100;
+    await host.harness.emitThreadEvent("message.dispatched", { entry } as never);
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-owner", "all non-owner / system / compact / non-root dispatches ignored");
+
+  // (1d) Async threads.get race protection: older slow dispatch must not overwrite newer fast dispatch
+  nowRef.value += 1000;
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: { threadId: "t-slow", initiator: "user", content: [{ type: "text", text: "earlier", mentions: [] }] },
+  } as never);
+  nowRef.value += 1000;
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: { threadId: "t-fast", initiator: "user", content: [{ type: "text", text: "later", mentions: [] }] },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-fast");
+  slowGate.release?.();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-fast", "stale slow threads.get did not overwrite newer owner thread");
+
+  // Restore t-owner as latest owner thread
+  nowRef.value += 1000;
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: { threadId: "t-owner", initiator: "user", content: [{ type: "text", text: "back to owner", mentions: [] }] },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-owner");
+
+  // (2) Global critical setting card delivers to t-owner (even though t-coord is orchestrator)
+  await host.harness.setSettings({ workGraph: "strict" });
+  await flushSettingsAlert();
+  assert.equal(host.harness.pendingInteractions.length, 1);
+  assert.equal(host.harness.pendingInteractions[0]!.threadId, "t-owner", "global card routed to last_owner_thread_id");
+
+  // (3) Project-scoped resolveAlertThreadId({ projectId: "proj-a" }) is NOT hijacked by foreign last_owner_thread_id
+  store.insertTask({
+    taskKey: "P1-SCOPED",
+    projectId: "proj-a",
+    coordinatorThreadId: "t-coord",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, nowRef.value);
+  saveLiveCheckoutRequest(store, {
+    id: "req-p1-scoped",
+    projectId: "proj-a",
+    repoRoot: "/tmp/p1-repo",
+    canonicalRoot: "/tmp/p1-repo",
+    liveDir: "/tmp/p1-live",
+    targetBranch: "main",
+    requestedBy: "t-owner",
+    requestedAt: nowRef.value,
+    status: "pending",
+  });
+  const rejectRes = await host.harness.runCli(["live-checkout", "reject", "req-p1-scoped", "--json"], {});
+  assert.equal(rejectRes.exitCode, 0, `${rejectRes.stdout}\n${rejectRes.stderr}`);
+  assert.deepEqual(sentMessages.map((m) => m.threadId), ["t-coord"], "project-scoped alert went to proj-a coordinator, not foreign last_owner_thread_id");
+
+  // (2b) Archiving t-owner falls back to active/orchestrator coordinator t-coord
+  threadDtos.set("t-owner", { ...threadDtos.get("t-owner")!, archivedAt: nowRef.value });
+  await host.harness.setSettings({ workGraph: "shadow" });
+  await flushSettingsAlert();
+  assert.equal(host.harness.pendingInteractions.length, 2);
+  assert.equal(host.harness.pendingInteractions[1]!.threadId, "t-coord", "archived last_owner_thread_id falls back to coordinator");
+
+  // (4) alertActiveCoordinatorThreadIds: stale (>24h) shadow rows with bumped updated_at are skipped
+  const dbQ = new Database(":memory:");
+  for (const m of MIGRATIONS) dbQ.exec(m);
+  const storeQ = new DelegationStore(dbQ);
+  const tNow = 1_800_000_000_000;
+  const HOUR = 3_600_000;
+  // Stale shadow-adopt row (entered 48h ago, updated_at bumped to tNow by shadow-reconcile)
+  storeQ.insertTask({
+    taskKey: "SH-OLD-1",
+    projectId: "proj-old",
+    coordinatorThreadId: "t-old",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, tNow - 48 * HOUR);
+  dbQ
+    .prepare("UPDATE task_queue SET payload = ?, updated_at = ? WHERE task_key = ?")
+    .run(JSON.stringify({ origin: "shadow-adopt" }), tNow, "SH-OLD-1");
+
+  // Stale shadow-actor row (only shadow:reconcile transition 30h ago, updated_at = tNow)
+  storeQ.insertTask({
+    taskKey: "SH-OLD-2",
+    projectId: "proj-old-2",
+    coordinatorThreadId: "t-old-actor",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, tNow - 30 * HOUR);
+  dbQ.prepare("DELETE FROM task_transitions WHERE task_key = ?").run("SH-OLD-2");
+  dbQ
+    .prepare(
+      `INSERT INTO task_transitions (task_key, from_node, to_node, from_status, to_status, actor, reason, created_at)
+       VALUES (?, 'start', 'code', 'queued', 'running', 'shadow:reconcile', 'sync', ?)`,
+    )
+    .run("SH-OLD-2", tNow - 30 * HOUR);
+  dbQ.prepare("UPDATE task_queue SET updated_at = ? WHERE task_key = ?").run(tNow, "SH-OLD-2");
+
+  // Stale shadow-project row (isShadowProject returns true, entered 25h ago, updated_at = tNow)
+  storeQ.insertTask({
+    taskKey: "SH-OLD-3",
+    projectId: "proj-shadow-cfg",
+    coordinatorThreadId: "t-old-proj",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, tNow - 25 * HOUR);
+  dbQ.prepare("UPDATE task_queue SET updated_at = ? WHERE task_key = ?").run(tNow, "SH-OLD-3");
+
+  // Fresh shadow row (entered 2h ago) and strict row (entered 48h ago, real transition 1h ago)
+  storeQ.insertTask({
+    taskKey: "SH-FRESH",
+    projectId: "proj-shadow-cfg",
+    coordinatorThreadId: "t-fresh-shadow",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, tNow - 2 * HOUR);
+  dbQ
+    .prepare("UPDATE task_queue SET payload = ?, updated_at = ? WHERE task_key = ?")
+    .run(JSON.stringify({ origin: "shadow-adopt" }), tNow - 2 * HOUR, "SH-FRESH");
+
+  storeQ.insertTask({
+    taskKey: "STR-REAL",
+    projectId: "proj-strict",
+    coordinatorThreadId: "t-strict",
+    route: "feature",
+    level: "simple",
+    priority: 1,
+    confirmationMode: "auto",
+  }, tNow - 48 * HOUR);
+  dbQ
+    .prepare(
+      `INSERT INTO task_transitions (task_key, from_node, to_node, from_status, to_status, actor, reason, created_at)
+       VALUES (?, 'code', 'review', 'running', 'running', 'coordinator', 'advance', ?)`,
+    )
+    .run("STR-REAL", tNow - 1 * HOUR);
+  dbQ.prepare("UPDATE task_queue SET updated_at = ? WHERE task_key = ?").run(tNow - 40 * HOUR, "STR-REAL");
+
+  const active = storeQ.alertActiveCoordinatorThreadIds({
+    now: tNow,
+    isShadowProject: (pid) => pid === "proj-shadow-cfg",
+  });
+  assert.deepEqual(active, ["t-strict", "t-fresh-shadow"], "stale shadow rows skipped; ordering uses realAt, not updated_at");
+});
+
+test("PLUG-509 (P2) keepAlive and cacheProfiles apply immediately without accepted copy, revert restores oldValue via menu and rejects stale cards", async () => {
+  const MIN = 60_000;
+  const kaA = JSON.stringify({ enabled: false });
+  const kaB = JSON.stringify({ enabled: true, limitCompactPercent: 85, limitSkipPercent: 95 });
+  const kaC = JSON.stringify({ enabled: true, limitCompactPercent: null, limitSkipPercent: 90 });
+  const profA = JSON.stringify({
+    "prov-alpha": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12 },
+  });
+  const profB = JSON.stringify({
+    "prov-alpha": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12 },
+  });
+  const profC = JSON.stringify({
+    "prov-alpha": { ttlMinutes: 45, marginMinutes: 5, minContextTokens: 100000, maxWarmHours: 12 },
+  });
+
+  const host = await createTestHost({ keepAlive: kaA, cacheProfiles: profA });
+  const db = host.bb.storage.database();
+
+  // Verify PLUG-485 workerpool_accepted:* untouched while keepalive_accepted:* absent
+  assert.ok(db.prepare("SELECT value FROM plugin_meta WHERE key = 'workerpool_accepted:workerPool'").get(), "PLUG-485 workerpool_accepted:workerPool preserved");
+  assert.ok(db.prepare("SELECT value FROM plugin_meta WHERE key = 'workerpool_accepted:allowRemoteWorkers'").get(), "PLUG-485 workerpool_accepted:allowRemoteWorkers preserved");
+  assert.equal(db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get(), undefined);
+  assert.equal(db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get(), undefined);
+
+  const clock = { now: Date.now() };
+  const ka = keepAliveOnHostDb(db, clock, host.getSettingsSync);
+  await ka.service.keepAlivePass(clock.now);
+  assert.equal(ka.sends.length, 0);
+
+  // Outside-menu change of keepAlive A -> B takes effect on the very next pass WITHOUT clicking the card
+  await host.harness.setSettings({ keepAlive: kaB });
+  await flushSettingsAlert();
+  await ka.service.keepAlivePass(clock.now); // enables tracking immediately
+  ka.store.metaSet("keepalive_installed_at", String(clock.now - MIN));
+  // Outside-menu change of cacheProfiles A (60/5) -> B (30/5): due drops from 55m to 25m immediately
+  await host.harness.setSettings({ cacheProfiles: profB });
+  await flushSettingsAlert();
+  clock.now += 25 * MIN;
+  await ka.service.keepAlivePass(clock.now);
+  assert.equal(ka.sends.length, 1, "both keepAlive and cacheProfiles applied immediately without clicking cards");
+
+  // Confirming («Оставить») closes card cleanly without creating keepalive_accepted:*
+  const profCard1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "cacheProfiles")!;
+  host.harness.submitInteraction(profCard1.id, { action: "keep" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get(), undefined);
+  assert.equal((await host.getSettings()).cacheProfiles, profB);
+
+  // Two edits in a row on keepAlive: B -> C (with existing card1 for A -> B)
+  const kaCard1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "keepAlive")!;
+  await host.harness.setSettings({ keepAlive: kaC });
+  await flushSettingsAlert();
+  const kaCard2 = host.harness.pendingInteractions.find((x) => x.id !== kaCard1.id && (x.payload as Record<string, unknown>).setting === "keepAlive")!;
+
+  // Stale card 1 revert is rejected with setting.card_stale and leaves C intact
+  host.harness.submitInteraction(kaCard1.id, { action: "revert" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await host.getSettings()).keepAlive, kaC, "stale card 1 revert must not overwrite C");
+  const staleEvents = db.prepare("SELECT payload FROM events WHERE kind = 'setting.card_stale'").all() as { payload: string }[];
+  assert.equal(staleEvents.length, 1);
+
+  // Fresh card 2 revert restores C -> B via source: menu, bumps revision and opens NO new card
+  const revBeforeRevert = Number((db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_setting_rev:keepAlive'").get() as { value: string }).value);
+  const cardsBeforeRevert = host.harness.pendingInteractions.length;
+  host.harness.submitInteraction(kaCard2.id, { action: "revert" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await host.getSettings()).keepAlive, kaB, "fresh card 2 revert restores C -> B");
+  assert.equal(host.harness.pendingInteractions.length, cardsBeforeRevert - 1, "revert via menu opens no new card");
+  const revAfterRevert = Number((db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_setting_rev:keepAlive'").get() as { value: string }).value);
+  assert.equal(revAfterRevert, revBeforeRevert + 1, "revert increments setting revision");
+  const latestChanged = db.prepare("SELECT payload FROM events WHERE kind = 'setting.changed' ORDER BY id DESC LIMIT 1").get() as { payload: string };
+  assert.ok(latestChanged.payload.includes('"keepAlive"') && latestChanged.payload.includes('"source":"menu"'));
+
+  // Verify cacheProfiles stale rejection + fresh revert C -> B as well
+  await host.harness.setSettings({ cacheProfiles: profC });
+  await flushSettingsAlert();
+  const profCard2 = host.harness.pendingInteractions.find((x) => x.id !== profCard1.id && (x.payload as Record<string, unknown>).setting === "cacheProfiles")!;
+  const cardsBeforeProfRevert = host.harness.pendingInteractions.length;
+  host.harness.submitInteraction(profCard2.id, { action: "revert" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await host.getSettings()).cacheProfiles, profB, "cacheProfiles fresh revert restores C -> B");
+  assert.equal(host.harness.pendingInteractions.length, cardsBeforeProfRevert - 1, "cacheProfiles revert opens no new card");
+});

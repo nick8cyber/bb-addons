@@ -755,7 +755,6 @@ test("§15.2 (PLUG-474): janitor_branch_pending migration is appended at the tai
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("CREATE TABLE IF NOT EXISTS janitor_branch_pending"),
   );
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
   assert.equal(idx, 76, "janitor_branch_pending follows keepalive_state as migration 76");
   for (const m of MIGRATIONS) db.exec(m);
   const cols = (
@@ -771,4 +770,22 @@ test("§15.2 (PLUG-474): janitor_branch_pending migration is appended at the tai
     }[]
   ).map((i) => i.name);
   assert.ok(indexes.includes("janitor_branch_pending_active_idx"));
+});
+
+test("§36.9 (PLUG-509): keepalive_state.last_human_turn_at migration is appended at the tail", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("ALTER TABLE keepalive_state ADD COLUMN last_human_turn_at"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  assert.equal(idx, 77, "last_human_turn_at follows janitor_branch_pending as migration 77");
+  for (const m of MIGRATIONS) db.exec(m);
+  const cols = db.prepare(`PRAGMA table_info(keepalive_state)`).all() as Array<{
+    name: string;
+    type: string;
+    dflt_value: string | null;
+  }>;
+  const col = cols.find((c) => c.name === "last_human_turn_at");
+  assert.ok(col, "last_human_turn_at column exists on keepalive_state");
+  assert.equal(col.type, "INTEGER");
 });

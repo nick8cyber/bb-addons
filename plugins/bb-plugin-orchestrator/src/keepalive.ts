@@ -84,6 +84,8 @@ export interface KeepAliveDeps {
   threads: KeepAliveThreadsArea;
   usageLimits?: (args?: { refresh?: boolean; signal?: AbortSignal }) => Promise<Record<string, KeepAliveProviderUsage>>;
   trackerTaskClosed: (taskKey: string) => boolean;
+  keepAliveRaw?: () => string | undefined;
+  cacheProfilesRaw?: () => string | undefined;
   t: T;
   now?: () => number;
   log?: { info?: (m: string) => void; warn?: (m: string) => void; error?: (m: string) => void };
@@ -155,7 +157,7 @@ function maxSeq(events: KeepAliveJournalEvent[]): number {
   return events.reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
 }
 
-/** §36.2: deterministic parsing of the owner-approved keepAlive copy. */
+/** §36.2: deterministic parsing of the keepAlive JSON setting. */
 export function parseKeepAlive(raw: string | undefined): { config: KeepAliveConfig; errors: string[] } {
   const errors: string[] = [];
   const make = (compact: number | null, skip: number): KeepAliveConfig => ({
@@ -278,7 +280,7 @@ const VISIBLE_ROOT_ROLES = new Set([
   "none",
 ]);
 
-function isClassARole(role: string): boolean {
+export function isClassARole(role: string): boolean {
   return CLASS_A_ROLES.has(role);
 }
 
@@ -480,11 +482,11 @@ export class KeepAliveService {
   private now(): number { return this.deps.now ? this.deps.now() : Date.now(); }
   private store(): DelegationStore { return this.deps.store; }
 
-  private acceptedKeepAlive() {
-    return parseKeepAlive(this.store().metaGet("keepalive_accepted:keepAlive"));
+  private currentKeepAlive() {
+    return parseKeepAlive(this.deps.keepAliveRaw?.());
   }
-  private acceptedProfiles() {
-    return parseCacheProfiles(this.store().metaGet("keepalive_accepted:cacheProfiles"));
+  private currentProfiles() {
+    return parseCacheProfiles(this.deps.cacheProfilesRaw?.());
   }
   private event(kind: string, threadId: string, projectId: string | null | undefined, fields: Record<string, unknown>, at = this.now()): void {
     this.store().recordTaskEvent(kind, {
@@ -503,14 +505,14 @@ export class KeepAliveService {
   async keepAliveUsageRefresh(nowMs: number = this.now()): Promise<void> {
     if (!this.deps.usageLimits || this.usageRefreshing) return;
     if (nowMs - this.lastUsageRefreshStarted < USAGE_REFRESH_MIN_MS) return;
-    const { config } = this.acceptedKeepAlive();
+    const { config } = this.currentKeepAlive();
     if (!config.enabled) return;
-    const { profiles } = this.acceptedProfiles();
+    const { profiles } = this.currentProfiles();
     const providerOfKey = (key: string): string => {
       const idx = key.indexOf("/");
       return idx >= 0 ? key.slice(0, idx) : key;
     };
-    // §36.6 п.3: only providers that have a key in the ACCEPTED cacheProfiles —
+    // §36.6 п.3: only providers that have a key in the active cacheProfiles —
     // a stale profile_key left in keepalive_state does not count.
     const profileProviders = new Set(Object.keys(profiles).map(providerOfKey).filter(Boolean));
     if (profileProviders.size === 0) return;
@@ -865,6 +867,19 @@ export class KeepAliveService {
     return true;
   }
 
+  /** §36.4 (PLUG-509): genuine human turn predicate for Class A warm session retention. */
+  private isHumanTurnRequest(ev: KeepAliveJournalEvent, state: KeepAliveStateRow): boolean {
+    if (!this.isRealRequest(ev, state)) return false;
+    if (isCompactRequest(ev) || hasCompactCommandMention(ev)) return false;
+    const text = requestText(ev);
+    if (/^\/compact(?:\s|$)/i.test(text)) return false;
+    if (text.startsWith("[orchestrator") || text.startsWith("[bb message from thread:")) return false;
+    const d = asObj(ev.data);
+    if (typeof d?.initiator === "string" && d.initiator !== "user") return false;
+    if (d?.senderThreadId) return false;
+    return true;
+  }
+
   private async findRealRequests(
     threadId: string,
     state: KeepAliveStateRow,
@@ -1015,6 +1030,28 @@ export class KeepAliveService {
       tipSeq = Number(tipTurn[0]?.seq ?? 0) || 0;
     } catch {}
     try { tipSeq = Math.max(tipSeq, await this.journalTipSeq(threadId)); } catch {}
+    let initialHumanTurnAt: number | null = null;
+    if (isClassARole(role)) {
+      const installedAt = Number(this.store().metaGet("keepalive_installed_at") ?? 0);
+      try {
+        const reqs = await this.deps.threads.events.list({
+          threadId,
+          order: "desc",
+          types: ["client/turn/requested"],
+          limit: String(JOURNAL_PAGE),
+        });
+        const stubState = {
+          thread_id: threadId,
+          episode_request_ids: null,
+          compact_pre_seq: null,
+        } as KeepAliveStateRow;
+        for (const ev of reqs) {
+          if (ev.createdAt >= installedAt && this.isHumanTurnRequest(ev, stubState)) {
+            initialHumanTurnAt = Math.max(initialHumanTurnAt ?? 0, ev.createdAt);
+          }
+        }
+      } catch {}
+    }
     this.store().keepAliveUpsert({
       thread_id: threadId,
       role,
@@ -1025,6 +1062,7 @@ export class KeepAliveService {
       warm_since: nowMs,
       turn_end_at: initialTurnEnd,
       last_event_at: initialTurnEnd,
+      last_human_turn_at: initialHumanTurnAt,
       summary_event_id: this.store().maxEventId(),
       summary_transition_id: this.store().maxTaskTransitionId(),
       journal_seq: String(tipSeq),
@@ -1065,7 +1103,7 @@ export class KeepAliveService {
   /** §36.4/§36.6: one serialized keepalive pass. */
   async keepAlivePass(nowMs: number = this.now()): Promise<void> {
     const store = this.store();
-    const { config } = this.acceptedKeepAlive();
+    const { config } = this.currentKeepAlive();
     const enabledLast = store.metaGet("keepalive_enabled_last");
     if (!config.enabled) {
       if (enabledLast !== "false") store.metaSet("keepalive_enabled_last", "false");
@@ -1077,7 +1115,7 @@ export class KeepAliveService {
       store.keepAliveResetAll();
     }
     const installedAt = Number(store.metaGet("keepalive_installed_at") ?? nowMs);
-    const { profiles } = this.acceptedProfiles();
+    const { profiles } = this.currentProfiles();
     const roles = new Map<string, string>();
     const existingByThread = new Map<string, KeepAliveStateRow>();
     for (const r of [
@@ -1151,7 +1189,7 @@ export class KeepAliveService {
       if (state.mode === "asleep") {
         if (!classA) continue;
         // §36.4 rule 3 before 6а/6б (§36.1 п.2): the profile is re-selected
-        // against the ACCEPTED cacheProfiles; no profile → profile_key = NULL,
+        // against the active cacheProfiles; no profile → profile_key = NULL,
         // nothing else (no wake bookkeeping, no limit-reset message).
         const providerId = dto.providerId ?? null;
         const ownsKey = (key: string | null): key is string =>
@@ -1190,12 +1228,17 @@ export class KeepAliveService {
         if (reals.length > 0) {
           const firstReal = reals[0]!;
           const lastReal = reals[reals.length - 1]!;
+          const humanReals = reals.filter((ev) => this.isHumanTurnRequest(ev, state));
+          const lastHuman = humanReals.length > 0 ? humanReals[humanReals.length - 1]! : null;
           const { turnEnd, closeEpisode } = await this.computeTurnEndWithEpisode(threadId, state);
           state = this.patch(threadId, role, {
             mode: "warm",
             warm_since: nowMs,
             turn_end_at: turnEnd,
             last_event_at: lastReal.createdAt,
+            ...(lastHuman
+              ? { last_human_turn_at: Math.max(state.last_human_turn_at ?? 0, lastHuman.createdAt) }
+              : {}),
             sleep_reason: null,
             sleep_window: null,
             sleep_resets_at: null,
@@ -1340,58 +1383,76 @@ export class KeepAliveService {
       if (usedTokens < profile.minContextTokens) { this.emitSkip(state, "context-small", nowMs); continue; }
 
       const usageMax = findUsageMax(this.usageCache, dto.providerId, model, nowMs);
-      if (usageMax) {
-        if (usageMax.maxPercent >= config.limitSkipPercent) {
-          this.emitSkip(state, "limit", nowMs, { usedPercent: usageMax.maxPercent, window: usageMax.window });
-          if (nowMs >= due) {
-            await this.transitionSleep(state, "limit", false, nowMs, {
-              eventExtra: { usedPercent: usageMax.maxPercent, window: usageMax.window, stage: "skip" },
-              sleepWindow: usageMax.window,
-              sleepResetsAt: usageMax.resetsAtMs,
-            });
-          }
-          continue;
-        }
-        if (config.limitCompactPercent !== null && usageMax.maxPercent >= config.limitCompactPercent) {
-          let compactRequested = false;
-          let sleepSeq: number | undefined;
-          if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
-            const res = await this.requestCompaction(threadId, state, "limit", usedTokens, {
-              usedPercent: usageMax.maxPercent,
-              window: usageMax.window,
-            }, nowMs, true);
-            compactRequested = res.requested;
-            sleepSeq = res.preSeq;
-          }
-          await this.transitionSleep(state, "limit", compactRequested, nowMs, {
-            eventExtra: { usedPercent: usageMax.maxPercent, window: usageMax.window, stage: "compact" },
+      if (usageMax && usageMax.maxPercent >= config.limitSkipPercent) {
+        this.emitSkip(state, "limit", nowMs, { usedPercent: usageMax.maxPercent, window: usageMax.window });
+        if (nowMs >= due) {
+          await this.transitionSleep(state, "limit", false, nowMs, {
+            eventExtra: { usedPercent: usageMax.maxPercent, window: usageMax.window, stage: "skip" },
             sleepWindow: usageMax.window,
             sleepResetsAt: usageMax.resetsAtMs,
-            journalSeq: sleepSeq,
           });
-          continue;
         }
+        continue;
       }
 
-      // §36.4 rule 12 (PLUG-504): silence window strictly [due, cold); no L2 before due.
+      // §36.4 rule 12 (PLUG-504, PLUG-509): silence window strictly [due, cold);
+      // neither L1 stage 1 nor L2 nor sleep runs before due.
       if (nowMs < due) continue;
 
-      const open = classA
+      // §36.4 rule 12a (PLUG-509): L1 stage 1 preemptive compaction strictly inside [due, cold).
+      if (
+        usageMax &&
+        config.limitCompactPercent !== null &&
+        usageMax.maxPercent >= config.limitCompactPercent
+      ) {
+        let compactRequested = false;
+        let sleepSeq: number | undefined;
+        if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
+          const res = await this.requestCompaction(threadId, state, "limit", usedTokens, {
+            usedPercent: usageMax.maxPercent,
+            window: usageMax.window,
+          }, nowMs, true);
+          compactRequested = res.requested;
+          sleepSeq = res.preSeq;
+        }
+        await this.transitionSleep(state, "limit", compactRequested, nowMs, {
+          eventExtra: { usedPercent: usageMax.maxPercent, window: usageMax.window, stage: "compact" },
+          sleepWindow: usageMax.window,
+          sleepResetsAt: usageMax.resetsAtMs,
+          journalSeq: sleepSeq,
+        });
+        continue;
+      }
+
+      const openWork = classA
         ? keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id)
         : false;
-      const summary = open
+      const recentHumanSession =
+        classA &&
+        state.last_human_turn_at != null &&
+        nowMs - state.last_human_turn_at < profile.maxWarmHours * 3_600_000;
+      const activeSession = openWork || recentHumanSession;
+      const summary = activeSession
         ? buildKeepAliveSummary(store, threadId, role, {
             summaryEventId: state.summary_event_id,
             summaryTransitionId: state.summary_transition_id,
             lastPingAt: state.last_ping_at,
           }, this.deps.t)
         : null;
-      const effectiveLastEvent = Math.max(state.last_event_at ?? turnEnd, summary?.maxEventAt ?? 0);
+      const effectiveLastEvent = Math.max(
+        state.last_event_at ?? turnEnd,
+        state.last_human_turn_at ?? 0,
+        summary?.maxEventAt ?? 0,
+      );
       const maxWarm = nowMs - effectiveLastEvent >= profile.maxWarmHours * 3_600_000;
 
-      // §36.4 rule 13 (PLUG-504): sleep check runs BEFORE L2 inside [due, cold).
-      if (!open || maxWarm) {
-        const reason = !open ? "no-open-work" as const : "max-warm" as const;
+      // §36.4 rule 13 (PLUG-504, PLUG-509): sleep check runs BEFORE L2 inside [due, cold).
+      if (!activeSession || maxWarm) {
+        const reason = !classA
+          ? ("no-open-work" as const)
+          : maxWarm
+            ? ("max-warm" as const)
+            : ("no-open-work" as const);
         let compactRequested = false;
         let sleepSeq: number | undefined;
         if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
@@ -1403,7 +1464,7 @@ export class KeepAliveService {
         continue;
       }
 
-      // §36.4 rule 14 (PLUG-504): L2 size compaction strictly inside [due, cold) for warm Class A with open work.
+      // §36.4 rule 14 (PLUG-504, PLUG-509): L2 size compaction strictly inside [due, cold) for warm Class A with activeSession.
       if (profile.compactAtTokens != null && usedTokens >= profile.compactAtTokens && state.last_compact_turn_end !== turnEnd) {
         await this.requestCompaction(threadId, state, "size", usedTokens, {}, nowMs, true);
         continue;
@@ -1440,11 +1501,11 @@ export class KeepAliveService {
     let matchedProfileKey: string | null = null;
 
     if (!classA) {
-      const { config } = this.acceptedKeepAlive();
+      const { config } = this.currentKeepAlive();
       if (!config.enabled) return;
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId: thread.id }); } catch { return; }
-      const { profiles } = this.acceptedProfiles();
+      const { profiles } = this.currentProfiles();
       const providerId = dto.providerId ?? null;
       const hasProviderProfile = Boolean(
         providerId && Object.keys(profiles).some((k) => k === providerId || k.startsWith(`${providerId}/`)),
@@ -1464,6 +1525,12 @@ export class KeepAliveService {
         return;
       }
     } else if (!state) {
+      const { config } = this.currentKeepAlive();
+      if (!config.enabled) return;
+      let dto: KeepAliveThreadDto;
+      try { dto = await this.deps.threads.get({ threadId: thread.id }); } catch { return; }
+      if (!isVisibleRootDto(dto)) return;
+      await this.ensureState(thread.id, localRole, dto, nowMs);
       return;
     }
 
@@ -1475,6 +1542,8 @@ export class KeepAliveService {
     const reals = await this.findRealRequests(thread.id, state, afterAt, state.mode !== "asleep");
     const firstReal = reals[0] ?? null;
     const lastReal = reals.length > 0 ? reals[reals.length - 1]! : null;
+    const humanReals = classA ? reals.filter((ev) => this.isHumanTurnRequest(ev, state!)) : [];
+    const lastHuman = humanReals.length > 0 ? humanReals[humanReals.length - 1]! : null;
     const patch: Partial<KeepAliveStateRow> = {
       turn_end_at: turnEnd,
       ...(lastReal ? { journal_seq: String(lastReal.seq) } : {}),
@@ -1483,6 +1552,9 @@ export class KeepAliveService {
     };
     if (lastReal) {
       patch.last_event_at = Math.max(state.last_event_at ?? 0, lastReal.createdAt);
+    }
+    if (lastHuman) {
+      patch.last_human_turn_at = Math.max(state.last_human_turn_at ?? 0, lastHuman.createdAt);
     }
 
     if (state.mode === "asleep") {

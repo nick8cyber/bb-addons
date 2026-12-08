@@ -664,6 +664,8 @@ export const MIGRATIONS: readonly string[] = [
   CREATE UNIQUE INDEX IF NOT EXISTS janitor_branch_pending_active_idx
     ON janitor_branch_pending(repo_common_dir, branch)
     WHERE state = 'pending'`,
+  // §36.9 (PLUG-509): last genuine human turn timestamp for Class A warm session retention.
+  `ALTER TABLE keepalive_state ADD COLUMN last_human_turn_at INTEGER DEFAULT NULL`,
 ];
 
 export type CommandRunStatus =
@@ -1127,6 +1129,7 @@ export interface KeepAliveStateRow {
   sleep_resets_at: number | null;
   turn_end_at: number | null;
   last_event_at: number | null;
+  last_human_turn_at: number | null;
   warm_since: number | null;
   last_ping_at: number | null;
   last_ping_turn_end: number | null;
@@ -2398,6 +2401,8 @@ export class DelegationStore {
     opts: {
       projectId?: string | null;
       repoRoot?: string | null;
+      now?: number;
+      isShadowProject?: (projectId: string | null) => boolean;
     } & RepoHostScope = {},
   ): string[] {
     type Activity = {
@@ -2440,14 +2445,62 @@ export class DelegationStore {
       if (projectId && row.p === projectId) cur.projectHit = true;
     }
 
+    // §35.7 п.2 (PLUG-509): exclude task_queue.updated_at (bumped every 60s by
+    // shadow-reconcile). Compute realAt from entered_at, latest task_transitions
+    // and latest delegation activity; skip stale (>24h) shadow rows.
+    const nowMs = opts.now ?? Date.now();
+    const SHADOW_STALE_MS = 24 * 3_600_000;
     const queue = this.db
       .prepare(
-        `SELECT coordinator_thread_id AS t, project_id AS p, updated_at AS u
-         FROM task_queue WHERE status IN ('running','queued')`,
+        `SELECT
+           q.task_key AS task_key,
+           q.coordinator_thread_id AS t,
+           q.project_id AS p,
+           q.entered_at AS entered_at,
+           q.payload AS payload,
+           (SELECT MAX(tr.created_at) FROM task_transitions tr WHERE tr.task_key = q.task_key) AS last_tr_at,
+           (SELECT MAX(COALESCE(d.finished_at, d.updated_at, d.created_at))
+            FROM delegations d
+            WHERE d.task_key = q.task_key AND d.coordinator_thread_id = q.coordinator_thread_id) AS last_del_at,
+           EXISTS(SELECT 1 FROM task_transitions tr WHERE tr.task_key = q.task_key AND tr.actor LIKE 'shadow:%') AS has_shadow_tr,
+           EXISTS(SELECT 1 FROM task_transitions tr WHERE tr.task_key = q.task_key AND tr.actor NOT LIKE 'shadow:%') AS has_non_shadow_tr
+         FROM task_queue q
+         WHERE q.status IN ('running','queued')`,
       )
-      .all() as { t: string; p: string | null; u: number }[];
+      .all() as Array<{
+        task_key: string;
+        t: string;
+        p: string | null;
+        entered_at: number | null;
+        payload: string | null;
+        last_tr_at: number | null;
+        last_del_at: number | null;
+        has_shadow_tr: number;
+        has_non_shadow_tr: number;
+      }>;
     for (const row of queue) {
-      const cur = touch(row.t, row.u);
+      const realAt = Math.max(
+        row.entered_at || 0,
+        row.last_tr_at || 0,
+        row.last_del_at || 0,
+      );
+      let originIsShadowAdopt = false;
+      if (row.payload) {
+        try {
+          const parsed = JSON.parse(row.payload) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            originIsShadowAdopt = (parsed as Record<string, unknown>).origin === "shadow-adopt";
+          }
+        } catch {
+          // malformed payload does not mark row as shadow-adopt
+        }
+      }
+      const isShadowRow =
+        originIsShadowAdopt ||
+        (Boolean(row.has_shadow_tr) && !Boolean(row.has_non_shadow_tr)) ||
+        opts.isShadowProject?.(row.p) === true;
+      if (isShadowRow && nowMs - realAt > SHADOW_STALE_MS) continue;
+      const cur = touch(row.t, realAt);
       if (!cur) continue;
       if (row.p) cur.activeProjects.add(row.p);
       if (projectId && row.p === projectId) cur.projectHit = true;
@@ -7874,6 +7927,7 @@ export class DelegationStore {
         sleep_resets_at: row.sleep_resets_at ?? null,
         turn_end_at: row.turn_end_at ?? null,
         last_event_at: row.last_event_at ?? null,
+        last_human_turn_at: row.last_human_turn_at ?? null,
         warm_since: row.warm_since ?? null,
         last_ping_at: row.last_ping_at ?? null,
         last_ping_turn_end: row.last_ping_turn_end ?? null,
@@ -7902,18 +7956,20 @@ export class DelegationStore {
           `INSERT INTO keepalive_state (
             thread_id, role, project_id, project_checked_at, profile_key, mode,
             sleep_reason, sleep_window, sleep_resets_at, turn_end_at, last_event_at,
-            warm_since, last_ping_at, last_ping_turn_end, last_limit_reset_sleep_at,
-            ping_in_flight, was_read, ping_changed, asleep_at, compact_requested_at,
-            compact_pre_seq, compact_request_id, compact_turn_id, episode_pre_seq,
-            episode_request_ids, last_compact_turn_end, context_tokens, context_checked_at,
+            last_human_turn_at, warm_since, last_ping_at, last_ping_turn_end,
+            last_limit_reset_sleep_at, ping_in_flight, was_read, ping_changed,
+            asleep_at, compact_requested_at, compact_pre_seq, compact_request_id,
+            compact_turn_id, episode_pre_seq, episode_request_ids,
+            last_compact_turn_end, context_tokens, context_checked_at,
             summary_event_id, summary_transition_id, journal_seq, last_skip_key, updated_at
           ) VALUES (
             :thread_id, :role, :project_id, :project_checked_at, :profile_key, :mode,
             :sleep_reason, :sleep_window, :sleep_resets_at, :turn_end_at, :last_event_at,
-            :warm_since, :last_ping_at, :last_ping_turn_end, :last_limit_reset_sleep_at,
-            :ping_in_flight, :was_read, :ping_changed, :asleep_at, :compact_requested_at,
-            :compact_pre_seq, :compact_request_id, :compact_turn_id, :episode_pre_seq,
-            :episode_request_ids, :last_compact_turn_end, :context_tokens, :context_checked_at,
+            :last_human_turn_at, :warm_since, :last_ping_at, :last_ping_turn_end,
+            :last_limit_reset_sleep_at, :ping_in_flight, :was_read, :ping_changed,
+            :asleep_at, :compact_requested_at, :compact_pre_seq, :compact_request_id,
+            :compact_turn_id, :episode_pre_seq, :episode_request_ids,
+            :last_compact_turn_end, :context_tokens, :context_checked_at,
             :summary_event_id, :summary_transition_id, :journal_seq, :last_skip_key, :updated_at
           )`,
         )
