@@ -789,12 +789,11 @@ test("§36.9 (PLUG-509): keepalive_state.last_human_turn_at migration is appende
   assert.equal(col.type, "INTEGER");
 });
 
-test("§6.1 п.2 (PLUG-486): task_remote_epochs and delegations.remote_* migration is appended at the tail", () => {
+test("§6.1 п.2 (PLUG-486): task_remote_epochs and delegations.remote_* migration is migration 78", () => {
   const db = new Database(":memory:");
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("CREATE TABLE IF NOT EXISTS task_remote_epochs"),
   );
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
   assert.equal(idx, 78, "task_remote_epochs follows last_human_turn_at as migration 78");
   for (const m of MIGRATIONS) db.exec(m);
   const epochCols = (
@@ -818,4 +817,46 @@ test("§6.1 п.2 (PLUG-486): task_remote_epochs and delegations.remote_* migrati
   ]) {
     assert.ok(delCols.includes(col), `missing column delegations.${col}`);
   }
+});
+
+test("§8.1 (PLUG-487): remote_cleanup_queue migration is appended at the tail (index 79) with 13 columns, unique index and clean upgrade from 0..78", () => {
+  const db = new Database(":memory:");
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("CREATE TABLE IF NOT EXISTS remote_cleanup_queue"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
+  assert.equal(idx, 79, "remote_cleanup_queue follows task_remote_epochs as migration 79");
+
+  // Upgrade path from 0..78 -> 0..79
+  for (let i = 0; i < idx; i++) db.exec(MIGRATIONS[i]!);
+  db.exec(MIGRATIONS[idx]!);
+
+  const cols = (
+    db.prepare(`PRAGMA table_info(remote_cleanup_queue)`).all() as { name: string }[]
+  ).map((c) => c.name);
+  assert.deepEqual(cols, [
+    "id",
+    "host_id",
+    "node_id",
+    "repo_key",
+    "delegation_id",
+    "epoch",
+    "worktree_path",
+    "branch",
+    "cache_root",
+    "attempts",
+    "last_error",
+    "next_retry_at",
+    "created_at",
+  ]);
+  const indexes = (
+    db.prepare(`PRAGMA index_list(remote_cleanup_queue)`).all() as Array<{
+      name: string;
+      unique: number;
+    }>
+  );
+  const uniq = indexes.find((i) => i.name === "remote_cleanup_queue_unique_idx");
+  assert.ok(uniq && uniq.unique === 1, "unique index remote_cleanup_queue_unique_idx exists");
+  const due = indexes.find((i) => i.name === "remote_cleanup_queue_due_idx");
+  assert.ok(due, "due index remote_cleanup_queue_due_idx exists");
 });
