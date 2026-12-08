@@ -303,6 +303,8 @@ export const EN: Record<string, string> = {
     "check \"{command}\" did not finish within {min} min — check processes stopped",
   "rel.checksQueueBusy":
     "checks queue is busy with another release: check \"{command}\" did not acquire the checks lock within {sec} s — retry release",
+  "rel.poolQueueWait":
+    "waiting for a free worker pool slot (queue depth {depth}, budget {sec} s)",
   "rel.procLeftoverWarn":
     "check \"{command}\" left processes ({count}) — stopped",
   "rel.checkStdout":
@@ -1282,4 +1284,11 @@ export const EN: Record<string, string> = {
   "keepalive.status.asleepLimit": "asleep until limit reset since {time}",
   "keepalive.status.smallContext": "small context",
   "keepalive.status.warmUntil": "warm until {time}",
+  "cli.helpPoolS": "inspect and ping external worker pool nodes",
+  "pool.settingCard.title": "⚠️ Worker pool setting {setting} changed outside the menu — review and confirm",
+  "pool.disabled": "external worker pool is disabled (workerPool.enabled=false)",
+  "pool.noNodes": "no nodes configured in the worker pool",
+  "pool.nodeNotFound": "worker pool node \"{id}\" not found",
+  "pool.status.header": "external worker pool (enabled={enabled}, transport={transport}, queue={queue}):",
+  "pool.ping.header": "worker pool ping results:",
 };

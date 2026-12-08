@@ -2914,6 +2914,13 @@ export class DelegationStore {
     return Object.fromEntries(rows.map((r) => [r.status, r.n]));
   }
 
+  /** PLUG-485 (§4.1 п.2): remove persistent remote-check receipt from `plugin_meta`. */
+  deleteRemoteCheckReceipt(releaseId: number): void {
+    this.db
+      .prepare(`DELETE FROM plugin_meta WHERE key = ?`)
+      .run(`release_remote_checks:${releaseId}`);
+  }
+
   /** `plugin_meta` — durable service cursors (post-compaction reminder). */
   metaGet(key: string): string | undefined {
     return (
@@ -3602,6 +3609,9 @@ export class DelegationStore {
            WHERE id = ? AND status = 'auditing'`,
         )
         .run(...args, release.id);
+      if (info.changes > 0) {
+        this.deleteRemoteCheckReceipt(release.id);
+      }
       const freshRelease = this.getRelease(release.id);
       if (info.changes > 0 && freshRelease) {
         this.emitReleaseTransition(freshRelease, "failed", at);
@@ -3720,6 +3730,7 @@ export class DelegationStore {
            WHERE id = ? AND status = 'auditing'`,
         )
         .run(...args, release.id);
+      this.deleteRemoteCheckReceipt(release.id);
       const freshRelease = this.getRelease(release.id);
       if (freshRelease) this.emitReleaseTransition(freshRelease, "failed", at);
       return { changed: true, releaseId: release.id };
@@ -5305,6 +5316,7 @@ export class DelegationStore {
              WHERE id = ?`,
           )
           .run(Date.now(), id);
+        this.deleteRemoteCheckReceipt(id);
       }
       if (fields.status && prev && prev.status !== fields.status) {
         const row = this.getRelease(id);
@@ -5422,6 +5434,7 @@ export class DelegationStore {
         )
         .run(error, at, at, id);
       if (res.changes === 0) return false;
+      this.deleteRemoteCheckReceipt(id);
       if (!this.releaseHasRunningChecks(id)) {
         this.clearReleaseWorktreePath(id);
       }
@@ -5484,6 +5497,7 @@ export class DelegationStore {
         )
         .run(error, notice.text, notice.kind, at, at, id, stageVersion);
       if (res.changes === 0) return { ok: false };
+      this.deleteRemoteCheckReceipt(id);
       if (!this.releaseHasRunningChecks(id)) {
         this.clearReleaseWorktreePath(id);
       }
@@ -5530,6 +5544,9 @@ export class DelegationStore {
         )
         .run(...args, id, ...from);
       if (info.changes === 0) return false;
+      if (terminal) {
+        this.deleteRemoteCheckReceipt(id);
+      }
       // §18.5: событие выкладки — в той же транзакции, что и переход.
       const row = this.getRelease(id);
       if (row) this.emitReleaseTransition(row, to, at);

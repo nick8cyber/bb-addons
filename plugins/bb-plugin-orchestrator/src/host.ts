@@ -1,0 +1,2325 @@
+/**
+ * `bb.host` entry for bb-plugin-orchestrator (PLUG-485, §1.1, §2.2–§2.3, §3.1, §3.3–§3.4, ADR-0062).
+ *
+ * Runs inside the host-daemon worker process on external worker machines.
+ * Responsibilities:
+ * - Retains the worker via `context.experimental_retainWorker()` until `dispose()`
+ *   (prevents 5-min idle exit and false `daemonInstanceId` rotation).
+ * - Reports health (`sandbox_boot_id`, `runtimeAlive`, `bwrapAvailable`, RAM,
+ *   `min(guestFreeDiskMb, hostBackingFreeDiskMb)`).
+ * - Maintains bare Git cache (`refs/bb-cache/*`, `gc.auto=0`, `transfer.fsckObjects=true`)
+ *   under persistent `<experimental_paths.dataDir>/worker-pool`.
+ * - Receives 256 KiB streaming bundle chunks with SHA-256 and quota verification.
+ * - Materializes ephemeral worktrees under `<experimental_paths.tempDir>/worktrees/<leaseId>`
+ *   via `git clone --shared --no-checkout`, `refs/remotes/origin/<targetBranch>`,
+ *   and `/git-cache-objects` alternates rewrite.
+ * - Builds shared read-only `node_modules` cache under `flock` strictly inside
+ *   an isolated install `bwrap` sandbox (`npm ci --include=dev`, candidate `scripts` stripped).
+ * - Executes check commands strictly inside `bwrap --unshare-net` (fail-closed if unavailable)
+ *   with monotonic lease watchdog (`30 s` kill) and `2 MiB` UTF-8 stream cap.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as fsp from "node:fs/promises";
+import { freemem, hostname as osHostname } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
+import {
+  experimental_defineHostEntry,
+  type ExperimentalHostRpcContext,
+  type ExperimentalHostWorkerLease,
+} from "@get-bb/plugin-sdk/host";
+import {
+  BACKING_DISK_STATUS_MAX_AGE_MS,
+  BUNDLE_CHUNK_BYTES,
+  DEFAULT_BUNDLE_MAX_BYTES,
+  REMOTE_CHECK_STREAM_CAP_BYTES,
+  SHA40_RE,
+  SHA64_RE,
+  WORKER_LEASE_KILL_MS,
+  WORKER_POOL_PROTOCOL_VERSION,
+  computeCheckScriptDigest,
+  computeLockfileBundleDigest,
+  extractLocalCheckScriptPath,
+  isSafeIdentifier,
+  isValidAbsoluteSafePath,
+  sha256Hex,
+  truncateUtf8Tail,
+  workerPoolHostContract,
+  type DepsInstallScriptsPolicy,
+  type RemoteCheckVerdict,
+  type WorkerHeartbeatResponse,
+} from "./worker-pool-contract.js";
+
+const BWRAP_PROBE_CACHE_MS = 30_000;
+const MAX_CACHE_TIPS = 32;
+const DEFAULT_KILL_GRACE_MS = 5_000;
+const DEFAULT_TRANSFER_TTL_MS = 5 * 60_000;
+const DEFAULT_TRANSFER_SWEEP_INTERVAL_MS = 60_000;
+const SAFE_REF_RE = /^(?:HEAD|refs\/bb-bundle\/[A-Za-z0-9._/-]{1,180})$/;
+const ALLOWED_EXTRA_ENV_KEYS = new Set([
+  "BB_CHECK_LOCK_TIMEOUT_SEC",
+  "BB_CHECK_NO_LOCK",
+  "NODE_OPTIONS",
+  "FORCE_COLOR",
+]);
+
+export function isSafeBranchName(branch: string): boolean {
+  if (typeof branch !== "string" || branch.length === 0 || branch.length > 200) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$/.test(branch)) return false;
+  if (branch.startsWith("-") || branch.startsWith("/") || branch.endsWith("/")) {
+    return false;
+  }
+  if (
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    branch.includes("/.") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.includes(".lock/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function assertPathInsideDir(
+  parentDir: string,
+  candidatePath: string,
+  label: string,
+): string {
+  const resolvedParent = resolve(parentDir);
+  const resolvedCandidate = resolve(candidatePath);
+  if (
+    !resolvedCandidate.startsWith(`${resolvedParent}${sep}`) ||
+    resolvedCandidate === resolvedParent
+  ) {
+    throw new Error(`${label} escapes allowed root directory`);
+  }
+  return resolvedCandidate;
+}
+
+export interface ExecResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export interface BackingDiskReading {
+  hostBackingFreeDiskMb: number | null;
+  effectiveFreeDiskMb: number;
+  error: "host-backing-disk-stale" | "host-backing-disk-unreadable" | null;
+}
+
+export interface HostRuntimeOptions {
+  monotonicNowMs?: () => number;
+  wallNowMs?: () => number;
+  workerLeaseKillMs?: number;
+  leaseCheckIntervalMs?: number;
+  killGraceMs?: number;
+  transferTtlMs?: number;
+  transferSweepIntervalMs?: number;
+  daemonInstanceId?: string;
+  kernelBootId?: string;
+  probeBwrap?: () => Promise<boolean>;
+  readMemAvailableMb?: () => Promise<number>;
+  readGuestDiskMb?: (dir: string) => Promise<number>;
+  checkExecutables?: () => Promise<boolean>;
+  installDepsInSandbox?: (args: {
+    tmpBuildDir: string;
+    npmCacheDir: string;
+    policy: DepsInstallScriptsPolicy;
+  }) => Promise<ExecResult>;
+}
+
+function defaultMonotonicNowMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+export function resolveDefaultCacheRoot(dataDir: string): string {
+  return join(dataDir, "worker-pool");
+}
+
+export function resolveEphemeralWorktreeDir(
+  tempDir: string,
+  leaseId: string,
+): string {
+  if (!isSafeIdentifier(leaseId)) {
+    throw new Error(`Invalid leaseId: ${String(leaseId)}`);
+  }
+  const worktreesRoot = resolve(tempDir, "worktrees");
+  return assertPathInsideDir(
+    worktreesRoot,
+    join(worktreesRoot, leaseId),
+    "ephemeralWorktree",
+  );
+}
+
+export async function readKernelBootId(): Promise<string> {
+  try {
+    const raw = (
+      await fsp.readFile("/proc/sys/kernel/random/boot_id", "utf8")
+    ).trim();
+    if (raw) return raw;
+  } catch {}
+  return `host-${osHostname() || process.platform}`;
+}
+
+export async function readMemAvailableMb(): Promise<number> {
+  if (process.platform === "linux") {
+    try {
+      const meminfo = await fsp.readFile("/proc/meminfo", "utf8");
+      const m = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo);
+      if (m) return Math.floor(Number(m[1]) / 1024);
+    } catch {}
+  }
+  return Math.floor(freemem() / 1_048_576);
+}
+
+export async function readGuestFreeDiskMb(dir: string): Promise<number> {
+  await fsp.mkdir(dir, { recursive: true });
+  const stat = await fsp.statfs(dir);
+  const bytes = BigInt(stat.bavail) * BigInt(stat.bsize);
+  return Number(bytes / 1_048_576n);
+}
+
+/**
+ * Read optional host backing disk status file (§2.2).
+ * Supports JSON `{ freeMb, updatedAtMs }` or single-line non-negative integer
+ * (freshness from `stat.mtimeMs`). Missing/unreadable/invalid/stale (> 120s)
+ * fails closed with `0`.
+ */
+export async function readBackingDiskStatus(
+  statusPath: string | undefined,
+  guestFreeDiskMb: number,
+  nowEpochMs: number = Date.now(),
+): Promise<BackingDiskReading> {
+  if (!statusPath) {
+    return {
+      hostBackingFreeDiskMb: null,
+      effectiveFreeDiskMb: guestFreeDiskMb,
+      error: null,
+    };
+  }
+  if (!isValidAbsoluteSafePath(statusPath)) {
+    return {
+      hostBackingFreeDiskMb: 0,
+      effectiveFreeDiskMb: 0,
+      error: "host-backing-disk-unreadable",
+    };
+  }
+  let raw: string;
+  let mtimeMs: number;
+  try {
+    const [content, st] = await Promise.all([
+      fsp.readFile(statusPath, "utf8"),
+      fsp.stat(statusPath),
+    ]);
+    raw = content.trim();
+    mtimeMs = st.mtimeMs;
+  } catch {
+    return {
+      hostBackingFreeDiskMb: 0,
+      effectiveFreeDiskMb: 0,
+      error: "host-backing-disk-unreadable",
+    };
+  }
+  if (!raw) {
+    return {
+      hostBackingFreeDiskMb: 0,
+      effectiveFreeDiskMb: 0,
+      error: "host-backing-disk-unreadable",
+    };
+  }
+
+  let freeMb: number | null = null;
+  let updatedAtMs: number | null = null;
+
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof parsed.freeMb === "number" &&
+        Number.isFinite(parsed.freeMb) &&
+        parsed.freeMb >= 0 &&
+        typeof parsed.updatedAtMs === "number" &&
+        Number.isFinite(parsed.updatedAtMs) &&
+        parsed.updatedAtMs > 0
+      ) {
+        freeMb = Math.floor(parsed.freeMb);
+        updatedAtMs = parsed.updatedAtMs;
+      }
+    } catch {}
+  } else if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n >= 0) {
+      freeMb = n;
+      updatedAtMs = mtimeMs;
+    }
+  }
+
+  if (freeMb === null || updatedAtMs === null) {
+    return {
+      hostBackingFreeDiskMb: 0,
+      effectiveFreeDiskMb: 0,
+      error: "host-backing-disk-unreadable",
+    };
+  }
+
+  if (nowEpochMs - updatedAtMs > BACKING_DISK_STATUS_MAX_AGE_MS) {
+    return {
+      hostBackingFreeDiskMb: 0,
+      effectiveFreeDiskMb: 0,
+      error: "host-backing-disk-stale",
+    };
+  }
+
+  return {
+    hostBackingFreeDiskMb: freeMb,
+    effectiveFreeDiskMb: Math.min(guestFreeDiskMb, freeMb),
+    error: null,
+  };
+}
+
+/**
+ * Strip the `scripts` object from a candidate `package.json` so no lifecycle
+ * script (`preinstall`/`install`/`postinstall`/`prepare`) of the candidate
+ * ever executes during cache population (§3.3 п.2).
+ */
+export function stripPackageJsonScripts(rawPackageJson: string): string {
+  const parsed = JSON.parse(rawPackageJson) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("package.json must be a JSON object");
+  }
+  const clone: Record<string, unknown> = { ...parsed };
+  delete clone.scripts;
+  return JSON.stringify(clone, null, 2) + "\n";
+}
+
+/**
+ * Validate `package-lock.json` under `depsInstallScripts: "sandbox-registry-only"` (§3.3 п.2):
+ * fail-closed on lockfileVersion < 2 or missing `packages`; EVERY non-root entry
+ * in `packages` (regardless of `hasInstallScript`) must have `link !== true`,
+ * `resolved` under `https://registry.npmjs.org/`, and a non-empty `integrity` hash.
+ */
+export function validateRegistryOnlyLockfile(
+  rawLockfile: string,
+): { ok: true } | { ok: false; reason: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLockfile);
+  } catch (e) {
+    return { ok: false, reason: `invalid package-lock.json: ${(e as Error).message}` };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "package-lock.json must be a JSON object" };
+  }
+  const root = parsed as Record<string, unknown>;
+  if (
+    typeof root.lockfileVersion !== "number" ||
+    !Number.isInteger(root.lockfileVersion) ||
+    root.lockfileVersion < 2
+  ) {
+    return {
+      ok: false,
+      reason: `deps-policy-violation: lockfileVersion must be >= 2 (got ${String(root.lockfileVersion)})`,
+    };
+  }
+  const packages = root.packages;
+  if (!packages || typeof packages !== "object" || Array.isArray(packages)) {
+    return {
+      ok: false,
+      reason: "deps-policy-violation: package-lock.json missing valid packages map",
+    };
+  }
+  for (const [pkgPath, entry] of Object.entries(
+    packages as Record<string, unknown>,
+  )) {
+    if (pkgPath === "") continue; // candidate root itself (its scripts are stripped)
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: invalid package entry for ${pkgPath}`,
+      };
+    }
+    const e = entry as Record<string, unknown>;
+    if (e.link === true) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} uses forbidden link: true`,
+      };
+    }
+    const resolved = typeof e.resolved === "string" ? e.resolved.trim() : "";
+    const integrity = typeof e.integrity === "string" ? e.integrity.trim() : "";
+    let validOrigin = false;
+    if (resolved.startsWith("https://registry.npmjs.org/")) {
+      try {
+        validOrigin = new URL(resolved).origin === "https://registry.npmjs.org";
+      } catch {
+        validOrigin = false;
+      }
+    }
+    if (!validOrigin) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} has non-registry resolved URL (${resolved || "missing"})`,
+      };
+    }
+    if (!integrity) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} missing integrity`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function buildSafePathEnv(execPath: string = process.execPath): string {
+  const base = ["/usr/local/bin", "/usr/bin", "/bin"];
+  if (execPath) {
+    const nodeBinDir = resolve(dirname(execPath));
+    const inMountedSystemPrefix =
+      nodeBinDir.startsWith("/usr/") || nodeBinDir.startsWith("/bin/");
+    if (
+      inMountedSystemPrefix &&
+      isValidAbsoluteSafePath(nodeBinDir) &&
+      !base.includes(nodeBinDir)
+    ) {
+      base.unshift(nodeBinDir);
+    }
+  }
+  return base.join(":");
+}
+
+/**
+ * Build `bwrap` arguments for the isolated install sandbox (`npm ci --include=dev`,
+ * WITHOUT `--unshare-net`, WITH read-only DNS/TLS `/etc/*` binds per architect hint 1).
+ */
+export function buildInstallBwrapArgs(opts: {
+  tmpBuildDir: string;
+  npmCacheDir: string;
+  policy: DepsInstallScriptsPolicy;
+  hasLib64?: boolean;
+  hasEtcAlternatives?: boolean;
+}): string[] {
+  const hasLib64 = opts.hasLib64 ?? existsSync("/lib64");
+  const hasEtcAlternatives =
+    opts.hasEtcAlternatives ?? existsSync("/etc/alternatives");
+  const args: string[] = [
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--die-with-parent",
+    "--new-session",
+    "--clearenv",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind",
+    "/bin",
+    "/bin",
+    "--ro-bind",
+    "/lib",
+    "/lib",
+  ];
+  if (hasLib64) {
+    args.push("--ro-bind", "/lib64", "/lib64");
+  }
+  if (hasEtcAlternatives) {
+    args.push("--ro-bind", "/etc/alternatives", "/etc/alternatives");
+  }
+  // Network/TLS resolution files for install sandbox only (never in check sandbox)
+  for (const etcPath of [
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/pki",
+  ]) {
+    args.push("--ro-bind-try", etcPath, etcPath);
+  }
+  args.push(
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--bind",
+    opts.tmpBuildDir,
+    "/build",
+    "--bind",
+    opts.npmCacheDir,
+    "/npm-cache",
+    "--chdir",
+    "/build",
+    "--setenv",
+    "PATH",
+    buildSafePathEnv(),
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "npm_config_cache",
+    "/npm-cache",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+    "--",
+    "npm",
+    "ci",
+    "--include=dev",
+  );
+  if (opts.policy === "ignore") {
+    args.push("--ignore-scripts");
+  }
+  return args;
+}
+
+/**
+ * Build `bwrap --unshare-net` arguments for executing check commands (§3.4).
+ * Strictly no `/etc/resolv.conf`, no host home/secrets, `--ro-bind` for
+ * `/git-cache-objects` and every cached `node_modules` directory.
+ */
+export function buildCheckBwrapArgs(opts: {
+  ephemeralWorktree: string;
+  bareObjectsDir: string;
+  depsMounts: readonly { hostNodeModulesDir: string; relDir: string }[];
+  command: string;
+  extraEnv?: Record<string, string>;
+  hasLib64?: boolean;
+  hasEtcAlternatives?: boolean;
+}): string[] {
+  const hasLib64 = opts.hasLib64 ?? existsSync("/lib64");
+  const hasEtcAlternatives =
+    opts.hasEtcAlternatives ?? existsSync("/etc/alternatives");
+  const args: string[] = [
+    "--unshare-net",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--die-with-parent",
+    "--new-session",
+    "--clearenv",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind",
+    "/bin",
+    "/bin",
+    "--ro-bind",
+    "/lib",
+    "/lib",
+  ];
+  if (hasLib64) {
+    args.push("--ro-bind", "/lib64", "/lib64");
+  }
+  if (hasEtcAlternatives) {
+    args.push("--ro-bind", "/etc/alternatives", "/etc/alternatives");
+  }
+  args.push(
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--bind",
+    opts.ephemeralWorktree,
+    "/workspace",
+    "--ro-bind",
+    opts.bareObjectsDir,
+    "/git-cache-objects",
+  );
+  for (const mount of opts.depsMounts) {
+    const target =
+      mount.relDir === "." || mount.relDir === ""
+        ? "/workspace/node_modules"
+        : `/workspace/${mount.relDir}/node_modules`;
+    args.push("--ro-bind", mount.hostNodeModulesDir, target);
+  }
+  args.push(
+    "--chdir",
+    "/workspace",
+    "--setenv",
+    "PATH",
+    buildSafePathEnv(),
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "CI",
+    "true",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+  );
+  if (opts.extraEnv) {
+    for (const [k, v] of Object.entries(opts.extraEnv)) {
+      if (ALLOWED_EXTRA_ENV_KEYS.has(k) && typeof v === "string") {
+        args.push("--setenv", k, v);
+      }
+    }
+  }
+  args.push("--", "/bin/sh", "-c", opts.command);
+  return args;
+}
+
+function runCommandAsync(
+  bin: string,
+  args: readonly string[],
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+    maxCaptureBytes?: number;
+  } = {},
+): Promise<ExecResult> {
+  return new Promise((resolvePromise) => {
+    const cap = opts.maxCaptureBytes ?? REMOTE_CHECK_STREAM_CAP_BYTES * 2;
+    let child: ChildProcess;
+    try {
+      child = spawn(bin, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolvePromise({
+        exitCode: 127,
+        stdout: "",
+        stderr: (e as Error).message,
+        timedOut: false,
+      });
+      return;
+    }
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outLen = 0;
+    let errLen = 0;
+    let timedOut = false;
+
+    const pushChunk = (arr: Buffer[], lenRef: "out" | "err", chunk: Buffer) => {
+      arr.push(chunk);
+      if (lenRef === "out") {
+        outLen += chunk.length;
+        while (outLen > cap && arr.length > 1) {
+          outLen -= arr.shift()!.length;
+        }
+        if (outLen > cap && arr.length === 1) {
+          arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+          outLen = arr[0]!.length;
+        }
+      } else {
+        errLen += chunk.length;
+        while (errLen > cap && arr.length > 1) {
+          errLen -= arr.shift()!.length;
+        }
+        if (errLen > cap && arr.length === 1) {
+          arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+          errLen = arr[0]!.length;
+        }
+      }
+    };
+
+    child.stdout?.on("data", (d: Buffer) => pushChunk(outChunks, "out", d));
+    child.stderr?.on("data", (d: Buffer) => pushChunk(errChunks, "err", d));
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    if (opts.timeoutMs && opts.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, DEFAULT_KILL_GRACE_MS);
+        killTimer.unref?.();
+      }, opts.timeoutMs);
+      timer.unref?.();
+    }
+
+    child.once("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: 127,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: err.message,
+        timedOut,
+      });
+    });
+
+    child.once("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: code,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+        timedOut,
+      });
+    });
+  });
+}
+
+function runGitBufferAsync(
+  repoPath: string,
+  args: readonly string[],
+  timeoutMs: number = 30_000,
+): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    let child: ChildProcess;
+    try {
+      child = spawn("git", ["-C", repoPath, ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolvePromise({
+        exitCode: 127,
+        stdout: Buffer.alloc(0),
+        stderr: (e as Error).message,
+      });
+      return;
+    }
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => outChunks.push(d));
+    child.stderr?.on("data", (d: Buffer) => errChunks.push(d));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, DEFAULT_KILL_GRACE_MS);
+        killTimer.unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    child.once("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: 127,
+        stdout: Buffer.alloc(0),
+        stderr: err.message,
+      });
+    });
+    child.once("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: code,
+        stdout: Buffer.concat(outChunks),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+interface GitTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+}
+
+class SymlinkForbiddenError extends Error {
+  readonly code = "symlink-forbidden";
+  constructor(message: string) {
+    super(message);
+    this.name = "SymlinkForbiddenError";
+  }
+}
+
+async function listGitTreeEntries(
+  repoPath: string,
+  commitRef: string,
+): Promise<Map<string, GitTreeEntry>> {
+  const res = await runGitBufferAsync(repoPath, ["ls-tree", "-r", "-z", commitRef]);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ls-tree ${commitRef} failed: ${res.stderr.trim()}`);
+  }
+  const map = new Map<string, GitTreeEntry>();
+  const raw = res.stdout.toString("utf8");
+  for (const record of raw.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const meta = record.slice(0, tabIdx).split(" ");
+    const relPath = record.slice(tabIdx + 1);
+    if (meta.length >= 3 && relPath) {
+      map.set(relPath, { mode: meta[0]!, type: meta[1]!, oid: meta[2]! });
+    }
+  }
+  return map;
+}
+
+function assertNoSymlinkPrefix(
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): void {
+  const parts = relPath.split("/").filter(Boolean);
+  let prefix = "";
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    const entry = treeMap.get(prefix);
+    if (entry && entry.mode === "120000") {
+      throw new SymlinkForbiddenError(
+        `symlink forbidden in commit tree at ${prefix}`,
+      );
+    }
+  }
+}
+
+async function readRegularBlobFromTree(
+  repoPath: string,
+  commitRef: string,
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): Promise<Buffer | null> {
+  assertNoSymlinkPrefix(treeMap, relPath);
+  const entry = treeMap.get(relPath);
+  if (!entry) return null;
+  if (
+    entry.type !== "blob" ||
+    (entry.mode !== "100644" && entry.mode !== "100755")
+  ) {
+    throw new SymlinkForbiddenError(
+      `non-regular git entry at ${relPath} (mode ${entry.mode}, type ${entry.type})`,
+    );
+  }
+  const blobRes = await runGitBufferAsync(repoPath, [
+    "cat-file",
+    "blob",
+    `${commitRef}:${relPath}`,
+  ]);
+  if (blobRes.exitCode !== 0) {
+    throw new Error(
+      `git cat-file blob ${commitRef}:${relPath} failed: ${blobRes.stderr.trim()}`,
+    );
+  }
+  return blobRes.stdout;
+}
+
+async function ensureSafeWorktreeMountPoint(
+  ephemeralWorktree: string,
+  relDir: string,
+): Promise<string> {
+  if (relDir !== ".") {
+    if (
+      relDir.startsWith("/") ||
+      relDir.includes("\0") ||
+      relDir.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      throw new SymlinkForbiddenError(`unsafe deps relDir: ${relDir}`);
+    }
+  }
+  const realWorktree = await fsp.realpath(ephemeralWorktree);
+  const segments =
+    relDir === "." ? ["node_modules"] : [...relDir.split("/"), "node_modules"];
+  let cur = realWorktree;
+  for (const seg of segments) {
+    cur = assertPathInsideDir(realWorktree, join(cur, seg), "mountPoint");
+    try {
+      const st = await fsp.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new SymlinkForbiddenError(
+          `symlink forbidden on mount path segment: ${seg}`,
+        );
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`mount path segment is not a directory: ${seg}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await fsp.mkdir(cur);
+      } else {
+        throw err;
+      }
+    }
+  }
+  const realMount = await fsp.realpath(cur);
+  assertPathInsideDir(realWorktree, realMount, "mountPoint");
+  return realMount;
+}
+
+async function defaultProbeBwrap(): Promise<boolean> {
+  const args = [
+    "--unshare-net",
+    "--unshare-pid",
+    "--die-with-parent",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind",
+    "/bin",
+    "/bin",
+    "--ro-bind",
+    "/lib",
+    "/lib",
+  ];
+  if (existsSync("/lib64")) {
+    args.push("--ro-bind", "/lib64", "/lib64");
+  }
+  args.push("--proc", "/proc", "--dev", "/dev", "--", "true");
+  const res = await runCommandAsync("bwrap", args, { timeoutMs: 5_000 });
+  return res.exitCode === 0 && !res.timedOut;
+}
+
+async function defaultCheckExecutables(): Promise<boolean> {
+  const [gitR, nodeR, flockR] = await Promise.all([
+    runCommandAsync("git", ["--version"], { timeoutMs: 3_000 }),
+    runCommandAsync("node", ["--version"], { timeoutMs: 3_000 }),
+    runCommandAsync("flock", ["--version"], { timeoutMs: 3_000 }),
+  ]);
+  return gitR.exitCode === 0 && nodeR.exitCode === 0 && flockR.exitCode === 0;
+}
+
+/**
+ * Hold an OS-level exclusive `flock` on `lockPath` without blocking the Node
+ * event loop, executing `fn` while locked and releasing automatically on exit.
+ */
+export async function withFlock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  await fsp.mkdir(dirname(lockPath), { recursive: true });
+  const holder = spawn(
+    "flock",
+    ["-x", lockPath, "/bin/sh", "-c", "printf 'LOCKED\\n'; read _"],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  await new Promise<void>((resolveLock, rejectLock) => {
+    let out = "";
+    let err = "";
+    const onData = (d: Buffer) => {
+      out += d.toString("utf8");
+      if (out.includes("LOCKED")) {
+        holder.stdout?.off("data", onData);
+        resolveLock();
+      }
+    };
+    holder.stdout?.on("data", onData);
+    holder.stderr?.on("data", (d: Buffer) => {
+      err += d.toString("utf8");
+    });
+    holder.once("error", (e) => rejectLock(e));
+    holder.once("close", (code) => {
+      if (!out.includes("LOCKED")) {
+        rejectLock(new Error(`flock failed (exit ${code}): ${err.trim()}`));
+      }
+    });
+  });
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      holder.stdin?.end("\n");
+    } catch {}
+    await new Promise<void>((resolveClose) => {
+      const t = setTimeout(() => {
+        try {
+          holder.kill("SIGKILL");
+        } catch {}
+        resolveClose();
+      }, 2_000);
+      t.unref?.();
+      holder.once("close", () => {
+        clearTimeout(t);
+        resolveClose();
+      });
+    });
+  }
+}
+
+async function chmodReadOnlyRecursive(targetPath: string): Promise<void> {
+  const st = await fsp.lstat(targetPath);
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    const entries = await fsp.readdir(targetPath);
+    for (const entry of entries) {
+      await chmodReadOnlyRecursive(join(targetPath, entry));
+    }
+    await fsp.chmod(targetPath, st.mode & ~0o222);
+  } else {
+    await fsp.chmod(targetPath, st.mode & ~0o222);
+  }
+}
+
+async function chmodWritableRecursiveForRemoval(targetPath: string): Promise<void> {
+  try {
+    const st = await fsp.lstat(targetPath);
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      await fsp.chmod(targetPath, st.mode | 0o700);
+      const entries = await fsp.readdir(targetPath);
+      for (const entry of entries) {
+        await chmodWritableRecursiveForRemoval(join(targetPath, entry));
+      }
+    } else {
+      await fsp.chmod(targetPath, st.mode | 0o600);
+    }
+  } catch {}
+}
+
+/**
+ * Determine which directories with `package-lock.json` should be prepared and
+ * mounted into the check sandbox (§3.3 п.1).
+ */
+export function selectDepsDirsForDiff(args: {
+  allLockfileRelPaths: readonly string[];
+  changedFiles: readonly string[] | null;
+}): string[] {
+  const lockDirs = new Set<string>();
+  for (const rel of args.allLockfileRelPaths) {
+    const norm = rel.replace(/^\.\//, "");
+    if (norm === "package-lock.json") {
+      lockDirs.add(".");
+    } else if (norm.endsWith("/package-lock.json")) {
+      lockDirs.add(norm.slice(0, -"/package-lock.json".length));
+    }
+  }
+  if (lockDirs.size === 0) return [];
+  if (args.changedFiles === null) {
+    return [...lockDirs].sort();
+  }
+  const selected = new Set<string>();
+  if (lockDirs.has(".")) selected.add(".");
+  const scriptChanged = args.changedFiles.includes(
+    "scripts/check-changed-plugins.sh",
+  );
+  if (scriptChanged && lockDirs.has("plugins/bb-plugin-orchestrator")) {
+    selected.add("plugins/bb-plugin-orchestrator");
+  }
+  for (const file of args.changedFiles) {
+    for (const dir of lockDirs) {
+      if (dir === ".") continue;
+      if (file === dir || file.startsWith(`${dir}/`)) {
+        selected.add(dir);
+      }
+    }
+  }
+  return [...selected].sort();
+}
+
+interface TransferState {
+  path: string;
+  expectedSeq: number;
+  bytes: number;
+  maxBytes: number;
+  hash: ReturnType<typeof createHash>;
+  lastChunkMonoMs: number;
+}
+
+interface ActiveCheckLease {
+  leaseId: string;
+  lastRenewMonoMs: number;
+  leaseAliveAtFinish: boolean;
+  killedByLease: boolean;
+  cancelled: boolean;
+  pgid: number | null;
+  worktreeDir: string;
+  killProcessGroup: () => void;
+}
+
+export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
+  const monotonicNowMs = opts.monotonicNowMs ?? defaultMonotonicNowMs;
+  const wallNowMs = opts.wallNowMs ?? (() => Date.now());
+  const workerLeaseKillMs = opts.workerLeaseKillMs ?? WORKER_LEASE_KILL_MS;
+  const leaseCheckIntervalMs = opts.leaseCheckIntervalMs ?? 500;
+  const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const transferTtlMs = opts.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
+  const transferSweepIntervalMs =
+    opts.transferSweepIntervalMs ?? DEFAULT_TRANSFER_SWEEP_INTERVAL_MS;
+  const daemonInstanceId = opts.daemonInstanceId ?? randomUUID();
+
+  let kernelBootIdPromise: Promise<string> | null = opts.kernelBootId
+    ? Promise.resolve(opts.kernelBootId)
+    : null;
+  const getSandboxBootId = async (): Promise<string> => {
+    if (!kernelBootIdPromise) kernelBootIdPromise = readKernelBootId();
+    const k = await kernelBootIdPromise;
+    return `${k}:${daemonInstanceId}`;
+  };
+
+  let retainedLease: ExperimentalHostWorkerLease | null = null;
+  let disposed = false;
+  let orphanCleanupPromise: Promise<void> | null = null;
+  const cleanedTransferDirs = new Map<string, Promise<void>>();
+  let bwrapCache: { value: boolean; monoMs: number } | null = null;
+
+  const transfers = new Map<string, TransferState>();
+  const activeLeases = new Map<string, ActiveCheckLease>();
+  let leaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let transferSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  const sweepAbandonedTransfers = async (): Promise<number> => {
+    const nowMono = monotonicNowMs();
+    let removed = 0;
+    for (const [id, state] of [...transfers.entries()]) {
+      if (nowMono - state.lastChunkMonoMs >= transferTtlMs) {
+        transfers.delete(id);
+        await fsp.rm(state.path, { force: true }).catch(() => {});
+        removed += 1;
+      }
+    }
+    if (transfers.size === 0 && transferSweepTimer) {
+      clearInterval(transferSweepTimer);
+      transferSweepTimer = null;
+    }
+    return removed;
+  };
+
+  const ensureTransferSweepTimer = () => {
+    if (transferSweepTimer) return;
+    transferSweepTimer = setInterval(() => {
+      void sweepAbandonedTransfers().catch(() => {});
+    }, transferSweepIntervalMs);
+    transferSweepTimer.unref?.();
+  };
+
+  const cleanupStaleTransferDirOnce = async (transfersDir: string): Promise<void> => {
+    const key = resolve(transfersDir);
+    let p = cleanedTransferDirs.get(key);
+    if (!p) {
+      p = (async () => {
+        try {
+          const activePaths = new Set([...transfers.values()].map((s) => resolve(s.path)));
+          const entries = await fsp.readdir(key);
+          for (const entry of entries) {
+            if (!entry.endsWith(".bundle")) continue;
+            const full = resolve(key, entry);
+            if (activePaths.has(full)) continue;
+            await fsp.rm(full, { force: true }).catch(() => {});
+          }
+        } catch {}
+      })();
+      cleanedTransferDirs.set(key, p);
+    }
+    await p;
+  };
+
+  const probeBwrapFresh = async (): Promise<boolean> => {
+    const value = await (opts.probeBwrap ?? defaultProbeBwrap)();
+    bwrapCache = { value, monoMs: monotonicNowMs() };
+    return value;
+  };
+
+  const probeBwrapCached = async (): Promise<boolean> => {
+    const nowMono = monotonicNowMs();
+    if (bwrapCache && nowMono - bwrapCache.monoMs < BWRAP_PROBE_CACHE_MS) {
+      return bwrapCache.value;
+    }
+    return probeBwrapFresh();
+  };
+
+  const startLeaseWatchdog = () => {
+    if (leaseWatchdogTimer) return;
+    leaseWatchdogTimer = setInterval(() => {
+      const nowMono = monotonicNowMs();
+      for (const lease of activeLeases.values()) {
+        if (lease.killedByLease || lease.cancelled) continue;
+        if (nowMono - lease.lastRenewMonoMs >= workerLeaseKillMs) {
+          lease.killedByLease = true;
+          lease.leaseAliveAtFinish = false;
+          lease.killProcessGroup();
+        }
+      }
+      if (activeLeases.size === 0 && leaseWatchdogTimer) {
+        clearInterval(leaseWatchdogTimer);
+        leaseWatchdogTimer = null;
+      }
+    }, leaseCheckIntervalMs);
+    leaseWatchdogTimer.unref?.();
+  };
+
+  const ensureActivated = async (
+    context: ExperimentalHostRpcContext,
+  ): Promise<void> => {
+    if (!retainedLease && typeof context.experimental_retainWorker === "function") {
+      retainedLease = context.experimental_retainWorker();
+      context.lifecycle?.signal?.addEventListener(
+        "abort",
+        () => {
+          void dispose();
+        },
+        { once: true },
+      );
+    }
+    if (!orphanCleanupPromise) {
+      orphanCleanupPromise = (async () => {
+        const worktreesRoot = join(context.experimental_paths.tempDir, "worktrees");
+        try {
+          const entries = await fsp.readdir(worktreesRoot);
+          for (const entry of entries) {
+            const full = join(worktreesRoot, entry);
+            await chmodWritableRecursiveForRemoval(full);
+            await fsp.rm(full, { recursive: true, force: true });
+          }
+        } catch {}
+        const defaultTransfersDir = join(
+          resolveDefaultCacheRoot(context.experimental_paths.dataDir),
+          "transfers",
+        );
+        await cleanupStaleTransferDirOnce(defaultTransfersDir);
+      })();
+    }
+    await orphanCleanupPromise;
+  };
+
+  const resolveCacheRoot = (
+    inputCacheRoot: string | undefined,
+    context: ExperimentalHostRpcContext,
+  ): string => {
+    if (inputCacheRoot && inputCacheRoot.trim()) {
+      if (!isValidAbsoluteSafePath(inputCacheRoot)) {
+        throw new Error("Invalid cacheRoot path");
+      }
+      return resolve(inputCacheRoot);
+    }
+    return resolveDefaultCacheRoot(context.experimental_paths.dataDir);
+  };
+
+  const bareRepoInitInFlight = new Map<string, Promise<string>>();
+
+  const ensureBareCacheRepo = async (
+    cacheRoot: string,
+    repoKey: string,
+  ): Promise<string> => {
+    const reposRoot = join(cacheRoot, "repos");
+    const bareRepo = assertPathInsideDir(
+      reposRoot,
+      join(reposRoot, `${repoKey}.git`),
+      "bareRepo",
+    );
+    const existing = bareRepoInitInFlight.get(bareRepo);
+    if (existing) return existing;
+
+    const initPromise = (async () => {
+      if (!existsSync(join(bareRepo, "HEAD"))) {
+        await fsp.mkdir(bareRepo, { recursive: true });
+        const initRes = await runCommandAsync("git", ["init", "--bare", "-q", bareRepo]);
+        if (initRes.exitCode !== 0) {
+          throw new Error(`git init --bare failed: ${initRes.stderr.trim()}`);
+        }
+      }
+      // Always enforce §3.1 invariants on bare cache
+      for (const [k, v] of [
+        ["gc.auto", "0"],
+        ["transfer.fsckObjects", "true"],
+        ["fetch.fsckObjects", "true"],
+        ["receive.fsckObjects", "true"],
+      ] as const) {
+        const cfg = await runCommandAsync("git", ["-C", bareRepo, "config", k, v]);
+        if (cfg.exitCode !== 0) {
+          throw new Error(`git config ${k}=${v} failed: ${cfg.stderr.trim()}`);
+        }
+      }
+      return bareRepo;
+    })();
+
+    bareRepoInitInFlight.set(bareRepo, initPromise);
+    try {
+      return await initPromise;
+    } finally {
+      if (bareRepoInitInFlight.get(bareRepo) === initPromise) {
+        bareRepoInitInFlight.delete(bareRepo);
+      }
+    }
+  };
+
+  const pruneBareCacheTips = async (
+    bareRepo: string,
+    protectedShas: readonly string[],
+  ): Promise<void> => {
+    const lruPath = join(bareRepo, "bb-cache-lru.json");
+    let lru: Record<string, number> = {};
+    try {
+      const raw = await fsp.readFile(lruPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        lru = parsed as Record<string, number>;
+      }
+    } catch {}
+
+    const nowMs = wallNowMs();
+    for (const sha of protectedShas) {
+      if (SHA40_RE.test(sha)) lru[sha] = nowMs;
+    }
+
+    const listRes = await runCommandAsync("git", [
+      "-C",
+      bareRepo,
+      "for-each-ref",
+      "--format=%(refname) %(objectname)",
+      "refs/bb-cache/",
+    ]);
+    if (listRes.exitCode === 0) {
+      const refs = listRes.stdout
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [refname, sha] = line.split(" ");
+          return { refname: refname!, sha: sha ?? "", ts: lru[sha ?? ""] ?? 0 };
+        });
+      if (refs.length > MAX_CACHE_TIPS) {
+        const protectSet = new Set(protectedShas);
+        const sorted = [...refs].sort((a, b) => b.ts - a.ts);
+        const toRemove = sorted.slice(MAX_CACHE_TIPS);
+        for (const item of toRemove) {
+          if (protectSet.has(item.sha)) continue;
+          await runCommandAsync("git", [
+            "-C",
+            bareRepo,
+            "update-ref",
+            "-d",
+            item.refname,
+          ]);
+          delete lru[item.sha];
+        }
+      }
+    }
+    try {
+      await fsp.writeFile(lruPath, JSON.stringify(lru), "utf8");
+    } catch {}
+  };
+
+  const prepareDepsCache = async (args: {
+    cacheRoot: string;
+    worktreeDir: string;
+    treeMap: ReadonlyMap<string, GitTreeEntry>;
+    relDir: string;
+    lockBuf: Buffer;
+    policy: DepsInstallScriptsPolicy;
+  }): Promise<{ hostNodeModulesDir: string; relDir: string }> => {
+    const pkgRelPath =
+      args.relDir === "." ? "package.json" : `${args.relDir}/package.json`;
+    const pkgBuf = await readRegularBlobFromTree(
+      args.worktreeDir,
+      "HEAD",
+      args.treeMap,
+      pkgRelPath,
+    );
+    if (!pkgBuf) {
+      throw new Error(`missing regular package.json in commit tree at ${pkgRelPath}`);
+    }
+    const lockRaw = args.lockBuf.toString("utf8");
+    const pkgRaw = pkgBuf.toString("utf8");
+    const lockSha = sha256Hex(args.lockBuf);
+    const depsKey = `${lockSha}-${process.version}-${process.arch}`;
+    const depsBase = join(args.cacheRoot, "deps");
+    const depsDir = assertPathInsideDir(depsBase, join(depsBase, depsKey), "depsDir");
+    const readyPath = join(depsDir, ".ready.json");
+    const lockFile = assertPathInsideDir(
+      depsBase,
+      join(depsBase, `${depsKey}.lock`),
+      "depsLock",
+    );
+
+    const isReady = async (): Promise<boolean> => {
+      try {
+        const raw = await fsp.readFile(readyPath, "utf8");
+        const meta = JSON.parse(raw) as Record<string, unknown>;
+        return (
+          meta.lockfileSha256 === lockSha &&
+          meta.nodeVersion === process.version &&
+          meta.arch === process.arch &&
+          meta.depsInstallMode === args.policy &&
+          existsSync(join(depsDir, "node_modules"))
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    if (await isReady()) {
+      return { hostNodeModulesDir: join(depsDir, "node_modules"), relDir: args.relDir };
+    }
+
+    await withFlock(lockFile, async () => {
+      if (await isReady()) return;
+
+      if (args.policy === "sandbox-registry-only") {
+        const check = validateRegistryOnlyLockfile(lockRaw);
+        if (!check.ok) {
+          throw new Error(check.reason);
+        }
+      }
+
+      const nonce = randomUUID().slice(0, 12);
+      const tmpBuildDir = join(depsBase, `${depsKey}.tmp-${nonce}`);
+      const npmCacheDir = join(args.cacheRoot, "npm-cache");
+      await fsp.mkdir(tmpBuildDir, { recursive: true });
+      await fsp.mkdir(npmCacheDir, { recursive: true });
+      try {
+        const strippedPkg = stripPackageJsonScripts(pkgRaw);
+        await fsp.writeFile(join(tmpBuildDir, "package.json"), strippedPkg, "utf8");
+        await fsp.writeFile(join(tmpBuildDir, "package-lock.json"), lockRaw, "utf8");
+
+        const installRes = opts.installDepsInSandbox
+          ? await opts.installDepsInSandbox({
+              tmpBuildDir,
+              npmCacheDir,
+              policy: args.policy,
+            })
+          : await runCommandAsync(
+              "bwrap",
+              buildInstallBwrapArgs({
+                tmpBuildDir,
+                npmCacheDir,
+                policy: args.policy,
+              }),
+              { timeoutMs: 10 * 60_000 },
+            );
+
+        if (installRes.exitCode !== 0 || installRes.timedOut) {
+          throw new Error(
+            `sandboxed npm ci failed (exit ${installRes.exitCode}): ${installRes.stderr.slice(-500)}`,
+          );
+        }
+
+        // Remove stale/different-mode depsDir before atomic rename
+        if (existsSync(depsDir)) {
+          await chmodWritableRecursiveForRemoval(depsDir);
+          await fsp.rm(depsDir, { recursive: true, force: true });
+        }
+        await fsp.rename(tmpBuildDir, depsDir);
+        const nmDir = join(depsDir, "node_modules");
+        if (existsSync(nmDir)) {
+          await chmodReadOnlyRecursive(nmDir);
+        }
+        await fsp.writeFile(
+          readyPath,
+          JSON.stringify({
+            lockfileSha256: lockSha,
+            nodeVersion: process.version,
+            arch: process.arch,
+            depsInstallMode: args.policy,
+            builtAt: wallNowMs(),
+          }),
+          "utf8",
+        );
+      } catch (err) {
+        await chmodWritableRecursiveForRemoval(tmpBuildDir);
+        await fsp.rm(tmpBuildDir, { recursive: true, force: true });
+        throw err;
+      }
+    });
+
+    return { hostNodeModulesDir: join(depsDir, "node_modules"), relDir: args.relDir };
+  };
+
+  const dispose = async (): Promise<void> => {
+    disposed = true;
+    if (leaseWatchdogTimer) {
+      clearInterval(leaseWatchdogTimer);
+      leaseWatchdogTimer = null;
+    }
+    if (transferSweepTimer) {
+      clearInterval(transferSweepTimer);
+      transferSweepTimer = null;
+    }
+    for (const lease of activeLeases.values()) {
+      lease.cancelled = true;
+      lease.leaseAliveAtFinish = false;
+      lease.killProcessGroup();
+    }
+    activeLeases.clear();
+    for (const [, state] of transfers) {
+      await fsp.rm(state.path, { force: true }).catch(() => {});
+    }
+    transfers.clear();
+    const toRelease = retainedLease;
+    retainedLease = null;
+    if (toRelease) {
+      await toRelease.dispose().catch(() => {});
+    }
+  };
+
+  const handlers = {
+    "worker-pool.ping": async (
+      input: { cacheRoot?: string; hostBackingDiskStatusPath?: string },
+      context: ExperimentalHostRpcContext,
+    ): Promise<WorkerHeartbeatResponse> => {
+      await ensureActivated(context);
+      await sweepAbandonedTransfers();
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+
+      let cacheWritable = false;
+      try {
+        await fsp.mkdir(cacheRoot, { recursive: true });
+        const probeFile = join(cacheRoot, `.probe-${randomUUID().slice(0, 8)}`);
+        await fsp.writeFile(probeFile, "ok", "utf8");
+        await fsp.unlink(probeFile);
+        cacheWritable = true;
+      } catch {
+        cacheWritable = false;
+      }
+
+      const [
+        sandboxBootId,
+        execOk,
+        bwrapAvailable,
+        freeRamMb,
+        guestFreeDiskMb,
+      ] = await Promise.all([
+        getSandboxBootId(),
+        (opts.checkExecutables ?? defaultCheckExecutables)(),
+        probeBwrapCached(),
+        (opts.readMemAvailableMb ?? readMemAvailableMb)(),
+        (opts.readGuestDiskMb ?? readGuestFreeDiskMb)(cacheRoot).catch(() => 0),
+      ]);
+
+      const backing = await readBackingDiskStatus(
+        input.hostBackingDiskStatusPath,
+        guestFreeDiskMb,
+        wallNowMs(),
+      );
+
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        sandbox_boot_id: sandboxBootId,
+        runtimeAlive: execOk && cacheWritable,
+        bwrapAvailable,
+        freeRamMb,
+        guestFreeDiskMb,
+        hostBackingFreeDiskMb: backing.hostBackingFreeDiskMb,
+        effectiveFreeDiskMb: backing.effectiveFreeDiskMb,
+        hostBackingDiskError: backing.error,
+        nodeVersion: process.version,
+        arch: process.arch,
+        activeCheckLeases: activeLeases.size,
+      };
+    },
+
+    "worker-pool.cacheTips": async (
+      input: { repoKey: string; cacheRoot?: string },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
+      const res = await runCommandAsync("git", [
+        "-C",
+        bareRepo,
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/bb-cache/",
+      ]);
+      const tips =
+        res.exitCode === 0
+          ? [
+              ...new Set(
+                res.stdout
+                  .split("\n")
+                  .map((l) => l.trim())
+                  .filter((l) => SHA40_RE.test(l)),
+              ),
+            ]
+          : [];
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        tips,
+      };
+    },
+
+    "worker-pool.bundleChunk": async (
+      input: {
+        transferId: string;
+        repoKey: string;
+        candidateSha: string;
+        bundleRef?: string;
+        baseSha?: string;
+        baseBundleRef?: string;
+        seq: number;
+        dataBase64: string;
+        eof: boolean;
+        totalSha256?: string;
+        bundleMaxBytes?: number;
+        cacheRoot?: string;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      await sweepAbandonedTransfers();
+      if (!isSafeIdentifier(input.transferId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-transfer-id",
+          errorMessage: "transferId contains forbidden characters",
+          receivedBytes: 0,
+        };
+      }
+      if (!input.bundleRef && !input.baseBundleRef) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-bundle-ref",
+          errorMessage: "either bundleRef or baseBundleRef is required",
+          receivedBytes: 0,
+        };
+      }
+      if (
+        input.bundleRef !== undefined &&
+        (!SAFE_REF_RE.test(input.bundleRef) || input.bundleRef.includes(".."))
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-bundle-ref",
+          errorMessage: "bundleRef must be HEAD or refs/bb-bundle/*",
+          receivedBytes: 0,
+        };
+      }
+      if (
+        input.baseBundleRef !== undefined &&
+        (!input.baseSha ||
+          !SAFE_REF_RE.test(input.baseBundleRef) ||
+          input.baseBundleRef.includes(".."))
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-bundle-ref",
+          errorMessage: "baseBundleRef must be HEAD or refs/bb-bundle/* with baseSha",
+          receivedBytes: 0,
+        };
+      }
+
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const transfersDir = join(cacheRoot, "transfers");
+      await fsp.mkdir(transfersDir, { recursive: true });
+      await cleanupStaleTransferDirOnce(transfersDir);
+
+      const chunkBuf = Buffer.from(input.dataBase64, "base64");
+      if (chunkBuf.length > BUNDLE_CHUNK_BYTES) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "bundle-chunk-too-large",
+          errorMessage: `chunk ${chunkBuf.length} exceeds ${BUNDLE_CHUNK_BYTES} bytes`,
+          receivedBytes: 0,
+        };
+      }
+
+      const nowMono = monotonicNowMs();
+      let state = transfers.get(input.transferId);
+      if (input.seq === 0) {
+        if (state) {
+          await fsp.rm(state.path, { force: true }).catch(() => {});
+          transfers.delete(input.transferId);
+        }
+        const tmpBundlePath = assertPathInsideDir(
+          transfersDir,
+          join(transfersDir, `${input.transferId}.bundle`),
+          "transfer bundle",
+        );
+        await fsp.writeFile(tmpBundlePath, Buffer.alloc(0));
+        state = {
+          path: tmpBundlePath,
+          expectedSeq: 0,
+          bytes: 0,
+          maxBytes: input.bundleMaxBytes ?? DEFAULT_BUNDLE_MAX_BYTES,
+          hash: createHash("sha256"),
+          lastChunkMonoMs: nowMono,
+        };
+        transfers.set(input.transferId, state);
+        ensureTransferSweepTimer();
+      }
+
+      if (!state || input.seq !== state.expectedSeq) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "bundle-seq-mismatch",
+          errorMessage: `unexpected seq ${input.seq}, expected ${state?.expectedSeq ?? 0}`,
+          receivedBytes: state?.bytes ?? 0,
+        };
+      }
+
+      if (state.bytes + chunkBuf.length > state.maxBytes) {
+        const pathToRemove = state.path;
+        const soFar = state.bytes;
+        transfers.delete(input.transferId);
+        await fsp.rm(pathToRemove, { force: true }).catch(() => {});
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "bundle-too-large",
+          errorMessage: `bundle exceeds quota ${state.maxBytes} bytes`,
+          receivedBytes: soFar,
+        };
+      }
+
+      if (chunkBuf.length > 0) {
+        await fsp.appendFile(state.path, chunkBuf);
+        state.hash.update(chunkBuf);
+        state.bytes += chunkBuf.length;
+      }
+      state.expectedSeq += 1;
+      state.lastChunkMonoMs = nowMono;
+
+      if (!input.eof) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          receivedBytes: state.bytes,
+        };
+      }
+
+      const finalState = state;
+      transfers.delete(input.transferId);
+      if (transfers.size === 0 && transferSweepTimer) {
+        clearInterval(transferSweepTimer);
+        transferSweepTimer = null;
+      }
+      try {
+        if (!input.totalSha256 || !SHA64_RE.test(input.totalSha256)) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bundle-sha256-missing",
+            errorMessage: "totalSha256 is required on final bundle chunk",
+            receivedBytes: finalState.bytes,
+          };
+        }
+        const actualSha256 = finalState.hash.digest("hex");
+        if (actualSha256 !== input.totalSha256) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bundle-sha256-mismatch",
+            errorMessage: "bundle SHA-256 verification failed",
+            receivedBytes: finalState.bytes,
+          };
+        }
+
+        const bareLock = join(cacheRoot, "repos", `${input.repoKey}.git.lock`);
+        const fetchOutcome = await withFlock(bareLock, async () => {
+          const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
+          const refspecs: string[] = [];
+          const protectedShas: string[] = [];
+          if (input.bundleRef) {
+            refspecs.push(`+${input.bundleRef}:refs/bb-cache/${input.candidateSha}`);
+            protectedShas.push(input.candidateSha);
+          }
+          if (
+            input.baseSha &&
+            input.baseBundleRef &&
+            (!input.bundleRef || input.baseSha !== input.candidateSha)
+          ) {
+            refspecs.push(`+${input.baseBundleRef}:refs/bb-cache/${input.baseSha}`);
+            protectedShas.push(input.baseSha);
+          }
+          if (refspecs.length === 0) {
+            return {
+              ok: false as const,
+              errorCode: "invalid-bundle-ref",
+              errorMessage: "no valid bundle refspecs to fetch",
+            };
+          }
+
+          const fetchRes = await runCommandAsync(
+            "git",
+            [
+              "-C",
+              bareRepo,
+              "-c",
+              "transfer.fsckObjects=true",
+              "fetch",
+              "--no-tags",
+              finalState.path,
+              ...refspecs,
+            ],
+            { timeoutMs: 90_000 },
+          );
+          if (fetchRes.exitCode !== 0) {
+            const combined = `${fetchRes.stderr}\n${fetchRes.stdout}`;
+            if (
+              /lacks prerequisite commits|Repository lacks these prerequisite commits/i.test(
+                combined,
+              )
+            ) {
+              return {
+                ok: false as const,
+                errorCode: "bundle-missing-prerequisites",
+                errorMessage: fetchRes.stderr.trim() || "bundle lacks prerequisite commits",
+              };
+            }
+            return {
+              ok: false as const,
+              errorCode: "bundle-fetch-failed",
+              errorMessage: fetchRes.stderr.trim() || "git fetch bundle failed",
+            };
+          }
+
+          await pruneBareCacheTips(bareRepo, protectedShas);
+          return { ok: true as const };
+        });
+
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ...fetchOutcome,
+          receivedBytes: finalState.bytes,
+        };
+      } finally {
+        await fsp.rm(finalState.path, { force: true }).catch(() => {});
+      }
+    },
+
+    "worker-pool.runCheck": async (
+      input: {
+        leaseId: string;
+        repoKey: string;
+        candidateSha: string;
+        command: string;
+        targetBranch?: string;
+        baseSha?: string;
+        checkScriptSha256: string;
+        lockfileSha256: string;
+        checksTimeoutMs: number;
+        cacheRoot?: string;
+        depsInstallScripts?: DepsInstallScriptsPolicy;
+        extraEnv?: Record<string, string>;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const startMono = monotonicNowMs();
+
+      // Fail-closed validation of leaseId & targetBranch BEFORE any filesystem work
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-lease-id",
+          errorMessage: "leaseId contains forbidden characters",
+        };
+      }
+      if (
+        input.targetBranch !== undefined &&
+        !isSafeBranchName(input.targetBranch)
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-target-branch",
+          errorMessage: "invalid targetBranch",
+        };
+      }
+
+      const sandboxBootId = await getSandboxBootId();
+
+      // Mandatory bwrap re-check before launching check (fail-closed, never bare host)
+      const bwrapOk = await probeBwrapFresh();
+      if (!bwrapOk) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "bwrap-unavailable",
+          errorMessage: "bwrap --unshare-net is unavailable; bare-host execution is forbidden",
+        };
+      }
+
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
+      const ephemeralWorktree = resolveEphemeralWorktreeDir(
+        context.experimental_paths.tempDir,
+        input.leaseId,
+      );
+
+      let childRef: ChildProcess | null = null;
+      const killGroup = () => {
+        const pgid = childRef?.pid;
+        if (!pgid) return;
+        try {
+          process.kill(-pgid, "SIGTERM");
+        } catch {}
+        const t = setTimeout(() => {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {}
+        }, killGraceMs);
+        t.unref?.();
+      };
+
+      const lease: ActiveCheckLease = {
+        leaseId: input.leaseId,
+        lastRenewMonoMs: monotonicNowMs(),
+        leaseAliveAtFinish: true,
+        killedByLease: false,
+        cancelled: false,
+        pgid: null,
+        worktreeDir: ephemeralWorktree,
+        killProcessGroup: killGroup,
+      };
+      activeLeases.set(input.leaseId, lease);
+      startLeaseWatchdog();
+
+      try {
+        await fsp.mkdir(dirname(ephemeralWorktree), { recursive: true });
+        await fsp.rm(ephemeralWorktree, { recursive: true, force: true });
+
+        // §3.3 п.3: O(1) self-contained checkout via clone --shared --no-checkout
+        const cloneRes = await runCommandAsync("git", [
+          "clone",
+          "--shared",
+          "--no-checkout",
+          "-q",
+          bareRepo,
+          ephemeralWorktree,
+        ]);
+        if (cloneRes.exitCode !== 0) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "worktree-clone-failed",
+            errorMessage: cloneRes.stderr.trim(),
+          };
+        }
+
+        if (input.targetBranch && input.baseSha) {
+          const refRes = await runCommandAsync("git", [
+            "-C",
+            ephemeralWorktree,
+            "update-ref",
+            `refs/remotes/origin/${input.targetBranch}`,
+            input.baseSha,
+          ]);
+          if (refRes.exitCode !== 0) {
+            return {
+              protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+              ok: false,
+              errorCode: "worktree-base-ref-failed",
+              errorMessage: refRes.stderr.trim(),
+            };
+          }
+        }
+
+        const coRes = await runCommandAsync("git", [
+          "-C",
+          ephemeralWorktree,
+          "checkout",
+          "-q",
+          "--detach",
+          input.candidateSha,
+        ]);
+        if (coRes.exitCode !== 0) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "worktree-checkout-failed",
+            errorMessage: coRes.stderr.trim(),
+          };
+        }
+
+        // Compute tree digest, checkScriptSha256, lockfileSha256, and target deps dirs
+        // BEFORE rewriting alternates to the in-sandbox `/git-cache-objects` path.
+        const treeRes = await runCommandAsync("git", [
+          "-C",
+          ephemeralWorktree,
+          "rev-parse",
+          "HEAD^{tree}",
+        ]);
+        if (treeRes.exitCode !== 0 || !SHA40_RE.test(treeRes.stdout.trim())) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "tree-digest-failed",
+            errorMessage: treeRes.stderr.trim(),
+          };
+        }
+        const treeDigest = treeRes.stdout.trim();
+
+        // Read all metadata strictly from Git commit tree blobs (HEAD == candidateSha)
+        // via `git ls-tree -r -z` + `git cat-file blob`, rejecting symlinks (mode 120000).
+        const treeMap = await listGitTreeEntries(ephemeralWorktree, "HEAD");
+
+        const localScriptPath = extractLocalCheckScriptPath(input.command);
+        let scriptContent: Buffer | null = null;
+        if (localScriptPath) {
+          scriptContent = await readRegularBlobFromTree(
+            ephemeralWorktree,
+            "HEAD",
+            treeMap,
+            localScriptPath,
+          );
+        }
+        const actualCheckScriptSha256 = computeCheckScriptDigest(
+          input.command,
+          scriptContent,
+        );
+
+        const allLockfiles: string[] = [];
+        for (const [relPath, entry] of treeMap.entries()) {
+          if (
+            relPath === "package-lock.json" ||
+            relPath.endsWith("/package-lock.json")
+          ) {
+            if (
+              entry.type !== "blob" ||
+              (entry.mode !== "100644" && entry.mode !== "100755")
+            ) {
+              throw new SymlinkForbiddenError(
+                `symlink or non-regular package-lock.json forbidden at ${relPath}`,
+              );
+            }
+            allLockfiles.push(relPath);
+          }
+        }
+        allLockfiles.sort();
+        const lockEntries: { relPath: string; sha256: string }[] = [];
+        const lockBuffersByDir = new Map<string, Buffer>();
+        for (const rel of allLockfiles) {
+          const bytes = await readRegularBlobFromTree(
+            ephemeralWorktree,
+            "HEAD",
+            treeMap,
+            rel,
+          );
+          if (!bytes) continue;
+          lockEntries.push({ relPath: rel, sha256: sha256Hex(bytes) });
+          const relDir =
+            rel === "package-lock.json"
+              ? "."
+              : rel.slice(0, -"/package-lock.json".length);
+          lockBuffersByDir.set(relDir, bytes);
+        }
+        const actualLockfileSha256 = computeLockfileBundleDigest(lockEntries);
+
+        let changedFiles: string[] | null = null;
+        if (input.baseSha) {
+          const diffRes = await runCommandAsync("git", [
+            "-C",
+            ephemeralWorktree,
+            "diff",
+            "--name-only",
+            `${input.baseSha}...HEAD`,
+          ]);
+          if (diffRes.exitCode === 0) {
+            changedFiles = diffRes.stdout
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean);
+          }
+        }
+        const targetDepsDirs = selectDepsDirsForDiff({
+          allLockfileRelPaths: allLockfiles,
+          changedFiles,
+        });
+
+        const policy: DepsInstallScriptsPolicy =
+          input.depsInstallScripts ?? "ignore";
+        const depsMounts: { hostNodeModulesDir: string; relDir: string }[] = [];
+        for (const relDir of targetDepsDirs) {
+          const lockBuf = lockBuffersByDir.get(relDir);
+          if (!lockBuf) continue;
+          const mount = await prepareDepsCache({
+            cacheRoot,
+            worktreeDir: ephemeralWorktree,
+            treeMap,
+            relDir,
+            lockBuf,
+            policy,
+          });
+          await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
+          depsMounts.push(mount);
+        }
+
+        // Rewrite alternates to in-sandbox `/git-cache-objects` and unset host remote URL
+        await fsp.writeFile(
+          join(ephemeralWorktree, ".git", "objects", "info", "alternates"),
+          "/git-cache-objects\n",
+          "utf8",
+        );
+        await runCommandAsync("git", [
+          "-C",
+          ephemeralWorktree,
+          "config",
+          "--unset",
+          "remote.origin.url",
+        ]);
+
+        if (
+          disposed ||
+          lease.killedByLease ||
+          lease.cancelled ||
+          context.signal?.aborted
+        ) {
+          lease.leaseAliveAtFinish = false;
+          const verdict: RemoteCheckVerdict = {
+            candidateSha: input.candidateSha,
+            checkScriptSha256: actualCheckScriptSha256,
+            lockfileSha256: actualLockfileSha256,
+            workerArch: process.arch,
+            workerNodeVersion: process.version,
+            sandboxBootId,
+            treeDigest,
+            leaseAliveAtFinish: false,
+            exitCode: null,
+            timedOut: false,
+            stdout: "",
+            stderr: "",
+            durationMs: Math.max(0, monotonicNowMs() - startMono),
+          };
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: true,
+            verdict,
+          };
+        }
+
+        const bwrapArgs = buildCheckBwrapArgs({
+          ephemeralWorktree,
+          bareObjectsDir: join(bareRepo, "objects"),
+          depsMounts,
+          command: input.command,
+          extraEnv: input.extraEnv,
+        });
+
+        const execResult = await new Promise<
+          ExecResult & { spawnError?: Error }
+        >((resolveExec) => {
+          const cap = REMOTE_CHECK_STREAM_CAP_BYTES + 65_536;
+          const outChunks: Buffer[] = [];
+          const errChunks: Buffer[] = [];
+          let outLen = 0;
+          let errLen = 0;
+          let timedOut = false;
+
+          let child: ChildProcess;
+          try {
+            child = spawn("bwrap", bwrapArgs, {
+              detached: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+          } catch (err) {
+            resolveExec({
+              exitCode: null,
+              stdout: "",
+              stderr: (err as Error).message,
+              timedOut: false,
+              spawnError: err as Error,
+            });
+            return;
+          }
+          childRef = child;
+          lease.pgid = child.pid ?? null;
+
+          const pushBounded = (arr: Buffer[], isOut: boolean, chunk: Buffer) => {
+            arr.push(chunk);
+            if (isOut) {
+              outLen += chunk.length;
+              while (outLen > cap && arr.length > 1) {
+                outLen -= arr.shift()!.length;
+              }
+              if (outLen > cap && arr.length === 1) {
+                arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+                outLen = arr[0]!.length;
+              }
+            } else {
+              errLen += chunk.length;
+              while (errLen > cap && arr.length > 1) {
+                errLen -= arr.shift()!.length;
+              }
+              if (errLen > cap && arr.length === 1) {
+                arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+                errLen = arr[0]!.length;
+              }
+            }
+          };
+
+          child.stdout?.on("data", (d: Buffer) => pushBounded(outChunks, true, d));
+          child.stderr?.on("data", (d: Buffer) => pushBounded(errChunks, false, d));
+
+          const onAbort = () => {
+            lease.cancelled = true;
+            lease.leaseAliveAtFinish = false;
+            killGroup();
+          };
+          if (disposed || lease.cancelled || lease.killedByLease || context.signal?.aborted) {
+            onAbort();
+          } else {
+            context.signal?.addEventListener("abort", onAbort, { once: true });
+          }
+
+          const timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            killGroup();
+          }, input.checksTimeoutMs);
+          timeoutTimer.unref?.();
+
+          child.once("error", (err) => {
+            clearTimeout(timeoutTimer);
+            context.signal?.removeEventListener("abort", onAbort);
+            resolveExec({
+              exitCode: null,
+              stdout: Buffer.concat(outChunks).toString("utf8"),
+              stderr: err.message,
+              timedOut,
+              spawnError: err,
+            });
+          });
+
+          child.once("close", (code) => {
+            clearTimeout(timeoutTimer);
+            context.signal?.removeEventListener("abort", onAbort);
+            resolveExec({
+              exitCode: code,
+              stdout: Buffer.concat(outChunks).toString("utf8"),
+              stderr: Buffer.concat(errChunks).toString("utf8"),
+              timedOut,
+            });
+          });
+        });
+
+        if (execResult.spawnError) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bwrap-spawn-failed",
+            errorMessage: execResult.spawnError.message,
+          };
+        }
+
+        const verdict: RemoteCheckVerdict = {
+          candidateSha: input.candidateSha,
+          checkScriptSha256: actualCheckScriptSha256,
+          lockfileSha256: actualLockfileSha256,
+          workerArch: process.arch,
+          workerNodeVersion: process.version,
+          sandboxBootId,
+          treeDigest,
+          leaseAliveAtFinish:
+            lease.leaseAliveAtFinish && !lease.killedByLease && !lease.cancelled,
+          exitCode: execResult.exitCode,
+          timedOut: execResult.timedOut,
+          stdout: truncateUtf8Tail(execResult.stdout, REMOTE_CHECK_STREAM_CAP_BYTES),
+          stderr: truncateUtf8Tail(execResult.stderr, REMOTE_CHECK_STREAM_CAP_BYTES),
+          durationMs: Math.max(0, monotonicNowMs() - startMono),
+        };
+
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          verdict,
+        };
+      } catch (err) {
+        const errorCode =
+          err instanceof SymlinkForbiddenError
+            ? err.code
+            : "worker-check-error";
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode,
+          errorMessage: (err as Error).message,
+        };
+      } finally {
+        activeLeases.delete(input.leaseId);
+        await chmodWritableRecursiveForRemoval(ephemeralWorktree);
+        await fsp.rm(ephemeralWorktree, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+
+    "worker-pool.leaseRenew": async (
+      input: { leaseId: string },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const sandboxBootId = await getSandboxBootId();
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandbox_boot_id: sandboxBootId,
+          alive: false,
+        };
+      }
+      const lease = activeLeases.get(input.leaseId);
+      if (!lease || lease.killedByLease || lease.cancelled) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandbox_boot_id: sandboxBootId,
+          alive: false,
+        };
+      }
+      lease.lastRenewMonoMs = monotonicNowMs();
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        sandbox_boot_id: sandboxBootId,
+        alive: true,
+      };
+    },
+
+    "worker-pool.cancelCheck": async (
+      input: { leaseId: string },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          cancelled: false,
+        };
+      }
+      const lease = activeLeases.get(input.leaseId);
+      if (!lease) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          cancelled: false,
+        };
+      }
+      lease.cancelled = true;
+      lease.leaseAliveAtFinish = false;
+      lease.killProcessGroup();
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        cancelled: true,
+      };
+    },
+  };
+
+  return {
+    handlers,
+    dispose,
+    getSandboxBootId,
+    isRetained: () => retainedLease !== null,
+    sweepAbandonedTransfers,
+  };
+}
+
+const defaultRuntime = createWorkerHostRuntime();
+
+export default experimental_defineHostEntry({
+  contract: workerPoolHostContract,
+  handlers: defaultRuntime.handlers,
+  dispose: defaultRuntime.dispose,
+});

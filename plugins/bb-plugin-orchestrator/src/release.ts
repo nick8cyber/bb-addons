@@ -35,6 +35,11 @@ import {
 import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
 import { OrchestratorError } from "./errors.js";
+import type { WorkerPoolHealth } from "./worker-pool.js";
+import {
+  runReleaseChecksWithPool,
+  verifyLocalPrePublishIntegrity,
+} from "./release-checks.js";
 import {
   requireServerMetadataContracts,
   type ServerCapabilitiesProbe,
@@ -168,6 +173,28 @@ const PACKET_DIFF_CAP = 200_000;
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * PLUG-485 (§4.3 п.2): active `AbortController`s for in-flight remote release
+ * checks (queue wait and `worker-pool.runCheck`) so watchdog interruption or
+ * plugin shutdown immediately cancels the queue waiter and calls `cancelCheck`.
+ */
+const activeRemoteCheckAborts = new Map<number, AbortController>();
+
+export function abortActiveReleaseChecks(releaseId?: number): void {
+  if (releaseId !== undefined) {
+    const ac = activeRemoteCheckAborts.get(releaseId);
+    if (ac) {
+      activeRemoteCheckAborts.delete(releaseId);
+      ac.abort();
+    }
+    return;
+  }
+  for (const [, ac] of [...activeRemoteCheckAborts.entries()]) {
+    ac.abort();
+  }
+  activeRemoteCheckAborts.clear();
+}
 
 /**
  * r11.18 п.0: canonical key for a path that may not exist yet — realpath
@@ -369,6 +396,8 @@ export interface ReleaseDeps {
   checkTimeoutMs?: number;
   /** §2 r11.22 (PLUG-483): доступ к cgroup v2 и приоритету проверок шага 3. */
   checkIsolation?: CheckIsolationDeps;
+  /** §38 (PLUG-485): опциональный пул внешних воркеров для стадии checks. */
+  workerPoolHealth?: WorkerPoolHealth;
   /** §18.2: срок хранения записей журнала, дни (default 30). */
   commandRetentionDays?: () => number;
   /** §18.1 (PLUG-247a): catalog lookup — default the historical (ru)
@@ -1744,7 +1773,7 @@ function checkStreamTail(
 /** PLUG-288: the whole refusal text: header (check, exit code, the
  * explicitly extracted failure line) followed by separate stdout and
  * stderr tails. */
-function formatCheckFailure(
+export function formatCheckFailure(
   t: T,
   check: string,
   res: { stdout?: string; stderr?: string; exitCode: number | null },
@@ -4927,15 +4956,43 @@ async function runReleaseSteps(
     // executor to land a commit on the branch; only this sha may stand
     // when the checks finish.
 
-    // Step 3 — проверки проекта.
-    await runProjectChecks(
-      deps,
-      repo,
-      project.checks,
-      project.timing.checksMinutes,
-      release.id,
-      input.taskKey,
-    );
+    // Step 3 — проверки проекта (PLUG-485: пул внешних воркеров с очередью 60с и фоллбэком на PLUG-483).
+    const checksAbort = new AbortController();
+    activeRemoteCheckAborts.set(release.id, checksAbort);
+    if (deps.commandRunner?.isStopped?.()) checksAbort.abort();
+    try {
+      await runReleaseChecksWithPool({
+        pool: deps.workerPoolHealth,
+        store: deps.store,
+        repo,
+        repoRoot: targetLock.repoRoot,
+        settingsProjectId: ctx.settingsProjectId,
+        checks: project.checks,
+        checksMinutes: project.timing.checksMinutes,
+        releaseId: release.id,
+        taskKey: input.taskKey,
+        candidateSha: postSyncSha,
+        baseSha: remoteBaseSha ?? undefined,
+        targetBranch: project.target.branch,
+        runLocalChecks: (remaining) =>
+          runProjectChecks(
+            deps,
+            repo,
+            remaining,
+            project.timing.checksMinutes,
+            release.id,
+            input.taskKey,
+          ),
+        formatCheckFailure,
+        t,
+        now,
+        signal: checksAbort.signal,
+        isStopped: () => Boolean(deps.commandRunner?.isStopped?.()),
+        log: deps.log,
+      });
+    } finally {
+      activeRemoteCheckAborts.delete(release.id);
+    }
 
     const trailerTrans = deps.store.transitionReleaseStage(
       release.id,
@@ -6118,6 +6175,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
 
             if (watchdogRes.ok) {
               s.failed++;
+              abortActiveReleaseChecks(row.id);
               const runningChecks = deps.store.runningChecksForRelease(row.id);
               for (const cr of runningChecks) {
                 scheduleCheckRunCleanup(deps, row.id, cr);
@@ -7140,6 +7198,9 @@ async function publishReleaseLocked(
       `hooks-missing: ${doctorRes.message}`,
     );
   }
+  // §38 / §4.1 п.2 (PLUG-485, r38.3): быстрая сверка целостности объекта
+  // публикуемого коммита по персистентной квитанции удалённых проверок.
+  await verifyLocalPrePublishIntegrity({ store: deps.store, row, repo });
   const headSha = row.head_sha ?? (await git(deps, repo, ["rev-parse", "HEAD"]));
 
   if (row.target_action === "push") {

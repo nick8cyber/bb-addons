@@ -30,6 +30,15 @@ import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
 import { parsePolicy, getNodeTimeoutSeconds, isSpecLevel, type PolicyLoad } from "./src/policy.js";
 import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
+  ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+  WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+  workerPoolHostContract,
+} from "./src/worker-pool-contract.js";
+import {
+  WorkerPoolHealth,
+  type WorkerPoolHostClient,
+} from "./src/worker-pool.js";
+import {
   effectiveRouteTrust,
   parseZeroLeakPrivacy,
   ZERO_LEAK_SANDBOX_AVAILABLE,
@@ -166,6 +175,7 @@ import {
 } from "./src/trust.js";
 import { isEnvironmentGone, runMerge } from "./src/merge.js";
 import {
+  abortActiveReleaseChecks,
   assertInstalledHookFresh,
   pumpReleases,
   releaseAllPostPublishLocks,
@@ -315,13 +325,29 @@ export const rpcContract = defineRpcContract({
   // §32.3 (PLUG-360): Намерение изменения настроек из меню и возврат значения
   setSettingIntent: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
+      setting: z.enum([
+        "workGraph",
+        "workGraphProjects",
+        "approvalMode",
+        "keepAlive",
+        "cacheProfiles",
+        "workerPool",
+        "allowRemoteWorkers",
+      ]),
     }),
     output: z.object({ ok: z.literal(true) }),
   },
   revertCriticalSetting: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
+      setting: z.enum([
+        "workGraph",
+        "workGraphProjects",
+        "approvalMode",
+        "keepAlive",
+        "cacheProfiles",
+        "workerPool",
+        "allowRemoteWorkers",
+      ]),
       oldValue: z.string(),
     }),
     output: z.object({ ok: z.literal(true) }),
@@ -576,6 +602,10 @@ export interface OrchestratorDeps {
   now?: () => number;
   /** PR provider stub/counter for tests (§29.9 п.6) */
   prProvider?: any;
+  /** Optional `bb.host` client override for worker-pool tests (§38). */
+  workerPoolHostClient?: WorkerPoolHostClient | null;
+  /** Optional monotonic clock override for worker-pool tests (§38). */
+  workerPoolMonotonicNowMs?: () => number;
 }
 
 interface PresetListEntry {
@@ -849,6 +879,23 @@ export async function createPlugin(
       experimental_multiline: true,
       default: "",
     },
+    // §38 (PLUG-485, ADR-0062): external worker pool and per-project remote gate (fail-closed off by default).
+    workerPool: {
+      type: "string",
+      label: "Worker pool",
+      description:
+        "§38: External worker pool JSON {enabled: boolean, nodes: [...], thresholds?: {...}, bundleMaxBytes?: number}. Empty: disabled.",
+      experimental_multiline: true,
+      default: "",
+    },
+    allowRemoteWorkers: {
+      type: "string",
+      label: "Allow remote workers",
+      description:
+        "§38: Per-project remote worker gate JSON {<projectId>: boolean}. Empty or missing project: false (local only).",
+      experimental_multiline: true,
+      default: "",
+    },
     // §29 (r34, ADR-0032): approvalMode for owner gate.
     approvalMode: {
       type: "string",
@@ -885,10 +932,13 @@ export async function createPlugin(
     "approvalMode",
     "keepAlive",
     "cacheProfiles",
+    "workerPool",
+    "allowRemoteWorkers",
   ] as const;
   type CriticalSetting = (typeof CRITICAL_SETTINGS)[number];
 
   const menuIntents = new Map<CriticalSetting, number>();
+  const revertIntents = new Set<CriticalSetting>();
   /** §32.5.6: причина собственной смены настройки для события §32.3 п. 4. */
   const pendingSettingReasons = new Map<CriticalSetting, string>();
 
@@ -980,13 +1030,33 @@ export async function createPlugin(
     return firstLiveThreadId(eligible(store.coordinatorThreadIdsByRecency()), checkLive);
   }
 
+  function isKeepAliveSetting(setting: CriticalSetting): boolean {
+    return setting === "keepAlive" || setting === "cacheProfiles";
+  }
+
+  function isWorkerPoolSetting(setting: CriticalSetting): boolean {
+    return setting === "workerPool" || setting === "allowRemoteWorkers";
+  }
+
+  function settingRevMetaKey(setting: CriticalSetting): string {
+    return isWorkerPoolSetting(setting)
+      ? `workerpool_setting_rev:${setting}`
+      : `keepalive_setting_rev:${setting}`;
+  }
+
+  function settingAcceptedMetaKey(setting: CriticalSetting): string {
+    return isWorkerPoolSetting(setting)
+      ? `workerpool_accepted:${setting}`
+      : `keepalive_accepted:${setting}`;
+  }
+
   function settingRevision(setting: CriticalSetting): number {
-    return Number(store?.metaGet(`keepalive_setting_rev:${setting}`) ?? 0) || 0;
+    return Number(store?.metaGet(settingRevMetaKey(setting)) ?? 0) || 0;
   }
 
   function bumpSettingRevision(setting: CriticalSetting): number {
     const next = settingRevision(setting) + 1;
-    store?.metaSet(`keepalive_setting_rev:${setting}`, String(next));
+    store?.metaSet(settingRevMetaKey(setting), String(next));
     return next;
   }
 
@@ -1009,18 +1079,22 @@ export async function createPlugin(
     }
     const oldValStr = String(oldValue ?? "");
     const newValStr = String(newValue ?? "");
-    const keepaliveSetting = setting === "keepAlive" || setting === "cacheProfiles";
-    const cardRevision = keepaliveSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
+    const keepaliveSetting = isKeepAliveSetting(setting);
+    const workerPoolSetting = isWorkerPoolSetting(setting);
+    const versionedSetting = keepaliveSetting || workerPoolSetting;
+    const cardRevision = versionedSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
     const title = keepaliveSetting
       ? t("keepalive.settingCard.title", { setting })
-      : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
+      : workerPoolSetting
+        ? t("pool.settingCard.title", { setting })
+        : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
 
     const payload = {
       setting,
       oldValue: oldValStr,
       newValue: newValStr,
       source: "outside_menu",
-      ...(keepaliveSetting
+      ...(versionedSetting
         ? { revision: cardRevision, newValueHash: settingValueHash(newValStr) }
         : {}),
     };
@@ -1032,7 +1106,7 @@ export async function createPlugin(
         title,
         payload,
         timeoutMs: 3_600_000,
-        ...(keepaliveSetting
+        ...(versionedSetting
           ? {
               describeSubmission: async () => {
                 const freshSettings = await settings.get();
@@ -1059,7 +1133,7 @@ export async function createPlugin(
           const isRevert = action === "revert" || action === "reverted";
           if (!isKeep && !isRevert) return;
 
-          if (keepaliveSetting) {
+          if (versionedSetting) {
             const freshSettings = await settings.get();
             const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
             const currentRevision = settingRevision(setting);
@@ -1076,19 +1150,37 @@ export async function createPlugin(
               return;
             }
             if (isKeep) {
-              store.metaSet(`keepalive_accepted:${setting}`, currentValue);
+              store.metaSet(settingAcceptedMetaKey(setting), currentValue);
+              if (workerPoolSetting) {
+                workerPoolHealth?.reloadConfig();
+                if (workerPoolHealth?.getConfig().enabled) {
+                  workerPoolHealth.startPolling();
+                } else {
+                  workerPoolHealth?.stopPolling();
+                }
+              }
               return;
             }
+            revertIntents.add(setting);
             recordMenuIntent(setting);
-            await settings.experimental_set({ [setting]: oldValStr || null });
+            try {
+              await settings.experimental_set({ [setting]: oldValStr || null });
+            } finally {
+              revertIntents.delete(setting);
+            }
             return;
           }
 
           if (isRevert) {
+            revertIntents.add(setting);
             recordMenuIntent(setting);
-            await settings.experimental_set({
-              [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
-            });
+            try {
+              await settings.experimental_set({
+                [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
+              });
+            } finally {
+              revertIntents.delete(setting);
+            }
           }
         })
         .catch((err) => {
@@ -1132,6 +1224,64 @@ export async function createPlugin(
   }
   if (store.metaGet("keepalive_accepted:cacheProfiles") === undefined) {
     store.metaSet("keepalive_accepted:cacheProfiles", currentSettings.cacheProfiles ?? "");
+  }
+  if (store.metaGet("workerpool_accepted:workerPool") === undefined) {
+    const rawPool = currentSettings.workerPool ?? "";
+    store.metaSet(
+      "workerpool_accepted:workerPool",
+      rawPool.trim() ? rawPool : WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+    );
+  }
+  if (store.metaGet("workerpool_accepted:allowRemoteWorkers") === undefined) {
+    const rawAllow = currentSettings.allowRemoteWorkers ?? "";
+    store.metaSet(
+      "workerpool_accepted:allowRemoteWorkers",
+      rawAllow.trim() ? rawAllow : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+    );
+  }
+  let workerPoolHostClient: WorkerPoolHostClient | null = null;
+  if (deps.workerPoolHostClient !== undefined) {
+    workerPoolHostClient = deps.workerPoolHostClient;
+  } else {
+    try {
+      const hostsApi = (bb as unknown as {
+        hosts?: {
+          experimental_client?: (args: {
+            contract: typeof workerPoolHostContract;
+          }) => WorkerPoolHostClient;
+        };
+      }).hosts;
+      if (typeof hostsApi?.experimental_client === "function") {
+        workerPoolHostClient = hostsApi.experimental_client({
+          contract: workerPoolHostContract,
+        });
+      }
+    } catch (e) {
+      bb.log.warn(
+        `orchestrator: bb.hosts.experimental_client unavailable: ${describeError(e)}`,
+      );
+      workerPoolHostClient = null;
+    }
+  }
+  const workerPoolHealth = new WorkerPoolHealth({
+    hostClient: workerPoolHostClient,
+    readAcceptedPoolRaw: () => store.metaGet("workerpool_accepted:workerPool"),
+    readAcceptedAllowRaw: () =>
+      store.metaGet("workerpool_accepted:allowRemoteWorkers"),
+    readCurrentSettingsRaw: () => ({
+      workerPool: currentSettings.workerPool ?? "",
+      allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
+    }),
+    recordEvent: (kind, payload) => {
+      store.recordTaskEvent(kind, payload, now());
+    },
+    ...(deps.workerPoolMonotonicNowMs
+      ? { monotonicNowMs: deps.workerPoolMonotonicNowMs }
+      : {}),
+    log: bb.log,
+  });
+  if (workerPoolHealth.getConfig().enabled) {
+    workerPoolHealth.startPolling();
   }
   // Clear stale interaction_id from previous server runs (recovery / restart)
   try {
@@ -1573,6 +1723,8 @@ export async function createPlugin(
     approvalMode: currentSettings.approvalMode ?? "",
     keepAlive: currentSettings.keepAlive ?? "",
     cacheProfiles: currentSettings.cacheProfiles ?? "",
+    workerPool: currentSettings.workerPool ?? "",
+    allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
   };
 
   settings.onChange((next: any, prev?: any) => {
@@ -1585,12 +1737,30 @@ export async function createPlugin(
       const nextVal = next[key] ?? (key === "workGraph" ? "off" : "");
       if (String(prevVal ?? "") !== String(nextVal ?? "")) {
         const source = checkAndConsumeMenuIntent(key);
+        const wasRevert = revertIntents.delete(key);
         const at = now();
         const reason = source === "menu" ? pendingSettingReasons.get(key) : undefined;
         pendingSettingReasons.delete(key);
         store.recordSettingChangeEvent(key, prevVal, nextVal, source, at, reason ? { reason } : undefined);
-        if (key === "keepAlive" || key === "cacheProfiles") {
+        if (isKeepAliveSetting(key) || isWorkerPoolSetting(key)) {
           bumpSettingRevision(key);
+        }
+        if (source === "menu" && !wasRevert && isWorkerPoolSetting(key)) {
+          const valStr = String(nextVal ?? "");
+          store.metaSet(
+            settingAcceptedMetaKey(key),
+            valStr.trim()
+              ? valStr
+              : key === "workerPool"
+                ? WORKER_POOL_DEFAULT_ACCEPTED_JSON
+                : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+          );
+          workerPoolHealth.reloadConfig();
+          if (workerPoolHealth.getConfig().enabled) {
+            workerPoolHealth.startPolling();
+          } else {
+            workerPoolHealth.stopPolling();
+          }
         }
         if (source === "outside_menu") {
           void createCriticalSettingAlertCard(key, prevVal, nextVal, settingRevision(key));
@@ -1603,6 +1773,8 @@ export async function createPlugin(
       approvalMode: next.approvalMode ?? "",
       keepAlive: next.keepAlive ?? "",
       cacheProfiles: next.cacheProfiles ?? "",
+      workerPool: next.workerPool ?? "",
+      allowRemoteWorkers: next.allowRemoteWorkers ?? "",
     };
 
     currentSettings = next;
@@ -3573,6 +3745,7 @@ export async function createPlugin(
   let janitor: ReturnType<typeof createJanitor> | undefined;
   const releaseDeps = {
     store,
+    workerPoolHealth,
     serverCapabilities,
     bbCli,
     cmd,
@@ -4793,6 +4966,8 @@ export async function createPlugin(
           clearInterval(reconcileTimer);
           clearInterval(timersTimer);
           // §18.2: живым группам SIGTERM, записи — interrupted.
+          abortActiveReleaseChecks();
+          workerPoolHealth.stopPolling();
           void commandRunner.stopAll();
           // §18.5: замки копий postPublish не переживают экземпляр.
           void releaseAllPostPublishLocks();
@@ -5061,14 +5236,20 @@ export async function createPlugin(
       return { ok: true as const };
     },
     async setSettingIntent(input) {
+      revertIntents.delete(input.setting);
       recordMenuIntent(input.setting);
       return { ok: true as const };
     },
     async revertCriticalSetting(input) {
+      revertIntents.add(input.setting);
       recordMenuIntent(input.setting);
       const val = input.oldValue || (input.setting === "workGraph" ? "off" : null);
-      await settings.experimental_set({ [input.setting]: val });
-      currentSettings[input.setting] = input.oldValue;
+      try {
+        await settings.experimental_set({ [input.setting]: val });
+        currentSettings[input.setting] = input.oldValue;
+      } finally {
+        revertIntents.delete(input.setting);
+      }
       return { ok: true as const };
     },
     async taskConfirmationMode(input) {
@@ -6131,6 +6312,11 @@ export async function createPlugin(
         name: "policy",
         summary: t("cli.helpPolicyS"),
         usage: "bb orchestrator policy [show|validate] [--json]",
+      },
+      {
+        name: "pool",
+        summary: t("cli.helpPoolS"),
+        usage: "bb orchestrator pool <status|ping [--node <id>]> [--json]",
       },
       {
         name: "instructions",
@@ -8334,6 +8520,101 @@ abandoned: ${res.reported
               };
         }
 
+        if (cmd === "pool") {
+          const sub = positional[1] ?? "status";
+          if (sub === "status") {
+            const snap = workerPoolHealth.getStatusSnapshot();
+            if (json) return jsonOk({ ok: true, ...snap });
+            const lines: string[] = [
+              t("pool.status.header", {
+                enabled: String(snap.enabled),
+                transport: snap.sdkTransportAvailable ? "bb.host" : "unavailable",
+                queue: String(snap.queueDepth),
+              }),
+            ];
+            if (snap.pendingSettingsApproval.length > 0) {
+              lines.push(
+                `  pendingApproval: ${snap.pendingSettingsApproval.join(", ")}`,
+              );
+            }
+            if (snap.allowedProjects.length > 0) {
+              lines.push(`  allowedProjects: ${snap.allowedProjects.join(", ")}`);
+            }
+            for (const err of snap.errors) {
+              lines.push(`  warning: ${err}`);
+            }
+            if (snap.nodes.length === 0) {
+              lines.push(`  ${snap.enabled ? t("pool.noNodes") : t("pool.disabled")}`);
+            } else {
+              for (const n of snap.nodes) {
+                const shortBoot = n.sandboxBootId
+                  ? n.sandboxBootId.slice(0, 16)
+                  : "-";
+                lines.push(
+                  `  ${n.id} state=${n.state} rtt=${n.rttMs ?? "-"}ms ` +
+                    `hbAge=${n.heartbeatAgeMs ?? "-"}ms ram=${n.freeRamMb ?? "-"}MiB ` +
+                    `disk=${n.effectiveFreeDiskMb ?? "-"}MiB ` +
+                    `checks=${n.checkSlots.active}/${n.checkSlots.max} ` +
+                    `deleg=${n.delegateSlots.active}/${n.delegateSlots.max} ` +
+                    `boot=${shortBoot}` +
+                    (n.cooldownRemainingMs > 0
+                      ? ` cooldown=${n.cooldownRemainingMs}ms(step=${n.cooldownStep},pings=${n.consecutiveHealthyPings})`
+                      : "") +
+                    (n.lastError ? ` err=${n.lastError}` : ""),
+                );
+              }
+            }
+            return { exitCode: 0, stdout: lines.join("\n") + "\n" };
+          }
+          if (sub === "ping") {
+            const nodeId = flag("--node");
+            const snap = workerPoolHealth.getStatusSnapshot();
+            if (!nodeId && !snap.enabled) {
+              return json
+                ? jsonOk({ ok: true, enabled: false, results: [] })
+                : { exitCode: 0, stdout: t("pool.disabled") + "\n" };
+            }
+            let results;
+            try {
+              results = await workerPoolHealth.pingAll(nodeId);
+            } catch (err) {
+              if ((err as { code?: string })?.code === "worker-node-not-found") {
+                throw new OrchestratorError(
+                  "worker-node-not-found",
+                  t("pool.nodeNotFound", { id: nodeId ?? "" }),
+                );
+              }
+              throw err;
+            }
+            const allOk = results.every((r) => r.ok);
+            if (json) {
+              return {
+                exitCode: allOk ? 0 : 1,
+                stdout:
+                  JSON.stringify({ ok: allOk, enabled: snap.enabled, results }, null, 2) +
+                  "\n",
+              };
+            }
+            const lines = [t("pool.ping.header")];
+            if (results.length === 0) {
+              lines.push(`  ${t("pool.noNodes")}`);
+            } else {
+              for (const r of results) {
+                lines.push(
+                  `  ${r.id} ok=${r.ok} state=${r.state} rtt=${r.rttMs ?? "-"}ms ` +
+                    `ram=${r.freeRamMb ?? "-"}MiB disk=${r.effectiveFreeDiskMb ?? "-"}MiB` +
+                    (r.error ? ` err=${r.error}` : ""),
+                );
+              }
+            }
+            return { exitCode: allOk ? 0 : 1, stdout: lines.join("\n") + "\n" };
+          }
+          throw new OrchestratorError(
+            "invalid-arguments",
+            "usage: bb orchestrator pool <status|ping [--node <id>]> [--json]",
+          );
+        }
+
         throw new OrchestratorError(
           "invalid-arguments",
           t("cli.unknownSub", { cmd: cmd ?? "" }),
@@ -8346,6 +8627,7 @@ abandoned: ${res.reported
   });
 
   bb.onDispose(() => {
+    workerPoolHealth.stopPolling();
     bb.log.info("bb-plugin-orchestrator disposed");
     try {
       const waiting = store.listWaitingApprovalTasks();
@@ -8366,7 +8648,7 @@ abandoned: ${res.reported
     } catch {}
   });
 
-  return { settings, store };
+  return { settings, store, workerPoolHealth };
 }
 
 export default async function plugin(bb: BbPluginApi) {
