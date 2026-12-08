@@ -6,18 +6,30 @@
 import assert from "node:assert/strict";
 import test, { after, afterEach, beforeEach } from "node:test";
 import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createPlugin } from "../server.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { CmdRunner } from "../src/cmd.js";
+import hostEntry, {
+  createWorkerHostRuntime,
+  readBackingDiskStatus,
+  resolveDefaultCacheRoot,
+  resolveEphemeralWorktreeDir,
+} from "../src/host.js";
 import { createT } from "../src/i18n/index.js";
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+  REMOTE_CHECK_STREAM_CAP_BYTES,
   WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+  WORKER_POOL_PROTOCOL_VERSION,
   isProjectAllowedRemoteWorkers,
   isWorkerPoolSettingPendingApproval,
   parseAllowRemoteWorkers,
   parseWorkerPoolConfig,
+  truncateUtf8Tail,
+  workerPoolHostContract,
 } from "../src/worker-pool-contract.js";
 import { makeTempDir } from "./helpers/temp.js";
 
@@ -250,4 +262,127 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     await flushAsync();
     assert.equal(accepted(), val3, "fresh keep updates accepted copy");
   }
+});
+
+test("PLUG-485 (host-entry): package.json bb.host, experimental_retainWorker lifecycle, dataDir cacheRoot, orphan worktree cleanup, backing disk and 2MiB UTF-8 cap", async () => {
+  // package.json declares bb.host -> ./src/host.ts
+  const pkgPath = new URL("../package.json", import.meta.url).pathname;
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+    bb?: { host?: string };
+    engines?: { bbPluginSdk?: string };
+  };
+  assert.equal(pkg.bb?.host, "./src/host.ts");
+  assert.equal(pkg.engines?.bbPluginSdk, ">=0.6.132");
+
+  // Host entry exposes experimental_apiVersion=1 and contract with no retryable methods
+  assert.equal(hostEntry.experimental_apiVersion, 1);
+  for (const [method, def] of Object.entries(workerPoolHostContract)) {
+    assert.notEqual(
+      def.experimental_retryable,
+      true,
+      `${method} must not enable experimental_retryable`,
+    );
+  }
+
+  // Worker retention + dataDir cacheRoot + orphan worktree cleanup on activation
+  const root = makeTempDir("orch-host-rt-");
+  const dataDir = join(root, "data");
+  const tempDir = join(root, "temp");
+  const orphanDir = join(tempDir, "worktrees", "orphan-lease");
+  mkdirSync(orphanDir, { recursive: true });
+  writeFileSync(join(orphanDir, "leftover.txt"), "stale\n");
+
+  let retainCalls = 0;
+  let leaseDisposed = 0;
+  const lifecycle = new AbortController();
+  const fakeContext = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: lifecycle.signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => {
+      retainCalls += 1;
+      return {
+        dispose: async () => {
+          leaseDisposed += 1;
+        },
+      };
+    },
+  };
+
+  assert.equal(resolveDefaultCacheRoot(dataDir), join(dataDir, "worker-pool"));
+  assert.equal(
+    resolveEphemeralWorktreeDir(tempDir, "lease-1"),
+    join(tempDir, "worktrees", "lease-1"),
+  );
+
+  const backingPath = join(root, "host-disk.json");
+  const nowMs = Date.now();
+  writeFileSync(
+    backingPath,
+    JSON.stringify({ freeMb: 15_000, updatedAtMs: nowMs - 1_000 }),
+  );
+
+  const runtime = createWorkerHostRuntime({
+    wallNowMs: () => nowMs,
+    probeBwrap: async () => true,
+    checkExecutables: async () => true,
+    readMemAvailableMb: async () => 8192,
+    readGuestDiskMb: async () => 50_000,
+    kernelBootId: "kern-boot-1",
+    daemonInstanceId: "inst-uuid-1",
+  });
+
+  const pingRes = await runtime.handlers["worker-pool.ping"](
+    { hostBackingDiskStatusPath: backingPath },
+    fakeContext as never,
+  );
+  assert.equal(pingRes.protocolVersion, WORKER_POOL_PROTOCOL_VERSION);
+  assert.equal(pingRes.sandbox_boot_id, "kern-boot-1:inst-uuid-1");
+  assert.equal(pingRes.runtimeAlive, true);
+  assert.equal(pingRes.bwrapAvailable, true);
+  assert.equal(pingRes.guestFreeDiskMb, 50_000);
+  assert.equal(pingRes.hostBackingFreeDiskMb, 15_000);
+  assert.equal(pingRes.effectiveFreeDiskMb, 15_000);
+  assert.equal(retainCalls, 1, "experimental_retainWorker called once on activation");
+  assert.equal(runtime.isRetained(), true);
+  assert.equal(existsSync(orphanDir), false, "orphan worktree cleaned on activation");
+  assert.equal(existsSync(join(dataDir, "worker-pool")), true, "default cacheRoot created under dataDir");
+
+  // Second ping does not re-acquire retention lease
+  await runtime.handlers["worker-pool.ping"]({}, fakeContext as never);
+  assert.equal(retainCalls, 1);
+
+  // dispose() releases the worker retention lease
+  await runtime.dispose();
+  assert.equal(leaseDisposed, 1);
+  assert.equal(runtime.isRetained(), false);
+
+  // Backing disk fail-closed edge cases: missing, unreadable JSON, stale (> 120s), plain integer
+  const missing = await readBackingDiskStatus(join(root, "nope.json"), 50_000, nowMs);
+  assert.equal(missing.effectiveFreeDiskMb, 0);
+  assert.equal(missing.error, "host-backing-disk-unreadable");
+
+  const stalePath = join(root, "stale-disk.json");
+  writeFileSync(stalePath, JSON.stringify({ freeMb: 40_000, updatedAtMs: nowMs - 120_001 }));
+  const stale = await readBackingDiskStatus(stalePath, 50_000, nowMs);
+  assert.equal(stale.effectiveFreeDiskMb, 0);
+  assert.equal(stale.error, "host-backing-disk-stale");
+
+  const intPath = join(root, "int-disk.txt");
+  writeFileSync(intPath, "12345\n");
+  utimesSync(intPath, nowMs / 1000, (nowMs - 5_000) / 1000);
+  const intRead = await readBackingDiskStatus(intPath, 50_000, nowMs);
+  assert.equal(intRead.hostBackingFreeDiskMb, 12345);
+  assert.equal(intRead.effectiveFreeDiskMb, 12345);
+  assert.equal(intRead.error, null);
+
+  // 2 MiB UTF-8 stream cap preserves valid UTF-8 boundary (multi-byte Cyrillic/emoji)
+  const multiByte = "Ж".repeat(REMOTE_CHECK_STREAM_CAP_BYTES); // 2 bytes each -> 4 MiB
+  const truncated = truncateUtf8Tail(multiByte, REMOTE_CHECK_STREAM_CAP_BYTES);
+  const truncBytes = Buffer.byteLength(truncated, "utf8");
+  assert.ok(truncBytes <= REMOTE_CHECK_STREAM_CAP_BYTES);
+  assert.ok(truncBytes >= REMOTE_CHECK_STREAM_CAP_BYTES - 4);
+  assert.ok(!truncated.includes("\uFFFD"), "no broken UTF-8 replacement chars");
 });

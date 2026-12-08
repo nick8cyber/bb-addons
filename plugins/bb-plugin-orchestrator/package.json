@@ -14,6 +14,7 @@
       "icon": "Network"
     },
     "server": "./server.ts",
+    "host": "./src/host.ts",
     "skills": [
       "skills"
     ],
