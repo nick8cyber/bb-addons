@@ -1,19 +1,20 @@
 ---
-title: Orchestrator — пул внешних воркеров (WorkerPoolHealth) и изолированный Remote CheckRunner
+title: Orchestrator — пул внешних воркеров (WorkerPoolHealth), Remote CheckRunner и распределённый delegate
 status: approved
 updated: 2026-12-08
-revision: 38.3 (r38.3 / PLUG-485 — правка по третьему spec_review: перевод инварианта `verifyLocalPrePublishIntegrity` в §4.1 п.2 с `HEAD`/рабочего дерева копии на фактически публикуемый объект коммита `targetSha = row.head_sha` в БД объектов Git — валидный 40-hex `row.head_sha` без фоллбэка на `HEAD`, совпадение с `row.audit_head_sha` (если записан), существование `git rev-parse --verify <row.head_sha>^{commit}`, `git rev-parse <row.head_sha>^{tree} === receipt.treeDigest`, `row.head_sha === receipt.candidateSha || pipelineShas.includes(row.head_sha)` по `row.pipeline_shas` этой выкладки — без требований `HEAD === row.head_sha` и пустого `git status --porcelain`, так как к шагу 6 `restorePendingReleaseCopy` уже возвращает копию координатора на исходную ветку, а `publishReleaseLocked` пушит объектный SHA `${headSha}:refs/heads/...`; r38.2 / PLUG-485 — правки по повторному spec_review: уточнение инварианта `verifyLocalPrePublishIntegrity` в §4.1 п.2 без требования предковости для обоих путей `applyReleaseTrailer` (`git commit --amend` на неопубликованной ветке и 1–2 `--allow-empty` коммита на опубликованной — `HEAD === row.head_sha`, `git rev-parse HEAD^{tree} === receipt.treeDigest`, `HEAD === receipt.candidateSha || pipelineShas.includes(HEAD)` и чистое дерево) и приведение списка терминальных статусов очистки `release_remote_checks:<releaseId>` к фактическому `ReleaseStatus` (`published`, `failed`, `rejected`, при установке `terminal_at`); r38.1 / PLUG-485 — правки по design_check архитектора и spec_review: именованные ссылки `HEAD`/`refs/bb-bundle/<transferId>` с удалением в `finally` и ветка cache hit через `merge-base --is-ancestor`; `git clone --shared --no-checkout` + перезапись `alternates` на `/git-cache-objects` + `refs/remotes/origin/<targetBranch>` и `--ro-bind` объектов; `npm ci --include=dev` внутри изолированной `bwrap`-песочницы с очищенным от `scripts` `package.json`, политикой `depsInstallScripts` и выбором каталогов по диффу `baseSha...candidateSha`; `cacheRoot` по умолчанию в `experimental_paths.dataDir`, `ephemeralWorktree` в `experimental_paths.tempDir` и `context.experimental_retainWorker()`; явные `callOptions.timeoutMs`, запрет `experimental_retryable` на мутирующих/долгих методах, локальный путь при `checksMinutes > 29` и усечение `stdout`/`stderr` до `2 МиБ` UTF-8 под потолок `8 МиБ` `bb.host`; персистентная квитанция `release_remote_checks:<releaseId>` в `plugin_meta` и перенос кросс-архитектурного контрольного прогона на шаг 3; расширение `z.enum` `setSettingIntent`/`revertCriticalSetting` и `lastKnownSettings`; согласованные диапазоны `heartbeatFreshMs: 10000…30000` и `pollIntervalMs: 3000…14999` с правилом клампа; r38.0 / PLUG-485, r34.41; Фаза 1 v2)
-adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
+revision: 38.4 (r38.4 / PLUG-486, r34.44, ADR-0069 — Фаза 3А редакции v2: расширение §5–§6: повышение `WORKER_POOL_PROTOCOL_VERSION` до `2` и добавление 6 `.strict()` RPC-методов (`probeSandbox`, `prepareDelegation`, `pullSnapshot`, `pullBundleChunk`, `pullBundleClose`, `cleanupDelegation`) с явными `callOptions.timeoutMs` и `experimental_retryable: false`; удалённый `probeSandboxForTarget` (`plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts`) с проектным затвором `allowRemoteWorkers`, каноническим вектором `bwrap --unshare-net` + проверкой недоступности петли хоста `127.0.0.1:0`, монотонным кэшем выбора `30–60 с` + живым preflight на допуске и локализацией отказа одного узла без глобального `route_holds`; распределённый `delegate` с доставкой `baseSha`/`continueFromSha` через `streamGitBundle`, персистентным worktree `<cacheRoot>/delegations/<delegationId>-a<N>` в `experimental_paths.dataDir` (НЕ `tempDir`, без `remote.origin.url`, SSH/Git-ключей и `post-commit` хуков) и спавном `threads.spawn` с `{ type: "host", hostId, workspace: { type: "unmanaged", path } }` (проверено по SDK 0.6.132); серверная вытяжка Git в карантин `refs/bb-incoming/<taskKey>/a<N>` (чекпоинты `30–60 с` + финал, куски `<= 256 КБ`, `transfer.fsckObjects=true`, квота `bundleMaxBytes`, `merge-base --is-ancestor <baseSha>`, строгий fast-forward от прошлого чекпоинта), двухфазный CAS активной эпохи `a<N>` в SQLite `BEGIN IMMEDIATE` (`task_remote_epochs` + `delegations.remote_*`, без синхронных git-вызовов по §24.1) и промоушен в `refs/heads/bb/<task>-<thread>/a<N>`; отчёт агента при закрытом `/api/v1/*` через `threads.output` / `thread.idle` и выполнение комментария/`in_review`/`spec-gate`/`merge`/`publish`/PR строго на основном сервере; r38.3 / PLUG-485 — правка по третьему spec_review: перевод инварианта `verifyLocalPrePublishIntegrity` в §4.1 п.2 с `HEAD`/рабочего дерева копии на фактически публикуемый объект коммита `targetSha = row.head_sha` в БД объектов Git — валидный 40-hex `row.head_sha` без фоллбэка на `HEAD`, совпадение с `row.audit_head_sha` (если записан), существование `git rev-parse --verify <row.head_sha>^{commit}`, `git rev-parse <row.head_sha>^{tree} === receipt.treeDigest`, `row.head_sha === receipt.candidateSha || pipelineShas.includes(row.head_sha)` по `row.pipeline_shas` этой выкладки — без требований `HEAD === row.head_sha` и пустого `git status --porcelain`, так как к шагу 6 `restorePendingReleaseCopy` уже возвращает копию координатора на исходную ветку, а `publishReleaseLocked` пушит объектный SHA `${headSha}:refs/heads/...`; r38.2 / PLUG-485 — правки по повторному spec_review: уточнение инварианта `verifyLocalPrePublishIntegrity` в §4.1 п.2 без требования предковости для обоих путей `applyReleaseTrailer` (`git commit --amend` на неопубликованной ветке и 1–2 `--allow-empty` коммита на опубликованной — `HEAD === row.head_sha`, `git rev-parse HEAD^{tree} === receipt.treeDigest`, `HEAD === receipt.candidateSha || pipelineShas.includes(HEAD)` и чистое дерево) и приведение списка терминальных статусов очистки `release_remote_checks:<releaseId>` к фактическому `ReleaseStatus` (`published`, `failed`, `rejected`, при установке `terminal_at`); r38.1 / PLUG-485 — правки по design_check архитектора и spec_review: именованные ссылки `HEAD`/`refs/bb-bundle/<transferId>` с удалением в `finally` и ветка cache hit через `merge-base --is-ancestor`; `git clone --shared --no-checkout` + перезапись `alternates` на `/git-cache-objects` + `refs/remotes/origin/<targetBranch>` и `--ro-bind` объектов; `npm ci --include=dev` внутри изолированной `bwrap`-песочницы с очищенным от `scripts` `package.json`, политикой `depsInstallScripts` и выбором каталогов по диффу `baseSha...candidateSha`; `cacheRoot` по умолчанию в `experimental_paths.dataDir`, `ephemeralWorktree` в `experimental_paths.tempDir` и `context.experimental_retainWorker()`; явные `callOptions.timeoutMs`, запрет `experimental_retryable` на мутирующих/долгих методах, локальный путь при `checksMinutes > 29` и усечение `stdout`/`stderr` до `2 МиБ` UTF-8 под потолок `8 МиБ` `bb.host`; персистентная квитанция `release_remote_checks:<releaseId>` в `plugin_meta` и перенос кросс-архитектурного контрольного прогона на шаг 3; расширение `z.enum` `setSettingIntent`/`revertCriticalSetting` и `lastKnownSettings`; согласованные диапазоны `heartbeatFreshMs: 10000…30000` и `pollIntervalMs: 3000…14999` с правилом клампа; r38.0 / PLUG-485, r34.41; Фаза 1 v2)
+adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md, ../adr/0069-orchestrator-multihost-delegate-and-failover.md
 ---
 
-# Пул внешних воркеров (`WorkerPoolHealth`) и изолированный `Remote CheckRunner`
+# Пул внешних воркеров (`WorkerPoolHealth`), изолированный `Remote CheckRunner` и распределённый `delegate`
 
-Раздел §38 спеки [orchestrator.md](orchestrator.md), расширение шага 3 конвейера [orchestrator-release.md](orchestrator-release.md) и точка сопряжения с [orchestrator-zero-leak.md](orchestrator-zero-leak.md). Архитектурные решения и отклонённые варианты зафиксированы в [ADR-0062](../adr/0062-orchestrator-worker-pool-and-remote-checks.md).
+Раздел §38 спеки [orchestrator.md](orchestrator.md), расширение шага 3 конвейера [orchestrator-release.md](orchestrator-release.md) и точка сопряжения с [orchestrator-zero-leak.md](orchestrator-zero-leak.md). Архитектурные решения и отклонённые варианты зафиксированы в [ADR-0062](../adr/0062-orchestrator-worker-pool-and-remote-checks.md) (Фаза 1) и [ADR-0069](../adr/0069-orchestrator-multihost-delegate-and-failover.md) (Фаза 3А).
 
-> [!IMPORTANT] Область Фазы 1 (редакция v2) и границы с другими фазами
-> - **Фаза 0 (`PLUG-483`, [ADR-0064](../adr/0064-release-checks-cpu-isolation.md), и `PLUG-453`, [ADR-0058](../adr/0058-orchestrator-direct-tasks-sqlite-readonly.md)) не дублируется:** локальный щит основного сервера (общий `flock` на `check-changed-plugins-run.lock`, `--test-concurrency=2`, перенос в cgroup `../agents` и `nice -n 19` в `runProjectChecks`) остаётся единственным механизмом защиты локального прогона; локальный фоллбэк Фазы 1 опирается на него напрямую.
+> [!IMPORTANT] Область фаз (редакция v2) и границы между ними
+> - **Фаза 0 (`PLUG-483`, [ADR-0064](../adr/0064-release-checks-cpu-isolation.md), и `PLUG-453`, [ADR-0058](../adr/0058-orchestrator-direct-tasks-sqlite-readonly.md)) не дублируется:** локальный щит основного сервера (общий `flock` на `check-changed-plugins-run.lock`, `--test-concurrency=2`, перенос в cgroup `../agents` и `nice -n 19` в `runProjectChecks`) остаётся единственным механизмом защиты локального прогона; локальный фоллбэк опирается на него напрямую.
 > - **Фаза 1 (`PLUG-485`, §1–§4 этого документа):** настройки `workerPool` и `allowRemoteWorkers` в `CRITICAL_SETTINGS`, единый транспорт `bb.host`, служба здоровья пула `WorkerPoolHealth`, диагностические CLI (`pool status`, `pool ping`), потоковая инкрементальная доставка бандла `256 КБ` с обратным давлением, сквозной контракт карантина `refs/bb-incoming/<task>/a<N>` и `transfer.fsckObjects=true`, общий read-only кэш `node_modules` под `flock` и `--ro-bind`, обязательная песочница `bwrap --unshare-net`, монотонная аренда `10 с / 30 с / 60 с`, привязка вердикта с предрелизной локальной сверкой и управляемая очередь `60 с` с прозрачным локальным фоллбэком.
-> - **Фаза 3А (`PLUG-486`, зарезервировано §5–§6) и Фаза 3Б (`PLUG-487`):** удалённый `probeSandboxForTarget`, серверная вытяжка агентских коммитов при `delegate`, монотонная аренда делегирований в `watchdog.ts` и очередь `remote_cleanup_queue` в `janitor.ts` описаны отдельными задачами и опираются на контракты §1–§4.
+> - **Фаза 3А (`PLUG-486`, §5–§6 этого документа, [ADR-0069](../adr/0069-orchestrator-multihost-delegate-and-failover.md)):** расширение `workerPoolHostContract` до `WORKER_POOL_PROTOCOL_VERSION = 2`, удалённый `probeSandboxForTarget` (с проектным затвором `allowRemoteWorkers`, проверкой `bwrap --unshare-net` и изоляции петли хоста, кэшем выбора `30–60 с` + живым preflight на допуске и локализацией сбоя одного узла), распределённый `delegate` с персистентным worktree в `experimental_paths.dataDir`, серверная вытяжка Git в карантин `refs/bb-incoming/<taskKey>/a<N>` (чекпоинты `30–60 с` + финал, `fsck`, квота, предковость, строгий fast-forward, двухфазный CAS эпохи `a<N>` в `BEGIN IMMEDIATE` и промоушен в `refs/heads/bb/<task>-<thread>/a<N>`), а также отчёт агента через `threads.output` и серверный мост трекера при закрытом `/api/v1/*`.
+> - **Фаза 3Б (`PLUG-487`, следующая задача):** монотонная фоновая аренда агентских делегирований `10 с / 30 с / 60 с` против split-brain в `watchdog.ts` + `host.ts` и очередь отложенной уборки офлайн-воркеров `remote_cleanup_queue` в `janitor.ts` (реакция на `experimental_host.deleted`).
 
 > [!NOTE] Гигиена публичного репозитория
 > В спецификациях, ADR, коде и тестах запрещены реальные имена хостов, IP-адреса, порты стендов, имена пользователей, внутренние идентификаторы `host_*` / `proj_*` / `thr_*` / `env_*` с длиной суффикса 6+ символов, домашние пути и литералы, похожие на секреты. В примерах используются только обезличенные роли (`primary-host`, `worker-a`, `worker-b`, `proj_a`, `proj_b`) и адреса RFC 5737 (`192.0.2.x`).
@@ -418,3 +419,241 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 | Коды ошибок и ключи i18n `[new]` | `plugins/bb-plugin-orchestrator/src/i18n/ru.ts`, `en.ts` | `pool.settingCard.title`, `rel.poolQueueWait`, коды `worker-node-not-found`, `bundle-missing-prerequisites`, `host-backing-disk-stale`, `host-backing-disk-unreadable` |
 | `tests/worker-pool.test.ts` `[new]` | `plugins/bb-plugin-orchestrator/tests/worker-pool.test.ts` | Тесты `CRITICAL_SETTINGS` (`workerPool`, `allowRemoteWorkers`), транспорта `bb.host`/SDK-совместимости, 5 состояний, раздельных слотов, порогов `min(guest, hostBacking)`, `sandbox_boot_id`, антифлапа `30 с → 2 мин → 10 мин` + 3 пинга, CLI `pool status`/`pool ping`, потокового бандла `256 КБ` и валидатора карантина `refs/bb-incoming/<task>/a<N>` |
 | `tests/remote-checks.test.ts` `[new]` | `plugins/bb-plugin-orchestrator/tests/remote-checks.test.ts` | Тесты `RemoteCheckRunner`: кэш `node_modules` под `flock` + `--ro-bind` без hardlink, `bwrap --unshare-net`, монотонная аренда `10 с / 30 с / 60 с` (с имитацией скачка системных часов), верификация вердикта и кросс-архитектурной сверки `x64`/`arm64`, ветвление исходов (`exitCode != 0` vs транспорт/аренда), очередь `60 с` и локальный фоллбэк на `PLUG-483` |
+
+---
+
+## 5. Удалённая предпроверка песочницы (`probeSandboxForTarget`) и проектный затвор (Фаза 3А, `PLUG-486`)
+
+Фаза 3А ([ADR-0069](../adr/0069-orchestrator-multihost-delegate-and-failover.md)) опирается без дублирования на фундамент §1–§4 (`WorkerPoolHealth` с `activeDelegateSlots`/`maxDelegateSlots`, `CRITICAL_SETTINGS` `workerPool` и `allowRemoteWorkers`, `streamGitBundle`, `formatQuarantineRef`/`parseQuarantineRef`, `workerPoolHostContract`) и переводит проверку песочницы `probeSandboxForTarget` (`plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts`) из безусловного локального отказа на реальную удалённую предпроверку через `bb.host` RPC для разрешённых проектов и узлов пула.
+
+### 5.1. Расширение `workerPoolHostContract` до `WORKER_POOL_PROTOCOL_VERSION = 2`
+
+1. **Поднятие версии протокола и fail-closed совместимость (`plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts`):**
+   - `WORKER_POOL_PROTOCOL_VERSION` повышается с `1` до **`2`** (`MIN_HOST_SDK_COMPAT = "0.6.132"` сохраняется).
+   - Каждый RPC-ответ включает целое `protocolVersion`. Сервер проверяет строгое равенство `res.protocolVersion === WORKER_POOL_PROTOCOL_VERSION` на каждом вызове (включая `worker-pool.ping` и все методы §5–§6): устаревший воркер v1 немедленно отсекается fail-closed с причиной `protocol-version-mismatch`, переводится в `cooldown` и не допускается ни к проверкам, ни к делегированиям.
+2. **Новые константы контракта (`plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts`):**
+   - `REMOTE_SANDBOX_PROBE_CACHE_TTL_MS = 45_000` [new] (допустимый диапазон `30_000…60_000 мс` по монотонным часам для кэша предварительного выбора узла);
+   - `DELEGATION_CHECKPOINT_INTERVAL_MS = 45_000` [new], `MIN_DELEGATION_CHECKPOINT_INTERVAL_MS = 30_000` [new], `MAX_DELEGATION_CHECKPOINT_INTERVAL_MS = 60_000` [new] (период серверных чекпоинтов пока делегирование `running`);
+   - `REMOTE_DIRTY_FILES_CAP = 200` [new] (верхняя граница списка изменённых незакоммиченных путей в ответе `pullSnapshot`, чтобы метаданные оставались компактными под лимитом `8 МиБ` `bb.host`).
+3. **Шесть новых `.strict()` методов `workerPoolHostContract` (все с `experimental_retryable: false` и явным `callOptions.timeoutMs`):**
+
+   | Метод RPC | Явный `callOptions.timeoutMs` | `experimental_retryable` | Назначение |
+   |---|---|---|---|
+   | `worker-pool.probeSandbox` [new] | `10_000` | `false` | Каноническая проба `bwrap --unshare-all` / `--unshare-net` + тест недоступности петли хоста `127.0.0.1:0` на воркере |
+   | `worker-pool.prepareDelegation` [new] | `60_000` | `false` | Материализация персистентного worktree `<cacheRoot>/delegations/<delegationId>-a<N>` из bare-кэша (без `remote.origin.url`, ключей и хуков) |
+   | `worker-pool.pullSnapshot` [new] | `60_000` | `false` | Снятие среза `HEAD`/ветки/`dirty` и создание временного бандла новых коммитов на воркере с проверкой `bundleMaxBytes` и `totalSha256` |
+   | `worker-pool.pullBundleChunk` [new] | `30_000` | `false` | Чтение очередного куска бандла размером `<= BUNDLE_CHUNK_BYTES` (`262_144` байт) по смещению `offset` с обратным давлением (`inFlight = 1`) |
+   | `worker-pool.pullBundleClose` [new] | `10_000` | `false` | Безусловное закрытие сессии вытяжки и удаление временного бандла в `finally` (при ошибке или отмене до `eof`) |
+   | `worker-pool.cleanupDelegation` [new] | `15_000` | `false` | Удаление `<cacheRoot>/delegations/<delegationId>-a<N>` после завершения/отмены делегирования (с `assertPathInsideDir`) |
+
+   **Схемы входов/выходов (все `z.object(...).strict()`):**
+   - **`worker-pool.probeSandbox`:**
+     - `input`: `{ includeLoopbackCheck?: boolean }` (по умолчанию `true`);
+     - `output`: `{ protocolVersion: number, available: boolean, code?: "sandbox-unavailable", reason?: string, stderr: string, sandboxBootId: string, loopbackIsolated: boolean }`.
+   - **`worker-pool.prepareDelegation`:**
+     - `input`: `{ delegationId: number, taskKey: string (QUARANTINE_TASK_KEY_RE), epoch: number (>= 1), repoKey: string (SHA64_RE), baseSha: string (SHA40_RE), continueFromSha?: string (SHA40_RE), branchName: string (isSafeBranchName), targetBranch?: string (isSafeBranchName), cacheRoot?: string }`;
+     - `output`: `{ protocolVersion: number, ok: boolean, workspacePath?: string, headSha?: string (SHA40_RE), branchName?: string, sandboxBootId: string, errorCode?: string, errorMessage?: string }`.
+   - **`worker-pool.pullSnapshot`:**
+     - `input`: `{ pullId: safeIdentifierSchema, delegationId: number, taskKey: string (QUARANTINE_TASK_KEY_RE), epoch: number (>= 1), baseSha: string (SHA40_RE), lastPulledSha?: string (SHA40_RE), bundleMaxBytes: number, cacheRoot?: string }`;
+     - `output`: `{ protocolVersion: number, ok: boolean, hasBundle: boolean, pullId?: string, headSha?: string (SHA40_RE), branchName?: string | null, bundleRef?: string, dirty?: boolean, dirtyFiles?: string[], dirtyTruncated?: boolean, totalBytes?: number, totalSha256?: string (SHA64_RE) | null, sandboxBootId: string, errorCode?: string, errorMessage?: string }`.
+   - **`worker-pool.pullBundleChunk`:**
+     - `input`: `{ pullId: safeIdentifierSchema, offset: number (>= 0), maxBytes: number (1..BUNDLE_CHUNK_BYTES) }`;
+     - `output`: `{ protocolVersion: number, ok: boolean, offset: number, dataBase64: string, eof: boolean, errorCode?: string, errorMessage?: string }`.
+   - **`worker-pool.pullBundleClose`:**
+     - `input`: `{ pullId: safeIdentifierSchema }`;
+     - `output`: `{ protocolVersion: number, closed: boolean }`.
+   - **`worker-pool.cleanupDelegation`:**
+     - `input`: `{ delegationId: number, epoch: number (>= 1), cacheRoot?: string }`;
+     - `output`: `{ protocolVersion: number, removed: boolean, errorMessage?: string }`.
+
+   В `WORKER_POOL_RPC_TIMEOUTS` (`plugins/bb-plugin-orchestrator/src/worker-pool.ts`) добавляются явные константы `probeSandboxMs: 10_000`, `prepareDelegationMs: 60_000`, `pullSnapshotMs: 60_000`, `pullBundleChunkMs: 30_000`, `pullBundleCloseMs: 10_000`, `cleanupDelegationMs: 15_000`.
+
+### 5.2. Проектный затвор `allowRemoteWorkers` и удалённый вектор `probeSandboxForTarget`
+
+В `plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts` интерфейс `SandboxProbeTarget` и функция `probeSandboxForTarget` расширяются с полной обратной совместимостью существующих вызовов:
+
+1. **Расширение сигнатур (`plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts`):**
+   - `SandboxProbeTarget` дополняется опциональными полями `projectId?: string | null` [new] и `bypassCache?: boolean` [new].
+   - `probeSandboxForTarget(target, localHostId, localProbe?, opts?: ProbeSandboxForTargetOptions)` принимает опциональный `opts.remoteProber?: RemoteSandboxProber` [new] (`(target: { hostId: string; projectId: string | null; bypassCache: boolean }) => Promise<SandboxProbeResult>`). Если `remoteProber` не передан (например, в изолированных вызовах без пула), любой удалённый `target` (`isRemoteSandboxTarget(target, localHostId) === true`) по-прежнему возвращает fail-closed `sandbox-unavailable` с `SANDBOX_REMOTE_HOST_REASON_PREFIX`.
+   - В `server.ts` при старте плагина `registerSandboxProber` связывает `probeSandboxForTarget` с `createRemoteSandboxProber(workerPoolHealth)` [new].
+2. **Тройной fail-closed затвор до отправки RPC:**
+   Для любого удалённого `target` (`isRemoteSandboxTarget(target, localHostId) === true`):
+   - **Неопределённый хост:** если `target?.unresolved === true` или `targetHostId` пуст → мгновенный fail-closed отказ `sandbox-unavailable` (0 RPC).
+   - **Проектный затвор `allowRemoteWorkers`:** `workerPoolHealth.isProjectAllowed(target.projectId)` читает **исключительно** принятую копию `workerpool_accepted:allowRemoteWorkers` в `plugin_meta` (§1.2). При любом значении, отличном от строгого `true` (отсутствие ключа, `false`, не-boolean, пустой/неизвестный `projectId`, неподтверждённое изменение вне меню), возвращается немедленный fail-closed отказ `{ available: false, code: "sandbox-unavailable", reason: "remote-workers-disallowed-for-project", stderr: "" }` с **0** RPC-вызовов на внешний хост. Проекты с `allowRemoteWorkers: false` никогда не направляются и не зондируются на внешних `hostId`.
+   - **Белый список узлов пула:** если `workerPool.enabled !== true` (из принятой копии `workerpool_accepted:workerPool`), отсутствует `hostClient`, либо `targetHostId` не соответствует ни одному включённому узлу в `workerPool.nodes` (`workerPoolHealth.getNodeByHostId(hostId)` [new] — `null` или `disabled`) → немедленный fail-closed отказ `sandbox-unavailable` (0 RPC; посторонние хосты никогда не зондируются).
+3. **Канонический вектор `bwrap --unshare-net` и проверка изоляции петли хоста на воркере (`src/host.ts`):**
+   Обработчик `worker-pool.probeSandbox` запускает на воркере:
+   - Канонический вектор `bwrap` (`--unshare-all` — что включает `--unshare-net`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--unshare-user` при необходимости — `--die-with-parent --new-session --clearenv`, `--ro-bind /usr /usr`, `--ro-bind /bin /bin`, `--ro-bind /lib /lib`, при наличии `--ro-bind /lib64 /lib64`, `--proc /proc`, `--dev /dev`, без `/etc/resolv.conf` и домашних каталогов).
+   - **Проверка реальной недоступности петли хоста (`127.0.0.1`):** при `includeLoopbackCheck !== false` хост-обработчик открывает временный TCP-сервер на `127.0.0.1:0` (в `try / finally` с безусловным `server.close()`), считает входящие подключения (`accepted = 0`) и запускает внутри `bwrap --unshare-net` короткий дочерний скрипт подключения к `127.0.0.1:<port>` (таймаут `2_000 мс`).
+   - Проба считается успешной (`available: true`, `loopbackIsolated: true`) **только** когда: (а) процесс `bwrap` завершился с `exitCode === 0` без таймаута и подтвердил сетевой отказ подключения (ENETUNREACH / ECONNREFUSED / EPERM / сетевая недоступность), и (б) локальный листенер на хосте зафиксировал `accepted === 0`.
+   - Если подключение до петли хоста прошло (`accepted > 0` или скрипт вернул успех подключения) → fail-closed `{ available: false, code: "sandbox-unavailable", reason: "loopback-isolation-failed", loopbackIsolated: false }`.
+   - Поле `stderr` перед возвратом очищается через `sanitizeStderr` (≤ 2000 символов, без секретов и внутренних путей).
+
+### 5.3. Монотонный кэш выбора узла (`30–60 с`), живой preflight на допуске и локализация отказа
+
+1. **Двухуровневая стратегия проверки (кэш выбора + живой preflight):**
+   - **Кэш выбора узла (`bypassCache !== true`):** `createRemoteSandboxProber` кэширует успешный/неуспешный результат пробы по ключу `hostId` в памяти `WorkerPoolHealth` со временем жизни `REMOTE_SANDBOX_PROBE_CACHE_TTL_MS` (`45 с`, допустимый интервал `30–60 с`), измеряемым строго по монотонным часам (`monotonicNowMs()`). Запись кэша привязана к `sandboxBootId`: при смене `sandbox_boot_id` узла, переводе узла в `cooldown`/`disabled` или вызове `invalidateSandboxProbeCache(hostId)` [new] запись немедленно аннулируется.
+   - **Живой preflight на допуске (`bypassCache: true`):** непосредственно перед `threads.spawn` (в `sandboxAdmission` / `preSpawnGate` в `src/delegate.ts`) всегда вызывается `probeSandboxForTarget({ targetHostId: node.hostId, projectId, bypassCache: true })`, который обходит кэш выбора и выполняет свежий RPC `worker-pool.probeSandbox` (полностью сохраняя инвариант Zero-Leak §3.2 п.1 / Б4 о запрете допуска по закэшированному успеху).
+2. **Локализация отказа одного узла (без блокировки остальных узлов и локального сервера):**
+   - При отказе `probeSandboxForTarget` на внешнем узле `worker-a` (недоступен `bwrap`, `loopbackIsolated === false`, таймаут/ошибка `bb.host` RPC, `protocol-version-mismatch`):
+     1) **Глобальное удержание `route_holds` (`scope = "sandbox"`) НЕ ставится** (`sandboxAdmission` в `plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts` пропускает `syncSandboxRouteHolds` для любого удалённого отказа `isRemoteSandboxTarget(opts.target, localHostId)`, не ограничиваясь префиксом `SANDBOX_REMOTE_HOST_REASON_PREFIX`);
+     2) В `WorkerPoolHealth` вызывается `reportNodeFailure(node.id, reason)` — в экспоненциальный `cooldown` (§2.3) уходит **только `worker-a`**;
+     3) Выбор узла делегирования (§6.1) в той же операции каскадно переходит к следующему `healthy` узлу пула (`worker-b`) с `activeDelegateSlots < maxDelegateSlots`; если ни один внешний узел не прошёл предпроверку, выполнение прозрачно переходит на **локальный основной сервер**, где действует собственный локальный `probeSandbox()`.
+
+---
+
+## 6. Распределённый `delegate`, серверная вытяжка Git в карантин с эпохами `a<N>` и серверный мост отчёта (Фаза 3А, `PLUG-486`)
+
+### 6.1. Отбор узла, эпохи `a<N>`, персистентный worktree в `dataDir` и `threads.spawn`
+
+1. **Условия направления делегирования на внешний воркер (`src/delegate.ts`, `src/remote-delegate.ts` [new]):**
+   Делегирование рассматривается для запуска на внешнем узле только при одновременном выполнении всех условий:
+   - `workerPool.enabled === true` (из принятой копии `workerpool_accepted:workerPool`) и доступен `hostClient`;
+   - `allowRemoteWorkers[projectId] === true` (из принятой копии `workerpool_accepted:allowRemoteWorkers`; fail-closed при любом ином значении);
+   - роль/уровень делегирования не привязаны жёстко к локальной копии основного сервера (исключается `release-audit`, который читает локальный пакет аудита и привязан к локальной служебной копии выкладки);
+   - соблюдён `zeroLeakGate` (§33.0: при `ZERO_LEAK_SANDBOX_AVAILABLE === false` приватные проекты на `public`-маршрутах по-прежнему отклоняются `sandbox-not-implemented` и не уходят на воркер);
+   - в `WorkerPoolHealth` есть `healthy` узел с `enabled === true && draining === false && maxDelegateSlots > 0 && activeDelegateSlots < maxDelegateSlots`, выбранный методом **`acquireDelegateNode(excludeNodeIds?)`** [new] (по аналогии с `tryAcquireCheckSlot`: `min(activeDelegateSlots / maxDelegateSlots)`, tie-break `min(lastRttMs)`, tie-break лексикографический `id`, с независимым учётом `activeDelegateSlots` из §2.1);
+   - выбранный узел проходит сначала быстрый отбор (кэш `30–60 с`), а перед спавном — живой preflight `probeSandboxForTarget({ targetHostId: node.hostId, projectId, bypassCache: true })`.
+   При отказе одного кандидата (проба песочницы, доставка бандла или `prepareDelegation`) слот освобождается, узел переводится в `cooldown` (`reportNodeFailure`), и каскад пробует следующий `healthy` узел; если подходящих внешних узлов нет — выполняется прозрачный штатный локальный спавн на основном сервере.
+2. **Append-only схема эпох в SQLite (`src/store.ts`):**
+   В самый конец массива `MIGRATIONS` (`src/store.ts`, строго append-only, без переупорядочивания и без table-rebuild) добавляется миграция:
+   ```sql
+   CREATE TABLE IF NOT EXISTS task_remote_epochs (
+     task_key TEXT PRIMARY KEY,
+     active_epoch INTEGER NOT NULL DEFAULT 0,
+     active_delegation_id INTEGER,
+     active_host_id TEXT,
+     active_node_id TEXT,
+     base_sha TEXT,
+     last_pulled_sha TEXT,
+     promoting_sha TEXT,
+     promoted_branch TEXT,
+     updated_at INTEGER NOT NULL
+   );
+   ALTER TABLE delegations ADD COLUMN remote_host_id TEXT DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_node_id TEXT DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_epoch INTEGER DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_workspace_path TEXT DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_base_sha TEXT DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_last_pulled_sha TEXT DEFAULT NULL;
+   ALTER TABLE delegations ADD COLUMN remote_boot_id TEXT DEFAULT NULL;
+   ```
+   - При запуске новой удалённой попытки для `task_key` метод `store.allocateRemoteEpoch(...)` [new] в транзакции `BEGIN IMMEDIATE` атомарно увеличивает `active_epoch` на `+1` (`N >= 1` → `a1`, `a2`, …), записывает `active_delegation_id = delegationId`, `active_host_id = node.hostId`, `active_node_id = node.id`, `base_sha = baseSha`, `last_pulled_sha = null`, `promoting_sha = null`, `promoted_branch = null` и заполняет колонки `delegations.remote_*`.
+   - При переключении задачи обратно на локальный сервер (например, при ручном/автоматическом перевыпуске локально) вызывается `store.closeRemoteEpoch(taskKey)` [new], который внутри `BEGIN IMMEDIATE` увеличивает `active_epoch` на `+1` и обнуляет `active_delegation_id`/`active_host_id`/`promoting_sha`, математически отсекая любые запоздавшие бандлы прежнего воркера эпохи `a<N>`.
+3. **Потоковая доставка `baseSha` (и `continueFromSha`) в bare-кэш воркера:**
+   - Основной сервер определяет канонический `baseSha` (из `resolveExecutorBaseSha` / `immutableBaseSha`) и при продолжении `continueFromSha` (40-hex SHA).
+   - Сервер вызывает существующую функцию **`streamGitBundle`** (`plugins/bb-plugin-orchestrator/src/worker-pool.ts`, §3.1) с `candidateSha = continueFromSha ?? baseSha` и `baseSha` — потоково из дочернего `git bundle create -` кусками `<= 256 КБ` (`inFlight = 1`) по именованным ссылкам в bare-кэш `<cacheRoot>/repos/<repoKey>.git` (`refs/bb-cache/*`, `gc.auto=0`, `transfer.fsckObjects=true`) с веткой `cache hit` и автоматической досылкой полного бандла при `bundle-missing-prerequisites`.
+4. **Персистентная материализация рабочего дерева в `experimental_paths.dataDir` (`worker-pool.prepareDelegation`):**
+   - Воркер (`src/host.ts`) материализует рабочий каталог делегирования по пути:
+     ```text
+     <cacheRoot>/delegations/<delegationId>-a<N>
+     ```
+     где `<cacheRoot>` по умолчанию равен `<experimental_paths.dataDir>/worker-pool` (строго **`experimental_paths.dataDir`**, **НЕ `experimental_paths.tempDir`**!).
+   - **Инвариант переживания рестарта:** поскольку `host-daemon` удаляет `experimental_paths.tempDir` при каждом рестарте или idle-выходе процесса воркера, хранение делегирования в `dataDir` гарантирует, что рестарт воркера не сотрёт локальные коммиты агента до того, как основной сервер их вытянет.
+   - Шаги `prepareDelegation` (все с `assertPathInsideDir` под `<cacheRoot>/delegations`):
+     1) если каталог `<cacheRoot>/delegations/<delegationId>-a<N>` уже существует → fail-closed отказ `workspace-already-exists` (никогда не перезаписывает коммиты предыдущего запуска);
+     2) `git clone --shared --no-checkout <bareCacheRepo> <workspacePath>` (объекты разделяются с персистентным bare-кэшем, в котором `gc.auto=0`; новые коммиты агента пишутся в локальный `.git/objects` делегирования; чужие `refs/bb-cache/*` в каталог не копируются);
+     3) `git -C <workspacePath> checkout -b <workerBranch> <startSha>`, где `startSha = continueFromSha ?? baseSha`, а `workerBranch = bb/<taskLower>-d<delegationId>/a<N>`;
+     4) при переданном `targetBranch`: `git -C <workspacePath> update-ref refs/remotes/origin/<targetBranch> <baseSha>`;
+     5) удаление настроек удалённого репозитория: `git -C <workspacePath> config --unset-all remote.origin.url` и `--unset-all remote.origin.pushurl`, плюс `git -C <workspacePath> config gc.auto 0`;
+     6) на воркере **отсутствуют** входящие SSH/Git-ключи основного сервера и **не устанавливаются** никакие `post-commit` / `pre-push` хуки.
+5. **Спавн треда через `deps.threads.spawn` (`src/delegate.ts`, проверено по `@get-bb/plugin-sdk@0.6.132`):**
+   - Основной сервер передаёт в `deps.threads.spawn`:
+     ```ts
+     environment: {
+       type: "host",
+       hostId: node.hostId,
+       workspace: { type: "unmanaged", path: remoteWorkspacePath },
+     }
+     ```
+     Данная форма подтверждена в декларациях пакета `@get-bb/plugin-sdk@0.6.132` (схемы CreateThreadEnvironmentArgs / CreateThreadRequest и аргументы ThreadSpawnArgs) и уже используется в `plugins/bb-plugin-orchestrator/src/delegate.ts`.
+   - В `pluginMetadata` дополнительно передаются `remoteHostId: node.hostId` и `remoteEpoch: epoch`.
+   - При отказе `threads.spawn` (4xx / refusal) основной сервер освобождает `delegateSlot`, закрывает эпоху (`store.closeRemoteEpoch`), выполняет best-effort `worker-pool.cleanupDelegation` и обрабатывает отказ по штатным правилам `delegate.ts`.
+
+### 6.2. Серверная вытяжка Git в карантин `refs/bb-incoming/<taskKey>/a<N>` (чекпоинты `30–60 с` + финал)
+
+Никаких пушей с воркера не существует: **исключительно основной сервер** инициирует и контролирует вытяжку коммитов и среза состояния рабочего дерева через `bb.host`:
+
+1. **Периодичность и защита от наложения (`src/remote-delegate.ts` [new], `src/watchdog.ts`):**
+   - **Чекпоинты:** пока удалённое делегирование (`remote_host_id IS NOT NULL`) находится в статусе `running`, фоновый цикл на основном сервере (`startDelegationCheckpointLoop` [new]) запускает серверную вытяжку каждые **`30–60 с`** (по умолчанию `DELEGATION_CHECKPOINT_INTERVAL_MS = 45_000 мс`). Одновременно на одно `delegationId` выполняется строго не более одной вытяжки (`inFlight = 1`).
+   - **Финальная вытяжка:** при завершении хода (`thread.idle` / `item/completed`, внутри/перед `collectRoundResult` в `src/watchdog.ts` и строго **до** обновления трекера и `deliverResult`) основной сервер ждёт завершения возможного текущего чекпоинта и выполняет финальную вытяжку.
+2. **Потоковая вытяжка кусками `<= 256 КБ` + срез `dirty`:**
+   - Сервер вызывает `worker-pool.pullSnapshot({ pullId, delegationId, taskKey, epoch, baseSha, lastPulledSha, bundleMaxBytes, cacheRoot })` (`timeoutMs: 60_000`).
+   - Воркер в `<cacheRoot>/delegations/<delegationId>-a<N>` вычисляет `headSha`, `branchName`, а также флаг `dirty` и список `dirtyFiles` (ограничен `REMOTE_DIRTY_FILES_CAP = 200`) через `git status --porcelain` с тем же исключением untracked `node_modules` (PLUG-250), что и в `watchdog.ts`.
+   - Если `headSha === (lastPulledSha ?? baseSha)` → воркер возвращает `hasBundle: false` (0 байт пересылки; сервер переходит прямо к CAS-обновлению `result_dirty` / `result_sha` при финальной вытяжке).
+   - Если есть новые коммиты, воркер формирует временный бандл в `<experimental_paths.tempDir>/pulls/<pullId>.bundle` командой асинхронного `git bundle create <tmpBundle> HEAD --not <anchor>` (где `<anchor>` — `lastPulledSha` [new], если `lastPulledSha` [new] является предком `HEAD` на воркере, иначе `baseSha`; при непредке `baseSha` — `HEAD` без `--not`, чтобы окончательный отказ вынес основной сервер!), контролируя размер `<= bundleMaxBytes` (при превышении немедленно убивает процесс, удаляет временный файл и возвращает `bundle-too-large`), считает `totalSha256` и `totalBytes`, и регистрирует сессию чтения с TTL `5 мин` (как у входящих `transfers` в Ф1).
+   - Сервер читает бандл последовательным циклом `worker-pool.pullBundleChunk({ pullId, offset, maxBytes: BUNDLE_CHUNK_BYTES })` (`<= 262_144` байт, строго `inFlight = 1` с обратным давлением, `timeoutMs: 30_000`), записывая каждый чанк в локальный временный файл на основном сервере (`0o600`), на лету считая `sha256` и проверяя `receivedBytes <= bundleMaxBytes`. При досрочном выходе/ошибке в `finally` вызывается `worker-pool.pullBundleClose({ pullId })` (`timeoutMs: 10_000`) и удаляется локальный временный файл.
+   - По достижении `eof: true` сервер сверяет `receivedBytes === totalBytes` и `actualSha256 === totalSha256`; любое расхождение → fail-closed отказ **`pull-checksum-mismatch`** [new].
+3. **Шаг 1 — Приём строго в карантин с `transfer.fsckObjects=true` и квотой `bundleMaxBytes`:**
+   - Имя карантинной ссылки формируется через `formatQuarantineRef(taskKey, epoch)` (`refs/bb-incoming/<taskKey>/a<N>`).
+   - Повторно сверяется размер файла бандла `<= bundleMaxBytes` (иначе fail-closed `bundle-too-large`).
+   - В каноническом репозитории основного сервера выполняется строго асинхронная команда:
+     ```text
+     git -C <canonicalRepo> -c transfer.fsckObjects=true -c fetch.fsckObjects=true -c core.hooksPath=/dev/null fetch --no-tags --force <tmpBundlePath> <bundleRef>:refs/bb-incoming/<taskKey>/a<N>
+     ```
+     где `<bundleRef>` предварительно валидируется по списку разрешённых ссылок (`HEAD` или валидное имя ветки воркера `bb/.../a<N>`).
+   - Любая ошибка `fsck`, повреждённый объект или отказ распаковки → fail-closed **`quarantine-fsck-failed`** [new]; рабочие ветки `refs/heads/*` не изменяются, карантинная ссылка удаляется в `finally`.
+4. **Шаг 2 — Проверка предковости `<baseSha>` и строгий fast-forward чекпоинтов той же эпохи `a<N>`:**
+   - Читается вершина карантина `<quarantineTip> = git rev-parse --verify refs/bb-incoming/<taskKey>/a<N>^{commit}` и сверяется `<quarantineTip> === headSha` (иначе fail-closed **`quarantine-tip-mismatch`** [new]).
+   - **Предковость базы:** выполняется `git merge-base --is-ancestor <baseSha> <quarantineTip>`. Ненулевой код возврата → fail-closed отказ **`quarantine-not-descendant-of-base`** [new].
+   - **Строгий fast-forward от прошлого чекпоинта той же эпохи `a<N>`:** если для текущей эпохи `a<N>` уже записан `last_pulled_sha`, выполняется `git merge-base --is-ancestor <last_pulled_sha> <quarantineTip>`. Если `last_pulled_sha` не является предком `<quarantineTip>` (переписывание истории `amend`/`reset` на воркере после чекпоинта) → fail-closed отказ **`checkpoint-non-fast-forward`** [new]; ветка `refs/heads/bb/...` и `result_sha` не перезаписываются.
+   - Вычисляется число коммитов раунда `commits = git rev-list --count <countAnchor>..<quarantineTip>` (`countAnchor = continueFromSha ?? baseSha`). Для уровня `spec` (`isSpecLevel` / `specOnly`) на каноническом репозитории выполняется существующая проверка §35.8 п.6 (`specRoundCodePaths`) против `<countAnchor>..<quarantineTip>`.
+
+### 6.3. Двухфазный CAS активной эпохи `a<N>` в SQLite `BEGIN IMMEDIATE` и промоушен ветки
+
+Чтобы одновременно гарантировать строгую атомарность CAS эпохи в SQLite `BEGIN IMMEDIATE` и не нарушать запрет §24.1 (`plugins/bb-plugin-orchestrator/tests/boundaries.test.ts`) на синхронные подпроцессы `git` внутри транзакции `better-sqlite3`, промоушен выполняется под per-`taskKey` асинхронным мьютексом в три шага:
+
+1. **Фаза 1 (резервация в SQLite `BEGIN IMMEDIATE` — `store.reserveRemotePromotion` [new]):**
+   - Внутри синхронной транзакции `db.transaction(...).immediate()` проверяется строка `task_remote_epochs` для `task_key`:
+     - `active_epoch === epoch && active_delegation_id === delegationId` (иначе транзакция откатывается и возвращается **`stale-epoch`** [new]);
+     - `COALESCE(last_pulled_sha, '') === COALESCE(expectedPrevSha, '')` (иначе отказ конкурентного дрейфа без потери монотонности).
+   - Записывается `promoting_sha = quarantineTip`, `updated_at = now`.
+2. **Фаза 2 (асинхронный 3-аргументный CAS `git update-ref` в каноническом репозитории):**
+   - Каноническая ветка эпохи формируется функцией `formatRemoteEpochBranch(taskKey, threadId, delegationId, epoch)` [new]:
+     ```text
+     refs/heads/bb/<taskLower>-<threadSuffix>/a<N>
+     ```
+     где `<taskLower>` — `taskKey.toLowerCase()`, `<threadSuffix>` — безопасный суффикс `thread_id` делегирования (при отсутствии `thread_id` — `d<delegationId>`), `<N>` — номер эпохи `>= 1`. Поскольку каждая эпоха имеет собственный путь `/a<N>`, параллельные или сменяющиеся эпохи никогда не конфликтуют по имени ссылки.
+   - Выполняется асинхронный `git -C <canonicalRepo> update-ref refs/heads/bb/<taskLower>-<threadSuffix>/a<N> <quarantineTip> <expectedOldRefSha>`, где `<expectedOldRefSha>` равен `0000000000000000000000000000000000000000` при первом промоушене эпохи `a<N>` либо предыдущему `last_pulled_sha` (параметр `expectedPrevSha` [new]) на последующих чекпоинтах.
+   - При ошибке `git update-ref` вызывается `store.abortRemotePromotion` [new] (сброс `promoting_sha = NULL`), карантинная ссылка удаляется.
+3. **Фаза 3 (фиксация в SQLite `BEGIN IMMEDIATE` — `store.commitRemotePromotion` [new]):**
+   - Внутри второй синхронной транзакции `BEGIN IMMEDIATE` повторно проверяется условие `active_epoch === epoch && active_delegation_id === delegationId && promoting_sha === quarantineTip`.
+   - **При совпадении:** атомарно обновляются `task_remote_epochs` (`last_pulled_sha = quarantineTip`, `promoted_branch = shortBranch`, `promoting_sha = NULL`, `updated_at = now`) и `delegations` (`remote_last_pulled_sha = quarantineTip`, а при финальной вытяжке или наличии новых коммитов — `result_branch = shortBranch`, `result_sha = quarantineTip`, `result_commits = commits`, `result_dirty = dirty ? 1 : 0`, с той же семантикой сброса `merge_status` при смене `result_sha`, что и в `store.setRoundResult`).
+   - **При несовпадении (`stale-epoch`):** транзакция откатывается без записи `result_*`, выполняется best-effort удаление созданной устаревшей ссылки `refs/heads/bb/.../a<N>` (если ветка была создана в Фазе 2), фиксируется событие **`worker-pool.stale-epoch-rejected`** [new].
+4. **Безусловная уборка (`finally`):**
+   - Карантинная ссылка удаляется командой `git -C <canonicalRepo> update-ref -d refs/bb-incoming/<taskKey>/a<N>`, а локальный временный файл бандла удаляется через `fs.rm(..., { force: true })`.
+   - При финальной вытяжке без новых коммитов (`hasBundle === false`) сервер всё равно выполняет проверку CAS активной эпохи `a<N>` в `BEGIN IMMEDIATE` до записи `result_sha = lastPulledSha ?? baseSha`, `result_commits`, `result_branch`, `result_dirty` — опоздавший воркер `a<N-1>` с нулём новых коммитов также отсекается fail-closed!
+
+### 6.4. Отчёт агента при закрытом `/api/v1/*` и выполнение внешних действий только на основном сервере
+
+1. **Инвариант монополии основного сервера на неидемпотентные действия:**
+   - Сетевой гейт воркера закрывает прямой доступ к `/api/v1/*` основного сервера.
+   - Канонический репозиторий, `spec-gate`, `merge`, `publish`/`release`, PR, комментарии и смены статусов трекера, а также межагентные сообщения (`threads.send`, `orchestrator_tell`) выполняются **исключительно на основном сервере** после проверки актуальной эпохи `a<N>`.
+2. **Адаптация `Report-back contract` в `src/delegate.ts` (`buildSeedPrompt`):**
+   - Для локальных делегирований текст секции `Report-back contract` не меняется.
+   - Для удалённого делегирования (`remoteWorker: true`) секция `Report-back contract` заменяется на контракт внешнего воркера:
+     - не вызывать `bb tasks`, `bb thread` и не делать `git push` (прямой `/api/v1/*` закрыт);
+     - фиксировать всю работу git-коммитами в текущей ветке рабочего каталога;
+     - вернуть структурированный итог (сделанные изменения, прогнанные проверки, либо описание блокировки) **штатным финальным сообщением хода** — основной сервер сам вытянет коммиты, опубликует комментарий в трекер и переведёт задачу в `in_review`.
+3. **Серверный мост отчёта и идемпотентное обновление трекера (`src/watchdog.ts`, `src/remote-delegate.ts` [new]):**
+   - При завершении хода удалённого треда (`thread.idle` / `item/completed` → перевод делегирования в `done`):
+     1) Основной сервер читает финальное сообщение агента через штатный API BB: `bb.sdk.threads.output({ threadId })` (совпадает по сборщику с `thread.idle.lastAssistantText`, проверено по `@get-bb/plugin-sdk@0.6.132`). Для ролей ревью/аудита разбор строки JSON-вердикта `{"verdict":...}` из `threads.output` работает штатно без изменений.
+     2) Основной сервер выполняет финальную карантинную вытяжку (§6.2–§6.3) с CAS-проверкой активной эпохи `a<N>`.
+     3) **При отказе `stale-epoch`:** никаких комментариев в трекер, переводов в `in_review`, записей `result_*` и доставок координатору не выполняется (событие `worker-pool.stale-epoch-rejected`).
+     4) **При ошибке вытяжки (`quarantine-fsck-failed`, `bundle-too-large`, `quarantine-not-descendant-of-base`, `checkpoint-non-fast-forward`, `pull-checksum-mismatch`, сбой транспорта):** в `setup_errors` записывается маркер **`remote-pull-failed`** [new], задача **не** переводится в `in_review`, канонический репозиторий не изменяется, а координатору доставляется диагностика отказа.
+     5) **После успешной вытяжки и подтверждения эпохи `a<N>`:** функция `reportRemoteDelegationToTracker` [new] на основном сервере (под проверкой однократности маркером **`remote-tracker-reported`** [new] в `setup_errors`, чтобы повторный проход сторожа не дублировал записи) публикует итоговый комментарий в трекер (`bb tasks comment <taskKey> --body ...`, с усечением тела и без секретов) и, если делегирование завершилось штатно (`status === "done"`, не `review`-уровень, нет `spec-code-violation` / явной блокировки и задача в `in_progress`), переводит задачу в `in_review` (`bb tasks update <taskKey> --status in_review`), после чего выполняется штатная доставка результата координатору (`deliverResult`) и best-effort `worker-pool.cleanupDelegation`.
+
+### 6.5. Граница с Фазой 3Б (`PLUG-487`) и новые сущности Фазы 3А (`New Entities`)
+
+- **За пределами Ф3А (`PLUG-487`):** фоновое продление монотонной аренды агентского делегирования (`10 с` продление / `30 с` самоубийство группы процессов на воркере / `60 с` запрет перевыпуска `a<N+1>` на сервере) и персистентная таблица отложенной уборки офлайн-воркеров `remote_cleanup_queue` в `janitor.ts` (включая реакцию на `experimental_host.deleted`). Таблица `task_remote_epochs` и метод `worker-pool.cleanupDelegation` в Ф3А спроектированы для прямого расширения в Ф3Б без перестройки схемы.
+
+| Сущность | Файл | Назначение |
+|---|---|---|
+| `WORKER_POOL_PROTOCOL_VERSION = 2`, константы и 6 RPC-методов `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts` | Повышение версии протокола `1 → 2`, `REMOTE_SANDBOX_PROBE_CACHE_TTL_MS`, `DELEGATION_CHECKPOINT_INTERVAL_MS`, `MIN_DELEGATION_CHECKPOINT_INTERVAL_MS`, `MAX_DELEGATION_CHECKPOINT_INTERVAL_MS`, `REMOTE_DIRTY_FILES_CAP`; `.strict()` контракты `worker-pool.probeSandbox`, `prepareDelegation`, `pullSnapshot`, `pullBundleChunk`, `pullBundleClose`, `cleanupDelegation` (все с `experimental_retryable: false`) |
+| Обработчики Ф3А в хост-энтри | `plugins/bb-plugin-orchestrator/src/host.ts` | Удалённая проба `bwrap --unshare-net` + тест петли `127.0.0.1:0` (`probeSandbox`), материализация персистентного `<cacheRoot>/delegations/<delegationId>-a<N>` в `dataDir` (`prepareDelegation`), серверная вытяжка бандла кусками `<= 256 КБ` (`pullSnapshot`, `pullBundleChunk`, `pullBundleClose`) и уборка (`cleanupDelegation`) |
+| `RemoteSandboxProber`, `ProbeSandboxForTargetOptions`, `createRemoteSandboxProber`, `SandboxProbeTarget.projectId`/`bypassCache` `[new]` | `plugins/bb-plugin-orchestrator/src/zero-leak-sandbox.ts` | Проектный затвор `allowRemoteWorkers`, удалённая проба узлов `workerPool.nodes`, кэш выбора `30–60 с` + живой preflight на допуске, отказ одного узла без глобального `route_holds` |
+| `acquireDelegateNode`, `getNodeByHostId`, `invalidateSandboxProbeCache`, таймауты Ф3А `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool.ts` | Балансировка `delegateSlots`, поиск узла по `hostId`, инвалидация кэша пробы при смене `sandbox_boot_id` / `cooldown`, явные `WORKER_POOL_RPC_TIMEOUTS` |
+| `src/remote-delegate.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/remote-delegate.ts` | `prepareRemoteDelegation`, `pullRemoteDelegationIntoQuarantine`, `formatRemoteEpochBranch`, `startDelegationCheckpointLoop`, `reportRemoteDelegationToTracker` |
+| `task_remote_epochs` `[new]`, колонки `delegations.remote_*` `[new]` и методы CAS | `plugins/bb-plugin-orchestrator/src/store.ts` | Append-only миграция в конце `MIGRATIONS`; `allocateRemoteEpoch`, `reserveRemotePromotion`, `commitRemotePromotion`, `abortRemotePromotion`, `closeRemoteEpoch`, `getRemoteEpoch` в `BEGIN IMMEDIATE` |
+| Интеграция `delegate`/`watchdog`/`server` и i18n | `plugins/bb-plugin-orchestrator/src/delegate.ts`, `src/watchdog.ts`, `server.ts`, `src/i18n/ru.ts`, `en.ts` | Подключение `createRemoteSandboxProber`, выбор воркера и спавн `{ type: "host", hostId, workspace: { type: "unmanaged", path } }`, адаптация `Report-back contract`, чекпоинты `30–60 с` + финальная вытяжка и серверный мост трекера |
+| `tests/remote-sandbox-probe.test.ts` `[new]`, `tests/remote-delegate.test.ts` `[new]` | `plugins/bb-plugin-orchestrator/tests/` | Приёмочные тесты `P1–P9` из [docs/specs/acceptance/PLUG-486.md](acceptance/PLUG-486.md) |
