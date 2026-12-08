@@ -1,15 +1,17 @@
 /**
  * Shared RPC contract, constants, schemas, and config/quarantine validators
- * for the orchestrator external worker pool (PLUG-485, §38, ADR-0062).
+ * for the orchestrator external worker pool (PLUG-485 §1–§4 / ADR-0062,
+ * PLUG-486 §5–§6 / ADR-0069).
  *
  * Single source of truth shared between `server.ts`, `src/worker-pool.ts`,
- * `src/release-checks.ts`, and `src/host.ts`.
+ * `src/release-checks.ts`, `src/remote-delegate.ts`, `src/zero-leak-sandbox.ts`,
+ * and `src/host.ts`.
  */
 import { createHash } from "node:crypto";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const WORKER_POOL_PROTOCOL_VERSION = 1 as const;
+export const WORKER_POOL_PROTOCOL_VERSION = 2 as const;
 export const MIN_HOST_SDK_COMPAT = "0.6.132" as const;
 
 export const BUNDLE_CHUNK_BYTES = 262_144; // 256 KiB
@@ -17,6 +19,15 @@ export const FINAL_BUNDLE_CHUNK_TIMEOUT_MS = 120_000;
 export const REMOTE_CHECK_STREAM_CAP_BYTES = 2_097_152; // 2 MiB UTF-8 per stream
 export const MAX_REMOTE_CHECKS_MINUTES = 29;
 export const MAX_HOST_RPC_TIMEOUT_MS = 30 * 60_000; // 30 min bb.host ceiling
+
+export const REMOTE_SANDBOX_PROBE_CACHE_TTL_MS = 45_000;
+export const MIN_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS = 30_000;
+export const MAX_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS = 60_000;
+
+export const DELEGATION_CHECKPOINT_INTERVAL_MS = 45_000;
+export const MIN_DELEGATION_CHECKPOINT_INTERVAL_MS = 30_000;
+export const MAX_DELEGATION_CHECKPOINT_INTERVAL_MS = 60_000;
+export const REMOTE_DIRTY_FILES_CAP = 200;
 
 export const LEASE_RENEW_INTERVAL_MS = 10_000;
 export const WORKER_LEASE_KILL_MS = 30_000;
@@ -77,6 +88,32 @@ export function isSafeIdentifier(value: string): boolean {
 export const safeIdentifierSchema = z
   .string()
   .refine(isSafeIdentifier, "invalid identifier");
+
+export function isSafeBranchName(branch: string): boolean {
+  if (typeof branch !== "string" || branch.length === 0 || branch.length > 200) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$/.test(branch)) return false;
+  if (branch.startsWith("-") || branch.startsWith("/") || branch.endsWith("/")) {
+    return false;
+  }
+  if (
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    branch.includes("/.") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.includes(".lock/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export const safeBranchNameSchema = z
+  .string()
+  .refine(isSafeBranchName, "invalid branch name");
 
 export function isValidAbsoluteSafePath(value: string): boolean {
   if (!value || !value.startsWith("/")) return false;
@@ -385,6 +422,140 @@ export const workerPoolHostContract = defineRpcContract({
       .object({
         protocolVersion: z.number().int(),
         cancelled: z.boolean(),
+      })
+      .strict(),
+  },
+  // ── Phase 3A RPC methods (PLUG-486, §5.1, ADR-0069) ──
+  "worker-pool.probeSandbox": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        includeLoopbackCheck: z.boolean().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        available: z.boolean(),
+        code: z.literal("sandbox-unavailable").optional(),
+        reason: z.string().optional(),
+        stderr: z.string(),
+        sandboxBootId: z.string(),
+        loopbackIsolated: z.boolean(),
+      })
+      .strict(),
+  },
+  "worker-pool.prepareDelegation": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        delegationId: z.number().int().min(1),
+        taskKey: z.string().regex(QUARANTINE_TASK_KEY_RE),
+        epoch: z.number().int().min(1),
+        repoKey: z.string().regex(SHA64_RE),
+        baseSha: z.string().regex(SHA40_RE),
+        continueFromSha: z.string().regex(SHA40_RE).optional(),
+        branchName: safeBranchNameSchema,
+        targetBranch: safeBranchNameSchema.optional(),
+        cacheRoot: z.string().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        ok: z.boolean(),
+        workspacePath: z.string().optional(),
+        headSha: z.string().regex(SHA40_RE).optional(),
+        branchName: z.string().optional(),
+        sandboxBootId: z.string(),
+        errorCode: z.string().optional(),
+        errorMessage: z.string().optional(),
+      })
+      .strict(),
+  },
+  "worker-pool.pullSnapshot": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        pullId: safeIdentifierSchema,
+        delegationId: z.number().int().min(1),
+        taskKey: z.string().regex(QUARANTINE_TASK_KEY_RE),
+        epoch: z.number().int().min(1),
+        baseSha: z.string().regex(SHA40_RE),
+        lastPulledSha: z.string().regex(SHA40_RE).optional(),
+        bundleMaxBytes: z.number().int().min(1).max(MAX_BUNDLE_MAX_BYTES),
+        cacheRoot: z.string().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        ok: z.boolean(),
+        hasBundle: z.boolean(),
+        pullId: z.string().optional(),
+        headSha: z.string().regex(SHA40_RE).optional(),
+        branchName: z.string().nullable().optional(),
+        bundleRef: z.string().optional(),
+        dirty: z.boolean().optional(),
+        dirtyFiles: z.array(z.string()).optional(),
+        dirtyTruncated: z.boolean().optional(),
+        totalBytes: z.number().int().min(0).optional(),
+        totalSha256: z.string().regex(SHA64_RE).nullable().optional(),
+        sandboxBootId: z.string(),
+        errorCode: z.string().optional(),
+        errorMessage: z.string().optional(),
+      })
+      .strict(),
+  },
+  "worker-pool.pullBundleChunk": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        pullId: safeIdentifierSchema,
+        offset: z.number().int().min(0),
+        maxBytes: z.number().int().min(1).max(BUNDLE_CHUNK_BYTES),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        ok: z.boolean(),
+        offset: z.number().int().min(0),
+        dataBase64: z.string(),
+        eof: z.boolean(),
+        errorCode: z.string().optional(),
+        errorMessage: z.string().optional(),
+      })
+      .strict(),
+  },
+  "worker-pool.pullBundleClose": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        pullId: safeIdentifierSchema,
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        closed: z.boolean(),
+      })
+      .strict(),
+  },
+  "worker-pool.cleanupDelegation": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        delegationId: z.number().int().min(1),
+        epoch: z.number().int().min(1),
+        cacheRoot: z.string().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        removed: z.boolean(),
+        errorMessage: z.string().optional(),
       })
       .strict(),
   },

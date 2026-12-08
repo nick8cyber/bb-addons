@@ -666,6 +666,26 @@ export const MIGRATIONS: readonly string[] = [
     WHERE state = 'pending'`,
   // §36.9 (PLUG-509): last genuine human turn timestamp for Class A warm session retention.
   `ALTER TABLE keepalive_state ADD COLUMN last_human_turn_at INTEGER DEFAULT NULL`,
+  // §6.1 п.2 (PLUG-486, ADR-0069): task remote epochs and delegation remote metadata (append-only).
+  `CREATE TABLE IF NOT EXISTS task_remote_epochs (
+    task_key TEXT PRIMARY KEY,
+    active_epoch INTEGER NOT NULL DEFAULT 0,
+    active_delegation_id INTEGER,
+    active_host_id TEXT,
+    active_node_id TEXT,
+    base_sha TEXT,
+    last_pulled_sha TEXT,
+    promoting_sha TEXT,
+    promoted_branch TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  ALTER TABLE delegations ADD COLUMN remote_host_id TEXT DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_node_id TEXT DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_epoch INTEGER DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_workspace_path TEXT DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_base_sha TEXT DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_last_pulled_sha TEXT DEFAULT NULL;
+  ALTER TABLE delegations ADD COLUMN remote_boot_id TEXT DEFAULT NULL`,
 ];
 
 export type CommandRunStatus =
@@ -804,7 +824,29 @@ export interface DelegationRow {
    * The coordinator watchdog ignores rows finished before
    * `coordinator_watchdog_installed_at`. */
   finished_at: number | null;
+  /** §6.1 п.2 (PLUG-486): external worker pool delegation fields. */
+  remote_host_id?: string | null;
+  remote_node_id?: string | null;
+  remote_epoch?: number | null;
+  remote_workspace_path?: string | null;
+  remote_base_sha?: string | null;
+  remote_last_pulled_sha?: string | null;
+  remote_boot_id?: string | null;
   created_at: number;
+  updated_at: number;
+}
+
+/** §6.1 п.2 (PLUG-486, ADR-0069): active remote attempt epoch `a<N>` per task. */
+export interface TaskRemoteEpochRow {
+  task_key: string;
+  active_epoch: number;
+  active_delegation_id: number | null;
+  active_host_id: string | null;
+  active_node_id: string | null;
+  base_sha: string | null;
+  last_pulled_sha: string | null;
+  promoting_sha: string | null;
+  promoted_branch: string | null;
   updated_at: number;
 }
 
@@ -8030,6 +8072,380 @@ export class DelegationStore {
         reason: string | null;
         created_at: number;
       }>;
+  }
+
+  // ── Remote worker epochs & CAS (§6.1 п.2, §6.3, PLUG-486, ADR-0069) ──
+
+  getRemoteEpoch(taskKey: string): TaskRemoteEpochRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM task_remote_epochs WHERE task_key = ?`)
+      .get(taskKey) as TaskRemoteEpochRow | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Atomically allocate the next monotonic remote epoch `a<N>` (`N >= 1`) in
+   * `BEGIN IMMEDIATE` and populate `delegations.remote_*` (§6.1 п.2).
+   */
+  allocateRemoteEpoch(input: {
+    taskKey: string;
+    delegationId: number;
+    hostId: string;
+    nodeId: string;
+    baseSha: string;
+    workspacePath?: string | null;
+    bootId?: string | null;
+    now?: number;
+  }): TaskRemoteEpochRow {
+    const at = input.now ?? Date.now();
+    return this.db
+      .transaction(() => {
+        const existing = this.getRemoteEpoch(input.taskKey);
+        const nextEpoch = (existing?.active_epoch ?? 0) + 1;
+        this.db
+          .prepare(
+            `INSERT INTO task_remote_epochs (
+               task_key, active_epoch, active_delegation_id, active_host_id,
+               active_node_id, base_sha, last_pulled_sha, promoting_sha,
+               promoted_branch, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+             ON CONFLICT(task_key) DO UPDATE SET
+               active_epoch = excluded.active_epoch,
+               active_delegation_id = excluded.active_delegation_id,
+               active_host_id = excluded.active_host_id,
+               active_node_id = excluded.active_node_id,
+               base_sha = excluded.base_sha,
+               last_pulled_sha = NULL,
+               promoting_sha = NULL,
+               promoted_branch = NULL,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            input.taskKey,
+            nextEpoch,
+            input.delegationId,
+            input.hostId,
+            input.nodeId,
+            input.baseSha,
+            at,
+          );
+        this.db
+          .prepare(
+            `UPDATE delegations SET
+               remote_host_id = ?,
+               remote_node_id = ?,
+               remote_epoch = ?,
+               remote_workspace_path = ?,
+               remote_base_sha = ?,
+               remote_last_pulled_sha = NULL,
+               remote_boot_id = ?,
+               updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.hostId,
+            input.nodeId,
+            nextEpoch,
+            input.workspacePath ?? null,
+            input.baseSha,
+            input.bootId ?? null,
+            at,
+            input.delegationId,
+          );
+        return this.getRemoteEpoch(input.taskKey)!;
+      })
+      .immediate();
+  }
+
+  setDelegationRemoteWorkspace(
+    delegationId: number,
+    workspacePath: string,
+    bootId?: string | null,
+    now?: number,
+  ): void {
+    const at = now ?? Date.now();
+    this.db
+      .prepare(
+        `UPDATE delegations SET
+           remote_workspace_path = ?,
+           remote_boot_id = COALESCE(?, remote_boot_id),
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(workspacePath, bootId ?? null, at, delegationId);
+  }
+
+  /**
+   * Close the active remote epoch (e.g. when switching the task back to local
+   * primary execution or after spawn failure) by incrementing `active_epoch`
+   * and clearing active pointers in `BEGIN IMMEDIATE` (§6.1 п.2).
+   */
+  closeRemoteEpoch(taskKey: string, now?: number): TaskRemoteEpochRow {
+    const at = now ?? Date.now();
+    return this.db
+      .transaction(() => {
+        const existing = this.getRemoteEpoch(taskKey);
+        const nextEpoch = (existing?.active_epoch ?? 0) + 1;
+        this.db
+          .prepare(
+            `INSERT INTO task_remote_epochs (
+               task_key, active_epoch, active_delegation_id, active_host_id,
+               active_node_id, base_sha, last_pulled_sha, promoting_sha,
+               promoted_branch, updated_at
+             ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)
+             ON CONFLICT(task_key) DO UPDATE SET
+               active_epoch = excluded.active_epoch,
+               active_delegation_id = NULL,
+               active_host_id = NULL,
+               active_node_id = NULL,
+               base_sha = NULL,
+               last_pulled_sha = NULL,
+               promoting_sha = NULL,
+               promoted_branch = NULL,
+               updated_at = excluded.updated_at`,
+          )
+          .run(taskKey, nextEpoch, at);
+        return this.getRemoteEpoch(taskKey)!;
+      })
+      .immediate();
+  }
+
+  /**
+   * Two-phase CAS Phase 1 (`BEGIN IMMEDIATE`, §6.3 п.1): verify active epoch,
+   * delegation ownership, and expected previous SHA, then reserve `promoting_sha`.
+   */
+  reserveRemotePromotion(input: {
+    taskKey: string;
+    delegationId: number;
+    epoch: number;
+    quarantineTip: string;
+    expectedPrevSha: string | null;
+    now?: number;
+  }):
+    | { ok: true; row: TaskRemoteEpochRow }
+    | {
+        ok: false;
+        reason: "stale-epoch" | "concurrent-drift";
+        current: TaskRemoteEpochRow | null;
+      } {
+    const at = input.now ?? Date.now();
+    return this.db
+      .transaction(() => {
+        const cur = this.getRemoteEpoch(input.taskKey);
+        if (
+          !cur ||
+          cur.active_epoch !== input.epoch ||
+          cur.active_delegation_id !== input.delegationId
+        ) {
+          return {
+            ok: false as const,
+            reason: "stale-epoch" as const,
+            current: cur,
+          };
+        }
+        if ((cur.last_pulled_sha ?? "") !== (input.expectedPrevSha ?? "")) {
+          return {
+            ok: false as const,
+            reason: "concurrent-drift" as const,
+            current: cur,
+          };
+        }
+        this.db
+          .prepare(
+            `UPDATE task_remote_epochs SET promoting_sha = ?, updated_at = ?
+             WHERE task_key = ?`,
+          )
+          .run(input.quarantineTip, at, input.taskKey);
+        return {
+          ok: true as const,
+          row: this.getRemoteEpoch(input.taskKey)!,
+        };
+      })
+      .immediate();
+  }
+
+  /**
+   * Clear `promoting_sha` when Phase 2 async `git update-ref` fails (§6.3 п.2).
+   */
+  abortRemotePromotion(input: {
+    taskKey: string;
+    delegationId: number;
+    epoch: number;
+    quarantineTip?: string;
+    now?: number;
+  }): boolean {
+    const at = input.now ?? Date.now();
+    return this.db
+      .transaction(() => {
+        const info = input.quarantineTip
+          ? this.db
+              .prepare(
+                `UPDATE task_remote_epochs SET promoting_sha = NULL, updated_at = ?
+                 WHERE task_key = ? AND active_epoch = ? AND active_delegation_id = ?
+                   AND promoting_sha = ?`,
+              )
+              .run(
+                at,
+                input.taskKey,
+                input.epoch,
+                input.delegationId,
+                input.quarantineTip,
+              )
+          : this.db
+              .prepare(
+                `UPDATE task_remote_epochs SET promoting_sha = NULL, updated_at = ?
+                 WHERE task_key = ? AND active_epoch = ? AND active_delegation_id = ?`,
+              )
+              .run(at, input.taskKey, input.epoch, input.delegationId);
+        return info.changes > 0;
+      })
+      .immediate();
+  }
+
+  /**
+   * Two-phase CAS Phase 3 (`BEGIN IMMEDIATE`, §6.3 п.3): re-verify active epoch,
+   * delegation ownership, and `promoting_sha`, then atomically update
+   * `task_remote_epochs` and `delegations` (preserving `setRoundResult` merge
+   * reset semantics when `result_sha` changes).
+   */
+  commitRemotePromotion(input: {
+    taskKey: string;
+    delegationId: number;
+    epoch: number;
+    quarantineTip: string;
+    promotedBranch: string | null;
+    commits: number | null;
+    dirty: boolean;
+    writeRoundResult: boolean;
+    requirePromotingMatch?: boolean;
+    now?: number;
+  }):
+    | { ok: true; row: TaskRemoteEpochRow }
+    | { ok: false; reason: "stale-epoch"; current: TaskRemoteEpochRow | null } {
+    const at = input.now ?? Date.now();
+    let emitResultEvent = false;
+    const outcome = this.db
+      .transaction(() => {
+        const cur = this.getRemoteEpoch(input.taskKey);
+        if (
+          !cur ||
+          cur.active_epoch !== input.epoch ||
+          cur.active_delegation_id !== input.delegationId
+        ) {
+          return {
+            ok: false as const,
+            reason: "stale-epoch" as const,
+            current: cur,
+          };
+        }
+        if (
+          input.requirePromotingMatch !== false &&
+          cur.promoting_sha !== input.quarantineTip
+        ) {
+          return {
+            ok: false as const,
+            reason: "stale-epoch" as const,
+            current: cur,
+          };
+        }
+
+        this.db
+          .prepare(
+            `UPDATE task_remote_epochs SET
+               last_pulled_sha = ?,
+               promoted_branch = COALESCE(?, promoted_branch),
+               promoting_sha = NULL,
+               updated_at = ?
+             WHERE task_key = ?`,
+          )
+          .run(input.quarantineTip, input.promotedBranch, at, input.taskKey);
+
+        if (input.writeRoundResult) {
+          const prev = this.get(input.delegationId);
+          const shaChanged =
+            prev != null && prev.result_sha !== input.quarantineTip;
+          this.db
+            .prepare(
+              `UPDATE delegations SET
+                 remote_last_pulled_sha = ?,
+                 result_branch = ?,
+                 result_sha = ?,
+                 result_commits = ?,
+                 result_dirty = ?,
+                 merge_status = CASE WHEN ? THEN NULL ELSE merge_status END,
+                 merged_into = CASE WHEN ? THEN NULL ELSE merged_into END,
+                 merged_sha = CASE WHEN ? THEN NULL ELSE merged_sha END,
+                 merged_at = CASE WHEN ? THEN NULL ELSE merged_at END,
+                 updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              input.quarantineTip,
+              input.promotedBranch,
+              input.quarantineTip,
+              input.commits,
+              input.dirty ? 1 : 0,
+              shaChanged ? 1 : 0,
+              shaChanged ? 1 : 0,
+              shaChanged ? 1 : 0,
+              shaChanged ? 1 : 0,
+              at,
+              input.delegationId,
+            );
+          emitResultEvent = Boolean(prev?.task_key);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE delegations SET
+                 remote_last_pulled_sha = ?,
+                 updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(input.quarantineTip, at, input.delegationId);
+        }
+
+        return {
+          ok: true as const,
+          row: this.getRemoteEpoch(input.taskKey)!,
+        };
+      })
+      .immediate();
+
+    if (outcome.ok && emitResultEvent) {
+      this.notifyEventObserver("delegation.result", {
+        task: input.taskKey,
+        delegationId: input.delegationId,
+      });
+    }
+    return outcome;
+  }
+
+  /**
+   * List active (`dispatching|running`) remote delegations for startup and
+   * `reloadConfig()` recovery of `WorkerPoolHealth.activeDelegateSlots` (§6.1 п.1).
+   */
+  listActiveRemoteDelegations(): Array<{
+    id: number;
+    task_key: string;
+    remote_node_id: string;
+    remote_host_id: string | null;
+    remote_epoch: number | null;
+  }> {
+    return this.db
+      .prepare(
+        `SELECT id, task_key, remote_node_id, remote_host_id, remote_epoch
+         FROM delegations
+         WHERE status IN ('dispatching', 'running')
+           AND remote_node_id IS NOT NULL
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: number;
+      task_key: string;
+      remote_node_id: string;
+      remote_host_id: string | null;
+      remote_epoch: number | null;
+    }>;
   }
 }
 
