@@ -437,6 +437,9 @@ export class RemoteCheckRunner {
         signal: args.signal,
       });
     } catch (err) {
+      if (args.signal?.aborted) {
+        throw err;
+      }
       const reason = `bundle-failed: ${(err as Error).message}`;
       this.pool.reportNodeFailure(node.id, reason);
       return { kind: "node-failure", nodeId: node.id, reason };

@@ -1102,6 +1102,7 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
         ],
       }),
     readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    monotonicNowMs: () => 10_000,
   });
   await retryPool.pingAll();
   const retryOut = await runReleaseChecksWithPool({
@@ -1129,6 +1130,18 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
 
   // (b2) Server lease expiry strictly at >= 60_000 ms monotonic triggers node cooldown + fallback
   let leaseMono = 1_000;
+  let runCheckEnteredResolve!: () => void;
+  const runCheckEntered = new Promise<void>((r) => {
+    runCheckEnteredResolve = r;
+  });
+  let onLeaseRenewAttempt: (() => void) | null = null;
+  const waitForLeaseRenewTick = () =>
+    new Promise<void>((r) => {
+      onLeaseRenewAttempt = () => {
+        onLeaseRenewAttempt = null;
+        r();
+      };
+    });
   const relLease = insertAuditingRelease(store, repo, "TASK-92", candidateSha);
   const leasePool = new WorkerPoolHealth({
     hostClient: {
@@ -1138,9 +1151,11 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
           return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [candidateSha, baseSha] } as never;
         }
         if (method === "worker-pool.leaseRenew") {
+          queueMicrotask(() => onLeaseRenewAttempt?.());
           throw new Error("silent drop");
         }
         if (method === "worker-pool.runCheck") {
+          runCheckEnteredResolve();
           return await new Promise((_, reject) => {
             options.signal?.addEventListener("abort", () => reject(new Error("aborted")));
           });
@@ -1176,9 +1191,10 @@ test("PLUG-485 (P9) outcome branching (red test vs transport/lease), 60s queue a
     },
     formatCheckFailure,
   });
-  await new Promise((r) => setTimeout(r, 40));
+  await runCheckEntered;
   leaseMono += 59_999; // still < 60s -> must NOT expire yet
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForLeaseRenewTick();
+  await new Promise((r) => setImmediate(r));
   assert.equal(leaseLocalFallback, 0, "must not expire before 60s monotonic");
   leaseMono += 1; // now >= 60_000 ms -> expires & falls back
   const leaseOut = await leasePromise;
@@ -2815,5 +2831,85 @@ test("PLUG-485 (P9-depth) timedOut under live lease uses rel.checkTimeout withou
   const snap = threeNodePool.getStatusSnapshot();
   assert.equal(snap.nodes.find((n) => n.id === triedHosts[0])?.state, "cooldown");
   assert.equal(snap.nodes.find((n) => n.id === triedHosts[1])?.state, "cooldown");
+  db.close();
+});
+
+test("PLUG-485 (abort) aborting signal during streamGitBundle cancels without putting healthy node in cooldown or local fallback", async () => {
+  const root = makeTempDir("orch-abort-bundle-");
+  const { repo, baseSha, candidateSha } = initGitTestRepo(root);
+  const { db, store } = initTestStore();
+
+  let bundleChunkEnteredResolve!: () => void;
+  const bundleChunkEntered = new Promise<void>((r) => {
+    bundleChunkEnteredResolve = r;
+  });
+
+  const pool = new WorkerPoolHealth({
+    hostClient: {
+      call: async (method, _input, options) => {
+        if (method === "worker-pool.ping") return makeHealthyPing({ arch: process.arch }) as never;
+        if (method === "worker-pool.cacheTips") {
+          return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, tips: [] } as never;
+        }
+        if (method === "worker-pool.bundleChunk") {
+          bundleChunkEnteredResolve();
+          return await new Promise((_, reject) => {
+            if (options.signal?.aborted) {
+              reject(new Error("aborted"));
+              return;
+            }
+            options.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+              once: true,
+            });
+          });
+        }
+        if (method === "worker-pool.runCheck") {
+          throw new Error("runCheck must not be invoked after abort during bundle");
+        }
+        return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, receivedBytes: 0 } as never;
+      },
+    },
+    readAcceptedPoolRaw: () =>
+      JSON.stringify({
+        enabled: true,
+        nodes: [{ id: "worker-a", hostId: "worker-a", maxCheckSlots: 1 }],
+      }),
+    readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    monotonicNowMs: () => 10_000,
+  });
+
+  await pool.pingNode("worker-a");
+  assert.equal(pool.getStatusSnapshot().nodes[0]?.state, "healthy");
+
+  const rel = insertAuditingRelease(store, repo, "TASK-920", candidateSha);
+  const ac = new AbortController();
+  let localFallbackCalls = 0;
+
+  const runPromise = runReleaseChecksWithPool({
+    pool,
+    store,
+    repo,
+    settingsProjectId: "proj_a",
+    checks: ["npm test"],
+    checksMinutes: 5,
+    releaseId: rel.id,
+    taskKey: "TASK-920",
+    candidateSha,
+    baseSha,
+    signal: ac.signal,
+    runLocalChecks: async () => {
+      localFallbackCalls += 1;
+    },
+    formatCheckFailure,
+  });
+
+  await bundleChunkEntered;
+  ac.abort();
+
+  await assert.rejects(() => runPromise, /release cancelled during remote checks/);
+  assert.equal(localFallbackCalls, 0, "abort during bundle must not trigger local fallback");
+  const nodeSnap = pool.getStatusSnapshot().nodes[0];
+  assert.equal(nodeSnap?.state, "healthy", "abort during streamGitBundle must NOT move healthy node to cooldown");
+  assert.equal(nodeSnap?.checkSlots.active, 0, "check slot must be released after abort during streamGitBundle");
   db.close();
 });

@@ -1206,6 +1206,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     return resolveDefaultCacheRoot(context.experimental_paths.dataDir);
   };
 
+  const bareRepoInitInFlight = new Map<string, Promise<string>>();
+
   const ensureBareCacheRepo = async (
     cacheRoot: string,
     repoKey: string,
@@ -1216,26 +1218,40 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       join(reposRoot, `${repoKey}.git`),
       "bareRepo",
     );
-    if (!existsSync(join(bareRepo, "HEAD"))) {
-      await fsp.mkdir(bareRepo, { recursive: true });
-      const initRes = await runCommandAsync("git", ["init", "--bare", "-q", bareRepo]);
-      if (initRes.exitCode !== 0) {
-        throw new Error(`git init --bare failed: ${initRes.stderr.trim()}`);
+    const existing = bareRepoInitInFlight.get(bareRepo);
+    if (existing) return existing;
+
+    const initPromise = (async () => {
+      if (!existsSync(join(bareRepo, "HEAD"))) {
+        await fsp.mkdir(bareRepo, { recursive: true });
+        const initRes = await runCommandAsync("git", ["init", "--bare", "-q", bareRepo]);
+        if (initRes.exitCode !== 0) {
+          throw new Error(`git init --bare failed: ${initRes.stderr.trim()}`);
+        }
+      }
+      // Always enforce §3.1 invariants on bare cache
+      for (const [k, v] of [
+        ["gc.auto", "0"],
+        ["transfer.fsckObjects", "true"],
+        ["fetch.fsckObjects", "true"],
+        ["receive.fsckObjects", "true"],
+      ] as const) {
+        const cfg = await runCommandAsync("git", ["-C", bareRepo, "config", k, v]);
+        if (cfg.exitCode !== 0) {
+          throw new Error(`git config ${k}=${v} failed: ${cfg.stderr.trim()}`);
+        }
+      }
+      return bareRepo;
+    })();
+
+    bareRepoInitInFlight.set(bareRepo, initPromise);
+    try {
+      return await initPromise;
+    } finally {
+      if (bareRepoInitInFlight.get(bareRepo) === initPromise) {
+        bareRepoInitInFlight.delete(bareRepo);
       }
     }
-    // Always enforce §3.1 invariants on bare cache
-    for (const [k, v] of [
-      ["gc.auto", "0"],
-      ["transfer.fsckObjects", "true"],
-      ["fetch.fsckObjects", "true"],
-      ["receive.fsckObjects", "true"],
-    ] as const) {
-      const cfg = await runCommandAsync("git", ["-C", bareRepo, "config", k, v]);
-      if (cfg.exitCode !== 0) {
-        throw new Error(`git config ${k}=${v} failed: ${cfg.stderr.trim()}`);
-      }
-    }
-    return bareRepo;
   };
 
   const pruneBareCacheTips = async (
