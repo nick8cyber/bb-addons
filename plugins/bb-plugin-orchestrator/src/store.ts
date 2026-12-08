@@ -666,7 +666,7 @@ export const MIGRATIONS: readonly string[] = [
     WHERE state = 'pending'`,
   // §36.9 (PLUG-509): last genuine human turn timestamp for Class A warm session retention.
   `ALTER TABLE keepalive_state ADD COLUMN last_human_turn_at INTEGER DEFAULT NULL`,
-  // §6.1 п.2 (PLUG-486, ADR-0069): task remote epochs and delegation remote metadata (append-only).
+  // §6.1 п.2 (PLUG-486, ADR-0070): task remote epochs and delegation remote metadata (append-only).
   `CREATE TABLE IF NOT EXISTS task_remote_epochs (
     task_key TEXT PRIMARY KEY,
     active_epoch INTEGER NOT NULL DEFAULT 0,
@@ -836,7 +836,7 @@ export interface DelegationRow {
   updated_at: number;
 }
 
-/** §6.1 п.2 (PLUG-486, ADR-0069): active remote attempt epoch `a<N>` per task. */
+/** §6.1 п.2 (PLUG-486, ADR-0070): active remote attempt epoch `a<N>` per task. */
 export interface TaskRemoteEpochRow {
   task_key: string;
   active_epoch: number;
@@ -1895,7 +1895,7 @@ export class DelegationStore {
     actor: string,
     opts: { selfCancel?: boolean } = {},
   ): boolean {
-    return this.db.transaction(() => {
+    const cancelled = this.db.transaction(() => {
       const row = this.get(id);
       if (!row || row.status !== "dispatching" || row.thread_id != null) {
         return false;
@@ -1934,6 +1934,10 @@ export class DelegationStore {
       if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
       return true;
     })();
+    if (cancelled) {
+      this.onDelegationFinished?.(id, "cancelled");
+    }
+    return cancelled;
   }
 
   /**
@@ -1943,7 +1947,8 @@ export class DelegationStore {
    * cancel the pre-spawn delegation immediately and return false to forbid spawn.
    */
   verifyAuditingReleaseForSpawn(delegationId: number, rootId: number): boolean {
-    return this.db.transaction(() => {
+    let cancelled = false;
+    const allowed = this.db.transaction(() => {
       const row = this.get(delegationId);
       if (!row || row.status === "cancelled") return false;
       if (row.status !== "dispatching" || row.thread_id != null) return false;
@@ -1984,11 +1989,16 @@ export class DelegationStore {
         .run(JSON.stringify(errors), at, at, delegationId);
 
       if (info.changes > 0) {
+        cancelled = true;
         const fresh = this.get(delegationId);
         if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
       }
       return false;
     })();
+    if (cancelled) {
+      this.onDelegationFinished?.(delegationId, "cancelled");
+    }
+    return allowed;
   }
 
   setContinueFrom(id: number, sha: string | null): void {
@@ -2109,7 +2119,15 @@ export class DelegationStore {
   }
 
   remove(id: number): void {
-    this.db.prepare(`DELETE FROM delegations WHERE id = ?`).run(id);
+    const prev = this.get(id);
+    const info = this.db.prepare(`DELETE FROM delegations WHERE id = ?`).run(id);
+    if (
+      info.changes > 0 &&
+      prev &&
+      (prev.status === "dispatching" || prev.status === "running")
+    ) {
+      this.onDelegationFinished?.(id, "cancelled");
+    }
   }
 
   /** All active (`dispatching`/`running`) rows, oldest first. */
@@ -3607,9 +3625,11 @@ export class DelegationStore {
    * removal of `coordinator-cancel-pending` are one transaction — the
    * reissue CAS never races a half-written cancellation. */
   completeCoordinatorCancel(id: number, actor: string = "release-terminal"): boolean {
-    return this.db.transaction(() => {
+    let wasActive = false;
+    const completed = this.db.transaction(() => {
       const row = this.get(id);
       if (!row) return false;
+      wasActive = row.status === "dispatching" || row.status === "running";
       let errors: SetupError[] = [];
       try {
         const parsed = JSON.parse(row.setup_errors) as unknown;
@@ -3636,6 +3656,10 @@ export class DelegationStore {
       if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
       return true;
     })();
+    if (completed && wasActive) {
+      this.onDelegationFinished?.(id, "cancelled");
+    }
+    return completed;
   }
 
   /** ADR-0049 canonical dispatch-unknown negative: after the exact
@@ -3648,7 +3672,8 @@ export class DelegationStore {
     releaseError: string,
     notice?: { kind: string; text: string },
   ): { changed: boolean; releaseId: number | null } {
-    return this.db.transaction(() => {
+    let delegationCancelled = false;
+    const outcome = this.db.transaction(() => {
       const row = this.get(id);
       if (!row || (row.status !== "dispatching" && row.status !== "running")) {
         return { changed: false, releaseId: null };
@@ -3678,6 +3703,7 @@ export class DelegationStore {
            setup_errors = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
         )
         .run(JSON.stringify(errors), at, at, id);
+      delegationCancelled = true;
       const fresh = this.get(id);
       if (fresh) this.emitDelegationTransition(fresh, "cancelled", at);
 
@@ -3713,6 +3739,10 @@ export class DelegationStore {
       }
       return { changed: info.changes > 0, releaseId: release.id };
     })();
+    if (delegationCancelled) {
+      this.onDelegationFinished?.(id, "cancelled");
+    }
+    return outcome;
   }
 
   /** ADR-0049: a proven pre-spawn dispatch refusal is terminal, but the
@@ -3724,7 +3754,7 @@ export class DelegationStore {
     detail: string,
     refusalCode: string,
   ): boolean {
-    return this.db.transaction(() => {
+    const moved = this.db.transaction(() => {
       const row = this.get(id);
       if (!row || row.level !== "release-audit") return false;
       if (row.status !== "dispatching" && row.status !== "running") return false;
@@ -3758,6 +3788,10 @@ export class DelegationStore {
       if (fresh) this.emitDelegationTransition(fresh, "failed", at);
       return true;
     })();
+    if (moved) {
+      this.onDelegationFinished?.(id, "failed");
+    }
+    return moved;
   }
 
   /** ADR-0049: ten consecutive metadata API outages fail the auditing
@@ -3837,9 +3871,11 @@ export class DelegationStore {
    * the pump never sees an unmarked active row nor a terminal row still
    * holding the in-flight marker. */
   finishReissuePending(id: number, status: DelegationStatus): boolean {
-    return this.db.transaction(() => {
+    let wasActive = false;
+    const finished = this.db.transaction(() => {
       const row = this.get(id);
       if (!row) return false;
+      wasActive = row.status === "dispatching" || row.status === "running";
       let errors: SetupError[] = [];
       try {
         const parsed = JSON.parse(row.setup_errors) as unknown;
@@ -3862,6 +3898,10 @@ export class DelegationStore {
       if (fresh) this.emitDelegationTransition(fresh, status, at);
       return true;
     })();
+    if (finished && wasActive && status !== "dispatching" && status !== "running") {
+      this.onDelegationFinished?.(id, status);
+    }
+    return finished;
   }
 
   /** Quota groups and route names currently on hold (`route_holds.until`
@@ -8074,7 +8114,7 @@ export class DelegationStore {
       }>;
   }
 
-  // ── Remote worker epochs & CAS (§6.1 п.2, §6.3, PLUG-486, ADR-0069) ──
+  // ── Remote worker epochs & CAS (§6.1 п.2, §6.3, PLUG-486, ADR-0070) ──
 
   getRemoteEpoch(taskKey: string): TaskRemoteEpochRow | null {
     const row = this.db
@@ -8176,11 +8216,49 @@ export class DelegationStore {
   }
 
   /**
-   * Close the active remote epoch (e.g. when switching the task back to local
-   * primary execution or after spawn failure) by incrementing `active_epoch`
-   * and clearing active pointers in `BEGIN IMMEDIATE` (§6.1 п.2).
+   * Clear all `delegations.remote_*` columns for a delegation row so that a
+   * fallback to local execution or another candidate node never leaves stale
+   * remote metadata on the row (§6.1 п.2, PLUG-486).
    */
-  closeRemoteEpoch(taskKey: string, now?: number): TaskRemoteEpochRow {
+  clearDelegationRemoteMetadata(delegationId: number, now?: number): void {
+    const at = now ?? Date.now();
+    this.db
+      .prepare(
+        `UPDATE delegations SET
+           remote_host_id = NULL,
+           remote_node_id = NULL,
+           remote_epoch = NULL,
+           remote_workspace_path = NULL,
+           remote_base_sha = NULL,
+           remote_last_pulled_sha = NULL,
+           remote_boot_id = NULL,
+           updated_at = ?
+         WHERE id = ?
+           AND (
+             remote_host_id IS NOT NULL OR
+             remote_node_id IS NOT NULL OR
+             remote_epoch IS NOT NULL OR
+             remote_workspace_path IS NOT NULL OR
+             remote_base_sha IS NOT NULL OR
+             remote_last_pulled_sha IS NOT NULL OR
+             remote_boot_id IS NOT NULL
+           )`,
+      )
+      .run(at, delegationId);
+  }
+
+  /**
+   * Close the active remote epoch (e.g. when switching the task back to local
+   * primary execution or after spawn/prepare failure) by incrementing `active_epoch`
+   * and clearing active pointers in `BEGIN IMMEDIATE` (§6.1 п.2). When
+   * `opts.clearDelegationId` is provided, also atomically clears `delegations.remote_*`
+   * on that row in the same transaction.
+   */
+  closeRemoteEpoch(
+    taskKey: string,
+    now?: number,
+    opts?: { clearDelegationId?: number },
+  ): TaskRemoteEpochRow {
     const at = now ?? Date.now();
     return this.db
       .transaction(() => {
@@ -8205,6 +8283,9 @@ export class DelegationStore {
                updated_at = excluded.updated_at`,
           )
           .run(taskKey, nextEpoch, at);
+        if (opts?.clearDelegationId !== undefined) {
+          this.clearDelegationRemoteMetadata(opts.clearDelegationId, at);
+        }
         return this.getRemoteEpoch(taskKey)!;
       })
       .immediate();

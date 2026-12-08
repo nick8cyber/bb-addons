@@ -3729,7 +3729,12 @@ async function dispatchViaSpawn(
           });
         } else if (store.getRemoteEpoch(row.task_key)?.active_delegation_id != null) {
           // §6.1 п.2: switching back to local primary closes any previous remote epoch
-          store.closeRemoteEpoch(row.task_key);
+          // and clears any leftover remote metadata on this local delegation row.
+          store.closeRemoteEpoch(row.task_key, undefined, {
+            clearDelegationId: row.id,
+          });
+        } else {
+          store.clearDelegationRemoteMetadata(row.id);
         }
       }
     }

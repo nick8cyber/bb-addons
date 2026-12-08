@@ -1269,7 +1269,7 @@ async function checkStaleResult(
   repo?: string,
 ): Promise<void> {
   const t = deps.t ?? T_RU;
-  // §6.3 п.4 (PLUG-486, ADR-0069): remote delegations NEVER look up local
+  // §6.3 п.4 (PLUG-486, ADR-0070): remote delegations NEVER look up local
   // `deps.environment`/`deps.environmentById` or run `deps.git(env.path, ...)`.
   // Verify against `refs/heads/<result_branch>` in the coordinator's local repo
   // and `task_remote_epochs.last_pulled_sha` instead.

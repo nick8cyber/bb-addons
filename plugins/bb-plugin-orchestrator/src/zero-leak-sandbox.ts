@@ -489,7 +489,7 @@ export function isRemoteSandboxTarget(
 }
 
 /**
- * Create a remote `bb.host` sandbox prober backed by `WorkerPoolHealth` (§5.2–§5.3, ADR-0069).
+ * Create a remote `bb.host` sandbox prober backed by `WorkerPoolHealth` (§5.2–§5.3, ADR-0070).
  *
  * Enforces the triple fail-closed gate before any RPC:
  * 1) non-empty `hostId`;
@@ -737,7 +737,9 @@ export async function runLiveSandboxProbe(
       stderr: sanitizeStderr(e instanceof Error ? e.message : String(e)),
     };
   }
-  recordSandboxProbe(result);
+  if (!isRemoteSandboxTarget(target, registeredLocalHostId)) {
+    recordSandboxProbe(result);
+  }
   return result;
 }
 

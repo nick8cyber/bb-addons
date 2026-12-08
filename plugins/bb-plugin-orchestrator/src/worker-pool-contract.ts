@@ -1,7 +1,7 @@
 /**
  * Shared RPC contract, constants, schemas, and config/quarantine validators
  * for the orchestrator external worker pool (PLUG-485 §1–§4 / ADR-0062,
- * PLUG-486 §5–§6 / ADR-0069).
+ * PLUG-486 §5–§6 / ADR-0070).
  *
  * Single source of truth shared between `server.ts`, `src/worker-pool.ts`,
  * `src/release-checks.ts`, `src/remote-delegate.ts`, `src/zero-leak-sandbox.ts`,
@@ -425,7 +425,7 @@ export const workerPoolHostContract = defineRpcContract({
       })
       .strict(),
   },
-  // ── Phase 3A RPC methods (PLUG-486, §5.1, ADR-0069) ──
+  // ── Phase 3A RPC methods (PLUG-486, §5.1, ADR-0070) ──
   "worker-pool.probeSandbox": {
     experimental_retryable: false,
     input: z

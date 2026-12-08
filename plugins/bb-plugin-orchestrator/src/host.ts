@@ -438,7 +438,7 @@ export function resolveEphemeralWorktreeDir(
 
 /**
  * Resolve persistent delegation workspace directory strictly inside `<cacheRoot>/delegations`
- * (backed by `experimental_paths.dataDir`, NEVER `tempDir` — §6.1 п.4, ADR-0069).
+ * (backed by `experimental_paths.dataDir`, NEVER `tempDir` — §6.1 п.4, ADR-0070).
  */
 export function resolveDelegationWorkspaceDir(
   cacheRoot: string,
@@ -2950,7 +2950,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       };
     },
 
-    // ── Phase 3A handlers (PLUG-486, §5.2, §6.1, §6.2, ADR-0069) ──
+    // ── Phase 3A handlers (PLUG-486, §5.2, §6.1, §6.2, ADR-0070) ──
 
     "worker-pool.probeSandbox": async (
       input: { includeLoopbackCheck?: boolean },
@@ -3219,9 +3219,20 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         };
       }
 
-      const headRes = await runCommandAsync("git", [
+      // Hardened git flags: workspace is agent-writable inside `bwrap`, while
+      // `host.ts` runs outside `bwrap`; disable fsmonitor and hooks so a tampered
+      // `.git/config` cannot execute arbitrary code on the worker host.
+      const safeWsGit = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
         "-C",
         workspacePath,
+      ] as const;
+
+      const headRes = await runCommandAsync("git", [
+        ...safeWsGit,
         "rev-parse",
         "--verify",
         "HEAD^{commit}",
@@ -3239,8 +3250,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       }
 
       const branchRes = await runCommandAsync("git", [
-        "-C",
-        workspacePath,
+        ...safeWsGit,
         "symbolic-ref",
         "--short",
         "HEAD",
@@ -3252,8 +3262,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
 
       // §6.2 п.2: dirty status with PLUG-250 untracked `node_modules` exclusion
       const statusRes = await runCommandAsync("git", [
-        "-C",
-        workspacePath,
+        ...safeWsGit,
         "status",
         "--porcelain",
       ]);
@@ -3296,8 +3305,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       let anchor: string | null = null;
       if (input.lastPulledSha) {
         const anc = await runCommandAsync("git", [
-          "-C",
-          workspacePath,
+          ...safeWsGit,
           "merge-base",
           "--is-ancestor",
           input.lastPulledSha,
@@ -3309,8 +3317,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       }
       if (!anchor) {
         const baseAnc = await runCommandAsync("git", [
-          "-C",
-          workspacePath,
+          ...safeWsGit,
           "merge-base",
           "--is-ancestor",
           input.baseSha,
@@ -3335,8 +3342,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       }
 
       const bundleArgs = [
-        "-C",
-        workspacePath,
+        ...safeWsGit,
         "bundle",
         "create",
         "-",

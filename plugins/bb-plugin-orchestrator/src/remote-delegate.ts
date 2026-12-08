@@ -1,7 +1,7 @@
 /**
  * Distributed remote delegation orchestration, server-side Git quarantine pull
  * with attempt epochs `a<N>`, checkpoint loop, and server-side tracker bridge
- * (PLUG-486, §6.1–§6.4, ADR-0069).
+ * (PLUG-486, §6.1–§6.4, ADR-0070).
  *
  * Security invariants:
  * - Zero inbound SSH/Git keys and zero `post-commit` pushes from workers.
@@ -39,6 +39,7 @@ import {
   type WorkerPoolHealth,
   type WorkerPoolHostClient,
 } from "./worker-pool.js";
+import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import type { SandboxProbeResult } from "./zero-leak-sandbox.js";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -249,6 +250,24 @@ export async function prepareRemoteDelegation(
       };
     }
     continueFromSha = sha;
+    // §6.1 п.3 / §6.2 п.4: verify `baseSha` is an ancestor of `continueFromSha`
+    // before dispatching remotely so quarantine pull will not reject valid work
+    // as `quarantine-not-descendant-of-base` when `HEAD` has moved past `continueFrom`.
+    if (continueFromSha !== input.baseSha) {
+      const baseAnc = await runGitAsync(input.repoPath, [
+        "merge-base",
+        "--is-ancestor",
+        input.baseSha,
+        continueFromSha,
+      ]);
+      if (baseAnc.exitCode !== 0) {
+        return {
+          mode: "local",
+          reason: "continue-from-not-descendant-of-base",
+          failedNodes: [],
+        };
+      }
+    }
   }
 
   const startSha = continueFromSha ?? input.baseSha;
@@ -401,7 +420,9 @@ export async function prepareRemoteDelegation(
         },
       );
     } catch (e) {
-      input.store.closeRemoteEpoch(input.taskKey);
+      input.store.closeRemoteEpoch(input.taskKey, undefined, {
+        clearDelegationId: input.delegationId,
+      });
       failCandidate(
         `prepare-delegation-rpc-failed: ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -409,12 +430,16 @@ export async function prepareRemoteDelegation(
     }
 
     if (prepRes.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
-      input.store.closeRemoteEpoch(input.taskKey);
+      input.store.closeRemoteEpoch(input.taskKey, undefined, {
+        clearDelegationId: input.delegationId,
+      });
       failCandidate("protocol-version-mismatch");
       continue;
     }
     if (!prepRes.ok || !prepRes.workspacePath) {
-      input.store.closeRemoteEpoch(input.taskKey);
+      input.store.closeRemoteEpoch(input.taskKey, undefined, {
+        clearDelegationId: input.delegationId,
+      });
       failCandidate(
         prepRes.errorCode || prepRes.errorMessage || "prepare-delegation-failed",
       );
@@ -1262,9 +1287,12 @@ export async function reportRemoteDelegationToTracker(
   const dirtySuffix = input.dirty ? " (dirty)" : "";
   const header = `Remote worker result (#${current.id}, epoch a${current.remote_epoch ?? "?"}): branch ${branchText}, HEAD ${sha7}, commits ${commitsText}${dirtySuffix}`;
   const trimmedOutput = (input.agentOutput ?? "").trim();
-  const body = trimmedOutput
-    ? `${header}\n\n${trimmedOutput.slice(0, MAX_TRACKER_REPORT_BODY_CHARS)}`
-    : header;
+  const redactedOutput = trimmedOutput
+    ? createDlpEngine({ knownSecrets: extractSecretCandidates(trimmedOutput) })
+        .redactSecretsOnly(trimmedOutput)
+        .slice(0, MAX_TRACKER_REPORT_BODY_CHARS)
+    : "";
+  const body = redactedOutput ? `${header}\n\n${redactedOutput}` : header;
 
   let commented = false;
   let statusUpdated = false;
