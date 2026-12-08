@@ -174,6 +174,7 @@ import {
 } from "./src/trust.js";
 import { isEnvironmentGone, runMerge } from "./src/merge.js";
 import {
+  abortActiveReleaseChecks,
   assertInstalledHookFresh,
   pumpReleases,
   releaseAllPostPublishLocks,
@@ -1145,16 +1146,24 @@ export async function createPlugin(
             }
             revertIntents.add(setting);
             recordMenuIntent(setting);
-            await settings.experimental_set({ [setting]: oldValStr || null });
+            try {
+              await settings.experimental_set({ [setting]: oldValStr || null });
+            } finally {
+              revertIntents.delete(setting);
+            }
             return;
           }
 
           if (isRevert) {
             revertIntents.add(setting);
             recordMenuIntent(setting);
-            await settings.experimental_set({
-              [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
-            });
+            try {
+              await settings.experimental_set({
+                [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
+              });
+            } finally {
+              revertIntents.delete(setting);
+            }
           }
         })
         .catch((err) => {
@@ -4767,6 +4776,8 @@ export async function createPlugin(
           clearInterval(reconcileTimer);
           clearInterval(timersTimer);
           // §18.2: живым группам SIGTERM, записи — interrupted.
+          abortActiveReleaseChecks();
+          workerPoolHealth.stopPolling();
           void commandRunner.stopAll();
           // §18.5: замки копий postPublish не переживают экземпляр.
           void releaseAllPostPublishLocks();
@@ -5035,6 +5046,7 @@ export async function createPlugin(
       return { ok: true as const };
     },
     async setSettingIntent(input) {
+      revertIntents.delete(input.setting);
       recordMenuIntent(input.setting);
       return { ok: true as const };
     },
@@ -5042,8 +5054,12 @@ export async function createPlugin(
       revertIntents.add(input.setting);
       recordMenuIntent(input.setting);
       const val = input.oldValue || (input.setting === "workGraph" ? "off" : null);
-      await settings.experimental_set({ [input.setting]: val });
-      currentSettings[input.setting] = input.oldValue;
+      try {
+        await settings.experimental_set({ [input.setting]: val });
+        currentSettings[input.setting] = input.oldValue;
+      } finally {
+        revertIntents.delete(input.setting);
+      }
       return { ok: true as const };
     },
     async taskConfirmationMode(input) {

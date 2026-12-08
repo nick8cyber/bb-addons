@@ -23,7 +23,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { freemem, hostname as osHostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import {
   experimental_defineHostEntry,
   type ExperimentalHostRpcContext,
@@ -35,11 +35,13 @@ import {
   DEFAULT_BUNDLE_MAX_BYTES,
   REMOTE_CHECK_STREAM_CAP_BYTES,
   SHA40_RE,
+  SHA64_RE,
   WORKER_LEASE_KILL_MS,
   WORKER_POOL_PROTOCOL_VERSION,
   computeCheckScriptDigest,
   computeLockfileBundleDigest,
   extractLocalCheckScriptPath,
+  isSafeIdentifier,
   isValidAbsoluteSafePath,
   sha256Hex,
   truncateUtf8Tail,
@@ -52,15 +54,53 @@ import {
 const BWRAP_PROBE_CACHE_MS = 30_000;
 const MAX_CACHE_TIPS = 32;
 const DEFAULT_KILL_GRACE_MS = 5_000;
-const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const DEFAULT_TRANSFER_TTL_MS = 5 * 60_000;
+const DEFAULT_TRANSFER_SWEEP_INTERVAL_MS = 60_000;
 const SAFE_REF_RE = /^(?:HEAD|refs\/bb-bundle\/[A-Za-z0-9._/-]{1,180})$/;
-const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const ALLOWED_EXTRA_ENV_KEYS = new Set([
   "BB_CHECK_LOCK_TIMEOUT_SEC",
   "BB_CHECK_NO_LOCK",
   "NODE_OPTIONS",
   "FORCE_COLOR",
 ]);
+
+export function isSafeBranchName(branch: string): boolean {
+  if (typeof branch !== "string" || branch.length === 0 || branch.length > 200) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$/.test(branch)) return false;
+  if (branch.startsWith("-") || branch.startsWith("/") || branch.endsWith("/")) {
+    return false;
+  }
+  if (
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    branch.includes("/.") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.includes(".lock/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function assertPathInsideDir(
+  parentDir: string,
+  candidatePath: string,
+  label: string,
+): string {
+  const resolvedParent = resolve(parentDir);
+  const resolvedCandidate = resolve(candidatePath);
+  if (
+    !resolvedCandidate.startsWith(`${resolvedParent}${sep}`) ||
+    resolvedCandidate === resolvedParent
+  ) {
+    throw new Error(`${label} escapes allowed root directory`);
+  }
+  return resolvedCandidate;
+}
 
 export interface ExecResult {
   exitCode: number | null;
@@ -81,6 +121,8 @@ export interface HostRuntimeOptions {
   workerLeaseKillMs?: number;
   leaseCheckIntervalMs?: number;
   killGraceMs?: number;
+  transferTtlMs?: number;
+  transferSweepIntervalMs?: number;
   daemonInstanceId?: string;
   kernelBootId?: string;
   probeBwrap?: () => Promise<boolean>;
@@ -106,8 +148,15 @@ export function resolveEphemeralWorktreeDir(
   tempDir: string,
   leaseId: string,
 ): string {
-  const safe = leaseId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 96) || "lease";
-  return join(tempDir, "worktrees", safe);
+  if (!isSafeIdentifier(leaseId)) {
+    throw new Error(`Invalid leaseId: ${String(leaseId)}`);
+  }
+  const worktreesRoot = resolve(tempDir, "worktrees");
+  return assertPathInsideDir(
+    worktreesRoot,
+    join(worktreesRoot, leaseId),
+    "ephemeralWorktree",
+  );
 }
 
 export async function readKernelBootId(): Promise<string> {
@@ -256,8 +305,9 @@ export function stripPackageJsonScripts(rawPackageJson: string): string {
 
 /**
  * Validate `package-lock.json` under `depsInstallScripts: "sandbox-registry-only"` (§3.3 п.2):
- * every package declaring `hasInstallScript: true` must come from
- * `https://registry.npmjs.org/` and carry a non-empty `integrity` hash.
+ * fail-closed on lockfileVersion < 2 or missing `packages`; EVERY non-root entry
+ * in `packages` (regardless of `hasInstallScript`) must have `link !== true`,
+ * `resolved` under `https://registry.npmjs.org/`, and a non-empty `integrity` hash.
  */
 export function validateRegistryOnlyLockfile(
   rawLockfile: string,
@@ -272,40 +322,79 @@ export function validateRegistryOnlyLockfile(
     return { ok: false, reason: "package-lock.json must be a JSON object" };
   }
   const root = parsed as Record<string, unknown>;
+  if (
+    typeof root.lockfileVersion !== "number" ||
+    !Number.isInteger(root.lockfileVersion) ||
+    root.lockfileVersion < 2
+  ) {
+    return {
+      ok: false,
+      reason: `deps-policy-violation: lockfileVersion must be >= 2 (got ${String(root.lockfileVersion)})`,
+    };
+  }
   const packages = root.packages;
-  if (packages && typeof packages === "object" && !Array.isArray(packages)) {
-    for (const [pkgPath, entry] of Object.entries(
-      packages as Record<string, unknown>,
-    )) {
-      if (pkgPath === "") continue; // candidate root itself (its scripts are stripped)
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as Record<string, unknown>;
-      if (e.hasInstallScript === true) {
-        const resolved = typeof e.resolved === "string" ? e.resolved : "";
-        const integrity = typeof e.integrity === "string" ? e.integrity.trim() : "";
-        if (!resolved.startsWith("https://registry.npmjs.org/")) {
-          return {
-            ok: false,
-            reason: `deps-policy-violation: ${pkgPath} hasInstallScript with non-registry resolved URL (${resolved || "missing"})`,
-          };
-        }
-        if (!integrity) {
-          return {
-            ok: false,
-            reason: `deps-policy-violation: ${pkgPath} hasInstallScript without integrity`,
-          };
-        }
+  if (!packages || typeof packages !== "object" || Array.isArray(packages)) {
+    return {
+      ok: false,
+      reason: "deps-policy-violation: package-lock.json missing valid packages map",
+    };
+  }
+  for (const [pkgPath, entry] of Object.entries(
+    packages as Record<string, unknown>,
+  )) {
+    if (pkgPath === "") continue; // candidate root itself (its scripts are stripped)
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: invalid package entry for ${pkgPath}`,
+      };
+    }
+    const e = entry as Record<string, unknown>;
+    if (e.link === true) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} uses forbidden link: true`,
+      };
+    }
+    const resolved = typeof e.resolved === "string" ? e.resolved.trim() : "";
+    const integrity = typeof e.integrity === "string" ? e.integrity.trim() : "";
+    let validOrigin = false;
+    if (resolved.startsWith("https://registry.npmjs.org/")) {
+      try {
+        validOrigin = new URL(resolved).origin === "https://registry.npmjs.org";
+      } catch {
+        validOrigin = false;
       }
+    }
+    if (!validOrigin) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} has non-registry resolved URL (${resolved || "missing"})`,
+      };
+    }
+    if (!integrity) {
+      return {
+        ok: false,
+        reason: `deps-policy-violation: ${pkgPath} missing integrity`,
+      };
     }
   }
   return { ok: true };
 }
 
-function buildSafePathEnv(): string {
+export function buildSafePathEnv(execPath: string = process.execPath): string {
   const base = ["/usr/local/bin", "/usr/bin", "/bin"];
-  const nodeBinDir = dirname(process.execPath);
-  if (nodeBinDir && !base.includes(nodeBinDir) && isValidAbsoluteSafePath(nodeBinDir)) {
-    base.unshift(nodeBinDir);
+  if (execPath) {
+    const nodeBinDir = resolve(dirname(execPath));
+    const inMountedSystemPrefix =
+      nodeBinDir.startsWith("/usr/") || nodeBinDir.startsWith("/bin/");
+    if (
+      inMountedSystemPrefix &&
+      isValidAbsoluteSafePath(nodeBinDir) &&
+      !base.includes(nodeBinDir)
+    ) {
+      base.unshift(nodeBinDir);
+    }
   }
   return base.join(":");
 }
@@ -532,10 +621,18 @@ function runCommandAsync(
         while (outLen > cap && arr.length > 1) {
           outLen -= arr.shift()!.length;
         }
+        if (outLen > cap && arr.length === 1) {
+          arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+          outLen = arr[0]!.length;
+        }
       } else {
         errLen += chunk.length;
         while (errLen > cap && arr.length > 1) {
           errLen -= arr.shift()!.length;
+        }
+        if (errLen > cap && arr.length === 1) {
+          arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+          errLen = arr[0]!.length;
         }
       }
     };
@@ -544,18 +641,26 @@ function runCommandAsync(
     child.stderr?.on("data", (d: Buffer) => pushChunk(errChunks, "err", d));
 
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     if (opts.timeoutMs && opts.timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
         try {
           child.kill("SIGTERM");
         } catch {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, DEFAULT_KILL_GRACE_MS);
+        killTimer.unref?.();
       }, opts.timeoutMs);
       timer.unref?.();
     }
 
     child.once("error", (err) => {
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolvePromise({
         exitCode: 127,
         stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -566,6 +671,7 @@ function runCommandAsync(
 
     child.once("close", (code) => {
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolvePromise({
         exitCode: code,
         stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -574,6 +680,192 @@ function runCommandAsync(
       });
     });
   });
+}
+
+function runGitBufferAsync(
+  repoPath: string,
+  args: readonly string[],
+  timeoutMs: number = 30_000,
+): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    let child: ChildProcess;
+    try {
+      child = spawn("git", ["-C", repoPath, ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolvePromise({
+        exitCode: 127,
+        stdout: Buffer.alloc(0),
+        stderr: (e as Error).message,
+      });
+      return;
+    }
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => outChunks.push(d));
+    child.stderr?.on("data", (d: Buffer) => errChunks.push(d));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, DEFAULT_KILL_GRACE_MS);
+        killTimer.unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    child.once("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: 127,
+        stdout: Buffer.alloc(0),
+        stderr: err.message,
+      });
+    });
+    child.once("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({
+        exitCode: code,
+        stdout: Buffer.concat(outChunks),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+interface GitTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+}
+
+class SymlinkForbiddenError extends Error {
+  readonly code = "symlink-forbidden";
+  constructor(message: string) {
+    super(message);
+    this.name = "SymlinkForbiddenError";
+  }
+}
+
+async function listGitTreeEntries(
+  repoPath: string,
+  commitRef: string,
+): Promise<Map<string, GitTreeEntry>> {
+  const res = await runGitBufferAsync(repoPath, ["ls-tree", "-r", "-z", commitRef]);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ls-tree ${commitRef} failed: ${res.stderr.trim()}`);
+  }
+  const map = new Map<string, GitTreeEntry>();
+  const raw = res.stdout.toString("utf8");
+  for (const record of raw.split("\0")) {
+    if (!record) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const meta = record.slice(0, tabIdx).split(" ");
+    const relPath = record.slice(tabIdx + 1);
+    if (meta.length >= 3 && relPath) {
+      map.set(relPath, { mode: meta[0]!, type: meta[1]!, oid: meta[2]! });
+    }
+  }
+  return map;
+}
+
+function assertNoSymlinkPrefix(
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): void {
+  const parts = relPath.split("/").filter(Boolean);
+  let prefix = "";
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    const entry = treeMap.get(prefix);
+    if (entry && entry.mode === "120000") {
+      throw new SymlinkForbiddenError(
+        `symlink forbidden in commit tree at ${prefix}`,
+      );
+    }
+  }
+}
+
+async function readRegularBlobFromTree(
+  repoPath: string,
+  commitRef: string,
+  treeMap: ReadonlyMap<string, GitTreeEntry>,
+  relPath: string,
+): Promise<Buffer | null> {
+  assertNoSymlinkPrefix(treeMap, relPath);
+  const entry = treeMap.get(relPath);
+  if (!entry) return null;
+  if (
+    entry.type !== "blob" ||
+    (entry.mode !== "100644" && entry.mode !== "100755")
+  ) {
+    throw new SymlinkForbiddenError(
+      `non-regular git entry at ${relPath} (mode ${entry.mode}, type ${entry.type})`,
+    );
+  }
+  const blobRes = await runGitBufferAsync(repoPath, [
+    "cat-file",
+    "blob",
+    `${commitRef}:${relPath}`,
+  ]);
+  if (blobRes.exitCode !== 0) {
+    throw new Error(
+      `git cat-file blob ${commitRef}:${relPath} failed: ${blobRes.stderr.trim()}`,
+    );
+  }
+  return blobRes.stdout;
+}
+
+async function ensureSafeWorktreeMountPoint(
+  ephemeralWorktree: string,
+  relDir: string,
+): Promise<string> {
+  if (relDir !== ".") {
+    if (
+      relDir.startsWith("/") ||
+      relDir.includes("\0") ||
+      relDir.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      throw new SymlinkForbiddenError(`unsafe deps relDir: ${relDir}`);
+    }
+  }
+  const realWorktree = await fsp.realpath(ephemeralWorktree);
+  const segments =
+    relDir === "." ? ["node_modules"] : [...relDir.split("/"), "node_modules"];
+  let cur = realWorktree;
+  for (const seg of segments) {
+    cur = assertPathInsideDir(realWorktree, join(cur, seg), "mountPoint");
+    try {
+      const st = await fsp.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new SymlinkForbiddenError(
+          `symlink forbidden on mount path segment: ${seg}`,
+        );
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`mount path segment is not a directory: ${seg}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await fsp.mkdir(cur);
+      } else {
+        throw err;
+      }
+    }
+  }
+  const realMount = await fsp.realpath(cur);
+  assertPathInsideDir(realWorktree, realMount, "mountPoint");
+  return realMount;
 }
 
 async function defaultProbeBwrap(): Promise<boolean> {
@@ -742,6 +1034,7 @@ interface TransferState {
   bytes: number;
   maxBytes: number;
   hash: ReturnType<typeof createHash>;
+  lastChunkMonoMs: number;
 }
 
 interface ActiveCheckLease {
@@ -761,6 +1054,9 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   const workerLeaseKillMs = opts.workerLeaseKillMs ?? WORKER_LEASE_KILL_MS;
   const leaseCheckIntervalMs = opts.leaseCheckIntervalMs ?? 500;
   const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const transferTtlMs = opts.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
+  const transferSweepIntervalMs =
+    opts.transferSweepIntervalMs ?? DEFAULT_TRANSFER_SWEEP_INTERVAL_MS;
   const daemonInstanceId = opts.daemonInstanceId ?? randomUUID();
 
   let kernelBootIdPromise: Promise<string> | null = opts.kernelBootId
@@ -773,12 +1069,61 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   };
 
   let retainedLease: ExperimentalHostWorkerLease | null = null;
-  let orphanedCleaned = false;
+  let disposed = false;
+  let orphanCleanupPromise: Promise<void> | null = null;
+  const cleanedTransferDirs = new Map<string, Promise<void>>();
   let bwrapCache: { value: boolean; monoMs: number } | null = null;
 
   const transfers = new Map<string, TransferState>();
   const activeLeases = new Map<string, ActiveCheckLease>();
   let leaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let transferSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  const sweepAbandonedTransfers = async (): Promise<number> => {
+    const nowMono = monotonicNowMs();
+    let removed = 0;
+    for (const [id, state] of [...transfers.entries()]) {
+      if (nowMono - state.lastChunkMonoMs >= transferTtlMs) {
+        transfers.delete(id);
+        await fsp.rm(state.path, { force: true }).catch(() => {});
+        removed += 1;
+      }
+    }
+    if (transfers.size === 0 && transferSweepTimer) {
+      clearInterval(transferSweepTimer);
+      transferSweepTimer = null;
+    }
+    return removed;
+  };
+
+  const ensureTransferSweepTimer = () => {
+    if (transferSweepTimer) return;
+    transferSweepTimer = setInterval(() => {
+      void sweepAbandonedTransfers().catch(() => {});
+    }, transferSweepIntervalMs);
+    transferSweepTimer.unref?.();
+  };
+
+  const cleanupStaleTransferDirOnce = async (transfersDir: string): Promise<void> => {
+    const key = resolve(transfersDir);
+    let p = cleanedTransferDirs.get(key);
+    if (!p) {
+      p = (async () => {
+        try {
+          const activePaths = new Set([...transfers.values()].map((s) => resolve(s.path)));
+          const entries = await fsp.readdir(key);
+          for (const entry of entries) {
+            if (!entry.endsWith(".bundle")) continue;
+            const full = resolve(key, entry);
+            if (activePaths.has(full)) continue;
+            await fsp.rm(full, { force: true }).catch(() => {});
+          }
+        } catch {}
+      })();
+      cleanedTransferDirs.set(key, p);
+    }
+    await p;
+  };
 
   const probeBwrapFresh = async (): Promise<boolean> => {
     const value = await (opts.probeBwrap ?? defaultProbeBwrap)();
@@ -827,18 +1172,25 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         { once: true },
       );
     }
-    if (!orphanedCleaned) {
-      orphanedCleaned = true;
-      const worktreesRoot = join(context.experimental_paths.tempDir, "worktrees");
-      try {
-        const entries = await fsp.readdir(worktreesRoot);
-        for (const entry of entries) {
-          const full = join(worktreesRoot, entry);
-          await chmodWritableRecursiveForRemoval(full);
-          await fsp.rm(full, { recursive: true, force: true });
-        }
-      } catch {}
+    if (!orphanCleanupPromise) {
+      orphanCleanupPromise = (async () => {
+        const worktreesRoot = join(context.experimental_paths.tempDir, "worktrees");
+        try {
+          const entries = await fsp.readdir(worktreesRoot);
+          for (const entry of entries) {
+            const full = join(worktreesRoot, entry);
+            await chmodWritableRecursiveForRemoval(full);
+            await fsp.rm(full, { recursive: true, force: true });
+          }
+        } catch {}
+        const defaultTransfersDir = join(
+          resolveDefaultCacheRoot(context.experimental_paths.dataDir),
+          "transfers",
+        );
+        await cleanupStaleTransferDirOnce(defaultTransfersDir);
+      })();
     }
+    await orphanCleanupPromise;
   };
 
   const resolveCacheRoot = (
@@ -858,7 +1210,12 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     cacheRoot: string,
     repoKey: string,
   ): Promise<string> => {
-    const bareRepo = join(cacheRoot, "repos", `${repoKey}.git`);
+    const reposRoot = join(cacheRoot, "repos");
+    const bareRepo = assertPathInsideDir(
+      reposRoot,
+      join(reposRoot, `${repoKey}.git`),
+      "bareRepo",
+    );
     if (!existsSync(join(bareRepo, "HEAD"))) {
       await fsp.mkdir(bareRepo, { recursive: true });
       const initRes = await runCommandAsync("git", ["init", "--bare", "-q", bareRepo]);
@@ -941,21 +1298,34 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   const prepareDepsCache = async (args: {
     cacheRoot: string;
     worktreeDir: string;
+    treeMap: ReadonlyMap<string, GitTreeEntry>;
     relDir: string;
+    lockBuf: Buffer;
     policy: DepsInstallScriptsPolicy;
   }): Promise<{ hostNodeModulesDir: string; relDir: string }> => {
-    const dirAbs =
-      args.relDir === "." ? args.worktreeDir : join(args.worktreeDir, args.relDir);
-    const lockPath = join(dirAbs, "package-lock.json");
-    const pkgPath = join(dirAbs, "package.json");
-    const lockRaw = await fsp.readFile(lockPath, "utf8");
-    const pkgRaw = await fsp.readFile(pkgPath, "utf8");
-    const lockSha = sha256Hex(lockRaw);
+    const pkgRelPath =
+      args.relDir === "." ? "package.json" : `${args.relDir}/package.json`;
+    const pkgBuf = await readRegularBlobFromTree(
+      args.worktreeDir,
+      "HEAD",
+      args.treeMap,
+      pkgRelPath,
+    );
+    if (!pkgBuf) {
+      throw new Error(`missing regular package.json in commit tree at ${pkgRelPath}`);
+    }
+    const lockRaw = args.lockBuf.toString("utf8");
+    const pkgRaw = pkgBuf.toString("utf8");
+    const lockSha = sha256Hex(args.lockBuf);
     const depsKey = `${lockSha}-${process.version}-${process.arch}`;
     const depsBase = join(args.cacheRoot, "deps");
-    const depsDir = join(depsBase, depsKey);
+    const depsDir = assertPathInsideDir(depsBase, join(depsBase, depsKey), "depsDir");
     const readyPath = join(depsDir, ".ready.json");
-    const lockFile = join(depsBase, `${depsKey}.lock`);
+    const lockFile = assertPathInsideDir(
+      depsBase,
+      join(depsBase, `${depsKey}.lock`),
+      "depsLock",
+    );
 
     const isReady = async (): Promise<boolean> => {
       try {
@@ -1051,9 +1421,14 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   };
 
   const dispose = async (): Promise<void> => {
+    disposed = true;
     if (leaseWatchdogTimer) {
       clearInterval(leaseWatchdogTimer);
       leaseWatchdogTimer = null;
+    }
+    if (transferSweepTimer) {
+      clearInterval(transferSweepTimer);
+      transferSweepTimer = null;
     }
     for (const lease of activeLeases.values()) {
       lease.cancelled = true;
@@ -1078,6 +1453,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       context: ExperimentalHostRpcContext,
     ): Promise<WorkerHeartbeatResponse> => {
       await ensureActivated(context);
+      await sweepAbandonedTransfers();
       const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
 
       let cacheWritable = false;
@@ -1163,7 +1539,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         transferId: string;
         repoKey: string;
         candidateSha: string;
-        bundleRef: string;
+        bundleRef?: string;
         baseSha?: string;
         baseBundleRef?: string;
         seq: number;
@@ -1176,7 +1552,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       context: ExperimentalHostRpcContext,
     ) => {
       await ensureActivated(context);
-      if (!SAFE_ID_RE.test(input.transferId)) {
+      await sweepAbandonedTransfers();
+      if (!isSafeIdentifier(input.transferId)) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           ok: false,
@@ -1185,7 +1562,19 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           receivedBytes: 0,
         };
       }
-      if (!SAFE_REF_RE.test(input.bundleRef) || input.bundleRef.includes("..")) {
+      if (!input.bundleRef && !input.baseBundleRef) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-bundle-ref",
+          errorMessage: "either bundleRef or baseBundleRef is required",
+          receivedBytes: 0,
+        };
+      }
+      if (
+        input.bundleRef !== undefined &&
+        (!SAFE_REF_RE.test(input.bundleRef) || input.bundleRef.includes(".."))
+      ) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           ok: false,
@@ -1196,14 +1585,15 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       }
       if (
         input.baseBundleRef !== undefined &&
-        (!SAFE_REF_RE.test(input.baseBundleRef) ||
+        (!input.baseSha ||
+          !SAFE_REF_RE.test(input.baseBundleRef) ||
           input.baseBundleRef.includes(".."))
       ) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           ok: false,
           errorCode: "invalid-bundle-ref",
-          errorMessage: "baseBundleRef must be HEAD or refs/bb-bundle/*",
+          errorMessage: "baseBundleRef must be HEAD or refs/bb-bundle/* with baseSha",
           receivedBytes: 0,
         };
       }
@@ -1211,6 +1601,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
       const transfersDir = join(cacheRoot, "transfers");
       await fsp.mkdir(transfersDir, { recursive: true });
+      await cleanupStaleTransferDirOnce(transfersDir);
 
       const chunkBuf = Buffer.from(input.dataBase64, "base64");
       if (chunkBuf.length > BUNDLE_CHUNK_BYTES) {
@@ -1223,13 +1614,18 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         };
       }
 
+      const nowMono = monotonicNowMs();
       let state = transfers.get(input.transferId);
       if (input.seq === 0) {
         if (state) {
           await fsp.rm(state.path, { force: true }).catch(() => {});
           transfers.delete(input.transferId);
         }
-        const tmpBundlePath = join(transfersDir, `${input.transferId}.bundle`);
+        const tmpBundlePath = assertPathInsideDir(
+          transfersDir,
+          join(transfersDir, `${input.transferId}.bundle`),
+          "transfer bundle",
+        );
         await fsp.writeFile(tmpBundlePath, Buffer.alloc(0));
         state = {
           path: tmpBundlePath,
@@ -1237,8 +1633,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           bytes: 0,
           maxBytes: input.bundleMaxBytes ?? DEFAULT_BUNDLE_MAX_BYTES,
           hash: createHash("sha256"),
+          lastChunkMonoMs: nowMono,
         };
         transfers.set(input.transferId, state);
+        ensureTransferSweepTimer();
       }
 
       if (!state || input.seq !== state.expectedSeq) {
@@ -1271,6 +1669,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         state.bytes += chunkBuf.length;
       }
       state.expectedSeq += 1;
+      state.lastChunkMonoMs = nowMono;
 
       if (!input.eof) {
         return {
@@ -1282,9 +1681,22 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
 
       const finalState = state;
       transfers.delete(input.transferId);
+      if (transfers.size === 0 && transferSweepTimer) {
+        clearInterval(transferSweepTimer);
+        transferSweepTimer = null;
+      }
       try {
+        if (!input.totalSha256 || !SHA64_RE.test(input.totalSha256)) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bundle-sha256-missing",
+            errorMessage: "totalSha256 is required on final bundle chunk",
+            receivedBytes: finalState.bytes,
+          };
+        }
         const actualSha256 = finalState.hash.digest("hex");
-        if (input.totalSha256 && actualSha256 !== input.totalSha256) {
+        if (actualSha256 !== input.totalSha256) {
           return {
             protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
             ok: false,
@@ -1297,17 +1709,26 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         const bareLock = join(cacheRoot, "repos", `${input.repoKey}.git.lock`);
         const fetchOutcome = await withFlock(bareLock, async () => {
           const bareRepo = await ensureBareCacheRepo(cacheRoot, input.repoKey);
-          const refspecs: string[] = [
-            `+${input.bundleRef}:refs/bb-cache/${input.candidateSha}`,
-          ];
-          const protectedShas = [input.candidateSha];
+          const refspecs: string[] = [];
+          const protectedShas: string[] = [];
+          if (input.bundleRef) {
+            refspecs.push(`+${input.bundleRef}:refs/bb-cache/${input.candidateSha}`);
+            protectedShas.push(input.candidateSha);
+          }
           if (
             input.baseSha &&
             input.baseBundleRef &&
-            input.baseSha !== input.candidateSha
+            (!input.bundleRef || input.baseSha !== input.candidateSha)
           ) {
             refspecs.push(`+${input.baseBundleRef}:refs/bb-cache/${input.baseSha}`);
             protectedShas.push(input.baseSha);
+          }
+          if (refspecs.length === 0) {
+            return {
+              ok: false as const,
+              errorCode: "invalid-bundle-ref",
+              errorMessage: "no valid bundle refspecs to fetch",
+            };
           }
 
           const fetchRes = await runCommandAsync(
@@ -1377,6 +1798,28 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     ) => {
       await ensureActivated(context);
       const startMono = monotonicNowMs();
+
+      // Fail-closed validation of leaseId & targetBranch BEFORE any filesystem work
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-lease-id",
+          errorMessage: "leaseId contains forbidden characters",
+        };
+      }
+      if (
+        input.targetBranch !== undefined &&
+        !isSafeBranchName(input.targetBranch)
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: false,
+          errorCode: "invalid-target-branch",
+          errorMessage: "invalid targetBranch",
+        };
+      }
+
       const sandboxBootId = await getSandboxBootId();
 
       // Mandatory bwrap re-check before launching check (fail-closed, never bare host)
@@ -1387,19 +1830,6 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           ok: false,
           errorCode: "bwrap-unavailable",
           errorMessage: "bwrap --unshare-net is unavailable; bare-host execution is forbidden",
-        };
-      }
-
-      if (
-        input.targetBranch !== undefined &&
-        (!SAFE_BRANCH_RE.test(input.targetBranch) ||
-          input.targetBranch.includes(".."))
-      ) {
-        return {
-          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
-          ok: false,
-          errorCode: "invalid-target-branch",
-          errorMessage: "invalid targetBranch",
         };
       }
 
@@ -1513,37 +1943,59 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         }
         const treeDigest = treeRes.stdout.trim();
 
+        // Read all metadata strictly from Git commit tree blobs (HEAD == candidateSha)
+        // via `git ls-tree -r -z` + `git cat-file blob`, rejecting symlinks (mode 120000).
+        const treeMap = await listGitTreeEntries(ephemeralWorktree, "HEAD");
+
         const localScriptPath = extractLocalCheckScriptPath(input.command);
         let scriptContent: Buffer | null = null;
         if (localScriptPath) {
-          const absScript = join(ephemeralWorktree, localScriptPath);
-          if (existsSync(absScript)) {
-            scriptContent = await fsp.readFile(absScript);
-          }
+          scriptContent = await readRegularBlobFromTree(
+            ephemeralWorktree,
+            "HEAD",
+            treeMap,
+            localScriptPath,
+          );
         }
         const actualCheckScriptSha256 = computeCheckScriptDigest(
           input.command,
           scriptContent,
         );
 
-        const lsLockRes = await runCommandAsync("git", [
-          "-C",
-          ephemeralWorktree,
-          "ls-files",
-          "package-lock.json",
-          "**/package-lock.json",
-        ]);
-        const allLockfiles =
-          lsLockRes.exitCode === 0
-            ? lsLockRes.stdout
-                .split("\n")
-                .map((l) => l.trim())
-                .filter(Boolean)
-            : [];
+        const allLockfiles: string[] = [];
+        for (const [relPath, entry] of treeMap.entries()) {
+          if (
+            relPath === "package-lock.json" ||
+            relPath.endsWith("/package-lock.json")
+          ) {
+            if (
+              entry.type !== "blob" ||
+              (entry.mode !== "100644" && entry.mode !== "100755")
+            ) {
+              throw new SymlinkForbiddenError(
+                `symlink or non-regular package-lock.json forbidden at ${relPath}`,
+              );
+            }
+            allLockfiles.push(relPath);
+          }
+        }
+        allLockfiles.sort();
         const lockEntries: { relPath: string; sha256: string }[] = [];
+        const lockBuffersByDir = new Map<string, Buffer>();
         for (const rel of allLockfiles) {
-          const bytes = await fsp.readFile(join(ephemeralWorktree, rel));
+          const bytes = await readRegularBlobFromTree(
+            ephemeralWorktree,
+            "HEAD",
+            treeMap,
+            rel,
+          );
+          if (!bytes) continue;
           lockEntries.push({ relPath: rel, sha256: sha256Hex(bytes) });
+          const relDir =
+            rel === "package-lock.json"
+              ? "."
+              : rel.slice(0, -"/package-lock.json".length);
+          lockBuffersByDir.set(relDir, bytes);
         }
         const actualLockfileSha256 = computeLockfileBundleDigest(lockEntries);
 
@@ -1572,17 +2024,17 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           input.depsInstallScripts ?? "ignore";
         const depsMounts: { hostNodeModulesDir: string; relDir: string }[] = [];
         for (const relDir of targetDepsDirs) {
+          const lockBuf = lockBuffersByDir.get(relDir);
+          if (!lockBuf) continue;
           const mount = await prepareDepsCache({
             cacheRoot,
             worktreeDir: ephemeralWorktree,
+            treeMap,
             relDir,
+            lockBuf,
             policy,
           });
-          const mountPoint =
-            relDir === "."
-              ? join(ephemeralWorktree, "node_modules")
-              : join(ephemeralWorktree, relDir, "node_modules");
-          await fsp.mkdir(mountPoint, { recursive: true });
+          await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
           depsMounts.push(mount);
         }
 
@@ -1600,7 +2052,13 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           "remote.origin.url",
         ]);
 
-        if (lease.killedByLease || lease.cancelled) {
+        if (
+          disposed ||
+          lease.killedByLease ||
+          lease.cancelled ||
+          context.signal?.aborted
+        ) {
+          lease.leaseAliveAtFinish = false;
           const verdict: RemoteCheckVerdict = {
             candidateSha: input.candidateSha,
             checkScriptSha256: actualCheckScriptSha256,
@@ -1631,7 +2089,9 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           extraEnv: input.extraEnv,
         });
 
-        const execResult = await new Promise<ExecResult>((resolveExec) => {
+        const execResult = await new Promise<
+          ExecResult & { spawnError?: Error }
+        >((resolveExec) => {
           const cap = REMOTE_CHECK_STREAM_CAP_BYTES + 65_536;
           const outChunks: Buffer[] = [];
           const errChunks: Buffer[] = [];
@@ -1639,10 +2099,22 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           let errLen = 0;
           let timedOut = false;
 
-          const child = spawn("bwrap", bwrapArgs, {
-            detached: true,
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+          let child: ChildProcess;
+          try {
+            child = spawn("bwrap", bwrapArgs, {
+              detached: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+          } catch (err) {
+            resolveExec({
+              exitCode: null,
+              stdout: "",
+              stderr: (err as Error).message,
+              timedOut: false,
+              spawnError: err as Error,
+            });
+            return;
+          }
           childRef = child;
           lease.pgid = child.pid ?? null;
 
@@ -1653,10 +2125,18 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
               while (outLen > cap && arr.length > 1) {
                 outLen -= arr.shift()!.length;
               }
+              if (outLen > cap && arr.length === 1) {
+                arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+                outLen = arr[0]!.length;
+              }
             } else {
               errLen += chunk.length;
               while (errLen > cap && arr.length > 1) {
                 errLen -= arr.shift()!.length;
+              }
+              if (errLen > cap && arr.length === 1) {
+                arr[0] = arr[0]!.subarray(arr[0]!.length - cap);
+                errLen = arr[0]!.length;
               }
             }
           };
@@ -1669,7 +2149,11 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             lease.leaseAliveAtFinish = false;
             killGroup();
           };
-          context.signal?.addEventListener("abort", onAbort, { once: true });
+          if (disposed || lease.cancelled || lease.killedByLease || context.signal?.aborted) {
+            onAbort();
+          } else {
+            context.signal?.addEventListener("abort", onAbort, { once: true });
+          }
 
           const timeoutTimer = setTimeout(() => {
             timedOut = true;
@@ -1681,10 +2165,11 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             clearTimeout(timeoutTimer);
             context.signal?.removeEventListener("abort", onAbort);
             resolveExec({
-              exitCode: 127,
+              exitCode: null,
               stdout: Buffer.concat(outChunks).toString("utf8"),
               stderr: err.message,
               timedOut,
+              spawnError: err,
             });
           });
 
@@ -1699,6 +2184,15 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             });
           });
         });
+
+        if (execResult.spawnError) {
+          return {
+            protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+            ok: false,
+            errorCode: "bwrap-spawn-failed",
+            errorMessage: execResult.spawnError.message,
+          };
+        }
 
         const verdict: RemoteCheckVerdict = {
           candidateSha: input.candidateSha,
@@ -1723,10 +2217,14 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           verdict,
         };
       } catch (err) {
+        const errorCode =
+          err instanceof SymlinkForbiddenError
+            ? err.code
+            : "worker-check-error";
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           ok: false,
-          errorCode: "worker-check-error",
+          errorCode,
           errorMessage: (err as Error).message,
         };
       } finally {
@@ -1742,6 +2240,13 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     ) => {
       await ensureActivated(context);
       const sandboxBootId = await getSandboxBootId();
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandbox_boot_id: sandboxBootId,
+          alive: false,
+        };
+      }
       const lease = activeLeases.get(input.leaseId);
       if (!lease || lease.killedByLease || lease.cancelled) {
         return {
@@ -1763,6 +2268,12 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       context: ExperimentalHostRpcContext,
     ) => {
       await ensureActivated(context);
+      if (!isSafeIdentifier(input.leaseId)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          cancelled: false,
+        };
+      }
       const lease = activeLeases.get(input.leaseId);
       if (!lease) {
         return {
@@ -1785,6 +2296,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     dispose,
     getSandboxBootId,
     isRetained: () => retainedLease !== null,
+    sweepAbandonedTransfers,
   };
 }
 

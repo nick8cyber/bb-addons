@@ -63,7 +63,20 @@ export type DepsInstallScriptsPolicy = "ignore" | "sandbox-registry-only";
 export const SHA40_RE = /^[0-9a-f]{40}$/;
 export const SHA64_RE = /^[0-9a-f]{64}$/;
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const QUARANTINE_TASK_KEY_RE = /^[A-Z][A-Z0-9]{1,9}-[0-9]+$/;
+
+export function isSafeIdentifier(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    SAFE_ID_RE.test(value) &&
+    !value.includes("..")
+  );
+}
+
+export const safeIdentifierSchema = z
+  .string()
+  .refine(isSafeIdentifier, "invalid identifier");
 
 export function isValidAbsoluteSafePath(value: string): boolean {
   if (!value || !value.startsWith("/")) return false;
@@ -282,10 +295,10 @@ export const workerPoolHostContract = defineRpcContract({
     experimental_retryable: false,
     input: z
       .object({
-        transferId: z.string().min(1).max(128),
+        transferId: safeIdentifierSchema,
         repoKey: z.string().regex(SHA64_RE),
         candidateSha: z.string().regex(SHA40_RE),
-        bundleRef: z.string().min(1).max(256),
+        bundleRef: z.string().min(1).max(256).optional(),
         baseSha: z.string().regex(SHA40_RE).optional(),
         baseBundleRef: z.string().min(1).max(256).optional(),
         seq: z.number().int().min(0),
@@ -295,7 +308,19 @@ export const workerPoolHostContract = defineRpcContract({
         bundleMaxBytes: z.number().int().min(MIN_BUNDLE_MAX_BYTES).max(MAX_BUNDLE_MAX_BYTES).optional(),
         cacheRoot: z.string().optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (v) => Boolean(v.bundleRef || v.baseBundleRef),
+        "either bundleRef or baseBundleRef is required",
+      )
+      .refine(
+        (v) => !v.baseBundleRef || Boolean(v.baseSha),
+        "baseSha is required when baseBundleRef is provided",
+      )
+      .refine(
+        (v) => !v.eof || (typeof v.totalSha256 === "string" && SHA64_RE.test(v.totalSha256)),
+        "totalSha256 is required when eof is true",
+      ),
     output: z
       .object({
         protocolVersion: z.number().int(),
@@ -310,7 +335,7 @@ export const workerPoolHostContract = defineRpcContract({
     experimental_retryable: false,
     input: z
       .object({
-        leaseId: z.string().min(1).max(128),
+        leaseId: safeIdentifierSchema,
         repoKey: z.string().regex(SHA64_RE),
         candidateSha: z.string().regex(SHA40_RE),
         command: z.string().min(1),
@@ -338,7 +363,7 @@ export const workerPoolHostContract = defineRpcContract({
     experimental_retryable: false,
     input: z
       .object({
-        leaseId: z.string().min(1).max(128),
+        leaseId: safeIdentifierSchema,
       })
       .strict(),
     output: z
@@ -353,7 +378,7 @@ export const workerPoolHostContract = defineRpcContract({
     experimental_retryable: false,
     input: z
       .object({
-        leaseId: z.string().min(1).max(128),
+        leaseId: safeIdentifierSchema,
       })
       .strict(),
     output: z
