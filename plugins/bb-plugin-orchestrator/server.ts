@@ -27,6 +27,10 @@ import {
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
 import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
+import {
+  ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+  WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+} from "./src/worker-pool-contract.js";
 import { parsePolicy, getNodeTimeoutSeconds, type PolicyLoad } from "./src/policy.js";
 import {
   effectiveRouteTrust,
@@ -313,13 +317,29 @@ export const rpcContract = defineRpcContract({
   // §32.3 (PLUG-360): Намерение изменения настроек из меню и возврат значения
   setSettingIntent: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
+      setting: z.enum([
+        "workGraph",
+        "workGraphProjects",
+        "approvalMode",
+        "keepAlive",
+        "cacheProfiles",
+        "workerPool",
+        "allowRemoteWorkers",
+      ]),
     }),
     output: z.object({ ok: z.literal(true) }),
   },
   revertCriticalSetting: {
     input: z.object({
-      setting: z.enum(["workGraph", "workGraphProjects", "approvalMode", "keepAlive", "cacheProfiles"]),
+      setting: z.enum([
+        "workGraph",
+        "workGraphProjects",
+        "approvalMode",
+        "keepAlive",
+        "cacheProfiles",
+        "workerPool",
+        "allowRemoteWorkers",
+      ]),
       oldValue: z.string(),
     }),
     output: z.object({ ok: z.literal(true) }),
@@ -832,6 +852,23 @@ export async function createPlugin(
       experimental_multiline: true,
       default: "",
     },
+    // §38 (PLUG-485, ADR-0062): external worker pool and per-project remote gate (fail-closed off by default).
+    workerPool: {
+      type: "string",
+      label: "Worker pool",
+      description:
+        "§38: External worker pool JSON {enabled: boolean, nodes: [...], thresholds?: {...}, bundleMaxBytes?: number}. Empty: disabled.",
+      experimental_multiline: true,
+      default: "",
+    },
+    allowRemoteWorkers: {
+      type: "string",
+      label: "Allow remote workers",
+      description:
+        "§38: Per-project remote worker gate JSON {<projectId>: boolean}. Empty or missing project: false (local only).",
+      experimental_multiline: true,
+      default: "",
+    },
     // §29 (r34, ADR-0032): approvalMode for owner gate.
     approvalMode: {
       type: "string",
@@ -868,10 +905,13 @@ export async function createPlugin(
     "approvalMode",
     "keepAlive",
     "cacheProfiles",
+    "workerPool",
+    "allowRemoteWorkers",
   ] as const;
   type CriticalSetting = (typeof CRITICAL_SETTINGS)[number];
 
   const menuIntents = new Map<CriticalSetting, number>();
+  const revertIntents = new Set<CriticalSetting>();
   /** §32.5.6: причина собственной смены настройки для события §32.3 п. 4. */
   const pendingSettingReasons = new Map<CriticalSetting, string>();
 
@@ -963,13 +1003,33 @@ export async function createPlugin(
     return firstLiveThreadId(eligible(store.coordinatorThreadIdsByRecency()), checkLive);
   }
 
+  function isKeepAliveSetting(setting: CriticalSetting): boolean {
+    return setting === "keepAlive" || setting === "cacheProfiles";
+  }
+
+  function isWorkerPoolSetting(setting: CriticalSetting): boolean {
+    return setting === "workerPool" || setting === "allowRemoteWorkers";
+  }
+
+  function settingRevMetaKey(setting: CriticalSetting): string {
+    return isWorkerPoolSetting(setting)
+      ? `workerpool_setting_rev:${setting}`
+      : `keepalive_setting_rev:${setting}`;
+  }
+
+  function settingAcceptedMetaKey(setting: CriticalSetting): string {
+    return isWorkerPoolSetting(setting)
+      ? `workerpool_accepted:${setting}`
+      : `keepalive_accepted:${setting}`;
+  }
+
   function settingRevision(setting: CriticalSetting): number {
-    return Number(store?.metaGet(`keepalive_setting_rev:${setting}`) ?? 0) || 0;
+    return Number(store?.metaGet(settingRevMetaKey(setting)) ?? 0) || 0;
   }
 
   function bumpSettingRevision(setting: CriticalSetting): number {
     const next = settingRevision(setting) + 1;
-    store?.metaSet(`keepalive_setting_rev:${setting}`, String(next));
+    store?.metaSet(settingRevMetaKey(setting), String(next));
     return next;
   }
 
@@ -992,18 +1052,22 @@ export async function createPlugin(
     }
     const oldValStr = String(oldValue ?? "");
     const newValStr = String(newValue ?? "");
-    const keepaliveSetting = setting === "keepAlive" || setting === "cacheProfiles";
-    const cardRevision = keepaliveSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
+    const keepaliveSetting = isKeepAliveSetting(setting);
+    const workerPoolSetting = isWorkerPoolSetting(setting);
+    const versionedSetting = keepaliveSetting || workerPoolSetting;
+    const cardRevision = versionedSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
     const title = keepaliveSetting
       ? t("keepalive.settingCard.title", { setting })
-      : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
+      : workerPoolSetting
+        ? t("pool.settingCard.title", { setting })
+        : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
 
     const payload = {
       setting,
       oldValue: oldValStr,
       newValue: newValStr,
       source: "outside_menu",
-      ...(keepaliveSetting
+      ...(versionedSetting
         ? { revision: cardRevision, newValueHash: settingValueHash(newValStr) }
         : {}),
     };
@@ -1015,7 +1079,7 @@ export async function createPlugin(
         title,
         payload,
         timeoutMs: 3_600_000,
-        ...(keepaliveSetting
+        ...(versionedSetting
           ? {
               describeSubmission: async () => {
                 const freshSettings = await settings.get();
@@ -1042,7 +1106,7 @@ export async function createPlugin(
           const isRevert = action === "revert" || action === "reverted";
           if (!isKeep && !isRevert) return;
 
-          if (keepaliveSetting) {
+          if (versionedSetting) {
             const freshSettings = await settings.get();
             const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
             const currentRevision = settingRevision(setting);
@@ -1059,15 +1123,17 @@ export async function createPlugin(
               return;
             }
             if (isKeep) {
-              store.metaSet(`keepalive_accepted:${setting}`, currentValue);
+              store.metaSet(settingAcceptedMetaKey(setting), currentValue);
               return;
             }
+            revertIntents.add(setting);
             recordMenuIntent(setting);
             await settings.experimental_set({ [setting]: oldValStr || null });
             return;
           }
 
           if (isRevert) {
+            revertIntents.add(setting);
             recordMenuIntent(setting);
             await settings.experimental_set({
               [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
@@ -1115,6 +1181,20 @@ export async function createPlugin(
   }
   if (store.metaGet("keepalive_accepted:cacheProfiles") === undefined) {
     store.metaSet("keepalive_accepted:cacheProfiles", currentSettings.cacheProfiles ?? "");
+  }
+  if (store.metaGet("workerpool_accepted:workerPool") === undefined) {
+    const rawPool = currentSettings.workerPool ?? "";
+    store.metaSet(
+      "workerpool_accepted:workerPool",
+      rawPool.trim() ? rawPool : WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+    );
+  }
+  if (store.metaGet("workerpool_accepted:allowRemoteWorkers") === undefined) {
+    const rawAllow = currentSettings.allowRemoteWorkers ?? "";
+    store.metaSet(
+      "workerpool_accepted:allowRemoteWorkers",
+      rawAllow.trim() ? rawAllow : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+    );
   }
   // Clear stale interaction_id from previous server runs (recovery / restart)
   try {
@@ -1556,6 +1636,8 @@ export async function createPlugin(
     approvalMode: currentSettings.approvalMode ?? "",
     keepAlive: currentSettings.keepAlive ?? "",
     cacheProfiles: currentSettings.cacheProfiles ?? "",
+    workerPool: currentSettings.workerPool ?? "",
+    allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
   };
 
   settings.onChange((next: any, prev?: any) => {
@@ -1568,12 +1650,24 @@ export async function createPlugin(
       const nextVal = next[key] ?? (key === "workGraph" ? "off" : "");
       if (String(prevVal ?? "") !== String(nextVal ?? "")) {
         const source = checkAndConsumeMenuIntent(key);
+        const wasRevert = revertIntents.delete(key);
         const at = now();
         const reason = source === "menu" ? pendingSettingReasons.get(key) : undefined;
         pendingSettingReasons.delete(key);
         store.recordSettingChangeEvent(key, prevVal, nextVal, source, at, reason ? { reason } : undefined);
-        if (key === "keepAlive" || key === "cacheProfiles") {
+        if (isKeepAliveSetting(key) || isWorkerPoolSetting(key)) {
           bumpSettingRevision(key);
+        }
+        if (source === "menu" && !wasRevert && isWorkerPoolSetting(key)) {
+          const valStr = String(nextVal ?? "");
+          store.metaSet(
+            settingAcceptedMetaKey(key),
+            valStr.trim()
+              ? valStr
+              : key === "workerPool"
+                ? WORKER_POOL_DEFAULT_ACCEPTED_JSON
+                : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
+          );
         }
         if (source === "outside_menu") {
           void createCriticalSettingAlertCard(key, prevVal, nextVal, settingRevision(key));
@@ -1586,6 +1680,8 @@ export async function createPlugin(
       approvalMode: next.approvalMode ?? "",
       keepAlive: next.keepAlive ?? "",
       cacheProfiles: next.cacheProfiles ?? "",
+      workerPool: next.workerPool ?? "",
+      allowRemoteWorkers: next.allowRemoteWorkers ?? "",
     };
 
     currentSettings = next;
@@ -4875,6 +4971,7 @@ export async function createPlugin(
       return { ok: true as const };
     },
     async revertCriticalSetting(input) {
+      revertIntents.add(input.setting);
       recordMenuIntent(input.setting);
       const val = input.oldValue || (input.setting === "workGraph" ? "off" : null);
       await settings.experimental_set({ [input.setting]: val });

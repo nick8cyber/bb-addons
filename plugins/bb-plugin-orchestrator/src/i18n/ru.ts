@@ -304,6 +304,8 @@ export const RU: Record<string, string> = {
     "проверка «{command}» не уложилась в {min} мин — процессы проверки остановлены",
   "rel.checksQueueBusy":
     "очередь проверок занята другой выкладкой: проверка «{command}» не дождалась замка проверок за {sec} с — повторите release",
+  "rel.poolQueueWait":
+    "ожидание свободного слота пула воркеров (глубина очереди {depth}, бюджет {sec} с)",
   "rel.procLeftoverWarn":
     "проверка «{command}» оставила процессы ({count}) — остановлены",
   "rel.checkStdout":
@@ -1293,4 +1295,11 @@ export const RU: Record<string, string> = {
   "keepalive.status.asleepLimit": "спит до сброса лимита с {time}",
   "keepalive.status.smallContext": "мало контекста",
   "keepalive.status.warmUntil": "тёплый до {time}",
+  "cli.helpPoolS": "состояние и проверка узлов пула внешних воркеров",
+  "pool.settingCard.title": "⚠️ Настройка пула воркеров {setting} изменена вне меню — проверьте и подтвердите",
+  "pool.disabled": "пул внешних воркеров выключен (workerPool.enabled=false)",
+  "pool.noNodes": "в пуле нет настроенных узлов",
+  "pool.nodeNotFound": "узел пула «{id}» не найден",
+  "pool.status.header": "пул внешних воркеров (enabled={enabled}, transport={transport}, queue={queue}):",
+  "pool.ping.header": "результат пинга узлов пула:",
 };
