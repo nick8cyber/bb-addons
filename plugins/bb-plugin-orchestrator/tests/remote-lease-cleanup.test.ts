@@ -1952,3 +1952,906 @@ test("PLUG-487 (P9) experimental_host.deleted purges remote_cleanup_queue rows f
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ── Code-review-1 regressions (Б1, Б2, п.3–п.5) ─────────────────────────────
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("PLUG-487 (B1 regression) slow/timed-out fenceDelegation clamps lease loop immediately so setInterval cannot send out-of-window renewDelegationLease", async () => {
+  const tmp = makeTempDir("orch-b1-");
+  const repo = join(tmp, "repo");
+  const dataDirA = join(tmp, "data-a");
+  const tempDirA = join(tmp, "temp-a");
+  const baseSha = initRepo(repo);
+  const { db, store } = openTestStore();
+
+  let monoNow = 100_000; // logical t = 0 s
+  let wallNow = 1_700_000_000_000;
+  const fakeA = makeFakeHostContext(dataDirA, tempDirA);
+  const runtimeA = createWorkerHostRuntime({
+    monotonicNowMs: () => monoNow,
+    wallNowMs: () => wallNow,
+    kernelBootId: "kboot-b1",
+    daemonInstanceId: "db1",
+    probeBwrap: async () => true,
+    probeSandboxDetailed: async () => ({ available: true, stderr: "", loopbackIsolated: true }),
+    checkExecutables: async () => true,
+    readMemAvailableMb: async () => 8192,
+    readGuestDiskMb: async () => 40_000,
+    listProcessesWithCwdUnder: async (dirs) => [{ pid: 6101, cwd: dirs[0]! }],
+    killProcessesWithCwdUnder: async (args) => [{ pid: 6101, cwd: args.directories[0]! }],
+  });
+
+  // Track every renewDelegationLease that reaches the worker (even if server response is dropped!)
+  let workerReceivedRenews = 0;
+  let serverRenewCalls = 0;
+  let dropRenewResponse = false;
+  let pendingFence: ReturnType<typeof createDeferred<unknown>> | null = null;
+  let fenceCalls = 0;
+
+  const hostClient = makeWorkerHostClient(
+    { "worker-a": { runtime: runtimeA, ctx: fakeA.ctx } },
+    {
+      intercept: async (method, _hostId, _input, next) => {
+        if (method === "worker-pool.renewDelegationLease") {
+          serverRenewCalls += 1;
+          // One-way partition: request reaches worker and extends worker lease,
+          // then response is lost and server times out after 10 s.
+          const res = await next();
+          workerReceivedRenews += 1;
+          if (dropRenewResponse) {
+            monoNow += WORKER_POOL_RPC_TIMEOUTS.renewDelegationLeaseMs; // +10 s timeout
+            throw new Error("ETIMEDOUT: one-way response loss");
+          }
+          return res;
+        }
+        if (method === "worker-pool.fenceDelegation") {
+          fenceCalls += 1;
+          if (pendingFence) {
+            return pendingFence.promise;
+          }
+          throw new Error("ETIMEDOUT: fence timeout");
+        }
+        return next();
+      },
+    },
+  );
+
+  const timers = createFakeTimers();
+  try {
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () => makePoolConfig([{ id: "node-a", hostId: "worker-a" }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+      monotonicNowMs: () => monoNow,
+    });
+    store.onDelegationFinished = (id) => pool.releaseDelegateSlot(id);
+    await pool.pingNode("node-a");
+
+    const policy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        firstResponseSeconds: 30,
+        levels: {
+          single: { chain: ["r1"], autoFallback: true },
+        },
+        routes: {
+          r1: { preset: "p1", provider: "codex" },
+        },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+
+    const reissuedRows: Array<{ id: number; route: string }> = [];
+    const wd = createWatchdog({
+      store,
+      workerPoolHealth: pool,
+      resolveRepoRoot: async () => repo,
+      now: () => wallNow,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+      bbCli: {
+        run: async (args) => {
+          if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                preset: {
+                  name: "p1",
+                  providerId: "codex",
+                  permissionMode: "full_access",
+                  environmentKind: "project-default",
+                },
+              }),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "{}", stderr: "" };
+        },
+      },
+      threads: {
+        get: async () => ({ id: "thr_b1", status: "active" }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [], delete: async () => {} },
+        send: async () => ({}),
+        stop: async () => {
+          throw new Error("EHOSTUNREACH");
+        },
+        output: async () => ({ output: "" }),
+        update: async () => ({}),
+      },
+      loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+      dispatch: async (nextRow) => {
+        reissuedRows.push({ id: nextRow.id, route: nextRow.route });
+        store.setThreadInfo(nextRow.id, `thr_re${nextRow.id}`);
+        store.setStatus(nextRow.id, "running");
+        return { threadId: `thr_re${nextRow.id}`, status: "running", setupErrors: [] };
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+      retrySetup: async () => [],
+      enqueue: (fn) => fn(),
+    });
+
+    const row = store.insert({
+      taskKey: "PLUG-711",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "single",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(row.id, "thr_b1");
+    store.setTurnStarted(row.id, wallNow);
+    store.setStatus(row.id, "running");
+
+    const remoteProber = createRemoteSandboxProber(pool);
+    const prep = await prepareRemoteDelegation({
+      store,
+      workerPoolHealth: pool,
+      delegationId: row.id,
+      taskKey: "PLUG-711",
+      projectId: "proj_a",
+      repoPath: repo,
+      repoKey: sha256Hex("proj_a:repo"),
+      baseSha,
+      probeRemoteSandbox: (t) =>
+        probeSandboxForTarget(t, "primary-host", undefined, { remoteProber }),
+    });
+    assert.equal(prep.mode, "remote");
+
+    const t0 = monoNow; // t = 0 s
+    const leaseHandle = wd.startRemoteLease(store.get(row.id)!)!;
+    assert.ok(leaseHandle);
+
+    // 1) t = 0 s: renew #1 succeeds -> lastConfirmed = t0, quarantineMode = "none"
+    await leaseHandle.triggerNow();
+    assert.equal(leaseHandle.getLastConfirmedMonoMs(), t0);
+    assert.equal(leaseHandle.getQuarantineMode(), "none");
+    assert.equal(workerReceivedRenews, 1);
+
+    // 2) t = 10 s: renew #2 sent; one-way response loss starts; fenceDelegation will hang 15 s
+    monoNow = t0 + 10_000;
+    dropRenewResponse = true;
+    pendingFence = createDeferred<unknown>();
+    await leaseHandle.triggerNow();
+    await flushMicrotasks();
+
+    // At t = 20 s: renew #2 timed out -> quarantineMode MUST already be "lease-only"
+    // while fenceDelegation is STILL awaiting!
+    assert.equal(monoNow, t0 + 20_000);
+    assert.equal(workerReceivedRenews, 2);
+    assert.equal(fenceCalls, 1, "fenceDelegation started and is currently pending");
+    assert.equal(
+      leaseHandle.getQuarantineMode(),
+      "lease-only",
+      "startDelegationLeaseLoop must switch quarantineMode to lease-only synchronously before onLeaseLost",
+    );
+
+    // 3) t = 30 s (while fenceDelegation is STILL hung!): 10 s setInterval fires!
+    // Must NOT send renew #3 because 30_000 + 10_000 > safeWindowCeiling (25_000).
+    monoNow = t0 + 30_000;
+    const serverRenewsBeforeTick = serverRenewCalls;
+    const workerRenewsBeforeTick = workerReceivedRenews;
+    timers.fireAllIntervals();
+    await flushMicrotasks();
+
+    assert.equal(
+      serverRenewCalls,
+      serverRenewsBeforeTick,
+      "setInterval during hung fenceDelegation MUST NOT send renew #3 outside safe window",
+    );
+    assert.equal(
+      workerReceivedRenews,
+      workerRenewsBeforeTick,
+      "worker lease MUST NOT be extended at t = 30 s",
+    );
+    assert.equal(reissuedRows.length, 0, "a<N+1> must NOT start while fence is pending");
+
+    // 4) t = 35 s: fenceDelegation finally times out -> LeaseFailoverQuarantine holds remaining 25 s
+    monoNow = t0 + 35_000;
+    pendingFence.reject(new Error("ETIMEDOUT: fenceDelegation 15s timeout"));
+    pendingFence = null;
+    await flushMicrotasks();
+
+    assert.equal(wd.hasRemoteLeaseQuarantine(row.id), true);
+    assert.equal(reissuedRows.length, 0, "a<N+1> must NOT start at t = 35 s");
+    assert.equal(timers.timeouts.size, 1);
+    const [qTimer] = [...timers.timeouts.values()];
+    assert.equal(
+      qTimer!.delayMs,
+      SERVER_LEASE_EXPIRE_MS - 35_000,
+      "quarantine waits remaining 25 s until t = 60 s",
+    );
+
+    // 5) t = 55 s: worker self-fenced (last received renew at t<=20 s + 30 s + 5 s = 55 s),
+    // and server still holds a<N+1> until t = 60 s.
+    monoNow = t0 + 55_000;
+    assert.equal(reissuedRows.length, 0);
+
+    // 6) t = 60 s: quarantine barrier fires -> a<N+1> starts cleanly without split-brain!
+    monoNow = t0 + SERVER_LEASE_EXPIRE_MS;
+    timers.fireAllTimeouts();
+    await waitUntil(
+      () => store.get(row.id)?.status === "reissued",
+      "row reissued after 60 s barrier in B1 scenario",
+    );
+    assert.equal(reissuedRows.length, 1);
+
+    // 7) Also verify non-lease gate (onThreadFailed) sets "failover" BEFORE awaiting fenceDelegation
+    // so setInterval at t = 5 s (inside safe window!) sends 0 renewals during pending fence,
+    // and never downgrades "failover" back to "lease-only".
+    const row2 = store.insert({
+      taskKey: "PLUG-711B",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "single",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(row2.id, "thr_b1b");
+    store.setStatus(row2.id, "running");
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-711B",
+      delegationId: row2.id,
+      hostId: "worker-a",
+      nodeId: "node-a",
+      baseSha,
+      bootId: "kboot-b1:db1",
+    });
+    dropRenewResponse = false;
+    const h2 = wd.startRemoteLease(store.get(row2.id)!)!;
+    assert.equal(h2.getQuarantineMode(), "none");
+
+    pendingFence = createDeferred<unknown>();
+    const failPromise = wd.onThreadFailed({ id: "thr_b1b", status: "error" }, "thread crashed");
+    await flushMicrotasks();
+
+    assert.equal(
+      h2.getQuarantineMode(),
+      "failover",
+      "gateRemoteDelegationForFailover must set failover mode BEFORE awaiting fenceDelegation",
+    );
+    const renewsBeforeFailoverTick = serverRenewCalls;
+    timers.fireAllIntervals();
+    await flushMicrotasks();
+    assert.equal(
+      serverRenewCalls,
+      renewsBeforeFailoverTick,
+      "setInterval must send 0 renew RPCs while non-lease fenceDelegation is pending",
+    );
+
+    pendingFence.reject(new Error("ETIMEDOUT: fence timeout"));
+    pendingFence = null;
+    await failPromise;
+    assert.equal(h2.getQuarantineMode(), "failover");
+
+    // 8) Verify startDelegationLeaseLoop synchronously transitions quarantineMode
+    // none -> lease-only BEFORE invoking onLeaseLost for !res.alive AND protocolVersion !== v3.
+    for (const errCase of [
+      {
+        label: "not-alive",
+        response: {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId: "kboot-b1:db1",
+          alive: false,
+          fenced: false,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: "workspace-missing",
+        },
+      },
+      {
+        label: "protocol-mismatch",
+        response: {
+          protocolVersion: 2,
+          sandboxBootId: "kboot-b1:db1",
+          alive: true,
+          fenced: false,
+          processesAlive: true,
+          activeProcesses: 1,
+        },
+      },
+    ]) {
+      let modeInsideCallback: string | null = null;
+      const stubPool = new WorkerPoolHealth({
+        hostClient: {
+          call: (async () => errCase.response) as WorkerPoolHostClient["call"],
+        },
+        readAcceptedPoolRaw: () => makePoolConfig([{ id: "node-a", hostId: "worker-a" }]),
+        readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+        monotonicNowMs: () => monoNow,
+      });
+      let loopRef: ReturnType<typeof startDelegationLeaseLoop> | null = null;
+      loopRef = startDelegationLeaseLoop({
+        delegationId: 9001,
+        epoch: 1,
+        hostId: "worker-a",
+        nodeId: "node-a",
+        workerPoolHealth: stubPool,
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+        onLeaseLost: () => {
+          modeInsideCallback = loopRef?.getQuarantineMode() ?? null;
+        },
+      });
+      await loopRef.triggerNow();
+      assert.equal(
+        modeInsideCallback,
+        "lease-only",
+        `startDelegationLeaseLoop (${errCase.label}) must set lease-only BEFORE onLeaseLost`,
+      );
+      await loopRef.stopAndWait();
+    }
+
+    await wd.stopAllRemoteLeases();
+  } finally {
+    await runtimeA.dispose();
+    db.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PLUG-487 (B2 regression) in-flight renewDelegationLease resolving during failover quarantine preserves failover mode and reschedules 60s barrier from renewAckMonoMs", async () => {
+  const tmp = makeTempDir("orch-b2-");
+  const repo = join(tmp, "repo");
+  const baseSha = initRepo(repo);
+  const { db, store } = openTestStore();
+
+  let monoNow = 200_000;
+  let wallNow = 1_700_000_000_000;
+  let renewCalls = 0;
+  let nextRenewDeferred: ReturnType<typeof createDeferred<unknown>> | null = null;
+  let nextFenceDeferred: ReturnType<typeof createDeferred<unknown>> | null = null;
+
+  const hostClient: WorkerPoolHostClient = {
+    call: (async (method: string) => {
+      if (method === "worker-pool.ping") {
+        return healthyHeartbeat({ sandbox_boot_id: "boot-b2:d1" });
+      }
+      if (method === "worker-pool.renewDelegationLease") {
+        renewCalls += 1;
+        if (nextRenewDeferred) {
+          const d = nextRenewDeferred;
+          nextRenewDeferred = null;
+          return d.promise;
+        }
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId: "boot-b2:d1",
+          alive: true,
+          fenced: false,
+          processesAlive: true,
+          activeProcesses: 1,
+        };
+      }
+      if (method === "worker-pool.fenceDelegation") {
+        if (nextFenceDeferred) {
+          const d = nextFenceDeferred;
+          nextFenceDeferred = null;
+          return d.promise;
+        }
+        throw new Error("ECONNRESET: fence transport error");
+      }
+      if (method === "worker-pool.cleanupDelegation") {
+        throw new Error("EHOSTUNREACH");
+      }
+      throw new Error(`unexpected RPC: ${method}`);
+    }) as WorkerPoolHostClient["call"],
+  };
+
+  const timers = createFakeTimers();
+  try {
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () => makePoolConfig([{ id: "node-a", hostId: "worker-a" }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+      monotonicNowMs: () => monoNow,
+    });
+    store.onDelegationFinished = (id) => pool.releaseDelegateSlot(id);
+    await pool.pingNode("node-a");
+
+    const policy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        levels: { single: { chain: ["r1"], autoFallback: true } },
+        routes: { r1: { preset: "p1", provider: "codex" } },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+
+    const reissuedIds: number[] = [];
+    const wd = createWatchdog({
+      store,
+      workerPoolHealth: pool,
+      resolveRepoRoot: async () => repo,
+      now: () => wallNow,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      setTimeoutFn: timers.setTimeoutFn,
+      clearTimeoutFn: timers.clearTimeoutFn,
+      bbCli: {
+        run: async (args) => {
+          if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                preset: {
+                  name: "p1",
+                  providerId: "codex",
+                  permissionMode: "full_access",
+                  environmentKind: "project-default",
+                },
+              }),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "{}", stderr: "" };
+        },
+      },
+      threads: {
+        get: async () => ({ id: "thr_b2a", status: "active" }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [], delete: async () => {} },
+        send: async () => ({}),
+        stop: async () => {
+          throw new Error("EHOSTUNREACH");
+        },
+        output: async () => ({ output: "" }),
+        update: async () => ({}),
+      },
+      loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+      dispatch: async (nextRow) => {
+        reissuedIds.push(nextRow.id);
+        store.setThreadInfo(nextRow.id, `thr_re${nextRow.id}`);
+        store.setStatus(nextRow.id, "running");
+        return { threadId: `thr_re${nextRow.id}`, status: "running", setupErrors: [] };
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+      retrySetup: async () => [],
+      enqueue: (fn) => fn(),
+    });
+
+    // ── Sub-case A: in-flight renew resolves AFTER failover quarantine is scheduled ──
+    const rowA = store.insert({
+      taskKey: "PLUG-712A",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "single",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(rowA.id, "thr_b2a");
+    store.setStatus(rowA.id, "running");
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-712A",
+      delegationId: rowA.id,
+      hostId: "worker-a",
+      nodeId: "node-a",
+      baseSha,
+      bootId: "boot-b2:d1",
+    });
+
+    const t0 = monoNow; // t = 0 s
+    const handleA = wd.startRemoteLease(store.get(rowA.id)!)!;
+    await handleA.triggerNow();
+    assert.equal(handleA.getLastConfirmedMonoMs(), t0);
+
+    // t = 10 s: renew #2 starts and stays in-flight
+    monoNow = t0 + 10_000;
+    const inFlightRenewA = createDeferred<unknown>();
+    nextRenewDeferred = inFlightRenewA;
+    const renew2Promise = handleA.triggerNow();
+
+    // t = 10.5 s: onThreadFailed arrives -> fence fails by transport -> enters "failover" quarantine
+    // initially scheduled from lastConfirmed = t0 (remaining = 49.5 s -> target t = 60 s)
+    monoNow = t0 + 10_500;
+    await wd.onThreadFailed({ id: "thr_b2a", status: "error" }, "silent disconnect");
+    await flushMicrotasks();
+    assert.equal(handleA.getQuarantineMode(), "failover");
+    assert.equal(wd.hasRemoteLeaseQuarantine(rowA.id), true);
+    assert.equal(timers.timeouts.size, 1);
+    const [initialTimer] = [...timers.timeouts.values()];
+    assert.equal(initialTimer!.delayMs, SERVER_LEASE_EXPIRE_MS - 10_500);
+
+    // t = 12 s: in-flight renew #2 resolves with alive: true!
+    monoNow = t0 + 12_000;
+    inFlightRenewA.resolve({
+      protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+      sandboxBootId: "boot-b2:d1",
+      alive: true,
+      fenced: false,
+      processesAlive: true,
+      activeProcesses: 1,
+    });
+    await renew2Promise;
+    await flushMicrotasks();
+
+    // Assertions for Б2 fixes #1 and #3:
+    assert.equal(
+      handleA.getQuarantineMode(),
+      "failover",
+      "in-flight renew MUST NOT reset failover quarantineMode back to none",
+    );
+    assert.equal(handleA.getLastConfirmedMonoMs(), t0 + 12_000);
+    assert.equal(wd.hasRemoteLeaseQuarantine(rowA.id), true, "failover quarantine stays active");
+    assert.equal(timers.timeouts.size, 1, "old 60s timer replaced by single rescheduled timer");
+    const [rescheduledTimer] = [...timers.timeouts.values()];
+    assert.equal(
+      rescheduledTimer!.delayMs,
+      SERVER_LEASE_EXPIRE_MS,
+      "quarantine barrier rescheduled for full 60 s from renewAckMonoMs (target t = 72 s)",
+    );
+    assert.equal(initialTimer!.active, false, "old timer targeting t = 60 s was cancelled");
+
+    // t = 20, 30, 40, 50 s: setInterval ticks MUST send 0 additional renewDelegationLease RPCs!
+    const renewCountAfterInFlight = renewCalls;
+    for (const offset of [20_000, 30_000, 40_000, 50_000]) {
+      monoNow = t0 + offset;
+      timers.fireAllIntervals();
+      await flushMicrotasks();
+    }
+    assert.equal(
+      renewCalls,
+      renewCountAfterInFlight,
+      "loop stays clamped in failover mode and sends 0 renews at t=20..50 s",
+    );
+
+    // At t = 60 s: a<N+1> has NOT started yet (barrier was moved to t = 72 s)
+    monoNow = t0 + 60_000;
+    assert.equal(reissuedIds.length, 0);
+
+    // At t = 72 s: rescheduled quarantine timer fires -> cleanly reissues a<N+1>
+    monoNow = t0 + 72_000;
+    timers.fireAllTimeouts();
+    await waitUntil(
+      () => store.get(rowA.id)?.status === "reissued",
+      "rowA reissued at t = 72 s after rescheduled failover quarantine",
+    );
+    assert.equal(reissuedIds.length, 1);
+
+    // ── Sub-case B: in-flight renew resolves WHILE await fenceDelegation is pending ──
+    const rowB = store.insert({
+      taskKey: "PLUG-712B",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "single",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(rowB.id, "thr_b2b");
+    store.setStatus(rowB.id, "running");
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-712B",
+      delegationId: rowB.id,
+      hostId: "worker-a",
+      nodeId: "node-a",
+      baseSha,
+      bootId: "boot-b2:d1",
+    });
+
+    const tB0 = monoNow;
+    const handleB = wd.startRemoteLease(store.get(rowB.id)!)!;
+    await handleB.triggerNow();
+    assert.equal(handleB.getLastConfirmedMonoMs(), tB0);
+
+    // tB0 + 10 s: renew starts and stays in-flight
+    monoNow = tB0 + 10_000;
+    const inFlightRenewB = createDeferred<unknown>();
+    nextRenewDeferred = inFlightRenewB;
+    const renewBPromise = handleB.triggerNow();
+
+    // tB0 + 10.5 s: onThreadFailed enters gate and pauses inside await fenceDelegation
+    monoNow = tB0 + 10_500;
+    const pendingFenceB = createDeferred<unknown>();
+    nextFenceDeferred = pendingFenceB;
+    const failBPromise = wd.onThreadFailed({ id: "thr_b2b", status: "error" }, "silent disconnect");
+    await flushMicrotasks();
+    assert.equal(handleB.getQuarantineMode(), "failover");
+
+    // tB0 + 12 s: in-flight renew resolves BEFORE fenceDelegation finishes!
+    monoNow = tB0 + 12_000;
+    inFlightRenewB.resolve({
+      protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+      sandboxBootId: "boot-b2:d1",
+      alive: true,
+      fenced: false,
+      processesAlive: true,
+      activeProcesses: 1,
+    });
+    await renewBPromise;
+    await flushMicrotasks();
+    assert.equal(handleB.getQuarantineMode(), "failover");
+    assert.equal(handleB.getLastConfirmedMonoMs(), tB0 + 12_000);
+
+    // tB0 + 25.5 s: fenceDelegation times out -> gate MUST re-read lastConfirmed = tB0 + 12_000
+    // so remainingMs = 60_000 - (25_500 - 12_000) = 46_500 (NOT 34_500 from stale tB0!)
+    monoNow = tB0 + 25_500;
+    pendingFenceB.reject(new Error("ETIMEDOUT: fence timeout"));
+    await failBPromise;
+    await flushMicrotasks();
+
+    assert.equal(wd.hasRemoteLeaseQuarantine(rowB.id), true);
+    assert.equal(timers.timeouts.size, 1);
+    const [timerB] = [...timers.timeouts.values()];
+    assert.equal(
+      timerB!.delayMs,
+      SERVER_LEASE_EXPIRE_MS - (25_500 - 12_000),
+      "gateRemoteDelegationForFailover re-reads lastConfirmed after await fenceDelegation",
+    );
+
+    await wd.stopAllRemoteLeases();
+  } finally {
+    db.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PLUG-487 (review remarks 3-5) protocol-version-mismatch cooldown on cleanup/drain, renewDelegationLease TOCTOU guard and cleanupDelegation awaiting fenceInFlight", async () => {
+  // ── Remark 3: protocol-version-mismatch on cleanupRemoteDelegationOrEnqueue & drainRemoteCleanupQueue ──
+  const { db, store } = openTestStore();
+  let monoNow = 50_000;
+  let cleanupCalls = 0;
+  const v2CleanupClient: WorkerPoolHostClient = {
+    call: (async (method: string) => {
+      if (method === "worker-pool.ping") {
+        return healthyHeartbeat({ protocolVersion: WORKER_POOL_PROTOCOL_VERSION });
+      }
+      if (method === "worker-pool.cleanupDelegation") {
+        cleanupCalls += 1;
+        return {
+          protocolVersion: 2,
+          removed: false,
+          alreadyGone: false,
+          killedPids: [],
+        };
+      }
+      throw new Error(`unexpected RPC: ${method}`);
+    }) as WorkerPoolHostClient["call"],
+  };
+
+  const tmp = makeTempDir("orch-r345-");
+  try {
+    const pool = new WorkerPoolHealth({
+      hostClient: v2CleanupClient,
+      readAcceptedPoolRaw: () => makePoolConfig([{ id: "node-a", hostId: "worker-a" }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+      monotonicNowMs: () => monoNow,
+    });
+    await pool.pingNode("node-a");
+    assert.equal(pool.getNodeByHostId("worker-a")?.state, "healthy");
+
+    // (3a) cleanupRemoteDelegationOrEnqueue puts node in cooldown on v2 response
+    const enqRes = await cleanupRemoteDelegationOrEnqueue({
+      store,
+      workerPoolHealth: pool,
+      hostId: "worker-a",
+      nodeId: "node-a",
+      repoKey: sha256Hex("proj_a:repo"),
+      delegationId: 101,
+      epoch: 1,
+      worktreePath: "/var/tmp/del/101-a1",
+      now: 1000,
+    });
+    assert.equal(enqRes.cleaned, false);
+    assert.equal(enqRes.enqueued, true);
+    assert.match(enqRes.error ?? "", /protocol-version-mismatch/);
+    assert.equal(
+      pool.getNodeByHostId("worker-a")?.state,
+      "cooldown",
+      "cleanupRemoteDelegationOrEnqueue must put v2 node into cooldown",
+    );
+
+    // Recover node-a to healthy and enqueue 2 more rows (3 total due rows on worker-a)
+    monoNow += COOLDOWN_STEPS_MS[0] + 1;
+    for (let i = 0; i < COOLDOWN_RECOVERY_PINGS; i++) {
+      await pool.pingNode("node-a");
+    }
+    assert.equal(pool.getNodeByHostId("worker-a")?.state, "healthy");
+
+    store.enqueueRemoteCleanup({
+      hostId: "worker-a",
+      nodeId: "node-a",
+      repoKey: sha256Hex("proj_a:repo"),
+      delegationId: 102,
+      epoch: 1,
+      worktreePath: "/var/tmp/del/102-a1",
+      nextRetryAt: 1000,
+      now: 1000,
+    });
+    store.enqueueRemoteCleanup({
+      hostId: "worker-a",
+      nodeId: "node-a",
+      repoKey: sha256Hex("proj_a:repo"),
+      delegationId: 103,
+      epoch: 1,
+      worktreePath: "/var/tmp/del/103-a1",
+      nextRetryAt: 1000,
+      now: 1000,
+    });
+
+    // (3b) drainRemoteCleanupQueue puts node into cooldown on FIRST v2 response
+    // and skips remaining rows without sending extra RPCs or burning attempts!
+    cleanupCalls = 0;
+    const drainRes = await drainRemoteCleanupQueue({
+      store,
+      workerPoolHealth: pool,
+      now: 2000,
+    });
+    assert.equal(cleanupCalls, 1, "drain stops sending RPCs to v2 host after first mismatch");
+    assert.equal(drainRes.processed, 1);
+    assert.equal(drainRes.failed, 1);
+    assert.equal(drainRes.skipped, 2);
+    assert.equal(
+      pool.getNodeByHostId("worker-a")?.state,
+      "cooldown",
+      "drainRemoteCleanupQueue must put v2 node into cooldown",
+    );
+    const untouched = store
+      .listDueRemoteCleanups(2000)
+      .filter((r) => r.delegation_id === 102 || r.delegation_id === 103);
+    assert.equal(untouched.length, 2);
+    assert.ok(
+      untouched.every((r) => r.attempts === 0),
+      "skipped rows must not burn attempts or backoff",
+    );
+
+    // ── Remark 4: renewDelegationLease TOCTOU vs concurrent fenceDelegation ──
+    const dataDir4 = join(tmp, "data-4");
+    const tempDir4 = join(tmp, "temp-4");
+    const cacheRoot4 = join(dataDir4, "worker-pool");
+    const ws4 = resolveDelegationWorkspaceDir(cacheRoot4, 404, 1);
+    mkdirSync(ws4, { recursive: true });
+    const fake4 = makeFakeHostContext(dataDir4, tempDir4);
+    const runtime4 = createWorkerHostRuntime({
+      monotonicNowMs: () => monoNow,
+      kernelBootId: "kboot-r4",
+      daemonInstanceId: "dr4",
+      probeBwrap: async () => true,
+      probeSandboxDetailed: async () => ({ available: true, stderr: "", loopbackIsolated: true }),
+      checkExecutables: async () => true,
+      readMemAvailableMb: async () => 8192,
+      readGuestDiskMb: async () => 40_000,
+      listProcessesWithCwdUnder: async () => [],
+      killProcessesWithCwdUnder: async () => [],
+    });
+    try {
+      // Prime ensureActivated + getSandboxBootId (global retainedLease = 1)
+      await runtime4.handlers["worker-pool.ping"]({}, fake4.ctx);
+      assert.equal(fake4.getActiveRetains(), 1);
+      assert.equal(runtime4.getActiveDelegationLeaseCount(), 0);
+
+      // Fire renewDelegationLease (yields on lstat) and fenceDelegation concurrently:
+      // even if renew passes initial marker lstat before fence writes the marker,
+      // post-lstat check prevents resurrecting the fenced epoch or leaking workerLease.
+      const renewP = runtime4.handlers["worker-pool.renewDelegationLease"](
+        { delegationId: 404, epoch: 1, leaseId: formatDelegationLeaseId(404, 1) },
+        fake4.ctx,
+      );
+      const fenceP = runtime4.handlers["worker-pool.fenceDelegation"](
+        { delegationId: 404, epoch: 1, reason: "concurrent-fence" },
+        fake4.ctx,
+      );
+      const [renewRes, fenceRes] = await Promise.all([renewP, fenceP]);
+      assert.equal(fenceRes.fenced, true);
+      assert.equal(renewRes.fenced, true);
+      assert.equal(renewRes.alive, false);
+      assert.equal(
+        runtime4.getActiveDelegationLeaseCount(),
+        0,
+        "fenced epoch must NOT be resurrected in activeDelegationLeases",
+      );
+      assert.equal(
+        fake4.getActiveRetains(),
+        1,
+        "only global retainedLease remains; zero leaked per-delegation workerLease",
+      );
+    } finally {
+      await runtime4.dispose();
+    }
+
+    // ── Remark 5: cleanupDelegation waits for fenceInFlight before removing marker & dir ──
+    const dataDir5 = join(tmp, "data-5");
+    const tempDir5 = join(tmp, "temp-5");
+    const cacheRoot5 = join(dataDir5, "worker-pool");
+    const ws5 = resolveDelegationWorkspaceDir(cacheRoot5, 505, 1);
+    const marker5 = resolveDelegationFenceMarkerPath(cacheRoot5, 505, 1);
+    mkdirSync(ws5, { recursive: true });
+    const fake5 = makeFakeHostContext(dataDir5, tempDir5);
+
+    let killCallNum = 0;
+    const fenceKillStarted = createDeferred<void>();
+    const releaseFenceKill = createDeferred<Array<{ pid: number; cwd: string }>>();
+    const runtime5 = createWorkerHostRuntime({
+      monotonicNowMs: () => monoNow,
+      kernelBootId: "kboot-r5",
+      daemonInstanceId: "dr5",
+      probeBwrap: async () => true,
+      probeSandboxDetailed: async () => ({ available: true, stderr: "", loopbackIsolated: true }),
+      checkExecutables: async () => true,
+      readMemAvailableMb: async () => 8192,
+      readGuestDiskMb: async () => 40_000,
+      listProcessesWithCwdUnder: async () => [],
+      killProcessesWithCwdUnder: async (args) => {
+        killCallNum += 1;
+        if (killCallNum === 1) {
+          fenceKillStarted.resolve();
+          return releaseFenceKill.promise;
+        }
+        return [{ pid: 9505, cwd: args.directories[0]! }];
+      },
+    });
+    try {
+      await runtime5.handlers["worker-pool.ping"]({}, fake5.ctx);
+      // Start fenceDelegation and pause inside killProcessesWithCwdUnder (fenceInFlight active)
+      const fenceInFlightP = runtime5.handlers["worker-pool.fenceDelegation"](
+        { delegationId: 505, epoch: 1, reason: "slow-fence" },
+        fake5.ctx,
+      );
+      await fenceKillStarted.promise;
+      assert.equal(existsSync(marker5), true, "fence marker written before kill step");
+
+      // Invoke cleanupDelegation while fenceInFlight is still running
+      let cleanupResolved = false;
+      const cleanupP = runtime5.handlers["worker-pool.cleanupDelegation"](
+        { delegationId: 505, epoch: 1 },
+        fake5.ctx,
+      ).then((r) => {
+        cleanupResolved = true;
+        return r;
+      });
+      await flushMicrotasks();
+      assert.equal(
+        cleanupResolved,
+        false,
+        "cleanupDelegation must wait for fenceInFlight before removing marker/workspace",
+      );
+
+      // Release in-flight fence -> cleanup proceeds and leaves zero orphaned marker or workspace
+      releaseFenceKill.resolve([{ pid: 9504, cwd: ws5 }]);
+      const [fRes, cRes] = await Promise.all([fenceInFlightP, cleanupP]);
+      assert.equal(fRes.fenced, true);
+      assert.equal(cRes.removed, true);
+      assert.equal(existsSync(ws5), false, "workspace removed");
+      assert.equal(existsSync(marker5), false, "fence marker removed with zero orphan");
+    } finally {
+      await runtime5.dispose();
+    }
+  } finally {
+    db.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
