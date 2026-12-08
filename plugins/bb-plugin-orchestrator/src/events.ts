@@ -55,6 +55,7 @@ export const EVENT_KINDS = [
   "keepalive.sleep",
   "keepalive.wake",
   "keepalive.skip",
+  "orchestrator.tell",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

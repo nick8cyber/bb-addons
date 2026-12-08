@@ -316,6 +316,7 @@ export const ROLES: Record<RoleId, RoleDefinition> = {
       "orchestrator_merge",
       "orchestrator_helper",
       "orchestrator_kb",
+      "orchestrator_tell",
     ],
     skills: ["orchestrator-coordinator", "orchestrator-setup"],
   },
@@ -362,13 +363,14 @@ export const ROLES: Record<RoleId, RoleDefinition> = {
     tools: [],
     skills: [],
   },
-  // §30.1 (r34): architects design upfront and validate at the end —
-  // no code modification tools, no delegation tools, no helpers.
+  // §30.1 (r34) / §39.1 (r34.43): architects design upfront and validate at
+  // the end — no code modification tools, no delegation tools, no helpers;
+  // `orchestrator_tell` is the sole peer channel to the project coordinator.
   architect: {
     id: "architect",
     delegates: false,
     instructions: roleInstructions("architect"),
-    tools: [],
+    tools: ["orchestrator_tell"],
     skills: [],
   },
 };
@@ -410,6 +412,12 @@ const TASK_KEY_TITLE_RE = /^([A-Z][A-Z0-9]+-\d+) · /;
 
 export const taskKeyFromTitle = (title: string | null): string | null =>
   title ? TASK_KEY_TITLE_RE.exec(title)?.[1] ?? null : null;
+
+/** §39.2 (PLUG-510): titles of lazily auto-created visible root coordinators. */
+export const isAutoCoordinatorTitle = (
+  title: string | null | undefined,
+): boolean =>
+  title === "Оркестратор" || title === "Orchestrator" || title === "coordinator";
 
 /** The §13.2 п.2 hook inputs, already flattened from the hook context. */
 export interface RoleDecisionFacts {
@@ -529,7 +537,17 @@ export function decideRole(
     }
     const key = taskKeyFromTitle(facts.title);
     const row = key ? probes.activeDelegationByTaskKey(key) : undefined;
-    return row ? roleForLevel(row.level, probes.policy?.()) : "executor";
+    if (row) return roleForLevel(row.level, probes.policy?.());
+    // §39.2 Trap A (PLUG-510): lazy auto-spawned root coordinator has
+    // originPluginId === "orchestrator" during its first message.dispatch hook.
+    if (
+      facts.originPluginId === "orchestrator" &&
+      !facts.parentThreadId &&
+      isAutoCoordinatorTitle(facts.title)
+    ) {
+      return "orchestrator";
+    }
+    return "executor";
   }
   // 2. A side chat / session handoff inherits the source thread's role —
   //    §19.3: including `none` (a none source stays none; strict mode

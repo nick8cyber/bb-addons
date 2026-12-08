@@ -24,7 +24,7 @@ import {
   ROLES,
   type RoleId,
 } from "./roles.js";
-import type { DelegationStore } from "./store.js";
+import type { DelegationStore, ThreadRoleSource } from "./store.js";
 
 export const COORDINATOR_TOOLS = [
   "orchestrator_delegate",
@@ -33,6 +33,7 @@ export const COORDINATOR_TOOLS = [
   "orchestrator_merge",
   "orchestrator_helper",
   "orchestrator_kb",
+  "orchestrator_tell",
 ] as const;
 
 /**
@@ -113,6 +114,11 @@ export interface ExecutorProbes {
   /** §19.3.6: the r33 migration stamp (`plugin_meta['migration-r33']`);
    * threads older than it keep the §3 fallback criterion. */
   r33Mark?(): number | undefined;
+  /** §39.2 (PLUG-510): `thread_roles.source` for the thread — distinguishes
+   * a lazily auto-created root coordinator from delegated workers. */
+  roleSourceByThreadId?(threadId: string): ThreadRoleSource | undefined;
+  /** §39.2 (PLUG-510): helper row for the thread, if any. */
+  helperByThreadId?(threadId: string): unknown;
 }
 
 /** §19.3.6: a thread younger than the r33 mark is «new» — the hook was
@@ -185,10 +191,19 @@ export function effectiveRoleId(
     probes.userThreadPlugins?.() ?? DEFAULT_USER_THREAD_PLUGINS;
   const pluginBorn =
     facts.originPluginId !== null && facts.originPluginId !== undefined;
+  // §39.2 Trap B (PLUG-510): preserve an auto-spawned visible root coordinator
+  // created by this plugin itself (parentless, non-delegated, non-helper).
+  const isOwnRootOrchestrator =
+    facts.originPluginId === "orchestrator" &&
+    facts.parentThreadId == null &&
+    !probes.delegationByThreadId(facts.threadId) &&
+    probes.roleSourceByThreadId?.(facts.threadId) !== "delegate" &&
+    !probes.helperByThreadId?.(facts.threadId);
   if (
     roleId === "orchestrator" &&
     pluginBorn &&
-    !userPlugins.includes(facts.originPluginId!)
+    !userPlugins.includes(facts.originPluginId!) &&
+    !isOwnRootOrchestrator
   ) {
     probes.writeRole?.(facts.threadId, NO_ROLE);
     return NO_ROLE;
@@ -428,7 +443,15 @@ export async function migratePluginThreadRoles(
       );
       continue;
     }
-    if (pluginId && !userPlugins.includes(pluginId)) {
+    if (
+      pluginId &&
+      !userPlugins.includes(pluginId) &&
+      !(
+        pluginId === "orchestrator" &&
+        store.byThreadId(row.thread_id) == null &&
+        store.helperByThreadId(row.thread_id) == null
+      )
+    ) {
       store.setThreadRole(row.thread_id, NO_ROLE, "hook");
       moved++;
     }

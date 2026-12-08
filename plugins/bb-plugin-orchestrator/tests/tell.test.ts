@@ -1,0 +1,1128 @@
+/**
+ * Acceptance & unit tests for PLUG-510 (orchestrator §39, ADR-0068):
+ * first-class `orchestrator_tell` / `bb orchestrator tell` peer channel
+ * between local root `architect` and `orchestrator` roles, lazy coordinator
+ * auto-creation, and all 4 `originPluginId === "orchestrator"` safeguards.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import {
+  createFakePluginHost,
+  makePluginAgentConfigurationContext,
+} from "@get-bb/plugin-sdk/testing";
+import { makeTempDir } from "./helpers/temp.js";
+import { createPlugin } from "../server.js";
+import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { OrchestratorError } from "../src/errors.js";
+import {
+  coordinatorCreateLocks,
+  runOrchestratorTell,
+  validateTellMessage,
+  type TellDeps,
+  type TellThreadDto,
+} from "../src/tell.js";
+import {
+  decideRole,
+  handleMessageDispatch,
+  isAutoCoordinatorTitle,
+  ROLES,
+} from "../src/roles.js";
+import {
+  buildAgentConfiguration,
+  COORDINATOR_TOOLS,
+  effectiveRoleId,
+  migratePluginThreadRoles,
+  type ExecutorProbes,
+} from "../src/agent-config.js";
+import {
+  isVisibleRootDto,
+  type KeepAliveThreadDto,
+} from "../src/keepalive.js";
+import { EVENT_KINDS } from "../src/events.js";
+import { createT } from "../src/i18n/index.js";
+import type { BbCli } from "../src/bb-cli.js";
+
+function makeStore(): DelegationStore {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  return new DelegationStore(db);
+}
+
+interface TellHarness {
+  store: DelegationStore;
+  threads: Map<string, TellThreadDto>;
+  options: Map<string, { model?: string; reasoningLevel?: string }>;
+  sends: Array<{
+    threadId: string;
+    mode?: string;
+    text: string;
+  }>;
+  spawns: Array<Record<string, unknown>>;
+  metaUpdates: Array<{ threadId: string; pluginId?: string; set?: Record<string, unknown> }>;
+  coordinatorActions: string[];
+  deps: TellDeps;
+  addThread(id: string, partial?: Partial<TellThreadDto>): TellThreadDto;
+}
+
+function makeHarness(opts: {
+  lang?: "ru" | "en";
+  wakeOnSend?: (threadId: string, threads: Map<string, TellThreadDto>) => void;
+  spawnDelayMs?: number;
+  onSpawn?: (args: Record<string, unknown>, id: string, store: DelegationStore) => void;
+  sendResponse?: unknown;
+} = {}): TellHarness {
+  const store = makeStore();
+  const threads = new Map<string, TellThreadDto>();
+  const options = new Map<string, { model?: string; reasoningLevel?: string }>();
+  const sends: TellHarness["sends"] = [];
+  const spawns: TellHarness["spawns"] = [];
+  const metaUpdates: TellHarness["metaUpdates"] = [];
+  const coordinatorActions: string[] = [];
+  let spawnSeq = 0;
+
+  const addThread = (id: string, partial: Partial<TellThreadDto> = {}): TellThreadDto => {
+    const dto: TellThreadDto = {
+      id,
+      projectId: "proj-a",
+      status: "idle",
+      queuedMessageCount: 0,
+      archivedAt: null,
+      deletedAt: null,
+      visibility: "visible",
+      parentThreadId: null,
+      sourceThreadId: null,
+      originPluginId: null,
+      providerId: "prov-alpha",
+      ...partial,
+    };
+    threads.set(id, dto);
+    return dto;
+  };
+
+  const deps: TellDeps = {
+    store,
+    t: createT(opts.lang ?? "ru"),
+    now: () => 1_700_000_000_000,
+    sleep: async () => {},
+    onCoordinatorAction: (tid) => coordinatorActions.push(tid),
+    coordinatorCreateLocks: new Map(),
+    threads: {
+      get: async ({ threadId }) => {
+        const dto = threads.get(threadId);
+        if (!dto) throw new Error(`thread not found: ${threadId}`);
+        return { ...dto };
+      },
+      send: async (args) => {
+        sends.push({
+          threadId: args.threadId,
+          mode: args.mode,
+          text: args.input[0]?.text ?? "",
+        });
+        if (opts.wakeOnSend) {
+          opts.wakeOnSend(args.threadId, threads);
+        } else {
+          const dto = threads.get(args.threadId);
+          if (dto) dto.status = "active";
+        }
+        return opts.sendResponse ?? { ok: true, delivery: "sent" };
+      },
+      spawn: async (args) => {
+        spawns.push({ ...args });
+        if (opts.spawnDelayMs) {
+          await new Promise((r) => setTimeout(r, opts.spawnDelayMs));
+        }
+        const id = `t-coord-auto-${++spawnSeq}`;
+        addThread(id, {
+          projectId: args.projectId,
+          status: "active",
+          visibility: args.visibility ?? "visible",
+          originPluginId: "orchestrator",
+          providerId: args.providerId ?? null,
+        });
+        opts.onSpawn?.(args as Record<string, unknown>, id, store);
+        return { id };
+      },
+      defaultExecutionOptions: async ({ threadId }) => options.get(threadId) ?? null,
+      updatePluginMetadata: async (args) => {
+        metaUpdates.push(args);
+        return {};
+      },
+    },
+  };
+
+  return {
+    store,
+    threads,
+    options,
+    sends,
+    spawns,
+    metaUpdates,
+    coordinatorActions,
+    deps,
+    addThread,
+  };
+}
+
+const noopCli: BbCli = {
+  run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }),
+};
+
+test("PLUG-510 (P1) orchestrator_tell enforces RBAC, project isolation and rejects empty/single-char/dash messages", async () => {
+  const h = makeHarness();
+  h.addThread("t-arch", { projectId: "proj-a" });
+  h.addThread("t-coord", { projectId: "proj-a" });
+  h.addThread("t-other-proj", { projectId: "proj-b" });
+  h.addThread("t-archived", { projectId: "proj-a", archivedAt: 12345 });
+  h.addThread("t-deleted", { projectId: "proj-a", deletedAt: 12345 });
+  h.addThread("t-hidden", { projectId: "proj-a", visibility: "hidden" });
+  h.addThread("t-child", { projectId: "proj-a", parentThreadId: "t-coord" });
+  h.addThread("t-no-proj", { projectId: "" });
+
+  h.store.setThreadRole("t-arch", "architect", "owner");
+  h.store.setThreadRole("t-coord", "orchestrator", "owner");
+  h.store.setThreadRole("t-other-proj", "orchestrator", "owner");
+  h.store.setThreadRole("t-archived", "orchestrator", "owner");
+  h.store.setThreadRole("t-deleted", "orchestrator", "owner");
+  h.store.setThreadRole("t-hidden", "orchestrator", "owner");
+  h.store.setThreadRole("t-child", "orchestrator", "owner");
+  h.store.setThreadRole("t-no-proj", "architect", "owner");
+
+  // 1. validateTellMessage rejects empty, whitespace, single-char, "-" and "--"
+  for (const bad of ["", "   ", "\n\t  ", "a", "-", "--", "  -  ", " -- "]) {
+    assert.throws(
+      () => validateTellMessage(bad),
+      (e: unknown) => e instanceof OrchestratorError && e.code === "invalid-message",
+      `expected invalid-message for ${JSON.stringify(bad)}`,
+    );
+  }
+  assert.equal(validateTellMessage("  ok  "), "ok");
+
+  // 2. Missing callerThreadId -> caller-unknown
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "", targetRole: "orchestrator", message: "Ship plan" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "caller-unknown",
+  );
+
+  // 3. Disallowed roles -> permission-denied
+  for (const role of [
+    "executor",
+    "auditor",
+    "release-auditor",
+    "researcher",
+    "helper",
+    "none",
+  ] as const) {
+    const id = `t-role-${role}`;
+    h.addThread(id, { projectId: "proj-a" });
+    h.store.setThreadRole(id, role, "owner");
+    await assert.rejects(
+      runOrchestratorTell(
+        { callerThreadId: id, targetRole: "orchestrator", message: "Hello peer" },
+        h.deps,
+      ),
+      (e: unknown) => e instanceof OrchestratorError && e.code === "permission-denied",
+      `role ${role} must be refused`,
+    );
+  }
+
+  // Thread with no thread_roles row -> permission-denied
+  h.addThread("t-norole", { projectId: "proj-a" });
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-norole", targetRole: "orchestrator", message: "Hello peer" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "permission-denied",
+  );
+
+  // Delegated --level architect (source = "delegate") -> permission-denied
+  h.addThread("t-arch-deleg", { projectId: "proj-a" });
+  h.store.setThreadRole("t-arch-deleg", "architect", "delegate");
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-arch-deleg", targetRole: "orchestrator", message: "Hello peer" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "permission-denied",
+  );
+
+  // Thread present in delegations table -> permission-denied
+  h.addThread("t-in-del", { projectId: "proj-a" });
+  h.store.setThreadRole("t-in-del", "architect", "owner");
+  const del = h.store.insert({
+    taskKey: "T-1",
+    projectId: "proj-a",
+    coordinatorThreadId: "t-coord",
+    level: "architect",
+    route: "r1",
+    preset: "p1",
+    provider: "prov-alpha",
+    now: 1,
+  });
+  h.store.setThreadInfo(del.id, "t-in-del");
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-in-del", targetRole: "orchestrator", message: "Hello peer" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "permission-denied",
+  );
+
+  // Thread present in helpers table -> permission-denied
+  h.addThread("t-in-help", { projectId: "proj-a" });
+  h.store.setThreadRole("t-in-help", "orchestrator", "owner");
+  const helperRow = h.store.insertHelperChecked(
+    {
+      callerThreadId: "t-coord",
+      coordinatorThreadId: "t-coord",
+      projectId: "proj-a",
+      preset: "p1",
+    },
+    { perCaller: 3 },
+  );
+  h.store.setHelperThread(helperRow.id, "t-in-help");
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-in-help", targetRole: "architect", message: "Hello peer" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "permission-denied",
+  );
+
+  // 4. Empty caller projectId -> project-unknown
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-no-proj", targetRole: "orchestrator", message: "Hello peer" },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "project-unknown",
+  );
+
+  // 5. Self-target -> self-target
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-arch",
+        targetRole: "architect",
+        targetThreadId: "t-arch",
+        message: "Self note",
+      },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "self-target",
+  );
+
+  // 6. Cross-project explicit target -> project-mismatch
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-arch",
+        targetRole: "orchestrator",
+        targetThreadId: "t-other-proj",
+        message: "Cross project",
+      },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "project-mismatch",
+  );
+
+  // 7. Non-live explicit targets -> target-not-live
+  for (const tid of ["t-missing", "t-archived", "t-deleted", "t-hidden", "t-child"]) {
+    await assert.rejects(
+      runOrchestratorTell(
+        {
+          callerThreadId: "t-arch",
+          targetRole: "orchestrator",
+          targetThreadId: tid,
+          message: "Ping target",
+        },
+        h.deps,
+      ),
+      (e: unknown) => e instanceof OrchestratorError && e.code === "target-not-live",
+      `expected target-not-live for ${tid}`,
+    );
+  }
+
+  // 8. Role mismatch explicit target -> role-mismatch
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-coord",
+        targetRole: "orchestrator",
+        targetThreadId: "t-arch",
+        message: "Wrong role",
+      },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "role-mismatch",
+  );
+  // Delegated target row also fails role-mismatch
+  h.addThread("t-coord-deleg", { projectId: "proj-a" });
+  h.store.setThreadRole("t-coord-deleg", "orchestrator", "delegate");
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-arch",
+        targetRole: "orchestrator",
+        targetThreadId: "t-coord-deleg",
+        message: "Delegated target",
+      },
+      h.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "role-mismatch",
+  );
+
+  // 9. CLI bare "-" and invalid flags through full createPlugin host
+  const tmp = makeTempDir("orch-tell-p1-");
+  const prevBbThread = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    const pluginThreads = new Map<string, TellThreadDto>([
+      [
+        "t-arch",
+        {
+          id: "t-arch",
+          projectId: "proj-a",
+          status: "idle",
+          queuedMessageCount: 0,
+          archivedAt: null,
+          deletedAt: null,
+          visibility: "visible",
+          parentThreadId: null,
+          sourceThreadId: null,
+          originPluginId: null,
+          providerId: "prov-alpha",
+        },
+      ],
+    ]);
+    const host = createFakePluginHost({
+      pluginId: "orchestrator",
+      dataDir: tmp,
+      settings: { language: "ru" },
+      sdk: {
+        threads: {
+          get: async ({ threadId }: { threadId: string }) => {
+            const dto = pluginThreads.get(threadId);
+            if (!dto) throw new Error("not found");
+            return { ...dto };
+          },
+          send: async () => ({ ok: true, delivery: "sent" }),
+          updatePluginMetadata: async () => ({}),
+        },
+      },
+    });
+    await createPlugin(host.bb, { bbCli: noopCli });
+    await host.harness.callRpc("setThreadRole", {
+      threadId: "t-arch",
+      role: "architect",
+    });
+
+    // Bare positional "-" -> invalid-args
+    const bareDash = await host.harness.runCli(["tell", "orchestrator", "-", "--json"], {
+      threadId: "t-arch",
+    });
+    assert.notEqual(bareDash.exitCode, 0);
+    assert.equal(JSON.parse(bareDash.stdout).error.code, "invalid-args");
+
+    // --message - -> invalid-message
+    const flagDash = await host.harness.runCli(
+      ["tell", "orchestrator", "--message", "-", "--json"],
+      { threadId: "t-arch" },
+    );
+    assert.notEqual(flagDash.exitCode, 0);
+    assert.equal(JSON.parse(flagDash.stdout).error.code, "invalid-message");
+
+    // Both --message and --message-file -> invalid-args
+    const bothFlags = await host.harness.runCli(
+      [
+        "tell",
+        "orchestrator",
+        "--message",
+        "hello",
+        "--message-file",
+        "-",
+        "--json",
+      ],
+      { threadId: "t-arch" },
+    );
+    assert.notEqual(bothFlags.exitCode, 0);
+    assert.equal(JSON.parse(bothFlags.stdout).error.code, "invalid-args");
+
+    // --message-file - with empty stdin -> invalid-message (never hangs)
+    const emptyStdin = await host.harness.runCli(
+      ["tell", "orchestrator", "--message-file", "-", "--json"],
+      { threadId: "t-arch" },
+    );
+    assert.notEqual(emptyStdin.exitCode, 0);
+    assert.equal(JSON.parse(emptyStdin.stdout).error.code, "invalid-message");
+  } finally {
+    if (prevBbThread !== undefined) process.env.BB_THREAD_ID = prevBbThread;
+    else delete process.env.BB_THREAD_ID;
+  }
+});
+
+test("PLUG-510 (P2) delivers to live project peer with queue-if-active, verifies wake and fails with tell-wake-failed if thread stays idle", async () => {
+  const h = makeHarness();
+  h.addThread("t-arch", { projectId: "proj-a" });
+  h.addThread("t-coord-archived", { projectId: "proj-a", archivedAt: 100 });
+  h.addThread("t-coord-other", { projectId: "proj-b" });
+  h.addThread("t-coord-1", { projectId: "proj-a", status: "idle" });
+  h.addThread("t-coord-2", { projectId: "proj-a", status: "idle" });
+
+  h.store.setThreadRole("t-arch", "architect", "owner");
+  h.store.setThreadRole("t-coord-archived", "orchestrator", "owner");
+  h.store.setThreadRole("t-coord-other", "orchestrator", "owner");
+  h.store.setThreadRole("t-coord-1", "orchestrator", "owner");
+  h.store.setThreadRole("t-coord-2", "orchestrator", "owner");
+  // Priority: last_owner_thread_id points to t-coord-1
+  h.store.metaSet("last_owner_thread_id", "t-coord-1");
+
+  // 1. architect -> orchestrator (skips archived/other-project, picks last_owner_thread_id)
+  const res1 = await runOrchestratorTell(
+    {
+      callerThreadId: "t-arch",
+      targetRole: "orchestrator",
+      message: "  Approve spec and start wave 1  ",
+    },
+    h.deps,
+  );
+  assert.deepEqual(res1, {
+    ok: true,
+    targetThreadId: "t-coord-1",
+    targetRole: "orchestrator",
+    created: false,
+    status: "active",
+  });
+  assert.equal(h.spawns.length, 0);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0]!.threadId, "t-coord-1");
+  assert.equal(h.sends[0]!.mode, "queue-if-active");
+  assert.equal(
+    h.sends[0]!.text,
+    "[orchestrator:tell from=@thread:t-arch role=architect]\n\nApprove spec and start wave 1",
+  );
+  assert.deepEqual(h.coordinatorActions, []);
+
+  // Verify orchestrator.tell event recorded and present in EVENT_KINDS
+  assert.ok((EVENT_KINDS as readonly string[]).includes("orchestrator.tell"));
+  const evs = h.store.listEvents("orchestrator.tell");
+  assert.equal(evs.length, 1);
+  assert.deepEqual(JSON.parse(evs[0]!.payload), {
+    version: 1,
+    event: "orchestrator.tell",
+    at: 1_700_000_000_000,
+    fromThreadId: "t-arch",
+    fromRole: "architect",
+    targetThreadId: "t-coord-1",
+    targetRole: "orchestrator",
+    projectId: "proj-a",
+    created: false,
+    status: "active",
+  });
+
+  // 2. orchestrator -> architect (queuedMessageCount > 0 on active/starting or queued target)
+  const hBack = makeHarness({
+    wakeOnSend: (tid, map) => {
+      const dto = map.get(tid);
+      if (dto) {
+        dto.status = "starting";
+        dto.queuedMessageCount = 1;
+      }
+    },
+    sendResponse: { ok: true, delivery: "queued" },
+  });
+  hBack.addThread("t-arch", { projectId: "proj-a", status: "idle" });
+  hBack.addThread("t-coord", { projectId: "proj-a", status: "active" });
+  hBack.store.setThreadRole("t-arch", "architect", "owner");
+  hBack.store.setThreadRole("t-coord", "orchestrator", "owner");
+
+  const resBack = await runOrchestratorTell(
+    {
+      callerThreadId: "t-coord",
+      targetRole: "architect",
+      message: "Need design check for wave 2",
+    },
+    hBack.deps,
+  );
+  assert.deepEqual(resBack, {
+    ok: true,
+    targetThreadId: "t-arch",
+    targetRole: "architect",
+    created: false,
+    status: "starting",
+  });
+  assert.equal(
+    hBack.sends[0]!.text,
+    "[orchestrator:tell from=@thread:t-coord role=orchestrator]\n\nNeed design check for wave 2",
+  );
+  // Coordinator calling tell triggers watchdog.markCoordinatorAction
+  assert.deepEqual(hBack.coordinatorActions, ["t-coord"]);
+
+  // 3. Target stays idle with queuedMessageCount === 0 -> tell-wake-failed
+  const hFail = makeHarness({
+    wakeOnSend: () => {
+      // simulate swallowed message: thread stays idle with queuedMessageCount = 0
+    },
+  });
+  hFail.addThread("t-arch", { projectId: "proj-a" });
+  hFail.addThread("t-coord", { projectId: "proj-a", status: "idle", queuedMessageCount: 0 });
+  hFail.store.setThreadRole("t-arch", "architect", "owner");
+  hFail.store.setThreadRole("t-coord", "orchestrator", "owner");
+
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-arch",
+        targetRole: "orchestrator",
+        message: "Wake up please",
+      },
+      hFail.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "tell-wake-failed",
+  );
+  assert.equal(hFail.store.listEvents("orchestrator.tell").length, 0);
+
+  // 4. End-to-end MCP tool + CLI (--message, --message-file <path>, --message-file -)
+  const tmp = makeTempDir("orch-tell-p2-");
+  const msgPath = join(tmp, "msg.txt");
+  await writeFile(msgPath, "Deliver via file flag\n", "utf8");
+  const hostThreads = new Map<string, TellThreadDto>([
+    [
+      "t-arch",
+      {
+        id: "t-arch",
+        projectId: "proj-a",
+        status: "idle",
+        queuedMessageCount: 0,
+        archivedAt: null,
+        deletedAt: null,
+        visibility: "visible",
+        parentThreadId: null,
+        sourceThreadId: null,
+        originPluginId: null,
+        providerId: "prov-alpha",
+      },
+    ],
+    [
+      "t-coord",
+      {
+        id: "t-coord",
+        projectId: "proj-a",
+        status: "idle",
+        queuedMessageCount: 0,
+        archivedAt: null,
+        deletedAt: null,
+        visibility: "visible",
+        parentThreadId: null,
+        sourceThreadId: null,
+        originPluginId: null,
+        providerId: "prov-alpha",
+      },
+    ],
+  ]);
+  const hostSends: Array<{ threadId: string; mode?: string; text: string }> = [];
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: tmp,
+    settings: { language: "ru" },
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          const dto = hostThreads.get(threadId);
+          if (!dto) throw new Error("not found");
+          return { ...dto };
+        },
+        send: async (args) => {
+          const first = args.input[0];
+          const text = first && first.type === "text" ? first.text : "";
+          hostSends.push({
+            threadId: args.threadId,
+            mode: args.mode,
+            text,
+          });
+          const dto = hostThreads.get(args.threadId);
+          if (dto) dto.status = "active";
+          return { ok: true, delivery: "sent" };
+        },
+        updatePluginMetadata: async () => ({}),
+      },
+    },
+  });
+  await createPlugin(host.bb, { bbCli: noopCli });
+  await host.harness.callRpc("setThreadRole", {
+    threadId: "t-arch",
+    role: "architect",
+  });
+  await host.harness.callRpc("setThreadRole", {
+    threadId: "t-coord",
+    role: "orchestrator",
+  });
+
+  // MCP orchestrator_tell
+  const mcpRaw = await host.harness.callAgentTool(
+    "orchestrator_tell",
+    { targetRole: "orchestrator", message: "Start from MCP" },
+    { threadId: "t-arch" },
+  );
+  const mcpRes = JSON.parse(String(mcpRaw));
+  assert.deepEqual(mcpRes, {
+    ok: true,
+    targetThreadId: "t-coord",
+    targetRole: "orchestrator",
+    created: false,
+    status: "active",
+  });
+
+  // CLI --message-file <path>
+  hostThreads.get("t-coord")!.status = "idle";
+  const cliFile = await host.harness.runCli(
+    ["tell", "orchestrator", "--message-file", msgPath, "--json"],
+    { threadId: "t-arch" },
+  );
+  assert.equal(cliFile.exitCode, 0, cliFile.stderr);
+  assert.equal(JSON.parse(cliFile.stdout).targetThreadId, "t-coord");
+
+  // CLI --message-file - via ctx.stdin
+  hostThreads.get("t-coord")!.status = "idle";
+  const cliStdin = await host.harness.runCli(
+    ["tell", "orchestrator", "--message-file", "-", "--json"],
+    { threadId: "t-arch", stdin: "Piped from stdin\n" } as never,
+  );
+  assert.equal(cliStdin.exitCode, 0, cliStdin.stderr);
+  assert.equal(JSON.parse(cliStdin.stdout).ok, true);
+  assert.match(hostSends.at(-1)!.text, /Piped from stdin/);
+});
+
+test("PLUG-510 (P3) lazily spawns single visible root coordinator with all 4 originPluginId safeguards and never auto-spawns architect", async () => {
+  // 1. Opening and chatting with architect without calling orchestrator_tell spawns 0 coordinators
+  const h = makeHarness({ lang: "ru" });
+  h.addThread("t-arch", { projectId: "proj-a", providerId: "prov-alpha" });
+  h.options.set("t-arch", { model: "model-alpha", reasoningLevel: "high" });
+  h.store.setThreadRole("t-arch", "architect", "owner");
+  const archCfg = buildAgentConfiguration(
+    makePluginAgentConfigurationContext({
+      thread: { id: "t-arch", parentThreadId: null, title: "Arch" },
+      project: { id: "proj-a" },
+    }),
+    {
+      injectInstructions: true,
+      instructionsText: "RULE",
+      probes: {
+        delegationByThreadId: (id) => h.store.byThreadId(id),
+        hasFreshDispatching: () => false,
+        roleByThreadId: (id) => h.store.threadRole(id)?.role,
+        roleSourceByThreadId: (id) => h.store.threadRole(id)?.source,
+        helperByThreadId: (id) => h.store.helperByThreadId(id),
+      },
+    },
+  );
+  assert.deepEqual(archCfg.tools, ["orchestrator_tell"]);
+  assert.equal(h.spawns.length, 0);
+
+  // 2. First orchestrator_tell from architect to orchestrator lazily spawns 1 visible root coordinator
+  // Simulate Trap A hook firing INSIDE threads.spawn before spawn returns!
+  let hookDecidedRole: string | null = null;
+  const hSpawn = makeHarness({
+    lang: "ru",
+    onSpawn: (args, id, store) => {
+      const hookDecision = decideRole(
+        {
+          threadId: id,
+          status: "pending",
+          originPluginId: "orchestrator",
+          title: String(args.title ?? ""),
+          sourceThreadId: null,
+          parentThreadId: null,
+          attempt: "start-turn",
+          origin: "plugin",
+          projectId: String(args.projectId ?? ""),
+        },
+        {
+          threadRole: (tid) => store.threadRole(tid),
+          pendingRole: () => "executor",
+          activeDelegationByTaskKey: () => undefined,
+          helperById: () => undefined,
+        },
+      );
+      hookDecidedRole = hookDecision;
+      if (hookDecision) store.setThreadRole(id, hookDecision, "hook");
+    },
+  });
+  hSpawn.addThread("t-arch", { projectId: "proj-a", providerId: "prov-alpha" });
+  hSpawn.options.set("t-arch", { model: "model-alpha", reasoningLevel: "high" });
+  hSpawn.store.setThreadRole("t-arch", "architect", "owner");
+
+  const spawnedRes = await runOrchestratorTell(
+    {
+      callerThreadId: "t-arch",
+      targetRole: "orchestrator",
+      message: "Kick off milestone 1",
+    },
+    hSpawn.deps,
+  );
+  assert.equal(spawnedRes.ok, true);
+  assert.equal(spawnedRes.created, true);
+  assert.equal(spawnedRes.targetRole, "orchestrator");
+  assert.equal(spawnedRes.status, "active");
+  assert.equal(hSpawn.spawns.length, 1);
+  // No duplicate threads.send when created === true
+  assert.equal(hSpawn.sends.length, 0);
+  const spawnCall = hSpawn.spawns[0]!;
+  assert.equal(spawnCall.projectId, "proj-a");
+  assert.equal(spawnCall.title, "Оркестратор");
+  assert.equal(spawnCall.visibility, "visible");
+  assert.equal(spawnCall.providerId, "prov-alpha");
+  assert.equal(spawnCall.model, "model-alpha");
+  assert.equal(spawnCall.reasoningLevel, "high");
+  assert.equal(spawnCall.permissionMode, "full");
+  assert.equal(
+    spawnCall.prompt,
+    "[orchestrator:tell from=@thread:t-arch role=architect]\n\nKick off milestone 1",
+  );
+
+  // Trap A: decideRole returned "orchestrator" during spawn hook
+  assert.equal(hookDecidedRole, "orchestrator");
+  assert.equal(isAutoCoordinatorTitle("Оркестратор"), true);
+  assert.equal(isAutoCoordinatorTitle("Orchestrator"), true);
+  assert.equal(isAutoCoordinatorTitle("coordinator"), true);
+  assert.equal(isAutoCoordinatorTitle("PLUG-1 · task"), false);
+  // Child with same title still gets executor
+  assert.equal(
+    decideRole(
+      {
+        threadId: "t-child-same-title",
+        status: "pending",
+        originPluginId: "orchestrator",
+        title: "Оркестратор",
+        sourceThreadId: null,
+        parentThreadId: "t-arch",
+        attempt: "start-turn",
+        origin: "plugin",
+        projectId: "proj-a",
+      },
+      {
+        threadRole: () => undefined,
+        pendingRole: () => undefined,
+        activeDelegationByTaskKey: () => undefined,
+      },
+    ),
+    "executor",
+  );
+
+  // Trap C: thread_roles recorded with source="owner", metadata updated, event written
+  const roleRow = hSpawn.store.threadRole(spawnedRes.targetThreadId);
+  assert.equal(roleRow?.role, "orchestrator");
+  assert.equal(roleRow?.source, "owner");
+  assert.deepEqual(hSpawn.metaUpdates, [
+    {
+      threadId: spawnedRes.targetThreadId,
+      pluginId: "orchestrator",
+      set: { role: "orchestrator" },
+    },
+  ]);
+  const tellEvs = hSpawn.store.listEvents("orchestrator.tell");
+  assert.equal(tellEvs.length, 1);
+  assert.equal(JSON.parse(tellEvs[0]!.payload).created, true);
+
+  // Trap B: buildAgentConfiguration & effectiveRoleId keep role="orchestrator" and all 7 tools
+  const rewrites: Array<[string, string]> = [];
+  const probes: ExecutorProbes = {
+    delegationByThreadId: (id) => hSpawn.store.byThreadId(id),
+    hasFreshDispatching: () => false,
+    roleByThreadId: (id) => hSpawn.store.threadRole(id)?.role,
+    roleSourceByThreadId: (id) => hSpawn.store.threadRole(id)?.source,
+    helperByThreadId: (id) => hSpawn.store.helperByThreadId(id),
+    writeRole: (id, role) => rewrites.push([id, role]),
+  };
+  const spawnedCfg = buildAgentConfiguration(
+    makePluginAgentConfigurationContext({
+      thread: {
+        id: spawnedRes.targetThreadId,
+        parentThreadId: null,
+        title: "Оркестратор",
+      },
+      origin: { pluginId: "orchestrator" },
+      project: { id: "proj-a" },
+    }),
+    {
+      injectInstructions: true,
+      instructionsText: "RULE",
+      probes,
+    },
+  );
+  assert.deepEqual(spawnedCfg.tools, [...COORDINATOR_TOOLS]);
+  assert.equal(spawnedCfg.tools.length, 7);
+  assert.deepEqual(rewrites, []);
+
+  // Trap B negative: child / delegated / foreign plugin still rewritten to "none"
+  assert.equal(
+    effectiveRoleId(
+      {
+        threadId: spawnedRes.targetThreadId,
+        parentThreadId: "t-parent",
+        title: "Оркестратор",
+        originPluginId: "orchestrator",
+        projectId: "proj-a",
+      },
+      probes,
+    ),
+    "none",
+  );
+  assert.equal(
+    effectiveRoleId(
+      {
+        threadId: spawnedRes.targetThreadId,
+        parentThreadId: null,
+        title: "Оркестратор",
+        originPluginId: "foreign-plugin",
+        projectId: "proj-a",
+      },
+      probes,
+    ),
+    "none",
+  );
+
+  // Trap B migration: migratePluginThreadRoles does NOT reset root non-delegated orchestrator
+  hSpawn.store.setThreadRole("t-hook-coord", "orchestrator", "hook");
+  hSpawn.store.setThreadRole("t-hook-foreign", "orchestrator", "hook");
+  const moved = await migratePluginThreadRoles(hSpawn.store, {
+    threadOriginPluginId: async (tid) =>
+      tid === "t-hook-coord" ? "orchestrator" : "other-plugin",
+  });
+  assert.equal(moved, 1);
+  assert.equal(hSpawn.store.threadRole("t-hook-coord")?.role, "orchestrator");
+  assert.equal(hSpawn.store.threadRole("t-hook-foreign")?.role, "none");
+
+  // Trap D: isVisibleRootDto allows originPluginId="orchestrator" ONLY with allowOwnRootOrchestrator: true
+  const spawnedDto = hSpawn.threads.get(
+    spawnedRes.targetThreadId,
+  )! as KeepAliveThreadDto;
+  assert.equal(isVisibleRootDto(spawnedDto), false);
+  assert.equal(
+    isVisibleRootDto(spawnedDto, { allowOwnRootOrchestrator: true }),
+    true,
+  );
+  assert.equal(
+    isVisibleRootDto(
+      { ...spawnedDto, originPluginId: "other-plugin" },
+      { allowOwnRootOrchestrator: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isVisibleRootDto(
+      { ...spawnedDto, parentThreadId: "t-arch" },
+      { allowOwnRootOrchestrator: true },
+    ),
+    false,
+  );
+
+  // 3. Concurrent calls in empty project serialize via coordinatorCreateLocks -> exactly 1 spawn
+  const hRace = makeHarness({ lang: "en", spawnDelayMs: 30 });
+  hRace.addThread("t-arch", { projectId: "proj-race", providerId: "prov-alpha" });
+  hRace.store.setThreadRole("t-arch", "architect", "owner");
+  const [rA, rB] = await Promise.all([
+    runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "First parallel" },
+      hRace.deps,
+    ),
+    runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Second parallel" },
+      hRace.deps,
+    ),
+  ]);
+  assert.equal(hRace.spawns.length, 1);
+  assert.equal(hRace.spawns[0]!.title, "Orchestrator");
+  assert.equal(rA.targetThreadId, rB.targetThreadId);
+  assert.equal([rA.created, rB.created].filter(Boolean).length, 1);
+  assert.equal(hRace.sends.length, 1);
+  assert.equal(hRace.deps.coordinatorCreateLocks!.size, 0);
+  // Module-level coordinatorCreateLocks is also exported and empty
+  assert.equal(coordinatorCreateLocks instanceof Map, true);
+
+  // 4. targetRole: "architect" with no live architect -> target-not-found, 0 spawns
+  const hNoArch = makeHarness();
+  hNoArch.addThread("t-coord", { projectId: "proj-empty" });
+  hNoArch.store.setThreadRole("t-coord", "orchestrator", "owner");
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-coord",
+        targetRole: "architect",
+        message: "Looking for architect",
+      },
+      hNoArch.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "target-not-found",
+  );
+  assert.equal(hNoArch.spawns.length, 0);
+
+  // 5. orchestrator -> orchestrator without peer -> target-not-found, 0 spawns
+  await assert.rejects(
+    runOrchestratorTell(
+      {
+        callerThreadId: "t-coord",
+        targetRole: "orchestrator",
+        message: "Looking for peer coordinator",
+      },
+      hNoArch.deps,
+    ),
+    (e: unknown) => e instanceof OrchestratorError && e.code === "target-not-found",
+  );
+  assert.equal(hNoArch.spawns.length, 0);
+
+  // 6. Verify handleMessageDispatch records "orchestrator" on auto-spawned root thread
+  const dispatchStore = makeStore();
+  const recorded: Array<[string, string]> = [];
+  const decision = handleMessageDispatch(
+    {
+      attempt: "start-turn",
+      origin: "plugin",
+      project: { id: "proj-a" },
+      thread: {
+        id: "t-auto-1",
+        status: "pending",
+        originPluginId: "orchestrator",
+        title: "Оркестратор",
+        titleFallback: null,
+        sourceThreadId: null,
+        parentThreadId: null,
+        createdAt: 1000,
+      },
+    } as never,
+    {
+      threadRole: (tid) => dispatchStore.threadRole(tid),
+      pendingRole: () => "executor",
+      activeDelegationByTaskKey: () => undefined,
+      helperById: () => undefined,
+    },
+    (tid, role) => {
+      recorded.push([tid, role]);
+      dispatchStore.setThreadRole(tid, role, "hook");
+    },
+  );
+  assert.equal(decision.action, "proceed");
+  assert.deepEqual(recorded, [["t-auto-1", "orchestrator"]]);
+  assert.equal(ROLES.architect.tools.includes("orchestrator_tell"), true);
+});
+
+test("PLUG-510 (P4 server) message.dispatched ignores [orchestrator:tell] and accepts owner messages on auto-spawned root coordinator", async () => {
+  const tmp = makeTempDir("orch-tell-p4-");
+  const dtos = new Map<string, TellThreadDto>([
+    [
+      "t-owner",
+      {
+        id: "t-owner",
+        projectId: "proj-a",
+        status: "idle",
+        queuedMessageCount: 0,
+        archivedAt: null,
+        deletedAt: null,
+        visibility: "visible",
+        parentThreadId: null,
+        sourceThreadId: null,
+        originPluginId: null,
+        providerId: "prov-alpha",
+      },
+    ],
+    [
+      "t-coord-auto",
+      {
+        id: "t-coord-auto",
+        projectId: "proj-a",
+        status: "idle",
+        queuedMessageCount: 0,
+        archivedAt: null,
+        deletedAt: null,
+        visibility: "visible",
+        parentThreadId: null,
+        sourceThreadId: null,
+        originPluginId: "orchestrator",
+        providerId: "prov-alpha",
+      },
+    ],
+  ]);
+
+  const cardTargets: string[] = [];
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: tmp,
+    settings: { language: "ru", workGraph: "off" },
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          const dto = dtos.get(threadId);
+          if (!dto) throw new Error("not found");
+          return { ...dto };
+        },
+        updatePluginMetadata: async () => ({}),
+      },
+    },
+  });
+  const origRequestInput = host.bb.ui.requestInput.bind(host.bb.ui);
+  host.bb.ui.requestInput = ((req: { threadId: string }) => {
+    cardTargets.push(req.threadId);
+    return origRequestInput(req as never);
+  }) as typeof host.bb.ui.requestInput;
+
+  await createPlugin(host.bb, { bbCli: noopCli });
+  const store = new DelegationStore(host.bb.storage.database());
+  store.setThreadRole("t-owner", "architect", "owner");
+  store.setThreadRole("t-coord-auto", "orchestrator", "owner");
+
+  // 1. Real owner message on t-owner sets last_owner_thread_id
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: {
+      threadId: "t-owner",
+      initiator: "user",
+      systemNotice: null,
+      originPluginId: null,
+      content: [{ type: "text", text: "Review design", mentions: [] }],
+    },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-owner");
+
+  // 2. [orchestrator:tell ...] dispatched to t-coord-auto does NOT overwrite last_owner_thread_id
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: {
+      threadId: "t-coord-auto",
+      initiator: "user",
+      systemNotice: null,
+      originPluginId: null,
+      content: [
+        {
+          type: "text",
+          text: "[orchestrator:tell from=@thread:t-owner role=architect]\n\nStart wave 1",
+          mentions: [],
+        },
+      ],
+    },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-owner");
+
+  // 3. Real owner message on auto-spawned root coordinator (originPluginId="orchestrator")
+  //    DOES update last_owner_thread_id and passes ownerThreadIsLive for global alert cards
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: {
+      threadId: "t-coord-auto",
+      initiator: "user",
+      systemNotice: null,
+      originPluginId: null,
+      content: [{ type: "text", text: "Owner reply in auto coordinator", mentions: [] }],
+    },
+  } as never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.metaGet("last_owner_thread_id"), "t-coord-auto");
+
+  await host.harness.setSettings({ workGraph: "shadow" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cardTargets.at(-1), "t-coord-auto");
+});

@@ -525,7 +525,7 @@ test("§25: setThreadRole writes source=owner + role.manual; next configure give
       },
     },
   );
-  assert.equal(config.tools.length, 6);
+  assert.equal(config.tools.length, 7);
 });
 
 test("§25: setThreadRole refuses non-pickable roles and clears the badge on none", async () => {
@@ -716,7 +716,7 @@ test("injectInstructions=false: no texts for any role, tools stay", () => {
     probes: probes("orchestrator"),
   });
   assert.equal(orch.instructions, undefined);
-  assert.equal(orch.tools.length, 6);
+  assert.equal(orch.tools.length, 7);
   assert.deepEqual(orch.skills, ["orchestrator-setup"]);
   const exec = buildAgentConfiguration(ctxFor("thr_e"), {
     ...deps,
@@ -757,7 +757,7 @@ test("a role row beats the fallback markers in both directions", () => {
       probes: { ...base, roleByThreadId: () => "orchestrator" },
     },
   );
-  assert.equal(orch.tools.length, 6);
+  assert.equal(orch.tools.length, 7);
   assert.ok(orch.instructions!.includes("RULE"));
 });
 
@@ -1470,5 +1470,74 @@ test("§37.10 (PLUG-478): role.mand.orchestrator RU/EN mention bootstrap on remo
       assert.ok(full.length <= ROLE_INSTRUCTIONS_MAX, `${lang} (${approvalMode}): ${full.length}`);
       assert.doesNotMatch(full, /--no-verify/);
     }
+  }
+});
+
+test("PLUG-510 (P5) architect and orchestrator instructions prescribe orchestrator_tell within 2500-char budget without forbidden words", async () => {
+  const { COORDINATOR_TOOLS } = await import("../src/agent-config.js");
+  assert.equal(ROLES.orchestrator.tools.length, 7);
+  assert.equal(COORDINATOR_TOOLS.length, 7);
+  assert.ok(ROLES.orchestrator.tools.includes("orchestrator_tell"));
+  assert.ok((COORDINATOR_TOOLS as readonly string[]).includes("orchestrator_tell"));
+  assert.deepEqual([...ROLES.architect.tools], ["orchestrator_tell"]);
+
+  const longHandoff = "/" + "h".repeat(HANDOFF_PATH_MAX - 1);
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const approvalMode of ["auto", "manual", undefined] as const) {
+      const orch = roleInstructions("orchestrator", { t, approvalMode });
+      const arch = roleInstructions("architect", { t, approvalMode });
+      assert.match(orch, /orchestrator_tell/, `${lang}: orchestrator mentions orchestrator_tell`);
+      assert.match(orch, /bb orchestrator tell architect/, `${lang}: orchestrator mentions CLI`);
+      assert.match(arch, /orchestrator_tell/, `${lang}: architect mentions orchestrator_tell`);
+      assert.match(arch, /bb orchestrator tell orchestrator/, `${lang}: architect mentions CLI`);
+      assert.ok(
+        orch.length <= ROLE_INSTRUCTIONS_MAX,
+        `${lang}: orchestrator (${approvalMode}) len=${orch.length}`,
+      );
+      assert.ok(
+        arch.length <= ROLE_INSTRUCTIONS_MAX,
+        `${lang}: architect (${approvalMode}) len=${arch.length}`,
+      );
+      // Even with max 256-char handoffPath, orchestrator stays <= 2500
+      const orchLong = roleInstructions("orchestrator", {
+        t,
+        approvalMode,
+        handoffPath: longHandoff,
+      });
+      assert.ok(
+        orchLong.length <= ROLE_INSTRUCTIONS_MAX,
+        `${lang}: orchestrator + 256-char handoffPath (${approvalMode}) len=${orchLong.length}`,
+      );
+      for (const id of ROLE_IDS) {
+        const text = roleInstructions(id, { t, approvalMode });
+        assert.ok(
+          text.length <= ROLE_INSTRUCTIONS_MAX,
+          `${lang}:${id} (${approvalMode}) len=${text.length}`,
+        );
+      }
+    }
+    const archAuto = roleInstructions("architect", { t, approvalMode: "auto" });
+    assert.match(archAuto, /approvalMode=auto/);
+    assert.match(archAuto, /bb orchestrator approve/);
+    if (lang === "ru") {
+      assert.match(archAuto, /без карточек ручных терминальных команд/);
+      assert.match(
+        archAuto,
+        /Запрещено выносить в «вопросы владельцу» тестовые раннеры, настройки конвейера и технические развилки/,
+      );
+    } else {
+      assert.match(archAuto, /without manual terminal command cards/);
+      assert.match(
+        archAuto,
+        /Never raise test runners, pipeline settings or technical forks as "questions to the owner"/,
+      );
+    }
+  }
+
+  for (const role of Object.values(ROLES)) {
+    assert.doesNotMatch(role.instructions, /push/i, role.id);
+    assert.doesNotMatch(role.instructions, /in_review/i, role.id);
+    assert.doesNotMatch(role.instructions, /--author/, role.id);
   }
 });

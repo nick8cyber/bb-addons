@@ -237,6 +237,7 @@ test("configure wires the registered tools for a coordinator thread", async () =
       "orchestrator_kb",
       "orchestrator_merge",
       "orchestrator_status",
+      "orchestrator_tell",
     ],
   );
   assert.match(resolved.instructions ?? "", /delegate/);
@@ -2218,7 +2219,7 @@ test("§18.6: userThreadPlugins — empty default denies, explicit list allows",
       origin: { pluginId: "handoff" },
     }),
   );
-  assert.equal(res2.tools.length, 6);
+  assert.equal(res2.tools.length, 7);
 });
 
 test("§18.6: status reports a missing commitIdentity as a warning", async () => {

@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { readFileSync, existsSync } from "node:fs";
 import {
   lstat as lstatFs,
+  readFile as readFileFs,
   realpath as realpathFs,
   stat as statFs,
 } from "node:fs/promises";
@@ -138,8 +139,14 @@ import {
   getKeepAliveStatus,
   isClassARole,
   isVisibleRootDto,
+  resolveLocalRootRole,
   type KeepAliveThreadDto,
 } from "./src/keepalive.js";
+import {
+  runOrchestratorTell,
+  type TellDeps,
+  type TellRole,
+} from "./src/tell.js";
 import {
   DEFAULT_HANDOFF_PATH,
   DEFAULT_USER_THREAD_PLUGINS,
@@ -1008,7 +1015,11 @@ export async function createPlugin(
   const ownerThreadIsLive = async (threadId: string): Promise<boolean> => {
     try {
       const thread = await bb.sdk.threads.get({ threadId });
-      return isVisibleRootDto(thread as KeepAliveThreadDto | null | undefined);
+      const allowOwnRootOrchestrator =
+        resolveLocalRootRole(store, threadId) === "orchestrator";
+      return isVisibleRootDto(thread as KeepAliveThreadDto | null | undefined, {
+        allowOwnRootOrchestrator,
+      });
     } catch {
       return false;
     }
@@ -1312,7 +1323,15 @@ export async function createPlugin(
       .get({ threadId })
       .then((dto) => {
         if (seq < appliedOwnerDispatchSeq) return;
-        if (!isVisibleRootDto(dto as KeepAliveThreadDto | null | undefined)) return;
+        const allowOwnRootOrchestrator =
+          resolveLocalRootRole(store, threadId) === "orchestrator";
+        if (
+          !isVisibleRootDto(dto as KeepAliveThreadDto | null | undefined, {
+            allowOwnRootOrchestrator,
+          })
+        ) {
+          return;
+        }
         appliedOwnerDispatchSeq = seq;
         store.metaSet("last_owner_thread_id", threadId);
         store.metaSet("last_owner_message_at", String(at));
@@ -1500,6 +1519,9 @@ export async function createPlugin(
     // §19.3.6 (r33): the old/new cutoff for the §3 fallback criterion.
     threadCreatedAt: (threadId) => store.threadCreatedAt(threadId),
     r33Mark: () => Number(store.metaGet("migration-r33")) || undefined,
+    // §39.2 Trap B (PLUG-510): preserve auto-spawned root coordinators.
+    roleSourceByThreadId: (threadId) => store.threadRole(threadId)?.source,
+    helperByThreadId: (threadId) => store.helperByThreadId(threadId),
   };
 
   // §19.3 (r33): the configurable default — `executor` when unset,
@@ -6000,6 +6022,51 @@ export async function createPlugin(
     },
   });
 
+  const tellPeer = (input: {
+    callerThreadId?: string | null;
+    targetRole: TellRole;
+    message: string;
+    targetThreadId?: string | null;
+  }) =>
+    runOrchestratorTell(input, {
+      store,
+      threads: bb.sdk.threads as unknown as TellDeps["threads"],
+      t,
+      now,
+      isShadowProject: isShadowProjectId,
+      onCoordinatorAction: (tid) => watchdog.markCoordinatorAction(tid),
+    });
+
+  // §39 (r34.43, PLUG-510): first-class architect ↔ orchestrator peer channel
+  bb.agents.registerTool({
+    name: "orchestrator_tell",
+    description: t("tool.tell"),
+    instructions: t("tool.tellInstr"),
+    parameters: z.object({
+      targetRole: z
+        .enum(["orchestrator", "architect"])
+        .describe(t("tool.tellTargetRole")),
+      message: z.string().describe(t("tool.tellMessage")),
+      targetThreadId: z
+        .string()
+        .optional()
+        .describe(t("tool.tellTargetThreadId")),
+    }),
+    async execute(params, ctx) {
+      try {
+        const res = await tellPeer({
+          callerThreadId: ctx.threadId,
+          targetRole: params.targetRole,
+          message: params.message,
+          targetThreadId: params.targetThreadId,
+        });
+        return JSON.stringify(res);
+      } catch (e) {
+        return JSON.stringify(errorJson(e));
+      }
+    },
+  });
+
   const delegationStatus = (row: DelegationRow) => ({
     id: row.id,
     task_key: row.task_key,
@@ -6583,6 +6650,11 @@ export async function createPlugin(
         usage:
           "bb orchestrator worktree create [--project <id>] [--target <branch>] [--json]",
       },
+      {
+        name: "tell",
+        summary: t("cli.helpTell"),
+        usage: t("cli.tellUsage"),
+      },
     ],
     async run(argv, ctx: PluginCliContext) {
       const json = argv.includes("--json");
@@ -6607,7 +6679,8 @@ export async function createPlugin(
           argv[i - 1] !== "--prompt" && argv[i - 1] !== "--prompt-file" &&
           argv[i - 1] !== "--attach" &&
           argv[i - 1] !== "--title" &&
-          argv[i - 1] !== "--message" && argv[i - 1] !== "--file" &&
+          argv[i - 1] !== "--message" && argv[i - 1] !== "--message-file" &&
+          argv[i - 1] !== "--thread" && argv[i - 1] !== "--file" &&
           argv[i - 1] !== "--content" && argv[i - 1] !== "--query" &&
           argv[i - 1] !== "--limit" &&
           argv[i - 1] !== "--priority" && argv[i - 1] !== "--mode" &&
@@ -7304,6 +7377,97 @@ export async function createPlugin(
                     thread: res.threadId,
                     role: res.role,
                     previous: res.previous ?? "—",
+                  }) + "\n",
+              };
+        }
+
+        if (cmd === "tell") {
+          const targetRoleRaw = positional[1];
+          if (
+            positional.length !== 2 ||
+            (targetRoleRaw !== "orchestrator" && targetRoleRaw !== "architect")
+          ) {
+            throw new OrchestratorError("invalid-args", t("cli.tellUsage"));
+          }
+          const hasMessageFlag = argv.includes("--message");
+          const hasMessageFileFlag = argv.includes("--message-file");
+          if (hasMessageFlag === hasMessageFileFlag) {
+            throw new OrchestratorError("invalid-args", t("cli.tellUsage"));
+          }
+          const hasThreadFlag = argv.includes("--thread");
+          const targetThreadId = flag("--thread");
+          if (
+            hasThreadFlag &&
+            (!targetThreadId || targetThreadId.startsWith("--"))
+          ) {
+            throw new OrchestratorError("invalid-args", t("cli.tellUsage"));
+          }
+          let messageText = "";
+          if (hasMessageFlag) {
+            const msgVal = flag("--message");
+            if (
+              msgVal === undefined ||
+              (msgVal.startsWith("--") && msgVal !== "--")
+            ) {
+              throw new OrchestratorError("invalid-args", t("cli.tellUsage"));
+            }
+            messageText = msgVal;
+          } else {
+            const msgFileVal = flag("--message-file");
+            if (msgFileVal === undefined || msgFileVal.startsWith("--")) {
+              throw new OrchestratorError("invalid-args", t("cli.tellUsage"));
+            }
+            if (msgFileVal === "-") {
+              const rawStdin = (
+                ctx as PluginCliContext & {
+                  stdin?: string | AsyncIterable<Uint8Array | string>;
+                }
+              ).stdin;
+              if (typeof rawStdin === "string") {
+                messageText = rawStdin;
+              } else if (
+                rawStdin &&
+                typeof rawStdin[Symbol.asyncIterator] === "function"
+              ) {
+                const chunks: Buffer[] = [];
+                for await (const chunk of rawStdin) {
+                  chunks.push(
+                    typeof chunk === "string"
+                      ? Buffer.from(chunk, "utf8")
+                      : Buffer.from(chunk),
+                  );
+                }
+                messageText = Buffer.concat(chunks).toString("utf8");
+              } else {
+                messageText = "";
+              }
+            } else {
+              try {
+                messageText = await readFileFs(msgFileVal, "utf8");
+              } catch (e) {
+                throw new OrchestratorError(
+                  "invalid-args",
+                  `cannot read --message-file ${msgFileVal}: ${describeError(e)}`,
+                );
+              }
+            }
+          }
+          const callerThreadId = ctx.threadId || process.env.BB_THREAD_ID;
+          const res = await tellPeer({
+            callerThreadId,
+            targetRole: targetRoleRaw,
+            message: messageText,
+            targetThreadId,
+          });
+          return json
+            ? jsonOk(res)
+            : {
+                exitCode: 0,
+                stdout:
+                  t(res.created ? "tell.createdAndSent" : "tell.sent", {
+                    targetRole: res.targetRole,
+                    targetThreadId: res.targetThreadId,
+                    status: res.status,
                   }) + "\n",
               };
         }

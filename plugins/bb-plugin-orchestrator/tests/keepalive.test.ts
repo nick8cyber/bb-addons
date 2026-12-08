@@ -2534,3 +2534,118 @@ test("PLUG-509 (P5) compactAtTokens null with compactOnSleep false guarantees ze
     assert.equal(ctxLim.compacts.length, 0, `0 compacts at ${usedPercent}% at due`);
   }
 });
+
+test("PLUG-510 (P4) orchestrator_tell wakes asleep coordinator without shifting last_human_turn_at or last_owner_thread_id and auto-spawned root coordinator passes keepAlive", async () => {
+  const profiles = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 3,
+      compactAtTokens: 700_000,
+      compactOnSleep: true,
+    },
+  };
+  const ctx = createCtx({ profiles });
+  const initialHumanAt = T0 - 50 * MIN;
+
+  // Auto-spawned visible root coordinator: originPluginId="orchestrator", source="owner"
+  ctx.store.setThreadRole("t-coord-auto", "orchestrator", "owner");
+  ctx.store.metaSet("last_owner_thread_id", "t-owner-human");
+  ctx.addThread("t-coord-auto", {
+    providerId: "prov-alpha",
+    originPluginId: "orchestrator",
+    visibility: "visible",
+    parentThreadId: null,
+    sourceThreadId: null,
+  });
+  ctx.contexts.set("t-coord-auto", 120_000);
+  ctx.addEvents("t-coord-auto", [
+    request(1, initialHumanAt - 1000, "Owner initial message", "req-h0"),
+    ev(2, "turn/input/accepted", initialHumanAt - 500, { clientRequestId: "req-h0" }, "turn-h0"),
+    ev(3, "turn/completed", initialHumanAt, { status: "completed" }, "turn-h0"),
+  ]);
+
+  // Put auto-spawned coordinator in asleep state with recorded last_human_turn_at
+  await ctx.service.onThreadIdle({ id: "t-coord-auto" });
+  const initState = ctx.store.keepAliveGet("t-coord-auto");
+  assert.ok(initState, "auto-spawned root coordinator registers in keepalive_state");
+  ctx.store.keepAliveUpsert(
+    {
+      thread_id: "t-coord-auto",
+      role: "orchestrator",
+      mode: "asleep",
+      asleep_at: T0 - 10 * MIN,
+      sleep_reason: "no-open-work",
+      last_human_turn_at: initialHumanAt,
+      journal_seq: "3",
+    },
+    T0 - 10 * MIN,
+  );
+
+  // Incoming [orchestrator:tell ...] message arrives while coordinator is asleep
+  const tellAt = T0 - 2 * MIN;
+  ctx.addEvents("t-coord-auto", [
+    request(
+      4,
+      tellAt,
+      "[orchestrator:tell from=@thread:t-arch role=architect]\n\nStart implementation wave",
+      "req-tell-1",
+    ),
+    ev(5, "turn/input/accepted", tellAt + 50, { clientRequestId: "req-tell-1" }, "turn-tell-1"),
+    ev(6, "turn/completed", tellAt + 1000, { status: "completed" }, "turn-tell-1"),
+  ]);
+
+  await ctx.service.onThreadIdle({ id: "t-coord-auto" });
+  const woken = ctx.store.keepAliveGet("t-coord-auto")!;
+  assert.equal(woken.mode, "warm", "orchestrator_tell wakes asleep coordinator to warm");
+  assert.equal(
+    woken.last_human_turn_at,
+    initialHumanAt,
+    "orchestrator_tell must NOT shift last_human_turn_at",
+  );
+  assert.equal(
+    ctx.store.metaGet("last_owner_thread_id"),
+    "t-owner-human",
+    "orchestrator_tell must NOT overwrite last_owner_thread_id",
+  );
+  const wakeEv = ctx.store.listEvents("keepalive.wake").at(-1);
+  assert.ok(wakeEv);
+  assert.equal(JSON.parse(wakeEv.payload).reason, "turn");
+
+  // Auto-spawned root coordinator also passes keepAlivePass and gets warm ping when open work exists
+  ctx.store.insert({
+    taskKey: "P4-OPEN",
+    projectId: "project-a",
+    coordinatorThreadId: "t-coord-auto",
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "prov-alpha",
+    now: T0,
+  });
+  ctx.advance(40 * MIN);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.sends.length, 1);
+  assert.equal(ctx.sends[0]!.threadId, "t-coord-auto");
+
+  // Negative checks: non-orchestrator roles with originPluginId="orchestrator",
+  // delegated coordinators, hidden/child threads, and foreign plugins stay rejected
+  const autoDto = ctx.threads.get("t-coord-auto")!;
+  assert.equal(isVisibleRootDto(autoDto), false);
+  assert.equal(isVisibleRootDto(autoDto, { allowOwnRootOrchestrator: true }), true);
+  assert.equal(
+    isVisibleRootDto({ ...autoDto, originPluginId: "foreign" }, { allowOwnRootOrchestrator: true }),
+    false,
+  );
+
+  ctx.store.setThreadRole("t-exec-own", "executor", "owner");
+  ctx.addThread("t-exec-own", { providerId: "prov-alpha", originPluginId: "orchestrator" });
+  await ctx.service.onThreadIdle({ id: "t-exec-own" });
+  assert.equal(ctx.store.keepAliveGet("t-exec-own"), null);
+
+  ctx.store.setThreadRole("t-deleg-coord", "orchestrator", "delegate");
+  ctx.addThread("t-deleg-coord", { providerId: "prov-alpha", originPluginId: "orchestrator" });
+  await ctx.service.onThreadIdle({ id: "t-deleg-coord" });
+  assert.equal(ctx.store.keepAliveGet("t-deleg-coord"), null);
+});

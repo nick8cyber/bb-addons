@@ -295,16 +295,26 @@ export function resolveLocalRootRole(store: DelegationStore, threadId: string): 
   return role;
 }
 
-/** §36.1 п.2 (PLUG-504): stage 2 thread DTO filter for visible root sidebar threads. */
-export function isVisibleRootDto(dto: KeepAliveThreadDto | null | undefined): boolean {
+export interface VisibleRootDtoOptions {
+  allowOwnRootOrchestrator?: boolean;
+}
+
+/** §36.1 п.2 (PLUG-504, PLUG-510): stage 2 thread DTO filter for visible root sidebar threads. */
+export function isVisibleRootDto(
+  dto: KeepAliveThreadDto | null | undefined,
+  opts?: VisibleRootDtoOptions,
+): boolean {
   if (!dto) return false;
+  const originOk =
+    dto.originPluginId == null ||
+    (opts?.allowOwnRootOrchestrator === true && dto.originPluginId === "orchestrator");
   return (
     dto.archivedAt == null &&
     dto.deletedAt == null &&
     dto.visibility !== "hidden" &&
     dto.parentThreadId == null &&
     dto.sourceThreadId == null &&
-    dto.originPluginId == null
+    originOk
   );
 }
 
@@ -924,7 +934,7 @@ export class KeepAliveService {
     const projectId = threadDto.projectId ?? state.project_id ?? null;
     let fresh: KeepAliveThreadDto;
     try { fresh = await this.deps.threads.get({ threadId }); } catch { return { outcome: "cancelled" }; }
-    if (!isVisibleRootDto(fresh)) return { outcome: "cancelled" };
+    if (!isVisibleRootDto(fresh, { allowOwnRootOrchestrator: role === "orchestrator" })) return { outcome: "cancelled" };
     if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return { outcome: "cancelled" };
     if ((fresh.providerId ?? null) !== (threadDto.providerId ?? null)) return { outcome: "cancelled" };
 
@@ -1160,7 +1170,7 @@ export class KeepAliveService {
       }
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId }); } catch { continue; }
-      if (!isVisibleRootDto(dto)) {
+      if (!isVisibleRootDto(dto, { allowOwnRootOrchestrator: role === "orchestrator" })) {
         if (existingState) store.keepAliveDelete(threadId);
         continue;
       }
@@ -1529,7 +1539,7 @@ export class KeepAliveService {
       if (!config.enabled) return;
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId: thread.id }); } catch { return; }
-      if (!isVisibleRootDto(dto)) return;
+      if (!isVisibleRootDto(dto, { allowOwnRootOrchestrator: localRole === "orchestrator" })) return;
       await this.ensureState(thread.id, localRole, dto, nowMs);
       return;
     }
