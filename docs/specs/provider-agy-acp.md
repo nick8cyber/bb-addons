@@ -284,7 +284,7 @@ Merge в `loadLedger` стирает происхождение меток: по
       - `small-final` и `child-pipe-after-exit`: малый финальный ответ доходит побайтно, включая закрытие stdout ребёнка после `exit` в пределах ref-окна 300 мс;
       - `backpressured-final`: финальный ответ ~1 МБ (512 КиБ кириллических символов = 1 МиБ UTF-8, 1 048 622 байта с обёрткой JSON-RPC) при медленном/приостановленном читателе `stdout` доходит побайтно целиком после сброса очереди в `finishShutdown`;
       - `unread-child-close`, `unread-eof`, `unread-sigterm`: при непрочитанной непустой очереди (мёртвый/зависший читатель) шим выходит принудительно в пределах общего монотонного бюджета `SHUTDOWN_DEADLINE_MS` (1.5 с, допуск измерения в харнессе ±75 мс);
-    - регрессии жизненного цикла и ACP-транспорта на пересобранном `dist/host.js` и синхронном `src/acp-shim-source.ts`: `harness-plug446.mjs` (38/38) и `harness-acp.mjs` зелёные.
+    - регрессии жизненного цикла и ACP-транспорта после пересборки bb plugin build . и синхронном `plugins/bb-plugin-provider-agy/src/acp-shim-source.ts`: `harness-plug446.mjs` (38/38) и `harness-acp.mjs` зелёные.
 
 ## 12. Жизненный цикл acp-shim: смерть вместе с хозяином (PLUG-274)
 
