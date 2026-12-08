@@ -16,12 +16,17 @@ import {
   buildCheckBwrapArgs,
   buildInstallBwrapArgs,
   buildSafePathEnv,
+  createSandboxProcessKiller,
   createWorkerHostRuntime,
+  isValidSignalTargetPid,
+  parseSandboxProcIdentity,
+  readSandboxProcIdentity,
   resolveDefaultCacheRoot,
   resolveEphemeralWorktreeDir,
   selectDepsDirsForDiff,
   stripPackageJsonScripts,
   validateRegistryOnlyLockfile,
+  type SandboxProcIdentity,
 } from "../src/host.js";
 import {
   abortActiveReleaseChecks,
@@ -99,7 +104,6 @@ function waitForFile(filePath: string, timeoutMs = 15_000): Promise<void> {
     const timer = setTimeout(() => {
       finish(new Error(`Timed out after ${timeoutMs}ms waiting for ${filePath}`));
     }, timeoutMs);
-    timer.unref?.();
     const check = () => {
       if (existsSync(filePath)) finish();
     };
@@ -3100,4 +3104,518 @@ test("PLUG-485 (abort) aborting signal during streamGitBundle cancels without pu
   assert.equal(nodeSnap?.state, "healthy", "abort during streamGitBundle must NOT move healthy node to cooldown");
   assert.equal(nodeSnap?.checkSlots.active, 0, "check slot must be released after abort during streamGitBundle");
   db.close();
+});
+
+test("PLUG-485 (signal-safety) PID-reuse, pid-namespace, forbidden PIDs, normal outer exit, and procfs parser guards", async () => {
+  const makeStatLine = (opts: {
+    pid: number;
+    comm?: string;
+    state?: string;
+    ppid: number;
+    pgid: number;
+    startTime: string;
+  }) => {
+    const comm = opts.comm ?? "bwrap";
+    const state = opts.state ?? "S";
+    // Fields after ')': 0=state, 1=ppid, 2=pgid, 3..18=16 filler fields, 19=startTime
+    const filler = Array.from({ length: 16 }, () => "0").join(" ");
+    return `${opts.pid} (${comm}) ${state} ${opts.ppid} ${opts.pgid} ${filler} ${opts.startTime} 0\n`;
+  };
+
+  // (a) parseSandboxProcIdentity: comm with spaces/parens, NSpid, pidNsLink, zombie/dead fail-closed
+  const parsedOk = parseSandboxProcIdentity(
+    makeStatLine({ pid: 2002, comm: "my (weird) proc", state: "S", ppid: 2001, pgid: 2002, startTime: "63742278" }),
+    "Name:\tbwrap\nNSpid:\t2002\t1\n",
+    "pid:[4026533085]",
+  );
+  assert.deepEqual(parsedOk, {
+    state: "S",
+    ppid: 2001,
+    pgid: 2002,
+    startTime: "63742278",
+    isPidNsInit: true,
+    pidNs: "pid:[4026533085]",
+  });
+
+  // Zombie (Z) and dead (X) return null
+  assert.equal(
+    parseSandboxProcIdentity(
+      makeStatLine({ pid: 2002, state: "Z", ppid: 2001, pgid: 2002, startTime: "63742278" }),
+      "NSpid:\t2002\t1\n",
+      "pid:[4026533085]",
+    ),
+    null,
+  );
+  assert.equal(
+    parseSandboxProcIdentity(
+      makeStatLine({ pid: 2002, state: "X", ppid: 2001, pgid: 2002, startTime: "63742278" }),
+      "NSpid:\t2002\t1\n",
+      "pid:[4026533085]",
+    ),
+    null,
+  );
+  // Host PID namespace (single NSpid) or non-init nested PID -> isPidNsInit: false
+  assert.equal(
+    parseSandboxProcIdentity(
+      makeStatLine({ pid: 2002, ppid: 2001, pgid: 2002, startTime: "63742278" }),
+      "NSpid:\t2002\n",
+      "pid:[4026531836]",
+    )?.isPidNsInit,
+    false,
+  );
+  assert.equal(
+    parseSandboxProcIdentity(
+      makeStatLine({ pid: 2002, ppid: 2001, pgid: 2002, startTime: "63742278" }),
+      "NSpid:\t2002\t42\n",
+      "pid:[4026533085]",
+    )?.isPidNsInit,
+    false,
+  );
+  // Invalid pidNsLink fails closed to null
+  assert.equal(
+    parseSandboxProcIdentity(
+      makeStatLine({ pid: 2002, ppid: 2001, pgid: 2002, startTime: "63742278" }),
+      "NSpid:\t2002\t1\n",
+      null,
+    )?.pidNs,
+    null,
+  );
+  // Real readSandboxProcIdentity on Linux returns non-null for current process (not pid-ns init) and null for PID <= 1
+  assert.equal(readSandboxProcIdentity(0), null);
+  assert.equal(readSandboxProcIdentity(1), null);
+  assert.equal(readSandboxProcIdentity(-5), null);
+  if (process.platform === "linux") {
+    const selfId = readSandboxProcIdentity(process.pid);
+    assert.ok(selfId !== null, "readSandboxProcIdentity(process.pid) should read live Linux procfs");
+    assert.match(selfId.startTime, /^\d+$/);
+    assert.match(selfId.pidNs ?? "", /^pid:\[\d+\]$/);
+  }
+
+  // (b) Forbidden pidVal in {0, 1, -1, selfPid, outerPid} and forbidden outerPid in {0, 1, -5, selfPid, null}
+  const selfPid = 50000;
+  const outerPid = 60000;
+  const sandboxPid = 60001;
+  const pidNsNum = 4026539999;
+  const pidNsStr = `pid:[${pidNsNum}]`;
+
+  assert.equal(isValidSignalTargetPid(0, selfPid), false);
+  assert.equal(isValidSignalTargetPid(1, selfPid), false);
+  assert.equal(isValidSignalTargetPid(-1, selfPid), false);
+  assert.equal(isValidSignalTargetPid(selfPid, selfPid), false);
+  assert.equal(isValidSignalTargetPid(outerPid, selfPid), true);
+
+  for (const badOuter of [0, 1, -5, selfPid, null] as Array<number | null>) {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    const guard = createSandboxProcessKiller({
+      outerPid: badOuter,
+      selfPid,
+      readProcIdentity: () => ({
+        state: "S",
+        ppid: badOuter ?? 0,
+        pgid: sandboxPid,
+        startTime: "1000",
+        isPidNsInit: true,
+        pidNs: pidNsStr,
+      }),
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(guard.getOuterPid(), null);
+    assert.equal(guard.signalOuter("SIGTERM"), false);
+    assert.equal(guard.signalOuter("SIGKILL"), false);
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      null,
+    );
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), false);
+    assert.equal(kills.length, 0, `bad outerPid=${String(badOuter)} must emit 0 signals`);
+  }
+
+  for (const badSandboxPid of [0, 1, -1, selfPid, outerPid]) {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) => ({
+        state: "S",
+        ppid: pid === outerPid ? selfPid : outerPid,
+        pgid: pid,
+        startTime: pid === outerPid ? "1000" : "1005",
+        isPidNsInit: true,
+        pidNs: pidNsStr,
+      }),
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": badSandboxPid, "pid-namespace": pidNsNum })),
+      null,
+      `forbidden pidVal=${badSandboxPid} must be rejected`,
+    );
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), false);
+    assert.equal(kills.length, 0, `forbidden pidVal=${badSandboxPid} must emit 0 signals`);
+  }
+
+  // Missing pid-namespace in --info-fd fails closed
+  {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) => ({
+        state: "S",
+        ppid: pid === outerPid ? selfPid : outerPid,
+        pgid: pid,
+        startTime: pid === outerPid ? "1000" : "1005",
+        isPidNsInit: true,
+        pidNs: pidNsStr,
+      }),
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid })), null);
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), false);
+    assert.equal(kills.length, 0);
+  }
+
+  // (c) PID-reuse protection on re-read: startTime mismatch, isPidNsInit:false, wrong pid-namespace, ENOENT/null
+  const reuseMutations: Array<{
+    name: string;
+    mutate: (cur: SandboxProcIdentity) => SandboxProcIdentity | null;
+  }> = [
+    { name: "startTime mismatch", mutate: (cur) => ({ ...cur, startTime: "9999999" }) },
+    { name: "isPidNsInit false", mutate: (cur) => ({ ...cur, isPidNsInit: false }) },
+    { name: "different pid-namespace", mutate: (cur) => ({ ...cur, pidNs: "pid:[4026530000]" }) },
+    { name: "missing pidNs (readlink failed)", mutate: (cur) => ({ ...cur, pidNs: null }) },
+    { name: "ENOENT / zombie (null)", mutate: () => null },
+  ];
+
+  for (const scenario of reuseMutations) {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    let currentSandbox: SandboxProcIdentity | null = {
+      state: "S",
+      ppid: outerPid,
+      pgid: sandboxPid,
+      startTime: "1005",
+      isPidNsInit: true,
+      pidNs: pidNsStr,
+    };
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) => {
+        if (pid === outerPid) {
+          return {
+            state: "S",
+            ppid: selfPid,
+            pgid: outerPid,
+            startTime: "1000",
+            isPidNsInit: false,
+            pidNs: "pid:[4026531836]",
+          };
+        }
+        if (pid === sandboxPid) return currentSandbox;
+        return null;
+      },
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      sandboxPid,
+    );
+    // Simulate PID reuse / exit before signalVerifiedSandbox
+    currentSandbox = scenario.mutate(currentSandbox!);
+    assert.equal(
+      guard.signalVerifiedSandbox("SIGKILL"),
+      false,
+      `${scenario.name}: signalVerifiedSandbox must refuse to signal`,
+    );
+    assert.equal(guard.getSandboxPid(), null, `${scenario.name}: sandboxPid must be cleared`);
+    assert.equal(kills.length, 0, `${scenario.name}: 0 signals must be sent`);
+  }
+
+  // (d) startTime < outerStartTime and wrong ppid while outerPid alive rejected at recordInfoJson
+  {
+    const guardEarlyStart = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) =>
+        pid === outerPid
+          ? { state: "S", ppid: selfPid, pgid: outerPid, startTime: "2000", isPidNsInit: false, pidNs: "pid:[1]" }
+          : { state: "S", ppid: outerPid, pgid: sandboxPid, startTime: "1999", isPidNsInit: true, pidNs: pidNsStr },
+    });
+    assert.equal(
+      guardEarlyStart.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      null,
+      "sandbox startTime < outerStartTime must be rejected",
+    );
+
+    const guardWrongPpid = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) =>
+        pid === outerPid
+          ? { state: "S", ppid: selfPid, pgid: outerPid, startTime: "2000", isPidNsInit: false, pidNs: "pid:[1]" }
+          : { state: "S", ppid: 77777, pgid: sandboxPid, startTime: "2005", isPidNsInit: true, pidNs: pidNsStr },
+    });
+    assert.equal(
+      guardWrongPpid.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      null,
+      "sandbox ppid !== outerPid while outerPid alive must be rejected",
+    );
+  }
+
+  // (e) Pre-setsid pgid (pgid === outerPid !== sandboxPid) must NOT signal -sandboxPid; post-setsid signals both
+  {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    let pgid = outerPid;
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) =>
+        pid === outerPid
+          ? { state: "S", ppid: selfPid, pgid: outerPid, startTime: "1000", isPidNsInit: false, pidNs: "pid:[1]" }
+          : { state: "S", ppid: outerPid, pgid, startTime: "1005", isPidNsInit: true, pidNs: pidNsStr },
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      sandboxPid,
+    );
+    assert.equal(guard.signalVerifiedSandbox("SIGTERM"), true);
+    assert.deepEqual(kills, [{ pid: sandboxPid, sig: "SIGTERM" }], "pre-setsid must not kill(-sandboxPid)");
+
+    kills.length = 0;
+    pgid = sandboxPid;
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), true);
+    assert.deepEqual(kills, [
+      { pid: -sandboxPid, sig: "SIGKILL" },
+      { pid: sandboxPid, sig: "SIGKILL" },
+    ]);
+  }
+
+  // (f) Normal exit of outerPid (code !== null, signal === null) blocks ALL subsequent sandbox & outer signals
+  for (const exitCode of [0, 1]) {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) =>
+        pid === outerPid
+          ? { state: "S", ppid: selfPid, pgid: outerPid, startTime: "1000", isPidNsInit: false, pidNs: "pid:[1]" }
+          : { state: "S", ppid: outerPid, pgid: sandboxPid, startTime: "1005", isPidNsInit: true, pidNs: pidNsStr },
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      sandboxPid,
+    );
+    guard.markChildExit(exitCode, null);
+    assert.equal(guard.isChildExited(), true);
+    assert.equal(guard.isChildExitedNormally(), true);
+    assert.equal(guard.getSandboxPid(), null);
+    assert.equal(guard.signalOuter("SIGKILL"), false);
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), false);
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      null,
+      "late recordInfoJson after normal outer exit must be ignored",
+    );
+    assert.equal(kills.length, 0, `normal exit code=${exitCode} must emit 0 signals`);
+  }
+
+  // (g) Signal death of outerPid (code === null, signal === "SIGTERM") STILL allows killing verified orphaned sandboxPid
+  {
+    const kills: Array<{ pid: number; sig: string }> = [];
+    const guard = createSandboxProcessKiller({
+      outerPid,
+      selfPid,
+      readProcIdentity: (pid) =>
+        pid === outerPid
+          ? { state: "S", ppid: selfPid, pgid: outerPid, startTime: "1000", isPidNsInit: false, pidNs: "pid:[1]" }
+          : { state: "S", ppid: 1, pgid: sandboxPid, startTime: "1005", isPidNsInit: true, pidNs: pidNsStr },
+      killProcess: (pid, sig) => kills.push({ pid, sig }),
+    });
+    guard.markChildExit(null, "SIGTERM");
+    assert.equal(guard.isChildExited(), true);
+    assert.equal(guard.isChildExitedNormally(), false);
+    assert.equal(
+      guard.recordInfoJson(JSON.stringify({ "child-pid": sandboxPid, "pid-namespace": pidNsNum })),
+      sandboxPid,
+      "reparented orphaned sandboxPid after outerPid signal death must still be accepted",
+    );
+    assert.equal(guard.signalOuter("SIGKILL"), false, "exited outerPid must not be signaled");
+    assert.equal(guard.signalVerifiedSandbox("SIGKILL"), true, "verified live orphan sandbox must be killed");
+    assert.deepEqual(kills, [
+      { pid: -sandboxPid, sig: "SIGKILL" },
+      { pid: sandboxPid, sig: "SIGKILL" },
+    ]);
+  }
+});
+
+test("PLUG-485 (signal-safety) runtime integration: PID-reuse blocks sandbox kill and mid-loop cancel skips remaining prepareDepsCache dirs", async (t) => {
+  if (!HAS_REAL_BWRAP) {
+    t.skip("bwrap unavailable");
+    return;
+  }
+  const root = makeTempDir("orch-sig-int-");
+  const dataDir = join(root, "worker-data");
+  const tempDir = join(root, "worker-temp");
+  const { repo, candidateSha } = initGitTestRepo(root);
+  const repoKey = sha256Hex("repo:sig-int");
+
+  // (a) Simulate PID reuse on a live bwrap run: killProcess must NOT be invoked for sandboxPid/-sandboxPid
+  let capturedSandboxPid: number | null = null;
+  let capturedOuterPid = 0;
+  let simulateReuse = false;
+  const recordedSignals: Array<{ pid: number; sig: string }> = [];
+  let onReady: (() => void) | null = null;
+
+  const runtime = createWorkerHostRuntime({
+    killGraceMs: 150,
+    kernelBootId: "boot-sig-int",
+    daemonInstanceId: "inst-sig-int",
+    readSandboxProcIdentity: (pid) => {
+      const real = readSandboxProcIdentity(pid);
+      if (simulateReuse && capturedSandboxPid !== null && pid === capturedSandboxPid && real) {
+        return { ...real, startTime: String(BigInt(real.startTime) + 1n) };
+      }
+      return real;
+    },
+    killProcess: (pid, sig) => {
+      recordedSignals.push({ pid, sig });
+      process.kill(pid, sig);
+    },
+    onCheckSandboxReady: (info) => {
+      capturedOuterPid = info.outerPid;
+      capturedSandboxPid = info.sandboxPid;
+      const fn = onReady;
+      onReady = null;
+      fn?.();
+    },
+  });
+  const hostCtx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir, tempDir },
+    experimental_emitSignal: async () => {},
+    experimental_watch: async () => ({ dispose: async () => {} }),
+    experimental_retainWorker: () => ({ dispose: async () => {} }),
+  };
+  const client: WorkerPoolHostClient = {
+    call: async (method, input) =>
+      (await runtime.handlers[method](input as never, hostCtx as never)) as never,
+  };
+  await streamGitBundle({
+    repoPath: repo,
+    repoKey,
+    hostId: "worker-a",
+    hostClient: client,
+    candidateSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+  });
+
+  const leaseId = "lease-sig-reuse";
+  const cmd = "sh -c 'sleep 30 & echo ok > /workspace/.ready.tmp && mv /workspace/.ready.tmp /workspace/.ready && wait'";
+  const binding = await computeExpectedCheckBinding(repo, candidateSha, cmd);
+  const readyPromise = new Promise<void>((r) => {
+    onReady = r;
+  });
+  const runPromise = runtime.handlers["worker-pool.runCheck"](
+    {
+      leaseId,
+      repoKey,
+      candidateSha,
+      command: cmd,
+      checkScriptSha256: binding.checkScriptSha256,
+      lockfileSha256: binding.lockfileSha256,
+      checksTimeoutMs: 60_000,
+    },
+    hostCtx as never,
+  );
+  await readyPromise;
+  assert.ok(capturedSandboxPid !== null && capturedSandboxPid > 1, "live bwrap must report verified sandboxPid");
+  assert.ok(capturedOuterPid > 1 && capturedOuterPid !== capturedSandboxPid);
+  await waitForFile(join(resolveEphemeralWorktreeDir(tempDir, leaseId), ".ready"));
+
+  // Flip on simulated PID reuse right before cancelCheck; outerPid kill triggers PR_SET_PDEATHSIG so process still exits cleanly
+  simulateReuse = true;
+  await runtime.handlers["worker-pool.cancelCheck"]({ leaseId }, hostCtx as never);
+  const out = await runPromise;
+  assert.equal(out.ok, true);
+  assert.equal(out.verdict?.leaseAliveAtFinish, false);
+  const sandboxSignals = recordedSignals.filter(
+    (s) => s.pid === capturedSandboxPid || s.pid === -capturedSandboxPid!,
+  );
+  assert.equal(
+    sandboxSignals.length,
+    0,
+    `PID-reuse simulation must block all signals to sandboxPid (${capturedSandboxPid}), got ${JSON.stringify(sandboxSignals)}`,
+  );
+  await runtime.dispose();
+
+  // (b) Cancellation during first prepareDepsCache directory stops loop before second directory
+  const multiRepo = join(root, "multi-repo");
+  mkdirSync(join(multiRepo, "pkg-a"), { recursive: true });
+  mkdirSync(join(multiRepo, "pkg-b"), { recursive: true });
+  gitSync(multiRepo, ["init", "-q", "-b", "main"]);
+  gitSync(multiRepo, ["config", "user.email", "agent@bb.local"]);
+  gitSync(multiRepo, ["config", "user.name", "BB Agent"]);
+  const lockA = JSON.stringify({
+    name: "pkg-a",
+    lockfileVersion: 3,
+    packages: { "": { name: "pkg-a", version: "1.0.0" } },
+  });
+  const lockB = JSON.stringify({
+    name: "pkg-b",
+    lockfileVersion: 3,
+    packages: { "": { name: "pkg-b", version: "1.0.0" } },
+  });
+  writeFileSync(join(multiRepo, "pkg-a", "package.json"), JSON.stringify({ name: "pkg-a", version: "1.0.0" }));
+  writeFileSync(join(multiRepo, "pkg-a", "package-lock.json"), lockA);
+  writeFileSync(join(multiRepo, "pkg-b", "package.json"), JSON.stringify({ name: "pkg-b", version: "1.0.0" }));
+  writeFileSync(join(multiRepo, "pkg-b", "package-lock.json"), lockB);
+  gitSync(multiRepo, ["add", "."]);
+  gitSync(multiRepo, ["commit", "-q", "-m", "multi-deps"]);
+  const multiSha = gitSync(multiRepo, ["rev-parse", "HEAD"]);
+  const multiRepoKey = sha256Hex("repo:multi-deps-cancel");
+
+  let installCalls = 0;
+  const cancelLeaseId = "lease-deps-cancel";
+  const multiRuntime = createWorkerHostRuntime({
+    kernelBootId: "boot-deps",
+    daemonInstanceId: "inst-deps",
+    installDepsInSandbox: async ({ tmpBuildDir }) => {
+      installCalls += 1;
+      mkdirSync(join(tmpBuildDir, "node_modules"), { recursive: true });
+      await multiRuntime.handlers["worker-pool.cancelCheck"]({ leaseId: cancelLeaseId }, hostCtx as never);
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    },
+  });
+  const multiClient: WorkerPoolHostClient = {
+    call: async (method, input) =>
+      (await multiRuntime.handlers[method](input as never, hostCtx as never)) as never,
+  };
+  await streamGitBundle({
+    repoPath: multiRepo,
+    repoKey: multiRepoKey,
+    hostId: "worker-a",
+    hostClient: multiClient,
+    candidateSha: multiSha,
+    bundleMaxBytes: 10 * 1024 * 1024,
+  });
+  const multiBinding = await computeExpectedCheckBinding(multiRepo, multiSha, "true");
+  const multiOut = await multiRuntime.handlers["worker-pool.runCheck"](
+    {
+      leaseId: cancelLeaseId,
+      repoKey: multiRepoKey,
+      candidateSha: multiSha,
+      command: "true",
+      checkScriptSha256: multiBinding.checkScriptSha256,
+      lockfileSha256: multiBinding.lockfileSha256,
+      checksTimeoutMs: 60_000,
+    },
+    hostCtx as never,
+  );
+  assert.equal(multiOut.ok, true);
+  assert.equal(multiOut.verdict?.leaseAliveAtFinish, false);
+  assert.equal(installCalls, 1, "cancelCheck during first deps dir must skip second deps dir");
+  await multiRuntime.dispose();
 });

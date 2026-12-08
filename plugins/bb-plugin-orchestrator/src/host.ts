@@ -20,7 +20,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { freemem, hostname as osHostname } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -115,6 +115,274 @@ export interface BackingDiskReading {
   error: "host-backing-disk-stale" | "host-backing-disk-unreadable" | null;
 }
 
+export interface SandboxProcIdentity {
+  state: string;
+  ppid: number;
+  pgid: number;
+  startTime: string;
+  isPidNsInit: boolean;
+  pidNs: string | null;
+}
+
+export function isValidSignalTargetPid(
+  pid: unknown,
+  selfPid: number = process.pid,
+): pid is number {
+  return (
+    typeof pid === "number" &&
+    Number.isSafeInteger(pid) &&
+    pid > 1 &&
+    pid !== selfPid
+  );
+}
+
+export function parseSandboxProcIdentity(
+  statRaw: string,
+  statusRaw: string,
+  pidNsLink: string | null,
+): SandboxProcIdentity | null {
+  const rparen = statRaw.lastIndexOf(")");
+  if (rparen < 0) return null;
+  const fields = statRaw.slice(rparen + 1).trim().split(/\s+/);
+  if (fields.length < 20) return null;
+  const state = fields[0] ?? "";
+  if (!state || state === "Z" || state === "X" || state === "x") return null;
+  const ppid = Number(fields[1]);
+  const pgid = Number(fields[2]);
+  const startTime = fields[19] ?? "";
+  if (
+    !Number.isSafeInteger(ppid) ||
+    !Number.isSafeInteger(pgid) ||
+    !/^\d+$/.test(startTime)
+  ) {
+    return null;
+  }
+  let isPidNsInit = false;
+  const nsMatch = /^NSpid:\s+(.+)$/m.exec(statusRaw);
+  if (nsMatch && nsMatch[1]) {
+    const tokens = nsMatch[1].trim().split(/\s+/);
+    const nsPids = tokens.map((s) => (/^\d+$/.test(s) ? Number(s) : NaN));
+    if (nsPids.every((n) => Number.isSafeInteger(n) && n > 0)) {
+      isPidNsInit = nsPids.length >= 2 && nsPids[nsPids.length - 1] === 1;
+    }
+  }
+  const pidNs =
+    typeof pidNsLink === "string" && /^pid:\[\d+\]$/.test(pidNsLink.trim())
+      ? pidNsLink.trim()
+      : null;
+  return {
+    state,
+    ppid,
+    pgid,
+    startTime,
+    isPidNsInit,
+    pidNs,
+  };
+}
+
+export function readSandboxProcIdentity(pid: number): SandboxProcIdentity | null {
+  if (process.platform !== "linux") return null;
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  let statRaw: string;
+  let statusRaw: string;
+  try {
+    statRaw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    statusRaw = readFileSync(`/proc/${pid}/status`, "utf8");
+  } catch {
+    return null;
+  }
+  let pidNsLink: string | null = null;
+  try {
+    pidNsLink = readlinkSync(`/proc/${pid}/ns/pid`);
+  } catch {
+    pidNsLink = null;
+  }
+  return parseSandboxProcIdentity(statRaw, statusRaw, pidNsLink);
+}
+
+export interface SandboxSignalGuardOptions {
+  outerPid: number | null;
+  selfPid?: number;
+  readProcIdentity?: (pid: number) => SandboxProcIdentity | null;
+  killProcess?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
+}
+
+export function createSandboxProcessKiller(opts: SandboxSignalGuardOptions) {
+  const selfPid = opts.selfPid ?? process.pid;
+  const readProcId = opts.readProcIdentity ?? readSandboxProcIdentity;
+  const killProc =
+    opts.killProcess ??
+    ((pid: number, sig: "SIGTERM" | "SIGKILL") => {
+      process.kill(pid, sig);
+    });
+  const validOuterPid = isValidSignalTargetPid(opts.outerPid, selfPid)
+    ? opts.outerPid
+    : null;
+  const outerIdentity =
+    validOuterPid !== null ? readProcId(validOuterPid) : null;
+  const outerStartTime =
+    outerIdentity && /^\d+$/.test(outerIdentity.startTime)
+      ? outerIdentity.startTime
+      : null;
+
+  let sandboxPid: number | null = null;
+  let sandboxStartTime: string | null = null;
+  let sandboxPidNs: string | null = null;
+  let childExited = false;
+  let childExitedNormally = false;
+
+  const clearSandbox = () => {
+    sandboxPid = null;
+    sandboxStartTime = null;
+    sandboxPidNs = null;
+  };
+
+  const recordInfoJson = (rawJson: string): number | null => {
+    if (childExitedNormally || validOuterPid === null) {
+      clearSandbox();
+      return null;
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const value = JSON.parse(rawJson);
+      if (!value || typeof value !== "object") return null;
+      parsed = value as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    const pidVal = parsed["child-pid"];
+    if (
+      !isValidSignalTargetPid(pidVal, selfPid) ||
+      pidVal === validOuterPid ||
+      pidVal === opts.outerPid
+    ) {
+      return null;
+    }
+    const pidNsVal = parsed["pid-namespace"];
+    let expectedPidNs: string | null = null;
+    if (
+      typeof pidNsVal === "number" &&
+      Number.isSafeInteger(pidNsVal) &&
+      pidNsVal > 0
+    ) {
+      expectedPidNs = `pid:[${pidNsVal}]`;
+    } else if (typeof pidNsVal === "string" && /^[1-9]\d*$/.test(pidNsVal)) {
+      expectedPidNs = `pid:[${pidNsVal}]`;
+    }
+    if (expectedPidNs === null) {
+      return null;
+    }
+    const id = readProcId(pidVal);
+    if (
+      !id ||
+      !id.isPidNsInit ||
+      !/^\d+$/.test(id.startTime) ||
+      !id.pidNs ||
+      id.pidNs !== expectedPidNs
+    ) {
+      return null;
+    }
+    if (
+      outerStartTime !== null &&
+      BigInt(id.startTime) < BigInt(outerStartTime)
+    ) {
+      return null;
+    }
+    if (id.ppid !== validOuterPid && !childExited) {
+      const outerCur = readProcId(validOuterPid);
+      const outerStillAlive =
+        outerCur !== null &&
+        (outerStartTime === null || outerCur.startTime === outerStartTime);
+      if (outerStillAlive) {
+        return null;
+      }
+    }
+    sandboxPid = pidVal;
+    sandboxStartTime = id.startTime;
+    sandboxPidNs = expectedPidNs;
+    return sandboxPid;
+  };
+
+  const markChildExit = (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): void => {
+    childExited = true;
+    if (code !== null && signal === null) {
+      childExitedNormally = true;
+      clearSandbox();
+    }
+  };
+
+  const signalOuter = (sig: "SIGTERM" | "SIGKILL"): boolean => {
+    if (
+      childExited ||
+      validOuterPid === null ||
+      !isValidSignalTargetPid(validOuterPid, selfPid)
+    ) {
+      return false;
+    }
+    try {
+      killProc(-validOuterPid, sig);
+    } catch {}
+    try {
+      killProc(validOuterPid, sig);
+    } catch {}
+    return true;
+  };
+
+  const signalVerifiedSandbox = (sig: "SIGTERM" | "SIGKILL"): boolean => {
+    if (
+      childExitedNormally ||
+      sandboxPid === null ||
+      sandboxStartTime === null ||
+      sandboxPidNs === null
+    ) {
+      return false;
+    }
+    const targetPid = sandboxPid;
+    if (
+      !isValidSignalTargetPid(targetPid, selfPid) ||
+      (validOuterPid !== null && targetPid === validOuterPid)
+    ) {
+      clearSandbox();
+      return false;
+    }
+    const cur = readProcId(targetPid);
+    if (
+      !cur ||
+      !cur.isPidNsInit ||
+      cur.startTime !== sandboxStartTime ||
+      !cur.pidNs ||
+      cur.pidNs !== sandboxPidNs
+    ) {
+      clearSandbox();
+      return false;
+    }
+    if (cur.pgid === targetPid) {
+      try {
+        killProc(-targetPid, sig);
+      } catch {}
+    }
+    try {
+      killProc(targetPid, sig);
+    } catch {}
+    return true;
+  };
+
+  return {
+    getOuterPid: () => validOuterPid,
+    getOuterStartTime: () => outerStartTime,
+    getSandboxPid: () => sandboxPid,
+    isChildExited: () => childExited,
+    isChildExitedNormally: () => childExitedNormally,
+    recordInfoJson,
+    markChildExit,
+    signalOuter,
+    signalVerifiedSandbox,
+  };
+}
+
 export interface HostRuntimeOptions {
   monotonicNowMs?: () => number;
   wallNowMs?: () => number;
@@ -147,6 +415,8 @@ export interface HostRuntimeOptions {
     worktreeDir: string;
   }) => void;
   onLeaseWatchdogTick?: () => void;
+  readSandboxProcIdentity?: (pid: number) => SandboxProcIdentity | null;
+  killProcess?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
 }
 
 function defaultMonotonicNowMs(): number {
@@ -2047,48 +2317,45 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         const policy: DepsInstallScriptsPolicy =
           input.depsInstallScripts ?? "ignore";
         const depsMounts: { hostNodeModulesDir: string; relDir: string }[] = [];
-        const cancelledBeforeDeps =
+        const isRunCancelled = () =>
           disposed ||
           lease.killedByLease ||
           lease.cancelled ||
-          context.signal?.aborted;
-        if (!cancelledBeforeDeps) {
-          for (const relDir of targetDepsDirs) {
-            const lockBuf = lockBuffersByDir.get(relDir);
-            if (!lockBuf) continue;
-            const mount = await prepareDepsCache({
-              cacheRoot,
-              worktreeDir: ephemeralWorktree,
-              treeMap,
-              relDir,
-              lockBuf,
-              policy,
-            });
-            await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
-            depsMounts.push(mount);
-          }
+          Boolean(context.signal?.aborted);
+        for (const relDir of targetDepsDirs) {
+          if (isRunCancelled()) break;
+          const lockBuf = lockBuffersByDir.get(relDir);
+          if (!lockBuf) continue;
+          const mount = await prepareDepsCache({
+            cacheRoot,
+            worktreeDir: ephemeralWorktree,
+            treeMap,
+            relDir,
+            lockBuf,
+            policy,
+          });
+          if (isRunCancelled()) break;
+          await ensureSafeWorktreeMountPoint(ephemeralWorktree, relDir);
+          depsMounts.push(mount);
         }
 
-        // Rewrite alternates to in-sandbox `/git-cache-objects` and unset host remote URL
-        await fsp.writeFile(
-          join(ephemeralWorktree, ".git", "objects", "info", "alternates"),
-          "/git-cache-objects\n",
-          "utf8",
-        );
-        await runCommandAsync("git", [
-          "-C",
-          ephemeralWorktree,
-          "config",
-          "--unset",
-          "remote.origin.url",
-        ]);
+        if (!isRunCancelled()) {
+          // Rewrite alternates to in-sandbox `/git-cache-objects` and unset host remote URL
+          await fsp.writeFile(
+            join(ephemeralWorktree, ".git", "objects", "info", "alternates"),
+            "/git-cache-objects\n",
+            "utf8",
+          );
+          await runCommandAsync("git", [
+            "-C",
+            ephemeralWorktree,
+            "config",
+            "--unset",
+            "remote.origin.url",
+          ]);
+        }
 
-        if (
-          disposed ||
-          lease.killedByLease ||
-          lease.cancelled ||
-          context.signal?.aborted
-        ) {
+        if (isRunCancelled()) {
           lease.leaseAliveAtFinish = false;
           const verdict: RemoteCheckVerdict = {
             candidateSha: input.candidateSha,
@@ -2148,43 +2415,34 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             return;
           }
           const outerPid = child.pid ?? null;
-          lease.pgid = outerPid;
+          const signalGuard = createSandboxProcessKiller({
+            outerPid,
+            readProcIdentity: opts.readSandboxProcIdentity,
+            killProcess: opts.killProcess,
+          });
+          lease.pgid = signalGuard.getOuterPid();
 
           // Track the inner sandbox PID 1 reported via `--info-fd 3`.
           // With `--unshare-pid --new-session --die-with-parent`, killing the outer
           // `bwrap` process before it finishes setup can orphan the inner PID-1
           // process in its own session (`sid != outerPid`) before `PR_SET_PDEATHSIG`
           // is armed. Waiting for `--info-fd` (with a bounded startup fallback) and
-          // signaling both `-outerPid` and `-sandboxPid`/`sandboxPid` prevents orphans.
-          let sandboxPid: number | null = null;
+          // signaling only verified outer/sandbox identities prevents both orphans
+          // and PID-reuse signals against unrelated processes.
           let infoFdDone = false;
-          let childExited = false;
+          let settled = false;
           let killRequested = false;
           let killDispatched = false;
           let startupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
           let graceTimer: ReturnType<typeof setTimeout> | null = null;
 
           const sendKillSignals = (sig: "SIGTERM" | "SIGKILL") => {
-            if (outerPid && !childExited) {
-              try {
-                process.kill(-outerPid, sig);
-              } catch {}
-              try {
-                process.kill(outerPid, sig);
-              } catch {}
-            }
-            if (sandboxPid) {
-              try {
-                process.kill(-sandboxPid, sig);
-              } catch {}
-              try {
-                process.kill(sandboxPid, sig);
-              } catch {}
-            }
+            signalGuard.signalOuter(sig);
+            signalGuard.signalVerifiedSandbox(sig);
           };
 
           const dispatchKill = () => {
-            if (killDispatched) return;
+            if (killDispatched || settled) return;
             killDispatched = true;
             if (startupFallbackTimer) {
               clearTimeout(startupFallbackTimer);
@@ -2193,14 +2451,16 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             sendKillSignals("SIGTERM");
             graceTimer = setTimeout(() => {
               graceTimer = null;
+              if (settled) return;
               sendKillSignals("SIGKILL");
             }, killGraceMs);
             graceTimer.unref?.();
           };
 
           const requestKill = () => {
+            if (settled) return;
             killRequested = true;
-            if (infoFdDone || sandboxPid !== null) {
+            if (infoFdDone || signalGuard.getSandboxPid() !== null) {
               dispatchKill();
             } else if (!startupFallbackTimer) {
               startupFallbackTimer = setTimeout(() => {
@@ -2216,29 +2476,21 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           const infoStream = child.stdio[3];
           let infoBuf = "";
           const finishInfo = () => {
-            if (infoFdDone) return;
+            if (infoFdDone || settled) return;
             infoFdDone = true;
             if (startupFallbackTimer) {
               clearTimeout(startupFallbackTimer);
               startupFallbackTimer = null;
             }
-            try {
-              const parsed = JSON.parse(infoBuf) as Record<string, unknown>;
-              const pidVal = parsed["child-pid"];
-              if (
-                typeof pidVal === "number" &&
-                Number.isSafeInteger(pidVal) &&
-                pidVal > 0
-              ) {
-                sandboxPid = pidVal;
-              }
-            } catch {}
+            const wasKillDispatchedBeforeInfo = killDispatched;
+            const verifiedSandboxPid = signalGuard.recordInfoJson(infoBuf);
             opts.onCheckSandboxReady?.({
               leaseId: input.leaseId,
               outerPid: outerPid ?? 0,
-              sandboxPid,
+              sandboxPid: verifiedSandboxPid,
               worktreeDir: ephemeralWorktree,
             });
+            if (settled) return;
             if (
               killRequested ||
               disposed ||
@@ -2249,13 +2501,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
               killRequested = true;
               if (!killDispatched) {
                 dispatchKill();
-              } else if (sandboxPid) {
-                try {
-                  process.kill(-sandboxPid, "SIGKILL");
-                } catch {}
-                try {
-                  process.kill(sandboxPid, "SIGKILL");
-                } catch {}
+              } else if (wasKillDispatchedBeforeInfo) {
+                signalGuard.signalVerifiedSandbox("SIGKILL");
               }
             }
           };
@@ -2323,6 +2570,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           timeoutTimer.unref?.();
 
           const cleanupTimers = () => {
+            settled = true;
+            infoFdDone = true;
             clearTimeout(timeoutTimer);
             if (startupFallbackTimer) {
               clearTimeout(startupFallbackTimer);
@@ -2332,23 +2581,28 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
               clearTimeout(graceTimer);
               graceTimer = null;
             }
+            if (
+              infoStream &&
+              "destroy" in infoStream &&
+              typeof infoStream.destroy === "function"
+            ) {
+              try {
+                infoStream.destroy();
+              } catch {}
+            }
             killActiveProcess = () => {};
             context.signal?.removeEventListener("abort", onAbort);
           };
 
-          child.once("exit", () => {
-            childExited = true;
-            if (killRequested && sandboxPid) {
-              try {
-                process.kill(-sandboxPid, "SIGKILL");
-              } catch {}
-              try {
-                process.kill(sandboxPid, "SIGKILL");
-              } catch {}
+          child.once("exit", (code, signal) => {
+            signalGuard.markChildExit(code, signal);
+            if (killRequested && !settled) {
+              signalGuard.signalVerifiedSandbox("SIGKILL");
             }
           });
 
           child.once("error", (err) => {
+            if (settled) return;
             cleanupTimers();
             resolveExec({
               exitCode: null,
@@ -2360,6 +2614,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           });
 
           child.once("close", (code) => {
+            if (settled) return;
             cleanupTimers();
             resolveExec({
               exitCode: code,
