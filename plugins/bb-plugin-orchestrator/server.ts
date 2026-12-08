@@ -27,7 +27,8 @@ import {
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
 import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
-import { parsePolicy, getNodeTimeoutSeconds, type PolicyLoad } from "./src/policy.js";
+import { parsePolicy, getNodeTimeoutSeconds, isSpecLevel, type PolicyLoad } from "./src/policy.js";
+import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
   effectiveRouteTrust,
   parseZeroLeakPrivacy,
@@ -232,6 +233,7 @@ import {
   runReleaseNote,
   runResume,
   runRunQueue,
+  recoverSpecAmendState,
   resolveTransition,
   extractCounters,
   type WorkGraphMode,
@@ -417,6 +419,21 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       ok: z.literal(true),
       task: z.any(),
+    }),
+  },
+  "recover-spec-amend": {
+    input: z.object({
+      taskKey: z.string(),
+      codeTip: z.string().optional(),
+      callerThreadId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      outcome: z.string().optional(),
+      preSpecAmendSha: z.string().optional(),
+      previousPreSpecAmendSha: z.string().optional(),
+      nextCommand: z.string().optional(),
+      nextStep: z.string(),
     }),
   },
   /** Additive housekeeping contract: safety-critical protection facts for
@@ -3860,11 +3877,58 @@ export async function createPlugin(
         !existing || trackerStatusIsOpen(trackerStatus)
           ? await trackerRouteViaCli(bbCli, input.taskKey)
           : null;
+      // PLUG-480 §31.9 п.3.2: the async observer proves the code tip before
+      // the synchronous mirror opens a post-code amendment.  continue_from
+      // is evidence for the writer only, never for pre_spec_amend_sha.
+      let verifiedCodeTip: string | null | undefined;
+      let specAmendOpenFailure: "git-error" | "ambiguous" | "no-code" | undefined;
+      const reopening = closed && trackerStatusIsOpen(trackerStatus);
+      const coordinatorThreadId = row?.coordinator_thread_id ?? input.coordinatorThreadId ?? "";
+      // A missing queue row is only treated as post-code when an accepted
+      // contract S1 survives in task_spec_contracts (§31.9 PLUG-480 п.3.3);
+      // executor evidence alone keeps the regular first adoption.  An
+      // existing row follows applyShadowSpecAmendLifecycle (п.3.2): the tip is
+      // proven whenever the task carries any post-code evidence.
+      const synthesizedOpening = existing ? null : synthesizeSpecEvidenceTask(store, input.taskKey, {
+        policy: policyLoad.policy,
+        projectId,
+        coordinatorThreadId,
+      })?.task ?? null;
+      const openingTask = existing ??
+        (synthesizedOpening && resolveSpecAmendBaselineSha(store, synthesizedOpening) ? synthesizedOpening : null);
+      const openingEvidence = collectSpecPostCodeEvidence(store, input.taskKey, policyLoad.policy, existing);
+      if (
+        openingTask &&
+        openingEvidence.anyEvidence &&
+        isSpecLevel(policyLoad.policy, input.level) &&
+        (openingTask.node !== "spec" || reopening)
+      ) {
+        let openingPayload: Record<string, unknown> = {};
+        try {
+          openingPayload = openingTask.payload ? JSON.parse(openingTask.payload) : {};
+        } catch {}
+        if (!openingPayload.pre_spec_amend_sha || reopening) {
+          // No process.cwd fallback here: adoption evidence must be checked in
+          // the task project repository, never in whichever repository happened
+          // to host the server process.
+          const wt = await resolveWorktreeContext(coordinatorThreadId, projectId, undefined).catch(() => null);
+          if (!wt?.repoRoot) {
+            specAmendOpenFailure = "git-error";
+          } else {
+            const tip = await findVerifiedCodeTip(store, cmdRunner, wt.repoRoot, openingTask, policyLoad.policy);
+            if (!tip.ok) {
+              specAmendOpenFailure = tip.reason === "ambiguous" ? "ambiguous" : "git-error";
+            } else {
+              verifiedCodeTip = tip.sha;
+              if (!tip.sha) specAmendOpenFailure = "no-code";
+            }
+          }
+        }
+      }
       shadowObserveDelegate(store, {
         taskKey: input.taskKey,
         projectId,
-        coordinatorThreadId:
-          row?.coordinator_thread_id ?? input.coordinatorThreadId ?? "",
+        coordinatorThreadId,
         level: input.level,
         reviewKind,
         noCode: input.noCode,
@@ -3877,6 +3941,8 @@ export async function createPlugin(
         policy: policyLoad.policy,
         mode,
         now: now(),
+        verifiedCodeTip,
+        specAmendOpenFailure,
       });
     } catch (e) {
       bb.log.warn(`orchestrator: shadow observe delegate: ${describeError(e)}`);
@@ -4168,6 +4234,47 @@ export async function createPlugin(
       repoRoot,
       mergeBaseBranch,
     };
+  };
+
+  /**
+   * PLUG-480: recovery is a real CAS write, so an unverified cwd is not a
+   * repository context.  Prefer the thread/project resolution without the cwd
+   * fallback.  A caller cwd is accepted only when its git common-dir identity
+   * is identical to the coordinator worktree binding recorded for this task.
+   */
+  const resolveSpecAmendRecoveryRepoContext = async (
+    task: TaskQueueRow,
+    projectId?: string | null,
+    callCwd?: string | null,
+  ): Promise<{ repoRoot: string; mergeBaseBranch?: string } | null> => {
+    const trusted = await resolveWorktreeContext(
+      task.coordinator_thread_id,
+      projectId ?? undefined,
+      undefined,
+    ).catch(() => null);
+    if (trusted?.repoRoot && await resolveRepoIdentity(cmdRunner, trusted.repoRoot)) return trusted;
+    if (!callCwd) return null;
+    const rev = await cmdRunner
+      .run("git", ["rev-parse", "--show-toplevel"], { cwd: callCwd })
+      .catch(() => null);
+    const cwdRepoRoot = rev && rev.exitCode === 0 ? rev.stdout.trim() : "";
+    if (!cwdRepoRoot) return null;
+    const binding = worktreeStore.liveByThread(task.coordinator_thread_id);
+    const references = new Set<string>();
+    if (binding && (!projectId || binding.project_id === projectId)) {
+      if (binding.worktree_path) references.add(binding.worktree_path);
+      if (binding.repo_root) references.add(binding.repo_root);
+    }
+    if (references.size === 0) return null;
+    const cwdIdentity = await resolveRepoIdentity(cmdRunner, cwdRepoRoot);
+    if (!cwdIdentity) return null;
+    for (const reference of references) {
+      const referenceIdentity = await resolveRepoIdentity(cmdRunner, reference);
+      if (referenceIdentity && referenceIdentity === cwdIdentity) {
+        return { repoRoot: cwdRepoRoot };
+      }
+    }
+    return null;
   };
 
   // §14 merge — deliberately NOT on the `delegate` queue (§16.8): the
@@ -4969,12 +5076,21 @@ export async function createPlugin(
     },
     async ownerApprove(input) {
       const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const queuedTask = store.getTask(input.taskKey.toUpperCase());
+      const wtCtx = await resolveWorktreeContext(
+        queuedTask?.coordinator_thread_id,
+        taskPid ?? undefined,
+        undefined,
+      ).catch(() => null);
       const res = await runApprove(input.taskKey, input.comment, {
         store,
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
         policy: policyLoad.policy,
+        cmd: cmdRunner,
+        repoRoot: wtCtx?.repoRoot,
+        resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
       if (res.task?.coordinator_thread_id) {
         pushToThread(
@@ -4991,11 +5107,17 @@ export async function createPlugin(
     },
     async ownerReject(input) {
       const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      // PLUG-480: the code-tip proof for a return into spec runs only in the
+      // task repository confirmed by the coordinator binding — never in the
+      // server process cwd.
       const res = await runReject(input.taskKey, input.target, input.reason, {
         store,
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
+        policy: policyLoad.policy,
+        cmd: cmdRunner,
+        resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
       if (res.task?.coordinator_thread_id) {
         pushToThread(
@@ -5034,11 +5156,15 @@ export async function createPlugin(
     },
     async ownerResume(input) {
       const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      // PLUG-480: same confirmed-repository rule as ownerReject (rule 76).
       const res = await runResume(input.taskKey, input.target, {
         store,
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
+        policy: policyLoad.policy,
+        cmd: cmdRunner,
+        resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
       if (res.task?.coordinator_thread_id) {
         pushToThread(
@@ -5089,6 +5215,66 @@ export async function createPlugin(
       return {
         ok: true as const,
         task: res.task,
+      };
+    },
+    async "recover-spec-amend"(input) {
+      const taskKey = normalizeTaskKey(input.taskKey);
+      const task = store.getTask(taskKey);
+      if (!task) {
+        throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
+      }
+      const taskPid = await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log });
+      const mode = getWorkGraphMode(taskPid);
+      if (mode === "off") {
+        throw new OrchestratorError(
+          "graph-disabled",
+          "управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
+        );
+      }
+      const callerThreadId = input.callerThreadId ?? null;
+      const isOwner = callerThreadId === null;
+      if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
+        throw new OrchestratorError("permission-denied", "permission-denied: owner-or-coordinator-only");
+      }
+      const active = store.activeByTaskKey(taskKey);
+      if (active) {
+        throw new OrchestratorError(
+          "task-busy",
+          `task-busy: по задаче ${taskKey} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
+        );
+      }
+      const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
+        task,
+        taskPid,
+        null,
+      );
+      if (!recoveryRepoCtx?.repoRoot) {
+        throw new OrchestratorError(
+          "git-error",
+          `git-error: невозможно восстановить amendment задачи ${taskKey}: подтверждённый репозиторий проекта недоступен; восстановление не выполнялось`,
+          "Восстанови рабочую копию проекта задачи или запусти CLI из подтверждённой рабочей копии; запись не выполнялась",
+        );
+      }
+      let previousPreSpecAmendSha: string | undefined;
+      try {
+        const payload = task.payload ? JSON.parse(task.payload) : null;
+        if (payload && typeof payload.pre_spec_amend_sha === "string") previousPreSpecAmendSha = payload.pre_spec_amend_sha;
+      } catch {}
+      const result = await recoverSpecAmendState(
+        { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyLoad.policy, mode, now },
+        task,
+        { actor: isOwner ? "owner" : `coordinator:${callerThreadId}`, codeTip: input.codeTip },
+      );
+      if (!result.ok) {
+        throw new OrchestratorError(result.reason, result.nextStep, result.nextCommand, result.candidates ? { candidates: result.candidates } : undefined);
+      }
+      return {
+        ok: true as const,
+        outcome: result.outcome,
+        ...(result.preSpecAmendSha ? { preSpecAmendSha: result.preSpecAmendSha } : {}),
+        ...(previousPreSpecAmendSha ? { previousPreSpecAmendSha } : {}),
+        ...(result.nextCommand ? { nextCommand: result.nextCommand } : {}),
+        nextStep: result.nextStep,
       };
     },
     async taskDetails(input) {
@@ -6001,6 +6187,11 @@ export async function createPlugin(
           "bb orchestrator reject <KEY> [--target spec|design|code] --reason <reason> [--json]",
       },
       {
+        name: "recover-spec-amend",
+        summary: "Восстановить цикл правки спецификации после кода",
+        usage: "bb orchestrator recover-spec-amend <KEY> [--code-tip <sha>] [--json]",
+      },
+      {
         name: "resume",
         summary: t("cli.helpResumeS"),
         usage:
@@ -6120,6 +6311,7 @@ export async function createPlugin(
             "enqueue",
             "dequeue",
             "reroute",
+            "recover-spec-amend",
             "defer",
             "reject",
             "resume",
@@ -7873,6 +8065,102 @@ abandoned: ${res.reported
               };
         }
 
+        if (cmd === "recover-spec-amend") {
+          const taskKey = positional[1]?.toUpperCase();
+          if (!taskKey) {
+            throw new OrchestratorError(
+              "invalid-arguments",
+              "укажи ключ задачи: bb orchestrator recover-spec-amend <KEY> [--code-tip <sha>] [--json]",
+            );
+          }
+          const task = store.getTask(taskKey);
+          if (!task) {
+            throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
+          }
+          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const mode = getWorkGraphMode(taskProjId);
+          if (mode === "off") {
+            throw new OrchestratorError(
+              "graph-disabled",
+              "управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
+            );
+          }
+          const callerThreadId = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
+          const isOwner = !callerThreadId;
+          if (!isOwner && callerThreadId !== task.coordinator_thread_id) {
+            throw new OrchestratorError("permission-denied", "permission-denied: owner-or-coordinator-only");
+          }
+          const active = store.activeByTaskKey(taskKey);
+          if (active) {
+            throw new OrchestratorError(
+              "task-busy",
+              `task-busy: по задаче ${taskKey} уже выполняется раздача #${active.id}; сначала отмени её: bb orchestrator cancel ${active.id}`,
+            );
+          }
+          const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
+            task,
+            taskProjId,
+            ctx.cwd ?? null,
+          );
+          if (!recoveryRepoCtx?.repoRoot) {
+            throw new OrchestratorError(
+              "git-error",
+              `git-error: невозможно восстановить amendment задачи ${taskKey}: репозиторий проекта недоступен или cwd не подтверждён как репозиторий задачи; восстановление не выполнялось`,
+              "Запусти команду из рабочей копии проекта задачи или восстанови координаторский worktree; запись не выполнялась",
+            );
+          }
+          const repoRoot = recoveryRepoCtx.repoRoot;
+          let previousPreSpecAmendSha: string | null = null;
+          try {
+            const payload = task.payload ? JSON.parse(task.payload) : null;
+            if (payload && typeof payload.pre_spec_amend_sha === "string") previousPreSpecAmendSha = payload.pre_spec_amend_sha;
+          } catch {}
+          const result = await recoverSpecAmendState(
+            {
+              store,
+              cmd: cmdRunner,
+              repoRoot,
+              policy: policyLoad.policy,
+              mode,
+              now,
+            },
+            task,
+            {
+              actor: isOwner ? "owner" : `coordinator:${callerThreadId}`,
+              codeTip: flag("--code-tip"),
+            },
+          );
+          if (!result.ok) {
+            throw new OrchestratorError(
+              result.reason,
+              result.nextStep,
+              result.nextCommand,
+              result.candidates ? { candidates: result.candidates } : undefined,
+            );
+          }
+          const body = {
+            ok: true,
+            outcome: result.outcome,
+            pre_spec_amend_sha: result.preSpecAmendSha ?? null,
+            previous_pre_spec_amend_sha: previousPreSpecAmendSha,
+            nextCommand: result.nextCommand ?? null,
+            nextStep: result.nextStep,
+          };
+          return json
+            ? jsonOk(body)
+            : {
+                exitCode: 0,
+                stdout:
+                  `recover-spec-amend ${taskKey}: ${result.outcome}` +
+                  `${result.preSpecAmendSha ? `, pre=${result.preSpecAmendSha}` : ""}
+` +
+                  `${result.nextStep}
+` +
+                  `${result.nextCommand ? `${result.nextCommand}
+` : ""}`,
+              };
+        }
+
         if (cmd === "reject") {
           const taskKey = positional[1];
           if (!taskKey) {
@@ -7882,11 +8170,16 @@ abandoned: ${res.reported
             );
           }
           const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          // PLUG-480: caller cwd counts only when its git identity matches the
+          // coordinator binding of the task; no process.cwd() fallback.
           const res = await runReject(taskKey, flag("--target"), flag("--reason"), {
             store,
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
+            policy: policyLoad.policy,
+            cmd: cmdRunner,
+            resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
           });
           return json
             ? jsonOk({ ...res, ...(res.nextCommand ? { next_command: res.nextCommand } : {}) })
@@ -7906,20 +8199,22 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator resume <KEY> [--target <t>]",
             );
           }
+          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
           const wtCtx = await resolveWorktreeContext(
-            ctx.threadId,
-            ctx.projectId,
+            store.getTask(taskKey.toUpperCase())?.coordinator_thread_id,
+            taskProjId ?? undefined,
             ctx.cwd,
           ).catch(() => null);
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
           const res = await runResume(taskKey, flag("--target"), {
             store,
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
+            policy: policyLoad.policy,
             reopen: argv.includes("--reopen"),
             cmd: cmdRunner,
             repoRoot: wtCtx?.repoRoot,
+            resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
           });
           return json
             ? jsonOk(res)
@@ -7938,12 +8233,20 @@ abandoned: ${res.reported
             );
           }
           const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const wtCtx = await resolveWorktreeContext(
+            store.getTask(taskKey.toUpperCase())?.coordinator_thread_id,
+            taskProjId ?? undefined,
+            ctx.cwd,
+          ).catch(() => null);
           const res = await runApprove(taskKey, flag("--comment"), {
             store,
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
             policy: policyLoad.policy,
+            cmd: cmdRunner,
+            repoRoot: wtCtx?.repoRoot ?? ctx.cwd,
+            resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
           });
           return json
             ? jsonOk(res)

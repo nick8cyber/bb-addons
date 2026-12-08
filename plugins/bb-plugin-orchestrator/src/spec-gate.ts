@@ -21,6 +21,7 @@ import type {
 import { normalizeTaskKey } from "./store.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import { isSpecLevel, type Policy } from "./policy.js";
+import { levelRoleForShadow } from "./level-role-shadow.js";
 import {
   normalizeAcceptanceDir,
   type ResolvedProject,
@@ -192,6 +193,380 @@ function payloadObject(raw: string | null | undefined): Record<string, unknown> 
   } catch {
     return {};
   }
+}
+
+
+/** PLUG-480: a real commit SHA, never the synthetic `sha-code-*` rehearsal marker. */
+export function isRealResultSha(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) && !value.startsWith("sha-code-");
+}
+
+function realContractSha(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+}
+
+export interface SpecPostCodeEvidence {
+  acceptedContract: boolean;
+  executorEvidence: boolean;
+  taskEvidence: boolean;
+  anyEvidence: boolean;
+  contractSpecSha: string | null;
+}
+
+/**
+ * PLUG-480: evidence visible in SQLite even when recovery/replant lost the
+ * task_queue row.  An accepted contract alone is suspicious because the row
+ * loss also destroys task_queue.result_sha; a done executor result is direct
+ * code evidence.  The scan is deliberately read-only.
+ */
+export function collectSpecPostCodeEvidence(
+  store: DelegationStore,
+  taskKey: string,
+  policy?: Policy | null,
+  task?: Pick<TaskQueueRow, "payload" | "result_sha"> | null,
+): SpecPostCodeEvidence {
+  const key = normalizeTaskKey(taskKey);
+  const contract = store.getSpecContract(key);
+  const contractSpecSha = contract?.spec_sha && realContractSha(contract.spec_sha)
+    ? contract.spec_sha
+    : null;
+  const acceptedContract = Boolean(
+    contractSpecSha &&
+    typeof contract?.approval_id === "string" &&
+    contract.approval_id.trim(),
+  );
+  const executorEvidence = store.delegationsByTask(key).some((row) =>
+    row.status === "done" &&
+    isRealResultSha(row.result_sha) &&
+    levelRoleForShadow(row.level, policy) === "executor" &&
+    !isSpecLevel(policy, row.level),
+  );
+  const payload = payloadObject(task?.payload);
+  const taskEvidence = Boolean(
+    isRealResultSha(task?.result_sha) ||
+    isRealResultSha(payload.result_sha) ||
+    isRealResultSha(payload.spec_amended_sha),
+  );
+  return {
+    acceptedContract,
+    executorEvidence,
+    taskEvidence,
+    anyEvidence: acceptedContract || executorEvidence || taskEvidence,
+    contractSpecSha,
+  };
+}
+
+/**
+ * PLUG-480: minimal read-only task view for evidence checks when the queue
+ * row itself is absent.  It is never inserted; only task_key/payload/result_sha
+ * and the store-backed delegation/contract lookups are semantically relevant.
+ */
+export function synthesizeSpecEvidenceTask(
+  store: DelegationStore,
+  taskKey: string,
+  opts: {
+    policy?: Policy | null;
+    projectId?: string | null;
+    coordinatorThreadId?: string | null;
+  } = {},
+): { task: TaskQueueRow; evidence: SpecPostCodeEvidence } | null {
+  const key = normalizeTaskKey(taskKey);
+  const evidence = collectSpecPostCodeEvidence(store, key, opts.policy, null);
+  if (!evidence.anyEvidence) return null;
+  const contract = store.getSpecContract(key);
+  const latestDelegation = store.delegationsByTask(key)[0];
+  const task: TaskQueueRow = {
+    task_key: key,
+    project_id: opts.projectId ?? contract?.project_id ?? latestDelegation?.project_id ?? "",
+    coordinator_thread_id: opts.coordinatorThreadId ?? latestDelegation?.coordinator_thread_id ?? "",
+    route: "feature",
+    level: "complex",
+    node: "start",
+    status: "running",
+    priority: 100,
+    depends_on: null,
+    confirmation_mode: "manual",
+    branch: null,
+    interaction_id: null,
+    spec_sha: contract?.spec_sha ?? null,
+    acceptance_sha: null,
+    result_sha: null,
+    release_note: null,
+    spec_attempts: 0,
+    spec_review_rounds: 0,
+    code_attempts: 0,
+    check_attempts: 0,
+    code_review_rounds: 0,
+    design_check_rounds: 0,
+    release_attempts: 0,
+    entered_at: 0,
+    deadline_at: null,
+    node_alarm_at: null,
+    deferred_by: null,
+    deferred_reason: null,
+    payload: null,
+    created_at: 0,
+    updated_at: 0,
+  };
+  return { task, evidence };
+}
+
+/** PLUG-480 §31.9 п.1: accepted-contract baseline S1 for amendment ancestry checks. */
+export function resolveSpecAmendBaselineSha(
+  store: DelegationStore,
+  task: Pick<TaskQueueRow, "task_key" | "payload" | "spec_sha">,
+): string | null {
+  const payload = payloadObject(task.payload);
+  const candidates = [
+    store.getSpecContract(task.task_key)?.spec_sha,
+    payload.previous_spec_sha,
+    task.spec_sha,
+    payload.spec_sha,
+  ];
+  for (const value of candidates) {
+    if (realContractSha(value)) return value;
+  }
+  return null;
+}
+
+export type CodeTipSource = "spec_amended_sha" | "result_sha" | "payload.result_sha" | "delegation";
+
+export type VerifiedCodeTipResult =
+  | { ok: true; sha: string; source: CodeTipSource; delegationId?: number; candidates: string[] }
+  | { ok: true; sha: null; candidates: [] }
+  | { ok: false; reason: "git-error"; detail: string }
+  | { ok: false; reason: "ambiguous"; candidates: string[] };
+
+type VerifiedCandidate = {
+  sha: string;
+  source: CodeTipSource;
+  delegationId?: number;
+  order: number;
+  delegationTime?: number;
+  delegationSortId?: number;
+};
+
+async function gitCommitExists(
+  cmd: CmdRunner,
+  repoRoot: string,
+  sha: string,
+): Promise<"yes" | "missing" | "error"> {
+  try {
+    const res = await cmd.run("git", ["rev-parse", "-q", "--verify", `${sha}^{commit}`], { cwd: repoRoot });
+    if (res.timedOut) return "error";
+    if (res.exitCode === 0 && res.stdout.trim().length === 40) return "yes";
+    if (res.exitCode === 1) return "missing";
+    return "error";
+  } catch {
+    return "error";
+  }
+}
+
+async function gitIsAncestor(
+  cmd: CmdRunner,
+  repoRoot: string,
+  ancestor: string,
+  descendant: string,
+): Promise<"yes" | "no" | "error"> {
+  try {
+    const res = await cmd.run("git", ["merge-base", "--is-ancestor", ancestor, descendant], { cwd: repoRoot });
+    if (res.timedOut) return "error";
+    if (res.exitCode === 0) return "yes";
+    if (res.exitCode === 1) return "no";
+    return "error";
+  } catch {
+    return "error";
+  }
+}
+
+/**
+ * PLUG-480 §31.9: the proven code tip of a task.  Completed executor
+ * delegations are evidence even when recovery/replant cleared task.result_sha;
+ * the winner is the unique ancestry maximum, never a source-priority pick.
+ */
+export async function findVerifiedCodeTip(
+  store: DelegationStore,
+  cmd: CmdRunner,
+  repoRoot: string,
+  task: TaskQueueRow,
+  policy: Policy | null | undefined,
+  opts?: { baselineSha?: string | null },
+): Promise<VerifiedCodeTipResult> {
+  const payload = payloadObject(task.payload);
+  const baseline = opts?.baselineSha !== undefined
+    ? (opts.baselineSha && realContractSha(opts.baselineSha) ? opts.baselineSha : null)
+    : resolveSpecAmendBaselineSha(store, task);
+
+  const bySha = new Map<string, VerifiedCandidate>();
+  const push = (shaValue: unknown, source: CodeTipSource, order: number, meta: Partial<VerifiedCandidate> = {}): void => {
+    if (typeof shaValue !== "string" || !/^[0-9a-f]{40}$/i.test(shaValue) || shaValue.startsWith("sha-code-")) return;
+    const sha = shaValue.trim();
+    if (!bySha.has(sha)) bySha.set(sha, { sha, source, order, ...meta });
+  };
+
+  push(payload.spec_amended_sha, "spec_amended_sha", 0);
+  push(task.result_sha, "result_sha", 1);
+  push(payload.result_sha, "payload.result_sha", 2);
+
+  const rows = store.delegationsByTask(task.task_key)
+    .filter((row) =>
+      row.status === "done" &&
+      levelRoleForShadow(row.level, policy) === "executor" &&
+      !isSpecLevel(policy, row.level) &&
+      typeof row.result_sha === "string" &&
+      /^[0-9a-f]{40}$/i.test(row.result_sha),
+    )
+    .sort((a, b) => {
+      const ta = a.finished_at ?? a.updated_at ?? 0;
+      const tb = b.finished_at ?? b.updated_at ?? 0;
+      if (tb !== ta) return tb - ta;
+      return b.id - a.id;
+    })
+    .slice(0, 20);
+  rows.forEach((row, index) => {
+    const existing = row.result_sha ? bySha.get(row.result_sha) : undefined;
+    push(row.result_sha, "delegation", 10 + index, {
+      delegationId: row.id,
+      delegationTime: row.finished_at ?? row.updated_at ?? 0,
+      delegationSortId: row.id,
+    });
+    if (existing) {
+      existing.delegationId ??= row.id;
+      existing.delegationTime ??= row.finished_at ?? row.updated_at ?? 0;
+      existing.delegationSortId ??= row.id;
+    }
+  });
+
+  const candidates = [...bySha.values()];
+  const surviving: VerifiedCandidate[] = [];
+  for (const candidate of candidates) {
+    const exists = await gitCommitExists(cmd, repoRoot, candidate.sha);
+    if (exists === "error") {
+      return { ok: false, reason: "git-error", detail: `git rev-parse failed for ${candidate.sha}` };
+    }
+    if (exists === "missing") continue;
+    if (baseline) {
+      const ancestor = await gitIsAncestor(cmd, repoRoot, baseline, candidate.sha);
+      if (ancestor === "error") {
+        return { ok: false, reason: "git-error", detail: `git merge-base failed for ${baseline}..${candidate.sha}` };
+      }
+      if (ancestor === "no") continue;
+    }
+    surviving.push(candidate);
+  }
+
+  const chosenRecord = payload.spec_amend_code_tip;
+  const chosenSha =
+    chosenRecord && typeof chosenRecord === "object" && !Array.isArray(chosenRecord) &&
+    typeof (chosenRecord as Record<string, unknown>).sha === "string"
+      ? ((chosenRecord as Record<string, unknown>).sha as string)
+      : null;
+  const rejected = new Set(
+    chosenRecord && typeof chosenRecord === "object" && !Array.isArray(chosenRecord) &&
+    Array.isArray((chosenRecord as Record<string, unknown>).rejected)
+      ? ((chosenRecord as Record<string, unknown>).rejected as unknown[]).filter((x): x is string => typeof x === "string")
+      : [],
+  );
+  let filtered = surviving;
+  if (chosenSha && surviving.some((c) => c.sha === chosenSha)) {
+    const kept: VerifiedCandidate[] = [];
+    for (const candidate of surviving) {
+      if (!rejected.has(candidate.sha) || candidate.sha === chosenSha) {
+        kept.push(candidate);
+        continue;
+      }
+      const ancestor = await gitIsAncestor(cmd, repoRoot, candidate.sha, chosenSha);
+      if (ancestor === "error") {
+        return { ok: false, reason: "git-error", detail: `git merge-base failed for ${candidate.sha}..${chosenSha}` };
+      }
+      if (ancestor === "yes") kept.push(candidate);
+    }
+    filtered = kept;
+  }
+
+  if (filtered.length === 0) return { ok: true, sha: null, candidates: [] };
+
+  const ordered = [...filtered].sort((a, b) => {
+    const ad = a.delegationTime !== undefined;
+    const bd = b.delegationTime !== undefined;
+    if (ad && bd) {
+      if ((b.delegationTime ?? 0) !== (a.delegationTime ?? 0)) return (b.delegationTime ?? 0) - (a.delegationTime ?? 0);
+      return (b.delegationSortId ?? 0) - (a.delegationSortId ?? 0);
+    }
+    if (ad !== bd) return ad ? -1 : 1;
+    return a.order - b.order;
+  });
+
+  let tip = ordered[0]!;
+  for (const candidate of ordered.slice(1)) {
+    const forward = await gitIsAncestor(cmd, repoRoot, tip.sha, candidate.sha);
+    if (forward === "error") {
+      return { ok: false, reason: "git-error", detail: `git merge-base failed for ${tip.sha}..${candidate.sha}` };
+    }
+    if (forward === "yes") tip = candidate;
+  }
+  const divergent: string[] = [];
+  for (const candidate of ordered) {
+    if (candidate.sha === tip.sha) continue;
+    const backward = await gitIsAncestor(cmd, repoRoot, candidate.sha, tip.sha);
+    if (backward === "error") {
+      return { ok: false, reason: "git-error", detail: `git merge-base failed for ${candidate.sha}..${tip.sha}` };
+    }
+    if (backward === "no") divergent.push(candidate.sha);
+  }
+  if (divergent.length > 0) {
+    return { ok: false, reason: "ambiguous", candidates: [tip.sha, ...divergent] };
+  }
+  return {
+    ok: true,
+    sha: tip.sha,
+    source: tip.source,
+    ...(tip.delegationId !== undefined ? { delegationId: tip.delegationId } : {}),
+    candidates: ordered.map((c) => c.sha),
+  };
+}
+
+export type AdmissibleAmendBaseResult =
+  | { ok: true; admissible: true; codeTip: string; candidates: string[] }
+  | { ok: true; admissible: false; reason: "no-code" | "not-a-commit" | "not-descendant" | "dirty-range"; codeTip: string | null; candidates: string[] }
+  | { ok: false; reason: "git-error" | "ambiguous"; detail?: string; candidates?: string[] };
+
+/** PLUG-480: M is admissible only as C itself or a clean docs-only descendant of C. */
+export async function isAdmissibleAmendBase(
+  store: DelegationStore,
+  cmd: CmdRunner,
+  repoRoot: string,
+  task: TaskQueueRow,
+  policy: Policy | null | undefined,
+  baseSha: string,
+  opts?: { baselineSha?: string | null; codeTip?: string | null },
+): Promise<AdmissibleAmendBaseResult> {
+  const tip = opts?.codeTip
+    ? { ok: true as const, sha: opts.codeTip, source: "result_sha" as const, candidates: [opts.codeTip] }
+    : await findVerifiedCodeTip(store, cmd, repoRoot, task, policy, opts);
+  if (!tip.ok) return tip.reason === "ambiguous"
+    ? { ok: false, reason: "ambiguous", candidates: tip.candidates }
+    : { ok: false, reason: "git-error", detail: tip.detail };
+  if (!tip.sha) return { ok: true, admissible: false, reason: "no-code", codeTip: null, candidates: [] };
+  const exists = await gitCommitExists(cmd, repoRoot, baseSha);
+  if (exists === "error") return { ok: false, reason: "git-error", detail: `git rev-parse failed for ${baseSha}` };
+  if (exists === "missing") {
+    return { ok: true, admissible: false, reason: "not-a-commit", codeTip: tip.sha, candidates: tip.candidates };
+  }
+  if (baseSha === tip.sha) {
+    return { ok: true, admissible: true, codeTip: tip.sha, candidates: tip.candidates };
+  }
+  const ancestor = await gitIsAncestor(cmd, repoRoot, tip.sha, baseSha);
+  if (ancestor === "error") return { ok: false, reason: "git-error", detail: `git merge-base failed for ${tip.sha}..${baseSha}` };
+  if (ancestor === "no") {
+    return { ok: true, admissible: false, reason: "not-descendant", codeTip: tip.sha, candidates: tip.candidates };
+  }
+  const range = await inspectSpecReviewRange(cmd, repoRoot, tip.sha, baseSha);
+  if (!range.ok) {
+    if (range.reason === "git-error") return { ok: false, reason: "git-error", detail: `git range inspection failed for ${tip.sha}..${baseSha}` };
+    return { ok: true, admissible: false, reason: "dirty-range", codeTip: tip.sha, candidates: tip.candidates };
+  }
+  return { ok: true, admissible: true, codeTip: tip.sha, candidates: tip.candidates };
 }
 
 /** §31.9 (PLUG-432): accepted spec baseline, including a revoked contract during a post-code amendment cycle. */
@@ -448,7 +823,7 @@ export async function inspectSpecReviewRange(
     for (const file of allRangeFiles) classify(file, false);
 
     // 3) Net diff between base and head
-    const diffRes = await cmd.run("git", ["diff", "--name-only", baseSha, headSha], { cwd: repoRoot });
+    const diffRes = await cmd.run("git", ["diff", "--name-only", "--no-renames", baseSha, headSha], { cwd: repoRoot });
     if (diffRes.timedOut || diffRes.exitCode !== 0) return result(false, "git-error");
 
     const changedFiles = diffRes.stdout
@@ -1425,10 +1800,10 @@ async function resolveAutoSpecReviewHint(
 ): Promise<string> {
   const key = normalizeTaskKey(taskKey);
   const createSpecHint = `сначала создай коммит спецификации: bb orchestrator delegate ${key} --level spec`;
-  if (input.workGraphMode === "strict") {
-    return strictSpecRecoveryHint(input, taskRow, key, opts.cause);
+  const strictMode = input.workGraphMode === "strict";
+  if (!input.cmd || !input.repoRoot) {
+    return strictMode ? strictSpecRecoveryHint(input, taskRow, key, opts.cause) : createSpecHint;
   }
-  if (!input.cmd || !input.repoRoot) return createSpecHint;
 
   let payloadObj: any = input.payload;
   if (typeof payloadObj === "string") {
@@ -1442,6 +1817,40 @@ async function resolveAutoSpecReviewHint(
     try {
       payloadObj = JSON.parse(taskRow.payload);
     } catch {}
+  }
+
+  // PLUG-480 §31.9 п.6.3: hints are read-only consumers.  They compute the
+  // effective recovery base with dryRun and never write SQLite.
+  let recoveredPreSpecAmendSha: string | undefined;
+  if (taskRow && payloadObj?.pre_spec_amend_sha && input.workGraphMode !== "off") {
+    const recoveryModule = await import("./spec-amend-recovery.js");
+    const recovery = await recoveryModule.recoverSpecAmendState(
+      {
+        store: input.store,
+        cmd: input.cmd,
+        repoRoot: input.repoRoot,
+        policy: input.policy,
+        mode: strictMode ? "strict" : "shadow",
+      },
+      taskRow,
+      { actor: "spec-gate:hint", dryRun: true },
+    );
+    if (!recovery.ok) {
+      if (recovery.reason === "git-error") {
+        throw new OrchestratorError(
+          "git-error",
+          `git-error: не удалось проверить цикл правки спецификации задачи ${key}; состояние не изменено`,
+          recovery.nextCommand,
+        );
+      }
+      return recovery.nextStep;
+    }
+    if (recovery.nextCommand) return recovery.nextCommand;
+    if (strictMode) return recovery.nextStep;
+    recoveredPreSpecAmendSha = recovery.preSpecAmendSha;
+  }
+  if (strictMode) {
+    return strictSpecRecoveryHint(input, taskRow, key, opts.cause);
   }
 
   const payloadSpecSha =
@@ -1466,19 +1875,30 @@ async function resolveAutoSpecReviewHint(
 
   // PLUG-432 hints: once code exists the next spec edit is a docs-only
   // commit on top of that code.  `--fresh` is offered only before code.
-  const preSpecAmendSha =
+  const preSpecAmendSha = recoveredPreSpecAmendSha ?? (
     payloadObj && typeof payloadObj.pre_spec_amend_sha === "string"
       ? fullCommitSha(payloadObj.pre_spec_amend_sha) ?? payloadObj.pre_spec_amend_sha
-      : undefined;
-  const delegatedCodeSha = input.store.delegationsByTask?.(key).find((row) =>
-    row.status === "done" &&
-    ["complex", "medium", "simple", "high"].includes(row.level) &&
-    fullCommitSha(row.result_sha),
-  )?.result_sha ?? undefined;
-  const submittedCodeSha =
-    fullCommitSha(taskRow?.result_sha) ??
-    (payloadObj && typeof payloadObj.result_sha === "string" ? fullCommitSha(payloadObj.result_sha) : undefined) ??
-    fullCommitSha(delegatedCodeSha);
+      : undefined
+  );
+  let verifiedCodeSha: string | undefined;
+  if (taskRow) {
+    const tip = await findVerifiedCodeTip(input.store, input.cmd, input.repoRoot, taskRow, input.policy);
+    if (!tip.ok) {
+      if (tip.reason === "git-error") {
+        throw new OrchestratorError(
+          "git-error",
+          `git-error: не удалось доказать кодовую вершину задачи ${key}`,
+          `bb orchestrator recover-spec-amend ${key}`,
+        );
+      }
+      const commands = tip.candidates
+        .map((sha) => `bb orchestrator recover-spec-amend ${key} --code-tip ${sha}`)
+        .join("; ");
+      return `spec-amend-code-tip-ambiguous: расходящиеся кодовые вершины ${tip.candidates.join(", ")}; выбери одну: ${commands}`;
+    }
+    verifiedCodeSha = tip.sha ?? undefined;
+  }
+  const submittedCodeSha = verifiedCodeSha;
   if (preSpecAmendSha) {
     // Open amendment: the review range is strictly pre..H (§31.9 п. 4).  When
     // H carries code on top of pre, the spec writer restarts from pre itself.
@@ -2633,6 +3053,11 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
         plObj.approval_id = approvalId;
         plObj.spec_sha = att.headSha;
         plObj.spec_path = specPath;
+        if (adrPath && adrPath.trim()) {
+          plObj.adr_path = adrPath;
+        } else {
+          delete plObj.adr_path;
+        }
         store.updateTask(freshTaskRow.task_key, {
           spec_sha: att.headSha,
           payload: JSON.stringify(plObj),

@@ -10,7 +10,7 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
-import { DelegationStore } from "../src/store.js";
+import { CoordinatorWorktreeStore, DelegationStore } from "../src/store.js";
 import type { CmdRunner } from "../src/cmd.js";
 import { createPlugin } from "../server.js";
 import { recordSandboxProbe } from "../src/zero-leak-sandbox.js";
@@ -2628,4 +2628,492 @@ test("§35.8 status <KEY> returns graph state, delegations and releases; missing
   const bareBody = JSON.parse(bare.stdout);
   assert.ok(Array.isArray(bareBody.delegations));
   assert.equal(bareBody.task, undefined);
+});
+
+test("PLUG-480 acceptance 9/13: recover-spec-amend CLI and RPC repair a stuck cycle with audit", async () => {
+  const dir = makeTempDir("plug480-cli-repo-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "Tester"]);
+  git(["config", "user.email", "test@example.com"]);
+  const commit = (file: string, text: string, message: string) => {
+    mkdirSync(join(dir, file.split("/").slice(0, -1).join("/") || "."), { recursive: true });
+    writeFileSync(join(dir, file), text);
+    git(["add", file]);
+    git(["commit", "-qm", message]);
+    return git(["rev-parse", "HEAD"]);
+  };
+  commit("README.md", "root\n", "initial");
+  const s1 = commit("docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  git(["checkout", "-qb", "task-code", s1]);
+  const c = commit("src/code.ts", "export const c = 1;\n", "feat: delivered code");
+  git(["checkout", "-q", "main"]);
+  const m = commit("docs/specs/MAIN.md", "main without C\n", "docs: main after S1");
+
+  const { cli } = fakeCli((args) => {
+    if (args.join(" ").startsWith("environment show env_coord")) {
+      return ok(JSON.stringify({ id: "env_coord", path: dir, mergeBaseBranch: "main" }));
+    }
+    return undefined;
+  });
+  const host = await hostWith({ workGraph: "shadow" }, cli, {
+    threads: {
+      get: async (a: { threadId?: string } = {}) => ({
+        id: a.threadId ?? "thr_coord",
+        parentThreadId: null,
+        title: "coordinator",
+        titleFallback: null,
+        originPluginId: null,
+        projectId: "proj_main",
+        environmentId: "env_coord",
+      }),
+    } as any,
+  });
+  const store = new DelegationStore(host.bb.storage.database());
+  const insertStuck = (key: string) => {
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    } as any);
+    store.updateTask(key, {
+      node: "spec",
+      status: "running",
+      result_sha: null,
+      payload: JSON.stringify({
+        pre_spec_amend_sha: m,
+        previous_spec_sha: s1,
+        spec_amend_started_at: 100,
+      }),
+    } as any);
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_main",
+      kind: "behavior_change",
+      specPath: "docs/specs/T.md",
+      specSha: s1,
+      approvalId: `appr:${key}`,
+    });
+    const row = store.insert({
+      taskKey: key,
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      level: "complex",
+      route: "simple",
+      preset: "simple",
+      provider: "p",
+      now: 100,
+    });
+    store.setStatus(row.id, "running");
+    store.setStatusIf(row.id, "running", "done");
+    (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(c, row.id);
+  };
+
+  insertStuck("PLUG-480-CLI");
+  const cliRes = await host.harness.runCli(
+    ["recover-spec-amend", "PLUG-480-CLI", "--json"],
+    { threadId: "thr_coord" },
+  );
+  assert.equal(cliRes.exitCode, 0, `${cliRes.stdout} ${cliRes.stderr}`);
+  const cliBody = JSON.parse(cliRes.stdout);
+  assert.equal(cliBody.outcome, "recovered");
+  assert.equal(cliBody.pre_spec_amend_sha, c);
+  assert.equal(cliBody.nextCommand, `bb orchestrator delegate PLUG-480-CLI --level spec --from ${c}`);
+  const cliTask = store.getTask("PLUG-480-CLI")!;
+  assert.equal(cliTask.result_sha, c);
+  assert.ok(store.listTransitions("PLUG-480-CLI").some((row) => row.reason === "spec-amend-base-recovered"));
+
+  insertStuck("PLUG-480-RPC");
+  const rpcBody = await host.harness.callRpc("recover-spec-amend", {
+    taskKey: "PLUG-480-RPC",
+    callerThreadId: "thr_coord",
+  }) as any;
+  assert.equal(rpcBody.ok, true);
+  assert.equal(rpcBody.outcome, "recovered");
+  assert.equal(rpcBody.preSpecAmendSha, c);
+  assert.equal(store.getTask("PLUG-480-RPC")!.result_sha, c);
+  assert.ok(store.listTransitions("PLUG-480-RPC").some((row) => row.reason === "spec-amend-base-recovered"));
+
+  insertStuck("PLUG-480-DENIED");
+  const denied = await host.harness.runCli(
+    ["recover-spec-amend", "PLUG-480-DENIED", "--json"],
+    { threadId: "thr_other" },
+  );
+  assert.notEqual(denied.exitCode, 0);
+  assert.match(`${denied.stdout} ${denied.stderr}`, /permission-denied/);
+});
+
+test("PLUG-480 review regression: server delegate path rejects post-code spec opening when repo context is unavailable before insert", async () => {
+  const policy = JSON.parse(POLICY_TEXT);
+  policy.levels.spec = { chain: ["simple"] };
+  const host = await hostWith(
+    { workGraph: "shadow", policy: JSON.stringify(policy) },
+    fakeCli().cli,
+    {
+      threads: {
+        get: async (a: { threadId?: string } = {}) => ({
+          id: a.threadId ?? "thr_coord",
+          projectId: "proj_bb",
+          environmentId: "missing_env",
+        }),
+      } as any,
+      projects: { list: async () => [] } as any,
+    },
+  );
+  const store = new DelegationStore(host.bb.storage.database());
+  const key = "P480-SERVER-NO-REPO";
+  const s1 = "1".repeat(40);
+  const c = "2".repeat(40);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: "docs/specs/spec.md",
+    specSha: s1,
+    approvalId: `appr:${key}`,
+  });
+  const done = store.insert({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    level: "complex",
+    route: "simple",
+    preset: "simple",
+    provider: "p",
+  });
+  store.setStatus(done.id, "done");
+  (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(c, done.id);
+  const beforeDelegations = store.delegationsByTask(key).length;
+
+  const res = await host.harness.runCli(
+    ["delegate", key, "--level", "spec", "--from", c, "--json"],
+    { threadId: "thr_coord" },
+  );
+
+  assert.notEqual(res.exitCode, 0, res.stdout);
+  assert.match(`${res.stdout} ${res.stderr}`, /git-error/);
+  assert.equal(store.delegationsByTask(key).length, beforeDelegations, "server path must reject before store.insert");
+  assert.equal(store.getTask(key), null);
+});
+
+test("PLUG-480 review regression: recover-spec-amend rejects wrong cwd and missing RPC repo context before any write", async () => {
+  const dir = makeTempDir("plug480-trusted-repo-");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  git(["config", "user.name", "Tester"]);
+  git(["config", "user.email", "test@example.com"]);
+  const commit = (file: string, text: string, message: string) => {
+    mkdirSync(join(dir, file.split("/").slice(0, -1).join("/") || "."), { recursive: true });
+    writeFileSync(join(dir, file), text);
+    git(["add", file]);
+    git(["commit", "-qm", message]);
+    return git(["rev-parse", "HEAD"]);
+  };
+  commit("README.md", "root\n", "initial");
+  const s1 = commit("docs/specs/T.md", "# S1\n", "docs: accepted spec");
+  git(["checkout", "-qb", "task-code", s1]);
+  const c = commit("src/code.ts", "export const c = 1;\n", "feat: delivered code");
+  git(["checkout", "-q", "main"]);
+  const m = commit("docs/specs/MAIN.md", "main without C\n", "docs: main after S1");
+
+  const foreign = makeTempDir("plug480-foreign-repo-");
+  const foreignGit = (args: string[]) => execFileSync("git", args, { cwd: foreign, encoding: "utf8" }).trim();
+  foreignGit(["init", "-q", "-b", "main"]);
+  foreignGit(["config", "user.name", "Tester"]);
+  foreignGit(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(foreign, "README.md"), "foreign\n");
+  foreignGit(["add", "README.md"]);
+  foreignGit(["commit", "-qm", "foreign initial"]);
+
+  const host = await hostWith(
+    { workGraph: "shadow" },
+    fakeCli().cli,
+    {
+      threads: {
+        get: async (a: { threadId?: string } = {}) => ({
+          id: a.threadId ?? "thr_coord",
+          projectId: "proj_main",
+          environmentId: "missing_env",
+        }),
+      } as any,
+      projects: { list: async () => [] } as any,
+    },
+  );
+  const store = new DelegationStore(host.bb.storage.database());
+  const insertStuck = (key: string) => {
+    store.insertTask({
+      taskKey: key,
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    } as any);
+    store.updateTask(key, {
+      node: "spec",
+      status: "running",
+      result_sha: null,
+      payload: JSON.stringify({
+        pre_spec_amend_sha: m,
+        previous_spec_sha: s1,
+        spec_amend_started_at: 100,
+      }),
+    } as any);
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: "proj_main",
+      kind: "behavior_change",
+      specPath: "docs/specs/T.md",
+      specSha: s1,
+      approvalId: `appr:${key}`,
+    });
+    const row = store.insert({
+      taskKey: key,
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      level: "complex",
+      route: "simple",
+      preset: "simple",
+      provider: "p",
+    });
+    store.setStatus(row.id, "done");
+    (store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(c, row.id);
+  };
+
+  insertStuck("P480-WRONG-CWD");
+  const beforeWrong = store.getTask("P480-WRONG-CWD")!;
+  const beforeWrongTransitions = store.listTransitions("P480-WRONG-CWD").length;
+  const wrong = await host.harness.runCli(
+    ["recover-spec-amend", "P480-WRONG-CWD", "--json"],
+    { threadId: "thr_coord", cwd: foreign },
+  );
+  assert.notEqual(wrong.exitCode, 0, wrong.stdout);
+  assert.match(`${wrong.stdout} ${wrong.stderr}`, /git-error/);
+  const afterWrong = store.getTask("P480-WRONG-CWD")!;
+  assert.equal(afterWrong.payload, beforeWrong.payload, "wrong cwd must not reset or recover the cycle");
+  assert.equal(afterWrong.result_sha, null);
+  assert.equal(store.listTransitions("P480-WRONG-CWD").length, beforeWrongTransitions, "no audit write before git-error");
+
+  const worktrees = new CoordinatorWorktreeStore(host.bb.storage.database());
+  worktrees.register({
+    projectId: "proj_main",
+    coordinatorThreadId: "thr_coord",
+    envId: "missing_env",
+    hostId: "host_test",
+    repoRoot: dir,
+    worktreePath: dir,
+    branch: "main",
+  }, 100);
+  insertStuck("P480-CONFIRMED-CWD");
+  const confirmed = await host.harness.runCli(
+    ["recover-spec-amend", "P480-CONFIRMED-CWD", "--json"],
+    { threadId: "thr_coord", cwd: dir },
+  );
+  assert.equal(confirmed.exitCode, 0, `${confirmed.stdout} ${confirmed.stderr}`);
+  const confirmedBody = JSON.parse(confirmed.stdout);
+  assert.equal(confirmedBody.outcome, "recovered");
+  assert.equal(confirmedBody.pre_spec_amend_sha, c);
+  assert.equal(store.getTask("P480-CONFIRMED-CWD")!.result_sha, c);
+
+  insertStuck("P480-RPC-NO-REPO");
+  const beforeRpc = store.getTask("P480-RPC-NO-REPO")!;
+  const beforeRpcTransitions = store.listTransitions("P480-RPC-NO-REPO").length;
+  await assert.rejects(
+    host.harness.callRpc("recover-spec-amend", {
+      taskKey: "P480-RPC-NO-REPO",
+      callerThreadId: "thr_coord",
+    }),
+    /git-error/,
+  );
+  const afterRpc = store.getTask("P480-RPC-NO-REPO")!;
+  assert.equal(afterRpc.payload, beforeRpc.payload, "RPC without trusted repo context must not write");
+  assert.equal(afterRpc.result_sha, null);
+  assert.equal(store.listTransitions("P480-RPC-NO-REPO").length, beforeRpcTransitions, "no RPC audit write before git-error");
+});
+
+test("PLUG-480 review regression: ownerApprove RPC and approve CLI fail closed before reset when repo context is missing or foreign", async () => {
+  const foreign = makeTempDir("plug480-approve-foreign-");
+  const foreignGit = (args: string[]) => execFileSync("git", args, { cwd: foreign, encoding: "utf8" }).trim();
+  foreignGit(["init", "-q", "-b", "main"]);
+  foreignGit(["config", "user.name", "Tester"]);
+  foreignGit(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(foreign, "README.md"), "foreign\n");
+  foreignGit(["add", "README.md"]);
+  foreignGit(["commit", "-qm", "foreign initial"]);
+
+  const host = await hostWith(
+    { workGraph: "strict" },
+    fakeCli().cli,
+    {
+      threads: {
+        get: async (a: { threadId?: string } = {}) => ({
+          id: a.threadId ?? "coord-thread",
+          projectId: "main-project",
+          environmentId: "missing-env",
+        }),
+      } as any,
+      projects: { list: async () => [] } as any,
+    },
+  );
+  const store = new DelegationStore(host.bb.storage.database());
+  const key = "P480-APPROVE-NO-REPO";
+  const s1 = "1".repeat(40);
+  const c = "2".repeat(40);
+  const s2 = "3".repeat(40);
+  store.insertTask({
+    taskKey: key,
+    projectId: "main-project",
+    coordinatorThreadId: "coord-thread",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "manual",
+  } as any);
+  store.updateTask(key, {
+    node: "owner_gate",
+    status: "waiting_approval",
+    spec_sha: s2,
+    result_sha: c,
+    payload: JSON.stringify({
+      gate_stage: "pre_code",
+      pre_spec_amend_sha: c,
+      previous_spec_sha: s1,
+      spec_amend_started_at: 100,
+    }),
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "main-project",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    specSha: s1,
+    approvalId: `appr:${key}`,
+  });
+  const before = store.getTask(key)!;
+  const beforeTransitions = store.listTransitions(key).length;
+
+  const prevThreadEnv = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    await assert.rejects(
+      host.harness.callRpc("ownerApprove", { taskKey: key }),
+      /spec-gate-violation/,
+    );
+    const afterRpc = store.getTask(key)!;
+    assert.equal(afterRpc.payload, before.payload, "ownerApprove RPC must not reset valid cycle without trusted repo");
+    assert.equal(afterRpc.node, "owner_gate");
+    assert.equal(store.listTransitions(key).length, beforeTransitions);
+
+    const cliRes = await host.harness.runCli(
+      ["approve", key, "--json"],
+      { cwd: foreign },
+    );
+    assert.notEqual(cliRes.exitCode, 0, cliRes.stdout);
+    assert.match(`${cliRes.stdout} ${cliRes.stderr}`, /spec-gate-violation/);
+    const afterCli = store.getTask(key)!;
+    assert.equal(afterCli.payload, before.payload, "approve CLI must not reset valid cycle from a foreign cwd");
+    assert.equal(afterCli.node, "owner_gate");
+    assert.equal(store.listTransitions(key).length, beforeTransitions);
+  } finally {
+    if (prevThreadEnv !== undefined) process.env.BB_THREAD_ID = prevThreadEnv;
+  }
+});
+
+test("PLUG-480 review #4879: ownerReject RPC and reject --target spec CLI never prove the code tip in a foreign cwd", async () => {
+  const foreign = makeTempDir("plug480-reject-foreign-");
+  const foreignGit = (args: string[]) => execFileSync("git", args, { cwd: foreign, encoding: "utf8" }).trim();
+  foreignGit(["init", "-q", "-b", "main"]);
+  foreignGit(["config", "user.name", "Tester"]);
+  foreignGit(["config", "user.email", "test@example.com"]);
+  writeFileSync(join(foreign, "README.md"), "foreign\n");
+  foreignGit(["add", "README.md"]);
+  foreignGit(["commit", "-qm", "foreign initial"]);
+  const foreignHead = foreignGit(["rev-parse", "HEAD"]);
+
+  const host = await hostWith(
+    { workGraph: "strict" },
+    fakeCli().cli,
+    {
+      threads: {
+        get: async (a: { threadId?: string } = {}) => ({
+          id: a.threadId ?? "coord-thread",
+          projectId: "main-project",
+          environmentId: "missing-env",
+        }),
+        send: async () => ({}),
+      } as any,
+      projects: { list: async () => [] } as any,
+    },
+  );
+  const store = new DelegationStore(host.bb.storage.database());
+  const insertReviewTask = (key: string, codeSha: string | null) => {
+    store.insertTask({
+      taskKey: key,
+      projectId: "main-project",
+      coordinatorThreadId: "coord-thread",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "manual",
+    } as any);
+    store.updateTask(key, { node: "review", status: "running", result_sha: null, payload: null } as any);
+    if (codeSha) {
+      const row = store.insert({
+        taskKey: key,
+        coordinatorThreadId: "coord-thread",
+        projectId: "main-project",
+        level: "complex",
+        route: "simple",
+        preset: "simple",
+        provider: "p",
+        now: 200,
+      });
+      store.setStatus(row.id, "done");
+      (host.bb.storage.database() as any).prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(codeSha, row.id);
+    }
+  };
+
+  const prevThreadEnv = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    // RPC: coordinator worktree is unresolvable → git-error, no fallback to process.cwd().
+    const rpcKey = "P480-REJECT-RPC";
+    insertReviewTask(rpcKey, foreignHead);
+    const rpcBefore = store.getTask(rpcKey)!;
+    const rpcTransitions = store.listTransitions(rpcKey).length;
+    await assert.rejects(
+      host.harness.callRpc("ownerReject", { taskKey: rpcKey, target: "spec", reason: "amend" }),
+      /git-error/,
+    );
+    assert.equal(store.getTask(rpcKey)!.node, "review");
+    assert.equal(store.getTask(rpcKey)!.payload, rpcBefore.payload);
+    assert.equal(store.listTransitions(rpcKey).length, rpcTransitions);
+
+    // CLI from a foreign repository cwd: the foreign HEAD is a valid commit
+    // there, but the cwd is not the task repository → git-error, no cycle.
+    const cliRef = "P480-REJECT-CLI";
+    insertReviewTask(cliRef, foreignHead);
+    const cliTransitions = store.listTransitions(cliRef).length;
+    const cliRes = await host.harness.runCli(
+      ["reject", cliRef, "--target", "spec", "--reason", "amend", "--json"],
+      { cwd: foreign },
+    );
+    assert.notEqual(cliRes.exitCode, 0, cliRes.stdout);
+    assert.match(`${cliRes.stdout} ${cliRes.stderr}`, /git-error/);
+    const cliTask = store.getTask(cliRef)!;
+    assert.equal(cliTask.node, "review");
+    assert.equal(JSON.parse(cliTask.payload ?? "{}").pre_spec_amend_sha, undefined, "foreign HEAD never becomes pre_spec_amend_sha");
+    assert.equal(store.listTransitions(cliRef).length, cliTransitions);
+
+    // Without any code evidence the return into spec needs no repository.
+    const noCodeKey = "P480-REJECT-NO-CODE";
+    insertReviewTask(noCodeKey, null);
+    const ok = await host.harness.callRpc("ownerReject", { taskKey: noCodeKey, target: "spec", reason: "amend" }) as any;
+    assert.equal(ok.ok, true);
+    assert.equal(store.getTask(noCodeKey)!.node, "spec");
+    assert.equal(JSON.parse(store.getTask(noCodeKey)!.payload ?? "{}").pre_spec_amend_sha, undefined);
+  } finally {
+    if (prevThreadEnv !== undefined) process.env.BB_THREAD_ID = prevThreadEnv;
+  }
 });

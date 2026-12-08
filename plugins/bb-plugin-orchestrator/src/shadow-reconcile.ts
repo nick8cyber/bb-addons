@@ -33,6 +33,7 @@ import {
 } from "./transition-matrix.js";
 import { resolveMaxReviewRounds, type Policy } from "./policy.js";
 import { resolveHasSpecPath } from "./spec-gate.js";
+import { levelRoleForShadow } from "./level-role-shadow.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import type { WorkGraphOverride } from "./workgraph-mode.js";
 
@@ -156,15 +157,20 @@ function applyShadowSpecAmendLifecycle(opts: {
   target: { node: TaskNode };
   mirror: MirrorState;
   now: number;
+  verifiedCodeTip?: string | null;
+  specAmendOpenFailure?: "git-error" | "ambiguous" | "no-code";
 }): void {
   const { store, task, payload, action, target, mirror, now } = opts;
   if (target.node === "spec" && task.node !== "spec" && !payload.pre_spec_amend_sha) {
-    const delegationId =
-      action.command === "delegate" || action.command === "merge" ? action.delegationId ?? null : null;
-    const continueFrom = delegationId != null ? store.get(delegationId)?.continue_from ?? null : null;
-    const resultSha = isRealShadowResultSha(continueFrom)
-      ? continueFrom
-      : task.result_sha ?? (typeof payload.result_sha === "string" ? payload.result_sha : null);
+    // PLUG-480: continue_from is never the amendment base.  The async server
+    // observer passes the proven tip; the synchronous fallback (unit tests)
+    // keeps the pre-PLUG-480 task.result_sha behavior only when no tip option
+    // was supplied at all.
+    const resultSha = opts.specAmendOpenFailure
+      ? null
+      : opts.verifiedCodeTip !== undefined
+        ? opts.verifiedCodeTip
+        : task.result_sha ?? (typeof payload.result_sha === "string" ? payload.result_sha : null);
     if (isRealShadowResultSha(resultSha)) {
       const previous = store.getSpecContract(task.task_key)?.spec_sha ?? task.spec_sha ??
         (typeof payload.spec_sha === "string" ? payload.spec_sha : null);
@@ -224,19 +230,11 @@ function applyShadowSpecAmendLifecycle(opts: {
 
 /** Роль уровня по политике (§2.3, §27.3) — без импорта workgraph.ts. */
 export function levelRole(level: string, policy?: Policy | null): LevelRole {
-  if (level === "architect") return "architect";
-  if (level === "spec") return "spec";
-  if (level === "research") return "researcher";
-  const pl = policy?.levels?.[level];
-  if (pl?.role === "architect") return "architect";
-  if (pl?.role === "auditor") return "auditor";
-  if (pl?.role === "researcher") return "researcher";
-  if (pl?.role === "executor") return "executor";
-  if (policy?.reviewByLevel && Object.values(policy.reviewByLevel).includes(level)) {
-    return "auditor";
-  }
-  if (level.includes("review") || level === "audit") return "auditor";
-  return "executor";
+  return levelRoleForShadow(level, policy);
+}
+
+function isSpecLevelRuntime(policy: Policy | null | undefined, level: string): boolean {
+  return level === "spec" || policy?.levels?.[level]?.role === "spec";
 }
 
 const TASK_LEVELS = new Set<TaskLevel>([
@@ -795,7 +793,12 @@ export function shadowFollow(
   store: DelegationStore,
   taskKey: string,
   action: ShadowAction,
-  opts: { policy?: Policy | null; now?: number } = {},
+  opts: {
+    policy?: Policy | null;
+    now?: number;
+    verifiedCodeTip?: string | null;
+    specAmendOpenFailure?: "git-error" | "ambiguous" | "no-code";
+  } = {},
 ): FollowResult {
   const key = normalizeTaskKey(taskKey);
   return store.inTransaction(() => {
@@ -859,6 +862,8 @@ export function shadowFollow(
       target,
       mirror,
       now,
+      verifiedCodeTip: opts.verifiedCodeTip,
+      specAmendOpenFailure: opts.specAmendOpenFailure,
     });
     if (
       target.node === "spec" &&
@@ -867,11 +872,22 @@ export function shadowFollow(
     ) {
       mirrorPayload.route_escalated = "feature";
     }
+    const openingSpecAmend = target.node === "spec" && task.node !== "spec" && !payload.pre_spec_amend_sha;
+    const skippedOpenReason = openingSpecAmend && !mirrorPayload.pre_spec_amend_sha &&
+      (opts.specAmendOpenFailure || (opts.verifiedCodeTip !== undefined && !opts.verifiedCodeTip))
+      ? (opts.specAmendOpenFailure ?? "no-code")
+      : null;
+    const transitionReason = skippedOpenReason
+      ? `spec-amend-open-skipped:${skippedOpenReason}`
+      : `shadow-follow:${action.command}`;
     const updates: Partial<TaskQueueRow> = {
       ...counterUpdates(task, action, target, prevMirror),
       ...(mirrorPayload.route_escalated === "feature" && task.route === "fix" ? { route: "feature" as TaskRoute } : {}),
       payload: JSON.stringify(mirrorPayload),
     };
+    // §31.9 PLUG-480 п.3.2: a skipped opening (git-error / ambiguous /
+    // no-code) never freezes the mirror — it follows the node as before and
+    // only the transition reason records why the cycle stayed closed.
     const tr = store.transitionTask(
       {
         taskKey: key,
@@ -880,7 +896,7 @@ export function shadowFollow(
         toNode: target.node,
         toStatus: target.status,
         actor: "shadow:follow",
-        reason: `shadow-follow:${action.command}`,
+        reason: transitionReason,
         transitionPayload: JSON.stringify(transitionPayload),
         updates,
       },
@@ -928,6 +944,10 @@ export interface AdoptInput {
   now?: number;
   /** §32.5.4 п. 3: переоткрытие закрытой записи (задача открыта в трекере) */
   reopen?: boolean;
+  /** PLUG-480: доказанная observer'ом кодовая вершина для открытия amendment */
+  verifiedCodeTip?: string | null;
+  /** PLUG-480: проверка открытия amendment не смогла доказать вершину */
+  specAmendOpenFailure?: "git-error" | "ambiguous" | "no-code";
 }
 
 export function shadowAdopt(store: DelegationStore, input: AdoptInput): TaskQueueRow | null {
@@ -953,13 +973,71 @@ export function shadowAdopt(store: DelegationStore, input: AdoptInput): TaskQueu
       : route === "feature"
         ? "manual"
         : "auto";
-  const payload = {
+  const now = input.now ?? Date.now();
+  const mirror: MirrorState = { dispatched: true, last_verdict: {} };
+  const payload: Record<string, unknown> = {
     origin: SHADOW_ADOPT_ORIGIN,
     adopted_delegation_id: input.delegationId ?? null,
     project_id: input.projectId,
     ...(input.reopen ? { reopened: true } : {}),
-    mirror: { dispatched: true, last_verdict: {} } satisfies MirrorState,
+    mirror,
   };
+  // PLUG-480: adoption is the first entrance into the observable node.  It
+  // must open a post-code amendment through the same lifecycle instead of
+  // materializing a spec row without pre_spec_amend_sha.
+  const lifecycleTask: TaskQueueRow = {
+    task_key: normalizeTaskKey(input.taskKey),
+    project_id: input.projectId,
+    coordinator_thread_id: input.coordinatorThreadId,
+    route,
+    level,
+    node: "start",
+    status: "running",
+    priority: 100,
+    depends_on: null,
+    confirmation_mode: confirmationMode,
+    branch: route === "research" ? null : (input.branch ?? null),
+    interaction_id: null,
+    spec_sha: store.getSpecContract(normalizeTaskKey(input.taskKey))?.spec_sha ?? null,
+    acceptance_sha: null,
+    result_sha: null,
+    release_note: null,
+    spec_attempts: 0,
+    spec_review_rounds: 0,
+    code_attempts: 0,
+    check_attempts: 0,
+    code_review_rounds: 0,
+    design_check_rounds: 0,
+    release_attempts: 0,
+    entered_at: now,
+    deadline_at: null,
+    node_alarm_at: null,
+    deferred_by: null,
+    deferred_reason: null,
+    payload: null,
+    created_at: now,
+    updated_at: now,
+  };
+  applyShadowSpecAmendLifecycle({
+    store,
+    task: lifecycleTask,
+    payload,
+    action: { command: "delegate", level: input.level, reviewKind: input.reviewKind },
+    target,
+    mirror,
+    now,
+    verifiedCodeTip: input.verifiedCodeTip,
+    specAmendOpenFailure: input.specAmendOpenFailure,
+  });
+  // §31.9 PLUG-480 п.3.2: on git-error / ambiguous / no-code the mirror still
+  // follows the node without opening a cycle and records the skip reason in
+  // task_transitions.
+  const skippedOpenReason =
+    target.node === "spec" &&
+    !payload.pre_spec_amend_sha &&
+    (input.specAmendOpenFailure || (input.verifiedCodeTip !== undefined && !input.verifiedCodeTip))
+      ? (input.specAmendOpenFailure ?? "no-code")
+      : null;
   return store.adoptTask(
     {
       taskKey: input.taskKey,
@@ -974,6 +1052,7 @@ export function shadowAdopt(store: DelegationStore, input: AdoptInput): TaskQueu
       payload: JSON.stringify(payload),
       command: "delegate",
       reasonPrefix: input.reopen ? "shadow-reopen" : "shadow-adopt",
+      ...(skippedOpenReason ? { reason: `spec-amend-open-skipped:${skippedOpenReason}` } : {}),
       transitionPayload: JSON.stringify({
         event: "manual_command",
         command: "delegate",
@@ -981,7 +1060,7 @@ export function shadowAdopt(store: DelegationStore, input: AdoptInput): TaskQueu
         delegation_id: input.delegationId ?? null,
       }),
     },
-    input.now ?? Date.now(),
+    now,
   );
 }
 
@@ -1065,6 +1144,8 @@ export function shadowObserveDelegate(
   input: AdoptInput & {
     mode: WorkGraphMode | null | undefined;
     trackerStatus?: string | null;
+    verifiedCodeTip?: string | null;
+    specAmendOpenFailure?: "git-error" | "ambiguous" | "no-code";
   },
 ): {
   kind: "adopted" | "reopened" | "closed-action" | "followed" | "silent";
@@ -1103,7 +1184,12 @@ export function shadowObserveDelegate(
       reviewKind: input.reviewKind,
       delegationId: input.delegationId ?? null,
     },
-    { policy: input.policy, now: input.now },
+    {
+      policy: input.policy,
+      now: input.now,
+      verifiedCodeTip: input.verifiedCodeTip,
+      specAmendOpenFailure: input.specAmendOpenFailure,
+    },
   );
   return { kind: "followed", verdict: res.verdict };
 }

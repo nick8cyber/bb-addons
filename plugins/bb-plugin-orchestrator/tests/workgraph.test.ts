@@ -10,7 +10,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { type CmdRunner, createCmd } from "../src/cmd.js";
-import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
 import { createPlugin } from "../server.js";
 import {
   assertGraphAllowsDirectAction,
@@ -172,6 +172,13 @@ function fakeCmd(
         ) {
           return ok("0000000000000000000000000000000000000001");
         }
+        if (file === "git" && args[0] === "rev-parse" && args.includes("--verify")) {
+          const rev = args.at(-1) ?? "";
+          const commit = rev.replace(/\^\{commit\}$/, "");
+          if (/^[0-9a-f]{40}$/i.test(commit)) return ok(commit);
+          // default: refs don't exist
+          return { exitCode: 1, stdout: "", stderr: "fatal: Needed a single revision" };
+        }
         if (key.includes("rev-parse --verify")) {
           // default: refs don't exist
           return { exitCode: 1, stdout: "", stderr: "fatal: Needed a single revision" };
@@ -204,6 +211,26 @@ function fakeCmd(
       },
     },
   };
+}
+
+// PLUG-480 review #4879: reject/resume prove the code tip only in a task
+// repository confirmed by the coordinator binding (no process.cwd/ctx.cwd
+// fallback).  These helpers confirm "/tmp/fake-repo" for thr_coord.
+function fakeRepoIdentity(file: string, args: string[]): BbCliResult | undefined {
+  if (file === "git" && args.includes("--git-common-dir")) return ok("/tmp/fake-repo/.git");
+  return undefined;
+}
+
+function confirmFakeRepo(host: { bb: { storage: { database(): unknown } } }, projectId = "proj_1"): void {
+  new CoordinatorWorktreeStore(host.bb.storage.database() as any).register({
+    projectId,
+    coordinatorThreadId: "thr_coord",
+    envId: "env_fake",
+    hostId: "host_test",
+    repoRoot: "/tmp/fake-repo",
+    worktreePath: "/tmp/fake-repo",
+    branch: "main",
+  }, 100);
 }
 
 async function hostWith(
@@ -3651,7 +3678,8 @@ test("§31.9 п.5 PLUG-441: CLI reject --target spec --json returns next_command
 
 test("PLUG-432: post-code reject from review opens amendment cycle and returns pre-sha command", async () => {
   const key = "SPEC-CYCLE-1";
-  const host = await hostWith({ workGraph: "strict" });
+  const host = await hostWith({ workGraph: "strict" }, fakeCli().cli, fakeCmd(fakeRepoIdentity).cmd);
+  confirmFakeRepo(host);
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
   const resultSha = "a".repeat(40);
@@ -3704,7 +3732,8 @@ test("PLUG-432: post-code reject from review opens amendment cycle and returns p
 test("PLUG-432: post-code reject target spec opens cycle from checks, design_check and code", async () => {
   for (const [index, node] of ["checks", "design_check", "code"].entries()) {
     const key = `SPEC-CYCLE-N${index}`;
-    const host = await hostWith({ workGraph: "strict" });
+    const host = await hostWith({ workGraph: "strict" }, fakeCli().cli, fakeCmd(fakeRepoIdentity).cmd);
+    confirmFakeRepo(host);
     const db = (host.bb.storage as any).database();
     const store = new DelegationStore(db);
     const resultSha = `${String(index + 1).repeat(40)}`;
@@ -4010,7 +4039,7 @@ test("PLUG-432: manual approve git timeout refuses before contract write or tran
     workGraphMode: "strict",
     cmd: flaky,
   } as any).then(() => null, (e) => e);
-  assert.equal(err?.code, "spec-gate-violation");
+  assert.equal(err?.code, "git-error");
   const task = store.getTask(key)!;
   assert.equal(task.node, "owner_gate");
   assert.equal(task.status, "waiting_approval");
@@ -4023,7 +4052,22 @@ test("PLUG-432: manual approve git timeout refuses before contract write or tran
 });
 
 test("PLUG-432: a second amendment uses the previous amended SHA and history remains capped at 10", async () => {
-  const host = await hostWith({ workGraph: "strict" });
+  const firstAmendedShaForGit = "b".repeat(40);
+  const cmdRunner = fakeCmd((file, args) => {
+    const identity = fakeRepoIdentity(file, args);
+    if (identity) return identity;
+    if (file === "git" && args[0] === "merge-base" && args[1] === "--is-ancestor") {
+      const [ancestor, descendant] = args.slice(-2);
+      // The fake object graph contains the amended spec commit itself, but
+      // not the older synthetic code marker as its descendant.
+      return ancestor === descendant && ancestor === firstAmendedShaForGit
+        ? ok()
+        : { exitCode: 1, stdout: "", stderr: "" };
+    }
+    return undefined;
+  });
+  const host = await hostWith({ workGraph: "strict" }, fakeCli().cli, cmdRunner.cmd);
+  confirmFakeRepo(host);
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
   const key = "P432-SECOND";
@@ -4073,7 +4117,8 @@ test("PLUG-432: a second amendment uses the previous amended SHA and history rem
 });
 
 test("PLUG-432: fix with an accepted spec can amend after code and escalates to feature", async () => {
-  const host = await hostWith({ workGraph: "strict" });
+  const host = await hostWith({ workGraph: "strict" }, fakeCli().cli, fakeCmd(fakeRepoIdentity).cmd);
+  confirmFakeRepo(host);
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
   const key = "P432-FIXESC";

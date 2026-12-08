@@ -7403,6 +7403,8 @@ export class DelegationStore {
       transitionPayload?: string | null;
       /** §32.5.4 п. 3: `shadow-reopen` при переоткрытии закрытой записи */
       reasonPrefix?: "shadow-adopt" | "shadow-reopen";
+      /** PLUG-480 §31.9 п.3.2: явная причина перехода (например spec-amend-open-skipped:<причина>) */
+      reason?: string;
     },
     now: number = Date.now(),
   ): TaskQueueRow | null {
@@ -7480,7 +7482,7 @@ export class DelegationStore {
           key,
           input.node,
           input.status,
-          `${input.reasonPrefix ?? "shadow-adopt"}:${input.command}`,
+          input.reason ?? `${input.reasonPrefix ?? "shadow-adopt"}:${input.command}`,
           input.transitionPayload ?? null,
           now,
         );
