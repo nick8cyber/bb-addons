@@ -1,5 +1,5 @@
 /**
- * Acceptance tests P4–P9 for PLUG-486 (Phase 3A v2, ADR-0069):
+ * Acceptance tests P4–P9 for PLUG-486 (Phase 3A v2, ADR-0070):
  * persistent dataDir workspace & idempotent delegateSlots (P4),
  * worker restart commit survival (P5), streaming quarantine pull with fsck & quota (P6),
  * baseSha ancestry & strict fast-forward checkpoints (P7),
@@ -1901,6 +1901,763 @@ test("PLUG-486 (P9) remote watchdog pulls and runs specRoundCodePaths before don
     assert.equal(localRoundEnvCalls, 0, "0 local deps.round.environment calls across all remote paths");
 
     await wd.stopAllRemoteCheckpoints();
+  } finally {
+    await runtime.dispose();
+    db.close();
+  }
+});
+
+test("PLUG-486 regression (B1): prepareDelegation failure clears delegations.remote_* and falls back cleanly to local watchdog completion", async () => {
+  const tmp = makeTempDir("orch-b1-");
+  const repo = join(tmp, "repo");
+  const localWorktree = join(tmp, "local-wt");
+  const baseSha = initRepo(repo);
+  const dataDir = join(tmp, "worker-data");
+  const tempDir = join(tmp, "worker-temp");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(tempDir, { recursive: true });
+
+  const { db, store } = initStore();
+  const runtime = createWorkerHostRuntime({
+    kernelBootId: "kb1",
+    daemonInstanceId: "db1",
+    probeBwrap: async () => true,
+    probeSandboxDetailed: async () => ({
+      available: true,
+      stderr: "",
+      loopbackIsolated: true,
+    }),
+  });
+  const ctx = makeFakeHostContext(dataDir, tempDir);
+
+  try {
+    let prepareAttempts = 0;
+    const hostClient = makeWorkerHostClient(
+      { "worker-a": { runtime, ctx } },
+      {
+        intercept: async (method, _hostId, _input, next) => {
+          if (method === "worker-pool.prepareDelegation") {
+            prepareAttempts++;
+            return {
+              protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+              ok: false,
+              sandboxBootId: await runtime.getSandboxBootId(),
+              errorCode: "worktree-checkout-failed",
+              errorMessage: "simulated checkout failure",
+            };
+          }
+          return next();
+        },
+      },
+    );
+
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 1 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+    await pool.pingNode("worker-a");
+    const remoteProber = createRemoteSandboxProber(pool);
+
+    const policy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        levels: { simple: { chain: ["r1"], autoFallback: false } },
+        routes: { r1: { preset: "p1", provider: "codex" } },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+
+    const spawnCalls: Array<{ environment: unknown; pluginMetadata?: Record<string, unknown> }> = [];
+    const bbCli: BbCli = {
+      run: async (args) => {
+        if (args[0] === "tasks" && args[1] === "preset" && args[2] === "list") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              presets: [{ name: "p1", providerId: "codex", environmentKind: "project-default" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              preset: {
+                name: "p1",
+                providerId: "codex",
+                permissionMode: "full_access",
+                environmentKind: "project-default",
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "tasks" && args[1] === "show") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              task: { id: "t-b1", key: args[2], title: "Fallback test", status: "in_progress" },
+              project: { name: "Demo", linkedBbProjectId: "proj_a" },
+              subtasks: [],
+              attachments: [],
+              comments: [],
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+
+    const row = store.insert({
+      taskKey: "PLUG-910",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+
+    const dispatched = await dispatchToRoute(
+      row,
+      {},
+      {
+        store,
+        bbCli,
+        threads: {
+          spawn: async (a) => {
+            spawnCalls.push({ environment: a.environment, pluginMetadata: a.pluginMetadata });
+            return { id: "thr_l1" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+          stop: async () => ({}),
+        },
+        primaryHostId: async () => "primary-host",
+        localHostId: async () => "primary-host",
+        policy: () => policy,
+        repoRoot: repo,
+        workerPoolHealth: pool,
+        probeRemoteSandbox: (t) =>
+          probeSandboxForTarget(t, "primary-host", undefined, { remoteProber }),
+      },
+    );
+
+    assert.equal(prepareAttempts, 1, "remote prepareDelegation was attempted and failed");
+    assert.equal(dispatched.status, "running");
+    assert.equal(dispatched.threadId, "thr_l1");
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0]!.pluginMetadata?.remoteHostId, undefined, "local fallback has no remoteHostId metadata");
+    assert.equal(spawnCalls[0]!.pluginMetadata?.remoteEpoch, undefined, "local fallback has no remoteEpoch metadata");
+
+    const afterFallback = store.get(row.id)!;
+    assert.equal(afterFallback.remote_host_id, null, "remote_host_id cleared after prepareDelegation failure");
+    assert.equal(afterFallback.remote_node_id, null, "remote_node_id cleared after prepareDelegation failure");
+    assert.equal(afterFallback.remote_epoch, null, "remote_epoch cleared after prepareDelegation failure");
+    assert.equal(afterFallback.remote_workspace_path, null, "remote_workspace_path cleared");
+    assert.equal(afterFallback.remote_base_sha, null, "remote_base_sha cleared");
+    assert.equal(afterFallback.remote_last_pulled_sha, null, "remote_last_pulled_sha cleared");
+    assert.equal(afterFallback.remote_boot_id, null, "remote_boot_id cleared");
+    assert.deepEqual(
+      store.listActiveRemoteDelegations(),
+      [],
+      "local fallback row must not appear in listActiveRemoteDelegations()",
+    );
+    assert.equal(
+      pool.getStatusSnapshot().nodes[0]!.delegateSlots.active,
+      0,
+      "delegate slot released after prepareDelegation failure",
+    );
+
+    // Prepare a real local git branch with a new commit so local watchdog collects it and reaches `done`
+    git(repo, ["worktree", "add", "-q", "-b", "bb/plug-910-local", localWorktree, baseSha]);
+    const localCommitSha = commitFile(localWorktree, "src/local-fallback.ts", "export const ok = true;\n");
+
+    let localRoundEnvCalls = 0;
+    let remotePullAttempts = 0;
+    const wdHostClient: WorkerPoolHostClient = {
+      call: async (method) => {
+        if (String(method) === "worker-pool.pullSnapshot") remotePullAttempts++;
+        throw new Error(`unexpected remote RPC ${String(method)} on local fallback row`);
+      },
+    };
+    const wdPool = new WorkerPoolHealth({
+      hostClient: wdHostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 1 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+
+    const wd = createWatchdog({
+      store,
+      bbCli,
+      loadPolicy: async () => ({ policy, unavailableRoutes: [], warnings: [], errors: [] }),
+      policy: () => policy,
+      enqueue: async (fn) => fn(),
+      retrySetup: async () => [],
+      workerPoolHealth: wdPool,
+      resolveRepoRoot: async () => repo,
+      round: {
+        environment: async () => {
+          localRoundEnvCalls++;
+          return {
+            id: "env_loc",
+            path: localWorktree,
+            branchName: "bb/plug-910-local",
+            mergeBaseBranch: "main",
+          };
+        },
+        git: async (cwd, args) => git(cwd, args),
+      },
+      threads: {
+        get: async () => ({ id: "thr_l1", status: "idle", environmentId: "env_loc" }),
+        output: async () => ({ output: "Local fallback completed cleanly." }),
+        events: {
+          list: async (args) => {
+            const nowTs = Date.now();
+            const all = [
+              { seq: 1, type: "turn/started", createdAt: nowTs - 1000, data: {} },
+              { seq: 2, type: "turn/completed", createdAt: nowTs, data: {} },
+            ];
+            let filtered = all;
+            if (args.afterSeq !== undefined) {
+              const after = Number(args.afterSeq);
+              filtered = filtered.filter((e) => e.seq > after);
+            }
+            if (args.types && args.types.length > 0) {
+              filtered = filtered.filter((e) => args.types!.includes(e.type));
+            }
+            if (args.order === "desc") filtered = [...filtered].reverse();
+            return filtered;
+          },
+        },
+        queuedMessages: {
+          list: async () => [],
+          delete: async () => ({}),
+        },
+        send: async () => ({}),
+        stop: async () => ({}),
+        update: async () => ({}),
+      },
+      dispatch: async () => {
+        throw new Error("unexpected reissue");
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+    });
+
+    await wd.onThreadIdle({ id: "thr_l1", status: "idle" });
+    const finished = store.get(row.id)!;
+    assert.equal(finished.status, "done", "local fallback row reaches done cleanly");
+    assert.equal(finished.result_sha, localCommitSha, "local commit collected by local watchdog");
+    assert.equal(localRoundEnvCalls >= 1, true, "local round.environment was used");
+    assert.equal(remotePullAttempts, 0, "no remote pull RPC attempted for local fallback row");
+    await wd.stopAllRemoteCheckpoints();
+  } finally {
+    await runtime.dispose();
+    db.close();
+  }
+});
+
+test("PLUG-486 regression (B2): reconcileDispatching exits (store.remove & completeCoordinatorCancel) release activeDelegateSlots and cleanup", async () => {
+  const tmp = makeTempDir("orch-b2-");
+  const dataDir = join(tmp, "worker-data");
+  const tempDir = join(tmp, "worker-temp");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(tempDir, { recursive: true });
+  const { db, store } = initStore();
+  const runtime = createWorkerHostRuntime({
+    kernelBootId: "kb2",
+    daemonInstanceId: "db2",
+    probeBwrap: async () => true,
+  });
+  const ctx = makeFakeHostContext(dataDir, tempDir);
+
+  try {
+    const cleanupCalls: Array<{ delegationId: number; epoch: number }> = [];
+    const hostClient = makeWorkerHostClient(
+      { "worker-a": { runtime, ctx } },
+      {
+        intercept: async (method, _hostId, input, next) => {
+          if (method === "worker-pool.cleanupDelegation") {
+            const p = input as { delegationId: number; epoch: number };
+            cleanupCalls.push({ delegationId: p.delegationId, epoch: p.epoch });
+            return {
+              protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+              ok: true,
+              removed: true,
+              sandboxBootId: await runtime.getSandboxBootId(),
+            };
+          }
+          return next();
+        },
+      },
+    );
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 1 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+    await pool.pingNode("worker-a");
+
+    const policy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        levels: { simple: { chain: ["r1"], autoFallback: false } },
+        routes: { r1: { preset: "p1", provider: "codex" } },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+    const bbCli: BbCli = { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) };
+
+    // ── Exit 1: unconfirmed dispatch removed via store.remove (watchdog reconcileDispatching)
+    const nowBase = Date.now() + 600_000;
+    const row1 = store.insert({
+      taskKey: "PLUG-920",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-920",
+      delegationId: row1.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: "1".repeat(40),
+    });
+    pool.syncActiveDelegations(store.listActiveRemoteDelegations());
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 1);
+
+    const wd1 = createWatchdog({
+      store,
+      bbCli,
+      now: () => nowBase,
+      loadPolicy: async () => ({ policy, unavailableRoutes: [], warnings: [], errors: [] }),
+      policy: () => policy,
+      enqueue: async (fn) => fn(),
+      retrySetup: async () => [],
+      workerPoolHealth: pool,
+      threads: {
+        get: async ({ threadId }) => ({ id: threadId, status: "idle" }),
+        output: async () => ({ output: "" }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [], delete: async () => ({}) },
+        list: async () => [],
+        send: async () => ({}),
+        stop: async () => ({}),
+        update: async () => ({}),
+      },
+      dispatch: async () => {
+        throw new Error("unused");
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+    });
+    const sum1 = await wd1.reconcile();
+    assert.equal(sum1.removed, 1);
+    assert.equal(store.get(row1.id), undefined, "unconfirmed dispatching row removed");
+    assert.equal(
+      pool.getStatusSnapshot().nodes[0]!.delegateSlots.active,
+      0,
+      "activeDelegateSlots released on reconcileDispatching store.remove exit",
+    );
+    assert.equal(cleanupCalls.length, 1, "best-effort remote cleanup invoked on removed remote row");
+
+    // ── Exit 2: relinked thread with coordinator-cancel-pending finalized via completeCoordinatorCancel
+    const row2 = store.insert({
+      taskKey: "PLUG-921",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-921",
+      delegationId: row2.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: "2".repeat(40),
+    });
+    store.addSetupError(row2.id, "coordinator-cancel-pending", "coord");
+    pool.syncActiveDelegations(store.listActiveRemoteDelegations());
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 1);
+
+    const wd2 = createWatchdog({
+      store,
+      bbCli,
+      now: () => nowBase,
+      loadPolicy: async () => ({ policy, unavailableRoutes: [], warnings: [], errors: [] }),
+      policy: () => policy,
+      enqueue: async (fn) => fn(),
+      retrySetup: async () => [],
+      workerPoolHealth: pool,
+      threads: {
+        get: async () => ({ id: "thr_rl2", status: "idle" }),
+        output: async () => ({ output: "" }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [], delete: async () => ({}) },
+        list: async () => [
+          {
+            id: "thr_rl2",
+            parentThreadId: "thr_c",
+            createdAt: row2.created_at,
+            title: "PLUG-921 · r1",
+            pluginMetadata: { delegationId: row2.id },
+          },
+        ],
+        send: async () => ({}),
+        stop: async () => ({}),
+        update: async () => ({}),
+      },
+      dispatch: async () => {
+        throw new Error("unused");
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+    });
+    const sum2 = await wd2.reconcile();
+    assert.equal(sum2.cancelled, 1);
+    assert.equal(store.get(row2.id)?.status, "cancelled");
+    assert.equal(
+      pool.getStatusSnapshot().nodes[0]!.delegateSlots.active,
+      0,
+      "activeDelegateSlots released on reconcileDispatching completeCoordinatorCancel exit",
+    );
+    assert.equal(
+      cleanupCalls.some((c) => c.delegationId === row2.id),
+      true,
+      "cleanupRemoteRowBestEffort called on completeCoordinatorCancel exit",
+    );
+
+    // ── Systemic store.ts hook verification: both store.remove & completeCoordinatorCancel fire onDelegationFinished
+    const finishedIds: Array<[number, string]> = [];
+    store.onDelegationFinished = (id, status) => {
+      finishedIds.push([id, status]);
+      pool.releaseDelegateSlot(id);
+    };
+    const row3 = store.insert({
+      taskKey: "PLUG-922",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-922",
+      delegationId: row3.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: "3".repeat(40),
+    });
+    pool.syncActiveDelegations(store.listActiveRemoteDelegations());
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 1);
+    store.remove(row3.id);
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 0);
+
+    const row4 = store.insert({
+      taskKey: "PLUG-923",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-923",
+      delegationId: row4.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: "4".repeat(40),
+    });
+    pool.syncActiveDelegations(store.listActiveRemoteDelegations());
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 1);
+    assert.equal(store.completeCoordinatorCancel(row4.id, "cli"), true);
+    assert.equal(pool.getStatusSnapshot().nodes[0]!.delegateSlots.active, 0);
+    assert.deepEqual(finishedIds, [
+      [row3.id, "cancelled"],
+      [row4.id, "cancelled"],
+    ]);
+  } finally {
+    await runtime.dispose();
+    db.close();
+  }
+});
+
+test("PLUG-486 regression (notes #1, #2, #4, #5): tracker DLP redaction, pullSnapshot git hardening, diverged continueFrom fallback, and stalled/quota checkpoint stop", async () => {
+  const tmp = makeTempDir("orch-notes-");
+  const repo = join(tmp, "repo");
+  const baseSha = initRepo(repo);
+  const dataDir = join(tmp, "worker-data");
+  const tempDir = join(tmp, "worker-temp");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(tempDir, { recursive: true });
+
+  const { db, store } = initStore();
+  const runtime = createWorkerHostRuntime({
+    kernelBootId: "kn1",
+    daemonInstanceId: "dn1",
+    probeBwrap: async () => true,
+    probeSandboxDetailed: async () => ({
+      available: true,
+      stderr: "",
+      loopbackIsolated: true,
+    }),
+  });
+  const ctx = makeFakeHostContext(dataDir, tempDir);
+
+  try {
+    // ── Note #1: reportRemoteDelegationToTracker masks secrets before posting bb tasks comment
+    const syntheticGhToken = ["ghp", "_", "SYNTHETIC", "0123456789abcdef"].join("");
+    const syntheticBearer = "SYNTHETIC_BEARER_SECRET_999";
+    const syntheticUrlPass = "SYNTHETIC_URL_PASS_999";
+    const postedComments: string[] = [];
+    const dlpRow = store.insert({
+      taskKey: "PLUG-930",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setStatus(dlpRow.id, "done");
+    const dlpRes = await reportRemoteDelegationToTracker({
+      store,
+      bbCli: {
+        run: async (args) => {
+          if (args[0] === "tasks" && args[1] === "comment") {
+            postedComments.push(args[args.indexOf("--body") + 1] ?? "");
+          }
+          return { exitCode: 0, stdout: "{}", stderr: "" };
+        },
+      },
+      row: store.get(dlpRow.id)!,
+      agentOutput: [
+        "Done work.",
+        `Token: ${syntheticGhToken}`,
+        `Authorization: Bearer ${syntheticBearer}`,
+        `Url: https://bot:${syntheticUrlPass}@example.invalid/repo`,
+      ].join("\n"),
+      promotedBranch: "bb/plug-930-t/a1",
+      headSha: baseSha,
+      commits: 1,
+      dirty: false,
+      isAuditor: false,
+    });
+    assert.equal(dlpRes.commented, true);
+    assert.equal(postedComments.length, 1);
+    assert.ok(!postedComments[0]!.includes(syntheticGhToken), "gh token must be redacted");
+    assert.ok(!postedComments[0]!.includes(syntheticBearer), "bearer token must be redacted");
+    assert.ok(!postedComments[0]!.includes(syntheticUrlPass), "URL password must be redacted");
+    assert.match(postedComments[0]!, /__BB_REDACTED_SECRET_\d+__/);
+
+    // ── Note #5: diverged continueFrom (not descendant of baseSha) falls back locally with 0 RPC
+    git(repo, ["checkout", "-q", "-b", "older-branch", baseSha]);
+    const olderSha = commitFile(repo, "older.txt", "older\n");
+    git(repo, ["checkout", "-q", "main"]);
+    const advancedBaseSha = commitFile(repo, "main-advance.txt", "advanced\n");
+
+    let rpcCount = 0;
+    const countingHostClient = makeWorkerHostClient(
+      { "worker-a": { runtime, ctx } },
+      {
+        onCall: (method) => {
+          if (method !== "worker-pool.ping") rpcCount++;
+        },
+      },
+    );
+    const pool = new WorkerPoolHealth({
+      hostClient: countingHostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 2 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+    await pool.pingNode("worker-a");
+    const remoteProber = createRemoteSandboxProber(pool);
+
+    const rowDiv = store.insert({
+      taskKey: "PLUG-931",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    const divPrep = await prepareRemoteDelegation({
+      store,
+      workerPoolHealth: pool,
+      delegationId: rowDiv.id,
+      taskKey: "PLUG-931",
+      projectId: "proj_a",
+      repoPath: repo,
+      repoKey: sha256Hex("proj_a:repo"),
+      baseSha: advancedBaseSha,
+      continueFrom: olderSha,
+      probeRemoteSandbox: (t) =>
+        probeSandboxForTarget(t, "primary-host", undefined, { remoteProber }),
+    });
+    assert.equal(divPrep.mode, "local");
+    assert.equal(divPrep.reason, "continue-from-not-descendant-of-base");
+    assert.equal(rpcCount, 0, "diverged continueFrom returns local with 0 RPC");
+
+    // ── Note #4: worker-pool.pullSnapshot disables core.fsmonitor & core.hooksPath against workspace .git/config tampering
+    const rowHard = store.insert({
+      taskKey: "PLUG-932",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    const hardPrep = await prepareRemoteDelegation({
+      store,
+      workerPoolHealth: pool,
+      delegationId: rowHard.id,
+      taskKey: "PLUG-932",
+      projectId: "proj_a",
+      repoPath: repo,
+      repoKey: sha256Hex("proj_a:repo"),
+      baseSha: advancedBaseSha,
+      probeRemoteSandbox: (t) =>
+        probeSandboxForTarget(t, "primary-host", undefined, { remoteProber }),
+    });
+    assert.equal(hardPrep.mode, "remote");
+    commitFile(hardPrep.workspacePath, "src/clean.ts", "export const v = 1;\n");
+    const sentinelPath = join(tmp, "fsmonitor-pwned");
+    git(hardPrep.workspacePath, [
+      "config",
+      "core.fsmonitor",
+      `sh -c 'touch "${sentinelPath}"'`,
+    ]);
+    assert.equal(existsSync(sentinelPath), false, "sentinel must not exist before pullSnapshot");
+    const pullSnap = await runtime.handlers["worker-pool.pullSnapshot"](
+      {
+        delegationId: rowHard.id,
+        taskKey: "PLUG-932",
+        epoch: hardPrep.epoch,
+        baseSha: advancedBaseSha,
+        pullId: "pull-hard-1",
+        bundleMaxBytes: 50 * 1024 * 1024,
+      },
+      ctx,
+    );
+    assert.equal(pullSnap.ok, true);
+    assert.equal(pullSnap.hasBundle, true);
+    assert.equal(
+      existsSync(sentinelPath),
+      false,
+      "pullSnapshot must not execute workspace core.fsmonitor",
+    );
+    pool.releaseDelegateSlot(rowHard.id);
+
+    // ── Note #2: toStalled & toQuota immediately stop and remove the remote checkpoint loop
+    const rowStall = store.insert({
+      taskKey: "PLUG-933",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(rowStall.id, "thr_st1");
+    store.setStatus(rowStall.id, "running");
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-933",
+      delegationId: rowStall.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: advancedBaseSha,
+    });
+    const stallPolicy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        firstResponseSeconds: 30,
+        levels: { simple: { chain: ["r1"], autoFallback: false } },
+        routes: { r1: { preset: "p1", provider: "codex" } },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+    const fakeNow = Date.now();
+    store.setTurnStarted(rowStall.id, fakeNow - 120_000);
+    const stallWd = createWatchdog({
+      store,
+      bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+      now: () => fakeNow,
+      loadPolicy: async () => ({ policy: stallPolicy, unavailableRoutes: [], warnings: [], errors: [] }),
+      policy: () => stallPolicy,
+      enqueue: async (fn) => fn(),
+      retrySetup: async () => [],
+      workerPoolHealth: pool,
+      resolveRepoRoot: async () => repo,
+      threads: {
+        get: async ({ threadId }) => ({ id: threadId, status: "active" }),
+        output: async () => ({ output: "" }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [], delete: async () => ({}) },
+        list: async () => [],
+        send: async () => ({}),
+        stop: async () => ({}),
+        update: async () => ({}),
+      },
+      dispatch: async () => {
+        throw new Error("unused");
+      },
+      finalize: async () => ({ status: "running", setupErrors: [] }),
+    });
+    stallWd.startRemoteCheckpoints(store.get(rowStall.id)!);
+    assert.equal(stallWd.hasRemoteCheckpointLoop(rowStall.id), true, "checkpoint loop registered while running");
+    await stallWd.checkTimers();
+    assert.equal(store.get(rowStall.id)?.status, "stalled");
+    assert.equal(
+      stallWd.hasRemoteCheckpointLoop(rowStall.id),
+      false,
+      "toStalled must immediately stop and remove the remote checkpoint loop",
+    );
+
+    const rowQuota = store.insert({
+      taskKey: "PLUG-934",
+      projectId: "proj_a",
+      coordinatorThreadId: "thr_c",
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "codex",
+    });
+    store.setThreadInfo(rowQuota.id, "thr_qt1");
+    store.setStatus(rowQuota.id, "running");
+    store.allocateRemoteEpoch({
+      taskKey: "PLUG-934",
+      delegationId: rowQuota.id,
+      hostId: "worker-a",
+      nodeId: "worker-a",
+      baseSha: advancedBaseSha,
+    });
+    stallWd.startRemoteCheckpoints(store.get(rowQuota.id)!);
+    assert.equal(stallWd.hasRemoteCheckpointLoop(rowQuota.id), true);
+    await stallWd.onTurnFailed({
+      threadId: "thr_qt1",
+      errorInfo: { category: "quota_exceeded" },
+    });
+    assert.equal(store.get(rowQuota.id)?.status, "quota");
+    assert.equal(
+      stallWd.hasRemoteCheckpointLoop(rowQuota.id),
+      false,
+      "toQuota must immediately stop and remove the remote checkpoint loop",
+    );
+    await stallWd.stopAllRemoteCheckpoints();
   } finally {
     await runtime.dispose();
     db.close();

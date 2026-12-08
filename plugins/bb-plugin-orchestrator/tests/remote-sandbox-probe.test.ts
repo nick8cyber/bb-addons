@@ -1,5 +1,5 @@
 /**
- * Acceptance tests P1–P3 for PLUG-486 (Phase 3A v2, ADR-0069):
+ * Acceptance tests P1–P3 for PLUG-486 (Phase 3A v2, ADR-0070):
  * remote `probeSandboxForTarget`, `allowRemoteWorkers` fail-closed gate,
  * `WORKER_POOL_PROTOCOL_VERSION = 2`, `bwrap --unshare-net` loopback isolation,
  * 30–60 s monotonic selection cache vs live admission preflight, and single-node
@@ -29,8 +29,11 @@ import {
 import {
   SANDBOX_REMOTE_HOST_REASON_PREFIX,
   createRemoteSandboxProber,
+  currentSandboxProbe,
   probeSandboxForTarget,
+  recordSandboxProbe,
   registerSandboxProber,
+  runLiveSandboxProbe,
   sandboxAdmission,
 } from "../src/zero-leak-sandbox.js";
 import { prepareRemoteDelegation } from "../src/remote-delegate.js";
@@ -711,7 +714,23 @@ test("PLUG-486 (P3) single worker probe failure degrades only that node without 
         { remoteProber },
       );
       assert.deepEqual(localRes, { available: true });
+
+      // Regression (review note #3): remote `runLiveSandboxProbe` must NOT overwrite
+      // the primary server's diagnostic `currentSandboxProbe()`.
+      recordSandboxProbe({ available: true });
+      const remoteLiveFail = await runLiveSandboxProbe({
+        targetHostId: "worker-b",
+        projectId: "proj_a",
+        bypassCache: true,
+      });
+      assert.equal(remoteLiveFail.available, false);
+      assert.deepEqual(
+        currentSandboxProbe(),
+        { available: true },
+        "failed remote live probe must not clobber primary server currentSandboxProbe()",
+      );
     } finally {
+      recordSandboxProbe(null);
       registerSandboxProber(null);
     }
   } finally {
