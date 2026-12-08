@@ -271,7 +271,18 @@ function setupHarness(repo: string, overrides: Partial<{
     cmd: {
       run: async (file, args, opts) => {
         try {
-          const out = execFileSync(file, args, { cwd: opts?.cwd ?? repo, encoding: "utf8" });
+          // Honour `stdin`/`env` like the real runner: `check-attr --stdin`
+          // and the temporary index (GIT_INDEX_FILE) depend on them.
+          const out = execFileSync(file, args, {
+            cwd: opts?.cwd ?? repo,
+            encoding: "utf8",
+            ...(opts?.stdin !== undefined ? { input: opts.stdin } : {}),
+            env: opts?.cleanEnv
+              ? { ...opts.env }
+              : opts?.env
+                ? { ...process.env, ...opts.env }
+                : process.env,
+          });
           return { exitCode: 0, stdout: out, stderr: "" };
         } catch (e: any) {
           return { exitCode: e.status ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };

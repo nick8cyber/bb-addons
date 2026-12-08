@@ -13,6 +13,8 @@ export interface BbCliResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** Raw stdout bytes when the caller requested `encoding: "buffer"`. */
+  stdoutBuffer?: Buffer;
   /**
    * The process was killed by the timeout. Dispatch treats this differently
    * from an explicit CLI failure: the thread may already exist (§4 step 3).

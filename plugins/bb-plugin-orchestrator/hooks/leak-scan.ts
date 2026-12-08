@@ -369,9 +369,13 @@ export function scanAddedLinesCore(
      * trailer), and the `task-key` rule still follows `threadIds`. */
     flagThreadIds?: boolean;
     allowedEmails?: readonly string[];
+    /** §37.4/§37.7: when false (bootstrap public mode), `allow` applies
+     * only to category-1 synthetic fixtures, NOT categories 3–4. */
+    allowCategories34?: boolean;
   } = {},
 ): CoreFinding[] {
   const allow = [...BUILTIN_ALLOW, ...(opts.allow ?? [])];
+  const allowCategories34 = opts.allowCategories34 ?? true;
   const threadIds = opts.threadIds ?? true;
   const allowedEmails = opts.allowedEmails ?? [];
   const hostname = opts.hostname ?? osHostname();
@@ -436,7 +440,7 @@ export function scanAddedLinesCore(
       });
     }
     for (const h of hitEntries(text, machineRules)) {
-      if (allowed) continue;
+      if (allowed && allowCategories34) continue;
       findings.push({
         category: 3,
         file,
@@ -448,7 +452,7 @@ export function scanAddedLinesCore(
     }
     const inDocs = /(?:^|\/)docs(?:\/|$)/.test(file);
     for (const h of hitEntries(text, bbRules)) {
-      if (allowed) {
+      if (allowed && allowCategories34) {
         // §4 / r34.2: real 10-char thread IDs in docs/ are banned unconditionally (no leaks.allow bypass)
         const isBannedDocsThreadId =
           inDocs && h.rule === "bb-thread-id" && hasRealDocsThreadId(text);
@@ -471,20 +475,426 @@ export function scanAddedLinesCore(
   return findings;
 }
 
+// ── §37.11 & §37.12: Controlled git config, attributes & completeness ─────
+
+export const SCAN_DIFF_FLAGS = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--no-relative",
+  "--no-renames",
+] as const;
+
+export const SCAN_LOG_FLAGS = [
+  "--pretty=medium",
+  "--no-abbrev-commit",
+  "--no-decorate",
+  "--no-show-signature",
+  "--date=default",
+] as const;
+
+export const SCAN_GIT_CONFIG: readonly (readonly [string, string])[] = [
+  ["core.bigFileThreshold", "512m"],
+  ["core.quotePath", "false"],
+  ["diff.noprefix", "false"],
+  ["diff.mnemonicPrefix", "false"],
+  ["log.abbrevCommit", "false"],
+  ["format.pretty", "medium"],
+  ["log.decorate", "no"],
+  ["log.showSignature", "false"],
+  ["log.diffMerges", "separate"],
+  ["log.showRoot", "true"],
+  ["log.date", "default"],
+];
+
+export function scanGitConfigArgs(): string[] {
+  const args: string[] = [];
+  for (const [k, v] of SCAN_GIT_CONFIG) {
+    args.push("-c", `${k}=${v}`);
+  }
+  return args;
+}
+
+const SCAN_STRIP_ENV_EXACT = new Set([
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_ATTR_SOURCE",
+  "GIT_GRAFT_FILE",
+  "GIT_REPLACE_REF_BASE",
+]);
+
+/** §37.12 п.1: remove inherited config/diff/attr/graft/replace overrides
+ * and force `GIT_NO_REPLACE_OBJECTS=1`. `keepIndexEnv` preserves
+ * GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE for `pre-commit` (`commit -a`). */
+export function cleanScanGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  opts?: { keepIndexEnv?: boolean; extra?: Record<string, string> },
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const k of Object.keys(env)) {
+    if (
+      SCAN_STRIP_ENV_EXACT.has(k) ||
+      k.startsWith("GIT_CONFIG_KEY_") ||
+      k.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      delete env[k];
+    }
+    if (!opts?.keepIndexEnv && (k === "GIT_DIR" || k === "GIT_WORK_TREE" || k === "GIT_INDEX_FILE")) {
+      delete env[k];
+    }
+  }
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_TERMINAL_PROMPT = "0";
+  if (opts?.extra) {
+    for (const [k, v] of Object.entries(opts.extra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+/** §37.12 п.1: `GIT_CONFIG_COUNT` env entries for `gitleaks git` internal git calls. */
+export function scanGitConfigEnvPairs(): Record<string, string> {
+  const out: Record<string, string> = {
+    GIT_CONFIG_COUNT: String(SCAN_GIT_CONFIG.length),
+  };
+  SCAN_GIT_CONFIG.forEach(([k, v], i) => {
+    out[`GIT_CONFIG_KEY_${i}`] = k;
+    out[`GIT_CONFIG_VALUE_${i}`] = v;
+  });
+  return out;
+}
+
+export function isGitattributesPath(p: string): boolean {
+  const norm = p.replace(/\\/g, "/");
+  return norm === ".gitattributes" || norm.endsWith("/.gitattributes");
+}
+
+function isAllowedGitAttributeName(name: string): boolean {
+  return (
+    name === "export-ignore" ||
+    name === "whitespace" ||
+    (name.startsWith("linguist-") && name.length > "linguist-".length)
+  );
+}
+
+/**
+ * §37.11 п.1: whitelist parser for `.gitattributes` files at any depth.
+ * Allows only `linguist-*`, `export-ignore`, `whitespace` (in `name`,
+ * `-name`, `!name`, `name=value` forms). Rejects NUL bytes, invalid UTF-8,
+ * unclosed quotes, `[attr]` macros, and any other attribute.
+ */
+export function unsafeGitattributes(
+  bytes: Buffer | Uint8Array,
+): Array<{ line: number; attr: string }> {
+  if (bytes.includes(0)) {
+    return [{ line: 1, attr: "binary" }];
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return [{ line: 1, attr: "invalid-utf8" }];
+  }
+  const findings: Array<{ line: number; attr: string }> = [];
+  const lines = text.split("\n");
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const lineNum = idx + 1;
+    const rawLine = lines[idx]!.endsWith("\r") ? lines[idx]!.slice(0, -1) : lines[idx]!;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    let pattern = "";
+    let rest = "";
+    if (trimmed.startsWith('"')) {
+      let endIdx = -1;
+      for (let i = 1; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "\\") {
+          if (i + 1 >= trimmed.length) {
+            endIdx = -1;
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        if (trimmed[i] === '"') {
+          endIdx = i;
+          break;
+        }
+      }
+      if (endIdx < 0) {
+        findings.push({ line: lineNum, attr: "unclosed-quote" });
+        continue;
+      }
+      if (endIdx + 1 < trimmed.length && !/\s/.test(trimmed[endIdx + 1]!)) {
+        findings.push({ line: lineNum, attr: "invalid-syntax" });
+        continue;
+      }
+      pattern = trimmed.slice(0, endIdx + 1);
+      rest = trimmed.slice(endIdx + 1).trim();
+    } else {
+      let splitAt = -1;
+      for (let i = 0; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+          i += 1;
+          continue;
+        }
+        if (/\s/.test(trimmed[i]!)) {
+          splitAt = i;
+          break;
+        }
+      }
+      if (splitAt < 0) {
+        pattern = trimmed;
+        rest = "";
+      } else {
+        pattern = trimmed.slice(0, splitAt);
+        rest = trimmed.slice(splitAt).trim();
+      }
+    }
+
+    if (pattern.startsWith("[attr]") || pattern.startsWith('"[attr]')) {
+      findings.push({ line: lineNum, attr: pattern });
+      continue;
+    }
+    if (!rest) continue;
+
+    const attrs = rest.split(/\s+/).filter(Boolean);
+    for (const token of attrs) {
+      if (token.startsWith("[attr]")) {
+        findings.push({ line: lineNum, attr: token });
+        continue;
+      }
+      if (token.startsWith("-") || token.startsWith("!")) {
+        const name = token.slice(1);
+        if (!name || !isAllowedGitAttributeName(name)) {
+          findings.push({ line: lineNum, attr: token });
+        }
+      } else if (token.includes("=")) {
+        const eq = token.indexOf("=");
+        const name = token.slice(0, eq);
+        const val = token.slice(eq + 1);
+        if (!val || !isAllowedGitAttributeName(name)) {
+          findings.push({ line: lineNum, attr: token });
+        }
+      } else if (!isAllowedGitAttributeName(token)) {
+        findings.push({ line: lineNum, attr: token });
+      }
+    }
+  }
+  return findings;
+}
+
+/** Git's own binary heuristic: NUL byte in the first 8000 bytes. */
+export function isGitTextBlob(bytes: Buffer | Uint8Array): boolean {
+  return !bytes.subarray(0, 8000).includes(0);
+}
+
+/** §37.12 п.2: decode a C-quoted path produced by git diff headers. */
+export function unescapeGitCPath(quoted: string): string {
+  if (!quoted.startsWith('"')) {
+    throw new Error("expected quoted path");
+  }
+  const bytes: number[] = [];
+  let closed = false;
+  for (let i = 1; i < quoted.length; i += 1) {
+    const ch = quoted[i]!;
+    if (ch === '"') {
+      if (i !== quoted.length - 1) {
+        throw new Error(`trailing characters after closing quote in diff path: ${quoted}`);
+      }
+      closed = true;
+      break;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= quoted.length) {
+        throw new Error(`unterminated escape in diff path: ${quoted}`);
+      }
+      const next = quoted[i + 1]!;
+      switch (next) {
+        case '"':
+          bytes.push(0x22);
+          i += 1;
+          break;
+        case "\\":
+          bytes.push(0x5c);
+          i += 1;
+          break;
+        case "a":
+          bytes.push(0x07);
+          i += 1;
+          break;
+        case "b":
+          bytes.push(0x08);
+          i += 1;
+          break;
+        case "t":
+          bytes.push(0x09);
+          i += 1;
+          break;
+        case "n":
+          bytes.push(0x0a);
+          i += 1;
+          break;
+        case "v":
+          bytes.push(0x0b);
+          i += 1;
+          break;
+        case "f":
+          bytes.push(0x0c);
+          i += 1;
+          break;
+        case "r":
+          bytes.push(0x0d);
+          i += 1;
+          break;
+        default: {
+          const oct = quoted.slice(i + 1, i + 4);
+          if (/^[0-7]{3}$/.test(oct)) {
+            const val = parseInt(oct, 8);
+            if (val > 255) throw new Error(`octal overflow in diff path: \\${oct}`);
+            bytes.push(val);
+            i += 3;
+            break;
+          }
+          throw new Error(`unknown escape sequence \\${next} in diff path`);
+        }
+      }
+      continue;
+    }
+    const cp = quoted.codePointAt(i)!;
+    const charStr = String.fromCodePoint(cp);
+    for (const b of Buffer.from(charStr, "utf8")) {
+      bytes.push(b);
+    }
+    if (cp > 0xffff) i += 1;
+  }
+  if (!closed) {
+    throw new Error(`unclosed quote in diff path: ${quoted}`);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/** §37.12 п.2: parse a `+++ ` diff header line into the post-image repo path (or null for `/dev/null`). */
+export function parseDiffPlusPlusPath(line: string): string | null {
+  let rest = line.slice(4);
+  if (rest.endsWith("\r")) rest = rest.slice(0, -1);
+  // Git appends a literal `\t` after unquoted paths containing spaces
+  // (literal tabs in paths are C-escaped inside quotes as `\t`).
+  if (rest.endsWith("\t")) rest = rest.slice(0, -1);
+  if (rest === "/dev/null") return null;
+  if (rest.startsWith('"')) {
+    const decoded = unescapeGitCPath(rest);
+    if (decoded === "/dev/null") return null;
+    return decoded.startsWith("b/") ? decoded.slice(2) : decoded;
+  }
+  const trimmedEnd = rest.trimEnd();
+  if (trimmedEnd === "/dev/null") return null;
+  return rest.startsWith("b/") ? rest.slice(2) : rest;
+}
+
+export interface RawDiffEntry {
+  oldMode: string;
+  newMode: string;
+  oldOid: string;
+  newOid: string;
+  status: string;
+  path: string;
+}
+
+const RAW_ENTRY_RE = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([A-Z][0-9]*)$/;
+
+/** §37.12 п.1–2: parse `git diff --raw -z --no-abbrev` / `git diff-tree -r --raw -z --no-abbrev --no-commit-id`.
+ * Throws on malformed entries or `R`/`C` statuses (which violate `--no-renames`). */
+export function parseRawDiffZ(input: Buffer | string): RawDiffEntry[] {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input, "utf8");
+  if (buf.length === 0) return [];
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parts: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0) {
+      parts.push(buf.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < buf.length) {
+    const tail = buf.subarray(start);
+    if (tail.length > 0) {
+      throw new Error("raw diff -z output missing trailing NUL");
+    }
+  }
+  const entries: RawDiffEntry[] = [];
+  let i = 0;
+  while (i < parts.length) {
+    const headerRaw = decoder.decode(parts[i]!);
+    if (!headerRaw) {
+      i += 1;
+      continue;
+    }
+    // Optional leading commit sha line if caller omitted --no-commit-id
+    const header = /^[0-9a-f]{40,64}\n:/.test(headerRaw)
+      ? headerRaw.slice(headerRaw.indexOf("\n") + 1)
+      : /^[0-9a-f]{40,64}$/.test(headerRaw)
+        ? null
+        : headerRaw;
+    if (header === null) {
+      i += 1;
+      continue;
+    }
+    const m = RAW_ENTRY_RE.exec(header);
+    if (!m) {
+      throw new Error(`malformed raw diff entry: ${header}`);
+    }
+    const status = m[5]!;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      throw new Error(`unexpected rename/copy status ${status} in raw diff`);
+    }
+    if (status !== "A" && status !== "M" && status !== "T" && status !== "D") {
+      throw new Error(`unexpected diff status ${status} in raw diff`);
+    }
+    if (i + 1 >= parts.length) {
+      throw new Error(`missing path for raw diff entry ${header}`);
+    }
+    const path = decoder.decode(parts[i + 1]!);
+    i += 2;
+    entries.push({
+      oldMode: m[1]!,
+      newMode: m[2]!,
+      oldOid: m[3]!,
+      newOid: m[4]!,
+      status,
+      path,
+    });
+  }
+  return entries;
+}
+
+export interface PatchParseResult {
+  addedLines: AddedLine[];
+  filesWithValidHunk: Set<string>;
+  addedLineNumbersByFile: Map<string, Set<number>>;
+  deletedAtLinesByFile: Map<string, number[]>;
+  hasDiffHeaders: boolean;
+}
+
 // ── Diff parsing ───────────────────────────────────────────────────────
 
-/** Added lines of `git diff --unified=0`, with post-image line numbers.
- * Deleted files (`+++ /dev/null`) and binary hunks are skipped.
- *
- * Combined diffs (`@@@` hunks — merge-commit patches under `git log -p
- * --cc`) carry one prefix column PER PARENT: a line is a real addition
- * only when every column is `+`; `+ ` means "content of one parent,
- * already public" — not a finding; a `-` in any column means the line is
- * not in the merge result at all, so it does not advance the post-image
- * line number (PLUG-189 finding 6). */
-export function parseAddedLines(diffText: string): AddedLine[] {
+/** Parse unified diff text, returning added lines, valid-hunk file set
+ * (excluding any section marked `Binary files ... differ` or `GIT binary patch`),
+ * and per-file added/deleted line positions for merge-commit filtering. */
+export function parsePatchWithCompleteness(diffText: string): PatchParseResult {
   const out: AddedLine[] = [];
+  const filesWithValidHunk = new Set<string>();
+  const addedLineNumbersByFile = new Map<string, Set<number>>();
+  const deletedAtLinesByFile = new Map<string, number[]>();
+  let hasDiffHeaders = false;
   let file: string | null = null;
+  let currentHasBinary = false;
   let line = 0;
   let columns = 0; // prefix columns per content line (1 regular, 2+ combined)
   // §16.6 (PLUG-191): a `+++`/`---`/`@@`-looking line inside a hunk is
@@ -497,9 +907,23 @@ export function parseAddedLines(diffText: string): AddedLine[] {
   let postLeft = 0;
   for (const raw of diffText.split("\n")) {
     if (!inHunk) {
+      if (raw.startsWith("diff --")) {
+        hasDiffHeaders = true;
+        file = null;
+        currentHasBinary = false;
+        continue;
+      }
+      if (
+        (raw.startsWith("Binary files ") && raw.trimEnd().endsWith(" differ")) ||
+        raw.trimEnd() === "GIT binary patch"
+      ) {
+        currentHasBinary = true;
+        if (file) filesWithValidHunk.delete(file);
+        continue;
+      }
       if (raw.startsWith("+++ ")) {
-        const p = raw.slice(4).trim();
-        file = p === "/dev/null" ? null : p.replace(/^b\//, "");
+        file = parseDiffPlusPlusPath(raw);
+        currentHasBinary = false;
         continue;
       }
       // `@@` regular hunks and `@@@`/`@@@@` combined-diff hunks: the
@@ -513,6 +937,19 @@ export function parseAddedLines(diffText: string): AddedLine[] {
         );
         postLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
         line = Number(hunk[3]);
+        if (columns <= 1 && file) {
+          if (!currentHasBinary) {
+            filesWithValidHunk.add(file);
+          }
+          if (postLeft === 0) {
+            let dels = deletedAtLinesByFile.get(file);
+            if (!dels) {
+              dels = [];
+              deletedAtLinesByFile.set(file, dels);
+            }
+            dels.push(line);
+          }
+        }
         inHunk = postLeft > 0 || preLeft.some((n) => n > 0);
       }
       continue;
@@ -521,7 +958,15 @@ export function parseAddedLines(diffText: string): AddedLine[] {
     if (raw.startsWith("\\")) continue;
     if (columns <= 1) {
       if (raw.startsWith("+")) {
-        if (file) out.push({ file, line, text: raw.slice(1) });
+        if (file) {
+          out.push({ file, line, text: raw.slice(1) });
+          let nums = addedLineNumbersByFile.get(file);
+          if (!nums) {
+            nums = new Set<number>();
+            addedLineNumbersByFile.set(file, nums);
+          }
+          nums.add(line);
+        }
         line += 1;
         postLeft -= 1;
       } else if (raw.startsWith("-")) {
@@ -552,6 +997,18 @@ export function parseAddedLines(diffText: string): AddedLine[] {
     }
     if (postLeft <= 0 && preLeft.every((n) => n <= 0)) inHunk = false;
   }
-  return out;
+  return {
+    addedLines: out,
+    filesWithValidHunk,
+    addedLineNumbersByFile,
+    deletedAtLinesByFile,
+    hasDiffHeaders,
+  };
+}
+
+/** Added lines of `git diff --unified=0`, with post-image line numbers.
+ * Deleted files (`+++ /dev/null`) and binary hunks are skipped. */
+export function parseAddedLines(diffText: string): AddedLine[] {
+  return parsePatchWithCompleteness(diffText).addedLines;
 }
 

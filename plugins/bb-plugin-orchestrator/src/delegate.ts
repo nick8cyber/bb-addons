@@ -70,6 +70,7 @@ import {
   type BbCli,
 } from "./bb-cli.js";
 import type { CmdRunner } from "./cmd.js";
+import { probeRemoteEmpty } from "./upstream.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
   verifySpecBeforeCodeGate,
@@ -772,7 +773,13 @@ function specReviewInvalidRangeError(args: {
     ? `подготовь чистый документационный диапазон только с нормативной спецификацией/ADR; при необходимости выпусти отдельный коммит спецификации: bb orchestrator delegate ${args.taskKey} --level spec`
     : `передай существующие коммиты одного репозитория в --base-sha и --from; диапазон обязан содержать нормативные файлы спецификации/ADR и не содержать код`);
   const blockingDetail = orderedBlocking.length
-    ? `; блокирующие пути: ${limitedSpecReviewPaths(orderedBlocking)}`
+    ? `; блокирующие пути: ${limitedSpecReviewPaths(
+        orderedBlocking.map((p) =>
+          args.rangeResult?.blockingReasons?.[p]
+            ? `${p} (${args.rangeResult.blockingReasons[p]})`
+            : p,
+        ),
+      )}`
     : "";
   const gitDetail = args.reason === "git-error"
     ? "; ошибка Git при проверке диапазона"
@@ -791,6 +798,9 @@ function specReviewInvalidRangeError(args: {
         ? {
             rangeReason: args.rangeResult.reason,
             blockingPaths: args.rangeResult.blockingPaths,
+            ...(args.rangeResult.blockingReasons
+              ? { blockingReasons: args.rangeResult.blockingReasons }
+              : {}),
             codePaths: args.rangeResult.codePaths,
             specPaths: args.rangeResult.specPaths,
             companionDocPaths: args.rangeResult.companionDocPaths,
@@ -799,6 +809,45 @@ function specReviewInvalidRangeError(args: {
         : {}),
     },
   );
+}
+
+/** §37.2: refuse `remote-empty` before any side effect when the task's
+ * repository has a configured but provably empty `origin`. Local
+ * remote-tracking refs prove a non-empty remote cheaply (no network);
+ * only a copy without any `refs/remotes/origin/*` asks `ls-remote`.
+ * `unknown`/`no-origin`/`has-heads` pass — the later base checks keep
+ * their own refusals. */
+async function refuseOnEmptyOrigin(
+  cmd: CmdRunner | undefined,
+  repoRoot: string | undefined,
+  t: T,
+): Promise<void> {
+  if (!cmd || !repoRoot) return;
+  try {
+    const refs = await cmd.run(
+      "git",
+      ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin/"],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    if (refs.exitCode !== 0 || refs.timedOut || refs.stdout.trim()) return;
+  } catch {
+    return;
+  }
+  // Every git call of the probe runs IN the task's repository (cwd as
+  // well as `-C`) — never in the coordinator's checkout.
+  const scoped: CmdRunner = {
+    run: (file, args, opts) => cmd.run(file, args, { ...opts, cwd: opts?.cwd ?? repoRoot }),
+  };
+  const probe = await probeRemoteEmpty(scoped, repoRoot).catch(
+    () => ({ state: "unknown" }) as const,
+  );
+  if (probe.state === "empty") {
+    throw new OrchestratorError(
+      "remote-empty",
+      t("remoteEmpty.message"),
+      t("remoteEmpty.hint"),
+    );
+  }
 }
 
 export async function runDelegate(
@@ -996,6 +1045,11 @@ export async function runDelegate(
   const held = store.heldGroups(Date.now(), sandbox.holdScope);
   const role = roleForLevel(level, policy);
   let taskRow = store.getTask?.(taskKey);
+
+  // §37.2: an empty `origin` refuses `remote-empty` for EVERY role
+  // (spec, auditor, executor, noCode) before `store.insert` and the
+  // spawn — never a `dispatching` row left behind by the base check.
+  await refuseOnEmptyOrigin(deps.cmd, deps.repoRoot, t);
 
   // PLUG-480 §31.9 п.6.2: repair a stuck amendment before any base check.
   // Only `--level spec`, explicit `--kind spec_review`, and auto-detected
@@ -1338,7 +1392,9 @@ export async function runDelegate(
           if (lastExecRoute && !lastExecModel && policy.routes[lastExecRoute]?.model) {
             lastExecModel = policy.routes[lastExecRoute]?.model;
           }
-        } catch {}
+        } catch {
+          // unreadable payload — keep the store-derived executor route
+        }
       }
     }
     const picked = await pickVerifiedRoute(policy, level, {
@@ -1498,7 +1554,9 @@ export async function runDelegate(
           if (mb.exitCode === 0 && /^[0-9a-f]{40}$/i.test(sha) && sha !== specHeadSha) {
             return sha;
           }
-        } catch {}
+        } catch {
+          // git unavailable for this ref — try the next candidate
+        }
       }
       return undefined;
     };
@@ -2097,7 +2155,9 @@ export async function dispatchToRoute(
           if (typeof parsed?.from === "string" && parsed.from.trim()) {
             parsedAttachFrom = parsed.from.trim();
           }
-        } catch {}
+        } catch {
+          // unreadable attach spec — no `from` hint
+        }
       }
       const effectiveFrom = opts.from ?? row.continue_from ?? parsedAttachFrom;
       let resolvedBaseSha = effectiveFrom;
@@ -2107,7 +2167,9 @@ export async function dispatchToRoute(
           if (rev.exitCode === 0 && rev.stdout.trim().length === 40) {
             resolvedBaseSha = rev.stdout.trim();
           }
-        } catch {}
+        } catch {
+          // unresolvable ref — the gate below sees the raw value
+        }
       }
       const presetName = (opts as any)?.preset ?? row.preset;
       const presetBaseBranch = await resolvePresetBaseBranch(presetName, {
@@ -2124,7 +2186,9 @@ export async function dispatchToRoute(
             from: effectiveFrom,
             baseBranch: presetBaseBranch ?? (proj as any)?.baseBranch ?? (policy as any)?.baseBranch,
           });
-        } catch {}
+        } catch (err: any) {
+          if (err?.code === "remote-empty") throw err;
+        }
       }
       if (executorBaseSha) {
         opts.immutableBaseSha = executorBaseSha;
@@ -2149,7 +2213,7 @@ export async function dispatchToRoute(
         task: taskRow,
       });
     } catch (err: any) {
-      if (err?.code === "spec-gate-violation") {
+      if (err?.code === "spec-gate-violation" || err?.code === "remote-empty") {
         if (opts.onDispatchFailure === "fail") {
           store.markFailedFinal(row.id, "not-reissuable", now());
         } else {
@@ -3258,14 +3322,23 @@ async function dispatchViaSpawn(
         ? (await deps.threads.get({ threadId: row.coordinator_thread_id }).catch(() => null))?.projectId ?? null
         : null);
 
-    const base = await delegateBase(deps, {
-      projectId: spawnProjectId!,
-      hostId,
-      baseBranchName: p!.baseBranch ?? null,
-      from: opts.from ?? row.continue_from ?? undefined,
-      taskKey: row.task_key,
-      callerProjectId: coordinatorProjectId ?? null,
-    });
+    let base: Awaited<ReturnType<typeof delegateBase>>;
+    try {
+      base = await delegateBase(deps, {
+        projectId: spawnProjectId!,
+        hostId,
+        baseBranchName: p!.baseBranch ?? null,
+        from: opts.from ?? row.continue_from ?? undefined,
+        taskKey: row.task_key,
+        callerProjectId: coordinatorProjectId ?? null,
+      });
+    } catch (e) {
+      // §37.2: `remote-empty` (and any other typed refusal) goes through
+      // `refuseDispatch` — the row is removed/failed, never left
+      // `dispatching` to block the next `delegate`.
+      if (e instanceof OrchestratorError) return refuseDispatch(row, opts, deps, e);
+      throw e;
+    }
     if ("refuse" in base) {
       await refuse(base.refuse);
     } else {

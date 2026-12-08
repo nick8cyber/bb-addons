@@ -793,8 +793,11 @@ the default, not a config error.
   gets SIGTERM then SIGKILL; the janitor reads `/proc/<pid>/cwd`. macOS
   and Windows are not supported.
 - **External programs.** Required: `git` ≥ 2.39 (`patch-id --verbatim`,
-  `merge-tree --write-tree`) and `gitleaks` — without it the release's
-  machine-scan step refuses. `gh` — only with `prProvider: "github"`
+  `merge-tree --write-tree`; the release's attribute check uses a
+  temporary index instead of `check-attr --source`, so 2.39 is enough)
+  and `gitleaks` — without it the release's machine-scan step refuses;
+  `bootstrap` needs `gitleaks` ≥ 8.19.0 (`gitleaks dir` with
+  `--ignore-gitleaks-allow`) and refuses on an older one. `gh` — only with `prProvider: "github"`
   (`gh auth status` is checked at step 1); `prProvider:
   "command"`/`"none"` work without `gh`. Custom programs —
   `postPublish.commands`, `eventHooks`, `prProvider.command` — per

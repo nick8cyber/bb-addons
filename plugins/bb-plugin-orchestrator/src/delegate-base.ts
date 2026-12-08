@@ -27,7 +27,10 @@
  */
 import type { BbCli } from "./bb-cli.js";
 import type { CmdRunner } from "./cmd.js";
+import { OrchestratorError } from "./errors.js";
+import { T_RU, type T } from "./i18n/index.js";
 import type { DelegationStore } from "./store.js";
+import { probeRemoteEmpty } from "./upstream.js";
 
 export interface DelegateBaseDeps {
   store: DelegationStore;
@@ -41,6 +44,8 @@ export interface DelegateBaseDeps {
    * executor's worktree shares the common dir and scans staged diffs
    * with the project's rules from its first commit. Best-effort. */
   leaksSnapshot?: (repo: string, projectId: string) => void | Promise<void>;
+  /** Localizer for typed refusals (`remote-empty`); RU by default. */
+  t?: T;
 }
 
 export interface DelegateBaseArgs {
@@ -336,6 +341,15 @@ export async function delegateBase(
       }
     }
     if (!base) {
+      const probeRemote = await probeRemoteEmpty(cmd, repo);
+      if (probeRemote.state === "empty") {
+        const t = deps.t ?? T_RU;
+        throw new OrchestratorError(
+          "remote-empty",
+          t("remoteEmpty.message"),
+          t("remoteEmpty.hint"),
+        );
+      }
       return { refuse: "base-unavailable: no origin default branch" };
     }
   }
@@ -347,6 +361,15 @@ export async function delegateBase(
     `origin/${base}`,
   ]);
   if (baseOk.exitCode !== 0) {
+    const probeRemote = await probeRemoteEmpty(cmd, repo);
+    if (probeRemote.state === "empty") {
+      const t = deps.t ?? T_RU;
+      throw new OrchestratorError(
+        "remote-empty",
+        t("remoteEmpty.message"),
+        t("remoteEmpty.hint"),
+      );
+    }
     return { refuse: `base-unavailable: no origin/${base}` };
   }
 

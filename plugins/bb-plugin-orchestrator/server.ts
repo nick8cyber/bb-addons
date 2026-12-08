@@ -185,6 +185,11 @@ import {
   syncInstalledGateHooks,
   writeLeaksSnapshot,
 } from "./src/release.js";
+import {
+  reclaimOrphanBootstrapScanDirs,
+  runBootstrap,
+} from "./src/bootstrap.js";
+import { formatFinding } from "./src/scan.js";
 import { resolveGitWorktreeRoot } from "./src/repo-root.js";
 import {
   defaultHooksDir,
@@ -3839,6 +3844,9 @@ export async function createPlugin(
   void syncLeaksSnapshots().catch((e) =>
     bb.log.warn(`orchestrator: leaks snapshot sync: ${describeError(e)}`),
   );
+  void reclaimOrphanBootstrapScanDirs({ log: bb.log }).catch((e) =>
+    bb.log.warn(`orchestrator: bootstrap reclaim: ${describeError(e)}`),
+  );
   const pumpRelease = () =>
     pumpReleases(releaseDeps).catch((e) =>
       bb.log.warn(`orchestrator release pump: ${describeError(e)}`),
@@ -6334,6 +6342,11 @@ export async function createPlugin(
         usage: t("cli.releaseUsage"),
       },
       {
+        name: "bootstrap",
+        summary: t("cli.helpBootstrapS"),
+        usage: t("cli.bootstrapUsage"),
+      },
+      {
         name: "hooks-dir",
         summary: t("cli.helpHooksDirS"),
         usage: "bb orchestrator hooks-dir",
@@ -7733,6 +7746,157 @@ export async function createPlugin(
                       })
                     : ""),
               };
+        }
+
+        if (cmd === "bootstrap") {
+          const allowedFlags = new Set(["--from", "--empty-root", "--dry-run", "--resume", "--json"]);
+          let fromVal: string | undefined;
+          for (let i = 1; i < argv.length; i += 1) {
+            const a = argv[i]!;
+            if (a === "--from") {
+              const next = argv[i + 1];
+              if (!next || next.startsWith("--")) {
+                throw new OrchestratorError(
+                  "invalid-args",
+                  t("bootstrap.badArgs", { detail: "--from requires a commit or branch" }),
+                );
+              }
+              fromVal = next;
+              i += 1;
+              continue;
+            }
+            if (!allowedFlags.has(a)) {
+              throw new OrchestratorError(
+                "invalid-args",
+                t("bootstrap.badArgs", { detail: `unexpected argument ${a}` }),
+              );
+            }
+          }
+          if (!ctx.threadId) {
+            throw new OrchestratorError(
+              "no-caller-thread",
+              t("cli.noCallerThread"),
+            );
+          }
+          const caller = await callerFacts(ctx.threadId);
+          try {
+            const res = await runBootstrap(
+              {
+                from: fromVal,
+                emptyRoot: argv.includes("--empty-root"),
+                dryRun: argv.includes("--dry-run"),
+                resume: argv.includes("--resume"),
+                caller,
+              },
+              releaseDeps,
+            );
+            if (json) return jsonOk(res);
+            if (res.resumed) {
+              const lines = [
+                res.alreadyDone
+                  ? t("bootstrap.resumedAlready", { branch: res.branch, sha: res.sha ?? "" })
+                  : t("bootstrap.resumed", { branch: res.branch, sha: res.sha ?? "" }),
+              ];
+              if (res.localDiverged) {
+                lines.push(t("bootstrap.localDiverged", { branch: res.branch }));
+              }
+              return { exitCode: 0, stdout: lines.join("\n") + "\n" };
+            }
+            const visWord = res.visibility.effectivePublic ? "public" : "private";
+            const header = res.dryRun
+              ? t("bootstrap.dryRunDone", {
+                  branch: res.branch,
+                  action: res.wouldCreateRoot ? "will create empty root commit" : (res.sha ?? "").slice(0, 8),
+                  commits: res.commits,
+                  files: res.files.length,
+                  visibility: visWord,
+                  source: res.visibility.source,
+                  forcedBlock: String(res.visibility.forcedBlock),
+                })
+              : t("bootstrap.done", {
+                  branch: res.branch,
+                  sha: (res.sha ?? "").slice(0, 8),
+                  commits: res.commits,
+                  files: res.files.length,
+                  visibility: visWord,
+                  source: res.visibility.source,
+                  forcedBlock: String(res.visibility.forcedBlock),
+                });
+            const parts = [header];
+            if (res.files.length > 0) {
+              const shown = res.files.slice(0, 20).map((f) => `  - ${f}`).join("\n");
+              parts.push(
+                res.files.length > 20
+                  ? `${shown}\n  (+${res.files.length - 20})`
+                  : shown,
+              );
+            }
+            if (res.emptyRootLocalKept) {
+              parts.push(t("bootstrap.emptyRootLocalKept", { branch: res.branch }));
+            }
+            if (res.warnings.length > 0) {
+              parts.push(
+                t("cli.scanWarnings", {
+                  list: res.warnings
+                    .slice(0, 20)
+                    .map((f) => `- ${formatFinding(f, t)}`)
+                    .join("\n"),
+                }).trimEnd(),
+              );
+            }
+            return { exitCode: 0, stdout: parts.join("\n") + "\n" };
+          } catch (err) {
+            if (json && err instanceof OrchestratorError) {
+              const body = toErrorBody(err);
+              if (err.code === "bootstrap-verify-failed") {
+                return {
+                  exitCode: 1,
+                  stdout:
+                    JSON.stringify({
+                      ok: false,
+                      pushed: true,
+                      branch: err.details?.branch,
+                      sha: err.details?.sha,
+                      error: {
+                        code: body.code,
+                        message: body.message,
+                        ...(body.hint ? { hint: body.hint } : {}),
+                      },
+                    }) + "\n",
+                };
+              }
+              if (err.code === "bootstrap-sync-incomplete") {
+                return {
+                  exitCode: 1,
+                  stdout:
+                    JSON.stringify({
+                      ok: false,
+                      published: true,
+                      branch: err.details?.branch,
+                      sha: err.details?.sha,
+                      error: {
+                        code: body.code,
+                        message: body.message,
+                        ...(body.hint ? { hint: body.hint } : {}),
+                      },
+                    }) + "\n",
+                };
+              }
+              if (err.details && "safePrefix" in err.details) {
+                return {
+                  exitCode: 1,
+                  stdout:
+                    JSON.stringify({
+                      ok: false,
+                      ...(err.details.branch ? { branch: err.details.branch } : {}),
+                      safePrefix: err.details.safePrefix,
+                      error: body,
+                    }) + "\n",
+                };
+              }
+            }
+            throw err;
+          }
         }
 
         if (cmd === "hooks-dir") {

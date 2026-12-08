@@ -8,6 +8,77 @@
  * tree (the squash-merge of several commits into one upstream commit).
  */
 import { OrchestratorError } from "./errors.js";
+import type { CmdRunner } from "./cmd.js";
+
+export type ProbeRemoteEmptyResult =
+  | { state: "empty" }
+  | { state: "has-heads"; heads: string[] }
+  | { state: "no-origin" }
+  | { state: "unknown" };
+
+/**
+ * §37.1 (PLUG-478): determine whether `origin` is provably empty.
+ * Fail-closed: any error, timeout (30s), or non-zero exit yields `unknown`,
+ * never `empty`. Never leaks the `origin` URL.
+ */
+export async function probeRemoteEmpty(
+  cmd: CmdRunner,
+  repoRoot: string,
+  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; cleanEnv?: boolean },
+): Promise<ProbeRemoteEmptyResult> {
+  const runGit = (args: string[], timeoutMs: number) =>
+    cmd.run("git", ["-C", repoRoot, ...args], {
+      timeoutMs,
+      ...(opts?.cleanEnv
+        ? { cleanEnv: true, env: opts.env }
+        : { env: { GIT_TERMINAL_PROMPT: "0", ...opts?.env } }),
+    });
+  try {
+    const urlRes = await runGit(["remote", "get-url", "origin"], 15_000);
+    if (urlRes.timedOut || urlRes.exitCode === 127) {
+      return { state: "unknown" };
+    }
+    if (urlRes.exitCode !== 0 || !urlRes.stdout.trim()) {
+      const remRes = await runGit(["remote"], 15_000);
+      if (remRes.timedOut || remRes.exitCode !== 0) {
+        return { state: "unknown" };
+      }
+      const remotes = remRes.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return remotes.includes("origin") ? { state: "unknown" } : { state: "no-origin" };
+    }
+    const lsRes = await runGit(
+      ["ls-remote", "--heads", "origin"],
+      opts?.timeoutMs ?? 30_000,
+    );
+    if (lsRes.timedOut || lsRes.exitCode !== 0) {
+      return { state: "unknown" };
+    }
+    const lines = lsRes.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) {
+      return { state: "empty" };
+    }
+    const heads: string[] = [];
+    for (const line of lines) {
+      const tab = line.indexOf("\t");
+      if (tab < 0) return { state: "unknown" };
+      const ref = line.slice(tab + 1).trim();
+      if (ref.startsWith("refs/heads/")) {
+        heads.push(ref.slice("refs/heads/".length));
+      } else if (ref) {
+        heads.push(ref);
+      }
+    }
+    return { state: "has-heads", heads };
+  } catch {
+    return { state: "unknown" };
+  }
+}
 
 export interface GitResult {
   exitCode: number;

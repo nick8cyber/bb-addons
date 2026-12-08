@@ -1457,3 +1457,18 @@ test("PLUG-466: architect in approvalMode=auto never asks the owner about runner
     assert.doesNotMatch(roleInstructions("architect", { t, approvalMode: "manual" }), want[lang]);
   }
 });
+
+test("§37.10 (PLUG-478): role.mand.orchestrator RU/EN mention bootstrap on remote-empty within 2500 chars and never suggest --no-verify", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const mand = t("role.mand.orchestrator");
+    assert.match(mand, /bb orchestrator bootstrap/);
+    assert.match(mand, /remote-empty/);
+    assert.doesNotMatch(mand, /--no-verify/);
+    for (const approvalMode of [undefined, "auto"] as const) {
+      const full = roleInstructions("orchestrator", { t, approvalMode });
+      assert.ok(full.length <= ROLE_INSTRUCTIONS_MAX, `${lang} (${approvalMode}): ${full.length}`);
+      assert.doesNotMatch(full, /--no-verify/);
+    }
+  }
+});
