@@ -23,10 +23,13 @@
  *     refusal) — appended as `{"t":"tool-refusal",...}`;
   *   - `session/new` / `session/load` requests: `disableBuiltInTools` is
  *     injected (bb owns all subagents — agy must not spawn its own ones);
- *   - `session/new` / `session/load` responses: the session id is remembered;
- *     when $AGY_SHIM_SET_MODE names a session mode, the shim then issues its
- *     own `session/set_mode` (ids from a private high range, responses
- *     swallowed) so the generic bridge never sees them;
+ *   - `session/new` / `session/load` / `session/resume` responses: the session
+ *     id, `availableModes` catalog and `currentModeId` are remembered; when
+ *     $AGY_SHIM_SET_MODE names a target mode that resolves to a native mode
+ *     differing from `currentModeId`, the shim immediately issues its own
+ *     `session/set_mode` (ids from a private high range, holding inbound
+ *     `session/prompt` until ACK or timeout) and reports `set-mode-result` to
+ *     $AGY_SHIM_EVENTS;
  *   - $AGY_SHIM_CONTROL (NDJSON append file): each `{"cmd":"set_mode","mode":
  *     "<id>"}` line triggers another `session/set_mode` on the live session.
  *
@@ -251,6 +254,41 @@ export function createProcessTreeTracker({
   };
 }
 
+export function resolveModeForCatalog(requestedMode, catalog, hasSkipPermissionsFlag) {
+  if (typeof requestedMode !== "string" || requestedMode.length === 0) {
+    return { action: "noop", modeId: null };
+  }
+  const hasCatalog = catalog instanceof Set && catalog.size > 0;
+  if (requestedMode === "accept-edits" || requestedMode === "auto_edit") {
+    if (!hasCatalog) {
+      return { action: "send", modeId: "accept-edits" };
+    }
+    if (catalog.has("accept-edits")) {
+      return { action: "send", modeId: "accept-edits" };
+    }
+    if (catalog.has("auto_edit")) {
+      return { action: "send", modeId: "auto_edit" };
+    }
+    return { action: "unsupported", modeId: requestedMode };
+  }
+  if (requestedMode === "full" || requestedMode === "yolo") {
+    if (hasCatalog && catalog.has("yolo")) {
+      return { action: "send", modeId: "yolo" };
+    }
+    if (hasSkipPermissionsFlag) {
+      return { action: "noop", modeId: null };
+    }
+    return { action: "unsupported", modeId: requestedMode };
+  }
+  if (!hasCatalog) {
+    return { action: "send", modeId: requestedMode };
+  }
+  if (catalog.has(requestedMode)) {
+    return { action: "send", modeId: requestedMode };
+  }
+  return { action: "unsupported", modeId: requestedMode };
+}
+
 function main() {
   const REAL_BIN = process.env.AGY_SHIM_REAL_BIN ?? "";
   // `|| null`, not `?? null`: an env var set but empty must behave as unset —
@@ -261,8 +299,9 @@ function main() {
   const THREAD_ID = process.env.AGY_SHIM_THREAD_ID ?? null;
   const NONCE = process.env.AGY_SHIM_NONCE ?? null;
   const INITIAL_MODE = process.env.AGY_SHIM_SET_MODE ?? "";
+  const HAS_SKIP_PERMISSIONS_FLAG = process.argv.slice(2).includes("--dangerously-skip-permissions");
   const SHIM_ID_BASE = 1_000_000_000;
-  const SET_MODE_SETTLE_MS = 400;
+  const SET_MODE_ACK_TIMEOUT_MS = 1_500;
   // Built-in tools that let agy spawn its own agents invisibly to bb: every
   // subagent must be a bb thread, so these names are injected into
   // session/new|load params.disableBuiltInTools. Extra names are harmless —
@@ -478,16 +517,17 @@ function main() {
     const n = normalizeText(joined);
     return n.length === 0 ? null : n.slice(-160);
   }
-  let modeApplied = INITIAL_MODE.length === 0;
-  let pendingMode = INITIAL_MODE.length > 0 ? INITIAL_MODE : null;
-  let modeSettleTimer = null;
-  const ownRequestIds = new Set();
+  let desiredMode = INITIAL_MODE.length > 0 ? INITIAL_MODE : null;
+  let availableModes = null;
+  let currentModeId = null;
+  let inFlightSetModeId = null;
+  let modeAckTimer = null;
+  const heldPrompts = [];
+  const ownRequests = new Map();
   /** client request id → {method, sessionId} for sniffing prompt responses. */
   const pendingClientRequests = new Map();
   /** toolCallId → {kind, title} for active prompts so read/exec never emit tool-refusal. */
   const toolCallMeta = new Map();
-  /** sessionIds already mode-set this construction. */
-  const modesApplied = new Set();
   let acceptingClientInput = true;
 
   function writeChild(line) {
@@ -498,38 +538,150 @@ function main() {
     } catch {}
   }
 
-  function sendSetMode(mode) {
-    if (sessionId === null || typeof mode !== "string" || mode.length === 0) {
+  function clearModeAckTimer() {
+    if (modeAckTimer !== null) {
+      clearTimeout(modeAckTimer);
+      modeAckTimer = null;
+    }
+  }
+
+  function updateModeCatalogFromResult(result) {
+    const modes = new Set();
+    let current = null;
+    if (result && typeof result === "object") {
+      const m = result.modes;
+      if (m && typeof m === "object") {
+        if (Array.isArray(m.availableModes)) {
+          for (const entry of m.availableModes) {
+            if (entry && typeof entry.id === "string" && entry.id.length > 0) {
+              modes.add(entry.id);
+            }
+          }
+        }
+        if (typeof m.currentModeId === "string" && m.currentModeId.length > 0) {
+          current = m.currentModeId;
+        }
+      }
+      if (Array.isArray(result.configOptions)) {
+        for (const opt of result.configOptions) {
+          if (!opt || typeof opt !== "object") continue;
+          if (opt.id !== "mode" && opt.category !== "mode") continue;
+          if (Array.isArray(opt.options)) {
+            for (const item of opt.options) {
+              if (item && typeof item.value === "string" && item.value.length > 0) {
+                modes.add(item.value);
+              }
+            }
+          }
+          if (
+            current === null &&
+            typeof opt.currentValue === "string" &&
+            opt.currentValue.length > 0
+          ) {
+            current = opt.currentValue;
+          }
+        }
+      }
+    }
+    availableModes = modes.size > 0 ? modes : null;
+    currentModeId = current;
+  }
+
+  function flushHeldPrompts() {
+    if (heldPrompts.length === 0) return;
+    const queued = heldPrompts.splice(0);
+    for (const entry of queued) {
+      if (!acceptingClientInput) break;
+      dispatchClientMessage(entry.line, entry.msg);
+    }
+  }
+
+  function sendSetMode(requestedMode) {
+    if (sessionId === null || typeof requestedMode !== "string" || requestedMode.length === 0) {
+      return;
+    }
+    const resolved = resolveModeForCatalog(
+      requestedMode,
+      availableModes,
+      HAS_SKIP_PERMISSIONS_FLAG,
+    );
+    if (resolved.action === "noop") {
+      return;
+    }
+    if (resolved.action === "unsupported") {
+      const availList = availableModes ? [...availableModes].join(",") : "none";
+      const errMsg = `unsupported mode "${requestedMode}" (availableModes=[${availList}], skipPermissionsFlag=${HAS_SKIP_PERMISSIONS_FLAG})`;
+      shimDiag(errMsg);
+      emitEvent({
+        t: "set-mode-result",
+        sessionId,
+        mode: requestedMode,
+        ok: false,
+        reason: "unsupported-mode",
+        error: { code: null, message: errMsg },
+      });
+      return;
+    }
+    const modeId = resolved.modeId;
+    const effectiveMode =
+      inFlightSetModeId !== null
+        ? (ownRequests.get(inFlightSetModeId)?.mode ?? currentModeId)
+        : currentModeId;
+    if (modeId === effectiveMode) {
       return;
     }
     const id = ++shimId;
-    ownRequestIds.add(id);
+    const targetSessionId = sessionId;
+    ownRequests.set(id, {
+      method: "session/set_mode",
+      sessionId: targetSessionId,
+      mode: modeId,
+      timedOut: false,
+    });
+    inFlightSetModeId = id;
+    clearModeAckTimer();
+    modeAckTimer = setTimeout(() => {
+      modeAckTimer = null;
+      if (inFlightSetModeId !== id) return;
+      inFlightSetModeId = null;
+      const meta = ownRequests.get(id);
+      if (meta) meta.timedOut = true;
+      const errMsg = `session/set_mode(${modeId}) timed out after ${SET_MODE_ACK_TIMEOUT_MS}ms`;
+      shimDiag(errMsg);
+      emitEvent({
+        t: "set-mode-result",
+        sessionId: targetSessionId,
+        mode: modeId,
+        ok: false,
+        reason: "timeout",
+        error: { code: null, message: errMsg },
+      });
+      flushHeldPrompts();
+    }, SET_MODE_ACK_TIMEOUT_MS);
+    modeAckTimer.unref?.();
     writeChild(
       JSON.stringify({
         jsonrpc: "2.0",
         id,
         method: "session/set_mode",
-        params: { sessionId, modeId: mode },
+        params: { sessionId: targetSessionId, modeId },
       }),
     );
   }
 
-  function maybeApplyInitialMode(newSessionId) {
+  function maybeApplyInitialMode(newSessionId, result) {
     if (typeof newSessionId !== "string" || newSessionId.length === 0) return;
     sessionId = newSessionId;
-    if (!modeApplied && !modesApplied.has(newSessionId)) {
-      modesApplied.add(newSessionId);
-      modeApplied = true;
-      // Apply after the session settles: the agent may answer set_mode more
-      // reliably right after session/new|load than in the same tick.
-      const mode = pendingMode ?? INITIAL_MODE;
-      pendingMode = null;
-      if (!mode) return;
-      modeSettleTimer = setTimeout(() => {
-        modeSettleTimer = null;
-        sendSetMode(mode);
-      }, SET_MODE_SETTLE_MS);
-      modeSettleTimer.unref?.();
+    updateModeCatalogFromResult(result);
+    if (inFlightSetModeId !== null) {
+      inFlightSetModeId = null;
+      clearModeAckTimer();
+    }
+    if (desiredMode !== null && desiredMode.length > 0) {
+      sendSetMode(desiredMode);
+    }
+    if (inFlightSetModeId === null) {
+      flushHeldPrompts();
     }
   }
 
@@ -551,16 +703,9 @@ function main() {
       try {
         const cmd = JSON.parse(line);
         if (cmd && cmd.cmd === "set_mode" && typeof cmd.mode === "string") {
-          if (sessionId === null) {
-            pendingMode = cmd.mode;
-            modeApplied = cmd.mode.length === 0;
-          } else {
-            if (modeSettleTimer !== null) {
-              clearTimeout(modeSettleTimer);
-              modeSettleTimer = null;
-            }
-            pendingMode = null;
-            sendSetMode(cmd.mode);
+          desiredMode = cmd.mode.length > 0 ? cmd.mode : null;
+          if (sessionId !== null && desiredMode !== null) {
+            sendSetMode(desiredMode);
           }
         }
       } catch {}
@@ -581,64 +726,85 @@ function main() {
 
   // --- stdin → child ---------------------------------------------------------
 
+  function dispatchClientMessage(line, msg) {
+    if (msg && msg.method !== undefined && msg.id !== undefined) {
+      pendingClientRequests.set(msg.id, {
+        method: msg.method,
+        sessionId: msg.params?.sessionId ?? null,
+      });
+      if (
+        (DISABLE_SUBAGENTS || DISABLE_MEMORY) &&
+        (msg.method === "session/new" || msg.method === "session/load") &&
+        msg.params !== null &&
+        typeof msg.params === "object"
+      ) {
+        const disabled = [];
+        if (DISABLE_SUBAGENTS) disabled.push(...SUBAGENT_TOOLS_DISABLED);
+        if (DISABLE_MEMORY) disabled.push(...MEMORY_TOOLS_DISABLED);
+        msg.params.disableBuiltInTools = disabled;
+        line = JSON.stringify(msg);
+      }
+      if (msg.method === "session/load" || msg.method === "session/fork") {
+        suppressReplay = true;
+        promptTailNorm = null;
+        boundaryArmed = false;
+        droppedReplay = 0;
+        echoBuf = "";
+        userEchoSeen = false;
+      } else if (msg.method === "session/prompt") {
+        // A second prompt before the boundary echo means it was missed —
+        // better to leak leftover replay than to drop a live turn.
+        if (suppressReplay && boundaryArmed) {
+          suppressReplay = false;
+          emitEvent({ t: "replay-abort", dropped: droppedReplay, reason: "reprompt" });
+        }
+        promptTailNorm = promptTextTail(msg.params);
+        boundaryArmed = true;
+        echoBuf = "";
+        promptToolCalls.set(msg.id, 0);
+        activePromptId = msg.id;
+        userEchoSeen = false;
+        // A tiny prompt ("ok", "yes") can never satisfy the content match —
+        // any same word in old history would also match. Fall back to the
+        // positional boundary instead of eating the live turn to deadline.
+        shortTailMode = promptTailNorm === null || promptTailNorm.length < 16;
+        replayDeadline = Date.now() + REPLAY_DEADLINE_MS;
+        if (suppressReplay) armReplayFallback();
+      } else if (msg.method === "session/new") {
+        suppressReplay = false;
+        clearReplayTimer();
+      }
+    }
+    writeChild(line);
+  }
+
   const rlIn = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rlIn.on("line", (line) => {
     drainControlFile();
     if (!acceptingClientInput) return;
+    let msg = null;
     if (line.trim().length > 0) {
       try {
-        const msg = JSON.parse(line);
-        if (msg && msg.method !== undefined && msg.id !== undefined) {
-          pendingClientRequests.set(msg.id, {
-            method: msg.method,
-            sessionId: msg.params?.sessionId ?? null,
-          });
-          if (
-            (DISABLE_SUBAGENTS || DISABLE_MEMORY) &&
-            (msg.method === "session/new" || msg.method === "session/load") &&
-            msg.params !== null &&
-            typeof msg.params === "object"
-          ) {
-            const disabled = [];
-            if (DISABLE_SUBAGENTS) disabled.push(...SUBAGENT_TOOLS_DISABLED);
-            if (DISABLE_MEMORY) disabled.push(...MEMORY_TOOLS_DISABLED);
-            msg.params.disableBuiltInTools = disabled;
-            line = JSON.stringify(msg);
-          }
-          if (msg.method === "session/load" || msg.method === "session/fork") {
-            suppressReplay = true;
-            promptTailNorm = null;
-            boundaryArmed = false;
-            droppedReplay = 0;
-            echoBuf = "";
-            userEchoSeen = false;
-          } else if (msg.method === "session/prompt") {
-            // A second prompt before the boundary echo means it was missed —
-            // better to leak leftover replay than to drop a live turn.
-            if (suppressReplay && boundaryArmed) {
-              suppressReplay = false;
-              emitEvent({ t: "replay-abort", dropped: droppedReplay, reason: "reprompt" });
-            }
-            promptTailNorm = promptTextTail(msg.params);
-            boundaryArmed = true;
-            echoBuf = "";
-            promptToolCalls.set(msg.id, 0);
-            activePromptId = msg.id;
-            userEchoSeen = false;
-            // A tiny prompt ("ok", "yes") can never satisfy the content match —
-            // any same word in old history would also match. Fall back to the
-            // positional boundary instead of eating the live turn to deadline.
-            shortTailMode = promptTailNorm === null || promptTailNorm.length < 16;
-            replayDeadline = Date.now() + REPLAY_DEADLINE_MS;
-            if (suppressReplay) armReplayFallback();
-          } else if (msg.method === "session/new") {
-            suppressReplay = false;
-            clearReplayTimer();
-          }
-        }
+        msg = JSON.parse(line);
       } catch {}
     }
-    writeChild(line);
+    if (msg && typeof msg === "object" && inFlightSetModeId !== null) {
+      if (msg.method === "session/prompt") {
+        heldPrompts.push({ line, msg });
+        return;
+      }
+      if (
+        msg.method === "session/cancel" &&
+        heldPrompts.length > 0 &&
+        (msg.params?.sessionId === undefined ||
+          msg.params?.sessionId === null ||
+          msg.params?.sessionId === sessionId)
+      ) {
+        heldPrompts.push({ line, msg });
+        return;
+      }
+    }
+    dispatchClientMessage(line, msg);
   });
   rlIn.on("close", () => shutdown("stdin-eof"));
 
@@ -651,8 +817,42 @@ function main() {
       try {
         const msg = JSON.parse(line);
         if (msg && typeof msg === "object") {
-          if (ownRequestIds.has(msg.id)) {
-            ownRequestIds.delete(msg.id);
+          if (ownRequests.has(msg.id)) {
+            const meta = ownRequests.get(msg.id);
+            ownRequests.delete(msg.id);
+            if (meta.method === "session/set_mode") {
+              if (msg.error) {
+                const code = msg.error.code ?? null;
+                const message = msg.error.message ?? String(msg.error);
+                if (!meta.timedOut) {
+                  shimDiag(`session/set_mode(${meta.mode}) failed: ${message}`);
+                  emitEvent({
+                    t: "set-mode-result",
+                    sessionId: meta.sessionId,
+                    mode: meta.mode,
+                    ok: false,
+                    reason: "rpc-error",
+                    error: { code, message },
+                  });
+                }
+              } else {
+                currentModeId = meta.mode;
+                if (!meta.timedOut) {
+                  emitEvent({
+                    t: "set-mode-result",
+                    sessionId: meta.sessionId,
+                    mode: meta.mode,
+                    ok: true,
+                    error: null,
+                  });
+                }
+              }
+              if (inFlightSetModeId === msg.id) {
+                inFlightSetModeId = null;
+                clearModeAckTimer();
+                flushHeldPrompts();
+              }
+            }
             return; // swallowed: shim-private request
           }
           const isResponse =
@@ -690,11 +890,22 @@ function main() {
                 clearReplayTimer();
                 emitEvent({ t: "replay-abort", dropped: droppedReplay, reason: "load-error" });
               }
-              maybeApplyInitialMode(msg.result?.sessionId);
+              if (!msg.error) {
+                maybeApplyInitialMode(msg.result?.sessionId ?? req.sessionId, msg.result);
+              }
             }
           } else if (msg.method === "session/update") {
             const update = msg.params?.update;
             const kind = update?.sessionUpdate;
+            if (kind === "current_mode_update") {
+              const nextMode =
+                typeof update.currentModeId === "string" && update.currentModeId.length > 0
+                  ? update.currentModeId
+                  : typeof update.modeId === "string" && update.modeId.length > 0
+                    ? update.modeId
+                    : null;
+              if (nextMode !== null) currentModeId = nextMode;
+            }
             if (suppressReplay && REPLAYABLE_KINDS.has(kind)) {
               const ct = update?.content;
               const text = typeof ct?.text === "string" ? normalizeText(ct.text) : "";
@@ -1005,10 +1216,9 @@ function main() {
       controlWatcher = null;
     }
     clearReplayTimer();
-    if (modeSettleTimer !== null) {
-      clearTimeout(modeSettleTimer);
-      modeSettleTimer = null;
-    }
+    clearModeAckTimer();
+    inFlightSetModeId = null;
+    heldPrompts.length = 0;
     clearInterval(ppidWatch);
     clearInterval(treeSnapshotTimer);
 

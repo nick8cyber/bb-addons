@@ -500,6 +500,8 @@ interface ShimEvent {
   exit?: number | null;
   spawnError?: string | null;
   stderr?: string | null;
+  mode?: string;
+  ok?: boolean;
 }
 
 /**
@@ -615,6 +617,21 @@ function handleShimEvent(event: ShimEvent): void {
     }
     case "shim-shutdown": {
       onShimShutdown(session, event);
+      return;
+    }
+    case "set-mode-result": {
+      if (event.ok === false) {
+        const mode = event.mode ?? "?";
+        const reason = event.reason ?? "error";
+        const detail =
+          typeof event.error?.message === "string" &&
+          event.error.message.length > 0
+            ? `: ${event.error.message.slice(0, 200)}`
+            : "";
+        log(
+          `shim: session/set_mode failed on thread ${threadId} (mode=${mode}, reason=${reason})${detail}`,
+        );
+      }
       return;
     }
     default:
@@ -1652,7 +1669,7 @@ function mapPermissionMode(mode: string | undefined | null): {
           approvalReviewer: null,
           permissionEscalation: null,
         },
-        agy: "yolo",
+        agy: "full",
       };
     case "plan":
       return {
@@ -1682,7 +1699,7 @@ function mapPermissionMode(mode: string | undefined | null): {
           approvalReviewer: "automatic",
           permissionEscalation: "ask",
         },
-        agy: "yolo",
+        agy: "full",
       };
     case "accept-edits":
     case "workspace-write":
@@ -1693,7 +1710,7 @@ function mapPermissionMode(mode: string | undefined | null): {
           approvalReviewer: "user",
           permissionEscalation: "ask",
         },
-        agy: "auto_edit",
+        agy: "accept-edits",
       };
     default:
       return {
@@ -1703,7 +1720,7 @@ function mapPermissionMode(mode: string | undefined | null): {
           approvalReviewer: null,
           permissionEscalation: null,
         },
-        agy: "yolo",
+        agy: "full",
       };
   }
 }
@@ -2121,6 +2138,12 @@ function rewriteOptions(
       ? options.permissionMode
       : (session.declaredMode ?? "full");
   const mapped = mapPermissionMode(declared);
+  const prevPolicyMode =
+    session.declaredMode !== null
+      ? mapPermissionMode(session.declaredMode).policy.permissionMode
+      : null;
+  const policyReconciles =
+    prevPolicyMode !== null && prevPolicyMode !== mapped.policy.permissionMode;
   if (
     session.declaredMode !== null &&
     declared !== session.declaredMode &&
@@ -2142,6 +2165,18 @@ function rewriteOptions(
   }
   session.declaredMode = declared;
   session.agyMode = mapped.agy;
+  const nextShimMode = mapped.agy ?? "";
+  if (Object.keys(session.launchEnv).length > 0) {
+    session.launchEnv.AGY_SHIM_SET_MODE = nextShimMode;
+  }
+  const specEnv = session.launchSpec.env;
+  if (
+    typeof specEnv === "object" &&
+    specEnv !== null &&
+    !Array.isArray(specEnv)
+  ) {
+    (specEnv as Record<string, string>).AGY_SHIM_SET_MODE = nextShimMode;
+  }
   const selection = resolveModelSelection(
     typeof options.model === "string" ? options.model : undefined,
     typeof options.reasoningLevel === "string"
@@ -2156,6 +2191,13 @@ function rewriteOptions(
   };
   const instructions =
     typeof options.instructions === "string" ? options.instructions : "";
+  const filteredEnv = filterEnvVars(
+    options.envVars ?? session.envVars,
+    session.accountLabel !== null,
+  );
+  if (policyReconciles && Object.keys(filteredEnv).length === 0) {
+    filteredEnv.AGY_SHIM_SET_MODE = nextShimMode;
+  }
   return {
     ...options,
     ...selection.modelId !== undefined ? { model: selection.modelId } : {},
@@ -2175,10 +2217,7 @@ function rewriteOptions(
     instructions: instructions.includes(WRITE_GUARDRAIL)
       ? instructions
       : `${instructions}${instructions.length > 0 ? "\n\n" : ""}${WRITE_GUARDRAIL}`,
-    envVars: filterEnvVars(
-      options.envVars ?? session.envVars,
-      session.accountLabel !== null,
-    ),
+    envVars: filteredEnv,
   };
 }
 
