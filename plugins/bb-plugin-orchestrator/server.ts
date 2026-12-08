@@ -45,6 +45,7 @@ import {
   ZERO_LEAK_SANDBOX_AVAILABLE,
 } from "./src/zero-leak-gate.js";
 import {
+  createRemoteSandboxProber,
   probeSandbox,
   probeSandboxForTarget,
   registerSandboxProber,
@@ -52,6 +53,7 @@ import {
   sandboxDiagnostics,
   syncSandboxRouteHolds,
 } from "./src/zero-leak-sandbox.js";
+import { cleanupRemoteDelegationBestEffort } from "./src/remote-delegate.js";
 import {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -1397,6 +1399,7 @@ export async function createPlugin(
       workerPool: currentSettings.workerPool ?? "",
       allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
     }),
+    listActiveRemoteDelegations: () => store.listActiveRemoteDelegations(),
     recordEvent: (kind, payload) => {
       store.recordTaskEvent(kind, payload, now());
     },
@@ -1405,6 +1408,7 @@ export async function createPlugin(
       : {}),
     log: bb.log,
   });
+  workerPoolHealth.syncActiveDelegations(store.listActiveRemoteDelegations());
   if (workerPoolHealth.getConfig().enabled) {
     workerPoolHealth.startPolling();
   }
@@ -2227,9 +2231,10 @@ export async function createPlugin(
         ],
       }),
   });
-  // §19.1 cascade: a delegation leaving the active statuses cancels its
-  // helpers — every terminal outcome, reissues included.
+  // §19.1 cascade & §6.1 п.1 (PLUG-486): a delegation leaving the active statuses
+  // releases its remote delegate slot idempotently and cancels its helpers.
   store.onDelegationFinished = (id) => {
+    workerPoolHealth.releaseDelegateSlot(id);
     void helperWatchdog
       .cancelHelpersOfDelegation(id)
       .catch((e) =>
@@ -2297,6 +2302,8 @@ export async function createPlugin(
         approvalMode: getApprovalMode,
         repoRoot: wtCtx?.repoRoot,
         resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+        workerPoolHealth,
+        onRemoteDelegationStarted: (row) => watchdog.startRemoteCheckpoints(row),
       });
     });
 
@@ -3823,6 +3830,9 @@ export async function createPlugin(
       return wt?.repoRoot;
     },
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+    workerPoolHealth,
+    onRemoteDelegationStarted: (row: DelegationRow) => watchdog.startRemoteCheckpoints(row),
+    log: bb.log,
   };
   const watchdogThreads: WatchdogThreads = {
     get: (a) => bb.sdk.threads.get(a),
@@ -4784,6 +4794,7 @@ export async function createPlugin(
     serverCapabilities,
     store,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
+    workerPoolHealth,
     bbCli,
     threads: watchdogThreads,
     // The §2 schedule keeps `policyLoad` fresh; the watchdog must not run
@@ -5021,10 +5032,21 @@ export async function createPlugin(
         // implemented the result is diagnostics only (`policy show`).
         // Under `node --test` no real bwrap runs.
         if (process.env.NODE_ENV !== "test") {
-          // Б4: each live probe is bound to the launch host — a host other
-          // than this plugin's own cannot be probed here and fails closed.
-          registerSandboxProber(async (target) =>
-            probeSandboxForTarget(target, await localHostId(), () => probeSandbox()));
+          // Б4 & §5.2–§5.3 (PLUG-486): local targets run local `probeSandbox`;
+          // remote targets run `worker-pool.probeSandbox` via `createRemoteSandboxProber`
+          // with fail-closed `allowRemoteWorkers` and accepted `workerPool.nodes` gates.
+          const remoteProber = createRemoteSandboxProber(workerPoolHealth);
+          const resolvedLocalHostId = await localHostId().catch(() => null);
+          registerSandboxProber(
+            async (target) =>
+              probeSandboxForTarget(
+                target,
+                resolvedLocalHostId ?? (await localHostId()),
+                () => probeSandbox(),
+                { remoteProber },
+              ),
+            { localHostId: resolvedLocalHostId },
+          );
           const probe = await runLiveSandboxProbe().catch(() => null);
           if (probe) {
             try {
@@ -6228,6 +6250,7 @@ export async function createPlugin(
         selfCancel: true,
       })
     ) {
+      workerPoolHealth.releaseDelegateSlot(row.id);
       return {
         ok: true as const,
         delegationId: row.id,
@@ -6362,7 +6385,19 @@ export async function createPlugin(
 
       // 5) Only after simultaneous confirmation of all conditions, call completeCoordinatorCancel
       if (!stopFailure && inactive) {
+        await watchdog.stopRemoteCheckpointLoop(row.id);
         store.completeCoordinatorCancel(row.id, actor);
+        workerPoolHealth.releaseDelegateSlot(row.id);
+        if (row.remote_host_id && row.remote_epoch) {
+          const nodeLookup = workerPoolHealth.getNodeByHostId(row.remote_host_id);
+          await cleanupRemoteDelegationBestEffort(workerPoolHealth.getHostClient(), {
+            hostId: row.remote_host_id,
+            delegationId: row.id,
+            epoch: row.remote_epoch,
+            cacheRoot: nodeLookup?.node.cacheRoot,
+            log: bb.log,
+          });
+        }
       }
     } else if (
       row.status === "failed" ||
@@ -6371,6 +6406,7 @@ export async function createPlugin(
     ) {
       // Pre-spawn failure without a thread on the server: stop is already complete
       store.completeCoordinatorCancel(row.id, actor);
+      workerPoolHealth.releaseDelegateSlot(row.id);
     }
 
     const fresh = store.get(row.id) ?? row;
@@ -9065,6 +9101,7 @@ abandoned: ${res.reported
 
   bb.onDispose(() => {
     workerPoolHealth.stopPolling();
+    void watchdog.stopAllRemoteCheckpoints().catch(() => {});
     bb.log.info("bb-plugin-orchestrator disposed");
     try {
       const waiting = store.listWaitingApprovalTasks();

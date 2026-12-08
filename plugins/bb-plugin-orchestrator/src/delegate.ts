@@ -116,10 +116,21 @@ import {
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import {
+  createRemoteSandboxProber,
+  probeSandboxForTarget,
   sandboxAdmission,
+  type SandboxProbeResult,
   type SandboxProbeTarget,
   type SandboxAdmission,
 } from "./zero-leak-sandbox.js";
+import {
+  cleanupRemoteDelegationBestEffort,
+  prepareRemoteDelegation,
+  runGitAsync as runRemoteGitAsync,
+  type PrepareRemoteDelegationResult,
+} from "./remote-delegate.js";
+import { SHA40_RE, sha256Hex } from "./worker-pool-contract.js";
+import type { WorkerPoolHealth } from "./worker-pool.js";
 import {
   collectTaskDiffs,
   resolveTouchesConfidentialPaths,
@@ -430,6 +441,16 @@ export interface DelegateDeps {
     projectId: string,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
   approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
+  workerPoolHealth?: WorkerPoolHealth;
+  /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
+  probeRemoteSandbox?: (target: {
+    targetHostId: string;
+    projectId: string | null;
+    bypassCache: boolean;
+  }) => Promise<SandboxProbeResult>;
+  /** Invoked when a remote delegation enters `running` so the watchdog starts checkpoints. */
+  onRemoteDelegationStarted?: (row: DelegationRow) => void;
 }
 
 /**
@@ -472,6 +493,17 @@ export interface DispatchStepsDeps {
     projectId: string,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
   approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
+  workerPoolHealth?: WorkerPoolHealth;
+  /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
+  probeRemoteSandbox?: (target: {
+    targetHostId: string;
+    projectId: string | null;
+    bypassCache: boolean;
+  }) => Promise<SandboxProbeResult>;
+  /** Invoked when a remote delegation enters `running` so the watchdog starts checkpoints. */
+  onRemoteDelegationStarted?: (row: DelegationRow) => void;
+  log?: { warn?: (msg: string) => void; info?: (msg: string) => void };
 }
 
 export interface DispatchStepsResult {
@@ -644,10 +676,19 @@ export async function prepareLaunchInputs(
     "privacy" | "touchesConfidentialPaths" | "attachPaths" | "diffs"
   >,
   policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
-  deps: { store: DelegationStore; cmd?: CmdRunner; now?: () => number },
+  deps: {
+    store: DelegationStore;
+    cmd?: CmdRunner;
+    now?: () => number;
+    localHostId?: () => string | Promise<string>;
+  },
   /** Zero-Leak §3.2 п.1 / Б4: the launch host the live probe must verify. */
   target?: SandboxProbeTarget | null,
 ): Promise<PreparedLaunchInputs> {
+  const localHostId =
+    zeroLeakSandboxImplemented() && target?.targetHostId && deps.localHostId
+      ? await Promise.resolve(deps.localHostId()).catch(() => undefined)
+      : undefined;
   return {
     privacy: context.privacy ?? "normal",
     storedTouch: context.touchesConfidentialPaths === true,
@@ -657,7 +698,11 @@ export async function prepareLaunchInputs(
     diffs: await collectTaskDiffs(deps.cmd, context.diffs ?? [], {
       skip: policyHint != null && !(policyHint.confidentialPaths ?? []).length,
     }),
-    sandbox: await sandboxAdmission(deps.store, policyHint, { now: deps.now, target }),
+    sandbox: await sandboxAdmission(deps.store, policyHint, {
+      now: deps.now,
+      target,
+      ...(localHostId !== undefined ? { localHostId } : {}),
+    }),
   };
 }
 
@@ -2974,7 +3019,24 @@ export function buildSeedPrompt(input: {
   recentComments: NonNullable<TaskShowResponse["comments"]>;
   presetInstructions?: string;
   extraInstructions?: string;
+  /** §6.4 п.2 (PLUG-486): when running on an isolated remote worker where
+   * `/api/v1/*` is closed, replace `bb tasks` CLI calls with final-response reporting. */
+  remoteWorker?: boolean;
 }): string {
+  const reportBackBody = input.remoteWorker
+    ? `You are working on task ${input.task.key} in an isolated external worker workspace ` +
+      `where direct /api/v1/* access to the primary server is closed. ` +
+      `Do NOT run bb tasks, bb thread, or git push. ` +
+      `Commit all your work to the current Git branch in this workspace, and return a ` +
+      `structured final summary (changes made, verification results, or any blockage) ` +
+      `in your final response message. The primary server will pull your commits into ` +
+      `quarantine, post the tracker comment, and update the task status to in_review.`
+    : `You are working on task ${input.task.key}. Use the bb tasks CLI: ` +
+      `comment substantive updates (bb tasks comment ${input.task.key} ` +
+      `--body ...), attach result artifacts, set status when done ` +
+      `(bb tasks update ${input.task.key} --status in_review) or ` +
+      `explain blockage in a comment. Your thread is already attached ` +
+      `to the task.`;
   const sections = [
     `# ${input.task.key} · ${input.task.title}`,
     SECTION(
@@ -3017,15 +3079,7 @@ export function buildSeedPrompt(input: {
             .join("\n\n")
         : "None.",
     ),
-    SECTION(
-      "Report-back contract",
-      `You are working on task ${input.task.key}. Use the bb tasks CLI: ` +
-        `comment substantive updates (bb tasks comment ${input.task.key} ` +
-        `--body ...), attach result artifacts, set status when done ` +
-        `(bb tasks update ${input.task.key} --status in_review) or ` +
-        `explain blockage in a comment. Your thread is already attached ` +
-        `to the task.`,
-    ),
+    SECTION("Report-back contract", reportBackBody),
   ];
   sections.push(
     ...instructionSections(input.presetInstructions, input.extraInstructions),
@@ -3064,6 +3118,7 @@ async function refuseDispatch(
   refusal: string | OrchestratorError,
   code = "dispatch-failed",
 ): Promise<never> {
+  deps.workerPoolHealth?.releaseDelegateSlot(row.id);
   const error = typeof refusal === "string" ? new OrchestratorError(code, refusal) : refusal;
   const detail = error.message;
   code = error.code;
@@ -3423,12 +3478,15 @@ async function dispatchViaSpawn(
     ? await resolveProjectDefaultSandboxEnvironment(deps, spawnProjectId, row.coordinator_thread_id)
     : null;
   const defaultHost = projectDefaultBinding?.hostId ?? auditConfirmedHost;
+  const launchProjectId = liveContext.projectId ?? spawnProjectId ?? null;
   const launchTarget: SandboxProbeTarget =
     environment.type === "host"
-      ? { targetHostId: environment.hostId }
+      ? { targetHostId: environment.hostId, projectId: launchProjectId, bypassCache: true }
       : !zeroLeakSandboxImplemented()
-        ? {}
-        : defaultHost ? { targetHostId: defaultHost } : { unresolved: true };
+        ? { projectId: launchProjectId }
+        : defaultHost
+          ? { targetHostId: defaultHost, projectId: launchProjectId, bypassCache: true }
+          : { unresolved: true, projectId: launchProjectId };
   const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
   const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
   if (!finalCheck) return refusePresetChange();
@@ -3575,6 +3633,124 @@ async function dispatchViaSpawn(
     }
   }
 
+  // §6.1 (PLUG-486): attempt distributed delegation on an eligible remote worker
+  // when `workerPool.enabled === true` and `allowRemoteWorkers[projectId] === true`.
+  // Excludes `release-audit` (bound to local release worktree/audit package).
+  let remotePrepared: Extract<PrepareRemoteDelegationResult, { mode: "remote" }> | null = null;
+  if (!isReleaseAudit && deps.workerPoolHealth) {
+    const canonicalRepo =
+      deps.repoRoot ??
+      (deps.resolveRepoRoot ? await deps.resolveRepoRoot(liveRow).catch(() => undefined) : undefined);
+    if (canonicalRepo) {
+      let baseShaCandidate: string | null =
+        opts.immutableBaseSha && SHA40_RE.test(opts.immutableBaseSha)
+          ? opts.immutableBaseSha
+          : null;
+      if (
+        !baseShaCandidate &&
+        environment.type === "host" &&
+        environment.workspace.type === "managed-worktree" &&
+        environment.workspace.baseBranch.kind === "named"
+      ) {
+        const name = environment.workspace.baseBranch.name;
+        if (SHA40_RE.test(name)) {
+          baseShaCandidate = name;
+        } else {
+          const rev = await runRemoteGitAsync(canonicalRepo, [
+            "rev-parse",
+            "--verify",
+            `${name}^{commit}`,
+          ]);
+          if (rev.exitCode === 0 && SHA40_RE.test(rev.stdout.trim())) {
+            baseShaCandidate = rev.stdout.trim();
+          }
+        }
+      }
+      if (!baseShaCandidate) {
+        const rev = await runRemoteGitAsync(canonicalRepo, [
+          "rev-parse",
+          "--verify",
+          "HEAD^{commit}",
+        ]);
+        if (rev.exitCode === 0 && SHA40_RE.test(rev.stdout.trim())) {
+          baseShaCandidate = rev.stdout.trim();
+        }
+      }
+
+      if (baseShaCandidate) {
+        const parsedAttach = parseDelegateAttach(store.get(row.id)?.attach ?? row.attach) as {
+          contractBaseSha?: unknown;
+        } | null;
+        const contractBaseSha =
+          typeof parsedAttach?.contractBaseSha === "string"
+            ? parsedAttach.contractBaseSha
+            : null;
+        const localId = deps.localHostId
+          ? await Promise.resolve(deps.localHostId()).catch(() => null)
+          : null;
+        const defaultRemoteProber = createRemoteSandboxProber(deps.workerPoolHealth);
+        const probeRemoteSandbox =
+          deps.probeRemoteSandbox ??
+          (async (target: { targetHostId: string; projectId: string | null; bypassCache: boolean }) =>
+            probeSandboxForTarget(target, localId, undefined, {
+              remoteProber: defaultRemoteProber,
+            }));
+        const repoKey = sha256Hex(`${spawnProjectId ?? ""}:${canonicalRepo}`);
+        const prep = await prepareRemoteDelegation({
+          store,
+          workerPoolHealth: deps.workerPoolHealth,
+          delegationId: row.id,
+          taskKey: row.task_key,
+          projectId: spawnProjectId ?? null,
+          repoPath: canonicalRepo,
+          repoKey,
+          baseSha: baseShaCandidate,
+          continueFrom: opts.from ?? liveRow.continue_from ?? null,
+          targetBranch: p?.baseBranch ?? null,
+          contractBaseSha,
+          probeRemoteSandbox,
+        });
+        if (prep.mode === "remote") {
+          remotePrepared = prep;
+          environment = {
+            type: "host",
+            hostId: prep.node.hostId,
+            workspace: { type: "unmanaged", path: prep.workspacePath },
+          };
+          prompt = buildSeedPrompt({
+            task: { key: task!.key!, title: task!.title!, description: task!.description },
+            project: shown?.project ?? {},
+            subtasks: shown?.subtasks ?? [],
+            attachments: shown?.attachments ?? [],
+            recentComments: (shown?.comments ?? []).slice(-5),
+            presetInstructions: p.instructions,
+            extraInstructions: instructions,
+            remoteWorker: true,
+          });
+        } else if (store.getRemoteEpoch(row.task_key)?.active_delegation_id != null) {
+          // §6.1 п.2: switching back to local primary closes any previous remote epoch
+          store.closeRemoteEpoch(row.task_key);
+        }
+      }
+    }
+  }
+
+  const cleanupRemoteOnAbort = async () => {
+    deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+    if (!remotePrepared) return;
+    store.closeRemoteEpoch(row.task_key);
+    await cleanupRemoteDelegationBestEffort(
+      deps.workerPoolHealth?.getHostClient(),
+      {
+        hostId: remotePrepared.node.hostId,
+        delegationId: row.id,
+        epoch: remotePrepared.epoch,
+        cacheRoot: remotePrepared.node.cacheRoot,
+        log: deps.log,
+      },
+    );
+  };
+
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
   // `pluginMetadata.delegationId` is the §7 label; no
   // `lifecycleOwnerThreadId` (as under dispatch).
@@ -3583,6 +3759,13 @@ async function dispatchViaSpawn(
   if (executionMode !== attachZeroLeakLaunch(store.get(row.id)?.attach ?? row.attach).executionMode) {
     store.setAttach(row.id, withExecutionMode(store.get(row.id)?.attach ?? row.attach, executionMode));
   }
+  const spawnPluginMetadata: Record<string, unknown> = {
+    delegationId: row.id,
+    ...(executionMode === "snapshot-sandbox" ? { executionMode } : {}),
+    ...(remotePrepared
+      ? { remoteHostId: remotePrepared.node.hostId, remoteEpoch: remotePrepared.epoch }
+      : {}),
+  };
   let spawned: { id?: string };
   try {
     spawned = await deps.threads.spawn({
@@ -3598,11 +3781,10 @@ async function dispatchViaSpawn(
       parentThreadId: row.coordinator_thread_id,
       parentNotifications: expectedParentNotify(row.level),
       visibility: "hidden",
-      pluginMetadata: executionMode === "snapshot-sandbox"
-        ? { delegationId: row.id, executionMode }
-        : { delegationId: row.id },
+      pluginMetadata: spawnPluginMetadata,
     });
   } catch (e) {
+    await cleanupRemoteOnAbort();
     if (isSpawnSchemaRefusal(e)) {
       throw new SpawnSchemaRefusal(message(e));
     }
@@ -3649,6 +3831,7 @@ async function dispatchViaSpawn(
   const threadId =
     typeof spawned?.id === "string" && spawned.id ? spawned.id : null;
   if (!threadId) {
+    await cleanupRemoteOnAbort();
     if (row.level === "release-audit") {
       store.addSetupError(row.id, "dispatch-unknown", "spawn returned no thread id");
       store.addSetupError(
@@ -3671,6 +3854,11 @@ async function dispatchViaSpawn(
       taskStatus: task?.status,
       role: roleForLevel(row.level, finalPolicy),
     });
+    if (done.status === "cancelled") {
+      await cleanupRemoteOnAbort();
+    } else if (done.status === "running" && remotePrepared) {
+      deps.onRemoteDelegationStarted?.(store.get(row.id) ?? linked);
+    }
     return {
       threadId,
       status: done.status,
@@ -3683,6 +3871,7 @@ async function dispatchViaSpawn(
     } catch {
       // best effort — the record is failed/removed below anyway
     }
+    await cleanupRemoteOnAbort();
     if (store.get(row.id)?.status === "cancelled") {
       // A cancel that landed meanwhile already owns the outcome.
       return { threadId, status: "cancelled", setupErrors: [], baseUnchecked };

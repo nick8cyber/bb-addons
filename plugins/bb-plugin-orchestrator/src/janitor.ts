@@ -7205,11 +7205,14 @@ export function createJanitor(deps: JanitorDeps) {
       summary.kept.push({ kind: "branch", id: name, reason });
 
     // Делегирования задачи → их среды и ветки.
+    // §6.3 п.4 (PLUG-486): удалённые делегирования не добавляются в локальный
+    // обход `envIds`/`existsSync(path)` (их каноническая ветка остаётся в `branchSet`).
     const delegations = deps.store.delegationsByTask(args.taskKey);
     const envIds = new Set<string>();
     const branchSet = new Set<string>();
     for (const d of delegations) {
-      if (d.result_env_id) envIds.add(d.result_env_id);
+      const isRemote = d.remote_host_id != null || d.remote_epoch != null;
+      if (!isRemote && d.result_env_id) envIds.add(d.result_env_id);
       if (d.result_branch) branchSet.add(d.result_branch);
     }
     // Один список тредов на очистку: fallback «тред → среда» для старых
@@ -7218,6 +7221,7 @@ export function createJanitor(deps: JanitorDeps) {
     if (threadsAll !== null) {
       const byId = new Map(threadsAll.map((x) => [x.id, x]));
       for (const d of delegations) {
+        if (d.remote_host_id != null || d.remote_epoch != null) continue;
         if (!d.result_env_id && d.thread_id) {
           const eid = byId.get(d.thread_id)?.environmentId;
           if (eid) envIds.add(eid);
