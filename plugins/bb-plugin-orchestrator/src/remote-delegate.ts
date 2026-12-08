@@ -1503,6 +1503,9 @@ export function startDelegationLeaseLoop(
       if (stopped || bootChangeReported) return;
       if (newBootId !== null && (!expectedBootId || newBootId !== expectedBootId)) {
         bootChangeReported = true;
+        if (quarantineMode === "none") {
+          quarantineMode = "lease-only";
+        }
         opts.onLeaseLost?.({
           reason: "sandbox-boot-id-changed",
           fenced: false,
@@ -1533,6 +1536,9 @@ export function startDelegationLeaseLoop(
 
     const hostClient = opts.workerPoolHealth.getHostClient();
     if (!hostClient) {
+      if (quarantineMode === "none") {
+        quarantineMode = "lease-only";
+      }
       opts.onLeaseLost?.({
         reason: "bb-host-transport-unavailable",
         fenced: false,
@@ -1563,6 +1569,9 @@ export function startDelegationLeaseLoop(
         const renewAckMonoMs = monotonicNowMs();
 
         if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+          if (quarantineMode === "none") {
+            quarantineMode = "lease-only";
+          }
           opts.onLeaseLost?.({
             reason: `protocol-version-mismatch: got ${res.protocolVersion}, expected ${WORKER_POOL_PROTOCOL_VERSION}`,
             fenced: false,
@@ -1573,6 +1582,9 @@ export function startDelegationLeaseLoop(
         }
         if (expectedBootId && res.sandboxBootId !== expectedBootId) {
           bootChangeReported = true;
+          if (quarantineMode === "none") {
+            quarantineMode = "lease-only";
+          }
           opts.onLeaseLost?.({
             reason: "sandbox-boot-id-changed",
             fenced: false,
@@ -1583,6 +1595,9 @@ export function startDelegationLeaseLoop(
           return res;
         }
         if (res.fenced) {
+          if (quarantineMode === "none") {
+            quarantineMode = "lease-only";
+          }
           opts.onLeaseLost?.({
             reason: res.errorCode || "epoch-fenced",
             fenced: true,
@@ -1592,6 +1607,9 @@ export function startDelegationLeaseLoop(
           return res;
         }
         if (!res.alive) {
+          if (quarantineMode === "none") {
+            quarantineMode = "lease-only";
+          }
           opts.onLeaseLost?.({
             reason: res.errorCode || "lease-not-alive",
             fenced: false,
@@ -1606,11 +1624,18 @@ export function startDelegationLeaseLoop(
         if (!expectedBootId && res.sandboxBootId) {
           expectedBootId = res.sandboxBootId;
         }
-        quarantineMode = "none";
+        // Only lift `"lease-only"` quarantine on successful renew; never
+        // overwrite an active `"failover"` quarantine (PLUG-487 Б2).
+        if (quarantineMode === "lease-only") {
+          quarantineMode = "none";
+        }
         opts.onRenewed?.({ renewAckMonoMs, response: res });
         return res;
       } catch (err) {
         if (stopped) return null;
+        if (quarantineMode === "none") {
+          quarantineMode = "lease-only";
+        }
         opts.onLeaseLost?.({
           reason: `renew-rpc-failed: ${err instanceof Error ? err.message : String(err)}`,
           fenced: false,
@@ -1961,6 +1986,10 @@ export async function cleanupRemoteDelegationOrEnqueue(
       }
       if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
         errorReason = `protocol-version-mismatch: got ${res.protocolVersion}`;
+        input.workerPoolHealth?.reportNodeFailure(
+          nodeLookup.node.id,
+          errorReason,
+        );
       } else {
         errorReason = res.errorMessage || "cleanup-not-confirmed";
       }
@@ -2135,6 +2164,7 @@ export async function drainRemoteCleanupQueue(
           }
           if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
             errText = `protocol-version-mismatch: got ${res.protocolVersion}`;
+            input.workerPoolHealth.reportNodeFailure(curLookup.node.id, errText);
           } else {
             errText = res.errorMessage || "cleanup-not-confirmed";
           }

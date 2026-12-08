@@ -2139,6 +2139,21 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   /**
+   * Monotonically elevate lease quarantine mode without ever downgrading an
+   * active `"failover"` quarantine back to `"lease-only"` (PLUG-487 Б1/Б2).
+   */
+  const applyLeaseQuarantineMode = (
+    handle: DelegationLeaseHandle | undefined,
+    kind: "lease" | "failed" | "stalled" | "quota" | "unavailable",
+  ): void => {
+    if (!handle) return;
+    const targetMode = kind === "lease" ? "lease-only" : "failover";
+    if (targetMode === "failover" || handle.getQuarantineMode() === "none") {
+      handle.setQuarantineMode(targetMode);
+    }
+  };
+
+  /**
    * Unified 60 s split-brain barrier gate for ALL remote delegation failover
    * paths (`lease`, transport pull failure, `toFailed`, `toStalled`, `toQuota`,
    * `toUnavailable`, including `onThreadFailed` on silent disconnect — §7.3 п.3).
@@ -2166,10 +2181,6 @@ export function createWatchdog(deps: WatchdogDeps) {
     const leaseHandle = remoteLeaseLoops.get(cur.id);
     const expectedBootId =
       leaseHandle?.getExpectedBootId() ?? cur.remote_boot_id ?? null;
-    const lastConfirmed =
-      leaseHandle?.getLastConfirmedMonoMs() ??
-      lastConfirmedLeaseMono.get(cur.id) ??
-      serverStartMonoMs;
 
     let infraFailover =
       opts.infrastructureFailover ||
@@ -2187,6 +2198,11 @@ export function createWatchdog(deps: WatchdogDeps) {
       await finalizeRemoteFence(cur, "sandbox-boot-id-changed", true);
       return "proceed";
     }
+
+    // Clamp lease renewal BEFORE awaiting `fenceDelegation` (15 s timeout) so
+    // no `setInterval` tick can send an out-of-window renewal while fencing is
+    // pending (PLUG-487 Б1).
+    applyLeaseQuarantineMode(leaseHandle, opts.kind);
 
     // Step 1 (§7.3 п.3): Always attempt explicit `worker-pool.fenceDelegation` first.
     const fenceRes = await fenceRemoteRowBestEffort(cur, opts.detail);
@@ -2225,6 +2241,14 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
 
     // Step 2: Check monotonic 60 s barrier (`elapsed >= SERVER_LEASE_EXPIRE_MS`).
+    // Re-read `lastConfirmed` AFTER `await fenceRemoteRowBestEffort(...)` so any
+    // in-flight `renewDelegationLease` that resolved during fencing advances the
+    // barrier timestamp (PLUG-487 Б2).
+    const currentLeaseHandle = remoteLeaseLoops.get(cur.id) ?? leaseHandle;
+    const lastConfirmed =
+      currentLeaseHandle?.getLastConfirmedMonoMs() ??
+      lastConfirmedLeaseMono.get(cur.id) ??
+      serverStartMonoMs;
     const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
     const elapsed = Math.max(0, monotonicNowMs() - lastConfirmed);
     if (elapsed >= expireMs) {
@@ -2234,16 +2258,21 @@ export function createWatchdog(deps: WatchdogDeps) {
 
     // Step 3: `elapsed < 60_000` without `fenced:true` or proven `sandboxBootId`
     // change -> enter non-blocking `LeaseFailoverQuarantine`.
+    const prevPending = quarantinePending.get(cur.id);
+    const nextKind =
+      prevPending && prevPending.kind !== "lease" && opts.kind === "lease"
+        ? prevPending.kind
+        : opts.kind;
     quarantinePending.set(cur.id, {
-      kind: opts.kind,
-      detail: opts.detail,
-      infrastructureFailover: infraFailover,
+      kind: nextKind,
+      detail:
+        prevPending && nextKind === prevPending.kind && opts.kind === "lease"
+          ? prevPending.detail
+          : opts.detail,
+      infrastructureFailover:
+        infraFailover || prevPending?.infrastructureFailover === true,
     });
-    if (leaseHandle) {
-      leaseHandle.setQuarantineMode(
-        opts.kind === "lease" ? "lease-only" : "failover",
-      );
-    }
+    applyLeaseQuarantineMode(currentLeaseHandle, nextKind);
     if (!hasSetupError(cur, "remote-lease-quarantine")) {
       store.addSetupError(
         cur.id,
@@ -2390,12 +2419,32 @@ export function createWatchdog(deps: WatchdogDeps) {
       clearIntervalFn: deps.clearIntervalFn,
       onRenewed: ({ renewAckMonoMs }) => {
         lastConfirmedLeaseMono.set(delegationId, renewAckMonoMs);
+        const pending = quarantinePending.get(delegationId);
+        if (!pending) return;
         // If this delegation was in a lease-only quarantine and recovered
-        // inside the safe window, lift quarantine and keep running in a<N>.
-        if (quarantinePending.get(delegationId)?.kind === "lease") {
+        // inside the safe window (and no failover gate has taken over),
+        // lift quarantine and keep running in a<N>.
+        if (
+          pending.kind === "lease" &&
+          remoteLeaseLoops.get(delegationId)?.getQuarantineMode() !== "failover"
+        ) {
           leaseQuarantine.cancel(delegationId);
           quarantinePending.delete(delegationId);
           store.clearSetupError(delegationId, "remote-lease-quarantine");
+        } else {
+          // Non-lease failover quarantine: an in-flight renew resolved and
+          // shifted the worker's 30 s lease clock, so reschedule the 60 s
+          // barrier from `renewAckMonoMs` (PLUG-487 Б2).
+          const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+          leaseQuarantine.schedule({
+            delegationId,
+            lastConfirmedLeaseMonoMs: renewAckMonoMs,
+            serverLeaseExpireMs: expireMs,
+            onReady: (readyReason) =>
+              deps.enqueue(() =>
+                completeQuarantineAndProceed(delegationId, readyReason),
+              ),
+          });
         }
       },
       onLeaseLost: (info) => {
@@ -6061,7 +6110,7 @@ ${specNextStep}` : ""),
             "remote lease quarantine resumed after restart",
           infrastructureFailover: true,
         });
-        remoteLeaseLoops.get(row.id)?.setQuarantineMode("lease-only");
+        applyLeaseQuarantineMode(remoteLeaseLoops.get(row.id), "lease");
         leaseQuarantine.schedule({
           delegationId: row.id,
           lastConfirmedLeaseMonoMs:
@@ -6331,7 +6380,7 @@ ${specNextStep}` : ""),
             "remote lease quarantine resumed after restart",
           infrastructureFailover: true,
         });
-        remoteLeaseLoops.get(row.id)?.setQuarantineMode("lease-only");
+        applyLeaseQuarantineMode(remoteLeaseLoops.get(row.id), "lease");
         leaseQuarantine.schedule({
           delegationId: row.id,
           lastConfirmedLeaseMonoMs:

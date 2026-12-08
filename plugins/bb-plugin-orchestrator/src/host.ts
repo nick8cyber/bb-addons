@@ -3927,6 +3927,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         // §8.2 п.2 (PLUG-487): close any local delegation lease and pre-kill residual
         // processes under `<workspacePath>` before removing the directory.
         fencedDelegationEpochs.add(key);
+        const inFlightFence = fenceInFlight.get(key);
+        if (inFlightFence) {
+          await inFlightFence.catch(() => {});
+        }
         const existingLease = activeDelegationLeases.get(key);
         if (existingLease) {
           existingLease.fenced = true;
@@ -3952,6 +3956,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           killedPids = [];
         }
 
+        const postKillFence = fenceInFlight.get(key);
+        if (postKillFence) {
+          await postKillFence.catch(() => {});
+        }
         // Remove fence marker (if present)
         await fsp.rm(markerPath, { force: true }).catch(() => {});
 
@@ -4065,6 +4073,22 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         };
       }
 
+      // Re-check after `await fsp.lstat(workspacePath)` to prevent TOCTOU
+      // resurrection of a fenced epoch and leaking `workerLease` (PLUG-487).
+      if (fencedDelegationEpochs.has(key)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: true,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: expiredDelegationEpochs.has(key)
+            ? "lease-expired"
+            : "epoch-fenced",
+        };
+      }
+
       let lease = activeDelegationLeases.get(key);
       if (!lease) {
         // Restore local delegation lease after worker process restart while
@@ -4127,7 +4151,10 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           fenced: true,
           processesAlive: false,
           activeProcesses: 0,
-          errorCode: lease.expired ? "lease-expired" : "epoch-fenced",
+          errorCode:
+            lease.expired || expiredDelegationEpochs.has(key)
+              ? "lease-expired"
+              : "epoch-fenced",
         };
       }
 
