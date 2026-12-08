@@ -262,6 +262,41 @@ const lifecycle = messages.find((m) =>
 check("interaction/resolved-on-release", lifecycle !== undefined,
   JSON.stringify(messages.slice(-15).map((m) => (m.method ?? `id:${m.id}`))));
 
+// --- scenario 8b (PLUG-513): resume in accept-edits reapplies set_mode -----
+{
+  const t5Ptid = ptidOf("t5");
+  const t5Acct = ledger().conversations[t5Ptid];
+  const txMark = transcriptLines().length;
+  threadReqIds.t5r = 45;
+  send({
+    jsonrpc: "2.0",
+    id: 45,
+    method: "thread/resume",
+    params: { threadId: "t5r", cwd: workspace, providerThreadId: t5Ptid, options: editOptions, instructionMode: "append" },
+  });
+  await waitFor(() => replies(45).length === 1, 20000, "t5r accept-edits resume");
+  send({
+    jsonrpc: "2.0",
+    id: 46,
+    method: "turn/start",
+    params: { threadId: "t5r", providerThreadId: ptidOf("t5r"), input: [{ type: "text", text: "post-resume accept-edits", mentions: [] }], clientRequestId: creq(), options: editOptions },
+  });
+  await waitFor(() => boundaries("t5r").length >= 1 && boundaries("t5r").at(-1).status === "completed", 20000, "t5r accept-edits turn");
+  const slice = transcriptLines().slice(txMark);
+  const loadIdx = slice.findIndex((l) => l.method === "session/load" && l.params?.sessionId === t5Ptid);
+  const modeIdx = slice.findIndex((l, i) => i > loadIdx && l.method === "session/set_mode" && l.params?.sessionId === t5Ptid && l.params?.modeId === "accept-edits");
+  const modeDoneIdx = slice.findIndex((l, i) => i > modeIdx && l.__setModeDone === true && l.modeId === "accept-edits" && l.ok === true);
+  const promptIdx = slice.findIndex((l, i) => i > loadIdx && l.method === "session/prompt");
+  const anyLegacy = slice.some((l) => l.method === "session/set_mode" && (l.params?.modeId === "auto_edit" || l.params?.modeId === "yolo"));
+  check(
+    "modes/resume-reapplies-accept-edits",
+    loadIdx >= 0 && modeIdx > loadIdx && modeDoneIdx > modeIdx && promptIdx > modeDoneIdx && !anyLegacy,
+    `acct=${t5Acct} load=${loadIdx} setMode=${modeIdx} done=${modeDoneIdx} prompt=${promptIdx} legacy=${anyLegacy}`,
+  );
+  stop(47, "t5r", "release");
+  await waitFor(() => replies(47).length === 1, 10000, "t5r release");
+}
+
 // --- scenario 9: two parallel threads on one account -----------------------
 {
   const l = ledger();

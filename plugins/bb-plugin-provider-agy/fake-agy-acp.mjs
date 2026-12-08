@@ -198,19 +198,48 @@ if (process.env.AGY_FAKE_STDERR_BANNER) {
   process.stderr.write(`${process.env.AGY_FAKE_STDERR_BANNER}\n`);
 }
 
-const configOptionsFor = () => [
-  { id: "model", category: "model", type: "select",
-    currentValue: catalogFor(homeLabel)[0]?.id ?? "fake-model",
-    options: catalogFor(homeLabel).map((e) => ({ value: e.id, name: e.displayName })) },
-  { id: "thought_level", category: "thought_level", type: "select", currentValue: "medium",
-    options: [{ value: "low", name: "low" }, { value: "medium", name: "medium" }, { value: "high", name: "high" }] },
+const MODERN_MODES = [
+  { id: "default", name: "Default" },
+  { id: "accept-edits", name: "Accept Edits" },
+  { id: "plan", name: "Plan" },
 ];
+const LEGACY_MODES = [
+  { id: "default", name: "Default" },
+  { id: "auto_edit", name: "Auto Edit" },
+  { id: "yolo", name: "Yolo" },
+  { id: "plan", name: "Plan" },
+];
+const availableModesFor = () =>
+  process.env.AGY_FAKE_LEGACY_MODES === "1" || control().legacyModes === true
+    ? LEGACY_MODES
+    : MODERN_MODES;
+const omitModes = () =>
+  process.env.AGY_FAKE_OMIT_MODES === "1" || control().omitModes === true;
 const modes = {
-  availableModes: [
-    { id: "default", name: "Default" }, { id: "auto_edit", name: "Auto Edit" },
-    { id: "yolo", name: "Yolo" }, { id: "plan", name: "Plan" },
-  ],
-  currentModeId: "default",
+  currentModeId: process.env.AGY_FAKE_INITIAL_MODE || "default",
+};
+const modesPayload = () => ({
+  availableModes: availableModesFor(),
+  currentModeId: modes.currentModeId,
+});
+const configOptionsFor = () => {
+  const opts = [
+    { id: "model", category: "model", type: "select",
+      currentValue: catalogFor(homeLabel)[0]?.id ?? "fake-model",
+      options: catalogFor(homeLabel).map((e) => ({ value: e.id, name: e.displayName })) },
+    { id: "thought_level", category: "thought_level", type: "select", currentValue: "medium",
+      options: [{ value: "low", name: "low" }, { value: "medium", name: "medium" }, { value: "high", name: "high" }] },
+  ];
+  if (!omitModes()) {
+    opts.push({
+      id: "mode",
+      category: "mode",
+      type: "select",
+      currentValue: modes.currentModeId,
+      options: availableModesFor().map((m) => ({ value: m.id, name: m.name })),
+    });
+  }
+  return opts;
 };
 
 function sentinel(name) {
@@ -584,7 +613,9 @@ rlFake.on("line", (line) => {
         return;
       }
       sessionId = `fake-acp-${++sessionCounter}-${homeLabel}`;
-      out({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: configOptionsFor(), modes } });
+      const newResult = { sessionId, configOptions: configOptionsFor() };
+      if (!omitModes()) newResult.modes = modesPayload();
+      out({ jsonrpc: "2.0", id: msg.id, result: newResult });
       return;
     }
     case "session/load": {
@@ -606,16 +637,62 @@ rlFake.on("line", (line) => {
         return;
       }
       sessionId = p.sessionId;
-      out({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptionsFor(), modes } });
+      const loadCtl = control();
+      if (typeof loadCtl.loadModeId === "string" && loadCtl.loadModeId.length > 0) {
+        modes.currentModeId = loadCtl.loadModeId;
+      } else if (loadCtl.resetModeOnLoad === true) {
+        modes.currentModeId = "default";
+      }
+      const loadResult = { configOptions: configOptionsFor() };
+      if (!omitModes()) loadResult.modes = modesPayload();
+      out({ jsonrpc: "2.0", id: msg.id, result: loadResult });
       // Real agy answers session/load mid-replay: the stored history keeps
       // streaming as session/update notifications after the response.
       const replay = replayed.splice(0);
       setImmediate(() => { for (const u of replay) out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } }); });
       return;
     }
-    case "session/set_mode":
-      out({ jsonrpc: "2.0", id: msg.id, result: {} });
+    case "session/set_mode": {
+      const setModeCtl = control();
+      const hang =
+        process.env.AGY_FAKE_SET_MODE_HANG === "1" || setModeCtl.setModeHang === true;
+      if (hang) {
+        return;
+      }
+      const delayRaw = setModeCtl.setModeDelayMs ?? process.env.AGY_FAKE_SET_MODE_DELAY_MS;
+      const delayMs =
+        delayRaw !== undefined && delayRaw !== null && delayRaw !== "" ? Number(delayRaw) : 0;
+      const forcedErr = setModeCtl.setModeError ?? process.env.AGY_FAKE_SET_MODE_ERROR ?? null;
+      const answerSetMode = () => {
+        const modeId = p.modeId;
+        if (forcedErr) {
+          const message = typeof forcedErr === "string" ? forcedErr : `Unknown mode: ${modeId}`;
+          record({ __setModeDone: true, id: msg.id, modeId, ok: false });
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message } });
+          return;
+        }
+        const valid =
+          typeof modeId === "string" && availableModesFor().some((m) => m.id === modeId);
+        if (!valid) {
+          record({ __setModeDone: true, id: msg.id, modeId, ok: false });
+          out({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32000, message: `Unknown mode: ${modeId}` },
+          });
+          return;
+        }
+        modes.currentModeId = modeId;
+        record({ __setModeDone: true, id: msg.id, modeId, ok: true });
+        out({ jsonrpc: "2.0", id: msg.id, result: {} });
+      };
+      if (Number.isFinite(delayMs) && delayMs > 0) {
+        setTimeout(answerSetMode, delayMs);
+      } else {
+        answerSetMode();
+      }
       return;
+    }
     case "session/set_config_option":
     case "session/set_model": {
       const configId = msg.method === "session/set_config_option" ? p.configId : "model";
