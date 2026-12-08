@@ -27,6 +27,7 @@ import { freemem, hostname as osHostname } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
   experimental_defineHostEntry,
+  experimental_killProcessesWithCwdUnder,
   type ExperimentalHostRpcContext,
   type ExperimentalHostWorkerLease,
 } from "@get-bb/plugin-sdk/host";
@@ -44,6 +45,7 @@ import {
   computeCheckScriptDigest,
   computeLockfileBundleDigest,
   extractLocalCheckScriptPath,
+  formatDelegationLeaseId,
   isSafeBranchName,
   isSafeIdentifier,
   isValidAbsoluteSafePath,
@@ -411,6 +413,24 @@ export interface HostRuntimeOptions {
   onLeaseWatchdogTick?: () => void;
   readSandboxProcIdentity?: (pid: number) => SandboxProcIdentity | null;
   killProcess?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
+  /** §7.2 п.4 (PLUG-487): injectable cwd process killer (defaults to SDK `experimental_killProcessesWithCwdUnder`). */
+  killProcessesWithCwdUnder?: (args: {
+    directories: readonly string[];
+    graceMs?: number;
+  }) => Promise<Array<{ pid: number; cwd: string }>>;
+  /** §7.2 п.3 (PLUG-487): injectable async process lister under `<workspacePath>`. */
+  listProcessesWithCwdUnder?: (
+    directories: readonly string[],
+  ) => Promise<Array<{ pid: number; cwd: string }>>;
+  /** §7.2 п.4 (PLUG-487): observer hook invoked after local delegation fencing completes. */
+  onDelegationLeaseFenced?: (info: {
+    delegationId: number;
+    epoch: number;
+    leaseId: string;
+    reason: string;
+    workspacePath: string;
+    killedPids: number[];
+  }) => void;
 }
 
 function defaultMonotonicNowMs(): number {
@@ -457,6 +477,80 @@ export function resolveDelegationWorkspaceDir(
     join(delegationsRoot, `${delegationId}-a${epoch}`),
     "delegationWorkspace",
   );
+}
+
+/**
+ * Resolve persistent fence marker path strictly OUTSIDE `<workspacePath>`
+ * (`<cacheRoot>/delegations/.fenced-<delegationId>-a<epoch>.json`, §7.2 п.4).
+ */
+export function resolveDelegationFenceMarkerPath(
+  cacheRoot: string,
+  delegationId: number,
+  epoch: number,
+): string {
+  if (!Number.isInteger(delegationId) || delegationId < 1) {
+    throw new Error(`Invalid delegationId: ${String(delegationId)}`);
+  }
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`Invalid epoch: ${String(epoch)}`);
+  }
+  const delegationsRoot = resolve(cacheRoot, "delegations");
+  return assertPathInsideDir(
+    delegationsRoot,
+    join(delegationsRoot, `.fenced-${delegationId}-a${epoch}.json`),
+    "delegationFenceMarker",
+  );
+}
+
+/**
+ * Async (no sync FS per §24.1) lookup of live processes whose cwd is at or
+ * under any of `directories` via `/proc/<pid>/cwd` on Linux (§7.2 п.3).
+ */
+export async function defaultListProcessesWithCwdUnder(
+  directories: readonly string[],
+): Promise<Array<{ pid: number; cwd: string }>> {
+  if (process.platform !== "linux" || directories.length === 0) return [];
+  const targets = directories
+    .map((d) => resolve(d))
+    .filter((d) => d.length > 1);
+  if (targets.length === 0) return [];
+  let entries: string[];
+  try {
+    entries = await fsp.readdir("/proc");
+  } catch {
+    return [];
+  }
+  const selfPid = process.pid;
+  const pids: number[] = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (Number.isSafeInteger(pid) && pid > 1 && pid !== selfPid) {
+      pids.push(pid);
+    }
+  }
+  const found: Array<{ pid: number; cwd: string }> = [];
+  const BATCH = 64;
+  for (let i = 0; i < pids.length; i += BATCH) {
+    const slice = pids.slice(i, i + BATCH);
+    await Promise.all(
+      slice.map(async (pid) => {
+        try {
+          const cwd = resolve(await fsp.readlink(`/proc/${pid}/cwd`));
+          if (
+            targets.some(
+              (dir) => cwd === dir || cwd.startsWith(`${dir}${sep}`),
+            )
+          ) {
+            found.push({ pid, cwd });
+          }
+        } catch {
+          // Process exited or inaccessible — ignore
+        }
+      }),
+    );
+  }
+  return found;
 }
 
 /**
@@ -1538,6 +1632,19 @@ interface ActiveCheckLease {
   killProcessGroup: () => void;
 }
 
+export interface ActiveDelegationLease {
+  delegationId: number;
+  epoch: number;
+  leaseId: string;
+  workspacePath: string;
+  cacheRoot: string;
+  lastRenewMonoMs: number;
+  fenced: boolean;
+  expired: boolean;
+  fencePromise: Promise<number[]> | null;
+  workerLease: ExperimentalHostWorkerLease | null;
+}
+
 export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
   const monotonicNowMs = opts.monotonicNowMs ?? defaultMonotonicNowMs;
   const wallNowMs = opts.wallNowMs ?? (() => Date.now());
@@ -1570,8 +1677,152 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     { path: string; totalBytes: number; lastAccessMonoMs: number }
   >();
   const activeLeases = new Map<string, ActiveCheckLease>();
+  const activeDelegationLeases = new Map<string, ActiveDelegationLease>();
+  const fencedDelegationEpochs = new Set<string>();
+  const expiredDelegationEpochs = new Set<string>();
+  const fenceInFlight = new Map<string, Promise<number[]>>();
   let leaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   let transferSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  const killCwdProcesses =
+    opts.killProcessesWithCwdUnder ??
+    ((args: { directories: readonly string[]; graceMs?: number }) =>
+      experimental_killProcessesWithCwdUnder({
+        directories: args.directories,
+        graceMs: args.graceMs,
+      }));
+  const listCwdProcesses =
+    opts.listProcessesWithCwdUnder ?? defaultListProcessesWithCwdUnder;
+
+  const delegationEpochKey = (delegationId: number, epoch: number): string =>
+    `${delegationId}-a${epoch}`;
+
+  const stopLeaseWatchdogIfEmpty = () => {
+    if (
+      activeLeases.size === 0 &&
+      activeDelegationLeases.size === 0 &&
+      leaseWatchdogTimer
+    ) {
+      clearInterval(leaseWatchdogTimer);
+      leaseWatchdogTimer = null;
+    }
+  };
+
+  /**
+   * Idempotent local delegation fencing pipeline (§7.2 п.4, PLUG-487):
+   * 1) close local epoch `a<N>` in memory (`fenced = true`, `fencedDelegationEpochs`);
+   * 2) atomically write persistent marker `<cacheRoot>/delegations/.fenced-<delegationId>-a<epoch>.json`;
+   * 3) kill process tree under `<workspacePath>` via `experimental_killProcessesWithCwdUnder`;
+   * 4) release additive `lease.workerLease?.dispose()`, remove from `activeDelegationLeases`,
+   *    and notify `onDelegationLeaseFenced`.
+   */
+  const fenceLocalDelegation = async (params: {
+    delegationId: number;
+    epoch: number;
+    cacheRoot: string;
+    workspacePath: string;
+    leaseId: string;
+    reason: string;
+    markExpired?: boolean;
+  }): Promise<number[]> => {
+    const key = delegationEpochKey(params.delegationId, params.epoch);
+    const existingInFlight = fenceInFlight.get(key);
+    if (existingInFlight) return existingInFlight;
+
+    const lease = activeDelegationLeases.get(key);
+    if (lease?.fencePromise) return lease.fencePromise;
+
+    const markerPath = resolveDelegationFenceMarkerPath(
+      params.cacheRoot,
+      params.delegationId,
+      params.epoch,
+    );
+    const alreadyFenced =
+      fencedDelegationEpochs.has(key) &&
+      !lease &&
+      (await fsp
+        .lstat(markerPath)
+        .then(() => true)
+        .catch(() => false));
+    if (alreadyFenced) {
+      return [];
+    }
+
+    const work = (async (): Promise<number[]> => {
+      // Step 1: close local epoch immediately
+      fencedDelegationEpochs.add(key);
+      if (params.markExpired) expiredDelegationEpochs.add(key);
+      if (lease) {
+        lease.fenced = true;
+        if (params.markExpired) lease.expired = true;
+      }
+
+      // Step 2: atomically write persistent fence marker OUTSIDE workspacePath
+      const sandboxBootId = await getSandboxBootId();
+      const markerPayload = JSON.stringify({
+        delegationId: params.delegationId,
+        epoch: params.epoch,
+        leaseId: params.leaseId,
+        reason: params.reason,
+        fencedAtWallMs: wallNowMs(),
+        sandboxBootId,
+      });
+      try {
+        await fsp.mkdir(dirname(markerPath), { recursive: true });
+        const tmpMarker = `${markerPath}.tmp-${randomUUID().slice(0, 8)}`;
+        await fsp.writeFile(tmpMarker, markerPayload, { encoding: "utf8", mode: 0o600 });
+        await fsp.rename(tmpMarker, markerPath);
+      } catch {
+        // Best-effort if cacheRoot is read-only/unavailable; in-memory fence still holds
+      }
+
+      // Step 3: kill process tree under workspacePath
+      let killedPids: number[] = [];
+      try {
+        const killed = await killCwdProcesses({
+          directories: [params.workspacePath],
+          graceMs: killGraceMs,
+        });
+        killedPids = killed
+          .map((p) => p.pid)
+          .filter((pid) => Number.isInteger(pid) && pid > 0);
+      } catch {
+        killedPids = [];
+      }
+
+      // Step 4: release additive per-delegation workerLease and clear active entry
+      if (lease) {
+        const wl = lease.workerLease;
+        lease.workerLease = null;
+        if (wl) {
+          await wl.dispose().catch(() => {});
+        }
+        activeDelegationLeases.delete(key);
+        stopLeaseWatchdogIfEmpty();
+      }
+
+      opts.onDelegationLeaseFenced?.({
+        delegationId: params.delegationId,
+        epoch: params.epoch,
+        leaseId: params.leaseId,
+        reason: params.reason,
+        workspacePath: params.workspacePath,
+        killedPids,
+      });
+
+      return killedPids;
+    })();
+
+    fenceInFlight.set(key, work);
+    if (lease) lease.fencePromise = work;
+    try {
+      return await work;
+    } finally {
+      if (fenceInFlight.get(key) === work) {
+        fenceInFlight.delete(key);
+      }
+    }
+  };
 
   const sweepAbandonedTransfers = async (): Promise<number> => {
     const nowMono = monotonicNowMs();
@@ -1652,10 +1903,21 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           lease.killProcessGroup();
         }
       }
-      if (activeLeases.size === 0 && leaseWatchdogTimer) {
-        clearInterval(leaseWatchdogTimer);
-        leaseWatchdogTimer = null;
+      for (const lease of [...activeDelegationLeases.values()]) {
+        if (lease.fenced || lease.fencePromise) continue;
+        if (nowMono - lease.lastRenewMonoMs >= workerLeaseKillMs) {
+          void fenceLocalDelegation({
+            delegationId: lease.delegationId,
+            epoch: lease.epoch,
+            cacheRoot: lease.cacheRoot,
+            workspacePath: lease.workspacePath,
+            leaseId: lease.leaseId,
+            reason: "lease-expired",
+            markExpired: true,
+          }).catch(() => {});
+        }
       }
+      stopLeaseWatchdogIfEmpty();
       opts.onLeaseWatchdogTick?.();
     }, leaseCheckIntervalMs);
     leaseWatchdogTimer.unref?.();
@@ -1954,6 +2216,22 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
       lease.killProcessGroup();
     }
     activeLeases.clear();
+    // §7.2 п.1: fence all active delegation leases (releasing each per-delegation workerLease)
+    // before releasing the global retainedLease.
+    const delegationLeasesToFence = [...activeDelegationLeases.values()];
+    await Promise.all(
+      delegationLeasesToFence.map((lease) =>
+        fenceLocalDelegation({
+          delegationId: lease.delegationId,
+          epoch: lease.epoch,
+          cacheRoot: lease.cacheRoot,
+          workspacePath: lease.workspacePath,
+          leaseId: lease.leaseId,
+          reason: "worker-disposed",
+        }).catch(() => {}),
+      ),
+    );
+    activeDelegationLeases.clear();
     for (const [, state] of transfers) {
       await fsp.rm(state.path, { force: true }).catch(() => {});
     }
@@ -2022,6 +2300,7 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         nodeVersion: process.version,
         arch: process.arch,
         activeCheckLeases: activeLeases.size,
+        activeDelegationLeases: activeDelegationLeases.size,
       };
     },
 
@@ -2984,11 +3263,20 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         branchName: string;
         targetBranch?: string;
         cacheRoot?: string;
+        leaseId?: string;
       },
       context: ExperimentalHostRpcContext,
     ) => {
       await ensureActivated(context);
       const sandboxBootId = await getSandboxBootId();
+      const effectiveLeaseId =
+        input.leaseId ??
+        (Number.isInteger(input.delegationId) &&
+        input.delegationId >= 1 &&
+        Number.isInteger(input.epoch) &&
+        input.epoch >= 1
+          ? formatDelegationLeaseId(input.delegationId, input.epoch)
+          : "");
       if (
         !Number.isInteger(input.delegationId) ||
         input.delegationId < 1 ||
@@ -2999,7 +3287,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         !SHA40_RE.test(input.baseSha) ||
         (input.continueFromSha !== undefined && !SHA40_RE.test(input.continueFromSha)) ||
         !isSafeBranchName(input.branchName) ||
-        (input.targetBranch !== undefined && !isSafeBranchName(input.targetBranch))
+        (input.targetBranch !== undefined && !isSafeBranchName(input.targetBranch)) ||
+        !isSafeIdentifier(effectiveLeaseId)
       ) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
@@ -3135,6 +3424,27 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
             { code: "worktree-head-failed" },
           );
         }
+
+        // §7.1 п.3 / §7.2 п.1–2 (PLUG-487): arm local monotonic delegation lease
+        // with an additive per-delegation workerLease immediately upon materialization.
+        const delKey = delegationEpochKey(input.delegationId, input.epoch);
+        const workerLease =
+          typeof context.experimental_retainWorker === "function"
+            ? context.experimental_retainWorker()
+            : null;
+        activeDelegationLeases.set(delKey, {
+          delegationId: input.delegationId,
+          epoch: input.epoch,
+          leaseId: effectiveLeaseId,
+          workspacePath,
+          cacheRoot,
+          lastRenewMonoMs: monotonicNowMs(),
+          fenced: false,
+          expired: false,
+          fencePromise: null,
+          workerLease,
+        });
+        startLeaseWatchdog();
 
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
@@ -3595,6 +3905,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           removed: false,
+          alreadyGone: false,
+          killedPids: [],
           errorMessage: "invalid delegationId or epoch",
         };
       }
@@ -3605,6 +3917,44 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           input.delegationId,
           input.epoch,
         );
+        const markerPath = resolveDelegationFenceMarkerPath(
+          cacheRoot,
+          input.delegationId,
+          input.epoch,
+        );
+        const key = delegationEpochKey(input.delegationId, input.epoch);
+
+        // §8.2 п.2 (PLUG-487): close any local delegation lease and pre-kill residual
+        // processes under `<workspacePath>` before removing the directory.
+        fencedDelegationEpochs.add(key);
+        const existingLease = activeDelegationLeases.get(key);
+        if (existingLease) {
+          existingLease.fenced = true;
+          const wl = existingLease.workerLease;
+          existingLease.workerLease = null;
+          if (wl) {
+            await wl.dispose().catch(() => {});
+          }
+          activeDelegationLeases.delete(key);
+          stopLeaseWatchdogIfEmpty();
+        }
+
+        let killedPids: number[] = [];
+        try {
+          const killed = await killCwdProcesses({
+            directories: [workspacePath],
+            graceMs: killGraceMs,
+          });
+          killedPids = killed
+            .map((p) => p.pid)
+            .filter((pid) => Number.isInteger(pid) && pid > 0);
+        } catch {
+          killedPids = [];
+        }
+
+        // Remove fence marker (if present)
+        await fsp.rm(markerPath, { force: true }).catch(() => {});
+
         const existed = await fsp
           .lstat(workspacePath)
           .then(() => true)
@@ -3613,6 +3963,8 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
           return {
             protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
             removed: false,
+            alreadyGone: true,
+            killedPids,
           };
         }
         await chmodWritableRecursiveForRemoval(workspacePath).catch(() => {});
@@ -3620,11 +3972,235 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           removed: true,
+          alreadyGone: false,
+          killedPids,
         };
       } catch (err) {
         return {
           protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
           removed: false,
+          alreadyGone: false,
+          killedPids: [],
+          errorMessage: sanitizeStderr((err as Error).message),
+        };
+      }
+    },
+
+    // ── Phase 3B handlers (PLUG-487, §7.1–§7.2, ADR-0071) ──
+
+    "worker-pool.renewDelegationLease": async (
+      input: {
+        delegationId: number;
+        epoch: number;
+        leaseId: string;
+        cacheRoot?: string;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const sandboxBootId = await getSandboxBootId();
+      if (
+        !Number.isInteger(input.delegationId) ||
+        input.delegationId < 1 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1 ||
+        !isSafeIdentifier(input.leaseId)
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: false,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: "lease-mismatch",
+        };
+      }
+
+      const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+      const workspacePath = resolveDelegationWorkspaceDir(
+        cacheRoot,
+        input.delegationId,
+        input.epoch,
+      );
+      const markerPath = resolveDelegationFenceMarkerPath(
+        cacheRoot,
+        input.delegationId,
+        input.epoch,
+      );
+      const key = delegationEpochKey(input.delegationId, input.epoch);
+
+      const markerExists = await fsp
+        .lstat(markerPath)
+        .then(() => true)
+        .catch(() => false);
+      if (fencedDelegationEpochs.has(key) || markerExists) {
+        fencedDelegationEpochs.add(key);
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: true,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: expiredDelegationEpochs.has(key)
+            ? "lease-expired"
+            : "epoch-fenced",
+        };
+      }
+
+      const wsExists = await fsp
+        .lstat(workspacePath)
+        .then((st) => st.isDirectory())
+        .catch(() => false);
+      if (!wsExists) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: false,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: "workspace-missing",
+        };
+      }
+
+      let lease = activeDelegationLeases.get(key);
+      if (!lease) {
+        // Restore local delegation lease after worker process restart while
+        // persistent `dataDir` workspace is live and unfenced (§7.2 п.3).
+        const workerLease =
+          typeof context.experimental_retainWorker === "function"
+            ? context.experimental_retainWorker()
+            : null;
+        lease = {
+          delegationId: input.delegationId,
+          epoch: input.epoch,
+          leaseId: input.leaseId,
+          workspacePath,
+          cacheRoot,
+          lastRenewMonoMs: monotonicNowMs(),
+          fenced: false,
+          expired: false,
+          fencePromise: null,
+          workerLease,
+        };
+        activeDelegationLeases.set(key, lease);
+        startLeaseWatchdog();
+      } else if (lease.fenced) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: true,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: lease.expired ? "lease-expired" : "epoch-fenced",
+        };
+      } else if (lease.leaseId !== input.leaseId) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: false,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: "lease-mismatch",
+        };
+      } else {
+        lease.lastRenewMonoMs = monotonicNowMs();
+      }
+
+      let activeProcesses = 0;
+      try {
+        const procs = await listCwdProcesses([workspacePath]);
+        activeProcesses = procs.length;
+      } catch {
+        activeProcesses = 0;
+      }
+
+      if (lease.fenced || fencedDelegationEpochs.has(key)) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          sandboxBootId,
+          alive: false,
+          fenced: true,
+          processesAlive: false,
+          activeProcesses: 0,
+          errorCode: lease.expired ? "lease-expired" : "epoch-fenced",
+        };
+      }
+
+      return {
+        protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+        sandboxBootId,
+        alive: true,
+        fenced: false,
+        processesAlive: activeProcesses > 0,
+        activeProcesses,
+      };
+    },
+
+    "worker-pool.fenceDelegation": async (
+      input: {
+        delegationId: number;
+        epoch: number;
+        leaseId?: string;
+        reason?: string;
+        cacheRoot?: string;
+      },
+      context: ExperimentalHostRpcContext,
+    ) => {
+      await ensureActivated(context);
+      const sandboxBootId = await getSandboxBootId();
+      if (
+        !Number.isInteger(input.delegationId) ||
+        input.delegationId < 1 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1 ||
+        (input.leaseId !== undefined && !isSafeIdentifier(input.leaseId))
+      ) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          fenced: false,
+          killedPids: [],
+          sandboxBootId,
+          errorMessage: "invalid fenceDelegation parameters",
+        };
+      }
+      try {
+        const cacheRoot = resolveCacheRoot(input.cacheRoot, context);
+        const workspacePath = resolveDelegationWorkspaceDir(
+          cacheRoot,
+          input.delegationId,
+          input.epoch,
+        );
+        const key = delegationEpochKey(input.delegationId, input.epoch);
+        const existing = activeDelegationLeases.get(key);
+        const effectiveLeaseId =
+          input.leaseId ??
+          existing?.leaseId ??
+          formatDelegationLeaseId(input.delegationId, input.epoch);
+        const killedPids = await fenceLocalDelegation({
+          delegationId: input.delegationId,
+          epoch: input.epoch,
+          cacheRoot,
+          workspacePath,
+          leaseId: effectiveLeaseId,
+          reason: input.reason ?? "rpc-fenced",
+        });
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          fenced: true,
+          killedPids,
+          sandboxBootId,
+        };
+      } catch (err) {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          fenced: false,
+          killedPids: [],
+          sandboxBootId,
           errorMessage: sanitizeStderr((err as Error).message),
         };
       }
@@ -3635,8 +4211,9 @@ export function createWorkerHostRuntime(opts: HostRuntimeOptions = {}) {
     handlers,
     dispose,
     getSandboxBootId,
-    isRetained: () => retainedLease !== null,
+    isRetained: () => retainedLease !== null || activeDelegationLeases.size > 0,
     sweepAbandonedTransfers,
+    getActiveDelegationLeaseCount: () => activeDelegationLeases.size,
   };
 }
 

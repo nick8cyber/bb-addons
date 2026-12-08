@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const WORKER_POOL_PROTOCOL_VERSION = 2 as const;
+export const WORKER_POOL_PROTOCOL_VERSION = 3 as const;
 export const MIN_HOST_SDK_COMPAT = "0.6.132" as const;
 
 export const BUNDLE_CHUNK_BYTES = 262_144; // 256 KiB
@@ -32,6 +32,8 @@ export const REMOTE_DIRTY_FILES_CAP = 200;
 export const LEASE_RENEW_INTERVAL_MS = 10_000;
 export const WORKER_LEASE_KILL_MS = 30_000;
 export const SERVER_LEASE_EXPIRE_MS = 60_000;
+export const REMOTE_CLEANUP_BACKOFF_BASE_MS = 30_000;
+export const REMOTE_CLEANUP_BACKOFF_MAX_MS = 3_600_000;
 
 export const COOLDOWN_STEPS_MS = [30_000, 120_000, 600_000] as const;
 export const COOLDOWN_RECOVERY_PINGS = 3;
@@ -121,6 +123,19 @@ export function isValidAbsoluteSafePath(value: string): boolean {
   const parts = value.split("/");
   if (parts.some((segment) => segment === "..")) return false;
   return true;
+}
+
+export function formatDelegationLeaseId(
+  delegationId: number,
+  epoch: number,
+): string {
+  if (!Number.isInteger(delegationId) || delegationId < 1) {
+    throw new Error(`Invalid delegationId for leaseId: ${String(delegationId)}`);
+  }
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`Invalid epoch for leaseId: ${String(epoch)}`);
+  }
+  return `del-${delegationId}-a${epoch}`;
 }
 
 /**
@@ -259,6 +274,7 @@ export const workerHeartbeatResponseSchema = z
     nodeVersion: z.string(),
     arch: z.string(),
     activeCheckLeases: z.number().int().min(0),
+    activeDelegationLeases: z.number().int().min(0).optional(),
   })
   .strict();
 
@@ -458,6 +474,7 @@ export const workerPoolHostContract = defineRpcContract({
         branchName: safeBranchNameSchema,
         targetBranch: safeBranchNameSchema.optional(),
         cacheRoot: z.string().optional(),
+        leaseId: safeIdentifierSchema.optional(),
       })
       .strict(),
     output: z
@@ -555,6 +572,52 @@ export const workerPoolHostContract = defineRpcContract({
       .object({
         protocolVersion: z.number().int(),
         removed: z.boolean(),
+        alreadyGone: z.boolean().optional(),
+        killedPids: z.array(z.number().int().min(1)).optional(),
+        errorMessage: z.string().optional(),
+      })
+      .strict(),
+  },
+  // ── Phase 3B RPC methods (PLUG-487, §7.1, ADR-0071) ──
+  "worker-pool.renewDelegationLease": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        delegationId: z.number().int().min(1),
+        epoch: z.number().int().min(1),
+        leaseId: safeIdentifierSchema,
+        cacheRoot: z.string().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        sandboxBootId: z.string(),
+        alive: z.boolean(),
+        fenced: z.boolean(),
+        processesAlive: z.boolean(),
+        activeProcesses: z.number().int().min(0),
+        errorCode: z.string().optional(),
+      })
+      .strict(),
+  },
+  "worker-pool.fenceDelegation": {
+    experimental_retryable: false,
+    input: z
+      .object({
+        delegationId: z.number().int().min(1),
+        epoch: z.number().int().min(1),
+        leaseId: safeIdentifierSchema.optional(),
+        reason: z.string().max(256).optional(),
+        cacheRoot: z.string().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        protocolVersion: z.number().int(),
+        fenced: z.boolean(),
+        killedPids: z.array(z.number().int().min(1)),
+        sandboxBootId: z.string(),
         errorMessage: z.string().optional(),
       })
       .strict(),

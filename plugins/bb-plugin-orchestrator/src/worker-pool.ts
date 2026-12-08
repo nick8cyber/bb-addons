@@ -227,6 +227,7 @@ export class WorkerPoolHealth {
   private readonly sandboxProbeCache = new Map<string, SandboxProbeCacheEntry>();
   private readonly queue: QueueWaiter[] = [];
   private readonly bootChangeListeners = new Map<string, Set<(newBootId: string | null) => void>>();
+  private readonly nodeHealthyListeners = new Set<(info: { nodeId: string; hostId: string }) => void>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollInFlight = false;
 
@@ -425,6 +426,28 @@ export class WorkerPoolHealth {
     for (const fn of [...set]) {
       try {
         fn(newBootId);
+      } catch {}
+    }
+  }
+
+  /**
+   * Subscribe to node transitions from `cooldown` or initial state into
+   * available state (`healthy` or `busy`) for immediate `remote_cleanup_queue`
+   * drainage (§8.2 п.3, PLUG-487).
+   */
+  onNodeHealthy(
+    listener: (info: { nodeId: string; hostId: string }) => void,
+  ): () => void {
+    this.nodeHealthyListeners.add(listener);
+    return () => {
+      this.nodeHealthyListeners.delete(listener);
+    };
+  }
+
+  private notifyNodeHealthy(nodeId: string, hostId: string): void {
+    for (const fn of [...this.nodeHealthyListeners]) {
+      try {
+        fn({ nodeId, hostId });
       } catch {}
     }
   }
@@ -941,6 +964,10 @@ export class WorkerPoolHealth {
         node.lastError = null;
         // stabilizedAfterRecovery stays false until one more clean cycle passes
         this.drainQueue();
+        const recoveredState = this.computeState(node, nowMono);
+        if (recoveredState === "healthy" || recoveredState === "busy") {
+          this.notifyNodeHealthy(node.config.id, node.config.hostId);
+        }
       }
       return {
         id: node.config.id,
@@ -956,6 +983,9 @@ export class WorkerPoolHealth {
     }
 
     // Normal healthy cycle (or initial healthy ping)
+    const wasUnavailable =
+      node.lastHealthyPingMonoMs === null ||
+      nowMono - node.lastHealthyPingMonoMs >= thresholds.heartbeatFreshMs;
     if (node.lastHealthyPingMonoMs !== null && !node.stabilizedAfterRecovery) {
       node.stabilizedAfterRecovery = true;
       node.cooldownStep = 0;
@@ -964,12 +994,16 @@ export class WorkerPoolHealth {
     node.activeBootId = bootId;
     node.lastError = null;
     this.drainQueue();
+    const nextState = this.computeState(node, nowMono);
+    if (wasUnavailable && (nextState === "healthy" || nextState === "busy")) {
+      this.notifyNodeHealthy(node.config.id, node.config.hostId);
+    }
 
     return {
       id: node.config.id,
       hostId: node.config.hostId,
       ok: true,
-      state: this.computeState(node, nowMono),
+      state: nextState,
       rttMs,
       error: null,
       sandboxBootId: bootId,
@@ -1239,6 +1273,8 @@ export const WORKER_POOL_RPC_TIMEOUTS = {
   pullBundleChunkMs: 30_000,
   pullBundleCloseMs: 10_000,
   cleanupDelegationMs: 15_000,
+  renewDelegationLeaseMs: 10_000,
+  fenceDelegationMs: 15_000,
 } as const;
 
 // ── Streaming incremental Git bundle delivery (§3.1) ──────────────────────

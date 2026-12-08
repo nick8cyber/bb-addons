@@ -23,16 +23,23 @@ import type { DelegationRow, DelegationStore } from "./store.js";
 import {
   BUNDLE_CHUNK_BYTES,
   DELEGATION_CHECKPOINT_INTERVAL_MS,
+  LEASE_RENEW_INTERVAL_MS,
   MAX_DELEGATION_CHECKPOINT_INTERVAL_MS,
   MIN_DELEGATION_CHECKPOINT_INTERVAL_MS,
   QUARANTINE_TASK_KEY_RE,
+  REMOTE_CLEANUP_BACKOFF_BASE_MS,
+  REMOTE_CLEANUP_BACKOFF_MAX_MS,
+  SERVER_LEASE_EXPIRE_MS,
   SHA40_RE,
   SHA64_RE,
+  WORKER_LEASE_KILL_MS,
   WORKER_POOL_PROTOCOL_VERSION,
+  formatDelegationLeaseId,
   formatQuarantineRef,
   isSafeBranchName,
   type WorkerPoolNodeConfig,
 } from "./worker-pool-contract.js";
+export { formatDelegationLeaseId };
 import {
   WORKER_POOL_RPC_TIMEOUTS,
   streamGitBundle,
@@ -385,8 +392,9 @@ export async function prepareRemoteDelegation(
       input.delegationId,
       epoch,
     );
+    const leaseId = formatDelegationLeaseId(input.delegationId, epoch);
 
-    // Step 5: materialize persistent workspace in `dataDir` (§6.1 п.4)
+    // Step 5: materialize persistent workspace in `dataDir` (§6.1 п.4, §7.1 п.3)
     let prepRes: {
       protocolVersion: number;
       ok: boolean;
@@ -412,6 +420,7 @@ export async function prepareRemoteDelegation(
             ? { targetBranch: input.targetBranch }
             : {}),
           ...(node.cacheRoot ? { cacheRoot: node.cacheRoot } : {}),
+          leaseId,
         },
         {
           hostId: node.hostId,
@@ -1387,11 +1396,763 @@ export async function cleanupRemoteDelegationBestEffort(
         timeoutMs: WORKER_POOL_RPC_TIMEOUTS.cleanupDelegationMs,
       },
     );
-    return res.protocolVersion === WORKER_POOL_PROTOCOL_VERSION && res.removed;
+    return (
+      res.protocolVersion === WORKER_POOL_PROTOCOL_VERSION &&
+      !res.errorMessage &&
+      (res.removed || res.alreadyGone === true)
+    );
   } catch (e) {
     opts.log?.warn?.(
       `orchestrator: best-effort cleanupDelegation #${opts.delegationId}-a${opts.epoch} on ${opts.hostId}: ${e instanceof Error ? e.message : String(e)}`,
     );
     return false;
   }
+}
+
+// ── Phase 3B: Monotonic delegation lease loop, 60 s quarantine, and offline cleanup queue (§7.3, §8.2, PLUG-487) ──
+
+const DEFAULT_WORKER_KILL_GRACE_MS = 5_000;
+
+export interface RenewDelegationLeaseResponse {
+  protocolVersion: number;
+  sandboxBootId: string;
+  alive: boolean;
+  fenced: boolean;
+  processesAlive: boolean;
+  activeProcesses: number;
+  errorCode?: string;
+}
+
+export interface DelegationLeaseLossInfo {
+  reason: string;
+  fenced: boolean;
+  bootChanged: boolean;
+  newBootId?: string | null;
+  lastConfirmedLeaseMonoMs: number;
+}
+
+export interface DelegationLeaseLoopOptions {
+  delegationId: number;
+  epoch: number;
+  hostId: string;
+  nodeId: string;
+  expectedBootId?: string | null;
+  cacheRoot?: string;
+  leaseId?: string;
+  workerPoolHealth: WorkerPoolHealth;
+  initialConfirmedMonoMs?: number;
+  intervalMs?: number;
+  serverLeaseExpireMs?: number;
+  workerLeaseKillMs?: number;
+  killGraceMs?: number;
+  renewTimeoutMs?: number;
+  setIntervalFn?: typeof setInterval;
+  clearIntervalFn?: typeof clearInterval;
+  onRenewed?: (info: {
+    renewAckMonoMs: number;
+    response: RenewDelegationLeaseResponse;
+  }) => void;
+  onLeaseLost?: (info: DelegationLeaseLossInfo) => void;
+}
+
+export type DelegationLeaseQuarantineMode = "none" | "lease-only" | "failover";
+
+export interface DelegationLeaseHandle {
+  stopAndWait(): Promise<void>;
+  triggerNow(): Promise<RenewDelegationLeaseResponse | null>;
+  isRunning(): boolean;
+  hasFreshLease(): boolean;
+  getLastConfirmedMonoMs(): number;
+  getExpectedBootId(): string | null;
+  setQuarantineMode(mode: DelegationLeaseQuarantineMode): void;
+  getQuarantineMode(): DelegationLeaseQuarantineMode;
+}
+
+/**
+ * Non-blocking primary-server lease renewal loop (`10 s` default, `inFlight = 1`)
+ * using strictly monotonic clocks and `renewAckMonoMs` arrival timestamps
+ * (§7.3 п.1–п.3, PLUG-487, ADR-0071).
+ */
+export function startDelegationLeaseLoop(
+  opts: DelegationLeaseLoopOptions,
+): DelegationLeaseHandle {
+  const intervalMs = Math.max(1, opts.intervalMs ?? LEASE_RENEW_INTERVAL_MS);
+  const serverLeaseExpireMs = opts.serverLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+  const workerLeaseKillMs = opts.workerLeaseKillMs ?? WORKER_LEASE_KILL_MS;
+  const killGraceMs = opts.killGraceMs ?? DEFAULT_WORKER_KILL_GRACE_MS;
+  const renewTimeoutMs =
+    opts.renewTimeoutMs ?? WORKER_POOL_RPC_TIMEOUTS.renewDelegationLeaseMs;
+  const setIntervalFn = opts.setIntervalFn ?? setInterval;
+  const clearIntervalFn = opts.clearIntervalFn ?? clearInterval;
+  const monotonicNowMs = () => opts.workerPoolHealth.getMonotonicNowMs();
+  const leaseId =
+    opts.leaseId ?? formatDelegationLeaseId(opts.delegationId, opts.epoch);
+
+  let stopped = false;
+  let inFlight: Promise<RenewDelegationLeaseResponse | null> | null = null;
+  let lastConfirmedLeaseMonoMs =
+    opts.initialConfirmedMonoMs ?? monotonicNowMs();
+  let expectedBootId: string | null = opts.expectedBootId?.trim() || null;
+  let lastGoodResponse: RenewDelegationLeaseResponse | null = null;
+  let quarantineMode: DelegationLeaseQuarantineMode = "none";
+  let bootChangeReported = false;
+
+  const unsubscribeBoot = opts.workerPoolHealth.onNodeBootChanged(
+    opts.nodeId,
+    (newBootId) => {
+      if (stopped || bootChangeReported) return;
+      if (newBootId !== null && (!expectedBootId || newBootId !== expectedBootId)) {
+        bootChangeReported = true;
+        opts.onLeaseLost?.({
+          reason: "sandbox-boot-id-changed",
+          fenced: false,
+          bootChanged: true,
+          newBootId,
+          lastConfirmedLeaseMonoMs,
+        });
+      }
+    },
+  );
+
+  const tick = (): Promise<RenewDelegationLeaseResponse | null> => {
+    if (stopped) return Promise.resolve(null);
+    if (quarantineMode === "failover") return Promise.resolve(null);
+    if (inFlight) return inFlight;
+
+    if (quarantineMode === "lease-only") {
+      // §7.3 п.3 (Б2): stop sending renewals once a timed-out in-flight request
+      // could push worker kill past `lastConfirmedLeaseMonoMs + SERVER_LEASE_EXPIRE_MS`.
+      const nowMono = monotonicNowMs();
+      const safeWindowCeiling =
+        lastConfirmedLeaseMonoMs +
+        Math.max(0, serverLeaseExpireMs - workerLeaseKillMs - killGraceMs);
+      if (nowMono + renewTimeoutMs > safeWindowCeiling) {
+        return Promise.resolve(null);
+      }
+    }
+
+    const hostClient = opts.workerPoolHealth.getHostClient();
+    if (!hostClient) {
+      opts.onLeaseLost?.({
+        reason: "bb-host-transport-unavailable",
+        fenced: false,
+        bootChanged: false,
+        lastConfirmedLeaseMonoMs,
+      });
+      return Promise.resolve(null);
+    }
+
+    const p = (async (): Promise<RenewDelegationLeaseResponse | null> => {
+      try {
+        const res = await hostClient.call(
+          "worker-pool.renewDelegationLease",
+          {
+            delegationId: opts.delegationId,
+            epoch: opts.epoch,
+            leaseId,
+            ...(opts.cacheRoot ? { cacheRoot: opts.cacheRoot } : {}),
+          },
+          {
+            hostId: opts.hostId,
+            timeoutMs: renewTimeoutMs,
+          },
+        );
+        if (stopped) return null;
+        // §7.3 п.1 (Б2): record confirmed lease strictly at response arrival time
+        // (`t_worker_received <= t_server_ack = renewAckMonoMs`).
+        const renewAckMonoMs = monotonicNowMs();
+
+        if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+          opts.onLeaseLost?.({
+            reason: `protocol-version-mismatch: got ${res.protocolVersion}, expected ${WORKER_POOL_PROTOCOL_VERSION}`,
+            fenced: false,
+            bootChanged: false,
+            lastConfirmedLeaseMonoMs,
+          });
+          return res;
+        }
+        if (expectedBootId && res.sandboxBootId !== expectedBootId) {
+          bootChangeReported = true;
+          opts.onLeaseLost?.({
+            reason: "sandbox-boot-id-changed",
+            fenced: false,
+            bootChanged: true,
+            newBootId: res.sandboxBootId,
+            lastConfirmedLeaseMonoMs,
+          });
+          return res;
+        }
+        if (res.fenced) {
+          opts.onLeaseLost?.({
+            reason: res.errorCode || "epoch-fenced",
+            fenced: true,
+            bootChanged: false,
+            lastConfirmedLeaseMonoMs,
+          });
+          return res;
+        }
+        if (!res.alive) {
+          opts.onLeaseLost?.({
+            reason: res.errorCode || "lease-not-alive",
+            fenced: false,
+            bootChanged: false,
+            lastConfirmedLeaseMonoMs,
+          });
+          return res;
+        }
+
+        lastConfirmedLeaseMonoMs = renewAckMonoMs;
+        lastGoodResponse = res;
+        if (!expectedBootId && res.sandboxBootId) {
+          expectedBootId = res.sandboxBootId;
+        }
+        quarantineMode = "none";
+        opts.onRenewed?.({ renewAckMonoMs, response: res });
+        return res;
+      } catch (err) {
+        if (stopped) return null;
+        opts.onLeaseLost?.({
+          reason: `renew-rpc-failed: ${err instanceof Error ? err.message : String(err)}`,
+          fenced: false,
+          bootChanged: false,
+          lastConfirmedLeaseMonoMs,
+        });
+        return null;
+      } finally {
+        inFlight = null;
+      }
+    })();
+
+    inFlight = p;
+    return p;
+  };
+
+  let timer: ReturnType<typeof setInterval> | null = setIntervalFn(() => {
+    void tick();
+  }, intervalMs);
+  (timer as { unref?: () => void })?.unref?.();
+
+  return {
+    async stopAndWait(): Promise<void> {
+      stopped = true;
+      if (timer) {
+        clearIntervalFn(timer);
+        timer = null;
+      }
+      unsubscribeBoot();
+      if (inFlight) {
+        await inFlight.catch(() => null);
+      }
+    },
+    triggerNow(): Promise<RenewDelegationLeaseResponse | null> {
+      return tick();
+    },
+    isRunning(): boolean {
+      return !stopped;
+    },
+    hasFreshLease(): boolean {
+      if (stopped || quarantineMode !== "none" || !lastGoodResponse) return false;
+      const elapsed = monotonicNowMs() - lastConfirmedLeaseMonoMs;
+      if (elapsed >= serverLeaseExpireMs) return false;
+      if (lastGoodResponse.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+        return false;
+      }
+      if (expectedBootId && lastGoodResponse.sandboxBootId !== expectedBootId) {
+        return false;
+      }
+      return (
+        lastGoodResponse.alive === true &&
+        lastGoodResponse.fenced === false &&
+        lastGoodResponse.processesAlive === true
+      );
+    },
+    getLastConfirmedMonoMs(): number {
+      return lastConfirmedLeaseMonoMs;
+    },
+    getExpectedBootId(): string | null {
+      return expectedBootId;
+    },
+    setQuarantineMode(mode: DelegationLeaseQuarantineMode): void {
+      quarantineMode = mode;
+    },
+    getQuarantineMode(): DelegationLeaseQuarantineMode {
+      return quarantineMode;
+    },
+  };
+}
+
+export type LeaseQuarantineReadyReason =
+  | "barrier-elapsed"
+  | "fenced"
+  | "boot-changed";
+
+interface QuarantineEntry {
+  delegationId: number;
+  lastConfirmedLeaseMonoMs: number;
+  expireMs: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  onReady: (reason: LeaseQuarantineReadyReason) => void | Promise<void>;
+}
+
+/**
+ * Non-blocking 60 s split-brain barrier manager (§7.3 п.3, PLUG-487).
+ * Holds remote failover reissues until `elapsed >= SERVER_LEASE_EXPIRE_MS`,
+ * unless cancelled (lease recovered in safe window) or released early via
+ * proven `sandboxBootId` change or `fenced: true`.
+ */
+export class LeaseFailoverQuarantine {
+  private readonly monotonicNowMs: () => number;
+  private readonly setTimeoutFn: typeof setTimeout;
+  private readonly clearTimeoutFn: typeof clearTimeout;
+  private readonly entries = new Map<number, QuarantineEntry>();
+
+  constructor(
+    opts: {
+      monotonicNowMs?: () => number;
+      setTimeoutFn?: typeof setTimeout;
+      clearTimeoutFn?: typeof clearTimeout;
+    } = {},
+  ) {
+    this.monotonicNowMs =
+      opts.monotonicNowMs ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
+    this.setTimeoutFn = opts.setTimeoutFn ?? setTimeout;
+    this.clearTimeoutFn = opts.clearTimeoutFn ?? clearTimeout;
+  }
+
+  schedule(input: {
+    delegationId: number;
+    lastConfirmedLeaseMonoMs: number;
+    serverLeaseExpireMs?: number;
+    onReady: (reason: LeaseQuarantineReadyReason) => void | Promise<void>;
+  }): { remainingMs: number; immediate: boolean } {
+    this.cancel(input.delegationId);
+    const expireMs = input.serverLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+    const elapsed = Math.max(0, this.monotonicNowMs() - input.lastConfirmedLeaseMonoMs);
+    const remainingMs = Math.max(0, expireMs - elapsed);
+    if (remainingMs <= 0) {
+      void Promise.resolve(input.onReady("barrier-elapsed")).catch(() => {});
+      return { remainingMs: 0, immediate: true };
+    }
+    const entry: QuarantineEntry = {
+      delegationId: input.delegationId,
+      lastConfirmedLeaseMonoMs: input.lastConfirmedLeaseMonoMs,
+      expireMs,
+      timer: null,
+      onReady: input.onReady,
+    };
+    entry.timer = this.setTimeoutFn(() => {
+      if (this.entries.get(input.delegationId) !== entry) return;
+      this.entries.delete(input.delegationId);
+      void Promise.resolve(entry.onReady("barrier-elapsed")).catch(() => {});
+    }, remainingMs);
+    (entry.timer as { unref?: () => void })?.unref?.();
+    this.entries.set(input.delegationId, entry);
+    return { remainingMs, immediate: false };
+  }
+
+  completeEarly(
+    delegationId: number,
+    reason: "fenced" | "boot-changed",
+  ): boolean {
+    const entry = this.entries.get(delegationId);
+    if (!entry) return false;
+    this.entries.delete(delegationId);
+    if (entry.timer) {
+      this.clearTimeoutFn(entry.timer);
+      entry.timer = null;
+    }
+    void Promise.resolve(entry.onReady(reason)).catch(() => {});
+    return true;
+  }
+
+  cancel(delegationId: number): boolean {
+    const entry = this.entries.get(delegationId);
+    if (!entry) return false;
+    this.entries.delete(delegationId);
+    if (entry.timer) {
+      this.clearTimeoutFn(entry.timer);
+      entry.timer = null;
+    }
+    return true;
+  }
+
+  has(delegationId: number): boolean {
+    return this.entries.has(delegationId);
+  }
+
+  remainingMs(delegationId: number): number {
+    const entry = this.entries.get(delegationId);
+    if (!entry) return 0;
+    const elapsed = Math.max(0, this.monotonicNowMs() - entry.lastConfirmedLeaseMonoMs);
+    return Math.max(0, entry.expireMs - elapsed);
+  }
+
+  stopAll(): void {
+    for (const entry of this.entries.values()) {
+      if (entry.timer) {
+        this.clearTimeoutFn(entry.timer);
+        entry.timer = null;
+      }
+    }
+    this.entries.clear();
+  }
+}
+
+export interface FenceRemoteDelegationOutcome {
+  ok: boolean;
+  fenced: boolean;
+  protocolMismatch: boolean;
+  sandboxBootId: string | null;
+  killedPids: number[];
+  error?: string;
+}
+
+/**
+ * Call `worker-pool.fenceDelegation` with explicit timeout (`15 s`, non-retryable).
+ */
+export async function fenceRemoteDelegationBestEffort(
+  hostClient: WorkerPoolHostClient | null | undefined,
+  opts: {
+    hostId: string;
+    delegationId: number;
+    epoch: number;
+    leaseId?: string;
+    reason?: string;
+    cacheRoot?: string;
+    log?: { warn?: (msg: string) => void };
+  },
+): Promise<FenceRemoteDelegationOutcome> {
+  if (!hostClient) {
+    return {
+      ok: false,
+      fenced: false,
+      protocolMismatch: false,
+      sandboxBootId: null,
+      killedPids: [],
+      error: "bb-host-transport-unavailable",
+    };
+  }
+  try {
+    const res = await hostClient.call(
+      "worker-pool.fenceDelegation",
+      {
+        delegationId: opts.delegationId,
+        epoch: opts.epoch,
+        leaseId: opts.leaseId ?? formatDelegationLeaseId(opts.delegationId, opts.epoch),
+        ...(opts.reason ? { reason: opts.reason.slice(0, 256) } : {}),
+        ...(opts.cacheRoot ? { cacheRoot: opts.cacheRoot } : {}),
+      },
+      {
+        hostId: opts.hostId,
+        timeoutMs: WORKER_POOL_RPC_TIMEOUTS.fenceDelegationMs,
+      },
+    );
+    if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+      return {
+        ok: false,
+        fenced: false,
+        protocolMismatch: true,
+        sandboxBootId: res.sandboxBootId || null,
+        killedPids: [],
+        error: `protocol-version-mismatch: got ${res.protocolVersion}, expected ${WORKER_POOL_PROTOCOL_VERSION}`,
+      };
+    }
+    return {
+      ok: res.fenced === true,
+      fenced: res.fenced === true,
+      protocolMismatch: false,
+      sandboxBootId: res.sandboxBootId || null,
+      killedPids: res.killedPids ?? [],
+      ...(res.errorMessage ? { error: res.errorMessage } : {}),
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    opts.log?.warn?.(
+      `orchestrator: fenceDelegation #${opts.delegationId}-a${opts.epoch} on ${opts.hostId}: ${msg}`,
+    );
+    return {
+      ok: false,
+      fenced: false,
+      protocolMismatch: false,
+      sandboxBootId: null,
+      killedPids: [],
+      error: msg,
+    };
+  }
+}
+
+/**
+ * Exponential backoff for `remote_cleanup_queue` (§8.2 п.3, PLUG-487):
+ * `30 s → 60 s → 2 min → 4 min …`, capped at `REMOTE_CLEANUP_BACKOFF_MAX_MS` (`1 h`).
+ */
+export function computeRemoteCleanupBackoffMs(nextAttempts: number): number {
+  const step = Math.max(0, Math.trunc(nextAttempts) - 1);
+  const raw = REMOTE_CLEANUP_BACKOFF_BASE_MS * 2 ** Math.min(step, 16);
+  return Math.min(REMOTE_CLEANUP_BACKOFF_MAX_MS, raw);
+}
+
+export interface CleanupRemoteDelegationOrEnqueueInput {
+  store: DelegationStore;
+  workerPoolHealth?: WorkerPoolHealth | null;
+  hostId: string;
+  nodeId?: string | null;
+  repoKey: string;
+  delegationId: number;
+  epoch: number;
+  worktreePath: string;
+  branch?: string | null;
+  cacheRoot?: string | null;
+  now?: number;
+  recordEvent?: (kind: string, payload: Record<string, unknown>) => void;
+  log?: { warn?: (msg: string) => void };
+}
+
+export interface CleanupRemoteDelegationOrEnqueueResult {
+  cleaned: boolean;
+  enqueued: boolean;
+  alreadyGone?: boolean;
+  error?: string;
+}
+
+/**
+ * Try synchronous `worker-pool.cleanupDelegation` when the node is `healthy`/`busy`;
+ * on any failure/offline/cooldown/protocol mismatch/errorMessage, idempotently
+ * UPSERT into `remote_cleanup_queue` (§8.2 п.1, PLUG-487).
+ */
+export async function cleanupRemoteDelegationOrEnqueue(
+  input: CleanupRemoteDelegationOrEnqueueInput,
+): Promise<CleanupRemoteDelegationOrEnqueueResult> {
+  const at = input.now ?? Date.now();
+  const hostClient = input.workerPoolHealth?.getHostClient() ?? null;
+  const nodeLookup = input.workerPoolHealth?.getNodeByHostId(input.hostId) ?? null;
+  const effectiveCacheRoot =
+    input.cacheRoot ?? nodeLookup?.node.cacheRoot ?? null;
+  const effectiveNodeId = input.nodeId ?? nodeLookup?.node.id ?? null;
+
+  let errorReason: string | null = null;
+  if (
+    hostClient &&
+    nodeLookup &&
+    (nodeLookup.state === "healthy" || nodeLookup.state === "busy")
+  ) {
+    try {
+      const res = await hostClient.call(
+        "worker-pool.cleanupDelegation",
+        {
+          delegationId: input.delegationId,
+          epoch: input.epoch,
+          ...(effectiveCacheRoot ? { cacheRoot: effectiveCacheRoot } : {}),
+        },
+        {
+          hostId: input.hostId,
+          timeoutMs: WORKER_POOL_RPC_TIMEOUTS.cleanupDelegationMs,
+        },
+      );
+      if (
+        res.protocolVersion === WORKER_POOL_PROTOCOL_VERSION &&
+        !res.errorMessage &&
+        (res.removed || res.alreadyGone === true)
+      ) {
+        return {
+          cleaned: true,
+          enqueued: false,
+          alreadyGone: res.alreadyGone === true,
+        };
+      }
+      if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+        errorReason = `protocol-version-mismatch: got ${res.protocolVersion}`;
+      } else {
+        errorReason = res.errorMessage || "cleanup-not-confirmed";
+      }
+    } catch (e) {
+      errorReason = e instanceof Error ? e.message : String(e);
+      input.log?.warn?.(
+        `orchestrator: cleanupDelegation #${input.delegationId}-a${input.epoch} on ${input.hostId}: ${errorReason}`,
+      );
+    }
+  } else if (!hostClient) {
+    errorReason = "bb-host-transport-unavailable";
+  } else if (!nodeLookup) {
+    errorReason = "worker-node-not-found";
+  } else {
+    errorReason = `worker-node-${nodeLookup.state}`;
+  }
+
+  input.store.enqueueRemoteCleanup({
+    hostId: input.hostId,
+    nodeId: effectiveNodeId,
+    repoKey: input.repoKey,
+    delegationId: input.delegationId,
+    epoch: input.epoch,
+    worktreePath: input.worktreePath,
+    branch: input.branch ?? null,
+    cacheRoot: effectiveCacheRoot,
+    lastError: errorReason,
+    nextRetryAt: at,
+    now: at,
+  });
+  input.recordEvent?.("worker-pool.remote-cleanup-enqueued", {
+    hostId: input.hostId,
+    nodeId: effectiveNodeId,
+    repoKey: input.repoKey,
+    delegationId: input.delegationId,
+    epoch: input.epoch,
+    reason: errorReason,
+  });
+  return {
+    cleaned: false,
+    enqueued: true,
+    error: errorReason ?? undefined,
+  };
+}
+
+// Per-hostId serialization guard so concurrent `onNodeHealthy` and `janitor.run()`
+// never double-drain the same host's queue entries (§8.2 п.3).
+const drainInFlightByHost = new Map<string, Promise<void>>();
+
+async function withHostDrainGuard<T>(
+  hostId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = drainInFlightByHost.get(hostId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  drainInFlightByHost.set(hostId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (drainInFlightByHost.get(hostId) === tail) {
+      drainInFlightByHost.delete(hostId);
+    }
+  }
+}
+
+export interface DrainRemoteCleanupQueueInput {
+  store: DelegationStore;
+  workerPoolHealth: WorkerPoolHealth;
+  hostId?: string;
+  now?: number;
+  limit?: number;
+  recordEvent?: (kind: string, payload: Record<string, unknown>) => void;
+  log?: { warn?: (msg: string) => void };
+}
+
+export interface DrainRemoteCleanupQueueResult {
+  processed: number;
+  drained: number;
+  failed: number;
+  skipped: number;
+}
+
+/**
+ * Drain due entries (`next_retry_at <= now`) from `remote_cleanup_queue` for
+ * available (`healthy` / `busy`) nodes with per-host serialization and
+ * exponential backoff on error (§8.2 п.3, PLUG-487).
+ */
+export async function drainRemoteCleanupQueue(
+  input: DrainRemoteCleanupQueueInput,
+): Promise<DrainRemoteCleanupQueueResult> {
+  const at = input.now ?? Date.now();
+  const due = input.store.listDueRemoteCleanups(at, {
+    ...(input.hostId ? { hostId: input.hostId } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+  const result: DrainRemoteCleanupQueueResult = {
+    processed: 0,
+    drained: 0,
+    failed: 0,
+    skipped: 0,
+  };
+  if (due.length === 0) return result;
+
+  const hostIds = [...new Set(due.map((r) => r.host_id))];
+
+  for (const hostId of hostIds) {
+    await withHostDrainGuard(hostId, async () => {
+      const hostClient = input.workerPoolHealth.getHostClient();
+      const nodeLookup = input.workerPoolHealth.getNodeByHostId(hostId);
+      const rows = input.store.listDueRemoteCleanups(at, {
+        hostId,
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      });
+      if (rows.length === 0) return;
+      if (
+        !hostClient ||
+        !nodeLookup ||
+        (nodeLookup.state !== "healthy" && nodeLookup.state !== "busy")
+      ) {
+        result.skipped += rows.length;
+        return;
+      }
+
+      for (const row of rows) {
+        // Re-check node availability and row existence before each RPC
+        const curLookup = input.workerPoolHealth.getNodeByHostId(hostId);
+        if (
+          !curLookup ||
+          (curLookup.state !== "healthy" && curLookup.state !== "busy")
+        ) {
+          result.skipped += 1;
+          continue;
+        }
+        result.processed += 1;
+        const effectiveCacheRoot = row.cache_root ?? curLookup.node.cacheRoot;
+        let errText: string | null = null;
+        try {
+          const res = await hostClient.call(
+            "worker-pool.cleanupDelegation",
+            {
+              delegationId: row.delegation_id,
+              epoch: row.epoch,
+              ...(effectiveCacheRoot ? { cacheRoot: effectiveCacheRoot } : {}),
+            },
+            {
+              hostId,
+              timeoutMs: WORKER_POOL_RPC_TIMEOUTS.cleanupDelegationMs,
+            },
+          );
+          if (
+            res.protocolVersion === WORKER_POOL_PROTOCOL_VERSION &&
+            !res.errorMessage &&
+            (res.removed || res.alreadyGone === true)
+          ) {
+            input.store.deleteRemoteCleanup(row.id);
+            result.drained += 1;
+            input.recordEvent?.("worker-pool.remote-cleanup-drained", {
+              id: row.id,
+              hostId,
+              delegationId: row.delegation_id,
+              epoch: row.epoch,
+              removed: res.removed,
+              alreadyGone: res.alreadyGone === true,
+            });
+            continue;
+          }
+          if (res.protocolVersion !== WORKER_POOL_PROTOCOL_VERSION) {
+            errText = `protocol-version-mismatch: got ${res.protocolVersion}`;
+          } else {
+            errText = res.errorMessage || "cleanup-not-confirmed";
+          }
+        } catch (e) {
+          errText = e instanceof Error ? e.message : String(e);
+          input.log?.warn?.(
+            `orchestrator: drainRemoteCleanupQueue #${row.delegation_id}-a${row.epoch} on ${hostId}: ${errText}`,
+          );
+        }
+
+        const nextAttempts = row.attempts + 1;
+        const delayMs = computeRemoteCleanupBackoffMs(nextAttempts);
+        const sanitizedError = (errText ?? "cleanup-failed").slice(0, 500);
+        input.store.recordRemoteCleanupFailure(row.id, sanitizedError, at + delayMs);
+        result.failed += 1;
+      }
+    });
+  }
+
+  return result;
 }

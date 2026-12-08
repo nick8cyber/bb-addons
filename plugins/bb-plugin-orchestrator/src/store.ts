@@ -686,6 +686,26 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE delegations ADD COLUMN remote_base_sha TEXT DEFAULT NULL;
   ALTER TABLE delegations ADD COLUMN remote_last_pulled_sha TEXT DEFAULT NULL;
   ALTER TABLE delegations ADD COLUMN remote_boot_id TEXT DEFAULT NULL`,
+  // §8.1 (PLUG-487, ADR-0071): persistent deferred offline worker cleanup queue (append-only).
+  `CREATE TABLE IF NOT EXISTS remote_cleanup_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_id TEXT NOT NULL,
+    node_id TEXT,
+    repo_key TEXT NOT NULL,
+    delegation_id INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    worktree_path TEXT NOT NULL,
+    branch TEXT,
+    cache_root TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_retry_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS remote_cleanup_queue_unique_idx
+    ON remote_cleanup_queue(host_id, delegation_id, epoch);
+  CREATE INDEX IF NOT EXISTS remote_cleanup_queue_due_idx
+    ON remote_cleanup_queue(next_retry_at, host_id)`,
 ];
 
 export type CommandRunStatus =
@@ -8528,6 +8548,158 @@ export class DelegationStore {
       remote_epoch: number | null;
     }>;
   }
+
+  // ── Remote offline cleanup queue (§8.1, PLUG-487, ADR-0071) ───────────
+
+  enqueueRemoteCleanup(entry: {
+    hostId: string;
+    nodeId?: string | null;
+    repoKey: string;
+    delegationId: number;
+    epoch: number;
+    worktreePath: string;
+    branch?: string | null;
+    cacheRoot?: string | null;
+    lastError?: string | null;
+    nextRetryAt?: number;
+    now?: number;
+  }): RemoteCleanupQueueRow {
+    const at = entry.now ?? Date.now();
+    const nextRetryAt = entry.nextRetryAt ?? at;
+    return this.db
+      .transaction(() => {
+        this.db
+          .prepare(
+            `INSERT INTO remote_cleanup_queue (
+               host_id, node_id, repo_key, delegation_id, epoch,
+               worktree_path, branch, cache_root, attempts, last_error,
+               next_retry_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+             ON CONFLICT(host_id, delegation_id, epoch) DO UPDATE SET
+               node_id = COALESCE(excluded.node_id, node_id),
+               worktree_path = CASE
+                 WHEN excluded.worktree_path != '' THEN excluded.worktree_path
+                 ELSE worktree_path
+               END,
+               branch = COALESCE(excluded.branch, branch),
+               cache_root = COALESCE(excluded.cache_root, cache_root),
+               last_error = COALESCE(excluded.last_error, last_error),
+               next_retry_at = MIN(next_retry_at, excluded.next_retry_at)`,
+          )
+          .run(
+            entry.hostId,
+            entry.nodeId ?? null,
+            entry.repoKey,
+            entry.delegationId,
+            entry.epoch,
+            entry.worktreePath,
+            entry.branch ?? null,
+            entry.cacheRoot ?? null,
+            entry.lastError ?? null,
+            nextRetryAt,
+            at,
+          );
+        return this.db
+          .prepare(
+            `SELECT * FROM remote_cleanup_queue
+             WHERE host_id = ? AND delegation_id = ? AND epoch = ?`,
+          )
+          .get(entry.hostId, entry.delegationId, entry.epoch) as RemoteCleanupQueueRow;
+      })
+      .immediate();
+  }
+
+  listDueRemoteCleanups(
+    nowMs: number,
+    opts?: { hostId?: string; limit?: number },
+  ): RemoteCleanupQueueRow[] {
+    const limit =
+      opts?.limit !== undefined && Number.isInteger(opts.limit) && opts.limit > 0
+        ? opts.limit
+        : 200;
+    if (opts?.hostId) {
+      return this.db
+        .prepare(
+          `SELECT * FROM remote_cleanup_queue
+           WHERE host_id = ? AND next_retry_at <= ?
+           ORDER BY next_retry_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(opts.hostId, nowMs, limit) as RemoteCleanupQueueRow[];
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM remote_cleanup_queue
+         WHERE next_retry_at <= ?
+         ORDER BY next_retry_at ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(nowMs, limit) as RemoteCleanupQueueRow[];
+  }
+
+  recordRemoteCleanupFailure(
+    id: number,
+    lastError: string,
+    nextRetryAt: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE remote_cleanup_queue
+         SET attempts = attempts + 1,
+             last_error = ?,
+             next_retry_at = ?
+         WHERE id = ?`,
+      )
+      .run(lastError, nextRetryAt, id);
+  }
+
+  deleteRemoteCleanup(id: number): boolean {
+    const info = this.db
+      .prepare(`DELETE FROM remote_cleanup_queue WHERE id = ?`)
+      .run(id);
+    return info.changes > 0;
+  }
+
+  deleteRemoteCleanupByHost(hostId: string): number {
+    const info = this.db
+      .prepare(`DELETE FROM remote_cleanup_queue WHERE host_id = ?`)
+      .run(hostId);
+    return info.changes;
+  }
+
+  resetRemoteCleanupRetryForHost(hostId: string, nowMs: number): number {
+    const info = this.db
+      .prepare(
+        `UPDATE remote_cleanup_queue
+         SET next_retry_at = MIN(next_retry_at, ?)
+         WHERE host_id = ?`,
+      )
+      .run(nowMs, hostId);
+    return info.changes;
+  }
+
+  countRemoteCleanupQueue(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM remote_cleanup_queue`)
+      .get() as { n: number };
+    return row?.n ?? 0;
+  }
+}
+
+export interface RemoteCleanupQueueRow {
+  id: number;
+  host_id: string;
+  node_id: string | null;
+  repo_key: string;
+  delegation_id: number;
+  epoch: number;
+  worktree_path: string;
+  branch: string | null;
+  cache_root: string | null;
+  attempts: number;
+  last_error: string | null;
+  next_retry_at: number;
+  created_at: number;
 }
 
 

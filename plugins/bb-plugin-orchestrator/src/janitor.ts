@@ -112,6 +112,12 @@ import { runJson, type BbCli } from "./bb-cli.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { CmdRunner } from "./cmd.js";
 import type { JanitorConfig, JanitorConfigLoad } from "./janitor-config.js";
+import {
+  cleanupRemoteDelegationOrEnqueue,
+  drainRemoteCleanupQueue,
+} from "./remote-delegate.js";
+import type { WorkerPoolHealth } from "./worker-pool.js";
+import { sha256Hex } from "./worker-pool-contract.js";
 import type {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -410,6 +416,8 @@ export interface JanitorDeps {
   localHostId?: () => string | Promise<string>;
   /** §15.2 п.5: optional base worktrees root to sweep for empty thr_<id>-<n> shells. */
   worktreesRoot?: string;
+  /** §8.2 п.3 (PLUG-487): external worker pool health service for `remote_cleanup_queue` drainage & `taskCleanup`. */
+  workerPoolHealth?: WorkerPoolHealth;
   pathFs?: PathInsideFsOps;
   /** Optional test hooks for deterministic branch-delete race verification (§15.2). */
   branchDeleteHooks?: {
@@ -2423,6 +2431,18 @@ export function createJanitor(deps: JanitorDeps) {
 
     try {
       const ctx = await runBody(effective, apply, summary, dry);
+      // §8.2 п.3 (PLUG-487, Б3): drain `remote_cleanup_queue` strictly when
+      // `!opts.dryRun && apply` (never in `--dry-run`, `mode: "report"`, or `enabled: false`).
+      if (!dry && apply && deps.workerPoolHealth) {
+        await drainRemoteCleanupQueue({
+          store: deps.store,
+          workerPoolHealth: deps.workerPoolHealth,
+          now: now(),
+          recordEvent: (kind, payload) =>
+            deps.store.recordTaskEvent(kind, payload, now()),
+          log,
+        });
+      }
       // The daily «брошено» message is report output — it goes out in
       // report and apply modes (never on --dry-run), with the
       // janitor_meta marks persisted so a restart cannot resend it.
@@ -7214,6 +7234,32 @@ export function createJanitor(deps: JanitorDeps) {
       const isRemote = d.remote_host_id != null || d.remote_epoch != null;
       if (!isRemote && d.result_env_id) envIds.add(d.result_env_id);
       if (d.result_branch) branchSet.add(d.result_branch);
+      // §8.2 п.1 (PLUG-487, Б3): clean up inactive remote delegations on task close
+      // (strictly skipping active `running`/`dispatching` rows); offline/failed
+      // workers are idempotently enqueued into `remote_cleanup_queue`.
+      if (
+        d.remote_host_id &&
+        d.remote_epoch &&
+        d.status !== "running" &&
+        d.status !== "dispatching"
+      ) {
+        const repoKey = sha256Hex(`${d.project_id ?? ""}:${branchCwd}`);
+        await cleanupRemoteDelegationOrEnqueue({
+          store: deps.store,
+          workerPoolHealth: deps.workerPoolHealth ?? null,
+          hostId: d.remote_host_id,
+          nodeId: d.remote_node_id,
+          repoKey,
+          delegationId: d.id,
+          epoch: d.remote_epoch,
+          worktreePath: d.remote_workspace_path ?? "",
+          branch: d.result_branch ?? null,
+          now: at,
+          recordEvent: (kind, payload) =>
+            deps.store.recordTaskEvent(kind, payload, at),
+          log,
+        });
+      }
     }
     // Один список тредов на очистку: fallback «тред → среда» для старых
     // делегирований без result_env_id и проверка живых тредов среды.
