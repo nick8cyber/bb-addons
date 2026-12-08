@@ -188,3 +188,144 @@ test("human-action codes park the site state", async (t) => {
     assert.equal(account.cooldownUntilMs, undefined);
   }
 });
+
+test("task turns keep evidence paths and noProgress across AI Studio branches", async (t) => {
+  const cases = [
+    ["stalled", "WEB_GEMINI_STALLED", 90_000, "stalled (stalled): noProgress=1m30s evidence=turn-0001/evidence/a1-stalled.json"],
+    ["layout", studio + "LAYOUT", null, "page layout changed: evidence=turn-0002/evidence/a1-layout.json"],
+    ["failed", studio + "PAGE_ERROR", null, "site error: evidence=turn-0003/evidence/a1-failed.json"],
+    ["unavailable", studio + "UNAVAILABLE", null, "site unavailable (capacity): accounts=1 retries=0 waited=0m0s evidence=turn-0004/evidence/a1-unavailable.json"],
+  ];
+  const mock = await studioServer(t, {
+    task: true,
+    accounts: ["a"],
+    model: `(call, options) => {
+      const req = createRequire(import.meta.url);
+      const fs = req("node:fs");
+      const path = req("node:path");
+      const [branch, code, sinceProgressMs] = ${JSON.stringify(cases.map(([b, c, s]) => [b, c, s]))}[call.count - 1];
+      const dir = path.join(options.screenshotDir, "evidence");
+      fs.mkdirSync(dir, { recursive: true });
+      const n = options.attempt ?? 1;
+      const file = path.join(dir, "a" + n + "-" + branch + ".json");
+      const record = {
+        schema: "web-gemini-stall-evidence/1",
+        site: "aistudio",
+        code,
+        branch,
+        attempt: n,
+        sinceProgressMs,
+        snapshot: null,
+        errors: [],
+      };
+      fs.writeFileSync(file, JSON.stringify(record));
+      const rel = path.relative(process.env.WEB_GEMINI_STATE_DIR, file);
+      throw new AiStudioError(branch, "studio failure: " + branch, {
+        code,
+        ...(branch === "unavailable" ? { kind: "capacity" } : {}),
+        stallEvidence: { path: rel, record },
+      });
+    }`,
+  });
+  const sessionId = await mock.newSession();
+  for (const [i, [, code, , expectedReason]] of cases.entries()) {
+    const result = await mock.prompt(sessionId, "studio evidence case " + i);
+    assert.equal(result.error?.data?.driverCode, code);
+    assert.equal(result.error?.data?.reason, expectedReason);
+    assert.equal(result.error?.message, "[web-gemini:failed] " + expectedReason);
+  }
+
+  // Tool round in same attempt (sendNo=2): send 1 returns tool call, send 2 stalls with evidence.
+  const afterToolServer = await studioServer(t, {
+    task: true,
+    accounts: ["a"],
+    model: `(call, options) => {
+      if (call.count === 1) {
+        return { text: '<tool name="list_dir" path="."/>' };
+      }
+      const req = createRequire(import.meta.url);
+      const fs = req("node:fs");
+      const path = req("node:path");
+      const dir = path.join(options.screenshotDir, "evidence");
+      fs.mkdirSync(dir, { recursive: true });
+      const n = options.attempt ?? 1;
+      const file = path.join(dir, "a" + n + "-stalled.json");
+      const record = {
+        schema: "web-gemini-stall-evidence/1",
+        site: "aistudio",
+        code: "WEB_GEMINI_STALLED",
+        branch: "stalled",
+        attempt: n,
+        sinceProgressMs: 75_000,
+        snapshot: null,
+        errors: [],
+      };
+      fs.writeFileSync(file, JSON.stringify(record));
+      throw new AiStudioError("stalled", "generation stalled after tool", {
+        code: "WEB_GEMINI_STALLED",
+        stallEvidence: { path: path.relative(process.env.WEB_GEMINI_STATE_DIR, file), record },
+      });
+    }`,
+  });
+  const afterTool = await afterToolServer.prompt(await afterToolServer.newSession(), "# TEST-42 · TOOL_THEN_STALL");
+  assert.equal(afterTool.error?.data?.reason, "stalled (stalled): noProgress=1m15s evidence=turn-0001/evidence/a1-stalled.json");
+
+  // Rotation attempt isolation:
+  // (1) attempt 1 stalls with evidence on account a, rotates to account b (attempt 2), which stalls without evidence -> evidence=none;
+  // (2) attempt 1 stalls with evidence on account a, account b is parked so bindBackend rethrows attempt 1 error -> keeps attempt 1 evidence.
+  const multi = await studioServer(t, {
+    task: true,
+    accounts: ["a", "b"],
+    model: `(call, options) => {
+      const req = createRequire(import.meta.url);
+      const fs = req("node:fs");
+      const path = req("node:path");
+      const writeEv = (sinceProgressMs) => {
+        const dir = path.join(options.screenshotDir, "evidence");
+        fs.mkdirSync(dir, { recursive: true });
+        const n = options.attempt ?? 1;
+        const file = path.join(dir, "a" + n + "-stalled.json");
+        const record = {
+          schema: "web-gemini-stall-evidence/1",
+          site: "aistudio",
+          code: "WEB_GEMINI_STALLED",
+          branch: "stalled",
+          attempt: n,
+          sinceProgressMs,
+          snapshot: null,
+          errors: [],
+        };
+        fs.writeFileSync(file, JSON.stringify(record));
+        return { path: path.relative(process.env.WEB_GEMINI_STATE_DIR, file), record };
+      };
+      if (call.count === 1) {
+        throw new AiStudioError("stalled", "generation stalled on a", {
+          code: "WEB_GEMINI_STALLED",
+          stallEvidence: writeEv(90_000),
+        });
+      }
+      if (call.count === 2) {
+        throw new AiStudioError("stalled", "generation stalled on b without evidence", {
+          code: "WEB_GEMINI_STALLED",
+        });
+      }
+      throw new AiStudioError("stalled", "generation stalled on a when b is parked", {
+        code: "WEB_GEMINI_STALLED",
+        stallEvidence: writeEv(105_000),
+      });
+    }`,
+  });
+  const multiSession = await multi.newSession();
+  const rotatedNoEv = await multi.prompt(multiSession, "# TEST-43 · ROTATE_NO_EV");
+  assert.deepEqual(multi.requests().map((c) => c.accountId), ["a", "b"]);
+  assert.equal(rotatedNoEv.error?.data?.reason, "stalled (stalled): noProgress=0m0s evidence=none");
+
+  writeFileSync(multi.state + "/accounts-state.json", JSON.stringify({
+    accounts: {
+      b: { sites: { aistudio: { cooldownUntilMs: Date.now() + day, parkedReason: "auth-dead", lockedModels: [] } } },
+    },
+    leases: {},
+  }));
+  const parkedFallback = await multi.prompt(multiSession, "# TEST-44 · ROTATE_PARKED");
+  assert.equal(parkedFallback.error?.data?.reason, "stalled (stalled): noProgress=1m45s evidence=turn-0002/evidence/a1-stalled.json");
+});

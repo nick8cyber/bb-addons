@@ -614,11 +614,11 @@ async function getGeminiPage(browser, options = {}) {
   return page;
 }
 
-async function getPickerButton(page) {
+async function getPickerButton(page, timeoutMs = 8000) {
   const selector =
-    'button[aria-label*="mode picker" i], button.input-area-switch, button[aria-label*="currently" i], ' +
-    'button[aria-label*="режим" i], button[aria-label*="используется" i]';
-  const btn = await page.waitForSelector(selector, { timeout: 8000 }).catch(() => null);
+    'button[aria-label*="mode picker" i]:visible, button.input-area-switch:visible, button[aria-label*="currently" i]:visible, ' +
+    'button[aria-label*="режим" i]:visible, button[aria-label*="используется" i]:visible';
+  const btn = await page.waitForSelector(selector, { timeout: timeoutMs }).catch(() => null);
   if (btn) return btn;
   // Fallback: a visible button whose text/aria-label names a known model.
   const handle = await page.evaluateHandle(() => {
@@ -836,7 +836,254 @@ function markVisibleDialogs(doc = globalThis.document) {
   return n;
 }
 
-async function selectModelAndThinking(page, model, thinking, strict = false) {
+function isModelShown(model, rawText, rawAria) {
+  if (!model) return null;
+  if (rawText == null && rawAria == null) return null;
+  const btnText = String(rawText || '').trim().toLowerCase();
+  const btnAria = String(rawAria || '').toLowerCase();
+  if (!btnText && !btnAria) return null;
+  const m = String(model).toLowerCase();
+  const modelKeywords = {
+    neon: ['neon', 'deeper analysis', 'глубокий анализ', 'argon', 'код и анализ'],
+    argon: ['neon', 'deeper analysis', 'глубокий анализ', 'argon', 'код и анализ'],
+    carbon: ['carbon', 'code & complex work', 'code and complex work', 'самые сложные задачи'],
+    hydrogen: ['hydrogen', 'повседневные дела'],
+    pro: ['pro', 'исследования'],
+    'flash-lite': ['flash-lite', 'lite', 'быстрые ответы'],
+    lite: ['flash-lite', 'lite', 'быстрые ответы'],
+    flash: ['flash'],
+    fast: ['flash-lite', 'lite', 'быстрые ответы', 'flash'],
+  }[m] || [m];
+
+  if (m === 'flash' || m === 'fast') {
+    if (btnText.includes('lite') || btnAria.includes('lite')) return false;
+    return wordMatch(btnText, 'flash') || wordMatch(btnAria, 'flash');
+  }
+  return modelKeywords.some(
+    (kw) => wordMatch(btnText, kw) || wordMatch(btnAria, kw) || btnText.includes(kw) || btnAria.includes(kw)
+  );
+}
+
+function readSelectionDom({ previewSrc = null, includePreviews = false } = {}) {
+  // Pre-send DOM read (paired with editor maxLength check): requires live browser window + document.
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+  const view = document.defaultView || window;
+  const getStyle = (el) => (view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null);
+
+  const isLayoutRendered = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = getStyle(el);
+    if (cs && cs.display === 'none') return false;
+    if (cs && cs.display === 'contents') {
+      let p = el.parentElement;
+      while (p) {
+        const pcs = getStyle(p);
+        if (!pcs || pcs.display !== 'contents') break;
+        p = p.parentElement;
+      }
+      if (p && typeof p.checkVisibility === 'function' && !p.checkVisibility({ contentVisibilityAuto: true })) {
+        return false;
+      }
+      return true;
+    }
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ contentVisibilityAuto: true });
+    }
+    return el.offsetParent !== null;
+  };
+
+  const hasVisibleSubtree = (el) => {
+    if (!isLayoutRendered(el)) return false;
+    const cs = getStyle(el);
+    if (!cs || cs.visibility === 'visible') return true;
+    if (typeof el.querySelectorAll === 'function') {
+      for (const desc of el.querySelectorAll('*')) {
+        if (!isLayoutRendered(desc)) continue;
+        const dcs = getStyle(desc);
+        if (!dcs || dcs.visibility === 'visible') return true;
+      }
+    }
+    return false;
+  };
+
+  const readVisibleControl = (candidates) => {
+    for (const el of candidates) {
+      if (!hasVisibleSubtree(el)) continue;
+      const cs = getStyle(el);
+      const rawText = typeof el.innerText === 'string' ? el.innerText.replace(/\s+/g, ' ').trim() : '';
+      const rawAria = (!cs || cs.visibility === 'visible') && typeof el.getAttribute === 'function'
+        ? String(el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+        : '';
+      if (!rawText && !rawAria) continue;
+      return {
+        pickerText: rawText || null,
+        pickerAria: rawAria || null,
+      };
+    }
+    return null;
+  };
+
+  const pickerSelector =
+    'button[aria-label*="mode picker" i], button.input-area-switch, button[aria-label*="currently" i], ' +
+    'button[aria-label*="режим" i], button[aria-label*="используется" i]';
+  let picker = readVisibleControl(Array.from(document.querySelectorAll(pickerSelector)));
+  if (!picker) {
+    const re = /argon|neon|deeper analysis|hydrogen|flash|flash-lite|\bpro\b|lite|carbon/i;
+    const fallbackCandidates = Array.from(document.querySelectorAll('button,[role="button"]')).filter((el) => {
+      if (!hasVisibleSubtree(el)) return false;
+      const cs = getStyle(el);
+      const t = typeof el.innerText === 'string' ? el.innerText : '';
+      const a = (!cs || cs.visibility === 'visible') && typeof el.getAttribute === 'function'
+        ? (el.getAttribute('aria-label') || '')
+        : '';
+      return re.test(t + ' ' + a);
+    });
+    picker = readVisibleControl(fallbackCandidates);
+  }
+
+  let tierLabel = null;
+  for (const el of document.querySelectorAll('.mavatar-tier-label')) {
+    if (!hasVisibleSubtree(el)) continue;
+    const t = typeof el.innerText === 'string' ? el.innerText.replace(/\s+/g, ' ').trim() : '';
+    if (t) {
+      tierLabel = t;
+      break;
+    }
+  }
+
+  let previews = null;
+  if (includePreviews && previewSrc) {
+    try {
+      const previewFn = (0, eval)('(' + previewSrc + ')');
+      const count = previewFn({});
+      if (typeof count === 'number') previews = count;
+    } catch {}
+  }
+
+  return {
+    pickerFound: Boolean(picker),
+    pickerText: picker ? picker.pickerText : null,
+    pickerAria: picker ? picker.pickerAria : null,
+    tierLabel,
+    previews,
+  };
+}
+
+async function readPickerShownOnPage(page, model) {
+  if (!model || !page) return null;
+  try {
+    if (typeof page.evaluate === 'function') {
+      const domRes = await safeEval(page, readSelectionDom, { previewSrc: null, includePreviews: false });
+      if (domRes && typeof domRes === 'object' && 'pickerFound' in domRes) {
+        if (!domRes.pickerFound) return null;
+        return isModelShown(model, domRes.pickerText, domRes.pickerAria);
+      }
+    }
+    const btn = await getPickerButton(page, 500);
+    const rawText = btn && typeof btn.innerText === 'function' ? await btn.innerText() : null;
+    const rawAria = btn && typeof btn.getAttribute === 'function' ? await btn.getAttribute('aria-label') : null;
+    return isModelShown(model, rawText, rawAria);
+  } catch {
+    return null;
+  }
+}
+
+async function readSelectionState(page, {
+  model = null,
+  thinking = null,
+  modelStep = 'skipped',
+  thinkingStep = 'skipped',
+  maskText = null,
+  includePreviews = true,
+} = {}) {
+  let rawPickerText = null;
+  let rawPickerAria = null;
+  let rawTierLabel = null;
+  let previews = null;
+  let pickerFound = false;
+
+  const probe = async () => {
+    let usedDom = false;
+    if (page && typeof page.evaluate === 'function') {
+      try {
+        const domRes = await safeEval(page, readSelectionDom, {
+          previewSrc: includePreviews ? attachmentPreviewState.toString() : null,
+          includePreviews: Boolean(includePreviews),
+        });
+        if (domRes && typeof domRes === 'object' && 'pickerFound' in domRes) {
+          usedDom = true;
+          pickerFound = Boolean(domRes.pickerFound);
+          rawPickerText = domRes.pickerText;
+          rawPickerAria = domRes.pickerAria;
+          rawTierLabel = domRes.tierLabel;
+          previews = includePreviews ? domRes.previews : null;
+        }
+      } catch {}
+    }
+    if (!usedDom && page) {
+      try {
+        const btn = await getPickerButton(page, 400);
+        if (btn && typeof btn.innerText === 'function') {
+          const t = String((await btn.innerText()) || '').replace(/\s+/g, ' ').trim();
+          rawPickerText = t || null;
+        }
+        if (btn && typeof btn.getAttribute === 'function') {
+          const a = await btn.getAttribute('aria-label');
+          const normA = a != null ? String(a).replace(/\s+/g, ' ').trim() : '';
+          rawPickerAria = normA || null;
+        }
+        pickerFound = rawPickerText !== null || rawPickerAria !== null;
+      } catch {}
+    }
+  };
+
+  let budgetTimer = null;
+  try {
+    await Promise.race([
+      probe(),
+      new Promise((resolve) => {
+        budgetTimer = setTimeout(resolve, 1000);
+      }),
+    ]);
+  } catch {} finally {
+    if (budgetTimer) clearTimeout(budgetTimer);
+  }
+
+  const shown = model && pickerFound ? isModelShown(model, rawPickerText, rawPickerAria) : null;
+
+  let pickerText = null;
+  let pickerAria = null;
+  let tierLabel = null;
+  if (typeof maskText === 'function') {
+    try {
+      pickerText = rawPickerText != null ? maskText(rawPickerText).slice(0, 60) : null;
+      pickerAria = rawPickerAria != null ? maskText(rawPickerAria).slice(0, 80) : null;
+      tierLabel = rawTierLabel != null ? maskText(rawTierLabel).slice(0, 20) : null;
+    } catch {
+      pickerText = null;
+      pickerAria = null;
+      tierLabel = null;
+    }
+  }
+
+  return {
+    model: model ?? null,
+    thinking: thinking ?? null,
+    modelStep: modelStep ?? 'skipped',
+    thinkingStep: thinkingStep ?? 'skipped',
+    pickerText,
+    pickerAria,
+    shown,
+    tierLabel,
+    previews: includePreviews ? previews : null,
+  };
+}
+
+async function selectModelAndThinking(page, model, thinking, strict = false, opts = {}) {
+  const { requireModelShown = false, onModelNotSelected = null } = opts || {};
+  let modelStep = model ? 'error' : 'skipped';
+  let thinkingStep = thinking ? 'error' : 'skipped';
+
   const isMenuOpen = async () => {
     const menu = await safeQuery(page, 'gem-menu[role="menu"]:visible, gem-menu-item[data-mode-id]:visible, [role="menuitem"]:visible');
     return menu !== null;
@@ -878,10 +1125,12 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
         );
       })();
 
-      if (!alreadySelected) {
+      const selectModelFromMenu = async () => {
         await openMenu();
         const items = await safeQueryAll(page, 'gem-menu-item[data-mode-id]:visible, [role="menuitem"]:visible, .mat-mdc-menu-item:visible');
         let clicked = false;
+        let blockedStep = null;
+        let shownAfterClick = null;
         for (const item of items) {
           const rawText = await item.innerText();
           // Item layout varies: "ModelName" (EN) or "RU description\nVER ModelName"
@@ -899,6 +1148,8 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
             // Check for lock icon before clicking
             const isLocked = await item.evaluate(menuItemHasLockIcon);
             if (isLocked) {
+              modelStep = 'locked';
+              blockedStep = 'locked';
               if (strict) {
                 const err = new ModelUnavailable('model', `${model} locked: paid upgrade required`);
                 err.isLocked = true;
@@ -916,6 +1167,8 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
                 el.classList.contains('mat-mdc-menu-item-disabled')
             );
             if (isDisabled) {
+              modelStep = 'disabled';
+              blockedStep = 'disabled';
               const resetMatch = rawText.match(RESET_REGEX_EXTENDED);
               if (strict) {
                 throw new ModelUnavailable('model', `${model} rate-limited (${resetMatch ? resetMatch[0] : 'limit reached'})`);
@@ -927,6 +1180,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
               if (strict) await safeEval(page, markVisibleDialogs);
               await item.click({ timeout: 5000 });
               clicked = true;
+              modelStep = 'clicked';
               if (strict) {
                 // Locked models are clickable: the click opens a paid-upgrade
                 // dialog instead of selecting. PLUG-282: a dialog is lock
@@ -934,24 +1188,11 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
                 // the model did NOT get selected — a promo popup alongside a
                 // successful selection is not a lock.
                 await page.waitForTimeout(500);
-                const selectedNow = await (async () => {
-                  try {
-                    const b2 = await getPickerButton(page);
-                    const t2 = (await b2.innerText()).trim().toLowerCase();
-                    const a2 = ((await b2.getAttribute('aria-label')) || '').toLowerCase();
-                    if (m === 'flash' || m === 'fast') {
-                      if (t2.includes('lite') || a2.includes('lite')) return false;
-                      return wordMatch(t2, 'flash') || wordMatch(a2, 'flash');
-                    }
-                    return modelKeywords.some(
-                      (kw) => wordMatch(t2, kw) || wordMatch(a2, kw) || t2.includes(kw) || a2.includes(kw)
-                    );
-                  } catch {
-                    return false;
-                  }
-                })();
+                shownAfterClick = await readPickerShownOnPage(page, model);
+                const selectedNow = shownAfterClick === true;
                 const upsell = selectedNow ? false : await safeEval(page, upsellDialogConfirmsLock);
                 if (upsell) {
+                  modelStep = 'locked';
                   const err = new ModelUnavailable('model', `${model} locked: paid upgrade required`);
                   err.isLocked = true;
                   err.lockedModel = m;
@@ -963,24 +1204,65 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
           }
         }
         if (!clicked) {
-          if (strict && !items.length) {
-            // r38: an empty or unopened list is not proof the model is missing.
-            throw new Error(`model picker list is empty (${model})`);
-          }
-          if (strict) {
-            // provider-argon §3.4 r38: the open, non-empty picker has no item
-            // for this model — the server cools the model, not the account.
-            const err = new ModelUnavailable('model', `${model} not in picker`);
-            err.modelMissing = true;
-            err.missingModel = m;
-            throw err;
+          if (!blockedStep) {
+            if (strict && !items.length) {
+              modelStep = 'error';
+              // r38: an empty or unopened list is not proof the model is missing.
+              throw new Error(`model picker list is empty (${model})`);
+            }
+            modelStep = 'not-found';
+            if (strict) {
+              // provider-argon §3.4 r38: the open, non-empty picker has no item
+              // for this model — the server cools the model, not the account.
+              const err = new ModelUnavailable('model', `${model} not in picker`);
+              err.modelMissing = true;
+              err.missingModel = m;
+              throw err;
+            }
           }
           await page.keyboard.press('Escape').catch(() => {});
         }
         await page.waitForTimeout(400);
+        return shownAfterClick;
+      };
+
+      let shownAfterFirst = null;
+      if (alreadySelected) {
+        modelStep = 'already';
+        if (strict && requireModelShown) {
+          shownAfterFirst = await readPickerShownOnPage(page, model);
+          if (shownAfterFirst === false) {
+            const upsell = await safeEval(page, upsellDialogConfirmsLock);
+            if (upsell) {
+              modelStep = 'locked';
+              const err = new ModelUnavailable('model', `${model} locked: paid upgrade required`);
+              err.isLocked = true;
+              err.lockedModel = m;
+              throw err;
+            }
+          }
+        }
+      } else {
+        shownAfterFirst = await selectModelFromMenu();
+      }
+
+      if (strict && requireModelShown && shownAfterFirst === false) {
+        const shownAfterRetry = await selectModelFromMenu();
+        const verifiedAfterRetry = shownAfterRetry !== null
+          ? shownAfterRetry
+          : await readPickerShownOnPage(page, model);
+        if (verifiedAfterRetry === false) {
+          if (typeof onModelNotSelected === 'function') {
+            await onModelNotSelected({ modelStep, thinkingStep });
+          }
+          const err = new Error('model not selected');
+          err.code = 'WEB_GEMINI_MODEL_NOT_SELECTED';
+          throw err;
+        }
       }
     } catch (err) {
-      if (err instanceof ModelUnavailable) throw err;
+      if (err instanceof ModelUnavailable || err?.code === 'WEB_GEMINI_MODEL_NOT_SELECTED') throw err;
+      modelStep = 'error';
       if (strict) {
         // PLUG-286: selector/timeout/navigation failures are NOT DOM proof
         // the model is missing — rethrow as-is so the pool sees a transient
@@ -1008,7 +1290,9 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
         (w) => wordMatch(btnText, w) || wordMatch(btnAria, w)
       );
 
-      if (!alreadySelected) {
+      if (alreadySelected) {
+        thinkingStep = 'already';
+      } else {
         await openMenu();
 
         // Expand Thinking level submenu
@@ -1043,6 +1327,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
 
           const items = await safeQueryAll(page, subSelector);
           let clicked = false;
+          let disabledMatched = false;
           for (const item of items) {
             const rawText = (await item.innerText()).trim();
             const text = rawText.toLowerCase();
@@ -1057,6 +1342,8 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
                   el.classList.contains('mat-mdc-menu-item-disabled')
               );
               if (isDisabled) {
+                thinkingStep = 'disabled';
+                disabledMatched = true;
                 const resetMatch = rawText.match(RESET_REGEX_EXTENDED);
                 if (strict) {
                   throw new ModelUnavailable(
@@ -1070,17 +1357,20 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
               } else {
                 await item.click({ timeout: 5000 });
                 clicked = true;
+                thinkingStep = 'clicked';
               }
               break;
             }
           }
 
-          if (!clicked) {
+          if (!clicked && !disabledMatched) {
+            thinkingStep = 'not-found';
             if (strict) throw new ModelUnavailable('thinking', `${thinking} level not found`);
             console.warn(`[gemini-driver] Thinking option "${thinking}" not found in menu.`);
           }
           await page.waitForTimeout(300);
         } else {
+          thinkingStep = 'not-found';
           if (strict) throw new ModelUnavailable('thinking', 'level trigger not in menu');
           console.warn('[gemini-driver] Thinking level trigger item not found in menu.');
         }
@@ -1091,6 +1381,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
       }
     } catch (err) {
       if (err instanceof ModelUnavailable) throw err;
+      thinkingStep = 'error';
       if (strict) {
         // PLUG-286: same as model selection — timeouts/navigation stay
         // transient; ModelUnavailable is only thrown on DOM-proven absence.
@@ -1100,6 +1391,7 @@ async function selectModelAndThinking(page, model, thinking, strict = false) {
       await page.keyboard.press('Escape').catch(() => {});
     }
   }
+  return { modelStep, thinkingStep };
 }
 
 async function isElementHandleActive(handle) {
@@ -1808,11 +2100,23 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
       if (!mc) {
         siteError = true;
       } else {
-        const copy = typeof mc.cloneNode === 'function' ? mc.cloneNode(true) : null;
-        if (copy && typeof copy.querySelectorAll === 'function') {
-          for (const el of Array.from(copy.querySelectorAll('button, [role="button"], mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, gem-icon'))) el.remove();
-        }
-        const text = normLabel(copy ? copy.textContent : mc.innerText);
+        const skipSel = 'button, [role="button"], mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, gem-icon';
+        const readMcWithoutControls = (node) => {
+          if (!node) return '';
+          if (node.nodeType === 3) return node.nodeValue || '';
+          if (node.nodeType === 1 || node === mc) {
+            if (node !== mc && typeof node.matches === 'function' && node.matches(skipSel)) return '';
+            let out = '';
+            const kids = node.childNodes;
+            if (kids && kids.length) {
+              for (let i = 0; i < kids.length; i++) out += readMcWithoutControls(kids[i]);
+              return out;
+            }
+            return node === mc ? (mc.textContent || mc.innerText || '') : '';
+          }
+          return '';
+        };
+        const text = normLabel(mc.childNodes && mc.childNodes.length ? readMcWithoutControls(mc) : (mc.textContent ?? mc.innerText));
         const parts = text.split(/[.!?\n]+/).map((part) => part.trim()).filter(Boolean);
         const siteErrorSentences = [
           /^произошла ошибка$/, /^что-то пошло не так$/, /^(sorry, )?something went wrong$/,
@@ -1990,6 +2294,8 @@ async function sendPrompt({
   stallMs = null,
   maskText = null,
   attempt = 1,
+  nonAnswerProbe = null,
+  sendNo = null,
   ...extraArgs
 } = {}) {
   if (driverHooks?.sendPrompt) {
@@ -2028,9 +2334,12 @@ async function sendPrompt({
       stallMs,
       maskText,
       attempt,
+      nonAnswerProbe,
+      sendNo,
       ...extraArgs,
     });
   }
+  const sendPromptEnteredAt = Date.now();
   const isStrict = Boolean(strict || strictModel);
   throwIfPromptTooLarge(prompt);
   const promptPrefix = prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -2048,16 +2357,27 @@ async function sendPrompt({
   let STALL_MS_RECORD = null;
   let isHighThinkingRecord = false;
   let stallEvidenceCaptured = null;
+  let selectionEvidenceCaptured = null;
+  let nonAnswerEvidenceCaptured = null;
+  let selectionState = null;
   let initialCount = 0;
 
-  const collectStallEvidence = async (branch, { code = null, dialogErr = null } = {}) => {
-    if (stallEvidenceCaptured) return stallEvidenceCaptured;
+  const collectStallEvidence = async (branch, { code = null, dialogErr = null, selection = null, nonAnswer = null } = {}) => {
+    const isGenStallBranch = branch !== 'non-answer' && branch !== 'selection';
+    if (isGenStallBranch && stallEvidenceCaptured) return stallEvidenceCaptured;
+    if (branch === 'selection' && selectionEvidenceCaptured) return selectionEvidenceCaptured;
+    if (branch === 'non-answer' && nonAnswerEvidenceCaptured) return nonAnswerEvidenceCaptured;
     const effectiveStateDir = stateDir || process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_DIR || path.join(os.homedir(), '.bb', 'plugins', 'provider-web-gemini');
     let evidenceDir;
     let baseName;
     if (screenshotDir && /(?:^|[\\/])turn-\d+(?:[\\/]|$)/.test(screenshotDir)) {
       evidenceDir = path.join(screenshotDir, 'evidence');
-      baseName = `a${attempt}-${branch}`;
+      if (branch === 'non-answer') {
+        const effectiveSendNo = Number(sendNo) || 1;
+        baseName = `a${attempt}-s${effectiveSendNo}-${branch}`;
+      } else {
+        baseName = `a${attempt}-${branch}`;
+      }
     } else if (screenshotDir) {
       evidenceDir = path.join(screenshotDir, 'evidence');
       const sidHash = crypto.createHash('sha256').update(String(sessionId || '')).digest('hex').slice(0, 16);
@@ -2096,7 +2416,7 @@ async function sendPrompt({
     } else if (page && typeof page.screenshot === 'function') {
       try {
         const shotDeadline = Date.now() + 3000;
-        const shotPromise = page.screenshot({ type: 'png', fullPage: false });
+        const shotPromise = page.screenshot({ type: 'png', fullPage: false, caret: 'initial' });
         const shotBuf = await Promise.race([
           shotPromise,
           new Promise((_, rej) => setTimeout(() => rej(new Error('screenshot timeout')), 3000)),
@@ -2107,7 +2427,7 @@ async function sendPrompt({
             errors.push('snapshot too large');
           } else {
             try {
-              const jpegPromise = page.screenshot({ type: 'jpeg', quality: 70, fullPage: false });
+              const jpegPromise = page.screenshot({ type: 'jpeg', quality: 70, fullPage: false, caret: 'initial' });
               const jpegBuf = await Promise.race([
                 jpegPromise,
                 new Promise((_, rej) => setTimeout(() => rej(new Error('jpeg screenshot timeout')), remainingMs)),
@@ -2140,7 +2460,7 @@ async function sendPrompt({
     let rawState = null;
     if (page && typeof page.evaluate === 'function') {
       try {
-        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly, noticeSrc }) => {
+        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly, noticeSrc, isNonAnswer }) => {
           let status = null;
           try {
             if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
@@ -2208,7 +2528,88 @@ async function sendPrompt({
             }
           }
 
-          const bodyText = typeof document !== 'undefined' && document.body ? (document.body.innerText || '') : '';
+          let bodyText = '';
+          let nonAnswerTail = null;
+          if (isNonAnswer) {
+            try {
+              const userQueries = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+                ? Array.from(document.querySelectorAll('user-query'))
+                : [];
+              if (!userQueries.length || !document.body) {
+                nonAnswerTail = { ok: false, error: 'sent message not found', text: null, skipped: null };
+              } else {
+                const lastUserQuery = userQueries[userQueries.length - 1];
+                const excluded = new Set(userQueries);
+                for (const ic of document.querySelectorAll('input-container')) {
+                  if (typeof ic.contains !== 'function' || !ic.contains(lastUserQuery)) excluded.add(ic);
+                }
+                for (const tb of document.querySelectorAll('div[contenteditable="true"][role="textbox"]')) {
+                  excluded.add(tb);
+                  const scope = typeof tb.closest === 'function' ? tb.closest('input-container, .input-area, form') : null;
+                  if (scope && (typeof scope.contains !== 'function' || !scope.contains(lastUserQuery))) {
+                    excluded.add(scope);
+                  }
+                }
+                const excludedArr = Array.from(excluded);
+                const view = document.defaultView || (typeof window !== 'undefined' ? window : null);
+                const isAfter = (node) => {
+                  const pos = lastUserQuery.compareDocumentPosition(node);
+                  return Boolean(pos & 4) && !Boolean(pos & 16) &&
+                    (typeof lastUserQuery.contains !== 'function' || !lastUserQuery.contains(node));
+                };
+                const parts = [];
+                let skipped = 0;
+                const walk = (container) => {
+                  if (container.shadowRoot != null) skipped += 1;
+                  const children = container.childNodes || [];
+                  for (let i = 0; i < children.length; i++) {
+                    const node = children[i];
+                    if (!node) continue;
+                    if (node.nodeType === 3) {
+                      if (/\S/.test(node.nodeValue || '') && isAfter(node)) {
+                        skipped += 1;
+                      }
+                      continue;
+                    }
+                    if (node.nodeType !== 1) continue;
+                    const el = node;
+                    if (excluded.has(el)) continue;
+                    const cs = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;
+                    const display = cs ? cs.display : '';
+                    if (display === 'none') continue;
+                    if (display !== 'contents' && typeof el.checkVisibility === 'function' && !el.checkVisibility()) {
+                      continue;
+                    }
+                    const hasExcluded = excludedArr.some((ex) => ex !== el && typeof el.contains === 'function' && el.contains(ex));
+                    if (hasExcluded || display === 'contents') {
+                      walk(el);
+                      continue;
+                    }
+                    if (!isAfter(el)) continue;
+                    if (typeof el.innerText !== 'string') {
+                      skipped += 1;
+                      continue;
+                    }
+                    const txt = el.innerText;
+                    if (txt && txt.trim().length > 0) parts.push(txt);
+                    if (el.shadowRoot != null) skipped += 1;
+                    if (typeof el.querySelectorAll === 'function') {
+                      for (const desc of el.querySelectorAll('*')) {
+                        if (desc.shadowRoot != null) skipped += 1;
+                      }
+                    }
+                  }
+                };
+                walk(document.body);
+                const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+                nonAnswerTail = { ok: true, error: null, text: joined, skipped };
+              }
+            } catch (err) {
+              nonAnswerTail = { ok: false, error: err?.message || String(err), text: null, skipped: null };
+            }
+          } else {
+            bodyText = typeof document !== 'undefined' && document.body ? (document.body.innerText || '') : '';
+          }
           return {
             targetFound: Boolean(status?.targetFound),
             hasStopButton,
@@ -2218,6 +2619,7 @@ async function sendPrompt({
             statusText: status?.statusText ?? null,
             targetTextLength: status?.targetTextLength ?? 0,
             bodyText,
+            nonAnswerTail,
             rawDialogs,
             rawNotices,
           };
@@ -2231,6 +2633,7 @@ async function sendPrompt({
           statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
           detectOnly: Boolean(requireFullDelivery),
           noticeSrc: isSiteNotice.toString(),
+          isNonAnswer: branch === 'non-answer',
         });
         rawState = await Promise.race([
           evalPromise,
@@ -2243,17 +2646,37 @@ async function sendPrompt({
 
     // 3. Visible text, dialogs & statusText masking
     let visibleTextTail = null;
+    let visibleTextSkipped = null;
     let dialogs = null;
     let notices = null;
     let maskedStatusText = null;
 
     if (rawState != null) {
+      if (branch === 'non-answer') {
+        const tailState = rawState.nonAnswerTail || { ok: false, error: 'sent message not found', text: null, skipped: null };
+        if (!tailState.ok) {
+          visibleTextTail = null;
+          visibleTextSkipped = null;
+          if (tailState.error && !errors.includes(tailState.error)) {
+            errors.push(tailState.error);
+          }
+        } else {
+          visibleTextSkipped = typeof tailState.skipped === 'number' ? tailState.skipped : 0;
+        }
+      }
       dialogs = [];
       if (typeof maskText === 'function') {
         try {
-          const normBody = String(rawState.bodyText || '').replace(/\s+/g, ' ').trim();
-          const maskedBody = maskText(normBody);
-          visibleTextTail = maskedBody.slice(-500);
+          if (branch === 'non-answer') {
+            if (rawState.nonAnswerTail?.ok) {
+              const maskedTail = maskText(String(rawState.nonAnswerTail.text || ''));
+              visibleTextTail = maskedTail.slice(-500);
+            }
+          } else {
+            const normBody = String(rawState.bodyText || '').replace(/\s+/g, ' ').trim();
+            const maskedBody = maskText(normBody);
+            visibleTextTail = maskedBody.slice(-500);
+          }
           for (const d of rawState.rawDialogs || []) {
             const normD = String(d.text || '').replace(/\s+/g, ' ').trim();
             const maskedD = maskText(normD).slice(0, 120);
@@ -2322,11 +2745,18 @@ async function sendPrompt({
     }
 
     const nowMs = Date.now();
+    const isNonStallBranch = branch === 'selection' || branch === 'non-answer';
     const effectiveDomChangeAt = lastDomChangeAt || streamStartTime || generationWaitStartTime || nowMs;
-    const effectiveStallMs = STALL_MS_RECORD != null ? STALL_MS_RECORD : (stallMs != null ? Number(stallMs) : null);
-    const effectiveElapsedMs = streamStartTime ? nowMs - streamStartTime : (generationWaitStartTime ? nowMs - generationWaitStartTime : null);
-    const effectiveSinceProgressMs = lastProgressTime ? nowMs - lastProgressTime : (generationWaitStartTime ? nowMs - generationWaitStartTime : null);
-    const effectiveHighWindowMs = isHighThinkingRecord && highWindowStart !== null ? nowMs - highWindowStart : null;
+    const effectiveStallMs = isNonStallBranch ? null : (STALL_MS_RECORD != null ? STALL_MS_RECORD : (stallMs != null ? Number(stallMs) : null));
+    const effectiveElapsedMs = isNonStallBranch
+      ? Math.max(0, nowMs - sendPromptEnteredAt)
+      : (streamStartTime ? nowMs - streamStartTime : (generationWaitStartTime ? nowMs - generationWaitStartTime : null));
+    const effectiveSinceProgressMs = isNonStallBranch
+      ? null
+      : (lastProgressTime ? nowMs - lastProgressTime : (generationWaitStartTime ? nowMs - generationWaitStartTime : null));
+    const effectiveHighWindowMs = isNonStallBranch
+      ? null
+      : (isHighThinkingRecord && highWindowStart !== null ? nowMs - highWindowStart : null);
 
     const record = {
       schema: 'web-gemini-stall-evidence/1',
@@ -2340,7 +2770,9 @@ async function sendPrompt({
       elapsedMs: effectiveElapsedMs,
       sinceProgressMs: effectiveSinceProgressMs,
       highWindowMs: effectiveHighWindowMs,
-      lastThoughtAt: lastThoughtTime ? new Date(lastThoughtTime).toISOString() : null,
+      lastThoughtAt: isNonStallBranch ? null : (lastThoughtTime ? new Date(lastThoughtTime).toISOString() : null),
+      ...(branch === 'non-answer' && nonAnswer ? { nonAnswer } : {}),
+      ...((branch === 'selection' || branch === 'non-answer') ? { selection: selection ?? null } : {}),
       page: {
         targetFound: rawState == null ? null : Boolean(rawState.targetFound),
         hasStopButton: rawState == null ? null : Boolean(rawState.hasStopButton),
@@ -2350,9 +2782,10 @@ async function sendPrompt({
         hasActiveThinkingOrTool: rawState == null ? null : Boolean(rawState.hasActiveThinkingOrTool),
         statusText: rawState == null ? null : maskedStatusText,
         targetTextLength: rawState == null ? null : (rawState.targetTextLength ?? 0),
-        lastDomChangeAt: new Date(effectiveDomChangeAt).toISOString(),
-        domIdleMs: nowMs - effectiveDomChangeAt,
+        lastDomChangeAt: isNonStallBranch ? null : new Date(effectiveDomChangeAt).toISOString(),
+        domIdleMs: isNonStallBranch ? null : (nowMs - effectiveDomChangeAt),
         visibleTextTail,
+        ...(branch === 'non-answer' ? { visibleTextSkipped } : {}),
         dialogs,
         notices,
       },
@@ -2371,13 +2804,16 @@ async function sendPrompt({
     }
 
     if (!fs.existsSync(jsonPath)) {
-      stallEvidenceCaptured = null;
+      if (isGenStallBranch) stallEvidenceCaptured = null;
       return null;
     }
 
     const relJsonPath = path.relative(effectiveStateDir, jsonPath);
-    stallEvidenceCaptured = { path: relJsonPath, record };
-    return stallEvidenceCaptured;
+    const captured = { path: relJsonPath, record };
+    if (isGenStallBranch) stallEvidenceCaptured = captured;
+    else if (branch === 'selection') selectionEvidenceCaptured = captured;
+    else if (branch === 'non-answer') nonAnswerEvidenceCaptured = captured;
+    return captured;
   };
 
   const safeDismissOverlays = async (targetPage, opts) => {
@@ -2511,19 +2947,76 @@ async function sendPrompt({
       }
     };
 
+    let answerFinishedAt = 0;
+    let nonAnswerEvidenceResult = null;
+    let prePopulatedSearch = null;
+    const buildResultAndProbeNonAnswer = async (preSearch = null, overrideGenerationMs = null) => {
+      prePopulatedSearch = preSearch || null;
+      const elapsedGenerationMs =
+        typeof overrideGenerationMs === 'number' && Number.isFinite(overrideGenerationMs) && overrideGenerationMs >= 0
+          ? overrideGenerationMs
+          : submissionStartTime
+            ? Math.max(0, (answerFinishedAt || Date.now()) - submissionStartTime)
+            : 0;
+      resObj = new String(lastText);
+      resObj.text = lastText;
+      if (typeof rawText === 'string') resObj.rawText = rawText;
+      resObj.textSource = lastSrc;
+      resObj.thinking = null;
+      resObj.meta = {};
+      resObj.convId = returnedConvId;
+      resObj.downloaded = downloadedPath;
+      resObj.files = generatedFiles;
+      if (hasGeneratedFile) resObj.hasGeneratedFile = true;
+      resObj.skippedDownloads = skippedDownloads;
+      if (preSearch) resObj.search = preSearch;
+      if (selectionState) resObj.selection = selectionState;
+      resObj.generationMs = elapsedGenerationMs;
+
+      if (typeof nonAnswerProbe === 'function') {
+        let nonAnswerKind = null;
+        try {
+          nonAnswerKind = await nonAnswerProbe(resObj);
+        } catch {
+          nonAnswerKind = null;
+        }
+        if (nonAnswerKind === 'refused' || nonAnswerKind === 'errored') {
+          try {
+            const chosenAnswer = typeof rawText === 'string' && rawText.trim() ? rawText : String(lastText || '');
+            nonAnswerEvidenceResult = await collectStallEvidence('non-answer', {
+              code: null,
+              selection: selectionState,
+              nonAnswer: {
+                kind: nonAnswerKind,
+                chars: chosenAnswer.trim().length,
+                generationMs: elapsedGenerationMs,
+              },
+            });
+            if (nonAnswerEvidenceResult) {
+              resObj.nonAnswerEvidence = nonAnswerEvidenceResult;
+            }
+          } catch {}
+        }
+      }
+    };
+
     if (driverHooks?.runTurn) {
       await upload();
+      submissionStartTime = Date.now();
       onSubmitted?.();
       const turnRes = await driverHooks.runTurn(page);
+      answerFinishedAt = Date.now();
       lastText = turnRes.text || '';
       lastSrc = turnRes.textSource ?? null;
       rawText = turnRes.rawText ?? null;
       returnedConvId = turnRes.convId || convId;
       downloadedPath = turnRes.downloaded || null;
       generatedFiles = turnRes.files || [];
+      hasGeneratedFile = Boolean(turnRes.hasGeneratedFile || (!requireFullDelivery && generatedFiles.length > 0));
       skippedDownloads = turnRes.skippedDownloads || [];
+      if (turnRes.selection) selectionState = turnRes.selection;
       if (turnRes.responseId) capturedResponseId = turnRes.responseId;
-      if (turnRes.search) resObj = { search: turnRes.search };
+      await buildResultAndProbeNonAnswer(turnRes.search || null, turnRes.generationMs);
     } else {
     const atSavedConversation = () => new URL(page.url()).pathname === '/app/' + convId;
     const lostConversation = () => {
@@ -2572,8 +3065,33 @@ async function sendPrompt({
       .catch(() => null);
     if (fieldMaxBytes) throwIfPromptTooLarge(prompt, fieldMaxBytes);
 
+    const requireModelShown =
+      process.env.WEB_GEMINI_REQUIRE_MODEL_SHOWN === '1' &&
+      Boolean(requireFullDelivery) &&
+      isStrict &&
+      Boolean(model);
+    let selectionSteps = {
+      modelStep: model ? 'error' : 'skipped',
+      thinkingStep: thinking ? 'error' : 'skipped',
+    };
     if (model || thinking) {
-      await selectModelAndThinking(page, model, thinking, isStrict);
+      selectionSteps = await selectModelAndThinking(page, model, thinking, isStrict, {
+        requireModelShown,
+        onModelNotSelected: async ({ modelStep, thinkingStep }) => {
+          selectionState = await readSelectionState(page, {
+            model,
+            thinking,
+            modelStep,
+            thinkingStep,
+            maskText,
+            includePreviews: false,
+          });
+          await collectStallEvidence('selection', {
+            code: 'WEB_GEMINI_MODEL_NOT_SELECTED',
+            selection: selectionState,
+          });
+        },
+      });
     }
     await throwIfCancelled();
 
@@ -2661,6 +3179,16 @@ async function sendPrompt({
       error.code = 'WEB_GEMINI_DELIVERY_FAILED';
       throw error;
     }
+    await throwIfCancelled();
+
+    selectionState = await readSelectionState(page, {
+      model,
+      thinking,
+      modelStep: selectionSteps.modelStep,
+      thinkingStep: selectionSteps.thinkingStep,
+      maskText,
+      includePreviews: true,
+    });
     await throwIfCancelled();
 
     const sendBtnSelector =
@@ -3984,6 +4512,7 @@ async function sendPrompt({
       throw e;
     }
 
+    answerFinishedAt = Date.now();
     returnedConvId = convId;
     if (isNewChat) {
       const deadline = Date.now() + 5000;
@@ -4012,6 +4541,8 @@ async function sendPrompt({
       }
     }
 
+    await buildResultAndProbeNonAnswer();
+
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
       fileResponse = await captureFileResponse(page, returnedConvId, fileCapture, throwIfCancelled);
     }
@@ -4034,7 +4565,7 @@ async function sendPrompt({
     }
     }
 
-    let searchResult = resObj?.search || null;
+    let searchResult = prePopulatedSearch;
     try {
       if (!capturedResponseId && page) {
         const domRespId = await withTimeout(safeEval(page, ({ idx, promptPrefix, fnSrc }) => {
@@ -4172,13 +4703,18 @@ async function sendPrompt({
       searchResult = { status: 'unbound', queries: [], sources: [], unknownRows: [] };
     }
 
-    resObj = new String(lastText);
-    resObj.text = lastText;
-    if (typeof rawText === 'string') resObj.rawText = rawText;
-    resObj.textSource = lastSrc;
+    if (!resObj) {
+      resObj = new String(lastText);
+      resObj.text = lastText;
+      if (typeof rawText === 'string') resObj.rawText = rawText;
+      resObj.textSource = lastSrc;
+      resObj.thinking = null;
+      resObj.meta = {};
+      resObj.generationMs = submissionStartTime
+        ? Math.max(0, (answerFinishedAt || Date.now()) - submissionStartTime)
+        : 0;
+    }
     if (fileResponse) resObj.fileResponse = fileResponse;
-    resObj.thinking = null;
-    resObj.meta = {};
     resObj.convId = returnedConvId;
     resObj.downloaded = downloadedPath;
     resObj.files = generatedFiles;
@@ -4186,8 +4722,20 @@ async function sendPrompt({
     resObj.skippedDownloads = skippedDownloads;
     resObj.search = searchResult;
     resObj.responseId = capturedResponseId;
+    if (selectionState) resObj.selection = selectionState;
+    if (nonAnswerEvidenceResult) resObj.nonAnswerEvidence = nonAnswerEvidenceResult;
 
     return resObj;
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      if (selectionState && !err.selection) {
+        err.selection = selectionState;
+      }
+      if (err.code === 'WEB_GEMINI_MODEL_NOT_SELECTED' && selectionEvidenceCaptured && !err.stallEvidence) {
+        err.stallEvidence = selectionEvidenceCaptured;
+      }
+    }
+    throw err;
   } finally {
     if (page && typeof page.off === 'function') {
       if (onPageRequest) {
@@ -6465,6 +7013,9 @@ module.exports = {
   ModelUnavailable,
   RESET_REGEX_EXTENDED,
   selectModelAndThinking,
+  isModelShown,
+  readSelectionDom,
+  readSelectionState,
   menuItemHasLockIcon,
   upsellDialogConfirmsLock,
   markVisibleDialogs,

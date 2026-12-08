@@ -675,6 +675,7 @@ async function sendAttempt({
     meta.beforeModelTurns = before.modelTurns;
     const tSend = Date.now();
     submittedAt = tSend;
+    let submitClockAt = tSend;
     const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
     if (reran) {
       before.modelTurns = retryTurn.baseline;
@@ -698,6 +699,7 @@ async function sendAttempt({
       if (got !== text.length) throw new AiStudioError('truncated', `prompt box holds ${got} of ${text.length} chars`);
       check();
 
+      submitClockAt = Date.now();
       await tb.press('Control+Enter');
       log('run pressed (Ctrl+Enter)');
       for (let i = 0; ; i++) {
@@ -768,6 +770,7 @@ async function sendAttempt({
       if (working && Date.now() - lastProgress > stallLimit) throw new AiStudioError('stalled', `generation stalled: still working but nothing changed for ${Math.round((Date.now() - lastProgress) / 1000)}s`);
       if (Date.now() - tSend > maxLimit) throw new AiStudioError('timeout', `stream_timeout: exceeded ${Math.round(maxLimit / 1000)}s`);
     }
+    const elapsedGenerationMs = Math.max(0, Date.now() - submitClockAt);
     meta.generationSeconds = Math.round((Date.now() - tSend) / 1000);
     meta.tokensShown = st.tokens;
     meta.temporaryAfter = st.temporary;
@@ -814,6 +817,7 @@ async function sendAttempt({
     res.files = [];
     res.search = { status: 'unbound', queries: [], sources: [], unknownRows: [] };
     res.responseId = null;
+    res.generationMs = elapsedGenerationMs;
     return res;
   } catch (error) {
     let e = error;

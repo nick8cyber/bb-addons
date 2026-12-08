@@ -1795,25 +1795,93 @@ class TaskTurnError extends Error {}
 // inner-agent §6 r22/r24: ответ модели — заготовленный отказ/текст ошибки
 // (match=phrase) либо короткий ответ без вердикта в задаче с вердиктом (match=shape).
 class NonAnswerError extends Error {
-  constructor(kind, { match = "phrase", chars, generationMs, rounds }) {
+  constructor(kind, { match = "phrase", chars, generationMs, rounds, sendNo = null, selection = null }) {
     super("model non-answer: " + kind);
     this.kind = kind;
     this.match = kind === "errored" ? "phrase" : match;
     this.chars = chars;
     this.generationMs = generationMs;
     this.rounds = rounds;
+    this.sendNo = sendNo;
+    this.selection = selection;
   }
 }
 
+export function classifyTaskNonAnswer(res, { context, write = false } = {}) {
+  if (!res || res.files?.length || res.hasGeneratedFile) return null;
+  const raw = typeof res.rawText === "string" && res.rawText.trim() ? res.rawText : null;
+  const replyText = String(raw ?? res.text ?? "");
+  const phraseKind = nonAnswer(replyText);
+  if (phraseKind) {
+    return { kind: phraseKind, match: "phrase", chars: replyText.trim().length };
+  }
+  if (!write && context?.verdict && !context?.research && isShortNonAnswerShape(replyText)) {
+    const final = checkedAnswer(context, res);
+    if (final.verdictMissing) {
+      return { kind: "refused", match: "shape", chars: replyText.trim().length };
+    }
+  }
+  return null;
+}
+
 // Строка исхода не-ответа (§6 «Реакция»): шаг 2 фильтра §7.4.6 повторяется,
-// пока текст меняется.
-export function formatNonAnswerReason(kind, { match = "phrase", chars = 0, generationMs = 0, rounds = 0, retried = false } = {}) {
+// пока текст меняется; длина строки с префиксом — не более 284 символов.
+export function formatNonAnswerReason(kind, { match = "phrase", chars = 0, generationMs = 0, rounds = 0, retried = false, evidence = null } = {}) {
   const lead = kind === "errored" ? "site error: source=answer" : "model refused:";
   const matchPart = kind === "errored" ? "" : ` match=${match === "shape" ? "shape" : "phrase"}`;
-  let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"}${matchPart} evidence=none`;
-  for (let previous = null; previous !== line;) {
-    previous = line;
-    line = replaceWatchdogPatterns(line);
+  const shortEvidence = evidence ? String(evidence).replace(/^inner-agent\/turns\/[^/]+\//, "") : "none";
+  const assemble = (incEvidence) => {
+    const evPart = incEvidence ? ` evidence=${shortEvidence}` : "";
+    let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"}${matchPart}${evPart}`;
+    for (let previous = null; previous !== line;) {
+      previous = line;
+      line = replaceWatchdogPatterns(line);
+    }
+    return line;
+  };
+  const MAX_REASON_LEN = 284 - "[web-gemini:failed] ".length;
+  let line = assemble(true);
+  if (line.length > MAX_REASON_LEN) {
+    line = assemble(false);
+  }
+  return line;
+}
+
+// Строка исхода сверки модели (§7.6.2 п. 6): проходит фильтр §7.4.6 и бюджет 284 символа.
+export function formatModelNotSelectedReason(wantedModel, rec, fallbackSelection = null, maskFn = webTools?.maskForWeb) {
+  const wanted = String(rec?.selection?.model ?? fallbackSelection?.model ?? wantedModel ?? "-").trim() || "-";
+  const rawPicker = rec?.selection?.pickerText ?? fallbackSelection?.pickerText ?? null;
+  let shownText = "";
+  if (rawPicker != null && String(rawPicker).length > 0) {
+    const mask = typeof maskFn === "function" ? maskFn : (webTools?.maskForWeb ?? null);
+    if (typeof mask === "function") {
+      try {
+        shownText = mask(String(rawPicker)).replace(/\s+/g, " ").trim().replace(/"/g, "'").slice(0, 40);
+      } catch {
+        shownText = "";
+      }
+    }
+  }
+  const shot = rec?.snapshot ? "yes" : "no";
+  const shortEvidence = rec?.evidence ? String(rec.evidence).replace(/^inner-agent\/turns\/[^/]+\//, "") : "none";
+  const assemble = (curShown, incEvidence) => {
+    const evPart = incEvidence ? ` evidence=${shortEvidence}` : "";
+    let line = `model not selected: wanted=${wanted} shown="${curShown}" shot=${shot}${evPart}`;
+    for (let previous = null; previous !== line;) {
+      previous = line;
+      line = replaceWatchdogPatterns(line);
+    }
+    return line;
+  };
+  const MAX_REASON_LEN = 284 - "[web-gemini:failed] ".length;
+  let curShown = shownText;
+  let line = assemble(curShown, true);
+  while (line.length > MAX_REASON_LEN && curShown.length > 0) {
+    curShown = curShown.slice(0, -1);
+    line = assemble(curShown, true);
+  }
+  if (line.length > MAX_REASON_LEN) {
+    line = assemble(curShown, false);
   }
   return line;
 }
@@ -2255,6 +2323,38 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   };
 
   let currentAttempt = 0;
+  let activeSendNo = null;
+  const findTurnEvidenceRecord = (allowedBranches, targetAttempt, targetSendNo) => {
+    if (!tj || !targetAttempt) return null;
+    const matchesEntry = (entry) => {
+      if (!entry) return false;
+      if (allowedBranches != null && !allowedBranches.includes(entry.branch)) return false;
+      if (entry.attempt !== targetAttempt) return false;
+      if (entry.sendNo != null) {
+        return targetSendNo != null && entry.sendNo === targetSendNo;
+      }
+      return true;
+    };
+    if (Array.isArray(tj.stallRecords)) {
+      for (let i = tj.stallRecords.length - 1; i >= 0; i--) {
+        if (matchesEntry(tj.stallRecords[i])) return tj.stallRecords[i];
+      }
+    }
+    if (Array.isArray(tj.turn?.stallEvidence)) {
+      for (let i = tj.turn.stallEvidence.length - 1; i >= 0; i--) {
+        const ev = tj.turn.stallEvidence[i];
+        if (!matchesEntry(ev)) continue;
+        try {
+          const fullEvPath = join(STATE_DIR, ev.evidence);
+          const loaded = JSON.parse(readFileSync(fullEvPath, "utf8"));
+          loaded.evidence = ev.evidence;
+          if (ev.sendNo != null) loaded.sendNo = ev.sendNo;
+          return loaded;
+        } catch {}
+      }
+    }
+    return null;
+  };
   try {
     // PLUG-281: >~100KB prompts hang execCommand('insertText') in the driver
     // and used to surface as model-unavailable — fail fast BEFORE any
@@ -2324,14 +2424,42 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       let refusalRestarted = false;
       let excludeBackendId = null;
       let lastErr = null;
+      let lastErrAttempt = 0;
+      let lastErrSendNo = null;
       let streamedAny = false;
 
       const loggedStallEvidence = new Set();
-      const recordStallEvidence = (stallEvidence) => {
+      const loggedSelections = new WeakSet();
+      const recordSelection = (accountId, selection) => {
+        if (STUDIO || !selection || typeof selection !== "object") return;
+        if (loggedSelections.has(selection)) return;
+        loggedSelections.add(selection);
+        if (tj && tj.turn) {
+          tj.turn.selection = selection;
+          try {
+            persistJournal();
+          } catch {}
+        }
+        slog("driver:selection", {
+          sessionId,
+          account: accountId,
+          model: selection.model ?? null,
+          thinking: selection.thinking ?? null,
+          modelStep: selection.modelStep ?? null,
+          thinkingStep: selection.thinkingStep ?? null,
+          pickerText: selection.pickerText ?? null,
+          pickerAria: selection.pickerAria ?? null,
+          shown: selection.shown ?? null,
+          tierLabel: selection.tierLabel ?? null,
+          previews: selection.previews ?? null,
+        });
+      };
+      const recordStallEvidence = (stallEvidence, explicitSendNo = null) => {
         if (!stallEvidence || !stallEvidence.record) return;
         const rec = stallEvidence.record;
         const relPath = stallEvidence.path;
-        const key = relPath || `${rec.attempt}-${rec.branch}`;
+        const effectiveSendNo = explicitSendNo ?? activeSendNo ?? tj?.turn?.sendCount ?? null;
+        const key = relPath || `${rec.attempt}-${effectiveSendNo ?? 0}-${rec.branch}`;
         if (loggedStallEvidence.has(key)) return;
         loggedStallEvidence.add(key);
         if (tj && tj.turn) {
@@ -2339,6 +2467,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (!tj.turn.stallEvidence.some((e) => e.evidence === relPath)) {
             tj.turn.stallEvidence.push({
               attempt: rec.attempt,
+              ...(effectiveSendNo != null ? { sendNo: effectiveSendNo } : {}),
               code: rec.code,
               branch: rec.branch,
               at: rec.at,
@@ -2346,7 +2475,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               snapshot: rec.snapshot,
             });
             if (!Array.isArray(tj.stallRecords)) tj.stallRecords = [];
-            tj.stallRecords.push({ ...rec, evidence: relPath });
+            tj.stallRecords.push({
+              ...rec,
+              evidence: relPath,
+              ...(effectiveSendNo != null ? { sendNo: effectiveSendNo } : {}),
+            });
             try {
               persistJournal();
             } catch (e) {
@@ -2376,6 +2509,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           lastDomChangeAt: page.lastDomChangeAt,
           domIdleMs: page.domIdleMs,
           visibleTextTailChars: page.visibleTextTail ? page.visibleTextTail.length : 0,
+          ...(Object.hasOwn(page, "visibleTextSkipped") ? { visibleTextSkipped: page.visibleTextSkipped } : {}),
           dialogs: (page.dialogs || []).map((d) => ({ role: d.role, ariaLabel: d.ariaLabel })),
           stallMs: rec.stallMs,
           sinceProgressMs: rec.sinceProgressMs,
@@ -2558,6 +2692,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       if (packed?.spilledFile) uploadFiles.push(packed.spilledFile);
 
       while (true) {
+        activeSendNo = null;
         if (s.cancelled || task?.signal.aborted) return { cancelled: true };
         const bound = await bindBackend(s, sessionId, profile, {
           allowSameBackend: !STUDIO && (stallRetries > 0 || refusalRestarted),
@@ -2572,7 +2707,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           slog("bind:error", { sessionId, error: bound.error });
           // AI Studio §8: отказ сервера до драйвера — строка account
           // unavailable / provider error без driverCode, не site error.
-          throw (STUDIO && lastErr) || Object.assign(new Error(bound.error), {
+          if (STUDIO && lastErr) {
+            currentAttempt = lastErrAttempt;
+            activeSendNo = lastErrSendNo;
+            throw lastErr;
+          }
+          throw Object.assign(new Error(bound.error), {
             serverRefusal: true, ...(bound.unavailable ? { accountUnavailable: bound.unavailable } : {}),
           });
         }
@@ -2632,6 +2772,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             const toolLimit = Math.min(webTools.MAX_TOOL_RESULT_BYTES, webTools.effectiveMessageBytes());
             const contract = task ? taskInstruction(context) : "";
             let lastSendGenerationMs = 0;
+            let lastSendNo = null;
+            let lastSendSelection = null;
             // §3 Tool Loop: все раунды — в том же convId на том же бэкенде,
             // лиз удерживается до конца хода.
             const sendOnce = async (message, canRepack = true) => {
@@ -2717,6 +2859,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
               };
+              let sendStartedAt = Date.now();
+              let submittedAt = null;
               const request = {
                 prompt: message,
                 model: profile.model,
@@ -2754,7 +2898,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 sessionId,
                 downloadsDir: task ? null : DOWNLOADS_DIR,
                 requireFullDelivery: Boolean(task),
-                onSubmitted: task ? () => task.ping("generation") : null,
+                onSubmitted: task ? () => {
+                  submittedAt = Date.now();
+                  task.ping("generation");
+                } : null,
                 shouldCancel: () => {
                   if (s.cancelled || s._cancelRequested) return "cancelled";
                   if (abortCtrl.signal.aborted && abortCtrl.signal.reason === "deadline") return "deadline";
@@ -2815,15 +2962,34 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               const openSearchToolCalls = [];
               let res;
-              let sendStartedAt = Date.now();
+              let currentSendNo = null;
               try {
                 s.geminiTurnCount = (s.geminiTurnCount ?? 0) + 1;
                 if (tj?.turn) {
                   tj.turn.sendCount = (tj.turn.sendCount ?? 0) + 1;
                   persistJournal();
+                  currentSendNo = tj.turn.sendCount;
+                }
+                activeSendNo = currentSendNo;
+                lastSendNo = currentSendNo;
+                if (!STUDIO) {
+                  if (currentSendNo != null) request.sendNo = currentSendNo;
+                  if (task) {
+                    request.nonAnswerProbe = (result) => classifyTaskNonAnswer(result, { context, write })?.kind ?? null;
+                  }
                 }
                 sendStartedAt = Date.now();
                 res = await sendWebPrompt(request);
+                if (!STUDIO && res?.selection) {
+                  lastSendSelection = res.selection;
+                  recordSelection(backend.id, res.selection);
+                } else {
+                  lastSendSelection = null;
+                }
+                if (!STUDIO && res?.nonAnswerEvidence) {
+                  recordStallEvidence(res.nonAnswerEvidence, currentSendNo);
+                }
+                activeSendNo = null;
                 flushThoughts();
 
                 const isCancelled = s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted;
@@ -2895,6 +3061,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   }
                 }
               } catch (error) {
+                if (!STUDIO && error?.selection) {
+                  lastSendSelection = error.selection;
+                  recordSelection(backend.id, error.selection);
+                }
                 for (const toolCallId of openSearchToolCalls) {
                   if (streamThoughtsEnabled) {
                     upd({
@@ -2985,22 +3155,25 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
               if (!task) emitGenerated(res);
               slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
-              const generationMs = Date.now() - sendStartedAt;
+              const driverGenerationMs = Number.isFinite(res?.generationMs) && res.generationMs >= 0
+                ? res.generationMs
+                : res?.nonAnswerEvidence?.record?.nonAnswer?.generationMs;
+              const generationMs = Number.isFinite(driverGenerationMs) && driverGenerationMs >= 0
+                ? driverGenerationMs
+                : Math.max(0, Date.now() - (submittedAt ?? sendStartedAt));
               lastSendGenerationMs = generationMs;
-              // inner-agent §6 r22/r24: не-ответ модели по фразе ловится до разбора
-              // вызовов инструментов, файлового конверта и checkedAnswer — в любом
-              // режиме хода задачи. Обычный чат видит ответ как есть.
-              if (task && res && !res.files?.length && !res.hasGeneratedFile &&
-                  !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
-                const raw = typeof res.rawText === "string" && res.rawText.trim() ? res.rawText : null;
-                const replyText = String(raw ?? res.text ?? "");
-                const kind = nonAnswer(replyText);
-                if (kind) {
-                  throw new NonAnswerError(kind, {
-                    match: "phrase",
-                    chars: replyText.trim().length,
+              // inner-agent §6 r22/r24, §7.6.3 п. 1: не-ответ модели по фразе ловится
+              // общей функцией до разбора вызовов инструментов, файлового конверта и checkedAnswer.
+              if (task && res && !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
+                const hit = classifyTaskNonAnswer(res, { context, write });
+                if (hit && hit.match === "phrase") {
+                  throw new NonAnswerError(hit.kind, {
+                    match: hit.match,
+                    chars: hit.chars,
                     generationMs,
                     rounds: budgets?.toolRounds ?? 0,
+                    sendNo: currentSendNo,
+                    selection: !STUDIO ? (res.selection ?? null) : null,
                   });
                 }
               }
@@ -3122,20 +3295,18 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   return { text };
                 }
                 if (final.denied) throw new TaskTurnError(final.denied);
-                // inner-agent §6 r24: в задаче с обязательным вердиктом короткий ответ
-                // без строки вердикта не получает запрос исправления — один перезапуск
-                // в новом чате с match=shape. В режиме записи, без вердикта и в research
-                // правило не действует.
-                if (!write && context.verdict && !context.research && final.verdictMissing &&
-                    !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
-                  const raw = typeof candidate?.rawText === "string" && candidate.rawText.trim() ? candidate.rawText : null;
-                  const replyText = String(raw ?? candidate?.text ?? "");
-                  if (isShortNonAnswerShape(replyText)) {
-                    throw new NonAnswerError("refused", {
-                      match: "shape",
-                      chars: replyText.trim().length,
+                // inner-agent §6 r24, §7.6.3 п. 1: в задаче с обязательным вердиктом короткий ответ
+                // без строки вердикта распознаётся той же общей функцией с match=shape.
+                if (final.verdictMissing && !(s.cancelled || abortCtrl.signal.aborted || task.signal.aborted)) {
+                  const hit = classifyTaskNonAnswer(candidate, { context, write });
+                  if (hit) {
+                    throw new NonAnswerError(hit.kind, {
+                      match: hit.match,
+                      chars: hit.chars,
                       generationMs: lastSendGenerationMs,
                       rounds: budgets?.toolRounds ?? 0,
+                      sendNo: lastSendNo,
+                      selection: !STUDIO ? (candidate?.selection ?? lastSendSelection ?? null) : null,
                     });
                   }
                 }
@@ -3233,7 +3404,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (stopped?.timedOut) clearStudioConversation(s, tj);
           const attemptErr = stopped ? stopped.error : await Promise.race([attempt.then(() => null, (e) => e), sleep(15_000)]);
           if (attemptErr && (attemptErr.cancelReason === "deadline" || attemptErr.code === "ARGON_CANCELLED") && attemptErr.stallEvidence) {
-            recordStallEvidence(attemptErr.stallEvidence);
+            recordStallEvidence(attemptErr.stallEvidence, activeSendNo);
           }
           const error = new Error(`turn exceeded ${attemptDeadlineIsCap ? `${SESSION_CAP_MS / 3600000}h session cap` : `${SEND_DEADLINE_MS / 60000}min deadline`}`);
           if (STUDIO) {
@@ -3260,7 +3431,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           return r;
         } catch (err) {
           if (err?.stallEvidence) {
-            recordStallEvidence(err.stallEvidence);
+            recordStallEvidence(err.stallEvidence, activeSendNo);
           }
           if (STUDIO && err?.code === "WEB_GEMINI_CONVERSATION_LOST") clearStudioConversation(s, tj);
           if (err instanceof NonAnswerError) {
@@ -3272,16 +3443,21 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activeAbort = null;
             activeAttempt = null;
             activePromptSessionId = null;
+            activeSendNo = null;
             if (write) recordFirstResponse({ outcome: "rejected", code: "refused" });
             const retried = (budgets?.refusalRetries ?? 0) >= 1;
             const pkg = !retried && tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
             const canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
+            const nonAnswerRec = STUDIO ? null : findTurnEvidenceRecord(["non-answer"], currentAttempt, err.sendNo);
+            const evidencePath = nonAnswerRec?.evidence ?? null;
+            const selectionObj = STUDIO ? null : (err.selection ?? nonAnswerRec?.selection ?? null);
             slog("task:refused", {
               sessionId, kind: err.kind, match: err.match, chars: err.chars, generationMs: err.generationMs,
               rounds: err.rounds, retried: retried ? "yes" : "no", account: backend.id,
+              evidence: evidencePath, selection: selectionObj,
             });
             if (!canRestart) {
-              throw new TaskTurnError(formatNonAnswerReason(err.kind, { ...err, retried }));
+              throw new TaskTurnError(formatNonAnswerReason(err.kind, { ...err, retried, evidence: evidencePath }));
             }
             budgets.refusalRetries = (budgets.refusalRetries ?? 0) + 1;
             budgets.toolRounds = 0;
@@ -3320,6 +3496,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           lastErr = err;
+          lastErrAttempt = currentAttempt;
+          lastErrSendNo = activeSendNo;
           const studioErrorText = STUDIO
             ? (context?.settings.maskResponse ?? webTools.maskForWeb)(err?.message ?? String(err))
             : null;
@@ -3338,14 +3516,15 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activePromptSessionId = null;
             return { cancelled: true };
           }
-          // PLUG-281: oversized prompt is the caller's error, not the
-          // account's — release the lease, never probe/rotate/cool down.
-          if (err instanceof TaskTurnError || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED"].includes(err.code))) {
+          // PLUG-281 / §7.6.2: oversized prompt, delivery failure, or opt-in
+          // model-not-selected check — release the lease, never probe/rotate/cool down.
+          if (err instanceof TaskTurnError || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED", "WEB_GEMINI_MODEL_NOT_SELECTED"].includes(err.code))) {
             await releaseLease(backend.id);
             activeBackendId = null;
             activeAbort = null;
             activeAttempt = null;
             activePromptSessionId = null;
+            if (err?.code === "WEB_GEMINI_MODEL_NOT_SELECTED") throw err;
             if (task && !(err instanceof TaskTurnError)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
             throw err;
           }
@@ -3503,21 +3682,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
     if (!isExiting) {
       // PLUG-281: caller-side refusal — report verbatim, no driver framing.
       if (task) {
-        let stallRecord = tj?.stallRecords?.at(-1) || null;
-        if (!stallRecord && tj?.turn?.stallEvidence?.length) {
-          const lastEv = tj.turn.stallEvidence.at(-1);
-          if (lastEv && (currentAttempt === 0 || lastEv.attempt === currentAttempt)) {
-            try {
-              const fullEvPath = join(STATE_DIR, lastEv.evidence);
-              stallRecord = JSON.parse(readFileSync(fullEvPath, "utf8"));
-              stallRecord.evidence = lastEv.evidence;
-            } catch {}
-          }
-        }
-        if (stallRecord && (currentAttempt === 0 || stallRecord.attempt !== currentAttempt)) {
-          stallRecord = null;
-        }
-
+        const isModelNotSelected = err?.code === "WEB_GEMINI_MODEL_NOT_SELECTED";
         const isStalled = Boolean(
           err && (err.code === "WEB_GEMINI_STALLED" || err.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(err.message || ""))
         );
@@ -3533,6 +3698,31 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const isSiteError = err?.code === "WEB_GEMINI_SITE_ERROR";
         const isDeadline = task.signal.reason === "deadline exceeded" || err?.cancelReason === "deadline" || /turn exceeded.*deadline|turn exceeded.*cap/i.test(err?.message || "");
 
+        let stallRecord = null;
+        if (STUDIO) {
+          stallRecord = findTurnEvidenceRecord(null, currentAttempt, activeSendNo);
+        } else {
+          let expectedBranches = null;
+          if (isModelNotSelected) {
+            expectedBranches = ["selection"];
+          } else if (isStalled) {
+            expectedBranches = ["target-found", "target-lost"];
+          } else if (isStreamTimeout) {
+            expectedBranches = ["cap"];
+          } else if (isNoStart) {
+            expectedBranches = ["no-start"];
+          } else if (isSiteError) {
+            expectedBranches = ["site-error"];
+          } else if (isDialogError) {
+            expectedBranches = ["dialog"];
+          } else if (isDeadline) {
+            expectedBranches = ["deadline"];
+          }
+          if (expectedBranches) {
+            stallRecord = findTurnEvidenceRecord(expectedBranches, currentAttempt, activeSendNo);
+          }
+        }
+
         const maskFn = (task && context?.settings?.maskResponse) ? context.settings.maskResponse : webTools.maskForWeb;
         let reason;
         let driverCode;
@@ -3543,6 +3733,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             : studioOutcomeReason(driverCode === err?.code ? err : { code: driverCode }, stallRecord, studioStats));
         } else if (err?.message?.startsWith("recovery_required:")) {
           reason = err.message;
+        } else if (isModelNotSelected) {
+          reason = formatModelNotSelectedReason(profile?.model ?? s.model, stallRecord, err?.selection ?? null, maskFn);
         } else if (isStalled) {
           const branch = stallRecord?.branch ?? "target-lost";
           reason = formatStallOutcomeReason(branch, stallRecord, maskFn);
@@ -3572,7 +3764,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const detail = webTools.maskForWeb(err.message ?? "");
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: detail ? reason + "\n" + detail : reason,
           data: { outcome: "failed", reason, stage: "generation", ...(err.code && !err.serverRefusal ? { driverCode: err.code } : {}) } } });
-      } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE")) {
+      } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE" || err.code === "WEB_GEMINI_MODEL_NOT_SELECTED")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {
         const hint = FAKE ? null : (err.authHint ?? (s.backend ? await probeAuthHint(s.backend) : null));
