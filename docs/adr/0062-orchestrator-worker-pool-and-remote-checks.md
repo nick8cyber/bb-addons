@@ -2,7 +2,7 @@
 
 - **Статус:** Принято
 - **Дата:** 2026-12-08
-- **Связанная спецификация:** [docs/specs/orchestrator-worker-pool.md §1–§4](../specs/orchestrator-worker-pool.md) (r34.41), [docs/specs/orchestrator.md §37](../specs/orchestrator.md), [docs/specs/orchestrator-release.md §2, §6](../specs/orchestrator-release.md) (r11.23), [docs/specs/orchestrator-zero-leak.md §7](../specs/orchestrator-zero-leak.md) (r34.12)
+- **Связанная спецификация:** [docs/specs/orchestrator-worker-pool.md §1–§4](../specs/orchestrator-worker-pool.md) (r34.41), [docs/specs/orchestrator.md §38](../specs/orchestrator.md), [docs/specs/orchestrator-release.md §2, §6](../specs/orchestrator-release.md) (r11.23), [docs/specs/orchestrator-zero-leak.md §7](../specs/orchestrator-zero-leak.md) (r34.12)
 
 ## Контекст
 

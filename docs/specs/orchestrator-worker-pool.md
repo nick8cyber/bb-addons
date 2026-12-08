@@ -2,13 +2,13 @@
 title: Orchestrator — пул внешних воркеров (WorkerPoolHealth) и изолированный Remote CheckRunner
 status: approved
 updated: 2026-12-08
-revision: 37.0 (PLUG-485, r34.41; Фаза 1 v2)
+revision: 38.0 (PLUG-485, r34.41; Фаза 1 v2)
 adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 ---
 
 # Пул внешних воркеров (`WorkerPoolHealth`) и изолированный `Remote CheckRunner`
 
-Раздел §37 спеки [orchestrator.md](orchestrator.md), расширение шага 3 конвейера [orchestrator-release.md](orchestrator-release.md) и точка сопряжения с [orchestrator-zero-leak.md](orchestrator-zero-leak.md). Архитектурные решения и отклонённые варианты зафиксированы в [ADR-0062](../adr/0062-orchestrator-worker-pool-and-remote-checks.md).
+Раздел §38 спеки [orchestrator.md](orchestrator.md), расширение шага 3 конвейера [orchestrator-release.md](orchestrator-release.md) и точка сопряжения с [orchestrator-zero-leak.md](orchestrator-zero-leak.md). Архитектурные решения и отклонённые варианты зафиксированы в [ADR-0062](../adr/0062-orchestrator-worker-pool-and-remote-checks.md).
 
 > [!IMPORTANT] Область Фазы 1 (редакция v2) и границы с другими фазами
 > - **Фаза 0 (`PLUG-483`, [ADR-0064](../adr/0064-release-checks-cpu-isolation.md), и `PLUG-453`, [ADR-0058](../adr/0058-orchestrator-direct-tasks-sqlite-readonly.md)) не дублируется:** локальный щит основного сервера (общий `flock` на `check-changed-plugins-run.lock`, `--test-concurrency=2`, перенос в cgroup `../agents` и `nice -n 19` в `runProjectChecks`) остаётся единственным механизмом защиты локального прогона; локальный фоллбэк Фазы 1 опирается на него напрямую.
@@ -56,7 +56,7 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 2. Пул и `Remote CheckRunner` работают **исключительно по принятым копиям** обеих настроек из `plugin_meta`:
    - `workerpool_accepted:workerPool` и `workerpool_accepted:allowRemoteWorkers`;
    - ревизии настроек хранятся в `workerpool_setting_rev:workerPool` и `workerpool_setting_rev:allowRemoteWorkers` (целое, `+1` при каждом `settings.onChange`).
-3. При первом старте с ревизией 37 принятые копии инициализируются текущими значениями (при пустой настройке — `{ "enabled": false, "nodes": [] }` и `{}`).
+3. При первом старте с ревизией 38 принятые копии инициализируются текущими значениями (при пустой настройке — `{ "enabled": false, "nodes": [] }` и `{}`).
 4. Любое изменение `workerPool` или `allowRemoteWorkers` вне интерактивного меню плагина (`source: "outside_menu"`) фиксируется в `events` и создаёт карточку `PluginInteractionRequest` по уточнённому контракту §36.2 п.5:
    - короткий заголовок без значений длиной `≤ 160` символов в RU и EN (ключ i18n `pool.settingCard.title` [new]);
    - полные `oldValue` и `newValue` в `payload` и теле карточки вместе с `revision` и `newValueHash` (SHA-256 строки `newValue`);
