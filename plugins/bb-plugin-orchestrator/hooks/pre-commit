@@ -7,7 +7,7 @@
  * path, thread id, personal address or secret never reaches a commit
  * for the release gate to find later.
  *
- * What it scans: `git diff --cached -U0 --no-color --diff-filter=ACMR`
+ * What it scans: `git diff --cached -U0 --no-color --diff-filter=ACMRT`
  * — ADDED lines only, so a commit that removes an old leak passes.
  * Rules live in `leak-scan.ts` next to this file — the same template
  * set the release machine scan uses (no duplicated rules). Project
@@ -24,7 +24,7 @@
  * scanner module) fails OPEN — a hook must not wedge `git commit`.
  */
 import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,7 +33,7 @@ const HOOK_NAME = "pre-commit";
 // setting — the plugin rewrites this JSON block on install and whenever
 // the language changes (`renderPreCommit` in release.ts). This file
 // carries the Russian variant; English installs get en texts.
-const MESSAGES = {"finding":"{file}:{line} — {type}: {text}","findingWarn":"{file}:{line} — {type}: {text} (предупреждение)","typeMachine":"путь машины","typeThreadId":"id треда","typeEmail":"почта","typeSecret":"секрет","targetBranch":"в целевую ветку не коммитят, работай в копии задачи","coordinatorNoCode":"координатор код не пишет: delegate","coordinatorMixed":"координатор код не пишет: delegate (пути вне docs: {paths})","helperNoCommit":"помощник не коммитит, итог — текстом вызвавшему","foreignCopy":"коммит вне копии задачи","architectNoCode":"архитектор код не коммитит, итог сдаётся текстом","specNoCode":"исполнитель спеки не коммитит код (кодовые пути: {paths})","dbUnavailable":"база плагина недоступна ({error}) — проверена только целевая ветка","projectsRegistryMissing":"реестр проектов не найден — запрет целевой ветки только по слепку настроек; запусти bb orchestrator hooks install"};
+const MESSAGES = {"finding":"{file}:{line} — {type}: {text}","findingWarn":"{file}:{line} — {type}: {text} (предупреждение)","typeMachine":"путь машины","typeThreadId":"id треда","typeEmail":"почта","typeSecret":"секрет","targetBranch":"в целевую ветку не коммитят, работай в копии задачи","coordinatorNoCode":"координатор код не пишет: delegate","coordinatorMixed":"координатор код не пишет: delegate (пути вне docs: {paths})","helperNoCommit":"помощник не коммитит, итог — текстом вызвавшему","foreignCopy":"коммит вне копии задачи","architectNoCode":"архитектор код не коммитит, итог сдаётся текстом","specNoCode":"исполнитель спеки не коммитит код (кодовые пути: {paths})","dbUnavailable":"база плагина недоступна ({error}) — проверена только целевая ветка","projectsRegistryMissing":"реестр проектов не найден — запрет целевой ветки только по слепку настроек; запусти bb orchestrator hooks install","attributesUnsafe":"недопустимый .gitattributes:\n{list}","attributesHide":"атрибут git скрывает содержимое от скана:\n{list}","patchHidden":"патч скрывает текстовое содержимое (проверка полноты): {paths}","patchFailed":"не удалось построить или разобрать staged-патч ({error})","patchTooLarge":"staged-патч превышает 128 МиБ — разбейте коммит на несколько меньших (массовые перемещения — частями по каталогам)"};
 function msg(k, p = {}) {
   return String(MESSAGES[k] ?? k).replace(/\{(\w+)\}/g, (m, n) =>
     n in p ? String(p[n]) : m,
@@ -119,6 +119,9 @@ const COORDINATOR_ROOT_DOC_FILES = new Set([
   "CLAUDE.md",
   "GEMINI.md",
   ".bb/AGENTS.md",
+  ".gitignore",
+  ".gitattributes",
+  ".editorconfig",
 ]);
 
 /**
@@ -317,17 +320,7 @@ try {
 // (e.g. pushed from project configuration).
 if (leaks.excluded) process.exit(chainLocal());
 
-// ── Staged added lines (spec §22.1: `+` lines only — a commit that
-// REMOVES an old leak passes; hunk `@@` headers give the post-image
-// line numbers). `--diff-filter=ACMR` follows renames.
-const diff = git(
-  ["diff", "--cached", "-U0", "--no-color", "--diff-filter=ACMR"],
-  { maxBuffer: DIFF_MAX_BUFFER },
-);
-if (diff.status !== 0 || diff.error) process.exit(chainLocal());
-const diffText = diff.stdout ?? "";
-if (!diffText.trim()) process.exit(chainLocal());
-
+// ── Staged added lines + §37.11 attributes + §37.12 completeness ─────
 // The shared scan core — plain-JS-loadable TS (node ≥22.18 strips
 // types). Missing on an old install or under an old node — fail open,
 // the release-time scan still guards the publish.
@@ -337,7 +330,232 @@ try {
 } catch {
   process.exit(chainLocal());
 }
-const added = scan.parseAddedLines(diffText);
+
+const scanEnv = scan.cleanScanGitEnv(process.env, { keepIndexEnv: true });
+const scanCfgArgs = scan.scanGitConfigArgs();
+function gitScan(args, opts = {}) {
+  return spawnSync("git", [...scanCfgArgs, ...args], {
+    env: scanEnv,
+    encoding: opts.encoding === undefined ? "utf8" : opts.encoding,
+    maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
+  });
+}
+
+function failScan(key, params) {
+  process.stderr.write(`[orchestrator] ${msg(key, params)}\n`);
+  process.exit(1);
+}
+
+// 1. Inventory (`--raw -z --no-abbrev --no-renames`)
+const invRes = gitScan(
+  ["diff", "--cached", "--raw", "-z", "--no-abbrev", "--diff-filter=ACMRT", ...scan.SCAN_DIFF_FLAGS],
+  { encoding: "buffer" },
+);
+if (invRes.status !== 0 || invRes.signal || invRes.error) {
+  const errText = invRes.error?.message || (invRes.stderr ? invRes.stderr.toString("utf8").trim() : `exit ${invRes.status}`);
+  failScan("patchFailed", { error: errText });
+}
+let inventory;
+try {
+  inventory = scan.parseRawDiffZ(invRes.stdout ?? Buffer.alloc(0));
+} catch (err) {
+  failScan("patchFailed", { error: err?.message ?? String(err) });
+}
+
+const blobCache = new Map();
+function readStagedBlob(oid) {
+  if (blobCache.has(oid)) return blobCache.get(oid);
+  const res = gitScan(["cat-file", "blob", oid], { encoding: "buffer", maxBuffer: DIFF_MAX_BUFFER });
+  if (res.status !== 0 || res.signal || res.error) {
+    const errText = res.error?.message || (res.stderr ? res.stderr.toString("utf8").trim() : `exit ${res.status}`);
+    throw new Error(`cat-file ${oid}: ${errText}`);
+  }
+  const buf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(String(res.stdout ?? ""), "utf8");
+  blobCache.set(oid, buf);
+  return buf;
+}
+
+const blobHeadCache = new Map();
+async function readStagedBlobHead(oid, maxBytes = 8192) {
+  if (blobHeadCache.has(oid)) return blobHeadCache.get(oid);
+  const full = blobCache.get(oid);
+  if (full) {
+    const head = full.subarray(0, maxBytes);
+    blobHeadCache.set(oid, head);
+    return head;
+  }
+  const buf = await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn("git", [...scanCfgArgs, "cat-file", "blob", oid], {
+      env: scanEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks = [];
+    let total = 0;
+    let errChunks = [];
+    let settled = false;
+    let capped = false;
+    child.stdout.on("data", (chunk) => {
+      if (capped) return;
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const need = maxBytes - total;
+      if (b.length >= need) {
+        chunks.push(b.subarray(0, need));
+        total = maxBytes;
+        capped = true;
+        child.stdout.destroy();
+        try { child.kill("SIGTERM"); } catch {}
+        if (!settled) {
+          settled = true;
+          resolvePromise(Buffer.concat(chunks, total));
+        }
+      } else {
+        chunks.push(b);
+        total += b.length;
+      }
+    });
+    child.stderr.on("data", (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        rejectPromise(new Error(`cat-file ${oid}: ${err.message}`));
+      }
+    });
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      if (capped || (code === 0 && !sig)) {
+        resolvePromise(Buffer.concat(chunks, total));
+      } else {
+        const errText = Buffer.concat(errChunks).toString("utf8").trim() || (sig ? `signal ${sig}` : `exit ${code}`);
+        rejectPromise(new Error(`cat-file ${oid}: ${errText}`));
+      }
+    });
+  });
+  blobHeadCache.set(oid, buf);
+  return buf;
+}
+
+// 2. §37.11 п.1: .gitattributes whitelist at any depth
+const unsafeAttrHits = [];
+for (const rec of inventory) {
+  if ((rec.status !== "A" && rec.status !== "M" && rec.status !== "T") || !scan.isGitattributesPath(rec.path)) continue;
+  if (rec.newMode !== "100644") {
+    unsafeAttrHits.push(`${rec.path}:1 → mode-${rec.newMode}`);
+    continue;
+  }
+  let bytes;
+  try {
+    bytes = readStagedBlob(rec.newOid);
+  } catch (err) {
+    failScan("patchFailed", { error: err?.message ?? String(err) });
+  }
+  for (const hit of scan.unsafeGitattributes(bytes)) {
+    unsafeAttrHits.push(`${rec.path}:${hit.line} → ${hit.attr}`);
+  }
+}
+if (unsafeAttrHits.length > 0) {
+  failScan("attributesUnsafe", { list: unsafeAttrHits.join("\n") });
+}
+
+// 3. §37.11 п.2: effective diff/filter attributes via check-attr --cached
+if (inventory.length > 0) {
+  const caRes = gitScan(
+    ["check-attr", "-z", "--stdin", "--cached", "diff", "filter"],
+    { input: inventory.map((r) => r.path).join("\0") + "\0" },
+  );
+  if (caRes.status !== 0 || caRes.signal || caRes.error) {
+    const errText = caRes.error?.message || caRes.stderr?.trim() || `exit ${caRes.status}`;
+    failScan("patchFailed", { error: errText });
+  }
+  const tokens = (caRes.stdout ?? "").split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
+  if (tokens.length % 3 !== 0) {
+    failScan("patchFailed", { error: "malformed check-attr -z output" });
+  }
+  const attrMap = new Map();
+  for (let i = 0; i < tokens.length; i += 3) {
+    const p = tokens[i];
+    const attr = tokens[i + 1];
+    const val = tokens[i + 2];
+    let cur = attrMap.get(p);
+    if (!cur) {
+      cur = {};
+      attrMap.set(p, cur);
+    }
+    cur[attr] = val;
+  }
+  const hideHits = [];
+  for (const rec of inventory) {
+    const attrs = attrMap.get(rec.path);
+    // §37.11 п.2: check-attr answers every requested attribute for every
+    // path — a missing path/attribute is an incomplete check, not a pass.
+    if (!attrs || attrs.diff === undefined || attrs.filter === undefined) {
+      failScan("patchFailed", { error: "check-attr answer is missing a requested path" });
+    }
+    if (rec.status !== "A" && rec.status !== "M" && rec.status !== "T") continue;
+    if (attrs.filter && attrs.filter !== "unspecified") {
+      hideHits.push(`${rec.path} → filter=${attrs.filter}`);
+      continue;
+    }
+    if (attrs.diff && attrs.diff !== "unspecified" && attrs.diff !== "set" && rec.newMode !== "160000") {
+      let bytes;
+      try {
+        bytes = await readStagedBlobHead(rec.newOid);
+      } catch (err) {
+        failScan("patchFailed", { error: err?.message ?? String(err) });
+      }
+      if (scan.isGitTextBlob(bytes)) {
+        hideHits.push(`${rec.path} → diff=${attrs.diff}`);
+      }
+    }
+  }
+  if (hideHits.length > 0) {
+    failScan("attributesHide", { list: hideHits.join("\n") });
+  }
+}
+
+// 4. Staged diff (`-U0`) with controlled config and ENOBUFS/failure refusal (§37.12 п.2)
+const diff = gitScan(
+  ["diff", "--cached", "-U0", "--diff-filter=ACMRT", ...scan.SCAN_DIFF_FLAGS],
+  { maxBuffer: DIFF_MAX_BUFFER },
+);
+if (diff.error?.code === "ENOBUFS") {
+  failScan("patchTooLarge");
+}
+if (diff.status !== 0 || diff.signal || diff.error) {
+  const errText = diff.error?.message || diff.stderr?.trim() || (diff.signal ? `signal ${diff.signal}` : `exit ${diff.status}`);
+  failScan("patchFailed", { error: errText });
+}
+const diffText = diff.stdout ?? "";
+let parsedPatch;
+try {
+  parsedPatch = scan.parsePatchWithCompleteness(diffText);
+} catch (err) {
+  failScan("patchFailed", { error: err?.message ?? String(err) });
+}
+
+// 5. §37.12 п.2: patch completeness check BEFORE early exits
+const hiddenPaths = [];
+for (const rec of inventory) {
+  if ((rec.status === "A" || rec.status === "M" || rec.status === "T") && (rec.status === "T" || rec.newOid !== rec.oldOid) && rec.newMode !== "160000") {
+    let bytes;
+    try {
+      bytes = await readStagedBlobHead(rec.newOid);
+    } catch (err) {
+      failScan("patchFailed", { error: err?.message ?? String(err) });
+    }
+    if (bytes.length > 0 && scan.isGitTextBlob(bytes) && !parsedPatch.filesWithValidHunk.has(rec.path)) {
+      hiddenPaths.push(rec.path);
+    }
+  }
+}
+if (hiddenPaths.length > 0) {
+  failScan("patchHidden", { paths: hiddenPaths.join(", ") });
+}
+
+if (!diffText.trim()) process.exit(chainLocal());
+const added = parsedPatch.addedLines;
 if (!added.length) process.exit(chainLocal());
 
 const findings = scan.scanAddedLinesCore(added, {

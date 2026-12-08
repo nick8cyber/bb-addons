@@ -930,7 +930,13 @@ test("public release-audit receives only the canonical Git diff", async () => {
   const textconvMarker = "/fixture/local-textconv-output";
   zlGitR(repo, ["config", "diff.external", "printf '" + externalMarker + "\\n'"]);
   zlGitR(repo, ["config", "diff.fixture.textconv", "printf '" + textconvMarker + "\\n'"]);
-  writeFileSync(join(repo, ".git", "info", "attributes"), "f.txt diff=fixture\n");
+  // §37.11 п.2: diff=<driver> на текстовом файле блокируется ещё в scanReleaseRange
+  // (attribute-hides-content), поэтому драйвер вешаем на бинарный по содержимому blob —
+  // textconv для него git всё равно вызывает.
+  writeFileSync(join(repo, "b.bin"), Buffer.from([0, 1, 2]));
+  zlGitR(repo, ["add", "b.bin"]);
+  zlGitR(repo, ["commit", "-m", "feat: binary fixture"]);
+  writeFileSync(join(repo, ".git", "info", "attributes"), "b.bin diff=fixture\n");
   const range = ["origin/main", "HEAD"];
   assert.ok(zlGitR(repo, ["diff", "--ext-diff", "--no-textconv", ...range]).includes(externalMarker));
   assert.ok(zlGitR(repo, ["diff", "--no-ext-diff", "--textconv", ...range]).includes(textconvMarker));

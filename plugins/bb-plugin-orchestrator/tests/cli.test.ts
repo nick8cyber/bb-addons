@@ -2291,7 +2291,7 @@ test("§18.6: the 2500 limit applies to the REAL handoffPath", async () => {
   // the document is ignored whole and the mandatory tail stays
   const host = await hostWith({
     handoffPath: "/" + "p".repeat(255),
-    roleTexts: JSON.stringify({ orchestrator: "y".repeat(500) }),
+    roleTexts: JSON.stringify({ orchestrator: "y".repeat(650) }),
   });
   assert.match(
     host.harness.needsConfigurationMessages.join(" "),

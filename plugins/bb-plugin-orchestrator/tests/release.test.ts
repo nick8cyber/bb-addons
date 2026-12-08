@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cpSync, chmodSync, existsSync, realpathSync, readdirSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
+import { cpSync, chmodSync, existsSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -46,6 +46,8 @@ import {
   repoMainDir,
   resolveEffectiveReleasePublic,
   parseGithubOrigin,
+  commitRange,
+  writeAuditPacket,
   type ReleaseDeps,
   type ReleaseThreads,
 } from "../src/release.js";
@@ -10853,4 +10855,361 @@ test("PLUG-466 step 5: audit packet header — status, source and effective leak
     await packetHeader(PRIVATE_DEFAULTS_CFG({ public: false }), { lang: "en" }),
     "- Repository visibility: confirmed private (source: config); leaks.machine=warn, leaks.bbIds=warn",
   );
+});
+
+test("§37.14: release on empty origin refuses with remote-empty before creating release row or token", async () => {
+  const base = makeTempDir("rel-empty-");
+  const origin = join(base, "empty.git");
+  const repo = join(base, "wt");
+  execFileSync("git", ["init", "--bare", origin]);
+  execFileSync("git", ["init", "-q", "-b", "feat-x", repo]);
+  execFileSync("git", ["-C", repo, "config", "user.name", "Agent"]);
+  execFileSync("git", ["-C", repo, "config", "user.email", "agent@x.io"]);
+  writeFileSync(join(repo, "README.md"), "hello\n");
+  execFileSync("git", ["-C", repo, "add", "README.md"]);
+  execFileSync("git", ["-C", repo, "commit", "-q", "-m", "feat: x"]);
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", origin]);
+
+  const { deps, store, db, tmp } = makeDeps(repo);
+  const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+    () => null,
+    (e) => e as OrchestratorError,
+  );
+  assert.equal(err?.code, "remote-empty");
+  assert.match(err?.hint ?? "", /bootstrap/);
+  assert.doesNotMatch(err?.hint ?? "", /--no-verify/);
+  assert.equal((db.prepare("SELECT COUNT(*) as c FROM releases").get() as { c: number }).c, 0);
+  assert.deepEqual(readdirSync(tmp).filter((f) => f.startsWith("push-token")), []);
+  assert.equal(store.releasesByStatuses(["pending", "scan", "audit", "published"]).length, 0);
+});
+
+test("§37.11 / §37.12 / §37.14: release blocks unsafe .gitattributes, evil merge, and core.bigFileThreshold=1 hides nothing in step 5 or step 7", async () => {
+  // 1) Unsafe .gitattributes + secret -> release-refused before audit packet or auditor spawn
+  {
+    const { repo } = makeRepo();
+    writeFileSync(join(repo, ".gitattributes"), "* -diff\n");
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    writeFileSync(join(repo, "docs/a.md"), `k=${LEAK_GHP_SECRET}\n`);
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "unsafe attr"]);
+    const pktDir = mkdtempSync(join(tmpdir(), "pkt-unsafe-"));
+    const { deps, spawnCalls } = makeDeps(repo);
+    deps.packetDir = () => pktDir;
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /gitattributes-unsafe/);
+    assert.equal(readdirSync(pktDir).length, 0);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 2) core.bigFileThreshold=1: step 5 audit packet carries real diff lines, AND step 7 catches post-audit info/attributes hiding
+  {
+    const { repo } = makeRepo();
+    execFileSync("git", ["-C", repo, "config", "core.bigFileThreshold", "1"]);
+    const pktDir = mkdtempSync(join(tmpdir(), "pkt-bft-"));
+    const { deps, store, sent } = makeDeps(repo, { auditVerdict: '{"verdict":"APPROVE","findings":[]}' });
+    deps.packetDir = () => pktDir;
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    const pktFile = readdirSync(pktDir).find((f) => /^release-\d+-audit\.md$/.test(f))!;
+    const packet = readFileSync(join(pktDir, pktFile), "utf8");
+    assert.match(packet, /\+hello/);
+    assert.doesNotMatch(packet, /Binary files/);
+
+    // Now poison info/attributes before step 7 post-publish scan -> step 7 rescan reports attribute-hides-content!
+    mkdirSync(join(repo, ".git/info"), { recursive: true });
+    writeFileSync(join(repo, ".git/info/attributes"), "* -diff\n");
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.ok(sent.some((m) => m.includes("attribute-hides-content")), `expected step 7 rescan alert, got: ${JSON.stringify(sent)}`);
+  }
+
+  // 3) Evil merge resolution secret deleted before HEAD -> refused before step 5
+  {
+    const { repo } = makeRepo();
+    const baseRev = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    execFileSync("git", ["-C", repo, "checkout", "-q", "-b", "side", baseRev]);
+    writeFileSync(join(repo, "s.txt"), "s\n");
+    execFileSync("git", ["-C", repo, "add", "s.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "side"]);
+    execFileSync("git", ["-C", repo, "checkout", "-q", "feat-x"]);
+    execFileSync("git", ["-C", repo, "merge", "--no-commit", "--no-ff", "side"]);
+    writeFileSync(join(repo, "evil.md"), `k=${LEAK_GHP_SECRET}\n`);
+    execFileSync("git", ["-C", repo, "add", "evil.md"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "evil merge"]);
+    execFileSync("git", ["-C", repo, "rm", "-q", "evil.md"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "drop evil"]);
+
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /evil\.md/);
+    assert.equal(spawnCalls.length, 0);
+  }
+});
+
+test("§37.12 / PLUG-478: commitRange and release step 4/7 structurally parse git cat-file commit across \\x1e, \\x1f, and control bytes in author/committer", async () => {
+  // 1) commitRange preserves \\x1e and \\x1f in body and control bytes in author/committer without truncation or field shifting
+  {
+    const { repo } = makeRepo();
+    const baseRev = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const tree = execFileSync("git", ["-C", repo, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" }).trim();
+    const sha1 = execFileSync(
+      "git",
+      ["-C", repo, "commit-tree", tree, "-p", baseRev, "-m", `clean\n\x1einjected\n${LEAK_PERSONAL_EMAIL}\n\x1f${LEAK_HOME_PATH}`],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Agent\x1eEvil",
+          GIT_AUTHOR_EMAIL: "agent@x.io",
+          GIT_COMMITTER_NAME: "Agent\x1fEvil",
+          GIT_COMMITTER_EMAIL: LEAK_PERSONAL_EMAIL,
+        },
+      },
+    ).trim();
+    execFileSync("git", ["-C", repo, "update-ref", "refs/heads/feat-x", sha1]);
+    const { deps } = makeDeps(repo);
+    const commits = await commitRange(deps, repo, baseRev, sha1);
+    const found = commits.find((c) => c.sha === sha1);
+    assert.ok(found, "commit with \\x1e in author and body must not be skipped");
+    assert.equal(found!.authorName, "Agent\x1eEvil");
+    assert.equal(found!.authorEmail, "agent@x.io");
+    assert.equal(found!.committerName, "Agent\x1fEvil");
+    assert.equal(found!.committerEmail, LEAK_PERSONAL_EMAIL);
+    assert.ok(found!.body.includes(LEAK_PERSONAL_EMAIL));
+    assert.ok(found!.body.includes(LEAK_HOME_PATH));
+  }
+
+  // 2) Step 4 refuses commit with personal email hidden after \\x1e in message (even with matching author/committer)
+  {
+    const { repo } = makeRepo();
+    execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", `clean subject\n\x1einjected\n${LEAK_PERSONAL_EMAIL}`]);
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /personal-email/);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 3) Step 4 refuses commit with control byte in author/committer + personal email (no silent skip or field shift)
+  {
+    const { repo } = makeRepo();
+    const headRev = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const tree = execFileSync("git", ["-C", repo, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" }).trim();
+    const badSha = execFileSync(
+      "git",
+      ["-C", repo, "commit-tree", tree, "-p", headRev, "-m", `clean\n\x1f${LEAK_HOME_PATH}`],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Agent\x1fSpoof",
+          GIT_AUTHOR_EMAIL: LEAK_PERSONAL_EMAIL,
+          GIT_COMMITTER_NAME: "Agent\x1eSpoof",
+          GIT_COMMITTER_EMAIL: "agent@x.io",
+        },
+      },
+    ).trim();
+    execFileSync("git", ["-C", repo, "update-ref", "refs/heads/feat-x", badSha]);
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /commit-identity/);
+    assert.match(err?.message ?? "", /home-path/);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 4) Malformed cat-file commit fails closed with scan-failed (never skipped)
+  {
+    const { repo } = makeRepo();
+    const baseRev = execFileSync("git", ["-C", repo, "rev-parse", "origin/main"], { encoding: "utf8" }).trim();
+    const headRev = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const badCmd: CmdRunner = {
+      async run(file, args) {
+        if (file === "git" && args.includes("cat-file") && args.includes("commit")) {
+          return { exitCode: 0, stdout: "tree " + "a".repeat(40) + "\nno-blank-line", stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: `${headRev}\n`, stderr: "", timedOut: false };
+      },
+    };
+    await assert.rejects(
+      commitRange({ cmd: badCmd }, repo, baseRev, headRev),
+      (e: unknown) => e instanceof OrchestratorError && e.code === "scan-failed",
+    );
+  }
+});
+
+test("§37.12 / PLUG-478: step 4 & step 7 reject non-ASCII-compatible commit encoding (UTF-16LE) and catch typechange T hidden by -diff", async () => {
+  // 1) Step 4 refuses commit with i18n.commitEncoding=UTF-16LE + even-length ASCII body + personal email + /home path
+  {
+    const { repo } = makeRepo();
+    writeFileSync(join(repo, "clean.txt"), "ok\n");
+    execFileSync("git", ["-C", repo, "add", "clean.txt"]);
+    let msg = `fix ${LEAK_PERSONAL_EMAIL} ${LEAK_HOME_PATH}`;
+    if ((Buffer.byteLength(msg, "utf8") + 1) % 2 !== 0) msg += "x";
+    execFileSync("git", ["-C", repo, "-c", "i18n.commitEncoding=UTF-16LE", "commit", "-q", "-m", msg]);
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "scan-failed");
+    assert.match(err?.message ?? "", /encoding/i);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 2) Step 7 (rescan) catches UTF-16LE commit in pushed range (never silent)
+  {
+    const { repo } = makeRepo();
+    const { deps, store, sent } = makeDeps(repo, { auditVerdict: '{"verdict":"APPROVE","findings":[]}' });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+
+    // Inject a commit with i18n.commitEncoding=UTF-16LE into the pushed range before step 7 rescan
+    const featHead = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const tree = execFileSync("git", ["-C", repo, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" }).trim();
+    let msg = `note ${LEAK_PERSONAL_EMAIL} ${LEAK_HOME_PATH}`;
+    if ((Buffer.byteLength(msg, "utf8") + 1) % 2 !== 0) msg += "x";
+    const badSha = execFileSync(
+      "git",
+      ["-C", repo, "-c", "i18n.commitEncoding=UTF-16LE", "commit-tree", tree, "-p", featHead, "-m", msg],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Agent",
+          GIT_AUTHOR_EMAIL: "agent@x.io",
+          GIT_COMMITTER_NAME: "Agent",
+          GIT_COMMITTER_EMAIL: "agent@x.io",
+        },
+      },
+    ).trim();
+    execFileSync("git", ["-C", repo, "update-ref", "refs/heads/feat-x", badSha]);
+    const rel = store.releasesByStatuses(["auditing"])[0]!;
+    store.updateRelease(rel.id, { headSha: badSha });
+
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.ok(
+      sent.some((m) => /encoding|scan-failed/i.test(m)),
+      `expected step 7 rescan failure alert for UTF-16LE encoding, got: ${JSON.stringify(sent)}`,
+    );
+  }
+
+  // 3) Step 4 refuses regular -> symlink -> regular with secret -> deleted + info/attributes '* -diff'
+  {
+    const { repo } = makeRepo();
+    writeFileSync(join(repo, "t.txt"), "init\n");
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add t.txt"]);
+    rmSync(join(repo, "t.txt"));
+    symlinkSync("target.txt", join(repo, "t.txt"));
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "to symlink"]);
+    rmSync(join(repo, "t.txt"));
+    writeFileSync(join(repo, "t.txt"), `k=${LEAK_GHP_SECRET}\n`);
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "back to regular with secret"]);
+    rmSync(join(repo, "t.txt"));
+    execFileSync("git", ["-C", repo, "rm", "-q", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "delete t.txt"]);
+
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "* -diff\n");
+
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /attribute-hides-content/);
+    assert.match(err?.message ?? "", /patch-hides-content/);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 4) Step 7 (rescan) catches typechange T hidden by info/attributes '* -diff'
+  {
+    const { repo } = makeRepo();
+    writeFileSync(join(repo, "t.txt"), "init\n");
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add t.txt"]);
+    rmSync(join(repo, "t.txt"));
+    symlinkSync("target.txt", join(repo, "t.txt"));
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "to symlink"]);
+    rmSync(join(repo, "t.txt"));
+    writeFileSync(join(repo, "t.txt"), "clean back to regular\n");
+    execFileSync("git", ["-C", repo, "add", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "back to regular clean"]);
+    rmSync(join(repo, "t.txt"));
+    execFileSync("git", ["-C", repo, "rm", "-q", "t.txt"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "delete t.txt"]);
+
+    const { deps, store, sent } = makeDeps(repo, { auditVerdict: '{"verdict":"APPROVE","findings":[]}' });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "* -diff\n");
+
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.ok(
+      sent.some((m) => m.includes("attribute-hides-content") && m.includes("patch-hides-content")),
+      `expected step 7 rescan alert for typechange T, got: ${JSON.stringify(sent)}`,
+    );
+  }
+
+  // 5) Audit packet includes [raw-utf8] alongside decoded body for ASCII-compatible non-UTF-8 encoding
+  {
+    const { repo } = makeRepo();
+    const pktDir = mkdtempSync(join(tmpdir(), "pkt-enc-"));
+    const { deps } = makeDeps(repo);
+    deps.packetDir = () => pktDir;
+    const headRev = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const pkt = await writeAuditPacket(deps, {
+      release: { id: 99 } as any,
+      baseSha: "a".repeat(40),
+      headSha: headRev,
+      commits: [
+        {
+          sha: headRev,
+          authorName: "Agent",
+          authorEmail: "agent@x.io",
+          committerName: "Agent",
+          committerEmail: "agent@x.io",
+          body: "decoded text",
+          rawBody: "raw utf8 text",
+        },
+      ],
+      changed: [],
+      diff: "",
+      docs: [],
+      findings: [],
+      effectivePublic: true,
+      visibilitySource: "fail-closed",
+      leaks: { machine: "block", bbIds: "block" },
+    });
+    const pktBody = readFileSync(pkt.path, "utf8");
+    assert.match(pktBody, /decoded text/);
+    assert.match(pktBody, /\[raw-utf8\]/);
+    assert.match(pktBody, /raw utf8 text/);
+  }
 });

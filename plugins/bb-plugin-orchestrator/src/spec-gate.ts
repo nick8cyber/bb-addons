@@ -26,6 +26,14 @@ import {
   normalizeAcceptanceDir,
   type ResolvedProject,
 } from "./release-config.js";
+import { probeRemoteEmpty } from "./upstream.js";
+import { T_RU, type T } from "./i18n/index.js";
+import {
+  SCAN_DIFF_FLAGS,
+  parseRawDiffZ,
+  unsafeGitattributes,
+  type RawDiffEntry,
+} from "../hooks/leak-scan.js";
 
 export type SpecWorkKind = "behavior_change" | "bugfix" | "mechanical";
 
@@ -162,8 +170,21 @@ function hasCodeExtension(cleanPath: string): boolean {
   return CODE_EXTENSIONS.some((ext) => cleanPath.endsWith(ext));
 }
 
+/** §37.9 (PLUG-478): root repository configuration files allowed alongside specs. */
+export function isRepoConfigCompanionPath(p: string): boolean {
+  if (typeof p !== "string" || p.length === 0) return false;
+  let clean = p.replace(/\\/g, "/");
+  while (clean.startsWith("./")) clean = clean.slice(2);
+  return (
+    clean === ".gitignore" ||
+    clean === ".gitattributes" ||
+    clean === ".editorconfig"
+  );
+}
+
 /** §31.9 (PLUG-461): non-normative companion documentation next to a spec/ADR. */
 export function isCompanionDocPath(p: string): boolean {
+  if (isRepoConfigCompanionPath(p)) return true;
   const clean = p.replace(/\\/g, "/").toLowerCase();
   if (isDocOrSpecPath(clean) || isCodePath(clean) || hasCodeExtension(clean)) {
     return false;
@@ -708,6 +729,7 @@ export interface SpecReviewRangeResult {
   companionDocPaths: string[];
   blockingPaths: string[];
   codePaths: string[];
+  blockingReasons?: Record<string, string>;
 }
 
 function emptySpecReviewRange(reason: SpecReviewRangeReason): SpecReviewRangeResult {
@@ -759,6 +781,8 @@ export async function inspectSpecReviewRange(
     }
   };
 
+  const blockingReasons: Record<string, string> = {};
+
   const result = (ok: boolean, reason?: SpecReviewRangeReason): SpecReviewRangeResult => {
     const codePaths = [...codeSet];
     const blockingPaths = [
@@ -772,6 +796,7 @@ export async function inspectSpecReviewRange(
       companionDocPaths: [...companionSet],
       blockingPaths,
       codePaths,
+      ...(Object.keys(blockingReasons).length > 0 ? { blockingReasons } : {}),
     };
   };
 
@@ -831,6 +856,89 @@ export async function inspectSpecReviewRange(
       .map((s) => s.trim())
       .filter((s) => Boolean(s) && !isIgnoredSpecReviewMarker(s));
     for (const file of changedFiles) classify(file, true);
+
+    // 4) §37.9 & §37.11: root `.gitattributes` stays companion ONLY when EVERY
+    // version touched in the range passes `unsafeGitattributes`.
+    const rootAttrTouched =
+      companionSet.has(".gitattributes") ||
+      allRangeFiles.some((f) => f === ".gitattributes") ||
+      changedFiles.some((f) => f === ".gitattributes");
+    if (rootAttrTouched) {
+      const revListRes = await cmd.run(
+        "git",
+        ["rev-list", "--parents", `${baseSha}..${headSha}`],
+        { cwd: repoRoot },
+      );
+      if (revListRes.timedOut || revListRes.exitCode !== 0) return result(false, "git-error");
+      const attrBlobs: RawDiffEntry[] = [];
+      for (const line of revListRes.stdout.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [sha, ...parents] = trimmed.split(/\s+/);
+        if (!sha) continue;
+        if (parents.length <= 1) {
+          const dt = await cmd.run(
+            "git",
+            ["diff-tree", "-r", "--root", "--raw", "-z", "--no-abbrev", "--no-commit-id", ...SCAN_DIFF_FLAGS, sha],
+            { cwd: repoRoot, encoding: "buffer" },
+          );
+          if (dt.timedOut || dt.exitCode !== 0) return result(false, "git-error");
+          let entries: RawDiffEntry[];
+          try {
+            entries = parseRawDiffZ(dt.stdoutBuffer ?? dt.stdout);
+          } catch {
+            return result(false, "git-error");
+          }
+          for (const e of entries) {
+            if ((e.status === "A" || e.status === "M" || e.status === "T") && e.path === ".gitattributes") {
+              attrBlobs.push(e);
+            }
+          }
+        } else {
+          // Merge commit: check only E(M) versions of `.gitattributes`
+          const parentHits: Array<RawDiffEntry | undefined> = [];
+          for (const p of parents) {
+            const dt = await cmd.run(
+              "git",
+              ["diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-commit-id", ...SCAN_DIFF_FLAGS, p, sha],
+              { cwd: repoRoot, encoding: "buffer" },
+            );
+            if (dt.timedOut || dt.exitCode !== 0) return result(false, "git-error");
+            let entries: RawDiffEntry[];
+            try {
+              entries = parseRawDiffZ(dt.stdoutBuffer ?? dt.stdout);
+            } catch {
+              return result(false, "git-error");
+            }
+            parentHits.push(
+              entries.find((e) => (e.status === "A" || e.status === "M" || e.status === "T") && e.path === ".gitattributes"),
+            );
+          }
+          if (parentHits.every(Boolean)) {
+            attrBlobs.push(parentHits[0]!);
+          }
+        }
+      }
+      for (const entry of attrBlobs) {
+        let unsafe = entry.newMode !== "100644";
+        if (!unsafe) {
+          const blob = await cmd.run(
+            "git",
+            ["cat-file", "blob", entry.newOid],
+            { cwd: repoRoot, encoding: "buffer" },
+          );
+          if (blob.timedOut || blob.exitCode !== 0) return result(false, "git-error");
+          const bytes = blob.stdoutBuffer ?? Buffer.from(blob.stdout, "utf8");
+          if (unsafeGitattributes(bytes).length > 0) unsafe = true;
+        }
+        if (unsafe) {
+          companionSet.delete(".gitattributes");
+          blockingSet.add(".gitattributes");
+          blockingReasons[".gitattributes"] = "gitattributes-unsafe";
+          break;
+        }
+      }
+    }
 
     if (blockingSet.size > 0) return result(false, "blocking-paths");
     if (changedFiles.length === 0) return result(false, "empty-diff");
@@ -1530,7 +1638,9 @@ export async function resolveSpecGateBase(input: {
           (input.project as any)?.baseBranch ??
           (input.policy as any)?.baseBranch,
       });
-    } catch {}
+    } catch (err: any) {
+      if (err?.code === "remote-empty") throw err;
+    }
   }
   return { presetName, baseBranchName: presetBaseBranch, baseSha };
 }
@@ -1546,8 +1656,10 @@ export async function resolveExecutorBaseSha(opts: {
   baseBranch?: string | null;
   baseBranchName?: string | null;
   fetchRemote?: boolean;
+  t?: T;
 }): Promise<string> {
   const { cmd, repoRoot, from } = opts;
+  const t = opts.t ?? T_RU;
   if (!cmd) throw new Error("git runner required");
   const cwd = repoRoot;
 
@@ -1596,6 +1708,14 @@ export async function resolveExecutorBaseSha(opts: {
       return probe.stdout.trim();
     }
     if (hasOrigin) {
+      const probeRemote = await probeRemoteEmpty(cmd, cwd);
+      if (probeRemote.state === "empty") {
+        throw new OrchestratorError(
+          "remote-empty",
+          t("remoteEmpty.message"),
+          t("remoteEmpty.hint"),
+        );
+      }
       throw new OrchestratorError(
         "spec-gate-violation",
         `spec-gate-violation: не удалось разрешить базовый коммит origin/${base} в репозитории ${cwd}`,
@@ -1644,6 +1764,14 @@ export async function resolveExecutorBaseSha(opts: {
   }
 
   if (hasOrigin) {
+    const probeRemote = await probeRemoteEmpty(cmd, cwd);
+    if (probeRemote.state === "empty") {
+      throw new OrchestratorError(
+        "remote-empty",
+        t("remoteEmpty.message"),
+        t("remoteEmpty.hint"),
+      );
+    }
     throw new OrchestratorError(
       "spec-gate-violation",
       `spec-gate-violation: не удалось разрешить базовую ветку origin в репозитории ${cwd}`,
@@ -2107,6 +2235,7 @@ export async function verifySpecBeforeCodeGate(
           (input.project as any)?.baseBranch,
       });
     } catch (err: any) {
+      if (err?.code === "remote-empty") throw err;
       baseShaError = err;
     }
   }

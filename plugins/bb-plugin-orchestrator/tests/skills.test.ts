@@ -128,3 +128,13 @@ test("§35.8 coordinator skills document direct and strict modes in both languag
   assert.match(ru, /Не переключай ветки в общей копии проекта/);
   assert.match(en, /Never switch branches in the shared project checkout/);
 });
+
+test("§37.10 (PLUG-478): coordinator skills document bootstrap exception for remote-empty and never suggest --no-verify", () => {
+  const en = readFileSync(new URL("../skills/orchestrator-coordinator/SKILL.md", import.meta.url), "utf8");
+  const ru = readFileSync(new URL("../skills/orchestrator-coordinator-ru/SKILL.md", import.meta.url), "utf8");
+  for (const [name, text] of [["en", en], ["ru", ru]] as const) {
+    assert.match(text, /bb orchestrator bootstrap/, `${name} missing bootstrap`);
+    assert.match(text, /remote-empty/, `${name} missing remote-empty`);
+    assert.doesNotMatch(text, /`git push[^`]*--no-verify`/, `${name} must never have --no-verify inside command code span`);
+  }
+});

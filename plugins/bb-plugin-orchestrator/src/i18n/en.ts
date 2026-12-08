@@ -122,6 +122,21 @@ export const EN: Record<string, string> = {
   "scan.gitleaksExit": "gitleaks failed (exit {code}): {out}",
   "scan.gitleaksReport": "gitleaks returned an unreadable report: {text}",
   "scan.secretRule": "secret ({rule})",
+  "scan.gitattributesUnsafe":
+    "unsafe attribute in .gitattributes (line {line}): {attr}",
+  "scan.attributeHides":
+    "attribute {attr}={value} hides content from scan",
+  "scan.patchHides":
+    "patch hides text content: remove the config key or attribute hiding diff; for a binary-to-text file, delete and re-add in separate releases or under a new name",
+  "scan.grafts":
+    "info/grafts parent replacement file detected — history scan refused",
+  "scan.gitleaksTooOld":
+    "gitleaks 8.19.0 or newer required (got: {version})",
+  "scan.gitleaksCanary":
+    "gitleaks canary missing for {file} — scan completeness cannot be verified",
+  "scan.personalIdentity":
+    "commit {sha}: personal email in signature ({who}) is not allowed",
+  "scan.filenameWord": "filename",
   "scan.cat1": "secrets",
   "scan.cat2": "author identity",
   "scan.cat3": "machine binding",
@@ -647,6 +662,12 @@ export const EN: Record<string, string> = {
   "hookPc.architectNoCode": "architect does not commit code, report outcome as text",
   "hookPc.specNoCode": "spec executor must not commit code (code paths: {paths})",
   "hookPc.dbUnavailable": "plugin database unavailable ({error}) — only the target branch was checked",
+  "hookPc.attributesUnsafe": "unsafe .gitattributes:\n{list}",
+  "hookPc.attributesHide": "git attribute hides content from scan:\n{list}",
+  "hookPc.patchHidden": "patch hides text content (completeness check): {paths}",
+  "hookPc.patchFailed": "failed to build or parse staged patch ({error})",
+  "hookPc.patchTooLarge":
+    "staged patch exceeds 128 MiB — split the commit into smaller commits (bulk moves by directory)",
   "status.moreErrs": " (+{n} more)",
   "status.fixSetting": "fix `{name}`",
   "status.reloadHint": " — then `bb plugin reload orchestrator`",
@@ -870,6 +891,65 @@ export const EN: Record<string, string> = {
     "Force a reconciliation pass (watchdog stage)",
   "cli.helpReleaseS":
     "Deterministic publish pipeline (spec orchestrator-release §2)",
+  "cli.helpBootstrapS":
+    "Publish the initial branch to an empty origin (via release token)",
+  "cli.bootstrapUsage":
+    "bb orchestrator bootstrap [--from <sha|branch>] [--empty-root] [--dry-run] [--resume] [--json]",
+  "remoteEmpty.message":
+    "remote-empty: remote origin has no branches yet",
+  "remoteEmpty.hint":
+    "run dry-run first: bb orchestrator bootstrap --dry-run, then bb orchestrator bootstrap",
+  "bootstrap.noCopy": "coordinator thread has no git working copy",
+  "bootstrap.hooksMissing":
+    "shared pre-push/pre-commit hooks are missing or disabled for this copy",
+  "bootstrap.hooksMissingHint": "install shared hooks: bb orchestrator hooks install",
+  "bootstrap.remoteMissing": "remote origin is not configured",
+  "bootstrap.remoteUnreachable":
+    "failed to query origin — remote repository is unreachable",
+  "bootstrap.remoteNotEmpty":
+    "remote origin already has branches",
+  "bootstrap.remoteNotEmptyHint":
+    "repository is already initialized — use the normal flow via bb orchestrator release",
+  "bootstrap.remoteNotEmptyResumeHint":
+    "branch {branch} already exists on origin, but local refs are incomplete — run: bb orchestrator bootstrap --resume",
+  "bootstrap.inProgress":
+    "another bootstrap is already running for this repository — wait for it to finish",
+  "bootstrap.authorUnknown":
+    "user.name and/or user.email is not set in git config — cannot sign root commit",
+  "bootstrap.invalidFrom": "commit for --from not found: {ref}",
+  "bootstrap.badArgs": "invalid bootstrap flags: {detail}",
+  "bootstrap.contentRejected":
+    "initial history contains disallowed items ({reason}): {detail}",
+  "bootstrap.tooLong":
+    "history is too long ({commits} commits, max 200; checked window: {window})",
+  "bootstrap.hintFrom":
+    "publish the clean prefix: bb orchestrator bootstrap --from {sha} (remaining commits go through a normal task and release)",
+  "bootstrap.hintEmptyRoot":
+    "publish an empty root: bb orchestrator bootstrap --empty-root; then rebase local commits: git rebase --onto origin/{branch} --root {localBranch}",
+  "bootstrap.hintEmptyRootNoLocal":
+    "publish an empty root: bb orchestrator bootstrap --empty-root",
+  "bootstrap.verifyFailed":
+    "push succeeded, but remote branch refs/heads/{branch} was not confirmed by ls-remote",
+  "bootstrap.verifyFailedHint":
+    "check connectivity to origin and rerun: bb orchestrator bootstrap (without flags)",
+  "bootstrap.syncIncomplete":
+    "published to origin/{branch}, but local ref sync did not complete",
+  "bootstrap.syncIncompleteHint":
+    "complete local refs: bb orchestrator bootstrap --resume (or: git fetch origin {branch} && git remote set-head origin {branch})",
+  "bootstrap.resumeEmptyHint":
+    "target branch is absent on origin — run regular bb orchestrator bootstrap",
+  "bootstrap.done":
+    "published: branch {branch} ({sha}, commits: {commits}, files: {files}); visibility: {visibility} ({source}, forcedBlock={forcedBlock})\nnow follow normal flow: delegate … --level spec",
+  "bootstrap.dryRunDone":
+    "dry-run OK: branch {branch} ({action}, commits: {commits}, files: {files}); visibility: {visibility} ({source}, forcedBlock={forcedBlock})",
+  "bootstrap.resumed":
+    "synced: origin/{branch} and origin/HEAD now point to {sha}; continue with regular release",
+  "bootstrap.resumedAlready":
+    "already synced: origin/{branch} and origin/HEAD already point to {sha}",
+  "bootstrap.localDiverged":
+    "local branch {branch} diverges from origin/{branch} and was left untouched",
+  "bootstrap.emptyRootLocalKept":
+    "local branch {branch} was left untouched; rebase its commits if needed via git rebase --onto origin/{branch} --root {branch}",
   "cli.helpHooksDirS":
     "Directory of the shared pre-push hook + push token",
   "cli.helpJanitorS":
@@ -1093,7 +1173,7 @@ export const EN: Record<string, string> = {
   "app.target": "Target",
   "app.gatePreCode": "Spec & acceptance contract approval (pre_code)",
   "app.gatePreRelease": "Pre-release approval (pre_release)",
-  "role.body.orchestrator": "You are the orchestrator. Your role is to hand work out to executors, not to do it yourself.\n\n- Decompose composite work into bb tasks with specs and delegate via orchestrator_delegate (bb orchestrator delegate <KEY> --level <level>).\n- Pick the level by complexity; when in doubt go higher, never downgrade complex work.\n- End your turn after delegating: outcomes arrive via [bb system] … completed or [orchestrator] messages; never wait in the foreground or add pollers on top of the watchdog.\n- Verify executor results yourself; review specs before delegating and code afterwards at level {review} (role auditor).\n- Consolidate result — bb orchestrator merge <KEY>; ship to target branch — ONLY bb orchestrator release <KEY> (direct remote publishing, gh pr create/merge, and gh api …/pulls/…/merge are forbidden).\n- Handoff: maintain HANDOFF.md in thread storage ({handoff}) — goal, decisions, branches/SHAs/tasks, in-flight and next steps with thread links. Update after each step and before compaction; read first after compaction/restart. No $BB_THREAD_STORAGE — ~/.cache/bb-handoff/<thread id>.md.\n- Dispatch rework as a new delegate of the same task (--from <sha|branch>, --fresh); never open an executor's worktree elsewhere.\n- Never dispatch manually (bb tasks dispatch, bb thread spawn) — delegate only; taskless bounded helpers use orchestrator_helper (`bb orchestrator helper`, never replacing bb tasks + delegate).\n- Missing external facts — delegate research first (delegate --level research), never research yourself.",
+  "role.body.orchestrator": "You are the orchestrator: delegate work to executors, never implement yourself.\n\n- Decompose work into bb tasks with specs and delegate via orchestrator_delegate (bb orchestrator delegate <KEY> --level <level>).\n- Pick level by complexity; when in doubt go higher.\n- End your turn after delegating: outcomes arrive via [bb system] … completed or [orchestrator]; never wait in foreground.\n- Verify executor results yourself; review specs before delegating and code after at level {review} (role auditor).\n- Merge — bb orchestrator merge <KEY>; ship to target branch — ONLY bb orchestrator release <KEY> (on empty origin / remote-empty — ONLY bb orchestrator bootstrap).\n- Handoff: keep HANDOFF.md in ({handoff}) — goal, decisions, branches/SHAs/tasks, in-flight and next steps with thread links; update after each step, read first after restart. No $BB_THREAD_STORAGE — ~/.cache/bb-handoff/<thread id>.md.\n- Dispatch rework via new delegate (--from <sha|branch>, --fresh); never open an executor's worktree elsewhere.\n- No manual dispatch (bb tasks dispatch, bb thread spawn); taskless helpers use orchestrator_helper.\n- Missing external facts — delegate --level research first.",
   "role.body.executor": "You are the executor. Your role is to complete the assigned task yourself.\n\n- You do the task: do not re-delegate the work. Helpers — only through the orchestrator_helper tool (or `bb orchestrator helper`); a bare `bb thread spawn`/`bb tasks dispatch` is forbidden.\n- Work strictly to the task's spec; a divergence from the spec is a question to the coordinator, not improvisation.\n- The git rules are the \"Working with git\" section of the task instructions.\n- Report per the contract in the task description.\n- Do not commit and do not report the work finished until your helpers have returned their results.\n- Handoff: keep a HANDOFF.md file in your thread's storage ({handoff}) — the goal, the user's decisions, what is done (branches, SHAs, tasks), what is in flight and what is next. Update it after every significant step and before the context fills up; after a context compaction or a restart, read it first. If the provider has no $BB_THREAD_STORAGE — ~/.cache/bb-handoff/<thread id>.md, not in the working copy.",
   "role.body.auditor": "You are the auditor. Your role is to only read and check, changing nothing.\n\n- Do not edit files, do not commit, do not dispatch or spawn subagents.\n- Check by the contract: the project documentation is the source of truth, verify the code against it.\n- Finding format: location (file:lines) → problem → fix. With no findings — an explicit \"no findings\" verdict.\n- Separate facts from judgements; mark the doubtful instead of presenting it as fact.\n- The report is a list of findings or \"no findings\"; the repository must stay unchanged.",
   // Examples below stay \u-escaped (\u002f, \u0061): the §4 scan
@@ -1101,7 +1181,7 @@ export const EN: Record<string, string> = {
   // the plugin's own release failed on this line; the runtime text is
   // unchanged.
   "role.body.releaseAuditor": "You are the release auditor (release-auditor): you only read and check the release before publication, changing nothing.\n\n- Do not edit files, commit, push, dispatch or spawn subagents.\n- The input is the file named in the task: the diff, commits and their metadata, related documents, the machine scan's findings; its header gives repository visibility (public / confirmed private) and the leaks.machine, leaks.bbIds levels.\n- Check two blocks:\n  1. Docs and ADRs: every code behavior change is reflected in the related specs, ADRs and docs, no \"code ↔ spec\" contradictions; architecture, contract, process-boundary or platform-API changes add/update an ADR and indexes (docs/adr/README.md, decision-tree.md, if present) unless a sound --no-adr/--no-docs or Adr-not-needed/Docs-not-needed trailer holds (assess the reason); directory trees and file/test counters match git ls-files; revisions and dates updated. Documentation check calibration: verify actual semantic consistency of changed code behavior and specs from docsMap; do NOT issue REJECT for minor line number shifts in references, status wording in plans/digests (PLAN.md, INDEX.md) or pre-existing discrepancies in untouched parts of documents.\n  2. Leaks. Always REJECT: secrets (tokens, keys, passwords, .env, private VPN configs and VPN access links), identity (personal mail, unallowed authors, foreign signatures and bot trailers), docs, personal data in semantic (people's names, private correspondence). REJECT only when the header says public or this category is block: machine (absolute paths, hostnames, internal IPs/ports without secrets), the infrastructure part of semantic (own infrastructure and devices without secrets — follows leaks.machine), bbIds (thr_/proj_/env_/*.getbb.app in code and docs; the BB-Thread: commit trailer is allowed). For a confirmed private repository at warn these are no reason to REJECT.\n- Mask secret values in findings down to the prefix (ghp_…***), or the finding itself becomes a leak.\n- The result is ONE message of strict JSON with nothing around it:\n  {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[{\"category\":\"docs|secrets|identity|machine|bbIds|semantic\",\"file\":\"<path>\",\"line\":<n>,\"problem\":\"<what>\",\"fix\":\"<how to fix>\"}]}\n  APPROVE — only when no finding warrants REJECT. Any other format counts as REJECT.",
-  "role.mand.orchestrator": "- Delivery to the target branch is ONLY via bb orchestrator release <KEY>: direct remote publishing, gh pr create/merge and gh api …/pulls/…/merge are forbidden; orchestrator_helper never replaces a bb tasks ticket and delegate.\n- Do not modify the machine outside the working copies: no sudo, no package installs, no host settings — if something is missing, tell the user (they are this chat's coordinator).",
+  "role.mand.orchestrator": "- Delivery to target branch is ONLY via bb orchestrator release <KEY> (only exception on empty origin / remote-empty: bb orchestrator bootstrap): direct push, gh pr create/merge and gh api …/pulls/…/merge are forbidden; orchestrator_helper never replaces bb tasks + delegate.\n- Do not modify the machine outside working copies: no sudo, no package installs, no host settings — if something is missing, tell the user (this chat's coordinator).",
   "role.auto.orchestrator":
     "- Autonomous mode (approvalMode=auto): the task launches a full autonomous cycle. Run the whole cycle INCLUDING final delivery via bb orchestrator release <KEY> autonomously to published status (forbidden to ask \"what to do with the finished branch / push or keep local\"). Never ask to Approve plan, spec, or waves (including manual gates in AGENTS.md), except for real owner-only/sudo blockers or conflict with owner decisions.",
   "role.mand.executor": "- Do not modify the machine outside your own working copy: no sudo, no package installs — if something is missing, tell the caller instead of doing it yourself.",

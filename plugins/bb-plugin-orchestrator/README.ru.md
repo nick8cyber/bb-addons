@@ -806,8 +806,11 @@ reloadPlugins: true`, `prBody: "Источник: bb тред {thread}\n\nЗад
   таймауту группе шлётся SIGTERM, затем SIGKILL; уборщик читает
   `/proc/<pid>/cwd`. macOS и Windows не поддерживаются.
 - **Внешние программы.** Обязательные: `git` ≥ 2.39 (`patch-id
-  --verbatim`, `merge-tree --write-tree`) и `gitleaks` — без него шаг
-  машинного скана выкладки отказывает. `gh` — только при
+  --verbatim`, `merge-tree --write-tree`; проверка атрибутов выкладки
+  использует временный индекс вместо `check-attr --source`, поэтому
+  2.39 достаточно) и `gitleaks` — без него шаг машинного скана выкладки
+  отказывает; `bootstrap` нужен `gitleaks` ≥ 8.19.0 (`gitleaks dir` с
+  `--ignore-gitleaks-allow`), на более старом он отказывает. `gh` — только при
   `prProvider: "github"` (на шаге 1 проверяется `gh auth status`);
   `prProvider: "command"`/`"none"` работают без `gh`. Свои программы —
   `postPublish.commands`, `eventHooks`, `prProvider.command` — по

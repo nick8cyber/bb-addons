@@ -17,6 +17,8 @@ export interface CmdRunOptions {
   stdin?: string;
   /** §34.3: Clean environment — only variables in `env` are passed to child. */
   cleanEnv?: boolean;
+  /** Return raw stdout Buffer via `stdoutBuffer` alongside `stdout`. */
+  encoding?: "utf8" | "buffer";
 }
 
 export interface CmdRunner {
@@ -83,6 +85,7 @@ export function createCmd(): CmdRunner {
             timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
             killSignal: "SIGKILL",
             maxBuffer: MAX_BUFFER,
+            ...(opts?.encoding === "buffer" ? { encoding: "buffer" as const } : {}),
           },
           (error, stdout, stderr) => {
             if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -90,17 +93,22 @@ export function createCmd(): CmdRunner {
                 exitCode: 127,
                 stdout: "",
                 stderr: `command not found: ${file}`,
+                ...(opts?.encoding === "buffer" ? { stdoutBuffer: Buffer.alloc(0) } : {}),
               });
               return;
             }
             const timedOut = Boolean(error?.killed);
+            const stdoutBuf = Buffer.isBuffer(stdout) ? stdout : undefined;
+            const stdoutStr = stdoutBuf ? stdoutBuf.toString("utf8") : String(stdout);
+            const stderrStr = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : String(stderr);
             resolve({
               exitCode:
                 typeof error?.code === "number" ? error.code : error ? 1 : 0,
-              stdout: String(stdout),
+              stdout: stdoutStr,
               stderr: timedOut
-                ? `timed out after ${opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms\n${String(stderr)}`
-                : String(stderr),
+                ? `timed out after ${opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms\n${stderrStr}`
+                : stderrStr,
+              ...(stdoutBuf ? { stdoutBuffer: stdoutBuf } : {}),
               ...(timedOut ? { timedOut } : {}),
             });
           },

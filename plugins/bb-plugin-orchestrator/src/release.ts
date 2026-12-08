@@ -68,7 +68,13 @@ import {
   parseAddedLines,
   hasBbIds,
   EMPTY_TREE_SHA,
+  FULL_SHA_RE,
   RELEASE_DIFF_FLAGS,
+  SCAN_DIFF_FLAGS,
+  cleanScanGitEnv,
+  readCommitMetaByShas,
+  scanGitConfigArgs,
+  scanReleaseRange,
   formatFinding,
   maskSecrets,
   type CommitMeta,
@@ -88,7 +94,7 @@ import {
   type ResolvedPostPublishCommand,
   type ResolvedTiming,
 } from "./release-config.js";
-export { DEFAULT_ACCEPTANCE_DIR, normalizeAcceptanceDir } from "./release-config.js";
+export { DEFAULT_ACCEPTANCE_DIR, normalizeAcceptanceDir, applyEffectiveReleasePublic } from "./release-config.js";
 import {
   DEFAULT_KILL_GRACE_MS,
   defaultSpawner,
@@ -143,6 +149,7 @@ import {
   fetchTargetBranch,
   isAncestor as upstreamIsAncestor,
   mergeTreeEqualsRef,
+  probeRemoteEmpty,
   type UpstreamGit,
 } from "./upstream.js";
 import { runChecked, runJson, type BbCli, type BbCliResult } from "./bb-cli.js";
@@ -2726,32 +2733,42 @@ async function applyReleaseTrailer(
 
 // ── Commit metadata + diff ─────────────────────────────────────────────
 
-async function commitRange(
-  deps: ReleaseDeps,
+export async function commitRange(
+  deps: Pick<ReleaseDeps, "cmd">,
   repo: string,
   baseSha: string,
   headSha: string,
 ): Promise<CommitMeta[]> {
-  const raw = await git(deps, repo, [
-    "log",
-    "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e",
-    `${baseSha}..${headSha}`,
-  ]);
-  const out: CommitMeta[] = [];
-  for (const rec of raw.split("\x1e")) {
-    const fields = rec.replace(/^\n+/, "").split("\x1f");
-    if (fields.length < 6 || !fields[0]) continue;
-    const [sha, an, ae, cn, ce, ...bodyParts] = fields;
-    out.push({
-      sha: sha!,
-      authorName: an ?? "",
-      authorEmail: ae ?? "",
-      committerName: cn ?? "",
-      committerEmail: ce ?? "",
-      body: bodyParts.join("\x1f"),
-    });
+  const scanEnv = cleanScanGitEnv(process.env);
+  const cfgArgs = scanGitConfigArgs();
+  const revRes = await deps.cmd.run(
+    "git",
+    ["-C", repo, ...cfgArgs, "rev-list", `${baseSha}..${headSha}`],
+    { cleanEnv: true, env: scanEnv, timeoutMs: 120_000 },
+  );
+  if (revRes.exitCode !== 0 || revRes.timedOut) {
+    throw new OrchestratorError(
+      "scan-failed",
+      `scan-failed: rev-list ${baseSha.slice(0, 8)}..${headSha.slice(0, 8)} failed`,
+    );
   }
-  return out;
+  const shas: string[] = [];
+  for (const rawLine of revRes.stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!FULL_SHA_RE.test(line)) {
+      throw new OrchestratorError(
+        "scan-failed",
+        `scan-failed: malformed rev-list SHA: ${line}`,
+      );
+    }
+    shas.push(line);
+  }
+  return readCommitMetaByShas(deps.cmd, repo, shas, {
+    env: scanEnv,
+    cfgArgs,
+    allowEncodingHeader: true,
+  });
 }
 
 /**
@@ -3131,6 +3148,11 @@ const PRE_COMMIT_MESSAGE_KEYS = [
   "specNoCode",
   "dbUnavailable",
   "projectsRegistryMissing",
+  "attributesUnsafe",
+  "attributesHide",
+  "patchHidden",
+  "patchFailed",
+  "patchTooLarge",
 ] as const;
 
 const PLUGIN_PRE_COMMIT = join(PLUGIN_HOOKS_DIR, "pre-commit");
@@ -3695,6 +3717,23 @@ export async function runRelease(
   // 1, до платного аудита.
   if (project.target.action === "pr") {
     await checkPrProvider(deps, repo, project);
+  }
+  // §37.2 (PLUG-478): if target branch does not exist locally and origin is
+  // provably empty, fail with `remote-empty` BEFORE lock/row/token/audit.
+  const targetRefProbe = await deps.cmd.run(
+    "git",
+    ["-C", repo, "rev-parse", "--verify", "--quiet", `origin/${project.target.branch}`],
+    { timeoutMs: 15_000 },
+  );
+  if (targetRefProbe.exitCode !== 0) {
+    const remoteProbe = await probeRemoteEmpty(deps.cmd, repo);
+    if (remoteProbe.state === "empty") {
+      throw new OrchestratorError(
+        "remote-empty",
+        t("remoteEmpty.message"),
+        t("remoteEmpty.hint"),
+      );
+    }
   }
   // §16.6 (PLUG-189): a merged result publishes from the COORDINATOR's
   // copy — under the same per-copy lock `merge` takes (§14 check 4: one
@@ -5095,41 +5134,18 @@ async function runReleaseSteps(
       releaseVisibilityCache.delete(oldest);
     }
     const effProject = applyEffectiveReleasePublic(project, visibility);
-    // Scan the same Git patch the audit packet receives (§33.0).
+    // Scan the same Git patch the audit packet receives (§33.0, §37.11, §37.12).
     const commits = await commitRange(deps, repo, baseSha, headSha);
-    const diff = await git(deps, repo, [
-      "diff",
-      ...RELEASE_DIFF_FLAGS,
-      "--unified=0",
-      baseSha,
-      headSha,
-    ]);
-    const added = parseAddedLines(diff);
-    // §16.6: scan the patch of EVERY commit in the range — a leak added
-    // and removed inside it escapes the range diff. `--cc` gives merge
-    // commits their conflict-resolution patch.
-    const patches = parseAddedLines(
-      await git(deps, repo, [
-        "log",
-        "-p",
-        "--cc",
-        ...RELEASE_DIFF_FLAGS,
-        "--unified=0",
-        `${baseSha}..${headSha}`,
-      ]),
-    );
     const identity = await resolveCommitIdentity(
       deps,
       repo,
       project.commitIdentity,
     );
-    const findings = await machineScan(deps.cmd, {
+    const rangeScan = await scanReleaseRange(deps.cmd, {
       repoPath: repo,
       baseSha,
       headSha,
       commits,
-      added,
-      patches,
       leaks: effProject.leaks,
       identity,
       hostname: deps.hostname ?? osHostname(),
@@ -5138,6 +5154,8 @@ async function runReleaseSteps(
       allowedEmails: project.allowedEmails,
       t,
     });
+    const diff = rangeScan.diff;
+    const findings = rangeScan.findings;
     const blockers = findings.filter((f) => f.severity === "block");
     const warnings = findings.filter((f) => f.severity === "warn");
     if (blockers.length) {
@@ -5155,7 +5173,14 @@ async function runReleaseSteps(
     }
 
     const changedFiles = (
-      await git(deps, repo, ["diff", ...RELEASE_DIFF_FLAGS, "--name-only", baseSha, headSha])
+      await git(deps, repo, [
+        ...scanGitConfigArgs(),
+        "diff",
+        ...SCAN_DIFF_FLAGS,
+        "--name-only",
+        baseSha,
+        headSha,
+      ])
     )
       .split("\n")
       .filter(Boolean);
@@ -5508,7 +5533,7 @@ const visibilityKey = (id: number, repo: string, headSha: string | null) =>
 
 // ── Audit packet (§3 input) ────────────────────────────────────────────
 
-async function writeAuditPacket(
+export async function writeAuditPacket(
   deps: ReleaseDeps,
   input: {
     release: ReleaseRow;
@@ -5570,15 +5595,23 @@ async function writeAuditPacket(
     "",
     t("packet.commits"),
     "",
-    ...input.commits.map(
-      (c) =>
+    ...input.commits.map((c) => {
+      const header =
         `- ${c.sha} author=${c.authorName} <${c.authorEmail}> ` +
-        `committer=${c.committerName} <${c.committerEmail}>\n` +
-        c.body
+        `committer=${c.committerName} <${c.committerEmail}>`;
+      const decodedLines = c.body
+        .split("\n")
+        .map((l) => `    ${l}`)
+        .join("\n");
+      if (c.rawBody !== undefined && c.rawBody !== c.body) {
+        const rawLines = c.rawBody
           .split("\n")
           .map((l) => `    ${l}`)
-          .join("\n"),
-    ),
+          .join("\n");
+        return `${header}\n${decodedLines}\n    [raw-utf8]\n${rawLines}`;
+      }
+      return `${header}\n${decodedLines}`;
+    }),
     "",
     t("packet.docs"),
     "",
@@ -7055,7 +7088,7 @@ function executableExists(file: string, cwd: string): boolean {
  * шага 1 ДО аудита: `github` — `gh` есть и авторизован (`gh auth
  * status`); `command` — исполняемые файлы create/view существуют;
  * `none` — проверять нечего. */
-async function checkPrProvider(
+export async function checkPrProvider(
   deps: ReleaseDeps,
   repo: string,
   project: ResolvedProject,
@@ -9032,25 +9065,6 @@ async function postCheck(
         scanBase,
         pushedSha,
       );
-      const added = parseAddedLines(
-        await git(deps, repo, [
-          "diff",
-          ...RELEASE_DIFF_FLAGS,
-          "--unified=0",
-          scanBase,
-          pushedSha,
-        ]),
-      );
-      const patches = parseAddedLines(
-        await git(deps, repo, [
-          "log",
-          "-p",
-          "--cc",
-          ...RELEASE_DIFF_FLAGS,
-          "--unified=0",
-          `${scanBase}..${pushedSha}`,
-        ]),
-      );
       const cfg = deps.loadReleaseConfig().config;
       // §2 шаг 7: the same project rules as step 4 — the repo's project
       // settings (leaks, commitIdentity, threadIds, allowlists). Without
@@ -9104,13 +9118,11 @@ async function postCheck(
             allowedTrailers: [],
             allowedEmails: [],
           };
-      const findings = await machineScan(deps.cmd, {
+      const rangeScan = await scanReleaseRange(deps.cmd, {
         repoPath: repo,
         baseSha: scanBase,
         headSha: pushedSha,
         commits,
-        added,
-        patches,
         leaks: proj.leaks,
         identity: cfg
           ? await resolveCommitIdentity(deps, repo, proj.commitIdentity)
@@ -9121,6 +9133,7 @@ async function postCheck(
         allowedEmails: proj.allowedEmails,
         t,
       });
+      const findings = rangeScan.findings;
       const blockers = findings.filter((f) => f.severity === "block");
       if (blockers.length) {
         messages.push(

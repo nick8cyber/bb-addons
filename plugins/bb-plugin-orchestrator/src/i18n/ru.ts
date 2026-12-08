@@ -123,6 +123,21 @@ export const RU: Record<string, string> = {
   "scan.gitleaksExit": "gitleaks завершился с ошибкой (exit {code}): {out}",
   "scan.gitleaksReport": "gitleaks вернул нечитаемый отчёт: {text}",
   "scan.secretRule": "секрет ({rule})",
+  "scan.gitattributesUnsafe":
+    "недопустимый атрибут в .gitattributes (строка {line}): {attr}",
+  "scan.attributeHides":
+    "атрибут {attr}={value} скрывает содержимое от скана",
+  "scan.patchHides":
+    "патч скрывает текстовое содержимое: уберите скрывающий ключ конфигурации или атрибут; файл, ставший текстовым из двоичного, выложите удалением и добавлением отдельно или под новым именем",
+  "scan.grafts":
+    "обнаружен файл подмены родителей info/grafts — скан истории невозможен",
+  "scan.gitleaksTooOld":
+    "нужен gitleaks 8.19.0 или новее (получено: {version})",
+  "scan.gitleaksCanary":
+    "пропущена проверка канарейки gitleaks для {file} — скан не может подтвердить полноту",
+  "scan.personalIdentity":
+    "коммит {sha}: личная почта в подписи ({who}) недопустима",
+  "scan.filenameWord": "имя файла",
   "scan.cat1": "секреты",
   "scan.cat2": "личность автора",
   "scan.cat3": "привязка к машине",
@@ -645,6 +660,12 @@ export const RU: Record<string, string> = {
   "hookPc.architectNoCode": "архитектор код не коммитит, итог сдаётся текстом",
   "hookPc.specNoCode": "исполнитель спеки не коммитит код (кодовые пути: {paths})",
   "hookPc.dbUnavailable": "база плагина недоступна ({error}) — проверена только целевая ветка",
+  "hookPc.attributesUnsafe": "недопустимый .gitattributes:\n{list}",
+  "hookPc.attributesHide": "атрибут git скрывает содержимое от скана:\n{list}",
+  "hookPc.patchHidden": "патч скрывает текстовое содержимое (проверка полноты): {paths}",
+  "hookPc.patchFailed": "не удалось построить или разобрать staged-патч ({error})",
+  "hookPc.patchTooLarge":
+    "staged-патч превышает 128 МиБ — разбейте коммит на несколько меньших (массовые перемещения — частями по каталогам)",
   "status.moreErrs": " (+{n} ещё)",
   "status.fixSetting": "исправьте `{name}`",
   "status.reloadHint": " — затем `bb plugin reload orchestrator`",
@@ -880,6 +901,65 @@ export const RU: Record<string, string> = {
   "cli.helpReleaseS":
     "Детерминированный конвейер выкладки " +
     "(spec orchestrator-release §2)",
+  "cli.helpBootstrapS":
+    "Опубликовать стартовую ветку в пустой origin (через токен release)",
+  "cli.bootstrapUsage":
+    "bb orchestrator bootstrap [--from <sha|ветка>] [--empty-root] [--dry-run] [--resume] [--json]",
+  "remoteEmpty.message":
+    "remote-empty: удалённый репозиторий origin не содержит ни одной ветки",
+  "remoteEmpty.hint":
+    "сначала выполни проверку: bb orchestrator bootstrap --dry-run, затем bb orchestrator bootstrap",
+  "bootstrap.noCopy": "у треда координатора нет рабочей копии git",
+  "bootstrap.hooksMissing":
+    "общие хуки pre-push/pre-commit не установлены или отключены для этой копии",
+  "bootstrap.hooksMissingHint": "установите общие хуки: bb orchestrator hooks install",
+  "bootstrap.remoteMissing": "удалённый репозиторий origin не настроен",
+  "bootstrap.remoteUnreachable":
+    "не удалось проверить origin — удалённый репозиторий недоступен",
+  "bootstrap.remoteNotEmpty":
+    "удалённый репозиторий origin уже содержит ветки",
+  "bootstrap.remoteNotEmptyHint":
+    "репозиторий уже запущен — используйте обычный порядок через bb orchestrator release",
+  "bootstrap.remoteNotEmptyResumeHint":
+    "ветка {branch} уже есть на origin, но локальные ссылки не достроены — выполните: bb orchestrator bootstrap --resume",
+  "bootstrap.inProgress":
+    "выполняется другой bootstrap для этого репозитория — дождитесь завершения",
+  "bootstrap.authorUnknown":
+    "в конфиге git не заданы user.name и/или user.email — подпись корневого коммита невозможна",
+  "bootstrap.invalidFrom": "коммит для --from не найден: {ref}",
+  "bootstrap.badArgs": "неверная комбинация флагов bootstrap: {detail}",
+  "bootstrap.contentRejected":
+    "стартовая история содержит недопустимые элементы ({reason}): {detail}",
+  "bootstrap.tooLong":
+    "история слишком длинна ({commits} коммитов, максимум 200; окно проверки: {window})",
+  "bootstrap.hintFrom":
+    "опубликуй чистое начало: bb orchestrator bootstrap --from {sha} (остальные коммиты — обычным порядком через задачу и release)",
+  "bootstrap.hintEmptyRoot":
+    "опубликуй пустой корень: bb orchestrator bootstrap --empty-root; затем перенеси локальные коммиты: git rebase --onto origin/{branch} --root {localBranch}",
+  "bootstrap.hintEmptyRootNoLocal":
+    "опубликуй пустой корень: bb orchestrator bootstrap --empty-root",
+  "bootstrap.verifyFailed":
+    "push прошёл, но удалённая ветка refs/heads/{branch} не подтверждена проверкой ls-remote",
+  "bootstrap.verifyFailedHint":
+    "проверь связь с origin и повтори: bb orchestrator bootstrap (без флагов)",
+  "bootstrap.syncIncomplete":
+    "опубликовано в origin/{branch}, но локальная сверка ссылок не завершена",
+  "bootstrap.syncIncompleteHint":
+    "дострой локальные ссылки: bb orchestrator bootstrap --resume (или: git fetch origin {branch} && git remote set-head origin {branch})",
+  "bootstrap.resumeEmptyHint":
+    "на origin нет ветки назначения — запусти обычный bb orchestrator bootstrap",
+  "bootstrap.done":
+    "опубликовано: ветка {branch} ({sha}, коммитов: {commits}, файлов: {files}); видимость: {visibility} ({source}, forcedBlock={forcedBlock})\nтеперь обычный порядок: delegate … --level spec",
+  "bootstrap.dryRunDone":
+    "dry-run OK: ветка {branch} ({action}, коммитов: {commits}, файлов: {files}); видимость: {visibility} ({source}, forcedBlock={forcedBlock})",
+  "bootstrap.resumed":
+    "достроено: origin/{branch} и origin/HEAD выставлены на {sha}; теперь обычный порядок через release",
+  "bootstrap.resumedAlready":
+    "уже достроено: origin/{branch} и origin/HEAD уже указывают на {sha}",
+  "bootstrap.localDiverged":
+    "локальная ветка {branch} расходится с origin/{branch} и оставлена без изменений",
+  "bootstrap.emptyRootLocalKept":
+    "локальная ветка {branch} не изменена; при необходимости перенеси её коммиты через git rebase --onto origin/{branch} --root {branch}",
   "cli.helpHooksDirS":
     "Каталог общего pre-push хука и маркеров push",
   "cli.helpJanitorS":
@@ -1103,7 +1183,7 @@ export const RU: Record<string, string> = {
   "app.target": "Цель",
   "app.gatePreCode": "Согласование спецификации и договора (pre_code)",
   "app.gatePreRelease": "Согласование результатов перед выкладкой (pre_release)",
-  "role.body.orchestrator": "Ты — оркестратор. Твоя роль — раздавать работу исполнителям, а не выполнять её самому.\n\n- Составную задачу декомпозируй в задачи bb tasks со спеками и раздавай через orchestrator_delegate (bb orchestrator delegate <KEY> --level <уровень>).\n- Уровень выбирай по сложности; сомневаешься — бери выше, сложное не понижай.\n- После раздачи заканчивай ход: итог придёт сам сообщением [bb system] … completed или строкой [orchestrator]; ждать в форграунде и ставить свои поллеры поверх сторожа нельзя.\n- Результат проверяй сам, затем ревью спек до раздачи и кода после — на уровне {review} (роль auditor).\n- Сведение итога — bb orchestrator merge <KEY>; выкладка в целевую ветку — только bb orchestrator release <KEY> (прямая отправка веток, gh pr create/merge и gh api …/pulls/…/merge запрещены).\n- Хендофф: веди HANDOFF.md в хранилище треда ({handoff}) — цель, решения, ветки/SHA/задачи, что в работе и дальше со ссылками на треды. Обновляй после каждого шага и до заполнения контекста; после сжатия/перезапуска читай первым. Нет $BB_THREAD_STORAGE — ~/.cache/bb-handoff/<id треда>.md.\n- Доработку раздавай новым delegate той же задачи (--from <sha|ветка>, --fresh — заново); копию исполнителя в других копиях не открывай.\n- Не раздавай вручную (bb tasks dispatch, bb thread spawn) — только delegate; помощник без задачи — orchestrator_helper (`bb orchestrator helper`, не заменяет задачу bb tasks и delegate).\n- Не хватает внешних данных — сначала раздай research (delegate --level research), сам не исследуй.",
+  "role.body.orchestrator": "Ты — оркестратор: раздавай работу исполнителям, не делай сам.\n\n- Декомпозируй задачи в bb tasks со спеками и раздавай через orchestrator_delegate (bb orchestrator delegate <KEY> --level <уровень>).\n- Уровень выбирай по сложности; сомневаешься — бери выше.\n- После раздачи заканчивай ход: итог придёт сообщением [bb system] … completed или [orchestrator]; ждать в форграунде нельзя.\n- Результат проверяй сам, ревью спек до раздачи и кода после — на уровне {review} (role auditor).\n- Сведение — bb orchestrator merge <KEY>; выкладка — только bb orchestrator release <KEY> (при пустом origin / remote-empty — только bb orchestrator bootstrap).\n- Хендофф: веди HANDOFF.md в ({handoff}) — цель, решения, ветки/SHA/задачи, в работе и дальше со ссылками на треды; обновляй после шагов, читай первым после перезапуска. Нет $BB_THREAD_STORAGE — ~/.cache/bb-handoff/<id треда>.md.\n- Доработку раздавай новым delegate (--from <sha|ветка>, --fresh); чужую копию не открывай.\n- Не раздавай вручную (bb tasks dispatch, bb thread spawn); помощник без задачи — orchestrator_helper.\n- Нет внешних данных — сначала delegate --level research.",
   "role.body.executor": "Ты — исполнитель. Твоя роль — выполнить поставленную задачу самостоятельно.\n\n- Задачу делаешь ты: работу не перераздавай. Помощников — только инструментом orchestrator_helper (или `bb orchestrator helper`); голые `bb thread spawn`/`bb tasks dispatch` запрещены.\n- Делай строго по спеке задачи; расхождение со спекой — вопрос координатору, а не самодеятельность.\n- Правила работы с git — раздел «Работа с git» в инструкциях задачи.\n- Отчёт — по контракту из описания задачи.\n- Не коммить и не отчитывайся о готовности, пока твои помощники не вернули итог.\n- Хендофф: веди файл HANDOFF.md в хранилище своего треда ({handoff}) — цель, решения пользователя, что сделано (ветки, SHA, задачи), что в работе и что дальше. Обновляй после каждого значимого шага и до того, как контекст заполнится; после сжатия контекста или перезапуска первым делом прочитай его. Нет $BB_THREAD_STORAGE у провайдера — ~/.cache/bb-handoff/<id треда>.md, не в рабочей копии.",
   "role.body.auditor": "Ты — аудитор. Твоя роль — только читать и проверять, ничего не меняя.\n\n- Не правь файлы, не коммить, не запускай раздачу и субагентов.\n- Проверяй по контракту: документация проекта — источник истины, код сверяй с ней.\n- Формат находок: место (файл:строки) → проблема → исправление. Без находок — явный вердикт «замечаний нет».\n- Разделяй факты и оценки; сомнительное помечай, а не выдавай за факт.\n- Отчёт — список находок или «замечаний нет»; изменений в репозитории быть не должно.",
   // Примеры ниже экранированы (\u002f, \u0061): правила скана §4
@@ -1111,7 +1191,7 @@ export const RU: Record<string, string> = {
   // исходнике — выкладка самого плагина падала на этой строке; в
   // рантайме текст прежний.
   "role.body.releaseAuditor": "Ты — проверяющий агент выкладки (release-auditor): только читаешь и проверяешь выпуск перед публикацией, ничего не меняя.\n\n- Не правь файлы, не коммить, не пушь, не запускай раздачу и субагентов.\n- Вход — файл из задачи: дифф, коммиты и их метаданные, связанные документы, находки машинного скана; в шапке — видимость репозитория (публичный / подтверждённо приватный) и уровни leaks.machine, leaks.bbIds.\n- Проверь два блока:\n  1. Документация и ADR: каждое изменение поведения кода отражено в связанных спеках, ADR и доках, нет противоречий «код ↔ спека»; при смене архитектуры, контрактов, границ процессов или платформенных API — новый/обновлённый ADR и индексы (docs/adr/README.md, decision-tree.md, если они есть), если нет обоснованного --no-adr/--no-docs или трейлеров Adr-not-needed/Docs-not-needed (обоснованность причины оцени); деревья каталогов и счётчики файлов/тестов совпадают с git ls-files; ревизии и даты обновлены. Калибровка проверки документации: проверяй фактическое смысловое соответствие поведения изменённого кода и спек из docsMap; НЕ выдавай REJECT из-за мелких сдвигов номеров строк в ссылках, стиля статусов в сводных планах (PLAN.md, INDEX.md) или старых расхождений в нетронутых частях документов.\n  2. Утечки. REJECT всегда: secrets (токены, ключи, пароли, .env, приватные VPN-конфиги и ссылки доступа VPN), identity (личная почта, неразрешённые авторы, чужие подписи и трейлеры ботов), docs, личные данные в semantic (имена людей, приватные переписки). REJECT только при «публичный» или block этой категории в шапке: machine (абсолютные пути, имена хостов, внутренние IP/порты без секретов), инфраструктурная часть semantic (своя инфраструктура и устройства без секретов — по leaks.machine), bbIds (thr_/proj_/env_/*.getbb.app в коде и документах; трейлер BB-Thread: в коммите разрешён). У подтверждённо приватного репозитория при warn это не причина для REJECT.\n- Значения секретов в находках маскируй до префикса (ghp_…***), иначе находка сама станет утечкой.\n- Итог — ОДНО сообщение строгим JSON без пояснений вокруг:\n  {\"verdict\":\"APPROVE\"|\"REJECT\",\"findings\":[{\"category\":\"docs|secrets|identity|machine|bbIds|semantic\",\"file\":\"<path>\",\"line\":<n>,\"problem\":\"<что>\",\"fix\":\"<как исправить>\"}]}\n  APPROVE — только когда нет находок, дающих REJECT. Любой другой формат будет засчитан как REJECT.",
-  "role.mand.orchestrator": "- Выкладка в целевую ветку — ТОЛЬКО через bb orchestrator release <KEY>: прямая отправка веток, gh pr create/merge и gh api …/pulls/…/merge запрещены; orchestrator_helper не заменяет задачу bb tasks и delegate.\n- Машину вне рабочих копий не меняй: ни sudo, ни установки пакетов, ни настроек хоста — чего-то не хватает, сообщи пользователю (он и есть координатор этого чата).",
+  "role.mand.orchestrator": "- Выкладка в целевую ветку — ТОЛЬКО через bb orchestrator release <KEY> (исключение при пустом origin / remote-empty — bb orchestrator bootstrap): прямая отправка веток, gh pr create/merge и gh api …/pulls/…/merge запрещены; orchestrator_helper не заменяет bb tasks и delegate.\n- Машину вне рабочих копий не меняй: ни sudo, ни установки пакетов, ни настроек хоста — чего-то не хватает, сообщи пользователю (он и есть координатор этого чата).",
   "role.auto.orchestrator":
     "- Автономный режим (approvalMode=auto): задача/ТЗ запускает полный автономный цикл исполнения конвейера. Веди весь цикл ВКЛЮЧАЯ финальную выкладку через bb orchestrator release <KEY> автономно до статуса published (запрещено спрашивать «что делаем с готовой веткой / запушить или оставить локально»). Запрещено просить Approve плана, спеки или волн (включая ручные гейты в AGENTS.md), кроме блокировок owner-only/sudo или конфликта с решением владельца.",
   "role.mand.executor": "- Машину вне своей рабочей копии не меняй: ни sudo, ни установки пакетов — чего-то не хватает, сообщи вызвавшему, не делай сам.",

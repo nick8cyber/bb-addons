@@ -20,6 +20,8 @@ import {
 import { createCmd } from "../src/cmd.js";
 import { parsePolicy } from "../src/policy.js";
 import { OrchestratorError } from "../src/errors.js";
+import { createT } from "../src/i18n/index.js";
+const T_EN = createT("en");
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import {
   buildAgentConfiguration,
@@ -4067,4 +4069,112 @@ test("PLUG-480 §31.9 п.6.2: ordinary code review does not run spec-amend auto-
   assert.equal(autoSrAttach.headSha, cleanS2);
   assert.equal(JSON.parse(store.getTask(autoSrRef)!.payload ?? "{}").pre_spec_amend_sha, repo.c);
   assert.ok(store.listTransitions(autoSrRef).some((row) => row.reason === "spec-amend-base-recovered"));
+});
+
+test("§37.14: delegate in repo with empty origin throws remote-empty and creates no delegation", async () => {
+  const base = makeTempDir("d37-empty-");
+  const emptyOrigin = join(base, "origin.git");
+  const repo = join(base, "repo");
+  execFileSync("git", ["init", "--bare", emptyOrigin]);
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  gitR(repo, ["config", "user.email", "a@b.c"]);
+  gitR(repo, ["config", "user.name", "T"]);
+  writeFileSync(join(repo, "README.md"), "seed\n");
+  gitR(repo, ["add", "README.md"]);
+  gitR(repo, ["commit", "-q", "-m", "seed"]);
+  gitR(repo, ["remote", "add", "origin", emptyOrigin]);
+
+  const { deps, store, spawnArgs } = makeDeps({
+    cli: wtCli(repo),
+    cmd: createCmd(),
+    repoRoot: repo,
+  });
+  deps.localHostId = deps.primaryHostId;
+  const before = store.list().length;
+  const err = await runDelegate(
+    { taskKey: "PLUG-478", level: "simple", caller: COORDINATOR },
+    deps,
+  ).then(
+    () => null,
+    (e) => e as OrchestratorError,
+  );
+  assert.equal(err?.code, "remote-empty");
+  assert.match(err?.hint ?? "", /bootstrap/);
+  assert.doesNotMatch(err?.hint ?? "", /--no-verify/);
+  assert.equal(store.list().length, before);
+  assert.equal(spawnArgs.length, 0);
+});
+
+// §37.2 (PLUG-478, ревью): `remote-empty` refuses before `store.insert`
+// for every role — and a dispatch-time refusal never leaves a
+// `dispatching` row behind (a repeat `delegate` must not answer
+// `task-already-delegated`).
+function makeEmptyOriginRepo(prefix: string): string {
+  const base = makeTempDir(prefix);
+  const emptyOrigin = join(base, "origin.git");
+  const repo = join(base, "repo");
+  execFileSync("git", ["init", "-q", "--bare", emptyOrigin]);
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  gitR(repo, ["config", "user.email", "a@b.c"]);
+  gitR(repo, ["config", "user.name", "T"]);
+  mkdirSync(join(repo, "docs/specs"), { recursive: true });
+  writeFileSync(join(repo, "docs/specs/a.md"), "# spec\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-q", "-m", "docs: seed"]);
+  gitR(repo, ["remote", "add", "origin", emptyOrigin]);
+  return repo;
+}
+
+for (const level of ["spec", "review"] as const) {
+  test(`§37.2: delegate --level ${level} on an empty origin → remote-empty, no row left, repeat is not task-already-delegated`, async () => {
+    const repo = makeEmptyOriginRepo(`d37-${level}-`);
+    const { deps, store, spawnArgs } = makeDeps({
+      cli: wtCli(repo),
+      cmd: createCmd(),
+      repoRoot: repo,
+      policyText: SPEC_REVIEW_POLICY,
+    });
+    deps.localHostId = deps.primaryHostId;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const err = await runDelegate(
+        { taskKey: "PLUG-478", level, caller: COORDINATOR },
+        deps,
+      ).then(
+        () => null,
+        (e) => e as OrchestratorError,
+      );
+      assert.equal(err?.code, "remote-empty", `attempt ${attempt}: ${err?.code} ${err?.message}`);
+      assert.match(err?.hint ?? "", /bootstrap/);
+      assert.doesNotMatch(`${err?.message} ${err?.hint}`, /--no-verify|core\.hooksPath/);
+      assert.equal(store.list().length, 0, `attempt ${attempt}: no delegation row`);
+      assert.equal(spawnArgs.length, 0);
+    }
+  });
+}
+
+test("§37.2: dispatch-time remote-empty (base check) removes the row — repeat delegate is not task-already-delegated", async () => {
+  // No `repoRoot` in deps: the pre-insert probe cannot run, so the
+  // refusal comes from the §22.2 base check inside the spawn step.
+  const repo = makeEmptyOriginRepo("d37-dispatch-");
+  const { deps, store, spawnArgs } = makeDeps({
+    cli: wtCli(repo),
+    cmd: createCmd(),
+    policyText: SPEC_REVIEW_POLICY,
+  });
+  deps.localHostId = deps.primaryHostId;
+  deps.t = T_EN;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const err = await runDelegate(
+      { taskKey: "PLUG-478", level: "spec", caller: COORDINATOR },
+      deps,
+    ).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "remote-empty", `attempt ${attempt}: ${err?.code} ${err?.message}`);
+    assert.equal(err?.message, T_EN("remoteEmpty.message"), "localized through deps.t");
+    assert.equal(store.list().filter((r) => r.status === "dispatching").length, 0);
+    assert.equal(store.list().length, 0, `attempt ${attempt}: row removed`);
+    assert.equal(spawnArgs.length, 0);
+  }
 });
