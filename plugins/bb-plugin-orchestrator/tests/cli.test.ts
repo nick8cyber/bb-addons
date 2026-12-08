@@ -2757,7 +2757,7 @@ test("PLUG-480 review regression: server delegate path rejects post-code spec op
         get: async (a: { threadId?: string } = {}) => ({
           id: a.threadId ?? "thr_coord",
           projectId: "proj_bb",
-          environmentId: "env_missing",
+          environmentId: "missing_env",
         }),
       } as any,
       projects: { list: async () => [] } as any,
@@ -2836,7 +2836,7 @@ test("PLUG-480 review regression: recover-spec-amend rejects wrong cwd and missi
         get: async (a: { threadId?: string } = {}) => ({
           id: a.threadId ?? "thr_coord",
           projectId: "proj_main",
-          environmentId: "env_missing",
+          environmentId: "missing_env",
         }),
       } as any,
       projects: { list: async () => [] } as any,
@@ -2901,7 +2901,7 @@ test("PLUG-480 review regression: recover-spec-amend rejects wrong cwd and missi
   worktrees.register({
     projectId: "proj_main",
     coordinatorThreadId: "thr_coord",
-    envId: "env_missing",
+    envId: "missing_env",
     hostId: "host_test",
     repoRoot: dir,
     worktreePath: dir,

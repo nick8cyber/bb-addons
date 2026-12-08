@@ -252,7 +252,7 @@ export async function recoverSpecAmendState(
   const now = deps.now ? deps.now() : Date.now();
   const payload = parsePayload(task.payload);
   const pre = typeof payload.pre_spec_amend_sha === "string" ? payload.pre_spec_amend_sha : null;
-  const baseline = resolveSpecAmendBaselineSha(deps.store, task);
+  let baseline = resolveSpecAmendBaselineSha(deps.store, task);
 
   // §31.9 п.4.1: without an open cycle there is nothing to repair.  In
   // particular, opening a new post-code amendment must not be blocked by
@@ -264,6 +264,35 @@ export async function recoverSpecAmendState(
       task,
       nextStep: statusOnlyStep(task),
     };
+  }
+
+  // When checking an already-open amendment cycle, task_spec_contracts.spec_sha
+  // (after spec_review OK materialization before spec_review -> code) or
+  // task.spec_sha (after spec node writes an in-cycle draft with no prior
+  // contract) can already sit on top of `pre`.  Pass the pre-amendment baseline
+  // S1 via findVerifiedCodeTip's explicit baselineSha option so `pre` is not
+  // falsely discarded as an ancestor of the revision built on top of it.
+  if (pre && baseline && baseline !== pre) {
+    const contractRaw = deps.store.getSpecContract(task.task_key)?.spec_sha;
+    const contractSha = typeof contractRaw === "string" && isRealResultSha(contractRaw) ? contractRaw : null;
+    const prevRaw = payload.previous_spec_sha;
+    const prevSha = typeof prevRaw === "string" && isRealResultSha(prevRaw) ? prevRaw : null;
+    const materializedOnTop = contractSha === baseline && prevSha !== null && prevSha !== baseline;
+    const draftWithoutContract = !contractSha && !prevSha;
+    if (materializedOnTop || draftWithoutContract) {
+      const preIsAncestorOfBaseline = await gitIsAncestor(deps.cmd, deps.repoRoot, pre, baseline);
+      if (preIsAncestorOfBaseline === "error") {
+        return {
+          ok: false,
+          reason: "git-error",
+          nextCommand: `bb orchestrator recover-spec-amend ${task.task_key}`,
+          nextStep: "временная ошибка git; состояние не изменено, повтори восстановление",
+        };
+      }
+      if (preIsAncestorOfBaseline === "yes") {
+        baseline = materializedOnTop ? prevSha : null;
+      }
+    }
   }
 
   const tip = await findVerifiedCodeTip(deps.store, deps.cmd, deps.repoRoot, task, deps.policy, { baselineSha: baseline });

@@ -17,6 +17,7 @@ import {
   isAdmissibleAmendBase,
   materializeSpecReviewContractOnVerdict,
   resolveRepoIdentity,
+  resolveSpecAmendBaselineSha,
 } from "../src/spec-gate.js";
 import { recoverSpecAmendState, specAmendNextStep } from "../src/spec-amend-recovery.js";
 import { runReject, runResume, runRunQueue } from "../src/workgraph.js";
@@ -913,8 +914,9 @@ test("PLUG-480 acceptance 15: spec node filters deleted ADR and spec paths from 
     },
     { node: "spec", status: "running", resultSha: codeBase },
   );
-  addDoneDelegation(store, nodeDeleteRef, "complex", codeBase, nowMs - 5000);
-  const deleteWriterId = addDoneDelegation(store, nodeDeleteRef, "spec", deleteSha, nowMs + 1000);
+  const deleteEnteredAt = store.getTask(nodeDeleteRef)!.entered_at;
+  addDoneDelegation(store, nodeDeleteRef, "complex", codeBase, deleteEnteredAt - 5000);
+  const deleteWriterId = addDoneDelegation(store, nodeDeleteRef, "spec", deleteSha, deleteEnteredAt + 1000);
   (store as any).db.prepare("UPDATE delegations SET result_commits = 1 WHERE id = ?").run(deleteWriterId);
 
   await runRunQueue({
@@ -935,4 +937,110 @@ test("PLUG-480 acceptance 15: spec node filters deleted ADR and spec paths from 
   assert.equal(deletedPayload.adr_path, undefined);
   assert.equal(deletedPayload.is_architectural, false);
   assert.equal(deletedPayload.spec_path, "docs/specs/T.md");
+});
+
+test("PLUG-480 §31.9 п.1: resolveSpecAmendBaselineSha follows contract → previous_spec_sha → task.spec_sha → payload.spec_sha even during an open cycle", async () => {
+  const { dir, run, cmd } = gitRepo("plug480-baseline-order-");
+  commitFile(run, dir, "README.md", "root\n", "initial");
+  const s1 = commitFile(run, dir, "docs/specs/T.md", "# S1\n", "docs: spec v1");
+  const codeV1 = commitFile(run, dir, "src/v1.ts", "export const v = 1;\n", "feat: code v1");
+  const s2 = commitFile(run, dir, "docs/specs/T.md", "# S2\n", "docs: amended spec v2");
+  const codeV2 = commitFile(run, dir, "src/v2.ts", "export const v = 2;\n", "feat: code v2");
+  const fallbackTaskSpec = "a".repeat(40);
+  const fallbackPayloadSpec = "b".repeat(40);
+
+  const store = makeStore();
+  // 1) Open cycle after new revision S2 is materialized into task_spec_contracts:
+  //    task_spec_contracts.spec_sha (S2) must take precedence over payload.previous_spec_sha (S1).
+  const openMatRef = "PLUG-480-BASE-OPEN";
+  store.saveSpecContract({
+    taskKey: openMatRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    specSha: s2,
+    approvalId: "appr:open-mat",
+  });
+  addTask(
+    store,
+    openMatRef,
+    {
+      pre_spec_amend_sha: codeV1,
+      previous_spec_sha: s1,
+      spec_sha: fallbackPayloadSpec,
+    },
+    { node: "spec_review", status: "running", resultSha: null },
+  );
+  store.updateTask(openMatRef, { spec_sha: fallbackTaskSpec } as any);
+  const openMatTask = store.getTask(openMatRef)!;
+  assert.equal(
+    resolveSpecAmendBaselineSha(store, openMatTask),
+    s2,
+    "open cycle must prefer materialized task_spec_contracts.spec_sha over payload.previous_spec_sha",
+  );
+
+  // Ancestry filtering in findVerifiedCodeTip without explicit baselineSha uses the
+  // materialized S2 baseline from resolveSpecAmendBaselineSha: codeV1 (ancestor of S2)
+  // is discarded, while codeV2 (descendant of S2) wins.
+  addDoneDelegation(store, openMatRef, "complex", codeV1, 1000);
+  const tipBeforeV2 = await findVerifiedCodeTip(store, cmd, dir, openMatTask, POLICY);
+  assert.equal(tipBeforeV2.ok, true);
+  if (tipBeforeV2.ok) assert.equal(tipBeforeV2.sha, null, "pre-S2 code tip is filtered out once S2 is materialized");
+  // Meanwhile, recoverSpecAmendState recognizes that materialized S2 sits on top of pre (codeV1)
+  // and keeps the valid open cycle intact via previous_spec_sha S1 instead of resetting it.
+  const openRecovery = await recoverSpecAmendState(
+    { store, cmd, repoRoot: dir, policy: POLICY, mode: "strict", now: () => 1500 },
+    openMatTask,
+    { actor: "run-queue" },
+  );
+  assert.equal(openRecovery.ok, true);
+  if (openRecovery.ok) assert.equal(openRecovery.outcome, "already-valid");
+  addDoneDelegation(store, openMatRef, "complex", codeV2, 2000);
+  const tipAfterV2 = await findVerifiedCodeTip(store, cmd, dir, openMatTask, POLICY);
+  assert.equal(tipAfterV2.ok, true);
+  if (tipAfterV2.ok) assert.equal(tipAfterV2.sha, codeV2, "post-S2 code tip is accepted against S2 baseline");
+
+  // 2) Full fallback chain during an open cycle, skipping synthetic sha-* values.
+  const chainRef = "PLUG-480-BASE-CHAIN";
+  store.saveSpecContract({
+    taskKey: chainRef,
+    projectId: "proj_test",
+    kind: "behavior_change",
+    specPath: "docs/specs/T.md",
+    specSha: "sha-synthetic-contract",
+    approvalId: "appr:chain",
+  });
+  addTask(
+    store,
+    chainRef,
+    {
+      pre_spec_amend_sha: codeV1,
+      previous_spec_sha: s1,
+      spec_sha: fallbackPayloadSpec,
+    },
+    { node: "spec", status: "running", resultSha: null },
+  );
+  store.updateTask(chainRef, { spec_sha: fallbackTaskSpec } as any);
+  assert.equal(resolveSpecAmendBaselineSha(store, store.getTask(chainRef)!), s1, "falls back to payload.previous_spec_sha");
+
+  store.updateTask(chainRef, {
+    payload: JSON.stringify({
+      pre_spec_amend_sha: codeV1,
+      previous_spec_sha: "sha-synthetic-prev",
+      spec_sha: fallbackPayloadSpec,
+    }),
+  } as any);
+  assert.equal(resolveSpecAmendBaselineSha(store, store.getTask(chainRef)!), fallbackTaskSpec, "falls back to task.spec_sha");
+
+  store.updateTask(chainRef, { spec_sha: "sha-synthetic-task" } as any);
+  assert.equal(resolveSpecAmendBaselineSha(store, store.getTask(chainRef)!), fallbackPayloadSpec, "falls back to payload.spec_sha");
+
+  store.updateTask(chainRef, {
+    payload: JSON.stringify({
+      pre_spec_amend_sha: codeV1,
+      previous_spec_sha: "sha-synthetic-prev",
+      spec_sha: "sha-synthetic-payload",
+    }),
+  } as any);
+  assert.equal(resolveSpecAmendBaselineSha(store, store.getTask(chainRef)!), null, "returns null when only synthetic values exist");
 });

@@ -1320,7 +1320,7 @@ test("§32.6 п. 5: adopt §32.5.1 of high level delegation creates task_queue e
 });
 
 
-// ── §32.5.8 тесты 12–20 (PLUG-432): пост-кодовая правка спецификации ──
+// ── §32.5.8 тесты 12–21 (PLUG-432, PLUG-480): пост-кодовая правка спецификации ──
 
 function ensureSpecGateGitEnv(c: Ctx, label: string): string {
   const existing = c.envPaths.get("env_coord");
@@ -1713,6 +1713,122 @@ test("§32.5.8 20 PLUG-432: hasSpecPath читается из task_spec_contract
   assert.equal(c.store.getTask(key)!.route, "feature");
 });
 
+test("§32.5.8 21 PLUG-480: открытие цикла правки в зеркале из review при result_sha=NULL, continue_from=M и git-error", async () => {
+  const c = (await makeHost({ approvalMode: "auto" })) as Ctx;
+  const repo = join(makeTempDir("orch-shadow-sa21-"), "repo");
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  gitR(repo, ["config", "user.name", "Agent"]);
+  gitR(repo, ["config", "user.email", "agent@x.io"]);
+  writeFileSync(join(repo, "README.md"), "root\n");
+  gitR(repo, ["add", "README.md"]);
+  gitR(repo, ["commit", "-q", "-m", "root"]);
+  const rootSha = gitR(repo, ["rev-parse", "HEAD"]);
+  mkdirSync(join(repo, "docs/specs"), { recursive: true });
+  writeFileSync(join(repo, "docs/specs/sa21.md"), "# S1\n");
+  gitR(repo, ["add", "docs/specs/sa21.md"]);
+  gitR(repo, ["commit", "-q", "-m", "docs: accepted spec S1"]);
+  const s1 = gitR(repo, ["rev-parse", "HEAD"]);
+  gitR(repo, ["checkout", "-qb", "task-code", s1]);
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src/code.ts"), "export const v = 1;\n");
+  gitR(repo, ["add", "src/code.ts"]);
+  gitR(repo, ["commit", "-q", "-m", "feat: code tip C"]);
+  const codeTip = gitR(repo, ["rev-parse", "HEAD"]);
+  // Main branch with S1 but without C
+  gitR(repo, ["checkout", "-q", "main"]);
+  writeFileSync(join(repo, "docs/specs/other.md"), "# Main with S1\n");
+  gitR(repo, ["add", "docs/specs/other.md"]);
+  gitR(repo, ["commit", "-q", "-m", "docs: main with S1 without C"]);
+  const mainWithS1 = gitR(repo, ["rev-parse", "HEAD"]);
+  // Unrelated branch not containing S1
+  gitR(repo, ["checkout", "-qb", "unrelated-main", rootSha]);
+  writeFileSync(join(repo, "README.md"), "unrelated\n");
+  gitR(repo, ["add", "README.md"]);
+  gitR(repo, ["commit", "-q", "-m", "chore: unrelated main"]);
+  const unrelatedMain = gitR(repo, ["rev-parse", "HEAD"]);
+  gitR(repo, ["checkout", "-q", "main"]);
+  c.envPaths.set("env_coord", repo);
+
+  // 1) Real delegate spec from review with result_sha=NULL and done code delegation C:
+  //    class is match and pre_spec_amend_sha = C (not main).
+  const taskRef = "SA21-OBS";
+  const codeDelId = await delegate(c, taskRef, "complex");
+  finish(c, codeDelId);
+  (c.store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(codeTip, codeDelId);
+  c.store.saveSpecContract({
+    taskKey: taskRef,
+    projectId: PROJECT,
+    kind: "behavior_change",
+    specPath: "docs/specs/sa21.md",
+    specSha: s1,
+    approvalId: `appr:${taskRef}`,
+  });
+  c.store.updateTask(taskRef, { node: "review", status: "running", result_sha: null } as any);
+  await delegate(c, taskRef, "spec");
+  const obsLast = followRows(c.store.listTransitions(taskRef)).at(-1)!;
+  assert.equal(obsLast.verdict, "match", JSON.stringify(obsLast.detail));
+  assert.equal(c.store.getTask(taskRef)!.node, "spec");
+  const obsPayload = JSON.parse(c.store.getTask(taskRef)!.payload ?? "{}");
+  assert.equal(obsPayload.pre_spec_amend_sha, codeTip);
+  assert.equal(obsPayload.previous_spec_sha, s1);
+
+  // 2) Mirror follow with delegation continue_from = M (both mainWithS1 and unrelatedMain):
+  //    verdict is match and pre_spec_amend_sha = C, never M.
+  for (const [idx, mSha] of [mainWithS1, unrelatedMain].entries()) {
+    const refM = `SA21-M-${idx}`;
+    const cId = await delegate(c, refM, "complex");
+    finish(c, cId);
+    (c.store as any).db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run(codeTip, cId);
+    c.store.saveSpecContract({
+      taskKey: refM,
+      projectId: PROJECT,
+      kind: "behavior_change",
+      specPath: "docs/specs/sa21.md",
+      specSha: s1,
+      approvalId: `appr:${refM}`,
+    });
+    c.store.updateTask(refM, { node: "review", status: "running", result_sha: null } as any);
+    const specRow = c.store.insert({
+      taskKey: refM,
+      projectId: PROJECT,
+      coordinatorThreadId: "thr_coord",
+      level: "spec",
+      route: "r",
+      preset: "p",
+      provider: "test",
+      continueFrom: mSha,
+    } as any);
+    const fr = shadowFollow(
+      c.store,
+      refM,
+      { command: "delegate", level: "spec", delegationId: specRow.id },
+      { policy: POLICY as any, verifiedCodeTip: codeTip },
+    );
+    assert.equal(fr.ok, true);
+    assert.equal(fr.verdict?.verdict, "match");
+    const mPayload = JSON.parse(c.store.getTask(refM)!.payload ?? "{}");
+    assert.equal(mPayload.pre_spec_amend_sha, codeTip, "pre_spec_amend_sha must be C, not continue_from M");
+    assert.notEqual(mPayload.pre_spec_amend_sha, mSha);
+  }
+
+  // 3) git-error during tip lookup: cycle stays closed, mirror follows to spec,
+  //    reason = spec-amend-open-skipped:git-error.
+  const errRef = "SA21-GITERR";
+  finish(c, await delegate(c, errRef, "complex"));
+  c.store.updateTask(errRef, { node: "review", status: "running", result_sha: null } as any);
+  const errRes = shadowFollow(
+    c.store,
+    errRef,
+    { command: "delegate", level: "spec", delegationId: 901 },
+    { policy: POLICY as any, verifiedCodeTip: null, specAmendOpenFailure: "git-error" },
+  );
+  assert.equal(errRes.ok, true);
+  assert.equal(c.store.getTask(errRef)!.node, "spec");
+  assert.equal(c.store.getTask(errRef)!.status, "running");
+  assert.equal(JSON.parse(c.store.getTask(errRef)!.payload ?? "{}").pre_spec_amend_sha, undefined);
+  assert.equal(c.store.listTransitions(errRef).at(-1)!.reason, "spec-amend-open-skipped:git-error");
+});
+
 test("PLUG-480 review regression: shadow adoption opens the amendment cycle from verifiedCodeTip", () => {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
@@ -1801,37 +1917,63 @@ test("PLUG-480 review regression: first shadow observer adoption synthesizes evi
   assert.equal(payload.spec_amend_cycles, 1);
 });
 
-test("PLUG-480 review regression: first shadow adoption does not materialize spec when tip verification fails", () => {
+test("PLUG-480 §31.9 п.3.2: first shadow adoption follows spec without opening a cycle and records spec-amend-open-skipped for git-error, ambiguous, and no-code", () => {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
-  const taskRef = "P480-ADOPT-GITERR";
-  store.saveSpecContract({
-    taskKey: taskRef,
-    projectId: PROJECT,
-    kind: "behavior_change",
-    specPath: "docs/specs/spec.md",
-    specSha: "1".repeat(40),
-    approvalId: `appr:${taskRef}`,
-  });
 
-  const res = shadowObserveDelegate(store, {
-    taskKey: taskRef,
+  for (const failure of ["git-error", "ambiguous", "no-code"] as const) {
+    const taskRef = `P480-ADOPT-${failure.toUpperCase()}`;
+    store.saveSpecContract({
+      taskKey: taskRef,
+      projectId: PROJECT,
+      kind: "behavior_change",
+      specPath: "docs/specs/spec.md",
+      specSha: "1".repeat(40),
+      approvalId: `appr:${taskRef}`,
+    });
+
+    const res = shadowObserveDelegate(store, {
+      taskKey: taskRef,
+      projectId: PROJECT,
+      coordinatorThreadId: "thr_coord",
+      level: "spec",
+      delegationId: 123,
+      policy: POLICY as any,
+      mode: "shadow",
+      verifiedCodeTip: null,
+      specAmendOpenFailure: failure,
+      now: 600,
+    });
+
+    assert.equal(res.kind, "adopted", `${failure}: mirror must adopt and follow node`);
+    const task = store.getTask(taskRef);
+    assert.ok(task, `${failure}: task_queue row must be materialized`);
+    assert.equal(task!.node, "spec");
+    assert.equal(task!.status, "running");
+    const payload = JSON.parse(task!.payload ?? "{}");
+    assert.equal(payload.pre_spec_amend_sha, undefined, `${failure}: amendment cycle must stay closed`);
+    const audit = store.listTransitions(taskRef).at(-1)!;
+    assert.equal(audit.actor, "shadow:adopt");
+    assert.equal(audit.reason, `spec-amend-open-skipped:${failure}`);
+    assert.equal(audit.from_node, "none");
+    assert.equal(audit.to_node, "spec");
+    assert.equal(audit.to_status, "running");
+  }
+
+  // Control: normal pre-code adoption without post-code tip verification keeps shadow-adopt:delegate.
+  const preCodeRef = "P480-ADOPT-PRECODE";
+  const preCodeRes = shadowObserveDelegate(store, {
+    taskKey: preCodeRef,
     projectId: PROJECT,
     coordinatorThreadId: "thr_coord",
     level: "spec",
-    delegationId: 123,
+    delegationId: 124,
     policy: POLICY as any,
     mode: "shadow",
-    verifiedCodeTip: null,
-    specAmendOpenFailure: "git-error",
-    now: 600,
+    now: 601,
   });
-
-  assert.equal(res.kind, "silent");
-  assert.equal(store.getTask(taskRef), null, "failed opening verification must not jump directly into spec");
-  const audit = store.listTransitions(taskRef).at(-1)!;
-  assert.equal(audit.reason, "spec-amend-open-skipped:git-error");
-  assert.equal(audit.from_node, "none");
-  assert.equal(audit.to_node, "none");
+  assert.equal(preCodeRes.kind, "adopted");
+  assert.equal(store.getTask(preCodeRef)!.node, "spec");
+  assert.equal(store.listTransitions(preCodeRef).at(-1)!.reason, "shadow-adopt:delegate");
 });

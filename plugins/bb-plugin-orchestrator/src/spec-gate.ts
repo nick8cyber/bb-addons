@@ -311,29 +311,18 @@ export function synthesizeSpecEvidenceTask(
   return { task, evidence };
 }
 
-/** PLUG-480: accepted-contract baseline S1 for amendment ancestry checks. */
+/** PLUG-480 §31.9 п.1: accepted-contract baseline S1 for amendment ancestry checks. */
 export function resolveSpecAmendBaselineSha(
   store: DelegationStore,
   task: Pick<TaskQueueRow, "task_key" | "payload" | "spec_sha">,
 ): string | null {
   const payload = payloadObject(task.payload);
-  const openCycle = typeof payload.pre_spec_amend_sha === "string" && payload.pre_spec_amend_sha.length > 0;
-  // While a cycle is open, previous_spec_sha is the pre-amendment accepted
-  // baseline.  task_spec_contracts may already have been materialized onto
-  // the amended writer commit S2 in the same spec_review pass; using S2 as
-  // the ancestry baseline would wrongly discard the code tip C that S2 sits
-  // on top of.
-  const candidates = openCycle
-    ? [
-        payload.previous_spec_sha,
-        store.getSpecContract(task.task_key)?.spec_sha,
-      ]
-    : [
-        store.getSpecContract(task.task_key)?.spec_sha,
-        payload.previous_spec_sha,
-        task.spec_sha,
-        payload.spec_sha,
-      ];
+  const candidates = [
+    store.getSpecContract(task.task_key)?.spec_sha,
+    payload.previous_spec_sha,
+    task.spec_sha,
+    payload.spec_sha,
+  ];
   for (const value of candidates) {
     if (realContractSha(value)) return value;
   }
