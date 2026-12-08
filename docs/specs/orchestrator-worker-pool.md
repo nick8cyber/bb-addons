@@ -2,7 +2,7 @@
 title: Orchestrator — пул внешних воркеров (WorkerPoolHealth) и изолированный Remote CheckRunner
 status: approved
 updated: 2026-12-08
-revision: 38.0 (PLUG-485, r34.41; Фаза 1 v2)
+revision: 38.1 (r38.1 / PLUG-485 — правки по design_check архитектора и spec_review: именованные ссылки `HEAD`/`refs/bb-bundle/<transferId>` с удалением в `finally` и ветка cache hit через `merge-base --is-ancestor`; `git clone --shared --no-checkout` + перезапись `alternates` на `/git-cache-objects` + `refs/remotes/origin/<targetBranch>` и `--ro-bind` объектов; `npm ci --include=dev` внутри изолированной `bwrap`-песочницы с очищенным от `scripts` `package.json`, политикой `depsInstallScripts` и выбором каталогов по диффу `baseSha...candidateSha`; `cacheRoot` по умолчанию в `experimental_paths.dataDir`, `ephemeralWorktree` в `experimental_paths.tempDir` и `context.experimental_retainWorker()`; явные `callOptions.timeoutMs`, запрет `experimental_retryable` на мутирующих/долгих методах, локальный путь при `checksMinutes > 29` и усечение `stdout`/`stderr` до `2 МиБ` UTF-8 под потолок `8 МиБ` `bb.host`; персистентная квитанция `release_remote_checks:<releaseId>` в `plugin_meta` и перенос кросс-архитектурного контрольного прогона на шаг 3; расширение `z.enum` `setSettingIntent`/`revertCriticalSetting` и `lastKnownSettings`; согласованные диапазоны `heartbeatFreshMs: 10000…30000` и `pollIntervalMs: 3000…14999` с правилом клампа; r38.0 / PLUG-485, r34.41; Фаза 1 v2)
 adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 ---
 
@@ -26,8 +26,9 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 Взаимодействие между основным сервером `bb-plugin-orchestrator` (`server.ts`) и узлами пула воркеров выполняется **исключительно** через типизированный хост-канал BB (`bb.host`):
 
-1. **Точка входа хоста и манифест плагина:**
+1. **Точка входа хоста, удержание воркера и манифест плагина:**
    - В `plugins/bb-plugin-orchestrator/src/host.ts` [new] реализуется хост-модуль на базе `experimental_defineHostEntry({ contract, handlers })` из `@get-bb/plugin-sdk/host`.
+   - При активации (инициализации модуля / первом вызове обработчика) `src/host.ts` берёт удержание **`context.experimental_retainWorker()`** и освобождает полученный хендл в `dispose()` (и при сигнале `context.lifecycle.signal`): это предотвращает принудительную выгрузку процесса воркера демоном `host-daemon` после 5 минут простоя, исключает ложную смену `daemonInstanceId` в `sandbox_boot_id` и сохраняет стабильное состояние активного узла пула.
    - В `plugins/bb-plugin-orchestrator/package.json` в секцию `"bb"` добавляется поле `"host": "./src/host.ts"` (сборка `bb plugin build` компилирует его в `dist/host.js`, аналогично `"server": "./server.ts"` → `dist/server.js`).
    - В `plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts` [new] хранится единственный источник правды для `zod`-схем и констант протокола, разделяемый `server.ts`, `src/worker-pool.ts` [new], `src/release-checks.ts` [new] и `src/host.ts` [new].
    - На стороне сервера (`server.ts`) клиент создаётся вызовом `bb.hosts.experimental_client({ contract })`.
@@ -37,14 +38,29 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 3. **Исключение `ssh`-драйвера и входящих ключей:**
    - Отдельный `ssh`-драйвер, `ssh`/`scp`/`rsync` из `server.ts` и хранение входящих SSH/Git-ключей на воркерах **полностью исключены**.
    - Основной сервер не открывает SSH-сессий в ОС воркеров; воркер не имеет входящих SSH/Git-ключей основного сервера и не имеет сетевого доступа к `/api/v1/*` основного сервера.
-4. **Контракт RPC Фазы 1 (`worker-pool-contract.ts` [new]):**
+4. **Контракт RPC Фазы 1 (`worker-pool-contract.ts` [new]), явные `callOptions.timeoutMs` и запрет `experimental_retryable`:**
    Все вызовы строго типизированы `zod`-схемами с `.strict()`:
    - `worker-pool.ping`: проверка здоровья, `sandbox_boot_id`, `runtimeAlive`, `bwrapAvailable`, RAM/диск, `nodeVersion`, `arch`, `protocolVersion`, число активных аренд;
    - `worker-pool.cacheTips`: чтение списка актуальных вершин `refs/bb-cache/*` в bare-кэше `repoKey` на воркере;
-   - `worker-pool.bundleChunk`: приём очередного потокового куска бандла (`<= 256 КБ`) с порядковым номером `seq`, `transferId`, `eof`, итоговым `sha256` и применением в bare-кэш на финальном чанке;
-   - `worker-pool.runCheck`: запуск одной команды `checks` внутри `bwrap --unshare-net` на `candidateSha` с привязкой к `leaseId`, `checkScriptSha256`, `lockfileSha256`, `checksTimeoutMs` и возврат `RemoteCheckVerdict` [new];
+   - `worker-pool.bundleChunk`: приём очередного потокового куска бандла (`<= 256 КБ`) с полями `transferId`, `repoKey`, `candidateSha`, `bundleRef`, опциональными `baseSha` и `baseBundleRef`, порядковым номером `seq`, `dataBase64`, `eof`, итоговым `totalSha256` (на `eof: true`) и применением в bare-кэш на финальном чанке;
+   - `worker-pool.runCheck`: запуск одной команды `checks` внутри `bwrap --unshare-net` на `candidateSha` с передачей `leaseId`, опциональных `targetBranch` и `baseSha` (база `origin/<targetBranch>` с шага 2 `release` для `git diff`/`merge-base`), `checkScriptSha256`, `lockfileSha256`, `checksTimeoutMs` и возврат `RemoteCheckVerdict` [new] (хвосты `stdout`/`stderr` усекаются на воркере до `REMOTE_CHECK_STREAM_CAP_BYTES = 2_097_152` байт UTF-8 на поток до сериализации ответа, чтобы ответ гарантированно укладывался в лимит `8 МиБ` `bb.host`);
    - `worker-pool.leaseRenew`: подтверждение продления активной аренды `leaseId` каждые `10 с` (обновляет монотонный дедлайн воркера и возвращает `sandbox_boot_id` и `alive`);
    - `worker-pool.cancelCheck`: немедленная отмена активной проверки `leaseId` с остановкой всей группы процессов и уборкой временного worktree.
+
+   **Явные `callOptions.timeoutMs` и ограничения `bb.hosts.experimental_client.call`:**
+   У `bb.hosts.experimental_client.call` таймаут по умолчанию равен `30_000 мс` (`COMMAND_TIMEOUT_MS`), жёсткий потолок — `30 минут` (`1_800_000 мс`, `PLUGIN_HOST_CALL_MAX_TIMEOUT_MS`), а максимальный размер ответа RPC — `8 МиБ`. Поэтому **каждый** вызов `call(...)` обязан явно передавать `callOptions.timeoutMs`, а флаг `experimental_retryable` **запрещено** включать на мутирующих и долгих методах (на `ping` также не включается, чтобы не искажать замер RTT):
+
+   | Метод RPC | Явный `callOptions.timeoutMs` | `experimental_retryable` |
+   |---|---|---|
+   | `worker-pool.ping` | `thresholds.pingTimeoutMs` (`500…2500 мс`) | `false` |
+   | `worker-pool.cacheTips` | `15_000` | `false` |
+   | `worker-pool.bundleChunk` (`eof: false`) | `30_000` | `false` |
+   | `worker-pool.bundleChunk` (`eof: true`) | `FINAL_BUNDLE_CHUNK_TIMEOUT_MS` (`120_000`) [new] | `false` |
+   | `worker-pool.runCheck` | `Math.min(checksTimeoutMs + 30_000, 30 * 60_000)` | `false` |
+   | `worker-pool.leaseRenew` | `10_000` | `false` |
+   | `worker-pool.cancelCheck` | `15_000` | `false` |
+
+   Если для проекта задано `checksMinutes > MAX_REMOTE_CHECKS_MINUTES` (`29` мин, где `checksTimeoutMs + 30_000 > 1_800_000` превышает потолок `30 мин` `bb.host`), `runReleaseChecksWithPool` направляет проверку сразу на локальный путь (§4.3 п.1), не доводя живой воркер до ложного обрыва RPC и `cooldown`.
 
 ### 1.2. Настройки `workerPool` и проектный затвор `allowRemoteWorkers` (`CRITICAL_SETTINGS`)
 
@@ -52,7 +68,10 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 **Защита от подмены узлов и обхода затвора вне UI владельца:**
 
-1. `CRITICAL_SETTINGS` дополняется ключами `"workerPool"` и `"allowRemoteWorkers"`.
+1. `CRITICAL_SETTINGS` дополняется ключами `"workerPool"` и `"allowRemoteWorkers"`. Синхронно с этим в `plugins/bb-plugin-orchestrator/server.ts` расширяются:
+   - входные `z.enum([...])` схем RPC `setSettingIntent` и `revertCriticalSetting` (добавляются `"workerPool"` и `"allowRemoteWorkers"`);
+   - инициализация и обновление `lastKnownSettings` (умолчание `""` для обоих ключей);
+   - инкремент ревизии `bumpSettingRevision(key)` в `settings.onChange` (для `"workerPool"` и `"allowRemoteWorkers"` аналогично `"keepAlive"` и `"cacheProfiles"`).
 2. Пул и `Remote CheckRunner` работают **исключительно по принятым копиям** обеих настроек из `plugin_meta`:
    - `workerpool_accepted:workerPool` и `workerpool_accepted:allowRemoteWorkers`;
    - ревизии настроек хранятся в `workerpool_setting_rev:workerPool` и `workerpool_setting_rev:allowRemoteWorkers` (целое, `+1` при каждом `settings.onChange`).
@@ -102,13 +121,14 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 | `nodes[].maxCheckSlots` | целое `0…16` | `1` | Максимум одновременных проверок `checks` на узле (не зависит от `maxDelegateSlots`) |
 | `nodes[].maxDelegateSlots` | целое `0…16` | `0` | Максимум одновременных делегирований на узле (в Ф1 учитывается в модели и CLI; задействуется в Ф3А `PLUG-486`) |
 | `nodes[].hostBackingDiskStatusPath` | абсолютный путь без `..` и управляющих символов | отсутствует | Опциональный внешний файл статуса свободного места раздела хоста для ВМ/контейнеров (§2.2) |
-| `nodes[].cacheRoot` | абсолютный путь без `..` | `tempDir/bb-orch-worker` | Опциональный корень bare-кэша, `deps`-кэша и временных worktree на воркере |
+| `nodes[].cacheRoot` | абсолютный путь без `..` | `<experimental_paths.dataDir>/worker-pool` | Персистентный корень bare-кэша и `deps`-кэша на воркере (хранится в `experimental_paths.dataDir`, так как `host-daemon` делает `rm -rf experimental_paths.tempDir` при каждом выходе воркера после 5 мин простоя или plugin reload; одноразовые worktree живут отдельно в `tempDir` — §3.3 п.3) |
+| `nodes[].depsInstallScripts` | `"ignore" \| "sandbox-registry-only"` | `"ignore"` | Политика lifecycle-скриптов сторонних пакетов при промахе `deps`-кэша внутри установочной `bwrap`-песочницы (§3.3 п.2); скрипты самого кандидата удаляются всегда |
 | `thresholds.pingTimeoutMs` | целое `500…2500` | `2500` | Максимально допустимый RTT пинга (строго `< pingTimeoutMs`; верхняя граница `2500 мс`) |
-| `thresholds.heartbeatFreshMs` | целое `5000…30000` | `30000` | Порог свежести пульса (строго `< heartbeatFreshMs`; верхняя граница `30 с`) |
+| `thresholds.heartbeatFreshMs` | целое `10000…30000` | `30000` | Порог свежести пульса (строго `< heartbeatFreshMs`; верхняя граница `30 с`; нижняя граница `10 с` гарантирует непустой диапазон `pollIntervalMs`) |
 | `thresholds.minFreeRamMb` | целое `≥ 4096` | `4096` | Минимально допустимый свободный объём ОЗУ узла (МиБ) |
 | `thresholds.minFreeDiskMb` | целое `≥ 10240` | `10240` | Минимально допустимый эффективный остаток диска узла (МиБ) |
 | `thresholds.queueWaitTimeoutMs` | целое `0…60000` | `60000` | Бюджет ожидания свободного слота в управляемой очереди перед локальным фоллбэком (§4.3) |
-| `thresholds.pollIntervalMs` | целое `3000…15000` | `10000` | Период фонового опроса здоровья узлов (должен быть строго меньше `heartbeatFreshMs / 2`) |
+| `thresholds.pollIntervalMs` | целое `3000…14999` | `10000` | Период фонового опроса здоровья узлов; обязан удовлетворять `pollIntervalMs < Math.floor(heartbeatFreshMs / 2)`. При нарушении инварианта `parseWorkerPoolConfig` клампит значение до `Math.max(3000, Math.floor(heartbeatFreshMs / 2) - 1)` и фиксирует предупреждение в `pool status` `errors[]` |
 | `bundleMaxBytes` | целое `1048576…1073741824` | `268435456` (256 МиБ) | Жёсткая квота размера передаваемого/принимаемого Git-бандла |
 
 **Схема настройки `allowRemoteWorkers` (пер-проектный затвор, по умолчанию `false`):**
@@ -151,7 +171,7 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 Пинг считается успешным только при одновременном выполнении всех канонических порогов:
 
-1. **Задержка пинга (RTT):** строго `< 2500 мс` (`rttMs < thresholds.pingTimeoutMs`). RPC-вызов `worker-pool.ping` ограничивается `AbortSignal.timeout(thresholds.pingTimeoutMs)`; ответ за `≥ 2500 мс` или ошибка/таймаут — провал пинга.
+1. **Задержка пинга (RTT):** строго `< 2500 мс` (`rttMs < thresholds.pingTimeoutMs`). RPC-вызов `worker-pool.ping` выполняется с явным `callOptions.timeoutMs: thresholds.pingTimeoutMs` и `AbortSignal.timeout(thresholds.pingTimeoutMs)`; ответ за `≥ 2500 мс` или ошибка/таймаут — провал пинга.
 2. **Свежесть пульса:** `nowMonotonicMs - lastHealthyPingMonotonicMs < 30_000 мс` (`< thresholds.heartbeatFreshMs`). Если пульс старше или равен `30 с` (например фоновый опрос задержался или канал замер), узел немедленно утрачивает статус `healthy` и переводится в `cooldown`.
 3. **Свободная ОЗУ:** `freeRamMb >= 4096` (`>= thresholds.minFreeRamMb`). На Linux воркер читает `MemAvailable` из `/proc/meminfo` (в МиБ), с фоллбэком на `os.freemem()` на прочих платформах.
 4. **Эффективный остаток диска:**
@@ -169,7 +189,7 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 1. **Обязательные поля пульса (`WorkerHeartbeatResponse` [new]):**
    - `protocolVersion`: целое, должно строго равняться `WORKER_POOL_PROTOCOL_VERSION` (`1`);
-   - `sandbox_boot_id`: непустая строка формата `<kernelBootId>:<daemonInstanceId>`, где `kernelBootId` читается из `/proc/sys/kernel/random/boot_id` (или эквивалента загрузки ОС), а `daemonInstanceId` — случайный UUID, генерируемый один раз при старте `src/host.ts`. Перезагрузка ВМ, пересоздание контейнера или рестарт хост-демона гарантированно меняют `sandbox_boot_id`;
+   - `sandbox_boot_id`: непустая строка формата `<kernelBootId>:<daemonInstanceId>`, где `kernelBootId` читается из `/proc/sys/kernel/random/boot_id` (или эквивалента загрузки ОС), а `daemonInstanceId` — случайный UUID, генерируемый один раз при старте `src/host.ts`. Поскольку `src/host.ts` удерживает `context.experimental_retainWorker()` до `dispose()` (§1.1 п.1), демон не гасит процесс по простою и не провоцирует ложную смену `daemonInstanceId`; перезагрузка ВМ, пересоздание контейнера или реальный рестарт хост-демона гарантированно меняют `sandbox_boot_id`;
    - `runtimeAlive`: `boolean` — `true` только если на воркере доступны исполняемые `git`, `node`, `flock`, каталог кэша доступен на запись, а внутренний цикл аренды не деградирован;
    - `bwrapAvailable`: `boolean` — результат пробы `bwrap --unshare-net --unshare-pid --die-with-parent --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib [--ro-bind /lib64 /lib64] --proc /proc --dev /dev -- true` (кэшируется на воркере не дольше `30 с` и перепроверяется перед запуском проверки);
    - `freeRamMb`, `guestFreeDiskMb`, `hostBackingFreeDiskMb` (`number | null`), `effectiveFreeDiskMb`, `nodeVersion` (`process.version`), `arch` (`process.arch`), `activeCheckLeases` (`number`).
@@ -222,20 +242,29 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
      - `git config fetch.fsckObjects true`;
      - `git config receive.fsckObjects true`.
    - Кэшированные вершины хранятся в пространстве ссылок `refs/bb-cache/*` (например `refs/bb-cache/tip-<shortSha>`). Чтобы не накапливать тысячи ссылок, воркер удерживает последние `N = 32` вершины по времени использования (`refs/bb-cache/*`), удаляя самые старые ссылки только вне активной распаковки (под локальным `flock` bare-кэша).
-2. **Определение инкрементальной базы:**
-   - Сервер вызывает `worker-pool.cacheTips({ repoKey })` и получает массив 40-hex SHA вершин `refs/bb-cache/*` на воркере.
+2. **Определение инкрементальной базы и ветка `cache hit` (`merge-base --is-ancestor`):**
+   - Сервер вызывает `worker-pool.cacheTips({ repoKey })` (`timeoutMs: 15_000`) и получает массив 40-hex SHA вершин `refs/bb-cache/*` на воркере.
    - Сервер фильтрует полученный список локально асинхронным `git cat-file --batch-check` (через `stdin`/`stdout`, без `execSync`/`spawnSync` по §24.1), оставляя только существующие локально коммиты (`knownTips`).
-3. **Потоковая передача кусками по `256 КБ` с обратным давлением:**
+   - **Ветка cache hit:** сервер асинхронно проверяет через `git merge-base --is-ancestor <sha> <tip>` наличие в кэше воркера:
+     - `candidateCached = knownTips.some(tip => isAncestor(candidateSha, tip))`;
+     - `baseCached = !baseSha || baseSha === candidateSha || knownTips.some(tip => isAncestor(baseSha, tip))`.
+     - Если `candidateCached && baseCached` — **полный cache hit**: создание и пересылка бандла полностью пропускаются (иначе `git bundle create` завершился бы с кодом `128: Refusing to create empty bundle`), и сервер сразу переходит к `worker-pool.runCheck`.
+3. **Потоковая передача от именованных ссылок кусками по `256 КБ` с обратным давлением:**
+   - **Запрет голого 40-hex SHA в `git bundle create`:** `git bundle create - <40-hex SHA>` всегда завершается кодом `128` (`fatal: Refusing to create empty bundle.`), так как Git требует **имя ссылки**.
+   - Сервер формирует явный набор ссылок `bundleRefs` в блоке `try / finally`:
+     - для `candidateSha` (если `!candidateCached` либо выполняется полный бандл): используется `HEAD` (когда `git rev-parse HEAD === candidateSha`) либо создаётся временная ссылка `refs/bb-bundle/<transferId>` → `<candidateSha>` (`bundleRef`);
+     - для `baseSha` (если `baseSha` передан с шага 2 `release` для `origin/<targetBranch>`, `baseSha !== candidateSha` и `!baseCached` либо выполняется полный бандл): создаётся временная ссылка `refs/bb-bundle/<transferId>-base` → `<baseSha>` (`baseBundleRef`).
+     - В блоке **`finally`** сервер безусловно удаляет все созданные временные ссылки `refs/bb-bundle/<transferId>*` командой `git update-ref -d` (при любом исходе: успех, ошибка, отмена).
    - Сервер запускает асинхронный дочерний процесс:
-     - при `knownTips.length > 0`: `git bundle create - <candidateSha> --not <knownTips...>` (через временную или явную ссылку/аргумент, чтобы бандл содержал валидную заголовочную ссылку для `candidateSha`);
-     - при `knownTips.length === 0` (холодный кэш): `git bundle create - <candidateSha>`.
+     - при `knownTips.length > 0` (инкрементальный режим): `git bundle create - <bundleRefs...> --not <knownTips...>`;
+     - при `knownTips.length === 0` (холодный кэш): `git bundle create - <bundleRefs...>` (всегда по именованным ссылкам `bundleRefs`, никогда по голому SHA).
    - Размер одного куска фиксирован константой `BUNDLE_CHUNK_BYTES = 262_144` [new] (`256 КБ`).
-   - Сервер читает `stdout` дочернего процесса порциями строго `<= 262_144` байт и отправляет каждую порцию вызовом `worker-pool.bundleChunk({ transferId, repoKey, candidateSha, seq, dataBase64, eof, totalSha256? })` с **обратным давлением (`inFlight = 1`)**: чтение следующего куска из `stdout` не продолжается до `await` подтверждения предыдущего чанка от воркера (высоководная метка буфера `highWaterMark: 262_144`). Это гарантирует `O(256 КБ)` оперативной памяти на передачу в `bb-server` независимо от размера репозитория.
+   - Сервер читает `stdout` дочернего процесса порциями строго `<= 262_144` байт и отправляет каждую порцию вызовом `worker-pool.bundleChunk({ transferId, repoKey, candidateSha, bundleRef, baseSha?, baseBundleRef?, seq, dataBase64, eof, totalSha256? })` с **обратным давлением (`inFlight = 1`)**: чтение следующего куска из `stdout` не продолжается до `await` подтверждения предыдущего чанка от воркера (высоководная метка буфера `highWaterMark: 262_144`; промежуточные чанки с `timeoutMs: 30_000`, финальный чанк `eof: true` с `timeoutMs: FINAL_BUNDLE_CHUNK_TIMEOUT_MS = 120_000`). Это гарантирует `O(256 КБ)` оперативной памяти на передачу в `bb-server` независимо от размера репозитория.
    - Суммарный объём передаваемых байт сверяется с `bundleMaxBytes` и на сервере, и на воркере; при превышении дочерний `git bundle` немедленно останавливается (`SIGTERM`/`SIGKILL`), а временный файл на воркере удаляется.
-   - На финальном чанке (`eof: true`) воркер сверяет `sha256` собранного файла, проверяет целостность и применяет бандл в bare-кэш командой `git -c transfer.fsckObjects=true fetch <tmpBundlePath> <bundleRef>:refs/bb-cache/<candidateSha>` (под локальным `flock` bare-кэша), после чего удаляет временный файл бандла.
+   - На финальном чанке (`eof: true`) воркер сверяет `totalSha256` собранного файла, проверяет целостность и применяет бандл в bare-кэш (под локальным `flock` bare-кэша) командой `git -c transfer.fsckObjects=true fetch <tmpBundlePath> <refspecs...>`, где `<refspecs>` включает `<bundleRef>:refs/bb-cache/<candidateSha>` (при доставке `candidateSha`) и `<baseBundleRef>:refs/bb-cache/<baseSha>` (при доставке `baseSha`), после чего удаляет временный файл бандла.
 4. **Штатный повтор полного бандла при `lacks prerequisite commits`:**
    - Если воркер при распаковке инкрементального бандла получает от Git ошибку отсутствия предков (`lacks prerequisite commits` / `Repository lacks these prerequisite commits`), он возвращает структурированный код `bundle-missing-prerequisites` [new].
-   - Сервер трактует это как **штатный промах кэша**: узел **НЕ переводится в `cooldown`**, и сервер автоматически выполняет ровно **одну** повторную потоковую передачу **полного бандла** (`git bundle create - <candidateSha>` без `--not`) теми же кусками по `256 КБ` с обратным давлением.
+   - Сервер трактует это как **штатный промах кэша**: узел **НЕ переводится в `cooldown`**, и сервер автоматически выполняет ровно **одну** повторную потоковую передачу **полного бандла** (`git bundle create - <bundleRefs...>` по тем же именованным ссылкам `HEAD` / `refs/bb-bundle/<transferId>` и при наличии `baseSha` — `refs/bb-bundle/<transferId>-base`, без `--not`) теми же кусками по `256 КБ` с обратным давлением и удалением временных ссылок в `finally`.
    - Если и полный бандл завершился ошибкой (или воркер вернул `fsck`-ошибку/сбой транспорта), доставка признаётся неудавшейся и обрабатывается по ветке сбоя §4.2.
 
 ### 3.2. Контракт карантина `refs/bb-incoming/<task>/a<N>` и `transfer.fsckObjects=true`
@@ -254,18 +283,27 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 Чтобы избежать повторной установки зависимостей при каждом прогоне и одновременно исключить отравление кэша кодом кандидата:
 
-1. **Детерминированный ключ кэша:**
-   - Для каждого каталога с `package-lock.json`, задействованного проверкой, вычисляется ключ:
+1. **Выбор каталогов и детерминированный ключ кэша:**
+   - Список целевых каталогов с `package-lock.json` для подготовки и монтирования определяется по диффу `baseSha...candidateSha` (все подкаталоги, затронутые диффом и содержащие `package-lock.json`, включая `plugins/bb-plugin-orchestrator` при изменении `scripts/check-changed-plugins.sh`) плюс корневой каталог репозитория при наличии корневого `package-lock.json`. Если `baseSha` не передан, просматриваются все каталоги с `package-lock.json` на `candidateSha`.
+   - Для каждого выбранного каталога вычисляется ключ:
      ```text
      depsKey = sha256(package-lock.json) + "-" + process.version + "-" + process.arch
      ```
    - Версия Node (`process.version`) и архитектура (`process.arch`) входят в ключ обязательно: переключение версии Node или перенос кэша между архитектурами никогда не смешивает нативные модули.
-2. **Однократная сборка под локальным `flock`:**
-   - Перед созданием песочницы проверки воркер проверяет наличие маркера готовности `<cacheRoot>/deps/<depsKey>/.ready.json` (содержит `lockfileSha256`, `nodeVersion`, `arch`, `builtAt`).
-   - Если кэш для `depsKey` отсутствует, воркер захватывает локальный эксклюзивный `flock` на `<cacheRoot>/deps/<depsKey>.lock`, повторно проверяет `.ready.json` (double-checked locking) и при отсутствии выполняет чистую сборку (`npm ci`) во временном каталоге `<cacheRoot>/deps/<depsKey>.tmp-<nonce>` с последующим атомарным `rename` в `<cacheRoot>/deps/<depsKey>` и переводом содержимого в read-only (`chmod -R a-w`).
-   - При сбое `npm ci` временный каталог удаляется, `.ready.json` не создаётся, `flock` освобождается ядром.
-3. **Монтирование через `--ro-bind` и запрет жёстких ссылок:**
-   - Временный worktree проверки создаётся из bare-кэша на точном коммите `candidateSha` (`git worktree add --detach <ephemeralWorktree> <candidateSha>`).
+2. **Однократная изолированная сборка под локальным `flock` (без исполнения скриптов кандидата на голом хосте):**
+   - Перед запуском проверки воркер проверяет наличие маркера готовности `<cacheRoot>/deps/<depsKey>/.ready.json` (содержит `lockfileSha256`, `nodeVersion`, `arch`, `depsInstallMode`, `builtAt`; при расхождении `depsInstallMode` с политикой узла кэш пересобирается под тем же `flock`).
+   - **Запрет запуска `npm ci` на голом хосте и запрет lifecycle-скриптов кандидата:** запуск `npm ci` на голом хосте воркера категорически запрещён. При промахе кэша воркер захватывает локальный эксклюзивный `flock` на `<cacheRoot>/deps/<depsKey>.lock`, повторно проверяет `.ready.json` (double-checked locking) и готовит временный каталог `<cacheRoot>/deps/<depsKey>.tmp-<nonce>`, помещая туда `package-lock.json` и **очищенный от поля `scripts` `package.json`** (удаляются все lifecycle-скрипты кандидата: `preinstall`/`install`/`postinstall`/`prepare` — произвольный код из `package.json` кандидата никогда не исполняется).
+   - Сборка выполняется **обязательно с флагом `--include=dev`** (воркер может наследовать `NODE_ENV=production`; без `--include=dev` `devDependencies` вроде `tsc` не установятся, и `deps_ok` в `scripts/check-changed-plugins.sh` попытается вызвать `npm ci` поверх `--ro-bind` без сети → `EROFS`/`ENETUNREACH`) и **строго внутри изолированной установочной песочницы `bwrap`** (`--unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session --clearenv`, минимальный белый список окружения `PATH`, `HOME=/tmp`, `TMPDIR=/tmp`, `npm_config_cache=/npm-cache`, read-only системные каталоги, `--tmpfs /tmp`, `--bind <tmpBuildDir> /build`, `--bind <cacheRoot>/npm-cache /npm-cache`, без доступа к домашним каталогам, секретам и сокетам демона BB, а также без доступа к `<cacheRoot>/repos` и чужим `<cacheRoot>/deps/*`):
+     - при политике по умолчанию (`nodes[].depsInstallScripts === "ignore"`): выполняется **`npm ci --include=dev --ignore-scripts`** — ни скрипты кандидата, ни скрипты зависимостей не исполняются вообще;
+     - для проектов с нативными модулями (например `better-sqlite3`), которым необходим `install`-скрипт пакета из реестра, при явной настройке узла `nodes[].depsInstallScripts === "sandbox-registry-only"` допускается `npm ci --include=dev` внутри той же `bwrap`-песочницы (с очищенным от `scripts` `package.json` кандидата) **строго после проверки `package-lock.json`**: каждый пакет с `hasInstallScript: true` обязан иметь `resolved` в официальном реестре `https://registry.npmjs.org/` и непустой `integrity` (любые `file:`, `git:`, `http:` или сторонние URL отклоняются fail-closed).
+   - После успешной установки выполняется атомарный `rename` `<cacheRoot>/deps/<depsKey>.tmp-<nonce>` → `<cacheRoot>/deps/<depsKey>`, перевод содержимого в read-only (`chmod -R a-w`) и запись `.ready.json`. При сбое установки временный каталог удаляется, `.ready.json` не создаётся, `flock` освобождается ядром.
+3. **Материализация самодостаточного `ephemeralWorktree` (`clone --shared`) и монтирование `--ro-bind` без жёстких ссылок:**
+   - Одноразовый каталог проверки `ephemeralWorktree` создаётся **в `<experimental_paths.tempDir>/worktrees/<leaseId>`** (вне персистентного `cacheRoot`), удаляется в `finally` по завершении проверки, а при старте `src/host.ts` выполняется автозачистка осиротевших `<experimental_paths.tempDir>/worktrees/*`.
+   - Чтобы внутри `bwrap` работали все команды `git` (включая `git rev-parse --git-common-dir`, `git rev-parse --verify origin/<targetBranch>^{commit}`, `git merge-base origin/<targetBranch> HEAD`, `git diff --name-only origin/<targetBranch>...HEAD` в `scripts/check-changed-plugins.sh`), `git worktree add` **не используется** (он оставляет `gitdir:` на внешний путь хоста). Вместо этого `ephemeralWorktree` материализуется за `O(1)` в четыре шага:
+     1. `git clone --shared --no-checkout <bareCacheRepo> <ephemeralWorktree>` (объекты не копируются, чужие `refs/bb-cache/*` внутрь `.git/refs/` не попадают);
+     2. при переданных `targetBranch` и `baseSha`: `git -C <ephemeralWorktree> update-ref refs/remotes/origin/<targetBranch> <baseSha>`;
+     3. `git -C <ephemeralWorktree> checkout --detach <candidateSha>`;
+     4. перезапись файла `<ephemeralWorktree>/.git/objects/info/alternates` строкой **`/git-cache-objects\n`** и снятие хостового пути `remote.origin.url` (`git -C <ephemeralWorktree> config --unset remote.origin.url`, без удаления `refs/remotes/origin/<targetBranch>`) — убирает пути хоста из `.git` и привязывает объектное хранилище к read-only точке монтирования внутри песочницы.
    - Готовый каталог `<cacheRoot>/deps/<depsKey>/node_modules` монтируется внутрь песочницы `bwrap` **исключительно через `--ro-bind <cacheDepsDir>/node_modules /workspace/<relDir>/node_modules`**.
    - **Жёсткие ссылки (`hardlink`) между копиями строго запрещены:** никакие `cp -al`, `ln` или разделяемые writable-слои в `node_modules` не используются, поэтому код кандидата внутри песочницы физически не может модифицировать ни один файл общего кэша зависимостей (`EROFS` / `Read-only file system`).
 
@@ -278,7 +316,7 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
      - `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session` — изоляция процессов, IPC, имени хоста и автоматическая смерть при падении родителя;
      - `--clearenv` + минимальный явный белый список окружения (`PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/tmp`, `TMPDIR=/tmp`, `CI=true`, `LANG=C.UTF-8`, разрешённые переменные проверки); переменные хоста, токены демона, `BB_THREAD_ID`, `BB_SERVER_URL` и ключи провайдеров внутрь не передаются;
      - системные каталоги строго read-only (`--ro-bind /usr /usr`, `--ro-bind /bin /bin`, `--ro-bind /lib /lib`, `--ro-bind /lib64 /lib64` при наличии, `--ro-bind /etc/alternatives /etc/alternatives` при наличии), `--proc /proc`, `--dev /dev`, `--tmpfs /tmp`; файл `/etc/resolv.conf` и домашние каталоги хоста не монтируются;
-     - рабочее дерево кандидата: `--bind <ephemeralWorktree> /workspace`, `--chdir /workspace`, и read-only bind-монтирование кэша зависимостей `--ro-bind <cacheDepsDir>/node_modules /workspace/<relDir>/node_modules`.
+     - рабочее дерево кандидата и объектный кэш Git: `--bind <ephemeralWorktree> /workspace`, `--ro-bind <bareCacheRepo>/objects /git-cache-objects`, `--chdir /workspace`, и read-only bind-монтирование кэша зависимостей `--ro-bind <cacheDepsDir>/node_modules /workspace/<relDir>/node_modules`. Благодаря этому `/workspace/.git` полностью самодостаточен внутри песочницы (работают `git rev-parse --git-common-dir`, `rev-parse --verify origin/<targetBranch>^{commit}`, `merge-base`, `diff --name-only origin/<targetBranch>...HEAD`), объекты bare-кэша защищены на уровне ядра `--ro-bind`, а чужие `refs/bb-cache/*` и пути хоста внутрь песочницы не попадают.
    - Сетевая изоляция гарантирует, что недоверенный код тестов кандидата не может обратиться к петле хоста, прочитать сокеты туннеля/демона BB или совершить исходящую эксфильтрацию.
 2. **Монотонная аренда (`10 с / 30 с / 60 с`) против зависаний и split-brain:**
    - Все таймеры аренды и на воркере (`src/host.ts`), и на сервере (`src/worker-pool.ts`, `src/release-checks.ts`) отсчитываются **строго по монотонным часам (`process.hrtime.bigint()`)** и полностью нечувствительны к скачкам системного времени (`Date.now()`, NTP, сон ВМ/хоста).
@@ -313,19 +351,24 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
      leaseAliveAtFinish: boolean;
      exitCode: number | null;
      timedOut: boolean;
-     stdout: string;
-     stderr: string;
+     stdout: string;              // хвост <= REMOTE_CHECK_STREAM_CAP_BYTES (2 МиБ UTF-8)
+     stderr: string;              // хвост <= REMOTE_CHECK_STREAM_CAP_BYTES (2 МиБ UTF-8)
      durationMs: number;
    }
    ```
+   Перед сериализацией RPC-ответа воркер усекает `stdout` и `stderr` до хвоста не более `REMOTE_CHECK_STREAM_CAP_BYTES = 2_097_152` [new] (`2 МиБ` UTF-8 на каждый поток, строго по границе UTF-8), чтобы итоговый ответ `worker-pool.runCheck` гарантированно укладывался в жёсткий предел `8 МиБ` транспорта `bb.host`.
    Сервер проверяет **все** поля привязки: `candidateSha`, `checkScriptSha256`, `lockfileSha256`, `treeDigest === expectedTreeDigest`, `sandboxBootId === startBootId`, `leaseAliveAtFinish === true` и непустой `workerArch`. Любое расхождение (например подмена команды, устаревший коммит, расхождение lock-файла или смерть аренды до финиша) немедленно отвергает вердикт: результат не засчитывается как успех или провал теста, а трактуется как сбой узла с переводом в `cooldown` (§4.2 п.2).
 
-2. **Предрелизная локальная сверка целостности (учёт кросс-архитектуры `x86_64` / `arm64`):**
-   Перед переходом к шагу 6 (публикация) на основном сервере, если шаг 3 (или его часть) выполнялся на внешнем воркере, `verifyLocalPrePublishIntegrity` [new] (`src/release-checks.ts`) выполняет быструю локальную проверку:
-   - подтверждает, что `HEAD` служебной копии по-прежнему равен `candidateSha` (или является его прямым потомком только за счёт коммита трейлеров `--no-docs`/`--no-adr` шага `docs-trailer` с неизменным кодовым деревом), `HEAD^{tree}` для кода совпадает с проверенным `treeDigest`, а рабочее дерево чисто (`git status --porcelain` пуст);
-   - сверяет `workerArch` с локальной архитектурой основного сервера (`process.arch`):
-     - при совпадении архитектуры (`workerArch === localArch`) достаточно сверки дерева и целостности артефактов;
-     - при отличии архитектуры (например воркер `x64` / `x86_64` при основном сервере `arm64`) дополнительно проверяет дифф выкладки на наличие архитектурно-зависимых нативных артефактов (`*.node`, `binding.gyp`, `CMakeLists.txt`, `Cargo.toml`, `*.so`, `*.dylib`, `*.wasm` или изменения `optionalDependencies` с привязкой к CPU/OS): при их обнаружении предрелизная сверка **не принимает** кросс-архитектурный вердикт вслепую и выполняет контрольный локальный прогон проверки/сборки на основном сервере (под замком `PLUG-483`), а при их отсутствии (чистый JS/TS/документация) подтверждает целостность дерева без повторного прогона тестов.
+2. **Кросс-архитектурный контроль на шаге 3, персистентная квитанция в `plugin_meta` и быстрая предрелизная сверка перед шагом 6:**
+   Между шагом 3 (`startRelease` / `runProjectChecks`) и шагом 6 (`publishReleaseLocked`) выполняется асинхронный шаг 5 аудита, который может пережить рестарт `bb-server` или перезагрузку плагина. Поэтому ответственности строго разделяются:
+   - **На шаге 3 (в рамках бюджета `checksMinutes`, до `docs-trailer` и аудита шага 5):**
+     - Если удалённая проверка завершилась успешно и архитектура воркера отличается от архитектуры основного сервера (`workerArch !== process.arch`, например `x64` / `x86_64` при основном сервере `arm64`), `runReleaseChecksWithPool` проверяет дифф выкладки (`baseSha...candidateSha`) на наличие архитектурно-зависимых нативных артефактов (`*.node`, `binding.gyp`, `CMakeLists.txt`, `Cargo.toml`, `*.so`, `*.dylib`, `*.wasm` или изменения `optionalDependencies` с привязкой к CPU/OS).
+     - При их обнаружении **прямо на шаге 3** (в пределах `checksMinutes`, без переноса тяжёлой сборки в шаг 6 публикации) выполняется контрольный локальный прогон проверки/сборки через `runProjectChecks` под замком `PLUG-483`.
+     - Если итогом шага 3 принят удалённый вердикт (локальный контрольный прогон не перекрыл его полностью), сервер персистентно сохраняет квитанцию **`RemoteCheckReceipt`** [new] (`{ candidateSha, treeDigest, workerArch, workerNodeVersion, checkScriptSha256, lockfileSha256, recordedAt }`) в таблице SQLite `plugin_meta` под ключом **`release_remote_checks:<releaseId>`**.
+   - **Перед шагом 6 (`publishReleaseLocked` → `verifyLocalPrePublishIntegrity` [new]):**
+     - `verifyLocalPrePublishIntegrity` читает квитанцию `release_remote_checks:<releaseId>` из `plugin_meta` (переживает рестарт `bb-server` и перезагрузку плагина).
+     - Если квитанция присутствует, выполняется **только быстрая локальная сверка целостности** (без запуска сборок/тестов внутри замка публикации): валидация схемы квитанции, подтверждение, что `HEAD` служебной копии равен `candidateSha` (или является его прямым потомком только за счёт коммита трейлеров `--no-docs`/`--no-adr` шага `docs-trailer` с неизменным кодовым деревом `treeDigest`), и чистота рабочего дерева (`git status --porcelain` пуст). Повреждённая квитанция или расхождение `HEAD`/`treeDigest` — fail-closed отказ публикации.
+     - При переходе выкладки в любой терминальный статус (`published`, `failed`, `cancelled`, `aborted`) ключ `release_remote_checks:<releaseId>` удаляется из `plugin_meta`.
 
 ### 4.2. Ветвление исходов проверки
 
@@ -344,7 +387,7 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 
 Оркестрация выбора между удалённым и локальным исполнителем выполняется функцией `runReleaseChecksWithPool` [new] в `src/release-checks.ts` [new], подключаемой в шаге 3 `src/release.ts` вместо прямого вызова `runProjectChecks`:
 
-1. **Мгновенный локальный путь (0 мс задержки):** если `workerPool.enabled !== true`, либо `allowRemoteWorkers[settingsProjectId] !== true`, либо в пуле нет ни одного узла с `enabled !== false && draining !== true && maxCheckSlots > 0` → `runReleaseChecksWithPool` немедленно передаёт управление в существующую локальную функцию `runProjectChecks` (`src/release.ts`). Поведение для локальных и приватных проектов не меняется ни на миллисекунду.
+1. **Мгновенный локальный путь (0 мс задержки):** если `workerPool.enabled !== true`, либо `allowRemoteWorkers[settingsProjectId] !== true`, либо `checksMinutes > MAX_REMOTE_CHECKS_MINUTES` (`29` мин — превышает 30-минутный потолок RPC `bb.host` `PLUGIN_HOST_CALL_MAX_TIMEOUT_MS`, пишется `info`-строка `checksMinutes exceeds bb.host 30m RPC cap`), либо в пуле нет ни одного узла с `enabled !== false && draining !== true && maxCheckSlots > 0` → `runReleaseChecksWithPool` немедленно передаёт управление в существующую локальную функцию `runProjectChecks` (`src/release.ts`). Поведение для локальных и приватных проектов не меняется ни на миллисекунду.
 2. **Управляемая FIFO-очередь (до `60 с`):** если пул включён и проекту разрешены внешние воркеры (`allowRemoteWorkers === true`), но все подходящие узлы сейчас `busy` или временно в `cooldown`:
    - запрос становится в FIFO-очередь ожидания слота пула с монотонным бюджетом `queueWaitTimeoutMs` (по умолчанию **`60 с`**);
    - на время ожидания в `releases.last_output_line` записывается диагностическая строка ожидания слота пула (ключ i18n `rel.poolQueueWait` [new]);
@@ -361,11 +404,11 @@ adr: ../adr/0062-orchestrator-worker-pool-and-remote-checks.md
 | Сущность | Файл | Назначение |
 |---|---|---|
 | `bb.host` (`"./src/host.ts"` → `dist/host.js`) `[new]` | `plugins/bb-plugin-orchestrator/package.json` | Объявление точки входа хоста воркера в манифесте плагина |
-| `src/host.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/host.ts` | Хост-энтри `experimental_defineHostEntry`: пульс (`sandbox_boot_id`, RAM, `min(guest, hostBacking)`), bare-кэш `refs/bb-cache/*` (`gc.auto=0`, `transfer.fsckObjects=true`), приём чанков бандла `256 КБ`, кэш `node_modules` под `flock` + `--ro-bind`, запуск `checks` в `bwrap --unshare-net`, монотонная аренда `10 с / 30 с` |
-| `src/worker-pool-contract.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts` | Общие `zod`-схемы RPC (`worker-pool.*`), `WORKER_POOL_PROTOCOL_VERSION`, `MIN_HOST_SDK_COMPAT`, `BUNDLE_CHUNK_BYTES`, `LEASE_RENEW_INTERVAL_MS`, `WORKER_LEASE_KILL_MS`, `SERVER_LEASE_EXPIRE_MS`, `COOLDOWN_STEPS_MS`, `COOLDOWN_RECOVERY_PINGS`, `BACKING_DISK_STATUS_MAX_AGE_MS`, `WorkerNodeState`, `RemoteCheckVerdict`, `WorkerHeartbeatResponse`, `formatQuarantineRef` |
-| `src/worker-pool.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool.ts` | `parseWorkerPoolConfig`, `parseAllowRemoteWorkers`, `WorkerPoolHealth` (5 состояний, раздельные слоты, пороги, антифлап `30 с → 2 мин → 10 мин` и 3 пинга, `sandbox_boot_id`, FIFO-очередь до `60 с`), потоковый клиент `streamGitBundle` (`256 КБ` с обратным давлением и повтором полного бандла при `lacks prerequisite commits`) |
-| `src/release-checks.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/release-checks.ts` | `RemoteCheckRunner`, `runReleaseChecksWithPool`, вычисление и верификация привязки вердикта `(candidateSha, checkScriptSha256, lockfileSha256, workerArch)`, `verifyLocalPrePublishIntegrity` (с учётом `x64`/`arm64`), ветвление исходов (`formatCheckFailure` vs `cooldown` + очередь `60 с` → локальный фоллбэк на `runProjectChecks`) |
-| `workerPool`, `allowRemoteWorkers` `[new]` | `plugins/bb-plugin-orchestrator/server.ts` | Новые критические настройки в `bb.settings.define` и `CRITICAL_SETTINGS` с принятой копией (`workerpool_accepted:*`), ревизией (`workerpool_setting_rev:*`) и карточкой §36.2 п.5 |
+| `src/host.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/host.ts` | Хост-энтри `experimental_defineHostEntry` с удержанием `context.experimental_retainWorker()` (освобождается в `dispose()`): пульс (`sandbox_boot_id`, RAM, `min(guest, hostBacking)`), bare-кэш `refs/bb-cache/*` (`gc.auto=0`, `transfer.fsckObjects=true`) в `<experimental_paths.dataDir>/worker-pool`, приём чанков бандла `256 КБ`, сборка кэша `node_modules` под `flock` через `npm ci --include=dev` внутри изолированной `bwrap`-песочницы с очищенным от `scripts` `package.json` и политикой `depsInstallScripts`, материализация `ephemeralWorktree` в `<experimental_paths.tempDir>/worktrees/<leaseId>` через `git clone --shared --no-checkout` + перезапись `alternates` на `/git-cache-objects` + `refs/remotes/origin/<targetBranch>`, запуск `checks` в `bwrap --unshare-net` с `--ro-bind /git-cache-objects` и `--ro-bind node_modules`, усечение `stdout`/`stderr` до `2 МиБ`, монотонная аренда `10 с / 30 с` |
+| `src/worker-pool-contract.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool-contract.ts` | Общие `zod`-схемы RPC (`worker-pool.*`, без `experimental_retryable` на мутирующих/долгих методах), `WORKER_POOL_PROTOCOL_VERSION`, `MIN_HOST_SDK_COMPAT`, `BUNDLE_CHUNK_BYTES`, `FINAL_BUNDLE_CHUNK_TIMEOUT_MS`, `REMOTE_CHECK_STREAM_CAP_BYTES`, `MAX_REMOTE_CHECKS_MINUTES`, `LEASE_RENEW_INTERVAL_MS`, `WORKER_LEASE_KILL_MS`, `SERVER_LEASE_EXPIRE_MS`, `COOLDOWN_STEPS_MS`, `COOLDOWN_RECOVERY_PINGS`, `BACKING_DISK_STATUS_MAX_AGE_MS`, `WorkerNodeState`, `RemoteCheckVerdict`, `RemoteCheckReceipt`, `WorkerHeartbeatResponse`, `formatQuarantineRef` |
+| `src/worker-pool.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/worker-pool.ts` | `parseWorkerPoolConfig` (включая диапазоны `heartbeatFreshMs: 10000…30000`, `pollIntervalMs: 3000…14999` с клампом), `parseAllowRemoteWorkers`, `WorkerPoolHealth` (5 состояний, раздельные слоты, пороги, антифлап `30 с → 2 мин → 10 мин` и 3 пинга, `sandbox_boot_id`, FIFO-очередь до `60 с`, явные `callOptions.timeoutMs`), потоковый клиент `streamGitBundle` (ветка cache hit через `merge-base --is-ancestor`, именованные ссылки `HEAD`/`refs/bb-bundle/<transferId>` + `-base` с удалением в `finally`, `256 КБ` с обратным давлением и повтором полного бандла при `lacks prerequisite commits`) |
+| `src/release-checks.ts` `[new]` | `plugins/bb-plugin-orchestrator/src/release-checks.ts` | `RemoteCheckRunner`, `runReleaseChecksWithPool` (включая локальный путь при `checksMinutes > 29` и кросс-архитектурный контрольный прогон на шаге 3 при нативных артефактах), вычисление и верификация привязки вердикта `(candidateSha, checkScriptSha256, lockfileSha256, workerArch)`, персистентное хранение `RemoteCheckReceipt` в `plugin_meta` (`release_remote_checks:<releaseId>`) с очисткой при терминальном статусе, быстрая предрелизная сверка `verifyLocalPrePublishIntegrity` перед шагом 6, ветвление исходов (`formatCheckFailure` vs `cooldown` + очередь `60 с` → локальный фоллбэк на `runProjectChecks`) |
+| `workerPool`, `allowRemoteWorkers` `[new]` | `plugins/bb-plugin-orchestrator/server.ts` | Новые критические настройки в `bb.settings.define`, `CRITICAL_SETTINGS`, `z.enum` RPC `setSettingIntent`/`revertCriticalSetting`, `lastKnownSettings` и `bumpSettingRevision` с принятой копией (`workerpool_accepted:*`), ревизией (`workerpool_setting_rev:*`) и карточкой §36.2 п.5 |
 | CLI `pool status`, `pool ping` `[new]` | `plugins/bb-plugin-orchestrator/server.ts` | Диагностические команды `bb orchestrator pool status [--json]` и `bb orchestrator pool ping [--node <id>] [--json]` |
 | Коды ошибок и ключи i18n `[new]` | `plugins/bb-plugin-orchestrator/src/i18n/ru.ts`, `en.ts` | `pool.settingCard.title`, `rel.poolQueueWait`, коды `worker-node-not-found`, `bundle-missing-prerequisites`, `host-backing-disk-stale`, `host-backing-disk-unreadable` |
 | `tests/worker-pool.test.ts` `[new]` | `plugins/bb-plugin-orchestrator/tests/worker-pool.test.ts` | Тесты `CRITICAL_SETTINGS` (`workerPool`, `allowRemoteWorkers`), транспорта `bb.host`/SDK-совместимости, 5 состояний, раздельных слотов, порогов `min(guest, hostBacking)`, `sandbox_boot_id`, антифлапа `30 с → 2 мин → 10 мин` + 3 пинга, CLI `pool status`/`pool ping`, потокового бандла `256 КБ` и валидатора карантина `refs/bb-incoming/<task>/a<N>` |
