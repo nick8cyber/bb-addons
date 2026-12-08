@@ -30,7 +30,12 @@ import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
   WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+  workerPoolHostContract,
 } from "./src/worker-pool-contract.js";
+import {
+  WorkerPoolHealth,
+  type WorkerPoolHostClient,
+} from "./src/worker-pool.js";
 import { parsePolicy, getNodeTimeoutSeconds, type PolicyLoad } from "./src/policy.js";
 import {
   effectiveRouteTrust,
@@ -579,6 +584,10 @@ export interface OrchestratorDeps {
   now?: () => number;
   /** PR provider stub/counter for tests (§29.9 п.6) */
   prProvider?: any;
+  /** Optional `bb.host` client override for worker-pool tests (§38). */
+  workerPoolHostClient?: WorkerPoolHostClient | null;
+  /** Optional monotonic clock override for worker-pool tests (§38). */
+  workerPoolMonotonicNowMs?: () => number;
 }
 
 interface PresetListEntry {
@@ -1124,6 +1133,14 @@ export async function createPlugin(
             }
             if (isKeep) {
               store.metaSet(settingAcceptedMetaKey(setting), currentValue);
+              if (workerPoolSetting) {
+                workerPoolHealth?.reloadConfig();
+                if (workerPoolHealth?.getConfig().enabled) {
+                  workerPoolHealth.startPolling();
+                } else {
+                  workerPoolHealth?.stopPolling();
+                }
+              }
               return;
             }
             revertIntents.add(setting);
@@ -1195,6 +1212,50 @@ export async function createPlugin(
       "workerpool_accepted:allowRemoteWorkers",
       rawAllow.trim() ? rawAllow : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
     );
+  }
+  let workerPoolHostClient: WorkerPoolHostClient | null = null;
+  if (deps.workerPoolHostClient !== undefined) {
+    workerPoolHostClient = deps.workerPoolHostClient;
+  } else {
+    try {
+      const hostsApi = (bb as unknown as {
+        hosts?: {
+          experimental_client?: (args: {
+            contract: typeof workerPoolHostContract;
+          }) => WorkerPoolHostClient;
+        };
+      }).hosts;
+      if (typeof hostsApi?.experimental_client === "function") {
+        workerPoolHostClient = hostsApi.experimental_client({
+          contract: workerPoolHostContract,
+        });
+      }
+    } catch (e) {
+      bb.log.warn(
+        `orchestrator: bb.hosts.experimental_client unavailable: ${describeError(e)}`,
+      );
+      workerPoolHostClient = null;
+    }
+  }
+  const workerPoolHealth = new WorkerPoolHealth({
+    hostClient: workerPoolHostClient,
+    readAcceptedPoolRaw: () => store.metaGet("workerpool_accepted:workerPool"),
+    readAcceptedAllowRaw: () =>
+      store.metaGet("workerpool_accepted:allowRemoteWorkers"),
+    readCurrentSettingsRaw: () => ({
+      workerPool: currentSettings.workerPool ?? "",
+      allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
+    }),
+    recordEvent: (kind, payload) => {
+      store.recordTaskEvent(kind, payload, now());
+    },
+    ...(deps.workerPoolMonotonicNowMs
+      ? { monotonicNowMs: deps.workerPoolMonotonicNowMs }
+      : {}),
+    log: bb.log,
+  });
+  if (workerPoolHealth.getConfig().enabled) {
+    workerPoolHealth.startPolling();
   }
   // Clear stale interaction_id from previous server runs (recovery / restart)
   try {
@@ -1668,6 +1729,12 @@ export async function createPlugin(
                 ? WORKER_POOL_DEFAULT_ACCEPTED_JSON
                 : ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
           );
+          workerPoolHealth.reloadConfig();
+          if (workerPoolHealth.getConfig().enabled) {
+            workerPoolHealth.startPolling();
+          } else {
+            workerPoolHealth.stopPolling();
+          }
         }
         if (source === "outside_menu") {
           void createCriticalSettingAlertCard(key, prevVal, nextVal, settingRevision(key));
@@ -6013,6 +6080,11 @@ export async function createPlugin(
         usage: "bb orchestrator policy [show|validate] [--json]",
       },
       {
+        name: "pool",
+        summary: t("cli.helpPoolS"),
+        usage: "bb orchestrator pool <status|ping [--node <id>]> [--json]",
+      },
+      {
         name: "instructions",
         summary: t("cli.helpInstructionsS"),
         usage: "bb orchestrator instructions",
@@ -8164,6 +8236,101 @@ abandoned: ${res.reported
               };
         }
 
+        if (cmd === "pool") {
+          const sub = positional[1] ?? "status";
+          if (sub === "status") {
+            const snap = workerPoolHealth.getStatusSnapshot();
+            if (json) return jsonOk({ ok: true, ...snap });
+            const lines: string[] = [
+              t("pool.status.header", {
+                enabled: String(snap.enabled),
+                transport: snap.sdkTransportAvailable ? "bb.host" : "unavailable",
+                queue: String(snap.queueDepth),
+              }),
+            ];
+            if (snap.pendingSettingsApproval.length > 0) {
+              lines.push(
+                `  pendingApproval: ${snap.pendingSettingsApproval.join(", ")}`,
+              );
+            }
+            if (snap.allowedProjects.length > 0) {
+              lines.push(`  allowedProjects: ${snap.allowedProjects.join(", ")}`);
+            }
+            for (const err of snap.errors) {
+              lines.push(`  warning: ${err}`);
+            }
+            if (snap.nodes.length === 0) {
+              lines.push(`  ${snap.enabled ? t("pool.noNodes") : t("pool.disabled")}`);
+            } else {
+              for (const n of snap.nodes) {
+                const shortBoot = n.sandboxBootId
+                  ? n.sandboxBootId.slice(0, 16)
+                  : "-";
+                lines.push(
+                  `  ${n.id} state=${n.state} rtt=${n.rttMs ?? "-"}ms ` +
+                    `hbAge=${n.heartbeatAgeMs ?? "-"}ms ram=${n.freeRamMb ?? "-"}MiB ` +
+                    `disk=${n.effectiveFreeDiskMb ?? "-"}MiB ` +
+                    `checks=${n.checkSlots.active}/${n.checkSlots.max} ` +
+                    `deleg=${n.delegateSlots.active}/${n.delegateSlots.max} ` +
+                    `boot=${shortBoot}` +
+                    (n.cooldownRemainingMs > 0
+                      ? ` cooldown=${n.cooldownRemainingMs}ms(step=${n.cooldownStep},pings=${n.consecutiveHealthyPings})`
+                      : "") +
+                    (n.lastError ? ` err=${n.lastError}` : ""),
+                );
+              }
+            }
+            return { exitCode: 0, stdout: lines.join("\n") + "\n" };
+          }
+          if (sub === "ping") {
+            const nodeId = flag("--node");
+            const snap = workerPoolHealth.getStatusSnapshot();
+            if (!nodeId && !snap.enabled) {
+              return json
+                ? jsonOk({ ok: true, enabled: false, results: [] })
+                : { exitCode: 0, stdout: t("pool.disabled") + "\n" };
+            }
+            let results;
+            try {
+              results = await workerPoolHealth.pingAll(nodeId);
+            } catch (err) {
+              if ((err as { code?: string })?.code === "worker-node-not-found") {
+                throw new OrchestratorError(
+                  "worker-node-not-found",
+                  t("pool.nodeNotFound", { id: nodeId ?? "" }),
+                );
+              }
+              throw err;
+            }
+            const allOk = results.every((r) => r.ok);
+            if (json) {
+              return {
+                exitCode: allOk ? 0 : 1,
+                stdout:
+                  JSON.stringify({ ok: allOk, enabled: snap.enabled, results }, null, 2) +
+                  "\n",
+              };
+            }
+            const lines = [t("pool.ping.header")];
+            if (results.length === 0) {
+              lines.push(`  ${t("pool.noNodes")}`);
+            } else {
+              for (const r of results) {
+                lines.push(
+                  `  ${r.id} ok=${r.ok} state=${r.state} rtt=${r.rttMs ?? "-"}ms ` +
+                    `ram=${r.freeRamMb ?? "-"}MiB disk=${r.effectiveFreeDiskMb ?? "-"}MiB` +
+                    (r.error ? ` err=${r.error}` : ""),
+                );
+              }
+            }
+            return { exitCode: allOk ? 0 : 1, stdout: lines.join("\n") + "\n" };
+          }
+          throw new OrchestratorError(
+            "invalid-arguments",
+            "usage: bb orchestrator pool <status|ping [--node <id>]> [--json]",
+          );
+        }
+
         throw new OrchestratorError(
           "invalid-arguments",
           t("cli.unknownSub", { cmd: cmd ?? "" }),
@@ -8176,6 +8343,7 @@ abandoned: ${res.reported
   });
 
   bb.onDispose(() => {
+    workerPoolHealth.stopPolling();
     bb.log.info("bb-plugin-orchestrator disposed");
     try {
       const waiting = store.listWaitingApprovalTasks();
@@ -8196,7 +8364,7 @@ abandoned: ${res.reported
     } catch {}
   });
 
-  return { settings, store };
+  return { settings, store, workerPoolHealth };
 }
 
 export default async function plugin(bb: BbPluginApi) {
