@@ -2128,6 +2128,52 @@ await sleep(100);
       newsO3.m2 + newsO3.m3 + newsO3.m4,
     `err=${qtFailErr} text=${qtFailText} boundaries=${statuses("t-quota-text-fail")} ` +
       `news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(newsO3)}`);
+  // Claude/GPT bucket: "⚠ Third-party quota reached…" is the same refusal.
+  // It must be swallowed, cool only the account's 3P group (its Gemini
+  // quota stays usable) and move the thread to a sibling.
+  {
+    const fam3p = "claude-test-model";
+    writeAcpModels({
+      m1: freshRecord([fam3p]), m2: freshRecord([fam3p]),
+      m3: freshRecord([fam3p]), m4: freshRecord([fam3p]),
+    });
+    const savedModelsByLabel = acpControl.modelsByLabel;
+    acpControl.modelsByLabel = {
+      m1: [[fam3p]], m2: [[fam3p]], m3: [[fam3p]], m4: [[fam3p]],
+    };
+    acpControl.modeByLabel = { m1: "quota-text-3p" };
+    writeAcpControl();
+    writeAcpLedger({ accounts: {
+      m1: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 10 },
+      m2: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m4: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+    } });
+    const news3p = newsSnapshot();
+    const log3pOffset = readFileSync(join(acpData, "acp-wrapper.log"), "utf8").length;
+    await startModel("t-quota-3p", fam3p);
+    await turnModel("t-quota-3p", "burn the claude window", fam3p);
+    await sleep(400);
+    const e3p = readAcpLedger().accounts.m1 ?? {};
+    const cool3pH = ((e3p.quotaCooldowns?.["3p"] ?? 0) - Date.now()) / 3_600_000;
+    const saw3p = messages.some((m) => m.method === "thread/delta" &&
+      m.params?.threadId === "t-quota-3p" &&
+      JSON.stringify(m.params?.deltas ?? []).includes("Third-party quota reached"));
+    check("models/third-party-quota-text-cools-3p-and-moves",
+      cool3pH > 148 && cool3pH < 149 &&
+      !(e3p.quotaCooldowns?.gemini > Date.now()) &&
+      !saw3p &&
+      statuses("t-quota-3p") === "completed" &&
+      acpNews("m2") + acpNews("m3") + acpNews("m4") ===
+        news3p.m2 + news3p.m3 + news3p.m4 + 1 &&
+      /move m1 → m[234] \(quota\)/u.test(
+        readFileSync(join(acpData, "acp-wrapper.log"), "utf8").slice(log3pOffset)),
+      `entry=${JSON.stringify(e3p)} cool3pH=${cool3pH} saw=${saw3p} ` +
+        `statuses=${statuses("t-quota-3p")} news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(news3p)}`);
+    acpControl.modelsByLabel = savedModelsByLabel;
+    acpControl.modeByLabel = {};
+    writeAcpControl();
+  }
   acpControl.modeByLabel = {};
   writeAcpControl();
 

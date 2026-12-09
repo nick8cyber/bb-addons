@@ -294,6 +294,12 @@ async function runPrompt(id, text) {
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
     return;
   }
+  // Same refusal for the Claude/GPT bucket ("3p"), different wording.
+  if (text.includes("[[quota-text-3p]]") || mode === "quota-text-3p") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 148h27m11s.\n" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
   // §2.3 п.13: real agy reports an exhausted quota window the same way —
   // one line of agent text with the reset countdown, turn closed cleanly.
   if (text.includes("[[quota-text]]") || mode === "quota-text" || (mode === "quota-text-once" && once("qt"))) {

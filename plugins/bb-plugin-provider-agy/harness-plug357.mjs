@@ -20,6 +20,7 @@ const {
   AGENT_QUOTA_PREFIX_PATTERN,
   AGENT_VALIDATION_PREFIX_PATTERN,
   isAgentMarkerCandidate,
+  isAgentQuotaMessage,
 } = await import(new URL("./src/accounts.ts", import.meta.url).href);
 
 const checks = [];
@@ -55,6 +56,15 @@ const check = (name, ok, detail = "") => {
   check("candidate/val-full", isAgentMarkerCandidate("⚠ Verification Required") === true);
   check("candidate/diverged", isAgentMarkerCandidate("⚠ Note: hello") === false);
   check("candidate/multiline-diverged", isAgentMarkerCandidate("⚠ Individual quota\nhello") === false);
+
+  // Third-party (Claude/GPT bucket) refusal — same shape, different wording.
+  const thirdParty = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 148h27m11s.";
+  check("third-party/full-message-is-quota", isAgentQuotaMessage(thirdParty) === true);
+  check("third-party/prefix-held", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ Third-par") === true);
+  check("third-party/prefix-full", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ Third-party quota reached") === true);
+  check("third-party/candidate-full", isAgentMarkerCandidate(thirdParty) === true);
+  check("third-party/prose-not-quota", isAgentQuotaMessage("Third-party quota reached on rattle, switching") === false);
+  check("third-party/diverged-not-candidate", isAgentMarkerCandidate("⚠ Third party") === false);
 }
 
 // ============================================================================
