@@ -266,9 +266,9 @@ test("PLUG-486 (P1) allowRemoteWorkers project gate and accepted workerPool.node
   }
 });
 
-test("PLUG-486 (P2) remote probeSandboxForTarget verifies bwrap --unshare-net loopback isolation, protocol v2, 30-60s monotonic cache and live admission preflight", async () => {
-  // (a) Protocol version 2 & 6 new strict RPC methods with experimental_retryable: false & explicit timeouts
-  assert.equal(WORKER_POOL_PROTOCOL_VERSION, 2);
+test("PLUG-486 (P2) remote probeSandboxForTarget verifies bwrap --unshare-net loopback isolation, protocol v3, 30-60s monotonic cache and live admission preflight", async () => {
+  // (a) Protocol version 3 (bumped in PLUG-487) & 6 Phase 3A strict RPC methods with experimental_retryable: false & explicit timeouts
+  assert.equal(WORKER_POOL_PROTOCOL_VERSION, 3);
   const newMethods = [
     "worker-pool.probeSandbox",
     "worker-pool.prepareDelegation",
@@ -297,7 +297,7 @@ test("PLUG-486 (P2) remote probeSandboxForTarget verifies bwrap --unshare-net lo
   let probeTimeoutsObserved: number[] = [];
   let probeCallCount = 0;
   let currentBootId = "boot-k:daemon-1";
-  let replyProtocolVersion = 2;
+  let replyProtocolVersion: number = WORKER_POOL_PROTOCOL_VERSION;
   let replyLoopbackIsolated = true;
   let replyAvailable = true;
   let replyReason: string | undefined;
@@ -341,8 +341,8 @@ test("PLUG-486 (P2) remote probeSandboxForTarget verifies bwrap --unshare-net lo
   assert.match(v1Ping.error ?? "", /protocol-version-mismatch/);
   assert.equal(v1Ping.state, "cooldown");
 
-  // Bring node healthy on v2 (cooldown expired + 3 consecutive pings)
-  replyProtocolVersion = 2;
+  // Bring node healthy on current protocol version (cooldown expired + 3 consecutive pings)
+  replyProtocolVersion = WORKER_POOL_PROTOCOL_VERSION;
   mono += 35_000;
   await pool.pingNode("worker-a");
   await pool.pingNode("worker-a");
@@ -422,7 +422,7 @@ test("PLUG-486 (P2) remote probeSandboxForTarget verifies bwrap --unshare-net lo
   assert.equal(pool.getNodeByHostId("worker-a")?.state, "cooldown");
 
   // Recover again, then test loopback isolation breach (`loopbackIsolated: false`)
-  replyProtocolVersion = 2;
+  replyProtocolVersion = WORKER_POOL_PROTOCOL_VERSION;
   mono += 650_000;
   await pool.pingNode("worker-a");
   await pool.pingNode("worker-a");

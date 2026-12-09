@@ -124,7 +124,7 @@ import {
   type SandboxAdmission,
 } from "./zero-leak-sandbox.js";
 import {
-  cleanupRemoteDelegationBestEffort,
+  cleanupRemoteDelegationOrEnqueue,
   prepareRemoteDelegation,
   runGitAsync as runRemoteGitAsync,
   type PrepareRemoteDelegationResult,
@@ -3636,6 +3636,7 @@ async function dispatchViaSpawn(
   // §6.1 (PLUG-486): attempt distributed delegation on an eligible remote worker
   // when `workerPool.enabled === true` and `allowRemoteWorkers[projectId] === true`.
   // Excludes `release-audit` (bound to local release worktree/audit package).
+  let remotePreparedRepoKey: string | null = null;
   let remotePrepared: Extract<PrepareRemoteDelegationResult, { mode: "remote" }> | null = null;
   if (!isReleaseAudit && deps.workerPoolHealth) {
     const canonicalRepo =
@@ -3696,6 +3697,7 @@ async function dispatchViaSpawn(
               remoteProber: defaultRemoteProber,
             }));
         const repoKey = sha256Hex(`${spawnProjectId ?? ""}:${canonicalRepo}`);
+        remotePreparedRepoKey = repoKey;
         const prep = await prepareRemoteDelegation({
           store,
           workerPoolHealth: deps.workerPoolHealth,
@@ -3744,16 +3746,23 @@ async function dispatchViaSpawn(
     deps.workerPoolHealth?.releaseDelegateSlot(row.id);
     if (!remotePrepared) return;
     store.closeRemoteEpoch(row.task_key);
-    await cleanupRemoteDelegationBestEffort(
-      deps.workerPoolHealth?.getHostClient(),
-      {
-        hostId: remotePrepared.node.hostId,
-        delegationId: row.id,
-        epoch: remotePrepared.epoch,
-        cacheRoot: remotePrepared.node.cacheRoot,
-        log: deps.log,
-      },
-    );
+    await cleanupRemoteDelegationOrEnqueue({
+      store,
+      workerPoolHealth: deps.workerPoolHealth ?? null,
+      hostId: remotePrepared.node.hostId,
+      nodeId: remotePrepared.node.id,
+      repoKey:
+        remotePreparedRepoKey ??
+        sha256Hex(`${spawnProjectId ?? ""}:${row.task_key}`),
+      delegationId: row.id,
+      epoch: remotePrepared.epoch,
+      worktreePath: remotePrepared.workspacePath,
+      branch: remotePrepared.workerBranch,
+      cacheRoot: remotePrepared.node.cacheRoot ?? null,
+      recordEvent: (kind, payload) =>
+        store.recordTaskEvent(kind, payload, Date.now()),
+      log: deps.log,
+    });
   };
 
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;

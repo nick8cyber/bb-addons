@@ -33,6 +33,7 @@ import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, 
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
   WORKER_POOL_DEFAULT_ACCEPTED_JSON,
+  sha256Hex,
   workerPoolHostContract,
 } from "./src/worker-pool-contract.js";
 import {
@@ -53,7 +54,12 @@ import {
   sandboxDiagnostics,
   syncSandboxRouteHolds,
 } from "./src/zero-leak-sandbox.js";
-import { cleanupRemoteDelegationBestEffort } from "./src/remote-delegate.js";
+import {
+  cleanupRemoteDelegationOrEnqueue,
+  drainRemoteCleanupQueue,
+  fenceRemoteDelegationBestEffort,
+  formatDelegationLeaseId,
+} from "./src/remote-delegate.js";
 import {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -1409,6 +1415,34 @@ export async function createPlugin(
     log: bb.log,
   });
   workerPoolHealth.syncActiveDelegations(store.listActiveRemoteDelegations());
+  let pluginDisposed = false;
+  // §8.2 п.3 (PLUG-487): event-driven drainage of `remote_cleanup_queue` when a
+  // worker transitions from cooldown/initial state into `healthy` or `busy`
+  // (runs independently of `janitor` settings).
+  const unsubscribeNodeHealthy = workerPoolHealth.onNodeHealthy(({ hostId }) => {
+    if (pluginDisposed) return;
+    const at = now();
+    store.resetRemoteCleanupRetryForHost(hostId, at);
+    void drainRemoteCleanupQueue({
+      store,
+      workerPoolHealth,
+      hostId,
+      now: at,
+      recordEvent: (kind, payload) => store.recordTaskEvent(kind, payload, now()),
+      log: bb.log,
+    }).catch((e) => {
+      bb.log.warn(
+        `orchestrator: onNodeHealthy remote_cleanup_queue drain for ${hostId}: ${describeError(e)}`,
+      );
+    });
+  });
+  // §8.2 п.4 (PLUG-487): immediately purge queued cleanups for a deleted BB host.
+  bb.events.on("experimental_host.deleted", ({ host }) => {
+    if (pluginDisposed) return;
+    if (host?.id) {
+      store.deleteRemoteCleanupByHost(host.id);
+    }
+  });
   if (workerPoolHealth.getConfig().enabled) {
     workerPoolHealth.startPolling();
   }
@@ -2303,7 +2337,10 @@ export async function createPlugin(
         repoRoot: wtCtx?.repoRoot,
         resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
         workerPoolHealth,
-        onRemoteDelegationStarted: (row) => watchdog.startRemoteCheckpoints(row),
+        onRemoteDelegationStarted: (row) => {
+          watchdog.startRemoteLease(row);
+          watchdog.startRemoteCheckpoints(row);
+        },
       });
     });
 
@@ -3831,7 +3868,10 @@ export async function createPlugin(
     },
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
     workerPoolHealth,
-    onRemoteDelegationStarted: (row: DelegationRow) => watchdog.startRemoteCheckpoints(row),
+    onRemoteDelegationStarted: (row: DelegationRow) => {
+      watchdog.startRemoteLease(row);
+      watchdog.startRemoteCheckpoints(row);
+    },
     log: bb.log,
   };
   const watchdogThreads: WatchdogThreads = {
@@ -5165,6 +5205,7 @@ export async function createPlugin(
     loadConfig: janitorConfig,
     localHostId,
     worktrees: worktreeStore,
+    workerPoolHealth,
     log: bb.log,
     t,
   });
@@ -6385,16 +6426,54 @@ export async function createPlugin(
 
       // 5) Only after simultaneous confirmation of all conditions, call completeCoordinatorCancel
       if (!stopFailure && inactive) {
+        await watchdog.stopRemoteLeaseLoop(row.id);
         await watchdog.stopRemoteCheckpointLoop(row.id);
         store.completeCoordinatorCancel(row.id, actor);
         workerPoolHealth.releaseDelegateSlot(row.id);
         if (row.remote_host_id && row.remote_epoch) {
+          store.closeRemoteEpoch(row.task_key);
           const nodeLookup = workerPoolHealth.getNodeByHostId(row.remote_host_id);
-          await cleanupRemoteDelegationBestEffort(workerPoolHealth.getHostClient(), {
+          const fenceRes = await fenceRemoteDelegationBestEffort(
+            workerPoolHealth.getHostClient(),
+            {
+              hostId: row.remote_host_id,
+              delegationId: row.id,
+              epoch: row.remote_epoch,
+              leaseId: formatDelegationLeaseId(row.id, row.remote_epoch),
+              reason: `manual-cancel:${actor}`,
+              cacheRoot: nodeLookup?.node.cacheRoot,
+              log: bb.log,
+            },
+          );
+          if (fenceRes.fenced) {
+            store.recordTaskEvent(
+              "worker-pool.lease-fenced",
+              {
+                taskKey: row.task_key,
+                delegationId: row.id,
+                epoch: row.remote_epoch,
+                hostId: row.remote_host_id,
+                nodeId: row.remote_node_id ?? nodeLookup?.node.id ?? null,
+                reason: `manual-cancel:${actor}`,
+                killedPids: fenceRes.killedPids,
+              },
+              now(),
+            );
+          }
+          await cleanupRemoteDelegationOrEnqueue({
+            store,
+            workerPoolHealth,
             hostId: row.remote_host_id,
+            nodeId: row.remote_node_id,
+            repoKey: sha256Hex(`${row.project_id ?? ""}:${row.task_key}`),
             delegationId: row.id,
             epoch: row.remote_epoch,
-            cacheRoot: nodeLookup?.node.cacheRoot,
+            worktreePath: row.remote_workspace_path ?? "",
+            branch: row.result_branch ?? null,
+            cacheRoot: nodeLookup?.node.cacheRoot ?? null,
+            now: now(),
+            recordEvent: (kind, payload) =>
+              store.recordTaskEvent(kind, payload, now()),
             log: bb.log,
           });
         }
@@ -9100,7 +9179,10 @@ abandoned: ${res.reported
   });
 
   bb.onDispose(() => {
+    pluginDisposed = true;
+    unsubscribeNodeHealthy();
     workerPoolHealth.stopPolling();
+    void watchdog.stopAllRemoteLeases().catch(() => {});
     void watchdog.stopAllRemoteCheckpoints().catch(() => {});
     bb.log.info("bb-plugin-orchestrator disposed");
     try {

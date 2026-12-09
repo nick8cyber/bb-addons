@@ -16,14 +16,26 @@
 import { delegationAdmissionContext, launchZeroLeakInputs, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
 import { unlink } from "node:fs/promises";
 import {
-  cleanupRemoteDelegationBestEffort,
+  LeaseFailoverQuarantine,
+  cleanupRemoteDelegationOrEnqueue,
+  fenceRemoteDelegationBestEffort,
+  formatDelegationLeaseId,
   pullRemoteDelegationIntoQuarantine,
   reportRemoteDelegationToTracker,
   runGitAsync as runRemoteGitAsync,
   startDelegationCheckpointLoop,
+  startDelegationLeaseLoop,
   type DelegationCheckpointHandle,
+  type DelegationLeaseHandle,
+  type DelegationLeaseLossInfo,
+  type LeaseQuarantineReadyReason,
 } from "./remote-delegate.js";
-import { SHA40_RE } from "./worker-pool-contract.js";
+import {
+  SERVER_LEASE_EXPIRE_MS,
+  SHA40_RE,
+  WORKER_LEASE_KILL_MS,
+  sha256Hex,
+} from "./worker-pool-contract.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
 import { OrchestratorError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
@@ -528,6 +540,16 @@ export interface WatchdogDeps {
   remoteCheckpointIntervalMs?: number;
   /** Test seam to allow sub-30 s checkpoint intervals in unit tests. */
   allowUnclampedCheckpointIntervalForTest?: boolean;
+  /** §7.3 (PLUG-487): optional lease timing / timer overrides for deterministic unit tests. */
+  remoteLeaseIntervalMs?: number;
+  remoteLeaseExpireMs?: number;
+  remoteWorkerLeaseKillMs?: number;
+  remoteKillGraceMs?: number;
+  remoteLeaseRenewTimeoutMs?: number;
+  setIntervalFn?: typeof setInterval;
+  clearIntervalFn?: typeof clearInterval;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
   now?: () => number;
   fs?: {
     unlink?(path: string): Promise<void> | void;
@@ -1215,6 +1237,37 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (cancelled !== true) return fail(cancelled);
     const drained = await drainQueuedMessages(row.thread_id);
     if (drained !== true) return fail(drained);
+    // §7.3 п.3 (PLUG-487, Б1): for a fenced remote delegation (60 s barrier
+    // elapsed, proven sandboxBootId change, or worker confirmed fenced:true),
+    // server-side retries/queues are cleared above & below, `threads.stop` runs
+    // best-effort, and stop is mathematically confirmed by lease fencing
+    // (avoiding a permanent `watchdog-stop` deadlock on an offline host).
+    const curForRemote = store.get(row.id) ?? row;
+    const isFencedRemote =
+      isRemoteDelegationRow(curForRemote) &&
+      (hasSetupError(curForRemote, "remote-lease-fenced") ||
+        (() => {
+          const ep = store.getRemoteEpoch(curForRemote.task_key);
+          return (
+            ep != null &&
+            (ep.active_delegation_id !== curForRemote.id ||
+              ep.active_epoch !== curForRemote.remote_epoch)
+          );
+        })());
+    if (isFencedRemote) {
+      try {
+        await deps.threads.stop({ threadId: row.thread_id });
+      } catch (e) {
+        log.warn?.(
+          `orchestrator: best-effort threads.stop for fenced remote #${row.id}: ${message(e)}`,
+        );
+      }
+      const retriesAfter = await ensureRetryCancelled(row);
+      if (retriesAfter !== true) return fail(retriesAfter);
+      const queueAfter = await drainQueuedMessages(row.thread_id, true);
+      if (queueAfter !== true) return fail(queueAfter);
+      return true;
+    }
     try {
       await deps.threads.stop({ threadId: row.thread_id });
     } catch (e) {
@@ -1372,9 +1425,18 @@ export function createWatchdog(deps: WatchdogDeps) {
           canonicalRouteName(b, info.policy);
       const idx = info.level.chain.findIndex((c) => matchRoute(c, row.route));
       const restart = idx === -1 || row.explicit_route !== 0;
-      const candidates = restart
+      const baseCandidates = restart
         ? info.level.chain
         : info.level.chain.slice(idx + 1);
+      // §7.3 п.3 (PLUG-487, Н4): when a remote worker node failed due to
+      // infrastructure loss (`remote-lease-failover`), permit at most ONE
+      // reissue on the same route (before `chain.slice(idx + 1)`) so
+      // single-route levels / last-chain routes can move to another healthy
+      // worker or primary server instead of ending in `chain-exhausted`.
+      const candidates =
+        !restart && hasSetupError(row, "remote-lease-failover")
+          ? [row.route, ...baseCandidates]
+          : baseCandidates;
       // §17.2 (мелко 4): «один маршрут — один перевыпуск» считается в
       // пределах ЗАХОДА — со второго захода сработавшие маршруты снова
       // доступны резерву; то же для маршрутов, уже пройденных задачей
@@ -1777,6 +1839,16 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   const toStalled = async (row: DelegationRow, detail: string) => {
     await stopRemoteCheckpointLoop(row.id);
+    const fresh0 = store.get(row.id);
+    if (!fresh0 || fresh0.status !== "running") return;
+    if (isRemoteDelegationRow(fresh0)) {
+      const gate = await gateRemoteDelegationForFailover(fresh0, {
+        kind: "stalled",
+        detail,
+        infrastructureFailover: false,
+      });
+      if (gate === "quarantined") return;
+    }
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
     if (fresh.level === RELEASE_AUDIT_LEVEL && isActive(fresh.status)) {
@@ -1790,6 +1862,18 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   const toQuota = async (row: DelegationRow, detail: string) => {
     await stopRemoteCheckpointLoop(row.id);
+    const fresh0 = store.get(row.id);
+    if (!fresh0 || !(isActive(fresh0.status) || fresh0.status === "failed")) {
+      return;
+    }
+    if (isRemoteDelegationRow(fresh0)) {
+      const gate = await gateRemoteDelegationForFailover(fresh0, {
+        kind: "quota",
+        detail,
+        infrastructureFailover: false,
+      });
+      if (gate === "quarantined") return;
+    }
     const fresh = store.get(row.id);
     // A typed `turn.failed` category may upgrade a premature `failed`.
     if (!fresh || !(isActive(fresh.status) || fresh.status === "failed")) {
@@ -1819,6 +1903,18 @@ export function createWatchdog(deps: WatchdogDeps) {
    */
   const toUnavailable = async (row: DelegationRow, detail: string) => {
     await stopRemoteCheckpointLoop(row.id);
+    const fresh0 = store.get(row.id);
+    if (!fresh0 || !(isActive(fresh0.status) || fresh0.status === "failed")) {
+      return;
+    }
+    if (isRemoteDelegationRow(fresh0)) {
+      const gate = await gateRemoteDelegationForFailover(fresh0, {
+        kind: "unavailable",
+        detail,
+        infrastructureFailover: false,
+      });
+      if (gate === "quarantined") return;
+    }
     const fresh = store.get(row.id);
     // A start-failure signal may upgrade a premature `failed` — same
     // precedence the typed quota category has (§5.3 before `failed`).
@@ -1878,6 +1974,27 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const remoteCheckpointLoops = new Map<number, DelegationCheckpointHandle>();
+  const remoteLeaseLoops = new Map<number, DelegationLeaseHandle>();
+  const lastConfirmedLeaseMono = new Map<number, number>();
+  const monotonicNowMs = (): number =>
+    deps.workerPoolHealth?.getMonotonicNowMs() ??
+    Number(process.hrtime.bigint() / 1_000_000n);
+  // §7.3 п.1 (PLUG-487): conservative server-start baseline for rows already
+  // running before a server restart (restart never shortens the 60 s barrier).
+  const serverStartMonoMs = monotonicNowMs();
+  const leaseQuarantine = new LeaseFailoverQuarantine({
+    monotonicNowMs,
+    setTimeoutFn: deps.setTimeoutFn,
+    clearTimeoutFn: deps.clearTimeoutFn,
+  });
+  const quarantinePending = new Map<
+    number,
+    {
+      kind: "lease" | "failed" | "stalled" | "quota" | "unavailable";
+      detail: string;
+      infrastructureFailover: boolean;
+    }
+  >();
 
   const isRemoteDelegationRow = (row: DelegationRow): boolean =>
     row.remote_host_id != null || row.remote_epoch != null;
@@ -1903,18 +2020,445 @@ export function createWatchdog(deps: WatchdogDeps) {
     await Promise.all(handles.map((h) => h.stopAndWait().catch(() => {})));
   };
 
+  const stopRemoteLeaseLoop = async (delegationId: number): Promise<void> => {
+    leaseQuarantine.cancel(delegationId);
+    quarantinePending.delete(delegationId);
+    const handle = remoteLeaseLoops.get(delegationId);
+    if (!handle) return;
+    remoteLeaseLoops.delete(delegationId);
+    await handle.stopAndWait();
+  };
+
+  const stopAllRemoteLeases = async (): Promise<void> => {
+    leaseQuarantine.stopAll();
+    quarantinePending.clear();
+    const handles = [...remoteLeaseLoops.values()];
+    remoteLeaseLoops.clear();
+    await Promise.all(handles.map((h) => h.stopAndWait().catch(() => {})));
+  };
+
+  const hasFreshRemoteLease = (delegationId: number): boolean =>
+    remoteLeaseLoops.get(delegationId)?.hasFreshLease() ?? false;
+
+  const resolveRemoteRepoKey = async (row: DelegationRow): Promise<string> => {
+    const repoPath = await deps.resolveRepoRoot?.(row).catch(() => undefined);
+    return sha256Hex(`${row.project_id ?? ""}:${repoPath ?? row.task_key}`);
+  };
+
   const cleanupRemoteRowBestEffort = async (row: DelegationRow): Promise<void> => {
     if (!row.remote_host_id || !row.remote_epoch) return;
-    const hostClient = deps.workerPoolHealth?.getHostClient();
-    if (!hostClient) return;
-    const nodeLookup = deps.workerPoolHealth?.getNodeByHostId(row.remote_host_id);
-    await cleanupRemoteDelegationBestEffort(hostClient, {
+    const repoKey = await resolveRemoteRepoKey(row);
+    await cleanupRemoteDelegationOrEnqueue({
+      store,
+      workerPoolHealth: deps.workerPoolHealth ?? null,
       hostId: row.remote_host_id,
+      nodeId: row.remote_node_id,
+      repoKey,
       delegationId: row.id,
       epoch: row.remote_epoch,
-      cacheRoot: nodeLookup?.node.cacheRoot,
+      worktreePath: row.remote_workspace_path ?? "",
+      branch: row.result_branch ?? null,
+      now: now(),
+      recordEvent: (kind, payload) => store.recordTaskEvent(kind, payload, now()),
       log,
     });
+  };
+
+  const fenceRemoteRowBestEffort = async (row: DelegationRow, reason: string) => {
+    if (!row.remote_host_id || !row.remote_epoch) {
+      return {
+        ok: false,
+        fenced: false,
+        protocolMismatch: false,
+        sandboxBootId: null,
+        killedPids: [] as number[],
+        error: "missing-remote-metadata",
+      };
+    }
+    const nodeLookup = deps.workerPoolHealth?.getNodeByHostId(row.remote_host_id);
+    const res = await fenceRemoteDelegationBestEffort(
+      deps.workerPoolHealth?.getHostClient(),
+      {
+        hostId: row.remote_host_id,
+        delegationId: row.id,
+        epoch: row.remote_epoch,
+        leaseId: formatDelegationLeaseId(row.id, row.remote_epoch),
+        reason,
+        cacheRoot: nodeLookup?.node.cacheRoot,
+        log,
+      },
+    );
+    if (res.fenced) {
+      store.recordTaskEvent(
+        "worker-pool.lease-fenced",
+        {
+          taskKey: row.task_key,
+          delegationId: row.id,
+          epoch: row.remote_epoch,
+          hostId: row.remote_host_id,
+          nodeId: row.remote_node_id ?? nodeLookup?.node.id ?? null,
+          reason,
+          killedPids: res.killedPids,
+        },
+        now(),
+      );
+    }
+    return res;
+  };
+
+  const finalizeRemoteFence = async (
+    row: DelegationRow,
+    reason: string,
+    infrastructureFailover: boolean,
+  ): Promise<void> => {
+    await stopRemoteLeaseLoop(row.id);
+    await stopRemoteCheckpointLoop(row.id);
+    store.closeRemoteEpoch(row.task_key);
+    const cur = store.get(row.id) ?? row;
+    if (!hasSetupError(cur, "remote-lease-fenced")) {
+      store.addSetupError(cur.id, "remote-lease-fenced", reason.slice(0, 200));
+    }
+    if (infrastructureFailover && !hasSetupError(cur, "remote-lease-failover")) {
+      store.addSetupError(cur.id, "remote-lease-failover", reason.slice(0, 200));
+    }
+    store.clearSetupError(cur.id, "remote-lease-quarantine");
+    deps.workerPoolHealth?.releaseDelegateSlot(cur.id);
+    store.recordTaskEvent(
+      "worker-pool.lease-fenced",
+      {
+        taskKey: cur.task_key,
+        delegationId: cur.id,
+        epoch: cur.remote_epoch,
+        hostId: cur.remote_host_id,
+        nodeId: cur.remote_node_id,
+        reason: reason.slice(0, 200),
+      },
+      now(),
+    );
+    await cleanupRemoteRowBestEffort(cur);
+  };
+
+  /**
+   * Monotonically elevate lease quarantine mode without ever downgrading an
+   * active `"failover"` quarantine back to `"lease-only"` (PLUG-487 Б1/Б2).
+   */
+  const applyLeaseQuarantineMode = (
+    handle: DelegationLeaseHandle | undefined,
+    kind: "lease" | "failed" | "stalled" | "quota" | "unavailable",
+  ): void => {
+    if (!handle) return;
+    const targetMode = kind === "lease" ? "lease-only" : "failover";
+    if (targetMode === "failover" || handle.getQuarantineMode() === "none") {
+      handle.setQuarantineMode(targetMode);
+    }
+  };
+
+  /**
+   * Unified 60 s split-brain barrier gate for ALL remote delegation failover
+   * paths (`lease`, transport pull failure, `toFailed`, `toStalled`, `toQuota`,
+   * `toUnavailable`, including `onThreadFailed` on silent disconnect — §7.3 п.3).
+   */
+  const gateRemoteDelegationForFailover = async (
+    row: DelegationRow,
+    opts: {
+      kind: "lease" | "failed" | "stalled" | "quota" | "unavailable";
+      detail: string;
+      infrastructureFailover: boolean;
+      alreadyFenced?: boolean;
+      alreadyBootChanged?: boolean;
+    },
+  ): Promise<"proceed" | "quarantined"> => {
+    if (!isRemoteDelegationRow(row) || !row.remote_host_id || !row.remote_epoch) {
+      return "proceed";
+    }
+    const cur = store.get(row.id) ?? row;
+    if (hasSetupError(cur, "remote-lease-fenced")) {
+      return "proceed";
+    }
+    const pool = deps.workerPoolHealth;
+    const nodeLookup = pool?.getNodeByHostId(cur.remote_host_id!);
+    const nodeId = cur.remote_node_id ?? nodeLookup?.node.id ?? null;
+    const leaseHandle = remoteLeaseLoops.get(cur.id);
+    const expectedBootId =
+      leaseHandle?.getExpectedBootId() ?? cur.remote_boot_id ?? null;
+
+    let infraFailover =
+      opts.infrastructureFailover ||
+      quarantinePending.get(cur.id)?.infrastructureFailover === true;
+
+    // Immediate bypass if worker already proved `fenced: true` (v3) or rebooted.
+    if (opts.alreadyFenced) {
+      await finalizeRemoteFence(cur, opts.detail, infraFailover);
+      return "proceed";
+    }
+    if (opts.alreadyBootChanged) {
+      if (nodeId) {
+        pool?.reportNodeFailure(nodeId, "sandbox-boot-id-changed");
+      }
+      await finalizeRemoteFence(cur, "sandbox-boot-id-changed", true);
+      return "proceed";
+    }
+
+    // Clamp lease renewal BEFORE awaiting `fenceDelegation` (15 s timeout) so
+    // no `setInterval` tick can send an out-of-window renewal while fencing is
+    // pending (PLUG-487 Б1).
+    applyLeaseQuarantineMode(leaseHandle, opts.kind);
+
+    // Step 1 (§7.3 п.3): Always attempt explicit `worker-pool.fenceDelegation` first.
+    const fenceRes = await fenceRemoteRowBestEffort(cur, opts.detail);
+    if (fenceRes.fenced) {
+      await finalizeRemoteFence(cur, opts.detail, infraFailover);
+      return "proceed";
+    }
+    if (
+      !fenceRes.protocolMismatch &&
+      expectedBootId &&
+      fenceRes.sandboxBootId &&
+      fenceRes.sandboxBootId !== expectedBootId
+    ) {
+      if (nodeId) {
+        pool?.reportNodeFailure(nodeId, "sandbox-boot-id-changed");
+      }
+      await finalizeRemoteFence(cur, "sandbox-boot-id-changed", true);
+      return "proceed";
+    }
+    if (fenceRes.protocolMismatch) {
+      if (nodeId) {
+        pool?.reportNodeFailure(
+          nodeId,
+          fenceRes.error || "protocol-version-mismatch",
+        );
+      }
+      infraFailover = true;
+    } else if (!fenceRes.ok) {
+      if (nodeId) {
+        pool?.reportNodeFailure(
+          nodeId,
+          `fence-failed: ${fenceRes.error || "transport"}`,
+        );
+      }
+      infraFailover = true;
+    }
+
+    // Step 2: Check monotonic 60 s barrier (`elapsed >= SERVER_LEASE_EXPIRE_MS`).
+    // Re-read `lastConfirmed` AFTER `await fenceRemoteRowBestEffort(...)` so any
+    // in-flight `renewDelegationLease` that resolved during fencing advances the
+    // barrier timestamp (PLUG-487 Б2).
+    const currentLeaseHandle = remoteLeaseLoops.get(cur.id) ?? leaseHandle;
+    const lastConfirmed =
+      currentLeaseHandle?.getLastConfirmedMonoMs() ??
+      lastConfirmedLeaseMono.get(cur.id) ??
+      serverStartMonoMs;
+    const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+    const elapsed = Math.max(0, monotonicNowMs() - lastConfirmed);
+    if (elapsed >= expireMs) {
+      await finalizeRemoteFence(cur, opts.detail, infraFailover);
+      return "proceed";
+    }
+
+    // Step 3: `elapsed < 60_000` without `fenced:true` or proven `sandboxBootId`
+    // change -> enter non-blocking `LeaseFailoverQuarantine`.
+    const prevPending = quarantinePending.get(cur.id);
+    const nextKind =
+      prevPending && prevPending.kind !== "lease" && opts.kind === "lease"
+        ? prevPending.kind
+        : opts.kind;
+    quarantinePending.set(cur.id, {
+      kind: nextKind,
+      detail:
+        prevPending && nextKind === prevPending.kind && opts.kind === "lease"
+          ? prevPending.detail
+          : opts.detail,
+      infrastructureFailover:
+        infraFailover || prevPending?.infrastructureFailover === true,
+    });
+    applyLeaseQuarantineMode(currentLeaseHandle, nextKind);
+    if (!hasSetupError(cur, "remote-lease-quarantine")) {
+      store.addSetupError(
+        cur.id,
+        "remote-lease-quarantine",
+        opts.detail.slice(0, 200),
+      );
+    }
+    const remainingMs = Math.max(0, expireMs - elapsed);
+    store.recordTaskEvent(
+      "worker-pool.lease-quarantined",
+      {
+        taskKey: cur.task_key,
+        delegationId: cur.id,
+        epoch: cur.remote_epoch,
+        hostId: cur.remote_host_id,
+        nodeId,
+        remainingMs,
+        reason: opts.detail.slice(0, 200),
+      },
+      now(),
+    );
+    if (!leaseQuarantine.has(cur.id)) {
+      leaseQuarantine.schedule({
+        delegationId: cur.id,
+        lastConfirmedLeaseMonoMs: lastConfirmed,
+        serverLeaseExpireMs: expireMs,
+        onReady: (readyReason) =>
+          deps.enqueue(() => completeQuarantineAndProceed(cur.id, readyReason)),
+      });
+    }
+    return "quarantined";
+  };
+
+  const completeQuarantineAndProceed = async (
+    delegationId: number,
+    readyReason: LeaseQuarantineReadyReason,
+  ): Promise<void> => {
+    const pending = quarantinePending.get(delegationId);
+    quarantinePending.delete(delegationId);
+    const cur = store.get(delegationId);
+    if (!cur || !isActive(cur.status)) {
+      store.clearSetupError(delegationId, "remote-lease-quarantine");
+      return;
+    }
+    const kind = pending?.kind ?? "lease";
+    const detail = pending?.detail ?? `remote lease ${readyReason}`;
+    const infra =
+      pending?.infrastructureFailover ||
+      readyReason === "boot-changed" ||
+      kind === "lease";
+    await finalizeRemoteFence(cur, `${detail} (${readyReason})`, infra);
+    const afterFence = store.get(delegationId);
+    if (!afterFence || !isActive(afterFence.status)) return;
+    if (kind === "stalled") {
+      await toStalled(afterFence, detail);
+    } else if (kind === "quota") {
+      await toQuota(afterFence, detail);
+    } else if (kind === "unavailable") {
+      await toUnavailable(afterFence, detail);
+    } else {
+      await toFailed(afterFence, detail, { infrastructureFailover: infra });
+    }
+  };
+
+  const handleRemoteLeaseFailure = async (
+    delegationId: number,
+    info: DelegationLeaseLossInfo,
+  ): Promise<void> => {
+    const cur = store.get(delegationId);
+    if (!cur || !isActive(cur.status) || !isRemoteDelegationRow(cur)) return;
+    const pool = deps.workerPoolHealth;
+    const nodeId =
+      cur.remote_node_id ??
+      (cur.remote_host_id
+        ? pool?.getNodeByHostId(cur.remote_host_id)?.node.id ?? null
+        : null);
+    if (nodeId) {
+      pool?.reportNodeFailure(nodeId, info.reason);
+    }
+    // If already quarantined and worker proved reboot or fenced:true, release immediately.
+    if (leaseQuarantine.has(delegationId)) {
+      if (info.bootChanged) {
+        leaseQuarantine.completeEarly(delegationId, "boot-changed");
+      } else if (info.fenced) {
+        leaseQuarantine.completeEarly(delegationId, "fenced");
+      }
+      return;
+    }
+    const gate = await gateRemoteDelegationForFailover(cur, {
+      kind: "lease",
+      detail: info.reason,
+      infrastructureFailover: true,
+      alreadyFenced: info.fenced,
+      alreadyBootChanged: info.bootChanged,
+    });
+    if (gate === "proceed") {
+      const fresh = store.get(delegationId);
+      if (fresh && isActive(fresh.status)) {
+        await toFailed(fresh, info.reason, { infrastructureFailover: true });
+      }
+    }
+  };
+
+  const startRemoteLease = (
+    row: DelegationRow,
+    opts?: { isRestartRecovery?: boolean },
+  ): DelegationLeaseHandle | null => {
+    if (
+      row.status !== "running" ||
+      !row.remote_host_id ||
+      !row.remote_epoch
+    ) {
+      return null;
+    }
+    const existing = remoteLeaseLoops.get(row.id);
+    if (existing) return existing;
+    if (hasSetupError(row, "remote-lease-fenced")) return null;
+    const pool = deps.workerPoolHealth;
+    if (!pool || !pool.getHostClient()) return null;
+
+    const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
+    const nodeId = row.remote_node_id ?? nodeLookup?.node.id ?? row.remote_host_id;
+    const initialConfirmed =
+      lastConfirmedLeaseMono.get(row.id) ??
+      (opts?.isRestartRecovery ? serverStartMonoMs : monotonicNowMs());
+    lastConfirmedLeaseMono.set(row.id, initialConfirmed);
+
+    const delegationId = row.id;
+    const handle = startDelegationLeaseLoop({
+      delegationId: row.id,
+      epoch: row.remote_epoch,
+      hostId: row.remote_host_id,
+      nodeId,
+      expectedBootId: row.remote_boot_id ?? nodeLookup?.sandboxBootId ?? null,
+      cacheRoot: nodeLookup?.node.cacheRoot,
+      workerPoolHealth: pool,
+      initialConfirmedMonoMs: initialConfirmed,
+      intervalMs: deps.remoteLeaseIntervalMs,
+      serverLeaseExpireMs: deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS,
+      workerLeaseKillMs: deps.remoteWorkerLeaseKillMs ?? WORKER_LEASE_KILL_MS,
+      killGraceMs: deps.remoteKillGraceMs,
+      renewTimeoutMs: deps.remoteLeaseRenewTimeoutMs,
+      setIntervalFn: deps.setIntervalFn,
+      clearIntervalFn: deps.clearIntervalFn,
+      onRenewed: ({ renewAckMonoMs }) => {
+        lastConfirmedLeaseMono.set(delegationId, renewAckMonoMs);
+        const pending = quarantinePending.get(delegationId);
+        if (!pending) return;
+        // If this delegation was in a lease-only quarantine and recovered
+        // inside the safe window (and no failover gate has taken over),
+        // lift quarantine and keep running in a<N>.
+        if (
+          pending.kind === "lease" &&
+          remoteLeaseLoops.get(delegationId)?.getQuarantineMode() !== "failover"
+        ) {
+          leaseQuarantine.cancel(delegationId);
+          quarantinePending.delete(delegationId);
+          store.clearSetupError(delegationId, "remote-lease-quarantine");
+        } else {
+          // Non-lease failover quarantine: an in-flight renew resolved and
+          // shifted the worker's 30 s lease clock, so reschedule the 60 s
+          // barrier from `renewAckMonoMs` (PLUG-487 Б2).
+          const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+          leaseQuarantine.schedule({
+            delegationId,
+            lastConfirmedLeaseMonoMs: renewAckMonoMs,
+            serverLeaseExpireMs: expireMs,
+            onReady: (readyReason) =>
+              deps.enqueue(() =>
+                completeQuarantineAndProceed(delegationId, readyReason),
+              ),
+          });
+        }
+      },
+      onLeaseLost: (info) => {
+        void deps
+          .enqueue(() => handleRemoteLeaseFailure(delegationId, info))
+          .catch((e) => {
+            log.warn?.(
+              `orchestrator: remote lease failure #${delegationId}: ${message(e)}`,
+            );
+          });
+      },
+    });
+    remoteLeaseLoops.set(row.id, handle);
+    return handle;
   };
 
   const resolveRemoteContinueFromSha = async (
@@ -2019,8 +2563,32 @@ export function createWatchdog(deps: WatchdogDeps) {
     remoteCheckpointLoops.set(delegationId, handle);
   };
 
-  const toFailed = async (row: DelegationRow, errorText: string) => {
+  const toFailed = async (
+    row: DelegationRow,
+    errorText: string,
+    opts?: { infrastructureFailover?: boolean },
+  ) => {
     await stopRemoteCheckpointLoop(row.id);
+    const fresh0 = store.get(row.id);
+    if (!fresh0 || !isActive(fresh0.status)) return;
+    const exclBeforeGate =
+      hasSetupError(fresh0, "audit-input-lost") ||
+      hasSetupError(fresh0, "review-verdict-unreadable") ||
+      hasSetupError(fresh0, "spec-code-violation") ||
+      hasSetupError(fresh0, "remote-pull-failed");
+    if (isRemoteDelegationRow(fresh0) && !exclBeforeGate) {
+      const gate = await gateRemoteDelegationForFailover(fresh0, {
+        kind: "failed",
+        detail: errorText,
+        infrastructureFailover: opts?.infrastructureFailover ?? false,
+      });
+      if (gate === "quarantined") return;
+    } else if (isRemoteDelegationRow(fresh0)) {
+      await stopRemoteLeaseLoop(fresh0.id);
+      await fenceRemoteRowBestEffort(fresh0, errorText);
+      store.closeRemoteEpoch(fresh0.task_key);
+      deps.workerPoolHealth?.releaseDelegateSlot(fresh0.id);
+    }
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status)) return;
     const info = await routeInfo(fresh);
@@ -2085,11 +2653,16 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const toCancelled = async (row: DelegationRow, reason: string) => {
+    await stopRemoteLeaseLoop(row.id);
     await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status) || hasSetupError(fresh, "coordinator-cancel-pending")) return;
     store.setStatus(fresh.id, "cancelled");
     deps.workerPoolHealth?.releaseDelegateSlot(fresh.id);
+    if (isRemoteDelegationRow(fresh)) {
+      store.closeRemoteEpoch(fresh.task_key);
+      await fenceRemoteRowBestEffort(fresh, `cancelled: ${reason}`);
+    }
     clearMarks(fresh.id);
     // §16.1/PLUG-184: a cancelled row's queued auto-retry would lift the
     // stopped thread back — drop it best-effort (the thread is already
@@ -3813,6 +4386,8 @@ ${specNextStep}` : ""),
           // not ride alongside.
           store.setResultNotified(finished.id, "plugin");
           if (isRemoteDelegationRow(finished)) {
+            await stopRemoteLeaseLoop(finished.id);
+            await fenceRemoteRowBestEffort(finished, "done");
             await cleanupRemoteRowBestEffort(finished);
           }
           return;
@@ -3882,7 +4457,7 @@ ${specNextStep}` : ""),
           if (row.remote_node_id) {
             pool?.reportNodeFailure(row.remote_node_id, reason);
           }
-          await toFailed(row, reason);
+          await toFailed(row, reason, { infrastructureFailover: true });
           return;
         }
 
@@ -3932,6 +4507,10 @@ ${specNextStep}` : ""),
                 files,
               }),
             );
+            await stopRemoteLeaseLoop(failed.id);
+            store.closeRemoteEpoch(failed.task_key);
+            deps.workerPoolHealth?.releaseDelegateSlot(failed.id);
+            await fenceRemoteRowBestEffort(failed, "spec-code-violation");
             await cleanupRemoteRowBestEffort(failed);
             return;
           }
@@ -3962,15 +4541,20 @@ ${specNextStep}` : ""),
                 reason: detail.slice(0, 300),
               }),
             );
+            await stopRemoteLeaseLoop(failed.id);
+            store.closeRemoteEpoch(failed.task_key);
+            deps.workerPoolHealth?.releaseDelegateSlot(failed.id);
+            await fenceRemoteRowBestEffort(failed, "remote-pull-failed");
             await cleanupRemoteRowBestEffort(failed);
             return;
           }
-          // Transport / RPC failure: degrade only this node and invoke standard toFailed (autoFallback -> a<N+1>)
+          // Transport / RPC failure: degrade only this node and invoke standard toFailed
+          // (passes through the unified 60 s gate -> autoFallback -> a<N+1>).
           const reason = `${pullRes.code}: ${pullRes.message}`;
           if (row.remote_node_id) {
             pool.reportNodeFailure(row.remote_node_id, reason);
           }
-          await toFailed(row, reason);
+          await toFailed(row, reason, { infrastructureFailover: true });
           return;
         }
 
@@ -4050,6 +4634,8 @@ ${specNextStep}` : ""),
         });
 
         await deliverResult(store.get(finished.id) ?? finished);
+        await stopRemoteLeaseLoop(finished.id);
+        await fenceRemoteRowBestEffort(finished, "done");
         await cleanupRemoteRowBestEffort(finished);
         return;
       }
@@ -4130,8 +4716,10 @@ ${specNextStep}` : ""),
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
       await deliverResult(finished);
-      // spec_review note 3: best-effort cleanup also after remote review/audit delegations
+      // spec_review note 3: best-effort fence + cleanup also after remote review/audit delegations
       if (isRemoteDelegationRow(finished)) {
+        await stopRemoteLeaseLoop(finished.id);
+        await fenceRemoteRowBestEffort(finished, "done");
         await cleanupRemoteRowBestEffort(finished);
       }
     }
@@ -4450,7 +5038,15 @@ ${specNextStep}` : ""),
         }
         continue;
       }
+      // §7.3 п.2 (PLUG-487): skip firstResponseSeconds -> toStalled while a
+      // remote delegation has a confirmed fresh monotonic lease (long LLM
+      // thinking) OR is inside the 60 s `remote-lease-quarantine` window.
+      const skipFirstResponseForRemoteLease =
+        isRemoteDelegationRow(row) &&
+        (hasFreshRemoteLease(row.id) ||
+          hasSetupError(row, "remote-lease-quarantine"));
       if (
+        !skipFirstResponseForRemoteLease &&
         row.turn_started_at != null &&
         row.first_response_at == null &&
         nowMs - row.turn_started_at > firstMs
@@ -4546,6 +5142,7 @@ ${specNextStep}` : ""),
       );
       if (
         lastResp > 0 &&
+        !(isRemoteDelegationRow(row) && hasFreshRemoteLease(row.id)) &&
         !hasSetupError(row, "idle-notified") &&
         !hasSetupError(row, "provider-retry-pending") &&
         nowMs - lastResp > idleMs
@@ -5486,8 +6083,11 @@ ${specNextStep}` : ""),
           "cli";
         if (store.completeCoordinatorCancel(row.id, actor)) {
           deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+          await stopRemoteLeaseLoop(row.id);
           await stopRemoteCheckpointLoop(row.id);
           if (isRemoteDelegationRow(row)) {
+            store.closeRemoteEpoch(row.task_key);
+            await fenceRemoteRowBestEffort(row, "coordinator-cancel");
             await cleanupRemoteRowBestEffort(row);
           }
           s.cancelled++;
@@ -5495,8 +6095,34 @@ ${specNextStep}` : ""),
       }
       return;
     }
-    if (isRemoteDelegationRow(row) && !isAuditorDelegationRow(row)) {
-      startRemoteCheckpoints(row);
+    if (isRemoteDelegationRow(row)) {
+      startRemoteLease(row, { isRestartRecovery: true });
+      if (
+        hasSetupError(row, "remote-lease-quarantine") &&
+        !leaseQuarantine.has(row.id) &&
+        !hasSetupError(row, "remote-lease-fenced")
+      ) {
+        const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+        quarantinePending.set(row.id, {
+          kind: "lease",
+          detail:
+            store.findSetupError(row, "remote-lease-quarantine")?.message ??
+            "remote lease quarantine resumed after restart",
+          infrastructureFailover: true,
+        });
+        applyLeaseQuarantineMode(remoteLeaseLoops.get(row.id), "lease");
+        leaseQuarantine.schedule({
+          delegationId: row.id,
+          lastConfirmedLeaseMonoMs:
+            lastConfirmedLeaseMono.get(row.id) ?? serverStartMonoMs,
+          serverLeaseExpireMs: expireMs,
+          onReady: (readyReason) =>
+            deps.enqueue(() => completeQuarantineAndProceed(row.id, readyReason)),
+        });
+      }
+      if (!isAuditorDelegationRow(row)) {
+        startRemoteCheckpoints(row);
+      }
     }
     if (!row.thread_id) {
       // «Результат раздачи неизвестен»: release-audit uses the canonical
@@ -5688,8 +6314,11 @@ ${specNextStep}` : ""),
             "cli";
           if (store.completeCoordinatorCancel(row.id, actor)) {
             deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+            await stopRemoteLeaseLoop(row.id);
             await stopRemoteCheckpointLoop(row.id);
             if (isRemoteDelegationRow(linked)) {
+              store.closeRemoteEpoch(linked.task_key);
+              await fenceRemoteRowBestEffort(linked, "coordinator-cancel");
               await cleanupRemoteRowBestEffort(linked);
             }
             s.cancelled++;
@@ -5724,8 +6353,11 @@ ${specNextStep}` : ""),
           "cli";
         if (store.completeCoordinatorCancel(row.id, actor)) {
           deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+          await stopRemoteLeaseLoop(row.id);
           await stopRemoteCheckpointLoop(row.id);
           if (isRemoteDelegationRow(row)) {
+            store.closeRemoteEpoch(row.task_key);
+            await fenceRemoteRowBestEffort(row, "coordinator-cancel");
             await cleanupRemoteRowBestEffort(row);
           }
           s.cancelled++;
@@ -5733,8 +6365,34 @@ ${specNextStep}` : ""),
       }
       return;
     }
-    if (isRemoteDelegationRow(row) && !isAuditorDelegationRow(row)) {
-      startRemoteCheckpoints(row);
+    if (isRemoteDelegationRow(row)) {
+      startRemoteLease(row, { isRestartRecovery: true });
+      if (
+        hasSetupError(row, "remote-lease-quarantine") &&
+        !leaseQuarantine.has(row.id) &&
+        !hasSetupError(row, "remote-lease-fenced")
+      ) {
+        const expireMs = deps.remoteLeaseExpireMs ?? SERVER_LEASE_EXPIRE_MS;
+        quarantinePending.set(row.id, {
+          kind: "lease",
+          detail:
+            store.findSetupError(row, "remote-lease-quarantine")?.message ??
+            "remote lease quarantine resumed after restart",
+          infrastructureFailover: true,
+        });
+        applyLeaseQuarantineMode(remoteLeaseLoops.get(row.id), "lease");
+        leaseQuarantine.schedule({
+          delegationId: row.id,
+          lastConfirmedLeaseMonoMs:
+            lastConfirmedLeaseMono.get(row.id) ?? serverStartMonoMs,
+          serverLeaseExpireMs: expireMs,
+          onReady: (readyReason) =>
+            deps.enqueue(() => completeQuarantineAndProceed(row.id, readyReason)),
+        });
+      }
+      if (!isAuditorDelegationRow(row)) {
+        startRemoteCheckpoints(row);
+      }
     }
     const thread = await getThread(row.thread_id);
     if (!thread) {
@@ -6420,6 +7078,20 @@ ${specNextStep}` : ""),
       remoteCheckpointLoops.has(delegationId),
     /** Stop all active remote checkpoint loops cleanly on plugin dispose. */
     stopAllRemoteCheckpoints: stopAllRemoteCheckpointLoops,
+    /** §7.3 (PLUG-487): start monotonic 10 s lease renewal loop for a running remote delegation. */
+    startRemoteLease,
+    /** Stop one remote delegation's lease loop and cancel any quarantine timer. */
+    stopRemoteLeaseLoop,
+    /** Whether a confirmed fresh monotonic lease with live processes is active for `delegationId`. */
+    hasFreshRemoteLease,
+    /** Whether a remote lease renewal loop is currently registered for `delegationId`. */
+    hasRemoteLeaseLoop: (delegationId: number) =>
+      remoteLeaseLoops.has(delegationId),
+    /** Whether `delegationId` is currently held in the 60 s `LeaseFailoverQuarantine`. */
+    hasRemoteLeaseQuarantine: (delegationId: number) =>
+      leaseQuarantine.has(delegationId),
+    /** Stop all active remote lease loops and quarantine timers cleanly on plugin dispose. */
+    stopAllRemoteLeases,
   };
 }
 

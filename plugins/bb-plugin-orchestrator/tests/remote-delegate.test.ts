@@ -1522,12 +1522,14 @@ test("PLUG-486 (P9) remote watchdog pulls and runs specRoundCodePaths before don
     },
   );
 
+  let monoNow = 10_000;
   try {
     const pool = new WorkerPoolHealth({
       hostClient,
       readAcceptedPoolRaw: () =>
         makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 4 }]),
       readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+      monotonicNowMs: () => monoNow,
     });
     store.onDelegationFinished = (id) => pool.releaseDelegateSlot(id);
     await pool.pingNode("worker-a");
@@ -1874,7 +1876,12 @@ test("PLUG-486 (P9) remote watchdog pulls and runs specRoundCodePaths before don
     assert.equal(store.get(rowTrans.id)?.status, "reissued");
 
     // ── Case 6: Remote review delegation (spec_review note 3) + cancelled remote row skip local deps.round.environment
-    // and remote review calls best-effort cleanupDelegation on done
+    // and remote review calls best-effort cleanupDelegation on done (recover worker-a from Case 5 cooldown first)
+    monoNow += 35_000;
+    await pool.pingNode("worker-a");
+    await pool.pingNode("worker-a");
+    await pool.pingNode("worker-a");
+    assert.equal(pool.getNodeByHostId("worker-a")?.state, "healthy");
     const cleanupBeforeReview = cleanupCalls;
     const rowRev = store.insert({
       taskKey: "PLUG-906",
