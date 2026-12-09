@@ -65,12 +65,12 @@ const workspace = join(root, "ws");
 mkdirSync(workspace, { recursive: true });
 const shim = join(root, "agy-bin");
 const fake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+writeFileSync(shim, `#!/bin/sh\nexec ${process.execPath} ${fake} "$@"\n`);
 chmodSync(shim, 0o755);
 process.env.AGY_PATH = shim;
 process.env.AGY_CLIPROXY = "0";
 process.env.AGY_FAKE_TRANSCRIPT = join(root, "transcript.ndjson");
-process.env.AGY_FAKE_RECORD_ENV = "HOME,HTTPS_PROXY,SSH_CONNECTION";
+process.env.AGY_FAKE_RECORD_ENV = "HOME,HTTPS_PROXY,SSH_CONNECTION,AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 process.env.AGY_FAKE_QUOTA_MSG = "Quota exhausted; retry later. Resets in 127h43m16s.";
 process.env.AGY_FAKE_CONTROL = join(root, "control.json");
 writeFileSync(process.env.AGY_FAKE_CONTROL, "{}\n");
@@ -858,6 +858,15 @@ const start = (id, tid, customOpts = options) =>
   const sshConns = lines.map((l) => l.__env?.SSH_CONNECTION);
   const dropped = sshConns.length > 0 && sshConns.every((c) => c !== "malicious-pool-ssh-conn");
   check("blocker4/pool-drops-ssh-connection", dropped, `sshConns=${JSON.stringify(sshConns)}`);
+  // agy acp ignores the SSH signal and reads the OS keyring (macOS: whoever
+  // signed in last) — only the explicit switch keeps a pool session on its
+  // own account's token file.
+  const forced = lines.map((l) => l.__env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
+  check(
+    "keyring-leak/pool-session-forces-file-token-storage",
+    forced.length > 0 && forced.every((v) => v === "1"),
+    `forced=${JSON.stringify(forced)}`,
+  );
 }
 
 // ----------------------------------------------------------------------------
@@ -905,6 +914,12 @@ const start = (id, tid, customOpts = options) =>
     "blocker5/list-models-install-env-marker-wins",
     probeSsh.length > 0 && probeSsh.every((s) => s === expectedSsh),
     `probeSsh=${JSON.stringify(probeSsh)} expected=${JSON.stringify(expectedSsh)}`
+  );
+  const probeForced = probeLaunches.map((l) => l.__env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
+  check(
+    "keyring-leak/models-probe-forces-file-token-storage",
+    probeForced.length > 0 && probeForced.every((v) => v === "1"),
+    `probeForced=${JSON.stringify(probeForced)}`,
   );
 }
 
@@ -956,6 +971,8 @@ const start = (id, tid, customOpts = options) =>
     : [];
   const directSsh = directLines[0]?.__env?.SSH_CONNECTION;
   check("blocker4/direct-preserves-ssh-connection", directSsh === "direct-preserved-ssh", `directSsh=${directSsh}`);
+  const directForced = directLines[0]?.__env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+  check("keyring-leak/direct-keeps-keyring", directForced == null, `directForced=${directForced}`);
 
   // Send turn with quota failure (returns 127h countdown)
   directSend({
@@ -1206,6 +1223,10 @@ const start = (id, tid, customOpts = options) =>
   const hasKeyringCheck = addAccountSrc.includes('process.env.AGY_KEYRING === "1"');
   const hasFallback = addAccountSrc.includes('process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0"');
   const installBeforeSsh = addAccountSrc.indexOf("...installEnv") < addAccountSrc.indexOf("SSH_CONNECTION:");
+  check(
+    "keyring-leak/add-account-forces-file-token-storage",
+    addAccountSrc.includes('AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"'),
+  );
   check(
     "blocker4/add-account-script-ssh-env",
     hasKeyringCheck && hasFallback && installBeforeSsh,

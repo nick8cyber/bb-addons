@@ -59,10 +59,15 @@ the credential belongs to the machine that runs the turn. Both steps happen
    machine user, so on macOS (Keychain) or a Linux desktop every pool account
    would run as whoever signed in last. Each agy launch on a pool account —
    sessions, `agy models` probes, `scripts/add-account.mjs` sign-in — therefore
-   carries `SSH_CONNECTION` (the host's own, or the placeholder
-   `127.0.0.1 0 127.0.0.1 0`): agy picks its file store when it sees an SSH
-   session and logs "Using file-based token storage because SSH session
-   detected". A direct launch on your own `HOME` (no pool) is left alone.
+   carries `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` plus `SSH_CONNECTION` (the
+   host's own, or the placeholder `127.0.0.1 0 127.0.0.1 0`). The explicit
+   flag is what matters: `agy acp` (the session server) ignores the SSH signal
+   and reads the keyring, so without the flag every pool session on macOS ran
+   as the Keychain owner while rotation believed it had switched accounts.
+   Check the account's `acp-server-*.log`: it must say "Using file-based token
+   storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set" and "authenticated
+   successfully as <that account>". A direct launch on your own `HOME` (no
+   pool) is left alone.
    `AGY_KEYRING=1` turns this off. Accounts added on macOS before this change
    may have their token only in Keychain — re-add them with `add-account`.
 

@@ -160,7 +160,11 @@ const login = spawnSync(loginBin, [], {
     ...installEnv,
     ...(process.env.AGY_KEYRING === "1"
       ? {}
-      : { SSH_CONNECTION: process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }),
+      : {
+          SSH_CONNECTION: process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+          // agy acp ignores the SSH signal; the explicit switch is honoured everywhere.
+          AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        }),
     HOME: stagingDir,
   },
 });

@@ -60,7 +60,17 @@ export const FILE_TOKEN_STORAGE_MARKER = "127.0.0.1 0 127.0.0.1 0";
  * it reads. A real SSH_CONNECTION is kept as is. `AGY_KEYRING=1` opts out.
  * Only pool-account launches get this: a direct launch on the user's own
  * HOME keeps the keyring it signed in with.
+ *
+ * The SSH signal alone is NOT enough: `agy acp` (the session server, agy
+ * 1.5.x) ignores it and reads the keyring, so on macOS every pool session
+ * ran as the Keychain owner while the wrapper believed it had rotated — a
+ * quota refusal on the "new" account was really the old one's, and the new
+ * account got cooled for nothing. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` is
+ * the explicit switch both `agy acp` and `agy -p` honour ("Using file-based
+ * token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set").
  */
+export const FORCE_FILE_TOKEN_STORAGE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 export function fileTokenStorageEnv(
   base: NodeJS.ProcessEnv,
 ): Record<string, string> {
@@ -73,6 +83,7 @@ export function fileTokenStorageEnv(
       existing !== undefined && existing.length > 0
         ? existing
         : FILE_TOKEN_STORAGE_MARKER,
+    [FORCE_FILE_TOKEN_STORAGE_ENV]: "1",
   };
 }
 
