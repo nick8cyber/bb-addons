@@ -4847,8 +4847,16 @@ export class DelegationStore {
     const at = Date.now();
     this.db.transaction(() => {
       this.setThreadRole(threadId, role, source);
-      if (this.handoffRoleMark(threadId)) {
-        this.metaSet(`handoff_role:${threadId}`, JSON.stringify({ via: "unresolved", at }));
+      const mark = this.handoffRoleMark(threadId);
+      if (mark && mark.via !== "unresolved") {
+        this.metaSet(
+          `handoff_role:${threadId}`,
+          JSON.stringify({
+            ...mark,
+            ...(source === "owner" ? { role } : {}),
+            listChecked: true,
+          }),
+        );
       }
       this.emitEvent(
         "role.manual",

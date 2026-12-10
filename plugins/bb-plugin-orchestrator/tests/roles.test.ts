@@ -38,6 +38,7 @@ import {
   migratePluginThreadRoles,
 } from "../src/agent-config.js";
 import { createPlugin, pendingRoleRpc, threadRoleRpc } from "../server.js";
+import { isVisibleRootDto } from "../src/keepalive.js";
 
 function makeStore() {
   const db = new Database(":memory:");
@@ -1722,4 +1723,76 @@ test("PLUG-523 (C1/C2) history failures retain valid attachment and confirmed mi
     assert.equal(h.effective().role, list === "different-source" ? "architect" : "none");
     assert.equal(h.store.handoffInherited(TARGET), list === "different-source");
   }
+});
+
+test("PLUG-523 (C1) manual owner role switch preserves handoff inheritance and lineage", async () => {
+  const successorDto = {
+    id: TARGET,
+    status: "idle",
+    originPluginId: "handoff",
+    parentThreadId: null,
+    sourceThreadId: null,
+    visibility: "visible",
+    archivedAt: null,
+    deletedAt: null,
+  };
+  const checkEffective = (store: DelegationStore) => {
+    const tf = { threadId: TARGET, title: null, parentThreadId: null, originPluginId: "handoff", projectId: "proj_a" };
+    const probes = {
+      delegationByThreadId: () => undefined,
+      hasFreshDispatching: () => false,
+      roleByThreadId: () => store.threadRole(TARGET)?.role,
+      writeRole: (id: string, role: string) => store.setThreadRole(id, role, "hook"),
+      handoffInherited: (id: string) => store.handoffInherited(id),
+    };
+    return { role: effectiveRoleId(tf, probes), canDelegateOrRelease: isCoordinator(tf, probes) };
+  };
+
+  // orchestrator -> auditor -> orchestrator (attachment mark, before history pass)
+  const h1 = await handoffRoleHarness({ attachment: true, role: "orchestrator" });
+  const rpc1 = threadRoleRpc(h1.store);
+  await rpc1.setThreadRole({ threadId: TARGET, role: "auditor" });
+  assert.deepEqual(checkEffective(h1.store), { role: "auditor", canDelegateOrRelease: false });
+  assert.equal(h1.store.handoffInherited(TARGET), true);
+  assert.equal(isVisibleRootDto(successorDto, { allowHandoffSuccessor: h1.store.handoffInherited(TARGET) }), true);
+  assert.deepEqual(h1.store.coordinatorLineage(TARGET), [TARGET, SOURCE]);
+  assert.equal(h1.store.handoffRoleMark(TARGET)?.via, "attachment");
+  assert.equal(h1.store.handoffRoleMark(TARGET)?.role, "auditor");
+  assert.equal(h1.store.handoffRoleMark(TARGET)?.listChecked, true);
+
+  // Subsequent history trigger must not re-read or overwrite the manual choice.
+  await h1.fire();
+  assert.equal(h1.historyRead(), 0);
+  assert.equal(h1.store.threadRole(TARGET)?.role, "auditor");
+
+  await rpc1.setThreadRole({ threadId: TARGET, role: "orchestrator" });
+  assert.deepEqual(checkEffective(h1.store), { role: "orchestrator", canDelegateOrRelease: true });
+  assert.equal(h1.store.threadRole(TARGET)?.role, "orchestrator");
+  assert.equal(h1.store.handoffInherited(TARGET), true);
+  assert.equal(isVisibleRootDto(successorDto, { allowHandoffSuccessor: h1.store.handoffInherited(TARGET) }), true);
+  assert.deepEqual(h1.store.coordinatorLineage(TARGET), [TARGET, SOURCE]);
+  assert.equal(h1.store.handoffRoleMark(TARGET)?.role, "orchestrator");
+
+  // architect -> orchestrator (handoff-list mark)
+  const h2 = await handoffRoleHarness({ attachment: false, role: "architect" });
+  await h2.fire();
+  assert.equal(h2.store.handoffRoleMark(TARGET)?.via, "handoff-list");
+  const rpc2 = threadRoleRpc(h2.store);
+  await rpc2.setThreadRole({ threadId: TARGET, role: "orchestrator" });
+  assert.deepEqual(checkEffective(h2.store), { role: "orchestrator", canDelegateOrRelease: true });
+  assert.equal(h2.store.threadRole(TARGET)?.role, "orchestrator");
+  assert.equal(h2.store.handoffInherited(TARGET), true);
+  assert.equal(isVisibleRootDto(successorDto, { allowHandoffSuccessor: h2.store.handoffInherited(TARGET) }), true);
+  assert.deepEqual(h2.store.coordinatorLineage(TARGET), [TARGET, SOURCE]);
+  assert.equal(h2.store.handoffRoleMark(TARGET)?.via, "handoff-list");
+  assert.equal(h2.store.handoffRoleMark(TARGET)?.role, "orchestrator");
+
+  // source === "delegate" drops handoffInherited without breaking coordinatorLineage
+  h2.store.setRoleManual(TARGET, "none", "cli", "delegate");
+  assert.equal(h2.store.threadRole(TARGET)?.role, "none");
+  assert.equal(h2.store.threadRole(TARGET)?.source, "delegate");
+  assert.equal(h2.store.handoffInherited(TARGET), false);
+  assert.equal(isVisibleRootDto(successorDto, { allowHandoffSuccessor: h2.store.handoffInherited(TARGET) }), false);
+  assert.deepEqual(h2.store.coordinatorLineage(TARGET), [TARGET, SOURCE]);
+  assert.equal(h2.store.handoffRoleMark(TARGET)?.listChecked, true);
 });
