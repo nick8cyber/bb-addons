@@ -199,6 +199,59 @@ export function quotaRetryMaxWaitMs(): number {
 }
 
 /**
+ * Maximum quota-reset countdown (15 minutes by default) during which a thread
+ * that ALREADY has conversation history waits on its sticky account and
+ * resumes the same conversation in-place instead of rotating onto a sibling
+ * with `contextLost: true`. `0` disables preserve-context waiting when a free
+ * sibling is available. `AGY_PRESERVE_CONTEXT_MAX_WAIT_MS` overrides.
+ */
+export const DEFAULT_PRESERVE_CONTEXT_MAX_WAIT_MS = 15 * 60 * 1_000;
+
+export function preserveContextMaxWaitMs(optionOverrideMs?: number): number {
+  const envRaw = process.env.AGY_PRESERVE_CONTEXT_MAX_WAIT_MS;
+  if (envRaw !== undefined && envRaw.trim() !== "") {
+    const parsed = Number(envRaw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  if (
+    typeof optionOverrideMs === "number" &&
+    Number.isFinite(optionOverrideMs) &&
+    optionOverrideMs >= 0
+  ) {
+    return Math.floor(optionOverrideMs);
+  }
+  return DEFAULT_PRESERVE_CONTEXT_MAX_WAIT_MS;
+}
+
+/** Prefix emitted by `bb-plugin-orchestrator` cache-warming keepalive pings. */
+export const ORCHESTRATOR_KEEPALIVE_PREFIX = "[orchestrator:keepalive]";
+
+/**
+ * True when a turn prompt is an orchestrator cache-warming keepalive ping.
+ * Rotating a keepalive ping onto another account destroys the very session
+ * context and prompt cache the ping was sent to keep warm.
+ */
+export function isKeepalivePrompt(prompt: string | null | undefined): boolean {
+  if (typeof prompt !== "string") {
+    return false;
+  }
+  return prompt.trimStart().startsWith(ORCHESTRATOR_KEEPALIVE_PREFIX);
+}
+
+/** Human-readable short duration for quota-wait notices ("7m 30s", "45s"). */
+export function formatShortDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1_000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins <= 0) {
+    return `${secs}s`;
+  }
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+/**
  * Cooldown booked on the burnt account when a classified rate-limit names
  * no reset countdown: without a "Resets in …" to parse, the window is
  * assumed to be agy's usual ~50-minute individual one, so half of that.

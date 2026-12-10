@@ -436,10 +436,15 @@ not block Gemini on the same account and vice versa, and:
   lowering or zeroing of `cooldownUntilMs` in `accounts-state.json` likewise
   clamps `quotaCooldowns` automatically;
 
-- **another healthy account exists** — the turn re-runs on it immediately,
+- **short-reset context preservation (`preserveContextWaitMinutes`, default `15` min / `AGY_PRESERVE_CONTEXT_MAX_WAIT_MS`)** — when a thread **already holds conversation history** (completed at least one turn on its `providerThreadId` or resumed on its sticky owner) and hits a quota window resetting within **15 minutes** (default; set `preserveContextWaitMinutes: 0` or `AGY_PRESERVE_CONTEXT_MAX_WAIT_MS=0` to disable), the ACP wrapper does **not** rotate to a sibling (which would wipe the server-side conversation history with `contextLost: true`). Instead it emits a `provider.warning` (`"Quota resets in <Xm Ys> — waiting on <account> to preserve conversation context."`), waits out the countdown, reloads the **same** `providerThreadId` via `session/load`, and replays the user's original prompt verbatim. Stopping the thread during the wait immediately settles the turn as `interrupted`;
+- **cache-warming `[orchestrator:keepalive]` pings never rotate** — background keepalive pings exist solely to keep an existing session's prompt cache warm; if the sticky account hits a quota refusal or is already in quota cooldown, the wrapper records the cooldown (when in-flight), emits a `provider.warning`, and settles the keepalive turn as `completed` in-place without spawning a sibling or replacing `providerThreadId`;
+- **another healthy account exists (fresh thread's first turn, or reset `> 15` minutes)** — the turn re-runs on a free sibling immediately,
   on a FRESH conversation (a conversation belongs to the account that made
-  it; `session/replaced` goes out with `contextLost: true`), and the
-  session stays on the new account;
+  it; `session/replaced` goes out with `contextLost: true`, while internal
+  `session.reset` deltas during an already-open daemon turn are suppressed so
+  the host-daemon turn assembler keeps the open turn attached through the
+  handoff boundary and preserves partial streamed output inside
+  `[quota-rotation-handoff]`), and the session stays on the new account;
 - **the whole pool is burnt** — the turn re-runs when the earliest window
   within the highest priority tier present reopens (or the burnt
   account's own window, if that is sooner); `priority: 0` accounts are

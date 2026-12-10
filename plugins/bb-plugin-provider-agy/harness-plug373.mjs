@@ -42,7 +42,7 @@ mkdirSync(workspace, { recursive: true });
 const fakeHang = join(root, "agy-hang");
 writeFileSync(
   fakeHang,
-  `#!/bin/sh\nexec /usr/bin/node -e "process.stdin.on('data',()=>{});setInterval(()=>{},1e5)"\n`,
+  `#!/bin/sh\nexec "${process.execPath}" -e "process.stdin.on('data',()=>{});setInterval(()=>{},1e5)"\n`,
 );
 chmodSync(fakeHang, 0o755);
 const fakeDie = join(root, "agy-die");
@@ -311,7 +311,7 @@ writeFileSync(
 );
 const acpShim = join(root, "agy-acp-shim");
 const acpFake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-writeFileSync(acpShim, `#!/bin/sh\nexec /usr/bin/node ${acpFake} "$@"\n`);
+writeFileSync(acpShim, `#!/bin/sh\nexec "${process.execPath}" "${acpFake}" "$@"\n`);
 chmodSync(acpShim, 0o755);
 process.env.AGY_PATH = acpShim;
 process.env.AGY_ACCOUNTS = "1";
@@ -506,7 +506,7 @@ writeFileSync(eventsFile, "");
 const bannerFake = join(root, "agy-banner");
 writeFileSync(
   bannerFake,
-  `#!/bin/sh\nexec /usr/bin/node -e "process.stderr.write('banner-alive\\n');setInterval(()=>{try{process.stderr.write('tick\\n')}catch{}},150);process.stdin.on('data',()=>{})"\n`,
+  `#!/bin/sh\nexec "${process.execPath}" -e "process.stderr.write('banner-alive\\n');setInterval(()=>{try{process.stderr.write('tick\\n')}catch{}},150);process.stdin.on('data',()=>{})"\n`,
 );
 chmodSync(bannerFake, 0o755);
 const orderly = spawn(process.execPath, [shimBin, "acp"], {

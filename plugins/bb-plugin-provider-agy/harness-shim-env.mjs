@@ -25,7 +25,7 @@ const workspace = join(root, "ws");
 mkdirSync(workspace, { recursive: true });
 const shim = join(root, "agy-bin");
 const fake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
 chmodSync(shim, 0o755);
 process.env.AGY_PATH = shim;
 process.env.AGY_CLIPROXY = "0";

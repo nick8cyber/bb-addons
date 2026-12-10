@@ -274,6 +274,14 @@ async function runPrompt(id, text) {
     await sleep(30);
     process.exit(0);
   }
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
+    text.includes("[[stream-then-quota]]")
+  ) {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial work before quota" } });
+    out({ jsonrpc: "2.0", id, error: { code: 429, message: quotaMsg } });
+    return;
+  }
   if (text.trimStart().startsWith("[[quota]]") || mode === "quota-always" || (mode === "quota-once" && once("q"))) {
     out({ jsonrpc: "2.0", id, error: { code: 429, message: quotaMsg } });
     return;

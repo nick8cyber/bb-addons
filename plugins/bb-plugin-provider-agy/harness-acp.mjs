@@ -31,7 +31,11 @@ process.env.AGY_FAKE_CONTROL = join(root, "control.json");
 writeFileSync(process.env.AGY_FAKE_CONTROL, "{}\n");
 const setControl = (obj) => { const c = JSON.parse(readFileSync(process.env.AGY_FAKE_CONTROL, "utf8")); Object.assign(c, obj); writeFileSync(process.env.AGY_FAKE_CONTROL, JSON.stringify(c)); };
 process.env.AGY_AUTO_RETRY_MAX = "2";
-process.env.AGY_AUTO_RETRY_MAX_WAIT_MS = "30000";
+process.env.AGY_AUTO_RETRY_MAX_WAIT_MS = "900000";
+// Legacy scenarios 1..9 below exercise immediate cross-account rotation using
+// short 3s/60s test cooldowns; dedicated preserve-context wait scenarios at the
+// end unset this override to test the real 15-minute production default.
+process.env.AGY_PRESERVE_CONTEXT_MAX_WAIT_MS = "0";
 delete process.env.AGY_DISABLE_SUBAGENTS;
 delete process.env.AGY_DISABLE_MEMORY;
 
@@ -101,6 +105,17 @@ const deltas = (tid) => messages.filter((m) => m.method === "thread/delta" && m.
 const boundaries = (tid) => deltas(tid).filter((d) => d.kind === "turn.boundary");
 const opens = (tid) => deltas(tid).filter((d) => d.kind === "turn.open");
 const perrors = (tid) => deltas(tid).filter((d) => d.kind === "provider.error");
+const warnings = (tid) => deltas(tid).filter((d) => d.kind === "provider.warning");
+const resetsInOpenTurn = (tid) => {
+  let open = false;
+  let leaked = 0;
+  for (const d of deltas(tid)) {
+    if (d.kind === "turn.open") open = true;
+    else if (d.kind === "turn.boundary") open = false;
+    else if (d.kind === "session.reset" && open) leaked += 1;
+  }
+  return leaked;
+};
 const rateLimits = (tid) => deltas(tid).filter((d) => d.kind === "provider.rateLimits");
 const usages = (tid) => deltas(tid).filter((d) => d.kind === "usage");
 const cws = (tid) => deltas(tid).filter((d) => d.kind === "contextWindow");
@@ -155,6 +170,7 @@ await waitFor(() => boundaries("t1").length === 2 && boundaries("t1")[1].status 
 const handoffPrompt = (prompts("a2")[0]?.params?.prompt ?? []).map((b) => b.text ?? "").join("\n");
 check("rotation/suppressed-error", perrors("t1").length === 0 && errors("t1").length === 0, `perr=${perrors("t1").length} err=${errors("t1").length}`);
 check("rotation/one-open-two-boundaries", opens("t1").length === 2 && boundaries("t1").length === 2, `open=${opens("t1").length} b=${boundaries("t1").length}`);
+check("rotation/no-session-reset-inside-open-turn", resetsInOpenTurn("t1") === 0, `leaked=${resetsInOpenTurn("t1")}`);
 check("rotation/session-replaced", replaced("t1").some((m) => m.params.contextLost === true), "");
 check("rotation/handoff-prompt", handoffPrompt.includes("[quota-rotation-handoff]") && handoffPrompt.includes("continue the work"), handoffPrompt.slice(0, 90));
 check("rotation/cooldown-recorded", (ledger().accounts.a1?.cooldownUntilMs ?? 0) > Date.now(), "");
@@ -423,7 +439,7 @@ const ladderEfforts = (ladderModel?.supportedReasoningEfforts ?? []).map((e) => 
 check("models/effort-ladder", ladderEfforts.includes("low") && ladderEfforts.includes("medium") && ladderEfforts.includes("high"), JSON.stringify(ladderEfforts));
 
 // --- lifecycle: the §12.3 reaper kills planted orphans and spares the live --
-{
+if (existsSync("/proc")) {
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const childrenOf = (pid) => {
     const out = [];
@@ -660,6 +676,162 @@ resetAcpPool();
     replies(parkedRefuseId)[0]?.error?.message === "every pool account is parked; clear a parkedReason in accounts-state.json and retry" &&
     refuseLog.includes("thread t-ref-parked: thread/start refused (model fake-model): every pool account is parked"),
     replies(parkedRefuseId)[0]?.error?.message ?? "no error");
+  resetAcpPool();
+}
+
+// --- Preserve-context short wait (15m default), keepalive skip, session.reset
+{
+  delete process.env.AGY_PRESERVE_CONTEXT_MAX_WAIT_MS;
+  try { unlinkSync(join(root, "accounts-models.json")); } catch {}
+  const clearOnceSentinel = (label, name = "q") => {
+    try { unlinkSync(join(root, "accounts", label, ".gemini", `.fake-acp-${name}`)); } catch {}
+  };
+
+  // P1: >15m quota hit on thread with history rotates immediately, emits 0
+  // session.reset deltas while daemonTurnOpen, and preserves partial streamed
+  // assistant output inside [quota-rotation-handoff].
+  resetAcpPool();
+  setControl({ modeByLabel: {}, quotaMsg: "Quota exhausted; retry later. Resets in 20m0s." });
+  threadReqIds.tsr = 1010;
+  start(1010, "tsr");
+  await waitFor(() => replies(1010).length === 1, 20000, "tsr start");
+  turn(1011, "tsr", "seed turn");
+  await waitFor(() => boundaries("tsr").length === 1, 20000, "tsr turn 1");
+  const a2PromptsBeforeSr = prompts("a2").length;
+  turn(1012, "tsr", "[[stream-then-quota]] finish the feature");
+  await waitFor(() => boundaries("tsr").length === 2 && boundaries("tsr")[1].status === "completed", 30000, "tsr rotated turn 2");
+  const srHandoff = ptxt0(prompts("a2")[a2PromptsBeforeSr]);
+  check("rotation/gt15m-rotates-immediately", replaced("tsr").length === 1 && resetsInOpenTurn("tsr") === 0,
+    `replaced=${replaced("tsr").length} leakedResets=${resetsInOpenTurn("tsr")}`);
+  check("rotation/partial-stream-preserved-in-handoff",
+    srHandoff.includes("[quota-rotation-handoff]") && srHandoff.includes("partial work before quota"),
+    srHandoff.slice(0, 180));
+
+  // P2: [orchestrator:keepalive] NEVER rotates (neither in-flight quota refusal
+  // nor pre-cooled sticky account), even when siblings are free and reset > 15m.
+  resetAcpPool();
+  clearOnceSentinel("a1", "q");
+  setControl({ modeByLabel: {}, quotaMsg: "Quota exhausted; retry later. Resets in 48h0m0s." });
+  threadReqIds.tka = 1020;
+  start(1020, "tka");
+  await waitFor(() => replies(1020).length === 1, 20000, "tka start");
+  const tkaPtid = ptidOf("tka");
+  turn(1021, "tka", "initial work");
+  await waitFor(() => boundaries("tka").length === 1, 20000, "tka turn 1");
+  const siblingNewsBeforeKa = news("a2").length + news("a3").length + news("a4").length;
+  setControl({ modeByLabel: { a1: "quota-once" } });
+  turn(1022, "tka", "[orchestrator:keepalive] Проверка кэша. Изменений нет.");
+  await waitFor(() => boundaries("tka").length === 2, 20000, "tka keepalive in-flight");
+  setControl({ modeByLabel: {} });
+  check("keepalive/in-flight-quota-never-rotates",
+    replaced("tka").length === 0 &&
+    news("a2").length + news("a3").length + news("a4").length === siblingNewsBeforeKa &&
+    boundaries("tka")[1].status === "completed" &&
+    warnings("tka").length === 1 &&
+    (ledger().accounts.a1?.cooldownUntilMs ?? 0) > Date.now() &&
+    ledger().conversations[tkaPtid] === "a1",
+    `replaced=${replaced("tka").length} warn=${warnings("tka")[0]?.summary ?? "none"}`);
+
+  // a1 is now pre-cooled for 48h while a2..a4 are free: a second keepalive ping
+  // skips before hitting the bridge and still keeps tka pinned to tkaPtid on a1.
+  const allPromptsBeforeKa2 = transcriptLines().filter((l) => l.method === "session/prompt").length;
+  turn(1023, "tka", "  [orchestrator:keepalive] Повторная проверка кэша.");
+  await waitFor(() => boundaries("tka").length === 3, 20000, "tka keepalive pre-cooled");
+  const allPromptsAfterKa2 = transcriptLines().filter((l) => l.method === "session/prompt").length;
+  check("keepalive/pre-cooled-never-rotates",
+    replaced("tka").length === 0 &&
+    allPromptsAfterKa2 === allPromptsBeforeKa2 &&
+    boundaries("tka")[2].status === "completed" &&
+    warnings("tka").length === 2,
+    `promptsDelta=${allPromptsAfterKa2 - allPromptsBeforeKa2} warnings=${warnings("tka").length}`);
+
+  // P3: In-flight short quota reset (<= 15m) on a thread WITH history waits on
+  // the sticky account, resumes the SAME providerThreadId, and replays the
+  // original prompt verbatim (no session/replaced, no sibling spawn, no handoff).
+  resetAcpPool();
+  clearOnceSentinel("a1", "q");
+  setControl({ modeByLabel: {}, quotaMsg: "Quota exhausted; retry later. Resets in 0h0m1s." });
+  threadReqIds.tpw1 = 1030;
+  start(1030, "tpw1");
+  await waitFor(() => replies(1030).length === 1, 20000, "tpw1 start");
+  const tpw1Ptid = ptidOf("tpw1");
+  turn(1031, "tpw1", "establish 20MB context");
+  await waitFor(() => boundaries("tpw1").length === 1, 20000, "tpw1 turn 1");
+  const a1LoadsBeforePw1 = loads("a1").length;
+  const sibNewsBeforePw1 = news("a2").length + news("a3").length + news("a4").length;
+  setControl({ modeByLabel: { a1: "quota-once" } });
+  turn(1032, "tpw1", "continue with full context preserved");
+  await waitFor(() => boundaries("tpw1").length === 2 && boundaries("tpw1")[1].status === "completed", 25000, "tpw1 turn 2 after short wait");
+  setControl({ modeByLabel: {} });
+  const tpw1ReplayPrompt = ptxt0(prompts("a1").at(-1));
+  check("preserve-wait/in-flight-keeps-same-session",
+    replaced("tpw1").length === 0 &&
+    news("a2").length + news("a3").length + news("a4").length === sibNewsBeforePw1 &&
+    loads("a1").length === a1LoadsBeforePw1 + 1 &&
+    loads("a1").at(-1)?.params?.sessionId === tpw1Ptid &&
+    warnings("tpw1").some((w) => w.summary?.includes("to preserve conversation context")) &&
+    tpw1ReplayPrompt === "continue with full context preserved" &&
+    !tpw1ReplayPrompt.includes("[quota-rotation-handoff]") &&
+    resetsInOpenTurn("tpw1") === 0,
+    `loads=${loads("a1").length - a1LoadsBeforePw1} prompt=${JSON.stringify(tpw1ReplayPrompt)} resets=${resetsInOpenTurn("tpw1")}`);
+
+  // P4: thread/resume + turn/start when sticky owner has a short remaining
+  // quota cooldown (<= 15m) stays on the sticky owner and waits out the reset
+  // instead of calling resumeOnSibling.
+  resetAcpPool();
+  {
+    const l = ledger();
+    l.conversations[tpw1Ptid] = "a1";
+    l.accounts.a1 = { cooldownUntilMs: Date.now() + 1_500, lastUsedMs: Date.now(), lastError: "Individual quota reached. Resets in 2s." };
+    writeShared(l);
+  }
+  const sibNewsBeforePw2 = news("a2").length + news("a3").length + news("a4").length;
+  threadReqIds.tpw2 = 1040;
+  resume(1040, "tpw2", tpw1Ptid);
+  await waitFor(() => replies(1040).length === 1, 20000, "tpw2 resume on short-cooled owner");
+  turn(1041, "tpw2", "post-resume message after short wait");
+  await waitFor(() => boundaries("tpw2").length === 1 && boundaries("tpw2")[0].status === "completed", 25000, "tpw2 turn 1");
+  const tpw2Prompt = ptxt0(prompts("a1").at(-1));
+  check("preserve-wait/resume-short-cooldown-keeps-owner",
+    replaced("tpw2").length === 0 &&
+    news("a2").length + news("a3").length + news("a4").length === sibNewsBeforePw2 &&
+    warnings("tpw2").some((w) => w.summary?.includes("to preserve conversation context")) &&
+    tpw2Prompt === "post-resume message after short wait" &&
+    !tpw2Prompt.includes("[quota-rotation-handoff]") &&
+    resetsInOpenTurn("tpw2") === 0,
+    `replaced=${replaced("tpw2").length} prompt=${JSON.stringify(tpw2Prompt)}`);
+
+  // P5: Turn 1 of a brand-new thread (no prior history!) still rotates
+  // immediately onto a free sibling even when reset <= 15m.
+  resetAcpPool();
+  clearOnceSentinel("a1", "q");
+  setControl({ modeByLabel: { a1: "quota-once" }, quotaMsg: "Quota exhausted; retry later. Resets in 0h0m2s." });
+  threadReqIds.tpwFresh = 1050;
+  start(1050, "tpwFresh");
+  await waitFor(() => replies(1050).length === 1, 20000, "tpwFresh start");
+  turn(1051, "tpwFresh", "first turn on fresh thread");
+  await waitFor(() => boundaries("tpwFresh").length === 1 && boundaries("tpwFresh")[0].status === "completed", 20000, "tpwFresh turn 1");
+  setControl({ modeByLabel: {} });
+  check("preserve-wait/fresh-thread-turn1-rotates-immediately",
+    replaced("tpwFresh").length === 1 && warnings("tpwFresh").length === 0,
+    `replaced=${replaced("tpwFresh").length} warnings=${warnings("tpwFresh").length}`);
+
+  // P6: thread/stop during a preserve-context wait settles the open daemon
+  // turn immediately with status="interrupted".
+  resetAcpPool();
+  setControl({ modeByLabel: {}, quotaMsg: "Quota exhausted; retry later. Resets in 10m0s." });
+  threadReqIds.tpwStop = 1060;
+  start(1060, "tpwStop");
+  await waitFor(() => replies(1060).length === 1, 20000, "tpwStop start");
+  turn(1061, "tpwStop", "seed before wait-stop");
+  await waitFor(() => boundaries("tpwStop").length === 1, 20000, "tpwStop turn 1");
+  turn(1062, "tpwStop", "[[quota]] hits 10m wait");
+  await waitFor(() => warnings("tpwStop").length === 1, 10000, "tpwStop enters wait");
+  stop(1063, "tpwStop", "interrupt");
+  await waitFor(() => boundaries("tpwStop").length === 2, 10000, "tpwStop interrupted boundary");
+  check("preserve-wait/stop-settles-interrupted",
+    boundaries("tpwStop")[1]?.status === "interrupted" && replaced("tpwStop").length === 0,
+    `status=${boundaries("tpwStop")[1]?.status}`);
   resetAcpPool();
 }
 

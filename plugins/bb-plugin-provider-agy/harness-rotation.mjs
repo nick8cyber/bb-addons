@@ -72,7 +72,7 @@ writeFileSync(join(workspace, "file.txt"), "v2\n");
 
 const shim = join(root, "agy-shim");
 const fake = new URL("./fake-agy-errors.mjs", import.meta.url).pathname;
-writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
 chmodSync(shim, 0o755);
 process.env.AGY_PATH = shim;
 process.env.AGY_FAKE_RECORD_ENV = "HOME,HTTPS_PROXY,SSH_CONNECTION";
@@ -936,7 +936,7 @@ const fallbackHome = join(root, "fallback-home");
 const fallbackDir = join(fallbackHome, ".local", "bin");
 mkdirSync(fallbackDir, { recursive: true });
 const fallbackAgy = join(fallbackDir, "agy");
-writeFileSync(fallbackAgy, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+writeFileSync(fallbackAgy, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
 chmodSync(fallbackAgy, 0o755);
 const nonExecutable = join(root, "not-executable-agy");
 writeFileSync(nonExecutable, "#!/bin/sh\nexit 99\n", { mode: 0o644 });
@@ -1323,7 +1323,7 @@ await sleep(100);
   }
   const acpShim = join(root, "agy-acp-shim");
   const acpFake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-  writeFileSync(acpShim, `#!/bin/sh\nexec /usr/bin/node ${acpFake} "$@"\n`);
+  writeFileSync(acpShim, `#!/bin/sh\nexec "${process.execPath}" "${acpFake}" "$@"\n`);
   chmodSync(acpShim, 0o755);
   process.env.AGY_PATH = acpShim;
   delete process.env.AGY_TRANSPORT;

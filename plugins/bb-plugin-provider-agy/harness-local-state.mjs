@@ -1228,13 +1228,13 @@ async function bridgeRun(transport) {
   const shim = join(root, "agy-bin");
   if (transport === "acp") {
     const fake = new URL("./fake-agy-acp.mjs", import.meta.url).pathname;
-    writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+    writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
     process.env.AGY_FAKE_CONTROL = join(root, "control.json");
     writeFileSync(process.env.AGY_FAKE_CONTROL, "{}\n");
     process.env.AGY_IDLE_KILL_MS = "0";
   } else {
     const fake = new URL("./fake-agy-errors.mjs", import.meta.url).pathname;
-    writeFileSync(shim, `#!/bin/sh\nexec /usr/bin/node ${fake} "$@"\n`);
+    writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
     process.env.AGY_TRANSPORT = "stream-json";
     process.env.AGY_FAKE_ERROR_MODE = "succeed";
     process.env.AGY_IDLE_KILL_MS = "1200"; // children die between phases

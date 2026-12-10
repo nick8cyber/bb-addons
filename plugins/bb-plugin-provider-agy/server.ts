@@ -27,6 +27,13 @@ export default function plugin(bb: BbPluginApi) {
         "Allow agy to read and write its native memory (memory/retrieve_memory tools) for bb threads.",
       default: false,
     },
+    preserveContextWaitMinutes: {
+      type: "number",
+      label: "Preserve-context quota wait (minutes)",
+      description:
+        "When a thread with existing conversation history hits a short quota window on its account, wait up to this many minutes on the same account instead of rotating to another account and losing context (0 rotates immediately).",
+      default: 15,
+    },
   });
   bb.providers.register({
     id: "agy",
@@ -80,6 +87,15 @@ export default function plugin(bb: BbPluginApi) {
     deriveProviderOptions: (ctx) => ({
       providerSubagentsEnabled: ctx.settings.subagentsDisabled === false,
       providerMemoryEnabled: ctx.settings.memoryEnabled === true,
+      ...(typeof ctx.settings.preserveContextWaitMinutes === "number" &&
+      Number.isFinite(ctx.settings.preserveContextWaitMinutes) &&
+      ctx.settings.preserveContextWaitMinutes >= 0
+        ? {
+            preserveContextMaxWaitMs: Math.round(
+              ctx.settings.preserveContextWaitMinutes * 60_000,
+            ),
+          }
+        : {}),
     }),
     // The daemon hands this to the ACP wrapper on every thread-bound
     // request; the wrapper rewrites acpLaunchSpec per session (account

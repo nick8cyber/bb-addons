@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { installTeardown, trackedMkdtemp } from "./harness-teardown.mjs";
 
 installTeardown();
+delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+delete process.env.SSH_CONNECTION;
 
 const {
   AGENT_QUOTA_PREFIX_PATTERN,

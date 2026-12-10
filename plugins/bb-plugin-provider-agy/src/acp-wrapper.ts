@@ -108,7 +108,10 @@ import {
   compactSeedPrompt,
   compactSummaryPrompt,
   contextWindowSize,
+  formatShortDuration,
+  isKeepalivePrompt,
   nativeErrorInfo,
+  preserveContextMaxWaitMs,
   quotaResetAtMs,
   quotaRetryMaxAttempts,
   quotaRetryMaxWaitMs,
@@ -843,7 +846,12 @@ interface QueuedDaemonTurn {
 
 interface QueuedInternalTurn {
   kind: "internal";
-  tag: "handoff" | "compact-summary" | "compact-seed" | "artifact-nudge";
+  tag:
+    | "handoff"
+    | "same-session-replay"
+    | "compact-summary"
+    | "compact-seed"
+    | "artifact-nudge";
   input: { type: string; text: string }[];
   /** The daemon's turn is still open: hide this turn's open boundary. */
   suppressOpen: boolean;
@@ -884,6 +892,10 @@ interface WSession {
   model: string | undefined;
   reasoningLevel: string | undefined;
   rotating: boolean;
+  /** Waiting out a short quota window in-place on the sticky session. */
+  waitingSameSession: boolean;
+  /** True once this session has prior conversation history worth preserving. */
+  hasConversationHistory: boolean;
   /** Session is being rebuilt from a thread record (unknown-session
    * restore): every queued turn waits until the resume resolves. */
   restoring: boolean;
@@ -966,6 +978,8 @@ function newSession(threadId: string, cwd: string): WSession {
     model: undefined,
     reasoningLevel: undefined,
     rotating: false,
+    waitingSameSession: false,
+    hasConversationHistory: false,
     restoring: false,
     quotaProbing: false,
     pendingInitId: null,
@@ -3367,7 +3381,10 @@ function drainQueue(session: WSession): void {
     // turns ARE the automaton and always drain.
     if (
       head.kind === "daemon" &&
-      (session.rotating || session.compact !== null || session.rateLimitsBlocked)
+      (session.rotating ||
+        session.waitingSameSession ||
+        session.compact !== null ||
+        session.rateLimitsBlocked)
     ) {
       return;
     }
@@ -3418,6 +3435,33 @@ function drainQueue(session: WSession): void {
                   : isActiveEligibilityCool
                     ? "ineligible"
                     : "quota";
+          if (rotCause === "quota") {
+            const queuedPrompt = promptText(
+              params.input as PromptItem[] | undefined,
+            );
+            if (isKeepalivePrompt(queuedPrompt)) {
+              skipKeepaliveOnQuota(
+                session,
+                ownerEntry?.lastError ?? "account in quota cooldown",
+              );
+              return;
+            }
+            const remMs = Math.max(
+              effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) -
+                Date.now(),
+              1_000,
+            );
+            if (canWaitToPreserveContext(session, remMs)) {
+              session.autoRetryCount += 1;
+              session.waitUntilMs = remMs;
+              schedulePreserveContextWait(
+                session,
+                remMs,
+                ownerEntry?.lastError ?? "account in quota cooldown",
+              );
+              return;
+            }
+          }
           startRotation(
             session,
             rotCause,
@@ -3916,16 +3960,45 @@ function coolSessionAccount(
   return "cooled";
 }
 
+function sessionPreserveContextMaxWaitMs(session: WSession): number {
+  const optVal = optionsRecord(session.baseOptions.providerOptions)
+    .preserveContextMaxWaitMs;
+  return preserveContextMaxWaitMs(
+    typeof optVal === "number" ? optVal : undefined,
+  );
+}
+
+function canWaitToPreserveContext(
+  session: WSession,
+  waitMs: number,
+  options: { ignoreRetryCount?: boolean } = {},
+): boolean {
+  const capMs = sessionPreserveContextMaxWaitMs(session);
+  return (
+    capMs > 0 &&
+    session.compact === null &&
+    session.hasConversationHistory &&
+    session.providerThreadId !== null &&
+    session.accountLabel !== null &&
+    waitMs <= capMs &&
+    waitMs <= quotaRetryMaxWaitMs() &&
+    (options.ignoreRetryCount === true
+      ? quotaRetryMaxAttempts() > 0
+      : session.autoRetryCount < quotaRetryMaxAttempts())
+  );
+}
+
 /**
  * Decide what a quota/eligibility failure does to the still-open daemon
- * turn: rotate now on a free sibling, wait inside for a reopening window, or
- * let the failure reach the daemon (provider-retry reads the errorInfo).
+ * turn: wait in-place on the sticky session when a short reset is imminent
+ * and prior history exists, rotate now on a free sibling, wait inside when
+ * the whole pool is cooling, or let the failure reach the daemon.
  */
 function planRotation(
   session: WSession,
   cause: RotationCause,
   message: string,
-): "rotate" | "wait" | "fail" {
+): "rotate" | "wait" | "wait-preserve" | "fail" {
   const cooled = coolSessionAccount(session, cause, message);
   if (cooled === "breaker") {
     return "fail";
@@ -3938,6 +4011,18 @@ function planRotation(
     session.modelRefusalMoved.has(session.model)
   ) {
     return "fail";
+  }
+  if (cause === "quota") {
+    const resetAt = quotaResetAtMs(message);
+    const shortWaitMs =
+      resetAt === null
+        ? Number.POSITIVE_INFINITY
+        : Math.max(resetAt + QUOTA_RETRY_JITTER_MS - Date.now(), 1_000);
+    if (canWaitToPreserveContext(session, shortWaitMs)) {
+      session.autoRetryCount += 1;
+      session.waitUntilMs = shortWaitMs;
+      return "wait-preserve";
+    }
   }
   const { account } = freeSibling(session, session.accountLabel, {
     freshModelOnly: cause === "model",
@@ -4054,6 +4139,7 @@ function failOut(
     );
   }
   session.rotating = false;
+  session.waitingSameSession = false;
   session.rotationCause = null;
   queueMicrotask(() => {
     if (sessions.get(session.threadId) === session && !session.stopped) {
@@ -4140,6 +4226,8 @@ function startRotation(
     return;
   }
   session.rotating = true;
+  session.waitingSameSession = false;
+  session.hasConversationHistory = false;
   session.rotationCause = cause;
   if (cause === "model" && session.model !== undefined) {
     session.modelRefusalMoved.add(session.model);
@@ -4241,6 +4329,8 @@ function scheduleWaitRetry(
 ): void {
   const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
   session.rotating = true;
+  session.waitingSameSession = false;
+  session.hasConversationHistory = false;
   session.rotationCause = cause;
   session.waitTimer = setTimeout(() => {
     session.waitTimer = null;
@@ -4254,6 +4344,197 @@ function scheduleWaitRetry(
   session.waitTimer.unref?.();
   log(
     `thread ${session.threadId}: whole pool cooling; internal retry in ${Math.round(waitMs / 1000)}s (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
+  );
+}
+
+/**
+ * Skip an `[orchestrator:keepalive]` cache-warming ping when the sticky
+ * account is in quota cooldown: never rotate onto another account (which
+ * would wipe the conversation context and prompt cache the ping came to
+ * keep warm) and never leave the turn hanging or red-failed.
+ */
+function skipKeepaliveOnQuota(
+  session: WSession,
+  reasonText: string,
+  preOpenTurn?: QueuedDaemonTurn,
+): void {
+  resolveInteractions(session.threadId);
+  const consumed = preOpenTurn ?? session.pendingConsume;
+  session.pendingConsume = null;
+  const ownerLabel = session.accountLabel ?? "direct";
+  log(
+    `thread ${session.threadId}: skipping [orchestrator:keepalive] during quota cooldown on ${ownerLabel} to preserve session context`,
+  );
+  const warningDelta = {
+    kind: "provider.warning",
+    summary:
+      "Keepalive ping skipped during quota cooldown to preserve session context.",
+    details: reasonText.slice(0, 300),
+    vouchedTurn: true,
+  };
+  if (consumed !== null) {
+    if (!consumed.alreadyAcked) {
+      sendResult(consumed.requestId, { threadId: session.threadId });
+    }
+    const creqId =
+      typeof consumed.params.clientRequestId === "string"
+        ? consumed.params.clientRequestId
+        : undefined;
+    emitDeltas(
+      session.threadId,
+      { kind: "turn.open" },
+      ...(creqId !== undefined
+        ? [{ kind: "input.accepted", clientRequestId: creqId }]
+        : []),
+      warningDelta,
+      { kind: "turn.boundary", status: "completed" },
+    );
+    session.daemonTurnOpen = false;
+    session.bridgeTurnBusy = false;
+  } else if (session.daemonTurnOpen) {
+    emitDeltas(session.threadId, warningDelta, {
+      kind: "turn.boundary",
+      status: "completed",
+    });
+    session.daemonTurnOpen = false;
+    session.bridgeTurnBusy = false;
+  }
+  session.rotating = false;
+  session.waitingSameSession = false;
+  session.rotationCause = null;
+  queueMicrotask(() => {
+    if (sessions.get(session.threadId) === session && !session.stopped) {
+      drainQueue(session);
+    }
+  });
+}
+
+/**
+ * Wait out a short quota window (`<= preserveContextMaxWaitMs`) on the
+ * sticky account and resume the SAME `providerThreadId` with the original
+ * prompt, avoiding `session/replaced` (`contextLost: true`) on threads that
+ * already hold conversation history.
+ */
+function schedulePreserveContextWait(
+  session: WSession,
+  waitMs: number,
+  message: string,
+  preOpenTurn?: QueuedDaemonTurn,
+): void {
+  resolveInteractions(session.threadId);
+  const consumed = preOpenTurn ?? session.pendingConsume;
+  session.pendingConsume = null;
+  const replayPrompt =
+    consumed !== null
+      ? promptText(consumed.params.input as PromptItem[] | undefined)
+      : (session.lastTurnPrompt ?? "");
+  const targetConvId = session.providerThreadId;
+  const ownerLabel = session.accountLabel ?? "this account";
+  const clampedWaitMs = Math.min(Math.max(waitMs, 1_000), MAX_SET_TIMEOUT_MS);
+  const waitHuman = formatShortDuration(clampedWaitMs);
+  const warningDelta = {
+    kind: "provider.warning",
+    summary: `Quota resets in ${waitHuman} — waiting on ${ownerLabel} to preserve conversation context.`,
+    details: message.slice(0, 300),
+    vouchedTurn: true,
+  };
+  if (consumed !== null) {
+    session.lastTurnPrompt = replayPrompt;
+    if (!consumed.alreadyAcked) {
+      sendResult(consumed.requestId, { threadId: session.threadId });
+    }
+    const creqId =
+      typeof consumed.params.clientRequestId === "string"
+        ? consumed.params.clientRequestId
+        : undefined;
+    emitDeltas(
+      session.threadId,
+      { kind: "turn.open" },
+      ...(creqId !== undefined
+        ? [{ kind: "input.accepted", clientRequestId: creqId }]
+        : []),
+      warningDelta,
+    );
+    session.daemonTurnOpen = true;
+  } else {
+    emitDeltas(session.threadId, warningDelta);
+  }
+  session.waitingSameSession = true;
+  session.rotating = false;
+  session.rotationCause = null;
+  if (session.waitTimer !== null) {
+    clearTimeout(session.waitTimer);
+  }
+  session.waitTimer = setTimeout(() => {
+    session.waitTimer = null;
+    if (session.stopped || sessions.get(session.threadId) !== session) {
+      return;
+    }
+    log(
+      `thread ${session.threadId}: preserve-context quota wait elapsed; resuming ${targetConvId ?? "?"} on ${ownerLabel}`,
+    );
+    const launchError = buildLaunch(session);
+    if (launchError !== null || targetConvId === null) {
+      session.waitingSameSession = false;
+      startRotation(session, "quota", message);
+      return;
+    }
+    const resumeParams = {
+      ...session.baseParams,
+      threadId: session.threadId,
+      cwd: session.cwd,
+      providerThreadId: targetConvId,
+      options: rewriteOptions(session, { ...session.baseOptions }),
+    };
+    void internalRequest("thread/resume", resumeParams).then(
+      ({ ok, error }) => {
+        if (session.stopped || sessions.get(session.threadId) !== session) {
+          return;
+        }
+        if (!ok) {
+          const errText = errorMessageOf(error);
+          log(
+            `thread ${session.threadId}: preserve-context resume failed (${errText.slice(0, 200)}); falling back to rotation`,
+          );
+          session.waitingSameSession = false;
+          startRotation(session, "quota", errText || message);
+          return;
+        }
+        session.hasConversationHistory = true;
+        session.queue.unshift({
+          kind: "internal",
+          tag: "same-session-replay",
+          input: [{ type: "text", text: replayPrompt }],
+          suppressOpen: session.daemonTurnOpen,
+          suppressAccepted: true,
+          onSettled: (s, status) => {
+            if (status === "completed") {
+              s.autoRetryCount = 0;
+              clearRateLimit(s);
+            }
+            s.waitingSameSession = false;
+            if (s.daemonTurnOpen) {
+              s.bridgeTurnBusy = false;
+              const errMsg =
+                s.armedError !== null && !s.armedError.handled
+                  ? s.armedError.message
+                  : message;
+              if (s.armedError !== null) {
+                s.armedError.handled = true;
+              }
+              startRotation(s, "quota", errMsg);
+              return;
+            }
+            drainQueue(s);
+          },
+        });
+        drainQueue(session);
+      },
+    );
+  }, clampedWaitMs);
+  session.waitTimer.unref?.();
+  log(
+    `thread ${session.threadId}: preserving session context on ${ownerLabel}; waiting ${Math.round(clampedWaitMs / 1000)}s for quota reset (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
   );
 }
 
@@ -4336,6 +4617,7 @@ function handleCompactClassifiedError(
       );
       return;
     }
+    case "wait-preserve":
     case "wait": {
       session.settledInternal = null;
       const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
@@ -4390,10 +4672,22 @@ function handleClassifiedError(
     handleCompactClassifiedError(session, cause, message);
     return;
   }
+  const activePrompt =
+    session.pendingConsume !== null
+      ? promptText(session.pendingConsume.params.input as PromptItem[] | undefined)
+      : session.lastTurnPrompt;
+  if (cause === "quota" && isKeepalivePrompt(activePrompt)) {
+    coolSessionAccount(session, "quota", message);
+    skipKeepaliveOnQuota(session, message);
+    return;
+  }
   const plan = planRotation(session, cause, message);
   switch (plan) {
     case "rotate":
       startRotation(session, cause, message);
+      return;
+    case "wait-preserve":
+      schedulePreserveContextWait(session, session.waitUntilMs, message);
       return;
     case "wait":
       scheduleWaitRetry(session, cause, message);
@@ -4450,6 +4744,10 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
       drainQueue(s);
     },
   });
+  // Consumed into the handoff prompt above; clear so a later unrelated
+  // turn does not inherit stale pre-rotation output, unless this handoff
+  // itself cascades into a second rotation before streaming anything.
+  session.recentAssistantText = "";
 }
 
 // ---------------------------------------------------------------------------
@@ -4503,6 +4801,7 @@ function runCompactSeed(session: WSession): void {
   }
   compact.stage = "seed";
   compact.seedAttempts += 1;
+  session.hasConversationHistory = false;
   sendNotification("session/replaced", {
     threadId: session.threadId,
     providerThreadId: null,
@@ -4621,6 +4920,9 @@ function compactRestore(session: WSession): void {
       log(
         `thread ${session.threadId}: compaction restore failed: ${errorText.slice(0, 300)}`,
       );
+    } else {
+      session.providerThreadId = compact.oldProviderThreadId;
+      session.hasConversationHistory = true;
     }
     session.compact = null;
     drainQueue(session);
@@ -4818,6 +5120,7 @@ function onValidationRefusalBoundary(session: WSession): void {
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
   session.settledInternal = null;
+  session.waitingSameSession = false;
   log(
     `thread ${session.threadId}: agent text carried VALIDATION_REQUIRED on ${session.accountLabel ?? "?"}; parking and rotating`,
   );
@@ -4838,6 +5141,7 @@ function onQuotaRefusalBoundary(session: WSession, text: string): void {
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
   session.settledInternal = null;
+  session.waitingSameSession = false;
   log(
     `thread ${session.threadId}: agent text carried a quota refusal on ${session.accountLabel ?? "?"}; cooling and rotating`,
   );
@@ -4885,6 +5189,7 @@ function onProviderErrorDelta(
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
   session.settledInternal = null;
+  session.waitingSameSession = false;
   // Suppress the boundary error and run the automaton. When the plan is
   // "fail" the honest error still goes out — as failOut's own delta — so
   // this generic one is dropped either way, along with the trailing
@@ -4935,6 +5240,7 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
   const settled = session.settledInternal;
   session.settledInternal = null;
   if (status === "completed") {
+    session.hasConversationHistory = true;
     session.autoRetryCount = 0;
     clearRateLimit(session);
     if (
@@ -5333,9 +5639,24 @@ function processDeltaLine(
         if (session.interruptedPending) {
           resolveInterruptedPending(session, "aborted");
         }
-        session.recentAssistantText = "";
         session.candidateBuffer = [];
         session.heldTextClose = null;
+        if (
+          !session.rotating &&
+          !session.waitingSameSession &&
+          session.compact === null
+        ) {
+          session.recentAssistantText = "";
+        }
+        // When a daemon turn is already open (in-flight quota/eligibility
+        // rotation, same-session preserve-context resume, or compaction
+        // fallback), forwarding session.reset wipes the host-daemon delta
+        // assembler's currentTurnId without settling the open turn on BB
+        // Server — causing the replay's output to fall into noTurnFallback
+        // (`provider/unhandled`) and leaving the turn stuck open forever.
+        if (session.daemonTurnOpen) {
+          continue;
+        }
         out.push(delta);
         continue;
       }
@@ -5609,6 +5930,7 @@ function interceptOutbound(line: string): void {
       ) {
         session.bridgeTurnBusy = false;
         session.settledInternal = null;
+        session.waitingSameSession = false;
         const cause: RotationCause = isTosDisabled(message)
           ? "tos-disabled"
           : category === "rate-limit"
@@ -5756,6 +6078,8 @@ function resumeOnSibling(
   reason: string,
 ): void {
   session.needsHandoff = true;
+  session.hasConversationHistory = false;
+  session.providerThreadId = null;
   session.rotating = true; // hold daemon turns until the sibling is up
   const siblingInstall = installNameFor(account.label);
   log(
@@ -6211,6 +6535,7 @@ function discardSession(session: WSession): void {
   session.quotaRefusalText = null;
   session.validationRefusal = false;
   session.quotaProbing = false;
+  session.waitingSameSession = false;
   if (session.pendingInitId !== null) {
     const initId = session.pendingInitId;
     session.pendingInitId = null;
@@ -6471,6 +6796,7 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
     discardSession(existing);
   }
   const session = newSession(threadId, cwd);
+  session.providerThreadId = providerThreadId;
   sessions.set(threadId, session);
   rememberThreadRecord(threadId, cwd, providerThreadId);
   session.baseParams = { ...params };
@@ -6577,14 +6903,31 @@ function finishThreadResume(
             : null;
         })()
       : null;
+  const remCoolMs = Math.max(untilMs - Date.now(), 1_000);
+  const preserveShortQuotaOnResume =
+    cooled &&
+    !ownerUnfit &&
+    ownerParkedReason === undefined &&
+    ownerInstallReason === null &&
+    session.accountLabel !== null &&
+    (() => {
+      const capMs = sessionPreserveContextMaxWaitMs(session);
+      return (
+        capMs > 0 &&
+        remCoolMs <= capMs &&
+        remCoolMs <= quotaRetryMaxWaitMs() &&
+        quotaRetryMaxAttempts() > 0
+      );
+    })();
   if (
-    (!cooled &&
+    ((!cooled || preserveShortQuotaOnResume) &&
       !ownerUnfit &&
       ownerParkedReason === undefined &&
       ownerInstallReason === null) ||
     dataDir === "" ||
     !accountsEnabled(process.env)
   ) {
+    session.hasConversationHistory = true;
     session.envVars = filterEnvVars(
       session.baseOptions.envVars,
       session.accountLabel !== null,
@@ -6598,7 +6941,7 @@ function finishThreadResume(
     params.options = rewriteOptions(session, { ...session.baseOptions });
     const resumeInstall = installNameFor(session.accountLabel);
     log(
-      `thread ${threadId}: resuming ${providerThreadId} on account ${session.accountLabel ?? "direct"}${resumeInstall !== null ? ` (install=${resumeInstall})` : ""}`,
+      `thread ${threadId}: resuming ${providerThreadId} on account ${session.accountLabel ?? "direct"}${resumeInstall !== null ? ` (install=${resumeInstall})` : ""}${preserveShortQuotaOnResume ? ` (preserving context across ${formatShortDuration(remCoolMs)} quota cooldown)` : ""}`,
     );
     pendingDaemonSessions.set(id, { session, kind: "resume", params });
     feedLine({ jsonrpc: "2.0", id, method: "thread/resume", params });
@@ -6643,6 +6986,7 @@ function finishThreadResume(
       discardSession(session);
       return;
     }
+    session.hasConversationHistory = true;
     session.envVars = filterEnvVars(
       session.baseOptions.envVars,
       session.accountLabel !== null,
@@ -6847,6 +7191,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   const sessionIdle =
     !session.bridgeTurnBusy &&
     !session.rotating &&
+    !session.waitingSameSession &&
     !session.stopped &&
     !session.restoring &&
     !session.quotaProbing &&
@@ -6934,18 +7279,65 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             drainQueue(session);
             return;
           }
+          if (refreshedEntry?.parkedReason === undefined) {
+            const heldPrompt = promptText(
+              held.params.input as PromptItem[] | undefined,
+            );
+            const quotaReason =
+              refreshedEntry?.lastError ?? "account in quota cooldown";
+            if (isKeepalivePrompt(heldPrompt)) {
+              skipKeepaliveOnQuota(session, quotaReason, held);
+              return;
+            }
+            const { untilMs: coolUntil } = sessionAccountCooled(session);
+            const remMs = Math.max(coolUntil - Date.now(), 1_000);
+            if (canWaitToPreserveContext(session, remMs)) {
+              session.autoRetryCount += 1;
+              session.waitUntilMs = remMs;
+              schedulePreserveContextWait(session, remMs, quotaReason, held);
+              return;
+            }
+          }
           log(
             `thread ${threadId}: turn/start on ${refreshedEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${refreshedEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
           );
           session.pendingConsume = held;
-          startRotation(session, "quota", "account in quota cooldown");
+          startRotation(
+            session,
+            refreshedEntry?.parkedReason === "auth-dead"
+              ? "auth-dead"
+              : refreshedEntry?.parkedReason === "tos-disabled"
+                ? "tos-disabled"
+                : refreshedEntry?.parkedReason === "validation-required"
+                  ? "validation-required"
+                  : "quota",
+            refreshedEntry?.parkedReason !== undefined
+              ? `account parked (${refreshedEntry.parkedReason})`
+              : "account in quota cooldown",
+          );
         });
         return;
+      }
+      const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
+      if (cause === "quota") {
+        const turnPrompt = promptText(params.input as PromptItem[] | undefined);
+        const quotaReason = ownerEntry?.lastError ?? "account in quota cooldown";
+        if (isKeepalivePrompt(turnPrompt)) {
+          skipKeepaliveOnQuota(session, quotaReason, queued);
+          return;
+        }
+        const { untilMs: coolUntil } = sessionAccountCooled(session);
+        const remMs = Math.max(coolUntil - Date.now(), 1_000);
+        if (canWaitToPreserveContext(session, remMs)) {
+          session.autoRetryCount += 1;
+          session.waitUntilMs = remMs;
+          schedulePreserveContextWait(session, remMs, quotaReason, queued);
+          return;
+        }
       }
       log(
         `thread ${threadId}: turn/start on ${ownerEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${ownerEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
       );
-      const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
       session.pendingConsume = queued;
       startRotation(
         session,
@@ -7060,7 +7452,11 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
     drainQueue(session);
     return;
   }
-  if ((session.rotating && !session.bridgeTurnBusy) || session.compact !== null) {
+  if (
+    ((session.rotating || session.waitingSameSession) &&
+      !session.bridgeTurnBusy) ||
+    session.compact !== null
+  ) {
     // Nothing for the steer to land on yet (or compaction is replacing the
     // session): it becomes a queued daemon turn held behind rotating/compact.
     // The request is answered now; the turn's own accepted arrives when injected.
@@ -7084,6 +7480,17 @@ function handleThreadStop(id: JsonRpcId, params: Record<string, unknown>): void 
   const threadId = params.threadId;
   const session =
     typeof threadId === "string" ? sessions.get(threadId) : undefined;
+  if (
+    session !== undefined &&
+    session.daemonTurnOpen &&
+    !session.bridgeTurnBusy
+  ) {
+    session.daemonTurnOpen = false;
+    emitDeltas(session.threadId, {
+      kind: "turn.boundary",
+      status: "interrupted",
+    });
+  }
   feedLine({ jsonrpc: "2.0", id, method: "thread/stop", params });
   if (session !== undefined) {
     discardSession(session);
