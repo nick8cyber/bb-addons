@@ -569,7 +569,7 @@ describe("advisor model settings: acp-devin reviewer (PLUG-438)", () => {
     const slot = render({
       selection: { providerId: "acp-devin", model: "swe-2-1-medium", reasoningLevel: "default" },
       selectionIssue:
-        "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+        "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: swe-2-1-medium/default",
     });
     const reasoning = (await slot.findByLabelText(
       "Advisor reasoning for Laptop",
@@ -577,7 +577,7 @@ describe("advisor model settings: acp-devin reviewer (PLUG-438)", () => {
     expect(reasoning.value).toBe("default");
     const warning = await slot.findByText(/Reviews currently follow the primary model/);
     expect(warning.textContent).toContain(
-      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: swe-2-1-medium/default",
     );
   });
 
@@ -587,6 +587,111 @@ describe("advisor model settings: acp-devin reviewer (PLUG-438)", () => {
     });
     await slot.findByLabelText("Advisor reasoning for Laptop");
     expect(slot.queryByText(/Reviews currently follow the primary model/)).toBeNull();
+  });
+
+  it("PLUG-524 (C4): offers claude-opus-5-5-medium (hiding other non-whitelisted models) and saves high by default", async () => {
+    const slot = render({
+      options: [
+        codexOption,
+        devinOption("swe-2-1-medium"),
+        devinOption("claude-opus-5-5-medium"),
+        devinOption("claude-opus-5-medium"),
+        devinOption("swe-2"),
+      ],
+    });
+    const select = (await slot.findByLabelText(
+      "Advisor model for Laptop",
+    )) as HTMLSelectElement;
+    const labels = Array.from(select.options).map((o) => o.textContent);
+    expect(labels).toContain("Devin · SWE-2.1");
+    expect(labels).toContain("Devin · claude-opus-5-5-medium");
+    expect(labels).not.toContain("Devin · claude-opus-5-medium");
+    expect(labels).not.toContain("Devin · swe-2");
+
+    const opusIndex = Array.from(select.options).findIndex((o) =>
+      o.textContent?.includes("claude-opus-5-5-medium"),
+    );
+    fireEvent.change(select, { target: { value: select.options[opusIndex]!.value } });
+    await waitFor(() =>
+      expect(slot.rpcCalls).toContainEqual({
+        method: "setHostModel",
+        input: {
+          hostId: "host-laptop",
+          selection: {
+            providerId: "acp-devin",
+            model: "claude-opus-5-5-medium",
+            reasoningLevel: "high",
+          },
+        },
+      }),
+    );
+  });
+
+  it("PLUG-524 (C4): claude-opus-5-5-medium reasoning list is intersection with [high, xhigh, max] without Model default", async () => {
+    const slot = render({
+      options: [
+        codexOption,
+        devinOption("claude-opus-5-5-medium", ["max", "low", "high", "medium", "xhigh"]),
+      ],
+      selection: {
+        providerId: "acp-devin",
+        model: "claude-opus-5-5-medium",
+        reasoningLevel: "xhigh",
+      },
+    });
+    const reasoning = (await slot.findByLabelText(
+      "Advisor reasoning for Laptop",
+    )) as HTMLSelectElement;
+    expect(reasoning.value).toBe("xhigh");
+    expect(Array.from(reasoning.options).map((o) => o.value)).toEqual([
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(slot.queryByText(/Model default/)).toBeNull();
+  });
+
+  it("PLUG-524 (C4): when claude-opus-5-5-medium omits high, selecting it saves the first available from [high, xhigh, max]", async () => {
+    const slot = render({
+      options: [
+        codexOption,
+        devinOption("claude-opus-5-5-medium", ["low", "medium", "xhigh", "max"]),
+      ],
+    });
+    const select = (await slot.findByLabelText(
+      "Advisor model for Laptop",
+    )) as HTMLSelectElement;
+    const opusIndex = Array.from(select.options).findIndex((o) =>
+      o.textContent?.includes("claude-opus-5-5-medium"),
+    );
+    expect(opusIndex).toBeGreaterThan(-1);
+    fireEvent.change(select, { target: { value: select.options[opusIndex]!.value } });
+    await waitFor(() =>
+      expect(slot.rpcCalls).toContainEqual({
+        method: "setHostModel",
+        input: {
+          hostId: "host-laptop",
+          selection: {
+            providerId: "acp-devin",
+            model: "claude-opus-5-5-medium",
+            reasoningLevel: "xhigh",
+          },
+        },
+      }),
+    );
+  });
+
+  it("PLUG-524 (C4): does not offer claude-opus-5-5-medium when intersection with [high, xhigh, max] is empty", async () => {
+    const slot = render({
+      options: [
+        codexOption,
+        devinOption("claude-opus-5-5-medium", ["low", "medium"]),
+      ],
+    });
+    const select = (await slot.findByLabelText(
+      "Advisor model for Laptop",
+    )) as HTMLSelectElement;
+    expect(select.textContent).not.toContain("claude-opus-5-5-medium");
   });
 });
 

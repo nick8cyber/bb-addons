@@ -1,11 +1,12 @@
 /**
- * orchestrator §2.3 (r34.15–r34.18, PLUG-438): the Devin-subagent preset
- * contract. The orchestrator is the calling side that guarantees, for its
- * own launches, the provider-devin §11 pair: a preset with
- * `providerId: acp-devin` must carry `modelId` exactly `swe-2-1-medium`
- * and `reasoningLevel` exactly `max` (exact string equality, no suffix
- * normalisation; a missing field is a violation too). Presets of other
- * providers are untouched.
+ * orchestrator §2.3 (r34.15–r34.18 PLUG-438, r34.48 PLUG-524): the
+ * Devin-subagent preset contract. The orchestrator is the calling side that
+ * guarantees, for its own launches, the provider-devin §11.1 whitelist: a
+ * preset with `providerId: acp-devin` must carry either `modelId`
+ * `swe-2-1-medium` with `reasoningLevel` `max`, or `modelId`
+ * `claude-opus-5-5-medium` with `reasoningLevel` `high`, `xhigh`, or `max`
+ * (exact string equality, no suffix normalisation; a missing field is a
+ * violation too). Presets of other providers are untouched.
  *
  * Checked right after `bb tasks preset show` and before `threads.spawn`
  * — in `dispatchViaSpawn` step (а) and in `runHelper`. The policy load
@@ -18,6 +19,8 @@ export const DEVIN_PRESET_CONTRACT = "devin-preset-contract";
 export const DEVIN_PROVIDER_ID = "acp-devin";
 export const DEVIN_SUBAGENT_MODEL_ID = "swe-2-1-medium";
 export const DEVIN_SUBAGENT_REASONING = "max";
+export const DEVIN_OPUS_5_5_MODEL_ID = "claude-opus-5-5-medium";
+export const DEVIN_OPUS_5_5_REASONING_LEVELS = ["high", "xhigh", "max"] as const;
 
 export interface DevinPresetFields {
   providerId?: string | null;
@@ -39,6 +42,15 @@ export function devinPresetViolation(
   ) {
     return null;
   }
+  if (
+    preset.modelId === DEVIN_OPUS_5_5_MODEL_ID &&
+    typeof preset.reasoningLevel === "string" &&
+    (DEVIN_OPUS_5_5_REASONING_LEVELS as readonly string[]).includes(
+      preset.reasoningLevel,
+    )
+  ) {
+    return null;
+  }
   const shown = (v: string | null | undefined) =>
     typeof v === "string" && v !== "" ? v : "—";
   return t("devin.presetContract", {
@@ -48,8 +60,9 @@ export function devinPresetViolation(
   });
 }
 
-/** Throws `devin-preset-contract` for an `acp-devin` preset without the
- * `swe-2-1-medium` + `max` pair. */
+/** Throws `devin-preset-contract` for an `acp-devin` preset outside the
+ * allowed `(modelId, reasoningLevel)` whitelist (`swe-2-1-medium` + `max` or
+ * `claude-opus-5-5-medium` + `high` | `xhigh` | `max`). */
 export function assertDevinPreset(
   presetName: string,
   preset: DevinPresetFields | undefined | null,

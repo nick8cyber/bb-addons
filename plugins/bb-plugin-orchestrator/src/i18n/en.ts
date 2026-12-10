@@ -197,7 +197,7 @@ export const EN: Record<string, string> = {
   "del.routeHeldNote":
     "{text} — route {route} marked unavailable for 15 minutes",
   "devin.presetContract":
-    "preset {preset}: acp-devin requires modelId swe-2-1-medium and reasoningLevel max, preset has: {modelId}/{reasoningLevel}",
+    "preset {preset}: acp-devin requires modelId swe-2-1-medium with reasoningLevel max or modelId claude-opus-5-5-medium with reasoningLevel high, xhigh or max, preset has: {modelId}/{reasoningLevel}",
   "devin.helperPresetUnreadable":
     "preset {preset}: cannot read the helper preset ({error}), provider and model are unchecked — the helper was not started",
   "devin.emptyResponse": "empty response",

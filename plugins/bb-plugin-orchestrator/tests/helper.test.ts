@@ -1513,13 +1513,37 @@ test("§2.3 PLUG-438: an acp-devin swe-2-1-medium/max helper preset spawns with 
   assert.equal(h.spawnCalls[0]!.reasoningLevel, "max");
 });
 
-for (const [name, fields] of [
-  ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }],
-  ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }],
-  ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }],
-  ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }],
-  ["no reasoningLevel", { modelId: "swe-2-1-medium" }],
-  ["no modelId", { reasoningLevel: "max" }],
+for (const level of ["high", "xhigh", "max"] as const) {
+  test(`§2.3 PLUG-524 (C1): acp-devin claude-opus-5-5-medium/${level} helper preset spawns with the exact pair`, async () => {
+    const h = makeDeps();
+    executorCaller(h);
+    h.deps.loadPolicy = async () => acpDevinLoad();
+    h.deps.presetShow = async () => ({
+      providerId: "acp-devin",
+      modelId: "claude-opus-5-5-medium",
+      reasoningLevel: level,
+    });
+    await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+    assert.equal(h.spawnCalls.length, 1);
+    assert.equal(h.spawnCalls[0]!.providerId, "acp-devin");
+    assert.equal(h.spawnCalls[0]!.model, "claude-opus-5-5-medium");
+    assert.equal(h.spawnCalls[0]!.reasoningLevel, level);
+  });
+}
+
+for (const [name, fields, shown] of [
+  ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }, /swe-2\/max$/],
+  ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }, /swe-2-high\/max$/],
+  ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }, /swe-2-flash-medium\/max$/],
+  ["swe-2-1-medium high (PLUG-524 C2)", { modelId: "swe-2-1-medium", reasoningLevel: "high" }, /swe-2-1-medium\/high$/],
+  ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }, /swe-2-1-medium\/xhigh$/],
+  ["no reasoningLevel", { modelId: "swe-2-1-medium" }, /swe-2-1-medium\/—$/],
+  ["no modelId", { reasoningLevel: "max" }, /—\/max$/],
+  ["claude-opus-5-5-medium medium (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "medium" }, /claude-opus-5-5-medium\/medium$/],
+  ["claude-opus-5-5-medium low (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "low" }, /claude-opus-5-5-medium\/low$/],
+  ["claude-opus-5-5-medium empty reasoningLevel (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "" }, /claude-opus-5-5-medium\/—$/],
+  ["claude-opus-5-5-medium no reasoningLevel (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium" }, /claude-opus-5-5-medium\/—$/],
+  ["claude-opus-5-medium max (PLUG-524 C2)", { modelId: "claude-opus-5-medium", reasoningLevel: "max" }, /claude-opus-5-medium\/max$/],
 ] as const) {
   test(`§2.3 PLUG-438: acp-devin helper preset ${name} → devin-preset-contract, failed, no spawn`, async () => {
     const h = makeDeps();
@@ -1530,7 +1554,11 @@ for (const [name, fields] of [
       runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps),
     );
     assert.equal(err.code, "devin-preset-contract");
-    assert.match(err.message, /acp-devin requires modelId swe-2-1-medium and reasoningLevel max/);
+    assert.match(
+      err.message,
+      /^preset opus: acp-devin requires modelId swe-2-1-medium with reasoningLevel max or modelId claude-opus-5-5-medium with reasoningLevel high, xhigh or max, preset has: /,
+    );
+    assert.match(err.message, shown);
     assert.equal(h.spawnCalls.length, 0);
     assert.equal(h.store.helper(1)!.status, "failed");
   });

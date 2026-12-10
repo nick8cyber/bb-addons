@@ -47,7 +47,7 @@
     "skills": []
   },
   "scripts": {
-    "build": "bb plugin build",
+    "build": "bb plugin build && node scripts/normalize-sourcemaps.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json",
     "verify": "npm run typecheck && npm test && npm run build",

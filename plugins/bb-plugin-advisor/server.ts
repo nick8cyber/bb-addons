@@ -385,13 +385,17 @@ const hostModelRowSchema = z.object({
 });
 
 /**
- * Devin-subagent contract (provider-devin §11, PLUG-438): a reviewer on
- * acp-devin runs only on SWE-2.1 (`swe-2-1-medium`, the ACP family id — the
- * suffix is not the reasoning level) with reasoning `max`.
+ * Devin-subagent contract (provider-devin §11, PLUG-438, PLUG-524): a reviewer
+ * on acp-devin runs only on an allowed `(model, reasoningLevel)` pair:
+ * `swe-2-1-medium` with `max` or `claude-opus-5-5-medium` with `high`, `xhigh`,
+ * or `max` (exact string equality; the `-medium` suffix is part of the ACP
+ * model id, not the reasoning level).
  */
 export const DEVIN_PROVIDER_ID = "acp-devin";
 export const DEVIN_REVIEWER_MODEL = "swe-2-1-medium";
 export const DEVIN_REVIEWER_REASONING = "max";
+export const DEVIN_OPUS_5_5_MODEL_ID = "claude-opus-5-5-medium";
+export const DEVIN_OPUS_5_5_REASONING_LEVELS = ["high", "xhigh", "max"] as const;
 
 /**
  * The single server check of the acp-devin reviewer pair (§11.1 п. 5): `null`
@@ -409,7 +413,20 @@ export function devinReviewerSelectionIssue(
   ) {
     return null;
   }
-  return `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: ${model}/${reasoningLevel ?? "—"}`;
+  if (
+    model === DEVIN_OPUS_5_5_MODEL_ID &&
+    typeof reasoningLevel === "string" &&
+    (DEVIN_OPUS_5_5_REASONING_LEVELS as readonly string[]).includes(
+      reasoningLevel,
+    )
+  ) {
+    return null;
+  }
+  const shownReasoning =
+    typeof reasoningLevel === "string" && reasoningLevel !== ""
+      ? reasoningLevel
+      : "—";
+  return `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: ${model}/${shownReasoning}`;
 }
 
 /** Reason the saved host selection is not used for reviews, or `null`. */
@@ -1652,9 +1669,9 @@ export default async function plugin(bb: BbPluginApi) {
         );
         return { ok: true } as const;
       }
-      // §11.1 п. 5 (PLUG-438): an acp-devin selection without the
-      // swe-2-1-medium + max pair is refused before the write; the previous
-      // host record stays as it was.
+      // §11.1 п. 5 (PLUG-438, PLUG-524): an acp-devin selection outside the
+      // allowed whitelist is refused before the write; the previous host record
+      // stays as it was.
       const devinIssue = devinReviewerSelectionIssue(
         selection.providerId,
         selection.model,
@@ -1934,7 +1951,7 @@ export default async function plugin(bb: BbPluginApi) {
     ) {
       return {
         kind: "unavailable",
-        reason: `ревьюер на acp-devin требует swe-2-1-medium и reasoning max, получено: ${context.model}/${reasoningLevel ?? "—"}; задайте reasoning ревьюера max или модель ревьюера для хоста`,
+        reason: `ревьюер на acp-devin требует swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, получено: ${context.model}/${reasoningLevel || "—"}; задайте подходящий reasoning ревьюера или модель ревьюера для хоста`,
       };
     }
     // §11.1 п. 3: an explicit level must be declared by the catalog for the

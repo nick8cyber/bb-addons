@@ -19,30 +19,52 @@ import type { ModelConfiguration, rpcContract } from "./server";
 const PANEL_ACTION_ID = "reviews";
 
 /**
- * provider-devin §11.1 п. 5 (PLUG-438): a reviewer on acp-devin runs only on
- * SWE-2.1 (`swe-2-1-medium`) with reasoning `max`. Mirrors the server check —
- * the client bundle imports only types from ./server.
+ * provider-devin §11.1 п. 5 (PLUG-438, PLUG-524): a reviewer on acp-devin runs
+ * only on `swe-2-1-medium` with `max` or `claude-opus-5-5-medium` with `high`,
+ * `xhigh`, or `max`. Mirrors the server check — the client bundle imports only
+ * types from ./server.
  */
 const DEVIN_PROVIDER_ID = "acp-devin";
 const DEVIN_REVIEWER_MODEL = "swe-2-1-medium";
 const DEVIN_REVIEWER_REASONING = "max" as const;
+const DEVIN_OPUS_5_5_MODEL_ID = "claude-opus-5-5-medium";
+const DEVIN_OPUS_5_5_REASONING_LEVELS = ["high", "xhigh", "max"] as const;
 
 type HostModelOption = ModelConfiguration["hosts"][number]["options"][number];
+type DevinReviewerReasoningLevel =
+  | typeof DEVIN_REVIEWER_REASONING
+  | (typeof DEVIN_OPUS_5_5_REASONING_LEVELS)[number];
 
 function isDevinReviewerOption(option: HostModelOption): boolean {
   return (
     option.providerId === DEVIN_PROVIDER_ID &&
-    option.model === DEVIN_REVIEWER_MODEL
+    (option.model === DEVIN_REVIEWER_MODEL ||
+      option.model === DEVIN_OPUS_5_5_MODEL_ID)
   );
 }
 
-/** Other acp-devin models, or SWE-2.1 without a declared `max`, are not offered. */
+/** Allowed reasoning levels for a Devin reviewer option, in contract order. */
+function devinAllowedReasoningLevels(
+  option: HostModelOption,
+): DevinReviewerReasoningLevel[] {
+  if (option.providerId !== DEVIN_PROVIDER_ID) return [];
+  if (option.model === DEVIN_REVIEWER_MODEL) {
+    return option.supportedReasoningLevels.includes(DEVIN_REVIEWER_REASONING)
+      ? [DEVIN_REVIEWER_REASONING]
+      : [];
+  }
+  if (option.model === DEVIN_OPUS_5_5_MODEL_ID) {
+    return DEVIN_OPUS_5_5_REASONING_LEVELS.filter((level) =>
+      option.supportedReasoningLevels.includes(level),
+    );
+  }
+  return [];
+}
+
+/** Other acp-devin models, or whitelisted ones with no allowed reasoning level, are not offered. */
 function isOfferedReviewerOption(option: HostModelOption): boolean {
   if (option.providerId !== DEVIN_PROVIDER_ID) return true;
-  return (
-    isDevinReviewerOption(option) &&
-    option.supportedReasoningLevels.includes(DEVIN_REVIEWER_REASONING)
-  );
+  return devinAllowedReasoningLevels(option).length > 0;
 }
 
 /**
@@ -1442,8 +1464,9 @@ function AdvisorModelSettings() {
         without a selection follow the primary thread&apos;s provider and model.
       </p>
       {configuration.hosts.map((host) => {
-        // provider-devin §11.1 п. 5 (PLUG-438): of acp-devin only SWE-2.1
-        // with a declared `max` is offered as a reviewer.
+        // provider-devin §11.1 п. 5 (PLUG-438, PLUG-524): of acp-devin only
+        // whitelisted models with at least one allowed reasoning level are
+        // offered as a reviewer.
         const options = host.options.filter(isOfferedReviewerOption);
         const selectedIndex = host.selection
           ? options.findIndex(
@@ -1456,8 +1479,8 @@ function AdvisorModelSettings() {
           selectedIndex >= 0 ? options[selectedIndex] : undefined;
         const devinPair =
           selectedOption !== undefined && isDevinReviewerOption(selectedOption);
-        const reasoningLevels = devinPair
-          ? [DEVIN_REVIEWER_REASONING]
+        const reasoningLevels: readonly string[] = devinPair
+          ? devinAllowedReasoningLevels(selectedOption)
           : (selectedOption?.supportedReasoningLevels ?? []);
         const savedLevelListed =
           host.selection !== null &&
@@ -1508,10 +1531,10 @@ function AdvisorModelSettings() {
                           ? {
                               providerId: option.providerId,
                               model: option.model,
-                              // §11.1 п. 5: acp-devin is saved with max at once —
-                              // the server refuses it on "default".
+                              // §11.1 п. 5: acp-devin is saved with its default
+                              // allowed level at once — the server refuses "default".
                               reasoningLevel: isDevinReviewerOption(option)
-                                ? DEVIN_REVIEWER_REASONING
+                                ? devinAllowedReasoningLevels(option)[0]!
                                 : ("default" as const),
                             }
                           : null;

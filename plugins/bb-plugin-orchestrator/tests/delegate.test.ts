@@ -20,6 +20,14 @@ import {
 import { createCmd } from "../src/cmd.js";
 import { parsePolicy } from "../src/policy.js";
 import { OrchestratorError } from "../src/errors.js";
+import {
+  DEVIN_OPUS_5_5_MODEL_ID,
+  DEVIN_OPUS_5_5_REASONING_LEVELS,
+  DEVIN_SUBAGENT_MODEL_ID,
+  DEVIN_SUBAGENT_REASONING,
+  assertDevinPreset,
+  devinPresetViolation,
+} from "../src/devin-preset.js";
 import { createT } from "../src/i18n/index.js";
 const T_EN = createT("en");
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
@@ -2764,13 +2772,60 @@ test("§2.3 PLUG-438 (1): an acp-devin swe-2-1-medium/max preset reaches threads
   assert.equal(spawnArgs[0]!.reasoningLevel, "max");
 });
 
+test("§2.3 PLUG-524 (C1): devin-preset exports and direct whitelist checks", () => {
+  assert.equal(DEVIN_SUBAGENT_MODEL_ID, "swe-2-1-medium");
+  assert.equal(DEVIN_SUBAGENT_REASONING, "max");
+  assert.equal(DEVIN_OPUS_5_5_MODEL_ID, "claude-opus-5-5-medium");
+  assert.deepEqual(DEVIN_OPUS_5_5_REASONING_LEVELS, ["high", "xhigh", "max"]);
+  for (const level of DEVIN_OPUS_5_5_REASONING_LEVELS) {
+    const preset = {
+      providerId: "acp-devin",
+      modelId: DEVIN_OPUS_5_5_MODEL_ID,
+      reasoningLevel: level,
+    };
+    assert.equal(devinPresetViolation("opus", preset, T_EN), null);
+    assert.doesNotThrow(() => assertDevinPreset("opus", preset, T_EN));
+  }
+});
+
+for (const level of ["high", "xhigh", "max"] as const) {
+  test(`§2.3 PLUG-524 (C1): acp-devin claude-opus-5-5-medium/${level} reaches threads.spawn with the exact pair`, async () => {
+    const { deps, spawnArgs } = makeDeps({
+      cli: devinPresetCli({
+        complex: {
+          ...FULL_PRESET,
+          providerId: "acp-devin",
+          modelId: "claude-opus-5-5-medium",
+          reasoningLevel: level,
+        },
+      }),
+    });
+    const res = await runDelegate(
+      { taskKey: "PLUG-1", level: "complex", caller: COORDINATOR },
+      deps,
+    );
+    assert.equal(res.status, "running");
+    assert.equal(spawnArgs.length, 1);
+    assert.equal(spawnArgs[0]!.providerId, "acp-devin");
+    assert.equal(spawnArgs[0]!.model, "claude-opus-5-5-medium");
+    assert.equal(spawnArgs[0]!.reasoningLevel, level);
+  });
+}
+
 const DEVIN_BAD_PRESETS: [string, Record<string, unknown>, RegExp][] = [
   ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }, /swe-2\/max$/],
   ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }, /swe-2-high\/max$/],
   ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }, /swe-2-flash-medium\/max$/],
+  ["swe-2-1-medium high (PLUG-524 C2)", { modelId: "swe-2-1-medium", reasoningLevel: "high" }, /swe-2-1-medium\/high$/],
   ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }, /swe-2-1-medium\/xhigh$/],
   ["no reasoningLevel", { modelId: "swe-2-1-medium", reasoningLevel: null }, /swe-2-1-medium\/—$/],
   ["no modelId", { modelId: null, reasoningLevel: "max" }, /—\/max$/],
+  ["claude-opus-5-5-medium medium (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "medium" }, /claude-opus-5-5-medium\/medium$/],
+  ["claude-opus-5-5-medium low (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "low" }, /claude-opus-5-5-medium\/low$/],
+  ["claude-opus-5-5-medium default (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "default" }, /claude-opus-5-5-medium\/default$/],
+  ["claude-opus-5-5-medium empty reasoningLevel (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: "" }, /claude-opus-5-5-medium\/—$/],
+  ["claude-opus-5-5-medium no reasoningLevel (PLUG-524 C2)", { modelId: "claude-opus-5-5-medium", reasoningLevel: null }, /claude-opus-5-5-medium\/—$/],
+  ["claude-opus-5-medium max (PLUG-524 C2)", { modelId: "claude-opus-5-medium", reasoningLevel: "max" }, /claude-opus-5-medium\/max$/],
 ];
 
 for (const [name, fields, shown] of DEVIN_BAD_PRESETS) {
@@ -2791,7 +2846,7 @@ for (const [name, fields, shown] of DEVIN_BAD_PRESETS) {
         assert.equal(err.code, "devin-preset-contract");
         assert.match(
           err.message,
-          /^пресет complex: для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max, в пресете: /,
+          /^пресет complex: для acp-devin нужны modelId swe-2-1-medium с reasoningLevel max или modelId claude-opus-5-5-medium с reasoningLevel high, xhigh или max, в пресете: /,
         );
         assert.match(err.message, shown);
         return true;

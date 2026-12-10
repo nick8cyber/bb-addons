@@ -2627,7 +2627,7 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
       expect(high.spawned).toEqual([]);
       expect(high.unavailable).toHaveLength(1);
       expect(high.unavailable[0]).toContain(
-        "ревьюер на acp-devin требует swe-2-1-medium и reasoning max, получено: swe-2-1-medium/high",
+        "ревьюер на acp-devin требует swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, получено: swe-2-1-medium/high; задайте подходящий reasoning ревьюера или модель ревьюера для хоста",
       );
       h.setReasoning("max");
       const back = await h.review(via);
@@ -2643,6 +2643,7 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
       ["null reasoning", null, {}],
       ["defaultExecutionOptions error", new Error("boom"), {}],
       ["inherit on high", "high", {}],
+      ["explicit high", "max", { advisorReasoning: "high" }],
       ["explicit xhigh", "max", { advisorReasoning: "xhigh" }],
     ] as const) {
       it(`[${via}] gate: ${name} → unavailable without threads.spawn`, async () => {
@@ -2653,9 +2654,75 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
         const { spawned, unavailable } = await h.review(via);
         expect(spawned).toEqual([]);
         expect(unavailable).toHaveLength(1);
-        expect(unavailable[0]).toContain("ревьюер на acp-devin требует swe-2-1-medium и reasoning max");
+        expect(unavailable[0]).toContain(
+          "ревьюер на acp-devin требует swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max",
+        );
       });
     }
+
+    for (const level of ["high", "xhigh", "max"] as const) {
+      it(`[${via}] PLUG-524 (C3): inherit on claude-opus-5-5-medium/${level} → spawn same pair`, async () => {
+        const h = await loadPrimaryOn("acp-devin", "claude-opus-5-5-medium", {
+          reasoning: level,
+        });
+        const callsBefore = h.defaultExecutionOptions.mock.calls.length;
+        const { spawned, unavailable } = await h.review(via);
+        expect(unavailable).toEqual([]);
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]).toMatchObject({
+          providerId: "acp-devin",
+          model: "claude-opus-5-5-medium",
+          reasoningLevel: level,
+        });
+        expect(h.defaultExecutionOptions.mock.calls.length).toBeGreaterThan(callsBefore);
+      });
+
+      it(`[${via}] PLUG-524 (C3): explicit advisorReasoning ${level} on claude-opus-5-5-medium → spawn ${level}`, async () => {
+        const h = await loadPrimaryOn("acp-devin", "claude-opus-5-5-medium", {
+          reasoning: "low",
+          settings: { advisorReasoning: level },
+        });
+        const { spawned, unavailable } = await h.review(via);
+        expect(unavailable).toEqual([]);
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]).toMatchObject({
+          providerId: "acp-devin",
+          model: "claude-opus-5-5-medium",
+          reasoningLevel: level,
+        });
+      });
+    }
+
+    for (const [name, reasoning, settings, expectedShown] of [
+      ["inherit on medium", "medium", {}, "claude-opus-5-5-medium/medium"],
+      ["inherit on low", "low", {}, "claude-opus-5-5-medium/low"],
+      ["null reasoning", null, {}, "claude-opus-5-5-medium/—"],
+      ["defaultExecutionOptions error", new Error("boom"), {}, "claude-opus-5-5-medium/—"],
+      ["explicit medium", "high", { advisorReasoning: "medium" }, "claude-opus-5-5-medium/medium"],
+      ["explicit low", "high", { advisorReasoning: "low" }, "claude-opus-5-5-medium/low"],
+    ] as const) {
+      it(`[${via}] PLUG-524 (C3) gate: claude-opus-5-5-medium ${name} → unavailable without threads.spawn`, async () => {
+        const h = await loadPrimaryOn("acp-devin", "claude-opus-5-5-medium", {
+          reasoning,
+          settings,
+        });
+        const { spawned, unavailable } = await h.review(via);
+        expect(spawned).toEqual([]);
+        expect(unavailable).toHaveLength(1);
+        expect(unavailable[0]).toContain(
+          `ревьюер на acp-devin требует swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, получено: ${expectedShown}; задайте подходящий reasoning ревьюера или модель ревьюера для хоста`,
+        );
+      });
+    }
+
+    it(`[${via}] PLUG-524 (C3) model gate: primary acp-devin/claude-opus-5-medium/max → unavailable`, async () => {
+      for (const settings of [{}, { advisorReasoning: "max" }] as Record<string, string>[]) {
+        const h = await loadPrimaryOn("acp-devin", "claude-opus-5-medium", { settings });
+        const { spawned, unavailable } = await h.review(via);
+        expect(spawned).toEqual([]);
+        expect(unavailable[0]).toContain("получено: claude-opus-5-medium/max");
+      }
+    });
 
     it(`[${via}] explicit advisorReasoning max → max even when the primary runs on high`, async () => {
       const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium", {
@@ -2748,10 +2815,12 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
     ).toBe("max");
   });
 
-  it("setHostModel: acp-devin needs swe-2-1-medium + max; refused selections keep the record", async () => {
+  it("setHostModel: acp-devin allows only swe-2-1-medium/max and claude-opus-5-5-medium/{high,xhigh,max}; refused selections keep the record", async () => {
     const h = await loadPrimaryOn("acp-devin", "swe-2-1-medium", {
       catalogModels: [
         { model: "swe-2-1-medium", efforts: ALL_EFFORTS },
+        { model: "claude-opus-5-5-medium", efforts: ALL_EFFORTS },
+        { model: "claude-opus-5-medium", efforts: ALL_EFFORTS },
         { model: "swe-2", efforts: ALL_EFFORTS },
       ],
     });
@@ -2764,8 +2833,13 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
         .get("host-test");
     for (const [model, reasoningLevel] of [
       ["swe-2-1-medium", "default"],
+      ["swe-2-1-medium", "high"],
       ["swe-2-1-medium", "xhigh"],
       ["swe-2", "max"],
+      ["claude-opus-5-5-medium", "default"],
+      ["claude-opus-5-5-medium", "low"],
+      ["claude-opus-5-5-medium", "medium"],
+      ["claude-opus-5-medium", "max"],
     ] as const) {
       await expect(
         h.harness.callRpc("setHostModel", {
@@ -2773,17 +2847,36 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
           selection: { providerId: "acp-devin", model, reasoningLevel },
         }),
       ).rejects.toThrow(
-        `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: ${model}/${reasoningLevel}`,
+        `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: ${model}/${reasoningLevel}`,
       );
       expect(record()).toBeUndefined();
     }
-    await h.harness.callRpc("setHostModel", {
-      hostId: "host-test",
-      selection: { providerId: "acp-devin", model: "swe-2-1-medium", reasoningLevel: "max" },
-    });
+    for (const [model, reasoningLevel] of [
+      ["swe-2-1-medium", "max"],
+      ["claude-opus-5-5-medium", "high"],
+      ["claude-opus-5-5-medium", "xhigh"],
+      ["claude-opus-5-5-medium", "max"],
+    ] as const) {
+      await h.harness.callRpc("setHostModel", {
+        hostId: "host-test",
+        selection: { providerId: "acp-devin", model, reasoningLevel },
+      });
+      expect(record()).toEqual({
+        provider_id: "acp-devin",
+        model,
+        reasoning_level: reasoningLevel,
+      });
+    }
+    // A subsequent refused write leaves the valid saved record untouched.
+    await expect(
+      h.harness.callRpc("setHostModel", {
+        hostId: "host-test",
+        selection: { providerId: "acp-devin", model: "claude-opus-5-5-medium", reasoningLevel: "medium" },
+      }),
+    ).rejects.toThrow(/сохранено: claude-opus-5-5-medium\/medium/);
     expect(record()).toEqual({
       provider_id: "acp-devin",
-      model: "swe-2-1-medium",
+      model: "claude-opus-5-5-medium",
       reasoning_level: "max",
     });
   });
@@ -2802,7 +2895,10 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
     h.harness.sdk.stub("providers.list", async () => devinAndCodex.providers);
     h.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) =>
       providerId === "acp-devin"
-        ? catalogFor("acp-devin", [{ model: "swe-2-1-medium", efforts: ALL_EFFORTS }])
+        ? catalogFor("acp-devin", [
+            { model: "swe-2-1-medium", efforts: ALL_EFFORTS },
+            { model: "claude-opus-5-5-medium", efforts: ALL_EFFORTS },
+          ])
         : catalogFor("codex", [{ model: "gpt-5.6", efforts: ALL_EFFORTS }]),
     );
     const db = h.bb.storage.database();
@@ -2824,7 +2920,7 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
 
     save("acp-devin", "swe-2-1-medium", "default");
     expect(await issue()).toBe(
-      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max, сохранено: swe-2-1-medium/default",
+      "модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: swe-2-1-medium/default",
     );
     const { spawned } = await h.review("tool");
     // Not used: the review follows the primary model (codex).
@@ -2837,6 +2933,21 @@ describe("PLUG-438: hidden reviewer on acp-devin", () => {
 
     save("acp-devin", "swe-2-1-medium", "max");
     expect(await issue()).toBeNull();
+    for (const level of ["high", "xhigh", "max"] as const) {
+      save("acp-devin", "claude-opus-5-5-medium", level);
+      expect(await issue()).toBeNull();
+    }
+    for (const [model, level] of [
+      ["claude-opus-5-5-medium", "default"],
+      ["claude-opus-5-5-medium", "medium"],
+      ["claude-opus-5-5-medium", "low"],
+      ["claude-opus-5-medium", "max"],
+    ] as const) {
+      save("acp-devin", model, level);
+      expect(await issue()).toBe(
+        `модель ревьюера на acp-devin должна быть swe-2-1-medium с reasoning max или claude-opus-5-5-medium с reasoning high, xhigh или max, сохранено: ${model}/${level}`,
+      );
+    }
     save("codex", "gpt-5.6", "default");
     expect(await issue()).toBeNull();
   });

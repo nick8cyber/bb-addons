@@ -6510,7 +6510,10 @@ test("PLUG-438: reissue refused by devin-preset-contract → one wd.reissueRefus
   const texts = h.sends.map((s) => JSON.stringify(s.input));
   const refused = texts.filter((x) => /перевыпуск потерян/.test(x));
   assert.equal(refused.length, 1, "exactly one wd.reissueRefused report");
-  assert.match(refused[0]!, /для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max, в пресете: swe-2\/max/);
+  assert.match(
+    refused[0]!,
+    /для acp-devin нужны modelId swe-2-1-medium с reasoningLevel max или modelId claude-opus-5-5-medium с reasoningLevel high, xhigh или max, в пресете: swe-2\/max/,
+  );
   assert.ok(!texts.some((x) => /не удался/.test(x)), "no wd.reissueFailed");
   assert.deepEqual(
     h.store.holds().map((x) => x.quota_group ?? (x as { group?: string }).group),
@@ -6571,7 +6574,10 @@ test("PLUG-438: reconcile drives reissue_of row whose preset violates Devin cont
   const texts = h.sends.map((s) => JSON.stringify(s.input));
   const lost = texts.filter((x) => /перевыпуск потерян/.test(x));
   assert.equal(lost.length, 1, "exactly one wd.reissueDispatchLost report");
-  assert.match(lost[0]!, /для acp-devin нужны modelId swe-2-1-medium и reasoningLevel max/);
+  assert.match(
+    lost[0]!,
+    /для acp-devin нужны modelId swe-2-1-medium с reasoningLevel max или modelId claude-opus-5-5-medium с reasoningLevel high, xhigh или max/,
+  );
   assert.deepEqual(
     h.store.holds().map((x) => x.quota_group ?? (x as { group?: string }).group),
     [],
