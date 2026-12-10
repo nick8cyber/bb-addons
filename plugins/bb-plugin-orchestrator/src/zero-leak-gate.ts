@@ -56,12 +56,15 @@ export type ConfidentialReason =
 export type ZeroLeakPrivacy = "normal" | "strict";
 
 /** §33.0 п.1/п.10: providers with a trusted-cloud default. Every other
- * provider — including acp-opencode, acp-web-gemini, agy and unknown
- * values — is public unless the owner explicitly elevates the route. */
+ * provider — including acp-opencode, acp-web-gemini,
+ * acp-web-gemini-aistudio, acp-cline and unknown values — is public
+ * unless the owner explicitly elevates the route. */
 export const PROVIDER_DEFAULT_TRUST: Readonly<Record<string, RouteTrustLevel>> = {
   "claude-code": "trusted-cloud",
   codex: "trusted-cloud",
   "acp-devin": "trusted-cloud",
+  agy: "trusted-cloud",
+  "acp-antigravity": "trusted-cloud",
 };
 
 export interface EffectiveRouteTrust {

@@ -8162,7 +8162,7 @@ test("§5.4/§15.2: review-verdict-unreadable on autoFallback=true writes exclud
     levels: { review: { chain: ["simple", "simple-alt"], autoFallback: true } },
     routes: {
       simple: { preset: "simple", provider: "p" },
-      "simple-alt": { preset: "simple-alt", provider: "agy" },
+      "simple-alt": { preset: "simple-alt", provider: "agy", trust: "public" },
     },
   });
   const h = makeHarness({

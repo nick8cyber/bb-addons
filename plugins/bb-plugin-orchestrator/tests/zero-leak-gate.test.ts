@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { parsePolicy, pickRoute } from "../src/policy.js";
 import {
+  ZERO_LEAK_SANDBOX_AVAILABLE,
   effectiveRouteTrust,
   normalizeGitOrigin,
   isConfidentialProject,
@@ -128,11 +129,143 @@ test("§33.0 п.1: provider trust defaults and explicit elevation", () => {
   assert.equal(effectiveRouteTrust({ provider: "acp-devin" }).trust, "trusted-cloud");
   assert.equal(effectiveRouteTrust({ provider: "claude-code" }).trust, "trusted-cloud");
   assert.equal(effectiveRouteTrust({ provider: "codex" }).trust, "trusted-cloud");
+  assert.equal(effectiveRouteTrust({ provider: "agy" }).trust, "trusted-cloud");
+  assert.equal(effectiveRouteTrust({ provider: "acp-antigravity" }).trust, "trusted-cloud");
   assert.equal(effectiveRouteTrust({ provider: "acp-opencode" }).trust, "public");
-  assert.equal(effectiveRouteTrust({ provider: "agy" }).trust, "public");
+  assert.equal(effectiveRouteTrust({ provider: "acp-web-gemini" }).trust, "public");
   assert.equal(effectiveRouteTrust({ provider: "unknown" }).trust, "public");
   const explicit = effectiveRouteTrust({ provider: "agy", trust: "trusted-local" });
   assert.deepEqual(explicit, { trust: "trusted-local", trustSource: "explicit" });
+});
+
+test("PLUG-522 (T1): agy and acp-antigravity default to trusted-cloud while public defaults and explicit overrides hold", () => {
+  assert.deepEqual(effectiveRouteTrust({ provider: "agy" }), {
+    trust: "trusted-cloud",
+    trustSource: "provider-default",
+  });
+  assert.deepEqual(effectiveRouteTrust({ provider: "acp-antigravity" }), {
+    trust: "trusted-cloud",
+    trustSource: "provider-default",
+  });
+  for (const provider of [
+    "acp-opencode",
+    "acp-web-gemini",
+    "acp-web-gemini-aistudio",
+    "acp-cline",
+    "unknown-provider",
+  ]) {
+    assert.deepEqual(
+      effectiveRouteTrust({ provider }),
+      { trust: "public", trustSource: "provider-default" },
+      provider,
+    );
+  }
+  assert.deepEqual(effectiveRouteTrust({ provider: "agy", trust: "public" }), {
+    trust: "public",
+    trustSource: "explicit",
+  });
+  assert.deepEqual(effectiveRouteTrust({ provider: "acp-antigravity", trust: "public" }), {
+    trust: "public",
+    trustSource: "explicit",
+  });
+  assert.deepEqual(effectiveRouteTrust({ provider: "agy", trust: "trusted-local" }), {
+    trust: "trusted-local",
+    trustSource: "explicit",
+  });
+  assert.deepEqual(effectiveRouteTrust({ provider: "agy", trust: "trusted-cloud" }), {
+    trust: "trusted-cloud",
+    trustSource: "explicit",
+  });
+  assert.deepEqual(effectiveRouteTrust({ provider: "acp-opencode", trust: "trusted-cloud" }), {
+    trust: "trusted-cloud",
+    trustSource: "explicit",
+  });
+});
+
+test("PLUG-522 (T2): parsePolicy emits no route-trust-elevated for agy or acp-antigravity, keeps warning for acp-opencode", () => {
+  const knownPresets = new Set(["p-agy", "p-agy-exp", "p-antig", "p-antig-exp", "p-pub"]);
+  const warningText = (w: string | { message: string }) => (typeof w === "string" ? w : w.message);
+
+  const agyLoaded = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      levels: { simple: { chain: ["r-agy", "r-agy-exp", "r-antig", "r-antig-exp"] } },
+      routes: {
+        "r-agy": { preset: "p-agy", provider: "agy" },
+        "r-agy-exp": { preset: "p-agy-exp", provider: "agy", trust: "trusted-cloud" },
+        "r-antig": { preset: "p-antig", provider: "acp-antigravity" },
+        "r-antig-exp": { preset: "p-antig-exp", provider: "acp-antigravity", trust: "trusted-cloud" },
+      },
+    }),
+    knownPresets,
+  );
+  assert.deepEqual(agyLoaded.errors, []);
+  assert.equal(
+    agyLoaded.warnings.some((w) => warningText(w).includes("route-trust-elevated")),
+    false,
+  );
+
+  const elevatedPub = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      levels: { simple: { chain: ["r-pub"] } },
+      routes: {
+        "r-pub": { preset: "p-pub", provider: "acp-opencode", trust: "trusted-cloud" },
+      },
+    }),
+    knownPresets,
+  );
+  assert.deepEqual(elevatedPub.errors, []);
+  assert.equal(
+    elevatedPub.warnings.some((w) => warningText(w).includes("route-trust-elevated")),
+    true,
+  );
+});
+
+test("PLUG-522 (T3): confidential project admits agy and acp-antigravity in standard mode and skips preceding public routes", () => {
+  assert.equal(ZERO_LEAK_SANDBOX_AVAILABLE, false);
+  const privatePolicy = { publicProjects: [] as string[] };
+  const privateProject = "confidential-project";
+
+  for (const [routeName, provider] of [
+    ["r-agy", "agy"],
+    ["r-antig", "acp-antigravity"],
+  ] as const) {
+    const gate = zeroLeakGate(
+      {
+        route: { provider },
+        routeName,
+        projectId: privateProject,
+        policy: privatePolicy,
+      },
+      T_RU,
+    );
+    assert.equal(gate.allowed, true, provider);
+    assert.equal(gate.executionMode, "standard", provider);
+    assert.equal(gate.trust, "trusted-cloud", provider);
+    assert.equal(gate.trustSource, "provider-default", provider);
+    assert.deepEqual(gate.reasons, ["private-project"], provider);
+
+    const parsed = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        publicProjects: [],
+        levels: { simple: { chain: ["pub", routeName] } },
+        routes: {
+          pub: { preset: "pub", provider: "acp-opencode" },
+          [routeName]: { preset: "safe", provider },
+        },
+      }),
+      presets,
+    );
+    assert.deepEqual(parsed.errors, [], provider);
+    const picked = pickRoute(parsed.policy!, "simple", {
+      zeroLeak: { projectId: privateProject },
+    });
+    assert.equal(picked.name, routeName, provider);
+    assert.equal(picked.executionMode, "standard", provider);
+    assert.match(String(picked.warning ?? ""), /pub/);
+  }
 });
 
 test("release origin normalization removes userinfo from URL and SCP remotes", () => {
