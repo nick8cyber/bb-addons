@@ -16198,11 +16198,15 @@ function providerUsagePlugin(bb, options = {}) {
 
         const res = await new Promise((resolve) => {
           // Pool accounts always use file-based token storage (matching provider-agy):
-          // passing SSH_CONNECTION prevents agy on macOS/desktop from reading the
-          // shared OS keyring instead of <accDir>/.gemini/antigravity-cli/antigravity-oauth-token.
+          // passing AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 alongside SSH_CONNECTION prevents
+          // agy on macOS/desktop from reading the shared OS keyring instead of
+          // <accDir>/.gemini/antigravity-cli/antigravity-oauth-token.
           const fileTokenEnv = nodeProcess.env?.AGY_KEYRING === "1"
             ? {}
-            : { SSH_CONNECTION: nodeProcess.env?.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" };
+            : {
+                SSH_CONNECTION: nodeProcess.env?.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
+              };
           const env = {
             ...(nodeProcess.env || {}),
             ...installEnv,

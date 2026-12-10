@@ -2379,7 +2379,9 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     };
 
     const prevSsh = process.env.SSH_CONNECTION;
+    const prevForceFile = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     delete process.env.SSH_CONNECTION;
+    delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     try {
       const h = setupHarness({
         hosts: [
@@ -2412,6 +2414,7 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
       expect(h.mockSpawn.mock.calls[0][1]).toEqual(["--output-format", "json", "-p", "/usage"]);
       expect(h.mockSpawn.mock.calls[0][2]?.env?.HOME).toBe(tmpUserHome);
       expect(h.mockSpawn.mock.calls[0][2]?.env?.SSH_CONNECTION).toBeUndefined();
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
       expect(h.mockSpawn.mock.calls[0][2]?.stdio).toEqual(["ignore", "pipe", "pipe"]);
       if (process.platform !== "win32") {
         expect(h.mockSpawn.mock.calls[0][2]?.detached).toBe(true);
@@ -2477,6 +2480,7 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     } finally {
       try { fs.chmodSync(tokenPath, 0o600); } catch {}
       if (prevSsh !== undefined) process.env.SSH_CONNECTION = prevSsh;
+      if (prevForceFile !== undefined) process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = prevForceFile;
     }
   });
 
@@ -2645,7 +2649,9 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     fs.writeFileSync(path.join(poolDir, "antigravity-oauth-token"), "mock-token");
 
     const prevSsh = process.env.SSH_CONNECTION;
+    const prevForceFile = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     delete process.env.SSH_CONNECTION;
+    delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     try {
       const h = setupHarness({
         hosts: [{ id: "host-primary", name: "Server", status: "connected" }],
@@ -2667,8 +2673,10 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
         path.join(tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts", "pool@example.com"),
       );
       expect(h.mockSpawn.mock.calls[0][2]?.env?.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+      expect(h.mockSpawn.mock.calls[0][2]?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
     } finally {
       if (prevSsh !== undefined) process.env.SSH_CONNECTION = prevSsh;
+      if (prevForceFile !== undefined) process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = prevForceFile;
     }
   });
 
