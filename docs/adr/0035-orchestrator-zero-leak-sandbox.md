@@ -2,7 +2,7 @@
 title: ADR-0035 — Изоляция данных и исполнение в песочнице для публичных и бесплатных моделей (Zero-Leak Sandbox)
 status: accepted
 date: 2026-11-19
-updated: 2026-12-04
+updated: 2026-12-10
 ---
 
 # ADR-0035: Изоляция данных и исполнение в песочнице для публичных и бесплатных моделей (Zero-Leak Sandbox)
@@ -109,11 +109,12 @@ export interface Policy {
 | Уровень `route.trust` | Примеры провайдеров | Режим DLP и `confidentialPaths` | Среда исполнения (Sandbox) |
 |---|---|---|---|
 | `trusted-local` | Локальные vLLM, Ollama, внутренний закрытый контур | Без цензуры кода; маскируются только мастер-ключи `~/.bb` | Полный доступ к worktree и локальной сети сборки |
-| `trusted-cloud` | Anthropic API (Zero Data Retention), OpenAI Enterprise, Vertex AI | Разрешён `confidentialPaths`; скраббинг production-ключей (§22.1) | Изолированный worktree (§24) + корпоративный прокси пакетов |
+| `trusted-cloud` | Anthropic API (Zero Data Retention), OpenAI Enterprise, Vertex AI; подписочные `claude-code`, `codex`, `acp-devin`, `agy`, `acp-antigravity` | Разрешён `confidentialPaths`; скраббинг production-ключей (§22.1) | Изолированный worktree (§24) + корпоративный прокси пакетов |
 | `public` | OpenCode free, веб-Gemini (Argon/Carbon), публичные пулы | Строгий DLP, RFC ASCII-маскирование, физическое исключение `confidentialPaths` | Строгий bwrap, `--unshare-all`, Snapshot Sandbox без `.git` |
 
 **Умолчание `route.trust` и поэтапная реализация (дополнение 03.12.2026, `PLUG-449` → `PLUG-459` → `PLUG-460`):**
-- Вместо прежнего умолчания `trusted-cloud` действует провайдерная таблица `PROVIDER_DEFAULT_TRUST` ([orchestrator.md §33.0 п.1](../specs/orchestrator.md#330-временная-блокировка-public-маршрутов-на-конфиденциальных-проектах-plug-449)): `claude-code`, `codex`, `acp-devin` → `trusted-cloud`, прочие и неизвестные провайдеры → `public`; явный `trust` на маршруте политики имеет приоритет (с предупреждением `route-trust-elevated` при повышении уровня public-провайдера).
+- Вместо прежнего умолчания `trusted-cloud` действует провайдерная таблица `PROVIDER_DEFAULT_TRUST` ([orchestrator.md §33.0 п.1](../specs/orchestrator.md#330-временная-блокировка-public-маршрутов-на-конфиденциальных-проектах-plug-449)): `claude-code`, `codex`, `acp-devin`, `agy`, `acp-antigravity` → `trusted-cloud`, прочие и неизвестные провайдеры (в том числе `acp-opencode`, `acp-web-gemini`, `acp-web-gemini-aistudio`, `acp-cline`) → `public`; явный `trust` на маршруте политики имеет приоритет (с предупреждением `route-trust-elevated` при повышении уровня public-провайдера).
+- Исправление 10.12.2026 (`PLUG-522`): официальный подписочный провайдер Google Antigravity `agy` и его официальный ACP-мост `acp-antigravity` при вводе таблицы ошибочно попали в `public` наравне с бесплатными агрегаторами и веб-интерфейсами, из-за чего на приватных проектах без явного `trust` все маршруты `agy` получали отказ `sandbox-not-implemented`, а явный `trust: "trusted-cloud"` давал ложное `route-trust-elevated`. Оба провайдера переведены в `trusted-cloud`; граница `public` для бесплатных и веб-провайдеров не меняется.
 - Этап 1 (`PLUG-449`) вводит матрицу доверия, поля `publicProjects`/`confidentialPaths` и временную fail-closed блокировку `sandbox-not-implemented` для public-маршрутов на конфиденциальных проектах (`ZERO_LEAK_SANDBOX_AVAILABLE = false`). На этом переходном этапе (до подключения боевого транспорта `snapshot-sandbox` в ядре BB и провайдерах) `public`-маршруты допускаются на штатном worktree только для явно разрешённых владельцем публичных проектов из `publicProjects` при пустом `confidentialPaths` и `--privacy normal` (и без операторских метаданных вне белого списка в `release-audit`). Этап 2 (`PLUG-459`) реализует DLP Redaction Engine, Egress Response Filter и санитизацию stderr (модули `zero-leak-dlp.ts`, `zero-leak-egress.ts`, `zero-leak-diff.ts`, `zero-leak-egress-canon.ts`, `zero-leak-markdown.ts` с точными runtime-зависимостями `micromark` `4.0.2` для CommonMark-разбора и `yaml` `2.9.1` для разбора `.yarnrc.yml`). Этап 3 (`PLUG-460`) реализует полный асинхронный рантайм Snapshot Sandbox на базе `bwrap` + `prlimit`, возврат патчей с блокировкой и откатом, независимые удержания `route_holds` по `scope`, живой `probeSandbox()`, `--privacy` и расчёт `touchesConfidentialPaths` по diff, сохраняя `ZERO_LEAK_SANDBOX_AVAILABLE = false` до отдельной задачи реализации боевого транспорта `snapshot-sandbox` в ядре BB и провайдерах (`@get-bb/plugin-sdk`, `threads.spawn`, `provider-opencode`, `provider-web-gemini`), после чего константа переводится в `true` и любой запуск `public`-маршрута идёт строго через Snapshot Sandbox.
 
 **Исполнение ролей на публичных маршрутах (целевое правило с этапа `PLUG-460`):**
