@@ -139,3 +139,32 @@ export async function presetModelMap(
   }
   return map;
 }
+
+export interface HandoffHistoryEntry {
+  sourceThreadId: string;
+  targetThreadId: string;
+  targetProvider?: string;
+  at: number;
+  verification?: string;
+}
+
+export async function handoffHistory(cli: BbCli): Promise<HandoffHistoryEntry[]> {
+  const result = await runJson<{ handoffs?: unknown[] }>(
+    cli, ["handoff", "list", "--json"], { timeoutMs: 10_000 },
+  );
+  if (!Array.isArray(result?.handoffs)) {
+    throw new OrchestratorError("bb-cli-output", "bb handoff list did not return handoffs");
+  }
+  return result.handoffs.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const { sourceThreadId, targetThreadId, targetProvider, at, verification } = entry as Record<string, unknown>;
+    const time = typeof at === "number" ? at : typeof at === "string" ? Date.parse(at) : NaN;
+    if (typeof sourceThreadId !== "string" || !sourceThreadId ||
+        typeof targetThreadId !== "string" || !targetThreadId || !Number.isFinite(time)) return [];
+    return [{
+      sourceThreadId, targetThreadId, at: time,
+      ...(typeof targetProvider === "string" ? { targetProvider } : {}),
+      ...(typeof verification === "string" ? { verification } : {}),
+    }];
+  }).sort((a, b) => b.at - a.at);
+}

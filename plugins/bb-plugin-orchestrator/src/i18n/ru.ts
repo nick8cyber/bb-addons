@@ -726,6 +726,17 @@ export const RU: Record<string, string> = {
     "[--from <sha|branch>] [--attach <п>]… [--privacy normal|strict] [--fresh] [--no-code]",
 
   // ── policy.ts parse errors ──────────────────────────────────────────
+  "pol.coordFailoverPublic": "провайдер {provider} — public: автоперевод координатора на public-провайдера запрещён",
+  "pol.coordFailoverUnknownKey": "неизвестное поле автоперевода координатора",
+  "pol.coordFailoverChain": "нужен массив из {min}–8 кандидатов",
+  "pol.coordFailoverProvider": "нужно имя провайдера без пробелов",
+  "pol.coordFailoverEffort": "неподдерживаемое значение effort для handoff",
+  "pol.coordFailoverDuplicate": "повтор пары провайдер и модель",
+  "pol.coordFailoverLimit": "нужно целое число от 1 до {max}",
+  "wd.coordFailoverInstructions": "Продолжай в роли {role}. У провайдера {provider} закончилась квота: {error}. Незавершённых делегирований: {delegations}. Незавершённых выкладок: {releases}. Задачи: {tasks}. Проверь файл хендоффа исходного треда{path}. Полный протокол находится в приложенном документе передачи.",
+  "wd.coordFailoverBlocked": "Автоперевод координатора заблокирован",
+  "wd.coordFailoverBlockedBody": "У провайдера {provider} закончилась квота. Автоперевод не завершён ({reason}).",
+  "wd.coordFailoverArchiveDeferred": "У исходного треда остались живые дочерние треды, поэтому он оставлен открытым.",
   "pol.empty":
     "политика не задана — настройте через навык `orchestrator-setup-ru`",
   "pol.badJson": "невалидный JSON: {error}",

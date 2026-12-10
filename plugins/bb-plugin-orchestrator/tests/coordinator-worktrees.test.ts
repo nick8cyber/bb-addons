@@ -1642,3 +1642,40 @@ test("PLUG-495 §35.9: stopThread throwing does not block archiveThread and does
   assert.deepEqual(archived, ["thr_stopfail"]);
   assert.ok(warnings.some((w) => w.includes("stopThread(thr_stopfail)")));
 });
+
+test("PLUG-523 (C1) successor claims a predecessor copy through two handoffs and leaves it active on archive", async () => {
+  const env = "env_reused";
+  const world = makeWorld({
+    roles: { first: "orchestrator", last: "orchestrator" },
+    envThreads: new Map([[env, [{ id: "last", environmentId: env }]]]),
+  });
+  const bind = { projectId: "proj_fixture", envId: env };
+  const row = world.store.register({ ...bind, coordinatorThreadId: "first" }, 1);
+  world.store.setState(row.id, "remove_pending", null, 2);
+  world.roles.metaSet("handoff_role:middle", JSON.stringify({ via: "attachment", source: "first", at: 2 }));
+  world.roles.metaSet("handoff_role:last", JSON.stringify({ via: "handoff-list", source: "middle", at: 3 }));
+  assert.throws(() => world.store.register({ ...bind, coordinatorThreadId: "foreign" }, 3), /already bound/);
+  const moved = world.store.register({ ...bind, coordinatorThreadId: "last" }, 4);
+  assert.equal(moved.id, row.id);
+  assert.equal(moved.state, "active");
+  assert.equal(moved.coordinator_thread_id, "last");
+  await world.wt.onThreadArchived(archived("first", env));
+  assert.deepEqual(world.store.byEnv(env), moved);
+  assert.equal(world.store.byThread("first"), undefined);
+});
+
+test("PLUG-523 (C5) uncertain copy-owner lookup keeps the successor binding", async () => {
+  for (const withShowThread of [true, false]) {
+    const world = makeWorld();
+    const envId = "env_shared";
+    const row = world.store.register({ projectId: "project", envId, coordinatorThreadId: "successor" }, 1);
+    const wt = createCoordinatorWorktrees({
+      store: world.store, threadRole: () => ({ role: "orchestrator" }), cmd: realCmd,
+      showEnvironment: async () => { assert.fail("must not reevaluate or bind an archived thread"); },
+      listEnvThreads: async () => null,
+      ...(withShowThread ? { showThread: async () => { throw new Error("temporary error"); } } : {}),
+    });
+    await wt.onThreadArchived(archived("source", envId));
+    assert.deepEqual(world.store.byEnv(envId), row);
+  }
+});

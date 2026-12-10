@@ -12,7 +12,7 @@
  * - P5: Proven sandboxBootId change or worker fenced:true bypasses 60 s quarantine immediately
  * - P6: Long LLM silence with healthy confirmed lease (processesAlive: true) never triggers host drop/failover;
  *       non-destructive maxRunSeconds notice still fires
- * - P7: Append-only migration 79 (remote_cleanup_queue) at tail of MIGRATIONS + idempotent unique UPSERT
+ * - P7: Append-only migration 79 (remote_cleanup_queue) + idempotent unique UPSERT
  * - P8: Offline cleanup enqueue (incl. janitor.taskCleanup skipping active rows), --dry-run / report / disabled §15,
  *       janitor apply & onNodeHealthy (healthy/busy) drain with pre-kill, exponential backoff, delete on removed/alreadyGone
  * - P9: experimental_host.deleted purges remote_cleanup_queue rows for deleted host only
@@ -1506,14 +1506,13 @@ test("PLUG-487 (P6) long LLM silence with healthy confirmed delegation lease doe
 
 // ── P7 ───────────────────────────────────────────────────────────────────────
 
-test("PLUG-487 (P7) remote_cleanup_queue append-only migration at tail of MIGRATIONS and idempotent unique UPSERT", () => {
+test("PLUG-487 (P7) remote_cleanup_queue keeps migration 79 and idempotent unique UPSERT", () => {
   const db = new Database(":memory:");
   try {
-    const tailIdx = MIGRATIONS.findIndex((m) =>
+    const migrationIndex = MIGRATIONS.findIndex((m) =>
       m.includes("CREATE TABLE IF NOT EXISTS remote_cleanup_queue"),
     );
-    assert.equal(tailIdx, 79);
-    assert.equal(tailIdx, MIGRATIONS.length - 1);
+    assert.equal(migrationIndex, 79);
 
     // Upgrade cleanly from 0..78 -> 79
     for (let i = 0; i < 79; i++) db.exec(MIGRATIONS[i]!);

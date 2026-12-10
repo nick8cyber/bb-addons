@@ -297,6 +297,7 @@ export function resolveLocalRootRole(store: DelegationStore, threadId: string): 
 
 export interface VisibleRootDtoOptions {
   allowOwnRootOrchestrator?: boolean;
+  allowHandoffSuccessor?: boolean;
 }
 
 /** §36.1 п.2 (PLUG-504, PLUG-510): stage 2 thread DTO filter for visible root sidebar threads. */
@@ -307,7 +308,8 @@ export function isVisibleRootDto(
   if (!dto) return false;
   const originOk =
     dto.originPluginId == null ||
-    (opts?.allowOwnRootOrchestrator === true && dto.originPluginId === "orchestrator");
+    (opts?.allowOwnRootOrchestrator === true && dto.originPluginId === "orchestrator") ||
+    (opts?.allowHandoffSuccessor === true && dto.originPluginId === "handoff");
   return (
     dto.archivedAt == null &&
     dto.deletedAt == null &&
@@ -934,7 +936,10 @@ export class KeepAliveService {
     const projectId = threadDto.projectId ?? state.project_id ?? null;
     let fresh: KeepAliveThreadDto;
     try { fresh = await this.deps.threads.get({ threadId }); } catch { return { outcome: "cancelled" }; }
-    if (!isVisibleRootDto(fresh, { allowOwnRootOrchestrator: role === "orchestrator" })) return { outcome: "cancelled" };
+    if (!isVisibleRootDto(fresh, {
+      allowOwnRootOrchestrator: role === "orchestrator",
+      allowHandoffSuccessor: store.handoffInherited(threadId),
+    })) return { outcome: "cancelled" };
     if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return { outcome: "cancelled" };
     if ((fresh.providerId ?? null) !== (threadDto.providerId ?? null)) return { outcome: "cancelled" };
 
@@ -1170,7 +1175,10 @@ export class KeepAliveService {
       }
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId }); } catch { continue; }
-      if (!isVisibleRootDto(dto, { allowOwnRootOrchestrator: role === "orchestrator" })) {
+      if (!isVisibleRootDto(dto, {
+        allowOwnRootOrchestrator: role === "orchestrator",
+        allowHandoffSuccessor: store.handoffInherited(threadId),
+      })) {
         if (existingState) store.keepAliveDelete(threadId);
         continue;
       }
@@ -1520,7 +1528,7 @@ export class KeepAliveService {
       const hasProviderProfile = Boolean(
         providerId && Object.keys(profiles).some((k) => k === providerId || k.startsWith(`${providerId}/`)),
       );
-      if (!isVisibleRootDto(dto) || !hasProviderProfile) {
+      if (!isVisibleRootDto(dto, { allowHandoffSuccessor: store.handoffInherited(thread.id) }) || !hasProviderProfile) {
         if (state) store.keepAliveDelete(thread.id);
         return;
       }
@@ -1539,7 +1547,10 @@ export class KeepAliveService {
       if (!config.enabled) return;
       let dto: KeepAliveThreadDto;
       try { dto = await this.deps.threads.get({ threadId: thread.id }); } catch { return; }
-      if (!isVisibleRootDto(dto, { allowOwnRootOrchestrator: localRole === "orchestrator" })) return;
+      if (!isVisibleRootDto(dto, {
+        allowOwnRootOrchestrator: localRole === "orchestrator",
+        allowHandoffSuccessor: store.handoffInherited(thread.id),
+      })) return;
       await this.ensureState(thread.id, localRole, dto, nowMs);
       return;
     }

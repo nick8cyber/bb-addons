@@ -3,7 +3,9 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import type { MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import {
+  createFakePluginHost,
   makeMessageDispatchHookContext,
+  makeQueueEntry,
   makePluginAgentConfigurationContext,
 } from "@get-bb/plugin-sdk/testing";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
@@ -14,6 +16,7 @@ import {
   DEFAULT_USER_THREAD_PLUGINS,
   HANDOFF_PATH_MAX,
   handleMessageDispatch,
+  handoffSourceFromInput,
   handoffPathError,
   parseRoleTexts,
   reviewLevelName,
@@ -26,12 +29,15 @@ import {
   type RoleDecisionProbes,
 } from "../src/roles.js";
 import { parsePolicy } from "../src/policy.js";
+import { makeTempDir } from "./helpers/temp.js";
 import { createT } from "../src/i18n/index.js";
 import {
   buildAgentConfiguration,
+  effectiveRoleId,
+  isCoordinator,
   migratePluginThreadRoles,
 } from "../src/agent-config.js";
-import { pendingRoleRpc, threadRoleRpc } from "../server.js";
+import { createPlugin, pendingRoleRpc, threadRoleRpc } from "../server.js";
 
 function makeStore() {
   const db = new Database(":memory:");
@@ -878,7 +884,7 @@ test("§17.1 r26 (Б2): a userThreadPlugins thread inherits the source role", ()
     decideRole(
       facts({
         origin: "plugin",
-        originPluginId: "handoff",
+        originPluginId: "external-compact",
         sourceThreadId: "thr_src",
       }),
       {
@@ -1539,5 +1545,181 @@ test("PLUG-510 (P5) architect and orchestrator instructions prescribe orchestrat
     assert.doesNotMatch(role.instructions, /push/i, role.id);
     assert.doesNotMatch(role.instructions, /in_review/i, role.id);
     assert.doesNotMatch(role.instructions, /--author/, role.id);
+  }
+});
+
+const HANDOFF_AT = 1_700_000_000_000;
+const SOURCE = "thr_source";
+const TARGET = "thr_successor";
+
+const handoffInput = (name?: string, path = `/tmp/handoff-${SOURCE}-${HANDOFF_AT}.md`) => ({
+  text: "",
+  blocks: [{ type: "localFile" as const, path, ...(name ? { name } : {}) }],
+});
+
+test("PLUG-523 (C1) recognises one matching localFile by basename and checks explicit names", () => {
+  const input = handoffInput();
+  assert.equal(handoffSourceFromInput(input), SOURCE);
+  assert.equal(handoffSourceFromInput(handoffInput(`handoff-thr_other-${HANDOFF_AT}.md`)), undefined);
+  assert.equal(handoffSourceFromInput({ ...input, blocks: [...input.blocks, ...input.blocks] }), undefined);
+  assert.equal(handoffSourceFromInput({ text: "handed off", blocks: [{ type: "text", text: "handed off", mentions: [] }] }), undefined);
+});
+
+test("PLUG-523 (C2) rejects handoff source or successor outside the local root gates", () => {
+  const { store, probes } = makeStore();
+  const handoff = facts({
+    origin: null, originPluginId: "handoff", input: handoffInput(), projectId: "proj_a",
+  });
+  const gates = {
+    ...probes, threadFacts: (id: string) => store.threadFacts(id),
+    byThreadId: (id: string) => store.byThreadId(id),
+    helperByThreadId: (id: string) => store.helperByThreadId(id),
+  };
+  store.setThreadRole(SOURCE, "orchestrator", "owner");
+  store.noteThreadSeen(SOURCE, undefined, "proj_a");
+  assert.equal(decideRole(handoff, gates), "orchestrator");
+  assert.equal(decideRole({ ...handoff, input: null, sourceThreadId: SOURCE }, gates), "orchestrator");
+  assert.equal(decideRole({ ...handoff, visibility: "hidden" }, gates), "none");
+  assert.equal(decideRole({ ...handoff, parentThreadId: "parent", sourceThreadId: SOURCE }, gates), "executor");
+  assert.equal(decideRole(handoff, probes), "none");
+  for (const [role, source] of [
+    ["architect", "delegate"], ["helper", "owner"], ["release-auditor", "owner"],
+  ] as const) {
+    store.setThreadRole(SOURCE, role, source);
+    assert.equal(decideRole(handoff, gates), "none");
+  }
+  store.setThreadRole(SOURCE, "architect", "owner");
+  assert.equal(decideRole(handoff, { ...gates, byThreadId: () => ({}) }), "none");
+  assert.equal(decideRole(handoff, { ...gates, helperByThreadId: () => ({}) }), "none");
+  store.noteThreadSeen(SOURCE, undefined, "proj_b");
+  assert.equal(decideRole(handoff, gates), "none");
+  store.noteThreadSeen(SOURCE, undefined, "proj_a", "parent");
+  assert.equal(decideRole(handoff, gates), "none");
+});
+
+async function handoffRoleHarness(opts: {
+  attachment: boolean;
+  role?: "orchestrator" | "architect" | "none";
+  list?: "missing" | "bad-json" | "timeout" | "different-source" | "different-project";
+}) {
+  const delays: number[] = [];
+  const metadata: unknown[] = [];
+  let historyRead = 0;
+  const src = dispatch({ thread: { id: SOURCE }, project: { id: "proj_a" } }).thread;
+  const target = dispatch({
+    thread: {
+      id: TARGET, originPluginId: "handoff", createdAt: HANDOFF_AT,
+      sourceThreadId: null, parentThreadId: null,
+    },
+    project: { id: "proj_a" }, origin: null,
+    ...(opts.attachment ? { input: handoffInput() } : {}),
+  });
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("orchestrator-role-handoff-"),
+    settings: { defaultRole: "executor", userThreadPlugins: "", language: "en" },
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => ({
+          ...(threadId === TARGET ? target.thread : src), id: threadId,
+          projectId: threadId === "thr_other" && opts.list === "different-project" ? "proj_b" : "proj_a",
+        }),
+        updatePluginMetadata: async (args) => { metadata.push(args); return {}; },
+      },
+    },
+  });
+  await createPlugin(host.bb, {
+    now: () => HANDOFF_AT,
+    handoffRoleSleep: async (ms) => { delays.push(ms); },
+    bbCli: {
+      run: async (args, cliOpts) => {
+        if (args.join(" ") !== "handoff list --json") return { exitCode: 0, stdout: "[]", stderr: "" };
+        historyRead++;
+        assert.equal(cliOpts?.timeoutMs, 10_000);
+        if (opts.list === "timeout") return { exitCode: 1, timedOut: true, stdout: "", stderr: "timeout" };
+        if (opts.list === "bad-json") return { exitCode: 0, stdout: "invalid", stderr: "" };
+        const different = opts.list === "different-project" || opts.list === "different-source";
+        const handoffs = opts.list === "missing" ? [] : [{
+          sourceThreadId: different ? "thr_other" : SOURCE,
+          targetThreadId: TARGET, at: new Date(HANDOFF_AT).toISOString(),
+        }];
+        return { exitCode: 0, stdout: JSON.stringify({ handoffs }), stderr: "" };
+      },
+    },
+  });
+  const store = new DelegationStore(host.bb.storage.database());
+  store.noteThreadSeen(SOURCE, undefined, "proj_a");
+  store.setThreadRole(SOURCE, opts.role ?? "orchestrator", "owner");
+  store.setThreadRole("thr_other", "architect", "owner");
+  if (opts.attachment || opts.list !== undefined) {
+    const hook = host.harness.registrations.hooks["message.dispatch"];
+    assert.ok(hook);
+    await hook(target);
+  }
+  const fire = async () => {
+    await host.harness.emitThreadEvent("message.dispatched", { entry: makeQueueEntry({
+      threadId: TARGET, initiator: "user", originPluginId: null,
+    }) } as never);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const effective = () => {
+    const facts = { threadId: TARGET, title: null, parentThreadId: null, originPluginId: "handoff", projectId: "proj_a" };
+    const probes = {
+      delegationByThreadId: () => undefined, hasFreshDispatching: () => false,
+      roleByThreadId: () => store.threadRole(TARGET)?.role,
+      handoffInherited: (id: string) => store.handoffInherited(id),
+    };
+    return { role: effectiveRoleId(facts, probes), canDelegateOrRelease: isCoordinator(facts, probes) };
+  };
+  return { store, fire, delays, metadata, historyRead: () => historyRead, effective };
+}
+
+test("PLUG-523 (C1) first hook and history preserve the role and coordinator gates", async () => {
+  for (const [attachment, role] of [
+    [true, "orchestrator"], [true, "architect"], [false, "orchestrator"], [false, "none"],
+  ] as const) {
+    const h = await handoffRoleHarness({ attachment, role });
+    if (attachment) {
+      assert.equal(h.store.threadRole(TARGET)?.source, "owner");
+      assert.equal(h.store.handoffRoleMark(TARGET)?.via, "attachment");
+    }
+    await h.fire();
+    expectRole();
+    const snapshot = h.store.threadRole(TARGET);
+    await h.fire();
+    assert.deepEqual(h.store.threadRole(TARGET), snapshot);
+    assert.equal(h.historyRead(), 1);
+    assert.equal(h.store.metaGet("last_owner_thread_id"), TARGET);
+    function expectRole() {
+      assert.equal(h.store.threadRole(TARGET)?.source, "owner");
+      assert.deepEqual(h.effective(), { role, canDelegateOrRelease: role === "orchestrator" });
+      assert.equal(h.store.handoffRoleMark(TARGET)?.via, attachment ? "attachment" : "handoff-list");
+      assert.equal(h.store.handoffRoleMark(TARGET)?.listChecked, true);
+      assert.equal(h.store.listEvents("role.inherited").length, 1);
+      assert.equal(h.metadata.length, 1);
+    }
+  }
+});
+
+test("PLUG-523 (C1/C2) history failures retain valid attachment and confirmed mismatches revoke it", async () => {
+  for (const list of ["bad-json", "timeout", "missing"] as const) {
+    for (const attachment of [true, false]) {
+      const h = await handoffRoleHarness({ attachment, list });
+      await h.fire();
+      assert.equal(h.historyRead(), 3);
+      assert.deepEqual(h.delays, [5_000, 15_000]);
+      assert.equal(h.store.handoffRoleMark(TARGET)?.via, attachment ? "attachment" : "unresolved");
+      assert.equal(h.store.handoffRoleMark(TARGET)?.listChecked, true);
+      assert.equal(h.effective().role, attachment ? "orchestrator" : "none");
+      await h.fire();
+      assert.equal(h.historyRead(), 3);
+    }
+  }
+  for (const list of ["different-source", "different-project"] as const) {
+    const h = await handoffRoleHarness({ attachment: true, list });
+    await h.fire();
+    assert.equal(h.store.listEvents("role.inherit_revoked").length, 1);
+    assert.equal(h.effective().role, list === "different-source" ? "architect" : "none");
+    assert.equal(h.store.handoffInherited(TARGET), list === "different-source");
   }
 });

@@ -1126,3 +1126,18 @@ test("PLUG-510 (P4 server) message.dispatched ignores [orchestrator:tell] and ac
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(cardTargets.at(-1), "t-coord-auto");
 });
+
+test("PLUG-523 (C1) handoff successor passes orchestrator_tell", async () => {
+  const h = makeHarness();
+  h.addThread("successor", { originPluginId: "handoff" });
+  h.addThread("architect");
+  h.store.setThreadRole("architect", "architect", "owner");
+  h.store.setThreadRole("successor", "orchestrator", "owner");
+  h.store.metaSet("handoff_role:successor", JSON.stringify({ source: "predecessor", via: "attachment", at: 1 }));
+  const outcome = await runOrchestratorTell({
+    callerThreadId: "architect", targetRole: "orchestrator", message: "Review is ready",
+  }, h.deps);
+  assert.equal(outcome.targetThreadId, "successor");
+  assert.equal(outcome.created, false);
+  assert.equal(h.sends[0]?.threadId, "successor");
+});

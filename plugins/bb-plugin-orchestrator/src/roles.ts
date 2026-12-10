@@ -11,10 +11,12 @@
  * call — the hook runs under the server-wide dispatch lock.
  */
 
+import { basename } from "node:path";
 import type {
   MessageDispatchHookContext,
   MessageDispatchHookDecision,
 } from "@get-bb/plugin-sdk";
+import type { ThreadRoleSource } from "./store.js";
 import { levelRole, type Policy, type PolicyIssue } from "./policy.js";
 import { T_RU, type T } from "./i18n/index.js";
 
@@ -433,6 +435,8 @@ export interface RoleDecisionFacts {
   /** `origin` — `"app"` names a thread born in the new-chat window. */
   origin: string | null;
   projectId: string;
+  input?: MessageDispatchHookContext["input"] | null;
+  visibility?: string | null;
 }
 
 /**
@@ -441,7 +445,10 @@ export interface RoleDecisionFacts {
  * source lookup.
  */
 export interface RoleDecisionProbes {
-  threadRole(threadId: string): { role: string } | undefined;
+  threadRole(threadId: string): { role: string; source?: ThreadRoleSource } | undefined;
+  byThreadId?(threadId: string): unknown;
+  helperByThreadId?(threadId: string): unknown;
+  threadFacts?(threadId: string): { projectId: string | null; parentThreadId?: string | null } | undefined;
   pendingRole(projectId: string): string | undefined;
   activeDelegationByTaskKey(taskKey: string): { level: string } | undefined;
   /**
@@ -477,13 +484,46 @@ export interface RoleDecisionProbes {
   allowForeignChildren?(originPluginId: string | null): boolean;
   /** §19.3.6: the hook records every seen thread's `createdAt` so the
    * synchronous `configure` can tell pre-r33 threads from new ones. */
-  noteThreadSeen?(threadId: string, createdAt: number): void;
+  noteThreadSeen?(threadId: string, createdAt: number | undefined, projectId: string, parentThreadId: string | null): void;
 }
 
 /** §17.1: the recorded "no orchestrator role" verdict for plugin-/sdk-
  * born threads — the row keeps the §3 fallback criterion from issuing
  * coordinator tools to them at `configure` (audit Б3). */
 export const NO_ROLE = "none";
+export type HandoffRole = Exclude<RoleId, "helper" | "release-auditor"> | typeof NO_ROLE;
+export type RecordInherited = (threadId: string, role: HandoffRole, source: string,
+  via: "attachment" | "source-thread-id") => void;
+
+export const HANDOFF_ATTACHMENT_NAME_RE = /^handoff-(thr_[a-zA-Z0-9_-]+)-\d+\.md$/;
+
+export function handoffSourceFromInput(input: RoleDecisionFacts["input"]): string | undefined {
+  let source: string | undefined;
+  for (const item of input?.blocks ?? []) {
+    if (item.type !== "localFile") continue;
+    const pathName = item.path == null ? undefined : basename(item.path);
+    if (item.name != null && pathName !== undefined && item.name !== pathName) continue;
+    const match = HANDOFF_ATTACHMENT_NAME_RE.exec(item.name ?? pathName ?? "")?.[1];
+    if (!match) continue;
+    if (source !== undefined) return undefined;
+    source = match;
+  }
+  return source;
+}
+
+/** §13.6: shared source gate for the dispatch hook and the history check. */
+export function handoffSourceRole(
+  threadId: string, projectId: string, sourceId: string, probes: RoleDecisionProbes,
+): HandoffRole | undefined {
+  if (!probes.byThreadId || !probes.helperByThreadId || !probes.threadFacts || sourceId === threadId) return;
+  const facts = probes.threadFacts(sourceId);
+  if (facts?.projectId !== projectId || facts.parentThreadId != null) return;
+  const row = probes.threadRole(sourceId);
+  if (!row?.source || row.source === "delegate" ||
+      probes.byThreadId(sourceId) || probes.helperByThreadId(sourceId)) return;
+  const { role } = row;
+  if (role === NO_ROLE || (isRoleId(role) && role !== "helper" && role !== "release-auditor")) return role;
+}
 
 /** §17.1 r32 (§18.6): plugins continuing a human chat when the
  * `userThreadPlugins` setting is unset — EMPTY for a new installation;
@@ -499,6 +539,7 @@ export const DEFAULT_USER_THREAD_PLUGINS: readonly string[] = [];
 export function decideRole(
   facts: RoleDecisionFacts,
   probes: RoleDecisionProbes,
+  recordInherited?: RecordInherited | null,
 ): RoleId | typeof NO_ROLE | null {
   if (facts.attempt !== "start-turn") return null;
   if (facts.status !== "pending") return null;
@@ -552,11 +593,22 @@ export function decideRole(
   // 2. A side chat / session handoff inherits the source thread's role —
   //    §19.3: including `none` (a none source stays none; strict mode
   //    never falls back to a plugin role).
-  if (facts.sourceThreadId) {
+  if (facts.sourceThreadId && facts.originPluginId !== "handoff") {
     const source = probes.threadRole(facts.sourceThreadId);
     if (source) {
       if (source.role === NO_ROLE) return NO_ROLE;
       if (isRoleId(source.role)) return source.role;
+    }
+  }
+  if (facts.originPluginId === "handoff" && facts.parentThreadId == null &&
+      facts.visibility !== "hidden" && recordInherited !== null) {
+    const source = facts.sourceThreadId ?? handoffSourceFromInput(facts.input);
+    if (source) {
+      const role = handoffSourceRole(facts.threadId, facts.projectId, source, probes);
+      if (role !== undefined) {
+        recordInherited?.(facts.threadId, role, source, facts.sourceThreadId ? "source-thread-id" : "attachment");
+        return role;
+      }
     }
   }
   // 3. Any other child thread executes — except §19.4: a `none`
@@ -619,17 +671,26 @@ export function handleMessageDispatch(
   opts?: {
     onRejectedChild?: (threadId: string) => void;
     rejectMessage?: string;
+    recordInherited?: RecordInherited;
+    logHandoffHint?: (header: string) => void;
   },
 ): MessageDispatchHookDecision {
   try {
+    if (context.attempt === "start-turn" && context.thread.status === "pending" &&
+        context.thread.originPluginId === "handoff" && context.thread.parentThreadId == null) {
+      const firstBlock = context.input?.blocks?.[0];
+      if (firstBlock?.type === "text") {
+        const header = /^You are taking over an in-progress agent session handed off from [a-z0-9._-]{1,80}/i
+          .exec(firstBlock.text)?.[0];
+        if (header) opts?.logHandoffHint?.(header);
+      }
+    }
     // §19.3.6: every seen thread's createdAt goes to `thread_facts` —
     // the synchronous configure reads it for the old/new cutoff.
-    if (context.thread.createdAt !== undefined) {
-      probes.noteThreadSeen?.(
-        context.thread.id,
-        context.thread.createdAt,
-      );
-    }
+    probes.noteThreadSeen?.(
+      context.thread.id, context.thread.createdAt, context.project.id,
+      context.thread.parentThreadId ?? null,
+    );
     if (
       context.attempt === "start-turn" &&
       context.thread.status === "pending" &&
@@ -659,6 +720,8 @@ export function handleMessageDispatch(
         };
       }
     }
+    let inherited = false;
+    const recordInherited = opts?.recordInherited;
     const role = decideRole(
       {
         threadId: context.thread.id,
@@ -670,10 +733,16 @@ export function handleMessageDispatch(
         attempt: context.attempt,
         origin: context.origin,
         projectId: context.project.id,
+        input: context.input,
+        visibility: context.thread.visibility,
       },
       probes,
+      recordInherited ? (...args) => {
+        recordInherited(...args);
+        inherited = true;
+      } : null,
     );
-    if (role) record(context.thread.id, role);
+    if (role && !inherited) record(context.thread.id, role);
   } catch (e) {
     warn?.(e instanceof Error ? e.message : String(e));
   }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
 
 test("migrations create the §7 schema", () => {
   const db = new Database(":memory:");
@@ -819,12 +819,11 @@ test("§6.1 п.2 (PLUG-486): task_remote_epochs and delegations.remote_* migrati
   }
 });
 
-test("§8.1 (PLUG-487): remote_cleanup_queue migration is appended at the tail (index 79) with 13 columns, unique index and clean upgrade from 0..78", () => {
+test("§8.1 (PLUG-487): remote_cleanup_queue migration is appended at index 79 with 13 columns, unique index and clean upgrade from 0..78", () => {
   const db = new Database(":memory:");
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("CREATE TABLE IF NOT EXISTS remote_cleanup_queue"),
   );
-  assert.equal(idx, MIGRATIONS.length - 1, "appended at the tail");
   assert.equal(idx, 79, "remote_cleanup_queue follows task_remote_epochs as migration 79");
 
   // Upgrade path from 0..78 -> 0..79
@@ -859,4 +858,37 @@ test("§8.1 (PLUG-487): remote_cleanup_queue migration is appended at the tail (
   assert.ok(uniq && uniq.unique === 1, "unique index remote_cleanup_queue_unique_idx exists");
   const due = indexes.find((i) => i.name === "remote_cleanup_queue_due_idx");
   assert.ok(due, "due index remote_cleanup_queue_due_idx exists");
+});
+
+
+test("PLUG-523 (C1) thread facts backfill aggregates non-null projects and excludes ambiguous or delegated roots", () => {
+  const db = new Database(":memory:");
+  for (const migration of MIGRATIONS.slice(0, 80)) db.exec(migration);
+  const store = new DelegationStore(db);
+  const worktrees = new CoordinatorWorktreeStore(db);
+  for (const id of ["root", "old", "ambiguous", "worker"]) {
+    store.setThreadRole(id, "orchestrator", id === "worker" ? "delegate" : "owner");
+    worktrees.register({ coordinatorThreadId: id, projectId: "project-a", envId: id }, 10);
+  }
+  store.keepAliveUpsert({ thread_id: "root", role: "orchestrator", project_id: null }, 10);
+  store.keepAliveUpsert({ thread_id: "ambiguous", role: "orchestrator", project_id: "project-b" }, 10);
+  store.setThreadRole("architect", "architect", "hook");
+  store.keepAliveUpsert({ thread_id: "architect", role: "architect", project_id: "project-b" }, 10);
+  db.prepare("INSERT INTO thread_facts (thread_id, created_at) VALUES (?, ?)").run("old", 9);
+  db.exec(MIGRATIONS[80]!);
+  assert.deepEqual(store.threadFacts("root"), { projectId: "project-a", parentThreadId: null });
+  assert.equal(store.threadCreatedAt("root"), 0);
+  assert.deepEqual(store.threadFacts("architect"), { projectId: "project-b", parentThreadId: null });
+  assert.equal(store.threadFacts("ambiguous"), undefined);
+  assert.equal(store.threadFacts("worker"), undefined);
+  assert.equal(store.threadCreatedAt("old"), 9);
+  assert.equal(store.threadFacts("old")?.projectId, "project-a");
+  store.noteThreadSeen("root", 33, "project-c", "parent");
+  store.noteThreadSeen("root", undefined, "project-d", null);
+  assert.equal(store.threadCreatedAt("root"), 33);
+  assert.deepEqual(store.threadFacts("root"), { projectId: "project-d", parentThreadId: null });
+  store.noteThreadSeen("new", undefined, "project-a", "parent");
+  assert.equal(store.threadCreatedAt("new"), 0);
+  assert.deepEqual(store.threadFacts("new"), { projectId: "project-a", parentThreadId: "parent" });
+  db.close();
 });

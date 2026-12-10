@@ -728,6 +728,17 @@ export const EN: Record<string, string> = {
     "[--from <sha|branch>] [--attach <p>]… [--privacy normal|strict] [--fresh] [--no-code]",
 
   // ── policy.ts parse errors ──────────────────────────────────────────
+  "pol.coordFailoverPublic": "provider {provider} is public: coordinator failover to a public provider is forbidden",
+  "pol.coordFailoverUnknownKey": "unknown coordinator failover option",
+  "pol.coordFailoverChain": "expected an array with {min}–8 candidates",
+  "pol.coordFailoverProvider": "expected a provider name without whitespace",
+  "pol.coordFailoverEffort": "unsupported handoff effort",
+  "pol.coordFailoverDuplicate": "duplicate provider and model",
+  "pol.coordFailoverLimit": "expected an integer from 1 to {max}",
+  "wd.coordFailoverInstructions": "Continue as {role}. The {provider} provider ran out of quota: {error}. Unfinished delegations: {delegations}. Unfinished releases: {releases}. Tasks: {tasks}. Check the source thread’s handoff file{path}. The attached handoff document contains the full transcript.",
+  "wd.coordFailoverBlocked": "Coordinator failover blocked",
+  "wd.coordFailoverBlockedBody": "The {provider} provider ran out of quota. Automatic handoff could not finish ({reason}).",
+  "wd.coordFailoverArchiveDeferred": "The source thread still has live children and was kept open.",
   "pol.empty":
     "no routing policy — set it up via the `orchestrator-setup` skill",
   "pol.badJson": "invalid JSON: {error}",

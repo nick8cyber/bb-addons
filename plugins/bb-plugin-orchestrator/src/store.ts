@@ -706,6 +706,26 @@ export const MIGRATIONS: readonly string[] = [
     ON remote_cleanup_queue(host_id, delegation_id, epoch);
   CREATE INDEX IF NOT EXISTS remote_cleanup_queue_due_idx
     ON remote_cleanup_queue(next_retry_at, host_id)`,
+  // §13.6: compatible facts for existing local root coordinators.
+  `ALTER TABLE thread_facts ADD COLUMN project_id TEXT;
+  ALTER TABLE thread_facts ADD COLUMN parent_thread_id TEXT;
+  WITH projects(thread_id, project_id) AS (
+    SELECT thread_id, project_id FROM keepalive_state WHERE project_id IS NOT NULL
+    UNION SELECT coordinator_thread_id, project_id FROM coordinator_worktrees WHERE project_id IS NOT NULL
+    UNION SELECT coordinator_thread_id, project_id FROM delegations WHERE project_id IS NOT NULL
+    UNION SELECT coordinator_thread_id, project_id FROM task_queue WHERE project_id IS NOT NULL
+    UNION SELECT coordinator_thread_id, project_id FROM releases WHERE project_id IS NOT NULL
+  )
+  INSERT INTO thread_facts (thread_id, created_at, project_id, parent_thread_id)
+  SELECT p.thread_id, 0, MAX(p.project_id), NULL
+  FROM projects p JOIN thread_roles r ON r.thread_id = p.thread_id
+  WHERE r.role IN ('orchestrator', 'architect') AND r.source != 'delegate'
+    AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.thread_id = p.thread_id)
+    AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.thread_id = p.thread_id)
+  GROUP BY p.thread_id HAVING COUNT(DISTINCT p.project_id) = 1
+  ON CONFLICT(thread_id) DO UPDATE SET
+    parent_thread_id = CASE WHEN thread_facts.project_id IS NULL THEN NULL ELSE thread_facts.parent_thread_id END,
+    project_id = COALESCE(thread_facts.project_id, excluded.project_id)`,
 ];
 
 export type CommandRunStatus =
@@ -1384,6 +1404,14 @@ export const normalizeTaskKey = (key: string) => key.trim().toUpperCase();
  * тесты) порождает события, видимые сверке shadow. */
 type EventObserver = (kind: string, doc: Record<string, unknown>) => void;
 const EVENT_OBSERVERS = new WeakMap<Database, EventObserver>();
+
+export interface HandoffRoleMark {
+  source?: string;
+  role?: string;
+  via: "source-thread-id" | "attachment" | "handoff-list" | "failover" | "unresolved";
+  at: number;
+  listChecked?: boolean;
+}
 
 export class DelegationStore {
   private readonly db: Database;
@@ -3072,6 +3100,101 @@ export class DelegationStore {
       .run(key, value);
   }
 
+  metaSetIfAbsent(key: string, value: string): boolean {
+    return this.db.prepare(
+      `INSERT INTO plugin_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
+    ).run(key, value).changes > 0;
+  }
+
+  metaCompareAndSet(key: string, previous: string, value: string): boolean {
+    return this.db.prepare(
+      `UPDATE plugin_meta SET value = ? WHERE key = ? AND value = ?`,
+    ).run(value, key, previous).changes > 0;
+  }
+
+  metaListByPrefix(prefix: string): { key: string; value: string }[] {
+    return this.db.prepare(
+      `SELECT key, value FROM plugin_meta WHERE key LIKE ? ESCAPE '!'`,
+    ).all(prefix.replace(/[!%_]/g, "!$&") + "%") as { key: string; value: string }[];
+  }
+
+  handoffRoleMark(threadId: string): HandoffRoleMark | undefined {
+    const raw = this.metaGet(`handoff_role:${threadId}`);
+    return raw === undefined ? undefined : JSON.parse(raw) as HandoffRoleMark;
+  }
+
+  handoffInherited(threadId: string): boolean {
+    const mark = this.handoffRoleMark(threadId);
+    return !!mark && mark.via !== "unresolved" && this.threadRole(threadId)?.source === "owner";
+  }
+
+  coordinatorLineage(threadId: string): string[] {
+    const lineage = [threadId];
+    for (let step = 0; step < 10; step++) {
+      const current = lineage[lineage.length - 1]!;
+      const mark = this.handoffRoleMark(current);
+      if (mark?.via === "unresolved") break;
+      const previous = mark?.source ?? (this.db.prepare(
+        `SELECT substr(key, length('coord_failover:') + 1) AS source
+         FROM plugin_meta
+         WHERE key GLOB 'coord_failover:*' AND json_valid(value)
+           AND json_extract(value, '$.state') = 'done'
+           AND json_extract(value, '$.targetThreadId') = ?
+         ORDER BY json_extract(value, '$.at') DESC LIMIT 1`,
+      ).get(current) as { source: string } | undefined)?.source;
+      if (!previous || lineage.includes(previous)) break;
+      lineage.push(previous);
+    }
+    return lineage;
+  }
+
+  countCoordinatorFailovers(projectId: string, role: string, sinceMs: number): number {
+    return (this.db.prepare(
+      `SELECT COUNT(*) AS n FROM events WHERE kind = 'coordinator.failover'
+         AND created_at >= ? AND json_extract(payload, '$.projectId') = ?
+         AND json_extract(payload, '$.role') = ?`,
+    ).get(sinceMs, projectId, role) as { n: number }).n;
+  }
+
+  rebindCoordinator(fromThreadId: string, toThreadId: string) {
+    return this.inTransaction(() => {
+      const active = this.db.prepare(
+        `SELECT id FROM delegations WHERE coordinator_thread_id = ? AND status IN ('dispatching','running')`,
+      ).all(fromThreadId) as { id: number }[];
+      const delegations = this.db.prepare(
+        `UPDATE delegations SET coordinator_thread_id = ?
+         WHERE coordinator_thread_id = ? AND (
+           status IN ('dispatching','running')
+           OR (status IN ('done','cancelled') AND (result_notified_at IS NULL OR result_notified_at < 0))
+           OR id IN (${this.coordinatorPendingSelect("d.id")})
+         )`,
+      ).run(toThreadId, fromThreadId, fromThreadId, 0).changes;
+      for (const { id } of active) this.clearSetupError(id, "attach-verified");
+      const releases = this.db.prepare(
+        `UPDATE releases SET coordinator_thread_id = ?
+         WHERE coordinator_thread_id = ? AND (
+           status IN ('auditing','publishing') OR notified_at IS NULL OR notified_at < 0
+           OR notice_text IS NOT NULL
+           OR (pr_url IS NOT NULL AND pr_state IN ('open','closed','merging'))
+         )`,
+      ).run(toThreadId, fromThreadId).changes;
+      const helpers = this.db.prepare(
+        `UPDATE helpers SET
+           coordinator_thread_id = CASE WHEN coordinator_thread_id = ? THEN ? ELSE coordinator_thread_id END,
+           caller_thread_id = CASE WHEN caller_thread_id = ? THEN ? ELSE caller_thread_id END
+         WHERE status IN ('dispatching','running') AND (coordinator_thread_id = ? OR caller_thread_id = ?)`,
+      ).run(fromThreadId, toThreadId, fromThreadId, toThreadId, fromThreadId, fromThreadId).changes;
+      const tasks = this.db.prepare(
+        `UPDATE task_queue SET coordinator_thread_id = ?
+         WHERE coordinator_thread_id = ? AND status NOT IN ('done','cancelled')`,
+      ).run(toThreadId, fromThreadId).changes;
+      const worktrees = new CoordinatorWorktreeStore(this.db)
+        .transferCoordinatorWorktrees(fromThreadId, toThreadId, Date.now(), false);
+      this.db.prepare(`DELETE FROM coordinator_watchdog_state WHERE coordinator_thread_id = ?`).run(fromThreadId);
+      return { delegations, releases, helpers, tasks, worktrees };
+    });
+  }
+
   /** §7 retry limit: another failed retry of the same action. */
   bumpRetry(id: number): void {
     this.db
@@ -4676,13 +4799,28 @@ export class DelegationStore {
 
   /** The hook records every thread it sees with its `createdAt` — the
    * sync `configure` has no age fact of its own. */
-  noteThreadSeen(threadId: string, createdAt: number): void {
+  noteThreadSeen(
+    threadId: string,
+    createdAt: number | undefined,
+    projectId: string | null = null,
+    parentThreadId: string | null = null,
+  ): void {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO thread_facts (thread_id, created_at)
-         VALUES (?, ?)`,
+        `INSERT INTO thread_facts (thread_id, created_at, project_id, parent_thread_id)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           project_id = excluded.project_id, parent_thread_id = excluded.parent_thread_id,
+           created_at = CASE WHEN thread_facts.created_at = 0 AND excluded.created_at > 0
+             THEN excluded.created_at ELSE thread_facts.created_at END`,
       )
-      .run(threadId, createdAt);
+      .run(threadId, createdAt ?? 0, projectId, parentThreadId);
+  }
+
+  threadFacts(threadId: string): { projectId: string | null; parentThreadId: string | null } | undefined {
+    return this.db.prepare(
+      `SELECT project_id AS projectId, parent_thread_id AS parentThreadId FROM thread_facts WHERE thread_id = ?`,
+    ).get(threadId) as ReturnType<DelegationStore["threadFacts"]>;
   }
 
   threadCreatedAt(threadId: string): number | undefined {
@@ -4709,6 +4847,9 @@ export class DelegationStore {
     const at = Date.now();
     this.db.transaction(() => {
       this.setThreadRole(threadId, role, source);
+      if (this.handoffRoleMark(threadId)) {
+        this.metaSet(`handoff_role:${threadId}`, JSON.stringify({ via: "unresolved", at }));
+      }
       this.emitEvent(
         "role.manual",
         { thread: threadId, role, previous, actor },
@@ -9195,13 +9336,56 @@ export class CoordinatorWorktreeStore {
       .all() as CoordinatorWorktreeRow[];
   }
 
+  returnCoordinatorWorktree(fromThreadId: string, toThreadId: string, at: number): void {
+    this.transferCoordinatorWorktrees(fromThreadId, toThreadId, at, true);
+  }
+
+  transferCoordinatorWorktrees(
+    fromThreadId: string, toThreadId: string, at: number, reopen: boolean,
+  ): number {
+    return this.db.transaction(() => {
+      const rows = this.db.prepare(
+        `SELECT * FROM coordinator_worktrees WHERE coordinator_thread_id = ?
+         AND ${reopen ? "state != 'removed'" : "state IN ('active','archive_pending','held')"}
+         ORDER BY id`,
+      ).all(fromThreadId) as CoordinatorWorktreeRow[];
+      let transferred = 0;
+      for (const row of rows) {
+        const target = this.liveInProject(toThreadId, row.project_id);
+        if (target?.env_id === row.env_id) {
+          this.setState(row.id, "removed", null, at);
+          continue;
+        }
+        if (target) this.setState(target.id, "removed", null, at);
+        this.moveBinding(row.id, toThreadId, at, reopen);
+        transferred++;
+      }
+      return transferred;
+    })();
+  }
+
+  private liveInProject(threadId: string, projectId: string): CoordinatorWorktreeRow | undefined {
+    return this.db.prepare(
+      `SELECT * FROM coordinator_worktrees WHERE coordinator_thread_id = ? AND project_id = ?
+       AND state IN ('active','archive_pending','held')`,
+    ).get(threadId, projectId) as CoordinatorWorktreeRow | undefined;
+  }
+
+  private moveBinding(id: number, threadId: string, at: number, reopen: boolean): void {
+    this.db.prepare(
+      `UPDATE coordinator_worktrees SET coordinator_thread_id = ?, updated_at = ?
+       ${reopen ? ", state = 'active', reason = 'coordinator-live', decision_generation = decision_generation + 1" : ""}
+       WHERE id = ?`,
+    ).run(threadId, at, id);
+  }
+
   /**
    * Register (or reactivate) the binding. Throws `conflict` when the
    * env already has a non-removed owner — §7 «одна среда, один владелец».
    */
   register(bind: CoordinatorWorktreeBind, at: number): CoordinatorWorktreeRow {
     return this.db.transaction(() => {
-      const prev = this.liveByThread(bind.coordinatorThreadId);
+      const prev = this.liveInProject(bind.coordinatorThreadId, bind.projectId);
       if (prev && prev.env_id === bind.envId) {
         // Same env: refresh the fields and reopen the decision —
         // the live index keeps this the single live row.
@@ -9229,6 +9413,12 @@ export class CoordinatorWorktreeStore {
       }
       const envOwner = this.byEnv(bind.envId);
       if (envOwner && envOwner.coordinator_thread_id !== bind.coordinatorThreadId) {
+        const lineage = new DelegationStore(this.db).coordinatorLineage(bind.coordinatorThreadId);
+        if (envOwner.project_id === bind.projectId && lineage.slice(1).includes(envOwner.coordinator_thread_id)) {
+          if (prev) this.setState(prev.id, "removed", null, at);
+          this.moveBinding(envOwner.id, bind.coordinatorThreadId, at, true);
+          return this.byId(envOwner.id)!;
+        }
         throw new OrchestratorError(
           "conflict",
           `env ${bind.envId} is already bound to thread ${envOwner.coordinator_thread_id}`,

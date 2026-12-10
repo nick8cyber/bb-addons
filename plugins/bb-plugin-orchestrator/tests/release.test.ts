@@ -3161,6 +3161,70 @@ test("§17.3 С4: repeat release reuses the recorded branch and the existing PR"
   assert.equal(rows[1]!.pr_url, "https://example.test/pr/7");
 });
 
+test("PLUG-523 (C4) successor re-releases predecessor PR", async () => {
+  const { repo } = makeRepo();
+  const ghCalls: string[][] = [];
+  let prs: unknown[] = [];
+  const { deps, store, exec, bindReview } = makeDeps(repo, {
+    ghCalls,
+    ghPrList: () => prs,
+    auditVerdict: '{"verdict":"APPROVE","findings":[]}',
+    releaseText: JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: {
+        target: { action: "pr", branch: "main" },
+        threadIds: true,
+      },
+    }),
+  });
+  const round = async (caller: ThreadFacts) => {
+    await runRelease({ taskKey: "PLUG-1", caller }, deps);
+    store.setStatus(
+      store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!.id,
+      "done",
+    );
+    const s = await pumpReleases(deps);
+    assert.equal(s.published, 1);
+  };
+  await round(COORD);
+  const branch =
+    store.releasesByStatuses(["published"])[0]!.publish_branch!;
+  assert.equal(branch, "feat-x");
+  // GitHub now reports the PR round 1 created.
+  prs = [
+    {
+      url: "https://example.test/pr/7",
+      body: `BB-Thread: ${COORD.threadId}`,
+      headRefName: branch,
+      baseRefName: "main",
+    },
+  ];
+  const successor = { ...COORD, threadId: "thr_other", originPluginId: "handoff" };
+  store.setThreadRole(successor.threadId, "orchestrator", "owner");
+  store.metaSet("handoff_role:" + successor.threadId, JSON.stringify({
+    source: COORD.threadId, role: "orchestrator", via: "failover", at: Date.now(),
+  }));
+  Object.assign(deps.probes, {
+    roleByThreadId: (id: string) => store.threadRole(id)?.role,
+    handoffInherited: (id: string) => store.handoffInherited(id),
+  });
+  store.rebindCoordinator(COORD.threadId, successor.threadId);
+  writeFileSync(join(repo, "more.txt"), "more\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "feat: more"]);
+  const tip2 = gitR(repo, ["rev-parse", "HEAD"]);
+  store.setRoundResult(exec.id, {
+    branch: "feat-x", sha: tip2, commits: 2, dirty: false,
+  });
+  bindReview(tip2);
+  await round(successor);
+  const creates = ghCalls.filter((a) => a[0] === "pr" && a[1] === "create");
+  assert.equal(creates.length, 1); // one PR per task, ever
+  const rows = store.releasesByStatuses(["published"]);
+  assert.equal(rows[1]!.publish_branch, branch);
+  assert.equal(rows[1]!.pr_url, "https://example.test/pr/7");
+});
+
 test("§17.3 С5: post-check reports commits landed outside the pushed range", async () => {
   const { repo, seed } = makeRepo();
   const { deps, store, sent } = makeDeps(repo, {

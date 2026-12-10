@@ -2649,3 +2649,14 @@ test("PLUG-510 (P4) orchestrator_tell wakes asleep coordinator without shifting 
   await ctx.service.onThreadIdle({ id: "t-deleg-coord" });
   assert.equal(ctx.store.keepAliveGet("t-deleg-coord"), null);
 });
+
+test("PLUG-523 (C1) KeepAlive registers only the marked handoff successor", async () => {
+  const ctx = createCtx();
+  ctx.addThread("handoff-root", { originPluginId: "handoff" });
+  ctx.store.setThreadRole("handoff-root", "orchestrator", "owner");
+  await ctx.service.onThreadIdle({ id: "handoff-root" });
+  assert.equal(ctx.store.keepAliveGet("handoff-root"), null);
+  ctx.store.metaSet("handoff_role:handoff-root", JSON.stringify({ via: "attachment", source: "source", at: T0 }));
+  await ctx.service.onThreadIdle({ id: "handoff-root" });
+  assert.ok(ctx.store.keepAliveGet("handoff-root"));
+});

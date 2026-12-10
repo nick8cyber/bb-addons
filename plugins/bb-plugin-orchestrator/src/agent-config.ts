@@ -117,6 +117,7 @@ export interface ExecutorProbes {
   /** §39.2 (PLUG-510): `thread_roles.source` for the thread — distinguishes
    * a lazily auto-created root coordinator from delegated workers. */
   roleSourceByThreadId?(threadId: string): ThreadRoleSource | undefined;
+  handoffInherited?(threadId: string): boolean;
   /** §39.2 (PLUG-510): helper row for the thread, if any. */
   helperByThreadId?(threadId: string): unknown;
 }
@@ -134,6 +135,7 @@ export function isR33NewThread(
   return (
     mark !== undefined &&
     createdAt !== undefined &&
+    createdAt > 0 &&
     createdAt >= mark
   );
 }
@@ -203,7 +205,8 @@ export function effectiveRoleId(
     roleId === "orchestrator" &&
     pluginBorn &&
     !userPlugins.includes(facts.originPluginId!) &&
-    !isOwnRootOrchestrator
+    !isOwnRootOrchestrator &&
+    !probes.handoffInherited?.(facts.threadId)
   ) {
     probes.writeRole?.(facts.threadId, NO_ROLE);
     return NO_ROLE;
@@ -432,6 +435,7 @@ export async function migratePluginThreadRoles(
     role: "orchestrator",
     source: "hook",
   })) {
+    if (store.handoffInherited(row.thread_id)) continue;
     let pluginId: string | null | undefined;
     try {
       pluginId = await opts.threadOriginPluginId(row.thread_id);
@@ -444,6 +448,7 @@ export async function migratePluginThreadRoles(
       continue;
     }
     if (
+      store.threadRole(row.thread_id)?.source === "hook" &&
       pluginId &&
       !userPlugins.includes(pluginId) &&
       !(

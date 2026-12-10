@@ -49,3 +49,12 @@ export function toErrorBody(error: unknown): ErrorBody {
 export function errorJson(error: unknown): { ok: false; error: ErrorBody } {
   return { ok: false, error: toErrorBody(error) };
 }
+
+/** Only a structured SDK verdict proves the thread is gone. */
+export function isThreadGoneError(e: unknown): boolean {
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    (e as { code?: unknown }).code === "not_found"
+  );
+}

@@ -34,7 +34,7 @@ import {
 } from "node:os";
 import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
-import { OrchestratorError } from "./errors.js";
+import { isThreadGoneError, OrchestratorError } from "./errors.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
 import {
   runReleaseChecksWithPool,
@@ -5743,14 +5743,6 @@ export interface ReleaseNoticeDeps {
  * по коду ошибки SDK (`experimental_PluginRpcCallError.code ===
  * "not_found"`), не по тексту сообщения: ENOTFOUND/DNS и чужой 404 —
  * временный сбой с обычным повтором, а не комментарий в задачу. */
-function isThreadGoneError(e: unknown): boolean {
-  return (
-    typeof e === "object" &&
-    e !== null &&
-    (e as { code?: unknown }).code === "not_found"
-  );
-}
-
 export async function deliverReleaseNotice(
   deps: ReleaseNoticeDeps,
   row: ReleaseRow,
@@ -7383,7 +7375,7 @@ async function publishReleaseLocked(
         );
       const foreign =
         src !== undefined
-          ? src !== row.coordinator_thread_id
+          ? !deps.store.coordinatorLineage(row.coordinator_thread_id).includes(src)
           : markerExpected
             ? true // our PRs always carry the marker — none means foreign
             : !existing.url ||

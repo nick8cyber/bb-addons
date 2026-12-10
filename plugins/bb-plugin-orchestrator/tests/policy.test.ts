@@ -864,3 +864,46 @@ test("PLUG-432: maxReviewRounds validation and default", () => {
   const changed = parsePolicy(JSON.stringify({ ...base, maxReviewRounds: 4 }), presets);
   assert.equal(resolveMaxReviewRounds(changed.policy), 4);
 });
+
+test("PLUG-523 (C3) validates coordinator failover block and requires trusted candidates", () => {
+  const read = (coordinatorFailover: unknown, trust?: "trusted-cloud") => {
+    const policy = JSON.parse(VALID);
+    if (trust) policy.routes.simple.trust = trust;
+    return parsePolicy(JSON.stringify({ ...policy, coordinatorFailover }), presets);
+  };
+  const chain = [
+    { provider: "agy", model: "gemini-4-neon", effort: "high" },
+    { provider: "agy", model: "gemini-4-carbon", effort: "ultra" },
+    { provider: "claude-code" },
+    { provider: "codex" },
+  ];
+  assert.deepEqual(read({ enabled: true, chain }).policy?.coordinatorFailover, {
+    enabled: true, chain, cooldownMinutes: 30, maxFailoversPerHour: 2,
+  });
+  assert.deepEqual(read({ enabled: false }).policy?.coordinatorFailover?.chain, []);
+  assert.ok(read({ enabled: false, chain: [] }).policy);
+  assert.ok(read({ chain: [{ provider: "acp-opencode" }] }, "trusted-cloud").policy);
+  for (const [value, path] of [
+    [null, ""], [[], ""], ["bad", ""],
+    [{ enabled: 1 }, ".enabled"],
+    [{ enabled: true }, ".chain"],
+    [{ enabled: true, chain: [] }, ".chain"],
+    [{ chain: Array(9).fill(chain[0]) }, ".chain"],
+    [{ chain: [chain[0], chain[0]] }, ".chain[1]"],
+    [{ chain: [null] }, ".chain[0]"],
+    [{ chain: [{ provider: "agy alt" }] }, ".chain[0].provider"],
+    [{ chain: [{ provider: "agy", model: "" }] }, ".chain[0].model"],
+    [{ chain: [{ provider: "agy", effort: "top" }] }, ".chain[0].effort"],
+    [{ chain: [{ provider: "agy", extra: true }] }, ".chain[0].extra"],
+    [{ chain: [{ provider: "unknown" }] }, ".chain[0].provider"],
+    [{ enabled: false, chain: [{ provider: "acp-opencode" }] }, ".chain[0].provider"],
+    [{ unknown: true }, ".unknown"],
+    ...[0, 1.5, 1441, "30"].map((cooldownMinutes) => [{ cooldownMinutes }, ".cooldownMinutes"]),
+    ...[0, 1.5, 11, "2"].map((maxFailoversPerHour) => [{ maxFailoversPerHour }, ".maxFailoversPerHour"]),
+  ] as ReadonlyArray<readonly [unknown, string]>) {
+    const result = read(value);
+    assert.equal(result.policy, null);
+    assert.ok(result.errors.some((issue) => issue.path === "coordinatorFailover" + path),
+      JSON.stringify(result.errors));
+  }
+});

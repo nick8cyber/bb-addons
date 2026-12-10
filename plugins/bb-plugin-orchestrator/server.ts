@@ -14,6 +14,7 @@ import {
 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync, existsSync } from "node:fs";
 import {
   lstat as lstatFs,
@@ -27,7 +28,7 @@ import {
   type PluginCliContext,
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
-import { OrchestratorError, errorJson, toErrorBody } from "./src/errors.js";
+import { OrchestratorError, errorJson, isThreadGoneError, toErrorBody } from "./src/errors.js";
 import { parsePolicy, getNodeTimeoutSeconds, isSpecLevel, type PolicyLoad } from "./src/policy.js";
 import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
@@ -70,6 +71,7 @@ import {
   normalizeWorktreePath,
   normalizeTaskKey,
   type CoordinatorWorktreeBind,
+  type HandoffRoleMark,
   type RepoHostScope,
   type CoordinatorWorktreeRow,
   type DelegationRow,
@@ -95,6 +97,7 @@ import {
 } from "./src/coordinator-worktrees.js";
 import {
   createBbCli,
+  handoffHistory,
   runChecked,
   runJson,
   type BbCli,
@@ -127,6 +130,7 @@ import { createHash } from "node:crypto";
 import {
   cancelProviderRetries,
   createWatchdog,
+  noteCoordinatorFailoverPolicy,
   findDelegatedThreadId,
   providerRetryCli,
   type WatchdogThreads,
@@ -160,6 +164,8 @@ import {
   DEFAULT_USER_THREAD_PLUGINS,
   HANDOFF_PATH_MAX,
   handleMessageDispatch,
+  decideRole,
+  handoffSourceRole,
   handoffPathError,
   isRoleId,
   NO_ROLE,
@@ -172,6 +178,7 @@ import {
   roleInstructions,
   roleTextsError,
   type RoleDecisionProbes,
+  type HandoffRole,
   type RoleId,
 } from "./src/roles.js";
 import {
@@ -623,6 +630,7 @@ export interface OrchestratorDeps {
   cmd?: ReturnType<typeof createCmd>;
   /** Clock for the §2 preset-check throttle; tests inject a fake. */
   now?: () => number;
+  handoffRoleSleep?: (ms: number) => Promise<void>;
   /** PR provider stub/counter for tests (§29.9 п.6) */
   prProvider?: any;
   /** Optional `bb.host` client override for worker-pool tests (§38). */
@@ -1027,6 +1035,7 @@ export async function createPlugin(
         resolveLocalRootRole(store, threadId) === "orchestrator";
       return isVisibleRootDto(thread as KeepAliveThreadDto | null | undefined, {
         allowOwnRootOrchestrator,
+        allowHandoffSuccessor: store.handoffInherited(threadId),
       });
     } catch {
       return false;
@@ -1336,6 +1345,7 @@ export async function createPlugin(
         if (
           !isVisibleRootDto(dto as KeepAliveThreadDto | null | undefined, {
             allowOwnRootOrchestrator,
+            allowHandoffSuccessor: store.handoffInherited(threadId),
           })
         ) {
           return;
@@ -1559,6 +1569,7 @@ export async function createPlugin(
     r33Mark: () => Number(store.metaGet("migration-r33")) || undefined,
     // §39.2 Trap B (PLUG-510): preserve auto-spawned root coordinators.
     roleSourceByThreadId: (threadId) => store.threadRole(threadId)?.source,
+    handoffInherited: (threadId) => store.handoffInherited(threadId),
     helperByThreadId: (threadId) => store.helperByThreadId(threadId),
   };
 
@@ -1600,8 +1611,10 @@ export async function createPlugin(
         .filter(Boolean);
       return list.includes(pluginId) || list.includes("*");
     },
-    noteThreadSeen: (threadId, createdAt) =>
-      store.noteThreadSeen(threadId, createdAt),
+    noteThreadSeen: (...args) => store.noteThreadSeen(...args),
+    byThreadId: (id) => store.byThreadId(id),
+    helperByThreadId: (id) => store.helperByThreadId(id),
+    threadFacts: (id) => store.threadFacts(id),
   };
 
   // §17.1 r26 (PLUG-211 Б1): one-time rewrite — hook-decided
@@ -1690,6 +1703,7 @@ export async function createPlugin(
     undefined,
     t,
   );
+  noteCoordinatorFailoverPolicy(store, policyLoad.policy, now());
   store.setNodeTimeoutResolver((node) =>
     getNodeTimeoutSeconds(policyLoad.policy, node),
   );
@@ -1977,6 +1991,7 @@ export async function createPlugin(
       }
     }
     policyLoad = parsePolicy(currentSettings.policy ?? "", undefined, undefined, t);
+    noteCoordinatorFailoverPolicy(store, policyLoad.policy, now());
     store.setNodeTimeoutResolver((node) =>
       getNodeTimeoutSeconds(policyLoad.policy, node),
     );
@@ -2118,6 +2133,112 @@ export async function createPlugin(
     }
   });
 
+  const recordInheritedRole = (threadId: string, role: HandoffRole, mark: HandoffRoleMark) => {
+    store.inTransaction(() => {
+      store.setThreadRole(threadId, role, "owner");
+      store.metaSet(`handoff_role:${threadId}`, JSON.stringify(mark));
+      store.recordTaskEvent("role.inherited", { thread: threadId, source: mark.source, role, via: mark.via }, mark.at);
+    });
+  };
+
+  const updateInheritedMetadata = (threadId: string, role: string) =>
+    bb.sdk.threads.updatePluginMetadata({
+      threadId,
+      pluginId: "orchestrator",
+      ...(role === NO_ROLE ? { remove: ["role"] } : { set: { role } }),
+    });
+
+  const handoffRoleInFlight = new Set<string>();
+  const resolveHandoffRole = async (threadId: string): Promise<void> => {
+    if (handoffRoleInFlight.has(threadId)) return;
+    const key = `handoff_role:${threadId}`;
+    const initial = store.metaGet(key);
+    const mark = store.handoffRoleMark(threadId);
+    if (mark && (mark.via !== "attachment" || mark.listChecked)) return;
+    const unchanged = () => store.metaGet(key) === initial &&
+      (mark !== undefined || store.threadRole(threadId)?.source !== "owner");
+    if (!unchanged()) return;
+    handoffRoleInFlight.add(threadId);
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      if (thread.originPluginId !== "handoff" || thread.parentThreadId != null ||
+          thread.visibility === "hidden" || thread.archivedAt != null || thread.deletedAt != null) return;
+      let entry: Awaited<ReturnType<typeof handoffHistory>>[number] | undefined;
+      for (const wait of [0, 5_000, 15_000]) {
+        if (wait) await (deps.handoffRoleSleep?.(wait) ?? delay(wait, undefined, { ref: false }));
+        if (!unchanged()) return;
+        try {
+          entry = (await handoffHistory(bbCli)).find((candidate) =>
+            candidate.targetThreadId === threadId &&
+            Math.abs(candidate.at - thread.createdAt) <= 10 * 60_000);
+        } catch {
+          // A transient history failure leaves the synchronous role intact.
+        }
+        if (entry) break;
+      }
+      if (!unchanged()) return;
+      if (!entry) {
+        bb.log.warn("orchestrator: handoff history could not confirm the source");
+        store.metaSet(key, JSON.stringify(mark
+          ? { ...mark, listChecked: true }
+          : { via: "unresolved", at: now(), listChecked: true }));
+        return;
+      }
+      const source = await bb.sdk.threads.get({ threadId: entry.sourceThreadId }).catch((e) => {
+        if (isThreadGoneError(e)) return null;
+        throw e;
+      });
+      if (!unchanged()) return;
+      const role = source && source.deletedAt == null
+        ? handoffSourceRole(threadId, thread.projectId, entry.sourceThreadId, {
+            ...roleProbes, threadFacts: () => source,
+          })
+        : undefined;
+      if (mark && entry.sourceThreadId === mark.source && role !== undefined) {
+        store.metaSet(key, JSON.stringify({ ...mark, listChecked: true }));
+        if (mark.role) await updateInheritedMetadata(threadId, mark.role);
+        return;
+      }
+      const replacement: HandoffRoleMark = {
+        source: entry.sourceThreadId,
+        ...(role === undefined ? {} : { role }),
+        via: role === undefined ? "unresolved" : "handoff-list",
+        at: now(),
+        listChecked: true,
+      };
+      const fallback = decideRole({
+        threadId, status: "pending", originPluginId: "handoff",
+        title: thread.title, sourceThreadId: null, parentThreadId: null,
+        attempt: "start-turn", origin: null, projectId: thread.projectId,
+      }, { ...roleProbes, threadRole: () => undefined }, null) ?? NO_ROLE;
+      store.inTransaction(() => {
+        if (mark) {
+          store.recordTaskEvent("role.inherit_revoked", {
+            thread: threadId, source: mark.source, replacement: entry.sourceThreadId, role: role ?? fallback,
+          }, replacement.at);
+        }
+        if (role !== undefined) {
+          recordInheritedRole(threadId, role, replacement);
+        } else {
+          if (mark) store.setThreadRole(threadId, fallback, "hook");
+          store.metaSet(key, JSON.stringify(replacement));
+        }
+      });
+      if (role !== undefined || mark) await updateInheritedMetadata(threadId, role ?? fallback);
+    } finally {
+      handoffRoleInFlight.delete(threadId);
+    }
+  };
+
+  const scheduleHandoffRole = (threadId: string) => {
+    void resolveHandoffRole(threadId).catch((e) =>
+      bb.log.warn(`orchestrator: handoff role: ${describeError(e)}`));
+  };
+  bb.events.on("message.dispatched", ({ entry }) => scheduleHandoffRole(entry.threadId));
+  bb.events.on("thread.active", ({ thread }) => {
+    if (thread.originPluginId === "handoff") scheduleHandoffRole(thread.id);
+  });
+
   // §13.2 п.2 — the role decision hook; the handler lives in roles.ts so
   // its decision and fail-closed path stay unit-testable.
   bb.experimental_hooks.on("message.dispatch", (context) =>
@@ -2127,6 +2248,9 @@ export async function createPlugin(
       (threadId, role) => store.setThreadRole(threadId, role, "hook"),
       (m) => bb.log.warn(`orchestrator: role hook skipped: ${m}`),
       {
+        recordInherited: (threadId, role, source, via) =>
+          recordInheritedRole(threadId, role, { source, role, via, at: now() }),
+        logHandoffHint: (header) => bb.log.info(`orchestrator: handoff hint: ${header}`),
         // §19.5: the refused manual child is archived in the background —
         // deferred so the hook's own decision lands before the archival.
         onRejectedChild: (threadId) => {
@@ -3886,6 +4010,8 @@ export async function createPlugin(
     },
     send: (a) => bb.sdk.threads.send(a as never),
     stop: (a) => bb.sdk.threads.stop(a),
+    archive: (a) => bb.sdk.threads.archive(a),
+    updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a),
     output: (a) => bb.sdk.threads.output(a),
     update: (a) => bb.sdk.threads.update(a as never),
     // §4 r30 (е 4): the own-spawn label lookup for `dispatching` rows
@@ -4831,6 +4957,8 @@ export async function createPlugin(
 
   const watchdog = createWatchdog({
     t,
+    now,
+    coordinatorWorktreeStore: worktreeStore,
     serverCapabilities,
     store,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
@@ -5149,6 +5277,7 @@ export async function createPlugin(
         // §5.6 (r34.1): the 60 s tracker+git fact-check — OFF
         // `enqueue`, single-flight inside the watchdog.
         run(live(() => watchdog.reconcileUpstream()));
+        run(live(() => watchdog.reconcileCoordinatorFailovers()));
         maybeCheckPresets();
       }, 60_000);
       const timersTimer = setInterval(
@@ -5242,9 +5371,10 @@ export async function createPlugin(
     },
     showThread: async (threadId) => {
       try {
-        return await runJson(bbCli, ["thread", "show", threadId, "--json"]);
-      } catch {
-        return null;
+        return await bb.sdk.threads.get({ threadId });
+      } catch (e) {
+        if (isThreadGoneError(e)) return null;
+        throw e;
       }
     },
     listEnvThreads: async (envId) => {

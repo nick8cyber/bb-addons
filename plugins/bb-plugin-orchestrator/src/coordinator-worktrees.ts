@@ -633,12 +633,27 @@ export function createCoordinatorWorktrees(deps: CoordinatorWorktreesDeps) {
    * bindings are re-evaluated too — a sharing thread leaving can be
    * what unblocks them.
    */
+  const bindingOwnerIsLive = async (binding: CoordinatorWorktreeRow): Promise<boolean> => {
+    try {
+      if (deps.showThread) {
+        const owner = await deps.showThread(binding.coordinator_thread_id);
+        return owner != null && owner.archivedAt == null && owner.deletedAt == null;
+      }
+      const threads = await deps.listEnvThreads(binding.env_id);
+      if (threads === null) return true;
+      const owner = threads.find((thread) => thread.id === binding.coordinator_thread_id);
+      return owner !== undefined && owner.archivedAt == null && owner.deletedAt == null;
+    } catch {
+      return true;
+    }
+  };
+
   const onThreadGone = async (
     thread: CoordinatorThreadDto,
-    _cause: "archived" | "deleted",
+    cause: "archived" | "deleted",
   ): Promise<void> => {
     let own = deps.store.byThread(thread.id);
-    if (!own && isCoordinatorThread(thread.id)) {
+    if (!own && cause !== "archived" && thread.archivedAt == null && isCoordinatorThread(thread.id)) {
       own = (await ensureBinding(thread)) ?? undefined;
     }
     const seen = new Set<number>();
@@ -646,6 +661,7 @@ export function createCoordinatorWorktrees(deps: CoordinatorWorktreesDeps) {
     for (const b of rows) {
       if (b && b.state !== "removed" && !seen.has(b.id)) {
         seen.add(b.id);
+        if (b.coordinator_thread_id !== thread.id && await bindingOwnerIsLive(b)) continue;
         await reevaluate(b);
       }
     }

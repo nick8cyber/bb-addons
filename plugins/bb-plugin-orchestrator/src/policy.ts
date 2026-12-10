@@ -80,8 +80,28 @@ export interface PolicyLimits {
   perLevel?: Record<string, number>;
 }
 
+export interface CoordinatorFailoverCandidate {
+  provider: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface CoordinatorFailoverConfig {
+  enabled: boolean;
+  chain: CoordinatorFailoverCandidate[];
+  cooldownMinutes: number;
+  maxFailoversPerHour: number;
+}
+
+export function coordinatorFailoverTrusted(provider: string, routes: Policy["routes"]): boolean {
+  return effectiveRouteTrust({ provider }).trust !== "public" ||
+    Object.values(routes).some((route) => route.provider === provider &&
+      route.trust !== undefined && effectiveRouteTrust(route).trust !== "public");
+}
+
 export interface Policy {
   version: 1;
+  coordinatorFailover?: CoordinatorFailoverConfig;
   limits?: PolicyLimits;
   firstResponseSeconds?: number;
   /** §17.2 (e2e 8): first-response window for `--preset` one-off routes
@@ -209,6 +229,78 @@ const isPositiveInt = (x: unknown): x is number =>
  * existing preset names and ids from `bb tasks preset list`; when undefined,
  * the preset-existence check (rule 2, warning side) is skipped.
  */
+function parseCoordinatorFailover(
+  raw: unknown, routes: Policy["routes"], err: (path: string, message: string) => void, t: T,
+): CoordinatorFailoverConfig | undefined {
+  const path = "coordinatorFailover";
+  if (raw === undefined) return;
+  if (!isRecord(raw)) {
+    err(path, t("pol.notObject"));
+    return;
+  }
+  const checkKeys = (record: Record<string, unknown>, keys: string[], at: string) => {
+    for (const key of Object.keys(record)) {
+      if (!keys.includes(key)) err(`${at}.${key}`, t("pol.coordFailoverUnknownKey"));
+    }
+  };
+  checkKeys(raw, ["enabled", "chain", "cooldownMinutes", "maxFailoversPerHour"], path);
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+    err(`${path}.enabled`, t("pol.isBool"));
+  }
+  const enabled = raw.enabled === true;
+  const min = enabled ? 1 : 0;
+  const rawChain = raw.chain === undefined ? [] : raw.chain;
+  const chain: CoordinatorFailoverCandidate[] = [];
+  if (!Array.isArray(rawChain) || rawChain.length < min || rawChain.length > 8) {
+    err(`${path}.chain`, t("pol.coordFailoverChain", { min }));
+  } else {
+    const seen = new Set<string>();
+    const efforts = ["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra"];
+    rawChain.forEach((value: unknown, index: number) => {
+      const at = `${path}.chain[${index}]`;
+      if (!isRecord(value)) {
+        err(at, t("pol.notObject"));
+        return;
+      }
+      checkKeys(value, ["provider", "model", "effort"], at);
+      const { provider, model, effort } = value;
+      if (!isNonEmptyString(provider) || /\s/.test(provider)) {
+        err(`${at}.provider`, t("pol.coordFailoverProvider"));
+        return;
+      }
+      if (!coordinatorFailoverTrusted(provider, routes)) {
+        err(`${at}.provider`, t("pol.coordFailoverPublic", { provider }));
+      }
+      if (model !== undefined && !isNonEmptyString(model)) {
+        err(`${at}.model`, t("pol.nonEmptyString"));
+      }
+      if (effort !== undefined && (typeof effort !== "string" || !efforts.includes(effort))) {
+        err(`${at}.effort`, t("pol.coordFailoverEffort"));
+      }
+      const pair = JSON.stringify([provider, model]);
+      if (seen.has(pair)) err(at, t("pol.coordFailoverDuplicate"));
+      seen.add(pair);
+      chain.push({
+        provider,
+        ...(typeof model === "string" ? { model } : {}),
+        ...(typeof effort === "string" ? { effort } : {}),
+      });
+    });
+  }
+  const limit = (key: string, fallback: number, max: number): number => {
+    const value = raw[key];
+    if (value === undefined) return fallback;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max) return value;
+    err(`${path}.${key}`, t("pol.coordFailoverLimit", { max }));
+    return fallback;
+  };
+  return {
+    enabled, chain,
+    cooldownMinutes: limit("cooldownMinutes", 30, 1440),
+    maxFailoversPerHour: limit("maxFailoversPerHour", 2, 10),
+  };
+}
+
 export function parsePolicy(
   text: string | undefined,
   knownPresets?: ReadonlySet<string>,
@@ -903,10 +995,12 @@ export function parsePolicy(
     }
   }
 
+  const coordinatorFailover = parseCoordinatorFailover(raw.coordinatorFailover, routes, err, t);
   if (errors.length > 0) return done();
   return {
     policy: {
       version: 1,
+      ...(coordinatorFailover ? { coordinatorFailover } : {}),
       ...(limits ? { limits } : {}),
       ...(reviewByLevel ? { reviewByLevel } : {}),
       ...(firstResponseSeconds !== undefined ? { firstResponseSeconds } : {}),
