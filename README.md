@@ -179,7 +179,7 @@ Details in [plugins/bb-plugin-speak/README.md](plugins/bb-plugin-speak/README.md
 A live voice call with the bb coordinator over the Gemini Live API: talk, interrupt,
 and let it read threads, message agents, and start them — the last only after you
 say «запускай». The call is relayed by the bb server, so Google sees the bb host,
-never your device. One `gemini-3.8-live` session with tools (Extended is off, ADR-0006
+never your device. One `gemini-4-live` session with tools (Extended is off, ADR-0006
 rev. 2). Three kinds of call: to the coordinator, about a thread, and about a project
 with its MCP connectors from an owner-approved registry. Every write is confirmed by a
 server-side gate (voice «да» / buttons); confirmation rules and accepted residual risks
