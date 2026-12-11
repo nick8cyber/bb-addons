@@ -29,7 +29,7 @@ describe("исправления из ветки агента на Gemini (§12.
     let wsInstance: MockWs | null = null;
     const client = new LiveClient({
       key: "fake_key",
-      model: "gemini-3.8-live",
+      model: "gemini-4-live",
       voice: "Algenib",
       languageCode: "ru-RU",
       systemInstruction: "test",
@@ -59,7 +59,7 @@ describe("исправления из ветки агента на Gemini (§12.
     let wsInstance: MockWs | null = null;
     const client = new LiveClient({
       key: "fake_key",
-      model: "gemini-3.8-live",
+      model: "gemini-4-live",
       voice: "Algenib",
       languageCode: "ru-RU",
       systemInstruction: "test",

@@ -2,7 +2,7 @@
  * CallSession: одна сессия звонка (спека §4). Маршрутизирует аудио и события между
  * браузером, Gemini Live, инструментами и тредом звонка. Два режима:
  * normal — одна сессия с нативными инструментами; extended — VOICE без инструментов
- * + ROUTER на gemini-3.8-live, который выбирает инструменты (ADR-0006).
+ * + ROUTER на gemini-4-live, который выбирает инструменты (ADR-0006).
  */
 import { EventEmitter } from "node:events";
 import {
@@ -987,7 +987,7 @@ export class CallSession extends EventEmitter {
 
     const client = new LiveClient({
       key: this.pool.activeKey,
-      model: this.mode === "normal" ? "gemini-3.8-live" : "gemini-3.8-live-extended-thinking",
+      model: this.mode === "normal" ? "gemini-4-live" : "gemini-3.8-live-extended-thinking",
       voice: this.deps.voice,
       languageCode: this.deps.languageCode,
       systemInstruction,
@@ -1038,7 +1038,7 @@ export class CallSession extends EventEmitter {
 
     const client = new LiveClient({
       key: this.pool.key(1),
-      model: "gemini-3.8-live",
+      model: "gemini-4-live",
       voice: this.deps.voice,
       languageCode: this.deps.languageCode,
       systemInstruction,

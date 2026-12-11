@@ -247,7 +247,7 @@ function ModeSwitch({ view, compact = false }: { view: CallView; compact?: boole
   return (
     <div className={`lc-seg${compact ? " lc-seg--compact" : ""}${view.switching ? " is-switching" : ""}`} role="group" aria-label="Режим звонка">
       {seg("extended", "sparkles", "Extended", "Extended Thinking: думает глубже, отвечает за 1,5–2 с; инструменты вызывает помощник по твоим словам")}
-      {seg("normal", "zap", "Быстрый", "Быстрый: gemini-3.8-live, отвечает быстрее всего, сам вызывает инструменты")}
+      {seg("normal", "zap", "Быстрый", "Быстрый: gemini-4-live, отвечает быстрее всего, сам вызывает инструменты")}
     </div>
   );
 }

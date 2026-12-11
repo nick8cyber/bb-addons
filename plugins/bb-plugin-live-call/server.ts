@@ -111,7 +111,7 @@ export default async function plugin(bb: BbPluginApi) {
     defaultMode: {
       type: "string",
       label: "Режим (не используется — Extended отключён)",
-      description: "Extended отключён (ADR-0006, пересмотр 2): любой звонок — одна сессия gemini-3.8-live.",
+      description: "Extended отключён (ADR-0006, пересмотр 2): любой звонок — одна сессия gemini-4-live.",
     },
     extendedThinkingLevel: { type: "string", label: "Уровень мышления Extended (не используется)", description: "Extended отключён (ADR-0006, пересмотр 2)." },
     voice: { type: "string", label: "Голос", description: "По умолчанию Algenib — выбор владельца 02.11." },
@@ -617,10 +617,10 @@ export default async function plugin(bb: BbPluginApi) {
                   return;
                 }
               }
-              // Звонок по треду (§12.10) — строго normal (одна сессия gemini-3.8-live с инструментами).
+              // Звонок по треду (§12.10) — строго normal (одна сессия gemini-4-live с инструментами).
               // Для общего звонка: Extended по умолчанию; «Быстрый» (normal) — если выбран явно.
               // Extended отключён (владелец 03.11, ADR-0006 пересмотр 2): модель Google ломается
-              // («системная ошибка», нет инструментов). Любой звонок — одна сессия gemini-3.8-live.
+              // («системная ошибка», нет инструментов). Любой звонок — одна сессия gemini-4-live.
               const callMode = "normal" as const;
               if (active || starting || diagnosticsRunning || hasUnstoppedConnectors()) {
                 sock.send(JSON.stringify({ type: "error", code: "busy", message: "уже идёт звонок", retryable: false } satisfies ServerFrame));

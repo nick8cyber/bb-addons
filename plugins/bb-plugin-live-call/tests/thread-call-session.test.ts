@@ -120,10 +120,10 @@ describe("сессия звонка по треду (§12.1, §12.3, §12.5, §1
     expect(frames.some((f) => f.type === "ready")).toBe(true);
     expect(frames.some((f) => f.type === "thread")).toBe(false);
 
-    // 4. Сессия Gemini: ровно 1 сессия (gemini-3.8-live) с инструментами, без ROUTER (§12.10)
+    // 4. Сессия Gemini: ровно 1 сессия (gemini-4-live) с инструментами, без ROUTER (§12.10)
     expect(FakeWs.all).toHaveLength(1);
     const voiceSetup = JSON.parse(FakeWs.all[0].sent[0]);
-    expect(voiceSetup.setup.model).toBe("models/gemini-3.8-live");
+    expect(voiceSetup.setup.model).toBe("models/gemini-4-live");
     const voiceInstruction = voiceSetup.setup.systemInstruction.parts[0].text;
     expect(voiceInstruction).toContain("Оптимизация логики агента");
     expect(voiceInstruction).toContain("Тестовый проект");

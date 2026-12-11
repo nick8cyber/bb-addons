@@ -102,7 +102,7 @@ describe("AudioWorklet ring-buffer playback & PCM integrity fixes", () => {
     let fakeWs: { fire(type: string, ev: unknown): void } | null = null;
     const client = new LiveClient({
       key: "k",
-      model: "gemini-3.8-live",
+      model: "gemini-4-live",
       voice: "Algenib",
       languageCode: "ru-RU",
       systemInstruction: "test",
