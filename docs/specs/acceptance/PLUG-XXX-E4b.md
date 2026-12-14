@@ -3,7 +3,7 @@
 Черновик. Номер задачи назначает владелец репозитория. При назначении файл переименовывается в `PLUG-<номер>.md`.
 
 - **Вид работы:** смена поведения откатного транспорта `AGY_TRANSPORT=stream-json` и проб `agy models` при выключенном аккаунте. Новых протоколов нет, используется барьер на lock-файле из Э2 и Э4a.
-- **Нормативный текст:** `docs/specs/provider-agy-account-pool.md` (ревизия 3) — §3.3, разделы «Прямые вызовы `agy`» (stream-json и `agy models`; пробы `/usage` — этап Э5) и подтверждение lease после запуска; §6 (таблица: `agy models` и модельный каталог); §6.2.
+- **Нормативный текст:** `docs/specs/provider-agy-account-pool.md` (ревизия 4) — §3.3, разделы «Прямые вызовы `agy`» (stream-json и `agy models`; пробы `/usage` — этап Э5) и подтверждение lease после запуска; §6 (таблица: `agy models` и модельный каталог); §6.2.
 - **ADR:** [ADR-00XX](../../adr/00XX-provider-agy-account-pool-v2.md), решение 4.
 - **Область кода:** `plugins/bb-plugin-provider-agy/src/provider-bridge.ts` (spawn-gate перед созданием child, допуск перед каждой записью в stdin, в том числе из `drainPending` и retry; teardown и переезд очереди; ошибка resume), пробы `agy models` в `plugins/bb-plugin-provider-agy/src/acp-wrapper.ts` и `plugins/bb-plugin-provider-agy/src/provider-bridge.ts`.
 - **Не менять:** ранний ACK `turn/start`, формат дельт stream-json, механизм ретрая откатного транспорта, протокол шима ACP.
