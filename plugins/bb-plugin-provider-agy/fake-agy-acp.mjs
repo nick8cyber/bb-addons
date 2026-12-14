@@ -340,6 +340,12 @@ async function runPrompt(id, text) {
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
     return;
   }
+  // agy 1.5.30 words the Claude/GPT 5-hour window differently again.
+  if (text.includes("[[quota-text-3p-5h]]") || mode === "quota-text-3p-5h") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h15m11s.\n" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
   // Same refusal for the Claude/GPT bucket ("3p"), different wording.
   if (text.includes("[[quota-text-3p]]") || mode === "quota-text-3p") {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 148h27m11s.\n" } });
