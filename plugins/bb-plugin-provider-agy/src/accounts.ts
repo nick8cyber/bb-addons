@@ -1607,12 +1607,61 @@ export function isAgentValidationMessage(text: string): boolean {
  * with the marker and stays a single short line. Prose that merely mentions
  * the words must reach the user.
  */
-// "Third-party quota reached. Please switch to Gemini models or upgrade…" is
-// the same refusal for the Claude/GPT bucket (quota group "3p"); missing it
-// left a Claude thread answering the refusal forever on an exhausted account
-// instead of rotating to a sibling whose 3P quota is untouched.
-const AGENT_QUOTA_MESSAGE_PATTERN =
-  /^⚠\uFE0F?\s*(?:Individual|Third-party) quota reached\b[^\n]{0,300}$/iu;
+// agy words this refusal several ways and keeps adding new ones:
+// "⚠ Individual quota reached…" (Gemini), "⚠ Third-party quota reached…"
+// (Claude/GPT, quota group "3p") and, since agy 1.5.30, "⚠ 5-hour
+// third-party usage limit reached. Switch to Gemini models or wait for your
+// limit to reset. Resets in 4h15m11s." Each wording the wrapper missed left a
+// thread answering the refusal on an exhausted account instead of rotating to
+// a sibling. Every head so far reads [window] [scope] <kind>, so the
+// full-message pattern and the streaming-prefix pattern below are both
+// generated from that grammar. "#" in a head stands for a number ("5-hour").
+const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [
+  "",
+  "#-minute ",
+  "#-hour ",
+  "#-day ",
+  "#-week ",
+  "hourly ",
+  "daily ",
+  "weekly ",
+  "monthly ",
+];
+const AGENT_QUOTA_HEAD_SCOPES: readonly string[] = ["", "individual ", "third-party "];
+const AGENT_QUOTA_HEAD_KINDS: readonly string[] = [
+  "quota reached",
+  "quota exceeded",
+  "quota exhausted",
+  "usage limit reached",
+  "usage limit exceeded",
+  "rate limit reached",
+  "rate limit exceeded",
+  "limit reached",
+];
+export const AGENT_QUOTA_HEADS: readonly string[] = AGENT_QUOTA_HEAD_WINDOWS.flatMap(
+  (window) =>
+    AGENT_QUOTA_HEAD_SCOPES.flatMap((scope) =>
+      AGENT_QUOTA_HEAD_KINDS.map((kind) => `${window}${scope}${kind}`),
+    ),
+);
+
+/** One head character as regex source: "#" is a number, " " any whitespace run. */
+function quotaHeadToken(ch: string): string {
+  if (ch === "#") {
+    return "\\d+";
+  }
+  if (ch === " ") {
+    return "\\s+";
+  }
+  return ch;
+}
+
+const AGENT_QUOTA_MESSAGE_PATTERN = new RegExp(
+  `^⚠\\uFE0F?\\s*(?:${AGENT_QUOTA_HEADS.map((head) =>
+    [...head].map(quotaHeadToken).join(""),
+  ).join("|")})\\b[^\\n]{0,300}$`,
+  "iu",
+);
 
 export function isAgentQuotaMessage(text: string): boolean {
   return AGENT_QUOTA_MESSAGE_PATTERN.test(text.trim());
@@ -1636,8 +1685,40 @@ export function isAgentInterruptedMessage(text: string): boolean {
  * Matched strictly character-by-character to hold candidate chunks before
  * they leak to the client stream.
  */
-export const AGENT_QUOTA_PREFIX_PATTERN =
-  /^\s*⚠\uFE0F?\s*(?:i(?:n(?:d(?:i(?:v(?:i(?:d(?:u(?:a(?:l(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|t(?:h(?:i(?:r(?:d(?:-(?:p(?:a(?:r(?:t(?:y(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
+type QuotaHeadTrie = Map<string, QuotaHeadTrie>;
+
+/**
+ * Regex source matching every prefix of every quota head, character by
+ * character like the validation and interrupted prefixes below: each
+ * continuation is optional, so a chunk is held only while it can still turn
+ * into a head ("⚠ Third-par", "⚠ 5-hour third-pa"), and "⚠ Note:" or
+ * "⚠ Third party" diverge at once.
+ */
+function quotaHeadPrefixSource(heads: readonly string[]): string {
+  const root: QuotaHeadTrie = new Map();
+  for (const head of heads) {
+    let node = root;
+    for (const ch of head.toLowerCase()) {
+      const token = quotaHeadToken(ch);
+      let next = node.get(token);
+      if (next === undefined) {
+        next = new Map();
+        node.set(token, next);
+      }
+      node = next;
+    }
+  }
+  const emit = (node: QuotaHeadTrie): string =>
+    node.size === 0
+      ? ""
+      : `(?:${[...node].map(([token, child]) => token + emit(child)).join("|")})?`;
+  return emit(root);
+}
+
+export const AGENT_QUOTA_PREFIX_PATTERN = new RegExp(
+  `^\\s*⚠\\uFE0F?\\s*${quotaHeadPrefixSource(AGENT_QUOTA_HEADS)}$`,
+  "iu",
+);
 
 export const AGENT_VALIDATION_PREFIX_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:v(?:e(?:r(?:i(?:f(?:i(?:c(?:a(?:t(?:i(?:o(?:n(?:\s+(?:r(?:e(?:q(?:u(?:i(?:r(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
