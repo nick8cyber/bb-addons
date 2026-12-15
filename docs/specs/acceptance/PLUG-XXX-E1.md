@@ -3,7 +3,7 @@
 Черновик. Номер задачи назначает владелец репозитория. При назначении файл переименовывается в `PLUG-<номер>.md`.
 
 - **Вид работы:** исправление дефектов текущего main (спецификация пула §9.3): блок квоты проверяется до разбора модели нового хода, `provider.rateLimits` всегда подписан как квота Gemini, единый флаг блока снимается успехом хода другой группы.
-- **Нормативный текст:** `docs/specs/provider-agy-account-pool.md` (ревизия 4) — §4.1 (`effectiveGroup`, без parser и `/usage`), §6.1 пп. 1–2, §9.3.
+- **Нормативный текст:** `docs/specs/provider-agy-account-pool.md` (ревизия 5) — §4.1 (`effectiveGroup`, без parser и `/usage`), §6.1 пп. 1–2, §9.3.
 - **ADR:** решение 3 [ADR-00XX](../../adr/00XX-provider-agy-account-pool-v2.md) (групповые квоты). Отдельный ADR не нужен: формат файлов, протоколы и настройки не меняются.
 - **Область кода:**
   - `plugins/bb-plugin-provider-agy/src/acp-wrapper.ts` — `handleTurnStart` (модель и reasoning разбираются до проверки блока и кулдауна), `drainQueue` (модель головы очереди разбирается до раннего возврата), `emitRateLimits` (явная группа), `clearRateLimit`, состояние сессии `rateLimitBlocks` [new] вместо единого `rateLimitsBlocked`;
