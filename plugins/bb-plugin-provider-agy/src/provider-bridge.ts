@@ -90,7 +90,9 @@ import {
   saveLedger,
   type AccountHome,
   type AccountsLedger,
+  type QuotaGroup,
 } from "./accounts.js";
+import { effectiveFailureGroup, quotaGroupOfModel } from "./pool-routing.js";
 import {
   registryLogLine,
   resolveInstall,
@@ -256,6 +258,12 @@ interface OpenToolItem {
 interface Turn {
   turnId: string;
   /**
+   * §6.1 п.1 (provider-agy-account-pool): the model the turn asked for
+   * (turn/start options), resolved before any quota decision so its quota group
+   * is known. The child keeps the model it was spawned with.
+   */
+  model?: string;
+  /**
    * bb's "/compact" — agy runs it as its own compaction. Its failures are
    * never tagged for bb's provider-retry (that re-run is "Please continue.",
    * a normal agent turn, not a compaction), and a rotation re-runs it
@@ -335,6 +343,13 @@ interface SpawnConfig {
   envVars: Record<string, string> | undefined;
 }
 
+interface StreamRateLimitBlock {
+  resetsAtMs: number | null;
+  generation: number;
+  reason: string;
+  timer: NodeJS.Timeout | null;
+}
+
 interface Session {
   threadId: string;
   /** agy's conversation id; null until the child's `init` event arrives. */
@@ -384,12 +399,16 @@ interface Session {
    */
   lastTurnFailed: boolean;
   /**
-   * Whether the thread currently shows agy's quota as blocked via
-   * `provider/rateLimits/updated`. Cleared by a later turn settling
-   * completed, so the reader sees the window reopen instead of a stale
-   * block that never goes away.
+   * §6.1 п.1 (provider-agy-account-pool): agy's quota blocks shown via
+   * `provider/rateLimits/updated`, one per quota group with its own timer and
+   * generation. A group's block is lifted by its reset or by a later turn of
+   * that group settling completed — never by the other group.
    */
-  rateLimitsBlocked: boolean;
+  rateLimitBlocks: Partial<Record<QuotaGroup, StreamRateLimitBlock>>;
+  /** §4.1 (provider-agy-account-pool): group of the turn last written. */
+  lastAttemptGroup: QuotaGroup | null;
+  /** Group of the current model as last published in provider.rateLimits. */
+  lastRateLimitViewGroup: QuotaGroup | null;
   /**
    * Set once this conversation has produced an artifact-shaped
    * `write_to_file`; every later turn then carries WRITE_GUARDRAIL so the
@@ -683,70 +702,182 @@ function quotaResetAtMs(message: string): number | null {
   return Date.now() + totalSeconds * 1000;
 }
 
+/** Representative family of a quota group, for the group-aware ledger
+ * helpers of accounts.ts (they take a model family, not a group). */
+const QUOTA_GROUP_FAMILY: Record<QuotaGroup, string> = {
+  gemini: "gemini",
+  "3p": "claude-opus",
+};
+
+let rateLimitBlockGenSeq = 0;
+
+/** Quota group of a turn: its own model, else the session's (§4.1). */
+function turnQuotaGroup(session: Session, turn: Turn | null): QuotaGroup {
+  return quotaGroupOfModel(turn?.model ?? session.spawnConfig.model);
+}
+
+/** Group of the model the session currently presents. */
+function currentQuotaGroup(session: Session): QuotaGroup {
+  return turnQuotaGroup(session, session.turns[0] ?? null);
+}
+
+/**
+ * §4.1 (provider-agy-account-pool): the one effectiveGroup of an accepted quota
+ * refusal — the header scope first, then the model group of the failed attempt.
+ */
+function refusalGroup(session: Session, message: string): QuotaGroup {
+  return effectiveFailureGroup({
+    errorText: message,
+    attemptGroup: session.lastAttemptGroup ?? currentQuotaGroup(session),
+  });
+}
+
+function clearRateLimitGroupTimer(session: Session, group: QuotaGroup): void {
+  const block = session.rateLimitBlocks[group];
+  if (block !== undefined && block.timer !== null) {
+    clearTimeout(block.timer);
+    block.timer = null;
+  }
+}
+
+function clearAllRateLimitTimers(session: Session): void {
+  clearRateLimitGroupTimer(session, "gemini");
+  clearRateLimitGroupTimer(session, "3p");
+}
+
 /**
  * Tell bb natively that agy's quota is spent. The runtime stores
  * `provider/rateLimits/updated` as thread state (latest snapshot wins) —
  * that is what makes the provider read as "blocked by a subscription window
  * until T" instead of just carrying an error string with nothing to key off.
- * The blocked label is cleared (see clearRateLimit) once a turn plainly
- * succeeds again.
+ * Every snapshot carries both quota groups (provider-agy-account-pool
+ * §6.1 п.2).
  */
-function emitRateLimitBlocked(session: Session, message: string): void {
-  session.rateLimitsBlocked = true;
-  const resetsAtMs = quotaResetAtMs(message);
-  const oneLine = message.replace(/[\r\n]+/gu, " ").slice(0, 160);
-  log(
-    `rateLimits blocked for thread ${session.threadId}: resetsAtMs=${resetsAtMs === null ? "unknown" : new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
-  );
+function publishRateLimits(
+  session: Session,
+  status: "blocked" | "allowed",
+  reason: string | null,
+  viewGroup: QuotaGroup,
+): void {
+  const gemini = session.rateLimitBlocks.gemini;
+  const thirdParty = session.rateLimitBlocks["3p"];
+  session.lastRateLimitViewGroup = viewGroup;
   emitDeltas(session, {
     kind: "provider.rateLimits",
     rateLimits: {
       providerId: "agy",
-      status: "blocked",
+      status,
       kind: "subscription-window",
       windows: [
         {
-          providerKey: null,
-          label: "Gemini individual quota",
-          status: "blocked",
-          resetsAtMs: quotaResetAtMs(message),
+          providerKey: "gemini",
+          label: "Gemini quota",
+          status: gemini !== undefined ? "blocked" : "allowed",
+          resetsAtMs: gemini?.resetsAtMs ?? null,
+        },
+        {
+          providerKey: "3p",
+          label: "Claude / GPT (3P) quota",
+          status: thirdParty !== undefined ? "blocked" : "allowed",
+          resetsAtMs: thirdParty?.resetsAtMs ?? null,
         },
       ],
-      reachedReason: message,
+      reachedReason: reason,
       overageStatus: null,
       overageReason: null,
     },
   });
 }
 
-/** Clear the blocked snapshot once the account is plainly working again. */
-function clearRateLimit(session: Session): void {
-  if (!session.rateLimitsBlocked) {
+function armRateLimitUnblockTimer(session: Session, group: QuotaGroup): void {
+  const block = session.rateLimitBlocks[group];
+  if (block === undefined || block.resetsAtMs === null) {
     return;
   }
-  session.rateLimitsBlocked = false;
+  clearRateLimitGroupTimer(session, group);
+  const generation = block.generation;
+  const delay = Math.min(Math.max(0, block.resetsAtMs - Date.now()), 2_147_000_000);
+  block.timer = setTimeout(() => {
+    const current = session.rateLimitBlocks[group];
+    if (current === undefined || current.generation !== generation) {
+      return;
+    }
+    current.timer = null;
+    if (session.stopping || sessions.get(session.threadId) !== session) {
+      return;
+    }
+    if ((current.resetsAtMs ?? 0) - Date.now() > 0) {
+      armRateLimitUnblockTimer(session, group);
+      return;
+    }
+    clearRateLimit(session, group);
+  }, delay);
+  block.timer.unref?.();
+}
+
+/** Block the refusal's effectiveGroup (§4.1); the other group is untouched. */
+function emitRateLimitBlocked(session: Session, message: string): void {
+  const group = refusalGroup(session, message);
+  const resetsAtMs = quotaResetAtMs(message);
+  const oneLine = message.replace(/[\r\n]+/gu, " ").slice(0, 160);
   log(
-    `rateLimits cleared for thread ${session.threadId}: quota window reopened`,
+    `rateLimits blocked (${group}) for thread ${session.threadId}: resetsAtMs=${resetsAtMs === null ? "unknown" : new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
   );
-  emitDeltas(session, {
-    kind: "provider.rateLimits",
-    rateLimits: {
-      providerId: "agy",
-      status: "allowed",
-      kind: "subscription-window",
-      windows: [
-        {
-          providerKey: null,
-          label: "Gemini individual quota",
-          status: "allowed",
-          resetsAtMs: null,
-        },
-      ],
-      reachedReason: null,
-      overageStatus: null,
-      overageReason: null,
-    },
-  });
+  clearRateLimitGroupTimer(session, group);
+  session.rateLimitBlocks[group] = {
+    resetsAtMs,
+    generation: ++rateLimitBlockGenSeq,
+    reason: message,
+    timer: null,
+  };
+  armRateLimitUnblockTimer(session, group);
+  publishRateLimits(
+    session,
+    "blocked",
+    message,
+    session.lastAttemptGroup ?? currentQuotaGroup(session),
+  );
+}
+
+/** Clear one group's blocked snapshot once that group plainly works again. */
+function clearRateLimit(session: Session, group: QuotaGroup): void {
+  if (session.rateLimitBlocks[group] === undefined) {
+    return;
+  }
+  clearRateLimitGroupTimer(session, group);
+  delete session.rateLimitBlocks[group];
+  log(
+    `rateLimits cleared (${group}) for thread ${session.threadId}: quota window reopened`,
+  );
+  const viewGroup = currentQuotaGroup(session);
+  const current = session.rateLimitBlocks[viewGroup];
+  publishRateLimits(
+    session,
+    current !== undefined ? "blocked" : "allowed",
+    current?.reason ?? null,
+    viewGroup,
+  );
+}
+
+/**
+ * §6.1 п.2 (provider-agy-account-pool): a turn of the other group republishes
+ * the view (top status for that turn's model) without touching either block.
+ */
+function syncRateLimitView(session: Session, turn: Turn): void {
+  const group = turnQuotaGroup(session, turn);
+  if (
+    session.lastRateLimitViewGroup === null ||
+    session.lastRateLimitViewGroup === group
+  ) {
+    return;
+  }
+  const block = session.rateLimitBlocks[group];
+  publishRateLimits(
+    session,
+    block !== undefined ? "blocked" : "allowed",
+    block?.reason ?? null,
+    group,
+  );
 }
 
 /** Surface classification only after identity; nothing pre-identity may go out. */
@@ -1393,6 +1524,11 @@ function scheduleAccountRetry(
       session.spawnConfig.model !== undefined
         ? modelFamilyOf(session.spawnConfig.model)
         : null;
+    // §4.1 (provider-agy-account-pool): a quota refusal cools its
+    // effectiveGroup only, and a sibling must be free both there and in the
+    // model's own group.
+    const refusal = reason === "quota" ? refusalGroup(session, message) : null;
+    const refusalFamily = refusal !== null ? QUOTA_GROUP_FAMILY[refusal] : null;
     if (verificationRefusal) {
       // Permanent validation parking: parkedReason + ineligibleAtMs +
       // lastError, NO cooldownUntilMs — the parked mark alone removes the
@@ -1408,7 +1544,7 @@ function scheduleAccountRetry(
         session.accountLabel,
         resetAtMs + QUOTA_RETRY_JITTER_MS,
         message,
-        family,
+        refusalFamily,
       );
     } else {
       markAccountCooldown(
@@ -1422,7 +1558,18 @@ function scheduleAccountRetry(
         parked = true;
       }
     }
-    const accounts = listAccounts(cliproxyRelayDataDir);
+    const allAccounts = listAccounts(cliproxyRelayDataDir);
+    const refusalCooldown = (label: string): number =>
+      refusal !== null && refusal !== quotaGroupOfModel(family)
+        ? effectiveCooldownUntilMs(ledger.accounts[label], refusalFamily)
+        : 0;
+    const freeInRefusalGroup = allAccounts.filter(
+      (a) => refusalCooldown(a.label) <= Date.now(),
+    );
+    const accounts =
+      freeInRefusalGroup.some((a) => a.label !== session.accountLabel)
+        ? freeInRefusalGroup
+        : allAccounts;
     const candidate = failedTurn === null
       ? null
       : pickAccount(ledger, accounts, session.accountLabel, {
@@ -1431,7 +1578,10 @@ function scheduleAccountRetry(
         });
     const candidateCooldown =
       candidate !== null
-        ? effectiveCooldownUntilMs(ledger.accounts[candidate.label], family)
+        ? Math.max(
+            effectiveCooldownUntilMs(ledger.accounts[candidate.label], family),
+            refusalCooldown(candidate.label),
+          )
         : 0;
     if (candidate !== null && candidateCooldown <= Date.now()) {
       switchTo = candidate;
@@ -1519,6 +1669,7 @@ function scheduleAccountRetry(
         : failedTurn.prompt,
     clientRequestId: undefined,
     compactFallback: summaryToSeed ? "seed" : failedTurn.compactFallback,
+    model: failedTurn.model,
   });
   session.pending.unshift(retryTurn);
   // Turns already queued behind the failed one ride the same closed window:
@@ -2921,7 +3072,9 @@ function handleResult(
     });
     session.lastTurnFailed = false;
     session.autoRetryCount = 0;
-    clearRateLimit(session);
+    // §6.1 п.1 (provider-agy-account-pool): success lifts only the block of its
+    // own group.
+    clearRateLimit(session, session.lastAttemptGroup ?? turnQuotaGroup(session, turn));
     if (
       cliproxyRelayDataDir !== null &&
       accountsEnabled(process.env) &&
@@ -2962,6 +3115,7 @@ function handleResult(
   // race the one that was running.
   const next = session.turns[0];
   if (next !== undefined && !next.started) {
+    syncRateLimitView(session, next);
     emitTurnStarted(session, next);
     writeTurn(session, next);
   }
@@ -3017,6 +3171,7 @@ function writeTurn(session: Session, turn: Turn): void {
   // tick after any pause of 15–30 min — the new turn lost before agy saw it
   // (CI/CD thread, 5 times 26.10–01.11).
   session.lastChildOutputAt = Date.now();
+  session.lastAttemptGroup = turnQuotaGroup(session, turn);
   child.stdin.write(
     agyUserMessageLine(
       session.writeGuardrail
@@ -3111,6 +3266,7 @@ function enqueueTurn(session: Session, turn: Turn): void {
   const wasIdle = session.turns.length === 0;
   session.turns.push(turn);
   if (wasIdle) {
+    syncRateLimitView(session, turn);
     emitTurnStarted(session, turn);
     writeTurn(session, turn);
   }
@@ -3120,9 +3276,11 @@ function createTurn(args: {
   prompt: string;
   clientRequestId: string | undefined;
   compactFallback?: "summary" | "seed";
+  model?: string;
 }): Turn {
   return {
     turnId: mintTurnId(),
+    ...(args.model !== undefined ? { model: args.model } : {}),
     clientRequestId: args.clientRequestId,
     prompt: args.prompt,
     compact: args.prompt.trim() === "/compact",
@@ -3359,7 +3517,9 @@ const handlers: Record<string, RequestHandler> = {
       childStderr: { tail: "", history: "" },
       lastReportedError: null,
       lastTurnFailed: false,
-      rateLimitsBlocked: false,
+      rateLimitBlocks: {},
+      lastAttemptGroup: null,
+      lastRateLimitViewGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3493,7 +3653,9 @@ const handlers: Record<string, RequestHandler> = {
       childStderr: { tail: "", history: "" },
       lastReportedError: null,
       lastTurnFailed: false,
-      rateLimitsBlocked: false,
+      rateLimitBlocks: {},
+      lastAttemptGroup: null,
+      lastRateLimitViewGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3584,11 +3746,17 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     respondResult(id, {});
+    // §6.1 п.1 (provider-agy-account-pool): the turn's model is known before
+    // any quota decision, so its own group (not the previous turn's) is judged.
+    const turnModel = data.options?.model;
     enqueueTurn(
       session,
       createTurn({
         prompt: promptText(data.input),
         clientRequestId: data.clientRequestId,
+        ...(typeof turnModel === "string" && turnModel.length > 0
+          ? { model: turnModel }
+          : {}),
       }),
     );
   },
@@ -3683,6 +3851,7 @@ const handlers: Record<string, RequestHandler> = {
     // `release` fabricates nothing (#1584): the session is simply detached.
     // The agy conversation stays on disk either way, so a later resume works.
     killChild(session);
+    clearAllRateLimitTimers(session);
     sessions.delete(data.threadId);
     respondResult(id, {});
   },
