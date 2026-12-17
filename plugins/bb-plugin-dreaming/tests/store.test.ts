@@ -174,6 +174,65 @@ test("D6 store: backup rotation keeps 50 applied/auto_applied proposals and 20 r
     assert.equal(listBackupsForProposal(db2, runProposalIds[1]).length, 0);
     assert.equal(listBackupsForProposal(db2, runProposalIds[2]).length, 1);
     assert.equal(listBackupsForProposal(db2, runProposalIds[21]).length, 1);
+
+    // 3. Undone/failed runs do NOT displace the 20 applied runs and their old backups are purged
+    const undoneIds: number[] = [];
+    for (let u = 1; u <= 3; u++) {
+      const lk = tryAcquireRunLock(db2, {
+        projectId: "proj_demo",
+        trigger: "manual",
+        mode: "full",
+        applyMode: "smart-auto",
+        startedAt: (22 + u) * 1000,
+      });
+      assert.equal(lk.ok, true);
+      updateRun(db2, lk.runId, { status: "succeeded", finished_at: (22 + u) * 1000 + 500 });
+      const c = commitRunProposalsAndThemes(db2, {
+        runId: lk.runId,
+        themesJson: "[]",
+        proposals: [
+          {
+            runId: lk.runId,
+            projectId: "proj_demo",
+            kind: "memory.update",
+            semanticTitle: `Undone Run ${u}`,
+            themeId: "t1",
+            rationale: "r",
+            payloadJson: "{}",
+            beforeJson: "{}",
+            afterJson: "{}",
+            beforeText: "a",
+            afterText: "b",
+            signalsJson: "{}",
+            score: 80,
+            evidenceRefsJson: "[]",
+            fingerprint: `ufp-${u}`,
+            createdAt: (22 + u) * 1000,
+          },
+        ],
+        initialDroppedCount: 0,
+        now: (22 + u) * 1000,
+      });
+      const pid = c.insertedIds[0];
+      undoneIds.push(pid);
+      updateProposalRow(db2, pid, { status: u === 3 ? "failed" : "undone", decided_at: (22 + u) * 1000 + 600 });
+      insertBackupStep(db2, {
+        proposalId: pid,
+        runId: lk.runId,
+        step: 1,
+        targetKind: "memory",
+        targetRef: `mem_u_${u}`,
+        op: "update",
+        createdAt: (22 + u) * 1000 + 600,
+      });
+    }
+    rotateBackups(db2);
+    // All 20 applied runs (indices 2..21) must still be preserved; undone/failed backups purged
+    assert.equal(listBackupsForProposal(db2, runProposalIds[2]).length, 1);
+    assert.equal(listBackupsForProposal(db2, runProposalIds[21]).length, 1);
+    for (const uid of undoneIds) {
+      assert.equal(listBackupsForProposal(db2, uid).length, 0);
+    }
     db2.close();
   } finally {
     db.close();

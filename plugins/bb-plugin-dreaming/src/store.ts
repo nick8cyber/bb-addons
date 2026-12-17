@@ -763,13 +763,15 @@ export function listRecentBackups(db: Database.Database, limit = 200): DreamBack
  */
 export function rotateBackups(db: Database.Database): number {
   const tx = db.transaction(() => {
-    // Keep last 20 distinct runs that have backups (ordered by latest backup created_at / run_id DESC)
+    // Keep last 20 distinct runs that have backups for applied/auto_applied proposals (§3.4)
     const keptRunRows = db
       .prepare(
-        `SELECT b.run_id
-         FROM dream_backups b
-         GROUP BY b.run_id
-         ORDER BY MAX(b.created_at) DESC, b.run_id DESC
+        `SELECT p.run_id
+         FROM dream_proposals p
+         WHERE p.status IN ('applied', 'auto_applied')
+           AND EXISTS (SELECT 1 FROM dream_backups b WHERE b.proposal_id = p.id)
+         GROUP BY p.run_id
+         ORDER BY MAX(COALESCE(p.decided_at, p.created_at)) DESC, p.run_id DESC
          LIMIT ?`,
       )
       .all(BACKUP_MAX_RUNS) as Array<{ run_id: number }>;
@@ -794,25 +796,15 @@ export function rotateBackups(db: Database.Database): number {
       }
     }
 
-    // Delete all backup rows whose proposal_id is NOT in keptProposals AND
-    // (proposal is applied/auto_applied OR its run is outside keptRuns)
+    // Delete all backup sets whose proposal_id is not in keptProposals (including undone/failed)
     const allBackupProposals = db
-      .prepare(
-        `SELECT DISTINCT b.proposal_id, b.run_id, p.status
-         FROM dream_backups b
-         LEFT JOIN dream_proposals p ON p.id = b.proposal_id`,
-      )
-      .all() as Array<{ proposal_id: number; run_id: number; status: ProposalStatus | null }>;
+      .prepare(`SELECT DISTINCT proposal_id FROM dream_backups`)
+      .all() as Array<{ proposal_id: number }>;
 
     let deletedRows = 0;
     const delStmt = db.prepare(`DELETE FROM dream_backups WHERE proposal_id = ?`);
     for (const entry of allBackupProposals) {
-      const keep =
-        entry.status === "applied" || entry.status === "auto_applied"
-          ? keptProposals.has(entry.proposal_id)
-          : keptRuns.has(entry.run_id) && keptProposals.size < BACKUP_MAX_PROPOSALS;
-      // For undone/failed proposals, also keep within run/proposal cap or drop if exceeding 50 proposals overall
-      if (!keep) {
+      if (!keptProposals.has(entry.proposal_id)) {
         const res = delStmt.run(entry.proposal_id);
         deletedRows += res.changes;
       }

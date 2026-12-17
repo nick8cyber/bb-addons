@@ -5,6 +5,7 @@ import {
   parseSynthesisOutput,
   resolveSynthPermissionMode,
   runSynthesis,
+  waitForIdle,
   type ProvidersModelsApi,
   type SynthThreadsApi,
 } from "../src/synthesizer.js";
@@ -323,4 +324,114 @@ test("D4 synthesizer: strict schema parsing rejects non-JSON, extra fields, unkn
   );
   assert.equal(built.ok, false);
   if (!built.ok) assert.equal(built.error, "prompt-over-budget");
+});
+
+test("D4 synthesizer: waitForIdle retries next chunk on { matched: false }, detects error and timeout", async () => {
+  // 1. { matched: false } x2 -> { matched: true } succeeds
+  let clock = 1000;
+  let waitCalls = 0;
+  let getCalls = 0;
+  const okRes = await waitForIdle(
+    {
+      async wait({ timeoutMs }) {
+        waitCalls++;
+        clock += timeoutMs;
+        if (waitCalls < 3) return { matched: false };
+        return { matched: true };
+      },
+      async get() {
+        getCalls++;
+        return { status: "active" };
+      },
+    },
+    "thr_long",
+    180_000,
+    { chunkMs: 60_000, nowFn: () => clock },
+  );
+  assert.deepEqual(okRes, { ok: true });
+  assert.equal(waitCalls, 3);
+  assert.equal(getCalls, 2);
+
+  // 2. { matched: false } until deadline expires -> synth-timeout
+  let clock2 = 1000;
+  let waitCalls2 = 0;
+  const timeoutRes = await waitForIdle(
+    {
+      async wait({ timeoutMs }) {
+        waitCalls2++;
+        clock2 += timeoutMs;
+        return { matched: false };
+      },
+      async get() {
+        return { status: "active" };
+      },
+    },
+    "thr_stuck",
+    120_000,
+    { chunkMs: 60_000, nowFn: () => clock2 },
+  );
+  assert.deepEqual(timeoutRes, { ok: false, error: "synth-timeout" });
+  assert.equal(waitCalls2, 2);
+
+  // 3. { matched: false } followed by status error -> synth-error
+  let clock3 = 1000;
+  const errRes = await waitForIdle(
+    {
+      async wait({ timeoutMs }) {
+        clock3 += timeoutMs;
+        return { matched: false };
+      },
+      async get() {
+        return { status: "error" };
+      },
+    },
+    "thr_err",
+    180_000,
+    { chunkMs: 60_000, nowFn: () => clock3 },
+  );
+  assert.deepEqual(errRes, { ok: false, error: "synth-error" });
+
+  // 4. End-to-end runSynthesis succeeds when chunk 1 returns { matched: false } and chunk 2 returns { matched: true }
+  let synthWaitCalls = 0;
+  let stops = 0;
+  let archives = 0;
+  const synthRes = await runSynthesis({
+    runId: 9,
+    projectId: "proj_demo",
+    prompt: "hello",
+    promptFileHashes: {},
+    providerId: "agy",
+    model: "gemini-4-neon",
+    reasoningLevel: "high",
+    serviceTier: "default",
+    synthTimeoutMinutes: 5,
+    providers: {
+      async models() {
+        return {
+          providers: [{ id: "agy", available: true, capabilities: { permissionModes: ["accept-edits"] } }],
+        };
+      },
+    },
+    threads: {
+      spawn: async () => ({ id: "thr_multi_chunk" }),
+      wait: async () => {
+        synthWaitCalls++;
+        return synthWaitCalls === 1 ? { matched: false } : { matched: true };
+      },
+      get: async () => ({ status: "active" }),
+      output: async () => ({ output: validResponseJson() }),
+      stop: async () => {
+        stops++;
+      },
+      archive: async () => {
+        archives++;
+      },
+    },
+    logCleanup: () => {},
+    waitChunkMs: 10,
+  });
+  assert.equal(synthRes.ok, true);
+  assert.equal(synthWaitCalls, 2);
+  assert.equal(stops, 1);
+  assert.equal(archives, 1);
 });

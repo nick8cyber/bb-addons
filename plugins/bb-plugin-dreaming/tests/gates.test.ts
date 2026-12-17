@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import Database from "better-sqlite3";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import plugin from "../server.js";
 import {
   evaluateGates,
   isLocalTimeInWindow,
@@ -11,6 +13,7 @@ import {
 import { parseDreamingSettings, type DreamingSettings } from "../src/settings.js";
 import {
   DREAM_MIGRATIONS,
+  commitRunProposalsAndThemes,
   getRunRow,
   listRunRows,
   recoverStaleLocks,
@@ -255,44 +258,246 @@ test("D3 gates: single-flight lock returns locked, stale running lock becomes fa
   }
 });
 
-test("D3 gates: scheduled run with 0 signals and 0 new threads skips LLM (no-signals)", async () => {
-  const db = createTestDb();
-  try {
-    const now = makeLocalTimeMs(3, 0, 0);
-    let spawnCalled = false;
+test("D3/D6 server integration: scheduled no-signals skips LLM, gates-closed invalidates cache, getProposal uses memory/<name>.md diff header", async () => {
+  const db = new Database(":memory:");
+  let scheduledHandler: (() => Promise<void>) | null = null;
+  let rpcHandlers: Record<string, (input: unknown, ctx: unknown) => Promise<unknown>> = {};
+  const invalidatedTags: string[][] = [];
+  const logErrors: string[] = [];
+  let spawnCalls = 0;
 
-    const tick = await runScheduledSweepTick({
-      db,
-      loadSettings: async () =>
-        makeSettings({
-          scheduleEnabled: true,
-          projectIds: ["proj_demo"],
-          activityMinThreads: 0,
-          activityMinDays: 0,
-        }),
-      listAllProjectIds: async () => ["proj_demo"],
-      threads: makeThreadsApi([]),
-      executeLockedRun: async ({ runId, newThreadsList }) => {
-        const signals: unknown[] = [];
-        if (signals.length === 0 && newThreadsList.length === 0) {
-          updateRun(db, runId, {
-            status: "skipped",
-            skip_reason: "no-signals",
-            finished_at: now + 10,
-          });
-          return;
-        }
-        spawnCalled = true;
+  const nowHour = new Date().getHours();
+  const winStart = `${String(nowHour).padStart(2, "0")}:00`;
+  const winEnd = `${String((nowHour + 2) % 24).padStart(2, "0")}:00`;
+
+  let currentSettings: Record<string, unknown> = {
+    scheduleEnabled: true,
+    projectIds: "proj_demo",
+    knowledgeRoots: "",
+    dreamsExportPath: "",
+    activityMinThreads: 0,
+    activityMinDays: 0,
+    timeGateHours: 1,
+    quietMinutes: 0,
+    windowStart: winStart,
+    windowEnd: winEnd,
+    scanClaudeMemory: false,
+  };
+
+  const mockBb = {
+    settings: {
+      define() {
+        return {
+          async get() {
+            return currentSettings;
+          },
+          onChange() {
+            return () => {};
+          },
+        };
       },
-      nowFn: () => now,
+    },
+    storage: {
+      database() {
+        return db;
+      },
+      migrate(targetDb: Database.Database, migrations: readonly string[]) {
+        for (const sql of migrations) targetDb.exec(sql);
+      },
+    },
+    background: {
+      schedule(_name: string, _cron: string, fn: () => Promise<void>) {
+        scheduledHandler = fn;
+      },
+    },
+    rpc: {
+      register(_contract: unknown, handlers: Record<string, (input: unknown, ctx: unknown) => Promise<unknown>>) {
+        rpcHandlers = handlers;
+      },
+      experimental_invalidate(tags: readonly string[]) {
+        invalidatedTags.push([...tags]);
+      },
+    },
+    cli: {
+      register() {},
+    },
+    log: {
+      info() {},
+      warn() {},
+      error(msg: string) {
+        logErrors.push(msg);
+      },
+    },
+    sdk: {
+      projects: {
+        async list() {
+          return [{ id: "proj_demo", sources: [] }];
+        },
+        async get() {
+          return { id: "proj_demo", sources: [] };
+        },
+      },
+      plugins: {
+        async callRpc() {
+          return { memories: [] };
+        },
+      },
+      providers: {
+        async models() {
+          return { providers: [] };
+        },
+      },
+      threads: {
+        async list() {
+          return [];
+        },
+        async listRunning() {
+          return [];
+        },
+        async spawn() {
+          spawnCalls++;
+          return { id: "thr_should_not_spawn" };
+        },
+        async wait() {
+          return { matched: true };
+        },
+        async get() {
+          return { status: "idle" };
+        },
+        async output() {
+          return { output: null };
+        },
+        async stop() {},
+        async archive() {},
+      },
+    },
+  } as unknown as BbPluginApi;
+
+  try {
+    await plugin(mockBb);
+    const runTick = scheduledHandler as (() => Promise<void>) | null;
+    assert.ok(runTick, "dream-sweep handler must be registered");
+
+    // 1. Scheduled run with 0 signals and 0 new threads executes real server.ts executeLockedRun -> skipped/no-signals, 0 spawns
+    await runTick();
+    assert.deepEqual(logErrors, []);
+    assert.equal(spawnCalls, 0);
+    const runsAfterNoSignals = listRunRows(db, 10);
+    assert.equal(runsAfterNoSignals.length, 1);
+    assert.equal(runsAfterNoSignals[0].status, "skipped");
+    assert.equal(runsAfterNoSignals[0].skip_reason, "no-signals");
+
+    // 2. Scheduled tick with gates closed (activityMinThreads: 99) invalidates dreaming:runs and dreaming:diary
+    invalidatedTags.length = 0;
+    currentSettings = { ...currentSettings, activityMinThreads: 99, activityMinDays: 2 };
+    await runTick();
+    const runsAfterClosed = listRunRows(db, 10);
+    assert.equal(runsAfterClosed.length, 2);
+    assert.equal(runsAfterClosed[0].status, "skipped");
+    assert.equal(runsAfterClosed[0].skip_reason, "gates-closed");
+    const flatTags = invalidatedTags.flat();
+    assert.ok(flatTags.includes("dreaming:runs"));
+    assert.ok(flatTags.includes(`dreaming:run:${runsAfterClosed[0].id}`));
+    assert.ok(flatTags.includes("dreaming:diary"));
+
+    // 3. getProposal builds unifiedPatch headers with memory/<name>.md for update, prune, merge, pinned.conflict
+    const runId = runsAfterClosed[0].id;
+    const inserted = commitRunProposalsAndThemes(db, {
+      runId,
+      themesJson: "[]",
+      proposals: [
+        {
+          runId,
+          projectId: "proj_demo",
+          kind: "memory.update",
+          semanticTitle: "Update note",
+          themeId: "t1",
+          rationale: "r",
+          payloadJson: JSON.stringify({ memoryId: "mem_1", expectedVersion: 1, summary: "New" }),
+          beforeJson: JSON.stringify({ id: "mem_1", name: "deploy-rule" }),
+          afterJson: JSON.stringify({ id: "mem_1", name: "deploy-rule" }),
+          beforeText: "old line\n",
+          afterText: "new line\n",
+          signalsJson: "{}",
+          score: 80,
+          evidenceRefsJson: "[]",
+          fingerprint: "fp-hdr-update",
+          createdAt: 1000,
+        },
+        {
+          runId,
+          projectId: "proj_demo",
+          kind: "memory.merge",
+          semanticTitle: "Merge notes",
+          themeId: "t1",
+          rationale: "r",
+          payloadJson: JSON.stringify({ keepId: "mem_1", mergeIds: ["mem_2"] }),
+          beforeJson: JSON.stringify({ keep: { id: "mem_1", name: "canonical-rule" }, merge: [] }),
+          afterJson: JSON.stringify({ keep: { id: "mem_1", name: "canonical-rule" } }),
+          beforeText: "a\n",
+          afterText: "b\n",
+          signalsJson: "{}",
+          score: 80,
+          evidenceRefsJson: "[]",
+          fingerprint: "fp-hdr-merge",
+          createdAt: 1001,
+        },
+        {
+          runId,
+          projectId: "proj_demo",
+          kind: "memory.prune",
+          semanticTitle: "Prune note",
+          themeId: "t1",
+          rationale: "r",
+          payloadJson: JSON.stringify({ memoryId: "mem_3", expectedVersion: 1 }),
+          beforeJson: JSON.stringify({ id: "mem_3", name: "obsolete-rule" }),
+          afterJson: JSON.stringify(null),
+          beforeText: "gone\n",
+          afterText: "",
+          signalsJson: "{}",
+          score: 80,
+          evidenceRefsJson: "[]",
+          fingerprint: "fp-hdr-prune",
+          createdAt: 1002,
+        },
+        {
+          runId,
+          projectId: "proj_demo",
+          kind: "pinned.conflict",
+          semanticTitle: "Pinned conflict",
+          themeId: "t1",
+          rationale: "r",
+          payloadJson: JSON.stringify({ memoryId: "mem_4", expectedVersion: 1, conflictType: "broken-path", suggested: {} }),
+          beforeJson: JSON.stringify({ id: "mem_4", name: "pinned-policy" }),
+          afterJson: JSON.stringify({ id: "mem_4", name: "pinned-policy" }),
+          beforeText: "same\n",
+          afterText: "changed\n",
+          signalsJson: "{}",
+          score: 80,
+          evidenceRefsJson: "[]",
+          fingerprint: "fp-hdr-pinned",
+          createdAt: 1003,
+        },
+      ],
+      initialDroppedCount: 0,
+      now: 1000,
     });
 
-    assert.equal(tick.status, "started");
-    assert.equal(spawnCalled, false);
-    if (tick.status === "started") {
-      const row = getRunRow(db, tick.runId);
-      assert.equal(row?.status, "skipped");
-      assert.equal(row?.skip_reason, "no-signals");
+    const expectedNames = ["deploy-rule", "canonical-rule", "obsolete-rule", "pinned-policy"];
+    for (let i = 0; i < expectedNames.length; i++) {
+      const detail = (await rpcHandlers.getProposal(
+        { id: inserted.insertedIds[i] },
+        { experimental_caller: { kind: "client" } },
+      )) as { proposal: { unifiedPatch: string } | null };
+      assert.ok(detail.proposal, `Proposal #${i} must exist`);
+      assert.ok(
+        detail.proposal.unifiedPatch.includes(`--- a/memory/${expectedNames[i]}.md`),
+        `Expected memory/${expectedNames[i]}.md in patch header, got:\n${detail.proposal.unifiedPatch}`,
+      );
+      assert.ok(
+        detail.proposal.unifiedPatch.includes(`+++ b/memory/${expectedNames[i]}.md`),
+        `Expected +++ b/memory/${expectedNames[i]}.md in patch header`,
+      );
     }
   } finally {
     db.close();

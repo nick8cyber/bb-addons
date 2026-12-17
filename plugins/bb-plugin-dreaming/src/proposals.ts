@@ -822,15 +822,25 @@ export async function validateDrafts(
       continue;
     }
 
-    const normalizedEvidence: EvidenceRef[] = draft.evidenceRefs.map((e) => {
-      if (e.type !== "file") return e;
+    const normalizedEvidence: EvidenceRef[] = [];
+    for (const e of draft.evidenceRefs) {
+      if (e.type !== "file") {
+        normalizedEvidence.push(e);
+        continue;
+      }
       const norm = normalizePromptDocRef(e.ref, {
         knowledgeRoots: ctx.knowledgeRoots,
         includedKbDocs: ctx.includedKbDocs,
         includedContractPaths: ctx.includedContractPaths,
       });
-      return norm ? { ...e, ref: norm } : e;
-    });
+      if (norm !== null) {
+        normalizedEvidence.push({ ...e, ref: norm });
+      }
+    }
+    if (normalizedEvidence.length === 0) {
+      dropped.push({ kind: draft.kind, reason: "invalid-evidence" });
+      continue;
+    }
 
     let finalKind: ProposalKind = draft.kind;
     let payload: Record<string, unknown>;

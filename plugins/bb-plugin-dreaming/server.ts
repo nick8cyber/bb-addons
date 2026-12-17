@@ -144,8 +144,21 @@ function toProposalDetail(row: DreamProposalRow) {
     const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
     if (row.kind === "kb.patch" && typeof payload.relPath === "string") {
       label = payload.relPath;
-    } else if (typeof payload.name === "string") {
+    } else if (typeof payload.name === "string" && payload.name.length > 0) {
       label = `memory/${payload.name}.md`;
+    } else {
+      const before = parseJsonSafe<Record<string, unknown>>(row.before_json, {});
+      const keep = before.keep as Record<string, unknown> | undefined;
+      if (typeof before.name === "string" && before.name.length > 0) {
+        label = `memory/${before.name}.md`;
+      } else if (keep && typeof keep.name === "string" && keep.name.length > 0) {
+        label = `memory/${keep.name}.md`;
+      } else {
+        const after = parseJsonSafe<Record<string, unknown>>(row.after_json, {});
+        if (typeof after.name === "string" && after.name.length > 0) {
+          label = `memory/${after.name}.md`;
+        }
+      }
     }
   } catch {
     // keep default label
@@ -777,7 +790,7 @@ export default async function plugin(bb: BbPluginApi) {
   // 5. Background schedule (§6.1) — registered always, no-op when scheduleEnabled === false
   bb.background.schedule("dream-sweep", DREAM_SWEEP_CRON, async () => {
     try {
-      await runScheduledSweepTick({
+      const tick = await runScheduledSweepTick({
         db,
         loadSettings: () => loadSettings(false),
         listAllProjectIds: async () => {
@@ -826,6 +839,9 @@ export default async function plugin(bb: BbPluginApi) {
           });
         },
       });
+      if (tick.status === "skipped" && tick.skipReason === "gates-closed" && tick.runId !== undefined) {
+        invalidate(["dreaming:runs", `dreaming:run:${tick.runId}`, "dreaming:diary"]);
+      }
     } catch (err) {
       bb.log.error(`[dreaming] Scheduled dream-sweep error: ${String(err)}`);
     }

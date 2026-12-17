@@ -420,10 +420,24 @@ export async function waitForIdle(
       return { ok: false, error: "synth-timeout" };
     }
     const thisChunk = Math.min(chunkMs, remaining);
+    let waitExpired = false;
     try {
-      await threads.wait({ threadId, status: "idle", timeoutMs: thisChunk });
-      return { ok: true };
+      const waited: unknown = await threads.wait({ threadId, status: "idle", timeoutMs: thisChunk });
+      if (
+        typeof waited === "object" &&
+        waited !== null &&
+        "matched" in waited &&
+        (waited as { matched: unknown }).matched === false
+      ) {
+        waitExpired = true;
+      } else {
+        return { ok: true };
+      }
     } catch {
+      waitExpired = true;
+    }
+
+    if (waitExpired) {
       const info = await threads.get({ threadId });
       if (info.status === "error") {
         return { ok: false, error: "synth-error" };

@@ -244,3 +244,51 @@ test("D2 scanner: detects broken paths (disk & HEAD), broken links/wikilinks, st
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("D2 scanner: loadContracts checks relPath, not ancestor segments of projectRepoRoot", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "dreaming-scan-ancestor-"));
+  try {
+    // Repo located inside a parent directory containing `docs/specs`
+    const repoDir = path.join(tmp, "docs", "specs", "my-repo");
+    await mkdir(path.join(repoDir, "src"), { recursive: true });
+    await writeFile(path.join(repoDir, "AGENTS.md"), "# Agent Rules\n", "utf8");
+    await writeFile(path.join(repoDir, "src", "app.ts"), "export const x = 1;\n", "utf8");
+
+    await execFileAsync("git", ["init", "-q"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await execFileAsync("git", ["add", "AGENTS.md", "src/app.ts"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+    const memoryClient: MemoryClient = {
+      async listMemories() {
+        return [];
+      },
+      async updateMemory() {
+        throw new Error("not used");
+      },
+      async deleteMemory() {
+        throw new Error("not used");
+      },
+      async createMemory() {
+        throw new Error("not used");
+      },
+    };
+
+    const scan = await runPreScan({
+      projectId: "proj_demo",
+      projectRepoRoot: repoDir,
+      knowledgeRoots: [],
+      scanClaudeMemory: false,
+      claudeMemoryRoots: [],
+      memoryClient,
+    });
+
+    assert.deepEqual(
+      scan.contracts.map((c) => c.relPath),
+      ["AGENTS.md"],
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

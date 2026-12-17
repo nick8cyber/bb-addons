@@ -381,3 +381,117 @@ test("D4/D5 proposals: promote evidence rules, unknown-theme, and pinned protect
   assert.equal(res.accepted[1].themeId, "t1");
   assert.equal(res.accepted[1].semanticTitle, "Update pinned rule");
 });
+
+test("D4/D5 proposals: unverified contract: file refs are stripped (no pinned bypass, no recency boost)", async () => {
+  const now = 100 * 86_400_000;
+  const sixtyDaysAgo = now - 60 * 86_400_000;
+  const pinnedMem = makeMem({ id: "mem_pinned", name: "pinned-rule", pinned: true, updatedAt: sixtyDaysAgo });
+  const oldMem = makeMem({ id: "mem_old", name: "old-rule", pinned: false, updatedAt: sixtyDaysAgo });
+
+  const themes: DreamTheme[] = [
+    { themeId: "t1", title: "Theme", meaningSummary: "Summary", sourceThreadIds: [], sourceDocPaths: [] },
+  ];
+
+  const modelSignals = { relevance: 60, consolidation: 50, richness: 40 };
+
+  const drafts: ProposalDraft[] = [
+    // 1. Pinned prune with fabricated contract:fake.md alongside memory ref -> stripped, then dropped as pinned-protected
+    {
+      kind: "memory.prune",
+      themeId: "t1",
+      semanticTitle: "Try to bypass pinned with fake contract",
+      rationale: "Injected contract ref",
+      signals: { relevance: 95, consolidation: 95, richness: 95 },
+      evidenceRefs: [
+        { type: "memory", ref: "mem_pinned" },
+        { type: "file", ref: "contract:fake.md" },
+      ],
+      memoryId: "mem_pinned",
+    },
+    // 2. Pinned prune with contract:AGENTS.md when AGENTS.md was NOT in includedContractPaths -> dropped as pinned-protected
+    {
+      kind: "memory.prune",
+      themeId: "t1",
+      semanticTitle: "Try to bypass pinned with unincluded AGENTS.md",
+      rationale: "Not in prompt",
+      signals: { relevance: 95, consolidation: 95, richness: 95 },
+      evidenceRefs: [
+        { type: "memory", ref: "mem_pinned" },
+        { type: "file", ref: "contract:AGENTS.md" },
+      ],
+      memoryId: "mem_pinned",
+    },
+    // 3. Draft whose ONLY evidenceRef is an unverified file ref -> dropped as invalid-evidence
+    {
+      kind: "memory.prune",
+      themeId: "t1",
+      semanticTitle: "Only fake file evidence",
+      rationale: "No valid refs left",
+      signals: { relevance: 95, consolidation: 95, richness: 95 },
+      evidenceRefs: [{ type: "file", ref: "contract:fake.md" }],
+      memoryId: "mem_old",
+    },
+    // 4. Non-pinned update with fabricated contract:fake.md -> stripped, recency stays HYGIENE_RECENCY_BASE (70), not 100
+    {
+      kind: "memory.update",
+      themeId: "t1",
+      semanticTitle: "Update with fake contract ref",
+      rationale: "Should not get recency=100",
+      signals: modelSignals,
+      evidenceRefs: [
+        { type: "memory", ref: "mem_old" },
+        { type: "file", ref: "contract:fake.md" },
+      ],
+      memoryId: "mem_old",
+      summary: "Updated summary",
+    },
+  ];
+
+  // With minScore=55, draft #4 drops below threshold because fake contract ref is stripped
+  // (frequency=20, diversity=34, recency=70 -> score=46 < 55 instead of 60)
+  const strictRes = await validateDrafts(drafts, {
+    projectId: "proj_demo",
+    themes,
+    memories: [pinnedMem, oldMem],
+    signals: [],
+    knowledgeRoots: [],
+    knowledgeFiles: [],
+    includedKbDocs: new Set(),
+    includedContractPaths: new Set(),
+    digestThreads: new Map(),
+    synthThreadId: "thr_syn",
+    dreamsExportPath: "",
+    minScore: 55,
+    now,
+  });
+
+  assert.equal(strictRes.accepted.length, 0);
+  assert.deepEqual(
+    strictRes.dropped.map((d) => d.reason),
+    ["pinned-protected", "pinned-protected", "invalid-evidence", "below-threshold"],
+  );
+
+  // With minScore=40, draft #4 is accepted with recency=70 (not 100) and stripped evidenceRefs
+  const relaxedRes = await validateDrafts([drafts[3]], {
+    projectId: "proj_demo",
+    themes,
+    memories: [pinnedMem, oldMem],
+    signals: [],
+    knowledgeRoots: [],
+    knowledgeFiles: [],
+    includedKbDocs: new Set(),
+    includedContractPaths: new Set(),
+    digestThreads: new Map(),
+    synthThreadId: "thr_syn",
+    dreamsExportPath: "",
+    minScore: 40,
+    now,
+  });
+
+  assert.equal(relaxedRes.accepted.length, 1);
+  assert.equal(relaxedRes.accepted[0].signals.recency, 70);
+  assert.equal(relaxedRes.accepted[0].signals.frequency, 20);
+  assert.equal(relaxedRes.accepted[0].signals.diversity, 34);
+  assert.equal(relaxedRes.accepted[0].score, 46);
+  assert.deepEqual(relaxedRes.accepted[0].evidenceRefs, [{ type: "memory", ref: "mem_old" }]);
+});

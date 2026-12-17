@@ -340,8 +340,8 @@ async function loadContracts(
   const sorted = [...gitTreeFiles].sort();
 
   for (const relPath of sorted) {
+    if (!isContractPath(relPath)) continue;
     const absPath = path.join(projectRepoRoot, relPath);
-    if (!isContractPath(absPath)) continue;
     try {
       const st = await lstat(absPath);
       if (st.isSymbolicLink() || !st.isFile()) continue;

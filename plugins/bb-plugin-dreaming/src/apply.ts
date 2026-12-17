@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import {
@@ -371,10 +371,22 @@ export async function applyProposal(
       return { id, outcome: nextStatus };
     };
 
+    const insertedBackupIds: number[] = [];
     const completedBackupIds: number[] = [];
+
+    const recordBackupStep = (input: Parameters<typeof insertBackupStep>[1]): number => {
+      const bid = insertBackupStep(deps.db, input);
+      insertedBackupIds.push(bid);
+      return bid;
+    };
 
     const compensateAfterFailure = async (err: unknown): Promise<ApplyProposalResult> => {
       const msg = err instanceof Error ? err.message : String(err);
+      for (const bid of insertedBackupIds) {
+        if (!completedBackupIds.includes(bid)) {
+          deps.db.prepare(`DELETE FROM dream_backups WHERE id = ?`).run(bid);
+        }
+      }
       if (completedBackupIds.length === 0 && isVersionOrNotFoundError(err)) {
         return markStale(msg);
       }
@@ -433,7 +445,7 @@ export async function applyProposal(
           return markStale("sha256-mismatch");
         }
 
-        const backupId = insertBackupStep(deps.db, {
+        const backupId = recordBackupStep({
           proposalId: id,
           runId: row.run_id,
           step: 1,
@@ -474,6 +486,7 @@ export async function applyProposal(
         });
 
         try {
+          await mkdir(path.dirname(guard.canonicalPath), { recursive: true });
           await writeFile(guard.canonicalPath, p.content, { flag: "wx", encoding: "utf8" });
           completeBackupStep(deps.db, backupId, { afterSha256: p.afterSha256 });
           completedBackupIds.push(backupId);
@@ -547,7 +560,7 @@ export async function applyProposal(
       }
 
       try {
-        const bKeep = insertBackupStep(deps.db, {
+        const bKeep = recordBackupStep({
           proposalId: id,
           runId: row.run_id,
           step: 1,
@@ -572,7 +585,7 @@ export async function applyProposal(
 
         let stepNum = 2;
         for (const rec of mergeRecs) {
-          const bDel = insertBackupStep(deps.db, {
+          const bDel = recordBackupStep({
             proposalId: id,
             runId: row.run_id,
             step: stepNum++,
@@ -613,7 +626,7 @@ export async function applyProposal(
       }
 
       try {
-        const backupId = insertBackupStep(deps.db, {
+        const backupId = recordBackupStep({
           proposalId: id,
           runId: row.run_id,
           step: 1,
@@ -665,7 +678,7 @@ export async function applyProposal(
       }
 
       try {
-        const backupId = insertBackupStep(deps.db, {
+        const backupId = recordBackupStep({
           proposalId: id,
           runId: row.run_id,
           step: 1,
@@ -740,7 +753,7 @@ export async function applyProposal(
       }
 
       try {
-        const backupId = insertBackupStep(deps.db, {
+        const backupId = recordBackupStep({
           proposalId: id,
           runId: row.run_id,
           step: 1,

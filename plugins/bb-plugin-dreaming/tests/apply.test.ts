@@ -497,6 +497,39 @@ test("D5/D6 apply edge cases: stale version, stale sha256, symlink swap before a
     assert.equal(partRes.outcome, "failed");
     assert.equal(env.store.get("mem_2")?.summary, "Original summary", "Step 1 must be rolled back");
     assert.equal(env.store.has("mem_3"), true);
+    // Step 2 (failed deleteMemory) must NOT leave an orphan dream_backups row with after_json = NULL
+    const partialBackups = listBackupsForProposal(db, pPartial);
+    assert.equal(
+      partialBackups.some((b) => b.step === 2),
+      false,
+      "Failed delete step must not leave an orphan backup row",
+    );
+    assert.equal(partialBackups.length, 1);
+    assert.notEqual(partialBackups[0].restored_at, null);
+
+    // kb.patch mode: "create" inside a nonexistent nested subdirectory creates parent dirs & undoes cleanly
+    const nestedContent = "# Nested Guide\n\nCreated inside a new directory.\n";
+    const pNestedCreate = insertProposal(
+      db,
+      runId,
+      "kb.patch",
+      {
+        rootPath: accepted[0],
+        relPath: "nested/deep/new-note.md",
+        mode: "create",
+        beforeSha256: null,
+        afterSha256: sha256(nestedContent),
+        content: nestedContent,
+      },
+      "fp-nested-kb-create",
+    );
+    const nestedApply = await applyProposal(pNestedCreate, {}, deps);
+    assert.equal(nestedApply.outcome, "applied");
+    const nestedPath = path.join(accepted[0], "nested", "deep", "new-note.md");
+    assert.equal(await readFile(nestedPath, "utf8"), nestedContent);
+    const nestedUndo = await undoProposal(pNestedCreate, deps);
+    assert.equal(nestedUndo.outcome, "undone");
+    await assert.rejects(() => readFile(nestedPath, "utf8"));
 
     // Post-apply edit -> undo-conflict without modifying state
     const pConflict = insertProposal(
