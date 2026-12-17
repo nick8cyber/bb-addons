@@ -21,10 +21,6 @@ import type {
   TaskTransitionRow,
 } from "./store.js";
 import { normalizeTaskKey } from "./store.js";
-import { DatabaseSync } from "node:sqlite";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import {
   DEFAULT_MAX_REVIEW_ROUNDS,
   resolveTransition,
@@ -1434,7 +1430,7 @@ export async function syncShadowTerminalStatuses(
   deps: {
     getMode: (projectId?: string | null) => WorkGraphMode;
     getTrackerStatus?: TrackerStatusFn;
-    /** §32.5 п. 5 (PLUG-535): пакетное чтение статусов (одно открытие SQLite на батч). */
+    /** §32.5 п. 5 (PLUG-535, r34.60): пакетное чтение статусов через общий клиент RPC. */
     getTrackerStatuses?: TrackerStatusBatchFn;
     now?: () => number;
     log?: Log;
@@ -1495,8 +1491,8 @@ export async function syncShadowTerminalStatuses(
 
   // 3. Применение терминальных статусов
   for (const { task, at } of selected) {
-    if (!deps.getTrackerStatuses && !statusMap.has(task.task_key)) continue;
     const raw = statusMap.get(task.task_key);
+    if (raw === undefined) continue;
     checked++;
     const terminal = normalizeTrackerStatus(raw);
     if (!terminal) continue;
@@ -1518,266 +1514,6 @@ export async function syncShadowTerminalStatuses(
     if (tr.ok) synced.push({ taskKey: fresh.task_key, status: terminal });
   }
   return { checked, synced };
-}
-
-/**
- * §5.6 п. 1.1 (PLUG-453, r34.32): каноническая цепочка разрешения пути к SQLite базе трекера.
- * 1) tasksDbPath (явный параметр, приоритет для модульных тестов);
- * 2) process.env.BB_TASKS_DB_PATH (если задана и не пуста);
- * 3) experimental_dataDir / bb.server.experimental_dataDir -> plugins/tasks/data.db;
- * 4) process.env.BB_DATA_DIR -> plugins/tasks/data.db;
- * 5) ~/.bb/plugins/tasks/data.db (дефолтный путь).
- */
-export function resolveTasksDbPath(
-  tasksDbPath?: string | null,
-  experimentalDataDir?: string | null,
-): string {
-  if (tasksDbPath && typeof tasksDbPath === "string" && tasksDbPath.trim()) {
-    return tasksDbPath.trim();
-  }
-  const envTasksDb = process.env.BB_TASKS_DB_PATH;
-  if (envTasksDb && envTasksDb.trim()) {
-    return envTasksDb.trim();
-  }
-  let expDataDir: unknown = experimentalDataDir;
-  if (!expDataDir) {
-    try {
-      expDataDir = (globalThis as any)?.bb?.server?.experimental_dataDir;
-    } catch {
-      expDataDir = undefined;
-    }
-  }
-  if (expDataDir && typeof expDataDir === "string" && expDataDir.trim()) {
-    return join(expDataDir.trim(), "plugins", "tasks", "data.db");
-  }
-  const envDataDir = process.env.BB_DATA_DIR;
-  if (envDataDir && envDataDir.trim()) {
-    return join(envDataDir.trim(), "plugins", "tasks", "data.db");
-  }
-  return join(homedir(), ".bb", "plugins", "tasks", "data.db");
-}
-
-/**
- * §5.6 п. 1.1 (PLUG-453, r34.32): канонический разбор ключа BB Tasks.
- * Выполняется до раскрытия пути к SQLite, открытия файла и любого решения
- * о CLI-фоллбэке; невалидный синтаксис — обычный `null`, а не ошибка чтения.
- */
-export function parseTrackerTaskKey(
-  taskKey: string,
-): { prefix: string; number: number } | null {
-  const normKey = taskKey.trim().toUpperCase();
-  const match = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d+)$/.exec(normKey);
-  if (!match) return null;
-  const prefix = match[1]!;
-  const num = Number(match[2]!);
-  if (!Number.isSafeInteger(num) || num < 1) return null;
-  return { prefix, number: num };
-}
-
-/**
- * §5.6 п. 1.1 (PLUG-453, r34.32): прямое чтение статуса задачи трекера из SQLite (read-only).
- * Запрос по PREFIX-NUMBER через tasks JOIN projects с фоллбэком на task_key_aliases.
- * Гарантированное закрытие соединения в finally.
- */
-export function readLocalTrackerTaskStatus(
-  taskKey: string,
-  tasksDbPath?: string,
-  experimentalDataDir?: string,
-): string | null {
-  const parsed = parseTrackerTaskKey(taskKey);
-  if (!parsed) return null;
-  const dbPath = resolveTasksDbPath(tasksDbPath, experimentalDataDir);
-  if (!existsSync(dbPath)) {
-    throw new Error(`Tasks database not found: ${dbPath}`);
-  }
-
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const mainStmt = db.prepare(
-      "SELECT t.status FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.prefix = ? COLLATE NOCASE AND t.number = ? LIMIT 1",
-    );
-    const row = mainStmt.get(parsed.prefix, parsed.number) as { status?: string } | undefined;
-    if (row && typeof row.status === "string") {
-      return row.status;
-    }
-
-    const aliasStmt = db.prepare(
-      "SELECT t.status FROM task_key_aliases a JOIN tasks t ON t.id = a.task_id WHERE a.prefix = ? COLLATE NOCASE AND a.number = ? LIMIT 1",
-    );
-    const aliasRow = aliasStmt.get(parsed.prefix, parsed.number) as { status?: string } | undefined;
-    if (aliasRow && typeof aliasRow.status === "string") {
-      return aliasRow.status;
-    }
-
-    return null;
-  } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {}
-    }
-  }
-}
-
-/**
- * §5.6 п. 1.1 + §32.5 п. 5 (PLUG-535, r34.52): пакетное чтение статусов задач трекера
- * из SQLite (read-only) за одно открытие базы на весь батч.
- * Невалидные ключи отсекаются до раскрытия пути и открытия БД; при отсутствии
- * валидных ключей база не открывается. Соединение закрывается в finally.
- */
-export function readLocalTrackerTaskStatuses(
-  taskKeys: readonly string[],
-  tasksDbPath?: string,
-  experimentalDataDir?: string,
-  opts?: {
-    openDb?: (dbPath: string) => DatabaseSync;
-  },
-): Map<string, string | null> {
-  const result = new Map<string, string | null>();
-  const valid: { key: string; prefix: string; number: number }[] = [];
-  const seen = new Set<string>();
-  for (const key of taskKeys) {
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const parsed = parseTrackerTaskKey(key);
-    if (!parsed) {
-      result.set(key, null);
-      continue;
-    }
-    valid.push({ key, prefix: parsed.prefix, number: parsed.number });
-  }
-  if (valid.length === 0) return result;
-
-  const dbPath = resolveTasksDbPath(tasksDbPath, experimentalDataDir);
-  if (!existsSync(dbPath)) {
-    throw new Error(`Tasks database not found: ${dbPath}`);
-  }
-
-  const openDb =
-    opts?.openDb ?? ((p: string) => new DatabaseSync(p, { open: true, readOnly: true }));
-
-  let db: DatabaseSync | null = null;
-  try {
-    db = openDb(dbPath);
-    const mainStmt = db.prepare(
-      "SELECT t.status FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.prefix = ? COLLATE NOCASE AND t.number = ? LIMIT 1",
-    );
-    const aliasStmt = db.prepare(
-      "SELECT t.status FROM task_key_aliases a JOIN tasks t ON t.id = a.task_id WHERE a.prefix = ? COLLATE NOCASE AND a.number = ? LIMIT 1",
-    );
-    for (const item of valid) {
-      const row = mainStmt.get(item.prefix, item.number) as { status?: string } | undefined;
-      if (row && typeof row.status === "string") {
-        result.set(item.key, row.status);
-        continue;
-      }
-      const aliasRow = aliasStmt.get(item.prefix, item.number) as { status?: string } | undefined;
-      if (aliasRow && typeof aliasRow.status === "string") {
-        result.set(item.key, aliasRow.status);
-        continue;
-      }
-      result.set(item.key, null);
-    }
-    return result;
-  } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {}
-    }
-  }
-}
-
-/** `bb tasks show <KEY> --json` → статус задачи трекера с прямым чтением SQLite и CLI-фоллбэком. */
-export function trackerStatusViaCli(
-  cli: {
-    run(args: string[], opts?: { timeoutMs?: number }): Promise<{ exitCode: number; stdout: string }>;
-  },
-  opts?: { tasksDbPath?: string; experimentalDataDir?: string },
-): TrackerStatusFn {
-  return async (taskKey) => {
-    if (!parseTrackerTaskKey(taskKey)) return null;
-    const dbPath = resolveTasksDbPath(opts?.tasksDbPath, opts?.experimentalDataDir);
-    if (existsSync(dbPath)) {
-      try {
-        return readLocalTrackerTaskStatus(taskKey, dbPath);
-      } catch {
-        // прямое чтение выбросило ошибку — аварийный CLI-фоллбэк
-      }
-    }
-    const res = await cli.run(["tasks", "show", taskKey, "--json"], { timeoutMs: 10_000 });
-    if (res.exitCode !== 0 || !res.stdout) return null;
-    try {
-      const parsed = JSON.parse(res.stdout) as { task?: { status?: string }; status?: string };
-      return parsed.task?.status ?? parsed.status ?? null;
-    } catch {
-      return null;
-    }
-  };
-}
-
-/**
- * §32.5 п. 5 (PLUG-535, r34.52): пакетное чтение статусов трекера с прямым
- * SQLite (одно открытие на батч) и аварийным CLI-фоллбэком по ключам батча.
- */
-export function trackerStatusBatchViaCli(
-  cli: {
-    run(args: string[], opts?: { timeoutMs?: number }): Promise<{ exitCode: number; stdout: string }>;
-  },
-  opts?: {
-    tasksDbPath?: string;
-    experimentalDataDir?: string;
-    openDb?: (dbPath: string) => DatabaseSync;
-  },
-): TrackerStatusBatchFn {
-  return async (taskKeys) => {
-    const result = new Map<string, string | null | undefined>();
-    const validKeys: string[] = [];
-    const seen = new Set<string>();
-    for (const taskKey of taskKeys) {
-      if (seen.has(taskKey)) continue;
-      seen.add(taskKey);
-      if (!parseTrackerTaskKey(taskKey)) {
-        result.set(taskKey, null);
-      } else {
-        validKeys.push(taskKey);
-      }
-    }
-    if (validKeys.length === 0) return result;
-
-    const dbPath = resolveTasksDbPath(opts?.tasksDbPath, opts?.experimentalDataDir);
-    if (existsSync(dbPath)) {
-      try {
-        const batch = readLocalTrackerTaskStatuses(
-          validKeys,
-          dbPath,
-          undefined,
-          opts?.openDb ? { openDb: opts.openDb } : undefined,
-        );
-        for (const [k, v] of batch) {
-          result.set(k, v);
-        }
-        return result;
-      } catch {
-        // прямое чтение выбросило ошибку — аварийный CLI-фоллбэк по валидным ключам батча
-      }
-    }
-    for (const taskKey of validKeys) {
-      const res = await cli.run(["tasks", "show", taskKey, "--json"], { timeoutMs: 10_000 });
-      if (res.exitCode !== 0 || !res.stdout) {
-        result.set(taskKey, null);
-        continue;
-      }
-      try {
-        const parsed = JSON.parse(res.stdout) as { task?: { status?: string }; status?: string };
-        result.set(taskKey, parsed.task?.status ?? parsed.status ?? null);
-      } catch {
-        result.set(taskKey, null);
-      }
-    }
-    return result;
-  };
 }
 
 /** Маршрут задачи из трекера (`payload.route`), если он задан. */

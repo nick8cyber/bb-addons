@@ -2,7 +2,7 @@
 title: Фоновая оценка shadow без лишней работы — 5-секундный такт без run-queue при отсутствии strict, мемоизация shadow_eval по ключу состояния и пакетное чтение статусов трекера
 status: accepted
 date: 2026-12-13
-updated: 2026-12-13
+updated: 2026-12-17
 ---
 
 # ADR-0078. Фоновая оценка `shadow`: разведение тактов, мемоизация `shadow_eval` и пакетное чтение трекера
@@ -10,7 +10,7 @@ updated: 2026-12-13
 - **Статус:** принято.
 - **Задача:** PLUG-535.
 - **Связанные спецификации:** [orchestrator.md §32.5](../specs/orchestrator.md) (r34.52, нормативный текст), [orchestrator.md §28.2 п.1 и §5.6 п.1.1](../specs/orchestrator.md) (r34.52), [orchestrator-graph.md §28.2 п.1, §32.5.4, §32.5.10](../specs/orchestrator-graph.md) (r34.52), [договор приёмки PLUG-535](../specs/acceptance/PLUG-535.md) [new].
-- **Связанные решения:** [ADR-0041](0041-orchestrator-shadow-reconcile.md) (наблюдатель-сверка), [ADR-0058](0058-orchestrator-direct-tasks-sqlite-readonly.md) (прямое чтение SQLite трекера).
+- **Связанные решения:** [ADR-0041](0041-orchestrator-shadow-reconcile.md) (наблюдатель-сверка), [ADR-0058](0058-orchestrator-direct-tasks-sqlite-readonly.md) (прямое чтение SQLite трекера; заменено), [ADR-0084](0084-orchestrator-tasks-status-via-rpc.md) (статус трекера через RPC Tasks; заменяет п.5 этого решения).
 
 ## Контекст
 
@@ -33,6 +33,7 @@ updated: 2026-12-13
 3. **Мемоизация `shadow_eval`.** Для каждой записи считается ключ состояния `shadowEvalStateKey` [new]: узел, статус, маршрут, уровень, режим подтверждения, `spec_sha`, `result_sha`, `branch`, `project_id`, `coordinator_thread_id`, счётчики попыток и кругов (`spec_attempts`, `spec_review_rounds`, `code_attempts`, `check_attempts`, `code_review_rounds`, `design_check_rounds`, `release_attempts`), id, статус, `result_sha` и `result_commits` последней раздачи и `mirrorStateHash` [new] (`sha256` канонического JSON `payload` без `shadow_eval`). Все поля строки `task_queue` читаются без ввода-вывода. Часы прохода — `deps.now?.() ?? Date.now()`, один раз на проход: по ним сравнивается окно и ставятся `evaluatedAt` памяти и `shadow_eval.evaluated_at`. Память `shadowEvalMemo` [new] (`task_key` → `{ stateKey, evaluatedAt }`) живёт в процессе сервиса. Если ключ не изменился и окно `shadowEvalMinIntervalMs` [new] (60 000 мс) не истекло, фоновый проход не вызывает гейт, `git`, `bb project list` и `updateTask`. После окна оценка полная, но запись выполняется, только если `shadow_eval` изменился не только в `evaluated_at`.
 4. **Интервал трекера.** В фоне `forceKeys` получают ровно те записи, которые на проходе получат полную оценку: со сменой ключа состояния, без записи в памяти или с истёкшим окном оценки (`now - evaluatedAt >= shadowEvalMinIntervalMs`). Так перед каждой полной оценкой задача сверяется с трекером, и закрытая в трекере задача не получает свежий `would_transition` (orchestrator-graph §32.5.4 п.2), а неизменная запись опрашивается не чаще раза в окно. Остальные незакрытые записи опрашиваются не чаще `trackerSyncMinIntervalMs`.
 5. **Пакетное чтение.** `readLocalTrackerTaskStatuses` [new] открывает SQLite трекера один раз на батч (одно соединение, по одному `prepare` двух запросов). `syncShadowTerminalStatuses` сначала отбирает ключи, затем делает один пакетный вызов `getTrackerStatuses` [new] (`trackerStatusBatchViaCli` [new]). Разбор ключей, цепочка путей и два разрешённых случая CLI-фоллбэка ([ADR-0058](0058-orchestrator-direct-tasks-sqlite-readonly.md)) не меняются.
+   *Заменено (2026-12-17, r34.60, `EXT-TASKS-RPC`, [ADR-0084](0084-orchestrator-tasks-status-via-rpc.md)): `readLocalTrackerTaskStatuses`, `trackerStatusBatchViaCli` и открытие SQLite трекера удалены. `getTrackerStatuses` — один `lookupMany` общего клиента статусов (RPC `tasks.getTaskByKey`) на батч; ключи без ответа на проходе не меняются. Отбор ключей, интервал, `forceKeys` и пп.1–4, 6 этого решения не меняются.*
 6. **Совместимость.** Без переданной памяти (прямой вызов `runRunQueue`, существующие тесты) и при `forceShadowEval: true` поведение `forceKeys`, оценки и записи совпадает с прежним; набор опрашиваемых в трекере записей на явном `run-queue` не меняется. Без `getTrackerStatuses` синхронизация опрашивает трекер по одному ключу, как раньше. Схема БД, настройки, события и i18n не меняются.
 
 ## Рассмотренные альтернативы

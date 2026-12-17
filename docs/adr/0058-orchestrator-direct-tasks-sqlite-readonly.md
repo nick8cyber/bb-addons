@@ -1,12 +1,16 @@
 ---
 title: ADR-0058 — прямое read-only чтение статуса задач трекера из SQLite в orchestrator
-status: accepted
+status: superseded
 date: 2026-12-05
+updated: 2026-12-17
+superseded_by: 0084-orchestrator-tasks-status-via-rpc.md
 ---
 
 # ADR-0058: Прямое read-only чтение статуса задач трекера из SQLite в orchestrator (PLUG-453)
 
 - Связанные спеки: [orchestrator.md §5.6 п. 1.1 и §7](../specs/orchestrator.md) (ревизия 34.32).
+
+> **Заменено (2026-12-17, r34.60, `EXT-TASKS-RPC`): [ADR-0084](0084-orchestrator-tasks-status-via-rpc.md).** Прямое открытие базы Tasks второй копией SQLite (`node:sqlite`) в процессе сервера BB снимает POSIX-блокировки соединения Tasks на тот же файл (SQLite, «How To Corrupt An SQLite Database File», §2.2.1) и совпало с выходами сервера по `SIGBUS` в контрольной точке WAL Tasks. Статус теперь читается RPC `tasks.getTaskByKey` через общий ограниченный клиент. Текст ниже сохранён как история решения r34.32 и больше не действует; действующие правила — orchestrator.md §5.6 п.1.1 (r34.60).
 
 Пути ниже даны от корня репозитория; `<plugin>` — `plugins/bb-plugin-orchestrator`.
 

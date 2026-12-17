@@ -129,12 +129,11 @@ import {
 } from "./spec-gate.js";
 import { resolveTaskProjectId } from "./workgraph.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
-import { existsSync } from "node:fs";
 import {
-  parseTrackerTaskKey,
-  readLocalTrackerTaskStatus,
-  resolveTasksDbPath,
-} from "./shadow-reconcile.js";
+  createTrackerStatusClient,
+  type TrackerLookup,
+  type TrackerStatusClient,
+} from "./tracker-status.js";
 
 /** §5.2 built-in quota text patterns; `routes.*.quotaPatterns` extends. */
 export const BUILTIN_QUOTA_PATTERNS = [
@@ -567,9 +566,8 @@ export interface WatchdogDeps {
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
   /** §18.6 + §41.9 п.4: handoff path (per-project with global fallback). */
   handoffPath?(projectId?: string | null): string;
-  /** §5.6 п. 1.1 (PLUG-453): optional path to SQLite tasks database. */
-  tasksDbPath?: string;
-  /** §5.6 п. 1.1 (PLUG-453): bb.server.experimental_dataDir if available. */
+  trackerStatusClient?: TrackerStatusClient;
+  /** §5.7: data directory for coordinator handoff files. */
   experimentalDataDir?: string;
   /** §6.2–§6.4 (PLUG-486): external worker pool health service for remote quarantine pulls and checkpoints. */
   workerPoolHealth?: WorkerPoolHealth;
@@ -6571,44 +6569,8 @@ ${specNextStep}` : ""),
     return hit.status === "done" || hit.status === "canceled";
   };
 
-  /** §5.6 п. 1.1 (PLUG-453, r34.32): прямое чтение SQLite трекера с аварийным CLI-фоллбэком (15 с). */
-  const trackerTaskStatus = async (
-    taskKey: string,
-  ): Promise<string | null> => {
-    if (!parseTrackerTaskKey(taskKey)) return null;
-    const dbPath = resolveTasksDbPath(
-      deps.tasksDbPath,
-      deps.experimentalDataDir,
-    );
-    if (existsSync(dbPath)) {
-      try {
-        return readLocalTrackerTaskStatus(taskKey, dbPath);
-      } catch (e) {
-        log.warn?.(
-          `orchestrator: direct sqlite tracker read failed for ${taskKey}, falling back to CLI: ${message(e)}`,
-        );
-      }
-    }
-    const res = await deps.bbCli.run(
-      ["tasks", "show", taskKey, "--json"],
-      { timeoutMs: 15_000 },
-    );
-    if (res.exitCode !== 0) {
-      throw new Error(
-        `bb tasks show ${taskKey}: exit ${res.exitCode} ` +
-          (res.stderr || res.stdout).slice(0, 200),
-      );
-    }
-    try {
-      const parsed = JSON.parse(res.stdout) as {
-        task?: { status?: string };
-        status?: string;
-      };
-      return parsed.task?.status ?? parsed.status ?? null;
-    } catch {
-      return null;
-    }
-  };
+  const trackerStatusClient = deps.trackerStatusClient ??
+    createTrackerStatusClient({ plugins: () => null, cli: deps.bbCli, log });
 
   /**
    * §5.6 (r34.1): one repository's upstream check — fetch the target
@@ -6766,69 +6728,52 @@ ${specNextStep}` : ""),
       const byProject = new Map<string | null, DelegationRow[]>();
       const seen = new Set<number>();
       const seenTaskKeys = new Set<string>();
+      const rows: DelegationRow[] = [];
+      const taskKeys: string[] = [];
+      const isTerminal = (status: string | null | undefined) =>
+        status === "done" || status === "canceled";
       for (const threadId of store.orchestratorThreadIds()) {
-        for (const row of store.coordinatorPendingDelegations(
-          threadId,
-          installedAt,
-        )) {
+        for (const row of store.coordinatorPendingDelegations(threadId, installedAt)) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
-          trackerChecked++;
-          // 1) tracker status — deduplicated by seenTaskKeys per pass.
-          if (!seenTaskKeys.has(row.task_key)) {
-            seenTaskKeys.add(row.task_key);
-            const cached = trackerTaskStatusCache.get(row.task_key);
-            const isFresh =
-              cached != null && now() - cached.at < TRACKER_CACHE_TTL_MS;
-            const isTerminal =
-              cached != null &&
-              (cached.status === "done" || cached.status === "canceled");
-            // TTL пропуск — строго для терминальных статусов (done/canceled) или свежих ошибок (backoff).
-            // Нетерминальные статусы (backlog, todo, in_progress, in_review) перечитываются каждый фоновый проход.
-            const skipQuery =
-              isFresh && (isTerminal || cached.error === true);
+          rows.push(row);
+          if (seenTaskKeys.has(row.task_key)) continue;
+          seenTaskKeys.add(row.task_key);
+          const cached = trackerTaskStatusCache.get(row.task_key);
+          if (cached && now() - cached.at < TRACKER_CACHE_TTL_MS &&
+              (isTerminal(cached.status) || cached.error)) continue;
+          taskKeys.push(row.task_key);
+        }
+      }
+      trackerChecked = rows.length;
 
-            if (!skipQuery) {
-              try {
-                const status = await trackerTaskStatus(row.task_key);
-                trackerTaskStatusCache.set(row.task_key, {
-                  status,
-                  error: false,
-                  at: now(),
-                });
-              } catch (e) {
-                if (
-                  cached &&
-                  (cached.status === "done" || cached.status === "canceled")
-                ) {
-                  // Stale-on-error: терминальный статус сохраняется
-                  cached.error = true;
-                  cached.at = now();
-                } else {
-                  // Backoff при ошибке без терминального статуса: { status: null, error: true, at }
-                  trackerTaskStatusCache.set(row.task_key, {
-                    status: null,
-                    error: true,
-                    at: now(),
-                  });
-                }
-                log.warn?.(
-                  `orchestrator: tracker check ${row.task_key}: ${message(e)}`,
-                );
-              }
-            }
-          }
-          if (trackerTaskClosed(row.task_key)) continue;
-          // 2) git upstream check — `done` rows with commits only.
-          if (
-            row.status === "done" &&
-            row.result_sha &&
-            (row.result_commits ?? 0) > 0
-          ) {
-            const list = byProject.get(row.project_id) ?? [];
-            list.push(row);
-            byProject.set(row.project_id, list);
-          }
+      if (taskKeys.length) {
+        let outcomes: Map<string, TrackerLookup>;
+        try {
+          outcomes = await trackerStatusClient.lookupMany(taskKeys, "watchdog");
+        } catch (e) {
+          log.warn?.(`orchestrator: tracker check: ${message(e)}`);
+          outcomes = new Map(taskKeys.map((key) => [key, { kind: "error", reason: "rpc" }]));
+        }
+        for (const [key, outcome] of outcomes) {
+          const cached = trackerTaskStatusCache.get(key);
+          const terminal = isTerminal(cached?.status);
+          if (outcome.kind === "deferred" && !terminal) continue;
+          const failed = outcome.kind === "error" || outcome.kind === "deferred";
+          trackerTaskStatusCache.set(key, {
+            status: outcome.kind === "found" ? outcome.status : failed && terminal ? cached!.status : null,
+            error: failed,
+            at: now(),
+          });
+        }
+      }
+
+      for (const row of rows) {
+        if (trackerTaskClosed(row.task_key)) continue;
+        if (row.status === "done" && row.result_sha && (row.result_commits ?? 0) > 0) {
+          const list = byProject.get(row.project_id) ?? [];
+          list.push(row);
+          byProject.set(row.project_id, list);
         }
       }
       for (const [projectId, rows] of byProject) {
