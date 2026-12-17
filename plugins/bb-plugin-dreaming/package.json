@@ -1,0 +1,37 @@
+{
+  "name": "bb-plugin-dreaming",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "BB Dreaming: nightly consolidation of bb memory and knowledge base with an undoable inbox.",
+  "engines": {
+    "bb": ">=0.48",
+    "bbPluginSdk": ">=0.6.132"
+  },
+  "bb": {
+    "name": "BB Dreaming",
+    "description": "Nightly consolidation of bb memory and knowledge base with an undoable inbox.",
+    "branding": {
+      "icon": "Moon"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --import ./tests/ts-resolver.mjs --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.132",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.11.1",
+    "typescript": "^5.7.0"
+  }
+}
