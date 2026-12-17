@@ -1,0 +1,668 @@
+---
+title: BB Dreaming — консолидация памяти и базы знаний (Pre-Scanner, 3-Gate Scheduler, синтез, Apply/Undo, UI и коннектор оркестратора)
+status: approved
+date: 2026-12-17
+updated: 2026-12-17
+revision: 1.0 (2026-12-17, PLUG-542, ADR-0084 — первоначальная полная спецификация Волны 1 и Волны 2)
+adr: ../adr/0084-dreaming-plugin-architecture.md
+---
+
+# BB Dreaming (`bb-plugin-dreaming`)
+
+Нормативный текст плагина обеих волн. Решения и отвергнутые варианты — [ADR-0084](../adr/0084-dreaming-plugin-architecture.md) [new]. Договор приёмки Волны 1 — [PLUG-542](acceptance/PLUG-542.md) [new]. Ссылки «§N» — на разделы этого документа. Все сущности, которых нет в репозитории на базе, помечены `[new]` и перечислены в разделе «Новые сущности».
+
+**Зачем.** Память агентов (`bb memory`) и файловая база знаний со временем портятся: битые пути, дубли, относительные даты, невынесенные выводы из тредов. Плагин ночью находит дефекты детерминированно, при наличии повода просит модель предложить исправления и складывает их в инбокс. Владелец применяет карточки по одной или пачкой и может откатить любую одним действием. Плагин не меняет плагин оркестратора и не пишет в контракты проекта.
+
+## 0. Термины и разделение на волны
+
+- **Прогон** — одна запись `dream_runs` [new]: Ступень 1 и, если нужно, Ступень 2 для одной области (§0.1).
+- **Сигнал** — детерминированная находка Ступени 1 (§5).
+- **Карточка** — предложение изменения, запись `dream_proposals` [new] (§8).
+- **Корень базы знаний** — абсолютный каталог из настройки `knowledgeRoots` [new] (§2).
+- **Контракты** — `AGENTS.md`, `CLAUDE.md`, `ROLE.md` в любом подкаталоге, `docs/specs/**`, `docs/adr/**`, `.bb/orchestrator/**`: читаются как эталон истины и никогда не меняются плагином (§10).
+
+### 0.1. Область прогона
+
+Прогон привязан к проекту BB (`projectId`). В область входят записи памяти этого проекта и глобальные записи (`scope: "global"`), корни базы знаний, контракты из основной рабочей копии проекта (источник проекта с `isDefault: true` из `bb.sdk.projects.get`) и треды проекта. Глобальные записи могут быть целью карточек любого прогона; конфликт двух прогонов по одной записи решает проверка `expectedVersion` (§9).
+
+### 0.2. Волны
+
+| Волна | Состав | Приёмка |
+|---|---|---|
+| 1 (PLUG-542) | §1–§13, §15, §16: манифест, настройки, хранилище, Ступени 1–2, гейты, карточки, Apply/Undo, Path Guard, RPC, CLI, скилл | D1–D6, D10 |
+| 2 (отдельная задача) | §14: `app.tsx`, коннектор оркестратора, генератор `role_pack.checklist_hint` | D7–D10 |
+
+## 1. Манифест, нейминг, структура
+
+1. **Пакет.** `plugins/bb-plugin-dreaming/package.json` [new]. Идентификатор плагина BB выводится из имени пакета без префикса `bb-plugin-` (так же, как у `bb-plugin-housekeeping` → `housekeeping`), поэтому отдельного поля идентификатора нет: имя пакета `bb-plugin-dreaming` даёт идентификатор `dreaming`.
+
+```json
+{
+  "name": "bb-plugin-dreaming",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "BB Dreaming: nightly consolidation of bb memory and knowledge base with an undoable inbox.",
+  "engines": { "bb": ">=0.48", "bbPluginSdk": ">=0.6.132" },
+  "bb": {
+    "name": "BB Dreaming",
+    "description": "Nightly consolidation of bb memory and knowledge base with an undoable inbox.",
+    "branding": { "icon": "Moon" },
+    "server": "./server.ts",
+    "skills": ["skills"]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --import ./tests/ts-resolver.mjs --test tests/*.test.ts"
+  },
+  "dependencies": { "zod": "^4.5.4" },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.132",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.11.1",
+    "typescript": "^5.7.0"
+  }
+}
+```
+
+   Волна 2 добавляет `"app": "./app.tsx"` в блок `bb` и зависимости разработки `react`, `react-dom`, `@types/react`, `@types/react-dom` тех же версий, что у `plugins/bb-plugin-tasks-pro`.
+2. **CLI** — `bb dreaming` (§12), **иконка** — `Moon`, **название** — `BB Dreaming` в навигации, настройках и справке.
+3. **Структура Волны 1:**
+
+```text
+plugins/bb-plugin-dreaming/            [new]
+├── package.json, package-lock.json, tsconfig.json, README.md, .gitignore
+├── server.ts                          фабрика плагина: настройки, миграции, расписание, RPC, CLI
+├── dist/                              результат `bb plugin build`, коммитится
+├── skills/dreaming/SKILL.md
+├── src/
+│   ├── settings.ts                    схема и разбор настроек (§2)
+│   ├── store.ts                       миграции, доступ к таблицам, ротация, DREAMS.md (§3)
+│   ├── memory-client.ts               RPC `memory` и `bb memory add` (§4)
+│   ├── scanner.ts                     Ступень 1 (§5)
+│   ├── gates.ts                       3-Gate Scheduler и single-flight (§6)
+│   ├── synthesizer.ts                 Ступень 2 (§7)
+│   ├── proposals.ts                   Zod-схемы карточек, скоринг, пост-валидатор (§7.6, §8)
+│   ├── path-guard.ts                  Hard Path Guard (§10)
+│   ├── apply.ts                       Apply/Undo (§9)
+│   ├── rpc.ts                         контракт RPC (§11)
+│   └── cli.ts                         CLI (§12)
+└── tests/                             `node --test`, `tests/ts-resolver.mjs` как у housekeeping
+```
+
+   `tsconfig.json` — как у `plugins/bb-plugin-housekeeping` (`strict`, `moduleResolution: "bundler"`, `noEmit`, `include`: `server.ts`, `src`, `tests`); Волна 2 добавляет `app.tsx`, `jsx: "react-jsx"` и `lib` с `DOM`.
+4. **Границы.** Ни одного импорта из `plugins/bb-plugin-orchestrator/` и других плагинов; серверный код использует только асинхронные функции `node:fs/promises` (синхронные обходы ФС запрещены, тест границ `tests/boundaries.test.ts` [new] ищет `readFileSync`, `readdirSync`, `lstatSync`, `statSync`, `existsSync` в `server.ts` и `src/`).
+
+## 2. Настройки
+
+Схема — один вызов `bb.settings.define` (SDK принимает только скаляры `string`, `boolean`, `number`, `select`, `project`). Значения читаются на каждом тике и при каждом прогоне (`get()`), изменения ловит `onChange`. Ошибка разбора отдельной настройки не роняет плагин: значение заменяется значением по умолчанию с записью `settings-invalid` [new] в дневник (§3.5).
+
+| Ключ | Тип | По умолчанию | Смысл |
+|---|---|---|---|
+| `scheduleEnabled` [new] | `boolean` | `false` | Включает прогоны по расписанию (§6). Выключено при поставке |
+| `projectIds` [new] | `string`, многострочная | `""` | Проекты для расписания, по одному `projectId` в строке; пусто — все проекты из `bb.sdk.projects.list` |
+| `knowledgeRoots` [new] | `string`, многострочная | `""` | Корни базы знаний, по одному абсолютному пути в строке (пример: `/srv/knowledge-base`). Пусто — файловая часть и `kb.patch` выключены |
+| `dreamsExportPath` [new] | `string` | `""` | Путь экспорта `DREAMS.md` внутри одного из корней; пусто — экспорт выключен (§3.6) |
+| `synthProviderId` [new] | `string` | `"agy"` | Провайдер синтеза |
+| `synthModel` [new] | `string` | `"gemini-4-neon"` | Модель синтеза |
+| `synthReasoningLevel` [new] | `string` | `"high"` | Уровень рассуждения |
+| `synthServiceTier` [new] | `string` | `"default"` | Уровень обслуживания |
+| `synthTimeoutMinutes` [new] | `number` | `30` | Предел ожидания треда синтеза, `5..120` |
+| `promptBudgetTokens` [new] | `number` | `900000` | Бюджет промпта в окне 1M, `100000..950000` |
+| `minScore` [new] | `number` | `55` | Порог итоговой оценки карточки, `0..100` |
+| `timeGateHours` [new] | `number` | `48` | Time Gate, часы |
+| `activityMinThreads` [new] | `number` | `5` | Activity Gate, минимум новых тредов |
+| `activityMinDays` [new] | `number` | `2` | Activity Gate, минимум разных календарных дней |
+| `quietMinutes` [new] | `number` | `30` | Quiet Gate, минуты тишины |
+| `windowStart` [new] | `string` | `"02:00"` | Начало окна, местное время сервера, `HH:MM` |
+| `windowEnd` [new] | `string` | `"06:00"` | Конец окна (не включительно); окно через полночь допустимо |
+| `scanClaudeMemory` [new] | `boolean` | `false` | Включает односторонний скан `.claude/**/memory/*.md` (§5.7) |
+| `claudeMemoryRoots` [new] | `string`, многострочная | `""` | Дополнительные корни этого скана (пример: `/workspace/project`); основная рабочая копия проекта сканируется всегда, когда скан включён |
+
+Четыре настройки `synth*` вместе — значение модели синтеза `{ providerId: "agy", model: "gemini-4-neon", reasoningLevel: "high", serviceTier: "default" }`; его можно перенастроить на любую модель BB (в Волне 2 — через `experimental_ProviderModelPicker`, §14.1). Разбор многострочных настроек — `parseLines` [new]: обрезка пробелов, пустые строки и строки с `#` в начале пропускаются, дубликаты убираются. Корень базы знаний принимается, только если путь абсолютный, существует, является каталогом (не символической ссылкой) и сам не попадает под Path Guard (§10 п.4); отвергнутый корень пишет `knowledge-root-rejected` [new] в дневник.
+
+## 3. Хранилище
+
+### 3.1. База и миграции
+
+База плагина — `const db = bb.storage.database();` (SQLite плагина, режим WAL). Миграции — `bb.storage.migrate(db, DREAM_MIGRATIONS)` [new] при старте фабрики: индекс элемента массива — номер миграции, массив только дополняется. Каждый элемент — одна SQL-инструкция.
+
+```sql
+-- DREAM_MIGRATIONS[0]
+CREATE TABLE dream_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  run_trigger TEXT NOT NULL CHECK (run_trigger IN ('schedule','manual')),
+  mode TEXT NOT NULL CHECK (mode IN ('scan-only','full')),
+  status TEXT NOT NULL CHECK (status IN ('running','succeeded','skipped','failed')),
+  skip_reason TEXT,
+  gates_json TEXT NOT NULL DEFAULT '{}',
+  signals_json TEXT NOT NULL DEFAULT '[]',
+  signal_count INTEGER NOT NULL DEFAULT 0,
+  new_thread_count INTEGER NOT NULL DEFAULT 0,
+  synth_thread_id TEXT,
+  synth_provider_id TEXT,
+  synth_model TEXT,
+  synth_permission_mode TEXT,
+  prompt_tokens_est INTEGER,
+  proposal_count INTEGER NOT NULL DEFAULT 0,
+  dropped_count INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+)
+-- DREAM_MIGRATIONS[1]
+CREATE INDEX dream_runs_project_started_idx ON dream_runs(project_id, started_at DESC)
+-- DREAM_MIGRATIONS[2]  single-flight: не больше одной строки 'running'
+CREATE UNIQUE INDEX dream_runs_running_idx ON dream_runs(status) WHERE status = 'running'
+-- DREAM_MIGRATIONS[3]
+CREATE TABLE dream_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES dream_runs(id),
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('memory.merge','memory.update','memory.prune',
+    'memory.promote','kb.patch','pinned.conflict','role_pack.checklist_hint')),
+  status TEXT NOT NULL CHECK (status IN ('pending','applied','rejected','undone','stale','failed')),
+  title TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  before_json TEXT NOT NULL,
+  after_json TEXT NOT NULL,
+  signals_json TEXT NOT NULL,
+  score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  fingerprint TEXT NOT NULL,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  undone_at INTEGER
+)
+-- DREAM_MIGRATIONS[4]
+CREATE INDEX dream_proposals_status_idx ON dream_proposals(status, created_at DESC)
+-- DREAM_MIGRATIONS[5]  одна ожидающая карточка на один отпечаток
+CREATE UNIQUE INDEX dream_proposals_pending_fp_idx ON dream_proposals(fingerprint) WHERE status = 'pending'
+-- DREAM_MIGRATIONS[6]
+CREATE TABLE dream_backups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  proposal_id INTEGER NOT NULL REFERENCES dream_proposals(id),
+  run_id INTEGER NOT NULL REFERENCES dream_runs(id),
+  step INTEGER NOT NULL,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('memory','file')),
+  target_ref TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('update','delete','create')),
+  before_json TEXT,
+  after_json TEXT,
+  before_content TEXT,
+  before_sha256 TEXT,
+  after_sha256 TEXT,
+  restored_ref TEXT,
+  created_at INTEGER NOT NULL,
+  restored_at INTEGER
+)
+-- DREAM_MIGRATIONS[7]
+CREATE INDEX dream_backups_proposal_idx ON dream_backups(proposal_id, step)
+-- DREAM_MIGRATIONS[8]
+CREATE TABLE dream_diary (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER REFERENCES dream_runs(id),
+  proposal_id INTEGER REFERENCES dream_proposals(id),
+  event TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('info','warn','error')),
+  message TEXT NOT NULL,
+  data_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+)
+-- DREAM_MIGRATIONS[9]
+CREATE INDEX dream_diary_created_idx ON dream_diary(created_at DESC)
+```
+
+Время — миллисекунды эпохи (`Date.now()`). JSON-колонки пишутся `JSON.stringify` и читаются через Zod-схемы §8; нечитаемая строка карточки получает статус `failed` с ошибкой `corrupt-row` [new] и не применяется.
+
+### 3.2. `dream_runs`
+
+`status`: `running` → `succeeded` | `skipped` | `failed`. `run_trigger` [new] — `schedule` или `manual`. `skip_reason` [new] — один из `gates-closed`, `locked`, `no-signals`, `disabled`. `gates_json` — снимок §6.4. `signals_json` — сигналы Ступени 1 (не больше 2000, лишние обрезаются с отметкой `truncated: true`). `dropped_count` — карточки, отброшенные пост-валидатором (§7.6). **Восстановление лока:** при старте фабрики и на каждом тике строка `running` старше `synthTimeoutMinutes + 15` минут переводится в `failed` с ошибкой `stale-lock` [new]; затем её тред синтеза (если записан) получает `stop` и `archive` (ошибки только в журнал).
+
+### 3.3. `dream_proposals`
+
+Статусы и переходы:
+
+| Из | В | Кто |
+|---|---|---|
+| — | `pending` | синтез (§7.7) |
+| `pending` | `applied` | `applyProposal` [new] при успехе |
+| `pending` | `stale` | `applyProposal`: версия памяти или `sha256` файла не совпали, имя для `memory.promote` занято |
+| `pending` | `failed` | `applyProposal`: ошибка RPC/CLI/ФС после компенсации (§9.4) |
+| `pending` | `rejected` | `rejectProposal` [new] |
+| `applied` | `undone` | `undoProposal` [new] при успехе |
+
+`fingerprint` — `sha256` канонической JSON-записи `{ kind, targets, change }` (ключи по алфавиту; `targets` — отсортированные `id` памяти или канонические пути, `change` — нормализованная полезная нагрузка без текстовых пояснений). Повтор отпечатка уже ожидающей карточки не вставляется (индекс `dream_proposals_pending_fp_idx`), карточка учитывается в `dropped_count` с причиной `duplicate`.
+
+### 3.4. `dream_backups` и ротация
+
+Одно применение карточки пишет одну или несколько строк (`step` — порядок шагов §9). Для памяти: `before_json` / `after_json` — полные `MemoryRecord` (у `op = 'create'` `before_json = NULL`, у `op = 'delete'` `after_json = NULL`). Для файлов: `target_ref` — канонический путь, `before_content` и `before_sha256` (у `op = 'create'` — `NULL`), `after_sha256`. `restored_ref` — новый `id` записи, созданной при отмене удаления.
+
+**Ротация** (`rotateBackups` [new], после каждого успешного применения, в одной транзакции): **бэкап** — все строки одной карточки. Хранятся бэкапы не больше 50 последних применённых карточек и только из 20 последних прогонов, у которых есть бэкапы; остальные строки удаляются целиком по карточке. Отмена карточки без бэкапа отказывает `backup-expired` [new].
+
+### 3.5. `dream_diary`
+
+Журнал событий для `bb dreaming diary` и вкладки «Diary» (Волна 2). Закрытый список `event`: `run-started`, `run-skipped`, `run-finished`, `run-failed`, `scan-finished`, `synth-spawned`, `synth-finished`, `synth-cleanup-failed`, `proposal-created`, `proposal-dropped`, `proposal-applied`, `proposal-stale`, `proposal-failed`, `proposal-rejected`, `proposal-undone`, `undo-failed`, `export-written`, `export-refused`, `settings-invalid`, `knowledge-root-rejected`, `synth-workspace-changed` [new — весь список]. Хранение — 90 дней или 5000 последних строк, что меньше; чистка после каждого прогона. В `message` и `data_json` не пишутся содержимое записей памяти и файлов целиком (только `id`, имена, пути и хеши).
+
+### 3.6. Экспорт `DREAMS.md` с anti-wipe проверкой
+
+`exportDreamsMd` [new] запускается после каждого прогона и после каждого `apply`/`undo`, если задан `dreamsExportPath`. Содержимое: первая строка — маркер `<!-- bb-dreaming:export v1 -->`, затем сводка последних 20 прогонов (дата, проект, статус, число сигналов и карточек) и список карточек за 30 дней (статус, тип, заголовок, оценка). Тексты памяти в экспорт не попадают.
+
+Anti-wipe (любой отказ — событие `export-refused` с причиной, файл не трогается):
+
+1. Путь абсолютный и лежит внутри одного из корней; для этого корня и относительного пути выполняются правила Path Guard §10 п.1–4 (п.5 к экспорту не применяется), имя файла — ровно `DREAMS.md`; иначе `export-path-rejected`.
+2. Если файл существует и его первая строка не маркер — `export-foreign-file`: чужой файл плагин не перезаписывает.
+3. Если существующий файл больше 1 КиБ, а новое содержимое меньше половины его размера — `export-would-wipe`.
+4. Запись — временный файл в том же каталоге и `rename`.
+
+## 4. Внешние контракты
+
+### 4.1. RPC встроенного плагина `memory`
+
+Вызовы — `bb.sdk.plugins.callRpc({ pluginId: "memory", method, input, outputSchema })`; `outputSchema` — собственные Zod-схемы плагина в `src/memory-client.ts`, совпадающие со схемами владельца (проверены по встроенному плагину `memory` версии `0.2.0`):
+
+```ts
+// MemoryRecord [new] — строгий объект
+{ id: string; scope: "global" | "project"; projectId: string | null; name: string;
+  summary: string; details: string;
+  kind: "fact" | "preference" | "decision" | "procedure" | "episode" | "reference";
+  tags: string[]; importance: number /* 0..100 */; pinned: boolean;
+  sourceThreadId: string | null; writeReason: string;
+  version: number; createdAt: number; updatedAt: number }
+
+listMemories   input: null
+               output: { memories: MemoryRecord[] }          // все проекты и global
+updateMemory   input: { id, expectedVersion, summary, details, kind, tags, importance, pinned } // все поля обязательны
+               output: { memory: MemoryRecord }
+deleteMemory   input: { id, expectedVersion }
+               output: { deleted: { id: string; version: number } }
+```
+
+Правила: `updateMemory` всегда получает полный набор полей (неизменённые копируются из свежего снимка); удаление у владельца мягкое. Ошибка конфликта версии и ошибка «не найдено» от владельца приводят к статусу `stale`, любая другая ошибка RPC — к `failed` (§9.4).
+
+### 4.2. Создание записи — `bb memory add`
+
+`createMemory` [new] вызывает `execFile("bb", args, { env, timeout: 60_000 })` строго массивом аргументов без shell:
+
+```ts
+const args = ["memory", "add", "--scope", scope, "--name", name, "--summary", summary,
+  "--details", details, "--reason", reason, "--kind", kind,
+  ...(tags.length ? ["--tag", tags.join(",")] : []),
+  "--importance", String(importance), ...(pinned ? ["--pinned"] : []), "--json"];
+const env = { ...process.env, ...(projectId ? { BB_PROJECT_ID: projectId } : {}) };
+```
+
+Ограничения CLI владельца проверяются до вызова: `name` — `^[a-z0-9][a-z0-9._-]{0,79}$`, `summary` ≤ 400, `details` ≤ 16000, `reason` ≤ 500 символов, не больше 20 тегов в нижнем регистре, `importance` — целое `0..100`. Созданная запись находится повторным `listMemories` по тройке `(scope, projectId, name)`; формат stdout команды не разбирается. `--pinned` ставится только при восстановлении закреплённой записи (§9.3); `memory.promote` закреплённых записей не создаёт.
+
+### 4.3. Треды и проекты
+
+Используются только методы SDK `0.6.132`: `bb.sdk.projects.list`, `bb.sdk.projects.get` (поле `sources[].path` при `isDefault: true`), `bb.sdk.threads.list` (фильтры `projectId`, `archived`, `includeHidden`, `limit`, `offset`; поля `createdAt`, `updatedAt`, `parentThreadId`, `originPluginId`), `bb.sdk.threads.listRunning`, `bb.sdk.threads.output`, `bb.sdk.providers.models`, `bb.sdk.threads.spawn`, `bb.sdk.threads.wait`, `bb.sdk.threads.stop`, `bb.sdk.threads.archive`.
+
+## 5. Ступень 1 — Pre-Scanner (`src/scanner.ts`)
+
+`runPreScan(ctx)` [new] — 0 токенов, только чтение. Возвращает `{ signals: DreamSignal[]; memories: MemoryRecord[]; contracts: ContractDoc[]; knowledgeFiles: KnowledgeFile[] }` [new].
+
+```ts
+// DreamSignal [new]
+{ code: SignalCode; scope: "memory" | "kb" | "claude"; ref: string; projectId: string | null;
+  detail: string; evidence?: string }
+```
+
+Закрытый список `code` [new]: `memory.broken-path`, `kb.broken-link`, `kb.broken-wikilink`, `memory.stale-relative-date`, `kb.stale-relative-date`, `memory.duplicate-name`, `memory.duplicate-tags`, `claude.orphan-memory`.
+
+### 5.1. Источники
+
+1. **Память** — `listMemories`; в область прогона попадают записи `projectId === <проект прогона>` и `scope === "global"`.
+2. **Корни базы знаний** — обход `readdir` с `lstat` (символические ссылки не открываются и не обходятся), только файлы `*.md`, пропуск каталогов `.git`, `node_modules`; не больше 5000 файлов и 1 МиБ на файл (сверх — пропуск с отметкой в сводке сканирования).
+3. **Контракты** — из основной рабочей копии проекта: список файлов `git -C <root> ls-tree -r --name-only -z HEAD`, отбор по §10 п.4, чтение с диска; не больше 64 КиБ на файл. Контракты не порождают сигналов сами по себе и передаются в Ступень 2 как эталон истины.
+
+### 5.2. Проверка путей (`memory.broken-path`)
+
+Из `summary` и `details` записи извлекаются токены путей (`extractPathTokens` [new]): абсолютные пути и относительные с `/` и расширением файла, в обратных кавычках или отдельными словами; URL и токены с `*`, `<`, `>` пропускаются. Путь битый, если он отсутствует **и** на диске (`lstat` относительно основной рабочей копии проекта для относительных путей), **и** в дереве `HEAD` (`git ls-tree -r --name-only -z HEAD`, один вызов на корень за прогон, кэш в памяти, таймаут 10 с). `git fetch` и любые команды, меняющие репозиторий, не вызываются; окружение `git` очищается от `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`. Абсолютные пути проверяются только на диске.
+
+### 5.3. Битые ссылки (`kb.broken-link`, `kb.broken-wikilink`)
+
+1. Markdown-ссылки `[текст](цель)` в файлах корней: проверяются только относительные цели без схемы (`http:`, `https:`, `mailto:` пропускаются); якорь `#…` отбрасывается; цель разрешается от каталога файла и должна существовать внутри того же корня.
+2. `[[Имя]]`, `[[Имя|подпись]]`, `[[Имя#раздел]]`: ссылка жива, если в корне есть файл с базовым именем `Имя.md` (без учёта регистра).
+
+### 5.4. Относительные даты (`memory.stale-relative-date`, `kb.stale-relative-date`)
+
+Словарь `RELATIVE_DATE_PATTERNS` [new] (целые слова, без учёта регистра): «сегодня», «вчера», «завтра», «сейчас», «на этой неделе», «на прошлой неделе», «в этом месяце», `today`, `yesterday`, `tomorrow`, `this week`, `last week`, `this month`, `right now`. Сигнал — если фраза найдена, а запись не обновлялась больше 7 дней (`updatedAt` памяти, `mtime` файла).
+
+### 5.5. Дубли (`memory.duplicate-name`, `memory.duplicate-tags`)
+
+1. Имена совпадают после нормализации (нижний регистр, удаление `-`, `_`, `.`) у записей разных областей или проектов в пределах области прогона.
+2. Записи одного `kind` с не меньше чем 3 тегами и коэффициентом Жаккара наборов тегов не меньше `0.8`.
+`ref` сигнала — `id` записей через запятую в порядке возрастания.
+
+### 5.6. Контракты как эталон истины
+
+Ступень 1 не сравнивает смысл записей с контрактами; противоречия ищет Ступень 2 по переданным выдержкам. Контрактные файлы ни на одном этапе не являются целью записи (§10).
+
+### 5.7. Осиротевшие `.claude/**/memory/*.md` (`claude.orphan-memory`)
+
+Только при `scanClaudeMemory: true`. Корни — основная рабочая копия проекта и `claudeMemoryRoots`. Файл сирота, если нет записи памяти в области прогона, чьё `name` совпадает с базовым именем файла после нормализации §5.5 или чьи `summary`/`details` содержат его первый заголовок. Скан односторонний: файлы только читаются, никогда не меняются и не удаляются.
+
+## 6. 3-Gate Scheduler (`src/gates.ts`)
+
+### 6.1. Регистрация
+
+`bb.background.schedule("dream-sweep", DREAM_SWEEP_CRON, tick)` [new]; `DREAM_SWEEP_CRON = "*/15 * * * *"` (местное время сервера). Расписание регистрируется всегда; `tick` сначала читает настройки и при `scheduleEnabled === false` сразу возвращается без записей в базу и без вызовов SDK.
+
+### 6.2. Гейты
+
+`evaluateGates(projectId, now, deps)` [new] возвращает снимок §6.4. Прогон по расписанию стартует, только если открыты все три:
+
+1. **Time Gate:** с `finished_at` последнего прогона проекта со статусом `succeeded` и режимом `full` прошло не меньше `timeGateHours` (48 ч). Нет такого прогона — гейт открыт.
+2. **Activity Gate:** с той же отметки (нет её — за последние `timeGateHours`) в проекте создано не меньше `activityMinThreads` (5) тредов минимум в `activityMinDays` (2) разных местных календарных днях. Считаются корневые и дочерние треды, включая архивные и скрытые, кроме созданных этим плагином (`originPluginId === "dreaming"` или `id` из `dream_runs.synth_thread_id`). Список — страницы `bb.sdk.threads.list({ projectId, archived, includeHidden: true, limit: 200, offset })` для `archived: false` и `archived: true`, не больше 2000 тредов на проект.
+3. **Quiet & Window Gate:** местное время в окне `[windowStart, windowEnd)`; в проекте нет работающих тредов (ответ `bb.sdk.threads.listRunning` — пары `{ id, hostId }` без проекта, поэтому `id` пересекаются со списком тредов проекта из п.2; треды плагина не считаются); максимальный `updatedAt` тредов проекта не позже `now − quietMinutes` (30 мин).
+
+### 6.3. Тик и single-flight
+
+1. Выбор проекта: из `projectIds` (пусто — все проекты) берутся проекты, у которых открыты все три гейта; из них — проект с самым старым последним успешным прогоном (без прогона — первым). За один тик — не больше одного прогона.
+2. Лок: вставка строки `dream_runs` со статусом `running` в транзакции. Нарушение индекса `dream_runs_running_idx` означает, что прогон уже идёт: тик завершается без записи (ручной запуск в этом случае отвечает `locked`, §12).
+3. **Пропуск LLM:** если на тике расписания Ступень 1 дала 0 сигналов и `new_thread_count === 0`, прогон завершается статусом `skipped` с `skip_reason = 'no-signals'`, Ступень 2 не запускается.
+4. Лок снимается переводом строки в конечный статус в блоке `finally`.
+
+### 6.4. Снимок гейтов
+
+```ts
+// GateSnapshot [new]
+{ time: { open: boolean; lastSuccessAt: number | null; hoursSince: number | null };
+  activity: { open: boolean; newThreads: number; distinctDays: number };
+  quiet: { open: boolean; inWindow: boolean; runningThreads: number; lastActivityAt: number | null };
+  open: boolean }
+```
+
+Ручной запуск (`bb dreaming run`, RPC `startRun` [new]) гейты не проверяет, но берёт тот же лок и пишет снимок для справки.
+
+## 7. Ступень 2 — Semantic Synthesis (`src/synthesizer.ts`)
+
+### 7.1. Сборка промпта
+
+`buildSynthesisPrompt(input, budgetTokens)` [new]. Оценка токенов — `Math.ceil(utf8Bytes / 4)`. Части в порядке приоритета:
+
+1. Инструкция и JSON-схема ответа (§7.4) — фиксированный текст; требование отвечать **одним** JSON-объектом без markdown, не вызывать инструменты и не менять файлы.
+2. Сигналы Ступени 1 — все.
+3. Записи памяти области — все, с `id`, `version`, `pinned`, `scope`, `name`, `kind`, `tags`, `summary`, `details`.
+4. Контракты — выдержки, не больше 25% бюджета: `AGENTS.md`, `CLAUDE.md`, затем ADR (новые первыми), затем спеки.
+5. Дайджесты новых тредов проекта с прошлого успешного прогона — не больше 50: `threadId`, `title`, `createdAt`, `parentThreadId`, последний ответ из `bb.sdk.threads.output` (обрезка до 4 КиБ).
+6. Файлы базы знаний — сначала упомянутые в сигналах, затем по убыванию `mtime`, до исчерпания бюджета.
+
+Если части 1–3 не помещаются в `promptBudgetTokens`, прогон завершается `failed` с ошибкой `prompt-over-budget` [new]. Каждому файлу базы знаний, попавшему в промпт, плагин до запуска треда считает `sha256` (снимок `promptFileHashes` [new]); пути в промпте — относительные к корню с номером корня.
+
+### 7.2. Режим прав
+
+`resolveSynthPermissionMode` [new] вызывает `bb.sdk.providers.models({ projectId, providerId })` и выбирает первый из `SYNTH_PERMISSION_MODE_PREFERENCE = ["readonly", "accept-edits"]` [new], который есть в `capabilities.permissionModes` провайдера (значение берётся из каталога, а не из списка, как у Advisor). Режимы `auto` и `full` не используются никогда. Каталог недоступен — пробуются оба значения по порядку при `spawn`, отказ узкого режима переходит к следующему. Ни один не подошёл — `failed` с ошибкой `synth-permission-unavailable` [new]. Выбранный режим пишется в `synth_permission_mode`.
+
+### 7.3. Запуск и гарантированная уборка
+
+```ts
+let threadId: string | null = null;
+try {
+  const thread = await bb.sdk.threads.spawn({
+    projectId,
+    environment: { type: "project-default" },
+    providerId, model, reasoningLevel, serviceTier,
+    permissionMode,                       // §7.2
+    visibility: "hidden",
+    title: `BB Dreaming · synthesis #${runId}`,
+    prompt,
+    pluginMetadata: { dreamRunId: runId },
+  });
+  threadId = thread.id;                   // сразу в dream_runs.synth_thread_id
+  await waitForIdle(threadId, synthTimeoutMinutes * 60_000);   // §7.3 п.1
+  const { output } = await bb.sdk.threads.output({ threadId });
+  return parseSynthesisOutput(output);    // §7.5
+} finally {
+  if (threadId) {
+    await bb.sdk.threads.stop({ threadId }).catch(logCleanup);
+    await bb.sdk.threads.archive({ threadId }).catch(logCleanup);
+  }
+}
+```
+
+1. `waitForIdle` [new] ждёт кусками: `bb.sdk.threads.wait({ threadId, status: "idle", timeoutMs: 60_000 })`; истечение куска (вызов отклоняется) ведёт к `bb.sdk.threads.get({ threadId })`: статус `error` — прогон `failed` с ошибкой `synth-error` [new], иначе следующий кусок; общий предел `synthTimeoutMinutes` исчерпан — `synth-timeout` [new].
+2. Поля `spawn` проверены по `ThreadSpawnArgs` SDK `0.6.132` (`CreateThreadRequest` без `input`/`origin`): `projectId`, `environment` (`{ type: "project-default" }`), `providerId`, `model`, `reasoningLevel`, `serviceTier`, `permissionMode`, `visibility` (`"hidden" | "visible"`), `title`, `prompt`, `pluginMetadata`. Тип `permissionMode` в SDK `0.6.132` перечисляет только `accept-edits`, `auto`, `full`; значение `readonly` берётся из каталога провайдера (§7.2).
+3. `logCleanup` пишет событие `synth-cleanup-failed` и не меняет исход прогона. `output === null` — `synth-empty-output` [new].
+
+После завершения треда плагин пересчитывает `sha256` файлов из `promptFileHashes`; расхождение пишет `synth-workspace-changed` (уровень `warn`) — карточки `kb.patch` по изменённым файлам при применении всё равно станут `stale` (§9.2).
+
+### 7.4. Схема ответа
+
+`synthesisResponseSchema` [new] (Zod, все объекты `.strict()`):
+
+```ts
+{ version: 1, proposals: ProposalDraft[] /* не больше 50 */ }
+
+EvidenceRef  = { type: "thread" | "memory" | "file" | "signal"; ref: string; quote?: string /* ≤ 500 */ }
+ModelSignals = { relevance: int 0..100; consolidation: int 0..100; richness: int 0..100 }
+Common       = { title: string /* 1..120 */; rationale: string /* 1..2000 */;
+                 signals: ModelSignals; evidenceRefs: EvidenceRef[] /* 1..20 */ }
+
+ProposalDraft = Common & (
+  | { kind: "memory.merge";   keepId; mergeIds: string[] /* 1..10 */; summary; details; tags; kindOf?; importance? }
+  | { kind: "memory.update";  memoryId; summary?; details?; kindOf?; tags?; importance? } // хотя бы одно поле
+  | { kind: "memory.prune";   memoryId }
+  | { kind: "memory.promote"; scope: "project" | "global"; name; summary; details; kindOf; tags; importance; reason }
+  | { kind: "kb.patch";       root: int; path: string; mode: "edit"; edits: { find: string; replace: string }[] /* 1..20 */ }
+  | { kind: "kb.patch";       root: int; path: string; mode: "create"; content: string /* ≤ 256 КиБ */ }
+)
+```
+
+`kindOf` — вид записи памяти (`fact`, …, `reference`); поле названо так, чтобы не конфликтовать с дискриминатором. Модель не может предложить `pinned.conflict` и `role_pack.checklist_hint`: первый создаёт пост-валидатор (§7.6 п.4), второй — коннектор Волны 2 (§14.2).
+
+### 7.5. Разбор
+
+`parseSynthesisOutput` [new]: из ответа берётся первый JSON-объект верхнего уровня (допускается обёртка в блок кода), `JSON.parse`, затем `synthesisResponseSchema.safeParse`. Ошибка — прогон `failed` с ошибкой `synth-invalid-json` [new] или `synth-schema-mismatch` [new] (первые 3 проблемы Zod в `error`), карточки не создаются.
+
+### 7.6. Скоринг и пост-валидатор
+
+`validateDrafts(drafts, ctx)` [new] детерминированно обрабатывает каждый черновик; отброшенный пишет `proposal-dropped` с причиной и увеличивает `dropped_count`.
+
+1. **Ссылки на память.** Каждый `id` есть в снимке области; иначе `unknown-memory`. `mergeIds` не содержит `keepId` и повторов.
+2. **Ограничения владельца памяти** (§4.2) для всех текстовых полей; иначе `memory-limits`.
+3. **`memory.promote`.** Не меньше 2 независимых `threadId` в `evidenceRefs` типа `thread`: разные значения, оба из дайджестов §7.1 п.5, ни один не тред синтеза и не связаны напрямую через `parentThreadId`. Иначе `promote-evidence`. Имя не занято в целевой области; иначе `name-taken`.
+4. **Защита `[pinned]`.**
+   - `memory.prune` закреплённой записи: если для неё есть сигнал `memory.broken-path` или `evidenceRefs` ссылается на контрактный файл — черновик превращается в `pinned.conflict` с `conflictType` `broken-path` или `contract-contradiction` и пустым предложением правки (карточка требует решения владельца); иначе `pinned-protected`.
+   - `memory.merge`: закреплённая запись может быть только `keepId`; в `mergeIds` — `pinned-protected`.
+   - `memory.update` закреплённой записи всегда превращается в `pinned.conflict` с теми же изменениями в `suggested`.
+5. **Hard Path Guard** (§10) для `kb.patch`: при отказе — `path-guard:<причина>`. Для `mode: "edit"` каждая строка `find` встречается в текущем файле ровно один раз; иначе `patch-mismatch`. Плагин сам вычисляет новое содержимое, `beforeSha256`, `afterSha256` и единый diff (`unifiedPatch`) для UI. Для `mode: "create"` файл не существует; иначе `create-exists`. Номер корня `root` из черновика (номер в списке корней промпта) плагин заменяет каноническим `rootPath`: порядок настроек может измениться до применения.
+6. **Скоринг** (`scoreProposal` [new]). Три сигнала даёт модель, три считает плагин по `evidenceRefs`:
+   - `frequency = min(100, 20 × число разных ссылок)`;
+   - `diversity = min(100, 34 × число разных threadId)`;
+   - `recency = round(100 × exp(−ageDays / 14))`, `ageDays` — возраст самого свежего доказательства (тред `createdAt`, запись `updatedAt`, файл `mtime`); без датированных доказательств — `0`.
+   - `score = round(0.30·relevance + 0.24·frequency + 0.15·diversity + 0.15·recency + 0.10·consolidation + 0.06·richness)`.
+   `score < minScore` — `below-threshold`. Шесть сигналов пишутся в `signals_json`.
+7. **Дедуп** по `fingerprint` (§3.3).
+
+### 7.7. Запись карточек
+
+Прошедшие черновики пишутся в `dream_proposals` со статусом `pending` в одной транзакции вместе с итогом прогона (`succeeded`, `proposal_count`, `dropped_count`). `before_json` — снимок «До» на момент синтеза (полные записи памяти или `{ path, sha256, content }` файла), `after_json` — «После» (ожидаемые записи или `{ path, sha256, content, unifiedPatch }`).
+
+## 8. Типы карточек
+
+Схемы полезной нагрузки — `proposalPayloadSchemas` [new] в `src/proposals.ts`; все семь типов есть в схеме и в CHECK-ограничении с Волны 1.
+
+| `kind` | Полезная нагрузка | Применение (§9) | Отмена |
+|---|---|---|---|
+| `memory.merge` | `keepId`, `mergeIds[]`, итоговые `summary`, `details`, `tags`, `kind`, `importance`; версии всех записей | `updateMemory(keepId)`, затем `deleteMemory` каждой из `mergeIds` | восстановить `keepId`, пересоздать удалённые |
+| `memory.update` | `memoryId`, `expectedVersion`, изменённые поля | `updateMemory` полным набором полей | `updateMemory` значениями «До» |
+| `memory.prune` | `memoryId`, `expectedVersion` | `deleteMemory` | пересоздать запись |
+| `memory.promote` | `scope`, `projectId`, `name`, `summary`, `details`, `kind`, `tags`, `importance`, `reason` | `bb memory add` (§4.2) | `deleteMemory` созданной записи |
+| `kb.patch` | `rootPath` (канонический корень), `relPath`, `mode`, `beforeSha256`, `afterSha256`, `content` | запись файла (§9.2) | вернуть содержимое «До» или удалить созданный файл |
+| `pinned.conflict` | `memoryId`, `expectedVersion`, `conflictType`, `contractRef?`, `suggested` (поля правки) | только по `id` с `allowPinned`: `updateMemory`, `pinned` остаётся `true`; пустой `suggested` — отказ `nothing-to-apply` [new] (карточку можно только отклонить) | `updateMemory` значениями «До» |
+| `role_pack.checklist_hint` | `packId`, `scope`, `activeRev`, `hint`, `occurrences`, `taskKeys[]`, `delegationIds[]` | создать проектную запись памяти `kind: "procedure"`, тег `role-pack` (§4.2); оркестратор не меняется | `deleteMemory` созданной записи |
+
+Генератор `role_pack.checklist_hint` — только коннектор Волны 2 (§14.2); в Волне 1 тип есть в схеме, применение и отмена покрыты тестами на фикстурной карточке.
+
+## 9. Apply & Undo (`src/apply.ts`)
+
+### 9.1. Общие правила
+
+1. Все применения и отмены идут через один внутрипроцессный мьютекс (`applyMutex` [new]); прогон синтеза его не держит.
+2. `applyProposal(id, { allowPinned })`: карточка в статусе `pending`, иначе `not-pending` [new]; `pinned.conflict` без `allowPinned` — `pinned-confirmation-required` [new].
+3. Перед любым изменением памяти — свежий `listMemories`. Версия каждой затронутой записи совпадает с `expectedVersion` из карточки; иначе карточка `stale`, изменений нет.
+4. Каждый шаг пишет строку `dream_backups` **до** изменения (с `before_*`) и дополняет её `after_*` после успеха.
+5. Успех — `applied`, `decided_at`, событие `proposal-applied`, ротация (§3.4), экспорт (§3.6), `bb.rpc.experimental_invalidate` для тегов чтения инбокса.
+
+### 9.2. `kb.patch`
+
+1. Путь заново проходит Path Guard (§10) — проверка при разборе не считается достаточной.
+2. `edit`: файл читается, `sha256` совпадает с `beforeSha256`; иначе `stale`. Новое содержимое пишется во временный файл `.<имя>.dreaming-<случайное>.tmp` в том же каталоге, затем `rename` поверх цели. `sha256` записанного равен `afterSha256`.
+3. `create`: запись `writeFile(path, content, { flag: "wx" })`; существующий файл — `stale`.
+4. Временный файл удаляется в `finally`, если `rename` не случился.
+
+### 9.3. Отмена
+
+`undoProposal(id)`:
+
+1. Карточка в статусе `applied`, бэкап на месте (иначе `not-applied` [new] или `backup-expired`).
+2. **Проверка «После»:** текущая версия каждой записи равна `after_json.version`, текущий `sha256` файла равен `after_sha256`, созданная запись существует. Иначе `undo-conflict` [new] без изменений: более поздние правки не затираются.
+3. Шаги бэкапа откатываются в обратном порядке: `update` → `updateMemory` полями `before_json` с текущей версией; `delete` → `createMemory` с полями `before_json` (включая `pinned`), новый `id` пишется в `restored_ref`; если имя занято — повтор с именем `<name>-r<backupId>` (обрезка до 80 символов) и событие `warn`; `create` памяти → `deleteMemory`; файл `update` → временный файл и `rename` с `before_content`; файл `create` → удаление файла, только если его `sha256` равен `after_sha256`.
+4. Успех — `undone`, `undone_at`, `restored_at` у строк бэкапа, событие `proposal-undone`, экспорт.
+
+### 9.4. Частичный сбой
+
+Если шаг применения падает после успешных предыдущих шагов, выполненные шаги откатываются по правилам §9.3 п.3, карточка получает `failed` с ошибкой; сбой отката пишет `undo-failed` (уровень `error`) с перечнем невосстановленных шагов в `data_json`.
+
+### 9.5. Пакетное применение
+
+`applyAll()` [new] (`apply --all`) обходит карточки `pending` по возрастанию `created_at` и вызывает `applyProposal` без `allowPinned`. Карточки `pinned.conflict` **всегда** пропускаются (`skipped: "pinned"`). Сочетание `--all` и `--allow-pinned` отклоняется ошибкой использования `allow-pinned-requires-id` [new]. Результат — список `{ id, outcome }`; ошибка одной карточки не останавливает остальные.
+
+## 10. Hard Path Guard и защита контрактов (`src/path-guard.ts`)
+
+`checkKbPath({ roots, rootPath, relPath, mode })` [new] → `{ ok: true; canonicalPath; rootReal } | { ok: false; reason }`. Причины [new]: `bad-root`, `absolute`, `bad-segment`, `outside-root`, `symlink`, `contract-path`, `not-markdown`, `plugin-owned`.
+
+1. `rootPath` совпадает с `realpath` одного из принятых сейчас корней (§2), это `rootReal`. Иначе `bad-root` (корень убрали из настроек после синтеза).
+2. `relPath`: не пустой, не абсолютный, без `\`, NUL и `~` в начале, без пустых сегментов, `.` и `..`. Иначе `absolute` или `bad-segment`.
+3. Каждый компонент пути от `rootReal` до цели (для `create` — до существующего родителя) проверяется `lstat`: символическая ссылка — `symlink`. `realpath` цели (для `create` — родителя) лежит строго внутри `rootReal` (`path.relative` не начинается с `..` и не абсолютный); иначе `outside-root`.
+4. **Контрактный denylist** (`isContractPath` [new]) применяется к сегментам канонического абсолютного пути без учёта регистра: базовое имя `AGENTS.md`, `CLAUDE.md` или `ROLE.md` на любой глубине; последовательность сегментов `docs/specs`, `docs/adr` или `.bb/orchestrator` на любой глубине; сегмент `.git`. Совпадение — `contract-path`.
+5. Расширение цели — `.md`; иначе `not-markdown`. Цель совпадает с `dreamsExportPath` — `plugin-owned`.
+
+Guard вызывается трижды: при разборе черновика (§7.6 п.5), перед записью в `applyProposal` и перед записью в `undoProposal`. Корень, который сам попадает под п.4, не принимается (§2).
+
+**Защита `[pinned]`** сводится к трём инвариантам: закреплённая запись не бывает целью `memory.prune` и не входит в `mergeIds` (§7.6 п.4); любая правка закреплённой записи — только карточка `pinned.conflict`; `applyAll` её пропускает, а `applyProposal` требует `allowPinned`.
+
+**Промпт-инъекции.** Тексты памяти, файлов и тредов вставляются в промпт внутри явно размеченных блоков данных; инструкция требует считать их данными. Защита не опирается на послушание модели: ответ проходит строгую схему, пост-валидатор и Path Guard, а применение — только действием владельца.
+
+## 11. RPC (`src/rpc.ts`)
+
+`dreamingRpc = defineRpcContract({ … })` [new], регистрация — `bb.rpc.register(dreamingRpc, handlers)` в `server.ts`. Все объекты Zod `.strict()`.
+
+| Метод [new] | Вход | Выход |
+|---|---|---|
+| `getStatus` | `null` | настройки без секретов, последний прогон, число карточек по статусам, идёт ли прогон |
+| `getGates` | `{ projectId }` | `GateSnapshot` |
+| `listRuns` | `{ limit?: 1..100 }` | строки `dream_runs` без `signals_json` |
+| `listProposals` | `{ status?, kind?, limit?: 1..200 }` | карточки без `before_json`/`after_json` |
+| `getProposal` | `{ id }` | карточка целиком |
+| `pendingCount` | `null` | `{ pending, pinnedConflicts }` |
+| `startRun` | `{ projectId, scanOnly? }` | `{ runId, status }` |
+| `applyProposal` | `{ id, allowPinned? }` | `{ id, outcome, error? }` |
+| `applyAll` | `null` | `{ results: { id, outcome }[] }` |
+| `rejectProposal` | `{ id }` | `{ id, outcome }` |
+| `undoProposal` | `{ id }` | `{ id, outcome, error? }` |
+| `listDiary` | `{ limit?: 1..500 }` | строки `dream_diary` |
+| `listBackups` | `{ limit?: 1..200 }` | бэкапы без `before_content` |
+| `setSynthModel` | `{ providerId, model, reasoningLevel, serviceTier? }` | сохранённое значение (Волна 2, через `experimental_set` настроек) |
+
+Изменяющие методы (`startRun`, `applyProposal`, `applyAll`, `rejectProposal`, `undoProposal`, `setSynthModel`) отказывают вызову другого плагина (`experimental_caller.kind === "plugin"`) ошибкой `forbidden-caller` [new]: менять память через Dreaming может только владелец из UI или CLI.
+
+## 12. CLI (`src/cli.ts`)
+
+`bb.cli.register({ name: "dreaming", summary, commands, run(argv, ctx) })` — как у housekeeping. Обработчики CLI и RPC вызывают одни и те же функции ядра. Коды выхода: `0` — успех, `1` — отказ по существу (`stale`, `not-pending`, `locked`, `undo-conflict` и т. п.), `2` — ошибка использования. `--json` печатает один JSON-объект.
+
+| Команда [new] | Действие |
+|---|---|
+| `bb dreaming status [--json]` | настройки, последний прогон, счётчики карточек, гейты проекта `ctx.projectId` |
+| `bb dreaming run [--project <id>] [--scan-only] [--json]` | `--project`, иначе `ctx.projectId`, иначе ошибка `project-required` [new]. `--scan-only` выполняется синхронно и печатает сигналы. Полный прогон стартует в фоне и сразу возвращает `{ runId, status: "running" }`; итог — `status`/`diary` |
+| `bb dreaming proposals [--status pending\|applied\|rejected\|undone\|stale\|failed] [--json]` | список карточек, по умолчанию `pending` |
+| `bb dreaming apply <id> [--allow-pinned] [--json]` | применить одну карточку |
+| `bb dreaming apply --all [--json]` | пакетное применение (§9.5) |
+| `bb dreaming reject <id> [--json]` | отклонить |
+| `bb dreaming undo <id> [--json]` | отменить применённую |
+| `bb dreaming diary [--limit N] [--json]` | журнал, по умолчанию 50 строк |
+| `bb dreaming backups [--json]` | бэкапы: карточка, шаги, цель, хеши, доступна ли отмена |
+
+## 13. Скилл (`skills/dreaming/SKILL.md`)
+
+Шапка: `name: dreaming`, `description` — когда пользоваться (уход за памятью и базой знаний, разбор инбокса Dreaming). Тело: что делает каждая ступень, все команды §12 с примерами на синтетических значениях (`proj_demo`, `mem_example01`, `/srv/knowledge-base`), правила `--allow-pinned` и `--all`, что делать при `stale` (перезапустить прогон), что расписание выключено по умолчанию и включается настройкой `scheduleEnabled`. Скилл не советует агентам применять карточки без слова владельца.
+
+## 14. Волна 2
+
+### 14.1. UI (`app.tsx` [new])
+
+```tsx
+export default definePluginApp((app) => {
+  app.slots.navPanel({
+    id: "dreaming", title: "BB Dreaming", icon: "Moon", path: "dreaming",
+    component: DreamingPanel,                 // [new]
+    experimental_useBadge: usePendingBadge,   // [new]
+  });
+  app.slots.settingsSection({ id: "dreaming-model", title: "Модель синтеза", component: DreamingSettings }); // [new]
+});
+```
+
+1. **Бейдж** — `usePendingBadge` читает RPC `pendingCount` через `useRpc`; при `pending > 0` возвращает `{ count: pending, tone, label: "<N> предложений Dreaming" }`, иначе `null`.
+2. **Вкладка Inbox** — список карточек `pending` с типом, заголовком, оценкой и шестью сигналами, обоснованием и доказательствами. «До → После»: для `kb.patch` — `experimental_Diff` с `patch = unifiedPatch` и `path = relPath`; для карточек памяти — `experimental_Diff` по единому diff текстового представления записи (`memory/<name>.md` [new] как виртуальный путь). Кнопки «Применить», «Отклонить»; для применённых — «Отменить». `pinned.conflict` не применяется общей кнопкой: отдельное диалоговое подтверждение «Pinned conflict» с текстом записи и причиной, затем `applyProposal({ id, allowPinned: true })`. Кнопка «Применить все» вызывает `applyAll` и показывает пропущенные `pinned.conflict`.
+3. **Вкладка Projects & Gates** — проекты, снимок `getGates` по каждому, последний прогон, кнопки «Сканировать» (`startRun` c `scanOnly: true`) и «Запустить».
+4. **Вкладка Diary & Backups** — `listDiary` и `listBackups`.
+5. **`settingsSection`** — `experimental_ProviderModelPicker` со значением из четырёх настроек `synth*`; `onChange` вызывает RPC `setSynthModel`. Остальные настройки редактируются стандартной формой настроек плагина.
+
+### 14.2. Read-Only коннектор оркестратора (`src/orchestrator-connector.ts` [new])
+
+1. **Файл.** `<dataDir>/plugins/orchestrator/data.db`, где `dataDir = process.env.BB_DATA_DIR || join(homedir(), ".bb")` (как в `plugins/bb-plugin-housekeeping/server.ts`). Перед открытием — `lstat`: нет файла или это не обычный файл — `{ available: false, reason: "orchestrator-db-missing" }` [new].
+2. **Открытие.** `new DatabaseSync(path, { readOnly: true })` из `node:sqlite` — эквивалент `readonly: true, fileMustExist: true` (режим только для чтения файл не создаёт); затем `PRAGMA query_only = ON`. Соединение открывается на один проход и закрывается `db.close()` в `finally`. Ни одной записи, миграции, индекса или временной таблицы.
+3. **Совместимость схемы.** `PRAGMA table_info` подтверждает закрытый список колонок: `events(id, kind, payload, created_at)`, `delegations(id, task_key, level, status, project_id, thread_id, role_pack, role_pack_rev)`, `role_pack_revisions(id, scope, pack_id, name, extends, body_markdown)`, `role_packs(scope, pack_id, active_rev, active)`. Чего-то нет — `{ available: false, reason: "orchestrator-schema-unsupported" }` [new].
+4. **Запросы** (только по первичным ключам и диапазону `rowid`, цель — не больше 10 мс на проход на базе в 10 000 делегирований):
+   - события `review.verdict` из последних 20 000 строк `events` (`id > MAX(id) − 20000`) не старше 30 дней; полезная нагрузка — `{ task, project, delegationId, level, threadId, verdict, blockers, findings? }`;
+   - строки `delegations` по `delegationId` отказов (`verdict = "CHANGES"`) и делегирования исполнителя той же задачи с `role_pack`;
+   - `role_packs` и активная `role_pack_revisions` по `(scope, pack_id)`.
+5. **Паттерн отказа.** Тексты находок (`findings` — массив строк или объектов со строковым `summary`, `title` или `message`) нормализуются: нижний регистр, пути, числа и SHA заменяются заглушками. Ключ, встреченный не меньше 3 раз в не меньше чем 3 разных задачах за 30 дней у делегирований с одним пакетом ролей, даёт кандидата. Если текст подсказки уже содержится в `body_markdown` активной ревизии (без учёта регистра), кандидат пропускается.
+6. **Карточка.** `role_pack.checklist_hint` с полезной нагрузкой §8, доказательства — `threadId` ревью из событий; скоринг §7.6 п.6 (модельные сигналы фиксированы: `relevance 70`, `consolidation 60`, `richness 40`). Коннектор вызывается в Ступени 1 прогона и не требует LLM.
+7. **Границы.** Ни одного импорта из `plugins/bb-plugin-orchestrator/`; `git diff` задачи не содержит изменений в этом каталоге.
+
+## 15. Ошибки и журнал
+
+Все отказы — строковые коды из закрытых списков этого документа; CLI печатает код и короткое пояснение по-русски, `--json` — `{ ok: false, error: "<код>" }`. Журнал плагина (`bb.log`) получает только коды, `id` и хеши.
+
+## 16. Матрица проверок
+
+### 16.1. Волна 1
+
+| № | Что проверяется | Где |
+|---|---|---|
+| D1 | Имя пакета `bb-plugin-dreaming` (идентификатор `dreaming`), `bb.name === "BB Dreaming"`, CLI `bb dreaming`; 0 изменений в `plugins/bb-plugin-orchestrator/`; 0 машинных путей, хостов, адресов почты и реальных ID в документах, коде, тестах и сообщениях коммитов | §1, тест манифеста, скан утечек |
+| D2 | Pre-Scanner: битые пути (диск и `git ls-tree HEAD`, без `git fetch`), битые markdown и `[[wikilinks]]`, дубли, даты старше 7 дней, осиротевшие `.claude/**/memory/*.md`; 0 вызовов LLM | §5 |
+| D3 | `scheduleEnabled === false` по умолчанию; при включении прогон только при всех трёх открытых гейтах и под single-flight локом; пропуск LLM при 0 сигналов и 0 новых тредов | §6 |
+| D4 | Скрытый тред, узкий режим прав, строгая Zod-схема, не меньше 2 независимых тредов для `memory.promote`, `stop` и `archive` в `finally` при успехе, ошибке, таймауте и сбое разбора | §7 |
+| D5 | Path Guard отклоняет контрактные пути, выход за корень, `..` и символические ссылки при разборе и при применении; `pinned: true` не попадают в `memory.prune`/`mergeIds`; `apply --all` пропускает `pinned.conflict` | §7.6, §9.5, §10 |
+| D6 | `expectedVersion` → `stale`, `sha256` → `stale`, бэкап в `dream_backups`, `undo` возвращает содержимое памяти и файла, ротация 50/20 | §3.4, §9 |
+| D10 | `npm run typecheck`, `npm test`, `bb plugin build`, `scripts/check-changed-plugins.sh` — код 0; актуальный `dist/` закоммичен | §1 |
+
+### 16.2. Волна 2
+
+| № | Что проверяется | Где |
+|---|---|---|
+| D7 | `navPanel` «BB Dreaming» с `experimental_useBadge`; Inbox с `experimental_Diff`, отдельным подтверждением `pinned.conflict` и отменой | §14.1 п.1–2 |
+| D8 | Projects & Gates, Diary & Backups; `settingsSection` с `experimental_ProviderModelPicker`, запись через `setSynthModel` | §14.1 п.3–5 |
+| D9 | Коннектор: `readOnly`, проверка файла до открытия, `db.close()` в `finally`, 0 записей в базу оркестратора, проход не дольше 10 мс на фикстуре, не меньше 3 повторов → `role_pack.checklist_hint`; 0 изменений в `plugins/bb-plugin-orchestrator/` | §14.2 |
+| D10 | Те же проверки сборки и тестов для Волны 2 | §1 |
+
+## Новые сущности
+
+- Файлы: `plugins/bb-plugin-dreaming/package.json`, `plugins/bb-plugin-dreaming/tsconfig.json`, `plugins/bb-plugin-dreaming/README.md`, `plugins/bb-plugin-dreaming/server.ts`, `plugins/bb-plugin-dreaming/app.tsx`, `plugins/bb-plugin-dreaming/skills/dreaming/SKILL.md`, `plugins/bb-plugin-dreaming/src/settings.ts`, `plugins/bb-plugin-dreaming/src/store.ts`, `plugins/bb-plugin-dreaming/src/memory-client.ts`, `plugins/bb-plugin-dreaming/src/scanner.ts`, `plugins/bb-plugin-dreaming/src/gates.ts`, `plugins/bb-plugin-dreaming/src/synthesizer.ts`, `plugins/bb-plugin-dreaming/src/proposals.ts`, `plugins/bb-plugin-dreaming/src/path-guard.ts`, `plugins/bb-plugin-dreaming/src/apply.ts`, `plugins/bb-plugin-dreaming/src/rpc.ts`, `plugins/bb-plugin-dreaming/src/cli.ts`, `plugins/bb-plugin-dreaming/src/orchestrator-connector.ts`, `plugins/bb-plugin-dreaming/tests/boundaries.test.ts`, `src/scanner.ts`, `src/gates.ts`, `src/synthesizer.ts`, `src/apply.ts`, `src/rpc.ts`, `src/cli.ts`, `src/orchestrator-connector.ts`, `src/path-guard.ts`, `src/proposals.ts`, `src/memory-client.ts`, `src/settings.ts`, `src/store.ts`, `skills/dreaming/SKILL.md`, `tests/boundaries.test.ts`, `docs/adr/0084-dreaming-plugin-architecture.md`, `docs/specs/dreaming.md`, `docs/specs/acceptance/PLUG-542.md`, `DREAMS.md`.
+- Таблицы и индексы: `dream_runs`, `dream_proposals`, `dream_backups`, `dream_diary`, `dream_runs_project_started_idx`, `dream_runs_running_idx`, `dream_proposals_status_idx`, `dream_proposals_pending_fp_idx`, `dream_backups_proposal_idx`, `dream_diary_created_idx`; колонки `skip_reason`, `gates_json`, `signals_json`, `signal_count`, `new_thread_count`, `synth_thread_id`, `synth_provider_id`, `synth_model`, `synth_permission_mode`, `prompt_tokens_est`, `proposal_count`, `dropped_count`, `payload_json`, `before_json`, `after_json`, `evidence_json`, `fingerprint`, `decided_at`, `undone_at`, `target_kind`, `target_ref`, `before_content`, `before_sha256`, `after_sha256`, `restored_ref`, `restored_at`, `data_json`.
+- Настройки: `scheduleEnabled`, `projectIds`, `knowledgeRoots`, `dreamsExportPath`, `synthProviderId`, `synthModel`, `synthReasoningLevel`, `synthServiceTier`, `synthTimeoutMinutes`, `promptBudgetTokens`, `minScore`, `timeGateHours`, `activityMinThreads`, `activityMinDays`, `quietMinutes`, `windowStart`, `windowEnd`, `scanClaudeMemory`, `claudeMemoryRoots`.
+- Символы и константы: `DREAM_MIGRATIONS`, `DREAM_SWEEP_CRON`, `SYNTH_PERMISSION_MODE_PREFERENCE`, `RELATIVE_DATE_PATTERNS`, `MemoryRecord`, `DreamSignal`, `SignalCode`, `ContractDoc`, `KnowledgeFile`, `GateSnapshot`, `EvidenceRef`, `ModelSignals`, `ProposalDraft`, `synthesisResponseSchema`, `proposalPayloadSchemas`, `dreamingRpc`, `parseLines`, `runPreScan`, `extractPathTokens`, `evaluateGates`, `buildSynthesisPrompt`, `resolveSynthPermissionMode`, `parseSynthesisOutput`, `validateDrafts`, `scoreProposal`, `applyProposal`, `applyAll`, `rejectProposal`, `undoProposal`, `applyMutex`, `rotateBackups`, `exportDreamsMd`, `createMemory`, `checkKbPath`, `isContractPath`, `logCleanup`, `promptFileHashes`, `unifiedPatch`, `DreamingPanel`, `DreamingSettings`, `usePendingBadge`, `kindOf`, `keepId`, `mergeIds`, `memoryId`, `rootPath`, `relPath`, `waitForIdle`, `run_trigger`, `beforeSha256`, `afterSha256`, `conflictType`, `contractRef`, `suggested`, `packId`, `activeRev`, `hint`, `occurrences`, `taskKeys`, `delegationIds`, `evidenceRefs`, `dreamRunId`, `allowPinned`, `scanOnly`, `pinnedConflicts`, `lastSuccessAt`, `hoursSince`, `newThreads`, `distinctDays`, `inWindow`, `runningThreads`, `lastActivityAt`, `relevance`, `frequency`, `diversity`, `recency`, `consolidation`, `richness`.
+- Внешние поля, типы SDK вне репозитория и синтетические значения примеров: `ThreadSpawnArgs`, `CreateThreadRequest`, `importance`, `rowid`, `proj_demo`, `mem_example01`, `thr_demo1`, `/srv/knowledge-base`, `/workspace/project`.
+- Методы RPC: `getStatus`, `getGates`, `listRuns`, `listProposals`, `getProposal`, `pendingCount`, `startRun`, `applyProposal`, `applyAll`, `rejectProposal`, `undoProposal`, `listDiary`, `listBackups`, `setSynthModel`; внешние методы встроенного плагина `memory` (вне репозитория): `listMemories`, `updateMemory`, `deleteMemory`.
+- Типы карточек: `memory.merge`, `memory.update`, `memory.prune`, `memory.promote`, `kb.patch`, `pinned.conflict`, `role_pack.checklist_hint`; статусы `pending`, `applied`, `rejected`, `undone`, `stale`, `failed`.
+- Флаги CLI: `--project`, `--scan-only`, `--status`, `--all`, `--allow-pinned`, `--limit`, `--json`; команды `bb dreaming status`, `bb dreaming run`, `bb dreaming proposals`, `bb dreaming apply`, `bb dreaming reject`, `bb dreaming undo`, `bb dreaming diary`, `bb dreaming backups`.
+- Коды: `gates-closed`, `locked`, `no-signals`, `disabled`, `stale-lock`, `corrupt-row`, `duplicate`, `backup-expired`, `prompt-over-budget`, `synth-permission-unavailable`, `synth-error`, `synth-timeout`, `synth-empty-output`, `synth-invalid-json`, `synth-schema-mismatch`, `unknown-memory`, `memory-limits`, `promote-evidence`, `name-taken`, `pinned-protected`, `patch-mismatch`, `create-exists`, `below-threshold`, `not-pending`, `not-applied`, `pinned-confirmation-required`, `nothing-to-apply`, `undo-conflict`, `allow-pinned-requires-id`, `forbidden-caller`, `project-required`, `bad-root`, `absolute`, `bad-segment`, `outside-root`, `symlink`, `contract-path`, `not-markdown`, `plugin-owned`, `export-path-rejected`, `export-foreign-file`, `export-would-wipe`, `orchestrator-db-missing`, `orchestrator-schema-unsupported`, события дневника §3.5.
