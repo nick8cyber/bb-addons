@@ -44,9 +44,11 @@ function getStringLiteralText(node: ts.Expression | undefined): string | null {
  *    - calls to a function returned by `createRequire(...)`
  */
 export function scanSourceBoundaries(filePath: string, sourceText: string): BoundaryViolation[] {
-  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const scriptKind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, scriptKind);
   const violations: BoundaryViolation[] = [];
   const createRequireVars = new Set<string>();
+  const isUiFile = filePath.endsWith("app.tsx") || filePath.includes(`${path.sep}ui${path.sep}`);
 
   const addViolation = (node: ts.Node, kind: string, detail: string) => {
     const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -151,12 +153,19 @@ export function scanSourceBoundaries(filePath: string, sourceText: string): Boun
       }
     }
 
-    // Import of sync FS identifiers from node:fs
+    // Import of sync FS identifiers from node:fs or direct useRpc in UI (§14.1)
     if (ts.isImportSpecifier(node)) {
       const importedName = node.propertyName?.text ?? node.name.text;
       if (FORBIDDEN_SYNC_FS.has(importedName)) {
         addViolation(node, "sync-fs", importedName);
       }
+      if (isUiFile && importedName === "useRpc") {
+        addViolation(node, "direct-useRpc-in-ui", importedName);
+      }
+    }
+
+    if (isUiFile && ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useRpc") {
+      addViolation(node, "direct-useRpc-in-ui", "useRpc()");
     }
 
     ts.forEachChild(node, visit);
@@ -173,16 +182,17 @@ async function listTsFiles(dir: string): Promise<string[]> {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       out.push(...(await listTsFiles(full)));
-    } else if (e.isFile() && e.name.endsWith(".ts")) {
+    } else if (e.isFile() && (e.name.endsWith(".ts") || e.name.endsWith(".tsx"))) {
       out.push(full);
     }
   }
   return out;
 }
 
-test("D1 boundaries: server.ts and src/** have no sync FS, cross-plugin imports, or SQLite driver loads", async () => {
+test("D1/D7/D9 boundaries: server.ts, app.tsx, and src/** have no sync FS, cross-plugin imports, SQLite driver loads, or direct useRpc in UI", async () => {
   const files = [
     path.join(PLUGIN_ROOT, "server.ts"),
+    path.join(PLUGIN_ROOT, "app.tsx"),
     ...(await listTsFiles(path.join(PLUGIN_ROOT, "src"))),
   ];
 

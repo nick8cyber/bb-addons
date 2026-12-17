@@ -9,35 +9,19 @@ import {
 } from "./memory-client.js";
 import { checkKbPath } from "./path-guard.js";
 import type { DreamSignal, KnowledgeFile } from "./scanner.js";
+import {
+  dreamThemeSchema,
+  evidenceRefSchema,
+  type DreamTheme,
+  type EvidenceRef,
+} from "./schemas.js";
 import type { ProposalKind } from "./store.js";
+
+export { dreamThemeSchema, evidenceRefSchema, type DreamTheme, type EvidenceRef };
 
 export const AUTO_PROMOTE_MIN_SCORE = 75;
 export const HYGIENE_RECENCY_BASE = 70;
 export const RESERVED_THEME_IDS: ReadonlySet<string> = new Set(["role-pack-review-hints"]);
-
-const THEME_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
-
-export const dreamThemeSchema = z
-  .object({
-    themeId: z.string().regex(THEME_ID_RE),
-    title: z.string().min(1).max(120),
-    meaningSummary: z.string().min(1).max(2000),
-    sourceThreadIds: z.array(z.string()).max(20),
-    sourceDocPaths: z.array(z.string()).max(20),
-  })
-  .strict();
-
-export type DreamTheme = z.infer<typeof dreamThemeSchema>;
-
-export const evidenceRefSchema = z
-  .object({
-    type: z.enum(["thread", "memory", "file", "signal"]),
-    ref: z.string().min(1),
-    quote: z.string().max(500).optional(),
-  })
-  .strict();
-
-export type EvidenceRef = z.infer<typeof evidenceRefSchema>;
 
 export const modelSignalsSchema = z
   .object({

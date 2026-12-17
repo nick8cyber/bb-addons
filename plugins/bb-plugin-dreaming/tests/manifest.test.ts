@@ -8,11 +8,11 @@ import { DEFAULT_RAW_SETTINGS, DREAMING_SETTINGS_DESCRIPTORS, parseDreamingSetti
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("D1 manifest: package name, branding, SDK version, scripts, and skills", async () => {
+test("D1/D7 manifest: package name, branding, app entry, SDK version, React devDeps, scripts, tsconfig, and skills", async () => {
   const pkgRaw = await readFile(path.join(PLUGIN_ROOT, "package.json"), "utf8");
   const pkg = JSON.parse(pkgRaw) as {
     name: string;
-    bb: { name: string; branding: { icon: string }; server: string; skills: string[] };
+    bb: { name: string; branding: { icon: string }; server: string; app: string; skills: string[] };
     scripts: Record<string, string>;
     devDependencies: Record<string, string>;
   };
@@ -22,11 +22,25 @@ test("D1 manifest: package name, branding, SDK version, scripts, and skills", as
   assert.equal(pkg.bb.name, "BB Dreaming");
   assert.equal(pkg.bb.branding.icon, "Moon");
   assert.equal(pkg.bb.server, "./server.ts");
+  assert.equal(pkg.bb.app, "./app.tsx");
   assert.deepEqual(pkg.bb.skills, ["skills"]);
   assert.equal(pkg.devDependencies["@get-bb/plugin-sdk"], "0.6.132");
+  assert.equal(pkg.devDependencies.react, "^19.2.8");
+  assert.equal(pkg.devDependencies["react-dom"], "^19.2.8");
+  assert.equal(pkg.devDependencies["@types/react"], "^19.0.0");
+  assert.equal(pkg.devDependencies["@types/react-dom"], "^19.0.0");
   assert.equal(pkg.scripts.build, "bb plugin build");
   assert.equal(pkg.scripts.typecheck, "tsc --noEmit");
   assert.ok(pkg.scripts.test.includes("--test"));
+
+  const tsconfigRaw = await readFile(path.join(PLUGIN_ROOT, "tsconfig.json"), "utf8");
+  const tsconfig = JSON.parse(tsconfigRaw) as {
+    compilerOptions: { jsx?: string; lib?: string[] };
+    include: string[];
+  };
+  assert.equal(tsconfig.compilerOptions.jsx, "react-jsx");
+  assert.ok(tsconfig.compilerOptions.lib?.includes("DOM"));
+  assert.ok(tsconfig.include.includes("app.tsx"));
 });
 
 test("D1 CLI commands: exposes all 8 commands", () => {

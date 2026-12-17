@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { dreamThemeSchema, evidenceRefSchema } from "./proposals.js";
+import { dreamThemeSchema, evidenceRefSchema } from "./schemas.js";
 
 const applyModeSchema = z.enum(["smart-auto", "full-auto", "manual"]);
 

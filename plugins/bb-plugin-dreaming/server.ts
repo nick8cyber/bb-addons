@@ -23,6 +23,10 @@ import {
 } from "./src/gates.js";
 import { createMemoryClient } from "./src/memory-client.js";
 import {
+  collectOrchestratorReviewHints,
+  resolveOrchestratorDataDir,
+} from "./src/orchestrator-connector.js";
+import {
   buildUnifiedPatch,
   dreamThemeSchema,
   evidenceRefSchema,
@@ -31,6 +35,7 @@ import {
   type DreamTheme,
   type EvidenceRef,
   type ThreadDigestMeta,
+  type ValidatedProposal,
 } from "./src/proposals.js";
 import { assertClientCaller, dreamingRpc } from "./src/rpc.js";
 import { runPreScan } from "./src/scanner.js";
@@ -411,22 +416,102 @@ export default async function plugin(bb: BbPluginApi) {
         return { signals: scan.signals };
       }
 
-      // Scheduled skip when 0 signals & 0 new threads (§6.3 p.3)
+      // Stage 1 Read-Only out-of-process Orchestrator connector (§14.2) — full runs only
+      const orchDataDir = resolveOrchestratorDataDir(
+        (bb as unknown as { server?: { experimental_dataDir?: string } }).server,
+      );
+      const orchResult = await collectOrchestratorReviewHints({
+        projectId,
+        dataDir: orchDataDir,
+        threads: {
+          output: (args) => bb.sdk.threads.output(args),
+        },
+      });
+
+      const mapProposalInputs = (items: readonly ValidatedProposal[], createdAt: number) =>
+        items.map((p) => ({
+          runId,
+          projectId,
+          kind: p.kind,
+          semanticTitle: p.semanticTitle,
+          themeId: p.themeId,
+          rationale: p.rationale,
+          payloadJson: JSON.stringify(p.payload),
+          beforeJson: JSON.stringify(p.beforeObj),
+          afterJson: JSON.stringify(p.afterObj),
+          beforeText: p.beforeText,
+          afterText: p.afterText,
+          signalsJson: JSON.stringify(p.signals),
+          score: p.score,
+          evidenceRefsJson: JSON.stringify(p.evidenceRefs),
+          fingerprint: p.fingerprint,
+          createdAt,
+        }));
+
+      // Scheduled skip when 0 signals & 0 new threads (§6.3 p.3, §14.2 p.6)
       if (trigger === "schedule" && scan.signals.length === 0 && newThreadsList.length === 0) {
+        if (orchResult.proposals.length === 0) {
+          updateRun(db, runId, {
+            status: "skipped",
+            skip_reason: "no-signals",
+            finished_at: Date.now(),
+          });
+          settled = true;
+          appendDiary(db, {
+            runId,
+            event: "run-skipped",
+            level: "info",
+            message: `Run #${runId} skipped: no signals and no new threads`,
+            data: { skipReason: "no-signals", orchestrator: orchResult.summary },
+          });
+          pruneDiary(db);
+          invalidate(["dreaming:runs", `dreaming:run:${runId}`, "dreaming:proposals", "dreaming:diary"]);
+          return { signals: scan.signals };
+        }
+
+        // §14.2 p.6: connector yielded role_pack.checklist_hint cards -> skip LLM, commit and finish succeeded
+        const now = Date.now();
+        const connectorThemes = orchResult.theme ? [orchResult.theme] : [];
+        const committed = commitRunProposalsAndThemes(db, {
+          runId,
+          themesJson: JSON.stringify(connectorThemes),
+          proposals: mapProposalInputs(orchResult.proposals, now),
+          initialDroppedCount: 0,
+          now,
+        });
+        invalidate(["dreaming:runs", `dreaming:run:${runId}`, "dreaming:proposals", "dreaming:diary"]);
+
+        const autoRes = await autoApplyRun(runId, applyDeps, {
+          digestThreads: new Map(),
+          synthThreadId: null,
+        });
+
         updateRun(db, runId, {
-          status: "skipped",
-          skip_reason: "no-signals",
+          status: "succeeded",
+          auto_applied_count: autoRes.autoAppliedCount,
           finished_at: Date.now(),
         });
         settled = true;
+
         appendDiary(db, {
           runId,
-          event: "run-skipped",
+          event: "run-finished",
           level: "info",
-          message: `Run #${runId} skipped: no signals and no new threads`,
-          data: { skipReason: "no-signals" },
+          message: `Run #${runId} succeeded without LLM (${committed.insertedIds.length} orchestrator proposals)`,
+          data: {
+            proposals: committed.insertedIds.length,
+            autoApplied: autoRes.autoAppliedCount,
+            dropped: committed.totalDroppedCount,
+            orchestrator: orchResult.summary,
+          },
         });
         pruneDiary(db);
+        if (settings.dreamsExportPath) {
+          await exportDreamsMd(db, {
+            dreamsExportPath: settings.dreamsExportPath,
+            acceptedRoots,
+          });
+        }
         invalidate(["dreaming:runs", `dreaming:run:${runId}`, "dreaming:proposals", "dreaming:diary"]);
         return { signals: scan.signals };
       }
@@ -637,28 +722,16 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }
 
-      // Atomic commit of proposals + themes (§7.7)
+      // Atomic commit of proposals + themes (§7.7, §14.2 p.6: connector theme first + same transaction)
+      const mergedThemes = orchResult.theme
+        ? [orchResult.theme, ...themeRes.themes]
+        : themeRes.themes;
+      const mergedProposals = [...orchResult.proposals, ...validated.accepted];
+
       const committed = commitRunProposalsAndThemes(db, {
         runId,
-        themesJson: JSON.stringify(themeRes.themes),
-        proposals: validated.accepted.map((p) => ({
-          runId,
-          projectId,
-          kind: p.kind,
-          semanticTitle: p.semanticTitle,
-          themeId: p.themeId,
-          rationale: p.rationale,
-          payloadJson: JSON.stringify(p.payload),
-          beforeJson: JSON.stringify(p.beforeObj),
-          afterJson: JSON.stringify(p.afterObj),
-          beforeText: p.beforeText,
-          afterText: p.afterText,
-          signalsJson: JSON.stringify(p.signals),
-          score: p.score,
-          evidenceRefsJson: JSON.stringify(p.evidenceRefs),
-          fingerprint: p.fingerprint,
-          createdAt: now,
-        })),
+        themesJson: JSON.stringify(mergedThemes),
+        proposals: mapProposalInputs(mergedProposals, now),
         initialDroppedCount: validated.dropped.length,
         now,
       });
@@ -687,6 +760,7 @@ export default async function plugin(bb: BbPluginApi) {
           proposals: committed.insertedIds.length,
           autoApplied: autoRes.autoAppliedCount,
           dropped: committed.totalDroppedCount,
+          orchestrator: orchResult.summary,
         },
       });
 
