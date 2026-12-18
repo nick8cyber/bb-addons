@@ -28,6 +28,7 @@ import {
   type PluginCliContext,
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
+import { createTrackerStatusClient, trackerStatusFn, trackerStatusBatchFn } from "./src/tracker-status.js";
 import { OrchestratorError, errorJson, isThreadGoneError, toErrorBody } from "./src/errors.js";
 import {
   parsePolicy,
@@ -337,8 +338,6 @@ import {
   releaseRefusalCountedByEvent,
   syncShadowTerminalStatuses,
   trackerRouteViaCli,
-  trackerStatusBatchViaCli,
-  trackerStatusViaCli,
   parseTaskPayload,
 } from "./src/shadow-reconcile.js";
 import {
@@ -5502,12 +5501,13 @@ export async function createPlugin(
   };
 
   // ── §32.5 (PLUG-398): наблюдатель-сверка shadow ─────────────────────
-  const getTrackerStatus = trackerStatusViaCli(bbCli, {
-    experimentalDataDir: bb.server?.experimental_dataDir,
+  const trackerStatusClient = createTrackerStatusClient({
+    plugins: () => bb.sdk?.plugins,
+    cli: bbCli,
+    log: bb.log,
   });
-  const getTrackerStatuses = trackerStatusBatchViaCli(bbCli, {
-    experimentalDataDir: bb.server?.experimental_dataDir,
-  });
+  const getTrackerStatus = trackerStatusFn(trackerStatusClient);
+  const getTrackerStatuses = trackerStatusBatchFn(trackerStatusClient);
   const shadowSyncLastChecked = new Map<string, number>();
   const shadowEvalMemo = new Map<string, ShadowEvalMemoEntry>();
   store.eventObserver = (kind, doc) =>
@@ -6240,6 +6240,7 @@ export async function createPlugin(
     cmd,
     approvalMode: getApprovalMode,
     policy: () => policyLoad.policy,
+    trackerStatusClient,
     experimentalDataDir: bb.server?.experimental_dataDir,
     enqueue,
     handoffPath,

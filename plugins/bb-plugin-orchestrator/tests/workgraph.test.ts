@@ -5116,3 +5116,35 @@ test("PLUG-535 (A5): explicit run-queue checks all open shadow statuses without 
     'cmd === "run-queue" must NOT pass trackerSyncLastChecked',
   );
 });
+
+test("EXT-TASKS-RPC (R8) a deferred key is retried when shadow eval expires or state changes", async (t) => {
+  for (const stateChanged of [false, true]) {
+    const f = createPlug535Fixture();
+    t.after(() => f.db.close());
+    const batches: string[][] = [];
+    let terminal = false;
+    const getTrackerStatuses: NonNullable<RunQueueDeps["getTrackerStatuses"]> = async (keys) => {
+      batches.push([...keys].sort());
+      const result = new Map<string, string>([["DEMO-2", "todo"]]);
+      if (terminal) result.set("DEMO-1", "done");
+      return result;
+    };
+    await f.runBackground({ getTrackerStatuses });
+    assert.equal(f.store.getTask("DEMO-1")?.status, "running");
+    assert.ok(f.shadowEvalMemo.has("DEMO-1"));
+    assert.deepEqual(batches, [["DEMO-1", "DEMO-2"]]);
+
+    f.advance(5_000);
+    await f.runBackground({ getTrackerStatuses });
+    assert.equal(batches.length, 1);
+    terminal = true;
+    if (stateChanged) {
+      f.origUpdateTask("DEMO-1", { branch: "task-demo-1-v2" }, f.now());
+    } else {
+      f.advance(55_001);
+    }
+    await f.runBackground({ getTrackerStatuses });
+    assert.deepEqual(batches[1], stateChanged ? ["DEMO-1"] : ["DEMO-1", "DEMO-2"]);
+    assert.equal(f.store.getTask("DEMO-1")?.status, "done");
+  }
+});

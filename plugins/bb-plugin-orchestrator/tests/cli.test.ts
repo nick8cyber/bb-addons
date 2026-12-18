@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { makeTempDir } from "./helpers/temp.js";
@@ -91,6 +91,7 @@ async function hostWith(
   sdk: NonNullable<Parameters<typeof createFakePluginHost>[0]>["sdk"] = {},
   now?: () => number,
   cmd?: CmdRunner,
+  dataDir = makeTempDir("orch-cli-"),
 ) {
   const host = createFakePluginHost({
     pluginId: "orchestrator",
@@ -99,7 +100,7 @@ async function hostWith(
     // `<dataDir>/plugins/orchestrator/git-hooks`, so another run's
     // leftover (or a parallel process's mid-write) hooks make the release
     // test fail before `tasks show` is ever called.
-    dataDir: makeTempDir("orch-cli-"),
+    dataDir,
     settings: { policy: POLICY_TEXT, language: "ru", ...settings },
     agentSkillIds: [
         "orchestrator-setup",
@@ -3194,4 +3195,96 @@ test("PLUG-480 review #4879: ownerReject RPC and reject --target spec CLI never 
   } finally {
     if (prevThreadEnv !== undefined) process.env.BB_THREAD_ID = prevThreadEnv;
   }
+});
+
+test("EXT-TASKS-RPC (R1, R9) run-queue and watchdog share SDK admission and ignore SQLite paths", async (t) => {
+  const dataDir = makeTempDir("orch-tracker-rpc-");
+  const tasksDir = join(dataDir, "plugins", "tasks");
+  const marker = join(tasksDir, "data.db");
+  mkdirSync(tasksDir, { recursive: true });
+  writeFileSync(marker, "Tasks database marker");
+  const mtime = statSync(marker).mtimeMs;
+  for (const [name, value] of [["BB_TASKS_DB_PATH", marker], ["BB_DATA_DIR", dataDir]]) {
+    const saved = process.env[name!];
+    process.env[name!] = value;
+    t.after(() => {
+      if (saved === undefined) delete process.env[name!];
+      else process.env[name!] = saved;
+    });
+  }
+
+  const rpcKeys: string[] = [];
+  let down = false;
+  const { cli, calls } = fakeCli();
+  const host = await hostWith(
+    { workGraph: "off", workGraphProjects: JSON.stringify({ proj_bb: "shadow" }) },
+    cli,
+    {
+      plugins: {
+        async callRpc({ pluginId, method, input, outputSchema, signal }) {
+          assert.equal(pluginId, "tasks");
+          assert.equal(method, "getTaskByKey");
+          assert.ok(signal instanceof AbortSignal);
+          assert.ok(input && typeof input === "object" && "taskKey" in input);
+          const resource = String(input.taskKey);
+          rpcKeys.push(resource);
+          assert.deepEqual(input, { taskKey: resource });
+          assert.deepEqual(outputSchema.parse({ task: null }), { task: null });
+          assert.throws(() => outputSchema.parse({}));
+          const result = { task: { status: "done", key: resource } };
+          assert.deepEqual(outputSchema.parse(result), result);
+          if (down) throw { status: 503, code: "plugin_not_running" };
+          return outputSchema.parse(result);
+        },
+      },
+    },
+    undefined,
+    undefined,
+    dataDir,
+  );
+  const store = new DelegationStore(host.bb.storage.database());
+  const insertShadow = (taskKey: string) => {
+    store.insertTask({
+      taskKey, projectId: "proj_bb", coordinatorThreadId: "thr_coord",
+      route: "simple", level: "simple", confirmationMode: "auto",
+    });
+  };
+  const insertPending = (taskKey: string) => {
+    store.setThreadRole("thr_coord", "orchestrator", "hook");
+    const row = store.insert({
+      taskKey, projectId: "proj_bb", coordinatorThreadId: "thr_coord",
+      route: "simple", level: "simple", preset: "simple", provider: "acp-opencode",
+    });
+    store.setStatus(row.id, "failed");
+  };
+  const runQueue = () => host.harness.runCli(["run-queue", "--once", "--json"]);
+  const reconcile = () => host.harness.runCli(["reconcile", "--json"]);
+
+  insertShadow("PLUG-7");
+  assert.equal((await runQueue()).exitCode, 0);
+  assert.deepEqual(rpcKeys, ["PLUG-7"]);
+  assert.equal(store.getTask("PLUG-7")?.status, "done");
+
+  insertPending("PLUG-8");
+  insertShadow("PLUG-9");
+  const first = await reconcile();
+  assert.equal(first.exitCode, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).upstream.trackerChecked, 1);
+  assert.deepEqual(rpcKeys, ["PLUG-7", "PLUG-9", "PLUG-8"]);
+  assert.equal(store.getTask("PLUG-9")?.status, "done");
+
+  down = true;
+  for (const key of ["PLUG-11", "PLUG-12", "PLUG-13"]) insertShadow(key);
+  assert.equal((await runQueue()).exitCode, 0);
+  assert.deepEqual(rpcKeys.slice(3), ["PLUG-11", "PLUG-12", "PLUG-13"]);
+  insertPending("PLUG-14");
+  const duringOutage = await reconcile();
+  assert.equal(duringOutage.exitCode, 0, duringOutage.stderr);
+  assert.equal(JSON.parse(duringOutage.stdout).upstream.trackerChecked, 2);
+  assert.equal(rpcKeys.length, 6);
+  assert.equal(calls.filter(([area, method]) => area === "tasks" && method === "show").length, 0);
+
+  assert.equal(readFileSync(marker, "utf8"), "Tasks database marker");
+  assert.equal(statSync(marker).mtimeMs, mtime);
+  assert.deepEqual(readdirSync(tasksDir), ["data.db"]);
 });
