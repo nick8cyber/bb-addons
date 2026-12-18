@@ -3,6 +3,7 @@ title: Tasks Pro — расширенный просмотр задач bb
 status: approved
 owner: coordinator
 date: 2026-11-06
+updated: 2026-12-18
 tags: [bb, plugins, tasks, explorer]
 ---
 
@@ -15,8 +16,21 @@ tags: [bb, plugins, tasks, explorer]
 классические фильтры задачника и кастомный плагин, который это даёт.
 
 Решения владельца (2026-11-06): первая версия — **только просмотр** (без
-мутаций); виды — **таблица с группировкой + канбан**; дату завершения добывать
-**прямым read-only чтением SQLite** базы плагина tasks.
+мутаций); виды — **таблица с группировкой + канбан**.
+
+Обновление решения (2026-12-18,
+[ADR-0086](../adr/0086-tasks-pro-rpc-enrichment-without-direct-sqlite.md)):
+**полный отказ от прямого чтения SQLite** базы плагина `tasks`
+(`<dataDir>/plugins/tasks/data.db`) и **удаление `better-sqlite3`** из
+`bb-plugin-tasks-pro`. Открытие чужой WAL-БД отдельной нативной копией
+`sqlite3.c` внутри процесса `bb-server` снимает POSIX `fcntl`-блокировки
+процесса с `data.db` и `data.db-shm` при закрытии соединения и создаёт риск
+падения сервера по `SIGBUS` (SQLite «How To Corrupt An SQLite Database File»
+§§2.2–2.3, [ADR-0084](../adr/0084-orchestrator-tasks-status-via-rpc.md)).
+Производные поля (`completedAt`, `lastStatusChangeAt`, `commentCount`,
+`threadCount`, `activeThreads` и `attachmentCount` подзадач) добываются
+**инкрементальным RPC-обогащением** через публичные read-only методы builtin
+`tasks` с персистентным кэшем в `bb.storage.kv`.
 
 ## 2. Поведение
 
@@ -82,8 +96,9 @@ input, outputSchema })`. Каждый вызов оборачиваем: tasks �
 | `getTaskByKey` | `{taskKey}` | `{task: Task \| null}` |
 | `listComments` | `{taskId}` | `{comments: Comment[]}` |
 | `listTaskThreads` | `{taskId}` | `{taskThreads: TaskThread[]}` |
-| `listTaskCardMeta` | `{projectId?}` | `{cards: [{taskId, attachmentCount, activeThreads[]}]}` |
+| `listTaskCardMeta` | `{projectId?}` | `{cards: [{taskId, attachmentCount, activeThreads[]}]}` — только задачи верхнего уровня (`parentTaskId === null`) |
 | `listTaskPullRequests` | `{taskId}` | `{pullRequests: PR[], unavailableThreadIds}` |
+| `listAttachments` | `{taskId}` | `{attachments: [{id, ...}]}` — вложения уровня задачи (вложения комментариев исключены; используется только для подзадач `parentTaskId !== null`) |
 
 ```ts
 // Task.status: "backlog"|"todo"|"in_progress"|"in_review"|"done"|"canceled"
@@ -102,27 +117,161 @@ TaskThread = { id, taskId, threadId, presetName, title,
                attachedAt, updatedAt }
 ```
 
-Производные поля — прямой read-only SQLite к
-`~/.bb/plugins/tasks/data.db` (через `better-sqlite3` с `readonly: true`;
-БД в WAL — параллельное чтение безопасно; devDependency уже используется в
-bb-addons, см. bb-plugin-usage-pro):
+В `src/tasks-contract.ts` объявляется не-strict Zod-схема
+`listAttachmentsOutput` [new]:
 
-- `completedAt` — max `created_at` комментария `kind='system'` с телом
-  «Status changed to Done%»/«Status changed to Canceled%» (точные строки
-  исполнитель сверяет по `SELECT DISTINCT body FROM comments WHERE
-  kind='system'` — формат «Status changed to X · …»).
-- `lastStatusChangeAt` — max `created_at` любого system-комментария со
-  «Status changed to …».
-- `commentCount` — `COUNT(*)` по task_id.
+```ts
+export const listAttachmentsOutput = z.object({
+  attachments: z.array(z.object({ id: z.string() })),
+});
+```
 
-Один `GROUP BY` запрос на весь набор. SQLite недоступен или схема съехала →
-колонки completed/updated-meta молча отключаются (graceful degradation), UI и
-остальные функции живут.
+### Инкрементальное RPC-обогащение и кэш `bb.storage.kv` (ADR-0086)
+
+#### Запрет SQLite-драйверов и прямого доступа к базе `tasks`
+
+- Пакет `plugins/bb-plugin-tasks-pro` **не объявляет и не импортирует**
+  `better-sqlite3`, `@types/better-sqlite3`, `node:sqlite`, `DatabaseSync`,
+  не обращается к `bb.server.experimental_dataDir` и не открывает
+  `plugins/tasks/data.db` (и никакие другие файлы БД на диске).
+- Запрет фиксируется статическим регрессионным тестом: ни один файл из
+  `plugins/bb-plugin-tasks-pro/{server.ts,app.tsx,src/**/*.ts,src/**/*.tsx,package.json}`
+  (исключая сам файл статического теста) не содержит подстрок
+  `better-sqlite3`, `node:sqlite`, `DatabaseSync`, `experimental_dataDir` или
+  `plugins/tasks/data.db`.
+
+#### Чистые функции обогащения (`src/enrich.ts`)
+
+В `src/enrich.ts` сохраняются `parseStatusTarget`, `isCompletionBody` и тип
+`TaskEnrichment` (`completedAt`, `lastStatusChangeAt`, `commentCount`,
+`threadCount`, `activeThreads`, `attachmentCount`); удаляются импорт
+`better-sqlite3`, SQL-строки и `readEnrichment`. Вместо чтения БД вводятся
+чистые детерминированные функции:
+
+- `deriveCommentEnrichment(comments)` [new] — принимает список комментариев
+  (`body`, `createdAt`) и возвращает `{ completedAt, lastStatusChangeAt,
+  commentCount }`:
+  - `commentCount = comments.length`;
+  - `lastStatusChangeAt` — максимальный (лексикографически по ISO-строке
+    `createdAt`) среди комментариев с `body.startsWith("Status changed to ")`,
+    либо `null`, если таких комментариев нет;
+  - `completedAt` — максимальный `createdAt` среди комментариев с
+    `isCompletionBody(body)` (`"Status changed to Done"` /
+    `"Status changed to Canceled"`), либо `null`, если таких нет.
+- `deriveThreadEnrichment(taskThreads)` [new] — фильтрует записи с валидным
+  `liveStatus ∈ {"starting", "working", "idle", "completed", "failed"}`,
+  сортирует детерминированно по `attachedAt DESC, id DESC` (покодовое
+  сравнение строк), возвращает:
+  - `threadCount` — общее число валидных тредов;
+  - `activeThreads` — подмножество валидных тредов с
+    `liveStatus ∈ {"starting", "working"}` в том же порядке.
+- `attachmentCount`:
+  - для задач верхнего уровня (`task.parentTaskId === null`) берётся из
+    пакетного `cardMeta.get(task.id)?.attachmentCount ?? 0` (**0 лишних RPC**);
+  - для подзадач (`task.parentTaskId !== null`, которых нет в
+    `listTaskCardMeta`) запрашивается через RPC
+    `listAttachments({ taskId: task.id })` (`attachments.length`).
+
+#### Кэш `createRpcEnrichmentStore` [new] и персистентность в `bb.storage.kv`
+
+- **Ключ и формат записи:** `ENRICH_KV_KEY = "enrichment_v1"` [new]; запись
+  на каждый `taskId` (`CachedTaskEnrichment` [new]):
+  ```ts
+  interface CachedTaskEnrichment {
+    updatedAt: string;
+    status: TaskStatus;
+    fetchedAt: number;
+    data: TaskEnrichment;
+  }
+  ```
+- **Лимит `bb.storage.kv` (256 KiB на значение в хосте BB):** при записи
+  проверяется UTF-8 размер JSON. Если полный объект
+  `{ version: 1, entries }` не превышает
+  `ENRICH_KV_CHUNK_MAX_BYTES = 200 * 1024` [new] (200 KiB), он хранится
+  напрямую под `ENRICH_KV_KEY` (а устаревшие ключи
+  `${ENRICH_KV_KEY}:chunk:*` удаляются). Если размер превышает 200 KiB,
+  записи детерминированно разбиваются на чанки
+  `${ENRICH_KV_KEY}:chunk:0`, `${ENRICH_KV_KEY}:chunk:1`, … (каждый строго
+  ≤ 200 KiB UTF-8), под `ENRICH_KV_KEY` сохраняется манифест
+  `{ version: 1, chunkCount: N }`, а лишние старые чанки `>= N` удаляются.
+- **Жизненный цикл кэша:**
+  - Ленивая single-flight загрузка из `bb.storage.kv` при первом запросе;
+    повреждённые или невалидные записи пропускаются без падения.
+  - Сохранение в `bb.storage.kv` выполняется сериализованно при наличии
+    изменений (`dirty`): батчами во время фонового прохода (каждые
+    `ENRICH_KV_FLUSH_BATCH = 25` [new] обновлённых задач) и по завершении
+    прохода либо после обновления из `getTaskDetail`. Ошибки чтения/записи KV
+    логируются через `bb.log.warn` и не ломают RPC (кэш продолжает работать в
+    памяти).
+  - Подрезка удалённых задач: при каждом полном снимке `listAllTasks` из кэша
+    удаляются все `taskId`, отсутствующие в текущем списке задач; `getTaskDetail`
+    подрезку кэша не выполняет.
+  - На `bb.onDispose` вызывается `store.dispose()` [new], останавливающий
+    фоновый догрузчик и запрещающий дальнейшие записи в `bb.storage.kv`.
+- **Правила свежести (`isEnrichmentStale` [new]):**
+  1. Запись отсутствует в кэше → устарело всегда.
+  2. `cached.updatedAt !== task.updatedAt || cached.status !== task.status` →
+     устарело всегда (независимо от TTL и `refresh`).
+  3. Задача относится к «горячим», если верно хотя бы одно:
+     - открытая задача (`task.status !== "done" && task.status !== "canceled"`);
+     - есть активные треды в `cardMeta` (`(cardMeta.get(task.id)?.activeThreads.length ?? 0) > 0`)
+       либо были активные треды в кэше (`cached.data.activeThreads.length > 0`);
+     - `Date.now() - Date.parse(task.updatedAt) < 24 * 3600_000`
+       (`RECENT_CLOSED_WINDOW_MS` [new]; при `NaN` — считать горячей).
+     Для горячих задач действует короткий TTL `OPEN_ENRICH_TTL_MS = 30_000`
+     [new] мс; при `refresh === true` горячие задачи перезапрашиваются сразу.
+  4. Давно закрытая задача (`done`/`canceled`, `updatedAt` старше 24 ч и
+     совпадает с `cached.updatedAt`, статус совпадает, активных тредов нет) →
+     долгий TTL `CLOSED_ENRICH_TTL_MS = 6 * 3600_000` [new] мс (при
+     `refresh === true` до истечения 6 ч не перезапрашивается).
+- **Очередь, приоритет, защита от шторма и таймаут:**
+  - Порядок обхода устаревших/отсутствующих задач: **строго
+    `task.updatedAt DESC`** (при равенстве `task.id DESC`), чтобы
+    «Сделано за неделю», активные задачи и свежие подзадачи обогащались в
+    первую секунду даже на холодном старте.
+  - Лимит параллелизма: `ENRICH_CONCURRENCY = 6` [new] одновременно
+    обогащаемых задач.
+  - Таймаут одного RPC: `ENRICH_RPC_TIMEOUT_MS = 5_000` [new] мс через
+    `AbortSignal.timeout(5_000)` в `bb.sdk.plugins.callRpc`.
+  - Для корневой задачи (`parentTaskId === null`) на обогащение уходит 2 RPC
+    (`listComments`, `listTaskThreads`), для подзадачи
+    (`parentTaskId !== null`) — 3 RPC (`listComments`, `listTaskThreads`,
+    `listAttachments`).
+  - Single-flight фоновый догрузчик: не более одного активного цикла прохода;
+    конкурентный `queryTasks` подмешивает новые устаревшие задачи в очередь
+    с сохранением сортировки `updatedAt DESC` и ждёт того же прохода.
+  - Бюджет синхронного ожидания в `queryTasks`: `SYNC_BUDGET_MS = 4_000`
+    [new] мс (таймер бюджета очищается при раннем завершении). Неуспевшие
+    старые архивные задачи спокойно догружаются в фоне и сохраняются в
+    `bb.storage.kv`.
+- **Graceful degradation (`buildEnriched` в `src/query.ts`):**
+  - `EnrichSources` принимает `enrichmentByTaskId: ReadonlyMap<string, TaskEnrichment>`
+    [new] (вместо прежних `sqliteByTaskId` и `sqliteAvailable`).
+  - Присутствие `task.id` в `enrichmentByTaskId` означает валидное обогащение
+    (включая нулевые `commentCount: 0` / `threadCount: 0`); для корневой
+    задачи `attachmentCount` синхронизируется с актуальным `cardMeta` при его
+    наличии.
+  - Отсутствие `task.id` в `enrichmentByTaskId` (ещё не догружена за
+    `SYNC_BUDGET_MS` либо один из RPC задачи упал / истёк по таймауту) даёт
+    `completedAt: null`, `lastStatusChangeAt: null`, `commentCount: null`,
+    `threadCount: null` и фоллбэк `attachmentCount` / `activeThreads` на
+    `cardMeta`. При сбое RPC у задачи, не имевшей кэша, частичная запись в кэш
+    не пишется; при наличии прежней записи с теми же `updatedAt`/`status`
+    прежняя запись сохраняется.
+- **Интеграция с `getTaskDetail({ taskId })`:**
+  - Уже полученные `comments` и `threads` немедленно обновляют запись `taskId`
+    в кэше (для подзадачи дополнительно запрашивается `listAttachments({ taskId })`,
+    для корневой задачи `attachmentCount` берётся из `cardMeta`) без повторных
+    RPC `listComments` / `listTaskThreads`.
+  - `subtasks` обогащаются точечно (только отсутствующие/устаревшие подзадачи
+    с теми же `concurrency = 6` и таймаутом 5 с) без ожидания общего фонового
+    прохода по всему каталогу.
 
 ### Границы
 
-- Только чтение: ни одного мутационного RPC (createTask, updateTask,
-  boardMove, …) и ни одной записи в чужую SQLite. Канбан без drag.
+- Только чтение: ни одного мутационного RPC (`createTask`, `updateTask`,
+  `boardMove`, …) и ни одного прямого обращения к SQLite (ни на запись, ни на
+  чтение) и ни одной зависимости от SQLite-драйверов. Канбан без drag.
 - Лимиты входов `callRpc` соблюдаем: `labelsByProject` ≤ 500 ключей за вызов.
 - Плагин не добавляет CLI-команд и agent tools — skills/ не нужен, README
   плагина на английском по конвенции bb-addons.
@@ -171,7 +320,8 @@ interface Query {
 
 - `applyFilters(tasks, q)` — AND между группами, OR внутри мультиселекта;
   пустая группа = без ограничения. `depth` по `parentTaskId`. `threads`
-  и `attachments` — по данным `listTaskCardMeta`.
+  и `attachments` — по данным обогащения (включая подзадачи) с фоллбэком на
+  `listTaskCardMeta`.
 - `applySearch(tasks, q)` — токенизация по пробелам, AND по токенам,
   case-insensitive; поля: title, key, number, description, имя/prefix
   проекта, имена лейблов задачи.
@@ -184,21 +334,34 @@ interface Query {
 
 ## 5. Проверка и установка
 
-- `npm run typecheck` (tsc --noEmit), `npm test` (vitest: фильтры, сортировка
-  null-last, группировка, поиск по токенам, enrich-парсер system-комментариев).
-- `bb plugin build .` — собирается без warnings по API.
-- `bb plugin install <абсолютный путь plugins/bb-plugin-tasks-pro в worktree
-  исполнителя>` — path-install; в сайдбаре появляется «Tasks Pro», экран
-  открывается,
-  фильтры/сортировка/поиск/группировка работают на реальных данных, drawer
-  открывает тред, «Open in Tasks» ведёт в родную панель.
-- Деградация: с выключенным плагином tasks — empty-state; с отсутствующей
-  БД — работает без completed-колонок.
+- `npm run typecheck` (`tsc --noEmit`), `npm test` (vitest: фильтры,
+  сортировка null-last, группировка, поиск по токенам, чистые функции
+  `deriveCommentEnrichment` / `deriveThreadEnrichment`, `createRpcEnrichmentStore`
+  — правила свежести, порядок `updatedAt DESC`, конкурентность ≤ 6, таймаут 5 с,
+  `SYNC_BUDGET_MS`, `listAttachments` только для подзадач, персистентность /
+  чанкирование / подрезка в `bb.storage.kv`, деградация при сбое RPC,
+  `getTaskDetail` + подзадачи, статический тест запрета SQLite).
+- `npm run build` (`bb plugin build .`) — собирается без ошибок и warnings по
+  API; в `node_modules` плагина физически отсутствует `better-sqlite3` /
+  `better_sqlite3.node`.
+- Из корня репозитория: `NODE_ENV=test bash scripts/check-changed-plugins.sh`
+  и `git diff --check` завершаются с кодом `0`.
+- Установка/обновление на стенде: `bb plugin build .` +
+  `bb plugin reload tasks-pro` (или `bb plugin install <путь>` при первичной
+  установке); живой E2E RPC `getCatalog` и `queryTasks` (в том числе
+  `completed: last7d`), а также нейтральная проверка `/proc/locks` по inode
+  `plugins/tasks/data.db` и `plugins/tasks/data.db-shm` до и после вызовов RPC
+  без открытия БД (детали — [договор приёмки PLUG-547](acceptance/PLUG-547.md)).
+- Деградация: с выключенным плагином `tasks` — empty-state (`available: false`);
+  при незавершённом холодном проходе или сбое RPC обогащения отдельных задач —
+  `commentCount` / `threadCount` = `null` с фоллбэком `attachmentCount` /
+  `activeThreads` на `cardMeta`, UI и остальные функции продолжают работать.
 
 ## 6. Решение
 
 Отдельная панель, а не форк: builtin-плагин скомпилирован в bb и не имеет
-точек расширения, а его RPC-контракт и WAL-БД покрывают все нужные чтения.
-Форк бы разошёлся с апстримом и сломал CLI/dispatch. Работа на ветке
-`feat/tasks-pro` в worktree `worktrees/bb-addons-tasks-pro`; main не трогаем,
-push — только по слову владельца.
+точек расширения, а его read-only RPC-контракт (включая `listComments`,
+`listTaskThreads`, `listAttachments` и пакетный `listTaskCardMeta`) покрывает
+все нужные чтения без прямого доступа к SQLite-файлу `tasks/data.db`
+([ADR-0086](../adr/0086-tasks-pro-rpc-enrichment-without-direct-sqlite.md)).
+Форк бы разошёлся с апстримом и сломал CLI/dispatch.
