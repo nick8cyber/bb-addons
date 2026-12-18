@@ -1039,4 +1039,261 @@ describe("T4 storm protection, ordering, timeout, budget, and dispose", () => {
     };
     expect(persisted.entries.t_sub?.data.commentCount).toBe(1);
   });
+
+  it("caps peak concurrent RPC tasks at <= 6 across simultaneous syncTasks, two enrichTargeted calls, and subtask recordTaskDetail, prioritizing targeted work", async () => {
+    const kv = new FakeKv();
+    const activeTasks = new Set<string>();
+    let peak = 0;
+    const startedOrder: string[] = [];
+
+    const enterTask = (taskId: string) => {
+      if (!activeTasks.has(taskId)) {
+        startedOrder.push(taskId);
+      }
+      activeTasks.add(taskId);
+      peak = Math.max(peak, activeTasks.size);
+    };
+    const leaveTask = (taskId: string) => {
+      activeTasks.delete(taskId);
+    };
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        enterTask(taskId);
+        await new Promise((r) => setTimeout(r, 15));
+        leaveTask(taskId);
+        return [makeComment({ taskId, body: "Status changed to In Progress" })];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async (taskId) => {
+        // Subtask recordTaskDetail only calls listAttachments (no listComments).
+        if (taskId.startsWith("detail_sub_")) {
+          enterTask(taskId);
+          await new Promise((r) => setTimeout(r, 15));
+          leaveTask(taskId);
+        }
+        return [{ id: `att_${taskId}` }];
+      },
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      syncBudgetMs: 5_000,
+    });
+
+    const bgTasks = Array.from({ length: 12 }, (_, i) =>
+      makeTask({
+        id: `bg_${String(i).padStart(2, "0")}`,
+        updatedAt: `2026-12-10T${String(12 - i).padStart(2, "0")}:00:00.000Z`,
+      }),
+    );
+    const targetedA = Array.from({ length: 6 }, (_, i) =>
+      makeTask({
+        id: `tgt_a_${i}`,
+        parentTaskId: "parent_a",
+        updatedAt: `2026-12-18T10:0${i}:00.000Z`,
+      }),
+    );
+    const targetedB = Array.from({ length: 6 }, (_, i) =>
+      makeTask({
+        id: `tgt_b_${i}`,
+        parentTaskId: "parent_b",
+        updatedAt: `2026-12-18T11:0${i}:00.000Z`,
+      }),
+    );
+    const detailSub1 = makeTask({
+      id: "detail_sub_1",
+      parentTaskId: "parent_c",
+      updatedAt: "2026-12-18T11:30:00.000Z",
+    });
+    const detailSub2 = makeTask({
+      id: "detail_sub_2",
+      parentTaskId: "parent_c",
+      updatedAt: "2026-12-18T11:31:00.000Z",
+    });
+
+    const [bgRes, tgtARes, tgtBRes, detail1, detail2] = await Promise.all([
+      store.syncTasks(bgTasks, new Map()),
+      store.enrichTargeted(targetedA, new Map()),
+      store.enrichTargeted(targetedB, new Map()),
+      store.recordTaskDetail(detailSub1, [], [], undefined),
+      store.recordTaskDetail(detailSub2, [], [], undefined),
+    ]);
+    await store.whenIdle();
+
+    expect(peak).toBeLessThanOrEqual(ENRICH_CONCURRENCY);
+    expect(peak).toBe(ENRICH_CONCURRENCY);
+    expect(bgRes.size).toBe(12);
+    expect(tgtARes.size).toBe(6);
+    expect(tgtBRes.size).toBe(6);
+    expect(detail1?.attachmentCount).toBe(1);
+    expect(detail2?.attachmentCount).toBe(1);
+
+    // Targeted/detail tasks must run ahead of queued tail background tasks (bg_06..bg_11).
+    const lastTargetedIdx = Math.max(
+      ...targetedA.map((t) => startedOrder.indexOf(t.id)),
+      ...targetedB.map((t) => startedOrder.indexOf(t.id)),
+      startedOrder.indexOf(detailSub1.id),
+      startedOrder.indexOf(detailSub2.id),
+    );
+    const firstTailBgIdx = Math.min(
+      ...bgTasks.slice(6).map((t) => startedOrder.indexOf(t.id)),
+    );
+    expect(lastTargetedIdx).toBeLessThan(firstTailBgIdx);
+  });
+
+  it("recordTaskDetail and enrichTargeted return without waiting on slow KV flush, while whenIdle waits for KV", async () => {
+    const kv = new FakeKv();
+    const flushStarted = deferred<void>();
+    const flushRelease = deferred<void>();
+    kv.onSet = async (key) => {
+      if (key === ENRICH_KV_KEY) {
+        flushStarted.resolve();
+        await flushRelease.promise;
+      }
+    };
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: vi.fn(async (taskId) => [
+        makeComment({ taskId, body: "Subtask comment" }),
+      ]),
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => [{ id: "att_1" }]),
+    };
+
+    const store = createRpcEnrichmentStore({ rpc, kv, now: () => BASE_NOW });
+    const rootTask = makeTask({ id: "t_root", parentTaskId: null });
+    const subTask = makeTask({ id: "t_sub", parentTaskId: "t_root" });
+
+    const detailResult = await store.recordTaskDetail(
+      rootTask,
+      [makeComment({ taskId: "t_root", body: "Detail comment" })],
+      [],
+      { attachmentCount: 2, activeThreads: [] },
+    );
+    const targetedResult = await store.enrichTargeted([subTask], new Map());
+
+    // Both resolved immediately while KV flush is still paused
+    await flushStarted.promise;
+    expect(detailResult?.commentCount).toBe(1);
+    expect(detailResult?.attachmentCount).toBe(2);
+    expect(targetedResult.get("t_sub")?.commentCount).toBe(1);
+    expect(targetedResult.get("t_sub")?.attachmentCount).toBe(1);
+
+    let idleDone = false;
+    const idlePromise = store.whenIdle().then(() => {
+      idleDone = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(idleDone).toBe(false);
+
+    flushRelease.resolve();
+    await idlePromise;
+    expect(idleDone).toBe(true);
+    const persisted = kv.data.get(ENRICH_KV_KEY) as {
+      entries: Record<string, CachedTaskEnrichment>;
+    };
+    expect(persisted.entries.t_root?.data.commentCount).toBe(1);
+    expect(persisted.entries.t_sub?.data.attachmentCount).toBe(1);
+  });
+
+  it("skips redundant KV rewrites when re-fetching an unchanged hot task, and writes once content changes", async () => {
+    let clock = BASE_NOW;
+    const kv = new FakeKv();
+    let comments: TaskComment[] = [
+      makeComment({ taskId: "t_open", body: "Initial comment" }),
+    ];
+    const listComments = vi.fn(async () => comments);
+    const rpc: EnrichmentRpcClient = {
+      listComments,
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => []),
+    };
+
+    const store = createRpcEnrichmentStore({ rpc, kv, now: () => clock });
+    const openTask = makeTask({
+      id: "t_open",
+      status: "in_progress",
+      updatedAt: "2026-12-18T11:00:00.000Z",
+    });
+
+    await store.syncTasks([openTask], new Map());
+    expect(listComments).toHaveBeenCalledTimes(1);
+    expect(kv.ops.filter((o) => o.op === "set")).toHaveLength(1);
+
+    // After 30s TTL with unchanged data: RPC runs and refreshes memory fetchedAt, 0 extra KV writes
+    clock += OPEN_ENRICH_TTL_MS + 1_000;
+    await store.syncTasks([openTask], new Map());
+    expect(listComments).toHaveBeenCalledTimes(2);
+    expect(kv.ops.filter((o) => o.op === "set")).toHaveLength(1);
+
+    // Immediate subsequent call uses refreshed in-memory fetchedAt (0 extra RPCs)
+    await store.syncTasks([openTask], new Map());
+    expect(listComments).toHaveBeenCalledTimes(2);
+
+    // Once content actually changes, KV write happens
+    clock += OPEN_ENRICH_TTL_MS + 1_000;
+    comments = [
+      ...comments,
+      makeComment({ id: "c_2", taskId: "t_open", body: "Second comment" }),
+    ];
+    const updated = await store.syncTasks([openTask], new Map());
+    expect(updated.get("t_open")?.commentCount).toBe(2);
+    expect(kv.ops.filter((o) => o.op === "set")).toHaveLength(2);
+  });
+
+  it("dispose() cleanly unblocks targeted and detail callers waiting on the shared semaphore", async () => {
+    const kv = new FakeKv();
+    let startedCount = 0;
+    const allSlotsFilled = deferred<void>();
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (_taskId, signal) => {
+        startedCount += 1;
+        if (startedCount === 2) {
+          allSlotsFilled.resolve();
+        }
+        return new Promise<TaskComment[]>((_res, rej) => {
+          signal.addEventListener("abort", () => rej(new Error("aborted")));
+        });
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 2,
+      syncBudgetMs: 5_000,
+    });
+
+    const bg = [
+      makeTask({ id: "bg_1", updatedAt: "2026-12-18T11:00:00.000Z" }),
+      makeTask({ id: "bg_2", updatedAt: "2026-12-18T10:00:00.000Z" }),
+    ];
+    const sub = makeTask({ id: "sub_wait", parentTaskId: "bg_1" });
+    const detailSub = makeTask({ id: "detail_wait", parentTaskId: "bg_1" });
+
+    const syncP = store.syncTasks(bg, new Map());
+    await allSlotsFilled.promise;
+
+    const targetedP = store.enrichTargeted([sub], new Map());
+    const detailP = store.recordTaskDetail(detailSub, [], [], undefined);
+
+    store.dispose();
+    const [, targetedRes, detailRes] = await Promise.all([
+      syncP,
+      targetedP,
+      detailP,
+    ]);
+    await store.whenIdle();
+
+    expect(targetedRes.size).toBe(0);
+    expect(detailRes).toBeUndefined();
+    expect(kv.ops.filter((o) => o.op === "set" || o.op === "delete")).toEqual([]);
+  });
 });

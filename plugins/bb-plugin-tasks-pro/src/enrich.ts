@@ -314,6 +314,41 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function activeThreadsEqual(
+  a: readonly TaskThread[],
+  b: readonly TaskThread[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.taskId !== y.taskId ||
+      x.threadId !== y.threadId ||
+      x.presetName !== y.presetName ||
+      x.title !== y.title ||
+      x.liveStatus !== y.liveStatus ||
+      x.attachedAt !== y.attachedAt ||
+      x.updatedAt !== y.updatedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function taskEnrichmentEqual(a: TaskEnrichment, b: TaskEnrichment): boolean {
+  return (
+    a.completedAt === b.completedAt &&
+    a.lastStatusChangeAt === b.lastStatusChangeAt &&
+    a.commentCount === b.commentCount &&
+    a.threadCount === b.threadCount &&
+    a.attachmentCount === b.attachmentCount &&
+    activeThreadsEqual(a.activeThreads, b.activeThreads)
+  );
+}
+
 export function createRpcEnrichmentStore(
   options: RpcEnrichmentStoreOptions,
 ): RpcEnrichmentStore {
@@ -348,6 +383,11 @@ export function createRpcEnrichmentStore(
   let updatesSinceFlush = 0;
   let flushPromise: Promise<void> | null = null;
 
+  // Shared store-wide concurrency semaphore: bounds background syncTasks,
+  // enrichTargeted, and subtask recordTaskDetail to effectiveConcurrency.
+  let activeSlots = 0;
+  const highWaiters: Array<(acquired: boolean) => void> = [];
+
   // Single-flight background catalog enrichment state
   const pendingById = new Map<string, QueueItem>();
   let pendingOrder: string[] = [];
@@ -361,6 +401,30 @@ export function createRpcEnrichmentStore(
   let activeRunPromise: Promise<void> | null = null;
   let resolveActiveRun: (() => void) | null = null;
   let finishingRun = false;
+
+  function acquireHighSlot(): Promise<boolean> {
+    if (disposed) return Promise.resolve(false);
+    if (activeSlots < effectiveConcurrency) {
+      activeSlots += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      highWaiters.push(resolve);
+    });
+  }
+
+  function releaseSlot(): void {
+    if (!disposed && highWaiters.length > 0) {
+      const next = highWaiters.shift()!;
+      // Transfer slot directly to waiting targeted/detail work.
+      next(true);
+      return;
+    }
+    activeSlots = Math.max(0, activeSlots - 1);
+    if (!disposed) {
+      spawnWorkers();
+    }
+  }
 
   function trackOp<T>(promise: Promise<T>): Promise<T> {
     activeBackgroundOps.add(promise);
@@ -543,18 +607,32 @@ export function createRpcEnrichmentStore(
     if (current !== undefined && current.fetchedAt > startedAt) {
       return;
     }
+    const fetchedAt = now();
+    const unchangedContent =
+      current !== undefined &&
+      current.updatedAt === task.updatedAt &&
+      current.status === task.status &&
+      taskEnrichmentEqual(current.data, data);
+    const updatedMs = Date.parse(task.updatedAt);
+    const isHotEntry =
+      (task.status !== "done" && task.status !== "canceled") ||
+      data.activeThreads.length > 0 ||
+      Number.isNaN(updatedMs) ||
+      fetchedAt - updatedMs < recentClosedWindowMs;
     cache.set(task.id, {
       updatedAt: task.updatedAt,
       status: task.status,
-      fetchedAt: now(),
+      fetchedAt,
       data,
     });
-    dirty = true;
-    if (allowBatchFlush) {
-      updatesSinceFlush += 1;
-      if (updatesSinceFlush >= effectiveFlushBatch) {
-        updatesSinceFlush = 0;
-        void scheduleFlush();
+    if (!(unchangedContent && isHotEntry)) {
+      dirty = true;
+      if (allowBatchFlush) {
+        updatesSinceFlush += 1;
+        if (updatesSinceFlush >= effectiveFlushBatch) {
+          updatesSinceFlush = 0;
+          void scheduleFlush();
+        }
       }
     }
   }
@@ -651,10 +729,13 @@ export function createRpcEnrichmentStore(
     if (activeRunPromise === null || finishingRun) return;
     if (activeWorkers > 0) return;
     if (!disposed && pendingById.size > 0) {
-      // Only items currently in-flight elsewhere might remain; wait for them.
+      // Only items currently in-flight elsewhere might remain, or all shared
+      // slots may currently be held by targeted/detail work.
       const anyEligible = pendingOrder.some((id) => !inFlightPromises.has(id));
       if (anyEligible) {
-        spawnWorkers();
+        if (activeSlots < effectiveConcurrency && highWaiters.length === 0) {
+          spawnWorkers();
+        }
         return;
       }
       const blockers = pendingOrder
@@ -702,18 +783,21 @@ export function createRpcEnrichmentStore(
         resolveActiveRun = resolve;
       });
     }
-    while (!disposed && activeWorkers < effectiveConcurrency) {
+    while (
+      !disposed &&
+      activeSlots < effectiveConcurrency &&
+      highWaiters.length === 0
+    ) {
       const next = takeNextPending();
       if (next === undefined) break;
+      activeSlots += 1;
       activeWorkers += 1;
       void (async () => {
         try {
           await enrichSingleTask(next.task, next.cardMeta, true);
         } finally {
           activeWorkers -= 1;
-          if (!disposed) {
-            spawnWorkers();
-          }
+          releaseSlot();
           maybeCompleteActiveRun();
         }
       })();
@@ -846,7 +930,10 @@ export function createRpcEnrichmentStore(
           if (task.parentTaskId === null) {
             attachmentCount = cardMeta?.attachmentCount ?? 0;
           } else {
+            const acquired = await acquireHighSlot();
+            if (!acquired) return undefined;
             try {
+              if (disposed) return undefined;
               const attachments = await rpc.listAttachments(
                 task.id,
                 makeRpcSignal(),
@@ -867,6 +954,8 @@ export function createRpcEnrichmentStore(
                 return existing.data;
               }
               return undefined;
+            } finally {
+              releaseSlot();
             }
           }
           if (disposed) return undefined;
@@ -882,6 +971,7 @@ export function createRpcEnrichmentStore(
             attachmentCount,
           };
           // Remove from pending queue if queued for the same revision.
+          let removedPending = false;
           const queued = pendingById.get(task.id);
           if (
             queued !== undefined &&
@@ -890,9 +980,13 @@ export function createRpcEnrichmentStore(
           ) {
             pendingById.delete(task.id);
             rebuildPendingOrder();
+            removedPending = true;
           }
           writeCacheEntry(task, data, startedAt, false);
-          await scheduleFlush();
+          if (removedPending) {
+            maybeCompleteActiveRun();
+          }
+          void scheduleFlush();
           return data;
         })(),
       );
@@ -907,18 +1001,29 @@ export function createRpcEnrichmentStore(
 
           const refresh = opts?.refresh === true;
           const currentTime = now();
-          const stale = tasks
-            .filter((task) =>
-              isEnrichmentStale(task, cache.get(task.id), {
+          const seenIds = new Set<string>();
+          const stale: Array<{
+            task: Task;
+            prevEntry: CachedTaskEnrichment | undefined;
+          }> = [];
+          for (const task of tasks) {
+            if (seenIds.has(task.id)) continue;
+            seenIds.add(task.id);
+            const cached = cache.get(task.id);
+            if (
+              isEnrichmentStale(task, cached, {
                 now: currentTime,
                 refresh,
                 cardMeta: cardByTaskId.get(task.id),
                 openTtlMs,
                 closedTtlMs,
                 recentClosedWindowMs,
-              }),
-            )
-            .sort(cmpTaskUpdatedDesc);
+              })
+            ) {
+              stale.push({ task, prevEntry: cached });
+            }
+          }
+          stale.sort((a, b) => cmpTaskUpdatedDesc(a.task, b.task));
 
           if (stale.length === 0) {
             return snapshotFor(tasks);
@@ -934,36 +1039,75 @@ export function createRpcEnrichmentStore(
                   const idx = cursor;
                   cursor += 1;
                   if (idx >= stale.length) break;
-                  const task = stale[idx];
+                  const { task, prevEntry } = stale[idx];
                   const cardMeta = cardByTaskId.get(task.id);
 
-                  // Reuse an identical in-flight RPC without waiting for unrelated tasks.
-                  const existingInFlight = inFlightPromises.get(task.id);
-                  const existingRev = inFlightRevisions.get(task.id);
-                  if (
-                    existingInFlight !== undefined &&
-                    existingRev !== undefined &&
-                    existingRev.updatedAt === task.updatedAt &&
-                    existingRev.status === task.status
-                  ) {
-                    await existingInFlight;
-                    continue;
+                  while (!disposed) {
+                    // Reuse an identical in-flight RPC without consuming a slot.
+                    const existingInFlight = inFlightPromises.get(task.id);
+                    const existingRev = inFlightRevisions.get(task.id);
+                    if (existingInFlight !== undefined) {
+                      if (
+                        existingRev !== undefined &&
+                        existingRev.updatedAt === task.updatedAt &&
+                        existingRev.status === task.status
+                      ) {
+                        await existingInFlight;
+                        break;
+                      }
+                      await existingInFlight;
+                      continue;
+                    }
+
+                    // Skip if another concurrent call already updated this task.
+                    const latestCached = cache.get(task.id);
+                    if (
+                      latestCached !== prevEntry &&
+                      latestCached !== undefined &&
+                      latestCached.updatedAt === task.updatedAt &&
+                      latestCached.status === task.status
+                    ) {
+                      break;
+                    }
+
+                    const acquired = await acquireHighSlot();
+                    if (!acquired) break;
+                    let completedEnrich = false;
+                    try {
+                      if (disposed) break;
+                      // Re-check after acquiring the slot to avoid duplicate RPCs.
+                      if (inFlightPromises.has(task.id)) {
+                        continue;
+                      }
+                      const afterSlotCached = cache.get(task.id);
+                      if (
+                        afterSlotCached !== prevEntry &&
+                        afterSlotCached !== undefined &&
+                        afterSlotCached.updatedAt === task.updatedAt &&
+                        afterSlotCached.status === task.status
+                      ) {
+                        break;
+                      }
+                      if (pendingById.delete(task.id)) {
+                        rebuildPendingOrder();
+                      }
+                      await enrichSingleTask(task, cardMeta, false);
+                      completedEnrich = true;
+                      break;
+                    } finally {
+                      releaseSlot();
+                      if (completedEnrich) {
+                        maybeCompleteActiveRun();
+                      }
+                    }
                   }
-                  if (existingInFlight !== undefined) {
-                    await existingInFlight;
-                    if (disposed) break;
-                  }
-                  if (pendingById.delete(task.id)) {
-                    rebuildPendingOrder();
-                  }
-                  await enrichSingleTask(task, cardMeta, false);
                 }
               })(),
             );
           }
           await Promise.all(workers);
           if (!disposed && dirty) {
-            await scheduleFlush();
+            void scheduleFlush();
           }
           return snapshotFor(tasks);
         })(),
@@ -974,6 +1118,10 @@ export function createRpcEnrichmentStore(
       if (disposed) return;
       disposed = true;
       disposeController.abort(new Error("enrichment store disposed"));
+      while (highWaiters.length > 0) {
+        const waiter = highWaiters.shift()!;
+        waiter(false);
+      }
       pendingById.clear();
       pendingOrder = [];
       const resolve = resolveActiveRun;
