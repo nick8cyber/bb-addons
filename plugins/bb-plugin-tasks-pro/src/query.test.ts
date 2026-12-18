@@ -10,7 +10,11 @@ import {
   type EnrichSources,
   type EnrichedTask,
 } from "./query";
-import { isCompletionBody, parseStatusTarget } from "./enrich";
+import {
+  isCompletionBody,
+  parseStatusTarget,
+  type TaskEnrichment,
+} from "./enrich";
 import type { Label, Project, Task, TaskThread } from "./tasks-contract";
 
 const NOW = new Date("2026-11-06T12:00:00"); // a Friday
@@ -58,7 +62,11 @@ const PROJ_B: Project = {
 const LABEL_X: Label = { id: "lbl_x", projectId: "proj_a", name: "Bug", color: "red" };
 const LABEL_Y: Label = { id: "lbl_y", projectId: "proj_a", name: "UI", color: "blue" };
 
-function sources(tasks: Task[], cards = new Map()): EnrichSources {
+function sources(
+  tasks: Task[],
+  cards = new Map(),
+  enrichment = new Map<string, TaskEnrichment>(),
+): EnrichSources {
   return {
     projectById: new Map([
       [PROJ_A.id, PROJ_A],
@@ -74,8 +82,7 @@ function sources(tasks: Task[], cards = new Map()): EnrichSources {
     ]),
     taskById: new Map(tasks.map((t) => [t.id, t])),
     cardByTaskId: cards,
-    sqliteByTaskId: new Map(),
-    sqliteAvailable: true,
+    enrichmentByTaskId: enrichment,
   };
 }
 
@@ -239,22 +246,31 @@ describe("applyFilters", () => {
     ).toEqual(["t1"]);
   });
 
-  it("subtasks get threads/attachments from the sqlite channel", () => {
+  it("subtasks get threads/attachments from enrichmentByTaskId", () => {
     // listTaskCardMeta is top-level only: a subtask's threads/attachments must
-    // come from sqliteByTaskId, which covers every task.
+    // come from per-task RPC enrichment.
     const sub = task({ id: "sub_1", parentTaskId: "t1" });
-    const src = sources([sub]);
-    src.sqliteByTaskId.set("sub_1", {
-      completedAt: null,
-      lastStatusChangeAt: null,
-      commentCount: 0,
-      threadCount: 2,
-      activeThreads: [thread("working")],
-      attachmentCount: 1,
-    });
+    const src = sources(
+      [sub],
+      new Map(),
+      new Map([
+        [
+          "sub_1",
+          {
+            completedAt: null,
+            lastStatusChangeAt: null,
+            commentCount: 0,
+            threadCount: 2,
+            activeThreads: [thread("working")],
+            attachmentCount: 1,
+          },
+        ],
+      ]),
+    );
     const [enriched] = buildEnriched([sub], src);
     expect(enriched.activeThreads).toHaveLength(1);
     expect(enriched.threadCount).toBe(2);
+    expect(enriched.commentCount).toBe(0);
     expect(enriched.attachmentCount).toBe(1);
     expect(
       applyFilters([enriched], { threads: "active" }, NOW).map((t) => t.id),
@@ -264,21 +280,88 @@ describe("applyFilters", () => {
     ).toEqual(["sub_1"]);
   });
 
-  it("cardMeta remains the fallback when sqlite is unavailable", () => {
-    const top = task({ id: "t1" });
-    const src = sources([top]);
-    src.sqliteAvailable = false;
-    src.cardByTaskId.set("t1", {
-      attachmentCount: 2,
-      activeThreads: [thread("working")],
-    });
+  it("root tasks always sync attachmentCount and activeThreads from fresh cardMeta", () => {
+    const top = task({ id: "t1", parentTaskId: null });
+    const liveActive = [thread("working"), { ...thread("starting"), id: "tt_2", threadId: "thr_y" }];
+    const src = sources(
+      [top],
+      new Map([
+        [
+          "t1",
+          {
+            attachmentCount: 5,
+            activeThreads: liveActive,
+          },
+        ],
+      ]),
+      new Map([
+        [
+          "t1",
+          {
+            completedAt: "2026-11-05T10:00:00.000Z",
+            lastStatusChangeAt: "2026-11-05T10:00:00.000Z",
+            commentCount: 3,
+            threadCount: 1, // older cache had fewer threads than fresh cardMeta activeThreads
+            activeThreads: [],
+            attachmentCount: 1, // older cache had stale attachmentCount
+          },
+        ],
+      ]),
+    );
     const [enriched] = buildEnriched([top], src);
-    expect(enriched.attachmentCount).toBe(2);
-    expect(enriched.activeThreads).toHaveLength(1);
-    expect(enriched.threadCount).toBeNull();
+    expect(enriched.completedAt).toBe("2026-11-05T10:00:00.000Z");
+    expect(enriched.commentCount).toBe(3);
+    expect(enriched.attachmentCount).toBe(5);
+    expect(enriched.activeThreads).toEqual(liveActive);
+    expect(enriched.threadCount).toBe(2); // Math.max(1, 2)
     expect(
       applyFilters([enriched], { threads: "active" }, NOW).map((t) => t.id),
     ).toEqual(["t1"]);
+  });
+
+  it("per-task degradation falls back to cardMeta when enrichment is missing", () => {
+    const ready = task({ id: "t_ready" });
+    const pending = task({ id: "t_pending" });
+    const src = sources(
+      [ready, pending],
+      new Map([
+        [
+          "t_pending",
+          {
+            attachmentCount: 2,
+            activeThreads: [thread("working")],
+          },
+        ],
+      ]),
+      new Map([
+        [
+          "t_ready",
+          {
+            completedAt: null,
+            lastStatusChangeAt: null,
+            commentCount: 0,
+            threadCount: 0,
+            activeThreads: [],
+            attachmentCount: 0,
+          },
+        ],
+      ]),
+    );
+    const [enrichedReady, enrichedPending] = buildEnriched([ready, pending], src);
+    expect(enrichedReady.commentCount).toBe(0);
+    expect(enrichedReady.threadCount).toBe(0);
+
+    expect(enrichedPending.completedAt).toBeNull();
+    expect(enrichedPending.lastStatusChangeAt).toBeNull();
+    expect(enrichedPending.commentCount).toBeNull();
+    expect(enrichedPending.threadCount).toBeNull();
+    expect(enrichedPending.attachmentCount).toBe(2);
+    expect(enrichedPending.activeThreads).toHaveLength(1);
+    expect(
+      applyFilters([enrichedReady, enrichedPending], { threads: "active" }, NOW).map(
+        (t) => t.id,
+      ),
+    ).toEqual(["t_pending"]);
   });
 });
 

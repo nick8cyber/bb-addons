@@ -1,20 +1,24 @@
 /**
  * bb-plugin-tasks-pro — backend entry.
  *
- * Read-only advanced task browser. Reads come from the builtin `tasks`
- * plugin's RPC (`bb.sdk.plugins.callRpc`, batched + TTL-cached) plus a
- * read-only SQLite enrichment pass over `<dataDir>/plugins/tasks/data.db`
- * (completedAt / lastStatusChangeAt / commentCount / threadCount). No
- * mutations anywhere: no write RPC to tasks, no writes to its database.
+ * Read-only advanced task browser. All reads go through the builtin `tasks`
+ * plugin's read-only RPC (`bb.sdk.plugins.callRpc`, batched + TTL-cached)
+ * plus an incremental RPC enrichment pass cached in `bb.storage.kv`
+ * (completedAt / lastStatusChangeAt / commentCount / threadCount /
+ * activeThreads / subtask attachmentCount, ADR-0086). No mutations anywhere
+ * and no direct database access.
  */
-import { join } from "node:path";
 import {
   defineRpcContract,
   type BbPluginApi,
   type JsonValue,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { readEnrichment } from "./src/enrich";
+import {
+  createRpcEnrichmentStore,
+  SYNC_BUDGET_MS,
+  type TaskEnrichment,
+} from "./src/enrich";
 import {
   applyFilters,
   applySearch,
@@ -29,6 +33,7 @@ import {
   labelSchema,
   labelsByProjectOutput,
   listAllTasksOutput,
+  listAttachmentsOutput,
   listCommentsOutput,
   listFoldersOutput,
   listProjectsOutput,
@@ -214,6 +219,7 @@ export default async function plugin(bb: BbPluginApi) {
     method: string,
     input: JsonValue | undefined,
     outputSchema: z.ZodType<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     // bb.sdk is bind-gated; reading it inside handlers keeps the factory safe
     // in isolated harnesses.
@@ -222,8 +228,47 @@ export default async function plugin(bb: BbPluginApi) {
       method,
       input,
       outputSchema,
+      ...(signal ? { signal } : {}),
     });
   }
+
+  const enrichmentStore = createRpcEnrichmentStore({
+    rpc: {
+      async listComments(taskId, signal) {
+        const { comments } = await callTasks(
+          "listComments",
+          { taskId },
+          listCommentsOutput,
+          signal,
+        );
+        return comments;
+      },
+      async listTaskThreads(taskId, signal) {
+        const { taskThreads } = await callTasks(
+          "listTaskThreads",
+          { taskId },
+          listTaskThreadsOutput,
+          signal,
+        );
+        return taskThreads;
+      },
+      async listAttachments(taskId, signal) {
+        const { attachments } = await callTasks(
+          "listAttachments",
+          { taskId },
+          listAttachmentsOutput,
+          signal,
+        );
+        return attachments;
+      },
+    },
+    kv: bb.storage.kv,
+    log: bb.log,
+  });
+
+  bb.onDispose(() => {
+    enrichmentStore.dispose();
+  });
 
   async function loadCatalog(refresh: boolean): Promise<Catalog> {
     if (
@@ -277,10 +322,8 @@ export default async function plugin(bb: BbPluginApi) {
     tasks: readonly Task[],
     catalog: Catalog,
     snapshot: Snapshot,
-  ): EnrichedTask[] {
-    const sqlite = readEnrichment(
-      join(bb.server.experimental_dataDir, "plugins", "tasks", "data.db"),
-    );
+    enrichmentByTaskId: ReadonlyMap<string, TaskEnrichment>,
+  ): Array<EnrichedTask & { description: string }> {
     return buildEnriched(tasks, {
       projectById: new Map(catalog.projects.map((p) => [p.id, p])),
       folderById: new Map(catalog.folders.map((f) => [f.id, f])),
@@ -291,8 +334,7 @@ export default async function plugin(bb: BbPluginApi) {
       ),
       taskById: new Map(snapshot.tasks.map((t) => [t.id, t])),
       cardByTaskId: snapshot.cards,
-      sqliteByTaskId: sqlite ?? new Map(),
-      sqliteAvailable: sqlite !== null,
+      enrichmentByTaskId,
     });
   }
 
@@ -301,7 +343,12 @@ export default async function plugin(bb: BbPluginApi) {
       loadCatalog(refresh),
       loadSnapshot(refresh),
     ]);
-    return enrichTasks(snapshot.tasks, catalog, snapshot);
+    const enrichmentByTaskId = await enrichmentStore.syncTasks(
+      snapshot.tasks,
+      snapshot.cards,
+      { refresh, budgetMs: SYNC_BUDGET_MS },
+    );
+    return enrichTasks(snapshot.tasks, catalog, snapshot, enrichmentByTaskId);
   }
 
   bb.rpc.register(rpcContract, {
@@ -341,31 +388,56 @@ export default async function plugin(bb: BbPluginApi) {
 
     async getTaskDetail({ taskId }) {
       try {
-        const [catalog, snapshot, detail, comments, threads, pullRequests] =
-          await Promise.all([
-            loadCatalog(false),
-            loadSnapshot(false),
-            callTasks("getTask", { taskId }, getTaskOutput),
-            callTasks("listComments", { taskId }, listCommentsOutput),
-            callTasks("listTaskThreads", { taskId }, listTaskThreadsOutput),
-            callTasks(
-              "listTaskPullRequests",
-              { taskId },
-              listTaskPullRequestsOutput,
-            ),
-          ]);
-        const { tasks: subtasks } = await callTasks(
-          "listAllTasks",
-          { parentTaskId: taskId },
-          listAllTasksOutput,
-        );
+        const [
+          catalog,
+          snapshot,
+          detail,
+          comments,
+          threads,
+          pullRequests,
+          subtasksRes,
+        ] = await Promise.all([
+          loadCatalog(false),
+          loadSnapshot(false),
+          callTasks("getTask", { taskId }, getTaskOutput),
+          callTasks("listComments", { taskId }, listCommentsOutput),
+          callTasks("listTaskThreads", { taskId }, listTaskThreadsOutput),
+          callTasks(
+            "listTaskPullRequests",
+            { taskId },
+            listTaskPullRequestsOutput,
+          ),
+          callTasks(
+            "listAllTasks",
+            { parentTaskId: taskId },
+            listAllTasksOutput,
+          ),
+        ]);
+        const subtasks = subtasksRes.tasks;
+        const [detailEnrichment, subtaskEnrichments] = await Promise.all([
+          detail.task
+            ? enrichmentStore.recordTaskDetail(
+                detail.task,
+                comments.comments,
+                threads.taskThreads,
+                snapshot.cards.get(detail.task.id),
+              )
+            : Promise.resolve(undefined),
+          subtasks.length > 0
+            ? enrichmentStore.enrichTargeted(subtasks, snapshot.cards)
+            : Promise.resolve(new Map<string, TaskEnrichment>()),
+        ]);
+        const detailMap = new Map<string, TaskEnrichment>();
+        if (detail.task && detailEnrichment !== undefined) {
+          detailMap.set(detail.task.id, detailEnrichment);
+        }
         const task = detail.task
-          ? enrichTasks([detail.task], catalog, snapshot)[0]
+          ? enrichTasks([detail.task], catalog, snapshot, detailMap)[0]
           : null;
         return {
           available: true,
           task: task ?? null,
-          subtasks: enrichTasks(subtasks, catalog, snapshot),
+          subtasks: enrichTasks(subtasks, catalog, snapshot, subtaskEnrichments),
           comments: comments.comments,
           threads: threads.taskThreads,
           pullRequests: pullRequests.pullRequests,

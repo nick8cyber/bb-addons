@@ -1,129 +1,825 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
-import { readEnrichment } from "./enrich";
+import { describe, expect, it, vi } from "vitest";
+import {
+  CLOSED_ENRICH_TTL_MS,
+  createRpcEnrichmentStore,
+  deriveCommentEnrichment,
+  deriveThreadEnrichment,
+  ENRICH_CONCURRENCY,
+  ENRICH_KV_CHUNK_MAX_BYTES,
+  ENRICH_KV_KEY,
+  isCompletionBody,
+  isEnrichmentStale,
+  OPEN_ENRICH_TTL_MS,
+  parseStatusTarget,
+  RECENT_CLOSED_WINDOW_MS,
+  type CachedTaskEnrichment,
+  type CardMetaLike,
+  type EnrichmentKvStorage,
+  type EnrichmentRpcClient,
+  type TaskEnrichment,
+} from "./enrich";
+import type { Task, TaskComment, TaskThread } from "./tasks-contract";
 
-const dir = mkdtempSync(join(tmpdir(), "tasks-pro-enrich-"));
-const dbPath = join(dir, "data.db");
+const BASE_NOW = Date.parse("2026-12-18T12:00:00.000Z");
 
-function seed(path: string, schema = true) {
-  const db = new Database(path);
-  if (schema) {
-    db.exec(`
-      CREATE TABLE comments (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        author_name TEXT NOT NULL,
-        preset_name TEXT,
-        thread_id TEXT,
-        body TEXT NOT NULL,
-        notified_count INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
-      CREATE TABLE task_threads (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        preset_name TEXT NOT NULL,
-        title TEXT NOT NULL,
-        live_status TEXT NOT NULL,
-        attached_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE attachments (
-        id TEXT PRIMARY KEY,
-        task_id TEXT,
-        comment_id TEXT,
-        file_name TEXT NOT NULL,
-        mime TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL DEFAULT 0,
-        blob_path TEXT NOT NULL DEFAULT '',
-        is_image INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT ''
-      );
-    `);
-  }
-  return db;
+function makeTask(overrides: Partial<Task> = {}): Task {
+  const id = overrides.id ?? "task_1";
+  return {
+    id,
+    projectId: "proj_1",
+    number: 1,
+    key: "TST-1",
+    title: "Test task",
+    description: "",
+    status: "in_progress",
+    priority: "medium",
+    dueDate: null,
+    parentTaskId: null,
+    position: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-18T11:00:00.000Z",
+    labelIds: [],
+    ...overrides,
+  };
 }
 
-const insert = (db: Database.Database) => {
-  const stmt = db.prepare(
-    `INSERT INTO comments (id, task_id, kind, author_name, body, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  );
-  return (...args: string[]) => stmt.run(...args);
-};
+function makeComment(overrides: Partial<TaskComment> = {}): TaskComment {
+  return {
+    id: overrides.id ?? "c_1",
+    taskId: overrides.taskId ?? "task_1",
+    kind: "system",
+    authorName: "system",
+    presetName: null,
+    threadId: null,
+    body: "Status changed to Done",
+    notifiedCount: 0,
+    createdAt: "2026-12-18T10:00:00.000Z",
+    ...overrides,
+  };
+}
 
-afterAll(() => {
-  rmSync(dir, { recursive: true, force: true });
+function makeThread(
+  overrides: Partial<Omit<TaskThread, "liveStatus">> & { liveStatus?: string } = {},
+): Omit<TaskThread, "liveStatus"> & { liveStatus: string } {
+  return {
+    id: overrides.id ?? "tt_1",
+    taskId: overrides.taskId ?? "task_1",
+    threadId: overrides.threadId ?? "thr_mock_1",
+    presetName: "default",
+    title: "Worker",
+    liveStatus: "working",
+    attachedAt: "2026-12-18T10:00:00.000Z",
+    updatedAt: "2026-12-18T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+interface KvOp {
+  op: "get" | "set" | "delete" | "list";
+  key: string;
+}
+
+class FakeKv implements EnrichmentKvStorage {
+  readonly data = new Map<string, unknown>();
+  readonly ops: KvOp[] = [];
+  readonly maxBytes: number;
+  failGet = false;
+  failSet = false;
+
+  constructor(maxBytes = 256 * 1024) {
+    this.maxBytes = maxBytes;
+  }
+
+  async get<T>(key: string): Promise<T | undefined> {
+    this.ops.push({ op: "get", key });
+    if (this.failGet) throw new Error("kv get failure");
+    const val = this.data.get(key);
+    return val === undefined ? undefined : (structuredClone(val) as T);
+  }
+
+  async set(key: string, value: unknown): Promise<void> {
+    this.ops.push({ op: "set", key });
+    if (this.failSet) throw new Error("kv set failure");
+    const bytes = Buffer.byteLength(JSON.stringify(value), "utf8");
+    if (bytes > this.maxBytes) {
+      throw new Error(`KV value too large: ${bytes} > ${this.maxBytes}`);
+    }
+    this.data.set(key, structuredClone(value));
+  }
+
+  async delete(key: string): Promise<void> {
+    this.ops.push({ op: "delete", key });
+    this.data.delete(key);
+  }
+
+  async list(prefix = ""): Promise<string[]> {
+    this.ops.push({ op: "list", key: prefix });
+    return [...this.data.keys()].filter((k) => k.startsWith(prefix)).sort();
+  }
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+// ---------------------------------------------------------------------------
+// T2: Pure enrichment functions
+
+describe("T2 pure enrichment functions", () => {
+  it("parseStatusTarget and isCompletionBody match status transition comments", () => {
+    expect(parseStatusTarget("Status changed to Done by agent (thr_a)")).toBe("Done");
+    expect(parseStatusTarget("Status changed to Canceled")).toBe("Canceled");
+    expect(parseStatusTarget("Status changed to In Progress · dispatched to worker")).toBe(
+      "In Progress",
+    );
+    expect(parseStatusTarget("Regular comment")).toBeNull();
+
+    expect(isCompletionBody("Status changed to Done by agent (thr_a)")).toBe(true);
+    expect(isCompletionBody("Status changed to Canceled by user")).toBe(true);
+    expect(isCompletionBody("Status changed to In Review by agent (thr_a)")).toBe(false);
+    expect(isCompletionBody("Not a status change")).toBe(false);
+  });
+
+  it("deriveCommentEnrichment handles empty, mixed, reopening after Done, and Canceled", () => {
+    expect(deriveCommentEnrichment([])).toEqual({
+      completedAt: null,
+      lastStatusChangeAt: null,
+      commentCount: 0,
+    });
+
+    const reopened = deriveCommentEnrichment([
+      makeComment({
+        id: "c1",
+        body: "Status changed to In Progress by agent (thr_a)",
+        createdAt: "2026-10-01T10:00:00Z",
+      }),
+      makeComment({
+        id: "c2",
+        kind: "user",
+        body: "looks good",
+        createdAt: "2026-10-02T10:00:00Z",
+      }),
+      makeComment({
+        id: "c3",
+        body: "Status changed to Done by agent (thr_b)",
+        createdAt: "2026-10-05T10:00:00Z",
+      }),
+      makeComment({
+        id: "c4",
+        body: "Status changed to In Review by agent (thr_c)",
+        createdAt: "2026-10-06T10:00:00Z",
+      }),
+    ]);
+    expect(reopened).toEqual({
+      completedAt: "2026-10-05T10:00:00Z",
+      lastStatusChangeAt: "2026-10-06T10:00:00Z",
+      commentCount: 4,
+    });
+
+    const canceled = deriveCommentEnrichment([
+      makeComment({
+        id: "c5",
+        body: "Status changed to Canceled by agent (thr_d)",
+        createdAt: "2026-10-03T10:00:00Z",
+      }),
+      makeComment({
+        id: "c6",
+        kind: "agent",
+        body: "closing out",
+        createdAt: "2026-10-04T10:00:00Z",
+      }),
+    ]);
+    expect(canceled).toEqual({
+      completedAt: "2026-10-03T10:00:00Z",
+      lastStatusChangeAt: "2026-10-03T10:00:00Z",
+      commentCount: 2,
+    });
+  });
+
+  it("deriveThreadEnrichment filters invalid liveStatus and sorts attachedAt DESC, id DESC", () => {
+    const result = deriveThreadEnrichment([
+      makeThread({ id: "tt_a", liveStatus: "working", attachedAt: "2026-12-10T10:00:00Z" }),
+      makeThread({ id: "tt_b", liveStatus: "starting", attachedAt: "2026-12-10T10:00:00Z" }),
+      makeThread({ id: "tt_c", liveStatus: "completed", attachedAt: "2026-12-12T10:00:00Z" }),
+      makeThread({ id: "tt_d", liveStatus: "working", attachedAt: "2026-12-11T10:00:00Z" }),
+      makeThread({ id: "tt_bad", liveStatus: "unknown_state", attachedAt: "2026-12-18T10:00:00Z" }),
+      makeThread({ id: "tt_e", liveStatus: "failed", attachedAt: "2026-12-09T10:00:00Z" }),
+    ]);
+
+    expect(result.threadCount).toBe(5);
+    // Active subset preserves attachedAt DESC, id DESC order
+    expect(result.activeThreads.map((t) => t.id)).toEqual(["tt_d", "tt_b", "tt_a"]);
+  });
+
+  it("uses cardMeta attachmentCount for top-level tasks (0 listAttachments RPCs) and listAttachments for subtasks", async () => {
+    const kv = new FakeKv();
+    const listAttachments = vi.fn(async (taskId: string) =>
+      taskId === "sub_1" ? [{ id: "att_1" }, { id: "att_2" }] : [],
+    );
+    const rpc: EnrichmentRpcClient = {
+      listComments: vi.fn(async () => []),
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments,
+    };
+    const store = createRpcEnrichmentStore({ rpc, kv, now: () => BASE_NOW });
+    const top = makeTask({ id: "top_1", parentTaskId: null });
+    const sub = makeTask({ id: "sub_1", parentTaskId: "top_1" });
+    const cards = new Map<string, CardMetaLike>([
+      ["top_1", { attachmentCount: 4, activeThreads: [] }],
+    ]);
+
+    const enriched = await store.syncTasks([top, sub], cards);
+
+    expect(enriched.get("top_1")?.attachmentCount).toBe(4);
+    expect(enriched.get("sub_1")?.attachmentCount).toBe(2);
+    expect(listAttachments).toHaveBeenCalledTimes(1);
+    expect(listAttachments).toHaveBeenCalledWith("sub_1", expect.any(AbortSignal));
+  });
 });
 
-describe("readEnrichment", () => {
-  it("derives completedAt, lastStatusChangeAt, commentCount, threadCount", () => {
-    const db = seed(dbPath);
-    const add = insert(db);
-    add("c1", "t1", "system", "sys", "Status changed to In Progress by agent (thr_a)", "2026-10-01T10:00:00Z");
-    add("c2", "t1", "user", "me", "looks good", "2026-10-02T10:00:00Z");
-    add("c3", "t1", "system", "sys", "Status changed to Done by agent (thr_b)", "2026-10-05T10:00:00Z");
-    add("c4", "t1", "system", "sys", "Status changed to In Review by agent (thr_c)", "2026-10-06T10:00:00Z");
-    add("c5", "t2", "system", "sys", "Status changed to Canceled by agent (thr_d)", "2026-10-03T10:00:00Z");
-    add("c6", "t2", "agent", "ag", "working on it", "2026-10-04T10:00:00Z");
-    db.prepare(
-      `INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at)
-       VALUES ('tt1', 't1', 'thr_a', 'p', 'x', 'working', '', '')`,
-    ).run();
-    db.prepare(
-      `INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at)
-       VALUES ('tt2', 't1', 'thr_b', 'p', 'y', 'completed', '', '')`,
-    ).run();
-    // A subtask (any task_id works — no top-level restriction like cardMeta).
-    db.prepare(
-      `INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at)
-       VALUES ('tt3', 'sub_1', 'thr_s', 'p', 'sub', 'starting', '', '')`,
-    ).run();
-    db.prepare(
-      `INSERT INTO attachments (id, task_id, comment_id, file_name, mime, size_bytes)
-       VALUES ('a1', 'sub_1', NULL, 'f.png', 'image/png', 10)`,
-    ).run();
-    db.prepare(
-      `INSERT INTO attachments (id, task_id, comment_id, file_name, mime, size_bytes)
-       VALUES ('a2', NULL, 'c2', 'g.png', 'image/png', 10)`,
-    ).run();
-    db.close();
+// ---------------------------------------------------------------------------
+// T3: Freshness rules & bb.storage.kv persistence / chunking
 
-    const result = readEnrichment(dbPath);
-    expect(result).not.toBeNull();
-    const t1 = result!.get("t1")!;
-    // reopening after Done still keeps the Done transition's timestamp
-    expect(t1.completedAt).toBe("2026-10-05T10:00:00Z");
-    expect(t1.lastStatusChangeAt).toBe("2026-10-06T10:00:00Z");
-    expect(t1.commentCount).toBe(4);
-    expect(t1.threadCount).toBe(2);
-    // active = starting|working only
-    expect(t1.activeThreads.map((t) => t.threadId)).toEqual(["thr_a"]);
-    const t2 = result!.get("t2")!;
-    expect(t2.completedAt).toBe("2026-10-03T10:00:00Z");
-    expect(t2.threadCount).toBe(0);
-    // Subtasks are covered the same as top-level tasks (unlike cardMeta).
-    const sub = result!.get("sub_1")!;
-    expect(sub.threadCount).toBe(1);
-    expect(sub.activeThreads).toHaveLength(1);
-    expect(sub.activeThreads[0].liveStatus).toBe("starting");
-    // Task-level attachments counted; comment-level excluded (cardMeta parity).
-    expect(sub.attachmentCount).toBe(1);
-    expect(result!.get("t1")!.attachmentCount).toBe(0);
+describe("T3 freshness rules (isEnrichmentStale)", () => {
+  const emptyData: TaskEnrichment = {
+    completedAt: null,
+    lastStatusChangeAt: null,
+    commentCount: 0,
+    threadCount: 0,
+    activeThreads: [],
+    attachmentCount: 0,
+  };
+
+  function cached(overrides: Partial<CachedTaskEnrichment> = {}): CachedTaskEnrichment {
+    return {
+      updatedAt: "2026-12-10T10:00:00.000Z",
+      status: "done",
+      fetchedAt: BASE_NOW - 10_000,
+      data: emptyData,
+      ...overrides,
+    };
+  }
+
+  it("marks missing, updatedAt-changed, or status-changed tasks stale regardless of TTL/refresh", () => {
+    const t = makeTask({
+      status: "done",
+      updatedAt: "2026-12-10T10:00:00.000Z",
+    });
+    expect(isEnrichmentStale(t, undefined, { now: BASE_NOW })).toBe(true);
+    expect(
+      isEnrichmentStale(
+        t,
+        cached({ updatedAt: "2026-12-09T10:00:00.000Z", fetchedAt: BASE_NOW }),
+        { now: BASE_NOW, refresh: false },
+      ),
+    ).toBe(true);
+    expect(
+      isEnrichmentStale(
+        t,
+        cached({ status: "in_progress", fetchedAt: BASE_NOW }),
+        { now: BASE_NOW, refresh: false },
+      ),
+    ).toBe(true);
   });
 
-  it("returns null for a missing database", () => {
-    expect(readEnrichment(join(dir, "nope.db"))).toBeNull();
+  it("applies 30s TTL and immediate refresh to open, recently updated, invalid-date, and active-thread tasks", () => {
+    const open = makeTask({ status: "in_progress", updatedAt: "2026-12-01T10:00:00.000Z" });
+    const openCached = cached({ status: "in_progress", updatedAt: open.updatedAt, fetchedAt: BASE_NOW - 10_000 });
+    expect(isEnrichmentStale(open, openCached, { now: BASE_NOW })).toBe(false);
+    expect(isEnrichmentStale(open, openCached, { now: BASE_NOW, refresh: true })).toBe(true);
+    expect(
+      isEnrichmentStale(
+        open,
+        { ...openCached, fetchedAt: BASE_NOW - OPEN_ENRICH_TTL_MS },
+        { now: BASE_NOW },
+      ),
+    ).toBe(true);
+
+    // Closed task updated within 24h is hot
+    const recentClosed = makeTask({
+      status: "done",
+      updatedAt: new Date(BASE_NOW - RECENT_CLOSED_WINDOW_MS + 60_000).toISOString(),
+    });
+    const recentCached = cached({
+      status: "done",
+      updatedAt: recentClosed.updatedAt,
+      fetchedAt: BASE_NOW - 10_000,
+    });
+    expect(isEnrichmentStale(recentClosed, recentCached, { now: BASE_NOW })).toBe(false);
+    expect(isEnrichmentStale(recentClosed, recentCached, { now: BASE_NOW, refresh: true })).toBe(true);
+
+    // Unparseable updatedAt is treated as hot
+    const badDate = makeTask({ status: "done", updatedAt: "invalid-date" });
+    expect(
+      isEnrichmentStale(
+        badDate,
+        cached({ status: "done", updatedAt: "invalid-date", fetchedAt: BASE_NOW - 10_000 }),
+        { now: BASE_NOW, refresh: true },
+      ),
+    ).toBe(true);
+
+    // Old closed task with active thread in cardMeta or in cache is hot
+    const oldClosed = makeTask({ status: "done", updatedAt: "2026-12-01T10:00:00.000Z" });
+    const oldCached = cached({
+      status: "done",
+      updatedAt: oldClosed.updatedAt,
+      fetchedAt: BASE_NOW - 10_000,
+    });
+    const active = makeThread({ liveStatus: "working" }) as TaskThread;
+    expect(
+      isEnrichmentStale(oldClosed, oldCached, {
+        now: BASE_NOW,
+        refresh: true,
+        cardMeta: { activeThreads: [active] },
+      }),
+    ).toBe(true);
+    expect(
+      isEnrichmentStale(
+        oldClosed,
+        { ...oldCached, data: { ...emptyData, activeThreads: [active] } },
+        { now: BASE_NOW, refresh: true },
+      ),
+    ).toBe(true);
   });
 
-  it("returns null when the schema drifted", () => {
-    const drifted = join(dir, "drifted.db");
-    seed(drifted, false).close();
-    expect(readEnrichment(drifted)).toBeNull();
+  it("applies 6h TTL to old closed tasks and ignores refresh: true before 6h", () => {
+    const oldClosed = makeTask({
+      status: "canceled",
+      updatedAt: new Date(BASE_NOW - RECENT_CLOSED_WINDOW_MS - 1_000).toISOString(),
+    });
+    const entry = cached({
+      status: "canceled",
+      updatedAt: oldClosed.updatedAt,
+      fetchedAt: BASE_NOW - CLOSED_ENRICH_TTL_MS + 1_000,
+    });
+    expect(isEnrichmentStale(oldClosed, entry, { now: BASE_NOW, refresh: false })).toBe(false);
+    expect(isEnrichmentStale(oldClosed, entry, { now: BASE_NOW, refresh: true })).toBe(false);
+    expect(
+      isEnrichmentStale(
+        oldClosed,
+        { ...entry, fetchedAt: BASE_NOW - CLOSED_ENRICH_TTL_MS },
+        { now: BASE_NOW, refresh: false },
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("T3 KV persistence, pruning, chunking, and resilience", () => {
+  it("persists to enrichment_v1, reloads lazily single-flight across restarts, and prunes deleted tasks", async () => {
+    let clock = BASE_NOW;
+    const kv = new FakeKv();
+    const listComments = vi.fn(async (taskId: string) => [
+      makeComment({ taskId, body: "Status changed to Done", createdAt: "2026-12-01T10:00:00Z" }),
+    ]);
+    const rpc: EnrichmentRpcClient = {
+      listComments,
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => []),
+    };
+
+    const t1 = makeTask({ id: "t1", status: "done", updatedAt: "2026-12-01T10:00:00Z" });
+    const t2 = makeTask({ id: "t2", status: "done", updatedAt: "2026-12-02T10:00:00Z" });
+    const store1 = createRpcEnrichmentStore({ rpc, kv, now: () => clock });
+    const res1 = await store1.syncTasks([t1, t2], new Map());
+    expect(res1.get("t1")?.completedAt).toBe("2026-12-01T10:00:00Z");
+    expect(listComments).toHaveBeenCalledTimes(2);
+    expect(kv.data.has(ENRICH_KV_KEY)).toBe(true);
+
+    // Restart with a brand-new store instance; concurrent calls load KV once and issue 0 RPCs
+    listComments.mockClear();
+    kv.ops.length = 0;
+    const store2 = createRpcEnrichmentStore({ rpc, kv, now: () => clock });
+    const [a, b] = await Promise.all([
+      store2.syncTasks([t1, t2], new Map()),
+      store2.syncTasks([t1, t2], new Map()),
+    ]);
+    expect(a.get("t1")?.commentCount).toBe(1);
+    expect(b.get("t2")?.commentCount).toBe(1);
+    expect(listComments).toHaveBeenCalledTimes(0);
+    expect(kv.ops.filter((o) => o.op === "get" && o.key === ENRICH_KV_KEY)).toHaveLength(1);
+
+    // Pruning: t2 removed from listAllTasks is deleted from KV
+    await store2.syncTasks([t1], new Map());
+    const stored = kv.data.get(ENRICH_KV_KEY) as {
+      version: number;
+      entries: Record<string, CachedTaskEnrichment>;
+    };
+    expect(Object.keys(stored.entries)).toEqual(["t1"]);
+  });
+
+  it("chunks deterministically under chunkMaxBytes with strict write order (chunks -> manifest -> delete) and collapses cleanly back to single-key", async () => {
+    const kv = new FakeKv(256 * 1024);
+    const rpc: EnrichmentRpcClient = {
+      listComments: vi.fn(async () => []),
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => []),
+    };
+
+    // Use a small chunkMaxBytes so 6 tasks split into >= 3 chunks
+    const chunkMaxBytes = 550;
+    const tasks = Array.from({ length: 6 }, (_, i) =>
+      makeTask({
+        id: `task_${String(i).padStart(2, "0")}`,
+        status: "done",
+        updatedAt: `2026-12-0${i + 1}T10:00:00.000Z`,
+      }),
+    );
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      chunkMaxBytes,
+      flushBatch: 100, // flush once at pass end to inspect clean op sequence
+    });
+
+    await store.syncTasks(tasks, new Map());
+
+    const manifest = kv.data.get(ENRICH_KV_KEY) as { version: number; chunkCount: number };
+    expect(manifest.version).toBe(1);
+    expect(manifest.chunkCount).toBeGreaterThanOrEqual(3);
+
+    // Every chunk strictly <= chunkMaxBytes UTF-8
+    for (let i = 0; i < manifest.chunkCount; i++) {
+      const chunkKey = `${ENRICH_KV_KEY}:chunk:${i}`;
+      const chunkVal = kv.data.get(chunkKey);
+      expect(chunkVal).toBeDefined();
+      expect(Buffer.byteLength(JSON.stringify(chunkVal), "utf8")).toBeLessThanOrEqual(
+        chunkMaxBytes,
+      );
+    }
+
+    // Verify strict write order: all chunk sets precede manifest set
+    const writeOps = kv.ops.filter((o) => o.op === "set" || o.op === "delete");
+    const manifestIdx = writeOps.findIndex(
+      (o) => o.op === "set" && o.key === ENRICH_KV_KEY,
+    );
+    expect(manifestIdx).toBe(manifest.chunkCount);
+    for (let i = 0; i < manifest.chunkCount; i++) {
+      expect(writeOps[i]).toEqual({ op: "set", key: `${ENRICH_KV_KEY}:chunk:${i}` });
+    }
+
+    // Reload from chunks in a fresh store (0 RPCs)
+    const listCommentsSpy = rpc.listComments as ReturnType<typeof vi.fn>;
+    listCommentsSpy.mockClear();
+    const restarted = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      chunkMaxBytes,
+    });
+    const reloaded = await restarted.syncTasks(tasks, new Map());
+    expect(reloaded.size).toBe(6);
+    expect(listCommentsSpy).toHaveBeenCalledTimes(0);
+
+    // Shrink from >=3 chunks to fewer chunks: verify chunks -> manifest -> delete stale chunks
+    kv.ops.length = 0;
+    await restarted.syncTasks(tasks.slice(0, 4), new Map());
+    const shrinkManifest = kv.data.get(ENRICH_KV_KEY) as { version: number; chunkCount: number };
+    expect(shrinkManifest.chunkCount).toBeLessThan(manifest.chunkCount);
+    const shrinkOps = kv.ops.filter((o) => o.op === "set" || o.op === "delete");
+    const shrinkManifestIdx = shrinkOps.findIndex(
+      (o) => o.op === "set" && o.key === ENRICH_KV_KEY,
+    );
+    const firstDeleteIdx = shrinkOps.findIndex((o) => o.op === "delete");
+    expect(shrinkManifestIdx).toBeGreaterThan(0);
+    expect(firstDeleteIdx).toBeGreaterThan(shrinkManifestIdx);
+
+    // Shrink further to single-key mode: verify ENRICH_KV_KEY written BEFORE old chunks deleted
+    kv.ops.length = 0;
+    await restarted.syncTasks(tasks.slice(0, 1), new Map());
+    const singleOps = kv.ops.filter((o) => o.op === "set" || o.op === "delete");
+    expect(singleOps[0]).toEqual({ op: "set", key: ENRICH_KV_KEY });
+    expect(singleOps.slice(1).every((o) => o.op === "delete")).toBe(true);
+    expect([...kv.data.keys()].filter((k) => k.startsWith(`${ENRICH_KV_KEY}:chunk:`))).toEqual([]);
+  });
+
+  it("enforces the real 200 KiB threshold against a 256 KiB KV host cap", async () => {
+    const kv = new FakeKv(256 * 1024);
+    const activeThread = makeThread({
+      title: "x".repeat(300),
+      liveStatus: "working",
+    }) as TaskThread;
+    const rpc: EnrichmentRpcClient = {
+      listComments: vi.fn(async () => []),
+      listTaskThreads: vi.fn(async () => [activeThread]),
+      listAttachments: vi.fn(async () => []),
+    };
+    // ~450 tasks * ~550 bytes > 200 KiB -> forces chunking without exceeding 256 KiB per key
+    const tasks = Array.from({ length: 450 }, (_, i) =>
+      makeTask({
+        id: `task_large_${String(i).padStart(4, "0")}`,
+        status: "done",
+        updatedAt: "2026-12-01T10:00:00.000Z",
+      }),
+    );
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 50,
+      flushBatch: 500,
+    });
+    await store.syncTasks(tasks, new Map());
+    const root = kv.data.get(ENRICH_KV_KEY) as { version: number; chunkCount: number };
+    expect(root.chunkCount).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < root.chunkCount; i++) {
+      const bytes = Buffer.byteLength(
+        JSON.stringify(kv.data.get(`${ENRICH_KV_KEY}:chunk:${i}`)),
+        "utf8",
+      );
+      expect(bytes).toBeLessThanOrEqual(ENRICH_KV_CHUNK_MAX_BYTES);
+    }
+  });
+
+  it("survives missing/corrupt chunks, invalid entries, and KV errors without throwing", async () => {
+    const kv = new FakeKv();
+    kv.data.set(ENRICH_KV_KEY, { version: 1, chunkCount: 3 });
+    kv.data.set(`${ENRICH_KV_KEY}:chunk:0`, {
+      version: 1,
+      entries: {
+        t_good: {
+          updatedAt: "2026-12-01T10:00:00.000Z",
+          status: "done",
+          fetchedAt: BASE_NOW,
+          data: {
+            completedAt: "2026-12-01T10:00:00.000Z",
+            lastStatusChangeAt: "2026-12-01T10:00:00.000Z",
+            commentCount: 2,
+            threadCount: 1,
+            activeThreads: [],
+            attachmentCount: 0,
+          },
+        },
+        t_corrupt: { broken: true },
+      },
+    });
+    // chunk:1 is missing, chunk:2 is malformed
+    kv.data.set(`${ENRICH_KV_KEY}:chunk:2`, "not-an-object");
+
+    const warn = vi.fn();
+    const listComments = vi.fn(async () => []);
+    const rpc: EnrichmentRpcClient = {
+      listComments,
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => []),
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      log: { warn },
+      now: () => BASE_NOW,
+    });
+
+    const tGood = makeTask({ id: "t_good", status: "done", updatedAt: "2026-12-01T10:00:00.000Z" });
+    const tBad = makeTask({ id: "t_corrupt", status: "done", updatedAt: "2026-12-01T10:00:00.000Z" });
+    const res = await store.syncTasks([tGood, tBad], new Map());
+    expect(res.get("t_good")?.commentCount).toBe(2);
+    expect(res.get("t_corrupt")?.commentCount).toBe(0);
+    // Only t_corrupt had to be re-fetched
+    expect(listComments).toHaveBeenCalledTimes(1);
+
+    // KV write failure logs warn and keeps in-memory cache working
+    kv.failSet = true;
+    const tNew = makeTask({ id: "t_new", status: "todo", updatedAt: "2026-12-18T11:00:00.000Z" });
+    const res2 = await store.syncTasks([tGood, tBad, tNew], new Map());
+    expect(res2.has("t_new")).toBe(true);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("flushes in batches every flushBatch updates during a pass", async () => {
+    const kv = new FakeKv();
+    const rpc: EnrichmentRpcClient = {
+      listComments: vi.fn(async () => []),
+      listTaskThreads: vi.fn(async () => []),
+      listAttachments: vi.fn(async () => []),
+    };
+    const tasks = Array.from({ length: 7 }, (_, i) =>
+      makeTask({ id: `t_${i}`, updatedAt: `2026-12-0${i + 1}T10:00:00.000Z` }),
+    );
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 1,
+      flushBatch: 3,
+    });
+    await store.syncTasks(tasks, new Map());
+    const rootWrites = kv.ops.filter((o) => o.op === "set" && o.key === ENRICH_KV_KEY);
+    // Batch at 3, batch at 6, final flush at 7
+    expect(rootWrites.length).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T4: Storm protection, ordering, timeout, SYNC_BUDGET_MS, dispose, degradation
+
+describe("T4 storm protection, ordering, timeout, budget, and dispose", () => {
+  it("traverses stale tasks strictly in updatedAt DESC, id DESC order with peak concurrency <= 6", async () => {
+    const kv = new FakeKv();
+    const startOrder: string[] = [];
+    let inFlight = 0;
+    let peak = 0;
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        startOrder.push(taskId);
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 8));
+        inFlight -= 1;
+        return [];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const tasks: Task[] = [
+      makeTask({ id: "t_old", updatedAt: "2026-12-01T10:00:00.000Z" }),
+      makeTask({ id: "t_tie_a", updatedAt: "2026-12-15T10:00:00.000Z" }),
+      makeTask({ id: "t_tie_z", updatedAt: "2026-12-15T10:00:00.000Z" }),
+      makeTask({ id: "t_newest", updatedAt: "2026-12-18T11:59:00.000Z" }),
+      ...Array.from({ length: 14 }, (_, i) =>
+        makeTask({
+          id: `t_mid_${String(i).padStart(2, "0")}`,
+          updatedAt: `2026-12-10T${String(i).padStart(2, "0")}:00:00.000Z`,
+        }),
+      ),
+    ];
+
+    const store = createRpcEnrichmentStore({ rpc, kv, now: () => BASE_NOW });
+    const res = await store.syncTasks(tasks, new Map());
+
+    expect(res.size).toBe(tasks.length);
+    expect(peak).toBeLessThanOrEqual(ENRICH_CONCURRENCY);
+    expect(peak).toBe(ENRICH_CONCURRENCY);
+    expect(startOrder.slice(0, 3)).toEqual(["t_newest", "t_tie_z", "t_tie_a"]);
+    expect(startOrder[startOrder.length - 1]).toBe("t_old");
+  });
+
+  it("aborts hanging RPC via AbortSignal timeout, logs warn, continues queue, and preserves prior valid cache", async () => {
+    let clock = BASE_NOW;
+    const kv = new FakeKv();
+    const warn = vi.fn();
+    let failT1 = false;
+    let sawAbortedSignal = false;
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId, signal) => {
+        expect(signal).toBeInstanceOf(AbortSignal);
+        if (taskId === "t_hang") {
+          return new Promise<TaskComment[]>((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              sawAbortedSignal = true;
+              reject(signal.reason ?? new Error("aborted"));
+            });
+          });
+        }
+        if (taskId === "t_cached" && failT1) {
+          throw new Error("transient rpc failure");
+        }
+        return [makeComment({ taskId, body: "Status changed to In Progress" })];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      log: { warn },
+      now: () => clock,
+      rpcTimeoutMs: 40,
+      syncBudgetMs: 2_000,
+    });
+
+    const tCached = makeTask({ id: "t_cached", status: "in_progress" });
+    const tHang = makeTask({ id: "t_hang", status: "in_progress" });
+    const tOk = makeTask({ id: "t_ok", status: "in_progress" });
+
+    // Initial pass: t_cached and t_ok succeed; t_hang times out and degrades (no partial entry)
+    const first = await store.syncTasks([tCached, tHang, tOk], new Map());
+    expect(sawAbortedSignal).toBe(true);
+    expect(first.get("t_cached")?.commentCount).toBe(1);
+    expect(first.get("t_ok")?.commentCount).toBe(1);
+    expect(first.has("t_hang")).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("t_hang"));
+
+    // Second pass after open TTL expires: t_cached RPC fails, but prior valid cache entry is preserved
+    clock += OPEN_ENRICH_TTL_MS + 1_000;
+    failT1 = true;
+    const second = await store.syncTasks([tCached, tOk], new Map());
+    expect(second.get("t_cached")?.commentCount).toBe(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("t_cached"));
+  });
+
+  it("shares a single-flight background pass across concurrent syncTasks calls and returns within syncBudgetMs while warming tail in background", async () => {
+    const kv = new FakeKv();
+    const slowGate = deferred<void>();
+    const callsByTask = new Map<string, number>();
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        callsByTask.set(taskId, (callsByTask.get(taskId) ?? 0) + 1);
+        if (taskId === "t_archive") {
+          await slowGate.promise;
+        }
+        return [
+          makeComment({
+            taskId,
+            body: "Status changed to Done",
+            createdAt: "2026-12-17T10:00:00.000Z",
+          }),
+        ];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      syncBudgetMs: 60,
+    });
+
+    const tFresh = makeTask({ id: "t_fresh", updatedAt: "2026-12-18T11:00:00.000Z" });
+    const tArchive = makeTask({ id: "t_archive", updatedAt: "2026-11-01T10:00:00.000Z" });
+
+    // Two concurrent calls share single-flight pass and both return within budget
+    const start = Date.now();
+    const [r1, r2] = await Promise.all([
+      store.syncTasks([tFresh, tArchive], new Map()),
+      store.syncTasks([tFresh, tArchive], new Map()),
+    ]);
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(500);
+    expect(r1.get("t_fresh")?.completedAt).toBe("2026-12-17T10:00:00.000Z");
+    expect(r2.get("t_fresh")?.completedAt).toBe("2026-12-17T10:00:00.000Z");
+    expect(r1.has("t_archive")).toBe(false);
+    expect(callsByTask.get("t_fresh")).toBe(1);
+    expect(callsByTask.get("t_archive")).toBe(1);
+
+    // Let background worker finish archival task and persist to KV
+    slowGate.resolve();
+    await store.whenIdle();
+
+    const r3 = await store.syncTasks([tFresh, tArchive], new Map());
+    expect(r3.get("t_archive")?.completedAt).toBe("2026-12-17T10:00:00.000Z");
+    expect(callsByTask.get("t_archive")).toBe(1); // served from cache
+    const persisted = kv.data.get(ENRICH_KV_KEY) as {
+      entries: Record<string, CachedTaskEnrichment>;
+    };
+    expect(persisted.entries.t_archive).toBeDefined();
+  });
+
+  it("dispose() aborts in-flight RPCs, stops pending queue, and prevents KV writes", async () => {
+    const kv = new FakeKv();
+    const started = deferred<void>();
+    let aborted = false;
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId, signal) => {
+        if (taskId === "t_1") {
+          started.resolve();
+          return new Promise<TaskComment[]>((_res, rej) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              rej(new Error("aborted"));
+            });
+          });
+        }
+        return [];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 1,
+      syncBudgetMs: 5_000,
+    });
+
+    const t1 = makeTask({ id: "t_1", updatedAt: "2026-12-18T11:00:00.000Z" });
+    const t2 = makeTask({ id: "t_2", updatedAt: "2026-12-17T11:00:00.000Z" });
+
+    const syncPromise = store.syncTasks([t1, t2], new Map());
+    await started.promise;
+    store.dispose();
+    await syncPromise;
+    await store.whenIdle();
+
+    expect(aborted).toBe(true);
+    expect(kv.ops.filter((o) => o.op === "set" || o.op === "delete")).toEqual([]);
   });
 });

@@ -142,6 +142,9 @@ export const listTaskPullRequestsOutput = z.object({
   pullRequests: z.array(taskPullRequestSchema),
   unavailableThreadIds: z.array(z.string()),
 });
+export const listAttachmentsOutput = z.object({
+  attachments: z.array(z.object({ id: z.string() })),
+});
 
 export type Task = z.infer<typeof taskSchema>;
 export type Project = z.infer<typeof projectSchema>;
