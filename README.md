@@ -289,12 +289,13 @@ panel: a sortable table and a status kanban fed by the same data. Twelve
 composable filters (projects, folders, statuses, priorities, labels, due /
 created / updated / completed ranges, threads, attachments, depth),
 multi-column sorting, grouping, token search across title/key/description/
-project/labels, and saved views. Completion dates and status-change
-timestamps are enriched from a read-only SQLite read; comments and
-attachments come from the tasks plugin's own RPC.
+project/labels, and saved views. Derived fields (`completedAt`,
+`lastStatusChangeAt`, comments, threads, subtask attachments) come from
+incremental read-only RPC enrichment of the builtin `tasks` plugin with a
+cache in `bb.storage.kv` — no direct database access.
 
-It never mutates tasks — no mutation RPC calls, SQLite opened read-only,
-no kanban drag. Details in
+It never mutates tasks — no mutation RPC calls, no direct DB access, no
+kanban drag. Details in
 [plugins/bb-plugin-tasks-pro/README.md](plugins/bb-plugin-tasks-pro/README.md).
 
 ### `orchestrator`

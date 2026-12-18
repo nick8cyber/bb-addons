@@ -3,6 +3,7 @@
  * grouping over enriched tasks. No IO — every function is deterministic given
  * its arguments and `now`, which keeps the whole engine unit-testable.
  */
+import type { TaskEnrichment } from "./enrich";
 import type {
   Folder,
   Label,
@@ -60,11 +61,11 @@ export type EnrichedTask = Omit<Task, "description"> & {
   parent: { id: string; key: string; title: string } | null;
   completedAt: string | null;
   lastStatusChangeAt: string | null;
-  /** null when the tasks SQLite database is unavailable. */
+  /** null when task enrichment is not yet loaded or failed. */
   commentCount: number | null;
   attachmentCount: number;
   activeThreads: TaskThread[];
-  /** All attached threads (any liveStatus) — null without the SQLite read. */
+  /** All attached threads (any liveStatus) — null when task enrichment is unavailable. */
   threadCount: number | null;
 };
 
@@ -206,31 +207,20 @@ export interface EnrichSources {
     { attachmentCount: number; activeThreads: TaskThread[] }
   >;
   /**
-   * task_id → sqlite-derived columns; empty when the DB is unavailable.
-   * Covers every task including subtasks (cardMeta is top-level only), so it
-   * wins for threads/attachments whenever present.
+   * Per-task RPC enrichment results; absence of a taskId means enrichment is
+   * not yet loaded (still warming in background) or failed for that task.
    */
-  sqliteByTaskId: Map<
-    string,
-    {
-      completedAt: string | null;
-      lastStatusChangeAt: string | null;
-      commentCount: number;
-      threadCount: number;
-      activeThreads: TaskThread[];
-      attachmentCount: number;
-    }
-  >;
-  sqliteAvailable: boolean;
+  enrichmentByTaskId: ReadonlyMap<string, TaskEnrichment>;
 }
 
 export function buildEnriched(
   tasks: readonly Task[],
   sources: EnrichSources,
-): EnrichedTask[] {
+): Array<EnrichedTask & { description: string }> {
   return tasks.map((task) => {
     const card = sources.cardByTaskId.get(task.id);
-    const sql = sources.sqliteByTaskId.get(task.id);
+    const enrichment = sources.enrichmentByTaskId.get(task.id);
+    const useCardLive = task.parentTaskId === null && card !== undefined;
     const parent =
       task.parentTaskId === null
         ? null
@@ -251,14 +241,25 @@ export function buildEnriched(
             ? null
             : { id: task.parentTaskId, key: task.parentTaskId, title: "" }
           : { id: parent.id, key: parent.key, title: parent.title },
-      completedAt: sql?.completedAt ?? null,
-      lastStatusChangeAt: sql?.lastStatusChangeAt ?? null,
-      commentCount: sources.sqliteAvailable ? (sql?.commentCount ?? 0) : null,
-      // SQLite covers every task (subtasks included); cardMeta is top-level
-      // only, so it stays the fallback for when the DB read failed.
-      attachmentCount: sql?.attachmentCount ?? card?.attachmentCount ?? 0,
-      activeThreads: sql?.activeThreads ?? card?.activeThreads ?? [],
-      threadCount: sources.sqliteAvailable ? (sql?.threadCount ?? 0) : null,
+      completedAt: enrichment?.completedAt ?? null,
+      lastStatusChangeAt: enrichment?.lastStatusChangeAt ?? null,
+      commentCount: enrichment !== undefined ? enrichment.commentCount : null,
+      // For top-level tasks with a fresh cardMeta entry, attachmentCount and
+      // activeThreads always reflect live cardMeta regardless of cache age.
+      // Subtasks (absent from cardMeta) use per-task enrichment, and any
+      // unenriched task degrades to cardMeta fallback.
+      attachmentCount: useCardLive
+        ? card.attachmentCount
+        : (enrichment?.attachmentCount ?? card?.attachmentCount ?? 0),
+      activeThreads: useCardLive
+        ? card.activeThreads
+        : (enrichment?.activeThreads ?? card?.activeThreads ?? []),
+      threadCount:
+        enrichment !== undefined
+          ? useCardLive
+            ? Math.max(enrichment.threadCount, card.activeThreads.length)
+            : enrichment.threadCount
+          : null,
     };
   });
 }

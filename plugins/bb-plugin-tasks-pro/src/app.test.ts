@@ -36,7 +36,7 @@ describe("app entry", () => {
       id: "explorer",
       title: "Tasks Pro",
       path: "explorer",
-      icon: "ListFilter",
+      icon: "ListTodo",
     });
     expect(
       typeof (registrations[0] as { component: unknown }).component,
