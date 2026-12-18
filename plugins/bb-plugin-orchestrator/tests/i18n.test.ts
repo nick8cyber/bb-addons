@@ -353,3 +353,36 @@ test("PLUG-539 (CR5) role pack hook texts are in both catalogs and renderPreComm
   const enHook = renderPreCommit(en).toString("utf8");
   assert.ok(enHook.includes(JSON.stringify(en("hookPc.rolePackNoCommit" as never)).slice(1, -1)));
 });
+
+// ── PLUG-548 (release §4 r11.29, CR2): ключ rel.commitIdentityHint ─────
+test("PLUG-548 CR2: полный паритет ключей RU/EN, включая rel.commitIdentityHint", () => {
+  const ru = Object.keys(RU).sort();
+  const en = Object.keys(EN).sort();
+  assert.deepEqual(
+    ru.filter((k) => !(k in EN)),
+    [],
+    "keys only in RU",
+  );
+  assert.deepEqual(
+    en.filter((k) => !(k in RU)),
+    [],
+    "keys only in EN",
+  );
+  assert.ok(ru.includes("rel.commitIdentityHint"));
+  assert.ok(en.includes("rel.commitIdentityHint"));
+});
+
+test("PLUG-548 CR2: rel.commitIdentityHint — ровно по одному {taskKey} и {expected}, без других плейсхолдеров и сырых остатков", () => {
+  for (const [lang, cat] of [["ru", RU], ["en", EN]] as const) {
+    const tpl = cat["rel.commitIdentityHint"]!;
+    const placeholders = tpl.match(/\{[A-Za-z_][A-Za-z0-9_]*\}/g) ?? [];
+    assert.deepEqual([...placeholders].sort(), ["{expected}", "{taskKey}"], lang);
+    const out = createT(lang)("rel.commitIdentityHint", {
+      taskKey: "PLUG-1",
+      expected: "Allowed EXAMPLE <allowed@example.test>",
+    });
+    assert.ok(!out.includes("{taskKey}") && !out.includes("{expected}"), lang);
+    assert.deepEqual(out.match(/\{[A-Za-z_][A-Za-z0-9_]*\}/g) ?? [], [], lang);
+    assert.ok(out.includes("PLUG-1") && out.includes("Allowed EXAMPLE <allowed@example.test>"), lang);
+  }
+});

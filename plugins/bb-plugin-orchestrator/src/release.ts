@@ -5337,6 +5337,17 @@ async function runReleaseSteps(
     const blockers = findings.filter((f) => f.severity === "block");
     const warnings = findings.filter((f) => f.severity === "warn");
     if (blockers.length) {
+      // release §4 r11.29 (PLUG-548): a commit-identity blocker under a
+      // resolved identity gets a repackaging hint naming the allowed
+      // identity — checked on the full list, not the 20 printed lines.
+      const commitIdentityHint =
+        identity.state === "resolved" &&
+        blockers.some((f) => f.rule === "commit-identity")
+          ? t("rel.commitIdentityHint", {
+              taskKey,
+              expected: `${identity.name} <${identity.email}>`,
+            })
+          : undefined;
       throw new OrchestratorError(
         "release-refused",
         t("rel.scanBlockers", {
@@ -5347,6 +5358,7 @@ async function runReleaseSteps(
             .map((f) => `- ${formatFinding(f, t)}`)
             .join("\n"),
         }),
+        commitIdentityHint,
       );
     }
 

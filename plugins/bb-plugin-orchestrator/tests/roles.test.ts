@@ -1902,3 +1902,163 @@ test("PLUG-539 (CR4) hook: a delegated thread's first turn records role and pinn
   assert.ok(logs.some((l) => /role-pack-level-drift/.test(l)));
   assert.deepEqual(cfg.skills, []);
 });
+
+// ── PLUG-548 (§35.6 п.4, CR2): автономная переупаковка внешних PR ──────
+import { pickRoute } from "../src/policy.js";
+import { OrchestratorError } from "../src/errors.js";
+
+const PLUG548_LONG_HANDOFF = "/" + "h".repeat(HANDOFF_PATH_MAX - 1);
+
+function plug548Policy(auditorLevel: string) {
+  const r = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      publicProjects: ["proj_bb", "proj_main"],
+      levels: {
+        simple: { chain: ["s"] },
+        [auditorLevel]: { chain: ["r"], role: "auditor" },
+        "release-audit": { autoFallback: true, chain: ["ra"] },
+      },
+      routes: {
+        s: { preset: "s", provider: "p" },
+        r: { preset: "r", provider: "p" },
+        ra: { preset: "ra", provider: "p" },
+      },
+    }),
+  );
+  assert.deepEqual(r.errors ?? [], [], JSON.stringify(r.errors));
+  assert.ok(r.policy, "policy parses");
+  return r.policy;
+}
+
+test("PLUG-548 CR2: approvalMode=auto — orchestrator и architect несут правило переупаковки внешних PR (RU/EN, оба пути)", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const handoffPath of [undefined, PLUG548_LONG_HANDOFF]) {
+      const orch = roleInstructions("orchestrator", { t, approvalMode: "auto", handoffPath });
+      const arch = roleInstructions("architect", { t, approvalMode: "auto", handoffPath });
+      for (const text of [orch, arch]) {
+        for (const s of ["commitIdentity", "delegate --fresh", "strict", "Closes #", "gh pr merge", "releaseConfig"])
+          assert.ok(text.includes(s), `${lang}: lacks ${s}`);
+        assert.ok(text.length <= ROLE_INSTRUCTIONS_MAX, `${lang}: ${text.length}`);
+      }
+      assert.ok(orch.includes("allowedEmails"), `${lang}: orchestrator lacks allowedEmails`);
+      const start = arch.indexOf(
+        lang === "ru" ? "Внешний PR при отказе commitIdentity:" : "External PR failing commitIdentity:",
+      );
+      assert.ok(start >= 0, `${lang}: architect sentence missing`);
+      const sentence = arch.slice(start);
+      assert.ok(sentence.includes("orchestrator_tell"), `${lang}: architect sentence lacks orchestrator_tell`);
+      assert.ok(
+        sentence.includes(lang === "ru" ? "ведёт координатор" : "the coordinator runs dispatch, review and release"),
+        `${lang}: architect sentence must leave dispatch/review/release to the coordinator`,
+      );
+    }
+    for (const approvalMode of ["manual", null, undefined] as const) {
+      for (const id of ["orchestrator", "architect"] as const) {
+        const text = roleInstructions(id, { t, approvalMode });
+        assert.ok(!text.includes("commitIdentity"), `${lang}:${id} (${approvalMode}) must not carry the rule`);
+        assert.ok(!text.includes("gh pr merge, allowedEmails"), `${lang}:${id} (${approvalMode})`);
+      }
+    }
+  }
+});
+
+test("PLUG-548 CR2: бюджет — точные длины §35.6 п.4 и предел 2500 для всех ролей и режимов", () => {
+  const table: Record<string, [number, number, number, number]> = {
+    // RU default / RU long / EN default / EN long
+    "orchestrator:auto": [2204, 2431, 2192, 2419],
+    "orchestrator:manual": [1633, 1860, 1690, 1917],
+    "architect:auto": [2178, 2405, 2209, 2436],
+    "architect:manual": [1219, 1446, 1287, 1514],
+  };
+  for (const [key, [ruDef, ruLong, enDef, enLong]] of Object.entries(table)) {
+    const [id, mode] = key.split(":") as ["orchestrator" | "architect", "auto" | "manual"];
+    const len = (lang: "ru" | "en", handoffPath?: string) =>
+      roleInstructions(id, { t: createT(lang), approvalMode: mode, handoffPath }).length;
+    assert.deepEqual(
+      [len("ru"), len("ru", PLUG548_LONG_HANDOFF), len("en"), len("en", PLUG548_LONG_HANDOFF)],
+      [ruDef, ruLong, enDef, enLong],
+      key,
+    );
+  }
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const id of ROLE_IDS)
+      for (const approvalMode of ["auto", "manual", null] as const)
+        for (const handoffPath of [undefined, PLUG548_LONG_HANDOFF]) {
+          const text = roleInstructions(id, { t, approvalMode, handoffPath });
+          assert.ok(text.length <= ROLE_INSTRUCTIONS_MAX, `${lang}:${id}:${approvalMode} ${text.length}`);
+        }
+  }
+});
+
+test("PLUG-548 CR2: имя уровня ревью из политики (review-standard, 64 символа) укладывается в 2500 и связано с pickRoute", () => {
+  const long64 = "r" + "-x".repeat(31) + "z";
+  assert.equal(long64.length, 64);
+  assert.match(long64, /^[a-z-]+$/);
+  const cases: [string, number, number][] = [
+    ["review-standard", 2440, 2428],
+    [long64, 2489, 2477],
+  ];
+  for (const [name, ruLen, enLen] of cases) {
+    const policy = plug548Policy(name);
+    assert.ok(!("review" in policy.levels), "policy has no literal review level");
+    assert.equal(reviewLevelName(policy), name);
+    for (const lang of ["ru", "en"] as const) {
+      const text = roleInstructions("orchestrator", {
+        t: createT(lang),
+        approvalMode: "auto",
+        handoffPath: PLUG548_LONG_HANDOFF,
+        reviewLevel: reviewLevelName(policy),
+      });
+      assert.ok(text.includes(lang === "ru" ? `на уровне ${name}` : `at level ${name}`), lang);
+      assert.ok(!text.includes("{review}"), lang);
+      assert.ok(text.length <= ROLE_INSTRUCTIONS_MAX, `${lang}: ${text.length}`);
+      assert.equal(text.length, lang === "ru" ? ruLen : enLen, `${lang}:${name}`);
+      if (name === "review-standard") {
+        assert.ok(
+          text.includes(
+            lang === "ru"
+              ? "на уровне review-standard (role auditor)"
+              : "at level review-standard (role auditor)",
+          ),
+          lang,
+        );
+        assert.ok(
+          !text.includes(
+            lang === "ru" ? "на уровне review (role auditor)" : "at level review (role auditor)",
+          ),
+          lang,
+        );
+      }
+    }
+    if (name === "review-standard") {
+      // release §4 п.5: уровень аудитора для `delegate <KEY> --level
+      // <уровень-аудитора> --from <sha>` — тот же reviewLevelName(policy)
+      assert.equal(reviewLevelName(policy), "review-standard");
+      const route = pickRoute(policy, reviewLevelName(policy));
+      assert.ok(route, "auditor level picks a route");
+      assert.throws(
+        () => pickRoute(policy, "review"),
+        (e: unknown) => e instanceof OrchestratorError && e.code === "unknown-level",
+      );
+    }
+  }
+});
+
+test("PLUG-548 CR2 / §37.10: remote-empty и bootstrap — только в role.mand.orchestrator", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const mand = t("role.mand.orchestrator");
+    assert.ok(mand.includes("remote-empty") && mand.includes("bb orchestrator bootstrap"), lang);
+    const body = t("role.body.orchestrator", { handoff: "H", review: "review" });
+    assert.ok(!body.includes("remote-empty"), lang);
+    assert.ok(!body.includes("bb orchestrator bootstrap"), lang);
+    assert.equal((t("role.body.orchestrator").match(/\{review\}/g) ?? []).length, 1, lang);
+    assert.ok(!t("role.auto.orchestrator").includes("{review}"), lang);
+    assert.ok(!mand.includes("{review}"), lang);
+    const full = roleInstructions("orchestrator", { t, approvalMode: "auto" });
+    assert.ok(full.includes("remote-empty") && full.includes("bb orchestrator bootstrap"), lang);
+  }
+});

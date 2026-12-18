@@ -12995,3 +12995,256 @@ test("PLUG-540 (CR7) a finished release-audit with role auditor cannot open the 
     currentAudit.role_pack_target_url, currentAudit.role_pack_target_branch,
   ], [null, null, null, null, null]);
 });
+
+// ── PLUG-548 (release §4 r11.29): подсказка о переупаковке при отказе
+// шага 4 по `commit-identity` ─────────────────────────────────────────
+import { scanReleaseRange } from "../src/scan.js";
+
+const PLUG548_HINT_RU =
+  "сначала проверь, что git config репозитория совпадает с разрешённой подписью {expected} (при расхождении устрани его до раздачи); затем перенеси проверенное дерево новой раздачей (bb orchestrator delegate {taskKey} --level <уровень> --fresh в off/shadow; в strict — через owner-only dequeue + enqueue) без --author и Co-Authored-By (для внешнего PR добавь Closes #<N>), проведи review и повтори release — не проси владельца о ручном gh pr merge или правке releaseConfig";
+const PLUG548_HINT_EN =
+  "first verify repo git config matches the allowed identity {expected} (resolve any mismatch before delegating); then re-apply the verified tree via a fresh round (bb orchestrator delegate {taskKey} --level <level> --fresh in off/shadow; owner-only dequeue + enqueue in strict) with no --author or Co-Authored-By (add Closes #<N> for an external PR), run review, and rerun release — do not ask the owner for manual gh pr merge or releaseConfig edits";
+const PLUG548_OUTSIDER = { name: "Outsider EXAMPLE", email: "outsider@example.test" };
+const PLUG548_ALLOWED = { name: "Allowed EXAMPLE", email: "allowed@example.test" };
+
+function plug548CommitAs(
+  repo: string,
+  who: { name: string; email: string },
+  message: string,
+): void {
+  execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", message], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: who.name,
+      GIT_AUTHOR_EMAIL: who.email,
+      GIT_COMMITTER_NAME: who.name,
+      GIT_COMMITTER_EMAIL: who.email,
+    },
+  });
+}
+
+function plug548Expected(lang: "ru" | "en", expected: string): string {
+  return (lang === "ru" ? PLUG548_HINT_RU : PLUG548_HINT_EN)
+    .replace("{taskKey}", "PLUG-1")
+    .replace("{expected}", expected);
+}
+
+async function plug548Refusal(
+  deps: ReturnType<typeof makeDeps>["deps"],
+): Promise<OrchestratorError> {
+  const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+    () => null,
+    (e: unknown) => e as OrchestratorError,
+  );
+  assert.ok(err, "release must be refused");
+  return err;
+}
+
+function plug548AssertCommon(lang: "ru" | "en", hint: string): void {
+  assert.ok(!hint.includes("{taskKey}") && !hint.includes("{expected}"), hint);
+  for (const s of [
+    "git config", "delegate", "--level", "--fresh", "off/shadow", "strict",
+    "dequeue", "enqueue", "Closes #", "gh pr merge", "releaseConfig",
+  ]) assert.ok(hint.includes(s), `${lang}: hint lacks ${s}`);
+  const cmd = lang === "ru"
+    ? "bb orchestrator delegate PLUG-1 --level <уровень> --fresh"
+    : "bb orchestrator delegate PLUG-1 --level <level> --fresh";
+  assert.ok(hint.includes(cmd), `${lang}: hint lacks ${cmd}`);
+  assert.ok(hint.indexOf("--level") < hint.indexOf("--fresh"));
+}
+
+test("PLUG-548 CR1: шаблоны подсказки — дословно из спеки (469/447 символов)", () => {
+  assert.equal(PLUG548_HINT_RU.length, 469);
+  assert.equal(PLUG548_HINT_EN.length, 447);
+  assert.equal(createT("ru")("rel.commitIdentityHint"), PLUG548_HINT_RU);
+  assert.equal(createT("en")("rel.commitIdentityHint"), PLUG548_HINT_EN);
+});
+
+test("PLUG-548 CR1 (а): commitIdentity \"repo\" + чужой автор → hint с подписью git config и командой переупаковки (RU/EN)", async () => {
+  for (const lang of ["ru", "en"] as const) {
+    const { repo } = makeRepo();
+    plug548CommitAs(repo, PLUG548_OUTSIDER, "feat: external change");
+    const { deps, spawnCalls } = makeDeps(repo, {
+      releaseText: JSON.stringify({
+        commitIdentity: "repo",
+        defaults: { target: { action: "push", branch: "main" }, checks: [] },
+        projects: { proj_main: {} },
+      }),
+    });
+    const t = createT(lang);
+    deps.t = t;
+    const identity = await resolveCommitIdentity(deps, repo, "repo");
+    assert.equal(identity.state, "resolved");
+    const expected = `${gitR(repo, ["config", "user.name"])} <${gitR(repo, ["config", "user.email"])}>`;
+    assert.equal(expected, "Agent <agent@x.io>");
+    const err = await plug548Refusal(deps);
+    assert.equal(err.code, "release-refused");
+    assert.ok(err.message.startsWith(t("rel.scanBlockers", { taskKey: "PLUG-1", n: 0, list: "" }).split("0")[0]!));
+    assert.ok(err.message.includes(t("scan.sigMismatch", { name: "Agent", email: "agent@x.io" })));
+    assert.equal(err.hint, plug548Expected(lang, expected));
+    assert.ok(err.hint!.includes(expected));
+    plug548AssertCommon(lang, err.hint!);
+    assert.equal(spawnCalls.length, 0);
+  }
+});
+
+test("PLUG-548 CR1 (а2): явная commitIdentity ≠ git config + третья чужая подпись → hint с явной подписью и сверкой git config (RU/EN)", async () => {
+  const explicit = `${PLUG548_ALLOWED.name} <${PLUG548_ALLOWED.email}>`;
+  for (const lang of ["ru", "en"] as const) {
+    const { repo } = makeRepo();
+    const repoSig = `${gitR(repo, ["config", "user.name"])} <${gitR(repo, ["config", "user.email"])}>`;
+    // обе подписи зафиксированы и расходятся
+    assert.equal(repoSig, "Agent <agent@x.io>");
+    assert.notEqual(repoSig, explicit);
+    plug548CommitAs(repo, PLUG548_OUTSIDER, "feat: external change");
+    const { deps } = makeDeps(repo, {
+      releaseText: JSON.stringify({
+        commitIdentity: explicit,
+        defaults: { target: { action: "push", branch: "main" }, checks: [] },
+        projects: { proj_main: {} },
+      }),
+    });
+    const t = createT(lang);
+    deps.t = t;
+    const identity = await resolveCommitIdentity(deps, repo, explicit);
+    assert.deepEqual(identity, { state: "resolved", ...PLUG548_ALLOWED });
+    const err = await plug548Refusal(deps);
+    assert.equal(err.code, "release-refused");
+    assert.ok(err.message.includes(t("scan.sigMismatch", PLUG548_ALLOWED)));
+    assert.equal(err.hint, plug548Expected(lang, explicit));
+    const hint = err.hint!;
+    assert.ok(hint.includes(explicit));
+    assert.ok(!hint.includes(repoSig), "hint must not name the git config identity");
+    assert.ok(!hint.includes(PLUG548_OUTSIDER.email), "hint must not name the commit author");
+    const [verify, mismatch] = lang === "ru"
+      ? ["сначала проверь, что git config", "при расхождении устрани его до раздачи"]
+      : ["first verify repo git config matches the allowed identity", "resolve any mismatch before delegating"];
+    assert.ok(hint.includes(verify) && hint.includes(mismatch), hint);
+    assert.ok(hint.indexOf(verify) < hint.indexOf("delegate"));
+    assert.ok(hint.indexOf(mismatch) < hint.indexOf("delegate"));
+    plug548AssertCommon(lang, hint);
+  }
+});
+
+test("PLUG-548 CR1 (а3): commit-identity за пределами первых 20 находок — hint всё равно с подписью (RU/EN)", async () => {
+  const explicit = `${PLUG548_ALLOWED.name} <${PLUG548_ALLOWED.email}>`;
+  for (const lang of ["ru", "en"] as const) {
+    const { repo } = makeRepo();
+    // самый старый коммит диапазона — чужой автор, поверх — 20 коммитов
+    // с разрешённой подписью и чужим трейлером
+    plug548CommitAs(repo, PLUG548_OUTSIDER, "feat: external change");
+    for (let i = 0; i < 20; i++)
+      plug548CommitAs(repo, PLUG548_ALLOWED, `chore: step ${i}\n\nGenerated-by: tool`);
+    const { deps } = makeDeps(repo, {
+      releaseText: JSON.stringify({
+        commitIdentity: explicit,
+        defaults: {
+          target: { action: "push", branch: "main" },
+          checks: [],
+          leaks: { trailers: "block" },
+        },
+        projects: { proj_main: {} },
+      }),
+    });
+    const t = createT(lang);
+    deps.t = t;
+    const identity = await resolveCommitIdentity(deps, repo, explicit);
+    assert.equal(identity.state, "resolved");
+    // предусловие: находка commit-identity стоит на индексе ≥ 20
+    const head = gitR(repo, ["rev-parse", "HEAD"]);
+    const base = gitR(repo, ["merge-base", "origin/main", "HEAD"]);
+    const scan = await scanReleaseRange(deps.cmd, {
+      repoPath: repo,
+      baseSha: base,
+      headSha: head,
+      commits: await commitRange(deps, repo, base, head),
+      leaks: { machine: "block", bbIds: "warn", trailers: "block", allow: [] },
+      identity,
+      t,
+    });
+    const blockers = scan.findings.filter((f) => f.severity === "block");
+    assert.ok(blockers.length > 20, JSON.stringify(blockers.map((f) => f.rule)));
+    assert.ok(
+      blockers.findIndex((f) => f.rule === "commit-identity") >= 20,
+      JSON.stringify(blockers.map((f) => f.rule)),
+    );
+    const err = await plug548Refusal(deps);
+    assert.equal(err.code, "release-refused");
+    assert.ok(
+      !err.message.includes(t("scan.sigMismatch", PLUG548_ALLOWED)),
+      "the commit-identity finding is cut by slice(0, 20)",
+    );
+    assert.equal(err.hint, plug548Expected(lang, explicit));
+    assert.ok(err.hint!.includes(explicit));
+  }
+});
+
+test("PLUG-548 CR1 (б): блокеры без commit-identity при resolved → hint нет", async () => {
+  for (const lang of ["ru", "en"] as const) {
+    const { repo } = makeRepo();
+    execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", `chore: x\n\n${LEAK_PERSONAL_EMAIL}`]);
+    const { deps } = makeDeps(repo);
+    const t = createT(lang);
+    deps.t = t;
+    const err = await plug548Refusal(deps);
+    assert.equal(err.code, "release-refused");
+    assert.ok(!err.message.includes(t("scan.sigMismatch", { name: "Agent", email: "agent@x.io" })));
+    assert.equal(err.hint, undefined);
+  }
+});
+
+test("PLUG-548 CR1 (в): commit-identity при repo-unset и invalid → hint нет", async () => {
+  for (const lang of ["ru", "en"] as const) {
+    // repo-unset: "repo", а git config user.name/user.email пусты
+    {
+      const { repo } = makeRepo();
+      plug548CommitAs(repo, PLUG548_OUTSIDER, "feat: external change");
+      const { deps } = makeDeps(repo, {
+        releaseText: JSON.stringify({
+          commitIdentity: "repo",
+          defaults: { target: { action: "push", branch: "main" }, checks: [] },
+          projects: { proj_main: {} },
+        }),
+      });
+      const inner = deps.cmd;
+      (deps as { cmd: CmdRunner }).cmd = {
+        ...inner,
+        run: async (file, args, opts) => {
+          const last = args[args.length - 1] ?? "";
+          if (
+            file === "git" &&
+            args[args.length - 2] === "config" &&
+            (last === "user.name" || last === "user.email")
+          )
+            return { exitCode: 1, stdout: "", stderr: "" };
+          return inner.run(file, args, opts);
+        },
+      };
+      const t = createT(lang);
+      deps.t = t;
+      assert.deepEqual(await resolveCommitIdentity(deps, repo, "repo"), { state: "repo-unset" });
+      const err = await plug548Refusal(deps);
+      assert.equal(err.code, "release-refused");
+      assert.ok(err.message.includes(t("scan.sigRepoUnset")), err.message);
+      assert.equal(err.hint, undefined);
+    }
+    // invalid: неразбираемая commitIdentity
+    {
+      const { repo } = makeRepo();
+      plug548CommitAs(repo, PLUG548_OUTSIDER, "feat: external change");
+      const { deps } = makeDeps(repo);
+      (deps as { loadReleaseConfig: typeof deps.loadReleaseConfig }).loadReleaseConfig = () => {
+        const r = parseReleaseConfig(RELEASE_CFG);
+        (r.config as { commitIdentity?: string }).commitIdentity = "no-email";
+        return r;
+      };
+      const t = createT(lang);
+      deps.t = t;
+      assert.deepEqual(await resolveCommitIdentity(deps, repo, "no-email"), { state: "invalid" });
+      const err = await plug548Refusal(deps);
+      assert.equal(err.code, "release-refused");
+      assert.ok(err.message.includes(t("scan.sigInvalid")), err.message);
+      assert.equal(err.hint, undefined);
+    }
+  }
+});
