@@ -184,16 +184,20 @@ export const listAttachmentsOutput = z.object({
     data: TaskEnrichment;
   }
   ```
-- **Лимит `bb.storage.kv` (256 KiB на значение в хосте BB):** при записи
-  проверяется UTF-8 размер JSON. Если полный объект
-  `{ version: 1, entries }` не превышает
-  `ENRICH_KV_CHUNK_MAX_BYTES = 200 * 1024` [new] (200 KiB), он хранится
-  напрямую под `ENRICH_KV_KEY` (а устаревшие ключи
-  `${ENRICH_KV_KEY}:chunk:*` удаляются). Если размер превышает 200 KiB,
-  записи детерминированно разбиваются на чанки
-  `${ENRICH_KV_KEY}:chunk:0`, `${ENRICH_KV_KEY}:chunk:1`, … (каждый строго
-  ≤ 200 KiB UTF-8), под `ENRICH_KV_KEY` сохраняется манифест
-  `{ version: 1, chunkCount: N }`, а лишние старые чанки `>= N` удаляются.
+- **Лимит `bb.storage.kv` (256 KiB на значение в хосте BB) и порядок записи:**
+  при записи проверяется UTF-8 размер JSON.
+  - Если полный объект `{ version: 1, entries }` не превышает
+    `ENRICH_KV_CHUNK_MAX_BYTES = 200 * 1024` [new] (200 KiB): сначала
+    записывается `{ version: 1, entries }` в `ENRICH_KV_KEY`, и только после
+    этого удаляются устаревшие ключи `${ENRICH_KV_KEY}:chunk:*`.
+  - Если размер превышает 200 KiB, записи детерминированно разбиваются на
+    чанки `${ENRICH_KV_KEY}:chunk:0`, `${ENRICH_KV_KEY}:chunk:1`, … (каждый
+    строго ≤ 200 KiB UTF-8). Порядок записи строгий: **сначала все новые
+    чанки** `0..N-1`, **затем манифест** `{ version: 1, chunkCount: N }` в
+    `ENRICH_KV_KEY`, **затем удаление лишних старых чанков** `>= N`. При
+    обрыве между чанками и манифестом прежний манифест остаётся согласованным
+    или расходящиеся записи отсеиваются проверкой `updatedAt`/`status`, а
+    отсутствующие/битые чанки при чтении пропускаются без падения.
 - **Жизненный цикл кэша:**
   - Ленивая single-flight загрузка из `bb.storage.kv` при первом запросе;
     повреждённые или невалидные записи пропускаются без падения.
@@ -224,15 +228,36 @@ export const listAttachmentsOutput = z.object({
      совпадает с `cached.updatedAt`, статус совпадает, активных тредов нет) →
      долгий TTL `CLOSED_ENRICH_TTL_MS = 6 * 3600_000` [new] мс (при
      `refresh === true` до истечения 6 ч не перезапрашивается).
+  - **Ограничение `task.updatedAt` в хосте и принятое окно устаревания:** во
+    встроенном `tasks` (`bb-app@0.52.0`) операции `createComment`,
+    `upsertTaskThread` и `updateTaskThreadStatus` пишут только в свои таблицы
+    и **не обновляют `task.updatedAt`**. Для корневых задач
+    (`parentTaskId === null`) появление активного треда или изменение
+    вложений сразу видно из свежего `listTaskCardMeta` (задача немедленно
+    становится горячей, а `activeThreads` и `attachmentCount` синхронизируются
+    в `buildEnriched`). Для давно закрытых задач без активных тредов — в
+    первую очередь для **давно закрытых подзадач**, отсутствующих в
+    `listTaskCardMeta` — новые комментарии и привязка тредов в `queryTasks`
+    имеют **явно принятое окно устаревания до `CLOSED_ENRICH_TTL_MS` (6 ч)**;
+    открытие задачи в drawer (`getTaskDetail({ taskId })`) всегда читает
+    актуальные `comments` и `threads` напрямую и немедленно обновляет кэш
+    `taskId`.
 - **Очередь, приоритет, защита от шторма и таймаут:**
   - Порядок обхода устаревших/отсутствующих задач: **строго
     `task.updatedAt DESC`** (при равенстве `task.id DESC`), чтобы
     «Сделано за неделю», активные задачи и свежие подзадачи обогащались в
     первую секунду даже на холодном старте.
   - Лимит параллелизма: `ENRICH_CONCURRENCY = 6` [new] одновременно
-    обогащаемых задач.
+    обогащаемых задач. Ограничение критично на холодном старте: встроенный
+    обработчик `listComments` (`bb-app@0.52.0`) на каждый вызов дополнительно
+    делает `sdk.threads.get` по каждому отдельному агентскому треду и
+    `sdk.providers.list`, поэтому неконтролируемый обход сотен задач
+    превращается в тысячи внутренних вызовов хоста.
   - Таймаут одного RPC: `ENRICH_RPC_TIMEOUT_MS = 5_000` [new] мс через
-    `AbortSignal.timeout(5_000)` в `bb.sdk.plugins.callRpc`.
+    `AbortSignal.timeout(5_000)` в `bb.sdk.plugins.callRpc`. Сбои и таймауты
+    обогащения отдельных задач логируются через `bb.log.warn` (с указанием
+    `taskId` и причины), чтобы на задачах с большим числом агентских тредов
+    можно было отследить долю таймаутов, не останавливая общий проход.
   - Для корневой задачи (`parentTaskId === null`) на обогащение уходит 2 RPC
     (`listComments`, `listTaskThreads`), для подзадачи
     (`parentTaskId !== null`) — 3 RPC (`listComments`, `listTaskThreads`,
@@ -249,8 +274,11 @@ export const listAttachmentsOutput = z.object({
     [new] (вместо прежних `sqliteByTaskId` и `sqliteAvailable`).
   - Присутствие `task.id` в `enrichmentByTaskId` означает валидное обогащение
     (включая нулевые `commentCount: 0` / `threadCount: 0`); для корневой
-    задачи `attachmentCount` синхронизируется с актуальным `cardMeta` при его
-    наличии.
+    задачи (при наличии записи в `cardMeta`) **и `attachmentCount`, и
+    `activeThreads` всегда синхронизируются с актуальным `cardMeta`**, а
+    `threadCount` берётся как `Math.max(enrichment.threadCount,
+    card.activeThreads.length)` — фильтр `threads: "active"` и бейджи
+    активных тредов/вложений для корневых задач не зависят от возраста кэша.
   - Отсутствие `task.id` в `enrichmentByTaskId` (ещё не догружена за
     `SYNC_BUDGET_MS` либо один из RPC задачи упал / истёк по таймауту) даёт
     `completedAt: null`, `lastStatusChangeAt: null`, `commentCount: null`,
@@ -258,6 +286,13 @@ export const listAttachmentsOutput = z.object({
     `cardMeta`. При сбое RPC у задачи, не имевшей кэша, частичная запись в кэш
     не пишется; при наличии прежней записи с теми же `updatedAt`/`status`
     прежняя запись сохраняется.
+  - Внешний контракт `queryTasks` не меняется (признак незавершённого
+    обогащения вроде `enrichmentPending` не добавляется): если холодный проход
+    не уложился в `SYNC_BUDGET_MS = 4_000` мс, UI о неполноте не узнаёт, а
+    ещё не обогащённые задачи временно имеют `completedAt: null` и выпадают
+    из фильтра `completed` до завершения фонового прогрева (последующее
+    обновление/фокус окна/refresh читает уже прогретый кэш). За счёт порядка
+    `updatedAt DESC` свежие задачи («Сделано за неделю») обогащаются первыми.
 - **Интеграция с `getTaskDetail({ taskId })`:**
   - Уже полученные `comments` и `threads` немедленно обновляют запись `taskId`
     в кэше (для подзадачи дополнительно запрашивается `listAttachments({ taskId })`,
@@ -346,16 +381,19 @@ interface Query {
   `better_sqlite3.node`.
 - Из корня репозитория: `NODE_ENV=test bash scripts/check-changed-plugins.sh`
   и `git diff --check` завершаются с кодом `0`.
-- Установка/обновление на стенде: `bb plugin build .` +
-  `bb plugin reload tasks-pro` (или `bb plugin install <путь>` при первичной
-  установке); живой E2E RPC `getCatalog` и `queryTasks` (в том числе
-  `completed: last7d`), а также нейтральная проверка `/proc/locks` по inode
-  `plugins/tasks/data.db` и `plugins/tasks/data.db-shm` до и после вызовов RPC
-  без открытия БД (детали — [договор приёмки PLUG-547](acceptance/PLUG-547.md)).
+- Установка/обновление на стенде: `bb plugin build .` в каталоге
+  установленного плагина + `bb plugin reload tasks-pro` (или
+  `bb plugin install <путь>` при первичной установке); живой E2E RPC
+  `getCatalog` и `queryTasks` (в том числе `completed: last7d`), замер
+  длительности холодного прохода и числа задач, упавших по таймауту, а также
+  нейтральная проверка `/proc/locks` по inode `plugins/tasks/data.db` и
+  `plugins/tasks/data.db-shm` до и после вызовов RPC без открытия БД
+  (детали — [договор приёмки PLUG-547](acceptance/PLUG-547.md)).
 - Деградация: с выключенным плагином `tasks` — empty-state (`available: false`);
-  при незавершённом холодном проходе или сбое RPC обогащения отдельных задач —
-  `commentCount` / `threadCount` = `null` с фоллбэком `attachmentCount` /
-  `activeThreads` на `cardMeta`, UI и остальные функции продолжают работать.
+  при незавершённом холодном проходе (без сигнала неполноты в UI) или сбое
+  RPC обогащения отдельных задач — `commentCount` / `threadCount` = `null`,
+  `completedAt` / `lastStatusChangeAt` = `null` с фоллбэком `attachmentCount`
+  / `activeThreads` на `cardMeta`, UI и остальные функции продолжают работать.
 
 ## 6. Решение
 
