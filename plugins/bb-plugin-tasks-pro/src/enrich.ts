@@ -356,10 +356,20 @@ export function createRpcEnrichmentStore(
     string,
     { updatedAt: string; status: TaskStatus }
   >();
+  const activeBackgroundOps = new Set<Promise<unknown>>();
   let activeWorkers = 0;
   let activeRunPromise: Promise<void> | null = null;
   let resolveActiveRun: (() => void) | null = null;
   let finishingRun = false;
+
+  function trackOp<T>(promise: Promise<T>): Promise<T> {
+    activeBackgroundOps.add(promise);
+    const cleanup = () => {
+      activeBackgroundOps.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
 
   function makeRpcSignal(): AbortSignal {
     return AbortSignal.any([
@@ -668,8 +678,12 @@ export function createRpcEnrichmentStore(
         }
       } finally {
         finishingRun = false;
-        if (!disposed && pendingById.size > 0) {
-          spawnWorkers();
+        if (!disposed && (pendingById.size > 0 || activeWorkers > 0 || dirty)) {
+          if (pendingById.size > 0) {
+            spawnWorkers();
+          } else if (activeWorkers === 0) {
+            maybeCompleteActiveRun();
+          }
           return;
         }
         const resolve = resolveActiveRun;
@@ -767,14 +781,18 @@ export function createRpcEnrichmentStore(
 
       if (staleItems.length > 0) {
         staleItems.sort((a, b) => cmpTaskUpdatedDesc(a.task, b.task));
+        const reusedInFlight: Array<Promise<void>> = [];
         let hasWorkToWait = false;
         for (const item of staleItems) {
+          const inFlight = inFlightPromises.get(item.task.id);
           const inFlightRev = inFlightRevisions.get(item.task.id);
           if (
+            inFlight !== undefined &&
             inFlightRev !== undefined &&
             inFlightRev.updatedAt === item.task.updatedAt &&
             inFlightRev.status === item.task.status
           ) {
+            reusedInFlight.push(inFlight);
             hasWorkToWait = true;
             continue;
           }
@@ -789,14 +807,20 @@ export function createRpcEnrichmentStore(
           spawnWorkers();
         }
         if (hasWorkToWait) {
-          const waitTarget =
-            activeRunPromise ??
-            Promise.all(
-              staleItems
-                .map((i) => inFlightPromises.get(i.task.id))
-                .filter((p): p is Promise<void> => p !== undefined),
-            ).then(() => undefined);
-          await waitWithBudget(waitTarget, budgetMs);
+          const waitTargets: Array<Promise<void>> = [];
+          if (activeRunPromise !== null) {
+            waitTargets.push(activeRunPromise);
+          }
+          for (const p of reusedInFlight) {
+            waitTargets.push(p);
+          }
+          if (waitTargets.length > 0) {
+            const waitTarget =
+              waitTargets.length === 1
+                ? waitTargets[0]
+                : Promise.all(waitTargets).then(() => undefined);
+            await waitWithBudget(waitTarget, budgetMs);
+          }
         }
       } else {
         if (queueChanged) {
@@ -810,132 +834,140 @@ export function createRpcEnrichmentStore(
       return snapshotFor(tasks);
     },
 
-    async recordTaskDetail(task, comments, taskThreads, cardMeta) {
-      if (disposed) return undefined;
-      await ensureLoaded();
-      if (disposed) return undefined;
+    recordTaskDetail(task, comments, taskThreads, cardMeta) {
+      return trackOp(
+        (async () => {
+          if (disposed) return undefined;
+          await ensureLoaded();
+          if (disposed) return undefined;
 
-      const startedAt = now();
-      let attachmentCount: number;
-      if (task.parentTaskId === null) {
-        attachmentCount = cardMeta?.attachmentCount ?? 0;
-      } else {
-        try {
-          const attachments = await rpc.listAttachments(
-            task.id,
-            makeRpcSignal(),
-          );
-          attachmentCount = attachments.length;
-        } catch (error) {
-          if (!disposed) {
-            log?.warn(
-              `tasks-pro detail attachment enrichment failed for task ${task.id}: ${formatError(error)}`,
-            );
+          const startedAt = now();
+          let attachmentCount: number;
+          if (task.parentTaskId === null) {
+            attachmentCount = cardMeta?.attachmentCount ?? 0;
+          } else {
+            try {
+              const attachments = await rpc.listAttachments(
+                task.id,
+                makeRpcSignal(),
+              );
+              attachmentCount = attachments.length;
+            } catch (error) {
+              if (!disposed) {
+                log?.warn(
+                  `tasks-pro detail attachment enrichment failed for task ${task.id}: ${formatError(error)}`,
+                );
+              }
+              const existing = cache.get(task.id);
+              if (
+                existing !== undefined &&
+                existing.updatedAt === task.updatedAt &&
+                existing.status === task.status
+              ) {
+                return existing.data;
+              }
+              return undefined;
+            }
           }
-          const existing = cache.get(task.id);
+          if (disposed) return undefined;
+
+          const commentEnrich = deriveCommentEnrichment(comments);
+          const threadEnrich = deriveThreadEnrichment(taskThreads);
+          const data: TaskEnrichment = {
+            completedAt: commentEnrich.completedAt,
+            lastStatusChangeAt: commentEnrich.lastStatusChangeAt,
+            commentCount: commentEnrich.commentCount,
+            threadCount: threadEnrich.threadCount,
+            activeThreads: threadEnrich.activeThreads,
+            attachmentCount,
+          };
+          // Remove from pending queue if queued for the same revision.
+          const queued = pendingById.get(task.id);
           if (
-            existing !== undefined &&
-            existing.updatedAt === task.updatedAt &&
-            existing.status === task.status
+            queued !== undefined &&
+            queued.task.updatedAt === task.updatedAt &&
+            queued.task.status === task.status
           ) {
-            return existing.data;
+            pendingById.delete(task.id);
+            rebuildPendingOrder();
           }
-          return undefined;
-        }
-      }
-      if (disposed) return undefined;
-
-      const commentEnrich = deriveCommentEnrichment(comments);
-      const threadEnrich = deriveThreadEnrichment(taskThreads);
-      const data: TaskEnrichment = {
-        completedAt: commentEnrich.completedAt,
-        lastStatusChangeAt: commentEnrich.lastStatusChangeAt,
-        commentCount: commentEnrich.commentCount,
-        threadCount: threadEnrich.threadCount,
-        activeThreads: threadEnrich.activeThreads,
-        attachmentCount,
-      };
-      // Remove from pending queue if queued for the same revision.
-      const queued = pendingById.get(task.id);
-      if (
-        queued !== undefined &&
-        queued.task.updatedAt === task.updatedAt &&
-        queued.task.status === task.status
-      ) {
-        pendingById.delete(task.id);
-        rebuildPendingOrder();
-      }
-      writeCacheEntry(task, data, startedAt, false);
-      await scheduleFlush();
-      return data;
+          writeCacheEntry(task, data, startedAt, false);
+          await scheduleFlush();
+          return data;
+        })(),
+      );
     },
 
-    async enrichTargeted(tasks, cardByTaskId, opts) {
-      if (disposed || tasks.length === 0) return snapshotFor(tasks);
-      await ensureLoaded();
-      if (disposed) return snapshotFor(tasks);
+    enrichTargeted(tasks, cardByTaskId, opts) {
+      return trackOp(
+        (async () => {
+          if (disposed || tasks.length === 0) return snapshotFor(tasks);
+          await ensureLoaded();
+          if (disposed) return snapshotFor(tasks);
 
-      const refresh = opts?.refresh === true;
-      const currentTime = now();
-      const stale = tasks
-        .filter((task) =>
-          isEnrichmentStale(task, cache.get(task.id), {
-            now: currentTime,
-            refresh,
-            cardMeta: cardByTaskId.get(task.id),
-            openTtlMs,
-            closedTtlMs,
-            recentClosedWindowMs,
-          }),
-        )
-        .sort(cmpTaskUpdatedDesc);
+          const refresh = opts?.refresh === true;
+          const currentTime = now();
+          const stale = tasks
+            .filter((task) =>
+              isEnrichmentStale(task, cache.get(task.id), {
+                now: currentTime,
+                refresh,
+                cardMeta: cardByTaskId.get(task.id),
+                openTtlMs,
+                closedTtlMs,
+                recentClosedWindowMs,
+              }),
+            )
+            .sort(cmpTaskUpdatedDesc);
 
-      if (stale.length === 0) {
-        return snapshotFor(tasks);
-      }
+          if (stale.length === 0) {
+            return snapshotFor(tasks);
+          }
 
-      let cursor = 0;
-      const workerCount = Math.min(effectiveConcurrency, stale.length);
-      const workers: Array<Promise<void>> = [];
-      for (let w = 0; w < workerCount; w++) {
-        workers.push(
-          (async () => {
-            while (!disposed) {
-              const idx = cursor;
-              cursor += 1;
-              if (idx >= stale.length) break;
-              const task = stale[idx];
-              const cardMeta = cardByTaskId.get(task.id);
+          let cursor = 0;
+          const workerCount = Math.min(effectiveConcurrency, stale.length);
+          const workers: Array<Promise<void>> = [];
+          for (let w = 0; w < workerCount; w++) {
+            workers.push(
+              (async () => {
+                while (!disposed) {
+                  const idx = cursor;
+                  cursor += 1;
+                  if (idx >= stale.length) break;
+                  const task = stale[idx];
+                  const cardMeta = cardByTaskId.get(task.id);
 
-              // Reuse an identical in-flight RPC without waiting for unrelated tasks.
-              const existingInFlight = inFlightPromises.get(task.id);
-              const existingRev = inFlightRevisions.get(task.id);
-              if (
-                existingInFlight !== undefined &&
-                existingRev !== undefined &&
-                existingRev.updatedAt === task.updatedAt &&
-                existingRev.status === task.status
-              ) {
-                await existingInFlight;
-                continue;
-              }
-              if (existingInFlight !== undefined) {
-                await existingInFlight;
-                if (disposed) break;
-              }
-              if (pendingById.delete(task.id)) {
-                rebuildPendingOrder();
-              }
-              await enrichSingleTask(task, cardMeta, false);
-            }
-          })(),
-        );
-      }
-      await Promise.all(workers);
-      if (!disposed && dirty) {
-        await scheduleFlush();
-      }
-      return snapshotFor(tasks);
+                  // Reuse an identical in-flight RPC without waiting for unrelated tasks.
+                  const existingInFlight = inFlightPromises.get(task.id);
+                  const existingRev = inFlightRevisions.get(task.id);
+                  if (
+                    existingInFlight !== undefined &&
+                    existingRev !== undefined &&
+                    existingRev.updatedAt === task.updatedAt &&
+                    existingRev.status === task.status
+                  ) {
+                    await existingInFlight;
+                    continue;
+                  }
+                  if (existingInFlight !== undefined) {
+                    await existingInFlight;
+                    if (disposed) break;
+                  }
+                  if (pendingById.delete(task.id)) {
+                    rebuildPendingOrder();
+                  }
+                  await enrichSingleTask(task, cardMeta, false);
+                }
+              })(),
+            );
+          }
+          await Promise.all(workers);
+          if (!disposed && dirty) {
+            await scheduleFlush();
+          }
+          return snapshotFor(tasks);
+        })(),
+      );
     },
 
     dispose() {
@@ -951,17 +983,28 @@ export function createRpcEnrichmentStore(
     },
 
     async whenIdle() {
-      if (loadPromise !== null) {
-        await loadPromise;
-      }
-      if (activeRunPromise !== null) {
-        await activeRunPromise;
-      }
-      if (inFlightPromises.size > 0) {
-        await Promise.all([...inFlightPromises.values()]);
-      }
-      if (flushPromise !== null) {
-        await flushPromise;
+      while (
+        loadPromise !== null ||
+        activeRunPromise !== null ||
+        inFlightPromises.size > 0 ||
+        activeBackgroundOps.size > 0 ||
+        flushPromise !== null
+      ) {
+        if (loadPromise !== null) {
+          await loadPromise;
+        }
+        if (activeRunPromise !== null) {
+          await activeRunPromise;
+        }
+        if (inFlightPromises.size > 0) {
+          await Promise.all([...inFlightPromises.values()]);
+        }
+        if (activeBackgroundOps.size > 0) {
+          await Promise.allSettled([...activeBackgroundOps.values()]);
+        }
+        if (flushPromise !== null) {
+          await flushPromise;
+        }
       }
     },
   };

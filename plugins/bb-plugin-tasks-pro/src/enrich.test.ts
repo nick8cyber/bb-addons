@@ -85,6 +85,7 @@ class FakeKv implements EnrichmentKvStorage {
   readonly maxBytes: number;
   failGet = false;
   failSet = false;
+  onSet?: (key: string, value: unknown) => Promise<void> | void;
 
   constructor(maxBytes = 256 * 1024) {
     this.maxBytes = maxBytes;
@@ -99,6 +100,9 @@ class FakeKv implements EnrichmentKvStorage {
 
   async set(key: string, value: unknown): Promise<void> {
     this.ops.push({ op: "set", key });
+    if (this.onSet) {
+      await this.onSet(key, value);
+    }
     if (this.failSet) throw new Error("kv set failure");
     const bytes = Buffer.byteLength(JSON.stringify(value), "utf8");
     if (bytes > this.maxBytes) {
@@ -821,5 +825,218 @@ describe("T4 storm protection, ordering, timeout, budget, and dispose", () => {
 
     expect(aborted).toBe(true);
     expect(kv.ops.filter((o) => o.op === "set" || o.op === "delete")).toEqual([]);
+  });
+
+  it("waits for and flushes new tasks that start while finalize() is flushing KV", async () => {
+    const kv = new FakeKv();
+    const firstFlushStarted = deferred<void>();
+    const firstFlushRelease = deferred<void>();
+    const t2Started = deferred<void>();
+    const t2Release = deferred<void>();
+    let kvSetCount = 0;
+
+    kv.onSet = async (key) => {
+      if (key === ENRICH_KV_KEY) {
+        kvSetCount += 1;
+        if (kvSetCount === 1) {
+          firstFlushStarted.resolve();
+          await firstFlushRelease.promise;
+        }
+      }
+    };
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        if (taskId === "t_2") {
+          t2Started.resolve();
+          await t2Release.promise;
+          return [
+            makeComment({
+              taskId,
+              body: "Status changed to Done",
+              createdAt: "2026-12-18T11:30:00.000Z",
+            }),
+          ];
+        }
+        return [
+          makeComment({
+            taskId,
+            body: "Status changed to In Progress",
+            createdAt: "2026-12-18T10:30:00.000Z",
+          }),
+        ];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 2,
+      syncBudgetMs: 5_000,
+    });
+
+    const t1 = makeTask({ id: "t_1", updatedAt: "2026-12-18T10:00:00.000Z" });
+    const t2 = makeTask({
+      id: "t_2",
+      status: "done",
+      updatedAt: "2026-12-18T11:30:00.000Z",
+    });
+
+    // Run 1 reaches finalize() and pauses inside kv.set
+    const sync1Promise = store.syncTasks([t1], new Map());
+    await firstFlushStarted.promise;
+
+    // Run 2 arrives during finalize(); t_2 is popped into activeWorkers
+    let sync2Resolved = false;
+    const sync2Promise = store.syncTasks([t1, t2], new Map()).then((res) => {
+      sync2Resolved = true;
+      return res;
+    });
+    await t2Started.promise;
+
+    // Releasing run 1's kv.set must NOT prematurely resolve activeRunPromise while t_2 is active
+    firstFlushRelease.resolve();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sync2Resolved).toBe(false);
+
+    // Once t_2 finishes, sync2 gets enriched t_2 and final KV flush persists both tasks
+    t2Release.resolve();
+    const [, sync2Result] = await Promise.all([sync1Promise, sync2Promise]);
+    expect(sync2Result.get("t_2")?.commentCount).toBe(1);
+    expect(sync2Result.get("t_2")?.completedAt).toBe("2026-12-18T11:30:00.000Z");
+
+    const persisted = kv.data.get(ENRICH_KV_KEY) as {
+      entries: Record<string, CachedTaskEnrichment>;
+    };
+    expect(persisted.entries.t_1).toBeDefined();
+    expect(persisted.entries.t_2).toBeDefined();
+    expect(persisted.entries.t_2.data.completedAt).toBe(
+      "2026-12-18T11:30:00.000Z",
+    );
+  });
+
+  it("syncTasks waits for both queued workers and reused in-flight enrichTargeted tasks within budget", async () => {
+    const kv = new FakeKv();
+    const subStarted = deferred<void>();
+    const subRelease = deferred<void>();
+    const rootDone = deferred<void>();
+    const commentCalls = new Map<string, number>();
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        commentCalls.set(taskId, (commentCalls.get(taskId) ?? 0) + 1);
+        if (taskId === "t_sub") {
+          subStarted.resolve();
+          await subRelease.promise;
+          return [makeComment({ taskId, body: "Subtask comment" })];
+        }
+        rootDone.resolve();
+        return [makeComment({ taskId, body: "Root comment" })];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [{ id: "att_1" }],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+      concurrency: 2,
+      syncBudgetMs: 5_000,
+    });
+
+    const tRoot = makeTask({
+      id: "t_root",
+      parentTaskId: null,
+      updatedAt: "2026-12-18T11:00:00.000Z",
+    });
+    const tSub = makeTask({
+      id: "t_sub",
+      parentTaskId: "t_root",
+      updatedAt: "2026-12-18T11:05:00.000Z",
+    });
+
+    const targetedPromise = store.enrichTargeted([tSub], new Map());
+    await subStarted.promise;
+
+    let syncResolved = false;
+    const syncPromise = store.syncTasks([tRoot, tSub], new Map()).then((res) => {
+      syncResolved = true;
+      return res;
+    });
+    await rootDone.promise;
+    await new Promise((r) => setTimeout(r, 25));
+
+    // t_root finished, but t_sub is still in-flight from enrichTargeted: syncTasks must wait
+    expect(syncResolved).toBe(false);
+
+    subRelease.resolve();
+    const [syncResult] = await Promise.all([syncPromise, targetedPromise]);
+    expect(syncResult.get("t_root")?.commentCount).toBe(1);
+    expect(syncResult.get("t_sub")?.commentCount).toBe(1);
+    expect(syncResult.get("t_sub")?.attachmentCount).toBe(1);
+    expect(commentCalls.get("t_sub")).toBe(1);
+  });
+
+  it("whenIdle() loops until targeted enrichment and its trailing KV flush both settle", async () => {
+    const kv = new FakeKv();
+    const rpcStarted = deferred<void>();
+    const rpcRelease = deferred<void>();
+    const flushStarted = deferred<void>();
+    const flushRelease = deferred<void>();
+
+    kv.onSet = async (key) => {
+      if (key === ENRICH_KV_KEY) {
+        flushStarted.resolve();
+        await flushRelease.promise;
+      }
+    };
+
+    const rpc: EnrichmentRpcClient = {
+      listComments: async (taskId) => {
+        rpcStarted.resolve();
+        await rpcRelease.promise;
+        return [makeComment({ taskId, body: "Targeted" })];
+      },
+      listTaskThreads: async () => [],
+      listAttachments: async () => [],
+    };
+
+    const store = createRpcEnrichmentStore({
+      rpc,
+      kv,
+      now: () => BASE_NOW,
+    });
+
+    const tSub = makeTask({
+      id: "t_sub",
+      parentTaskId: "t_root",
+      updatedAt: "2026-12-18T11:00:00.000Z",
+    });
+
+    const targetedPromise = store.enrichTargeted([tSub], new Map());
+    await rpcStarted.promise;
+
+    let idleResolved = false;
+    const idlePromise = store.whenIdle().then(() => {
+      idleResolved = true;
+    });
+
+    // Release RPC: inFlightPromises clears, then enrichTargeted triggers scheduleFlush()
+    rpcRelease.resolve();
+    await flushStarted.promise;
+    await new Promise((r) => setTimeout(r, 25));
+    expect(idleResolved).toBe(false);
+
+    flushRelease.resolve();
+    await Promise.all([idlePromise, targetedPromise]);
+    expect(idleResolved).toBe(true);
+    const persisted = kv.data.get(ENRICH_KV_KEY) as {
+      entries: Record<string, CachedTaskEnrichment>;
+    };
+    expect(persisted.entries.t_sub?.data.commentCount).toBe(1);
   });
 });
