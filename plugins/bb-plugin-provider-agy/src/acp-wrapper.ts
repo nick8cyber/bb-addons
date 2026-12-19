@@ -61,6 +61,7 @@ import {
   checkIneligibleBreaker,
   clearAccountGroupQuotaCooldown,
   effectiveCooldownUntilMs,
+  soonestCooldownEndMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
   isAccountIneligible,
@@ -2773,8 +2774,10 @@ const modelProbes = {
  * record is missing or stale. Records outlive the TTL for selection —
  * staleness only queues a probe. Never polled (§2.3 п.1): priority 0
  * accounts, parked accounts (any parkedReason), and accounts cooling down
- * past the record's whole TTL. A failed probe does not requeue the label
- * until MODEL_PROBE_MIN_INTERVAL_MS has passed.
+ * past the record's whole TTL for EVERY quota group (a long 3p-only
+ * cooldown still leaves Gemini open, so such an account is polled). A
+ * failed probe does not requeue the label until
+ * MODEL_PROBE_MIN_INTERVAL_MS has passed.
  */
 function accountModelCatalog(): AccountModelCatalog {
   if (dataDir === "" || !accountsEnabled(process.env)) {
@@ -2795,7 +2798,7 @@ function accountModelCatalog(): AccountModelCatalog {
     if (!locallyAvailable(ledger, account.label)) {
       continue;
     }
-    if ((entry?.cooldownUntilMs ?? 0) - now > ACCOUNT_MODELS_TTL_MS) {
+    if (soonestCooldownEndMs(entry) - now > ACCOUNT_MODELS_TTL_MS) {
       continue;
     }
     const record = Object.hasOwn(catalog, account.label)
@@ -3032,7 +3035,7 @@ function coldStartNeedsProbes(family: string): boolean {
     if (!locallyAvailable(ledger, account.label)) {
       continue;
     }
-    if ((entry?.cooldownUntilMs ?? 0) - now > ACCOUNT_MODELS_TTL_MS) {
+    if (soonestCooldownEndMs(entry) - now > ACCOUNT_MODELS_TTL_MS) {
       continue;
     }
     const record = Object.hasOwn(catalog, account.label)
@@ -6597,6 +6600,44 @@ function retryDaemonSession(
     );
     sendError(id, -32000, modelErr);
   };
+  // §2.3 п.10: the hop needs a FRESH-catalog supporter. A sibling whose
+  // record merely went stale is not a "no" — freeSibling's catalog read
+  // has just queued its `agy models` probe, so wait that round out once
+  // (≤ MODEL_PICK_PROBE_WAIT_MS, request held like a cold start) and look
+  // again before answering "not offered by any pool account".
+  let probeWaitSpent = false;
+  const withFreshSupporter = (
+    then: (
+      account: { label: string; home: string; proxy: string | null } | null,
+    ) => void,
+  ): void => {
+    const { account } = freeSibling(session, session.accountLabel, {
+      freshModelOnly: true,
+    });
+    if (
+      account !== null ||
+      probeWaitSpent ||
+      (modelProbes.running === 0 && modelProbes.queued.size === 0)
+    ) {
+      then(account);
+      return;
+    }
+    probeWaitSpent = true;
+    log(
+      `thread ${session.threadId}: no fresh-catalog sibling offers ${family ?? "?"}; waiting on agy models probes before refusing`,
+    );
+    session.pendingInitId = id;
+    void waitModelProbesBounded().then(() => {
+      if (sessions.get(session.threadId) !== session || session.stopped) {
+        return;
+      }
+      session.pendingInitId = null;
+      then(
+        freeSibling(session, session.accountLabel, { freshModelOnly: true })
+          .account,
+      );
+    });
+  };
   if (pending.kind === "resume") {
     const providerThreadId =
       typeof pending.params.providerThreadId === "string"
@@ -6604,23 +6645,22 @@ function retryDaemonSession(
         : session.providerThreadId ?? "";
     // §2.3 п.10: the one allowed hop lands only on a fresh-catalog
     // supporter — no fresh supporter, no move.
-    const { account } = freeSibling(session, session.accountLabel, {
-      freshModelOnly: true,
+    withFreshSupporter((account) => {
+      if (account === null) {
+        honestUnoffered();
+        return;
+      }
+      if (family !== undefined) {
+        session.modelRefusalMoved.add(family);
+      }
+      resumeOnSibling(
+        session,
+        id,
+        providerThreadId,
+        account,
+        `resumed conversation ${providerThreadId} belongs to an account that does not offer the selected model; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+      );
     });
-    if (account === null) {
-      honestUnoffered();
-      return;
-    }
-    if (family !== undefined) {
-      session.modelRefusalMoved.add(family);
-    }
-    resumeOnSibling(
-      session,
-      id,
-      providerThreadId,
-      account,
-      `resumed conversation ${providerThreadId} belongs to an account that does not offer the selected model; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
-    );
     return;
   }
   const retry = (): void => {
@@ -6630,9 +6670,11 @@ function retryDaemonSession(
       honestUnoffered();
       return;
     }
-    const { account } = freeSibling(session, session.accountLabel, {
-      freshModelOnly: true,
-    });
+    withFreshSupporter(moveTo);
+  };
+  const moveTo = (
+    account: { label: string; home: string; proxy: string | null } | null,
+  ): void => {
     if (account === null) {
       // No fresh-catalog supporter: the honest refusal stands.
       honestUnoffered();

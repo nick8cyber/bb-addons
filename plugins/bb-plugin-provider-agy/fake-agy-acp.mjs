@@ -162,6 +162,13 @@ if (argv.includes("models")) {
     process.exit(2);
   }
   record({ __models: true });
+  // modelsDelayMsByLabel: a slow `agy models` — lets a harness prove the
+  // wrapper waits on an in-flight probe instead of racing past it. A
+  // blocking sleep: the rest of this script must not run for `models`.
+  const delayMs = (control().modelsDelayMsByLabel ?? {})[homeLabel];
+  if (typeof delayMs === "number" && delayMs > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+  }
   const fail = control().modelsFailByLabel ?? {};
   if (fail[homeLabel] !== undefined) {
     process.stderr.write(`agy models: ${fail[homeLabel]}\n`);

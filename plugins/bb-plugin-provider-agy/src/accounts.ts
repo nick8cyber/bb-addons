@@ -347,6 +347,21 @@ export function effectiveCooldownUntilMs(
 }
 
 /**
+ * When the account next serves ANY model: the earliest end over the quota
+ * groups. A third-party ("3p") quota leaves Gemini families open, so a
+ * long 3p cooldown alone must not make the account look closed — the
+ * catalog probe keys its "cooling past the TTL" skip off this.
+ */
+export function soonestCooldownEndMs(
+  entry: AccountLedgerEntry | undefined,
+): number {
+  return Math.min(
+    effectiveCooldownUntilMs(entry, "gemini"),
+    effectiveCooldownUntilMs(entry, "claude-"),
+  );
+}
+
+/**
  * Effective view over shared + instance-local files:
  * - conversations = union(legacy shared field, conversations-state.json),
  *   local wins; legacy pins migrate eagerly so a first shared save cannot

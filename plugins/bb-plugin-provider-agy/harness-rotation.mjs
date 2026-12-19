@@ -2481,6 +2481,72 @@ await sleep(100);
     `reasons=${JSON.stringify(wReasons)} ` +
       `news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(newsW)}`);
 
+  // X. §2.3 п.10 live incident (2026-12-19): the only real pro-model
+  // sibling (m2) has a STALE catalog record and a long 3p-ONLY cooldown
+  // (Claude quota; Gemini still open). The 3p cooldown must not stop its
+  // `agy models` re-poll, and the refusal path must wait that probe out
+  // instead of answering "not offered by any pool account". Fresh bridge
+  // instance: the probe throttle lives in module memory.
+  {
+    const dir = join(root, "acp-stale-sibling");
+    for (const label of ["m1", "m2", "m3", "m4"]) {
+      const cli = join(dir, "accounts", label, ".gemini", "antigravity-cli");
+      mkdirSync(cli, { recursive: true });
+      writeFileSync(join(cli, "antigravity-oauth-token"), '{"auth_method":"consumer"}\n');
+    }
+    const longCool = Date.now() + 100 * 3_600_000;
+    writeFileSync(join(dir, "accounts-state.json"), JSON.stringify({ accounts: {
+      m1: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 10 },
+      m2: { cooldownUntilMs: longCool, quotaCooldowns: { "3p": longCool },
+        lastUsedMs: 1_700_000_000_000, lastError: "⚠ Third-party quota reached.", priority: 10 },
+      m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m4: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+    } }, null, 1));
+    writeFileSync(join(dir, "accounts-models.json"), JSON.stringify({ accounts: {
+      m1: freshRecord(["fake-model", "pro-model"]),
+      m2: { ...freshRecord(["fake-model", "pro-model"]), atMs: Date.now() - 37 * 3_600_000 },
+      m3: freshRecord(["fake-model"]),
+      m4: freshRecord(["fake-model"]),
+    } }, null, 1));
+    acpControl.modelsByLabel = {
+      m1: [["fake-model", "Fake Model"]],
+      m2: [["fake-model", "Fake Model"], ["pro-model", "Pro Model"]],
+      m3: [["fake-model", "Fake Model"]],
+      m4: [["fake-model", "Fake Model"]],
+    };
+    acpControl.modeByLabel = {};
+    // m2's probe answers after m1's refusal lands: the refusal path itself
+    // must wait for it (without the wait: "not offered").
+    acpControl.modelsDelayMsByLabel = { m2: 1500 };
+    writeAcpControl();
+    const staleBridge = (await import(
+      new URL("./dist/host.js?acp-stale-sibling", import.meta.url).href
+    )).experimental_providerBridge;
+    staleBridge.start?.({ pluginId: "provider-agy", dataDir: dir, tempDir: dir });
+    const prev = activeBridge;
+    activeBridge = staleBridge;
+    const newsX = newsSnapshot();
+    const probesX = acpProbes("m2");
+    const xReply = await startModel("t-stale-sibling", "pro-model");
+    await sleep(300);
+    activeBridge = prev;
+    delete acpControl.modelsDelayMsByLabel;
+    writeAcpControl();
+    const xLog = readFileSync(join(dir, "acp-wrapper.log"), "utf8");
+    const xModels = JSON.parse(readFileSync(join(dir, "accounts-models.json"), "utf8")).accounts;
+    check("models/stale-3p-cooled-sibling-probed-before-refusal",
+      !xReply?.error &&
+      acpProbes("m2") > probesX &&
+      acpNews("m2") === newsX.m2 + 1 &&
+      acpNews("m3") === newsX.m3 && acpNews("m4") === newsX.m4 &&
+      Date.now() - (xModels.m2?.atMs ?? 0) < 60_000 &&
+      xLog.includes("waiting on agy models probes before refusing") &&
+      xLog.includes("move m1 → m2 (model refusal)"),
+      `reply=${JSON.stringify(xReply?.error ?? null)} probes m2=${acpProbes("m2")}/${probesX} ` +
+        `waited=${xLog.includes("waiting on agy models probes before refusing")} ` +
+        `news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(newsX)}`);
+  }
+
   // NOTE: never call activeBridge.onClose() here — the embedded generic
   // bridge's onClose ends with process.exit(0) and would skip the report.
   await sleep(100);
