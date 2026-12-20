@@ -79,7 +79,9 @@ for a in "$@"; do
   prev="$a"
 done
 [ -z "$home" ] && home=$(basename "\${HOME:-direct}")
-printf '{"__bin":"${name}","home":"%s"}\\n' "$home" >> "$AGY_FAKE_TRANSCRIPT"
+kind="launch"
+case " $* " in *" /usage "*) kind="usage" ;; esac
+printf '{"__bin":"${name}","home":"%s","kind":"%s"}\\n' "$home" "$kind" >> "$AGY_FAKE_TRANSCRIPT"
 exec /usr/bin/node ${fakeSrc} "$@"
 `,
   );
@@ -187,6 +189,9 @@ const transcriptLines = () =>
         })
     : [];
 const binMarks = () => transcriptLines().filter((l) => l.__bin !== undefined);
+// Background `agy -p /usage` probes (lazy quota polling) also go through the
+// install binary and stamp a mark; they are not session (re)starts.
+const launchMarks = () => binMarks().filter((m) => m.kind !== "usage");
 const wrapperLogLines = () =>
   existsSync(wrapperLog) ? readFileSync(wrapperLog, "utf8").split("\n") : [];
 const bridgeLogLines = () =>
@@ -297,8 +302,11 @@ const marksSince = (offset) => binMarks().slice(offset);
 // `s2RebindOffset` bind s2 → the registry default ("main").
 let v2MarkOffset = Number.POSITIVE_INFINITY;
 let s2RebindOffset = Number.POSITIVE_INFINITY;
+// Marks written while the rebind script runs may carry either binding.
+let s2RebindStart = Number.POSITIVE_INFINITY;
 const expectedBin = (m, i) => {
   if (m.home === "s2") {
+    if (i >= s2RebindStart && i < s2RebindOffset) return m.__bin === "main" ? "main" : "secondary-v2";
     if (i >= s2RebindOffset) return "main";
     if (i >= v2MarkOffset) return "secondary-v2";
     return "secondary";
@@ -648,7 +656,8 @@ if (SUITE === "acp") {
   // the operator script rewrites the shared file, and the Strict
   // Execution Contract promises it touches future launches only.
   writeRegistry();
-  const s2MarksBeforeRebind = binMarks().filter((m) => m.home === "s2").length;
+  const s2MarksBeforeRebind = launchMarks().filter((m) => m.home === "s2").length;
+  s2RebindStart = binMarks().length;
   const rebind = spawnSync(
     "node",
     [
@@ -657,6 +666,8 @@ if (SUITE === "acp") {
     ],
     { encoding: "utf8" },
   );
+  // Every mark from here on was launched after the rebind committed.
+  s2RebindOffset = binMarks().length;
   check(rebind.status === 0, "rebind s2 → main exits 0 under a live pool");
   check(
     readState().accounts.s2?.install === undefined,
@@ -664,10 +675,10 @@ if (SUITE === "acp") {
   );
   await sleep(800);
   check(
-    binMarks().filter((m) => m.home === "s2").length === s2MarksBeforeRebind,
+    launchMarks().filter((m) => m.home === "s2").length === s2MarksBeforeRebind,
     "running s2 session was NOT restarted by the rebind",
   );
-  s2RebindOffset = binMarks().length;
+  const resumeOffset = binMarks().length;
   const rebindResumeId = rid();
   send({
     jsonrpc: "2.0", id: rebindResumeId, method: "thread/resume",
@@ -675,7 +686,7 @@ if (SUITE === "acp") {
   });
   await waitFor(() => replies(rebindResumeId).length === 1, 20_000, "resume after rebind");
   check(
-    marksSince(s2RebindOffset).some((m) => m.home === "s2" && m.__bin === "main"),
+    marksSince(resumeOffset).some((m) => m.home === "s2" && m.__bin === "main" && m.kind !== "usage"),
     "post-rebind launch ran s2 on the registry default binary",
   );
 } else {

@@ -84,7 +84,6 @@ import {
   markAccountUse,
   modelFamilyOf,
   recentAgyAuthNetworkError,
-  reconcileAccountQuotaCooldown,
   rememberConversation,
   saveAccountModelRecord,
   saveLedger,
@@ -117,6 +116,14 @@ import {
   recordRoutingDispatchLocked,
   updateRoutingCursor,
 } from "./pool-routing.js";
+import {
+  canProbeQuotaUsage as canProbePoolQuotaUsage,
+  noteTargetedProbeTimestamp,
+  probeAccountUsage,
+  quotaProbeTimeoutMs,
+  quotaProbeTtlMs,
+  scheduleLazyUsageProbe,
+} from "./pool-usage.js";
 import {
   ARTIFACT_PATH_REFUSAL,
   COMPACT_SEED_MAX_ATTEMPTS,
@@ -151,7 +158,6 @@ import {
 import {
   fileTokenStorageEnv,
   parseAgyModelsOutput,
-  parseAgyUsageQuota,
   resolveAgyCommand,
 } from "./agy-cli.js";
 import {
@@ -4790,42 +4796,8 @@ function drainQueue(session: WSession): void {
 // Live `/usage` quota reconciliation for quota-cooled pool accounts
 // ---------------------------------------------------------------------------
 
-const DEFAULT_QUOTA_PROBE_TTL_MS = 30_000;
-const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 10_000;
-const quotaProbeLastAtMs = new Map<string, number>();
-const inFlightQuotaProbes = new Map<string, Promise<boolean>>();
-
-function quotaProbeTtlMs(): number {
-  const raw = Number(process.env.AGY_QUOTA_PROBE_TTL_MS);
-  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_QUOTA_PROBE_TTL_MS;
-}
-
-function quotaProbeTimeoutMs(): number {
-  const raw = Number(process.env.AGY_QUOTA_PROBE_TIMEOUT_MS);
-  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTA_PROBE_TIMEOUT_MS;
-}
-
 function canProbeQuotaUsage(label: string, nowMs = Date.now()): boolean {
-  if (
-    dataDir === "" ||
-    !accountsEnabled(process.env) ||
-    process.env.AGY_QUOTA_PROBE === "0"
-  ) {
-    return false;
-  }
-  if (inFlightQuotaProbes.has(label)) {
-    return true;
-  }
-  const lastAt = quotaProbeLastAtMs.get(label);
-  if (lastAt !== undefined && nowMs - lastAt < quotaProbeTtlMs()) {
-    return false;
-  }
-  const ledger = loadLedger(dataDir);
-  const entry = ledger.accounts[label];
-  if (!isQuotaCooldownOnly(entry, nowMs)) {
-    return false;
-  }
-  return locallyAvailable(ledger, label);
+  return canProbePoolQuotaUsage(dataDir, label, { nowMs });
 }
 
 /**
@@ -4835,146 +4807,43 @@ function canProbeQuotaUsage(label: string, nowMs = Date.now()): boolean {
  * early bucket reset cleared the cooldown). Offline fakes that do not emit a
  * `/usage` payload return `false` and leave ledger marks untouched.
  */
-function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
-  const existing = inFlightQuotaProbes.get(label);
-  if (existing !== undefined) {
-    return existing;
+async function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return false;
   }
-  const now = Date.now();
-  if (!canProbeQuotaUsage(label, now)) {
-    return Promise.resolve(false);
-  }
-  quotaProbeLastAtMs.set(label, now);
-  const run = new Promise<boolean>((resolve) => {
-    const ledgerSnapshot = loadLedger(dataDir);
-    const account = accountByLabel(listAccounts(dataDir), label);
-    if (account === null || !isQuotaCooldownOnly(ledgerSnapshot.accounts[label], now)) {
-      resolve(false);
-      return;
-    }
-    const resolution = resolveInstall(
-      dataDir,
-      ledgerSnapshot.accounts[label]?.install,
-    );
-    if (resolution.kind === "unavailable" || resolution.kind === "broken") {
-      noteInstallUnavailable(label, resolution.reason);
-      resolve(false);
-      return;
-    }
-    const bin =
-      resolution.kind === "bin"
-        ? resolution.bin
-        : resolveAgyCommand(process.env);
-    let child: ChildProcess;
-    try {
-      const usageEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...(resolution.kind === "bin" ? resolution.env : {}),
-        ...fileTokenStorageEnv(process.env),
-        HOME: account.home,
-        ...(account.proxy !== null
-          ? {
-              HTTPS_PROXY: account.proxy,
-              https_proxy: account.proxy,
-              HTTP_PROXY: account.proxy,
-              http_proxy: account.proxy,
-            }
-          : {}),
-      };
-      delete usageEnv.GEMINI_API_KEY;
-      delete usageEnv.GOOGLE_GEMINI_BASE_URL;
-      child = spawn(bin, ["--output-format", "json", "-p", "/usage"], {
-        env: usageEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {
-      resolve(false);
-      return;
-    }
-    let stdout = "";
-    const timer = setTimeout(() => {
-      killProcessTreeGracefully(child);
-    }, quotaProbeTimeoutMs());
-    timer.unref?.();
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      if (stdout.length < 262_144) {
-        stdout += chunk;
-      }
-    });
-    child.stderr?.resume();
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        resolve(false);
-        return;
-      }
-      const finishNow = Date.now();
-      const snapshot = parseAgyUsageQuota(
-        stdout,
-        finishNow,
-        DEFAULT_QUOTA_COOLDOWN_MS,
-      );
-      if (snapshot === null) {
-        resolve(false);
-        return;
-      }
-      const freshLedger = loadLedger(dataDir);
-      const beforeEntry = freshLedger.accounts[label];
-      const beforeGeminiCool = effectiveCooldownUntilMs(
-        beforeEntry,
-        "gemini-4-neon",
-      );
-      const before3pCool = effectiveCooldownUntilMs(
-        beforeEntry,
-        "claude-opus-5-5",
-      );
-      const changed = reconcileAccountQuotaCooldown(
-        freshLedger,
-        label,
-        snapshot,
-        QUOTA_RETRY_JITTER_MS,
-        finishNow,
-      );
-      if (changed) {
-        saveLedger(dataDir, freshLedger);
-        const afterEntry = freshLedger.accounts[label];
-        const geminiLifted =
-          beforeGeminiCool > finishNow &&
-          effectiveCooldownUntilMs(afterEntry, "gemini-4-neon") <= finishNow;
-        const threePartyLifted =
-          before3pCool > finishNow &&
-          effectiveCooldownUntilMs(afterEntry, "claude-opus-5-5") <= finishNow;
-        if (
-          (afterEntry?.cooldownUntilMs ?? 0) <= finishNow ||
-          geminiLifted ||
-          threePartyLifted
-        ) {
-          log(`quota probe for ${label}: cooldown lifted via live /usage`);
-          // Subscription upgrade may also unlock Ultra/3P models — allow a
-          // fresh catalog probe if the existing record predates the lift.
-          const catalogRec = loadAccountModels(dataDir)[label];
-          if (catalogRec === undefined || finishNow - catalogRec.atMs > 60_000) {
-            modelProbeLastAtMs.delete(label);
-            maybeProbeCatalog(label);
-          }
-        } else {
-          log(
-            `quota probe for ${label}: reconciled cooldown until ${new Date(afterEntry?.cooldownUntilMs ?? 0).toISOString()}`,
-          );
-        }
-      }
-      resolve(changed);
-    });
-  }).finally(() => {
-    inFlightQuotaProbes.delete(label);
+  const outcome = await probeAccountUsage(dataDir, label, {
+    mode: "targeted",
+    ttlMs: quotaProbeTtlMs(),
+    timeoutMs: quotaProbeTimeoutMs(),
+    jitterMs: QUOTA_RETRY_JITTER_MS,
+    fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+    log,
+    onInstallUnavailable: noteInstallUnavailable,
   });
-  inFlightQuotaProbes.set(label, run);
-  return run;
+  // Test-only pause after the probe applied its result, before the owner is
+  // read back (harness-usage-probe holds the pool lock across this read).
+  waitTestFilePause("AGY_TEST_RECONCILE_RESULT_PAUSE_FILE", "AGY_TEST_RECONCILE_RESULT_READY_FILE");
+  if (outcome.cooldownLifted) {
+    log(`quota probe for ${label}: cooldown lifted via live /usage`);
+    const finishNow = Date.now();
+    const catalogRec = loadAccountModels(dataDir)[label];
+    if (catalogRec === undefined || finishNow - catalogRec.atMs > 60_000) {
+      modelProbeLastAtMs.delete(label);
+      maybeProbeCatalog(label);
+    }
+  } else if (outcome.cooldownChanged) {
+    // The owner is read back only for this log line: a pool transaction
+    // failing here (BUSY / IO_ERROR) loses the line, not the reconciliation.
+    try {
+      const owner = readOwnerAdmissionStatus(dataDir, label);
+      log(
+        `quota probe for ${label}: reconciled cooldown until ${new Date(owner.entry?.cooldownUntilMs ?? 0).toISOString()}`,
+      );
+    } catch (error) {
+      log(`quota probe for ${label}: reconciled cooldown (owner read-back failed: ${errorMessageOf(error)})`);
+    }
+  }
+  return outcome.cooldownChanged;
 }
 
 function sessionAccountCooled(
@@ -5024,6 +4893,12 @@ function freeSibling(
     models: accountModelCatalog(),
     freshModelOnly: options.freshModelOnly,
     groupOverride: options.groupOverride,
+  });
+  scheduleLazyUsageProbe(dataDir, {
+    jitterMs: QUOTA_RETRY_JITTER_MS,
+    fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+    log,
+    onInstallUnavailable: noteInstallUnavailable,
   });
   return {
     account:
@@ -5140,7 +5015,7 @@ function coolSessionAccount(
   session.lastRefusalEffectiveGroup = group;
   const syntheticGroupModel =
     group === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
-  quotaProbeLastAtMs.set(session.accountLabel, now);
+  noteTargetedProbeTimestamp(dataDir, session.accountLabel, now);
   markAccountQuotaCooldown(
     ledger,
     session.accountLabel,
@@ -7852,6 +7727,12 @@ function poolPickAccount(
     defaultModel: defaultModelFamily(),
     models: accountModelCatalog(),
   });
+  scheduleLazyUsageProbe(dataDir, {
+    jitterMs: QUOTA_RETRY_JITTER_MS,
+    fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+    log,
+    onInstallUnavailable: noteInstallUnavailable,
+  });
   if (res.picked !== null) {
     setSessionAccount(session, res.picked.label, {
       enabledEpoch: res.picked.enabledEpoch,
@@ -8830,21 +8711,28 @@ function quotaCooledStartCandidates(family: string | undefined): string[] {
     return [];
   }
   const now = Date.now();
-  const ledger = loadLedger(dataDir);
+  const view = withAccountsLock(dataDir, (dir) => readLockedRoutingView(dir));
+  const ledger = { accounts: view.accounts, conversations: view.conversations };
   const accounts = listAccounts(dataDir);
   const catalog = loadAccountModels(dataDir);
-  let suitable = accounts.filter(
-    (a) =>
-      accountPriority(ledger.accounts[a.label]) > 0 &&
-      ledger.accounts[a.label]?.parkedReason === undefined &&
+  const group = quotaGroupOfModel(family, defaultModelFamily());
+  let suitable = accounts.filter((a) => {
+    const entry = Object.hasOwn(view.accounts, a.label)
+      ? view.accounts[a.label]
+      : undefined;
+    return (
+      entry?.enabled === true &&
+      entry.inventoryPresent === true &&
+      entry.parkedReason === undefined &&
       locallyAvailable(ledger, a.label) &&
       (family === undefined ||
         accountModelState(
           Object.hasOwn(catalog, a.label) ? catalog[a.label] : undefined,
           family,
           now,
-        ) !== "unsupported"),
-  );
+        ) !== "unsupported")
+    );
+  });
   if (suitable.length === 0) {
     return [];
   }
@@ -8863,9 +8751,7 @@ function quotaCooledStartCandidates(family: string | undefined): string[] {
   }
   if (
     suitable.some(
-      (a) =>
-        effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null) <=
-        now,
+      (a) => effectiveGroupCooldownUntilMs(view.accounts[a.label], group) <= now,
     )
   ) {
     return [];
@@ -8874,10 +8760,10 @@ function quotaCooledStartCandidates(family: string | undefined): string[] {
     .filter((a) => canProbeQuotaUsage(a.label, now))
     .sort(
       (a, b) =>
-        accountPriority(ledger.accounts[b.label]) -
-          accountPriority(ledger.accounts[a.label]) ||
-        effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null) -
-          effectiveCooldownUntilMs(ledger.accounts[b.label], family ?? null) ||
+        (view.accounts[a.label]?.order ?? Number.MAX_SAFE_INTEGER) -
+          (view.accounts[b.label]?.order ?? Number.MAX_SAFE_INTEGER) ||
+        effectiveGroupCooldownUntilMs(view.accounts[a.label], group) -
+          effectiveGroupCooldownUntilMs(view.accounts[b.label], group) ||
         a.label.localeCompare(b.label),
     )
     .map((a) => a.label);
@@ -8887,11 +8773,12 @@ async function reconcileStartCandidatesIfAllCooling(
   family: string | undefined,
 ): Promise<void> {
   const labels = quotaCooledStartCandidates(family);
+  const group = quotaGroupOfModel(family, defaultModelFamily());
   for (const label of labels) {
     await reconcileCooledAccountViaUsage(label);
     const now = Date.now();
-    const ledger = loadLedger(dataDir);
-    if (effectiveCooldownUntilMs(ledger.accounts[label], family ?? null) <= now) {
+    const owner = readOwnerAdmissionStatus(dataDir, label);
+    if (effectiveGroupCooldownUntilMs(owner.entry, group) <= now) {
       break;
     }
   }
@@ -8906,14 +8793,21 @@ function finishThreadStart(
   if (probeTargets.length > 0) {
     session.quotaProbing = true;
     session.pendingInitId = id;
-    void reconcileStartCandidatesIfAllCooling(session.model).then(() => {
+    const continueStart = (): void => {
       session.quotaProbing = false;
       if (sessions.get(session.threadId) !== session || session.stopped) {
         return;
       }
       session.pendingInitId = null;
       finishThreadStartAfterReconcile(session, id, params);
-    });
+    };
+    afterQuotaReconcile(
+      reconcileStartCandidatesIfAllCooling(session.model),
+      `thread ${session.threadId}: thread/start`,
+      "thread/start",
+      id,
+      continueStart,
+    );
     return;
   }
   finishThreadStartAfterReconcile(session, id, params);
@@ -9092,14 +8986,20 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
   ) {
     session.quotaProbing = true;
     session.pendingInitId = id;
-    void reconcileCooledAccountViaUsage(session.accountLabel).then(() => {
-      session.quotaProbing = false;
-      if (sessions.get(threadId) !== session || session.stopped) {
-        return;
-      }
-      session.pendingInitId = null;
-      finishThreadResume(session, id, params, providerThreadId);
-    });
+    afterQuotaReconcile(
+      reconcileCooledAccountViaUsage(session.accountLabel),
+      `thread ${threadId}: thread/resume`,
+      "thread/resume",
+      id,
+      () => {
+        session.quotaProbing = false;
+        if (sessions.get(threadId) !== session || session.stopped) {
+          return;
+        }
+        session.pendingInitId = null;
+        finishThreadResume(session, id, params, providerThreadId);
+      },
+    );
     return;
   }
   finishThreadResume(session, id, params, providerThreadId);
@@ -9593,103 +9493,121 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
         session.quotaProbing = true;
         session.pendingConsume = { kind: "daemon", requestId: id, params };
         const probedLabel = session.accountLabel;
-        void reconcileCooledAccountViaUsage(probedLabel).then(() => {
-          if (sessions.get(threadId) !== session || session.stopped) {
-            return;
-          }
-          session.quotaProbing = false;
-          const held = session.pendingConsume;
-          session.pendingConsume = null;
-          if (held === null) {
-            drainQueue(session);
-            return;
-          }
-          const refreshedOwner =
-            dataDir !== "" && session.accountLabel !== null
-              ? readOwnerAdmissionStatus(dataDir, session.accountLabel)
-              : null;
-          if (
-            refreshedOwner !== null &&
-            (!refreshedOwner.enabled || !refreshedOwner.inventoryPresent)
-          ) {
-            session.disabledMoveFrom = session.accountLabel;
-            const heldPrompt = promptText(
-              held.params.input as PromptItem[] | undefined,
-            );
-            if (isKeepalivePrompt(heldPrompt)) {
-              skipKeepaliveOnDisabled(session, held);
+        afterQuotaReconcile(
+          reconcileCooledAccountViaUsage(probedLabel),
+          `thread ${threadId}: turn/start`,
+          "turn/start",
+          id,
+          () => {
+            if (sessions.get(threadId) !== session || session.stopped) {
               return;
             }
-            session.pendingConsume = held;
-            startRotation(
-              session,
-              "disabled",
-              disabledAccountMessage(session.accountLabel ?? "unknown"),
-            );
-            return;
-          }
-          const { cooled: stillCooled } = sessionAccountCooled(
-            session,
-            incomingGroup,
-          );
-          const refreshedEntry = refreshedOwner?.entry;
-          if (!stillCooled && refreshedEntry?.parkedReason === undefined) {
-            clearRateLimitGroup(session, incomingGroup);
-            if (session.needsHandoff) {
-              session.needsHandoff = false;
-              const text = buildQuotaHandoffPrompt({
-                prompt: promptText(held.params.input as PromptItem[] | undefined),
-                recentAssistantText: session.recentAssistantText,
-                cwd: session.cwd,
-                queuedFollowers: session.queue.length,
-                threadId: session.threadId,
-              });
-              held.params.input = [{ type: "text", text }];
-            }
-            session.queue.unshift(held);
-            drainQueue(session);
-            return;
-          }
-          if (refreshedEntry?.parkedReason === undefined) {
-            const heldPrompt = promptText(
-              held.params.input as PromptItem[] | undefined,
-            );
-            const quotaReason =
-              refreshedEntry?.lastError ?? "account in quota cooldown";
-            if (isKeepalivePrompt(heldPrompt)) {
-              skipKeepaliveOnQuota(session, quotaReason, held);
+            session.quotaProbing = false;
+            const held = session.pendingConsume;
+            session.pendingConsume = null;
+            if (held === null) {
+              drainQueue(session);
               return;
             }
-            const { untilMs: coolUntil } = sessionAccountCooled(
+            const refreshedOwner =
+              dataDir !== "" && session.accountLabel !== null
+                ? readOwnerAdmissionStatus(dataDir, session.accountLabel)
+                : null;
+            if (
+              refreshedOwner !== null &&
+              (!refreshedOwner.enabled || !refreshedOwner.inventoryPresent)
+            ) {
+              session.disabledMoveFrom = session.accountLabel;
+              const heldPrompt = promptText(
+                held.params.input as PromptItem[] | undefined,
+              );
+              if (isKeepalivePrompt(heldPrompt)) {
+                skipKeepaliveOnDisabled(session, held);
+                return;
+              }
+              session.pendingConsume = held;
+              startRotation(
+                session,
+                "disabled",
+                disabledAccountMessage(session.accountLabel ?? "unknown"),
+              );
+              return;
+            }
+            const { cooled: stillCooled } = sessionAccountCooled(
               session,
               incomingGroup,
             );
-            const remMs = Math.max(coolUntil - Date.now(), 1_000);
-            if (canWaitToPreserveContext(session, remMs)) {
-              session.autoRetryCount += 1;
-              session.waitUntilMs = remMs;
-              schedulePreserveContextWait(session, remMs, quotaReason, held);
+            const refreshedEntry = refreshedOwner?.entry;
+            if (!stillCooled && refreshedEntry?.parkedReason === undefined) {
+              clearRateLimitGroup(session, incomingGroup);
+              if (session.needsHandoff) {
+                session.needsHandoff = false;
+                const text = buildQuotaHandoffPrompt({
+                  prompt: promptText(held.params.input as PromptItem[] | undefined),
+                  recentAssistantText: session.recentAssistantText,
+                  cwd: session.cwd,
+                  queuedFollowers: session.queue.length,
+                  threadId: session.threadId,
+                });
+                held.params.input = [{ type: "text", text }];
+              }
+              session.queue.unshift(held);
+              drainQueue(session);
               return;
             }
-          }
-          log(
-            `thread ${threadId}: turn/start on ${refreshedEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${refreshedEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
-          );
-          session.pendingConsume = held;
-          startRotation(
-            session,
-            refreshedEntry?.parkedReason === "auth-dead"
-              ? "auth-dead"
-              : refreshedEntry?.parkedReason === "tos-disabled"
-                ? "tos-disabled"
-                : refreshedEntry?.parkedReason === "validation-required"
-                  ? "validation-required"
-                  : "quota",
-            refreshedEntry?.parkedReason !== undefined
-              ? `account parked (${refreshedEntry.parkedReason})`
-              : "account in quota cooldown",
-          );
-        });
+            if (refreshedEntry?.parkedReason === undefined) {
+              const heldPrompt = promptText(
+                held.params.input as PromptItem[] | undefined,
+              );
+              const quotaReason =
+                refreshedEntry?.lastError ?? "account in quota cooldown";
+              if (isKeepalivePrompt(heldPrompt)) {
+                skipKeepaliveOnQuota(session, quotaReason, held);
+                return;
+              }
+              const { untilMs: coolUntil } = sessionAccountCooled(
+                session,
+                incomingGroup,
+              );
+              const remMs = Math.max(coolUntil - Date.now(), 1_000);
+              if (canWaitToPreserveContext(session, remMs)) {
+                session.autoRetryCount += 1;
+                session.waitUntilMs = remMs;
+                schedulePreserveContextWait(session, remMs, quotaReason, held);
+                return;
+              }
+            }
+            log(
+              `thread ${threadId}: turn/start on ${refreshedEntry?.parkedReason !== undefined ? `parked account ${session.accountLabel} (${refreshedEntry.parkedReason})` : `cooled account ${session.accountLabel}`}; rotating first`,
+            );
+            session.pendingConsume = held;
+            startRotation(
+              session,
+              refreshedEntry?.parkedReason === "auth-dead"
+                ? "auth-dead"
+                : refreshedEntry?.parkedReason === "tos-disabled"
+                  ? "tos-disabled"
+                  : refreshedEntry?.parkedReason === "validation-required"
+                    ? "validation-required"
+                    : "quota",
+              refreshedEntry?.parkedReason !== undefined
+                ? `account parked (${refreshedEntry.parkedReason})`
+                : "account in quota cooldown",
+            );
+          },
+          () => {
+            // The turn got the handler-failure answer: it is no longer
+            // pending, and the turns queued behind it during the probe
+            // drain the way they do after a failed turn.
+            if (session.pendingConsume?.requestId === id) {
+              session.pendingConsume = null;
+            }
+            session.quotaProbing = false;
+            session.rotating = false;
+            session.waitingSameSession = false;
+            drainQueueAfterFailure(session);
+          },
+        );
         return;
       }
       const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
@@ -10028,8 +9946,8 @@ function answerHandlerFailure(
 }
 
 /**
- * Continue a request handler after an awaited pool step (a catalog probe
- * round). The continuation runs outside
+ * Continue a request handler after an awaited pool step (a `/usage`
+ * reconciliation, a catalog probe round). The continuation runs outside
  * handleLine's try/catch: a pool transaction failing in it (BUSY /
  * IO_ERROR) gets the same answer as a synchronous throw instead of an
  * unhandled rejection.
@@ -10038,11 +9956,58 @@ function continueHandler(
   method: string,
   id: JsonRpcId,
   fn: () => void,
+  onFailure?: () => void,
 ): void {
   try {
     fn();
   } catch (error) {
     answerHandlerFailure(method, id, error);
+    if (onFailure !== undefined) {
+      try {
+        onFailure();
+      } catch (cleanupError) {
+        log(`request ${method} id=${String(id)} cleanup after handler failure failed: ${String(cleanupError)}`);
+      }
+    }
+  }
+}
+
+/** Delays of the drain retries after a continuation failed on a busy pool. */
+const FAILED_CONTINUATION_DRAIN_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000];
+
+/**
+ * Drain a session's queue after a continuation failed (a pool transaction
+ * BUSY / IO_ERROR), the way failOut drains it after a failed turn: the
+ * turns queued behind the failed one do not wait for the next incoming
+ * request. The pool may still be busy, so a drain that fails is retried a
+ * bounded number of times.
+ *
+ * This is not drainQueueSoon: there a failed drain fails the queue head
+ * (failSessionStep), which is right when the drain serves that head. Here
+ * the failed turn already has its handler-failure answer, and the turns
+ * queued behind it get the bounded retries to start once the pool frees
+ * up before they are left for the next event.
+ */
+function drainQueueAfterFailure(session: WSession, attempt = 0): void {
+  const delay = FAILED_CONTINUATION_DRAIN_DELAYS_MS[attempt];
+  if (delay === undefined) {
+    return;
+  }
+  const run = (): void => {
+    if (sessions.get(session.threadId) !== session || session.stopped) {
+      return;
+    }
+    try {
+      drainQueue(session);
+    } catch (error) {
+      log(`thread ${session.threadId}: queue drain after a failed continuation failed: ${errorMessageOf(error)}`);
+      drainQueueAfterFailure(session, attempt + 1);
+    }
+  };
+  if (delay === 0) {
+    queueMicrotask(run);
+  } else {
+    setTimeout(run, delay).unref?.();
   }
 }
 
@@ -10217,6 +10182,28 @@ function drainQueueSoon(session: WSession): void {
       runSessionStep(session, "the queued turn", () => drainQueue(session));
     }
   });
+}
+
+/**
+ * Await a `/usage` reconciliation before a request continues. A failed
+ * reconciliation (a pool transaction BUSY / IO_ERROR) takes the path a
+ * request without it takes: it is logged and the request continues.
+ */
+function afterQuotaReconcile(
+  reconcile: Promise<unknown>,
+  what: string,
+  method: string,
+  id: JsonRpcId,
+  fn: () => void,
+  onFailure?: () => void,
+): void {
+  void reconcile.then(
+    () => continueHandler(method, id, fn, onFailure),
+    (error: unknown) => {
+      log(`${what}: quota reconciliation failed (${errorMessageOf(error)}); continuing without it`);
+      continueHandler(method, id, fn, onFailure);
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -57,11 +57,30 @@ export function quotaGroupOf(
   return "gemini";
 }
 
+export interface UsageWindowObservation {
+  bucketId: string;
+  durationMs: number | null;
+  utilization: number | null;
+  resetAtMs: number | null;
+  exhausted: boolean;
+  observedAtMs: number;
+}
+
+export interface UsageGroupObservation {
+  state: "usable" | "exhausted" | "partial";
+  windows: UsageWindowObservation[];
+  exhaustedUntilMs: number | null;
+  confirmedBucketIds: string[];
+  hasIncompleteRows: boolean;
+}
+
 export interface AgyUsageQuotaSnapshot {
   /** 0 when all observed Gemini buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
   geminiResetAtMs: number;
   /** 0 when all observed 3P buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
   threePartyResetAtMs: number;
+  /** Full per-group window observations from `parseAgyUsageQuota()`. */
+  groups?: Partial<Record<QuotaGroup, UsageGroupObservation>>;
 }
 
 /**
@@ -906,6 +925,107 @@ function touchRuntime(ledger: AccountsLedger, label: string, field: RuntimeField
   markDirty(ledger, label);
 }
 
+const REFUSAL_HEADER_RE = new RegExp(
+  `^(?:(?:ACP|RPC|session\\/prompt)\\s*(?:error|failed)?[:\\s-]*)?(?:429[:\\s-]*)?⚠?\\uFE0F?\\s*` +
+    `(?:(\\d+)-(minute|hour|day|week)|(hourly|daily|weekly|monthly))?\\s*` +
+    `(?:(individual|third-party)\\s+)?` +
+    `(?:quota reached|quota exceeded|quota exhausted|usage limit reached|usage limit exceeded|rate limit reached|rate limit exceeded|limit reached)\\b`,
+  "iu",
+);
+
+function parseRefusalWindowMatch(match: RegExpExecArray): number | null {
+  if (match[1] !== undefined && match[2] !== undefined) {
+    const n = Number(match[1]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    const unit = match[2].toLowerCase();
+    const mult =
+      unit === "minute"
+        ? 60_000
+        : unit === "hour"
+          ? 3_600_000
+          : unit === "day"
+            ? 86_400_000
+            : 604_800_000;
+    const ms = n * mult;
+    return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+  }
+  if (match[3] !== undefined) {
+    const word = match[3].toLowerCase();
+    if (word === "hourly") return 3_600_000;
+    if (word === "daily") return 86_400_000;
+    if (word === "weekly") return 604_800_000;
+  }
+  return null;
+}
+
+export function extractRefusalWindowDurationMs(message: string): number | null {
+  const durations = new Set<number | null>();
+  for (const rawLine of message.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const match = REFUSAL_HEADER_RE.exec(line);
+    if (match === null) continue;
+    durations.add(parseRefusalWindowMatch(match));
+  }
+  if (durations.size !== 1) return null;
+  return durations.values().next().value ?? null;
+}
+
+function mergeWindowSelectors(
+  a: CooldownWindowEvidence["required"],
+  b: CooldownWindowEvidence["required"],
+): CooldownWindowEvidence["required"] {
+  const seen = new Set<string>();
+  const out: CooldownWindowEvidence["required"] = [];
+  for (const sel of [...a, ...b]) {
+    const key = "bucketId" in sel ? `b:${sel.bucketId}` : `d:${sel.durationMs}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...sel });
+  }
+  return out;
+}
+
+function mergeHeldWindows(
+  existing: CooldownWindowEvidence["held"],
+  extra: CooldownWindowEvidence["held"],
+  nowMs: number,
+): CooldownWindowEvidence["held"] {
+  const map = new Map<string, number>();
+  for (const item of [...existing, ...extra]) {
+    if (item.untilMs <= nowMs) continue;
+    map.set(item.bucketId, Math.max(map.get(item.bucketId) ?? 0, item.untilMs));
+  }
+  return [...map.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([bucketId, untilMs]) => ({ bucketId, untilMs }));
+}
+
+function buildRefusalWindowEvidence(
+  message: string,
+  prev: CooldownWindowEvidence | undefined,
+  prevActive: boolean,
+  nowMs: number,
+): CooldownWindowEvidence {
+  const durMs = extractRefusalWindowDurationMs(message);
+  const next: CooldownWindowEvidence =
+    durMs !== null
+      ? { source: "typed", required: [{ durationMs: durMs }], held: [] }
+      : {
+          source: "unknown",
+          required: [{ durationMs: 18_000_000 }, { durationMs: 604_800_000 }],
+          held: [],
+        };
+  if (!prevActive || prev === undefined) {
+    return next;
+  }
+  return {
+    source: prev.source === "unknown" || next.source === "unknown" ? "unknown" : next.source,
+    required: mergeWindowSelectors(prev.required, next.required),
+    held: mergeHeldWindows(prev.held, [], nowMs),
+  };
+}
+
 function markVersionedCooldown(
   ledger: AccountsLedger, label: string, field: RuntimeField, untilMs: number, message: string,
 ): void {
@@ -917,6 +1037,12 @@ function markVersionedCooldown(
   else {
     const prevUntil = entry.quotaCooldowns?.[field] ?? 0;
     (entry.quotaCooldowns ??= {})[field] = Math.max(prevUntil, until);
+    (entry.quotaCooldownWindows ??= {})[field] = buildRefusalWindowEvidence(
+      message,
+      entry.quotaCooldownWindows[field],
+      prevUntil > nowMs,
+      nowMs,
+    );
   }
   entry.lastError = message;
   entry.cooldownUpdatedAtMs = nowMs;
@@ -1105,6 +1231,102 @@ export function isQuotaCooldownOnly(
   return true;
 }
 
+function evaluateGroupReconciliation(args: {
+  currentUntil: number;
+  prevEvidence: CooldownWindowEvidence | undefined;
+  obs: UsageGroupObservation;
+  knownWindows: readonly UsageWindowObservation[] | undefined;
+  jitterMs: number;
+  nowMs: number;
+  fallbackCooldownMs: number;
+}): { nextUntil: number; nextEvidence: CooldownWindowEvidence | undefined } {
+  const { currentUntil, prevEvidence, obs, knownWindows, jitterMs, nowMs, fallbackCooldownMs } = args;
+  const source = prevEvidence?.source ?? "legacy";
+  const required = prevEvidence?.required ?? [];
+  const activeHeld = (prevEvidence?.held ?? []).filter((h) => h.untilMs > nowMs);
+  const activeKnown = (knownWindows ?? []).filter(
+    (w) =>
+      w.exhausted &&
+      (w.resetAtMs !== null ? w.resetAtMs > nowMs : w.observedAtMs + fallbackCooldownMs > nowMs),
+  );
+  const isPureLegacy =
+    source === "legacy" &&
+    required.length === 0 &&
+    activeHeld.length === 0 &&
+    activeKnown.length === 0;
+  const hasUnconfirmedExhausted = obs.windows.some((w) => w.exhausted && w.resetAtMs === null);
+
+  let covered = false;
+  if (!obs.hasIncompleteRows && !hasUnconfirmedExhausted) {
+    if (isPureLegacy) {
+      covered = obs.state === "usable";
+    } else if (obs.windows.length > 0) {
+      const confirmed = new Set(obs.confirmedBucketIds);
+      const requiredOk = required.every((sel) =>
+        "bucketId" in sel
+          ? confirmed.has(sel.bucketId)
+          : obs.windows.some((w) => w.durationMs === sel.durationMs && confirmed.has(w.bucketId)),
+      );
+      const heldOk = activeHeld.every((h) => confirmed.has(h.bucketId));
+      const knownOk = activeKnown.every((w) => confirmed.has(w.bucketId));
+      covered = requiredOk && heldOk && knownOk;
+    }
+  }
+
+  if (covered) {
+    const exhaustedWins = obs.windows.filter(
+      (w) => w.exhausted && w.resetAtMs !== null && w.resetAtMs > nowMs,
+    );
+    if (exhaustedWins.length === 0) {
+      return { nextUntil: 0, nextEvidence: undefined };
+    }
+    const held = exhaustedWins
+      .map((w) => ({
+        bucketId: w.bucketId,
+        untilMs: Math.trunc((w.resetAtMs as number) + jitterMs),
+      }))
+      .sort((a, b) => (a.bucketId < b.bucketId ? -1 : a.bucketId > b.bucketId ? 1 : 0));
+    const nextUntil = Math.max(...held.map((h) => h.untilMs));
+    return {
+      nextUntil,
+      nextEvidence: { source: "usage", required: [], held },
+    };
+  }
+
+  const obsUntil =
+    obs.exhaustedUntilMs !== null ? Math.trunc(obs.exhaustedUntilMs + jitterMs) : 0;
+  const nextUntil = Math.max(currentUntil, obsUntil);
+  const knownHeld = activeKnown.map((w) => ({
+    bucketId: w.bucketId,
+    untilMs: Math.trunc(w.resetAtMs ?? w.observedAtMs + fallbackCooldownMs),
+  }));
+  const obsHeld = obs.windows
+    .filter((w) => w.exhausted)
+    .map((w) => ({
+      bucketId: w.bucketId,
+      untilMs: Math.trunc((w.resetAtMs ?? nowMs + fallbackCooldownMs) + jitterMs),
+    }));
+  const held = mergeHeldWindows(activeHeld, [...knownHeld, ...obsHeld], nowMs);
+  const nextEvidence: CooldownWindowEvidence | undefined =
+    prevEvidence !== undefined
+      ? {
+          source: prevEvidence.source,
+          required: prevEvidence.required.map((r) => ({ ...r })),
+          held,
+        }
+      : held.length > 0
+        ? { source: "legacy", required: [], held }
+        : undefined;
+  return { nextUntil, nextEvidence };
+}
+
+function sameEvidence(
+  a: CooldownWindowEvidence | undefined,
+  b: CooldownWindowEvidence | undefined,
+): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 /**
  * Authoritatively reconcile an account's quota cooldowns against a live
  * `agy -p /usage` snapshot (e.g. after subscription upgrade/renewal or early
@@ -1116,6 +1338,8 @@ export function reconcileAccountQuotaCooldown(
   snapshot: AgyUsageQuotaSnapshot,
   jitterMs = 0,
   nowMs = Date.now(),
+  knownWindowsByGroup?: Partial<Record<QuotaGroup, UsageWindowObservation[]>>,
+  fallbackCooldownMs = 30 * 60_000,
 ): boolean {
   const entry = Object.hasOwn(ledger.accounts, label)
     ? ledger.accounts[label]
@@ -1124,6 +1348,75 @@ export function reconcileAccountQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
+
+  // Window coverage (§4.1) applies only after migration (v2). Over v1 the
+  // reconciliation stays main's (§3.4): each group takes the snapshot's
+  // reset plus jitter, a group absent from the snapshot is zeroed.
+  if (snapshot.groups !== undefined && isVersionedLedger(ledger)) {
+    let changed = false;
+    let decreased = false;
+    for (const group of ["gemini", "3p"] as const) {
+      const obs = snapshot.groups[group];
+      if (obs === undefined) continue;
+      const currentUntil = target.quotaCooldowns?.[group] ?? 0;
+      const prevEvidence = target.quotaCooldownWindows?.[group];
+      if (currentUntil <= nowMs) {
+        if (currentUntil > 0 && obs.state === "usable") {
+          if (target.quotaCooldowns) delete target.quotaCooldowns[group];
+          if (target.quotaCooldownWindows) delete target.quotaCooldownWindows[group];
+          changed = true;
+          touchRuntime(ledger, label, group);
+        }
+        continue;
+      }
+      const { nextUntil, nextEvidence } = evaluateGroupReconciliation({
+        currentUntil,
+        prevEvidence,
+        obs,
+        knownWindows: knownWindowsByGroup?.[group],
+        jitterMs,
+        nowMs,
+        fallbackCooldownMs,
+      });
+      const finalUntil = nextUntil > nowMs ? nextUntil : 0;
+      if (finalUntil === currentUntil && sameEvidence(prevEvidence, nextEvidence)) {
+        continue;
+      }
+      changed = true;
+      if (finalUntil < currentUntil) decreased = true;
+      if (finalUntil > 0) {
+        (target.quotaCooldowns ??= {})[group] = finalUntil;
+        if (nextEvidence !== undefined) {
+          (target.quotaCooldownWindows ??= {})[group] = nextEvidence;
+        } else if (target.quotaCooldownWindows) {
+          delete target.quotaCooldownWindows[group];
+        }
+      } else {
+        if (target.quotaCooldowns) delete target.quotaCooldowns[group];
+        if (target.quotaCooldownWindows) delete target.quotaCooldownWindows[group];
+      }
+      touchRuntime(ledger, label, group);
+    }
+    // §3.2: an applied reconciliation zeroes an own whole-account timer
+    // regardless of window coverage (main replaced the aggregate by the
+    // snapshot's groups); coverage only governs the groups.
+    if ((target.wholeAccountCooldownUntilMs ?? 0) > 0) {
+      target.wholeAccountCooldownUntilMs = 0;
+      changed = true;
+      decreased = true;
+      touchRuntime(ledger, label, "whole");
+    }
+    if (!changed) return clearReconciledError(ledger, label, target, true);
+    projectCooldown(target);
+    if (decreased) target.lastUsedMs = Math.max(target.lastUsedMs, nowMs);
+    if (target.cooldownUntilMs === 0) {
+      target.lastError = null;
+      delete target.cooldownUpdatedAtMs;
+    } else {
+      target.cooldownUpdatedAtMs = nowMs;
+    }
+    return true;
+  }
 
   const geminiUntil =
     snapshot.geminiResetAtMs > 0 ? snapshot.geminiResetAtMs + jitterMs : 0;

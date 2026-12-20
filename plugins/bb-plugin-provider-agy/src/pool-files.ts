@@ -1,6 +1,7 @@
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -10,10 +11,12 @@ export const CONVERSATIONS_STATE_FILE = "conversations-state.json";
 export const ACCOUNTS_OVERLAY_FILE = "accounts-overlay.json";
 export const ACCOUNTS_USAGE_FILE = "accounts-usage.json";
 export const ACCOUNTS_USAGE_META_FILE = "accounts-usage-meta.json";
+export const ACCOUNTS_REFRESH_JOBS_FILE = "accounts-refresh-jobs.json";
 export const ACCOUNTS_ROUTING_FILE = "accounts-routing.json";
 
 type StateErrorCode = "BUSY" | "IO_ERROR" | "INVALID_STATE" | "INVALID_ARGUMENT" |
-  "READ_ONLY" | "STALE_REVISION" | "ACCOUNT_NOT_FOUND" | "AGY_ACCOUNT_DISABLED";
+  "READ_ONLY" | "STALE_REVISION" | "ACCOUNT_NOT_FOUND" | "AGY_ACCOUNT_DISABLED" |
+  "JOB_NOT_FOUND";
 
 /** Why a READ_ONLY refusal happened, so callers do not parse the message. */
 export type ReadOnlyReason = "satellite" | "satellite-local-account";
@@ -241,4 +244,197 @@ export function isUsageBindingValid(
   }
   const currentFp = readHomeFingerprint(dataDir, label);
   return currentFp !== null && currentFp === binding.homeFp;
+}
+
+export function invalidateUsageCacheLocked(
+  canonicalDir: string,
+  labels: readonly string[],
+): void {
+  if (!canonicalDir || labels.length === 0) return;
+  const targetSet = new Set(labels.filter(validAccountLabel));
+  if (targetSet.size === 0) return;
+
+  try {
+    const usagePath = join(canonicalDir, ACCOUNTS_USAGE_FILE);
+    const rawUsage = readPoolJson(usagePath);
+    if (
+      typeof rawUsage === "object" &&
+      rawUsage !== null &&
+      !Array.isArray(rawUsage) &&
+      typeof (rawUsage as Record<string, unknown>).accounts === "object" &&
+      (rawUsage as Record<string, unknown>).accounts !== null
+    ) {
+      const accounts = (rawUsage as { accounts: Record<string, unknown> }).accounts;
+      let changed = false;
+      for (const label of targetSet) {
+        if (Object.hasOwn(accounts, label)) {
+          delete accounts[label];
+          changed = true;
+        }
+      }
+      if (changed) {
+        writePoolJson(usagePath, rawUsage);
+      }
+    }
+  } catch {
+    // Best-effort cache invalidation.
+  }
+
+  try {
+    const metaPath = join(canonicalDir, ACCOUNTS_USAGE_META_FILE);
+    const rawMeta = readPoolJson(metaPath);
+    if (
+      typeof rawMeta === "object" &&
+      rawMeta !== null &&
+      !Array.isArray(rawMeta) &&
+      typeof (rawMeta as Record<string, unknown>).bindings === "object" &&
+      (rawMeta as Record<string, unknown>).bindings !== null
+    ) {
+      const bindings = (rawMeta as { bindings: Record<string, unknown> }).bindings;
+      let changed = false;
+      for (const label of targetSet) {
+        if (Object.hasOwn(bindings, label)) {
+          delete bindings[label];
+          changed = true;
+        }
+      }
+      if (changed) {
+        writePoolJson(metaPath, rawMeta);
+      }
+    }
+  } catch {
+    // Best-effort metadata invalidation.
+  }
+}
+
+export function procStartTime(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const idx = stat.lastIndexOf(")");
+    if (idx === -1) return null;
+    const fields = stat.slice(idx + 2).trim().split(/\s+/);
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPidAlive(pid: number, expectedStartTime?: string | null): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+  }
+  if (expectedStartTime !== undefined && expectedStartTime !== null && expectedStartTime.length > 0) {
+    const current = procStartTime(pid);
+    if (current === null || current !== expectedStartTime) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function procDescendants(rootPid: number): number[] {
+  const seen = new Set<number>([rootPid]);
+  const out: number[] = [];
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const cur = queue.shift() as number;
+    let tids: string[] = [];
+    try {
+      tids = readdirSync(`/proc/${cur}/task`);
+    } catch {
+      continue;
+    }
+    for (const tid of tids) {
+      let text: string;
+      try {
+        text = readFileSync(`/proc/${cur}/task/${tid}/children`, "utf8");
+      } catch {
+        continue;
+      }
+      for (const tok of text.trim().split(/\s+/)) {
+        const child = Number(tok);
+        if (!Number.isInteger(child) || child <= 0 || seen.has(child)) {
+          continue;
+        }
+        seen.add(child);
+        out.push(child);
+        queue.push(child);
+      }
+    }
+  }
+  return out;
+}
+
+const syncWaitCell = new Int32Array(new SharedArrayBuffer(4));
+
+/** Synchronously terminate an orphaned process tree (when a dead slot owner left a child alive). */
+export function killPidTreeSync(pid: number, expectedStartTime?: string | null): void {
+  if (!isPidAlive(pid, expectedStartTime)) return;
+  const descendants = procDescendants(pid);
+  if (process.platform !== "win32") {
+    try { process.kill(-pid, "SIGTERM"); } catch {}
+  }
+  try { process.kill(pid, "SIGTERM"); } catch {}
+  for (const d of descendants) {
+    try { process.kill(d, "SIGTERM"); } catch {}
+  }
+  const deadline = Date.now() + 150;
+  while (Date.now() < deadline && isPidAlive(pid, expectedStartTime)) {
+    Atomics.wait(syncWaitCell, 0, 0, 15);
+  }
+  const finalDescendants = procDescendants(pid);
+  if (isPidAlive(pid, expectedStartTime)) {
+    if (process.platform !== "win32") {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+    }
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+  for (const d of new Set([...descendants, ...finalDescendants])) {
+    try { process.kill(d, "SIGKILL"); } catch {}
+  }
+}
+
+export function killProcessTreeGracefully(child: ChildProcess, graceMs = 1_500): void {
+  const pid = child.pid;
+  const startTime = pid !== undefined ? procStartTime(pid) : null;
+  let exited = child.exitCode !== null || child.signalCode !== null;
+  const descendantsBefore = pid !== undefined ? procDescendants(pid) : [];
+  if (pid !== undefined && process.platform !== "win32") {
+    try { process.kill(-pid, "SIGTERM"); } catch {}
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {}
+  if (pid === undefined || exited) {
+    return;
+  }
+  const killTimer = setTimeout(() => {
+    if (exited) {
+      return;
+    }
+    if (startTime !== null && procStartTime(pid) !== startTime) {
+      return;
+    }
+    const descendants = procDescendants(pid);
+    if (process.platform !== "win32") {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+    }
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    for (const d of new Set([...descendantsBefore, ...descendants])) {
+      try {
+        process.kill(d, "SIGKILL");
+      } catch {}
+    }
+  }, graceMs);
+  killTimer.unref?.();
+  child.once("exit", () => {
+    exited = true;
+    clearTimeout(killTimer);
+  });
 }

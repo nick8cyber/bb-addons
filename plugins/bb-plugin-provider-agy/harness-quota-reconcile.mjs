@@ -88,7 +88,14 @@ writeFileSync(
   }) + "\n",
 );
 
-const makeUsagePayload = ({ geminiRemaining, geminiResetIso, claudeRemaining = 1, claudeResetIso = "1970-01-01T00:00:00Z" }) => ({
+const makeUsagePayload = ({
+  geminiRemaining,
+  geminiResetIso,
+  gemini5hRemaining,
+  gemini5hResetIso,
+  claudeRemaining = 1,
+  claudeResetIso = "1970-01-01T00:00:00Z",
+}) => ({
   conversation_id: "",
   status: "SUCCESS",
   command: {
@@ -98,6 +105,17 @@ const makeUsagePayload = ({ geminiRemaining, geminiResetIso, claudeRemaining = 1
         {
           name: "Gemini Models",
           buckets: [
+            ...(gemini5hRemaining !== undefined
+              ? [
+                  {
+                    id: "gemini-5h",
+                    name: "5-Hour Limit Remaining",
+                    window: "5h",
+                    remaining_fraction: gemini5hRemaining,
+                    ...(gemini5hResetIso !== undefined ? { reset_time: gemini5hResetIso } : {}),
+                  },
+                ]
+              : []),
             {
               id: "gemini-weekly",
               name: "Weekly Limit Remaining",
@@ -492,22 +510,41 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
 // --- Case 4: Genuinely exhausted /usage + historical ineligibleAtMs -> 429 ---
 {
   const realResetMs = Date.now() + 2 * 3_600_000;
+  const tenHoursMs = Date.now() + 10 * 3_600_000;
   writeFileSync(
     join(root, "accounts-state.json"),
     JSON.stringify({
+      schemaVersion: 2,
+      pool: { accountSelection: "lru", switchThreshold: 0.98 },
+      routingRevision: 0,
       accounts: {
         u1: {
-          cooldownUntilMs: Date.now() + 10 * 3_600_000,
+          enabled: true,
+          order: 1,
+          inventoryPresent: true,
+          priority: 2,
+          cooldownUntilMs: tenHoursMs,
+          wholeAccountCooldownUntilMs: 0,
+          quotaCooldowns: { gemini: tenHoursMs },
+          quotaCooldownWindows: {
+            gemini: {
+              source: "unknown",
+              required: [{ durationMs: 18_000_000 }, { durationMs: 604_800_000 }],
+              held: [],
+            },
+          },
           lastUsedMs: Date.now() - 5_000,
           lastError: "⚠ Individual quota reached. Resets in 10h0m0s.",
           ineligibleAtMs: Date.now() - 7 * 86_400_000, // historical location glitch 7 days ago
-          priority: 2,
         },
         u2: {
+          enabled: true,
+          order: 2,
+          inventoryPresent: true,
+          priority: 10,
           cooldownUntilMs: 0,
           lastUsedMs: 0,
           lastError: null,
-          priority: 10,
         },
       },
     }) + "\n",
@@ -518,6 +555,8 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
   setControl({
     usageByLabel: {
       u1: makeUsagePayload({
+        gemini5hRemaining: 0.8,
+        gemini5hResetIso: new Date(Date.now() + 5 * 3_600_000).toISOString(),
         geminiRemaining: 0,
         geminiResetIso: new Date(realResetMs).toISOString(),
       }),

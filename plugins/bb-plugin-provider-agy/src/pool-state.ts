@@ -10,8 +10,8 @@ import { installAvailable } from "./installs.ts";
 import type { AccountLedgerEntry, AccountsLedger, QuotaGroup } from "./accounts.ts";
 import {
   ACCOUNTS_OVERLAY_FILE, CONVERSATIONS_STATE_FILE, SHARED_STATE_FILE,
-  PoolStateError, isPoolSatellite, readPoolJson, validAccountLabel, withAccountsLock,
-  withSqliteTransaction, writePoolJson,
+  PoolStateError, invalidateUsageCacheLocked, isPoolSatellite, readPoolJson, validAccountLabel,
+  withAccountsLock, withSqliteTransaction, writePoolJson,
 } from "./pool-files.ts";
 
 export type Selection = "lru" | "stay" | "first" | "spread" | "expiring-first";
@@ -528,7 +528,7 @@ function bumpField(entry: AccountLedgerEntry, field: RuntimeField, admin = false
 }
 
 function commitShared(dataDir: string, current: StateRead, routingChanged: boolean): void {
-  const { state, accounts, imports, inventoryChanged } = current;
+  const { state, accounts, imports, inventoryChanged, invalidatedUsageLabels } = current;
   for (const [label, changed] of imports) {
     const shared = state.accounts[label];
     for (const field of changed) {
@@ -544,6 +544,9 @@ function commitShared(dataDir: string, current: StateRead, routingChanged: boole
   projectCooldowns(state);
   validateV2(state as unknown as Record<string, unknown>);
   writePoolJson(join(dataDir, SHARED_STATE_FILE), state);
+  if (invalidatedUsageLabels.length > 0) {
+    invalidateUsageCacheLocked(dataDir, invalidatedUsageLabels);
+  }
 }
 
 export interface PoolStateSnapshot {
@@ -1103,6 +1106,7 @@ export function updateAccountInstall(
     if (options.expectedInstall !== undefined && (previous?.install ?? null) !== options.expectedInstall) {
       throw new PoolStateError("STALE_REVISION", "The account install changed");
     }
+    const installChanged = (previous?.install ?? null) !== install || previous === undefined;
     if (raw.schemaVersion !== 2) {
       if (!options.skipMissingDefault || install !== null || previous) {
         const entry = previous ?? (raw.accounts[label] = emptyEntry());
@@ -1110,6 +1114,7 @@ export function updateAccountInstall(
         else entry.install = install;
         writePoolJson(join(dir, SHARED_STATE_FILE), raw);
       }
+      if (installChanged) invalidateUsageCacheLocked(dir, [label]);
       options.publish?.();
       return;
     }
@@ -1127,6 +1132,7 @@ export function updateAccountInstall(
     if (install === null) delete entry.install;
     else entry.install = install;
     commitShared(dir, current, false);
+    if (installChanged) invalidateUsageCacheLocked(dir, [label]);
     if (options.publish) {
       options.publish();
       const published = readState(dir);

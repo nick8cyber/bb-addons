@@ -108,6 +108,7 @@ import {
   reserveFirstTurn,
   updateRoutingCursor,
 } from "./pool-routing.js";
+import { scheduleLazyUsageProbe } from "./pool-usage.js";
 import {
   registryLogLine,
   resolveInstall,
@@ -1413,6 +1414,11 @@ function rotateCooldownAccount(
     models: loadAccountModels(cliproxyRelayDataDir),
     groupOverride: group,
   });
+  scheduleLazyUsageProbe(cliproxyRelayDataDir, {
+    jitterMs: QUOTA_RETRY_JITTER_MS,
+    fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+    log,
+  });
   const candidate = pick.picked;
   if (candidate === null) {
     if (ownerDisabled || parkedReason !== undefined || installDead) {
@@ -1676,6 +1682,11 @@ function planAccountRetry(
         defaultModel: defaultModelFamily(),
         models: loadAccountModels(cliproxyRelayDataDir),
         groupOverride: effectiveGroup,
+      });
+      scheduleLazyUsageProbe(cliproxyRelayDataDir, {
+        jitterMs: QUOTA_RETRY_JITTER_MS,
+        fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+        log,
       });
       if (sel.picked !== null) {
         switchTo = {
@@ -1944,6 +1955,11 @@ function handleDisabledOwnerInSession(
       family: headModel !== null ? modelFamilyOf(headModel) : null,
       defaultModel: defaultModelFamily(),
       models: loadAccountModels(cliproxyRelayDataDir),
+    });
+    scheduleLazyUsageProbe(cliproxyRelayDataDir, {
+      jitterMs: QUOTA_RETRY_JITTER_MS,
+      fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+      log,
     });
     if (sel.picked !== null) {
       const sibling = sel.picked;
@@ -4088,6 +4104,11 @@ const handlers: Record<string, RequestHandler> = {
         family: data.options.model !== undefined ? modelFamilyOf(data.options.model) : null,
         defaultModel: defaultModelFamily(),
         models: loadAccountModels(cliproxyRelayDataDir),
+      });
+      scheduleLazyUsageProbe(cliproxyRelayDataDir, {
+        jitterMs: QUOTA_RETRY_JITTER_MS,
+        fallbackCooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
+        log,
       });
       if (sel.picked !== null) {
         session.accountLabel = sel.picked.label;
