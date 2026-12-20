@@ -23,11 +23,19 @@ import {
   readFileSync,
   readSync,
   readdirSync,
-  renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  ACCOUNTS_OVERLAY_FILE, CONVERSATIONS_STATE_FILE, SHARED_STATE_FILE,
+  PoolStateError, isPoolSatellite, validAccountLabel, withAccountsLock, writePoolJson,
+} from "./pool-files.ts";
+import {
+  adoptVersionedLedger, foldLegacyShadow, importLegacyMarksLocked, isVersionedLedger, loadVersionedLedger, projectCooldown,
+  readSharedState, saveVersionedLedger,
+} from "./pool-state.ts";
+import type { CooldownWindowEvidence, OverlayEntry, RuntimeField } from "./pool-state.ts";
 
 export type QuotaGroup = "gemini" | "3p";
 
@@ -67,9 +75,6 @@ export interface AgyUsageQuotaSnapshot {
  *                              its own writtenMs; applies while
  *                              writtenMs >= shared.lastUsedMs
  */
-const SHARED_STATE_FILE = "accounts-state.json";
-const CONVERSATIONS_STATE_FILE = "conversations-state.json";
-const ACCOUNTS_OVERLAY_FILE = "accounts-overlay.json";
 
 export interface AccountHome {
   label: string;
@@ -111,6 +116,12 @@ export interface AccountLedgerEntry {
    * account is locally unavailable, never silently rebound to default).
    */
   install?: string;
+  enabledEpoch?: number;
+  wholeAccountCooldownUntilMs?: number;
+  parkedUntilMs?: number;
+  quotaCooldownWindows?: Partial<Record<QuotaGroup, CooldownWindowEvidence>>;
+  adminEpochs?: Partial<Record<RuntimeField, number>>;
+  fieldRevs?: Partial<Record<RuntimeField, number>>;
 }
 
 export const DEFAULT_ACCOUNT_PRIORITY = 10;
@@ -136,6 +147,7 @@ export interface AccountsLedger {
    * merged load could not tell our own marks from shared ones.
    */
   dirtyLabels?: Set<string>;
+  dirtyRuntimeFields?: Map<string, Set<RuntimeField>>;
   /**
    * Conversation ids this instance pinned since load — never persisted.
    * saveLedger re-writes only these keys over the on-disk map, so a stale
@@ -170,13 +182,6 @@ export interface AccountsLedger {
   reconciledCooldownLabels?: Set<string>;
 }
 
-/** Overlay record: one account mark plus when this instance wrote it. */
-interface OverlayEntry extends AccountLedgerEntry {
-  writtenMs: number;
-  /** Set when this overlay record authoritatively reconciled/lifted a quota cooldown. */
-  cooldownReconciledAtMs?: number;
-}
-
 interface OverlayFile {
   accounts: Record<string, OverlayEntry>;
 }
@@ -189,18 +194,21 @@ export function accountsDir(dataDir: string): string {
   return join(dataDir, "accounts");
 }
 
-/** Accounts with a live token file, label = directory name. */
-export function listAccounts(dataDir: string): AccountHome[] {
+/** Labels backed by a credential file in this instance. */
+export function listAccountLabels(dataDir: string): string[] {
   const dir = accountsDir(dataDir);
-  let labels: string[];
   try {
-    labels = readdirSync(dir).filter((l) =>
-      existsSync(join(dir, l, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+    return readdirSync(dir).filter((label) =>
+      validAccountLabel(label) && existsSync(join(dir, label, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
     );
   } catch {
     return [];
   }
-  return labels.map((label) => {
+}
+
+export function listAccounts(dataDir: string): AccountHome[] {
+  const dir = accountsDir(dataDir);
+  return listAccountLabels(dataDir).map((label) => {
     const home = join(dir, label);
     let proxy: string | null = null;
     try {
@@ -219,14 +227,6 @@ function readJsonFile<T>(path: string): T | null {
   } catch {
     return null;
   }
-}
-
-let atomicTmpSeq = 0;
-
-function writeJsonAtomic(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.${++atomicTmpSeq}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, "utf8");
-  renameSync(tmp, path);
 }
 
 /**
@@ -333,6 +333,11 @@ export function effectiveCooldownUntilMs(
   if (entry === undefined) {
     return 0;
   }
+  if ((entry.wholeAccountCooldownUntilMs !== undefined || entry.parkedUntilMs !== undefined ||
+      entry.fieldRevs !== undefined) && family) {
+    return Math.max(entry.wholeAccountCooldownUntilMs ?? 0, entry.parkedUntilMs ?? 0,
+      entry.quotaCooldowns?.[quotaGroupOf(family)] ?? 0);
+  }
   const raw = finiteNonNeg(entry.cooldownUntilMs);
   if (raw <= 0) {
     return 0;
@@ -360,12 +365,25 @@ export function effectiveCooldownUntilMs(
  *   arrives).
  */
 export function loadLedger(dataDir: string): AccountsLedger {
-  const shared =
-    readJsonFile<Partial<AccountsLedger>>(
-      join(dataDir, SHARED_STATE_FILE),
-    ) ?? {};
-  const sharedAccounts = shared.accounts ?? {};
-  const legacyConversations = shared.conversations ?? {};
+  return withAccountsLock(dataDir, (dir) => loadLedgerLocked(dir));
+}
+
+export function loadLedgerLocked(dir: string): AccountsLedger {
+  let shared: ReturnType<typeof readSharedState>;
+  try {
+    shared = readSharedState(dir);
+  } catch (error) {
+    // The legacy bridge can still open on a damaged file. Both the v2
+    // storage entry point and every writer reject it without replacing it.
+    if (!(error instanceof PoolStateError && error.code === "INVALID_STATE" && error.cause instanceof SyntaxError)) throw error;
+    shared = { accounts: {} };
+  }
+  return shared.schemaVersion === 2 ? loadVersionedLedger(dir, shared) : loadLegacyLedger(dir, shared);
+}
+
+function loadLegacyLedger(dataDir: string, shared: ReturnType<typeof readSharedState>): AccountsLedger {
+  const sharedAccounts = shared.accounts;
+  const legacyConversations = (shared.conversations ?? {}) as Record<string, string>;
 
   const localPath = join(dataDir, CONVERSATIONS_STATE_FILE);
   let local = readJsonFile<{ conversations?: Record<string, string> }>(
@@ -383,7 +401,7 @@ export function loadLedger(dataDir: string): AccountsLedger {
     // a legacy pin uncovered.
     const migrated = { ...legacyConversations, ...localConversations };
     try {
-      writeJsonAtomic(localPath, { conversations: migrated });
+      writePoolJson(localPath, { conversations: migrated });
       local = { conversations: migrated };
     } catch {
       // Read-only dir or a race on the temp name: the union below still
@@ -399,6 +417,37 @@ export function loadLedger(dataDir: string): AccountsLedger {
     readJsonFile<Partial<OverlayFile>>(
       join(dataDir, ACCOUNTS_OVERLAY_FILE),
     )?.accounts ?? {};
+  const { accounts, overlayStamps } = mergeLegacyAccounts(sharedAccounts, overlay);
+  return {
+    accounts,
+    conversations,
+    dirtyLabels: new Set(),
+    overlayStamps,
+    dirtyStringStamps: new Map(),
+    dirtyCooldownStamps: new Map(),
+    reconciledCooldownLabels: new Set(),
+  };
+}
+
+const KNOWN_LEGACY_FIELDS = new Set([
+  "cooldownUntilMs", "lastUsedMs", "lastError", "quotaCooldowns", "ineligibleAtMs",
+  "cooldownUpdatedAtMs", "parkedReason", "priority", "install",
+]);
+function unknownLegacyFields(entry: AccountLedgerEntry): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(entry).filter(([key]) => !KNOWN_LEGACY_FIELDS.has(key)));
+}
+
+/**
+ * The shared + overlay merge of the v1 ledger, exactly as main's loadLedger
+ * (§3.1 п. 4, §3.2 «Слияние на v1»). `carryUnknown` additionally keeps the
+ * shared record's unknown fields on an applied overlay record (§3.1 п. 2);
+ * they never affect selection.
+ */
+export function mergeLegacyAccounts(
+  sharedAccounts: Record<string, AccountLedgerEntry>,
+  overlay: Record<string, OverlayEntry>,
+  carryUnknown = false,
+): { accounts: Record<string, AccountLedgerEntry>; overlayStamps: Map<string, number> } {
   const accounts: Record<string, AccountLedgerEntry> = {};
   const overlayStamps = new Map<string, number>();
   for (const label of new Set([
@@ -455,6 +504,7 @@ export function loadLedger(dataDir: string): AccountsLedger {
             cooldownUntilMs,
           );
       setOwn(accounts, label, {
+        ...(carryUnknown && s !== undefined ? unknownLegacyFields(s) : {}),
         cooldownUntilMs,
         lastUsedMs: Math.max(
           finiteNonNeg(s?.lastUsedMs),
@@ -494,24 +544,46 @@ export function loadLedger(dataDir: string): AccountsLedger {
       });
     }
   }
-  return {
-    accounts,
-    conversations,
-    dirtyLabels: new Set(),
-    overlayStamps,
-    dirtyStringStamps: new Map(),
-    dirtyCooldownStamps: new Map(),
-    reconciledCooldownLabels: new Set(),
-  };
+  return { accounts, overlayStamps };
 }
 
-/**
- * Persist order is local files first, shared last: a crash between them
- * leaves the old shared file beside newer local data, and the read union
- * loses nothing. The shared file gets only `accounts` — the conversations
- * field leaves it on first save.
- */
 export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
+  withAccountsLock(dataDir, (dir) => saveLedgerLocked(dir, ledger));
+}
+
+export function saveLedgerLocked(dir: string, ledger: AccountsLedger): void {
+  const shared = readSharedState(dir);
+  const legacy = !isVersionedLedger(ledger);
+  if (legacy && shared.schemaVersion === 2) {
+    // Loaded from v1 before an administrative write committed v2 (§3.1 п. 4):
+    // the marks go to the overlay as legacy records, and the owner commit
+    // imports them with the migration rules — a field a v2 writer changed
+    // since keeps its value. A satellite neither writes nor migrates the
+    // shared file: its legacy records stay in its overlay, where reads apply
+    // them by the same rules. The ledger continues as v2.
+    saveLegacyLedger(dir, ledger, shared, true);
+    importLegacyMarksLocked(dir);
+    adoptVersionedLedger(dir, ledger);
+  } else if (shared.schemaVersion === 2 || !legacy) {
+    saveVersionedLedger(dir, ledger, shared);
+  } else {
+    // §3.1 п. 4: an ordinary bridge save keeps a v1 file as v1; only an
+    // owner administrative write (mutatePoolState) commits v2.
+    saveLegacyLedger(dir, ledger, shared);
+  }
+}
+
+/** §3.2 migration rule inside one legacy record: the whole timer its groups do not explain. */
+function legacyWholeOf(record: AccountLedgerEntry): number {
+  if (record.wholeAccountCooldownUntilMs !== undefined) return finiteNonNeg(record.wholeAccountCooldownUntilMs);
+  const cap = finiteNonNeg(record.cooldownUntilMs);
+  if (record.parkedReason !== undefined && cap === TOS_DISABLED_COOLDOWN_UNTIL_MS) return 0;
+  return cap > maxQuotaGroupCooldown(capQuotaCooldowns(record.quotaCooldowns, cap)) ? cap : 0;
+}
+
+function saveLegacyLedger(
+  dataDir: string, ledger: AccountsLedger, shared: ReturnType<typeof readSharedState>, overlayOnly = false,
+): void {
   // Merge-on-save for pins, by dirty keys only: parallel wrappers of this
   // instance race load-modify-save, so re-read the file and overwrite just
   // the keys this ledger pinned — a stale snapshot must not resurrect a
@@ -538,7 +610,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         setOwn(mergedConversations, key, label);
       }
     }
-    writeJsonAtomic(conversationsPath, {
+    writePoolJson(conversationsPath, {
       conversations: mergedConversations,
     });
   }
@@ -551,25 +623,11 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
   // once its overlay record applied on load. The check reads the shared
   // file on disk, not the merged view.
   const sharedPath = join(dataDir, SHARED_STATE_FILE);
-  const diskSharedAccounts =
-    readJsonFile<Partial<AccountsLedger>>(sharedPath)?.accounts ?? {};
-  // Object.hasOwn, not `in`: the map is a JSON.parse result, so labels
-  // like "constructor" or "toString" would otherwise pass as present via
-  // the prototype chain and never be seen as ghosts. An empty label,
-  // path separators or ".." can never be an account home — it is a ghost
-  // outright, and probing the filesystem for it would read dataDir or
-  // outside it. When the shared file itself is broken the map reads as
-  // zero accounts: labels that exist only there (a removed account still on
-  // cooldown) are then all judged ghosts and purged — the torn-write
-  // class of failure, bounded in ADR-0025 "Границы".
+  const diskSharedAccounts = shared.accounts;
+  let updatedOverlay: Record<string, OverlayEntry> | undefined;
   const isGhostLabel = (label: string): boolean =>
-    !Object.hasOwn(diskSharedAccounts, label) &&
-    (!label ||
-      label === "." ||
-      label === ".." ||
-      label.includes("/") ||
-      label.includes("\\") ||
-      !existsSync(join(accountsDir(dataDir), label)));
+    !validAccountLabel(label) ||
+    (!Object.hasOwn(diskSharedAccounts, label) && !existsSync(join(accountsDir(dataDir), label)));
 
   // Overlay is written only for labels this instance dirtied; a save done
   // purely for a conversation pin leaves the file (and its writtenMs)
@@ -594,6 +652,9 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
       readJsonFile<Partial<OverlayFile>>(overlayPath)?.accounts ?? {};
     const merged: Record<string, OverlayEntry> = { ...onDisk };
     const now = Date.now();
+    // On a satellite there is no owner commit to import a legacy record into
+    // a label a v2 writer of this host already versioned: fold it in place.
+    const foldVersioned = overlayOnly && isPoolSatellite(dataDir);
     // A lifted shadow (writtenMs behind the shared lastUsedMs re-read
     // above) is purged before the merge: left in, it would resurrect its
     // cooldown, ineligible stamp and strings under a fresh writtenMs.
@@ -601,6 +662,9 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
       const mergedEntry = Object.hasOwn(merged, label)
         ? merged[label]
         : undefined;
+      // A versioned record (v2 writer, §3.2) is no legacy shadow: reads
+      // apply it by its field versions, not by writtenMs.
+      if (overlayOnly && mergedEntry?.fieldVersions !== undefined) continue;
       const diskShared = Object.hasOwn(diskSharedAccounts, label)
         ? diskSharedAccounts[label]
         : undefined;
@@ -626,11 +690,20 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
       const diskShared = Object.hasOwn(diskSharedAccounts, label)
         ? diskSharedAccounts[label]
         : undefined;
+      // In overlayOnly mode (a v1 ledger over a v2 file) the shadow is built
+      // from this writer's record and the earlier legacy shadow only: §3.2
+      // derives the whole-account timer inside each record before merging,
+      // so a v2 record (shared or versioned overlay) must not feed its group
+      // cooldowns into a legacy record whose non-quota error would turn them
+      // into a whole-account timer. Reads merge the shadow with v2 by field
+      // versions instead.
       const diskEntry =
         disk !== undefined &&
+        (!overlayOnly || disk.fieldVersions === undefined) &&
         diskWrittenMs >= (diskShared?.lastUsedMs ?? 0)
           ? disk
           : undefined;
+      const diskEffective = overlayOnly ? diskEntry : diskEntry ?? diskShared;
       const loadStamp = ledger.overlayStamps?.get(label) ?? 0;
       const stringStamp = ledger.dirtyStringStamps?.get(label) ?? loadStamp;
       const cooldownStamp = ledger.dirtyCooldownStamps?.get(label) ?? loadStamp;
@@ -654,7 +727,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
           ? finiteNonNeg(diskEntry.cooldownUntilMs)
           : Math.max(
               finiteNonNeg(entry.cooldownUntilMs),
-              finiteNonNeg(diskEntry?.cooldownUntilMs),
+              finiteNonNeg(diskEffective?.cooldownUntilMs),
             );
       const quotaCooldowns = weReconciled
         ? capQuotaCooldowns(entry.quotaCooldowns, cooldownUntilMs)
@@ -667,8 +740,8 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
                   finiteNonNeg(entry.cooldownUntilMs),
                 ),
                 capQuotaCooldowns(
-                  diskEntry?.quotaCooldowns,
-                  finiteNonNeg(diskEntry?.cooldownUntilMs),
+                  diskEffective?.quotaCooldowns,
+                  finiteNonNeg(diskEffective?.cooldownUntilMs),
                 ),
               ),
               cooldownUntilMs,
@@ -683,13 +756,23 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
       }
       const ineligibleAtMs = Math.max(
         finiteNonNeg(entry.ineligibleAtMs),
-        finiteNonNeg(diskEntry?.ineligibleAtMs),
+        finiteNonNeg(diskEffective?.ineligibleAtMs),
       );
       const cooldownUpdatedAtMs = Math.max(
         finiteNonNeg(entry.cooldownUpdatedAtMs),
-        finiteNonNeg(diskEntry?.cooldownUpdatedAtMs),
+        finiteNonNeg(diskEffective?.cooldownUpdatedAtMs),
       );
       const writtenMs = Math.max(now, finiteNonNeg(diskEntry?.writtenMs));
+      // §3.2: over v2 the shadow carries the whole timer derived inside each of
+      // its records before they merge — an aggregate its own groups explain
+      // gives none — so merging two records never invents one.
+      const shadowWhole = overlayOnly
+        ? Math.min(cooldownUntilMs, weReconciled
+          ? legacyWholeOf(entry)
+          : diskReconciledFresher
+            ? legacyWholeOf(diskEntry)
+            : Math.max(legacyWholeOf(entry), diskEntry !== undefined ? legacyWholeOf(diskEntry) : 0))
+        : undefined;
       const cooldownReconciledAtMs =
         weReconciled ||
         diskReconciledFresher ||
@@ -702,7 +785,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         cooldownUntilMs,
         lastUsedMs: Math.max(
           finiteNonNeg(entry.lastUsedMs),
-          finiteNonNeg(diskEntry?.lastUsedMs),
+          finiteNonNeg(diskEffective?.lastUsedMs),
         ),
         lastError: freshSide.lastError ?? null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
@@ -716,8 +799,12 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         ...(cooldownReconciledAtMs !== undefined
           ? { cooldownReconciledAtMs }
           : {}),
+        ...(shadowWhole !== undefined ? { wholeAccountCooldownUntilMs: shadowWhole } : {}),
         writtenMs,
       });
+      if (foldVersioned && disk?.fieldVersions !== undefined && diskShared !== undefined) {
+        setOwn(merged, label, foldLegacyShadow(diskShared, disk, merged[label]));
+      }
       (ledger.overlayStamps ??= new Map()).set(
         label,
         writtenMs,
@@ -734,100 +821,43 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         delete merged[label];
       }
     }
-    writeJsonAtomic(overlayPath, { accounts: merged });
+    updatedOverlay = merged;
+    if (overlayOnly || isPoolSatellite(dataDir)) {
+      writePoolJson(overlayPath, { accounts: merged });
+      return;
+    }
   }
+  if (overlayOnly || isPoolSatellite(dataDir)) return;
 
-  // §3 п.1 (provider-agy-installs): labels present on disk but absent from
-  // this ledger's snapshot — an account added concurrently between
-  // loadLedger and saveLedger — ride through verbatim: a stale memory
-  // snapshot must not drop the record together with its install binding.
-  const diskOnlyLabels = Object.entries(diskSharedAccounts).filter(
-    ([label]) => !Object.hasOwn(ledger.accounts, label),
-  );
-  writeJsonAtomic(sharedPath, {
-    accounts: Object.fromEntries([
-      ...diskOnlyLabels,
-      ...Object.entries(ledger.accounts)
-        .filter(([label]) => !isGhostLabel(label))
-        .map(([label, entry]) => {
-          const hasDisk = Object.hasOwn(diskSharedAccounts, label);
-          const diskShared = hasDisk ? diskSharedAccounts[label] : undefined;
-          const isDirty = ledger.dirtyLabels?.has(label) ?? false;
-          // Non-dirty labels where disk already has a strictly fresher
-          // lastUsedMs (written by a sibling wrapper or operator after our
-          // loadLedger) preserve the fresher on-disk record instead of
-          // regressing shared state from our stale snapshot.
-          if (
-            !isDirty &&
-            diskShared !== undefined &&
-            finiteNonNeg(diskShared.lastUsedMs) > finiteNonNeg(entry.lastUsedMs)
-          ) {
-            const diskCd = finiteNonNeg(diskShared.cooldownUntilMs);
-            const diskQc = capQuotaCooldowns(diskShared.quotaCooldowns, diskCd);
-            const { quotaCooldowns: _dqc, ...diskRest } = diskShared;
-            return [
-              label,
-              {
-                ...diskRest,
-                cooldownUntilMs: diskCd,
-                lastUsedMs: finiteNonNeg(diskShared.lastUsedMs),
-                lastError:
-                  typeof diskShared.lastError === "string"
-                    ? diskShared.lastError
-                    : null,
-                ...(diskQc !== undefined ? { quotaCooldowns: diskQc } : {}),
-              },
-            ];
-          }
-          const diskPriority = hasDisk
-            ? diskSharedAccounts[label]?.priority
-            : undefined;
-          const diskInstall = hasDisk
-            ? diskSharedAccounts[label]?.install
-            : undefined;
-          const priority = hasDisk ? diskPriority : entry.priority;
-          const install = hasDisk ? diskInstall : entry.install;
-          if (hasDisk) {
-            if (diskPriority !== undefined) {
-              entry.priority = diskPriority;
-            } else {
-              delete entry.priority;
-            }
-            if (diskInstall !== undefined) {
-              entry.install = diskInstall;
-            } else {
-              delete entry.install;
-            }
-          }
-          const {
-            priority: _stalePriority,
-            install: _staleInstall,
-            quotaCooldowns: rawQuotaCooldowns,
-            ...rest
-          } = entry;
-          const cleanCooldownUntilMs = finiteNonNeg(entry.cooldownUntilMs);
-          const cleanQuotaCooldowns = capQuotaCooldowns(
-            rawQuotaCooldowns,
-            cleanCooldownUntilMs,
-          );
-          return [
-            label,
-            {
-              ...rest,
-              cooldownUntilMs: cleanCooldownUntilMs,
-              lastUsedMs: finiteNonNeg(entry.lastUsedMs),
-              lastError:
-                typeof entry.lastError === "string" ? entry.lastError : null,
-              ...(cleanQuotaCooldowns !== undefined
-                ? { quotaCooldowns: cleanQuotaCooldowns }
-                : {}),
-              ...(priority !== undefined ? { priority } : {}),
-              ...(install !== undefined ? { install } : {}),
-            },
-          ];
-        }),
-    ]),
-  });
+  // Persist only dirty marks and keep shared-owned fields from the latest disk row.
+  const accounts = Object.assign(Object.create(null), diskSharedAccounts) as Record<string, AccountLedgerEntry>;
+  for (const [label, mark] of Object.entries(updatedOverlay ?? {})) {
+    if (Object.hasOwn(accounts, label) && !ledger.dirtyLabels?.has(label)) continue;
+    const { writtenMs: _written, cooldownReconciledAtMs: _reconciled, ...runtime } = mark;
+    const entry = accounts[label];
+    accounts[label] = { ...entry, ...runtime };
+    if (mark.quotaCooldowns === undefined) delete accounts[label].quotaCooldowns;
+    // A reconciled mark omits cooldownUpdatedAtMs in the overlay only; main
+    // writes the in-memory value to shared, so the shared row keeps it.
+    const ownUpdatedAtMs = Object.hasOwn(ledger.accounts, label)
+      ? ledger.accounts[label].cooldownUpdatedAtMs
+      : undefined;
+    if (mark.cooldownReconciledAtMs !== undefined && ownUpdatedAtMs !== undefined) {
+      accounts[label].cooldownUpdatedAtMs = ownUpdatedAtMs;
+    } else if (mark.cooldownUpdatedAtMs === undefined) {
+      delete accounts[label].cooldownUpdatedAtMs;
+    }
+    if (mark.parkedReason === undefined) delete accounts[label].parkedReason;
+    if (entry === undefined && ledger.accounts[label].priority !== undefined) {
+      accounts[label].priority = ledger.accounts[label].priority;
+    }
+    if (Object.hasOwn(ledger.accounts, label)) {
+      ledger.accounts[label] = { ...accounts[label] };
+    }
+  }
+  const { conversations: _legacyPins, ...topLevel } = shared;
+  writePoolJson(sharedPath, { ...topLevel, accounts });
+  if (updatedOverlay) writePoolJson(join(dataDir, ACCOUNTS_OVERLAY_FILE), { accounts: updatedOverlay });
 }
 
 function ledgerEntry(
@@ -868,6 +898,80 @@ function stampStrings(
   (ledger.dirtyStringStamps ??= new Map()).set(label, nowMs);
 }
 
+function touchRuntime(ledger: AccountsLedger, label: string, field: RuntimeField): void {
+  const patches = ledger.dirtyRuntimeFields ??= new Map();
+  let patch = patches.get(label);
+  if (!patch) patches.set(label, patch = new Set());
+  patch.add(field);
+  markDirty(ledger, label);
+}
+
+function markVersionedCooldown(
+  ledger: AccountsLedger, label: string, field: RuntimeField, untilMs: number, message: string,
+): void {
+  const nowMs = Date.now();
+  const entry = ledgerEntry(ledger, label);
+  const until = Math.trunc(finiteNonNeg(untilMs));
+  if (field === "parked") entry.parkedUntilMs = Math.max(entry.parkedUntilMs ?? 0, until);
+  else if (field === "whole") entry.wholeAccountCooldownUntilMs = Math.max(entry.wholeAccountCooldownUntilMs ?? 0, until);
+  else {
+    const prevUntil = entry.quotaCooldowns?.[field] ?? 0;
+    (entry.quotaCooldowns ??= {})[field] = Math.max(prevUntil, until);
+  }
+  entry.lastError = message;
+  entry.cooldownUpdatedAtMs = nowMs;
+  projectCooldown(entry);
+  touchRuntime(ledger, label, field);
+}
+
+/** §3.2: an applied reconciliation with a zero result clears lastError even when no timer changed. */
+function clearReconciledError(
+  ledger: AccountsLedger, label: string, entry: AccountLedgerEntry, appliedReconcile: boolean,
+): boolean {
+  projectCooldown(entry);
+  if (!appliedReconcile || entry.cooldownUntilMs !== 0 || entry.lastError === null) return false;
+  entry.lastError = null;
+  delete entry.cooldownUpdatedAtMs;
+  markDirty(ledger, label);
+  return true;
+}
+
+function setVersionedQuotaCooldowns(
+  ledger: AccountsLedger, label: string, entry: AccountLedgerEntry,
+  updates: Partial<Record<QuotaGroup, number>>, nowMs: number,
+  /** §3.2: an applied reconciliation (or a lift without model / over an own whole timer) zeroes `whole`. */
+  clearWhole = false, appliedReconcile = false,
+): boolean {
+  let changed = false;
+  let decreased = false;
+  if (clearWhole && (entry.wholeAccountCooldownUntilMs ?? 0) > 0) {
+    entry.wholeAccountCooldownUntilMs = 0;
+    changed = true;
+    decreased = true;
+    touchRuntime(ledger, label, "whole");
+  }
+  for (const group of ["gemini", "3p"] as const) {
+    const until = updates[group];
+    if (until === undefined || until === (entry.quotaCooldowns?.[group] ?? 0)) continue;
+    changed = true;
+    decreased ||= until < (entry.quotaCooldowns?.[group] ?? 0);
+    if (until > 0) (entry.quotaCooldowns ??= {})[group] = until;
+    else if (entry.quotaCooldowns) delete entry.quotaCooldowns[group];
+    if (entry.quotaCooldownWindows) delete entry.quotaCooldownWindows[group];
+    touchRuntime(ledger, label, group);
+  }
+  if (!changed) return clearReconciledError(ledger, label, entry, appliedReconcile);
+  projectCooldown(entry);
+  if (decreased) entry.lastUsedMs = Math.max(entry.lastUsedMs, nowMs);
+  if (entry.cooldownUntilMs === 0) {
+    entry.lastError = null;
+    delete entry.cooldownUpdatedAtMs;
+  } else {
+    entry.cooldownUpdatedAtMs = nowMs;
+  }
+  return true;
+}
+
 export function markAccountUse(
   ledger: AccountsLedger,
   label: string,
@@ -882,6 +986,10 @@ export function markAccountCooldown(
   untilMs: number,
   message: string,
 ): void {
+  if (isVersionedLedger(ledger)) {
+    markVersionedCooldown(ledger, label, untilMs === TOS_DISABLED_COOLDOWN_UNTIL_MS ? "parked" : "whole", untilMs, message);
+    return;
+  }
   const now = Date.now();
   const entry = ledgerEntry(ledger, label);
   const prevCooldown = finiteNonNeg(entry.cooldownUntilMs);
@@ -928,6 +1036,10 @@ export function markAccountQuotaCooldown(
 ): void {
   if (family === undefined || family === null || family.length === 0) {
     markAccountCooldown(ledger, label, untilMs, message);
+    return;
+  }
+  if (isVersionedLedger(ledger)) {
+    markVersionedCooldown(ledger, label, quotaGroupOf(family), untilMs, message);
     return;
   }
   const now = Date.now();
@@ -1012,12 +1124,19 @@ export function reconcileAccountQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
+
   const geminiUntil =
     snapshot.geminiResetAtMs > 0 ? snapshot.geminiResetAtMs + jitterMs : 0;
   const threePartyUntil =
     snapshot.threePartyResetAtMs > 0
       ? snapshot.threePartyResetAtMs + jitterMs
       : 0;
+  if (isVersionedLedger(ledger)) {
+    return setVersionedQuotaCooldowns(ledger, label, target, {
+      gemini: geminiUntil > nowMs ? Math.trunc(geminiUntil) : 0,
+      "3p": threePartyUntil > nowMs ? Math.trunc(threePartyUntil) : 0,
+    }, nowMs, true, true);
+  }
   const nextQc = normalizeQuotaCooldowns({
     gemini: geminiUntil > nowMs ? geminiUntil : 0,
     "3p": threePartyUntil > nowMs ? threePartyUntil : 0,
@@ -1078,6 +1197,13 @@ export function clearAccountGroupQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
+  if (isVersionedLedger(ledger)) {
+    // §3.2: with no own whole timer and a known model only the model's group
+    // lifts; an own whole timer or a turn without model lifts all three.
+    const groupOnly = !!family && (target.wholeAccountCooldownUntilMs ?? 0) === 0;
+    return setVersionedQuotaCooldowns(ledger, label, target,
+      groupOnly ? { [quotaGroupOf(family!)]: 0 } : { gemini: 0, "3p": 0 }, nowMs, !groupOnly);
+  }
   const prevCooldown = finiteNonNeg(target.cooldownUntilMs);
   const qc = capQuotaCooldowns(target.quotaCooldowns, prevCooldown);
   if (
@@ -1137,6 +1263,7 @@ export function markAccountIneligible(
   }
   if (options.parkedReason !== undefined) {
     entry.parkedReason = options.parkedReason;
+    if (isVersionedLedger(ledger)) touchRuntime(ledger, label, "parked");
   }
   if (options.parkedReason !== undefined || options.lastError !== undefined) {
     stampStrings(ledger, label, now);
@@ -1792,7 +1919,7 @@ function writeAccountModels(
   const accounts = { ...(readJsonFile<{ accounts?: AccountModelCatalog }>(path)?.accounts ?? {}) };
   mutate(accounts);
   try {
-    writeJsonAtomic(path, { accounts });
+    writePoolJson(path, { accounts });
   } catch {
     // Instance-local file: a write failure must never take the bridge down.
   }
