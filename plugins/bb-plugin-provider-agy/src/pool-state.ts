@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -9,7 +10,8 @@ import { installAvailable } from "./installs.ts";
 import type { AccountLedgerEntry, AccountsLedger, QuotaGroup } from "./accounts.ts";
 import {
   ACCOUNTS_OVERLAY_FILE, CONVERSATIONS_STATE_FILE, SHARED_STATE_FILE,
-  PoolStateError, isPoolSatellite, readPoolJson, validAccountLabel, withAccountsLock, writePoolJson,
+  PoolStateError, isPoolSatellite, readPoolJson, validAccountLabel, withAccountsLock,
+  withSqliteTransaction, writePoolJson,
 } from "./pool-files.ts";
 
 export type Selection = "lru" | "stay" | "first" | "spread" | "expiring-first";
@@ -924,6 +926,128 @@ export function readLockedRoutingView(dir: string): {
     localOnly: current.localOnly,
     satellite: current.satellite,
   };
+}
+
+export interface OwnerAdmissionStatus {
+  enabled: boolean;
+  inventoryPresent: boolean;
+  enabledEpoch: number;
+  install: string | undefined;
+  locallyAvailable: boolean;
+  hasAnyEnabled: boolean;
+  entry: AccountV2 | undefined;
+}
+
+export function readOwnerAdmissionStatus(dataDir: string, label: string): OwnerAdmissionStatus {
+  return withAccountsLock(dataDir, (dir) => {
+    const current = readState(dir);
+    const entry = Object.hasOwn(current.accounts, label) ? current.accounts[label] : undefined;
+    const hasAnyEnabled = Object.entries(current.state.accounts).some(
+      ([k, a]) => a.enabled && a.inventoryPresent && current.localHomes.has(k),
+    );
+    return {
+      enabled: entry?.enabled === true,
+      inventoryPresent: entry?.inventoryPresent === true,
+      enabledEpoch: entry?.enabledEpoch ?? 0,
+      install: entry?.install,
+      locallyAvailable: current.localHomes.has(label) && installAvailable(dir, entry?.install),
+      hasAnyEnabled,
+      entry,
+    };
+  });
+}
+
+const SHIM_INSTANCES_TTL_MS = 7 * 86_400_000;
+
+export function sessionKeyOfSecret(secret: string): string {
+  return createHash("sha256").update(secret, "utf8").digest("hex");
+}
+
+function ensureShimInstancesTable(db: import("node:sqlite").DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS shim_instances (
+    session_key TEXT PRIMARY KEY,
+    thread_id TEXT,
+    label TEXT,
+    active_seq INTEGER NOT NULL,
+    last_handled_seq INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+  )`);
+}
+
+export type PreAdmitResult =
+  | { ok: true; canonicalDir: string; enabledEpoch: number; install: string | undefined }
+  | { ok: false; reason: "disabled" | "unavailable"; entry: AccountV2 | undefined };
+
+export function preAdmitAndRegisterShim(
+  dataDir: string,
+  args: { label: string; threadId: string; newSecret: string; replaceSecret?: string | null },
+): PreAdmitResult {
+  return withSqliteTransaction(dataDir, (dir, db) => {
+    const current = readState(dir);
+    const entry = Object.hasOwn(current.accounts, args.label) ? current.accounts[args.label] : undefined;
+    const localOk = current.localHomes.has(args.label) && installAvailable(dir, entry?.install);
+    if (!entry?.enabled || !entry.inventoryPresent) {
+      return { ok: false, reason: "disabled", entry };
+    }
+    if (!localOk) {
+      return { ok: false, reason: "unavailable", entry };
+    }
+    const nowMs = Date.now();
+    ensureShimInstancesTable(db);
+    db.prepare("DELETE FROM shim_instances WHERE updated_ms < ?").run(nowMs - SHIM_INSTANCES_TTL_MS);
+    if (args.replaceSecret && args.replaceSecret !== args.newSecret) {
+      db.prepare("DELETE FROM shim_instances WHERE session_key = ?").run(sessionKeyOfSecret(args.replaceSecret));
+    }
+    db.prepare(
+      `INSERT INTO shim_instances (session_key, thread_id, label, active_seq, last_handled_seq, updated_ms)
+       VALUES (?, ?, ?, 0, 0, ?)
+       ON CONFLICT(session_key) DO UPDATE SET
+         thread_id = excluded.thread_id,
+         label = excluded.label,
+         updated_ms = excluded.updated_ms`,
+    ).run(sessionKeyOfSecret(args.newSecret), args.threadId, args.label, nowMs);
+    return {
+      ok: true,
+      canonicalDir: dir,
+      enabledEpoch: entry.enabledEpoch ?? 0,
+      install: entry.install,
+    };
+  });
+}
+
+export function deleteShimSession(dataDir: string, secret: string): void {
+  if (!dataDir || !secret) return;
+  try {
+    withSqliteTransaction(dataDir, (_dir, db) => {
+      ensureShimInstancesTable(db);
+      db.prepare("DELETE FROM shim_instances WHERE session_key = ?").run(sessionKeyOfSecret(secret));
+    });
+  } catch {
+    // Best-effort cleanup on probe/session release.
+  }
+}
+
+export function claimShimInstanceFailure(
+  dataDir: string,
+  sessionKey: string,
+  instanceSeq: number,
+): "claimed" | "stale-or-duplicate" {
+  return withSqliteTransaction(dataDir, (_dir, db) => {
+    ensureShimInstancesTable(db);
+    const row = db
+      .prepare("SELECT active_seq, last_handled_seq FROM shim_instances WHERE session_key = ?")
+      .get(sessionKey) as { active_seq: number; last_handled_seq: number } | undefined;
+    if (
+      row === undefined ||
+      instanceSeq !== row.active_seq ||
+      instanceSeq <= row.last_handled_seq
+    ) {
+      return "stale-or-duplicate";
+    }
+    db.prepare("UPDATE shim_instances SET last_handled_seq = ?, updated_ms = ? WHERE session_key = ?")
+      .run(instanceSeq, Date.now(), sessionKey);
+    return "claimed";
+  });
 }
 
 /** Apply an install patch under the same lock as bridge and admin writers. */

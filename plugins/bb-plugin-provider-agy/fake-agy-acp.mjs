@@ -117,7 +117,7 @@ let sessionCounter = 0;
 let sessionId = null;
 let seq = 0;
 const record = (obj) => {
-  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, ...obj })}\n`);
+  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, __argv: argv, ...obj })}\n`);
 };
 
 // Per-account model catalogs (spec §2.3): a label with an explicit entry

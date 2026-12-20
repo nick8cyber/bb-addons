@@ -349,6 +349,74 @@ test("ACP group isolation, 3-account rotation, mismatch headers, and Claude->Gem
 });
 
 test("ACP disabled across resume, keepalive, queue, and direct/relay switch preserves 3p block", async (t) => {
+  // 1) Pool disabled across keepalive + turn/start + thread/resume
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupAcpEnv(t, ["d1", "d2"]);
+    const w = spawnWorker(t, dir, {
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    await w.init();
+    w.send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "thread/start",
+      params: { threadId: "t-dis", cwd: ws, options: fullOpts("fake-model"), instructionMode: "append" },
+    });
+    await waitFor(() => w.replies(1).length === 1, 15_000, "t-dis start");
+    const ptid = w.replies(1)[0].result.providerThreadId;
+
+    // Seed conversation history so thread has pin
+    w.send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "turn/start",
+      params: { threadId: "t-dis", providerThreadId: ptid, input: [{ type: "text", text: "hello", mentions: [] }], clientRequestId: creq(), options: fullOpts("fake-model") },
+    });
+    await waitFor(() => w.boundaries("t-dis").length >= 1, 15_000, "t-dis turn 1");
+
+    // Disable d1: keepalive must warn without launching, replacing, or cooling
+    mutatePoolState(dir, { kind: "setEnabled", label: "d1", enabled: false });
+    const d1SpawnsBefore = readNdjson(transcript).filter((l) => l.home === "d1").length;
+    w.send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "turn/start",
+      params: { threadId: "t-dis", providerThreadId: ptid, input: [{ type: "text", text: "[orchestrator:keepalive] warm", mentions: [] }], clientRequestId: creq(), options: fullOpts("fake-model") },
+    });
+    await waitFor(() => w.boundaries("t-dis").length >= 2, 10_000, "t-dis keepalive boundary");
+    assert.equal(readNdjson(transcript).filter((l) => l.home === "d1").length, d1SpawnsBefore);
+    assert.equal(w.replaced("t-dis").length, 0);
+    assert.ok(w.warnings("t-dis").some((wn) => wn.summary.includes("disabled")));
+
+    // Regular turn rotates to d2
+    w.send({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "turn/start",
+      params: { threadId: "t-dis", providerThreadId: ptid, input: [{ type: "text", text: "regular after disabled", mentions: [] }], clientRequestId: creq(), options: fullOpts("fake-model") },
+    });
+    await waitFor(() => w.boundaries("t-dis").length >= 3 && w.boundaries("t-dis")[2].status === "completed", 15_000, "t-dis move to d2");
+    assert.equal(w.replaced("t-dis").length, 1);
+
+    // Disable d2 as well -> resume old pin (d1) with both d1 & d2 disabled -> AGY_ACCOUNT_DISABLED
+    mutatePoolState(dir, { kind: "setEnabled", label: "d2", enabled: false });
+    w.send({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "thread/resume",
+      params: { threadId: "t-dis-res", cwd: ws, providerThreadId: ptid, options: fullOpts("fake-model"), instructionMode: "append" },
+    });
+    await waitFor(() => w.replies(5).length === 1, 10_000, "t-dis-res error");
+    assert.equal(w.replies(5)[0].error?.data?.code, "AGY_ACCOUNT_DISABLED");
+    assert.ok(w.replies(5)[0].error?.message?.includes("disabled"));
+
+    w.close();
+  }
+
   // 2) Direct mode Claude -> Gemini -> Claude preserves 3p block independently
   {
     const { dir, ws, fakeBin, transcript, fakeCtl, modelsByLabel } = setupAcpEnv(t, [], {
@@ -1057,3 +1125,137 @@ for (const arrival of ["idle", "idle, owner cooled", "queued"]) {
     w.close();
   });
 }
+
+// The cycles ended by a disabled owner's terminal paths. A turn/steer on an
+// idle session whose owner is disabled rotates (or, for a keepalive, skips)
+// straight from the steer, without the new-turn reset of turn/start or the
+// queue head; the steer opens its own cycle (§5 п. 1), and the terminal
+// paths clear their cycle's labels as well, so the next steer starts clean.
+// Turn 1 moves a1 -> a2 on quota and a2 cancels, leaving a1 and a2 in the
+// cycle; a2 is then disabled. "honest refusal": a steer finds no sibling (a1
+// still cools) and gets the honest AGY_ACCOUNT_DISABLED refusal
+// (failOutDisabled); "keepalive": a keepalive steer is skipped with a
+// warning (skipKeepaliveOnDisabled). a1's quota then comes back, and the
+// next steer must move to a1 and complete.
+for (const ending of ["honest refusal", "keepalive"]) {
+  test(`ACP a cycle ended by the disabled owner's ${ending} leaves no rejected labels for the next steer`, async (t) => {
+    const quotaMsg = "⚠ Individual quota reached. Resets in 20m0s.";
+    const { dir, ws, fakeBin, transcript, fakeCtl, modelsByLabel } = setupAcpEnv(t, ["a1", "a2"], {
+      strategy: "first",
+      control: { modeByLabel: { a1: "quota-always", a2: "turn-cancelled" }, quotaMsg },
+    });
+    const w = spawnWorker(t, dir, {
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_AUTO_RETRY_MAX: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    await w.init();
+    const tid = "t-dis-end";
+    const promptsOn = (home) =>
+      readNdjson(transcript).filter((l) => l.method === "session/prompt" && l.home === home);
+    const currentPtid = () =>
+      w.messages.filter((m) => m.method === "thread/identity" && m.params?.threadId === tid).at(-1)?.params.providerThreadId;
+    const steer = (id, text) =>
+      w.send({ jsonrpc: "2.0", id, method: "turn/steer",
+        params: { threadId: tid, providerThreadId: currentPtid(), input: [{ type: "text", text, mentions: [] }],
+          clientRequestId: creq(), expectedTurnId: "turn_x", options: fullOpts("gemini-4-neon") } });
+    w.send({ jsonrpc: "2.0", id: 1, method: "thread/start",
+      params: { threadId: tid, cwd: ws, options: fullOpts("gemini-4-neon"), instructionMode: "append" } });
+    await waitFor(() => w.replies(1).length === 1, 15_000, `${tid} start`);
+    w.send({ jsonrpc: "2.0", id: 2, method: "turn/start",
+      params: { threadId: tid, providerThreadId: currentPtid(), input: [{ type: "text", text: "cycle one", mentions: [] }],
+        clientRequestId: creq(), options: fullOpts("gemini-4-neon") } });
+    await waitFor(() => w.boundaries(tid).length >= 1, 20_000, "turn 1 settled");
+    assert.equal(w.boundaries(tid)[0].status, "interrupted", "turn 1 ends cancelled on a2");
+    assert.deepEqual(["a1", "a2"].map((l) => promptsOn(l).length), [1, 1], "turn 1 tried a1, then a2");
+
+    mutatePoolState(dir, { kind: "setEnabled", label: "a2", enabled: false });
+    if (ending === "honest refusal") {
+      steer(3, "steer while a1 cools");
+      await waitFor(() => w.replies(3).length === 1, 15_000, "refused steer reply");
+      assert.equal(w.replies(3)[0].error?.data?.code, "AGY_ACCOUNT_DISABLED",
+        `the steer gets the honest disabled refusal: ${JSON.stringify(w.replies(3)[0])}`);
+    } else {
+      steer(3, "[orchestrator:keepalive] warm");
+      await waitFor(() => w.boundaries(tid).length >= 2, 15_000, "keepalive steer boundary");
+      assert.ok(w.replies(3)[0]?.result !== undefined, "the keepalive steer is answered, not failed");
+      assert.equal(w.boundaries(tid).at(-1).status, "completed", "the skipped keepalive completes");
+      assert.ok(w.warnings(tid).some((x) => /pinned account is disabled/u.test(x.summary ?? "")),
+        "the keepalive is skipped with the disabled warning");
+    }
+    assert.deepEqual(["a1", "a2"].map((l) => promptsOn(l).length), [1, 1], "nothing was sent for the refused or skipped steer");
+
+    // a1's quota comes back.
+    mutatePoolState(dir, { kind: "clearCooldown", label: "a1", group: "all" });
+    writeFileSync(fakeCtl, JSON.stringify({ modelsByLabel, modeByLabel: {}, quotaMsg }));
+    const before = w.boundaries(tid).length;
+    steer(4, "steer after a1 recovered");
+    await waitFor(() => w.replies(4).length === 1, 20_000, "steer after recovery answered");
+    assert.equal(w.replies(4)[0].error, undefined,
+      `the steer is not refused: ${JSON.stringify(w.replies(4)[0].error ?? null)}`);
+    await waitFor(() => w.boundaries(tid).length > before, 20_000, "steer after recovery settled");
+    assert.equal(w.boundaries(tid).at(-1).status, "completed", "the steer completes");
+    assert.deepEqual(["a1", "a2"].map((l) => promptsOn(l).length), [2, 1], "the steer moved off the disabled a2 and ran on a1");
+    w.close();
+  });
+}
+
+// A steer on an idle session is a new turn, so it opens a new rotation cycle
+// (§5 п. 1). Turn 1 moves a1 -> a2 on quota and a2 cancels the turn: neither
+// a completed turn nor a terminal pool failure, so the labels a1 and a2 stay
+// in the finished cycle. a2 is then disabled and a1's quota comes back; the
+// steer rotates off the disabled owner straight from turn/steer, and must
+// find a1 rather than refuse with "no enabled account is available".
+test("ACP a steer on an idle session starts a new cycle: rejected labels of the previous cycle do not carry over", async (t) => {
+  const quotaMsg = "⚠ Individual quota reached. Resets in 20m0s.";
+  const { dir, ws, fakeBin, transcript, fakeCtl, modelsByLabel } = setupAcpEnv(t, ["a1", "a2"], {
+    strategy: "first",
+    control: { modeByLabel: { a1: "quota-always", a2: "turn-cancelled" }, quotaMsg },
+  });
+  const w = spawnWorker(t, dir, {
+    AGY_PATH: fakeBin,
+    AGY_CLIPROXY: "0",
+    AGY_ACCOUNTS: "1",
+    AGY_QUOTA_PROBE: "0",
+    AGY_AUTO_RETRY_MAX: "0",
+    AGY_FAKE_TRANSCRIPT: transcript,
+    AGY_FAKE_CONTROL: fakeCtl,
+  });
+  await w.init();
+  const tid = "t-steer-cycle";
+  const promptsOn = (home) =>
+    readNdjson(transcript).filter((l) => l.method === "session/prompt" && l.home === home);
+  const currentPtid = () =>
+    w.messages.filter((m) => m.method === "thread/identity" && m.params?.threadId === tid).at(-1)?.params.providerThreadId;
+  w.send({ jsonrpc: "2.0", id: 1, method: "thread/start",
+    params: { threadId: tid, cwd: ws, options: fullOpts("gemini-4-neon"), instructionMode: "append" } });
+  await waitFor(() => w.replies(1).length === 1, 15_000, `${tid} start`);
+  w.send({ jsonrpc: "2.0", id: 2, method: "turn/start",
+    params: { threadId: tid, providerThreadId: currentPtid(), input: [{ type: "text", text: "cycle one", mentions: [] }],
+      clientRequestId: creq(), options: fullOpts("gemini-4-neon") } });
+  await waitFor(() => w.boundaries(tid).length >= 1, 20_000, "turn 1 settled");
+  assert.equal(w.boundaries(tid)[0].status, "interrupted", "turn 1 ends cancelled on a2");
+  assert.deepEqual(["a1", "a2"].map((l) => promptsOn(l).length), [1, 1], "turn 1 tried a1, then a2");
+
+  // a2 is disabled and a1's quota comes back.
+  mutatePoolState(dir, { kind: "setEnabled", label: "a2", enabled: false });
+  mutatePoolState(dir, { kind: "clearCooldown", label: "a1", group: "all" });
+  writeFileSync(fakeCtl, JSON.stringify({ modelsByLabel, modeByLabel: {}, quotaMsg }));
+
+  w.send({ jsonrpc: "2.0", id: 3, method: "turn/steer",
+    params: { threadId: tid, providerThreadId: currentPtid(), input: [{ type: "text", text: "steer on idle", mentions: [] }],
+      clientRequestId: creq(), expectedTurnId: "turn_x", options: fullOpts("gemini-4-neon") } });
+  await waitFor(() => w.replies(3).length === 1, 20_000, "steer answered");
+  assert.equal(w.replies(3)[0].error, undefined,
+    `the steer is not refused with AGY_ACCOUNT_DISABLED: ${JSON.stringify(w.replies(3)[0].error ?? null)}`);
+  await waitFor(() => w.boundaries(tid).length >= 2, 20_000, "steer settled");
+  assert.equal(w.boundaries(tid).at(-1).status, "completed", "the steer completes");
+  assert.equal(w.errors(tid).filter((x) => /AGY_ACCOUNT_DISABLED|no enabled account/u.test(JSON.stringify(x))).length, 0,
+    `no disabled refusal reaches the thread: ${JSON.stringify(w.errors(tid).map((x) => x.message))}`);
+  assert.deepEqual(["a1", "a2"].map((l) => promptsOn(l).length), [2, 1], "the steer moved off the disabled a2 and ran on a1");
+  w.close();
+});

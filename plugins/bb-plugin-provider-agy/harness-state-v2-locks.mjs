@@ -473,6 +473,10 @@ test("scripts on a Node below the minimum name it before any .ts import, and eve
   assert.equal(bridgeMinimum, minimum);
   assert.equal(scriptsMessage("v22.17.0"), message("22.17.0"));
   assert.equal(bridgeMessage("v22.17.0"), message("22.17.0"));
+  assert.ok(
+    readFileSync(script("src/acp-shim.mjs"), "utf8").includes(`const POOL_MIN_NODE = ${JSON.stringify(minimum)};`),
+    "the shim states the same minimum",
+  );
   const engines = JSON.parse(readFileSync(script("package.json"), "utf8")).engines.node;
   assert.equal(engines, ">=22.18.0 <23 || >=23.6.0");
   const lock = JSON.parse(readFileSync(script("package-lock.json"), "utf8"));

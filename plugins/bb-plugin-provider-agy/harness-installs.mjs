@@ -536,8 +536,16 @@ if (SUITE === "acp") {
   const stNow = readState();
   stNow.accounts["z-late"] = { install: "secondary" };
   writeFileSync(statePath, `${JSON.stringify(stNow, null, 2)}\n`);
+  // Synchronization only: t-m2 already completed a turn above, so wait for
+  // THIS turn's own boundary (completed or failed). m2 carries the legacy
+  // `priority: 0` written in §11 п.6, which the pool reads as
+  // `enabled: false`, so this turn moves the pinned conversation to a
+  // sibling. The move runs asynchronously and ends with the turn's
+  // boundary; it must settle here, before the registry edits below, or its
+  // launches on s2 land inside the §11 п.11 rebind window.
+  const m2BoundariesBefore = turnBoundaries("t-m2").length;
   turn("t-m2");
-  await waitFor(() => completedTurns("t-m2") >= 1, 30_000, "turn drives a ledger save");
+  await waitFor(() => turnBoundaries("t-m2").length > m2BoundariesBefore, 30_000, "turn drives a ledger save");
   await sleep(300);
   const stAfter = readState();
   check(stAfter.accounts["z-late"]?.install === "secondary", "concurrent disk label kept its install through a foreign save");

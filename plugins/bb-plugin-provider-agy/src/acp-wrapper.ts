@@ -26,7 +26,7 @@
  */
 import { experimental_acpProviderBridge as acpBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import { ACP_SHIM_SOURCE_B64 } from "./acp-shim-source.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   appendFileSync,
@@ -94,13 +94,22 @@ import {
   type QuotaGroup,
 } from "./accounts.js";
 import {
+  PoolStateError,
+  canonicalDataDir,
   withAccountsLock,
 } from "./pool-files.js";
 import {
+  claimShimInstanceFailure,
+  deleteShimSession,
+  preAdmitAndRegisterShim,
   readLockedRoutingView,
+  readOwnerAdmissionStatus,
+  sessionKeyOfSecret,
+  type PreAdmitResult,
 } from "./pool-state.js";
 import {
   effectiveFailureGroup,
+  effectiveGroupCooldownUntilMs,
   pickPoolAccount,
   quotaGroupOfModel,
   recordRoutingDispatchLocked,
@@ -252,6 +261,29 @@ function installNameFor(label: string | null): string | null {
 let dataDir = "";
 let logFile = "";
 
+const SHIM_DISABLED_MARKER_RE =
+  /\[AGY_SHIM_ACCOUNT_DISABLED:([A-Za-z0-9_-]{43}):([1-9]\d*)\]/u;
+const SHIM_DISABLED_ANY_MARKER_RE =
+  /\[AGY_SHIM_ACCOUNT_DISABLED:[^\]]*\]\s*/gu;
+
+function sanitizeShimText(text: string): string {
+  return text.replace(SHIM_DISABLED_ANY_MARKER_RE, "");
+}
+
+function mintSessionSecret(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function disabledAccountMessage(label: string): string {
+  return `Pinned Antigravity account “${label}” is disabled and no enabled account is available for this model.`;
+}
+
 function waitTestFilePause(pauseEnvKey: string, readyEnvKey?: string): void {
   const pauseFile = process.env[pauseEnvKey];
   if (!pauseFile) return;
@@ -266,12 +298,27 @@ function waitTestFilePause(pauseEnvKey: string, readyEnvKey?: string): void {
   }
 }
 
+
+/**
+ * Test-only pause right before the pre-admission read of a session's account
+ * (harness-admission). The ready file receives the account label so a
+ * harness toggles that account only once the wrapper stands here.
+ */
+function waitPreadmitPause(label: string): void {
+  if (!process.env.AGY_TEST_WRAPPER_PREADMIT_PAUSE_FILE) return;
+  const readyFile = process.env.AGY_TEST_WRAPPER_PREADMIT_READY_FILE;
+  if (readyFile) {
+    try { writeFileSync(readyFile, `${label}\n`); } catch {}
+  }
+  waitTestFilePause("AGY_TEST_WRAPPER_PREADMIT_PAUSE_FILE");
+}
+
 function log(message: string): void {
   if (logFile === "") {
     return;
   }
   try {
-    appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`);
+    appendFileSync(logFile, `${new Date().toISOString()} ${sanitizeShimText(message)}\n`);
   } catch {
     // Diagnostics must never take the bridge down.
   }
@@ -350,14 +397,32 @@ function sendResult(id: JsonRpcId, result: unknown): void {
   writeOutbound({ jsonrpc: "2.0", id, result });
 }
 
-function sendError(id: JsonRpcId, code: number, message: string): void {
+function sendError(
+  id: JsonRpcId,
+  code: number,
+  message: string,
+  data?: unknown,
+): void {
+  const safeMessage = sanitizeShimText(message);
   const sink = internalAnswers.get(id);
   if (sink !== undefined) {
     internalAnswers.delete(id);
-    sink(false, undefined, { code, message });
+    sink(false, undefined, {
+      code,
+      message: safeMessage,
+      ...(data !== undefined ? { data } : {}),
+    });
     return;
   }
-  writeOutbound({ jsonrpc: "2.0", id, error: { code, message } });
+  writeOutbound({
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code,
+      message: safeMessage,
+      ...(data !== undefined ? { data } : {}),
+    },
+  });
 }
 
 function sendNotification(method: string, params: Record<string, unknown>): void {
@@ -383,17 +448,17 @@ const REQUIRED_SHIM_ENV = [
   "AGY_SHIM_THREAD_ID",
   "AGY_SHIM_NONCE",
   "AGY_SHIM_SET_MODE",
+  "AGY_SHIM_ADMISSION_MODE",
 ] as const;
 
-/**
- * PLUG-310 belt: a request must NEVER carry our shim spec without its
- * AGY_SHIM_* env — the bridge merges launchSpec.env into the child env at
- * spawn AND at every reconcile-driven rebuild, so an env-less spec makes
- * the shim exit 2 ("AGY_SHIM_REAL_BIN is not set"). A spec on a known
- * session is topped up from session.launchEnv; an env-less spec on an
- * unknown thread gets a minimal synthesized set so the shim at least runs
- * (its events are ignored — the nonce is not ours).
- */
+const POOL_ADMISSION_ENV_KEYS = [
+  "AGY_SHIM_SESSION_SECRET",
+  "AGY_SHIM_ADMISSION_DATA_DIR",
+  "AGY_SHIM_ADMISSION_LABEL",
+  "AGY_SHIM_ADMISSION_ENABLED_EPOCH",
+  "AGY_SHIM_ADMISSION_INSTALL",
+] as const;
+
 function completeShimLaunchEnv(message: Record<string, unknown>): void {
   const params = optionsRecord(message.params);
   const options = optionsRecord(params.options);
@@ -414,10 +479,14 @@ function completeShimLaunchEnv(message: Record<string, unknown>): void {
       env[k] = v;
     }
   }
+  const hasPoolVars =
+    env.AGY_SHIM_ADMISSION_MODE !== "pool" ||
+    POOL_ADMISSION_ENV_KEYS.every((k) => typeof env[k] === "string");
   if (
     REQUIRED_SHIM_ENV.every((k) => typeof env[k] === "string") &&
     env.AGY_SHIM_REAL_BIN !== "" &&
-    env.AGY_SHIM_THREAD_ID !== ""
+    env.AGY_SHIM_THREAD_ID !== "" &&
+    hasPoolVars
   ) {
     return;
   }
@@ -426,13 +495,12 @@ function completeShimLaunchEnv(message: Record<string, unknown>): void {
       ? sessions.get(params.threadId)
       : undefined;
   if (session !== undefined && Object.keys(session.launchEnv).length > 0) {
-    rec.env = { ...env, ...session.launchEnv };
+    const merged: Record<string, string> = { ...env, ...session.launchEnv };
+    if (session.admissionMode === "direct") {
+      for (const k of POOL_ADMISSION_ENV_KEYS) delete merged[k];
+    }
+    rec.env = merged;
   } else {
-    // §6 п.2 (provider-agy-installs): the defensive fill answers the
-    // binary the thread's account is bound to — for a known account with
-    // an unavailable install that is "" (an honest launch failure), never
-    // a silent default substitution. An unknown thread resolves through
-    // the registry default, not the implicit binary.
     const realBin = (() => {
       const r =
         dataDir === ""
@@ -454,6 +522,8 @@ function completeShimLaunchEnv(message: Record<string, unknown>): void {
         typeof params.threadId === "string" ? params.threadId : "",
       AGY_SHIM_NONCE: "",
       AGY_SHIM_SET_MODE: "",
+      AGY_SHIM_ADMISSION_MODE: session?.admissionMode ?? "direct",
+      ...(session?.admissionMode === "pool" ? shimAdmissionEnv(session) : {}),
     };
     const merged: Record<string, string> = {
       ...shimRuntimeEnv(),
@@ -464,6 +534,10 @@ function completeShimLaunchEnv(message: Record<string, unknown>): void {
       if (typeof merged[k] !== "string") {
         merged[k] = fill[k];
       }
+    }
+    if (merged.AGY_SHIM_ADMISSION_MODE !== "pool") {
+      merged.AGY_SHIM_ADMISSION_MODE = "direct";
+      for (const k of POOL_ADMISSION_ENV_KEYS) delete merged[k];
     }
     if (merged.AGY_SHIM_REAL_BIN === "") {
       merged.AGY_SHIM_REAL_BIN = fill.AGY_SHIM_REAL_BIN;
@@ -538,6 +612,10 @@ interface ShimEvent {
   stderr?: string | null;
   mode?: string;
   ok?: boolean;
+  code?: string;
+  sessionKey?: string;
+  instanceSeq?: number;
+  requestId?: JsonRpcId;
 }
 
 /**
@@ -610,7 +688,39 @@ function handleShimEvent(event: ShimEvent): void {
     return; // stale shim of a released construction
   }
   switch (event.t) {
+    case "prompt-dispatched": {
+      if (
+        !session.turnDispatchRecorded &&
+        session.admissionMode === "pool" &&
+        session.accountLabel !== null &&
+        dataDir !== ""
+      ) {
+        session.turnDispatchRecorded = true;
+        const group =
+          session.lastAttemptGroup ??
+          quotaGroupOfModel(session.model, defaultModelFamily());
+        try {
+          withAccountsLock(dataDir, (dir) =>
+            recordRoutingDispatchLocked(dir, session.accountLabel!, group),
+          );
+        } catch {}
+      }
+      return;
+    }
     case "prompt-result": {
+      if (
+        event.code === "AGY_ACCOUNT_DISABLED" &&
+        typeof event.sessionKey === "string" &&
+        typeof event.instanceSeq === "number"
+      ) {
+        session.armedDisabledEvent = {
+          sessionKey: event.sessionKey,
+          instanceSeq: event.instanceSeq,
+          threadId,
+          atMs: Date.now(),
+        };
+        return;
+      }
       if (
         typeof event.childPid === "number" &&
         Number.isInteger(event.childPid) &&
@@ -674,6 +784,18 @@ function handleShimEvent(event: ShimEvent): void {
       return;
     }
     case "shim-shutdown": {
+      if (
+        event.code === "AGY_ACCOUNT_DISABLED" &&
+        typeof event.sessionKey === "string" &&
+        typeof event.instanceSeq === "number"
+      ) {
+        session.armedDisabledEvent = {
+          sessionKey: event.sessionKey,
+          instanceSeq: event.instanceSeq,
+          threadId,
+          atMs: Date.now(),
+        };
+      }
       onShimShutdown(session, event);
       return;
     }
@@ -915,13 +1037,21 @@ type RotationCause =
   | "auth-dead"
   | "tos-disabled"
   | "validation-required"
-  | "model";
+  | "model"
+  | "disabled";
 
 interface GroupRateLimitBlock {
   resetsAtMs: number | null;
   generation: number;
   reason: string | null;
   timer: NodeJS.Timeout | null;
+}
+
+interface ArmedDisabledEvent {
+  sessionKey: string;
+  instanceSeq: number;
+  threadId: string | null;
+  atMs: number;
 }
 
 interface QueuedDaemonTurn {
@@ -959,7 +1089,18 @@ interface CompactFallback {
   seedAttempts: number;
   oldProviderThreadId: string | null;
   seedPromptText: string;
+  /**
+   * Set once compactParked moved the fallback off a parked owner: the
+   * owner and its cause answer the fallback if every sibling is refused.
+   */
+  parked?: { owner: string | null; cause: CompactParkedCause };
 }
+
+type CompactParkedCause =
+  | "validation-required"
+  | "tos-disabled"
+  | "ineligible"
+  | "auth-dead";
 
 interface WSession {
   threadId: string;
@@ -1013,9 +1154,17 @@ interface WSession {
   usageTotal: TokenBreakdown;
   rateLimitBlocks: Partial<Record<QuotaGroup, GroupRateLimitBlock>>;
   lastRateLimitViewGroup: QuotaGroup | null;
+  admissionMode: "pool" | "direct";
+  sessionSecret: string | null;
+  enabledEpoch: number;
+  boundInstall: string | null;
+  forceNewShimSecret: boolean;
   attemptedLabels: Set<string>;
   lastAttemptGroup: QuotaGroup | null;
   lastRefusalEffectiveGroup: QuotaGroup | null;
+  disabledMoveFrom: string | null;
+  armedDisabledEvent: ArmedDisabledEvent | null;
+  suppressDisabledMarkerKey: string | null;
   turnDispatchRecorded: boolean;
   artifactRetries: number;
   artifactNudgeQueued: boolean;
@@ -1024,25 +1173,13 @@ interface WSession {
   needsHandoff: boolean;
   autoRetryCount: number;
   stopped: boolean;
-  /** §2.3 п.11: a VALIDATION_REQUIRED answer surfaced as agent text — the
-   * turn must not deliver it, its boundary becomes a parking+rotation. */
   validationRefusal: boolean;
-  /** §2.3 п.13: the swallowed "⚠ Individual quota reached…" text, or null. */
   quotaRefusalText: string | null;
-  /** §2.3 п.11 (ревизия 13.1): text of the CURRENT agent message — the
-   * strict marker match runs only against this, never against the
-   * cross-turn recentAssistantText tail. */
   agentMessageText: string;
-  /** §2.3 п.10: families this session already moved once for — a second
-   * refusal for the same family fails honestly instead of chaining. */
   modelRefusalMoved: Set<string>;
-  /** §2.3 п.13 (ревизия 18): candidate buffer holding agentMessage deltas while matching prefix/marker */
   candidateBuffer: Record<string, unknown>[];
-  /** §2.3 п.13 (ревизия 18): held item.textClose event awaiting turn.boundary confirmation */
   heldTextClose: Record<string, unknown> | null;
-  /** §2.3 п.13 (ревизия 18): true if at least one agentMessage text delta has been sent to client in current segment */
   streamedAgentMessage: boolean;
-  /** §2.3 п.15 (ревизия 19): true if agy interrupted stream message was suppressed and continuation is pending */
   interruptedPending: boolean;
   /** Resolved `--gemini-dir` for the current launch (or ~/.gemini in direct mode). */
   geminiDir: string | null;
@@ -1095,9 +1232,17 @@ function newSession(threadId: string, cwd: string): WSession {
     usageTotal: { ...ZERO_USAGE },
     rateLimitBlocks: {},
     lastRateLimitViewGroup: null,
+    admissionMode: "direct",
+    sessionSecret: null,
+    enabledEpoch: 0,
+    boundInstall: null,
+    forceNewShimSecret: false,
     attemptedLabels: new Set<string>(),
     lastAttemptGroup: null,
     lastRefusalEffectiveGroup: null,
+    disabledMoveFrom: null,
+    armedDisabledEvent: null,
+    suppressDisabledMarkerKey: null,
     turnDispatchRecorded: false,
     artifactRetries: 0,
     artifactNudgeQueued: false,
@@ -1968,6 +2113,121 @@ function defaultModelFamily(): string | null {
   return null;
 }
 
+function setSessionAccount(
+  session: WSession,
+  label: string | null,
+  opts?: { enabledEpoch?: number; install?: string | null; secret?: string | null },
+): void {
+  const prevSecret = session.sessionSecret;
+  session.accountLabel = label;
+  session.admissionMode = label !== null && dataDir !== "" ? "pool" : "direct";
+  session.enabledEpoch = opts?.enabledEpoch ?? 0;
+  session.boundInstall = opts?.install ?? null;
+  if (label !== null && dataDir !== "") {
+    session.sessionSecret = opts?.secret ?? session.sessionSecret ?? mintSessionSecret();
+  } else {
+    session.sessionSecret = null;
+  }
+  if (
+    prevSecret !== null &&
+    prevSecret !== session.sessionSecret &&
+    dataDir !== ""
+  ) {
+    deleteShimSession(dataDir, prevSecret);
+  }
+}
+
+function shimAdmissionEnv(session: WSession): Record<string, string> {
+  if (
+    session.admissionMode !== "pool" ||
+    session.accountLabel === null ||
+    dataDir === ""
+  ) {
+    return {};
+  }
+  if (!session.sessionSecret) {
+    session.sessionSecret = mintSessionSecret();
+  }
+  return {
+    AGY_SHIM_SESSION_SECRET: session.sessionSecret,
+    AGY_SHIM_ADMISSION_DATA_DIR: canonicalDataDir(dataDir),
+    AGY_SHIM_ADMISSION_LABEL: session.accountLabel,
+    AGY_SHIM_ADMISSION_ENABLED_EPOCH: String(session.enabledEpoch),
+    AGY_SHIM_ADMISSION_INSTALL: JSON.stringify(session.boundInstall ?? null),
+  };
+}
+
+function syncSessionLaunchEnv(session: WSession): void {
+  const patch: Record<string, string> = {
+    AGY_SHIM_ADMISSION_MODE: session.admissionMode,
+    AGY_SHIM_SET_MODE: session.agyMode ?? "",
+    ...shimAdmissionEnv(session),
+  };
+  if (Object.keys(session.launchEnv).length > 0) {
+    Object.assign(session.launchEnv, patch);
+    if (session.admissionMode !== "pool") {
+      for (const k of POOL_ADMISSION_ENV_KEYS) delete session.launchEnv[k];
+    }
+  }
+  const specEnv = session.launchSpec.env;
+  if (
+    typeof specEnv === "object" &&
+    specEnv !== null &&
+    !Array.isArray(specEnv)
+  ) {
+    Object.assign(specEnv as Record<string, string>, patch);
+    if (session.admissionMode !== "pool") {
+      for (const k of POOL_ADMISSION_ENV_KEYS) {
+        delete (specEnv as Record<string, unknown>)[k];
+      }
+    }
+  }
+}
+
+function preAdmitAcpAttempt(
+  session: WSession,
+  opts?: { mintNewSecret?: boolean },
+): PreAdmitResult | null {
+  if (
+    session.admissionMode !== "pool" ||
+    session.accountLabel === null ||
+    dataDir === ""
+  ) {
+    return null;
+  }
+  waitPreadmitPause(session.accountLabel);
+  const curOwner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+  const epochOrInstallChanged =
+    curOwner.enabled &&
+    (curOwner.enabledEpoch !== session.enabledEpoch ||
+      (curOwner.install ?? null) !== session.boundInstall);
+  const wantNew =
+    opts?.mintNewSecret === true ||
+    session.forceNewShimSecret ||
+    epochOrInstallChanged ||
+    !session.sessionSecret;
+  const newSecret = wantNew ? mintSessionSecret() : session.sessionSecret!;
+  const replaceSecret =
+    wantNew && session.sessionSecret && session.sessionSecret !== newSecret
+      ? session.sessionSecret
+      : null;
+  const result = preAdmitAndRegisterShim(dataDir, {
+    label: session.accountLabel,
+    threadId: session.threadId,
+    newSecret,
+    replaceSecret,
+  });
+  if (result.ok) {
+    session.forceNewShimSecret = false;
+    session.sessionSecret = newSecret;
+    session.enabledEpoch = result.enabledEpoch;
+    session.boundInstall = result.install ?? null;
+    syncSessionLaunchEnv(session);
+  }
+  waitTestFilePause("AGY_TEST_WRAPPER_POSTADMIT_PAUSE_FILE");
+  return result;
+}
+
 function shimEnvFor(
   session: WSession,
   realBin: string,
@@ -1980,6 +2240,8 @@ function shimEnvFor(
     AGY_SHIM_THREAD_ID: session.threadId,
     AGY_SHIM_NONCE: session.nonce,
     AGY_SHIM_SET_MODE: session.agyMode ?? "",
+    AGY_SHIM_ADMISSION_MODE: session.admissionMode,
+    ...shimAdmissionEnv(session),
   };
 }
 
@@ -2292,17 +2554,7 @@ function rewriteOptions(
   session.declaredMode = declared;
   session.agyMode = mapped.agy;
   const nextShimMode = mapped.agy ?? "";
-  if (Object.keys(session.launchEnv).length > 0) {
-    session.launchEnv.AGY_SHIM_SET_MODE = nextShimMode;
-  }
-  const specEnv = session.launchSpec.env;
-  if (
-    typeof specEnv === "object" &&
-    specEnv !== null &&
-    !Array.isArray(specEnv)
-  ) {
-    (specEnv as Record<string, string>).AGY_SHIM_SET_MODE = nextShimMode;
-  }
+  syncSessionLaunchEnv(session);
   const selection = resolveModelSelection(
     typeof options.model === "string" ? options.model : undefined,
     typeof options.reasoningLevel === "string"
@@ -2321,9 +2573,16 @@ function rewriteOptions(
     options.envVars ?? session.envVars,
     session.accountLabel !== null,
   );
-  if (policyReconciles && Object.keys(filteredEnv).length === 0) {
-    filteredEnv.AGY_SHIM_SET_MODE = nextShimMode;
+  filteredEnv.AGY_SHIM_ADMISSION_MODE = session.admissionMode;
+  filteredEnv.AGY_SHIM_SET_MODE = nextShimMode;
+  if (session.admissionMode === "pool") {
+    Object.assign(filteredEnv, shimAdmissionEnv(session));
+  } else {
+    for (const k of POOL_ADMISSION_ENV_KEYS) {
+      delete filteredEnv[k];
+    }
   }
+  void policyReconciles;
   return {
     ...options,
     ...selection.modelId !== undefined ? { model: selection.modelId } : {},
@@ -2652,26 +2911,53 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
       resolve([]);
       return;
     }
-    let child;
+    let probeSecret: string | null = null;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...env,
+      ...shimRuntimeEnv(),
+      AGY_SHIM_REAL_BIN: bin,
+      AGY_SHIM_EVENTS: eventsFilePath(),
+      AGY_SHIM_CONTROL: join(shimDir(), "ctl-models.ndjson"),
+      AGY_SHIM_THREAD_ID: "__models__",
+      AGY_SHIM_NONCE: `models-${process.pid}-${++modelsProbeSeq}`,
+      AGY_SHIM_SET_MODE: "",
+    };
+    if (label !== null && dataDir !== "") {
+      probeSecret = mintSessionSecret();
+      const pre = preAdmitAndRegisterShim(dataDir, {
+        label,
+        threadId: "__models__",
+        newSecret: probeSecret,
+        replaceSecret: null,
+      });
+      if (!pre.ok) {
+        log(`acp models query skipped: account ${label} ${pre.reason}`);
+        resolve([]);
+        return;
+      }
+      childEnv.AGY_SHIM_ADMISSION_MODE = "pool";
+      childEnv.AGY_SHIM_SESSION_SECRET = probeSecret;
+      childEnv.AGY_SHIM_ADMISSION_DATA_DIR = canonicalDataDir(dataDir);
+      childEnv.AGY_SHIM_ADMISSION_LABEL = label;
+      childEnv.AGY_SHIM_ADMISSION_ENABLED_EPOCH = String(pre.enabledEpoch);
+      childEnv.AGY_SHIM_ADMISSION_INSTALL = JSON.stringify(pre.install ?? null);
+    } else {
+      childEnv.AGY_SHIM_ADMISSION_MODE = "direct";
+      for (const k of POOL_ADMISSION_ENV_KEYS) {
+        delete childEnv[k];
+      }
+    }
+    let child: ChildProcess;
     try {
       child = spawn(process.execPath, [materializeShim(), "acp", ...args], {
-        env: {
-          ...process.env,
-          ...env,
-          ...shimRuntimeEnv(),
-          AGY_SHIM_REAL_BIN: bin,
-          AGY_SHIM_EVENTS: eventsFilePath(),
-          AGY_SHIM_CONTROL: join(shimDir(), "ctl-models.ndjson"),
-          AGY_SHIM_THREAD_ID: "__models__",
-          // Unique per probe: concurrent probes sharing one name would
-          // write the same stderr-<id>-<nonce>.log and an orderly probe
-          // would delete a sibling's file mid-write.
-          AGY_SHIM_NONCE: `models-${process.pid}-${++modelsProbeSeq}`,
-          AGY_SHIM_SET_MODE: "",
-        },
+        env: childEnv,
         stdio: ["pipe", "pipe", "ignore"],
       });
     } catch {
+      if (probeSecret !== null && dataDir !== "") {
+        deleteShimSession(dataDir, probeSecret);
+      }
       resolve([]);
       return;
     }
@@ -2689,7 +2975,7 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
       new Promise<{ result: unknown; error: unknown }>((res, rej) => {
         const id = nextId++;
         pending.set(id, (result, error) => res({ result, error }));
-        child.stdin.write(
+        child.stdin?.write(
           `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
         );
         setTimeout(() => rej(new Error("timeout")), 14_000).unref?.();
@@ -2721,11 +3007,15 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
     });
     void (async () => {
       try {
-        await send("initialize", {
+        const initResp = await send("initialize", {
           protocolVersion: 1,
           clientCapabilities: {},
           clientInfo: { name: "bb", version: "1" },
         });
+        if (initResp.error !== undefined && initResp.error !== null) {
+          resolve([]);
+          return;
+        }
         const newResp = await send("session/new", {
           cwd: process.cwd(),
           mcpServers: [],
@@ -2734,7 +3024,12 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
         // VALIDATION_REQUIRED/ToS refusal parks the maintenance pick; the
         // probe reports nothing (the §8 cache fallback covers the list).
         if (newResp.error !== undefined && newResp.error !== null) {
-          const errorText = errorMessageOf(newResp.error);
+          const rawError = errorMessageOf(newResp.error);
+          if (SHIM_DISABLED_MARKER_RE.test(rawError)) {
+            resolve([]);
+            return;
+          }
+          const errorText = sanitizeShimText(rawError);
           const parkedCause = parkedCauseOf(errorText);
           if (dataDir !== "" && label !== null && parkedCause !== null) {
             parkAccountPermanently(
@@ -2750,11 +3045,6 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
             label !== null &&
             isAccountIneligible(errorText)
           ) {
-            // §2.3 п.11 (ревизия 15): the eligibility family splits the
-            // same way here — a verify request/link parks permanently as
-            // validation-required (no cooldownUntilMs), any other refusal
-            // cools for the 2h location window; the mass-park breaker is
-            // checked first.
             const ledger = loadLedger(dataDir);
             if (checkIneligibleBreaker(ledger, Date.now())) {
               log(
@@ -2807,6 +3097,9 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
       } finally {
         clearTimeout(timer);
         killProcessTreeGracefully(child);
+        if (probeSecret !== null && dataDir !== "") {
+          deleteShimSession(dataDir, probeSecret);
+        }
       }
     })();
   });
@@ -3263,7 +3556,16 @@ function internalRequest(
     internalWaiters.set(id, (ok, result, error) => {
       resolve({ ok, result, error });
     });
-    feedLine({ jsonrpc: "2.0", id, method, params });
+    try {
+      feedLine({ jsonrpc: "2.0", id, method, params });
+    } catch (error) {
+      // A synchronous throw while feeding the request (e.g. a pool
+      // transaction BUSY / IO_ERROR completing the shim launch env) must not
+      // reject the executor or leak the waiter: the caller sees a failed
+      // internal request, as for the internal resume of a rebuild.
+      internalWaiters.delete(id);
+      resolve({ ok: false, result: undefined, error });
+    }
   });
 }
 
@@ -3272,7 +3574,16 @@ function internalRequest(
 // ---------------------------------------------------------------------------
 
 const MAX_SET_TIMEOUT_MS = 2_147_000_000;
+const LEDGER_WATCH_INTERVAL_MS = 2_000;
+let ledgerWatchTimer: NodeJS.Timeout | null = null;
 let rateLimitBlockGenSeq = 0;
+
+function hasAnyActiveRateLimitBlock(session: WSession): boolean {
+  return (
+    session.rateLimitBlocks.gemini !== undefined ||
+    session.rateLimitBlocks["3p"] !== undefined
+  );
+}
 
 function clearRateLimitGroupTimer(
   session: WSession,
@@ -3288,6 +3599,167 @@ function clearRateLimitGroupTimer(
 function clearAllRateLimitTimers(session: WSession): void {
   clearRateLimitGroupTimer(session, "gemini");
   clearRateLimitGroupTimer(session, "3p");
+}
+
+function sessionWatchedInMemory(session: WSession): boolean {
+  return (
+    !session.stopped &&
+    (session.waitingSameSession ||
+      session.waitTimer !== null ||
+      hasAnyActiveRateLimitBlock(session) ||
+      (session.rotating && session.queue.length > 0))
+  );
+}
+
+function refreshLedgerWatchTimer(): void {
+  let needed = false;
+  for (const s of sessions.values()) {
+    if (sessionWatchedInMemory(s)) {
+      needed = true;
+      break;
+    }
+  }
+  if (!needed) {
+    if (ledgerWatchTimer !== null) {
+      clearInterval(ledgerWatchTimer);
+      ledgerWatchTimer = null;
+    }
+    return;
+  }
+  if (ledgerWatchTimer === null) {
+    ledgerWatchTimer = setInterval(() => {
+      try {
+        ledgerWatchTick();
+      } catch (error) {
+        log(`ledger watch tick failed: ${errorMessageOf(error)}; retrying at the next tick`);
+      }
+    }, LEDGER_WATCH_INTERVAL_MS);
+    ledgerWatchTimer.unref?.();
+  }
+}
+
+function ledgerWatchTick(): void {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    refreshLedgerWatchTimer();
+    return;
+  }
+  const now = Date.now();
+  for (const session of [...sessions.values()]) {
+    if (!sessionWatchedInMemory(session)) {
+      continue;
+    }
+    if (session.accountLabel === null || session.admissionMode !== "pool") {
+      continue;
+    }
+    // A pool transaction failing (BUSY / IO_ERROR) while the tick only
+    // reads leaves the session as it was: logged, the next tick retries.
+    // Once the tick acts on the session (a rotation, a drain), the failure
+    // fails the session's turn (failSessionStep).
+    let acting = false;
+    const head = session.queue[0];
+    try {
+      watchSessionLedger(session, now, () => {
+        acting = true;
+      });
+    } catch (error) {
+      if (acting) {
+        log(`thread ${session.threadId}: the ledger watch failed: ${errorMessageOf(error)}`);
+        failSessionStep(session, head, "the ledger watch", error);
+      } else {
+        log(`thread ${session.threadId}: ledger watch read failed: ${errorMessageOf(error)}; retrying at the next tick`);
+      }
+    }
+  }
+  refreshLedgerWatchTimer();
+}
+
+function watchSessionLedger(session: WSession, now: number, act: () => void): void {
+  if (session.accountLabel === null) {
+    return;
+  }
+  const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+  const ownerDisabled = !owner.enabled || !owner.inventoryPresent;
+
+  for (const grp of ["gemini", "3p"] as const) {
+    const blk = session.rateLimitBlocks[grp];
+    if (blk === undefined) {
+      continue;
+    }
+    const cooledUntil = effectiveGroupCooldownUntilMs(owner.entry, grp);
+    const siblingFree =
+      pickPoolAccount(dataDir, {
+        excludeLabel: session.accountLabel,
+        groupOverride: grp,
+        defaultModel: defaultModelFamily(),
+        models: accountModelCatalog(),
+      }).picked !== null;
+    if (
+      (ownerDisabled && siblingFree) ||
+      (!ownerDisabled &&
+        owner.entry?.parkedReason === undefined &&
+        cooledUntil <= now) ||
+      siblingFree
+    ) {
+      clearRateLimitGroup(session, grp);
+    }
+  }
+
+  if (session.waitTimer !== null) {
+    if (ownerDisabled) {
+      act();
+      clearTimeout(session.waitTimer);
+      session.waitTimer = null;
+      const wasSame = session.waitingSameSession;
+      session.waitingSameSession = false;
+      session.rotating = false;
+      session.disabledMoveFrom = session.accountLabel;
+      const activePrompt =
+        session.pendingConsume !== null
+          ? promptText(session.pendingConsume.params.input as PromptItem[] | undefined)
+          : session.lastTurnPrompt;
+      if (wasSame && isKeepalivePrompt(activePrompt)) {
+        skipKeepaliveOnDisabled(session);
+      } else if (wasSame || session.pendingConsume !== null) {
+        startRotation(
+          session,
+          "disabled",
+          disabledAccountMessage(session.accountLabel),
+        );
+      } else {
+        drainQueue(session);
+      }
+      return;
+    }
+    if (!session.waitingSameSession) {
+      const curGroup =
+        session.lastRefusalEffectiveGroup ??
+        quotaGroupOfModel(session.model, defaultModelFamily());
+      const cooledUntil = effectiveGroupCooldownUntilMs(owner.entry, curGroup);
+      const siblingFree =
+        pickPoolAccount(dataDir, {
+          excludeLabel: null,
+          family: session.model ?? null,
+          groupOverride: curGroup,
+          defaultModel: defaultModelFamily(),
+          models: accountModelCatalog(),
+        }).picked !== null;
+      if (cooledUntil <= now || siblingFree) {
+        act();
+        clearTimeout(session.waitTimer);
+        session.waitTimer = null;
+        session.rotating = false;
+        startRotation(
+          session,
+          session.rotationCause ?? "quota",
+          "cooldown cleared",
+          true,
+        );
+        return;
+      }
+    }
+  }
+  act();
+  drainQueue(session);
 }
 
 function buildRateLimitWindows(
@@ -3349,6 +3821,7 @@ function armRateLimitUnblockTimer(
     delete session.rateLimitBlocks[group];
     runSessionStep(session, "the rate-limit unblock", () => {
       emitRateLimits(session, group, "allowed", null, null);
+      refreshLedgerWatchTimer();
       drainQueue(session);
     });
   }, delay);
@@ -3454,6 +3927,9 @@ function emitRateLimits(
     }
     session.queue = remaining;
     armRateLimitUnblockTimer(session, group);
+    refreshLedgerWatchTimer();
+  } else {
+    refreshLedgerWatchTimer();
   }
 }
 
@@ -3490,6 +3966,121 @@ function clearRateLimitGroup(
   if (session.rateLimitBlocks[group] !== undefined) {
     emitRateLimits(session, group, "allowed", null, null);
   }
+}
+
+function parseShimDisabledMarker(
+  text: string,
+): { secret: string; seq: number } | null {
+  const m = SHIM_DISABLED_MARKER_RE.exec(text);
+  if (m === null) {
+    return null;
+  }
+  const seq = Number(m[2]);
+  if (!Number.isInteger(seq) || seq <= 0) {
+    return null;
+  }
+  return { secret: m[1], seq };
+}
+
+function isDisabledMarkerForSuppressedInstance(
+  session: WSession,
+  text: string,
+): boolean {
+  const parsed = parseShimDisabledMarker(text);
+  if (parsed === null || !session.suppressDisabledMarkerKey) {
+    return false;
+  }
+  return (
+    `${sessionKeyOfSecret(parsed.secret)}:${parsed.seq}` ===
+    session.suppressDisabledMarkerKey
+  );
+}
+
+type ShimDisabledClaimResult =
+  | { status: "claimed"; disabledLabel: string }
+  | { status: "ignored" }
+  | { status: "lock_failed"; code: "BUSY" | "IO_ERROR"; errorMessage: string };
+
+function verifyAndClaimShimDisabledSignal(
+  session: WSession,
+  text?: string | null,
+): ShimDisabledClaimResult {
+  if (
+    dataDir === "" ||
+    session.admissionMode !== "pool" ||
+    session.accountLabel === null
+  ) {
+    return { status: "ignored" };
+  }
+  const parsed =
+    typeof text === "string" ? parseShimDisabledMarker(text) : null;
+  let sessionKey: string | null = null;
+  let seq: number | null = null;
+  if (parsed !== null) {
+    if (
+      !session.sessionSecret ||
+      !constantTimeEqual(parsed.secret, session.sessionSecret)
+    ) {
+      return { status: "ignored" };
+    }
+    sessionKey = sessionKeyOfSecret(parsed.secret);
+    seq = parsed.seq;
+    if (
+      session.armedDisabledEvent !== null &&
+      constantTimeEqual(session.armedDisabledEvent.sessionKey, sessionKey) &&
+      session.armedDisabledEvent.instanceSeq === seq
+    ) {
+      session.armedDisabledEvent = null;
+    }
+  } else if (session.armedDisabledEvent !== null) {
+    const expectedKey = session.sessionSecret
+      ? sessionKeyOfSecret(session.sessionSecret)
+      : null;
+    if (
+      expectedKey === null ||
+      !constantTimeEqual(session.armedDisabledEvent.sessionKey, expectedKey)
+    ) {
+      return { status: "ignored" };
+    }
+    sessionKey = session.armedDisabledEvent.sessionKey;
+    seq = session.armedDisabledEvent.instanceSeq;
+    session.armedDisabledEvent = null;
+  } else {
+    return { status: "ignored" };
+  }
+  const markerKey = `${sessionKey}:${seq}`;
+  if (session.suppressDisabledMarkerKey === markerKey) {
+    return { status: "ignored" };
+  }
+  let claim: "claimed" | "stale-or-duplicate";
+  waitTestFilePause(
+    "AGY_TEST_WRAPPER_CLAIM_PAUSE_FILE",
+    "AGY_TEST_WRAPPER_CLAIM_READY_FILE",
+  );
+  try {
+    claim = claimShimInstanceFailure(dataDir, sessionKey, seq);
+  } catch (err) {
+    session.suppressDisabledMarkerKey = markerKey;
+    session.forceNewShimSecret = true;
+    const isBusy = err instanceof PoolStateError && err.code === "BUSY";
+    const rawDetail =
+      err instanceof Error ? sanitizeShimText(err.message) : "SQLite lock error";
+    log(
+      `thread ${session.threadId}: shim admission verification under lock failed (${isBusy ? "BUSY" : "IO_ERROR"}): ${rawDetail.slice(0, 200)}`,
+    );
+    return {
+      status: "lock_failed",
+      code: isBusy ? "BUSY" : "IO_ERROR",
+      errorMessage: isBusy
+        ? "Antigravity account admission verification timed out (pool lock busy)"
+        : "Antigravity account admission verification failed (pool lock I/O error)",
+    };
+  }
+  if (claim !== "claimed") {
+    return { status: "ignored" };
+  }
+  session.suppressDisabledMarkerKey = markerKey;
+  return { status: "claimed", disabledLabel: session.accountLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -3586,8 +4177,30 @@ function handlePreOpenTurnError(
   if (!session.daemonTurnOpen) {
     session.bridgeTurnBusy = false;
   }
-  if (isAuthDead(errorText) && !session.stopped) {
-    const netErr = sessionAuthRefreshNetworkError(session, errorText);
+  const claimed = verifyAndClaimShimDisabledSignal(session, errorText);
+  if (claimed.status === "claimed" && !session.stopped) {
+    if (!turn.alreadyAcked) {
+      session.pendingConsume = turn;
+    }
+    handleDisabledTurnRefusal(session, claimed.disabledLabel);
+    return;
+  }
+  if (claimed.status === "lock_failed") {
+    if (!session.stopped) {
+      if (session.pendingConsume === null) {
+        session.pendingConsume = turn;
+      }
+      session.suppressErrorNotify = true;
+      failOut(session, claimed.errorMessage);
+    }
+    return;
+  }
+  if (isDisabledMarkerForSuppressedInstance(session, errorText)) {
+    return;
+  }
+  const cleanText = sanitizeShimText(errorText);
+  if (isAuthDead(cleanText) && !session.stopped) {
+    const netErr = sessionAuthRefreshNetworkError(session, cleanText);
     if (netErr !== null) {
       const honestOffline = formatOfflineAuthMessage(netErr);
       const turnPrompt = promptText(
@@ -3608,7 +4221,7 @@ function handlePreOpenTurnError(
       return;
     }
   }
-  const cause = classifyRotationCause(errorText, session);
+  const cause = classifyRotationCause(cleanText, session);
   if (cause !== null && !session.stopped) {
     if (!turn.alreadyAcked) {
       session.pendingConsume = turn;
@@ -3625,13 +4238,30 @@ function handlePreOpenTurnError(
         session.model,
       );
     }
-    handleClassifiedError(session, cause, errorText);
+    handleClassifiedError(session, cause, cleanText);
     return;
   }
-  if (rawLine !== null) {
+  if (rawLine !== null && !SHIM_DISABLED_MARKER_RE.test(errorText)) {
     rawWrite(`${rawLine}\n`);
-  } else if (!turn.alreadyAcked) {
-    sendError(turn.requestId, -32000, errorText);
+  } else {
+    if (turn.alreadyAcked) {
+      emitDeltas(
+        session.threadId,
+        {
+          kind: "provider.error",
+          message: cleanText,
+          settlesTurn: true,
+        },
+        ...(session.daemonTurnOpen
+          ? [{ kind: "turn.boundary", status: "failed", error: { message: cleanText } }]
+          : []),
+      );
+      if (session.daemonTurnOpen) {
+        session.daemonTurnOpen = false;
+      }
+    } else {
+      sendError(turn.requestId, -32000, cleanText);
+    }
   }
   drainQueueSoon(session);
 }
@@ -3655,6 +4285,7 @@ function drainQueue(session: WSession): void {
       session.quotaProbing ||
       session.queue.length === 0
     ) {
+      refreshLedgerWatchTimer();
       return;
     }
     const head = session.queue[0];
@@ -3664,6 +4295,7 @@ function drainQueue(session: WSession): void {
         session.waitingSameSession ||
         session.compact !== null)
     ) {
+      refreshLedgerWatchTimer();
       return;
     }
     if (head.kind === "daemon") {
@@ -3681,21 +4313,25 @@ function drainQueue(session: WSession): void {
       );
       const nextModel = queuedSel.modelId ?? session.model;
       const nextGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
-      let ownerLedger: AccountsLedger | null = null;
+      const now = Date.now();
+      let ownerStatus: ReturnType<typeof readOwnerAdmissionStatus> | null = null;
       if (
         dataDir !== "" &&
         accountsEnabled(process.env) &&
         session.accountLabel !== null
       ) {
-        ownerLedger = loadLedger(dataDir);
+        ownerStatus = readOwnerAdmissionStatus(dataDir, session.accountLabel);
       }
 
       if (session.rateLimitBlocks[nextGroup] !== undefined) {
-        if (ownerLedger !== null && session.accountLabel !== null) {
-          const ownerEntry = ownerLedger.accounts[session.accountLabel];
-          const cooledUntil = effectiveCooldownUntilMs(
-            ownerEntry,
-            quotaGroupModel(nextGroup),
+        if (ownerStatus !== null) {
+          const ownerDisabled =
+            !ownerStatus.enabled ||
+            !ownerStatus.inventoryPresent ||
+            !ownerStatus.locallyAvailable;
+          const cooledUntil = effectiveGroupCooldownUntilMs(
+            ownerStatus.entry,
+            nextGroup,
           );
           const siblingFree =
             pickPoolAccount(dataDir, {
@@ -3706,27 +4342,59 @@ function drainQueue(session: WSession): void {
               models: accountModelCatalog(),
             }).picked !== null;
           if (
-            (ownerEntry?.parkedReason === undefined &&
-              cooledUntil <= Date.now()) ||
+            (!ownerDisabled &&
+              ownerStatus.entry?.parkedReason === undefined &&
+              cooledUntil <= now) ||
             siblingFree
           ) {
             clearRateLimitGroup(session, nextGroup);
-          } else {
+          } else if (!ownerDisabled) {
+            refreshLedgerWatchTimer();
             return;
           }
         } else {
+          refreshLedgerWatchTimer();
           return;
         }
       }
 
-      if (
-        !head.alreadyAcked &&
-        ownerLedger !== null &&
-        session.accountLabel !== null
-      ) {
-        const ownerEntry = ownerLedger.accounts[session.accountLabel];
+      if (ownerStatus !== null && session.accountLabel !== null) {
+        const ownerDisabled =
+          !ownerStatus.enabled ||
+          !ownerStatus.inventoryPresent ||
+          !ownerStatus.locallyAvailable;
+        if (ownerDisabled) {
+          session.queue.shift();
+          session.artifactRetries = 0;
+          session.artifactNudgeQueued = false;
+          session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+          if (queuedSel.modelId !== undefined) {
+            session.model = queuedSel.modelId;
+          }
+          if (queuedSel.reasoningLevel !== undefined) {
+            session.reasoningLevel = queuedSel.reasoningLevel;
+          }
+          session.lastAttemptGroup = nextGroup;
+          session.disabledMoveFrom = session.accountLabel;
+          const queuedPrompt = promptText(
+            params.input as PromptItem[] | undefined,
+          );
+          if (isKeepalivePrompt(queuedPrompt)) {
+            skipKeepaliveOnDisabled(session, head);
+            return;
+          }
+          session.pendingConsume = head;
+          startRotation(
+            session,
+            "disabled",
+            disabledAccountMessage(session.accountLabel),
+          );
+          return;
+        }
+
+        const ownerEntry = ownerStatus.entry;
         const cooledForNext =
-          effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) > Date.now();
+          effectiveGroupCooldownUntilMs(ownerEntry, nextGroup) > now;
         if (ownerEntry?.parkedReason !== undefined || cooledForNext) {
           session.queue.shift();
           session.artifactRetries = 0;
@@ -3742,9 +4410,9 @@ function drainQueue(session: WSession): void {
           session.pendingConsume = head;
           const isActiveEligibilityCool =
             ownerEntry?.ineligibleAtMs !== undefined &&
-            (ownerEntry.cooldownUntilMs ?? 0) > Date.now() &&
+            (ownerEntry.cooldownUntilMs ?? 0) > now &&
             (isAccountIneligible(ownerEntry.lastError ?? "") ||
-              Date.now() - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
+              now - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
           const rotCause: RotationCause =
             ownerEntry?.parkedReason === "auth-dead"
               ? "auth-dead"
@@ -3767,8 +4435,7 @@ function drainQueue(session: WSession): void {
               return;
             }
             const remMs = Math.max(
-              effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) -
-                Date.now(),
+              effectiveGroupCooldownUntilMs(ownerEntry, nextGroup) - now,
               1_000,
             );
             if (canWaitToPreserveContext(session, remMs)) {
@@ -3798,18 +4465,39 @@ function drainQueue(session: WSession): void {
           return;
         }
       }
+
       session.queue.shift();
       session.artifactRetries = 0;
       session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
       session.lastRefusalEffectiveGroup = null;
       session.turnDispatchRecorded = false;
+
+      const pre = preAdmitAcpAttempt(session, { mintNewSecret: false });
+      if (pre !== null && !pre.ok && session.accountLabel !== null) {
+        session.disabledMoveFrom = session.accountLabel;
+        const queuedPrompt = promptText(
+          params.input as PromptItem[] | undefined,
+        );
+        if (isKeepalivePrompt(queuedPrompt)) {
+          skipKeepaliveOnDisabled(session, head);
+          return;
+        }
+        session.pendingConsume = head;
+        startRotation(
+          session,
+          "disabled",
+          disabledAccountMessage(session.accountLabel),
+        );
+        return;
+      }
       params.options = rewriteOptions(session, rawTurnOpts);
       session.lastAttemptGroup = quotaGroupOfModel(
         session.model,
         defaultModelFamily(),
       );
       syncRateLimitViewForModel(session, session.lastAttemptGroup);
+
       session.lastTurnPrompt = promptText(params.input as PromptItem[]);
       session.bridgeTurnBusy = true;
       if (head.alreadyAcked) {
@@ -3840,22 +4528,35 @@ function drainQueue(session: WSession): void {
         method: "turn/start",
         params,
       });
-      // The bridge answers this request id itself when the prompt is accepted.
       return;
     }
+
     session.queue.shift();
     if (head.tag === "artifact-nudge") {
       session.artifactNudgeQueued = false;
     }
-    // Internal turn: minted request id, response swallowed; its boundary
-    // drives the next automaton step via onSettled.
-    internalIdCounter -= 1;
-    const id = internalIdCounter;
+    const id = --internalIdCounter;
     session.lastAttemptGroup = quotaGroupOfModel(
       session.model,
       defaultModelFamily(),
     );
     session.turnDispatchRecorded = false;
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: false });
+    if (pre !== null && !pre.ok && session.accountLabel !== null) {
+      if (head.consumeRequestId !== undefined) {
+        session.pendingConsume = {
+          kind: "daemon",
+          requestId: head.consumeRequestId,
+          params: {
+            clientRequestId: head.consumeClientRequestId,
+            input: head.input,
+          },
+          alreadyAcked: false,
+        };
+      }
+      handleDisabledTurnRefusal(session, session.accountLabel);
+      return;
+    }
     const params: Record<string, unknown> = {
       threadId: session.threadId,
       input: head.input,
@@ -3864,8 +4565,33 @@ function drainQueue(session: WSession): void {
     internalWaiters.set(id, (ok, _r, error) => {
       if (!ok) {
         const errMsg = errorMessageOf(error);
+        const claimed = verifyAndClaimShimDisabledSignal(session, errMsg);
+        if (claimed.status === "claimed") {
+          session.suppressOpenNext = false;
+          session.suppressAcceptedNext = false;
+          if (!session.daemonTurnOpen) {
+            session.bridgeTurnBusy = false;
+          }
+          handleDisabledTurnRefusal(session, claimed.disabledLabel);
+          return;
+        }
+        if (claimed.status === "lock_failed") {
+          session.suppressOpenNext = false;
+          session.suppressAcceptedNext = false;
+          session.settledInternal = null;
+          if (!session.daemonTurnOpen) {
+            session.bridgeTurnBusy = false;
+          }
+          session.suppressErrorNotify = true;
+          failOut(session, claimed.errorMessage);
+          return;
+        }
+        if (isDisabledMarkerForSuppressedInstance(session, errMsg)) {
+          return;
+        }
+        const cleanMsg = sanitizeShimText(errMsg);
         log(
-          `internal turn/start rejected for ${session.threadId} (${head.tag}): ${errMsg.slice(0, 400)}`,
+          `internal turn/start rejected for ${session.threadId} (${head.tag}): ${cleanMsg.slice(0, 400)}`,
         );
         if (!session.daemonTurnOpen) {
           session.bridgeTurnBusy = false;
@@ -3873,7 +4599,7 @@ function drainQueue(session: WSession): void {
         session.suppressOpenNext = false;
         session.suppressAcceptedNext = false;
         session.armedError = {
-          message: errMsg,
+          message: cleanMsg,
           atMs: Date.now(),
           handled: false,
         };
@@ -4115,15 +4841,6 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
   return run;
 }
 
-/**
- * A model id of `group` for the family-keyed cooldown helpers of
- * accounts.ts: the cooldown of a quota group is read and written through a
- * model of that group (provider-agy-account-pool §4.1).
- */
-function quotaGroupModel(group: QuotaGroup): string {
-  return group === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
-}
-
 function sessionAccountCooled(
   session: WSession,
   groupOverride?: QuotaGroup,
@@ -4135,14 +4852,11 @@ function sessionAccountCooled(
   ) {
     return { cooled: false, untilMs: 0 };
   }
-  const ledger = loadLedger(dataDir);
+  const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
   const group =
     groupOverride ??
     quotaGroupOfModel(session.model, defaultModelFamily());
-  const untilMs = effectiveCooldownUntilMs(
-    ledger.accounts[session.accountLabel],
-    quotaGroupModel(group),
-  );
+  const untilMs = effectiveGroupCooldownUntilMs(owner.entry, group);
   return { cooled: untilMs > Date.now(), untilMs };
 }
 
@@ -4159,6 +4873,8 @@ function freeSibling(
     label: string;
     home: string;
     proxy: string | null;
+    enabledEpoch: number;
+    install: string | undefined;
   } | null;
 } {
   if (dataDir === "" || !accountsEnabled(process.env)) {
@@ -4180,6 +4896,8 @@ function freeSibling(
             label: res.picked.label,
             home: res.picked.home.home,
             proxy: res.picked.home.proxy,
+            enabledEpoch: res.picked.enabledEpoch,
+            install: res.picked.install,
           }
         : null,
   };
@@ -4222,18 +4940,15 @@ function coolSessionAccount(
   if (
     dataDir === "" ||
     !accountsEnabled(process.env) ||
-    session.accountLabel === null
+    session.accountLabel === null ||
+    cause === "disabled" ||
+    cause === "model"
   ) {
     return "none";
   }
   const ledger = loadLedger(dataDir);
   const now = Date.now();
-  if (cause === "model") {
-    return "none";
-  }
   if (cause === "tos-disabled" || cause === "validation-required") {
-    // Permanent parking: no retry timer, no breaker — only a manual
-    // operator unpark brings this account back (§2.3 пп. 7, 11).
     parkAccountPermanently(session.accountLabel, cause, message);
     log(
       cause === "validation-required"
@@ -4249,11 +4964,6 @@ function coolSessionAccount(
       );
       return "breaker";
     }
-    // §2.3 п.11 (ревизия 15, решение владельца 19.11): a refusal asking the
-    // owner to verify the account — "verify your account" (with or without
-    // "to continue") or an accounts.google.com link — parks permanently as
-    // validation-required: parkedReason + ineligibleAtMs + lastError, with
-    // NO cooldownUntilMs — the parked mark alone keeps it out of selection.
     if (cause === "ineligible" && hasVerificationRequest(message)) {
       markAccountIneligible(ledger, session.accountLabel, {
         parkedReason: "validation-required",
@@ -4265,8 +4975,6 @@ function coolSessionAccount(
       );
       return "cooled";
     }
-    // Every other eligibility refusal (region or generic, no verification
-    // request/link) takes the short 2h cooldown; auth-dead keeps 24h.
     const location = cause === "ineligible";
     markAccountCooldown(
       ledger,
@@ -4366,8 +5074,6 @@ function planRotation(
   if (cooled === "breaker") {
     return "fail";
   }
-  // §2.3 п.10: one move for a model refusal, and only onto a fresh-catalog
-  // supporter — the second refusal for the same family fails honestly.
   if (
     cause === "model" &&
     session.model !== undefined &&
@@ -4375,7 +5081,17 @@ function planRotation(
   ) {
     return "fail";
   }
-  if (cause === "quota") {
+  const ownerStatus =
+    dataDir !== "" && session.accountLabel !== null
+      ? readOwnerAdmissionStatus(dataDir, session.accountLabel)
+      : null;
+  const ownerDisabled =
+    ownerStatus !== null && (!ownerStatus.enabled || !ownerStatus.inventoryPresent);
+  if (ownerDisabled) {
+    cause = "disabled";
+    session.disabledMoveFrom = session.accountLabel;
+  }
+  if (cause === "quota" && !ownerDisabled) {
     const resetAt = quotaResetAtMs(message);
     const shortWaitMs =
       resetAt === null
@@ -4395,9 +5111,6 @@ function planRotation(
     return "rotate";
   }
   if (cause !== "quota") {
-    // Dead causes never wait on a cooldown clock: rotate or fail. A model
-    // refusal fails honestly — the session's model decides which accounts
-    // could ever be siblings, so waiting cannot help.
     return "fail";
   }
   const resetAt = quotaResetAtMs(message);
@@ -4455,11 +5168,65 @@ function endRotationCycle(session: WSession): void {
   session.attemptedLabels.clear();
 }
 
-/**
- * The failure reaches the daemon: a provider.error carrying the native
- * errorInfo provider-retry reads, the blocked rateLimits snapshot, and — for
- * a turn the daemon still holds open — the failed boundary that closes it.
- */
+function failOutDisabled(
+  session: WSession,
+  disabledLabel: string,
+): void {
+  resolveInteractions(session.threadId);
+  endRotationCycle(session);
+  const message = disabledAccountMessage(disabledLabel);
+  const pending = session.pendingConsume;
+  session.pendingConsume = null;
+  if (pending !== null && !pending.alreadyAcked) {
+    sendError(pending.requestId, -32000, message, {
+      code: "AGY_ACCOUNT_DISABLED",
+    });
+  } else {
+    const creqId =
+      pending !== null && typeof pending.params.clientRequestId === "string"
+        ? pending.params.clientRequestId
+        : undefined;
+    if (!session.daemonTurnOpen) {
+      emitDeltas(
+        session.threadId,
+        { kind: "turn.open" },
+        ...(creqId !== undefined
+          ? [{ kind: "input.accepted", clientRequestId: creqId }]
+          : []),
+      );
+      session.daemonTurnOpen = true;
+    }
+    emitDeltas(
+      session.threadId,
+      {
+        kind: "provider.error",
+        message,
+        errorInfo: {
+          category: "unknown",
+          providerCode: "AGY_ACCOUNT_DISABLED",
+          httpStatusCode: null,
+        },
+        category: "unknown",
+        settlesTurn: false,
+      },
+      {
+        kind: "turn.boundary",
+        status: "failed",
+        error: { message },
+      },
+    );
+    session.daemonTurnOpen = false;
+  }
+  session.forceNewShimSecret = true;
+  session.bridgeTurnBusy = false;
+  session.rotating = false;
+  session.waitingSameSession = false;
+  session.rotationCause = null;
+  session.disabledMoveFrom = null;
+  refreshLedgerWatchTimer();
+  drainQueueSoon(session);
+}
+
 function failOut(
   session: WSession,
   message: string,
@@ -4469,19 +5236,31 @@ function failOut(
   endRotationCycle(session);
   const pending = session.pendingConsume;
   if (pending !== null) {
-    sendError(pending.requestId, -32000, message);
+    if (!pending.alreadyAcked) {
+      sendError(pending.requestId, -32000, message);
+    }
     session.pendingConsume = null;
   }
   const info =
     options.blockedUntilMs !== undefined
       ? { category: "rate-limit" as const, providerCode: null, httpStatusCode: 429 }
       : nativeErrorInfo(message);
-  // A refusal answered on the turn/start request already surfaces as
-  // "Command turn.submit failed" — a provider.error delta would print the
-  // same text a second time (E2E C6). Rate-limit refusals still emit it:
-  // provider-retry reads the errorInfo from the delta, not the reply.
   const retrySignal =
     options.blockedUntilMs !== undefined || info?.category === "rate-limit";
+  if (pending !== null && pending.alreadyAcked && !session.daemonTurnOpen) {
+    const creqId =
+      typeof pending.params.clientRequestId === "string"
+        ? pending.params.clientRequestId
+        : undefined;
+    emitDeltas(
+      session.threadId,
+      { kind: "turn.open" },
+      ...(creqId !== undefined
+        ? [{ kind: "input.accepted", clientRequestId: creqId }]
+        : []),
+    );
+    session.daemonTurnOpen = true;
+  }
   if (!(pending !== null && !session.daemonTurnOpen && !retrySignal)) {
     emitDeltas(session.threadId, {
       kind: "provider.error",
@@ -4527,6 +5306,7 @@ function failOut(
   session.rotating = false;
   session.waitingSameSession = false;
   session.rotationCause = null;
+  refreshLedgerWatchTimer();
   drainQueueSoon(session);
 }
 
@@ -4551,14 +5331,6 @@ function cooldownEndAfterFailure(
   }
 }
 
-/**
- * §2.3 п.5: a model failure ends two ways. No pool account can serve the
- * family → the honest "not offered" refusal, no cooldowns, no rotation.
- * Suitable carriers exist but every one is cooling → the §3
- * whole-pool-cooled branch: provider.error carrying rate-limit errorInfo
- * and rateLimits blocked until the nearest suitable resetsAt, so
- * provider-retry waits the window out and re-runs the turn.
- */
 function failOutModel(session: WSession, message: string): void {
   const group = quotaGroupOfModel(session.model, defaultModelFamily());
   const resetsAt = nearestCooldownEnd(session, group);
@@ -4577,7 +5349,6 @@ function failOutModel(session: WSession, message: string): void {
   );
 }
 
-/** Synthesize thread/start for the session's current account. */
 function synthThreadStart(session: WSession): Promise<{
   ok: boolean;
   result: unknown;
@@ -4593,10 +5364,6 @@ function synthThreadStart(session: WSession): Promise<{
   return internalRequest("thread/start", params);
 }
 
-/**
- * Drive the rotation: a fresh session on the sibling, sessionReplaced, then
- * the handoff turn carrying the interrupted prompt.
- */
 function startRotation(
   session: WSession,
   cause: RotationCause,
@@ -4604,6 +5371,9 @@ function startRotation(
   allowSameAccount = false,
 ): void {
   resolveInteractions(session.threadId);
+  if (cause === "disabled" && session.accountLabel !== null && !session.disabledMoveFrom) {
+    session.disabledMoveFrom = session.accountLabel;
+  }
   if (!allowSameAccount && session.accountLabel !== null) {
     session.attemptedLabels.add(session.accountLabel);
   }
@@ -4630,9 +5400,12 @@ function startRotation(
     log(
       `thread ${session.threadId}: rotation found no free sibling; failing out`,
     );
-    if (cause === "model") {
-      // §2.3 п.10: nothing fresh-catalogued carries the family — probe the
-      // refuser so the next pick knows better, then fail honestly.
+    if (cause === "disabled") {
+      failOutDisabled(
+        session,
+        session.disabledMoveFrom ?? session.accountLabel ?? "unknown",
+      );
+    } else if (cause === "model") {
       if (session.accountLabel !== null) {
         maybeProbeCatalog(session.accountLabel);
       }
@@ -4648,16 +5421,29 @@ function startRotation(
   session.waitingSameSession = false;
   session.hasConversationHistory = false;
   session.rotationCause = cause;
+  refreshLedgerWatchTimer();
   if (cause === "model" && session.model !== undefined) {
     session.modelRefusalMoved.add(session.model);
   }
   const movedFrom = session.accountLabel;
-  session.accountLabel = account.label;
+  setSessionAccount(session, account.label, {
+    enabledEpoch: account.enabledEpoch,
+    install: account.install ?? null,
+    secret: mintSessionSecret(),
+  });
   session.attemptedLabels.add(account.label);
   session.envVars = filterEnvVars(
     session.baseOptions.envVars,
     session.accountLabel !== null,
   );
+  const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+  if (pre !== null && !pre.ok) {
+    log(
+      `thread ${session.threadId}: sibling ${account.label} became ${pre.reason} before start; retrying`,
+    );
+    startRotation(session, cause, message, false);
+    return;
+  }
   if (dataDir !== "") {
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, account.label);
@@ -4684,10 +5470,20 @@ function startRotation(
         drainQueue(session);
         return;
       }
-      const errorText = errorMessageOf(error);
+      const rawErrorText = errorMessageOf(error);
+      const disabledClaimed = verifyAndClaimShimDisabledSignal(session, rawErrorText);
+      const errorText = sanitizeShimText(rawErrorText);
       log(
         `thread ${session.threadId}: rotation session failed to start: ${errorText.slice(0, 300)}`,
       );
+      if (disabledClaimed.status === "lock_failed") {
+        failOut(session, disabledClaimed.errorMessage);
+        return;
+      }
+      if (disabledClaimed.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErrorText)) {
+        startRotation(session, cause, message, false);
+        return;
+      }
       if (
         dataDir !== "" &&
         session.model !== undefined &&
@@ -4756,6 +5552,7 @@ function scheduleWaitRetry(
   session.waitTimer = setTimeout(() => {
     session.waitTimer = null;
     if (session.stopped || sessions.get(session.threadId) !== session) {
+      refreshLedgerWatchTimer();
       return;
     }
     log(`thread ${session.threadId}: quota wait elapsed; retrying rotation`);
@@ -4765,8 +5562,89 @@ function scheduleWaitRetry(
     });
   }, waitMs);
   session.waitTimer.unref?.();
+  refreshLedgerWatchTimer();
   log(
     `thread ${session.threadId}: whole pool cooling; internal retry in ${Math.round(waitMs / 1000)}s (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
+  );
+}
+
+function skipKeepaliveOnDisabled(
+  session: WSession,
+  preOpenTurn?: QueuedDaemonTurn,
+): void {
+  resolveInteractions(session.threadId);
+  endRotationCycle(session);
+  const consumed = preOpenTurn ?? session.pendingConsume;
+  session.pendingConsume = null;
+  const ownerLabel = session.accountLabel ?? "unknown";
+  log(
+    `thread ${session.threadId}: skipping [orchestrator:keepalive] because pinned account ${ownerLabel} is disabled`,
+  );
+  const warningDelta = {
+    kind: "provider.warning",
+    summary:
+      "Keepalive ping skipped because pinned account is disabled; owner change deferred until next regular turn.",
+    details: disabledAccountMessage(ownerLabel),
+    vouchedTurn: true,
+  };
+  if (consumed !== null) {
+    if (!consumed.alreadyAcked) {
+      sendResult(consumed.requestId, { threadId: session.threadId });
+    }
+    const creqId =
+      typeof consumed.params.clientRequestId === "string"
+        ? consumed.params.clientRequestId
+        : undefined;
+    emitDeltas(
+      session.threadId,
+      { kind: "turn.open" },
+      ...(creqId !== undefined
+        ? [{ kind: "input.accepted", clientRequestId: creqId }]
+        : []),
+      warningDelta,
+      { kind: "turn.boundary", status: "completed" },
+    );
+    session.daemonTurnOpen = false;
+    session.bridgeTurnBusy = false;
+  } else if (session.daemonTurnOpen) {
+    emitDeltas(session.threadId, warningDelta, {
+      kind: "turn.boundary",
+      status: "completed",
+    });
+    session.daemonTurnOpen = false;
+    session.bridgeTurnBusy = false;
+  }
+  session.rotating = false;
+  session.waitingSameSession = false;
+  session.rotationCause = null;
+  session.disabledMoveFrom = null;
+  refreshLedgerWatchTimer();
+  drainQueueSoon(session);
+}
+
+function handleDisabledTurnRefusal(
+  session: WSession,
+  disabledLabel: string,
+): void {
+  if (session.stopped) {
+    return;
+  }
+  if (!session.daemonTurnOpen) {
+    session.bridgeTurnBusy = false;
+  }
+  session.disabledMoveFrom = disabledLabel;
+  const activePrompt =
+    session.pendingConsume !== null
+      ? promptText(session.pendingConsume.params.input as PromptItem[] | undefined)
+      : session.lastTurnPrompt;
+  if (isKeepalivePrompt(activePrompt)) {
+    skipKeepaliveOnDisabled(session);
+    return;
+  }
+  startRotation(
+    session,
+    "disabled",
+    disabledAccountMessage(disabledLabel),
   );
 }
 
@@ -4917,12 +5795,51 @@ function schedulePreserveContextWait(
   session.waitTimer = setTimeout(() => {
     session.waitTimer = null;
     if (session.stopped || sessions.get(session.threadId) !== session) {
+      refreshLedgerWatchTimer();
       return;
     }
     runSessionStep(session, "the preserve-context wait", () => {
+      if (
+        dataDir !== "" &&
+        accountsEnabled(process.env) &&
+        session.accountLabel !== null
+      ) {
+        const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+        if (!owner.enabled || !owner.inventoryPresent || !owner.locallyAvailable) {
+          session.waitingSameSession = false;
+          session.disabledMoveFrom = session.accountLabel;
+          if (isKeepalivePrompt(replayPrompt)) {
+            skipKeepaliveOnDisabled(session);
+          } else {
+            startRotation(
+              session,
+              "disabled",
+              disabledAccountMessage(session.accountLabel),
+            );
+          }
+          return;
+        }
+        session.enabledEpoch = owner.enabledEpoch;
+        session.boundInstall = owner.install ?? null;
+      }
       log(
         `thread ${session.threadId}: preserve-context quota wait elapsed; resuming ${targetConvId ?? "?"} on ${ownerLabel}`,
       );
+      const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+      if (pre !== null && !pre.ok && session.accountLabel !== null) {
+        session.waitingSameSession = false;
+        session.disabledMoveFrom = session.accountLabel;
+        if (isKeepalivePrompt(replayPrompt)) {
+          skipKeepaliveOnDisabled(session);
+        } else {
+          startRotation(
+            session,
+            "disabled",
+            disabledAccountMessage(session.accountLabel),
+          );
+        }
+        return;
+      }
       const launchError = buildLaunch(session);
       if (launchError !== null || targetConvId === null) {
         session.waitingSameSession = false;
@@ -4945,12 +5862,27 @@ function schedulePreserveContextWait(
             return;
           }
           if (!ok) {
-            const errText = errorMessageOf(error);
+            const rawErr = errorMessageOf(error);
+            const disabledClaim = verifyAndClaimShimDisabledSignal(session, rawErr);
+            const errText = sanitizeShimText(rawErr);
             log(
               `thread ${session.threadId}: preserve-context resume failed (${errText.slice(0, 200)}); falling back to rotation`,
             );
             session.waitingSameSession = false;
-            startRotation(session, "quota", errText || message);
+            if (disabledClaim.status === "lock_failed") {
+              failOut(session, disabledClaim.errorMessage);
+              return;
+            }
+            if (disabledClaim.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErr)) {
+              session.disabledMoveFrom = session.accountLabel;
+              startRotation(
+                session,
+                "disabled",
+                disabledAccountMessage(session.accountLabel ?? "unknown"),
+              );
+            } else {
+              startRotation(session, "quota", errText || message);
+            }
             return;
           }
           session.hasConversationHistory = true;
@@ -4970,6 +5902,7 @@ function schedulePreserveContextWait(
                 );
               }
               s.waitingSameSession = false;
+              refreshLedgerWatchTimer();
               if (s.daemonTurnOpen) {
                 s.bridgeTurnBusy = false;
                 const errMsg =
@@ -4991,6 +5924,7 @@ function schedulePreserveContextWait(
     });
   }, clampedWaitMs);
   session.waitTimer.unref?.();
+  refreshLedgerWatchTimer();
   log(
     `thread ${session.threadId}: preserving session context on ${ownerLabel}; waiting ${Math.round(clampedWaitMs / 1000)}s for quota reset (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
   );
@@ -5039,12 +5973,21 @@ function handleCompactClassifiedError(
       let { account } = freeSibling(session, session.accountLabel);
       while (account !== null) {
         const movedFrom = session.accountLabel;
-        session.accountLabel = account.label;
+        setSessionAccount(session, account.label, {
+          enabledEpoch: account.enabledEpoch,
+          install: account.install ?? null,
+          secret: mintSessionSecret(),
+        });
         session.attemptedLabels.add(account.label);
         session.envVars = filterEnvVars(
           session.baseOptions.envVars,
           session.accountLabel !== null,
         );
+        const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+        if (pre !== null && !pre.ok) {
+          ({ account } = freeSibling(session, account.label));
+          continue;
+        }
         if (dataDir !== "") {
           const ledger = loadLedger(dataDir);
           markAccountUse(ledger, account.label);
@@ -5281,7 +6224,39 @@ function runCompactSeed(session: WSession): void {
     failSessionContinuation(session, "the compaction seed start"),
     ({ ok, error }) => {
       if (!ok) {
-        const errorText = errorMessageOf(error);
+        const rawErrorText = errorMessageOf(error);
+        // Pool spec §6.3 п. 2: a shim admission denial on the sibling picked
+        // for a parked owner is not auth-dead — no parking, no log lookup,
+        // no re-login command; the sibling is skipped and the pick goes on.
+        const disabledClaim = verifyAndClaimShimDisabledSignal(
+          session,
+          rawErrorText,
+        );
+        if (disabledClaim.status === "lock_failed") {
+          session.compact = null;
+          failOut(session, disabledClaim.errorMessage);
+          return;
+        }
+        if (
+          compact.parked !== undefined &&
+          (disabledClaim.status === "claimed" ||
+            SHIM_DISABLED_MARKER_RE.test(rawErrorText))
+        ) {
+          compact.seedAttempts -= 1;
+          const denied = session.accountLabel;
+          if (denied !== null) {
+            session.attemptedLabels.add(denied);
+          }
+          const { account } = freeSibling(session, denied);
+          compactLaunchSibling(
+            session,
+            compact.parked.owner,
+            compact.parked.cause,
+            account,
+          );
+          return;
+        }
+        const errorText = sanitizeShimText(rawErrorText);
         // §2.3 п.11 (ревизия 14): the internal start reads its error — a
         // VALIDATION_REQUIRED/ToS refusal parks the account and moves the
         // compaction to a sibling; staying on the dead session is not an
@@ -5417,7 +6392,7 @@ function compactRestore(session: WSession): void {
  */
 function compactParked(
   session: WSession,
-  cause: "validation-required" | "tos-disabled" | "ineligible" | "auth-dead",
+  cause: CompactParkedCause,
   errorText: string,
 ): void {
   const cooled = coolSessionAccount(session, cause, errorText.slice(0, 300));
@@ -5426,15 +6401,48 @@ function compactParked(
     failOut(session, errorText.slice(0, 300));
     return;
   }
-  let { account } = freeSibling(session, session.accountLabel);
+  const owner = session.accountLabel;
+  if (session.compact !== null) {
+    session.compact.parked = { owner, cause };
+  }
+  const { account } = freeSibling(session, owner);
+  compactLaunchSibling(session, owner, cause, account);
+}
+
+/**
+ * Launch the compaction fallback on a sibling of a parked owner. The
+ * sibling goes through the same admission as every other launch (pool spec
+ * §6.3 п. 2): a sibling disabled between the pick and its launch gets no
+ * `agy` run and the pick continues without it. With no sibling left the
+ * fallback fails with the owner's message, unchanged from main (§6.3 п. 3).
+ */
+function compactLaunchSibling(
+  session: WSession,
+  owner: string | null,
+  cause: CompactParkedCause,
+  first: ReturnType<typeof freeSibling>["account"],
+): void {
+  let account = first;
   while (account !== null) {
     const movedFrom = session.accountLabel;
-    session.accountLabel = account.label;
+    setSessionAccount(session, account.label, {
+      enabledEpoch: account.enabledEpoch,
+      install: account.install ?? null,
+      secret: mintSessionSecret(),
+    });
     session.attemptedLabels.add(account.label);
     session.envVars = filterEnvVars(
       session.baseOptions.envVars,
       session.accountLabel !== null,
     );
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok) {
+      log(
+        `thread ${session.threadId}: compaction sibling ${account.label} refused by admission; trying the next one`,
+      );
+      ({ account } = freeSibling(session, account.label));
+      continue;
+    }
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, account.label);
     saveLedger(dataDir, ledger);
@@ -5456,7 +6464,6 @@ function compactParked(
     runCompactSeed(session);
     return;
   }
-  const owner = session.accountLabel;
   session.compact = null;
   failOut(
     session,
@@ -5539,6 +6546,8 @@ function rotationReason(cause: RotationCause): string {
       return "the session's account needs Google account verification; the turn is being re-run on another account, so the conversation context does not carry over";
     case "model":
       return "the session's account does not offer the selected model; the turn is being re-run on another account, so the conversation context does not carry over";
+    case "disabled":
+      return "the pinned account is disabled; the turn is being re-run on an enabled account, so the conversation context does not carry over";
     case "quota":
       return "the quota window closed on this account; the turn is being re-run on another account, so the conversation context does not carry over";
   }
@@ -5643,10 +6652,51 @@ function onProviderErrorDelta(
     armed !== null && !armed.handled && Date.now() - armed.atMs < 60_000
       ? armed.message
       : null;
-  const text =
+  const rawText =
     armedText ??
     (typeof delta.message === "string" ? delta.message : "") +
       (typeof delta.detail === "string" ? `\n${delta.detail}` : "");
+  const disabledClaim = verifyAndClaimShimDisabledSignal(session, rawText);
+  if (disabledClaim.status === "claimed") {
+    if (armed !== null) {
+      armed.handled = true;
+    }
+    session.bridgeTurnBusy = false;
+    session.suppressOpenNext = false;
+    session.suppressAcceptedNext = false;
+    session.settledInternal = null;
+    session.waitingSameSession = false;
+    session.suppressErrorNotify = true;
+    handleDisabledTurnRefusal(session, disabledClaim.disabledLabel);
+    return "drop";
+  }
+  if (disabledClaim.status === "lock_failed") {
+    if (armed !== null) {
+      armed.handled = true;
+    }
+    session.bridgeTurnBusy = false;
+    session.suppressOpenNext = false;
+    session.suppressAcceptedNext = false;
+    session.settledInternal = null;
+    session.waitingSameSession = false;
+    session.suppressErrorNotify = true;
+    failOut(session, disabledClaim.errorMessage);
+    return "drop";
+  }
+  if (isDisabledMarkerForSuppressedInstance(session, rawText)) {
+    if (armed !== null) {
+      armed.handled = true;
+    }
+    session.suppressErrorNotify = true;
+    return "drop";
+  }
+  const text = sanitizeShimText(rawText);
+  if (typeof delta.message === "string" && SHIM_DISABLED_MARKER_RE.test(delta.message)) {
+    delta.message = sanitizeShimText(delta.message);
+  }
+  if (typeof delta.detail === "string" && SHIM_DISABLED_MARKER_RE.test(delta.detail)) {
+    delta.detail = sanitizeShimText(delta.detail);
+  }
   const category = classifyError(text);
   if (
     category !== "rate-limit" &&
@@ -5656,8 +6706,6 @@ function onProviderErrorDelta(
     !isModelRefusal(text) &&
     !isValidationRequired(text)
   ) {
-    // Consumed once for classification: leaving it armed would let this old
-    // error text shadow the classification of later boundaries for 60s.
     if (armed !== null) {
       armed.handled = true;
     }
@@ -5666,17 +6714,11 @@ function onProviderErrorDelta(
   if (armed !== null) {
     armed.handled = true;
   }
-  // The failed prompt is dead on the bridge side; without this the wrapper
-  // would hold the queue forever waiting for a boundary that never comes.
   session.bridgeTurnBusy = false;
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
   session.settledInternal = null;
   session.waitingSameSession = false;
-  // Suppress the boundary error and run the automaton. When the plan is
-  // "fail" the honest error still goes out — as failOut's own delta — so
-  // this generic one is dropped either way, along with the trailing
-  // `error` notification it travels with.
   session.suppressErrorNotify = true;
   if (
     !isTosDisabled(text) &&
@@ -5718,8 +6760,6 @@ function onProviderErrorDelta(
     session.accountLabel !== null &&
     session.model !== undefined
   ) {
-    // The in-flight refusal marks the family on this account; the rotation
-    // (and every later pick) now skips it for that model (§2.3).
     markAccountModelUnsupported(
       dataDir,
       session.accountLabel,
@@ -5751,6 +6791,7 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
   if (
     !session.turnDispatchRecorded &&
     (status === "completed" || session.streamedAgentMessage) &&
+    session.admissionMode === "pool" &&
     session.accountLabel !== null &&
     dataDir !== ""
   ) {
@@ -6195,9 +7236,9 @@ function processDeltaLine(
         // generic bridge never sets (spec §3).
         const errText =
           typeof delta.detail === "string" && delta.detail.length > 0
-            ? delta.detail
+            ? sanitizeShimText(delta.detail)
             : typeof delta.message === "string"
-              ? delta.message
+              ? sanitizeShimText(delta.message)
               : "";
         const info = nativeErrorInfo(errText);
         if (info !== undefined && delta.errorInfo === undefined) {
@@ -6326,15 +7367,37 @@ function interceptOutbound(line: string): void {
       clearTimeout(pending.earlyExit.timer);
       pending.earlyExit = undefined;
     }
-    const errorText = "error" in msg ? errorMessageOf(msg.error) : null;
-    // On macOS the shim's last stderr write can lose the race to
-    // process.exit, so the bridge's exit error carries no refusal text.
-    // The shim-shutdown event already captured the tail — classify the
-    // answer glued with it, or the account slips past parking.
+    const rawErrorText = "error" in msg ? errorMessageOf(msg.error) : null;
+    const rawClassifyText =
+      rawErrorText !== null && earlyExitMessage !== null
+        ? `${rawErrorText}\n${earlyExitMessage}`
+        : rawErrorText;
+    if (rawClassifyText !== null) {
+      const disabledClaim = verifyAndClaimShimDisabledSignal(
+        pending.session,
+        rawClassifyText,
+      );
+      if (disabledClaim.status === "claimed") {
+        retryDaemonSessionDisabled(
+          msg.id as JsonRpcId,
+          pending,
+          disabledClaim.disabledLabel,
+        );
+        return;
+      }
+      if (disabledClaim.status === "lock_failed") {
+        sendError(msg.id as JsonRpcId, -32000, disabledClaim.errorMessage);
+        discardSession(pending.session);
+        return;
+      }
+      if (isDisabledMarkerForSuppressedInstance(pending.session, rawClassifyText)) {
+        return;
+      }
+    }
+    const errorText =
+      rawErrorText !== null ? sanitizeShimText(rawErrorText) : null;
     const classifyText =
-      errorText !== null && earlyExitMessage !== null
-        ? `${errorText}\n${earlyExitMessage}`
-        : errorText;
+      rawClassifyText !== null ? sanitizeShimText(rawClassifyText) : null;
     if (
       classifyText !== null &&
       isModelRefusal(classifyText) &&
@@ -6342,9 +7405,6 @@ function interceptOutbound(line: string): void {
       pending.session.model !== undefined &&
       dataDir !== ""
     ) {
-      // The picked account's catalog claimed the family — the refusal
-      // disproves it (§2.3). Mark and re-drive on the next suitable
-      // sibling; the daemon sees only the final answer.
       retryDaemonSession(msg.id as JsonRpcId, pending, msg);
       return;
     }
@@ -6406,13 +7466,24 @@ function interceptOutbound(line: string): void {
     }
     if (sink !== undefined) {
       internalAnswers.delete(msg.id as JsonRpcId);
-      sink(errorText === null, msg.result, msg.error);
+      const safeErr =
+        errorText !== null && typeof msg.error === "object" && msg.error !== null
+          ? { ...(msg.error as Record<string, unknown>), message: errorText }
+          : msg.error;
+      sink(errorText === null, msg.result, safeErr);
       if (errorText === null) {
         drainQueueSoon(pending.session);
       }
       return;
     }
-    rawWrite(`${line}\n`);
+    if (rawErrorText !== null && rawErrorText !== errorText && typeof msg.error === "object" && msg.error !== null) {
+      writeOutbound({
+        ...msg,
+        error: { ...(msg.error as Record<string, unknown>), message: errorText },
+      });
+    } else {
+      rawWrite(`${line}\n`);
+    }
     if (errorText === null) {
       drainQueueSoon(pending.session);
     } else {
@@ -6469,11 +7540,38 @@ function interceptOutbound(line: string): void {
         typeof params.threadId === "string"
           ? sessions.get(params.threadId)
           : undefined;
+      const rawMessage = typeof params.message === "string" ? params.message : "";
+      if (session !== undefined) {
+        const disabledClaim = verifyAndClaimShimDisabledSignal(
+          session,
+          rawMessage,
+        );
+        if (disabledClaim.status === "claimed") {
+          session.suppressErrorNotify = true;
+          session.bridgeTurnBusy = false;
+          session.settledInternal = null;
+          session.waitingSameSession = false;
+          handleDisabledTurnRefusal(session, disabledClaim.disabledLabel);
+          return;
+        }
+        if (disabledClaim.status === "lock_failed") {
+          session.suppressErrorNotify = false;
+          session.bridgeTurnBusy = false;
+          session.settledInternal = null;
+          session.waitingSameSession = false;
+          failOut(session, disabledClaim.errorMessage);
+          return;
+        }
+        if (isDisabledMarkerForSuppressedInstance(session, rawMessage)) {
+          session.suppressErrorNotify = false;
+          return;
+        }
+      }
       if (session?.suppressErrorNotify) {
         session.suppressErrorNotify = false;
         return;
       }
-      const message = typeof params.message === "string" ? params.message : "";
+      const message = sanitizeShimText(rawMessage);
       const category = classifyError(message);
       if (
         session !== undefined &&
@@ -6541,7 +7639,14 @@ function interceptOutbound(line: string): void {
         handleClassifiedError(session, cause, message);
         return;
       }
-      rawWrite(`${line}\n`);
+      if (message !== rawMessage) {
+        writeOutbound({
+          ...msg,
+          params: { ...params, message },
+        });
+      } else {
+        rawWrite(`${line}\n`);
+      }
       return;
     }
     default: {
@@ -6602,7 +7707,7 @@ function poolPickAccount(
   session: WSession,
 ): "picked" | "direct" | "unoffered" | "parked" {
   if (dataDir === "" || !accountsEnabled(process.env)) {
-    session.accountLabel = null;
+    setSessionAccount(session, null);
     return "direct";
   }
   const res = pickPoolAccount(dataDir, {
@@ -6612,7 +7717,11 @@ function poolPickAccount(
     models: accountModelCatalog(),
   });
   if (res.picked !== null) {
-    session.accountLabel = res.picked.label;
+    setSessionAccount(session, res.picked.label, {
+      enabledEpoch: res.picked.enabledEpoch,
+      install: res.picked.install ?? null,
+      secret: mintSessionSecret(),
+    });
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, res.picked.label);
     saveLedger(dataDir, ledger);
@@ -6623,40 +7732,58 @@ function poolPickAccount(
     return "picked";
   }
   if (!res.hasAnyEnabled) {
-    session.accountLabel = null;
+    setSessionAccount(session, null);
     return "direct";
   }
   if (res.allEnabledParked) {
-    session.accountLabel = null;
+    setSessionAccount(session, null);
     return "parked";
   }
   if (!res.hasCompatibleModel) {
-    session.accountLabel = null;
+    setSessionAccount(session, null);
     return "unoffered";
   }
   if (res.waitCandidate !== null) {
-    session.accountLabel = res.waitCandidate.label;
+    setSessionAccount(session, res.waitCandidate.label, {
+      enabledEpoch: res.waitCandidate.enabledEpoch,
+      install: res.waitCandidate.install ?? null,
+      secret: mintSessionSecret(),
+    });
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, res.waitCandidate.label);
     saveLedger(dataDir, ledger);
     return "picked";
   }
-  session.accountLabel = null;
+  setSessionAccount(session, null);
   return "direct";
 }
 
-/**
- * The session's owner cannot serve the requested model: resume becomes a
- * fresh thread on a free sibling — the same transform the cooled-owner
- * path runs — with session/replaced carrying the model reason.
- */
 function resumeOnSibling(
   session: WSession,
   id: JsonRpcId,
   providerThreadId: string,
-  account: AccountHome,
+  account: {
+    label: string;
+    home: string;
+    proxy: string | null;
+    enabledEpoch: number;
+    install: string | undefined;
+  },
   reason: string,
+  exhausted?: { message: string; data?: Record<string, unknown> },
 ): void {
+  // §6.3 п. 3: a sibling chain started for a parked owner (auth-dead and the
+  // other parking causes) that runs dry on admission answers with the
+  // owner's honest message, not with AGY_ACCOUNT_DISABLED of the sibling.
+  const answerExhausted = (label: string): void => {
+    if (exhausted !== undefined) {
+      sendError(id, -32000, exhausted.message, exhausted.data);
+      return;
+    }
+    sendError(id, -32000, disabledAccountMessage(label), {
+      code: "AGY_ACCOUNT_DISABLED",
+    });
+  };
   session.needsHandoff = true;
   session.hasConversationHistory = false;
   session.providerThreadId = null;
@@ -6665,12 +7792,28 @@ function resumeOnSibling(
   log(
     `thread ${session.threadId}: move ${session.accountLabel ?? "none"} → ${account.label} (resume on sibling${siblingInstall !== null ? `, install=${siblingInstall}` : ""})`,
   );
-  session.accountLabel = account.label;
+  setSessionAccount(session, account.label, {
+    enabledEpoch: account.enabledEpoch,
+    install: account.install ?? null,
+    secret: mintSessionSecret(),
+  });
   session.attemptedLabels.add(account.label);
   session.envVars = filterEnvVars(
     session.baseOptions.envVars,
     session.accountLabel !== null,
   );
+  const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+  if (pre !== null && !pre.ok) {
+    const { account: next } = freeSibling(session, account.label);
+    if (next === null) {
+      session.rotating = false;
+      session.needsHandoff = false;
+      answerExhausted(account.label);
+      return;
+    }
+    resumeOnSibling(session, id, providerThreadId, next, reason, exhausted);
+    return;
+  }
   const ledger = loadLedger(dataDir);
   markAccountUse(ledger, account.label);
   saveLedger(dataDir, ledger);
@@ -6718,7 +7861,27 @@ function resumeOnSibling(
       session.rotating = false;
       if (!ok) {
         session.needsHandoff = false;
-        const errorText = errorMessageOf(error);
+        const rawErrorText = errorMessageOf(error);
+        const disabledClaim = verifyAndClaimShimDisabledSignal(
+          session,
+          rawErrorText,
+        );
+        const errorText = sanitizeShimText(rawErrorText);
+        if (disabledClaim.status === "lock_failed") {
+          sendError(id, -32000, disabledClaim.errorMessage);
+          discardSession(session);
+          return;
+        }
+        if (disabledClaim.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErrorText)) {
+          session.attemptedLabels.add(account.label);
+          const { account: next } = freeSibling(session, account.label);
+          if (next === null) {
+            answerExhausted(account.label);
+            return;
+          }
+          resumeOnSibling(session, id, providerThreadId, next, reason, exhausted);
+          return;
+        }
         // §2.3 п.10: the sibling's own model refusal means the fresh record
         // lied — mark it, probe it, and answer honestly; no third hop.
         if (
@@ -6784,6 +7947,7 @@ function resumeOnSibling(
             providerThreadId,
             next,
             `account ${account.label} is parked (${parkedCause}); resumed on free sibling ${next.label} instead, so the conversation context does not carry over`,
+            exhausted,
           );
           return;
         }
@@ -6984,8 +8148,20 @@ function retryDaemonSession(
       session.modelRefusalMoved.add(family);
     }
     const movedFrom = session.accountLabel;
-    session.accountLabel = account.label;
+    setSessionAccount(session, account.label, {
+      enabledEpoch: account.enabledEpoch,
+      install: account.install ?? null,
+      secret: mintSessionSecret(),
+    });
     session.attemptedLabels.add(account.label);
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok) {
+      if (family !== undefined) {
+        session.modelRefusalMoved.delete(family);
+      }
+      retry();
+      return;
+    }
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, account.label);
     saveLedger(dataDir, ledger);
@@ -7027,7 +8203,21 @@ function retryDaemonSession(
           drainQueueSoon(session);
           return;
         }
-        const errorText = errorMessageOf(error);
+        const rawErrorText = errorMessageOf(error);
+        const disabledClaim = verifyAndClaimShimDisabledSignal(
+          session,
+          rawErrorText,
+        );
+        const errorText = sanitizeShimText(rawErrorText);
+        if (disabledClaim.status === "lock_failed") {
+          sendError(id, -32000, disabledClaim.errorMessage);
+          discardSession(session);
+          return;
+        }
+        if (disabledClaim.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErrorText)) {
+          retryDaemonSessionDisabled(id, pending, account.label);
+          return;
+        }
         if (isModelRefusal(errorText) && session.model !== undefined) {
           markAccountModelUnsupported(dataDir, account.label, session.model);
           maybeProbeCatalog(account.label);
@@ -7125,13 +8315,50 @@ function retryDaemonSessionParked(
       providerThreadId,
       account,
       `resumed conversation ${providerThreadId} belongs to an account that ${parkedLabel}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+      { message: honest },
     );
     return;
   }
   const movedFrom = session.accountLabel;
+  launchParkedSibling(id, pending, cause, honest, movedFrom, account);
+}
+
+/**
+ * The thread/start leg of retryDaemonSessionParked: launch the internal
+ * start on the picked sibling. A sibling disabled between the pick and its
+ * launch (wrapper pre-admission or the shim's spawn barrier) is skipped and
+ * the pick continues without it in the same cycle (pool spec §6.3 п. 2); a
+ * shim admission denial is never auth-dead, so it neither parks the sibling
+ * nor turns into the re-login command. With no sibling left the caller gets
+ * the owner's honest answer (§6.3 п. 3).
+ */
+function launchParkedSibling(
+  id: JsonRpcId,
+  pending: PendingDaemonSession,
+  cause: "validation-required" | "tos-disabled" | "ineligible" | "auth-dead",
+  honest: string,
+  movedFrom: string | null,
+  first: NonNullable<ReturnType<typeof freeSibling>["account"]>,
+): void {
+  const { session } = pending;
+  let account = first;
   for (;;) {
-    session.accountLabel = account.label;
+    setSessionAccount(session, account.label, {
+      enabledEpoch: account.enabledEpoch,
+      install: account.install ?? null,
+      secret: mintSessionSecret(),
+    });
     session.attemptedLabels.add(account.label);
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok) {
+      const { account: next } = freeSibling(session, account.label);
+      if (next === null) {
+        sendError(id, -32000, honest);
+        return;
+      }
+      account = next;
+      continue;
+    }
     const ledger = loadLedger(dataDir);
     markAccountUse(ledger, account.label);
     saveLedger(dataDir, ledger);
@@ -7143,10 +8370,6 @@ function retryDaemonSessionParked(
     if (launchError === null) {
       break;
     }
-    // §5 п.2: no substitute binary — keep driving on the next free
-    // sibling; this one is already excluded by locallyAvailable, and
-    // re-parking it would write a false parkedReason, so the search here
-    // is inline rather than a recursion into the parking path.
     log(
       `thread ${session.threadId}: sibling ${account.label} cannot launch: ${launchError}`,
     );
@@ -7165,6 +8388,143 @@ function retryDaemonSessionParked(
   afterInternalRequest(
     internalRequest("thread/start", params),
     `thread ${session.threadId}: parked-cause sibling start`,
+    failInternalRequestContinuation(
+      pending.kind === "resume" ? "thread/resume" : "thread/start",
+      id,
+      session,
+    ),
+    ({ ok, result, error }) => {
+      if (ok) {
+        sendResult(id, result);
+        drainQueueSoon(session);
+        return;
+      }
+      const rawErrorText = errorMessageOf(error);
+      const disabledClaim = verifyAndClaimShimDisabledSignal(
+        session,
+        rawErrorText,
+      );
+      const errorText = sanitizeShimText(rawErrorText);
+      if (disabledClaim.status === "lock_failed") {
+        sendError(id, -32000, disabledClaim.errorMessage);
+        discardSession(session);
+        return;
+      }
+      if (disabledClaim.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErrorText)) {
+        session.attemptedLabels.add(account.label);
+        const { account: next } = freeSibling(session, account.label);
+        if (next === null) {
+          log(
+            `thread ${session.threadId}: thread/start refused (model ${session.model ?? "default"}): ${honest} (sibling ${account.label} disabled before launch)`,
+          );
+          sendError(id, -32000, honest);
+          return;
+        }
+        launchParkedSibling(id, pending, cause, honest, movedFrom, next);
+        return;
+      }
+      if (isModelRefusal(errorText) && session.model !== undefined) {
+        retryDaemonSession(id, pending, {});
+        return;
+      }
+      const parkedCause = internalRefusalCauseOf(errorText, session);
+      if (dataDir !== "" && parkedCause !== null) {
+        retryDaemonSessionParked(id, pending, parkedCause, errorText);
+        return;
+      }
+      if (isAuthDead(errorText)) {
+        const netErr = sessionAuthRefreshNetworkError(session, errorText);
+        if (netErr !== null) {
+          sendError(id, -32000, formatOfflineAuthMessage(netErr));
+          return;
+        }
+      }
+      sendError(id, -32000, errorText);
+    },
+  );
+}
+
+function retryDaemonSessionDisabled(
+  id: JsonRpcId,
+  pending: PendingDaemonSession,
+  disabledLabel: string,
+): void {
+  const { session } = pending;
+  const originalDisabled = session.disabledMoveFrom ?? disabledLabel;
+  session.disabledMoveFrom = originalDisabled;
+  session.attemptedLabels.add(disabledLabel);
+  const { account } = freeSibling(session, disabledLabel);
+  if (account === null) {
+    sendError(id, -32000, disabledAccountMessage(originalDisabled), {
+      code: "AGY_ACCOUNT_DISABLED",
+    });
+    discardSession(session);
+    return;
+  }
+  if (pending.kind === "resume") {
+    const providerThreadId =
+      typeof pending.params.providerThreadId === "string"
+        ? pending.params.providerThreadId
+        : session.providerThreadId ?? "";
+    resumeOnSibling(
+      session,
+      id,
+      providerThreadId,
+      account,
+      `resumed conversation ${providerThreadId} belongs to disabled account ${originalDisabled}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+    );
+    return;
+  }
+  let candidate = account;
+  const movedFrom = session.accountLabel;
+  for (;;) {
+    setSessionAccount(session, candidate.label, {
+      enabledEpoch: candidate.enabledEpoch,
+      install: candidate.install ?? null,
+      secret: mintSessionSecret(),
+    });
+    session.attemptedLabels.add(candidate.label);
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok) {
+      const { account: next } = freeSibling(session, candidate.label);
+      if (next === null) {
+        sendError(id, -32000, disabledAccountMessage(originalDisabled), {
+          code: "AGY_ACCOUNT_DISABLED",
+        });
+        discardSession(session);
+        return;
+      }
+      candidate = next;
+      continue;
+    }
+    const ledger = loadLedger(dataDir);
+    markAccountUse(ledger, candidate.label);
+    saveLedger(dataDir, ledger);
+    const launchError = buildLaunch(session);
+    log(
+      `thread ${session.threadId}: move ${movedFrom ?? "none"} → ${candidate.label} (disabled)`,
+    );
+    if (launchError === null) {
+      break;
+    }
+    const { account: next } = freeSibling(session, candidate.label);
+    if (next === null) {
+      sendError(id, -32000, disabledAccountMessage(originalDisabled), {
+        code: "AGY_ACCOUNT_DISABLED",
+      });
+      discardSession(session);
+      return;
+    }
+    candidate = next;
+  }
+  const params = {
+    ...pending.params,
+    options: rewriteOptions(session, { ...session.baseOptions }),
+  };
+  delete (params as { providerThreadId?: unknown }).providerThreadId;
+  afterInternalRequest(
+    internalRequest("thread/start", params),
+    `thread ${session.threadId}: disabled-owner sibling start`,
     failInternalRequestContinuation("thread/start", id, session),
     ({ ok, result, error }) => {
       if (ok) {
@@ -7172,10 +8532,21 @@ function retryDaemonSessionParked(
         drainQueueSoon(session);
         return;
       }
-      // §2.3 п.11 (ревизия 15): the sibling refuses the internal start
-      // the same way — park it too and drive the request on the next free
-      // account; only a non-parking error reaches the caller verbatim.
-      const errorText = errorMessageOf(error);
+      const rawErrorText = errorMessageOf(error);
+      const disabledClaim = verifyAndClaimShimDisabledSignal(
+        session,
+        rawErrorText,
+      );
+      const errorText = sanitizeShimText(rawErrorText);
+      if (disabledClaim.status === "lock_failed") {
+        sendError(id, -32000, disabledClaim.errorMessage);
+        discardSession(session);
+        return;
+      }
+      if (disabledClaim.status === "claimed" || SHIM_DISABLED_MARKER_RE.test(rawErrorText)) {
+        retryDaemonSessionDisabled(id, pending, candidate.label);
+        return;
+      }
       if (isModelRefusal(errorText) && session.model !== undefined) {
         retryDaemonSession(id, pending, {});
         return;
@@ -7204,6 +8575,9 @@ function discardSession(session: WSession): void {
     session.waitTimer = null;
   }
   clearAllRateLimitTimers(session);
+  if (session.sessionSecret !== null && dataDir !== "") {
+    deleteShimSession(dataDir, session.sessionSecret);
+  }
   if (session.interruptedPending) {
     resolveInterruptedPending(session, "aborted");
   }
@@ -7248,14 +8622,13 @@ function discardSession(session: WSession): void {
         pending.earlyExit = undefined;
       }
       if (pending.synthesized === true) {
-        // The bridge may still answer this id — keep swallowing it even
-        // though the map entry is gone.
         rememberSwallowedLateAnswer(id);
       }
     }
   }
   resolveInteractions(session.threadId);
   sessions.delete(session.threadId);
+  refreshLedgerWatchTimer();
   stoppingSessions.set(session.threadId, session);
   const timer = setTimeout(() => {
     if (stoppingSessions.get(session.threadId) === session) {
@@ -7263,9 +8636,6 @@ function discardSession(session: WSession): void {
     }
   }, 10000);
   timer.unref?.();
-  // The thread record survives discard: it is the rebuild source for
-  // unknown-session turns after a wrapper restart or a transient resume
-  // failure. Only an explicit thread/discard forgets it.
 }
 
 function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void {
@@ -7418,14 +8788,33 @@ function finishThreadStartAfterReconcile(
   id: JsonRpcId,
   params: Record<string, unknown>,
 ): void {
-  const poolPick = poolPickAccount(session);
+  let poolPick = poolPickAccount(session);
+  while (
+    poolPick === "picked" &&
+    session.admissionMode === "pool" &&
+    session.accountLabel !== null
+  ) {
+    session.envVars = filterEnvVars(session.baseOptions.envVars, true);
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre === null || pre.ok) {
+      break;
+    }
+    const rejected = session.accountLabel;
+    session.attemptedLabels.add(rejected);
+    poolPick = poolPickAccount(session);
+    if (poolPick === "direct") {
+      sendError(id, -32000, disabledAccountMessage(rejected), {
+        code: "AGY_ACCOUNT_DISABLED",
+      });
+      discardSession(session);
+      return;
+    }
+  }
   if (poolPick === "unoffered" || poolPick === "parked") {
     const reason =
       poolPick === "unoffered"
         ? `model ${session.model ?? "?"} is not offered by any pool account`
         : "every pool account is parked; clear a parkedReason in accounts-state.json and retry";
-    // §2.3 п.12 (ревизия 14): a thread/start refused before any account
-    // pick is journaled too — thread, model, reason.
     log(
       `thread ${session.threadId}: thread/start refused (model ${session.model ?? "default"}): ${reason}`,
     );
@@ -7445,9 +8834,6 @@ function finishThreadStartAfterReconcile(
   session.agyMode = mapPermissionMode(declared).agy;
   const launchError = buildLaunch(session);
   if (launchError !== null) {
-    // §5 п.2: an install that cannot run answers honestly — never a
-    // silent substitute binary (a bound account, or a direct/relay
-    // session whose default install is missing).
     sendError(id, -32000, `agy cannot launch: ${launchError}`);
     discardSession(session);
     return;
@@ -7455,6 +8841,33 @@ function finishThreadStartAfterReconcile(
   params.options = rewriteOptions(session, { ...session.baseOptions });
   pendingDaemonSessions.set(id, { session, kind: "start", params });
   feedLine({ jsonrpc: "2.0", id, method: "thread/start", params });
+}
+
+function resumeOnDisabledOwner(
+  session: WSession,
+  id: JsonRpcId,
+  providerThreadId: string,
+  disabledLabel: string,
+): void {
+  session.disabledMoveFrom = disabledLabel;
+  session.attemptedLabels.add(disabledLabel);
+  const { account } = freeSibling(session, disabledLabel);
+  if (account === null) {
+    const msg = disabledAccountMessage(disabledLabel);
+    log(
+      `thread ${session.threadId}: thread/resume refused (model ${session.model ?? "default"}): ${msg}`,
+    );
+    sendError(id, -32000, msg, { code: "AGY_ACCOUNT_DISABLED" });
+    discardSession(session);
+    return;
+  }
+  resumeOnSibling(
+    session,
+    id,
+    providerThreadId,
+    account,
+    `resumed conversation ${providerThreadId} belongs to disabled account ${disabledLabel}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+  );
 }
 
 function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): void {
@@ -7493,19 +8906,36 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
   session.model = resumeSelection.modelId ?? session.model;
   session.reasoningLevel =
     resumeSelection.reasoningLevel ?? session.reasoningLevel;
-  // Sticky owner: the conversation belongs to the account that made it.
-  if (dataDir !== "" && accountsEnabled(process.env)) {
-    session.accountLabel = conversationAccount(
-      loadLedger(dataDir),
-      providerThreadId,
-    );
-  }
   const declared =
     typeof session.baseOptions.permissionMode === "string"
       ? session.baseOptions.permissionMode
       : "full";
   session.declaredMode = declared;
   session.agyMode = mapPermissionMode(declared).agy;
+
+  if (dataDir !== "" && accountsEnabled(process.env)) {
+    const pinnedLabel = conversationAccount(
+      loadLedger(dataDir),
+      providerThreadId,
+    );
+    if (pinnedLabel !== null) {
+      const owner = readOwnerAdmissionStatus(dataDir, pinnedLabel);
+      setSessionAccount(session, pinnedLabel, {
+        enabledEpoch: owner.enabledEpoch,
+        install: owner.install ?? null,
+        secret: mintSessionSecret(),
+      });
+      if (!owner.enabled || !owner.inventoryPresent) {
+        resumeOnDisabledOwner(session, id, providerThreadId, pinnedLabel);
+        return;
+      }
+    } else {
+      setSessionAccount(session, null);
+    }
+  } else {
+    setSessionAccount(session, null);
+  }
+
   const initialCool = sessionAccountCooled(session);
   const initialCatalog = accountModelCatalog();
   const initialUnfit =
@@ -7546,9 +8976,20 @@ function finishThreadResume(
   providerThreadId: string,
 ): void {
   const threadId = session.threadId;
+  if (
+    dataDir !== "" &&
+    accountsEnabled(process.env) &&
+    session.accountLabel !== null
+  ) {
+    const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+    if (!owner.enabled || !owner.inventoryPresent) {
+      resumeOnDisabledOwner(session, id, providerThreadId, session.accountLabel);
+      return;
+    }
+    session.enabledEpoch = owner.enabledEpoch;
+    session.boundInstall = owner.install ?? null;
+  }
   const { cooled, untilMs } = sessionAccountCooled(session);
-  // §2.3: an owner whose catalog lacks the requested model is unfit for
-  // this resume, exactly like a cooled one — the sibling transform below.
   const catalog = accountModelCatalog();
   const ownerUnfit =
     session.model !== undefined &&
@@ -7560,23 +9001,21 @@ function finishThreadResume(
       session.model,
       Date.now(),
     ) === "unsupported";
-  const ledger = loadLedger(dataDir);
-  // §2.3 п.7: a parked owner is out on parkedReason alone — an expired
-  // cooldown must not resurrect a banned home.
-  const ownerParkedReason =
-    session.accountLabel !== null
-      ? ledger.accounts[session.accountLabel]?.parkedReason
+  const view =
+    dataDir !== "" && accountsEnabled(process.env)
+      ? withAccountsLock(dataDir, (dir) => readLockedRoutingView(dir))
+      : null;
+  const ownerEntry =
+    view !== null &&
+    session.accountLabel !== null &&
+    Object.hasOwn(view.accounts, session.accountLabel)
+      ? view.accounts[session.accountLabel]
       : undefined;
-  // §5 п.2: an owner bound to an install this host cannot run is equally
-  // unfit — the sibling transform below, or an honest error naming the
-  // install and its binary path when no sibling is free.
+  const ownerParkedReason = ownerEntry?.parkedReason;
   const ownerInstallReason =
     session.accountLabel !== null && dataDir !== ""
       ? (() => {
-          const r = resolveInstall(
-            dataDir,
-            ledger.accounts[session.accountLabel as string]?.install,
-          );
+          const r = resolveInstall(dataDir, ownerEntry?.install);
           return r.kind === "unavailable" || r.kind === "broken"
             ? r.reason
             : null;
@@ -7611,6 +9050,11 @@ function finishThreadResume(
       session.baseOptions.envVars,
       session.accountLabel !== null,
     );
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok && session.accountLabel !== null) {
+      resumeOnDisabledOwner(session, id, providerThreadId, session.accountLabel);
+      return;
+    }
     const launchError = buildLaunch(session);
     if (launchError !== null) {
       sendError(id, -32000, `agy cannot launch: ${launchError}`);
@@ -7626,17 +9070,11 @@ function finishThreadResume(
     feedLine({ jsonrpc: "2.0", id, method: "thread/resume", params });
     return;
   }
-  // The owner is cooling, parked, or cannot serve the model: the resume
-  // becomes a fresh thread on a free sibling, and the first turn rides a
-  // handoff prompt (spec §7 / §2.3).
   const { account } = freeSibling(session, session.accountLabel);
   log(
     `thread ${threadId}: resume owner ${session.accountLabel} ${ownerParkedReason !== undefined ? `parked (${ownerParkedReason})` : ownerInstallReason !== null ? `install unavailable (${ownerInstallReason})` : ownerUnfit ? `does not offer ${session.model ?? "?"}` : `cools until ${new Date(untilMs).toISOString()}`}; sibling ${account?.label ?? "none"}`,
   );
   if (account === null) {
-    // §5 п.2: an install-bound owner with no free sibling fails with the
-    // install name and binary path — resuming it on another install's
-    // binary is the substitution the contract forbids.
     if (ownerInstallReason !== null) {
       sendError(
         id,
@@ -7646,19 +9084,16 @@ function finishThreadResume(
       discardSession(session);
       return;
     }
-    // §2.3 п.7: a parked owner is never touched — with no free sibling the
-    // resume fails honestly instead of launching agy on the banned home.
     if (ownerParkedReason !== undefined) {
-      const eligible = listAccounts(dataDir).filter(
-        (a) => accountPriority(ledger.accounts[a.label]) > 0,
-      );
+      const enabledAccounts = listAccounts(dataDir).filter((a) => {
+        const e = view !== null && Object.hasOwn(view.accounts, a.label) ? view.accounts[a.label] : undefined;
+        return e?.enabled === true && e.inventoryPresent === true;
+      });
       sendError(
         id,
         -32000,
-        eligible.length > 0 &&
-          eligible.every(
-            (a) => ledger.accounts[a.label]?.parkedReason !== undefined,
-          )
+        enabledAccounts.length > 0 &&
+          enabledAccounts.every((a) => view?.accounts[a.label]?.parkedReason !== undefined)
           ? "every pool account is parked; clear a parkedReason in accounts-state.json and retry"
           : `account ${session.accountLabel} is parked (${ownerParkedReason}); unpark it in accounts-state.json and retry`,
       );
@@ -7670,6 +9105,11 @@ function finishThreadResume(
       session.baseOptions.envVars,
       session.accountLabel !== null,
     );
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: true });
+    if (pre !== null && !pre.ok && session.accountLabel !== null) {
+      resumeOnDisabledOwner(session, id, providerThreadId, session.accountLabel);
+      return;
+    }
     const launchError = buildLaunch(session);
     if (launchError !== null) {
       sendError(id, -32000, `agy cannot launch: ${launchError}`);
@@ -7909,9 +9349,10 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   const activeBlock = session.rateLimitBlocks[incomingGroup];
   if (activeBlock !== undefined) {
     if (session.accountLabel !== null && dataDir !== "") {
-      const ownerEntry = loadLedger(dataDir).accounts[session.accountLabel];
-      const { untilMs: cooldownUntil } = sessionAccountCooled(
-        session,
+      const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+      const ownerDisabled = !owner.enabled || !owner.inventoryPresent;
+      const cooldownUntil = effectiveGroupCooldownUntilMs(
+        owner.entry,
         incomingGroup,
       );
       const siblingFree =
@@ -7923,7 +9364,9 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
           models: accountModelCatalog(),
         }).picked !== null;
       if (
-        (ownerEntry?.parkedReason === undefined &&
+        ownerDisabled ||
+        (!ownerDisabled &&
+          owner.entry?.parkedReason === undefined &&
           Date.now() >= cooldownUntil) ||
         siblingFree
       ) {
@@ -7961,12 +9404,34 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   }
 
   if (sessionIdle) {
+    if (
+      dataDir !== "" &&
+      accountsEnabled(process.env) &&
+      session.accountLabel !== null
+    ) {
+      const owner = readOwnerAdmissionStatus(dataDir, session.accountLabel);
+      if (!owner.enabled || !owner.inventoryPresent) {
+        const queued: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
+        const turnPrompt = promptText(params.input as PromptItem[] | undefined);
+        session.disabledMoveFrom = session.accountLabel;
+        if (isKeepalivePrompt(turnPrompt)) {
+          skipKeepaliveOnDisabled(session, queued);
+          return;
+        }
+        session.pendingConsume = queued;
+        startRotation(
+          session,
+          "disabled",
+          disabledAccountMessage(session.accountLabel),
+        );
+        return;
+      }
+    }
+
     const { cooled } = sessionAccountCooled(session, incomingGroup);
-    // §2.3 п.7: parked counts on parkedReason alone — an expired cooldown
-    // must not let a turn through to a banned home.
     const ownerEntry =
       dataDir !== "" && session.accountLabel !== null
-        ? loadLedger(dataDir).accounts[session.accountLabel]
+        ? readOwnerAdmissionStatus(dataDir, session.accountLabel).entry
         : undefined;
     if (cooled || ownerEntry?.parkedReason !== undefined) {
       const isActiveEligibilityCool =
@@ -8003,14 +9468,35 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             drainQueue(session);
             return;
           }
+          const refreshedOwner =
+            dataDir !== "" && session.accountLabel !== null
+              ? readOwnerAdmissionStatus(dataDir, session.accountLabel)
+              : null;
+          if (
+            refreshedOwner !== null &&
+            (!refreshedOwner.enabled || !refreshedOwner.inventoryPresent)
+          ) {
+            session.disabledMoveFrom = session.accountLabel;
+            const heldPrompt = promptText(
+              held.params.input as PromptItem[] | undefined,
+            );
+            if (isKeepalivePrompt(heldPrompt)) {
+              skipKeepaliveOnDisabled(session, held);
+              return;
+            }
+            session.pendingConsume = held;
+            startRotation(
+              session,
+              "disabled",
+              disabledAccountMessage(session.accountLabel ?? "unknown"),
+            );
+            return;
+          }
           const { cooled: stillCooled } = sessionAccountCooled(
             session,
             incomingGroup,
           );
-          const refreshedEntry =
-            dataDir !== "" && session.accountLabel !== null
-              ? loadLedger(dataDir).accounts[session.accountLabel]
-              : undefined;
+          const refreshedEntry = refreshedOwner?.entry;
           if (!stillCooled && refreshedEntry?.parkedReason === undefined) {
             clearRateLimitGroup(session, incomingGroup);
             if (session.needsHandoff) {
@@ -8237,9 +9723,25 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
     // not exclude a sibling whose quota came back.
     endRotationCycle(session);
   }
-  // PLUG-310: a raw steer rides queuedInputs into the bridge's reconcile
-  // carrying the daemon's static launch spec (env:{}) — the rebuilt session
-  // then spawns the shim WITHOUT AGY_SHIM_* and it exits 2.
+  if (session.admissionMode === "pool" && session.accountLabel !== null && dataDir !== "") {
+    const pre = preAdmitAcpAttempt(session, { mintNewSecret: false });
+    if (pre !== null && !pre.ok && !session.bridgeTurnBusy) {
+      session.disabledMoveFrom = session.accountLabel;
+      const steerPrompt = promptText(params.input as PromptItem[] | undefined);
+      const steerTurn: QueuedDaemonTurn = { kind: "daemon", requestId: id, params };
+      if (isKeepalivePrompt(steerPrompt)) {
+        skipKeepaliveOnDisabled(session, steerTurn);
+        return;
+      }
+      session.pendingConsume = steerTurn;
+      startRotation(
+        session,
+        "disabled",
+        disabledAccountMessage(session.accountLabel),
+      );
+      return;
+    }
+  }
   params.options = rewriteOptions(session, optionsRecord(params.options));
   session.lastAttemptGroup = quotaGroupOfModel(
     session.model,
@@ -8653,11 +10155,18 @@ export const experimental_providerBridge = {
       clearInterval(eventsDrainTimer);
       eventsDrainTimer = null;
     }
+    if (ledgerWatchTimer !== null) {
+      clearInterval(ledgerWatchTimer);
+      ledgerWatchTimer = null;
+    }
     for (const session of [...sessions.values(), ...stoppingSessions.values()]) {
       if (session.waitTimer !== null) {
         clearTimeout(session.waitTimer);
       }
       clearAllRateLimitTimers(session);
+      if (session.sessionSecret !== null && dataDir !== "") {
+        deleteShimSession(dataDir, session.sessionSecret);
+      }
     }
     reapOrphanShims();
     sweepStaleStderrLogs();
