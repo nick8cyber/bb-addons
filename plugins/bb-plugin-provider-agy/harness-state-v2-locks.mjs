@@ -14,6 +14,7 @@ import {
   reconcileAccountQuotaCooldown, rememberConversation, saveLedger, TOS_DISABLED_COOLDOWN_UNTIL_MS,
 } from "./src/accounts.ts";
 import { withAccountsLock } from "./src/pool-files.ts";
+import { toPoolError } from "./src/pool-ops.ts";
 import { loadPoolLedger, mutatePoolState, readPoolState, withAccountSpawnGate } from "./src/pool-state.ts";
 
 const shared = "accounts-state.json";
@@ -409,6 +410,7 @@ test("without node:sqlite every pool operation fails with the minimum Node versi
     import { withAccountsLock } from "./src/pool-files.ts";
     import { mutatePoolState, readPoolState } from "./src/pool-state.ts";
     import { loadLedger, saveLedger } from "./src/accounts.ts";
+    import { toPoolError } from "./src/pool-ops.ts";
     const [dir] = process.argv.slice(1);
     const results = {};
     for (const [name, run] of Object.entries({
@@ -422,7 +424,7 @@ test("without node:sqlite every pool operation fails with the minimum Node versi
       }),
     })) {
       try { run(); results[name] = { ok: true }; }
-      catch (error) { results[name] = { code: error.code, message: error.message }; }
+      catch (error) { results[name] = { code: error.code, message: error.message, rpc: toPoolError(error) }; }
     }
     process.stdout.write(JSON.stringify({ version: process.version, results }));
   `;
@@ -444,6 +446,7 @@ test("without node:sqlite every pool operation fails with the minimum Node versi
         `account pool requires Node >= 22.18.0 (22.x) or >= 23.6.0 (node:sqlite and type stripping without a flag); running ${version}`,
         where,
       );
+      assert.deepEqual(result.rpc, { code: "IO_ERROR", message: result.message }, `${where}: RPC keeps the version`);
     }
     assert.equal(readFileSync(join(dir, shared), "utf8"), before, `${runtime}: no unlocked write`);
     assert.throws(() => statSync(join(dir, "accounts-state.lock.sqlite")), { code: "ENOENT" }, runtime);
@@ -457,6 +460,7 @@ test("without node:sqlite every pool operation fails with the minimum Node versi
   try { withAccountsLock(dir, () => "ran unlocked"); } catch (error) { caught = error; }
   assert.equal(caught?.code, "IO_ERROR");
   assert.equal(caught.message, "Could not open the account pool lock");
+  assert.deepEqual(toPoolError(caught), { code: "IO_ERROR", message: "Could not open the account pool lock" });
 });
 
 test("scripts on a Node below the minimum name it before any .ts import, and every place states the same minimum", async (t) => {
