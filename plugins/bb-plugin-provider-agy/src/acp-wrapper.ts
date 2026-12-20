@@ -105,6 +105,8 @@ import {
   readLockedRoutingView,
   readOwnerAdmissionStatus,
   sessionKeyOfSecret,
+  verifyAccountSpawnLease,
+  withAccountSpawnGate,
   type PreAdmitResult,
 } from "./pool-state.js";
 import {
@@ -298,6 +300,19 @@ function waitTestFilePause(pauseEnvKey: string, readyEnvKey?: string): void {
   }
 }
 
+/**
+ * Test-only pause right before the admission transaction of an account
+ * `agy models` probe (spec §3.3; harness-admission). The ready file receives
+ * the probed label so a harness can toggle exactly that account.
+ */
+function waitModelsProbePause(label: string): void {
+  if (!process.env.AGY_TEST_MODELS_SPAWN_PAUSE_FILE) return;
+  const readyFile = process.env.AGY_TEST_MODELS_SPAWN_READY_FILE;
+  if (readyFile) {
+    try { writeFileSync(readyFile, `${label}\n`); } catch {}
+  }
+  waitTestFilePause("AGY_TEST_MODELS_SPAWN_PAUSE_FILE");
+}
 
 /**
  * Test-only pause right before the pre-admission read of a session's account
@@ -2619,6 +2634,8 @@ function maintenanceEnvAndArgs(): {
   label: string | null;
   bin: string | null;
   blockReason: string | null;
+  enabledEpoch: number;
+  install: string | undefined;
 } {
   const env: Record<string, string> = {};
   const args: string[] = [];
@@ -2643,6 +2660,8 @@ function maintenanceEnvAndArgs(): {
           label: account.label,
           bin: null,
           blockReason: resolution.reason,
+          enabledEpoch: account.enabledEpoch,
+          install: account.install,
         };
       }
       if (resolution.kind === "bin") {
@@ -2668,6 +2687,8 @@ function maintenanceEnvAndArgs(): {
             ? resolution.bin
             : resolveAgyCommand(process.env),
         blockReason: null,
+        enabledEpoch: account.enabledEpoch,
+        install: account.install,
       };
     }
     // As in main: when no enabled account can take the probe (all parked
@@ -2688,6 +2709,8 @@ function maintenanceEnvAndArgs(): {
           label: null,
           bin: null,
           blockReason: resolution.reason,
+          enabledEpoch: 0,
+          install: undefined,
         };
       }
       if (resolution.kind === "bin") {
@@ -2710,6 +2733,8 @@ function maintenanceEnvAndArgs(): {
             ? resolution.bin
             : resolveAgyCommand(process.env),
         blockReason: null,
+        enabledEpoch: 0,
+        install: undefined,
       };
     }
     const resolution = resolveInstall(dataDir, undefined);
@@ -2724,6 +2749,8 @@ function maintenanceEnvAndArgs(): {
         label: null,
         bin: null,
         blockReason: resolution.reason,
+        enabledEpoch: 0,
+        install: undefined,
       };
     }
     if (resolution.kind === "bin") {
@@ -2737,6 +2764,8 @@ function maintenanceEnvAndArgs(): {
         label: null,
         bin: resolution.bin,
         blockReason: null,
+        enabledEpoch: 0,
+        install: undefined,
       };
     }
   }
@@ -2747,6 +2776,8 @@ function maintenanceEnvAndArgs(): {
     label: null,
     bin: resolveAgyCommand(process.env),
     blockReason: null,
+    enabledEpoch: 0,
+    install: undefined,
   };
 }
 
@@ -2838,27 +2869,46 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
   return new Promise((resolve) => {
     // §2.3 п.1 (ревизия 13.2): `agy models` takes no --gemini-dir — the
     // account is addressed through HOME, like the per-account probes.
-    const { env, home, bin, blockReason } = maintenanceEnvAndArgs();
+    const { env, home, label, bin, blockReason, enabledEpoch, install } =
+      maintenanceEnvAndArgs();
     if (bin === null) {
       log(`models query skipped: ${blockReason ?? "install unavailable"}`);
       resolve([]);
       return;
     }
-    let child;
+    const spawnEnv = {
+      ...process.env,
+      ...env,
+      ...(home !== null ? { HOME: home } : {}),
+    };
+    const attempt =
+      label !== null && dataDir !== ""
+        ? {
+            label,
+            enabledEpoch,
+            ...(install !== undefined ? { install } : {}),
+            attemptId: randomUUID(),
+          }
+        : null;
+    let child: ChildProcess;
+    if (attempt !== null) waitModelsProbePause(attempt.label);
     try {
-      child = spawn(
-        bin,
-        ["models"],
-        {
-          env: {
-            ...process.env,
-            ...env,
-            ...(home !== null ? { HOME: home } : {}),
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-    } catch {
+      child =
+        attempt !== null
+          ? withAccountSpawnGate(dataDir, attempt, () =>
+              spawn(bin, ["models"], {
+                env: spawnEnv,
+                stdio: ["ignore", "pipe", "pipe"],
+              }),
+            )
+          : spawn(bin, ["models"], {
+              env: spawnEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+    } catch (err) {
+      if (err instanceof PoolStateError) {
+        log(`models query blocked (${err.code}): ${err.message}`);
+      }
       resolve([]);
       return;
     }
@@ -2884,6 +2934,22 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      // The lease check is a pool transaction; one failing (BUSY /
+      // IO_ERROR) discards the answer instead of throwing out of the
+      // child's close event.
+      let leaseHeld = true;
+      try {
+        leaseHeld = attempt === null || verifyAccountSpawnLease(dataDir, attempt);
+      } catch (error) {
+        log(`models query discarded: lease check failed: ${errorMessageOf(error)}`);
+        resolve([]);
+        return;
+      }
+      if (attempt !== null && !leaseHeld) {
+        log(`models query discarded: lease invalidated for ${attempt.label}`);
+        resolve([]);
+        return;
+      }
       const raw = parseAgyModelsOutput(stdout);
       if (raw.length === 0) {
         log(
@@ -3184,20 +3250,43 @@ function pumpModelProbes(): void {
       break;
     }
     modelProbes.queued.delete(label);
-    const account = accountByLabel(listAccounts(dataDir), label);
+    // The pump also runs from a finished probe's close event: a failure
+    // here drops this label's probe (logged; the per-label throttle lets a
+    // later read queue it again) instead of throwing out of that event.
+    // The account list is a plain directory read without the pool lock;
+    // the pool transaction (BUSY / IO_ERROR) is the probe's own admission
+    // read in runModelProbe below.
+    let account: AccountHome | null;
+    try {
+      account = accountByLabel(listAccounts(dataDir), label);
+    } catch (error) {
+      log(`models probe for ${label} dropped: ${errorMessageOf(error)}`);
+      continue;
+    }
     if (account === null) {
       continue;
     }
     modelProbes.running += 1;
-    runModelProbe(account, () => {
+    let finished = false;
+    const done = (): void => {
+      if (finished) {
+        return;
+      }
+      finished = true;
       modelProbes.running -= 1;
       pumpModelProbes();
-      if (modelProbes.running === 0 && modelProbes.queued.size === 0) {
-        for (const waiter of modelProbes.waiters.splice(0)) {
-          waiter();
-        }
-      }
-    });
+    };
+    try {
+      runModelProbe(account, done);
+    } catch (error) {
+      log(`models probe for ${label} dropped: ${errorMessageOf(error)}`);
+      done();
+    }
+  }
+  if (modelProbes.running === 0 && modelProbes.queued.size === 0) {
+    for (const waiter of modelProbes.waiters.splice(0)) {
+      waiter();
+    }
   }
 }
 
@@ -3211,14 +3300,21 @@ function probeStderrTail(stderr: string): string {
 
 function runModelProbe(account: AccountHome, done: () => void): void {
   modelProbeLastAtMs.set(account.label, Date.now());
-  // §6 п.6: the probe runs the account's own install binary — never the
-  // default's — and an unavailable install does not spawn at all (§5 п.3).
+  const owner =
+    dataDir !== "" ? readOwnerAdmissionStatus(dataDir, account.label) : null;
+  if (
+    owner !== null &&
+    (!owner.enabled ||
+      !owner.inventoryPresent ||
+      owner.entry?.parkedReason !== undefined ||
+      !owner.locallyAvailable)
+  ) {
+    done();
+    return;
+  }
   const resolution =
     dataDir !== ""
-      ? resolveInstall(
-          dataDir,
-          loadLedger(dataDir).accounts[account.label]?.install,
-        )
+      ? resolveInstall(dataDir, owner?.install)
       : ({ kind: "legacy" } as InstallResolution);
   if (
     resolution.kind === "unavailable" ||
@@ -3232,10 +3328,17 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     resolution.kind === "bin"
       ? resolution.bin
       : resolveAgyCommand(process.env);
+  const attempt =
+    dataDir !== ""
+      ? {
+          label: account.label,
+          enabledEpoch: owner?.enabledEpoch ?? 0,
+          ...(owner?.install !== undefined ? { install: owner.install } : {}),
+          attemptId: randomUUID(),
+        }
+      : null;
   let child: ChildProcess;
   try {
-    // §2.3 п.1 (ревизия 13.2): --gemini-dir exists only on `agy acp`;
-    // `agy models` is addressed through the account's HOME (plus its proxy).
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...(resolution.kind === "bin" ? resolution.env : {}),
@@ -3252,16 +3355,25 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     };
     delete childEnv.GEMINI_API_KEY;
     delete childEnv.GOOGLE_GEMINI_BASE_URL;
-    child = spawn(
-      bin,
-      ["models"],
-      {
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-  } catch {
-    log(`models probe for ${account.label} failed: spawn error`);
+    if (attempt !== null) waitModelsProbePause(attempt.label);
+    child =
+      attempt !== null
+        ? withAccountSpawnGate(dataDir, attempt, () =>
+            spawn(bin, ["models"], {
+              env: childEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            }),
+          )
+        : spawn(bin, ["models"], {
+            env: childEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+  } catch (err) {
+    if (err instanceof PoolStateError) {
+      log(`models probe for ${account.label} blocked (${err.code}): ${err.message}`);
+    } else {
+      log(`models probe for ${account.label} failed: spawn error`);
+    }
     done();
     return;
   }
@@ -3287,27 +3399,49 @@ function runModelProbe(account: AccountHome, done: () => void): void {
   });
   child.on("close", (code) => {
     clearTimeout(timer);
-    const raw = parseAgyModelsOutput(stdout);
-    // An empty or failed answer never overwrites a previous valid record.
-    if (raw.length > 0) {
-      saveAccountModelRecord(dataDir, account.label, raw);
-      if (
-        modelCatalog !== null &&
-        raw.some((r) => !modelCatalog!.raw.some((m) => m.id === r.id))
-      ) {
-        modelCatalog = null;
-        try {
-          unlinkSync(modelDiskCachePath());
-        } catch {}
+    // The lease check, the owner read-back and the catalog write are pool
+    // transactions: one failing (BUSY / IO_ERROR) drops this probe's answer
+    // (logged) and still frees its slot, instead of throwing out of the
+    // child's close event.
+    try {
+      if (attempt !== null) {
+        if (!verifyAccountSpawnLease(dataDir, attempt)) {
+          log(`models probe for ${account.label} discarded: lease invalidated`);
+          done();
+          return;
+        }
+        const afterOwner = readOwnerAdmissionStatus(dataDir, account.label);
+        if (afterOwner.entry?.parkedReason !== undefined) {
+          log(`models probe for ${account.label} discarded: account parked`);
+          done();
+          return;
+        }
       }
-      log(`models catalog for ${account.label}: ${raw.length} entries`);
-    } else {
-      log(
-        `models probe for ${account.label} failed: exit ${code ?? "signal"}` +
-          (stderr.trim() !== "" ? ` — ${probeStderrTail(stderr)}` : ""),
-      );
+      const raw = parseAgyModelsOutput(stdout);
+      // An empty or failed answer never overwrites a previous valid record.
+      if (raw.length > 0) {
+        saveAccountModelRecord(dataDir, account.label, raw);
+        if (
+          modelCatalog !== null &&
+          raw.some((r) => !modelCatalog!.raw.some((m) => m.id === r.id))
+        ) {
+          modelCatalog = null;
+          try {
+            unlinkSync(modelDiskCachePath());
+          } catch {}
+        }
+        log(`models catalog for ${account.label}: ${raw.length} entries`);
+      } else {
+        log(
+          `models probe for ${account.label} failed: exit ${code ?? "signal"}` +
+            (stderr.trim() !== "" ? ` — ${probeStderrTail(stderr)}` : ""),
+        );
+      }
+      done();
+    } catch (error) {
+      log(`models probe for ${account.label} dropped: ${errorMessageOf(error)}`);
+      done();
     }
-    done();
   });
 }
 
@@ -3349,11 +3483,13 @@ function maybeProbeCatalog(label: string): void {
   if (now - (modelProbeLastAtMs.get(label) ?? 0) < MODEL_PROBE_MIN_INTERVAL_MS) {
     return;
   }
-  const ledger = loadLedger(dataDir);
-  if (ledger.accounts[label]?.parkedReason !== undefined) {
-    return;
-  }
-  if (!locallyAvailable(ledger, label)) {
+  const owner = readOwnerAdmissionStatus(dataDir, label);
+  if (
+    !owner.enabled ||
+    !owner.inventoryPresent ||
+    owner.entry?.parkedReason !== undefined ||
+    !owner.locallyAvailable
+  ) {
     return;
   }
   const account = accountByLabel(listAccounts(dataDir), label);

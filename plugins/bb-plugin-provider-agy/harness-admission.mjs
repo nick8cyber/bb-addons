@@ -595,6 +595,100 @@ test("ACP instances (1)-(3) & (5)-(6): byte-identical env keeps PID, kill rebuil
   w.close();
 });
 
+test("Direct stream-json, agy models, and /usage admission gates + epoch bump rejection", async (t) => {
+  // Pause before spawn in stream-json with disable -> enable -> old epoch rejected!
+  const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["s1", "s2"]);
+  const spawnPause = join(dir, "sj-spawn.pause");
+  writeFileSync(spawnPause, "1");
+  // The bridge writes this file once it stands at the pre-spawn pause, i.e.
+  // after the spawn was pre-admitted under the current enabledEpoch.
+  const spawnReady = join(dir, "sj-spawn.ready");
+  // A launch the spawn gate let through is killed by the lease check right
+  // after spawn, before it reads any input, so the transcript alone cannot
+  // show it. The fake logs every launch at startup, and the post-spawn pause
+  // holds such a launch alive long enough to log itself. Only stream-json
+  // session children count here; `agy models` and `/usage` probes pass their
+  // own gates (covered by the probe tests).
+  const postSpawnPause = join(dir, "sj-post-spawn.pause");
+  writeFileSync(postSpawnPause, "1");
+  const launches = join(dir, "sj-launches.ndjson");
+  writeFileSync(launches, "");
+  const launchesOn = (home) =>
+    readNdjson(launches).filter((l) => l.home === home && l.argv.includes("stream-json"));
+
+  const runner = join(dir, "sj-runner.mjs");
+  writeFileSync(
+    runner,
+    `
+import { createInterface } from "node:readline";
+import { experimental_providerBridge as bridge } from ${JSON.stringify(hostUrl)};
+bridge.start({ pluginId: "provider-agy", dataDir: ${JSON.stringify(dir)}, tempDir: ${JSON.stringify(dir)} });
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  bridge.handleLine(line);
+});
+rl.on("close", () => {
+  bridge.onClose?.();
+  process.exit(0);
+});
+`,
+  );
+  const proc = spawn(process.execPath, [runner], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      AGY_TRANSPORT: "stream-json",
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+      AGY_TEST_STREAM_JSON_SPAWN_PAUSE_FILE: spawnPause,
+      AGY_TEST_STREAM_JSON_SPAWN_READY_FILE: spawnReady,
+      AGY_TEST_STREAM_JSON_POST_SPAWN_PAUSE_FILE: postSpawnPause,
+      AGY_FAKE_LAUNCHES: launches,
+    },
+  });
+  t.after(() => { try { proc.kill("SIGTERM"); } catch {} });
+  const outMsgs = [];
+  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  rl.on("line", (l) => {
+    if (!l.trim()) return;
+    try { outMsgs.push(JSON.parse(l)); } catch {}
+  });
+  const send = (m) => proc.stdin.write(`${JSON.stringify(m)}\n`);
+
+  send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+  await waitFor(() => outMsgs.some((m) => m.id === 1), 5_000, "sj init");
+
+  send({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "thread/start",
+    params: { threadId: "t-sj", cwd: ws, options: fullOpts("gemini-4-neon"), instructionMode: "append" },
+  });
+  await waitFor(() => existsSync(spawnReady), 10_000, "sj spawn pause reached");
+  assert.equal(readFileSync(spawnReady, "utf8").trim(), "s1", "the paused spawn is on s1");
+  mutatePoolState(dir, { kind: "setEnabled", label: "s1", enabled: false });
+  mutatePoolState(dir, { kind: "setEnabled", label: "s1", enabled: true });
+  unlinkSync(spawnPause);
+  await waitFor(
+    () => outMsgs.some((m) => m.id === 2) || launchesOn("s1").length > 0,
+    10_000,
+    "sj threadStart reply or a launch on s1",
+  );
+  unlinkSync(postSpawnPause);
+  await waitFor(() => outMsgs.some((m) => m.id === 2), 10_000, "sj threadStart reply");
+  const r2 = outMsgs.find((m) => m.id === 2);
+  assert.ok(r2.error !== undefined, "stale enabledEpoch after disable->enable rejected by spawn gate");
+  assert.equal(r2.error?.data?.code, "AGY_ACCOUNT_DISABLED");
+  assert.equal(launchesOn("s1").length, 0, `0 fake agy launches on s1 under the stale epoch: ${JSON.stringify(launchesOn("s1"))}`);
+  assert.equal(readNdjson(transcript).filter((l) => l.home === "s1").length, 0, "0 fake agy spawns on stale epoch");
+  try { proc.kill("SIGTERM"); } catch {}
+  await new Promise((r) => proc.once("close", r));
+});
+
 // enabledEpoch at the shim's own barriers: a disable -> enable bumps the
 // account's epoch, so a shim launched for the old one must neither start
 // agy nor send a prompt, while a shim for the new epoch runs normally.
@@ -1038,11 +1132,299 @@ test("SQLite BUSY during disabled-signal verification emits single terminal erro
   w.close();
 });
 
+test("agy models probes: a pause before admission with disable->enable rejects the old epoch with 0 fake agy runs (ACP catalog and stream-json model list)", async (t) => {
+  // ACP per-account catalog probe (runModelProbe) during thread/start.
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["m1", "m2"], { seedModels: false });
+    const pause = join(dir, "models.pause");
+    const ready = join(dir, "models.ready");
+    writeFileSync(pause, "1");
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+      AGY_TEST_MODELS_SPAWN_PAUSE_FILE: pause,
+      AGY_TEST_MODELS_SPAWN_READY_FILE: ready,
+    });
+    await w.init();
+    w.send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "thread/start",
+      params: { threadId: "t-models", cwd: ws, options: { model: "fake-model", permissionMode: "full" }, instructionMode: "append" },
+    });
+    await waitFor(() => existsSync(ready), 10_000, "ACP models probe reached the admission pause");
+    const paused = readFileSync(ready, "utf8").trim();
+    assert.ok(["m1", "m2"].includes(paused), paused);
+    const other = paused === "m1" ? "m2" : "m1";
+    // Another process commits disable and enable before the probe enters admission.
+    mutatePoolState(dir, { kind: "setEnabled", label: paused, enabled: false });
+    mutatePoolState(dir, { kind: "setEnabled", label: paused, enabled: true });
+    unlinkSync(pause);
+    await waitFor(() => w.replies(1).length === 1, 15_000, "t-models reply");
+    await waitFor(
+      () => readNdjson(transcript).some((l) => l.__models === true && l.home === other),
+      10_000,
+      "the other account is still probed",
+    );
+    const models = readNdjson(transcript).filter((l) => l.__models === true);
+    assert.equal(models.filter((l) => l.home === paused).length, 0, "0 agy models runs on the stale epoch");
+    const logText = readFileSync(join(dir, "acp-wrapper.log"), "utf8");
+    assert.match(logText, new RegExp(`models probe for ${paused} blocked \\(AGY_ACCOUNT_DISABLED\\)`, "u"));
+    w.close();
+  }
+
+  // stream-json model list (listAgyModels) on the picked pool account.
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["s1", "s2"]);
+    const pause = join(dir, "sj-models.pause");
+    const ready = join(dir, "sj-models.ready");
+    writeFileSync(pause, "1");
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_TRANSPORT: "stream-json",
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+      AGY_TEST_MODELS_SPAWN_PAUSE_FILE: pause,
+      AGY_TEST_MODELS_SPAWN_READY_FILE: ready,
+    });
+    w.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+    await waitFor(() => w.replies(1).length === 1, 10_000, "sj init");
+    w.send({ jsonrpc: "2.0", id: 2, method: "model/list", params: { cwd: ws } });
+    await waitFor(() => existsSync(ready), 10_000, "stream-json models probe reached the admission pause");
+    const paused = readFileSync(ready, "utf8").trim();
+    assert.equal(paused, "s1");
+    mutatePoolState(dir, { kind: "setEnabled", label: paused, enabled: false });
+    mutatePoolState(dir, { kind: "setEnabled", label: paused, enabled: true });
+    unlinkSync(pause);
+    await waitFor(() => w.replies(2).length === 1, 10_000, "model/list reply");
+    assert.equal(readNdjson(transcript).filter((l) => l.__models === true && l.home === paused).length, 0,
+      "0 agy models runs on the stale epoch");
+    w.close();
+  }
+});
+
+// §3.3, §6: a manual `model/list` from the client probes `agy models` on the
+// pool accounts (ACP: the union of the per-account catalogs; stream-json: the
+// picked account's list). A disabled account is left out — 0 `agy models`
+// runs on it — while the enabled ones are probed.
+test("agy models probes: a manual model/list leaves a disabled account out (ACP per-account catalog and stream-json model list)", async (t) => {
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["m1", "m2", "m3"], { seedModels: false });
+    mutatePoolState(dir, { kind: "setEnabled", label: "m2", enabled: false });
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    await w.init();
+    w.send({ jsonrpc: "2.0", id: 1, method: "model/list", params: { cwd: ws } });
+    await waitFor(() => w.replies(1).length === 1, 30_000, "ACP model/list reply");
+    assert.equal(w.replies(1)[0].error, undefined, JSON.stringify(w.replies(1)[0].error));
+    const models = readNdjson(transcript).filter((l) => l.__models === true);
+    assert.equal(models.filter((l) => l.home === "m2").length, 0, "ACP: 0 agy models runs on the disabled m2");
+    assert.ok(models.some((l) => l.home === "m1"), "ACP: m1 probed");
+    assert.ok(models.some((l) => l.home === "m3"), "ACP: m3 probed");
+    assert.equal(readNdjson(transcript).filter((l) => l.home === "m2").length, 0, "ACP: no agy run of any kind on m2");
+    w.close();
+  }
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["s1", "s2"]);
+    mutatePoolState(dir, { kind: "setEnabled", label: "s1", enabled: false });
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_TRANSPORT: "stream-json",
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    w.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+    await waitFor(() => w.replies(1).length === 1, 10_000, "sj init");
+    w.send({ jsonrpc: "2.0", id: 2, method: "model/list", params: { cwd: ws } });
+    await waitFor(() => w.replies(2).length === 1, 15_000, "stream-json model/list reply");
+    assert.equal(w.replies(2)[0].error, undefined, JSON.stringify(w.replies(2)[0].error));
+    const models = readNdjson(transcript).filter((l) => l.__models === true);
+    assert.equal(models.filter((l) => l.home === "s1").length, 0, "stream-json: 0 agy models runs on the disabled s1");
+    assert.ok(models.some((l) => l.home === "s2"), "stream-json: the list comes from s2");
+    w.close();
+  }
+});
+
+// §5: the catalog query keeps its old semantics on a fully cooled pool. main's
+// pickAccount fell back to the account whose window opens first, so the
+// single-account `agy models` query (and the ACP cold session/new probe behind
+// it) still ran on that account instead of being skipped.
+test("agy models probes: a fully cooled pool still probes on the account whose window opens first (ACP cold catalog and stream-json model list)", async (t) => {
+  const { loadLedger, markAccountQuotaCooldown, saveLedger } = await import("./src/accounts.ts");
+  const coolBoth = (dir, label, untilMs) => {
+    const ledger = loadLedger(dir);
+    markAccountQuotaCooldown(ledger, label, untilMs, "⚠ Individual quota reached. Resets in 1h.", "gemini-4-neon");
+    markAccountQuotaCooldown(ledger, label, untilMs, "⚠ Individual quota reached. Resets in 1h.", "claude-opus-5-5");
+    saveLedger(dir, ledger);
+  };
+  {
+    // No account catalog can be built (every per-account `agy models` fails), so
+    // model/list falls back to the single-account query and the cold ACP probe.
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["m1", "m2"], { seedModels: false });
+    writeFileSync(fakeCtl, JSON.stringify({ modelsFailByLabel: { m1: "boom", m2: "boom" } }));
+    const now = Date.now();
+    coolBoth(dir, "m1", now + 7_200_000);
+    coolBoth(dir, "m2", now + 3_600_000);
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    await w.init();
+    w.send({ jsonrpc: "2.0", id: 1, method: "model/list", params: { cwd: ws } });
+    await waitFor(() => w.replies(1).length === 1, 30_000, "ACP model/list reply");
+    assert.equal(w.replies(1)[0].error, undefined, JSON.stringify(w.replies(1)[0].error));
+    const coldProbes = readNdjson(transcript).filter((l) => l.method === "session/new");
+    assert.deepEqual(coldProbes.map((l) => l.home), ["m2"],
+      "ACP: the cold catalog probe runs on m2, whose window opens first");
+    const ids = w.replies(1)[0].result.models.map((m) => m.id);
+    assert.ok(ids.length > 0, "ACP: model/list names the models from the cold probe");
+    const logText = readFileSync(join(dir, "acp-wrapper.log"), "utf8");
+    assert.doesNotMatch(logText, /models query skipped/u, "ACP: the catalog query is not skipped");
+    w.close();
+  }
+  {
+    const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["s1", "s2"]);
+    const now = Date.now();
+    coolBoth(dir, "s1", now + 7_200_000);
+    coolBoth(dir, "s2", now + 3_600_000);
+    const w = spawnAcpWrapperWorker(t, dir, {
+      AGY_TRANSPORT: "stream-json",
+      AGY_PATH: fakeBin,
+      AGY_CLIPROXY: "0",
+      AGY_ACCOUNTS: "1",
+      AGY_QUOTA_PROBE: "0",
+      AGY_FAKE_TRANSCRIPT: transcript,
+      AGY_FAKE_CONTROL: fakeCtl,
+    });
+    w.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+    await waitFor(() => w.replies(1).length === 1, 10_000, "sj init");
+    w.send({ jsonrpc: "2.0", id: 2, method: "model/list", params: { cwd: ws } });
+    await waitFor(() => w.replies(2).length === 1, 15_000, "stream-json model/list reply");
+    assert.equal(w.replies(2)[0].error, undefined, JSON.stringify(w.replies(2)[0].error));
+    const models = readNdjson(transcript).filter((l) => l.__models === true);
+    assert.deepEqual(models.map((l) => l.home), ["s2"],
+      "stream-json: `agy models` runs once, on s2, whose window opens first");
+    w.close();
+  }
+});
+
+// As in main: when every enabled account is parked, main's pickAccount
+// returned null and the single-account `agy models` query (and the ACP cold
+// session/new probe behind it) went through the relay, or directly without
+// one — it was not skipped. 0 runs land on the parked accounts.
+test("agy models probes: a pool whose enabled accounts are all parked probes through the relay, or directly without one (ACP catalog and stream-json model list)", async (t) => {
+  const { loadLedger, markAccountIneligible, saveLedger } = await import("./src/accounts.ts");
+  const parkAll = (dir, labels) => {
+    const ledger = loadLedger(dir);
+    for (const label of labels) {
+      markAccountIneligible(ledger, label, { parkedReason: "auth-dead", lastError: "auth-dead: sign in again" });
+    }
+    saveLedger(dir, ledger);
+  };
+  for (const relay of [true, false]) {
+    const via = relay ? "relay" : "direct";
+    const relayEnv = relay
+      ? { AGY_CLIPROXY: "1", AGY_CLIPROXY_URL: "http://127.0.0.1:9", AGY_CLIPROXY_API_KEY: "relay-test-key" }
+      : { AGY_CLIPROXY: "0" };
+    {
+      const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["m1", "m2"], { seedModels: false });
+      parkAll(dir, ["m1", "m2"]);
+      const directHome = join(dir, "direct-home");
+      mkdirSync(directHome, { recursive: true });
+      const w = spawnAcpWrapperWorker(t, dir, {
+        HOME: directHome,
+        AGY_PATH: fakeBin,
+        AGY_ACCOUNTS: "1",
+        AGY_QUOTA_PROBE: "0",
+        AGY_FAKE_TRANSCRIPT: transcript,
+        AGY_FAKE_CONTROL: fakeCtl,
+        AGY_FAKE_RECORD_ENV: "HOME,GEMINI_API_KEY",
+        ...relayEnv,
+      });
+      await w.init();
+      w.send({ jsonrpc: "2.0", id: 1, method: "model/list", params: { cwd: ws } });
+      await waitFor(() => w.replies(1).length === 1, 30_000, `ACP ${via}: model/list reply`);
+      assert.equal(w.replies(1)[0].error, undefined, JSON.stringify(w.replies(1)[0].error));
+      const rows = readNdjson(transcript);
+      assert.equal(rows.filter((l) => l.home === "m1" || l.home === "m2").length, 0,
+        `ACP ${via}: 0 agy runs on the parked m1 and m2: ${JSON.stringify(rows.map((l) => ({ home: l.home, m: l.__models, method: l.method })))}`);
+      const models = rows.filter((l) => l.__models === true);
+      assert.equal(models.length, 1, `ACP ${via}: \`agy models\` runs once: ${JSON.stringify(models)}`);
+      if (relay) {
+        assert.equal(basename(models[0].__env.HOME ?? ""), "cliproxy-home", "ACP relay: the probe runs in the relay home");
+        assert.equal(models[0].__env.GEMINI_API_KEY, "relay-test-key", "ACP relay: the probe carries the relay key");
+      } else {
+        assert.equal(models[0].__env.HOME, directHome, "ACP direct: the probe runs in the bridge's own HOME");
+        assert.equal(models[0].__env.GEMINI_API_KEY, null, "ACP direct: no relay key");
+      }
+      assert.ok(w.replies(1)[0].result.models.length > 0, `ACP ${via}: model/list names the probed models`);
+      const logText = readFileSync(join(dir, "acp-wrapper.log"), "utf8");
+      assert.doesNotMatch(logText, /models query skipped/u, `ACP ${via}: the catalog query is not skipped`);
+      w.close();
+    }
+    {
+      const { dir, ws, fakeBin, transcript, fakeCtl } = setupPoolDir(t, ["s1", "s2"]);
+      parkAll(dir, ["s1", "s2"]);
+      const directHome = join(dir, "direct-home");
+      mkdirSync(directHome, { recursive: true });
+      const w = spawnAcpWrapperWorker(t, dir, {
+        HOME: directHome,
+        AGY_TRANSPORT: "stream-json",
+        AGY_PATH: fakeBin,
+        AGY_ACCOUNTS: "1",
+        AGY_QUOTA_PROBE: "0",
+        AGY_FAKE_TRANSCRIPT: transcript,
+        AGY_FAKE_CONTROL: fakeCtl,
+        AGY_FAKE_RECORD_ENV: "HOME,GEMINI_API_KEY",
+        ...relayEnv,
+      });
+      w.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+      await waitFor(() => w.replies(1).length === 1, 10_000, "sj init");
+      w.send({ jsonrpc: "2.0", id: 2, method: "model/list", params: { cwd: ws } });
+      await waitFor(() => w.replies(2).length === 1, 15_000, `stream-json ${via}: model/list reply`);
+      assert.equal(w.replies(2)[0].error, undefined, JSON.stringify(w.replies(2)[0].error));
+      const rows = readNdjson(transcript);
+      assert.equal(rows.filter((l) => l.home === "s1" || l.home === "s2").length, 0,
+        `stream-json ${via}: 0 agy runs on the parked s1 and s2`);
+      const models = rows.filter((l) => l.__models === true);
+      assert.equal(models.length, 1, `stream-json ${via}: \`agy models\` runs once: ${JSON.stringify(models)}`);
+      if (relay) {
+        assert.equal(basename(models[0].__env.HOME ?? ""), "cliproxy-home", "stream-json relay: the probe runs in the relay home");
+        assert.equal(models[0].__env.GEMINI_API_KEY, "relay-test-key", "stream-json relay: the probe carries the relay key");
+      } else {
+        assert.equal(models[0].__env.HOME, directHome, "stream-json direct: the probe runs in the bridge's own HOME");
+        assert.equal(models[0].__env.GEMINI_API_KEY, null, "stream-json direct: no relay key");
+      }
+      w.close();
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // §3.1 «Локальные аккаунты спутника», §3.3: on a satellite a working local
 // HOME outside the owner's canonical list — no shared record (v1 or v2), or an
 // archived owner record — is selected, passes the launch and send barriers
-// (wrapper pre-admission, shim) and runs the turn; an
+// (wrapper pre-admission, shim, stream-json spawn gate) and runs the turn; an
 // archived record the owner disabled gets zero launches.
 // ---------------------------------------------------------------------------
 
@@ -1140,7 +1522,7 @@ async function runOneTurn(t, sat, { stream }) {
   return { start, launched, prompts, tx };
 }
 
-for (const stream of [false]) {
+for (const stream of [false, true]) {
   const name = stream ? "stream-json" : "ACP";
   test(`satellite-local accounts are admitted on ${name}: no shared record (v1, v2) and an enabled archived record run the turn; a disabled archived record gets 0 launches`, async (t) => {
     // (1) v2, local HOME without a shared record.

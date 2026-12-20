@@ -237,6 +237,114 @@ rl.on("close", () => {
   };
 }
 
+test("stream-json: ACK->stdin.write disabled barrier with sibling preserves FIFO without false handoff & updates routing stats once", async (t) => {
+  const { dir, ws, fakeBin, transcript, ctlFile } = setupSjEnv(t, ["s1", "s2"], "first");
+  const releaseFile = join(dir, "release");
+  writeFileSync(ctlFile, JSON.stringify({ releaseFile }));
+
+  const w = spawnSjWorker(t, dir, ws, fakeBin, transcript, ctlFile, { AGY_ACCOUNTS: "1" });
+  w.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { hostId: "h", workspaceRoot: ws, pluginDataDir: dir } });
+  await waitFor(() => w.replies(1).length === 1, 5_000, "init");
+
+  w.send({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "thread/start",
+    params: { threadId: "t-fifo", cwd: ws, options: fullOpts("gemini-4-neon"), instructionMode: "append" },
+  });
+  await waitFor(() => w.replies(2).length === 1, 10_000, "start");
+  const oldPtid = w.replies(2)[0].result.providerThreadId;
+
+  // Turn 1 runs and holds on releaseFile
+  w.send({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "turn/start",
+    params: { threadId: "t-fifo", providerThreadId: oldPtid, input: [{ type: "text", text: "[[hold]] turn 1" }], clientRequestId: creq(), options: fullOpts("gemini-4-neon") },
+  });
+  await waitFor(() => readNdjson(transcript).some((l) => l.event === "user" && l.content.includes("[[hold]]")), 10_000, "turn 1 reached s1");
+
+  // Turn 2 and Turn 3 arrive and get early ACK while turn 1 is still active on s1
+  w.send({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "turn/start",
+    params: { threadId: "t-fifo", providerThreadId: oldPtid, input: [{ type: "text", text: "queued second exact" }], clientRequestId: creq(), options: fullOpts("gemini-4-neon") },
+  });
+  w.send({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "turn/start",
+    params: { threadId: "t-fifo", providerThreadId: oldPtid, input: [{ type: "text", text: "queued third exact" }], clientRequestId: creq(), options: fullOpts("gemini-4-neon") },
+  });
+  await waitFor(() => w.replies(4).length === 1 && w.replies(5).length === 1, 5_000, "early ACKs");
+
+  // Disable s1 BEFORE releasing turn 1!
+  mutatePoolState(dir, { kind: "setEnabled", label: "s1", enabled: false });
+  writeFileSync(releaseFile, "go");
+
+  // Turn 1 settles on s1, then queued turns 2 & 3 move cleanly onto s2 WITHOUT writing to old s1 child
+  await waitFor(() => w.boundaries("t-fifo").length >= 3, 15_000, "all 3 turns settled");
+
+  const s1Users = readNdjson(transcript).filter((l) => l.home === "s1" && l.event === "user").map((l) => l.content);
+  const s2Users = readNdjson(transcript).filter((l) => l.home === "s2" && l.event === "user").map((l) => l.content);
+  assert.equal(s1Users.length, 1, "disabled s1 never received queued turn 2 or 3");
+  assert.deepEqual(s2Users, ["queued second exact", "queued third exact"], "FIFO preserved & NO false handoff on unsent turns");
+
+  const rep = w.replaced("t-fifo");
+  assert.equal(rep.length, 1);
+  assert.equal(rep[0].params.contextLost, true);
+
+  const ids = w.identities("t-fifo");
+  assert.equal(ids.length, 2, "old + new identity emitted");
+  const newPtid = ids[1].params.providerThreadId;
+  assert.notEqual(newPtid, oldPtid);
+  const pins = JSON.parse(readFileSync(join(dir, "conversations-state.json"), "utf8")).conversations;
+  assert.equal(pins[oldPtid], "s1", "old pin stays on s1");
+  assert.equal(pins[newPtid], "s2", "new pin recorded on new identity");
+
+  // Routing minuteCounts for s2 increased once per actual dispatch (2 dispatches on s2)
+  const routing = readAccountsRouting(dir);
+  const s2GeminiCounts = Object.values(routing.activity.s2?.gemini?.minuteCounts ?? {}).reduce((a, b) => a + b, 0);
+  assert.equal(s2GeminiCounts, 2);
+
+  // Without sibling: disable s2 too while idle -> next turn fails cleanly with AGY_ACCOUNT_DISABLED,
+  // 1 failed boundary, settlesTurn: false, NO rateLimits, NO fallback, resume fails with data.code!
+  mutatePoolState(dir, { kind: "setEnabled", label: "s2", enabled: false });
+  const boundariesBefore4 = w.boundaries("t-fifo").length;
+  w.send({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "turn/start",
+    params: { threadId: "t-fifo", providerThreadId: newPtid, input: [{ type: "text", text: "turn 4 no sibling" }], clientRequestId: creq(), options: fullOpts("gemini-4-neon") },
+  });
+  await waitFor(() => w.boundaries("t-fifo").length >= 4, 10_000, "turn 4 failed");
+  const lastErr = w.errors("t-fifo").at(-1);
+  assert.equal(lastErr.errorInfo?.providerCode, "AGY_ACCOUNT_DISABLED");
+  assert.equal(lastErr.settlesTurn, false);
+  const turn4Boundaries = () => w.boundaries("t-fifo").slice(boundariesBefore4);
+  assert.deepEqual(
+    turn4Boundaries().map((b) => [b.providerTurnId, b.status]),
+    [[lastErr.providerTurnId, "failed"]],
+    "turn 4 settles with exactly one failed boundary",
+  );
+  assert.equal(w.rateLimits("t-fifo").length, 0, "no rateLimits snapshot on disabled");
+
+  const pinsAfterFail = JSON.parse(readFileSync(join(dir, "conversations-state.json"), "utf8")).conversations;
+  assert.equal(pinsAfterFail[newPtid], "s2", "pin preserved after disabled failure");
+
+  w.send({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "thread/resume",
+    params: { threadId: "t-res-disabled", cwd: ws, providerThreadId: newPtid, options: fullOpts("gemini-4-neon"), instructionMode: "append" },
+  });
+  await waitFor(() => w.replies(7).length === 1, 10_000, "resume error");
+  assert.equal(w.replies(7)[0].error?.data?.code, "AGY_ACCOUNT_DISABLED");
+  assert.equal(turn4Boundaries().length, 1, "no second boundary for turn 4 arrives later");
+  w.close();
+});
+
 test("stream-json: direct/relay empty pool + Claude->Gemini->Claude preserves 3p block", async (t) => {
   const { dir, ws, fakeBin, transcript, ctlFile } = setupSjEnv(t, []);
   const directHome = join(dir, "direct-home");
@@ -316,11 +424,12 @@ test("stream-json: direct/relay empty pool + Claude->Gemini->Claude preserves 3p
   await waitFor(() => w.boundaries("t-sj-dir").length >= 3, 10_000, "claude settled");
   assert.equal(w.boundaries("t-sj-dir").at(-1).status, "failed", "Claude is refused before the reset");
   const fresh = w.deltas("t-sj-dir").slice(deltasBefore);
-  const boundaryAt = fresh.findIndex((d) => d.kind === "turn.boundary");
+  const openAt = fresh.findIndex((d) => d.kind === "turn.open");
+  assert.ok(openAt >= 0, "the Claude turn opens");
   const switchView = fresh
-    .slice(0, boundaryAt)
+    .slice(0, openAt)
     .find((d) => d.kind === "provider.rateLimits")?.rateLimits;
-  assert.ok(switchView !== undefined, "the switch back to Claude publishes a view before the turn settles");
+  assert.ok(switchView !== undefined, "the switch back to Claude publishes a view before the turn opens");
   assert.equal(switchView.status, "blocked", "the Claude view is blocked");
   assert.equal(switchView.windows.find((x) => x.providerKey === "3p").status, "blocked", "the 3P block held");
   assert.equal(switchView.windows.find((x) => x.providerKey === "gemini").status, "allowed");

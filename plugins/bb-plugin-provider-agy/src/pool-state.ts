@@ -906,6 +906,33 @@ function assertAttemptValidLocked(dir: string, attempt: AccountSpawnAttempt): vo
   }
 }
 
+/** Verify an already-launched child's lease synchronously under the pool lock. */
+export function verifyAccountSpawnLease(dataDir: string, attempt: AccountSpawnAttempt): boolean {
+  try {
+    return withAccountsLock(dataDir, (dir) => {
+      try {
+        assertAttemptValidLocked(dir, attempt);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Synchronously check admission and transmit prepared bytes under the pool lock. */
+export function withAccountSendGate<T>(
+  dataDir: string, attempt: AccountSpawnAttempt,
+  send: (lease: Readonly<AccountSpawnAttempt>, canonicalDir: string) => T,
+): T {
+  return withAccountsLock(dataDir, (dir) => {
+    assertAttemptValidLocked(dir, attempt);
+    return send(Object.freeze({ ...attempt }), dir);
+  });
+}
+
 /** Read merged v2 state inside an already-acquired pool lock. */
 export function readLockedRoutingView(dir: string): {
   state: AccountsStateV2;

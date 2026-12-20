@@ -7,6 +7,9 @@
  * Env:
  *   AGY_FAKE_TRANSCRIPT     append every inbound JSON-RPC line here (NDJSON)
  *   AGY_FAKE_RECORD_ENV     comma-separated env names recorded into transcript
+ *   AGY_FAKE_LAUNCHES       append one NDJSON line per process launch here
+ *                           ({home, pid, argv}), written first thing at startup,
+ *                           before any input is read
  *   AGY_FAKE_MODE_BY_LABEL  JSON {"<homeLabel>": "<mode>"} — the label is the
  *                           basename of the --gemini-dir's parent dir
  *   AGY_FAKE_ERROR_MODE     fallback mode: "ok" | "quota-once" | "quota-always" | "ineligible"
@@ -47,6 +50,12 @@ const homeLabel = geminiDir
   : basename(dirname(process.env.HOME ?? "")) === "accounts"
     ? basename(process.env.HOME)
     : "direct";
+if (process.env.AGY_FAKE_LAUNCHES) {
+  appendFileSync(
+    process.env.AGY_FAKE_LAUNCHES,
+    `${JSON.stringify({ home: homeLabel, pid: process.pid, argv })}\n`,
+  );
+}
 const modesByLabel = JSON.parse(process.env.AGY_FAKE_MODE_BY_LABEL ?? "{}");
 const modeEnv = modesByLabel[homeLabel] ?? process.env.AGY_FAKE_ERROR_MODE ?? "ok";
 // Dynamic modes ride a control file (children keep their spawn env):

@@ -54,7 +54,7 @@ import {
   spawn,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   AGY_NOISE_STEP_TYPES,
@@ -72,7 +72,6 @@ import {
   accountsEnabled,
   checkIneligibleBreaker,
   clearAccountGroupQuotaCooldown,
-  effectiveCooldownUntilMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
   ineligibleStderrBlock,
@@ -91,9 +90,18 @@ import {
   type AccountsLedger,
   type QuotaGroup,
 } from "./accounts.js";
-import { withAccountsLock } from "./pool-files.js";
+import { PoolStateError, withAccountsLock } from "./pool-files.js";
+import {
+  readLockedRoutingView,
+  readOwnerAdmissionStatus,
+  verifyAccountSpawnLease,
+  withAccountSendGate,
+  withAccountSpawnGate,
+  type AccountSpawnAttempt,
+} from "./pool-state.js";
 import {
   effectiveFailureGroup,
+  effectiveGroupCooldownUntilMs,
   pickPoolAccount,
   quotaGroupOfModel,
   recordRoutingDispatchLocked,
@@ -409,11 +417,16 @@ interface Session {
    */
   rateLimitBlocks: Partial<Record<QuotaGroup, StreamRateLimitBlock>>;
   lastRateLimitViewGroup: QuotaGroup | null;
+  enabledEpoch: number;
+  boundInstall: string | undefined;
+  spawnAttempt: AccountSpawnAttempt | null;
+  leaseVerified: boolean;
   attemptedLabels: Set<string>;
   lastAttemptGroup: QuotaGroup | null;
   lastRefusalEffectiveGroup: QuotaGroup | null;
   needsCursorUpdate: boolean;
   releaseReservation: (() => void) | null;
+  pendingReplacedReason: string | null;
   /**
    * Set once this conversation has produced an artifact-shaped
    * `write_to_file`; every later turn then carries WRITE_GUARDRAIL so the
@@ -722,6 +735,24 @@ function defaultModelFamily(): string | null {
   return typeof raw === "string" && raw.length > 0 ? modelFamilyOf(raw) : null;
 }
 
+function disabledAccountMessage(label: string): string {
+  return `Pinned Antigravity account “${label}” is disabled and no enabled account is available for this model.`;
+}
+
+function waitTestFilePause(envKey: string, readyLabel?: { envKey: string; label: string }): void {
+  const pauseFile = process.env[envKey];
+  if (!pauseFile) return;
+  const readyFile = readyLabel ? process.env[readyLabel.envKey] : undefined;
+  if (readyFile && readyLabel) {
+    try { writeFileSync(readyFile, `${readyLabel.label}\n`); } catch {}
+  }
+  const deadline = Date.now() + 15_000;
+  const sab = new Int32Array(new SharedArrayBuffer(4));
+  while (existsSync(pauseFile) && Date.now() < deadline) {
+    Atomics.wait(sab, 0, 0, 15);
+  }
+}
+
 function clearRateLimitGroupTimer(
   session: Session,
   group: QuotaGroup,
@@ -890,7 +921,6 @@ function syncStreamRateLimitViewForModel(
   });
 }
 
-/** Surface classification only after identity; nothing pre-identity may go out. */
 function maybeEmitRateLimitBlocked(session: Session, message: string): void {
   if (session.providerThreadId === null || !session.identityAnnounced) {
     return;
@@ -1318,24 +1348,20 @@ type BridgeRotationCause =
   | "auth-dead"
   | "tos-disabled"
   | "validation-required"
-  | "install";
+  | "install"
+  | "disabled";
 
-/**
- * Point-2 guard: before (re)spawning onto the session's pinned account,
- * check its pool cooldown AND its parkedReason. A cooled account rotates
- * to a free sibling NOW instead of restarting on a dead HOME. A parked
- * account (any parkedReason) is never launched either: the pick lands on
- * a free sibling, or — with none free — the caller gets `to: null` and
- * must fail honestly rather than "wait it out" (a parked HOME stays dead
- * no matter how long anyone waits). Returns null when the pinned account
- * is usable, when the pool does not apply, or when a merely cooled owner
- * has no free sibling (the caller stays and the quota path waits it out).
- */
 function rotateCooldownAccount(
   session: Session,
   where: string,
   familyOverride?: string | null,
-): { from: string; to: string | null; cause: BridgeRotationCause } | null {
+): {
+  from: string;
+  to: string | null;
+  cause: BridgeRotationCause;
+  enabledEpoch?: number;
+  install?: string | undefined;
+} | null {
   if (
     cliproxyRelayDataDir === null ||
     !accountsEnabled(process.env) ||
@@ -1343,8 +1369,8 @@ function rotateCooldownAccount(
   ) {
     return null;
   }
-  const ledger = loadLedger(cliproxyRelayDataDir);
-  const entry = ledger.accounts[session.accountLabel];
+  const owner = readOwnerAdmissionStatus(cliproxyRelayDataDir, session.accountLabel);
+  const entry = owner.entry;
   const family =
     familyOverride !== undefined
       ? familyOverride
@@ -1352,20 +1378,26 @@ function rotateCooldownAccount(
         ? modelFamilyOf(session.spawnConfig.model)
         : null;
   const group = quotaGroupOfModel(family, defaultModelFamily());
-  const untilMs = effectiveCooldownUntilMs(entry, family);
+  const untilMs = effectiveGroupCooldownUntilMs(entry, group);
   const parkedReason = entry?.parkedReason;
-  // §5 п.2 (provider-agy-installs): a pinned account whose install cannot
-  // run here is a dead home exactly like a parked one — a resume/turn
-  // moves it to a free sibling instead of launching a substitute binary.
-  const installDead = !locallyAvailable(ledger, session.accountLabel);
-  if (parkedReason === undefined && untilMs <= Date.now() && !installDead) {
+  const ownerDisabled = !owner.enabled || !owner.inventoryPresent;
+  const installDead = !owner.locallyAvailable;
+  if (
+    !ownerDisabled &&
+    parkedReason === undefined &&
+    untilMs <= Date.now() &&
+    !installDead
+  ) {
+    session.enabledEpoch = owner.enabledEpoch;
+    session.boundInstall = owner.install;
     return null;
   }
   const from = session.accountLabel;
-  const cause: BridgeRotationCause =
-    parkedReason === "auth-dead" ||
-    parkedReason === "tos-disabled" ||
-    parkedReason === "validation-required"
+  const cause: BridgeRotationCause = ownerDisabled
+    ? "disabled"
+    : parkedReason === "auth-dead" ||
+        parkedReason === "tos-disabled" ||
+        parkedReason === "validation-required"
       ? parkedReason
       : parkedReason !== undefined ||
           isAccountIneligible(entry?.lastError ?? "")
@@ -1383,9 +1415,9 @@ function rotateCooldownAccount(
   });
   const candidate = pick.picked;
   if (candidate === null) {
-    if (parkedReason !== undefined || installDead) {
+    if (ownerDisabled || parkedReason !== undefined || installDead) {
       log(
-        `${where}: account ${from} ${parkedReason !== undefined ? `is parked (${parkedReason})` : "install is unavailable on this host"} and no sibling is free; failing honestly`,
+        `${where}: account ${from} ${ownerDisabled ? "is disabled" : parkedReason !== undefined ? `is parked (${parkedReason})` : "install is unavailable on this host"} and no sibling is free; failing honestly`,
       );
       return { from, to: null, cause };
     }
@@ -1395,18 +1427,29 @@ function rotateCooldownAccount(
     return null;
   }
   session.accountLabel = candidate.label;
+  session.enabledEpoch = candidate.enabledEpoch;
+  session.boundInstall = candidate.install;
   session.attemptedLabels.add(candidate.label);
   session.needsCursorUpdate = true;
+  const ledger = loadLedger(cliproxyRelayDataDir);
   markAccountUse(ledger, candidate.label);
   saveLedger(cliproxyRelayDataDir, ledger);
   log(
-    parkedReason !== undefined
-      ? `${where}: account ${from} is parked (${parkedReason}); rotated to free sibling ${candidate.label}`
-      : installDead
-        ? `${where}: account ${from} install unavailable on this host; rotated to free sibling ${candidate.label}`
-        : `${where}: account ${from} cools until ${new Date(untilMs).toISOString()}; rotated to free sibling ${candidate.label}`,
+    ownerDisabled
+      ? `${where}: account ${from} is disabled; rotated to free sibling ${candidate.label}`
+      : parkedReason !== undefined
+        ? `${where}: account ${from} is parked (${parkedReason}); rotated to free sibling ${candidate.label}`
+        : installDead
+          ? `${where}: account ${from} install unavailable on this host; rotated to free sibling ${candidate.label}`
+          : `${where}: account ${from} cools until ${new Date(untilMs).toISOString()}; rotated to free sibling ${candidate.label}`,
   );
-  return { from, to: candidate.label, cause };
+  return {
+    from,
+    to: candidate.label,
+    cause,
+    enabledEpoch: candidate.enabledEpoch,
+    install: candidate.install,
+  };
 }
 
 /** How a cooldown rotation explains the parked account to the thread. */
@@ -1422,6 +1465,8 @@ function parkedAccountPhrase(rotation: { from: string; cause: BridgeRotationCaus
       return `${rotation.from} needs Google account verification`;
     case "install":
       return `${rotation.from} cannot run on this host (its install is unavailable)`;
+    case "disabled":
+      return `${rotation.from} is disabled`;
     default:
       return `${rotation.from} is in quota cooldown`;
   }
@@ -1548,6 +1593,8 @@ function planAccountRetry(
     label: string;
     home: string;
     proxy: string | null;
+    enabledEpoch: number;
+    install: string | undefined;
   } | null = null;
   let candidateUntilMs: number | null = null;
   let parked = false;
@@ -1560,6 +1607,15 @@ function planAccountRetry(
     accountsEnabled(process.env) &&
     session.accountLabel !== null
   ) {
+    const ownerBefore = readOwnerAdmissionStatus(
+      cliproxyRelayDataDir,
+      session.accountLabel,
+    );
+    if (!ownerBefore.enabled || !ownerBefore.inventoryPresent) {
+      log(`turn ${turnId}: owner ${session.accountLabel} is disabled; moving without cooling`);
+      handleDisabledOwnerInSession(session, session.accountLabel, failedTurn ?? undefined);
+      return failedTurn !== null;
+    }
     const ledger = loadLedger(cliproxyRelayDataDir);
     const now = Date.now();
     if (reason === "ineligible") {
@@ -1626,6 +1682,8 @@ function planAccountRetry(
           label: sel.picked.label,
           home: sel.picked.home.home,
           proxy: sel.picked.home.proxy,
+          enabledEpoch: sel.picked.enabledEpoch,
+          install: sel.picked.install,
         };
         const freshL = loadLedger(cliproxyRelayDataDir);
         markAccountUse(freshL, sel.picked.label);
@@ -1699,8 +1757,6 @@ function planAccountRetry(
     session.compactSeedAttempts += 1;
   }
   const retryTurn = createTurn({
-    // A "/compact" (and a fallback step) is re-run verbatim: wrapped in a
-    // work handoff it would become "continue the work" for the agent.
     prompt: summaryToSeed
       ? compactMemoPrompt(session)
       : switchTo !== null &&
@@ -1715,17 +1771,13 @@ function planAccountRetry(
     wasAttempted: true,
   });
   session.pending.unshift(retryTurn);
-  // Turns already queued behind the failed one ride the same closed window:
-  // move them into `pending` BEHIND the retry so the wake re-runs the failed
-  // head first, then everything else in order, on the rebuilt child —
-  // instead of writing them into a child that is mid-exit. (A push here
-  // would corrupt FIFO: an already-queued turn would run ahead of the
-  // failed head, on a fresh account with no handoff.)
   while (session.turns.length > 0) {
     session.pending.push(session.turns.shift() as Turn);
   }
   if (switchTo !== null) {
     session.accountLabel = switchTo.label;
+    session.enabledEpoch = switchTo.enabledEpoch;
+    session.boundInstall = switchTo.install;
     session.attemptedLabels.add(switchTo.label);
     session.needsCursorUpdate = true;
   }
@@ -1765,8 +1817,6 @@ function wakeAccountRetry(
   reason: AccountRetryReason,
 ): void {
   session.autoRetryTimer = null;
-  // The session may have been stopped, or replaced by a fresh thread/start,
-  // while the timer slept; a stale wake owns nothing.
   if (sessions.get(session.threadId) !== session) {
     log(
       `quota retry ${attempt}: stale wake, session for thread ${session.threadId} was replaced; dropping`,
@@ -1785,39 +1835,178 @@ function wakeAccountRetry(
     );
     return;
   }
+  let effectiveFresh = freshConversation;
+  if (
+    cliproxyRelayDataDir !== null &&
+    accountsEnabled(process.env) &&
+    session.accountLabel !== null
+  ) {
+    const owner = readOwnerAdmissionStatus(cliproxyRelayDataDir, session.accountLabel);
+    if (!owner.enabled || !owner.inventoryPresent || !owner.locallyAvailable) {
+      log(`retry ${attempt}: owner ${session.accountLabel} became disabled/unavailable while waiting; moving/failing`);
+      handleDisabledOwnerInSession(session, session.accountLabel);
+      return;
+    }
+    session.enabledEpoch = owner.enabledEpoch;
+    session.boundInstall = owner.install;
+    const headFamily = session.pending[0]?.model ?? session.spawnConfig.model ?? null;
+    const group =
+      session.lastRefusalEffectiveGroup ??
+      quotaGroupOfModel(headFamily, defaultModelFamily());
+    if (
+      owner.entry?.parkedReason !== undefined ||
+      effectiveGroupCooldownUntilMs(owner.entry, group) > Date.now()
+    ) {
+      const sel = pickPoolAccount(cliproxyRelayDataDir, {
+        excludeLabel: session.accountLabel,
+        attemptedLabels: session.attemptedLabels,
+        family: headFamily !== null ? modelFamilyOf(headFamily) : null,
+        defaultModel: defaultModelFamily(),
+        models: loadAccountModels(cliproxyRelayDataDir),
+        groupOverride: group,
+      });
+      if (sel.picked !== null) {
+        session.accountLabel = sel.picked.label;
+        session.enabledEpoch = sel.picked.enabledEpoch;
+        session.boundInstall = sel.picked.install;
+        session.attemptedLabels.add(sel.picked.label);
+        session.needsCursorUpdate = true;
+        effectiveFresh = true;
+      }
+    }
+  }
   const hadConversation = session.providerThreadId !== null;
-  const contextLost = freshConversation && (reason === "quota" || hadConversation);
+  const contextLost = effectiveFresh && (reason === "quota" || hadConversation);
   log(
-    freshConversation
+    effectiveFresh
       ? `${reason} retry ${attempt}: rebuilding thread ${session.threadId} (contextLost=${contextLost}), rotating to account ${session.accountLabel ?? "?"} after ${Math.round(waitMs / 1000)}s on a fresh conversation`
       : `quota retry ${attempt}: sessionReplaced for thread ${session.threadId} (contextLost=false), window reopened after ${Math.round(waitMs / 1000)}s; rebuilding agy on conversation ${session.providerThreadId ?? "?"}`,
   );
-  // Before the first init there is no conversation context to lose.
   if (reason === "quota" || hadConversation) {
-    notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
-      threadId: session.threadId,
-      providerThreadId: session.providerThreadId,
-      reason: freshConversation && session.pending[0]?.compactFallback === "seed"
-        ? "the compaction fallback's fresh conversation is being opened again after an account refusal; it starts from the agent's summary of the old one"
-        : freshConversation
-        ? reason === "ineligible"
-          ? "this account failed Google's Antigravity eligibility check; the turn is being re-run on another account, so the conversation context does not carry over"
-          : "the quota window closed on this account; the turn is being re-run on another account, so the conversation context does not carry over"
-        : "the quota window reopened; the turn is being re-run on the resumed conversation",
-      contextLost,
-    });
+    if (effectiveFresh) {
+      session.pendingReplacedReason =
+        session.pending[0]?.compactFallback === "seed"
+          ? "the compaction fallback's fresh conversation is being opened again after an account refusal; it starts from the agent's summary of the old one"
+          : reason === "ineligible"
+            ? "this account failed Google's Antigravity eligibility check; the turn is being re-run on another account, so the conversation context does not carry over"
+            : "the quota window closed on this account; the turn is being re-run on another account, so the conversation context does not carry over";
+    } else {
+      notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+        threadId: session.threadId,
+        providerThreadId: session.providerThreadId,
+        reason: "the quota window reopened; the turn is being re-run on the resumed conversation",
+        contextLost: false,
+      });
+    }
   }
   startChild({
     session,
     model: session.spawnConfig.model,
     reasoningLevel: session.spawnConfig.reasoningLevel,
-    // Guarded above: a same-conversation wake always has an identity; the
-    // `?? undefined` is only for the type checker.
-    conversationId: freshConversation
+    conversationId: effectiveFresh
       ? undefined
       : (session.providerThreadId ?? undefined),
     envVars: session.spawnConfig.envVars,
   });
+}
+
+function handleDisabledOwnerInSession(
+  session: Session,
+  disabledLabel: string,
+  extraTurn?: Turn,
+): void {
+  clearQuotaRetryTimer(session);
+  session.releaseReservation?.();
+  session.releaseReservation = null;
+  if (session.turns[0]?.started === true) {
+    if (extraTurn !== undefined) {
+      session.turns.push(extraTurn);
+    }
+    return;
+  }
+  const queued = [
+    ...session.turns,
+    ...session.pending,
+    ...(extraTurn !== undefined ? [extraTurn] : []),
+  ];
+  session.turns = [];
+  session.pending = [];
+  killChild(session);
+  session.pendingReplacedReason = null;
+  session.attemptedLabels.add(disabledLabel);
+
+  const head = queued[0];
+  const headModel = head?.model ?? session.spawnConfig.model ?? null;
+  if (cliproxyRelayDataDir !== null && accountsEnabled(process.env)) {
+    const sel = pickPoolAccount(cliproxyRelayDataDir, {
+      excludeLabel: disabledLabel,
+      attemptedLabels: session.attemptedLabels,
+      family: headModel !== null ? modelFamilyOf(headModel) : null,
+      defaultModel: defaultModelFamily(),
+      models: loadAccountModels(cliproxyRelayDataDir),
+    });
+    if (sel.picked !== null) {
+      const sibling = sel.picked;
+      session.accountLabel = sibling.label;
+      session.enabledEpoch = sibling.enabledEpoch;
+      session.boundInstall = sibling.install;
+      session.attemptedLabels.add(sibling.label);
+      session.needsCursorUpdate = true;
+      session.pendingReplacedReason = `account ${disabledLabel} is disabled; the turn is being re-run on account ${sibling.label}, so the conversation context does not carry over`;
+      for (const item of queued) {
+        session.pending.push(item);
+      }
+      log(
+        `disabled owner ${disabledLabel} on thread ${session.threadId}: moving ${queued.length} queued turn(s) to free sibling ${sibling.label}`,
+      );
+      startChild({
+        session,
+        model: session.spawnConfig.model,
+        reasoningLevel: session.spawnConfig.reasoningLevel,
+        conversationId: undefined,
+        envVars: session.spawnConfig.envVars,
+      });
+      return;
+    }
+  }
+
+  session.accountLabel = disabledLabel;
+  endRotationCycle(session);
+  const message = disabledAccountMessage(disabledLabel);
+  log(
+    `disabled owner ${disabledLabel} on thread ${session.threadId}: no free sibling; failing ${queued.length} turn(s) with AGY_ACCOUNT_DISABLED`,
+  );
+  for (const turn of queued) {
+    if (!turn.started) {
+      emitTurnStarted(session, turn);
+    }
+    closeOpenItems(session, turn);
+    emitDeltas(
+      session,
+      {
+        kind: "provider.error",
+        providerTurnId: turn.turnId,
+        message,
+        settlesTurn: false,
+        errorInfo: {
+          category: "unknown",
+          providerCode: "AGY_ACCOUNT_DISABLED",
+          httpStatusCode: null,
+        },
+      },
+      {
+        kind: "turn.boundary",
+        providerTurnId: turn.turnId,
+        status: "failed",
+        error: { message },
+      },
+    );
+  }
+  const waiters = session.identityWaiters;
+  session.identityWaiters = [];
+  for (const waiter of waiters) {
+    waiter(null);
+  }
 }
 
 function reportError(
@@ -2084,6 +2273,8 @@ function childEnvOverlay(session: Session): Record<string, string> {
         const picked = sel.picked ?? sel.waitCandidate;
         if (picked !== null) {
           session.accountLabel = picked.label;
+          session.enabledEpoch = picked.enabledEpoch;
+          session.boundInstall = picked.install;
           log(
             `session ${session.threadId}: pinned to account ${session.accountLabel} (pool ${accounts.length}${sel.picked === null ? ", cooling; nearest opening" : ""})`,
           );
@@ -2235,11 +2426,90 @@ function startChild(args: StartChildArgs): void {
   log(
     `spawn gen ${generation} conv ${args.conversationId ?? "fresh"} account ${session.accountLabel ?? "none"} env ${"GEMINI_API_KEY" in overlay ? "relay" : session.accountLabel !== null ? "pool" : "direct"}${resolution.kind === "bin" ? ` install=${resolution.name}` : ""} HOME ${env.HOME ?? "<unset>"} proxy ${"HTTPS_PROXY" in overlay ? "yes" : "no"}: ${command} ${spawnArgs.map((a) => JSON.stringify(a)).join(" ")} (cwd ${session.cwd})`,
   );
-  const child = spawn(command, spawnArgs, {
-    cwd: session.cwd,
-    env,
-    stdio: ["pipe", "pipe", "pipe"],
-  }) as ChildProcessWithoutNullStreams;
+  let attempt: AccountSpawnAttempt | null = null;
+  let child: ChildProcessWithoutNullStreams;
+  if (
+    session.accountLabel !== null &&
+    cliproxyRelayDataDir !== null &&
+    accountsEnabled(process.env)
+  ) {
+    waitTestFilePause("AGY_TEST_STREAM_JSON_SPAWN_PAUSE_FILE", {
+      envKey: "AGY_TEST_STREAM_JSON_SPAWN_READY_FILE",
+      label: session.accountLabel,
+    });
+    attempt = {
+      label: session.accountLabel,
+      enabledEpoch: session.enabledEpoch,
+      ...(session.boundInstall !== undefined
+        ? { install: session.boundInstall }
+        : {}),
+      attemptId: randomUUID(),
+    };
+    try {
+      child = withAccountSpawnGate(cliproxyRelayDataDir, attempt, () =>
+        spawn(command, spawnArgs, {
+          cwd: session.cwd,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+        }),
+      ) as ChildProcessWithoutNullStreams;
+    } catch (error) {
+      session.pendingReplacedReason = null;
+      session.spawnAttempt = null;
+      session.leaseVerified = false;
+      if (error instanceof PoolStateError && error.code === "AGY_ACCOUNT_DISABLED") {
+        if (session.pending.length > 0 || session.turns.length > 0) {
+          handleDisabledOwnerInSession(session, attempt.label);
+        } else {
+          const msg = disabledAccountMessage(attempt.label);
+          session.lastFailure = msg;
+          failSession(session, msg, {
+            errorInfo: {
+              category: "unknown",
+              providerCode: "AGY_ACCOUNT_DISABLED",
+              httpStatusCode: null,
+            },
+          });
+        }
+        return;
+      }
+      failSession(session, error instanceof Error ? error.message : String(error));
+      return;
+    }
+    session.spawnAttempt = attempt;
+    session.leaseVerified = false;
+    waitTestFilePause("AGY_TEST_STREAM_JSON_POST_SPAWN_PAUSE_FILE");
+    if (!verifyAccountSpawnLease(cliproxyRelayDataDir, attempt)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      session.pendingReplacedReason = null;
+      session.spawnAttempt = null;
+      session.leaseVerified = false;
+      if (session.pending.length > 0 || session.turns.length > 0) {
+        handleDisabledOwnerInSession(session, attempt.label);
+      } else {
+        const msg = disabledAccountMessage(attempt.label);
+        session.lastFailure = msg;
+        failSession(session, msg, {
+          errorInfo: {
+            category: "unknown",
+            providerCode: "AGY_ACCOUNT_DISABLED",
+            httpStatusCode: null,
+          },
+        });
+      }
+      return;
+    }
+  } else {
+    session.spawnAttempt = null;
+    session.leaseVerified = true;
+    child = spawn(command, spawnArgs, {
+      cwd: session.cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    }) as ChildProcessWithoutNullStreams;
+  }
   // A write racing the child's exit is an expected EPIPE, not a bridge
   // crash: the close handler owns the session's fate.
   child.stdin.on("error", (error: Error) => {
@@ -2604,11 +2874,48 @@ function adoptIdentity(session: Session, conversationId: string | null): void {
   if (conversationId === null) {
     return;
   }
+  if (
+    session.spawnAttempt !== null &&
+    cliproxyRelayDataDir !== null &&
+    accountsEnabled(process.env)
+  ) {
+    if (!verifyAccountSpawnLease(cliproxyRelayDataDir, session.spawnAttempt)) {
+      const deadLabel = session.spawnAttempt.label;
+      killChild(session);
+      session.pendingReplacedReason = null;
+      session.spawnAttempt = null;
+      session.leaseVerified = false;
+      if (session.pending.length > 0 || session.turns.length > 0) {
+        handleDisabledOwnerInSession(session, deadLabel);
+      } else {
+        const msg = disabledAccountMessage(deadLabel);
+        session.lastFailure = msg;
+        failSession(session, msg, {
+          errorInfo: {
+            category: "unknown",
+            providerCode: "AGY_ACCOUNT_DISABLED",
+            httpStatusCode: null,
+          },
+        });
+      }
+      return;
+    }
+    session.leaseVerified = true;
+  }
   session.lastActivityAt = Date.now();
   const announce =
     !session.identityAnnounced || session.providerThreadId !== conversationId;
   session.providerThreadId = conversationId;
   if (announce) {
+    if (session.pendingReplacedReason !== null) {
+      notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+        threadId: session.threadId,
+        providerThreadId: conversationId,
+        reason: session.pendingReplacedReason,
+        contextLost: true,
+      });
+      session.pendingReplacedReason = null;
+    }
     session.identityAnnounced = true;
     notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
       threadId: session.threadId,
@@ -2955,9 +3262,42 @@ function retryArtifactRefusal(
   if (child === null) {
     return false;
   }
-  // Queued turns behind this one are safe: the bridge holds their text until
-  // they reach the head (see enqueueTurn), so the nudge written now is the
-  // only line agy has and it can only be matched against this turn.
+  const payload = agyUserMessageLine(writeRetryNudge(refusalPath));
+  if (
+    session.accountLabel !== null &&
+    cliproxyRelayDataDir !== null &&
+    accountsEnabled(process.env)
+  ) {
+    waitTestFilePause("AGY_TEST_STREAM_JSON_SEND_PAUSE_FILE");
+    const attempt: AccountSpawnAttempt = session.spawnAttempt ?? {
+      label: session.accountLabel,
+      enabledEpoch: session.enabledEpoch,
+      ...(session.boundInstall !== undefined
+        ? { install: session.boundInstall }
+        : {}),
+      attemptId: randomUUID(),
+    };
+    const group = quotaGroupOfModel(
+      turn.model ?? session.spawnConfig.model,
+      defaultModelFamily(),
+    );
+    try {
+      withAccountSendGate(cliproxyRelayDataDir, attempt, (lease, canonicalDir) => {
+        recordRoutingDispatchLocked(canonicalDir, lease.label, group);
+        session.lastAttemptGroup = group;
+        child.stdin.write(payload);
+      });
+    } catch (error) {
+      if (error instanceof PoolStateError && error.code === "AGY_ACCOUNT_DISABLED") {
+        turn.started = false;
+        handleDisabledOwnerInSession(session, attempt.label, turn);
+        return true;
+      }
+      throw error;
+    }
+  } else {
+    child.stdin.write(payload);
+  }
   turn.artifactRetries += 1;
   session.writeGuardrail = true;
   session.turns.unshift(turn);
@@ -2965,13 +3305,6 @@ function retryArtifactRefusal(
     `turn ${turn.turnId}: agy refused a write_to_file as an artifact write; ` +
       `re-driving it (attempt ${turn.artifactRetries} of ${MAX_ARTIFACT_RETRIES})`,
   );
-  const group = quotaGroupOfModel(
-    turn.model ?? session.spawnConfig.model,
-    defaultModelFamily(),
-  );
-  recordStreamDispatch(session, group);
-  session.lastAttemptGroup = group;
-  child.stdin.write(agyUserMessageLine(writeRetryNudge(refusalPath)));
   return true;
 }
 
@@ -3231,12 +3564,8 @@ function handleResult(
       log(`turn ${turn.turnId}: compaction fallback complete; thread ${session.threadId} continues on conversation ${session.providerThreadId ?? "?"}`);
     }
   }
-  // The next queued turn is now the live one: it is announced and only now
-  // handed to agy, so a queued turn (a steer, or a second turn/start) cannot
-  // race the one that was running.
   const next = session.turns[0];
   if (next !== undefined && !next.started) {
-    emitTurnStarted(session, next);
     writeTurn(session, next);
   }
 }
@@ -3275,79 +3604,76 @@ function emitTurnStarted(session: Session, turn: Turn): void {
  * settles. That is what makes `steerMode: "queue"` exact rather than a bet on
  * how agy buffers its input.
  */
-function writeTurn(session: Session, turn: Turn): void {
+function writeTurn(session: Session, turn: Turn): boolean {
   const child = session.child;
   if (child === null) {
-    return;
+    return false;
   }
   const nextModel = turn.model ?? session.spawnConfig.model;
   const attemptGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
-  session.releaseReservation?.();
-  session.releaseReservation = null;
-  recordStreamDispatch(session, attemptGroup);
-  session.lastAttemptGroup = attemptGroup;
-  // A completed turn's diagnostics must never classify a later crash.
-  // Reset framing too: an unterminated stderr line belongs to the old turn.
-  session.childStderr.tail = "";
-  session.childStderr.history = "";
-  session.lastStderr = null;
-  // The stall clock measures silence DURING a turn: it starts when the turn
-  // is handed to agy, not at agy's last output. A child kept alive between
-  // turns (up to AGY_IDLE_KILL_MS) was otherwise killed on the first sweep
-  // tick after any pause of 15–30 min — the new turn lost before agy saw it
-  // (CI/CD thread, 5 times 26.10–01.11).
-  session.lastChildOutputAt = Date.now();
-  child.stdin.write(
-    agyUserMessageLine(
-      session.writeGuardrail
-        ? `${WRITE_GUARDRAIL}\n\n${turn.prompt}`
-        : turn.prompt,
-    ),
+  const payload = agyUserMessageLine(
+    session.writeGuardrail
+      ? `${WRITE_GUARDRAIL}\n\n${turn.prompt}`
+      : turn.prompt,
   );
-}
-
-/** Count an actual send to agy in the routing statistics (§5), under the pool lock. */
-function recordStreamDispatch(session: Session, group: QuotaGroup): void {
   if (
-    session.accountLabel === null ||
-    cliproxyRelayDataDir === null ||
-    !accountsEnabled(process.env)
+    session.accountLabel !== null &&
+    cliproxyRelayDataDir !== null &&
+    accountsEnabled(process.env)
   ) {
-    return;
+    waitTestFilePause("AGY_TEST_STREAM_JSON_SEND_PAUSE_FILE");
+    const attempt: AccountSpawnAttempt = session.spawnAttempt ?? {
+      label: session.accountLabel,
+      enabledEpoch: session.enabledEpoch,
+      ...(session.boundInstall !== undefined
+        ? { install: session.boundInstall }
+        : {}),
+      attemptId: randomUUID(),
+    };
+    try {
+      withAccountSendGate(cliproxyRelayDataDir, attempt, (lease, canonicalDir) => {
+        if (session.releaseReservation !== null) {
+          session.releaseReservation();
+          session.releaseReservation = null;
+        }
+        recordRoutingDispatchLocked(canonicalDir, lease.label, attemptGroup);
+        session.lastAttemptGroup = attemptGroup;
+        session.childStderr.tail = "";
+        session.childStderr.history = "";
+        session.lastStderr = null;
+        session.lastChildOutputAt = Date.now();
+        child.stdin.write(payload);
+      });
+    } catch (error) {
+      if (error instanceof PoolStateError && error.code === "AGY_ACCOUNT_DISABLED") {
+        handleDisabledOwnerInSession(session, attempt.label);
+        return false;
+      }
+      throw error;
+    }
+  } else {
+    session.releaseReservation?.();
+    session.releaseReservation = null;
+    session.lastAttemptGroup = attemptGroup;
+    session.childStderr.tail = "";
+    session.childStderr.history = "";
+    session.lastStderr = null;
+    session.lastChildOutputAt = Date.now();
+    child.stdin.write(payload);
   }
-  const label = session.accountLabel;
-  try {
-    withAccountsLock(cliproxyRelayDataDir, (dir) =>
-      recordRoutingDispatchLocked(dir, label, group),
-    );
-  } catch {}
+  if (!turn.started) {
+    emitTurnStarted(session, turn);
+  }
+  return true;
 }
 
-/**
- * Hand a turn to the child, or queue it. agy consumes one line per turn
- * strictly in order, so the queue position is the truth about which turn its
- * events belong to; only the head is announced as started and only the head
- * has been written.
- */
 function enqueueTurn(session: Session, turn: Turn): void {
   session.lastActivityAt = Date.now();
   if (session.autoRetryTimer !== null) {
-    // A quota retry is pending and owns the next child: queue behind it, so
-    // the FIFO stays exact and no rebuild spawns a child into the window
-    // that is still closed. The wake rebuild serves the whole queue.
     session.pending.push(turn);
     return;
   }
   if (session.child === null && session.providerThreadId !== null) {
-    // The child died (agy crash, its own timeout, an OOM kill) but the
-    // conversation is on disk. Rebuild it against the same conversation and
-    // say so: a silent replacement is the #1268 incident. The notification
-    // goes out before the spawn, so nothing the replacement says can precede
-    // the announcement that it exists.
-    //
-    // ...unless the pinned account is still cooling: restarting on it would
-    // repeat the quota hit, so rotate to a free sibling and rebuild fresh
-    // (the old conversation belongs to the burnt account and cannot follow).
     const cooldownRotation = rotateCooldownAccount(
       session,
       `enqueueTurn rebuild for thread ${session.threadId}`,
@@ -3355,36 +3681,68 @@ function enqueueTurn(session: Session, turn: Turn): void {
     );
     if (cooldownRotation !== null && cooldownRotation.to === null) {
       endRotationCycle(session);
-      // Ревизия 14 (PLUG-306): a parked pin with no free sibling must not
-      // respawn on the banned HOME — the turn (and everything queued with
-      // it) fails honestly instead.
+      const queuedAll = [...session.pending.splice(0), turn];
+      if (cooldownRotation.cause === "disabled") {
+        const msg = disabledAccountMessage(cooldownRotation.from);
+        log(`enqueueTurn rebuild for thread ${session.threadId}: ${msg}`);
+        for (const q of queuedAll) {
+          if (!q.started) {
+            emitTurnStarted(session, q);
+          }
+          closeOpenItems(session, q);
+          emitDeltas(
+            session,
+            {
+              kind: "provider.error",
+              providerTurnId: q.turnId,
+              message: msg,
+              settlesTurn: false,
+              errorInfo: {
+                category: "unknown",
+                providerCode: "AGY_ACCOUNT_DISABLED",
+                httpStatusCode: null,
+              },
+            },
+            {
+              kind: "turn.boundary",
+              providerTurnId: q.turnId,
+              status: "failed",
+              error: { message: msg },
+            },
+          );
+        }
+        return;
+      }
       const message = `account ${cooldownRotation.from} is parked (${cooldownRotation.cause}) and no free pool account can take over`;
       log(`enqueueTurn rebuild for thread ${session.threadId}: ${message}`);
-      for (const queued of [...session.pending.splice(0), turn]) {
+      for (const queued of queuedAll) {
         settleTurnFailed(session, queued, message);
       }
       return;
     }
     log(
       cooldownRotation !== null
-        ? `sessionReplaced for thread ${session.threadId}: child gone, restarting on free sibling ${cooldownRotation.to} (account ${cooldownRotation.from} still cools; contextLost=true)`
+        ? `sessionReplaced for thread ${session.threadId}: child gone, restarting on free sibling ${cooldownRotation.to} (${cooldownRotation.cause}; contextLost=true)`
         : `sessionReplaced for thread ${session.threadId}: child gone, restarting on conversation ${session.providerThreadId} (contextLost=false)`,
     );
-    notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
-      threadId: session.threadId,
-      providerThreadId: session.providerThreadId,
-      reason:
-        cooldownRotation !== null
-          ? `the session's account ${parkedAccountPhrase(cooldownRotation)}; the turn is being re-run on account ${cooldownRotation.to}, so the conversation context does not carry over`
-          : "the agy process was gone and is being restarted",
-      contextLost: cooldownRotation !== null,
-    });
-    if (cooldownRotation !== null && !turn.compact && turn.compactFallback === undefined) {
-      turn.prompt = buildQuotaHandoffPrompt(session, turn);
-      turn.wasAttempted = true;
+    if (cooldownRotation !== null) {
+      session.pendingReplacedReason = `the session's account ${parkedAccountPhrase(cooldownRotation)}; the turn is being re-run on account ${cooldownRotation.to}, so the conversation context does not carry over`;
+      if (
+        cooldownRotation.cause !== "disabled" &&
+        !turn.compact &&
+        turn.compactFallback === undefined
+      ) {
+        turn.prompt = buildQuotaHandoffPrompt(session, turn);
+        turn.wasAttempted = true;
+      }
+    } else {
+      notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+        threadId: session.threadId,
+        providerThreadId: session.providerThreadId,
+        reason: "the agy process was gone and is being restarted",
+        contextLost: false,
+      });
     }
-    // Own this input before spawning: synchronous configuration failures
-    // (such as an invalid AGY_PATH) must settle it too.
     session.pending.push(turn);
     startChild({
       session,
@@ -3397,9 +3755,6 @@ function enqueueTurn(session: Session, turn: Turn): void {
     return;
   }
   const child = session.child;
-  // A child that has not announced itself yet owns nothing: its turns wait in
-  // `pending` until `init` brings `thread/identity` and `session.reset`, so a
-  // turn is never opened in an id space the runtime is about to drop.
   if (
     child === null ||
     session.providerThreadId === null ||
@@ -3416,7 +3771,6 @@ function enqueueTurn(session: Session, turn: Turn): void {
       defaultModelFamily(),
     );
     syncStreamRateLimitViewForModel(session, nextGroup);
-    emitTurnStarted(session, turn);
     writeTurn(session, turn);
   }
 }
@@ -3470,12 +3824,7 @@ function listAgyModels(): Promise<{ id: string; displayName: string }[]> {
     // accounts can actually serve.
     let bin: string | null = null;
     let blockReason: string | null = null;
-    // §5 п.2: a resolution that cannot run is answered honestly — the
-    // implicit resolveAgyCommand binary is never a substitute for a bound
-    // install, and a pool pick with no usable account still probes through
-    // the default install rather than the implicit binary. The implicit
-    // resolution runs lazily, only on the legacy branch: a broken AGY_PATH
-    // must not kill the listing before the registry is even consulted.
+    let modelsAttempt: AccountSpawnAttempt | null = null;
     const applyResolution = (
       resolution: ReturnType<typeof resolveInstall>,
     ): void => {
@@ -3514,6 +3863,12 @@ function listAgyModels(): Promise<{ id: string; displayName: string }[]> {
           resolveInstall(cliproxyRelayDataDir, picked.install),
         );
         Object.assign(env, fileTokenStorageEnv(process.env));
+        modelsAttempt = {
+          label: picked.label,
+          enabledEpoch: picked.enabledEpoch,
+          ...(picked.install !== undefined ? { install: picked.install } : {}),
+          attemptId: randomUUID(),
+        };
       } else {
         // As in main: no enabled account can take the probe (all disabled,
         // parked or their installs unavailable), so it goes through the relay
@@ -3530,15 +3885,36 @@ function listAgyModels(): Promise<{ id: string; displayName: string }[]> {
       resolve([]);
       return;
     }
-    if (env.HOME === process.env.HOME) {
+    if (env.HOME === process.env.HOME && modelsAttempt === null) {
       for (const [key, value] of Object.entries(cliproxyChildEnvOverlay())) {
         env[key] = value;
       }
     }
-    const child = spawn(bin, ["models"], {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child: ReturnType<typeof spawn>;
+    if (modelsAttempt !== null && cliproxyRelayDataDir !== null) {
+      // Test-only pause right before the admission transaction (spec §3.3).
+      waitTestFilePause("AGY_TEST_MODELS_SPAWN_PAUSE_FILE", {
+        envKey: "AGY_TEST_MODELS_SPAWN_READY_FILE",
+        label: modelsAttempt.label,
+      });
+    }
+    try {
+      child =
+        modelsAttempt !== null && cliproxyRelayDataDir !== null
+          ? withAccountSpawnGate(cliproxyRelayDataDir, modelsAttempt, () =>
+              spawn(bin!, ["models"], {
+                env,
+                stdio: ["ignore", "pipe", "pipe"],
+              }),
+            )
+          : spawn(bin, ["models"], {
+              env,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+    } catch {
+      resolve([]);
+      return;
+    }
     let stdout = "";
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -3553,6 +3929,25 @@ function listAgyModels(): Promise<{ id: string; displayName: string }[]> {
     });
     child.on("close", () => {
       clearTimeout(timer);
+      // The lease check is a pool transaction; one failing (BUSY /
+      // IO_ERROR) discards the list instead of throwing out of the
+      // child's close event.
+      let leaseHeld = true;
+      try {
+        leaseHeld =
+          modelsAttempt === null ||
+          cliproxyRelayDataDir === null ||
+          verifyAccountSpawnLease(cliproxyRelayDataDir, modelsAttempt);
+      } catch (error) {
+        log(`models list discarded: lease check failed: ${error instanceof Error ? error.message : String(error)}`);
+        resolve([]);
+        return;
+      }
+      if (modelsAttempt !== null && !leaseHeld) {
+        log(`models list discarded: lease invalidated for ${modelsAttempt.label}`);
+        resolve([]);
+        return;
+      }
       const models = parseAgyModelsOutput(stdout);
       if (models.length > 0) {
         cachedModels = models;
@@ -3673,11 +4068,16 @@ const handlers: Record<string, RequestHandler> = {
       autoRetryCount: 0,
       autoRetryTimer: null,
       accountLabel: null,
+      enabledEpoch: 0,
+      boundInstall: undefined,
+      spawnAttempt: null,
+      leaseVerified: false,
       attemptedLabels: new Set(),
       lastAttemptGroup: null,
       lastRefusalEffectiveGroup: null,
       needsCursorUpdate: false,
       releaseReservation: null,
+      pendingReplacedReason: null,
       recentAssistantText: "",
       lastActivityAt: Date.now(),
       lastChildOutputAt: Date.now(),
@@ -3691,6 +4091,8 @@ const handlers: Record<string, RequestHandler> = {
       });
       if (sel.picked !== null) {
         session.accountLabel = sel.picked.label;
+        session.enabledEpoch = sel.picked.enabledEpoch;
+        session.boundInstall = sel.picked.install;
         session.attemptedLabels.add(sel.picked.label);
         session.needsCursorUpdate = true;
         const ledger = loadLedger(cliproxyRelayDataDir);
@@ -3724,6 +4126,8 @@ const handlers: Record<string, RequestHandler> = {
         return;
       } else if (sel.waitCandidate !== null) {
         session.accountLabel = sel.waitCandidate.label;
+        session.enabledEpoch = sel.waitCandidate.enabledEpoch;
+        session.boundInstall = sel.waitCandidate.install;
         session.attemptedLabels.add(sel.waitCandidate.label);
         session.needsCursorUpdate = true;
         const ledger = loadLedger(cliproxyRelayDataDir);
@@ -3762,11 +4166,17 @@ const handlers: Record<string, RequestHandler> = {
         clearAllRateLimitTimers(session);
         killChild(session);
         sessions.delete(data.threadId);
+        const failMsg =
+          session.lastFailure ??
+          "agy did not report a conversation id within 60s";
+        const isDisabledFail =
+          session.accountLabel !== null &&
+          failMsg === disabledAccountMessage(session.accountLabel);
         respondError(
           id,
           BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-          session.lastFailure ??
-            "agy did not report a conversation id within 60s",
+          failMsg,
+          isDisabledFail ? { code: "AGY_ACCOUNT_DISABLED" } : undefined,
         );
         return;
       }
@@ -3821,17 +4231,22 @@ const handlers: Record<string, RequestHandler> = {
       autoRetryCount: 0,
       autoRetryTimer: null,
       accountLabel: null,
+      enabledEpoch: 0,
+      boundInstall: undefined,
+      spawnAttempt: null,
+      leaseVerified: false,
       attemptedLabels: new Set(),
       lastAttemptGroup: null,
       lastRefusalEffectiveGroup: null,
       needsCursorUpdate: false,
       releaseReservation: null,
+      pendingReplacedReason: null,
       recentAssistantText: "",
       lastActivityAt: Date.now(),
       lastChildOutputAt: Date.now(),
     };
     sessions.set(data.threadId, session);
-    if (cliproxyRelayDataDir !== null) {
+    if (cliproxyRelayDataDir !== null && accountsEnabled(process.env)) {
       session.accountLabel = conversationAccount(
         loadLedger(cliproxyRelayDataDir),
         data.providerThreadId,
@@ -3849,12 +4264,26 @@ const handlers: Record<string, RequestHandler> = {
     if (resumeRotation !== null && resumeRotation.to === null) {
       clearAllRateLimitTimers(session);
       sessions.delete(data.threadId);
-      respondError(
-        id,
-        BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
-        `account ${resumeRotation.from} is parked (${resumeRotation.cause}) and no free pool account can take over; unpark it in accounts-state.json and retry`,
-      );
+      if (resumeRotation.cause === "disabled") {
+        respondError(
+          id,
+          BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
+          disabledAccountMessage(resumeRotation.from),
+          { code: "AGY_ACCOUNT_DISABLED" },
+        );
+      } else {
+        respondError(
+          id,
+          BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
+          `account ${resumeRotation.from} is parked (${resumeRotation.cause}) and no free pool account can take over; unpark it in accounts-state.json and retry`,
+        );
+      }
       return;
+    }
+    if (resumeRotation !== null) {
+      session.pendingReplacedReason =
+        `resumed conversation ${data.providerThreadId} belongs to account ${parkedAccountPhrase(resumeRotation)}; ` +
+        `resumed on free sibling ${resumeRotation.to} instead, so the conversation context does not carry over`;
     }
     startChild({
       session,
@@ -3869,24 +4298,20 @@ const handlers: Record<string, RequestHandler> = {
         clearAllRateLimitTimers(session);
         killChild(session);
         sessions.delete(data.threadId);
+        const failMsg =
+          session.lastFailure ?? "no conversation id within 60s";
+        const isDisabledFail =
+          session.accountLabel !== null &&
+          failMsg === disabledAccountMessage(session.accountLabel);
         respondError(
           id,
           BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
-          `agy could not resume conversation ${data.providerThreadId}: ${
-            session.lastFailure ?? "no conversation id within 60s"
-          }`,
+          isDisabledFail
+            ? failMsg
+            : `agy could not resume conversation ${data.providerThreadId}: ${failMsg}`,
+          isDisabledFail ? { code: "AGY_ACCOUNT_DISABLED" } : undefined,
         );
         return;
-      }
-      if (resumeRotation !== null) {
-        notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
-          threadId: session.threadId,
-          providerThreadId,
-          reason:
-            `resumed conversation ${data.providerThreadId} belongs to account ${parkedAccountPhrase(resumeRotation)}; ` +
-            `resumed on free sibling ${resumeRotation.to} instead, so the conversation context does not carry over`,
-          contextLost: true,
-        });
       }
       respondResult(id, { providerThreadId, sessionRestorable: true });
     });
