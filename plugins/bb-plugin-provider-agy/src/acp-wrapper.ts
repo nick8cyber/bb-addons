@@ -82,6 +82,7 @@ import {
   markAccountModelUnsupported,
   markAccountQuotaCooldown,
   markAccountUse,
+  modelFamilyOf,
   pickAccount,
   recentAgyAuthNetworkError,
   reconcileAccountQuotaCooldown,
@@ -91,7 +92,12 @@ import {
   type AccountHome,
   type AccountModelCatalog,
   type AccountsLedger,
+  type QuotaGroup,
 } from "./accounts.js";
+import {
+  effectiveFailureGroup,
+  quotaGroupOfModel,
+} from "./pool-routing.js";
 import {
   ARTIFACT_PATH_REFUSAL,
   COMPACT_SEED_MAX_ATTEMPTS,
@@ -874,6 +880,13 @@ type RotationCause =
   | "validation-required"
   | "model";
 
+interface GroupRateLimitBlock {
+  resetsAtMs: number | null;
+  generation: number;
+  reason: string | null;
+  timer: NodeJS.Timeout | null;
+}
+
 interface QueuedDaemonTurn {
   kind: "daemon";
   requestId: JsonRpcId;
@@ -961,7 +974,10 @@ interface WSession {
   settledInternal: QueuedInternalTurn["onSettled"];
   recentAssistantText: string;
   usageTotal: TokenBreakdown;
-  rateLimitsBlocked: boolean;
+  rateLimitBlocks: Partial<Record<QuotaGroup, GroupRateLimitBlock>>;
+  lastRateLimitViewGroup: QuotaGroup | null;
+  lastAttemptGroup: QuotaGroup | null;
+  lastRefusalEffectiveGroup: QuotaGroup | null;
   artifactRetries: number;
   artifactNudgeQueued: boolean;
   compactInFlight: boolean;
@@ -985,10 +1001,6 @@ interface WSession {
   candidateBuffer: Record<string, unknown>[];
   /** §2.3 п.13 (ревизия 18): held item.textClose event awaiting turn.boundary confirmation */
   heldTextClose: Record<string, unknown> | null;
-  /** §2.3 п.13 (ревизия 18): effective resetsAtMs for rateLimitsBlocked */
-  blockedResetsAtMs: number | null;
-  /** §2.3 п.13 (ревизия 18): unblock timer for direct/relay mode rateLimitsBlocked */
-  unblockTimer: NodeJS.Timeout | null;
   /** §2.3 п.13 (ревизия 18): true if at least one agentMessage text delta has been sent to client in current segment */
   streamedAgentMessage: boolean;
   /** §2.3 п.15 (ревизия 19): true if agy interrupted stream message was suppressed and continuation is pending */
@@ -1042,7 +1054,10 @@ function newSession(threadId: string, cwd: string): WSession {
     settledInternal: null,
     recentAssistantText: "",
     usageTotal: { ...ZERO_USAGE },
-    rateLimitsBlocked: false,
+    rateLimitBlocks: {},
+    lastRateLimitViewGroup: null,
+    lastAttemptGroup: null,
+    lastRefusalEffectiveGroup: null,
     artifactRetries: 0,
     artifactNudgeQueued: false,
     compactInFlight: false,
@@ -1056,8 +1071,6 @@ function newSession(threadId: string, cwd: string): WSession {
     modelRefusalMoved: new Set<string>(),
     candidateBuffer: [],
     heldTextClose: null,
-    blockedResetsAtMs: null,
-    unblockTimer: null,
     streamedAgentMessage: false,
     interruptedPending: false,
     geminiDir: null,
@@ -1904,6 +1917,14 @@ function resolveModelSelection(
  */
 function shimRuntimeEnv(): Record<string, string> {
   return process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {};
+}
+
+function defaultModelFamily(): string | null {
+  const envDefault = process.env.AGY_DEFAULT_MODEL;
+  if (typeof envDefault === "string" && envDefault.length > 0) {
+    return modelFamilyOf(envDefault);
+  }
+  return null;
 }
 
 function shimEnvFor(
@@ -3197,76 +3218,140 @@ function internalRequest(
 // ---------------------------------------------------------------------------
 
 const MAX_SET_TIMEOUT_MS = 2_147_000_000;
+let rateLimitBlockGenSeq = 0;
 
-function armRateLimitUnblockTimer(session: WSession): void {
-  if (session.unblockTimer !== null) {
-    clearTimeout(session.unblockTimer);
-    session.unblockTimer = null;
+function clearRateLimitGroupTimer(
+  session: WSession,
+  group: QuotaGroup,
+): void {
+  const existing = session.rateLimitBlocks[group];
+  if (existing !== undefined && existing.timer !== null) {
+    clearTimeout(existing.timer);
+    existing.timer = null;
   }
-  const targetAt =
-    session.blockedResetsAtMs ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+}
+
+function clearAllRateLimitTimers(session: WSession): void {
+  clearRateLimitGroupTimer(session, "gemini");
+  clearRateLimitGroupTimer(session, "3p");
+}
+
+function buildRateLimitWindows(
+  session: WSession,
+): Array<{
+  providerKey: QuotaGroup;
+  label: string;
+  status: "blocked" | "allowed";
+  resetsAtMs: number | null;
+}> {
+  const gBlock = session.rateLimitBlocks.gemini;
+  const pBlock = session.rateLimitBlocks["3p"];
+  return [
+    {
+      providerKey: "gemini",
+      label: "Gemini quota",
+      status: gBlock !== undefined ? "blocked" : "allowed",
+      resetsAtMs: gBlock !== undefined ? gBlock.resetsAtMs : null,
+    },
+    {
+      providerKey: "3p",
+      label: "Claude / GPT (3P) quota",
+      status: pBlock !== undefined ? "blocked" : "allowed",
+      resetsAtMs: pBlock !== undefined ? pBlock.resetsAtMs : null,
+    },
+  ];
+}
+
+function armRateLimitUnblockTimer(
+  session: WSession,
+  group: QuotaGroup,
+): void {
+  const block = session.rateLimitBlocks[group];
+  if (block === undefined) {
+    return;
+  }
+  if (block.timer !== null) {
+    clearTimeout(block.timer);
+    block.timer = null;
+  }
+  const gen = block.generation;
+  const targetAt = block.resetsAtMs ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
   const remainingMs = Math.max(0, targetAt - Date.now());
   const delay = Math.min(remainingMs, MAX_SET_TIMEOUT_MS);
-  session.unblockTimer = setTimeout(() => {
-    session.unblockTimer = null;
+  block.timer = setTimeout(() => {
+    const current = session.rateLimitBlocks[group];
+    if (current === undefined || current.generation !== gen) {
+      return;
+    }
+    current.timer = null;
     if (session.stopped || sessions.get(session.threadId) !== session) {
       return;
     }
-    const left =
-      (session.blockedResetsAtMs ?? 0) - Date.now();
+    const left = (current.resetsAtMs ?? 0) - Date.now();
     if (left > 0) {
-      armRateLimitUnblockTimer(session);
+      armRateLimitUnblockTimer(session, group);
       return;
     }
-    session.rateLimitsBlocked = false;
-    session.blockedResetsAtMs = null;
-    emitRateLimits(session, "allowed", null, null);
+    delete session.rateLimitBlocks[group];
+    emitRateLimits(session, group, "allowed", null, null);
     drainQueue(session);
   }, delay);
-  session.unblockTimer.unref?.();
+  block.timer.unref?.();
 }
 
 function emitRateLimits(
   session: WSession,
+  group: QuotaGroup,
   status: "blocked" | "allowed",
   resetsAtMs: number | null,
   reason: string | null,
 ): void {
   let effectiveResetsAtMs = resetsAtMs;
-  if (status === "blocked" && session.accountLabel === null) {
-    // §2.3 п.13 (ревизия 18): direct mode & relay: clamp to DEFAULT_QUOTA_COOLDOWN_MS
-    const maxResetsAt = Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
-    effectiveResetsAtMs =
-      resetsAtMs !== null
-        ? Math.min(resetsAtMs, maxResetsAt)
-        : maxResetsAt;
+  if (status === "blocked") {
+    if (session.accountLabel === null) {
+      const maxResetsAt = Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+      effectiveResetsAtMs =
+        resetsAtMs !== null ? Math.min(resetsAtMs, maxResetsAt) : maxResetsAt;
+    }
+    clearRateLimitGroupTimer(session, group);
+    session.rateLimitBlocks[group] = {
+      resetsAtMs: effectiveResetsAtMs,
+      generation: ++rateLimitBlockGenSeq,
+      reason,
+      timer: null,
+    };
+  } else {
+    clearRateLimitGroupTimer(session, group);
+    delete session.rateLimitBlocks[group];
   }
+
+  const curGroup = quotaGroupOfModel(session.model, defaultModelFamily());
+  const focusGroup = status === "blocked" ? group : curGroup;
+  const focusBlock = session.rateLimitBlocks[focusGroup];
+  const topStatus: "blocked" | "allowed" =
+    status === "blocked"
+      ? "blocked"
+      : focusBlock !== undefined
+        ? "blocked"
+        : "allowed";
+  const topReason =
+    status === "blocked" ? reason : (focusBlock?.reason ?? reason ?? null);
+
+  session.lastRateLimitViewGroup = curGroup;
   emitDeltas(session.threadId, {
     kind: "provider.rateLimits",
     rateLimits: {
       providerId: "agy",
-      status,
+      status: topStatus,
       kind: "subscription-window",
-      windows: [
-        {
-          providerKey: null,
-          label: "Gemini individual quota",
-          status,
-          resetsAtMs: effectiveResetsAtMs,
-        },
-      ],
-      reachedReason: reason,
+      windows: buildRateLimitWindows(session),
+      reachedReason: topReason,
       overageStatus: null,
       overageReason: null,
     },
   });
-  session.rateLimitsBlocked = status === "blocked";
-  session.blockedResetsAtMs = status === "blocked" ? effectiveResetsAtMs : null;
 
   if (status === "blocked") {
-    // §2.3 п.13 (ревизия 18): all daemon turns currently in session.queue
-    // immediately fail with honest rate-limit refusal (HTTP 429, settlesTurn: true)
-    // instead of hanging unanswered behind rateLimitsBlocked.
     const retryMsg =
       reason ?? "⚠ Rate limit reached (429): slow down and try again later.";
     const info = {
@@ -3277,48 +3362,77 @@ function emitRateLimits(
     const remaining: QueuedTurn[] = [];
     for (const item of session.queue) {
       if (item.kind === "daemon") {
-        if (
-          item.alreadyAcked &&
-          typeof item.params.clientRequestId === "string"
-        ) {
+        const opts = optionsRecord(item.params.options);
+        const sel = resolveModelSelection(
+          typeof opts.model === "string" ? opts.model : undefined,
+          typeof opts.reasoningLevel === "string" ? opts.reasoningLevel : undefined,
+        );
+        const itemGroup = quotaGroupOfModel(
+          sel.modelId ?? session.model,
+          defaultModelFamily(),
+        );
+        if (itemGroup === group) {
+          if (
+            item.alreadyAcked &&
+            typeof item.params.clientRequestId === "string"
+          ) {
+            emitDeltas(session.threadId, {
+              kind: "input.accepted",
+              clientRequestId: item.params.clientRequestId,
+            });
+          }
           emitDeltas(session.threadId, {
-            kind: "input.accepted",
-            clientRequestId: item.params.clientRequestId,
+            kind: "provider.error",
+            message: retryMsg,
+            errorInfo: info,
+            category: info.category,
+            settlesTurn: true,
           });
+          if (!item.alreadyAcked) {
+            sendError(item.requestId, -32000, retryMsg);
+          }
+          continue;
         }
-        emitDeltas(session.threadId, {
-          kind: "provider.error",
-          message: retryMsg,
-          errorInfo: info,
-          category: info.category,
-          settlesTurn: true,
-        });
-        if (!item.alreadyAcked) {
-          sendError(item.requestId, -32000, retryMsg);
-        }
-      } else {
-        remaining.push(item);
       }
+      remaining.push(item);
     }
     session.queue = remaining;
-    armRateLimitUnblockTimer(session);
-  } else if (status === "allowed") {
-    if (session.unblockTimer !== null) {
-      clearTimeout(session.unblockTimer);
-      session.unblockTimer = null;
-    }
+    armRateLimitUnblockTimer(session, group);
   }
 }
 
-function clearRateLimit(session: WSession): void {
-  if (session.rateLimitsBlocked) {
-    if (session.unblockTimer !== null) {
-      clearTimeout(session.unblockTimer);
-      session.unblockTimer = null;
-    }
-    session.rateLimitsBlocked = false;
-    session.blockedResetsAtMs = null;
-    emitRateLimits(session, "allowed", null, null);
+function syncRateLimitViewForModel(
+  session: WSession,
+  newGroup: QuotaGroup,
+): void {
+  if (
+    session.lastRateLimitViewGroup === null ||
+    session.lastRateLimitViewGroup === newGroup
+  ) {
+    return;
+  }
+  const block = session.rateLimitBlocks[newGroup];
+  session.lastRateLimitViewGroup = newGroup;
+  emitDeltas(session.threadId, {
+    kind: "provider.rateLimits",
+    rateLimits: {
+      providerId: "agy",
+      status: block !== undefined ? "blocked" : "allowed",
+      kind: "subscription-window",
+      windows: buildRateLimitWindows(session),
+      reachedReason: block?.reason ?? null,
+      overageStatus: null,
+      overageReason: null,
+    },
+  });
+}
+
+function clearRateLimitGroup(
+  session: WSession,
+  group: QuotaGroup,
+): void {
+  if (session.rateLimitBlocks[group] !== undefined) {
+    emitRateLimits(session, group, "allowed", null, null);
   }
 }
 
@@ -3492,14 +3606,11 @@ function drainQueue(session: WSession): void {
       return;
     }
     const head = session.queue[0];
-    // Daemon turns wait out rotations and the compaction automaton; internal
-    // turns ARE the automaton and always drain.
     if (
       head.kind === "daemon" &&
       (session.rotating ||
         session.waitingSameSession ||
-        session.compact !== null ||
-        session.rateLimitsBlocked)
+        session.compact !== null)
     ) {
       return;
     }
@@ -3513,14 +3624,47 @@ function drainQueue(session: WSession): void {
           : undefined,
       );
       const nextModel = queuedSel.modelId ?? session.model;
+      const nextGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
+      let ownerLedger: AccountsLedger | null = null;
       if (
-        !head.alreadyAcked &&
         dataDir !== "" &&
         accountsEnabled(process.env) &&
         session.accountLabel !== null
       ) {
-        const ledger = loadLedger(dataDir);
-        const ownerEntry = ledger.accounts[session.accountLabel];
+        ownerLedger = loadLedger(dataDir);
+      }
+
+      if (session.rateLimitBlocks[nextGroup] !== undefined) {
+        if (ownerLedger !== null && session.accountLabel !== null) {
+          const ownerEntry = ownerLedger.accounts[session.accountLabel];
+          const cooledUntil = effectiveCooldownUntilMs(
+            ownerEntry,
+            quotaGroupModel(nextGroup),
+          );
+          const siblingFree =
+            freeSibling(session, session.accountLabel, {
+              groupOverride: nextGroup,
+            }).account !== null;
+          if (
+            (ownerEntry?.parkedReason === undefined &&
+              cooledUntil <= Date.now()) ||
+            siblingFree
+          ) {
+            clearRateLimitGroup(session, nextGroup);
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
+      }
+
+      if (
+        !head.alreadyAcked &&
+        ownerLedger !== null &&
+        session.accountLabel !== null
+      ) {
+        const ownerEntry = ownerLedger.accounts[session.accountLabel];
         const cooledForNext =
           effectiveCooldownUntilMs(ownerEntry, nextModel ?? null) > Date.now();
         if (ownerEntry?.parkedReason !== undefined || cooledForNext) {
@@ -3534,6 +3678,7 @@ function drainQueue(session: WSession): void {
           if (queuedSel.reasoningLevel !== undefined) {
             session.reasoningLevel = queuedSel.reasoningLevel;
           }
+          session.lastAttemptGroup = nextGroup;
           session.pendingConsume = head;
           const isActiveEligibilityCool =
             ownerEntry?.ineligibleAtMs !== undefined &&
@@ -3597,7 +3742,13 @@ function drainQueue(session: WSession): void {
       session.artifactRetries = 0;
       session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+      session.lastRefusalEffectiveGroup = null;
       params.options = rewriteOptions(session, rawTurnOpts);
+      session.lastAttemptGroup = quotaGroupOfModel(
+        session.model,
+        defaultModelFamily(),
+      );
+      syncRateLimitViewForModel(session, session.lastAttemptGroup);
       session.lastTurnPrompt = promptText(params.input as PromptItem[]);
       session.bridgeTurnBusy = true;
       if (head.alreadyAcked) {
@@ -3639,6 +3790,10 @@ function drainQueue(session: WSession): void {
     // drives the next automaton step via onSettled.
     internalIdCounter -= 1;
     const id = internalIdCounter;
+    session.lastAttemptGroup = quotaGroupOfModel(
+      session.model,
+      defaultModelFamily(),
+    );
     const params: Record<string, unknown> = {
       threadId: session.threadId,
       input: head.input,
@@ -3896,8 +4051,18 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
   return run;
 }
 
+/**
+ * A model id of `group` for the family-keyed cooldown helpers of
+ * accounts.ts: the cooldown of a quota group is read and written through a
+ * model of that group (provider-agy-account-pool §4.1).
+ */
+function quotaGroupModel(group: QuotaGroup): string {
+  return group === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
+}
+
 function sessionAccountCooled(
   session: WSession,
+  groupOverride?: QuotaGroup,
 ): { cooled: boolean; untilMs: number } {
   if (
     dataDir === "" ||
@@ -3907,9 +4072,12 @@ function sessionAccountCooled(
     return { cooled: false, untilMs: 0 };
   }
   const ledger = loadLedger(dataDir);
+  const group =
+    groupOverride ??
+    quotaGroupOfModel(session.model, defaultModelFamily());
   const untilMs = effectiveCooldownUntilMs(
     ledger.accounts[session.accountLabel],
-    session.model ?? null,
+    quotaGroupModel(group),
   );
   return { cooled: untilMs > Date.now(), untilMs };
 }
@@ -3917,7 +4085,10 @@ function sessionAccountCooled(
 function freeSibling(
   session: WSession,
   exclude: string | null,
-  options: { freshModelOnly?: boolean } = {},
+  options: {
+    freshModelOnly?: boolean;
+    groupOverride?: QuotaGroup;
+  } = {},
 ): { account: { label: string; home: string; proxy: string | null } | null } {
   if (dataDir === "" || !accountsEnabled(process.env)) {
     return { account: null };
@@ -3941,6 +4112,18 @@ function freeSibling(
       );
     });
   }
+  // §4.1 (provider-agy-account-pool): a retry after a refusal whose group
+  // differs from the model's group needs a sibling free in that group too.
+  const groupModel =
+    options.groupOverride !== undefined
+      ? quotaGroupModel(options.groupOverride)
+      : null;
+  if (groupModel !== null) {
+    const now = Date.now();
+    accounts = accounts.filter(
+      (a) => effectiveCooldownUntilMs(ledger.accounts[a.label], groupModel) <= now,
+    );
+  }
   // §2.3: a sibling must also offer the session's model family — the
   // catalog drives the filter, an unpolled account only counts as a
   // last resort behind known supporters.
@@ -3952,9 +4135,11 @@ function freeSibling(
   if (candidate === null) {
     return { account: null };
   }
-  const until = effectiveCooldownUntilMs(
-    ledger.accounts[candidate.label],
-    session.model ?? null,
+  const until = Math.max(
+    effectiveCooldownUntilMs(ledger.accounts[candidate.label], session.model ?? null),
+    groupModel !== null
+      ? effectiveCooldownUntilMs(ledger.accounts[candidate.label], groupModel)
+      : 0,
   );
   if (until > Date.now()) {
     return { account: null };
@@ -3994,6 +4179,7 @@ function coolSessionAccount(
   session: WSession,
   cause: RotationCause,
   message: string,
+  groupOverride?: QuotaGroup,
 ): "cooled" | "breaker" | "none" {
   if (
     dataDir === "" ||
@@ -4060,17 +4246,29 @@ function coolSessionAccount(
     return "cooled";
   }
   const resetAt = quotaResetAtMs(message) ?? now + DEFAULT_QUOTA_COOLDOWN_MS;
+  const group =
+    groupOverride ??
+    session.lastRefusalEffectiveGroup ??
+    effectiveFailureGroup({
+      errorText: message,
+      attemptGroup:
+        session.lastAttemptGroup ??
+        quotaGroupOfModel(session.model, defaultModelFamily()),
+    });
+  session.lastRefusalEffectiveGroup = group;
+  const syntheticGroupModel =
+    group === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
   quotaProbeLastAtMs.set(session.accountLabel, now);
   markAccountQuotaCooldown(
     ledger,
     session.accountLabel,
     resetAt + QUOTA_RETRY_JITTER_MS,
     message,
-    session.model ?? null,
+    syntheticGroupModel,
   );
   saveLedger(dataDir, ledger);
   log(
-    `thread ${session.threadId}: account ${session.accountLabel} cooled until ${new Date(resetAt + QUOTA_RETRY_JITTER_MS).toISOString()}`,
+    `thread ${session.threadId}: account ${session.accountLabel} cooled (${group}) until ${new Date(resetAt + QUOTA_RETRY_JITTER_MS).toISOString()}`,
   );
   return "cooled";
 }
@@ -4114,7 +4312,19 @@ function planRotation(
   cause: RotationCause,
   message: string,
 ): "rotate" | "wait" | "wait-preserve" | "fail" {
-  const cooled = coolSessionAccount(session, cause, message);
+  const effectiveGroup =
+    cause === "quota"
+      ? effectiveFailureGroup({
+          errorText: message,
+          attemptGroup:
+            session.lastAttemptGroup ??
+            quotaGroupOfModel(session.model, defaultModelFamily()),
+        })
+      : undefined;
+  if (effectiveGroup !== undefined) {
+    session.lastRefusalEffectiveGroup = effectiveGroup;
+  }
+  const cooled = coolSessionAccount(session, cause, message, effectiveGroup);
   if (cooled === "breaker") {
     return "fail";
   }
@@ -4141,6 +4351,7 @@ function planRotation(
   }
   const { account } = freeSibling(session, session.accountLabel, {
     freshModelOnly: cause === "model",
+    groupOverride: effectiveGroup,
   });
   if (account !== null) {
     return "rotate";
@@ -4167,10 +4378,22 @@ function planRotation(
   return "fail";
 }
 
-function nearestCooldownEnd(session: WSession): number | null {
+function nearestCooldownEnd(
+  session: WSession,
+  groupOverride?: QuotaGroup,
+): number | null {
   if (dataDir === "") {
     return null;
   }
+  const group =
+    groupOverride ??
+    session.lastRefusalEffectiveGroup ??
+    quotaGroupOfModel(session.model, defaultModelFamily());
+  const requiredGroups: readonly QuotaGroup[] =
+    session.lastAttemptGroup !== null &&
+    session.lastAttemptGroup !== group
+      ? [group, session.lastAttemptGroup]
+      : [group];
   const ledger = loadLedger(dataDir);
   // §2.3: the reported resetsAt is computed over accounts that could serve
   // the session's model — a cooled account without the family must not
@@ -4195,7 +4418,11 @@ function nearestCooldownEnd(session: WSession): number | null {
         ) !== "unsupported",
     )
     .map((a) =>
-      effectiveCooldownUntilMs(ledger.accounts[a.label], family ?? null),
+      Math.max(
+        ...requiredGroups.map((g) =>
+          effectiveCooldownUntilMs(ledger.accounts[a.label], quotaGroupModel(g)),
+        ),
+      ),
     )
     .filter((ms) => ms > now);
   return ends.length > 0 ? Math.min(...ends) : null;
@@ -4209,7 +4436,7 @@ function nearestCooldownEnd(session: WSession): number | null {
 function failOut(
   session: WSession,
   message: string,
-  options: { blockedUntilMs?: number } = {},
+  options: { blockedUntilMs?: number; effectiveGroup?: QuotaGroup } = {},
 ): void {
   resolveInteractions(session.threadId);
   const pending = session.pendingConsume;
@@ -4243,13 +4470,29 @@ function failOut(
     });
     session.daemonTurnOpen = false;
   }
+  const blockGroup =
+    options.effectiveGroup ??
+    session.lastRefusalEffectiveGroup ??
+    effectiveFailureGroup({
+      errorText: message,
+      attemptGroup:
+        session.lastAttemptGroup ??
+        quotaGroupOfModel(session.model, defaultModelFamily()),
+    });
   if (options.blockedUntilMs !== undefined) {
-    emitRateLimits(session, "blocked", options.blockedUntilMs, message);
+    emitRateLimits(
+      session,
+      blockGroup,
+      "blocked",
+      options.blockedUntilMs,
+      message,
+    );
   } else if (classifyError(message) === "rate-limit") {
     emitRateLimits(
       session,
+      blockGroup,
       "blocked",
-      quotaResetAtMs(message) ?? nearestCooldownEnd(session),
+      quotaResetAtMs(message) ?? nearestCooldownEnd(session, blockGroup),
       message,
     );
   }
@@ -4272,7 +4515,8 @@ function failOut(
  * provider-retry waits the window out and re-runs the turn.
  */
 function failOutModel(session: WSession, message: string): void {
-  const resetsAt = nearestCooldownEnd(session);
+  const group = quotaGroupOfModel(session.model, defaultModelFamily());
+  const resetsAt = nearestCooldownEnd(session, group);
   if (resetsAt === null) {
     failOut(
       session,
@@ -4284,7 +4528,7 @@ function failOutModel(session: WSession, message: string): void {
     session,
     `model ${session.model ?? "?"} is cooling on every pool account that offers it; ` +
       `earliest window reopens at ${new Date(resetsAt).toISOString()} (${message})`,
-    { blockedUntilMs: resetsAt },
+    { blockedUntilMs: resetsAt, effectiveGroup: group },
   );
 }
 
@@ -4317,12 +4561,25 @@ function startRotation(
   // The dying session's pending permission dialogs would hang in the UI
   // forever — resolve them before the session is released or replaced.
   resolveInteractions(session.threadId);
+  const effectiveGroup =
+    cause === "quota"
+      ? session.lastRefusalEffectiveGroup ??
+        effectiveFailureGroup({
+          errorText: message,
+          attemptGroup:
+            session.lastAttemptGroup ??
+            quotaGroupOfModel(session.model, defaultModelFamily()),
+        })
+      : undefined;
   // A quota-wait retry may land back on the session's own account: that is
   // the window it waited on — every other caller rotates OFF it (§2.3).
   const { account } = freeSibling(
     session,
     allowSameAccount ? null : session.accountLabel,
-    { freshModelOnly: cause === "model" },
+    {
+      freshModelOnly: cause === "model",
+      groupOverride: effectiveGroup,
+    },
   );
   if (account === null) {
     log(
@@ -4336,7 +4593,9 @@ function startRotation(
       }
       failOutModel(session, message);
     } else {
-      failOut(session, poolExhaustedText(cause, message));
+      failOut(session, poolExhaustedText(cause, message), {
+        effectiveGroup,
+      });
     }
     return;
   }
@@ -4661,7 +4920,11 @@ function schedulePreserveContextWait(
           onSettled: (s, status) => {
             if (status === "completed") {
               s.autoRetryCount = 0;
-              clearRateLimit(s);
+              clearRateLimitGroup(
+                s,
+                s.lastAttemptGroup ??
+                  quotaGroupOfModel(s.model, defaultModelFamily()),
+              );
             }
             s.waitingSameSession = false;
             if (s.daemonTurnOpen) {
@@ -4889,7 +5152,11 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
     onSettled: (s, status) => {
       if (status === "completed") {
         s.autoRetryCount = 0;
-        clearRateLimit(s);
+        clearRateLimitGroup(
+          s,
+          s.lastAttemptGroup ??
+            quotaGroupOfModel(s.model, defaultModelFamily()),
+        );
       }
       s.rotating = false;
       s.rotationCause = null;
@@ -5416,26 +5683,31 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
   }
   const settled = session.settledInternal;
   session.settledInternal = null;
+  const attemptGroup =
+    session.lastAttemptGroup ??
+    quotaGroupOfModel(session.model, defaultModelFamily());
   if (status === "completed") {
     session.hasConversationHistory = true;
     session.autoRetryCount = 0;
-    clearRateLimit(session);
+    clearRateLimitGroup(session, attemptGroup);
     if (
       dataDir !== "" &&
       accountsEnabled(process.env) &&
       session.accountLabel !== null
     ) {
       const ledger = loadLedger(dataDir);
+      const syntheticGroupModel =
+        attemptGroup === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
       if (
         clearAccountGroupQuotaCooldown(
           ledger,
           session.accountLabel,
-          session.model ?? null,
+          syntheticGroupModel,
         )
       ) {
         saveLedger(dataDir, ledger);
         log(
-          `thread ${session.threadId}: account ${session.accountLabel} stale quota cooldown cleared after completed turn`,
+          `thread ${session.threadId}: account ${session.accountLabel} stale ${attemptGroup} quota cooldown cleared after completed turn`,
         );
       }
     }
@@ -5853,10 +6125,18 @@ function processDeltaLine(
         if (info !== undefined && delta.errorInfo === undefined) {
           out.push({ ...delta, errorInfo: info, category: info.category });
           if (info.category === "rate-limit") {
+            const blkGroup = effectiveFailureGroup({
+              errorText: errText,
+              attemptGroup:
+                session.lastAttemptGroup ??
+                quotaGroupOfModel(session.model, defaultModelFamily()),
+            });
+            session.lastRefusalEffectiveGroup = blkGroup;
             emitRateLimits(
               session,
+              blkGroup,
               "blocked",
-              quotaResetAtMs(errText) ?? nearestCooldownEnd(session),
+              quotaResetAtMs(errText) ?? nearestCooldownEnd(session, blkGroup),
               errText,
             );
           }
@@ -6847,10 +7127,7 @@ function discardSession(session: WSession): void {
     clearTimeout(session.waitTimer);
     session.waitTimer = null;
   }
-  if (session.unblockTimer !== null) {
-    clearTimeout(session.unblockTimer);
-    session.unblockTimer = null;
-  }
+  clearAllRateLimitTimers(session);
   if (session.interruptedPending) {
     resolveInterruptedPending(session, "aborted");
   }
@@ -7485,45 +7762,6 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     restoreUnknownSession(id, "turn/start", params);
     return;
   }
-  if (session.rateLimitsBlocked) {
-    if (session.accountLabel !== null) {
-      const liveNearest = nearestCooldownEnd(session);
-      const { cooled: ownerStillCooled } = sessionAccountCooled(session);
-      if (
-        !ownerStillCooled ||
-        liveNearest === null ||
-        Date.now() >= liveNearest
-      ) {
-        clearRateLimit(session);
-        drainQueue(session);
-      }
-    } else {
-      const resetsAt = session.blockedResetsAtMs;
-      if (resetsAt === null || Date.now() >= resetsAt) {
-        clearRateLimit(session);
-        drainQueue(session);
-      }
-    }
-  }
-  if (session.rateLimitsBlocked && session.accountLabel === null) {
-    // §2.3 п.13 (ревизия 18): incoming turn in direct/relay mode before resetsAt is immediately rejected with 429
-    const retryMsg =
-      "⚠ Rate limit reached (429): slow down and try again later.";
-    const info = {
-      category: "rate-limit" as const,
-      providerCode: null,
-      httpStatusCode: 429,
-    };
-    emitDeltas(session.threadId, {
-      kind: "provider.error",
-      message: retryMsg,
-      errorInfo: info,
-      category: info.category,
-      settlesTurn: true,
-    });
-    sendError(id, -32000, retryMsg);
-    return;
-  }
   const turnOptions = optionsRecord(params.options);
   const incoming = resolveModelSelection(
     typeof turnOptions.model === "string" ? turnOptions.model : undefined,
@@ -7542,24 +7780,82 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     !hasPendingDaemonSession(session) &&
     session.compact === null &&
     session.queue.length === 0;
-  if (
-    sessionIdle &&
-    incoming.modelId !== undefined &&
-    incoming.modelId !== session.model
-  ) {
-    // The new model rides every later session build (rotation included)
-    // via baseOptions — the generic bridge only applies it at session
-    // construction. When busy, drainQueue updates session.model when this
-    // queued turn reaches the head of the queue.
-    session.model = incoming.modelId;
-    session.baseOptions = { ...session.baseOptions, model: turnOptions.model };
-  }
-  // §7: a turn on a cooled account rotates first, then replays as handoff;
-  // §2.3: a turn whose options name a model the session's account does not
-  // offer rotates the same way, with the "model" cause. A busy or restoring
-  // session queues the turn and runs the same check in drainQueue.
   if (sessionIdle) {
-    const { cooled } = sessionAccountCooled(session);
+    if (
+      incoming.modelId !== undefined &&
+      incoming.modelId !== session.model
+    ) {
+      session.model = incoming.modelId;
+      session.baseOptions = { ...session.baseOptions, model: turnOptions.model };
+    }
+    if (incoming.reasoningLevel !== undefined) {
+      session.reasoningLevel = incoming.reasoningLevel;
+      session.baseOptions = {
+        ...session.baseOptions,
+        reasoningLevel: turnOptions.reasoningLevel,
+      };
+    }
+  }
+  const effectiveModel = sessionIdle
+    ? session.model
+    : (incoming.modelId ?? session.model);
+  const incomingGroup = quotaGroupOfModel(effectiveModel, defaultModelFamily());
+  if (sessionIdle) {
+    syncRateLimitViewForModel(session, incomingGroup);
+  }
+
+  const activeBlock = session.rateLimitBlocks[incomingGroup];
+  if (activeBlock !== undefined) {
+    if (session.accountLabel !== null && dataDir !== "") {
+      const ownerEntry = loadLedger(dataDir).accounts[session.accountLabel];
+      const { untilMs: cooldownUntil } = sessionAccountCooled(
+        session,
+        incomingGroup,
+      );
+      const siblingFree =
+        freeSibling(session, session.accountLabel, {
+          groupOverride: incomingGroup,
+        }).account !== null;
+      if (
+        (ownerEntry?.parkedReason === undefined &&
+          Date.now() >= cooldownUntil) ||
+        siblingFree
+      ) {
+        clearRateLimitGroup(session, incomingGroup);
+        drainQueue(session);
+      }
+    } else {
+      const resetsAt = activeBlock.resetsAtMs;
+      if (resetsAt === null || Date.now() >= resetsAt) {
+        clearRateLimitGroup(session, incomingGroup);
+        drainQueue(session);
+      }
+    }
+  }
+  if (
+    session.rateLimitBlocks[incomingGroup] !== undefined &&
+    session.accountLabel === null
+  ) {
+    const retryMsg =
+      "⚠ Rate limit reached (429): slow down and try again later.";
+    const info = {
+      category: "rate-limit" as const,
+      providerCode: null,
+      httpStatusCode: 429,
+    };
+    emitDeltas(session.threadId, {
+      kind: "provider.error",
+      message: retryMsg,
+      errorInfo: info,
+      category: info.category,
+      settlesTurn: true,
+    });
+    sendError(id, -32000, retryMsg);
+    return;
+  }
+
+  if (sessionIdle) {
+    const { cooled } = sessionAccountCooled(session, incomingGroup);
     // §2.3 п.7: parked counts on parkedReason alone — an expired cooldown
     // must not let a turn through to a banned home.
     const ownerEntry =
@@ -7601,13 +7897,16 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             drainQueue(session);
             return;
           }
-          const { cooled: stillCooled } = sessionAccountCooled(session);
+          const { cooled: stillCooled } = sessionAccountCooled(
+            session,
+            incomingGroup,
+          );
           const refreshedEntry =
             dataDir !== "" && session.accountLabel !== null
               ? loadLedger(dataDir).accounts[session.accountLabel]
               : undefined;
           if (!stillCooled && refreshedEntry?.parkedReason === undefined) {
-            clearRateLimit(session);
+            clearRateLimitGroup(session, incomingGroup);
             if (session.needsHandoff) {
               session.needsHandoff = false;
               const text = buildQuotaHandoffPrompt({
@@ -7633,7 +7932,10 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
               skipKeepaliveOnQuota(session, quotaReason, held);
               return;
             }
-            const { untilMs: coolUntil } = sessionAccountCooled(session);
+            const { untilMs: coolUntil } = sessionAccountCooled(
+              session,
+              incomingGroup,
+            );
             const remMs = Math.max(coolUntil - Date.now(), 1_000);
             if (canWaitToPreserveContext(session, remMs)) {
               session.autoRetryCount += 1;
@@ -7670,7 +7972,10 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
           skipKeepaliveOnQuota(session, quotaReason, queued);
           return;
         }
-        const { untilMs: coolUntil } = sessionAccountCooled(session);
+        const { untilMs: coolUntil } = sessionAccountCooled(
+          session,
+          incomingGroup,
+        );
         const remMs = Math.max(coolUntil - Date.now(), 1_000);
         if (canWaitToPreserveContext(session, remMs)) {
           session.autoRetryCount += 1;
@@ -7824,6 +8129,10 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   // carrying the daemon's static launch spec (env:{}) — the rebuilt session
   // then spawns the shim WITHOUT AGY_SHIM_* and it exits 2.
   params.options = rewriteOptions(session, optionsRecord(params.options));
+  session.lastAttemptGroup = quotaGroupOfModel(
+    session.model,
+    defaultModelFamily(),
+  );
   feedLine({ jsonrpc: "2.0", id, method: "turn/steer", params });
 }
 
@@ -8038,9 +8347,7 @@ export const experimental_providerBridge = {
       if (session.waitTimer !== null) {
         clearTimeout(session.waitTimer);
       }
-      if (session.unblockTimer !== null) {
-        clearTimeout(session.unblockTimer);
-      }
+      clearAllRateLimitTimers(session);
     }
     reapOrphanShims();
     sweepStaleStderrLogs();

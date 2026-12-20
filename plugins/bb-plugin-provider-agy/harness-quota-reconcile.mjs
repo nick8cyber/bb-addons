@@ -380,6 +380,8 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
   setControl({
     usageByLabel: null,
     modeByLabel: { u1: "quota-once" },
+    quotaMsg:
+      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 48h0m0s.",
   });
   const sClaude = nextId();
   send({
@@ -815,6 +817,7 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
     usageByLabel: null,
   });
   const t0 = Date.now();
+  const claudeBefore2h = readShared().accounts.u1?.quotaCooldowns?.["3p"] ?? 0;
   const sHours = nextId();
   send({
     jsonrpc: "2.0",
@@ -848,17 +851,19 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
     "t-two-hours quota boundary",
   );
   const u1After2h = readShared().accounts.u1;
+  const gemini2hCool = u1After2h?.quotaCooldowns?.gemini ?? 0;
   const claude2hCool = u1After2h?.quotaCooldowns?.["3p"] ?? 0;
   setControl({ modeByLabel: {}, quotaMsg: undefined });
   check(
     "audit/reset-parser-2hours-fe0f-and-installs-dir",
-    claude2hCool >= t0 + 7_200_000 &&
-      claude2hCool <= t0 + 7_220_000 &&
+    gemini2hCool >= t0 + 7_200_000 &&
+      gemini2hCool <= t0 + 7_220_000 &&
+      claude2hCool === claudeBefore2h &&
       dirRes.kind === "unavailable" &&
       accountsMod.isAgentQuotaMessage("⚠️ Individual quota reached. Resets in 2h.") &&
       accountsMod.isAgentValidationMessage("⚠️ Verification Required") &&
       accountsMod.isAgentMarkerCandidate("   ⚠️ Individual quota"),
-    JSON.stringify({ claude2hDeltaMs: claude2hCool - t0, dirRes }),
+    JSON.stringify({ gemini2hDeltaMs: gemini2hCool - t0, claude2hCool, claudeBefore2h, dirRes }),
   );
 }
 

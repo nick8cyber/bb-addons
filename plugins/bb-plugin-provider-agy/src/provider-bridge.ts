@@ -90,7 +90,12 @@ import {
   saveLedger,
   type AccountHome,
   type AccountsLedger,
+  type QuotaGroup,
 } from "./accounts.js";
+import {
+  effectiveFailureGroup,
+  quotaGroupOfModel,
+} from "./pool-routing.js";
 import {
   registryLogLine,
   resolveInstall,
@@ -326,6 +331,7 @@ interface Turn {
    * 22.09 on the duty thread: slice 747,867 while the window held ~70k).
    */
   lastStepInputTokens: number | null;
+  model?: string;
 }
 
 /** What a child was spawned with, kept so a dead one can be rebuilt. */
@@ -333,6 +339,13 @@ interface SpawnConfig {
   model: string | undefined;
   reasoningLevel: string | undefined;
   envVars: Record<string, string> | undefined;
+}
+
+interface StreamRateLimitBlock {
+  resetsAtMs: number | null;
+  generation: number;
+  reason: string | null;
+  timer: NodeJS.Timeout | null;
 }
 
 interface Session {
@@ -389,7 +402,10 @@ interface Session {
    * completed, so the reader sees the window reopen instead of a stale
    * block that never goes away.
    */
-  rateLimitsBlocked: boolean;
+  rateLimitBlocks: Partial<Record<QuotaGroup, StreamRateLimitBlock>>;
+  lastRateLimitViewGroup: QuotaGroup | null;
+  lastAttemptGroup: QuotaGroup | null;
+  lastRefusalEffectiveGroup: QuotaGroup | null;
   /**
    * Set once this conversation has produced an artifact-shaped
    * `write_to_file`; every later turn then carries WRITE_GUARDRAIL so the
@@ -691,12 +707,111 @@ function quotaResetAtMs(message: string): number | null {
  * The blocked label is cleared (see clearRateLimit) once a turn plainly
  * succeeds again.
  */
-function emitRateLimitBlocked(session: Session, message: string): void {
-  session.rateLimitsBlocked = true;
-  const resetsAtMs = quotaResetAtMs(message);
+let streamRateLimitGen = 0;
+
+function defaultModelFamily(): string | null {
+  const raw = process.env.AGY_DEFAULT_MODEL;
+  return typeof raw === "string" && raw.length > 0 ? modelFamilyOf(raw) : null;
+}
+
+function clearRateLimitGroupTimer(
+  session: Session,
+  group: QuotaGroup,
+): void {
+  const blk = session.rateLimitBlocks[group];
+  if (blk !== undefined && blk.timer !== null) {
+    clearTimeout(blk.timer);
+    blk.timer = null;
+  }
+}
+
+function clearAllRateLimitTimers(session: Session): void {
+  clearRateLimitGroupTimer(session, "gemini");
+  clearRateLimitGroupTimer(session, "3p");
+}
+
+function buildStreamRateLimitWindows(session: Session) {
+  const gBlock = session.rateLimitBlocks.gemini;
+  const pBlock = session.rateLimitBlocks["3p"];
+  return [
+    {
+      providerKey: "gemini",
+      label: "Gemini quota",
+      status: (gBlock !== undefined ? "blocked" : "allowed") as "blocked" | "allowed",
+      resetsAtMs: gBlock !== undefined ? gBlock.resetsAtMs : null,
+    },
+    {
+      providerKey: "3p",
+      label: "Claude / GPT (3P) quota",
+      status: (pBlock !== undefined ? "blocked" : "allowed") as "blocked" | "allowed",
+      resetsAtMs: pBlock !== undefined ? pBlock.resetsAtMs : null,
+    },
+  ];
+}
+
+function armStreamRateLimitUnblockTimer(
+  session: Session,
+  group: QuotaGroup,
+): void {
+  const blk = session.rateLimitBlocks[group];
+  if (blk === undefined || blk.resetsAtMs === null) {
+    return;
+  }
+  clearRateLimitGroupTimer(session, group);
+  const gen = blk.generation;
+  const delay = Math.min(Math.max(0, blk.resetsAtMs - Date.now()), 2_147_000_000);
+  blk.timer = setTimeout(() => {
+    const cur = session.rateLimitBlocks[group];
+    if (cur === undefined || cur.generation !== gen) {
+      return;
+    }
+    cur.timer = null;
+    if (session.stopping || sessions.get(session.threadId) !== session) {
+      return;
+    }
+    if ((cur.resetsAtMs ?? 0) - Date.now() > 0) {
+      armStreamRateLimitUnblockTimer(session, group);
+      return;
+    }
+    clearRateLimitGroup(session, group);
+  }, delay);
+  blk.timer.unref?.();
+}
+
+function emitRateLimitBlocked(
+  session: Session,
+  message: string,
+  groupOverride?: QuotaGroup,
+): void {
+  const group =
+    groupOverride ??
+    effectiveFailureGroup({
+      errorText: message,
+      attemptGroup:
+        session.lastAttemptGroup ??
+        quotaGroupOfModel(session.spawnConfig.model, defaultModelFamily()),
+    });
+  session.lastRefusalEffectiveGroup = group;
+  let resetsAtMs = quotaResetAtMs(message);
+  if (session.accountLabel === null) {
+    const cap = Date.now() + 30 * 60_000;
+    resetsAtMs = resetsAtMs !== null ? Math.min(resetsAtMs, cap) : cap;
+  }
+  clearRateLimitGroupTimer(session, group);
+  session.rateLimitBlocks[group] = {
+    resetsAtMs,
+    generation: ++streamRateLimitGen,
+    reason: message,
+    timer: null,
+  };
+  armStreamRateLimitUnblockTimer(session, group);
   const oneLine = message.replace(/[\r\n]+/gu, " ").slice(0, 160);
   log(
-    `rateLimits blocked for thread ${session.threadId}: resetsAtMs=${resetsAtMs === null ? "unknown" : new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
+    `rateLimits blocked (${group}) for thread ${session.threadId}: resetsAtMs=${resetsAtMs === null ? "unknown" : new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
+  );
+  session.lastRateLimitViewGroup = quotaGroupOfModel(
+    session.spawnConfig.model,
+    defaultModelFamily(),
   );
   emitDeltas(session, {
     kind: "provider.rateLimits",
@@ -704,14 +819,7 @@ function emitRateLimitBlocked(session: Session, message: string): void {
       providerId: "agy",
       status: "blocked",
       kind: "subscription-window",
-      windows: [
-        {
-          providerKey: null,
-          label: "Gemini individual quota",
-          status: "blocked",
-          resetsAtMs: quotaResetAtMs(message),
-        },
-      ],
+      windows: buildStreamRateLimitWindows(session),
       reachedReason: message,
       overageStatus: null,
       overageReason: null,
@@ -719,30 +827,55 @@ function emitRateLimitBlocked(session: Session, message: string): void {
   });
 }
 
-/** Clear the blocked snapshot once the account is plainly working again. */
-function clearRateLimit(session: Session): void {
-  if (!session.rateLimitsBlocked) {
+function clearRateLimitGroup(session: Session, group: QuotaGroup): void {
+  if (session.rateLimitBlocks[group] === undefined) {
     return;
   }
-  session.rateLimitsBlocked = false;
+  clearRateLimitGroupTimer(session, group);
+  delete session.rateLimitBlocks[group];
+  const curGroup = quotaGroupOfModel(
+    session.spawnConfig.model,
+    defaultModelFamily(),
+  );
+  const curBlock = session.rateLimitBlocks[curGroup];
+  session.lastRateLimitViewGroup = curGroup;
   log(
-    `rateLimits cleared for thread ${session.threadId}: quota window reopened`,
+    `rateLimits cleared (${group}) for thread ${session.threadId}: quota window reopened`,
   );
   emitDeltas(session, {
     kind: "provider.rateLimits",
     rateLimits: {
       providerId: "agy",
-      status: "allowed",
+      status: curBlock !== undefined ? "blocked" : "allowed",
       kind: "subscription-window",
-      windows: [
-        {
-          providerKey: null,
-          label: "Gemini individual quota",
-          status: "allowed",
-          resetsAtMs: null,
-        },
-      ],
-      reachedReason: null,
+      windows: buildStreamRateLimitWindows(session),
+      reachedReason: curBlock?.reason ?? null,
+      overageStatus: null,
+      overageReason: null,
+    },
+  });
+}
+
+function syncStreamRateLimitViewForModel(
+  session: Session,
+  newGroup: QuotaGroup,
+): void {
+  if (
+    session.lastRateLimitViewGroup === null ||
+    session.lastRateLimitViewGroup === newGroup
+  ) {
+    return;
+  }
+  session.lastRateLimitViewGroup = newGroup;
+  const blk = session.rateLimitBlocks[newGroup];
+  emitDeltas(session, {
+    kind: "provider.rateLimits",
+    rateLimits: {
+      providerId: "agy",
+      status: blk !== undefined ? "blocked" : "allowed",
+      kind: "subscription-window",
+      windows: buildStreamRateLimitWindows(session),
+      reachedReason: blk?.reason ?? null,
       overageStatus: null,
       overageReason: null,
     },
@@ -1376,6 +1509,10 @@ function scheduleAccountRetry(
   // account's own (which may name hours while a sibling opens in minutes).
   let candidateUntilMs: number | null = null;
   let parked = false;
+  let effectiveGroup: QuotaGroup = quotaGroupOfModel(
+    session.spawnConfig.model,
+    defaultModelFamily(),
+  );
   if (
     cliproxyRelayDataDir !== null &&
     accountsEnabled(process.env) &&
@@ -1393,6 +1530,18 @@ function scheduleAccountRetry(
       session.spawnConfig.model !== undefined
         ? modelFamilyOf(session.spawnConfig.model)
         : null;
+    effectiveGroup =
+      reason === "quota"
+        ? effectiveFailureGroup({
+            errorText: message,
+            attemptGroup:
+              session.lastAttemptGroup ??
+              quotaGroupOfModel(family, defaultModelFamily()),
+          })
+        : quotaGroupOfModel(family, defaultModelFamily());
+    session.lastRefusalEffectiveGroup = effectiveGroup;
+    const syntheticGroupModel =
+      effectiveGroup === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
     if (verificationRefusal) {
       // Permanent validation parking: parkedReason + ineligibleAtMs +
       // lastError, NO cooldownUntilMs — the parked mark alone removes the
@@ -1408,7 +1557,7 @@ function scheduleAccountRetry(
         session.accountLabel,
         resetAtMs + QUOTA_RETRY_JITTER_MS,
         message,
-        family,
+        syntheticGroupModel,
       );
     } else {
       markAccountCooldown(
@@ -1422,7 +1571,21 @@ function scheduleAccountRetry(
         parked = true;
       }
     }
-    const accounts = listAccounts(cliproxyRelayDataDir);
+    // §4.1 (provider-agy-account-pool): when the refusal's effectiveGroup
+    // differs from the model's group, the sibling must be free in both.
+    const refusalCooldown = (label: string): number =>
+      effectiveGroup !== quotaGroupOfModel(family, defaultModelFamily())
+        ? effectiveCooldownUntilMs(ledger.accounts[label], syntheticGroupModel)
+        : 0;
+    const allAccounts = listAccounts(cliproxyRelayDataDir);
+    const freeInRefusalGroup = allAccounts.filter(
+      (a) => refusalCooldown(a.label) <= now,
+    );
+    const accounts = freeInRefusalGroup.some(
+      (a) => a.label !== session.accountLabel,
+    )
+      ? freeInRefusalGroup
+      : allAccounts;
     const candidate = failedTurn === null
       ? null
       : pickAccount(ledger, accounts, session.accountLabel, {
@@ -1431,7 +1594,10 @@ function scheduleAccountRetry(
         });
     const candidateCooldown =
       candidate !== null
-        ? effectiveCooldownUntilMs(ledger.accounts[candidate.label], family)
+        ? Math.max(
+            effectiveCooldownUntilMs(ledger.accounts[candidate.label], family),
+            refusalCooldown(candidate.label),
+          )
         : 0;
     if (candidate !== null && candidateCooldown <= Date.now()) {
       switchTo = candidate;
@@ -1519,6 +1685,7 @@ function scheduleAccountRetry(
         : failedTurn.prompt,
     clientRequestId: undefined,
     compactFallback: summaryToSeed ? "seed" : failedTurn.compactFallback,
+    model: failedTurn.model,
   });
   session.pending.unshift(retryTurn);
   // Turns already queued behind the failed one ride the same closed window:
@@ -2921,19 +3088,27 @@ function handleResult(
     });
     session.lastTurnFailed = false;
     session.autoRetryCount = 0;
-    clearRateLimit(session);
+    const completedGroup =
+      session.lastAttemptGroup ??
+      quotaGroupOfModel(
+        turn.model ?? session.spawnConfig.model,
+        defaultModelFamily(),
+      );
+    clearRateLimitGroup(session, completedGroup);
     if (
       cliproxyRelayDataDir !== null &&
       accountsEnabled(process.env) &&
       session.accountLabel !== null
     ) {
       const ledger = loadLedger(cliproxyRelayDataDir);
-      const family =
-        session.spawnConfig.model !== undefined
-          ? modelFamilyOf(session.spawnConfig.model)
-          : null;
+      const syntheticGroupModel =
+        completedGroup === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
       if (
-        clearAccountGroupQuotaCooldown(ledger, session.accountLabel, family)
+        clearAccountGroupQuotaCooldown(
+          ledger,
+          session.accountLabel,
+          syntheticGroupModel,
+        )
       ) {
         saveLedger(cliproxyRelayDataDir, ledger);
       }
@@ -3006,6 +3181,8 @@ function writeTurn(session: Session, turn: Turn): void {
   if (child === null) {
     return;
   }
+  const nextModel = turn.model ?? session.spawnConfig.model;
+  session.lastAttemptGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
   // A completed turn's diagnostics must never classify a later crash.
   // Reset framing too: an unterminated stderr line belongs to the old turn.
   session.childStderr.tail = "";
@@ -3111,6 +3288,11 @@ function enqueueTurn(session: Session, turn: Turn): void {
   const wasIdle = session.turns.length === 0;
   session.turns.push(turn);
   if (wasIdle) {
+    const nextGroup = quotaGroupOfModel(
+      turn.model ?? session.spawnConfig.model,
+      defaultModelFamily(),
+    );
+    syncStreamRateLimitViewForModel(session, nextGroup);
     emitTurnStarted(session, turn);
     writeTurn(session, turn);
   }
@@ -3120,6 +3302,7 @@ function createTurn(args: {
   prompt: string;
   clientRequestId: string | undefined;
   compactFallback?: "summary" | "seed";
+  model?: string;
 }): Turn {
   return {
     turnId: mintTurnId(),
@@ -3127,6 +3310,7 @@ function createTurn(args: {
     prompt: args.prompt,
     compact: args.prompt.trim() === "/compact",
     compactFallback: args.compactFallback,
+    model: args.model,
     fullText: "",
     started: false,
     items: new Map(),
@@ -3359,7 +3543,10 @@ const handlers: Record<string, RequestHandler> = {
       childStderr: { tail: "", history: "" },
       lastReportedError: null,
       lastTurnFailed: false,
-      rateLimitsBlocked: false,
+      rateLimitBlocks: {},
+      lastRateLimitViewGroup: null,
+      lastAttemptGroup: null,
+      lastRefusalEffectiveGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3427,6 +3614,7 @@ const handlers: Record<string, RequestHandler> = {
         createTurn({
           prompt: promptText(data.input),
           clientRequestId: undefined,
+          model: data.options.model,
         }),
       );
     }
@@ -3441,6 +3629,7 @@ const handlers: Record<string, RequestHandler> = {
     // and agy is the only thing that can name the conversation.
     awaitIdentity(session, (providerThreadId) => {
       if (providerThreadId === null) {
+        clearAllRateLimitTimers(session);
         killChild(session);
         sessions.delete(data.threadId);
         respondError(
@@ -3493,7 +3682,10 @@ const handlers: Record<string, RequestHandler> = {
       childStderr: { tail: "", history: "" },
       lastReportedError: null,
       lastTurnFailed: false,
-      rateLimitsBlocked: false,
+      rateLimitBlocks: {},
+      lastRateLimitViewGroup: null,
+      lastAttemptGroup: null,
+      lastRefusalEffectiveGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3524,6 +3716,7 @@ const handlers: Record<string, RequestHandler> = {
       `thread/resume ${data.threadId}`,
     );
     if (resumeRotation !== null && resumeRotation.to === null) {
+      clearAllRateLimitTimers(session);
       sessions.delete(data.threadId);
       respondError(
         id,
@@ -3542,6 +3735,7 @@ const handlers: Record<string, RequestHandler> = {
     });
     awaitIdentity(session, (providerThreadId) => {
       if (providerThreadId === null) {
+        clearAllRateLimitTimers(session);
         killChild(session);
         sessions.delete(data.threadId);
         respondError(
@@ -3584,11 +3778,13 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     respondResult(id, {});
+    const reqModel = (data as { options?: { model?: string } }).options?.model;
     enqueueTurn(
       session,
       createTurn({
         prompt: promptText(data.input),
         clientRequestId: data.clientRequestId,
+        model: reqModel,
       }),
     );
   },
@@ -3682,6 +3878,7 @@ const handlers: Record<string, RequestHandler> = {
     }
     // `release` fabricates nothing (#1584): the session is simply detached.
     // The agy conversation stays on disk either way, so a later resume works.
+    clearAllRateLimitTimers(session);
     killChild(session);
     sessions.delete(data.threadId);
     respondResult(id, {});
