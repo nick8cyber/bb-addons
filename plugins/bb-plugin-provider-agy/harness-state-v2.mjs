@@ -915,11 +915,14 @@ test("a stale v1 group plus a non-quota error does not reopen a cleared or v2-ch
 // the shared one only while `whole` and both groups still carry (0, 0, 0).
 // ---------------------------------------------------------------------------
 
+const { pickPoolAccount } = await import("./src/pool-routing.ts");
 const { clearAccountGroupQuotaCooldown } = await import("./src/accounts.ts");
 const versionOf = (dir, label, field) => {
   const entry = json(dir, shared).accounts[label];
   return [entry.adminEpochs?.[field] ?? 0, entry.fieldRevs?.[field] ?? 0];
 };
+const pick3p = (dir) => pickPoolAccount(dir, { family: "claude-sonnet" }).picked?.label ?? null;
+const pickGemini = (dir) => pickPoolAccount(dir, { family: "gemini-carbon" }).picked?.label ?? null;
 const adminCommit = (dir) =>
   mutatePoolState(dir, { kind: "setPoolConfig", key: "switchThreshold", value: 0.9 }, 0);
 
@@ -989,6 +992,7 @@ test("the owner's overlay records folded by the migration commit are not importe
   assert.equal(json(dir, shared).accounts.x.quotaCooldowns?.gemini ?? 0, 0, "(2) G2 does not return to shared");
   assert.equal(whole(json(dir, shared).accounts.x), 0, "(2) no whole timer from the overlay");
   assert.equal(gemini(read(dir, "x")), 0);
+  assert.equal(pickGemini(dir), "x", "(2) gemini picks x (y disabled, z parked)");
   // The same for unpark and the parking field.
   mutatePoolState(dir, { kind: "unpark", label: "z" });
   const unparked = versionOf(dir, "z", "parked");
@@ -997,6 +1001,7 @@ test("the owner's overlay records folded by the migration commit are not importe
   assert.deepEqual(versionOf(dir, "z", "parked"), unparked, "(2) the parked version is not rolled back");
   assert.equal(json(dir, shared).accounts.z.parkedUntilMs ?? 0, 0, "(2) the parking does not return to shared");
   assert.equal(read(dir, "z").parkedUntilMs, 0);
+  assert.equal(pick3p(dir), "z", "(2) 3P picks the unparked z (x closed by 3P, y disabled)");
 
   // (3) The writer that loaded v1 before the commit saves after it: its own
   // record (the merged gemini G2, 3P Hn) imports by the shadow rules — 3P has the legacy
@@ -1052,6 +1057,7 @@ test("the owner's overlay records folded by the migration commit are not importe
       assert.equal(whole(x), 0, `${name}: whole stays 0`);
       assert.equal(thirdParty(x), 0, `${name}: 3P open`);
       assert.equal(gemini(x), Gs);
+      assert.equal(pick3p(dir5), "x", `${name}: 3P picks x`);
     }
   }
 
@@ -1107,6 +1113,7 @@ test("a legacy shadow's whole timer never lifts shared whole once whole or a gro
       assert.equal(file.quotaCooldowns?.gemini ?? 0, groupsLabel === "both" ? W : 0, `${what}: gemini`);
       assert.equal(versionOf(dir, "x", "gemini")[0], 0, `${what}: gemini had no administrator version`);
       assert.equal(thirdParty(read(dir, "x")), 0, `${what}: 3P open`);
+      assert.equal(pick3p(dir), "x", `${what}: a 3P model picks x`);
     }
   }
 
@@ -1125,9 +1132,11 @@ test("a legacy shadow's whole timer never lifts shared whole once whole or a gro
     if (!cleared) {
       assert.equal(json(dir, shared).accounts.x.wholeAccountCooldownUntilMs, H, "imported at zero versions");
       assert.deepEqual(versionOf(dir, "x", "whole"), [0, 1], "the import takes a field revision");
+      assert.equal(pick3p(dir), null, "closed for 3P");
     } else {
       assert.equal(json(dir, shared).accounts.x.wholeAccountCooldownUntilMs ?? 0, 0, "not imported after clear 3p");
       assert.equal(whole(read(dir, "x")), 0);
+      assert.equal(pick3p(dir), "x", "x stays a 3P candidate");
     }
   }
 
@@ -1259,7 +1268,9 @@ test("group-explained aggregates migrate to a zero whole timer; reconciliation a
     assert.equal(json(dir, shared).accounts.x.lastError, "network error");
     adminCommit(dir);
     assert.equal(whole(read(dir, "x")), 0, "(3) whole 0");
+    assert.equal(pick3p(dir), null, "(3) 3P waits until T");
     await sleepMs(Math.max(0, T - Date.now()) + 50);
+    assert.equal(pick3p(dir), "x", "(3) after T a 3P model picks x");
     assert.equal(gemini(read(dir, "x")), G, "(3) Gemini waits until G");
   }
   // (4) the single positive group equals C: the other group is free at once.
@@ -1267,6 +1278,7 @@ test("group-explained aggregates migrate to a zero whole timer; reconciliation a
     const dir = v1Writer((l) => markAccountQuotaCooldown(l, "x", W, "⚠ Individual quota reached. Resets in 1h.", "gemini-carbon"));
     adminCommit(dir);
     assert.equal(whole(read(dir, "x")), 0, "(4) whole 0");
+    assert.equal(pick3p(dir), "x", "(4) 3P free");
   }
   // (5) the cause never matters: quota, non-quota, empty, unknown lastError, ineligibleAtMs.
   const fixtures = {

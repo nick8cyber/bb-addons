@@ -904,6 +904,28 @@ function assertAttemptValidLocked(dir: string, attempt: AccountSpawnAttempt): vo
   }
 }
 
+/** Read merged v2 state inside an already-acquired pool lock. */
+export function readLockedRoutingView(dir: string): {
+  state: AccountsStateV2;
+  accounts: Record<string, AccountV2>;
+  versions: Record<string, Fields>;
+  conversations: Record<string, string>;
+  localHomes: Set<string>;
+  localOnly: Set<string>;
+  satellite: boolean;
+} {
+  const current = readState(dir);
+  return {
+    state: current.state,
+    accounts: current.accounts,
+    versions: current.versions,
+    conversations: current.conversations,
+    localHomes: current.localHomes,
+    localOnly: current.localOnly,
+    satellite: current.satellite,
+  };
+}
+
 /** Apply an install patch under the same lock as bridge and admin writers. */
 export function updateAccountInstall(
   dataDir: string, label: string, install: string | null, options: {

@@ -11,6 +11,10 @@
  *                           basename of the --gemini-dir's parent dir
  *   AGY_FAKE_ERROR_MODE     fallback mode: "ok" | "quota-once" | "quota-always" | "ineligible"
  *                           | "unknown-model" | "unknown-model-once" | "tos-disabled" | "tos-once"
+ *                           | "turn-cancelled" (agy ends the turn on its own with
+ *                             stopReason "cancelled": an ordinary, non-quota end
+ *                             that is neither a completed turn nor a pool failure;
+ *                             with [[hold]] it waits for AGY_FAKE_RELEASE first)
  *   AGY_FAKE_QUOTA_MSG      quota error text (must carry "Resets in …")
  *   AGY_FAKE_RELEASE        a [[hold]] prompt finishes when this file exists
  *   AGY_FAKE_COMPACT_MODE   "fail" makes a standalone "/compact" prompt error
@@ -359,6 +363,16 @@ async function runPrompt(id, text) {
   }
   if (mode === "ineligible" && once("inel")) {
     out({ jsonrpc: "2.0", id, error: { code: 403, message: ineligibleMsg } });
+    return;
+  }
+  if (mode === "turn-cancelled") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stopping here" } });
+    // [[hold]] keeps the turn open until AGY_FAKE_RELEASE exists.
+    const deadline = Date.now() + 30_000;
+    while (text.includes("[[hold]]") && !(releaseFile && existsSync(releaseFile)) && Date.now() < deadline) {
+      await sleep(20);
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", usage: usage() } });
     return;
   }
   if (mode === "auth-dead") {

@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  realpathSync, renameSync, unlinkSync, writeFileSync,
+  realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const SHARED_STATE_FILE = "accounts-state.json";
 export const CONVERSATIONS_STATE_FILE = "conversations-state.json";
 export const ACCOUNTS_OVERLAY_FILE = "accounts-overlay.json";
+export const ACCOUNTS_USAGE_FILE = "accounts-usage.json";
+export const ACCOUNTS_USAGE_META_FILE = "accounts-usage-meta.json";
+export const ACCOUNTS_ROUTING_FILE = "accounts-routing.json";
 
 type StateErrorCode = "BUSY" | "IO_ERROR" | "INVALID_STATE" | "INVALID_ARGUMENT" |
   "READ_ONLY" | "STALE_REVISION" | "ACCOUNT_NOT_FOUND" | "AGY_ACCOUNT_DISABLED";
@@ -180,4 +183,62 @@ export function writePoolJson(path: string, value: unknown): void {
       try { unlinkSync(temp); } catch { /* Preserve the original write error. */ }
     }
   }
+}
+
+export interface UsageMetaBinding {
+  install: string | null;
+  homeFp: string;
+}
+
+export function readHomeFingerprint(dataDir: string, label: string): string | null {
+  if (!validAccountLabel(label)) return null;
+  try {
+    const s = statSync(join(dataDir, "accounts", label));
+    if (!s.isDirectory()) return null;
+    return `${s.dev}:${s.ino}:${Math.trunc(s.birthtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
+export function readUsageMetaBindings(dataDir: string): Record<string, UsageMetaBinding> {
+  if (!dataDir) return Object.create(null);
+  try {
+    const raw = readPoolJson(join(dataDir, ACCOUNTS_USAGE_META_FILE));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return Object.create(null);
+    }
+    const doc = raw as Record<string, unknown>;
+    if (doc.schemaVersion !== 1 || typeof doc.bindings !== "object" || doc.bindings === null || Array.isArray(doc.bindings)) {
+      return Object.create(null);
+    }
+    const out: Record<string, UsageMetaBinding> = Object.create(null);
+    for (const [label, val] of Object.entries(doc.bindings as Record<string, unknown>)) {
+      if (!validAccountLabel(label) || typeof val !== "object" || val === null || Array.isArray(val)) continue;
+      const rec = val as Record<string, unknown>;
+      if (typeof rec.homeFp !== "string") continue;
+      const install = typeof rec.install === "string" ? rec.install : null;
+      out[label] = { install, homeFp: rec.homeFp };
+    }
+    return out;
+  } catch {
+    return Object.create(null);
+  }
+}
+
+export function isUsageBindingValid(
+  dataDir: string,
+  label: string,
+  install: string | undefined,
+  bindings: Record<string, UsageMetaBinding>,
+): boolean {
+  if (!Object.hasOwn(bindings, label)) {
+    return true;
+  }
+  const binding = bindings[label];
+  if (binding.install !== (install ?? null)) {
+    return false;
+  }
+  const currentFp = readHomeFingerprint(dataDir, label);
+  return currentFp !== null && currentFp === binding.homeFp;
 }

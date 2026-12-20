@@ -78,23 +78,27 @@ import {
   ineligibleStderrBlock,
   isAccountIneligible,
   listAccounts,
+  loadAccountModels,
   loadLedger,
   markAccountCooldown,
   markAccountIneligible,
   markAccountQuotaCooldown,
   markAccountUse,
   modelFamilyOf,
-  pickAccount,
   rememberConversation,
   conversationAccount,
   saveLedger,
-  type AccountHome,
   type AccountsLedger,
   type QuotaGroup,
 } from "./accounts.js";
+import { withAccountsLock } from "./pool-files.js";
 import {
   effectiveFailureGroup,
+  pickPoolAccount,
   quotaGroupOfModel,
+  recordRoutingDispatchLocked,
+  reserveFirstTurn,
+  updateRoutingCursor,
 } from "./pool-routing.js";
 import {
   registryLogLine,
@@ -332,6 +336,7 @@ interface Turn {
    */
   lastStepInputTokens: number | null;
   model?: string;
+  wasAttempted?: boolean;
 }
 
 /** What a child was spawned with, kept so a dead one can be rebuilt. */
@@ -404,8 +409,11 @@ interface Session {
    */
   rateLimitBlocks: Partial<Record<QuotaGroup, StreamRateLimitBlock>>;
   lastRateLimitViewGroup: QuotaGroup | null;
+  attemptedLabels: Set<string>;
   lastAttemptGroup: QuotaGroup | null;
   lastRefusalEffectiveGroup: QuotaGroup | null;
+  needsCursorUpdate: boolean;
+  releaseReservation: (() => void) | null;
   /**
    * Set once this conversation has produced an artifact-shaped
    * `write_to_file`; every later turn then carries WRITE_GUARDRAIL so the
@@ -1086,7 +1094,9 @@ function startCompactFallback(
     session.pending.push(session.turns.shift() as Turn);
   }
   session.autoRetryTimer = setTimeout(() => {
-    wakeCompactFallback(session, stage);
+    runBridgeSessionStep(session, "the compaction fallback", () => {
+      wakeCompactFallback(session, stage);
+    });
   }, 1_000);
   session.autoRetryTimer.unref();
   log(
@@ -1244,7 +1254,9 @@ function restoreCompactConversation(session: Session, failedTurn: Turn): boolean
     session.pending.push(session.turns.shift() as Turn);
   }
   session.autoRetryTimer = setTimeout(() => {
-    wakeCompactFallback(session, "restore");
+    runBridgeSessionStep(session, "the compaction fallback", () => {
+      wakeCompactFallback(session, "restore");
+    });
   }, 1_000);
   session.autoRetryTimer.unref();
   log(
@@ -1322,6 +1334,7 @@ type BridgeRotationCause =
 function rotateCooldownAccount(
   session: Session,
   where: string,
+  familyOverride?: string | null,
 ): { from: string; to: string | null; cause: BridgeRotationCause } | null {
   if (
     cliproxyRelayDataDir === null ||
@@ -1333,9 +1346,12 @@ function rotateCooldownAccount(
   const ledger = loadLedger(cliproxyRelayDataDir);
   const entry = ledger.accounts[session.accountLabel];
   const family =
-    session.spawnConfig.model !== undefined
-      ? modelFamilyOf(session.spawnConfig.model)
-      : null;
+    familyOverride !== undefined
+      ? familyOverride
+      : session.spawnConfig.model !== undefined
+        ? modelFamilyOf(session.spawnConfig.model)
+        : null;
+  const group = quotaGroupOfModel(family, defaultModelFamily());
   const untilMs = effectiveCooldownUntilMs(entry, family);
   const parkedReason = entry?.parkedReason;
   // §5 п.2 (provider-agy-installs): a pinned account whose install cannot
@@ -1357,39 +1373,30 @@ function rotateCooldownAccount(
         : installDead
           ? "install"
           : "quota";
-  const accounts = listAccounts(cliproxyRelayDataDir);
-  const candidate = pickAccount(ledger, accounts, session.accountLabel, {
+  const pick = pickPoolAccount(cliproxyRelayDataDir, {
+    excludeLabel: from,
+    attemptedLabels: session.attemptedLabels,
     family,
-    locallyAvailable: (label) => locallyAvailable(ledger, label),
+    defaultModel: defaultModelFamily(),
+    models: loadAccountModels(cliproxyRelayDataDir),
+    groupOverride: group,
   });
-  const candidateUntilMs =
-    candidate === null
-      ? 0
-      : effectiveCooldownUntilMs(ledger.accounts[candidate.label], family);
-  if (candidate === null || candidateUntilMs > Date.now()) {
+  const candidate = pick.picked;
+  if (candidate === null) {
     if (parkedReason !== undefined || installDead) {
-      // A parked account is never "stayed on": no free sibling means the
-      // caller must fail honestly — launching agy on a banned home is off
-      // the table by contract (spec §10, ревизия 14). A locally dead
-      // install is the same kind of permanent dead home (§5 п.2
-      // provider-agy-installs): no free sibling — an honest refusal.
       log(
         `${where}: account ${from} ${parkedReason !== undefined ? `is parked (${parkedReason})` : "install is unavailable on this host"} and no sibling is free; failing honestly`,
       );
       return { from, to: null, cause };
     }
-    if (candidate === null) {
-      return null;
-    }
-    // pickAccount names the soonest-opening sibling when all are cooling;
-    // that is still a dead HOME, so stay and let the caller wait it out.
     log(
-      `${where}: account ${session.accountLabel} cools until ${new Date(untilMs).toISOString()} and no sibling is free ` +
-        `(best ${candidate.label} until ${new Date(candidateUntilMs).toISOString()}); staying`,
+      `${where}: account ${session.accountLabel} cools until ${new Date(untilMs).toISOString()} and no sibling is free; staying`,
     );
     return null;
   }
   session.accountLabel = candidate.label;
+  session.attemptedLabels.add(candidate.label);
+  session.needsCursorUpdate = true;
   markAccountUse(ledger, candidate.label);
   saveLedger(cliproxyRelayDataDir, ledger);
   log(
@@ -1429,6 +1436,27 @@ function clearQuotaRetryTimer(session: Session): void {
 }
 
 /**
+ * The labels rejected in one turn's rotation cycle exclude themselves only
+ * for that cycle (§5 п. 1). A cycle ends on a completed turn, on a terminal
+ * failure (no retry scheduled, the honest disabled/parked refusal) and when
+ * a new user turn arrives on an idle session: an account whose quota came
+ * back must be a candidate again for the next turn, as in main, which kept
+ * no such list across turns.
+ */
+function endRotationCycle(session: Session): void {
+  session.attemptedLabels.clear();
+}
+
+/** No retry cycle in flight: nothing running, queued for a retry or waiting. */
+function rotationCycleIdle(session: Session): boolean {
+  return (
+    session.autoRetryTimer === null &&
+    session.turns.length === 0 &&
+    !session.pending.some((turn) => turn.wasAttempted === true)
+  );
+}
+
+/**
  * A quota or eligibility failure does not have to end the thread's work.
  * Eligibility failures only rotate to free pool siblings, without quota
  * waits or retry limits. For quota, when agy names the
@@ -1441,9 +1469,22 @@ function clearQuotaRetryTimer(session: Session): void {
  * it as an ordinary first-turn-shaped turn (no input/accepted: the original
  * input was accepted once, on the turn that failed).
  *
- * Returns true when the retry was queued.
+ * Returns true when the retry was queued; a final failure (false) also ends
+ * the turn's rotation cycle.
  */
 function scheduleAccountRetry(
+  session: Session,
+  failedTurn: Turn | null,
+  message: string,
+): boolean {
+  const scheduled = planAccountRetry(session, failedTurn, message);
+  if (!scheduled) {
+    endRotationCycle(session);
+  }
+  return scheduled;
+}
+
+function planAccountRetry(
   session: Session,
   failedTurn: Turn | null,
   message: string,
@@ -1503,10 +1544,11 @@ function scheduleAccountRetry(
   // rotate to it NOW — sitting out the window is only for a pool with
   // nothing left. A rotation starts a fresh conversation: the old one
   // belongs to the burnt account and cannot follow.
-  let switchTo: AccountHome | null = null;
-  // Best sibling even when it is still cooling: when every account cools,
-  // the wait below targets the earliest reopening window, not the burnt
-  // account's own (which may name hours while a sibling opens in minutes).
+  let switchTo: {
+    label: string;
+    home: string;
+    proxy: string | null;
+  } | null = null;
   let candidateUntilMs: number | null = null;
   let parked = false;
   let effectiveGroup: QuotaGroup = quotaGroupOfModel(
@@ -1543,9 +1585,6 @@ function scheduleAccountRetry(
     const syntheticGroupModel =
       effectiveGroup === "3p" ? "claude-opus-5-5" : "gemini-4-neon";
     if (verificationRefusal) {
-      // Permanent validation parking: parkedReason + ineligibleAtMs +
-      // lastError, NO cooldownUntilMs — the parked mark alone removes the
-      // account from selection and only a manual unpark brings it back.
       markAccountIneligible(ledger, session.accountLabel, {
         parkedReason: "validation-required",
         lastError: message,
@@ -1571,47 +1610,34 @@ function scheduleAccountRetry(
         parked = true;
       }
     }
-    // §4.1 (provider-agy-account-pool): when the refusal's effectiveGroup
-    // differs from the model's group, the sibling must be free in both.
-    const refusalCooldown = (label: string): number =>
-      effectiveGroup !== quotaGroupOfModel(family, defaultModelFamily())
-        ? effectiveCooldownUntilMs(ledger.accounts[label], syntheticGroupModel)
-        : 0;
-    const allAccounts = listAccounts(cliproxyRelayDataDir);
-    const freeInRefusalGroup = allAccounts.filter(
-      (a) => refusalCooldown(a.label) <= now,
-    );
-    const accounts = freeInRefusalGroup.some(
-      (a) => a.label !== session.accountLabel,
-    )
-      ? freeInRefusalGroup
-      : allAccounts;
-    const candidate = failedTurn === null
-      ? null
-      : pickAccount(ledger, accounts, session.accountLabel, {
-          family,
-          locallyAvailable: (label) => locallyAvailable(ledger, label),
-        });
-    const candidateCooldown =
-      candidate !== null
-        ? Math.max(
-            effectiveCooldownUntilMs(ledger.accounts[candidate.label], family),
-            refusalCooldown(candidate.label),
-          )
-        : 0;
-    if (candidate !== null && candidateCooldown <= Date.now()) {
-      switchTo = candidate;
-      // Claim the sibling now, not at child start 1–2s later: two sessions
-      // hitting quota at once must not both pick the same LRU candidate.
-      markAccountUse(ledger, candidate.label);
-    } else if (candidate !== null) {
-      candidateUntilMs = candidateCooldown;
-      log(
-        `turn ${turnId}: pool candidate ${candidate.label} still cools until ` +
-          `${new Date(candidateUntilMs ?? 0).toISOString()}; no rotation`,
-      );
-    }
     saveLedger(cliproxyRelayDataDir, ledger);
+    session.attemptedLabels.add(session.accountLabel);
+    if (failedTurn !== null) {
+      const sel = pickPoolAccount(cliproxyRelayDataDir, {
+        excludeLabel: session.accountLabel,
+        attemptedLabels: session.attemptedLabels,
+        family,
+        defaultModel: defaultModelFamily(),
+        models: loadAccountModels(cliproxyRelayDataDir),
+        groupOverride: effectiveGroup,
+      });
+      if (sel.picked !== null) {
+        switchTo = {
+          label: sel.picked.label,
+          home: sel.picked.home.home,
+          proxy: sel.picked.home.proxy,
+        };
+        const freshL = loadLedger(cliproxyRelayDataDir);
+        markAccountUse(freshL, sel.picked.label);
+        saveLedger(cliproxyRelayDataDir, freshL);
+      } else if (sel.waitCandidate !== null) {
+        candidateUntilMs = sel.waitCandidate.untilMs;
+        log(
+          `turn ${turnId}: pool candidate ${sel.waitCandidate.label} still cools until ` +
+            `${new Date(candidateUntilMs ?? 0).toISOString()}; no rotation`,
+        );
+      }
+    }
   } else {
     log(
       `turn ${turnId}: no pool rotation (dataDir=${cliproxyRelayDataDir === null ? "none" : "ok"} ` +
@@ -1686,6 +1712,7 @@ function scheduleAccountRetry(
     clientRequestId: undefined,
     compactFallback: summaryToSeed ? "seed" : failedTurn.compactFallback,
     model: failedTurn.model,
+    wasAttempted: true,
   });
   session.pending.unshift(retryTurn);
   // Turns already queued behind the failed one ride the same closed window:
@@ -1699,6 +1726,8 @@ function scheduleAccountRetry(
   }
   if (switchTo !== null) {
     session.accountLabel = switchTo.label;
+    session.attemptedLabels.add(switchTo.label);
+    session.needsCursorUpdate = true;
   }
   const attempt = session.autoRetryCount;
   session.autoRetryTimer = setTimeout(() => {
@@ -1706,13 +1735,15 @@ function scheduleAccountRetry(
     // retry waits on the same account (before the seed's init the session
     // still names the OLD conversation, which a same-conversation wake would
     // resume — the uncompacted one, told it is fresh).
-    wakeAccountRetry(
-      session,
-      attempt,
-      waitMs,
-      switchTo !== null || retryTurn.compactFallback === "seed",
-      reason,
-    );
+    runBridgeSessionStep(session, "the account retry", () => {
+      wakeAccountRetry(
+        session,
+        attempt,
+        waitMs,
+        switchTo !== null || retryTurn.compactFallback === "seed",
+        reason,
+      );
+    });
   }, waitMs);
   session.autoRetryTimer.unref();
   log(
@@ -2039,19 +2070,29 @@ function childEnvOverlay(session: Session): Record<string, string> {
     const accounts = listAccounts(cliproxyRelayDataDir);
     if (accounts.length > 0) {
       if (session.accountLabel === null) {
-        const ledger = loadLedger(cliproxyRelayDataDir);
-        const picked = pickAccount(ledger, accounts, null, {
-          locallyAvailable: (label) => locallyAvailable(ledger, label),
+        // §3.4 п. 5 (б), §6: a resume without pin resolves the model first and
+        // routes by its catalog layer and quota group, like a start.
+        const sel = pickPoolAccount(cliproxyRelayDataDir, {
+          family: session.spawnConfig.model !== undefined ? modelFamilyOf(session.spawnConfig.model) : null,
+          defaultModel: defaultModelFamily(),
+          models: loadAccountModels(cliproxyRelayDataDir),
         });
-        session.accountLabel = picked?.label ?? null;
-        log(
-          `session ${session.threadId}: pinned to account ${session.accountLabel ?? "none"} (pool ${accounts.length})`,
-        );
+        // A fully cooled pool still pins the wait candidate (nearest opening
+        // in the highest present tier), as the old pickAccount fallback did;
+        // its quota refusal rides the ordinary rotation. Nothing eligible at
+        // all (every account disabled) falls through to relay/direct below.
+        const picked = sel.picked ?? sel.waitCandidate;
+        if (picked !== null) {
+          session.accountLabel = picked.label;
+          log(
+            `session ${session.threadId}: pinned to account ${session.accountLabel} (pool ${accounts.length}${sel.picked === null ? ", cooling; nearest opening" : ""})`,
+          );
+        }
       }
       const account = accountByLabel(accounts, session.accountLabel);
       if (account === null) {
         log(
-          `session ${session.threadId}: account ${session.accountLabel ?? "none"} not in pool (${accounts.length}); falling back to relay/direct`,
+          `session ${session.threadId}: account ${session.accountLabel ?? "none"} not in pool (${accounts.length})`,
         );
       }
       if (account !== null) {
@@ -2227,7 +2268,9 @@ function startChild(args: StartChildArgs): void {
       if (line.length === 0) {
         continue;
       }
-      handleAgyLine(session, generation, line);
+      runBridgeSessionStep(session, "agy output", () => {
+        handleAgyLine(session, generation, line);
+      });
     }
   });
 
@@ -2271,12 +2314,14 @@ function startChild(args: StartChildArgs): void {
     if (session.generation !== generation) {
       return;
     }
-    failSession(session, `agy could not be started: ${error.message}`);
+    runBridgeSessionStep(session, "the agy start failure", () => {
+      failSession(session, `agy could not be started: ${error.message}`);
+    });
   });
 
   // Finalize on close, not exit: exit can fire while stdout still holds the
   // lines that explain why the turn ended (#1402).
-  child.on("close", (code, signal) => {
+  const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
     if (session.generation !== generation) {
       return;
     }
@@ -2345,6 +2390,11 @@ function startChild(args: StartChildArgs): void {
       session.lastReportedError !== null &&
       session.lastReportedError !== message;
     failSession(session, message, { surfaceError: !explained });
+  };
+  child.on("close", (code, signal) => {
+    runBridgeSessionStep(session, "the agy exit", () => {
+      onChildClose(code, signal);
+    });
   });
 }
 
@@ -2385,6 +2435,38 @@ function settleTurnFailed(
     error: { message },
   });
   session.lastTurnFailed = true;
+}
+
+/**
+ * Run one step of a session from a child process event or a timer (agy's
+ * output, its exit, a retry or compaction-fallback wake). The step runs
+ * outside any request handler: a pool transaction failing in it (BUSY /
+ * IO_ERROR) fails the session through failSession instead of an uncaught
+ * exception that would take the bridge worker down with every session.
+ * The child is stopped first, as the stall sweep stops it: agy must not go
+ * on with a turn the bridge has already failed, and the next turn rebuilds
+ * the conversation.
+ */
+function runBridgeSessionStep(session: Session, what: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    log(`session ${session.threadId}: ${what} failed: ${text}`);
+    try {
+      if (sessions.get(session.threadId) !== session || session.stopping) {
+        return;
+      }
+      // Kill first: failSession may hand a compaction over to the
+      // compaction fallback, whose timer a later killChild would cancel.
+      killChild(session);
+      failSession(session, `agy bridge failed while handling ${what}: ${text.slice(0, 300)}`);
+    } catch (failureError) {
+      log(
+        `session ${session.threadId}: handling the failed ${what} failed: ${failureError instanceof Error ? failureError.message : String(failureError)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -2540,6 +2622,16 @@ function adoptIdentity(session: Session, conversationId: string | null): void {
     rememberConversation(ledger, conversationId, session.accountLabel);
     markAccountUse(ledger, session.accountLabel);
     saveLedger(cliproxyRelayDataDir, ledger);
+    if (session.needsCursorUpdate) {
+      session.needsCursorUpdate = false;
+      try {
+        updateRoutingCursor(
+          cliproxyRelayDataDir,
+          session.accountLabel,
+          quotaGroupOfModel(session.spawnConfig.model, defaultModelFamily()),
+        );
+      } catch {}
+    }
   }
   const waiters = session.identityWaiters;
   session.identityWaiters = [];
@@ -2873,6 +2965,12 @@ function retryArtifactRefusal(
     `turn ${turn.turnId}: agy refused a write_to_file as an artifact write; ` +
       `re-driving it (attempt ${turn.artifactRetries} of ${MAX_ARTIFACT_RETRIES})`,
   );
+  const group = quotaGroupOfModel(
+    turn.model ?? session.spawnConfig.model,
+    defaultModelFamily(),
+  );
+  recordStreamDispatch(session, group);
+  session.lastAttemptGroup = group;
   child.stdin.write(agyUserMessageLine(writeRetryNudge(refusalPath)));
   return true;
 }
@@ -3088,6 +3186,7 @@ function handleResult(
     });
     session.lastTurnFailed = false;
     session.autoRetryCount = 0;
+    endRotationCycle(session);
     const completedGroup =
       session.lastAttemptGroup ??
       quotaGroupOfModel(
@@ -3182,7 +3281,11 @@ function writeTurn(session: Session, turn: Turn): void {
     return;
   }
   const nextModel = turn.model ?? session.spawnConfig.model;
-  session.lastAttemptGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
+  const attemptGroup = quotaGroupOfModel(nextModel, defaultModelFamily());
+  session.releaseReservation?.();
+  session.releaseReservation = null;
+  recordStreamDispatch(session, attemptGroup);
+  session.lastAttemptGroup = attemptGroup;
   // A completed turn's diagnostics must never classify a later crash.
   // Reset framing too: an unterminated stderr line belongs to the old turn.
   session.childStderr.tail = "";
@@ -3201,6 +3304,23 @@ function writeTurn(session: Session, turn: Turn): void {
         : turn.prompt,
     ),
   );
+}
+
+/** Count an actual send to agy in the routing statistics (§5), under the pool lock. */
+function recordStreamDispatch(session: Session, group: QuotaGroup): void {
+  if (
+    session.accountLabel === null ||
+    cliproxyRelayDataDir === null ||
+    !accountsEnabled(process.env)
+  ) {
+    return;
+  }
+  const label = session.accountLabel;
+  try {
+    withAccountsLock(cliproxyRelayDataDir, (dir) =>
+      recordRoutingDispatchLocked(dir, label, group),
+    );
+  } catch {}
 }
 
 /**
@@ -3231,8 +3351,10 @@ function enqueueTurn(session: Session, turn: Turn): void {
     const cooldownRotation = rotateCooldownAccount(
       session,
       `enqueueTurn rebuild for thread ${session.threadId}`,
+      turn.model ?? session.spawnConfig.model ?? null,
     );
     if (cooldownRotation !== null && cooldownRotation.to === null) {
+      endRotationCycle(session);
       // Ревизия 14 (PLUG-306): a parked pin with no free sibling must not
       // respawn on the banned HOME — the turn (and everything queued with
       // it) fails honestly instead.
@@ -3259,6 +3381,7 @@ function enqueueTurn(session: Session, turn: Turn): void {
     });
     if (cooldownRotation !== null && !turn.compact && turn.compactFallback === undefined) {
       turn.prompt = buildQuotaHandoffPrompt(session, turn);
+      turn.wasAttempted = true;
     }
     // Own this input before spawning: synchronous configuration failures
     // (such as an invalid AGY_PATH) must settle it too.
@@ -3303,6 +3426,7 @@ function createTurn(args: {
   clientRequestId: string | undefined;
   compactFallback?: "summary" | "seed";
   model?: string;
+  wasAttempted?: boolean;
 }): Turn {
   return {
     turnId: mintTurnId(),
@@ -3311,6 +3435,7 @@ function createTurn(args: {
     compact: args.prompt.trim() === "/compact",
     compactFallback: args.compactFallback,
     model: args.model,
+    wasAttempted: args.wasAttempted,
     fullText: "",
     started: false,
     items: new Map(),
@@ -3373,30 +3498,26 @@ function listAgyModels(): Promise<{ id: string; displayName: string }[]> {
           : resolveAgyCommand(process.env);
     };
     if (cliproxyRelayDataDir !== null && accountsEnabled(process.env)) {
-      const ledger = loadLedger(cliproxyRelayDataDir);
-      const account = pickAccount(
-        ledger,
-        listAccounts(cliproxyRelayDataDir),
-        null,
-        {
-          locallyAvailable: (label) => locallyAvailable(ledger, label),
-        },
-      );
-      if (account !== null) {
-        env.HOME = account.home;
-        if (account.proxy !== null) {
-          env.HTTPS_PROXY = account.proxy;
-          env.https_proxy = account.proxy;
+      const sel = pickPoolAccount(cliproxyRelayDataDir, {
+        defaultModel: defaultModelFamily(),
+      });
+      // §5: the catalog query keeps its old semantics — a fully cooled pool
+      // still lists models on the account whose window opens first.
+      const picked = sel.picked ?? sel.waitCandidate;
+      if (picked !== null) {
+        env.HOME = picked.home.home;
+        if (picked.home.proxy !== null) {
+          env.HTTPS_PROXY = picked.home.proxy;
+          env.https_proxy = picked.home.proxy;
         }
-        // §6 п.10: the probe runs the picked account's install binary.
         applyResolution(
-          resolveInstall(
-            cliproxyRelayDataDir,
-            ledger.accounts[account.label]?.install,
-          ),
+          resolveInstall(cliproxyRelayDataDir, picked.install),
         );
-        Object.assign(env, fileTokenStorageEnv(process.env)); // §2.3 п.14: applied strictly AFTER install.env
+        Object.assign(env, fileTokenStorageEnv(process.env));
       } else {
+        // As in main: no enabled account can take the probe (all disabled,
+        // parked or their installs unavailable), so it goes through the relay
+        // or directly.
         applyResolution(resolveInstall(cliproxyRelayDataDir, undefined));
       }
     } else if (cliproxyRelayDataDir !== null) {
@@ -3545,8 +3666,6 @@ const handlers: Record<string, RequestHandler> = {
       lastTurnFailed: false,
       rateLimitBlocks: {},
       lastRateLimitViewGroup: null,
-      lastAttemptGroup: null,
-      lastRefusalEffectiveGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3554,52 +3673,65 @@ const handlers: Record<string, RequestHandler> = {
       autoRetryCount: 0,
       autoRetryTimer: null,
       accountLabel: null,
+      attemptedLabels: new Set(),
+      lastAttemptGroup: null,
+      lastRefusalEffectiveGroup: null,
+      needsCursorUpdate: false,
+      releaseReservation: null,
       recentAssistantText: "",
       lastActivityAt: Date.now(),
       lastChildOutputAt: Date.now(),
     };
     sessions.set(data.threadId, session);
     if (accountsEnabled(process.env) && cliproxyRelayDataDir !== null) {
-      const ledger = loadLedger(cliproxyRelayDataDir);
-      const accounts = listAccounts(cliproxyRelayDataDir);
-      const startFamily =
-        data.options.model !== undefined
-          ? modelFamilyOf(data.options.model)
-          : null;
-      const picked = pickAccount(ledger, accounts, null, {
-        family: startFamily,
-        locallyAvailable: (label) => locallyAvailable(ledger, label),
+      const sel = pickPoolAccount(cliproxyRelayDataDir, {
+        family: data.options.model !== undefined ? modelFamilyOf(data.options.model) : null,
+        defaultModel: defaultModelFamily(),
+        models: loadAccountModels(cliproxyRelayDataDir),
       });
-      session.accountLabel = picked?.label ?? null;
-      if (picked !== null) {
-        // Reserve at pick time, not at init: N simultaneous thread/start
-        // requests are processed sequentially here, and each must see the
-        // previous one's account as used or they all pin to the same LRU.
-        markAccountUse(ledger, picked.label);
+      if (sel.picked !== null) {
+        session.accountLabel = sel.picked.label;
+        session.attemptedLabels.add(sel.picked.label);
+        session.needsCursorUpdate = true;
+        const ledger = loadLedger(cliproxyRelayDataDir);
+        markAccountUse(ledger, sel.picked.label);
         saveLedger(cliproxyRelayDataDir, ledger);
-        log(
-          `session ${session.threadId}: pinned to account ${picked.label} (pool ${accounts.length}, HOME ${picked.home}, proxy ${picked.proxy !== null ? "yes" : "no"})`,
-        );
-      } else {
-        const eligible = accounts.filter(
-          (a) => accountPriority(ledger.accounts[a.label]) > 0,
-        );
-        if (
-          eligible.length > 0 &&
-          eligible.every(
-            (a) => ledger.accounts[a.label]?.parkedReason !== undefined,
-          )
-        ) {
-          sessions.delete(data.threadId);
-          respondError(
-            id,
-            BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-            "every pool account is parked; clear a parkedReason in accounts-state.json and retry",
+        if (data.input !== undefined && data.input.length > 0) {
+          session.releaseReservation = reserveFirstTurn(
+            cliproxyRelayDataDir,
+            sel.picked.label,
+            sel.group,
           );
-          return;
         }
         log(
-          `session ${session.threadId}: no pool account pinned (pool ${accounts.length}); relay/direct mode`,
+          `session ${session.threadId}: pinned to account ${sel.picked.label} (HOME ${sel.picked.home.home}, proxy ${sel.picked.home.proxy !== null ? "yes" : "no"})`,
+        );
+      } else if (sel.allEnabledParked) {
+        sessions.delete(data.threadId);
+        respondError(
+          id,
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          "every pool account is parked; clear a parkedReason in accounts-state.json and retry",
+        );
+        return;
+      } else if (sel.hasAnyEnabled && !sel.hasCompatibleModel) {
+        sessions.delete(data.threadId);
+        respondError(
+          id,
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          `model ${data.options.model ?? "?"} is not offered by any pool account`,
+        );
+        return;
+      } else if (sel.waitCandidate !== null) {
+        session.accountLabel = sel.waitCandidate.label;
+        session.attemptedLabels.add(sel.waitCandidate.label);
+        session.needsCursorUpdate = true;
+        const ledger = loadLedger(cliproxyRelayDataDir);
+        markAccountUse(ledger, sel.waitCandidate.label);
+        saveLedger(cliproxyRelayDataDir, ledger);
+      } else {
+        log(
+          `session ${session.threadId}: no enabled pool account pinned; relay/direct mode`,
         );
       }
     } else {
@@ -3608,8 +3740,6 @@ const handlers: Record<string, RequestHandler> = {
       );
     }
     if (data.input !== undefined && data.input.length > 0) {
-      // The first turn carries no clientRequestId — only turn/start and
-      // turn/steer do — so it emits no turn/input/accepted.
       session.pending.push(
         createTurn({
           prompt: promptText(data.input),
@@ -3625,10 +3755,10 @@ const handlers: Record<string, RequestHandler> = {
       conversationId: undefined,
       envVars: data.options.envVars,
     });
-    // The response waits for agy's `init`: providerThreadId is required on it
-    // and agy is the only thing that can name the conversation.
     awaitIdentity(session, (providerThreadId) => {
       if (providerThreadId === null) {
+        session.releaseReservation?.();
+        session.releaseReservation = null;
         clearAllRateLimitTimers(session);
         killChild(session);
         sessions.delete(data.threadId);
@@ -3684,8 +3814,6 @@ const handlers: Record<string, RequestHandler> = {
       lastTurnFailed: false,
       rateLimitBlocks: {},
       lastRateLimitViewGroup: null,
-      lastAttemptGroup: null,
-      lastRefusalEffectiveGroup: null,
       writeGuardrail: false,
       compactFallbackOld: null,
       compactSeedAttempts: 0,
@@ -3693,6 +3821,11 @@ const handlers: Record<string, RequestHandler> = {
       autoRetryCount: 0,
       autoRetryTimer: null,
       accountLabel: null,
+      attemptedLabels: new Set(),
+      lastAttemptGroup: null,
+      lastRefusalEffectiveGroup: null,
+      needsCursorUpdate: false,
+      releaseReservation: null,
       recentAssistantText: "",
       lastActivityAt: Date.now(),
       lastChildOutputAt: Date.now(),
@@ -3707,13 +3840,11 @@ const handlers: Record<string, RequestHandler> = {
         `session ${session.threadId}: resumed conversation ${data.providerThreadId} on account ${session.accountLabel ?? "none (relay/direct)"}`,
       );
     }
-    // A resume that lands on a still-cooling account must not restart on a
-    // dead HOME: rotate to a free sibling and start fresh there instead.
-    // A PARKED owner with no free sibling fails honestly — agy is never
-    // launched on a banned home (ревизия 14, PLUG-306).
+    // §6 thread/resume: the model resolves before the owner's quota check.
     const resumeRotation = rotateCooldownAccount(
       session,
       `thread/resume ${data.threadId}`,
+      data.options.model !== undefined ? modelFamilyOf(data.options.model) : null,
     );
     if (resumeRotation !== null && resumeRotation.to === null) {
       clearAllRateLimitTimers(session);
@@ -3779,6 +3910,11 @@ const handlers: Record<string, RequestHandler> = {
     }
     respondResult(id, {});
     const reqModel = (data as { options?: { model?: string } }).options?.model;
+    // A new user turn on an idle session starts its own rotation cycle; one
+    // that lands behind a running or retrying turn leaves that cycle alone.
+    if (rotationCycleIdle(session)) {
+      endRotationCycle(session);
+    }
     enqueueTurn(
       session,
       createTurn({
@@ -3878,6 +4014,8 @@ const handlers: Record<string, RequestHandler> = {
     }
     // `release` fabricates nothing (#1584): the session is simply detached.
     // The agy conversation stays on disk either way, so a later resume works.
+    session.releaseReservation?.();
+    session.releaseReservation = null;
     clearAllRateLimitTimers(session);
     killChild(session);
     sessions.delete(data.threadId);
@@ -4079,8 +4217,18 @@ function armIdleSweep(): void {
     return;
   }
   idleSweep = setInterval(() => {
-    sweepStalledTurns();
-    sweepIdleSessions();
+    // A sweep that fails (a pool transaction BUSY / IO_ERROR on the way
+    // out of a stalled turn) is logged; the next tick sweeps again.
+    try {
+      sweepStalledTurns();
+    } catch (error) {
+      log(`stalled-turn sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      sweepIdleSessions();
+    } catch (error) {
+      log(`idle sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }, IDLE_SWEEP_INTERVAL_MS);
   idleSweep.unref();
 }
