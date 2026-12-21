@@ -14,6 +14,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin compact-ui
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin tasks-pro
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin orchestrator
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
 ```
@@ -117,6 +118,12 @@ bb plugin install ./plugins/bb-plugin-ru
 Оформляет ссылки на треды других серверов bb (`https://<handle>.getbb.app/projects/<projectId>/threads/thr_<id>` и собственные VPN/туннельные домены или порты) точь-в-точь как штатные скруглённые чипы `.prompt-mention-pill`: капсула с иконкой `UserRound`, токенами активной темы (`--pill-surface`, `--pill-surface-border`, `--pill-foreground`, `--pill-icon`), выравниванием по базовой линии строки и переходом в один клик без вмешательства в дочерние React-узлы. Голые вставленные URL автоматически сворачиваются в `<host> · thr_<id>`.
 
 Подробности: [спека](docs/specs/remote-pills.md), [ADR 0045](docs/adr/0045-remote-thread-pills.md), [plugins/bb-plugin-remote-pills/README.md](plugins/bb-plugin-remote-pills/README.md).
+
+### `provider-icons`
+
+Свои значки для ACP-агентов, объявленных вручную в настройке `customAgents` плагина `provider-acp`: без него BB рисует их все одинаковым «чемоданчиком». Для `acp-web-gemini` — синий глобус с жёлтой искрой, для `acp-web-gemini-aistudio` — фиолетовая четырёхлучевая искра. Запуск агентов не меняется.
+
+Подробности: [спека](docs/specs/provider-icons.md), [ADR 0087](docs/adr/0087-provider-icons-for-hand-declared-acp-agents.md), [plugins/bb-plugin-provider-icons/README.md](plugins/bb-plugin-provider-icons/README.md).
 
 ### `tasks-pro`
 

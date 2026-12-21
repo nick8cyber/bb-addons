@@ -14,6 +14,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin compact-ui
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin tasks-pro
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
 ```
 
@@ -363,6 +364,16 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 [Spec](docs/specs/remote-pills.md), [ADR 0045](docs/adr/0045-remote-thread-pills.md), [plugin README](plugins/bb-plugin-remote-pills/README.md).
+
+### `provider-icons` — Distinct icons for hand-declared ACP agents
+
+bb draws every ACP agent declared in `provider-acp`'s `customAgents` setting with the same generic briefcase. This plugin registers its own marks through `experimental_providerIcon`: a blue globe with a small yellow spark for `acp-web-gemini` and a purple four-point spark for `acp-web-gemini-aistudio`. It changes nothing about how the agents launch.
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons --yes
+```
+
+[Spec](docs/specs/provider-icons.md), [ADR 0087](docs/adr/0087-provider-icons-for-hand-declared-acp-agents.md), [plugin README](plugins/bb-plugin-provider-icons/README.md).
 
 ## Development
 

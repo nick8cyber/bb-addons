@@ -1,0 +1,36 @@
+{
+  "name": "bb-plugin-provider-icons",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "description": "Понятные значки для вкладок провайдеров, которые BB рисует чемоданчиком (ACP Web Gemini, Gemini (AI Studio)).",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nick8cyber/bb-addons.git",
+    "directory": "plugins/bb-plugin-provider-icons"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build ."
+  },
+  "engines": {
+    "bb": ">=0.50.1",
+    "bbPluginSdk": "^0.6.104"
+  },
+  "bb": {
+    "name": "Provider Icons",
+    "description": "Свои значки для вкладок ACP Web Gemini и Gemini (AI Studio), чтобы их можно было различить.",
+    "branding": {
+      "icon": "Sparkles"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.104",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.3.3",
+    "typescript": "^5.7.0"
+  }
+}
