@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { isMirrorCandidate } from "../src/eligibility.ts";
+import { setup } from "./fakes/bb.ts";
+
+test("T1 candidates require a root coordinator, active record and mapped project", () => {
+  const root = { parentThreadId: null, archivedAt: null, deletedAt: null };
+  const roles = ["executor", "auditor", "release-auditor", "researcher", "helper", "architect", "none"];
+  for (const role of roles) assert.equal(isMirrorCandidate(root, { role, source: null }, "GH"), false);
+  assert.equal(isMirrorCandidate(root, { role: "lead", base: "orchestrator", source: null }, "GH"), true);
+  assert.equal(isMirrorCandidate({ ...root, parentThreadId: "parent" }, { role: "orchestrator", source: null }, "GH"), false);
+  assert.equal(isMirrorCandidate(root, { role: "orchestrator", source: null }, null), false);
+  assert.equal(isMirrorCandidate({ ...root, archivedAt: 123 }, { role: "orchestrator", source: null }, "GH"), false);
+});
+
+test("T1 scope and unknown role defer admission", async () => {
+  const fixture = setup({ defaultTeamKey: "", projectTeams: "project-a=GH,project-b=-" });
+  const { bb, bridge, store, linear } = fixture;
+  bb.add("blocked", { projectId: "project-b" });
+  bb.add("outside", { projectId: "project-c" });
+  bb.add();
+  bb.roles.set("thread-a", null);
+  await bridge.reconcile();
+  await bridge.outbox.drain();
+  assert.equal(store.get("eligibility_retry:thread-a"), true);
+  assert.equal(linear.issues.size, 0);
+  bb.roles.delete("thread-a");
+  await bridge.reconcile();
+  await bridge.outbox.drain();
+  assert.equal(linear.issues.size, 1);
+});
+
+test("T1 role, parent, unknown role and changed team pause both queues until admission recovers", async () => {
+  const f = setup();
+  const { thread, issue } = await f.create();
+  f.bb.time++;
+  f.linear.add(issue, "pending-owner");
+  await f.inbound.poll();
+  thread.title = "Renamed";
+  await f.bridge.reconcile(thread.id);
+  f.bb.roles.set(thread.id, "executor");
+  await f.bridge.outbox.drain();
+  await f.inbound.deliver();
+  assert.equal(issue.title, "Coordinator");
+  assert.equal(f.bb.sends.length, 0);
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "ineligible");
+  const doctor = JSON.parse((await f.command.run(["doctor", "--json"], { threadId: thread.id })).stdout!);
+  assert.ok(doctor.checks.some((check: { code: string }) => check.code.startsWith("mirror-not-coordinator")));
+  f.bb.roles.delete(thread.id);
+  thread.parentThreadId = "parent";
+  await f.bridge.reconcile(thread.id);
+  await f.inbound.poll();
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "ineligible");
+  thread.parentThreadId = null;
+  f.bb.roles.set(thread.id, null);
+  await f.bridge.reconcile(thread.id);
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "unknown");
+  const original = f.linear.teams[0];
+  f.linear.teams.push({ ...original, key: "OTHER", id: "other-team" });
+  const changedTeam = f.restart({ defaultTeamKey: "OTHER" });
+  f.bb.roles.delete(thread.id);
+  await changedTeam.bridge.reconcile(thread.id);
+  await changedTeam.bridge.outbox.drain();
+  await changedTeam.inbound.deliver();
+  assert.equal(f.bb.sends.length, 0);
+  assert.equal(issue.title, "Coordinator");
+  const recovered = changedTeam.restart({});
+  await recovered.bridge.reconcile(thread.id);
+  await recovered.bridge.outbox.drain();
+  await recovered.inbound.deliver();
+  assert.equal(issue.title, "Renamed");
+  assert.equal(f.bb.sends.length, 1);
+});
+
+test("T1 restored role keeps queues paused until the refreshed lifecycle snapshot succeeds", async () => {
+  const f = setup();
+  const { thread, issue } = await f.create();
+  thread.title = "Renamed";
+  await f.bridge.reconcile(thread.id);
+  f.bb.roles.set(thread.id, "executor");
+  await f.bridge.reconcile(thread.id);
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "ineligible");
+  f.bb.roles.delete(thread.id);
+  f.linear.once("Issue", () => new Response(null, { status: 503 }));
+  await f.bridge.outbox.drain();
+  assert.equal(issue.title, "Coordinator");
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "ineligible");
+  await f.bridge.reconcile(thread.id);
+  await f.bridge.outbox.drain();
+  assert.equal(issue.title, "Renamed");
+  assert.equal(f.store.mirror(thread.id)?.eligibility, "eligible");
+});

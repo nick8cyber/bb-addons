@@ -1,0 +1,15 @@
+{
+  "name": "bb-plugin-linear-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Deterministic Linear mirrors for BB coordinator threads",
+  "engines": { "bb": ">=0.52.0", "bbPluginSdk": ">=0.6.132" },
+  "bb": { "name": "Linear Bridge", "description": "Mirror BB coordinator threads into Linear issues", "branding": { "icon": "Link" }, "server": "./server.ts", "skills": ["skills"] },
+  "keywords": ["bb-plugin"],
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": { "@get-bb/plugin-sdk": "0.6.132", "zod": "^4.3.6" },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.7.0" }
+}
