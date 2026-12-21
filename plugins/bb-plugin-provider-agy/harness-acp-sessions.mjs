@@ -185,7 +185,7 @@ test("ACP group isolation, 3-account rotation, mismatch headers, and Claude->Gem
     strategy: "first",
     control: {
       modeByLabel: { a1: "quota-once", a2: "quota-once" },
-      quotaMsg: "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20m0s.",
+      quotaMsg: "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 20m0s.",
     },
   });
 
@@ -277,7 +277,7 @@ test("ACP group isolation, 3-account rotation, mismatch headers, and Claude->Gem
     JSON.stringify({
       modelsByLabel,
       modeByLabel: { a1: "quota-always" },
-      quotaMsg: "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 25m0s.",
+      quotaMsg: "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait. Resets in 25m0s.",
     }),
   );
   w.send({
@@ -422,7 +422,7 @@ test("ACP disabled across resume, keepalive, queue, and direct/relay switch pres
     const { dir, ws, fakeBin, transcript, fakeCtl, modelsByLabel } = setupAcpEnv(t, [], {
       control: {
         modeByLabel: { direct: "quota-always" },
-        quotaMsg: "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20m0s.",
+        quotaMsg: "⚠ 5-hour third-party usage limit reached. Resets in 20m0s.",
       },
     });
     const w = spawnWorker(t, dir, {
@@ -481,7 +481,7 @@ test("ACP disabled across resume, keepalive, queue, and direct/relay switch pres
 // ---------------------------------------------------------------------------
 
 const THIRD_PARTY_QUOTA_TEXT =
-  "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20m0s.";
+  "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 20m0s.";
 const WINDOW_LABELS = { gemini: "Gemini quota", "3p": "Claude / GPT (3P) quota" };
 const windowLabels = (rl) => Object.fromEntries(rl.windows.map((x) => [x.providerKey, x.label]));
 

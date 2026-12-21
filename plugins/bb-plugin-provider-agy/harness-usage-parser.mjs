@@ -274,7 +274,7 @@ test("reconciliation forbids shortening on incomplete coverage, legacy exhausted
 
   // 4) Known exhausted 7d window outside 15m UI TTL (observedAtMs = now - 25m, resetAtMs > now) blocks shortening by 5h-only!
   ledger = loadPoolLedger(dir);
-  markAccountQuotaCooldown(ledger, "a1", tenH, "⚠ Individual quota reached.", "gemini-4-neon");
+  markAccountQuotaCooldown(ledger, "a1", tenH, "⚠ 5-hour quota reached.", "gemini-4-neon");
   saveLedger(dir, ledger);
   const staleCacheKnownWindows = {
     gemini: [
@@ -331,7 +331,7 @@ test("reconciliation forbids shortening on incomplete coverage, legacy exhausted
 
   // 6) Neighbor group ("3p") is untouched when gemini is reconciled
   ledger = loadPoolLedger(dir);
-  markAccountQuotaCooldown(ledger, "a1", tenH, "⚠ Third-party quota reached.", "claude-opus-5-5");
+  markAccountQuotaCooldown(ledger, "a1", tenH, "⚠ 5-hour third-party usage limit reached.", "claude-opus-5-5");
   markAccountQuotaCooldown(ledger, "a1", tenH, "⚠ Individual quota reached.", "gemini-4-neon");
   saveLedger(dir, ledger);
   ledger = loadPoolLedger(dir);

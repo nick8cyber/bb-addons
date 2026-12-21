@@ -353,7 +353,7 @@ test("stream-json: direct/relay empty pool + Claude->Gemini->Claude preserves 3p
     ctlFile,
     JSON.stringify({
       errorOnce: {
-        "direct-home": "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20m0s.",
+        "direct-home": "⚠ 5-hour third-party usage limit reached. Resets in 20m0s.",
       },
     }),
   );
@@ -410,7 +410,7 @@ test("stream-json: direct/relay empty pool + Claude->Gemini->Claude preserves 3p
     ctlFile,
     JSON.stringify({
       errorOnce: {
-        "direct-home": "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20m0s.",
+        "direct-home": "⚠ 5-hour third-party usage limit reached. Resets in 20m0s.",
       },
     }),
   );

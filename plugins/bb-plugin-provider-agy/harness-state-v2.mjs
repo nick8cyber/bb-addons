@@ -21,7 +21,7 @@ const now = Date.now();
 const W = now + 6_000;
 const Q = now + 12_000;
 const H = now + 60_000;
-const quota = "⚠ Third-party quota reached";
+const quota = "⚠ 5-hour third-party usage limit reached";
 const row = (extra = {}) => ({ cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, ...extra });
 const json = (dir, filename) => JSON.parse(readFileSync(join(dir, filename), "utf8"));
 const put = (dir, filename, data) => writeFileSync(join(dir, filename), JSON.stringify(data));

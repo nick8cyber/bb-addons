@@ -2036,7 +2036,7 @@ export function isAgentValidationMessage(text: string): boolean {
 // a sibling. Every head so far reads [window] [scope] <kind>, so the
 // full-message pattern and the streaming-prefix pattern below are both
 // generated from that grammar. "#" in a head stands for a number ("5-hour").
-const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [
+export const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [
   "",
   "#-minute ",
   "#-hour ",
@@ -2048,7 +2048,7 @@ const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [
   "monthly ",
 ];
 const AGENT_QUOTA_HEAD_SCOPES: readonly string[] = ["", "individual ", "third-party "];
-const AGENT_QUOTA_HEAD_KINDS: readonly string[] = [
+export const AGENT_QUOTA_HEAD_KINDS: readonly string[] = [
   "quota reached",
   "quota exceeded",
   "quota exhausted",

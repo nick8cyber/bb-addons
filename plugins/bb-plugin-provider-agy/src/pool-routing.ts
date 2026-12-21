@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import {
   ACCOUNT_MODELS_TTL_MS,
+  AGENT_QUOTA_HEAD_KINDS,
+  AGENT_QUOTA_HEAD_WINDOWS,
   accountModelState,
   listAccounts,
   modelFamilyOf,
@@ -70,14 +72,6 @@ export interface AccountsRoutingState {
   active: Partial<Record<QuotaGroup, string>>;
   activity: Record<string, Partial<Record<QuotaGroup, RoutingActivity>>>;
 }
-
-/**
- * Quota refusal heads in the wording the quota classifier of accounts.ts
- * accepts (`Individual quota reached`, `Third-party quota reached`): no
- * window prefix, one kind. The scope word between them is captured.
- */
-const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [""];
-const AGENT_QUOTA_HEAD_KINDS: readonly string[] = ["quota reached"];
 
 // ---------------------------------------------------------------------------
 // Group & effective failure group (§3.1)

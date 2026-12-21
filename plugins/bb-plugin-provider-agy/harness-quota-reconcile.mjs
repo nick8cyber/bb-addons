@@ -399,7 +399,7 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
     usageByLabel: null,
     modeByLabel: { u1: "quota-once" },
     quotaMsg:
-      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 48h0m0s.",
+      "⚠ 5-hour third-party usage limit reached. Please upgrade your subscription to increase your limits. Resets in 48h0m0s.",
   });
   const sClaude = nextId();
   send({

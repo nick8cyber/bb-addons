@@ -72,7 +72,7 @@ test("effectiveFailureGroup resolves explicit group, header scope, then attempt 
   );
   assert.equal(
     effectiveFailureGroup({
-      errorText: "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.",
+      errorText: "⚠ 5-hour third-party usage limit reached. Resets in 30m.",
       attemptGroup: "gemini",
     }),
     "3p",
@@ -431,7 +431,7 @@ test("threshold boundaries (0, 0.98, 1), unknown middle layer, staleness, and mo
 // ---------------------------------------------------------------------------
 
 const { pickAccount, loadLedger, listAccounts } = await import("./src/accounts.ts");
-const QUOTA_TEXT = "⚠ Third-party quota reached";
+const QUOTA_TEXT = "⚠ 5-hour third-party usage limit reached";
 
 function writeV1(dir, accounts) {
   writeFileSync(join(dir, "accounts-state.json"), JSON.stringify({ accounts }, null, 1));

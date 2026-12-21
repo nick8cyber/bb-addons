@@ -807,7 +807,7 @@ const { canProbeQuotaUsage } = await import("./src/pool-usage.ts");
 const { loadLedger, reconcileAccountQuotaCooldown, markAccountCooldown, markAccountIneligible } =
   await import("./src/accounts.ts");
 const { parseAgyUsageQuota } = await import("./src/agy-cli.ts");
-const QUOTA_3P = "⚠ Third-party quota reached";
+const QUOTA_3P = "⚠ 5-hour third-party usage limit reached";
 const LOCATION = "User location is not supported for the API use.";
 
 function migratedPool(t, record) {
