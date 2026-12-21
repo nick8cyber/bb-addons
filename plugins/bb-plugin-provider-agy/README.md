@@ -479,7 +479,10 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   poll replaces it; a failed or empty poll never erases it and re-polls a
   label at most once every 30 minutes (`agy models` does not respawn on
   every turn). Never polled: `priority: 0` accounts, parked accounts (any
-  `parkedReason`), and accounts cooling down past the record's TTL.
+  `parkedReason`), and accounts cooling down past the record's TTL. The
+  cooldown counted here is the soonest end across quota groups, so an
+  account blocked only on its Claude (`3p`) quota while Gemini stays open is
+  still re-polled (spec revision 34).
 - **Selection rule**: for a specialized family the pick is restricted to
   accounts whose catalog advertises it. Common models take the ordinary
   §2.2 order (priority tier → LRU) — so an expensive senior-tier account
@@ -495,7 +498,9 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   variants as before.
 - **Honest refusal**: asking for a family no account offers fails the
   `thread/start` with `model <id> is not offered by any pool account` —
-  nothing is launched. If a catalog record lies (agy refuses the model at
+  nothing is launched. On a resume or start retry refused for the
+  model, the bridge first waits once — at most 30 s — for queued `agy models`
+  polls and re-picks; only then does it answer "not offered". If a catalog record lies (agy refuses the model at
   session build or mid-turn), that family is stamped into the record's
   `unsupported` map and the turn retries on the next suitable sibling; the
   refused account takes no cooldown.
