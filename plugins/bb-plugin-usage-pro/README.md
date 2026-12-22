@@ -87,6 +87,7 @@ bb plugin reload usage-pro
 - `credit-retry.ts` и `credit-retry.test.ts` — ограниченный автоповтор и тесты на официальном fake-host SDK.
 - `usage-policy.ts` — чистая политика идентичности, выбора измерения и подписи тарифа.
 - `argon-usage.ts` — чтение квот Gemini Web из `accounts-usage.json` provider-web-gemini, ранее provider-argon (секция `acp-argon`): парсинг, возраст данных и пометка stale; `argon-usage.test.ts` — тесты.
+- `pi-ultra-usage.ts` — опрос месячного лимита Google AI Ultra через локальный CLI `pi` с автогенерируемым расширением (`~/.bb/plugins/usage-pro/pi-ultra-usage.mjs`), троттлингом 3 мин, дедупликацией параллельных запусков и таймаутом 20 с с завершением группы процессов (секция `agy:pi-ultra`); `pi-ultra-usage.test.ts` — тесты.
 - `dist/provider-usage-base.js` — исходный backend-артефакт сборщика с поддержкой канонических аккаунтов и локальных ошибок; хранится в `dist`, чтобы сборщик CSS не сканировал его как frontend-исходник. Не удалять при очистке сгенерированных файлов.
 - `dist/server.js` — итоговая серверная сборка: опрос квот, кэширование и автоповтор.
 - `app.js` — стабильная frontend-точка входа; импортирует исходные стили и реэкспортирует клиентский bundle.
