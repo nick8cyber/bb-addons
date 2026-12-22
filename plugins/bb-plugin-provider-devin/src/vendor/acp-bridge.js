@@ -14575,6 +14575,15 @@ async function devinApplyAcpReasoning(session, sessionId, reasoningLevel) {
   devinRecordAcpState(session, confirmed);
 }
 
+// У этих моделей нет опции thought_level: каталог сообщает пустой список уровней и
+// default "medium". Только для пары «модель из набора + medium» устанавливать и
+// подтверждать нечего (ADR-0088); отсутствие опции у других моделей — ошибка.
+const DEVIN_MODELS_WITHOUT_REASONING = new Set(["swe-2-flash-medium"]);
+
+function devinReasoningNotApplicable(session, modelId, reasoningLevel) {
+  return reasoningLevel === "medium" && DEVIN_MODELS_WITHOUT_REASONING.has(modelId) && !findDevinAcpThoughtLevelOption(session.nativeConfig?.configOptions);
+}
+
 // Заменяет selectAcpNativeModel SDK для диалекта devin. Устанавливает запрошенные
 // модель и reasoning и сверяет их с состоянием, которое вернул сам ACP, до
 // session/prompt. Не подставляет близкий уровень, не пишет локальное зеркало и
@@ -14586,8 +14595,11 @@ async function devinSelectAndVerifyNativeModel(args) {
   }
   const { session, sessionId } = args;
   const modelId = selection.modelId;
-  const reasoningLevel = selection.reasoningLevel;
+  let reasoningLevel = selection.reasoningLevel;
   await devinApplyAcpModel(session, sessionId, modelId);
+  if (devinReasoningNotApplicable(session, modelId, reasoningLevel)) {
+    reasoningLevel = void 0;
+  }
   if (reasoningLevel !== void 0) {
     await devinApplyAcpReasoning(session, sessionId, reasoningLevel);
   }

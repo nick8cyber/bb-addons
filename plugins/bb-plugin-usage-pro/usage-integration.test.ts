@@ -1551,6 +1551,63 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(bundleContent).toContain('id:"hide-claude-chk"');
   });
 
+  // §9: Google AI Ultra signed in through Pi is a separate card of the agy tab.
+  it("Spec 9: Pi Ultra allowance joins the Google tab as its own card without direct Google calls", async () => {
+    const piDir = path.join(tmpUserHome, ".pi", "agent");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ "google-ai-ultra": { type: "oauth" } }));
+    let piRuns = 0;
+    const h = setupHarness({
+      hosts: [
+        { id: "host-1", name: "Primary", status: "connected" },
+        { id: "host-2", name: "Remote", status: "connected" },
+      ],
+      primaryHostId: "host-1",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity", logoUrl: null }],
+      spawnRunner: (_bin: string, args: string[]) => {
+        if (args.includes("/bb-ultra-usage")) piRuns++;
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          proc.stdout.emit("data", 'BB_PI_ULTRA_USAGE {"remainingPercentage":90,"resetTime":"2027-01-01T08:00:00Z"}\n');
+          proc.emit("close", 0);
+        }, 1);
+        return proc;
+      },
+    });
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    const snap = await h.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 60_000,
+    });
+    const cards = (id: string) =>
+      snap.machines.find((m: any) => m.id === id).providers.filter((p: any) => p.id === "agy:pi-ultra");
+    expect(cards("host-2")).toHaveLength(0);
+    expect(cards("host-1")).toHaveLength(1);
+    expect(cards("host-1")[0]).toMatchObject({
+      providerId: "agy",
+      accountLabel: "Google AI Ultra через Pi",
+      warning: null,
+      usage: { status: "ok", planLabel: "Ultra", windows: [{ label: "Месячный лимит", usedPercent: 10 }] },
+    });
+    // The card survives a refresh scoped to another tab.
+    const scoped = await h.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "codex", maxAgeMs: 60_000,
+    });
+    expect(scoped.machines[0].providers.some((p: any) => p.id === "agy:pi-ultra")).toBe(true);
+    // Thread events do not drop the cache, so Pi is not started again (§9 п. 4).
+    for (const event of ["thread.idle", "thread.failed"] as const) {
+      await h.fakeHost.harness.behavior.emitThreadEvent(event, {} as any);
+      const again = await h.registeredRpc.getUsage({
+        force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+      });
+      expect(again.machines[0].providers.some((p: any) => p.id === "agy:pi-ultra")).toBe(true);
+    }
+    expect(piRuns).toBe(1);
+  });
+
   // PLUG-290: Gemini Web (Argon) section — quotas from accounts-usage.json
   function writeArgonUsageFile(body: unknown) {
     const dir = path.join(tmpUserHome, ".bb", "plugins", "provider-argon");

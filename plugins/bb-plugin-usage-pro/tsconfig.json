@@ -31,6 +31,8 @@
     "usage-disabled-pool.test.ts",
     "argon-usage.ts",
     "argon-usage.test.ts",
+    "pi-ultra-usage.ts",
+    "pi-ultra-usage.test.ts",
     "dist/provider-usage-base.d.ts"
   ]
 }

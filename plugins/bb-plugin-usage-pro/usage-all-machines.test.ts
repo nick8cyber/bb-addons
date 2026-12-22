@@ -1240,6 +1240,21 @@ describe("PLUG-411 audit: settings cards show stale-provider warning (Rm → Lm)
     expect(findAmber(out)).toHaveLength(0);
   });
 
+  it("Spec 9: an expired card shows its own sign-in command, not the tab's", () => {
+    const out = renderSettingsCard({
+      id: "agy:pi-ultra",
+      providerId: "agy",
+      warning: null,
+      expiredHint: "pi auth login google-ai-ultra",
+      usage: { status: "expired" },
+    });
+    expect(JSON.stringify(out)).toContain("pi auth login google-ai-ultra");
+    expect(JSON.stringify(out)).not.toContain('"expiredHint":"expired"');
+    // Settings draw the card without the section heading (§9 п. 3).
+    expect(srcRm + extractFunctionSource(bundle, "SettingsAllMachineProviders")).not.toContain("PiUltraSection");
+    expect(extractFunctionSource(bundle, "SettingsLogicalQuotaCard")).toContain("expiredHint:r?.expiredHint??e.expiredHint");
+  });
+
   it("Rm forwards resource warning into Lm", () => {
     // The call site must pass warning — regression guard for the audit blocker.
     expect(srcRm).toContain("warning:u.warning??null");
@@ -1289,6 +1304,7 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     const srcAccountRotationWindows = extractFunctionSource(bundle, "accountRotationWindows");
     const srcLogicalProviderTabTone = extractFunctionSource(bundle, "logicalProviderTabTone");
     const srcNm = extractFunctionSource(bundle, "Nm");
+    const srcPiUltraSection = extractFunctionSource(bundle, "PiUltraSection");
     const srcLogicalModel = [
       "logicalMachines",
       "machineProviderAccounts",
@@ -1337,6 +1353,7 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
       const p = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
       const A = (type, props, key) => typeof type === "function" ? type({ ...props, key }) : ({ type, props: { ...props, key } });
 
+      ${srcPiUltraSection}
       ${srcFormatWindowLabel}
       ${srcSortUsageWindows}
       ${srcLogicalModel}
@@ -1412,6 +1429,24 @@ describe("PLUG-411 audit: failed source rows in the all-machines popover", () =>
     expect(quotaCards).toHaveLength(2);
     expect(quotaCards[0].props.quota.entries[0].machine.id).toBe("main");
     expect(quotaCards[1].props.quota.entries[0].machine.id).toBe("worker");
+  });
+
+  it("Spec 9: draws the Pi Ultra allowance as its own section of the Google tab, in both modes", () => {
+    const machines = [
+      machine("main", [
+        okAccount("agy", [win("Gemini 5h", 10)], "Pro", "agy:pool"),
+        okAccount("agy", [win("Месячный лимит", 30)], "Ultra", "agy:pi-ultra"),
+      ], "connected", { server: true, displayName: "Main" }),
+      machine("worker", [], "connected", { displayName: "Worker" }),
+    ];
+    for (const [selection, cardType] of [["all", "LogicalQuotaCard"], ["main", "UsageAccountCard"]]) {
+      const out = renderPopover({ machines, selectedTab: "agy", machineSelection: selection });
+      const sections = findNodes(out, (n) => n.props?.["data-usage-section"] === "pi-ultra");
+      expect(sections).toHaveLength(1);
+      expect(JSON.stringify(sections[0])).toContain("Отдельный лимит для внешних приложений");
+      expect(findNodes(sections[0], (n) => n.type === cardType)).toHaveLength(1);
+      expect(findNodes(out, (n) => n.type === cardType)).toHaveLength(2);
+    }
   });
 
   it("renders failed source rows when no provider tabs are available (g === null)", () => {

@@ -1632,6 +1632,34 @@ test("24. interactive thread: requested high is confirmed, not rejected; no reas
   }
 });
 
+test("24c. ADR-0088: swe-2-flash-medium has no reasoning option — medium starts, other levels and models still fail", async () => {
+  const FLASH = "swe-2-flash-medium";
+  const models = [FLASH, SWE21];
+  const run = async (model, reasoningLevel, check) => {
+    const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-24c-"));
+    const fake = modelFakeAgent(tmp, { levels: null, models, startModel: SWE21 });
+    const harness = new BridgeTestHarness(tmp, fake.script);
+    try {
+      await check(harness, fake, { model, reasoningLevel });
+    } finally {
+      await harness.cleanup();
+    }
+  };
+  await run(FLASH, "medium", async (harness, fake, options) => {
+    await startWithModel(harness, [], options);
+    assert.equal(configCalls(fake, "model").at(-1)?.params.value, FLASH, "the model itself is still set and confirmed");
+    assert.equal(configCalls(fake, "thought_level").length, 0);
+    await turnWithModel(harness, [], options, "go", "creq_xcccccccca");
+    await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed");
+  });
+  for (const [model, level] of [[FLASH, "max"], [SWE21, "medium"]]) {
+    await run(model, level, async (harness, fake, options) => {
+      await assert.rejects(startWithModel(harness, [], options), /reported no reasoning \(thought_level\) option/);
+      assert.equal(promptCount(fake), 0);
+    });
+  }
+});
+
 test("25. reasoning change between turns is verified; unconfirmed change fails the turn without session/prompt", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-25-"));
   const fake = modelFakeAgent(tmp, { levels: ["low", "medium", "high", "xhigh"] });

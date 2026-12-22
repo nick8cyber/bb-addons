@@ -2814,10 +2814,35 @@ for (const level of ["high", "xhigh", "max"] as const) {
   });
 }
 
+test("§2.3 ADR-0088: acp-devin preset swe-2-flash-medium/medium reaches threads.spawn", async () => {
+  const { deps, spawnArgs } = makeDeps({
+    cli: devinPresetCli({
+      complex: {
+        ...FULL_PRESET,
+        providerId: "acp-devin",
+        modelId: "swe-2-flash-medium",
+        reasoningLevel: "medium",
+      },
+    }),
+  });
+  const res = await runDelegate(
+    { taskKey: "PLUG-1", level: "complex", caller: COORDINATOR },
+    deps,
+  );
+  assert.equal(res.status, "running");
+  assert.equal(spawnArgs.length, 1);
+  assert.equal(spawnArgs[0]!.model, "swe-2-flash-medium");
+  assert.equal(spawnArgs[0]!.reasoningLevel, "medium");
+});
+
 const DEVIN_BAD_PRESETS: [string, Record<string, unknown>, RegExp][] = [
   ["swe-2", { modelId: "swe-2", reasoningLevel: "max" }, /swe-2\/max$/],
   ["swe-2-high", { modelId: "swe-2-high", reasoningLevel: "max" }, /swe-2-high\/max$/],
   ["swe-2-flash-medium", { modelId: "swe-2-flash-medium", reasoningLevel: "max" }, /swe-2-flash-medium\/max$/],
+  ["swe-2-flash-medium low (ADR-0088)", { modelId: "swe-2-flash-medium", reasoningLevel: "low" }, /swe-2-flash-medium\/low$/],
+  ["swe-2-flash-medium high (ADR-0088)", { modelId: "swe-2-flash-medium", reasoningLevel: "high" }, /swe-2-flash-medium\/high$/],
+  ["swe-2-flash-medium empty reasoningLevel (ADR-0088)", { modelId: "swe-2-flash-medium", reasoningLevel: "" }, /swe-2-flash-medium\/—$/],
+  ["swe-2-flash-medium no reasoningLevel (ADR-0088)", { modelId: "swe-2-flash-medium", reasoningLevel: null }, /swe-2-flash-medium\/—$/],
   ["swe-2-1-medium high (PLUG-524 C2)", { modelId: "swe-2-1-medium", reasoningLevel: "high" }, /swe-2-1-medium\/high$/],
   ["xhigh", { modelId: "swe-2-1-medium", reasoningLevel: "xhigh" }, /swe-2-1-medium\/xhigh$/],
   ["no reasoningLevel", { modelId: "swe-2-1-medium", reasoningLevel: null }, /swe-2-1-medium\/—$/],
@@ -2848,7 +2873,7 @@ for (const [name, fields, shown] of DEVIN_BAD_PRESETS) {
         assert.equal(err.code, "devin-preset-contract");
         assert.match(
           err.message,
-          /^пресет complex: для acp-devin нужны modelId swe-2-1-medium с reasoningLevel max или modelId claude-opus-5-5-medium с reasoningLevel high, xhigh или max, в пресете: /,
+          /^пресет complex: для acp-devin нужны modelId swe-2-1-medium с reasoningLevel max, swe-2-flash-medium с reasoningLevel medium или modelId claude-opus-5-5-medium с reasoningLevel high, xhigh или max, в пресете: /,
         );
         assert.match(err.message, shown);
         return true;

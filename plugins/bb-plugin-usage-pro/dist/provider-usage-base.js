@@ -12,6 +12,7 @@ import {
   createArgonUsage,
   formatArgonAge
 } from "../argon-usage.js";
+import { PI_ULTRA_CARD_ID, createPiUltraUsage } from "../pi-ultra-usage.js";
 const ALLOWED_ACP_SOURCE_PROVIDER_IDS = new Set(["acp-devin"]);
 const require = __createRequire(import.meta.url);
 const __bbUserHome = require("node:os").homedir();
@@ -15389,6 +15390,7 @@ function providerUsagePlugin(bb, options = {}) {
     const cp = require("node:child_process");
     return cp.spawn(bin, args, opts);
   };
+  const piUltraUsage = createPiUltraUsage({ userHome: getUserHome, now: getNow, spawn: runSpawn });
 
   let codexPiCache = {
     accountId: null,
@@ -16656,6 +16658,13 @@ function providerUsagePlugin(bb, options = {}) {
       piResult = getCachedCodexPi();
     }
 
+    // Google AI Ultra signed in through Pi: its own monthly allowance, shown
+    // as a separate section of the Google tab (§9). Polled alongside agy.
+    const prevPiUltraPolledAt = piUltraUsage.polledAt();
+    const piUltraPromise = shouldFetchAgy
+      ? piUltraUsage.read(request.force).catch(() => null)
+      : Promise.resolve(piUltraUsage.peek());
+
     let agyAccounts = [];
     if (shouldFetchAgy) {
       const prevAgyLoaded = new Map();
@@ -16671,6 +16680,10 @@ function providerUsagePlugin(bb, options = {}) {
       }
     } else {
       agyAccounts = getCachedAgyAccounts();
+    }
+    const piUltra = await piUltraPromise;
+    if (primaryHostId && piUltra?.usage.status === "ok" && !piUltra.warning && piUltraUsage.polledAt() !== prevPiUltraPolledAt) {
+      freshSuccessHosts.add(primaryHostId);
     }
 
     // Argon quotas live in a local file written by provider-argon; reading it
@@ -16849,6 +16862,24 @@ function providerUsagePlugin(bb, options = {}) {
           }
         } catch (e) {
           console.error("[usage-pro] Error adding agy accounts:", e);
+        }
+        if (piUltra !== null) {
+          const agyMeta = providers.find((p) => p.id === "agy");
+          machine.providers.push({
+            id: PI_ULTRA_CARD_ID,
+            providerId: "agy",
+            displayName: agyMeta?.displayName ?? "Antigravity",
+            accountLabel: "Google AI Ultra через Pi",
+            logoUrl: agyMeta?.logoUrl ?? "/api/v1/system/providers/agy/logo",
+            icon: agyMeta?.icon ?? { glyph: "Zap" },
+            strings: { iconTint: null },
+            signInHint: "Войдите: pi auth login google-ai-ultra",
+            expiredHint: "Вход Google истёк (действует 7 дней). Войдите снова: pi auth login google-ai-ultra",
+            usage: piUltra.usage,
+            warning: piUltra.warning,
+            accountKey: null,
+            observedAt: null
+          });
         }
       }
 
