@@ -864,11 +864,12 @@ the default, not a config error.
 
 ## Limitations
 
-- **Linux only.** Commands run through `sh` (postPublish `command`,
-  custom wrappers) each in its own process group — on timeout the group
+- **macOS and Windows are not supported** (the janitor's
+  live-process check alone also works on macOS via `lsof -Fn`, see
+  below). Commands run through `sh` (postPublish `command`, custom
+  wrappers) each in its own process group — on timeout the group
   gets SIGTERM then SIGKILL; the janitor checks live processes via
-  `/proc/<pid>/cwd` on Linux and via `lsof -Fn` on macOS. Windows and
-  other platforms without either mechanism are not supported.
+  `/proc/<pid>/cwd` on Linux and via `lsof -Fn` on macOS.
 - **External programs.** Required: `git` ≥ 2.39 (`patch-id --verbatim`,
   `merge-tree --write-tree`; the release's attribute check uses a
   temporary index instead of `check-attr --source`, so 2.39 is enough)
@@ -889,8 +890,9 @@ the default, not a config error.
   `/proc/<pid>/cwd` on Linux — a 2-second cached snapshot during a scan,
   a fresh snapshot before archiving/removing — and runs `lsof -Fn`
   without a shell on macOS, so ready copies are removed normally there;
-  `process-unknown` on macOS appears only when `lsof` fails, times out,
-  or reports paths it had to escape. On any other platform without
+  `process-unknown` on macOS appears only when `lsof` fails or times
+  out, or the copy's path contains non-ASCII/non-printable characters
+  or `\`. On any other platform without
   `/proc` every copy stays `process-unknown` — passes run but nothing
   is removed.
 - **Git ≥ 2.39.** Below that `patch-id --verbatim` does not exist: the
