@@ -1290,19 +1290,45 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
    * Returns false when the journal could not be read in full — an unread
    * journal is not silence, the decision waits for the next beat. */
   const drainHelperEvents = async (r: HelperRow): Promise<boolean> => {
-    let turnStart = r.turn_started_at ?? 0;
-    let answered = r.first_response_at !== null;
     let after = r.last_seq ?? undefined;
+    let answered = false;
     try {
       for (let page = 0; page < HELPER_EVENT_MAX_PAGES; page++) {
+        const before = row(r.id);
+        if (
+          !before ||
+          before.status !== "running" ||
+          !before.thread_id ||
+          before.turn_started_at === null
+        ) {
+          return true;
+        }
+        if (
+          before.last_seq !== null &&
+          (after === undefined || before.last_seq > after)
+        ) {
+          after = before.last_seq;
+        }
         const events = await deps.threads.events.list({
-          threadId: r.thread_id!,
+          threadId: before.thread_id,
           afterSeq: after,
           order: "asc",
           limit: HELPER_EVENT_PAGE_SIZE,
         });
+        // Re-read after the await: a concurrent `onTurnFailed`/`onThreadIdle`
+        // may have resumed or finished the helper while `events.list` was in
+        // flight, so interrupted-turn events must not roll back the new turn.
+        const cur = row(r.id);
+        if (!cur || cur.status !== "running" || cur.turn_started_at === null) {
+          return true;
+        }
+        let turnStart = cur.turn_started_at;
+        answered = cur.first_response_at !== null;
+        const resumeCount = cur.resume_count;
+        const seenSeq = cur.last_seq;
         const ordered = [...events].sort((a, b) => a.seq - b.seq);
         for (const ev of ordered) {
+          if (seenSeq !== null && ev.seq <= seenSeq) continue;
           if (ev.type === "turn/started" && ev.createdAt > turnStart) {
             turnStart = ev.createdAt;
             answered = false;
@@ -1310,7 +1336,7 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           } else if (
             !answered &&
             isResponseEvent(ev) &&
-            (r.resume_count === 0 || ev.createdAt >= turnStart)
+            (resumeCount === 0 || ev.createdAt >= turnStart)
           ) {
             answered = true;
             deps.store.setHelperFirstResponse(r.id, ev.createdAt);
@@ -1596,11 +1622,20 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           continue;
         }
         const hPolicy = await policyForHelper(fresh);
-        if (nowMs - fresh.turn_started_at > firstMsOf(fresh, hPolicy)) {
+        const latest = row(r.id);
+        if (
+          !latest ||
+          latest.status !== "running" ||
+          latest.turn_started_at === null ||
+          latest.first_response_at !== null
+        ) {
+          continue;
+        }
+        if (nowMs - latest.turn_started_at > firstMsOf(latest, hPolicy)) {
           await finish(
-            fresh,
+            latest,
             "stalled",
-            t()("wd.helperStalled", { id: fresh.id }),
+            t()("wd.helperStalled", { id: latest.id }),
           );
         }
       }

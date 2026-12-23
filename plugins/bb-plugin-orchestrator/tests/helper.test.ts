@@ -2054,3 +2054,44 @@ test("PLUG-552 (review b): journal page events are processed in ascending seq or
   assert.equal(h2.store.helper(1)!.status, "stalled");
   assert.deepEqual(h2.stops, ["thr_h1"]);
 });
+
+test("PLUG-552 (review): concurrent resume during events.list does not roll back the resumed turn", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  pushEvents(h, "thr_h1", [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    { seq: 2, type: "item/agentMessage/delta", createdAt: T0 + 2_000, data: {} },
+    {
+      seq: 3,
+      type: "system/thread/interrupted",
+      createdAt: T0 + 20_000,
+      data: { reason: "restart" },
+    },
+  ]);
+  const origList = h.threads.events.list;
+  let raced = false;
+  h.threads.events.list = async (a) => {
+    if (a.order === "asc" && !raced) {
+      raced = true;
+      await wd.onTurnFailed({ threadId: "thr_h1" });
+    }
+    return origList(a);
+  };
+  h.setNow(T0 + 25_000);
+  await wd.checkTimers();
+  assert.equal(raced, true);
+  const after = h.store.helper(1)!;
+  assert.equal(after.status, "running");
+  assert.equal(after.resume_count, 1);
+  assert.equal(after.turn_started_at, T0 + 25_000);
+  assert.equal(after.first_response_at, null);
+  assert.equal(after.last_seq, 3);
+  assert.deepEqual(h.stops, []);
+  // Silence on the resumed turn still stalls after the 30 s window.
+  h.setNow(T0 + 25_000 + 31_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "stalled");
+  assert.deepEqual(h.stops, ["thr_h1"]);
+});
