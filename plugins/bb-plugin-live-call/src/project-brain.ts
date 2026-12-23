@@ -1,6 +1,7 @@
 /**
  * Мозговой центр звонка по проекту (§15.9, ADR-0017, live-call-project-brain.md).
- * Один скрытый тред acp-devin (SWE-2.1, reasoning max — PLUG-438) на звонок, без targetThreadId:
+ * Движок — brain-engine.ts (§12.11.2): скрытый тред BB или Gemini по ключу, один на звонок.
+ * Скрытый тред, без targetThreadId:
  * git-проект — отдельный managed-worktree на хосте источника, не-git — служебный
  * проект «Звонки». Данные коннекторов мозг запрашивает серверным мостом:
  * каждый завершённый ход — один JSON-объект { requestId, kind: "read" | "answer" }.
@@ -12,12 +13,11 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { CallStore } from "./call-store.js";
-import { fetchThreadMessages } from "./thread-messages.js";
 import { buildSecretFilterSet, maskSecrets } from "./secret-filter.js";
 import { truncate } from "./tools.js";
 import { QuestionFlight } from "./single-flight.js";
 import type { Json, ToolResult } from "./contract.js";
-import { BRAIN_MODEL, BRAIN_PROVIDER_ID, BRAIN_REASONING_LEVEL } from "./brain-model.js";
+import { BrainRuntime, BrainTimeoutError, describeBrain, type BrainEngineConfig } from "./brain-engine.js";
 
 /** Бюджет одного вопроса владельца: готовность мозга и все шаги (спека §3). */
 const QUESTION_BUDGET_MS = 120_000;
@@ -169,6 +169,8 @@ export interface ProjectBrainOptions {
   storageDir: string;
   /** Точные значения секретов реестра: маскировка файла контекста. */
   secretValues?: string[];
+  /** Движок и ключи Gemini; без них — агент по умолчанию без запасного движка. */
+  brain?: { config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch };
   log?: { info(s: string): void; warn(s: string): void; error(s: string): void };
 }
 
@@ -183,10 +185,20 @@ export class ProjectBrain {
   private questionSeq = 0;
   private truncatedReads = 0;
   private readonly secrets: string[];
+  private readonly runtime: BrainRuntime;
 
   constructor(private opts: ProjectBrainOptions) {
     // Секреты — на всех строках границы мозга: prompt/send/answer/errors/logs (ревью п. 4).
     this.secrets = buildSecretFilterSet(opts.secretValues ?? []);
+    this.runtime = new BrainRuntime({
+      sdk: opts.sdk,
+      config: opts.brain?.config,
+      keys: opts.brain?.keys,
+      fetchImpl: opts.brain?.fetchImpl,
+      secretValues: opts.secretValues,
+      log: opts.log,
+      onFailover: (info) => opts.store.event(opts.callId, "brain_failover", { mode: "project", ...info }),
+    });
   }
 
   private mask(text: string): string {
@@ -203,7 +215,7 @@ export class ProjectBrain {
     try {
       const env = await this.opts.env();
       if (this.closed) return null;
-      if (env.kind === "unavailable") {
+      if (env.kind === "unavailable" && !this.runtime.canRunDetached) {
         this.state = "unavailable";
         this.unavailableReason = this.mask(env.reason.slice(0, 300));
         this.opts.store.event(this.opts.callId, "brain_failed", { mode: "project", error: this.unavailableReason });
@@ -217,7 +229,7 @@ export class ProjectBrain {
       );
       writeFileSync(historyFile, fileText, "utf8");
 
-      const prompt = this.mask(this.buildPrompt(env.kind, historyFile));
+      const prompt = this.mask(this.buildPrompt(env.kind === "git" ? "git" : "service", historyFile));
       const environment =
         env.kind === "git"
           ? {
@@ -230,27 +242,24 @@ export class ProjectBrain {
             }
           : ({ type: "project-default" as const });
 
-      const spawned = (await this.opts.sdk.threads.spawn({
-        projectId: env.kind === "git" ? this.opts.projectId : this.opts.callsProjectId,
-        providerId: BRAIN_PROVIDER_ID,
-        model: BRAIN_MODEL,
-        reasoningLevel: BRAIN_REASONING_LEVEL,
-        // Тред скрытый — approve-промпты отвечать некому.
-        permissionMode: "full",
-        visibility: "hidden",
+      this.threadId = await this.runtime.start({
+        agent:
+          env.kind === "unavailable"
+            ? null
+            : { projectId: env.kind === "git" ? this.opts.projectId : this.opts.callsProjectId, environment },
         title: `🧠 Мозговой центр: ${this.opts.projectTitle}`,
-        environment,
         prompt,
-      } as never)) as unknown as { id: string };
-
-      this.threadId = String(spawned.id);
-      this.opts.store.event(this.opts.callId, "brain_started", { mode: "project", threadId: this.threadId });
+        contextText: fileText,
+      });
+      this.opts.store.event(this.opts.callId, "brain_started", {
+        mode: "project",
+        threadId: this.threadId,
+        engine: describeBrain(this.runtime.config, this.runtime.engine ?? undefined),
+      });
       // Звонок завершился, пока тред создавался: останавливаем и архивируем сами (спека §5).
       if (this.closed) {
-        const id = this.threadId;
         this.threadId = null;
-        await this.opts.sdk.threads.stop({ threadId: id }).catch(() => {});
-        await this.opts.sdk.threads.archive({ threadId: id }).catch(() => {});
+        await this.runtime.close();
         return null;
       }
       this.state = "ready";
@@ -313,12 +322,8 @@ ${catalog}
 Подтверди готовность одной короткой фразой (например «готов») — без JSON, дальше работай по протоколу.`;
   }
 
-  private async sendToBrain(threadId: string, text: string): Promise<void> {
-    await this.opts.sdk.threads.send({
-      threadId,
-      mode: "start",
-      input: [{ type: "text", text: this.mask(text), mentions: [] }],
-    } as never);
+  private sendToBrain(text: string): Promise<void> {
+    return this.runtime.send(this.mask(text));
   }
 
   /**
@@ -346,33 +351,6 @@ ${catalog}
   private sleep(ms: number): Promise<void> {
     if (ms <= 0) return Promise.resolve();
     return new Promise((r) => setTimeout(r, ms));
-  }
-
-  private async waitForIdle(threadId: string, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + Math.max(0, timeoutMs);
-    const waitArea = this.opts.sdk.threads as unknown as { wait?(a: { threadId: string; status: string; timeoutMs?: number }): Promise<unknown> };
-    if (typeof waitArea?.wait === "function") {
-      try {
-        await waitArea.wait({ threadId, status: "idle", timeoutMs: Math.max(0, timeoutMs) });
-        return;
-      } catch {
-        // Fallback на poll
-      }
-    }
-    while (Date.now() < deadline) {
-      if (this.closed) return;
-      await new Promise((r) => setTimeout(r, 1000));
-      const res = (await this.bounded(
-        () => this.opts.sdk.threads.get({ threadId }) as Promise<unknown>,
-        Math.min(5000, Math.max(1, deadline - Date.now())),
-      ).catch(() => null)) as {
-        thread?: { status?: string };
-        status?: string;
-      } | null;
-      const st = res?.thread?.status ?? res?.status;
-      if (st === "idle" || st === "error") return;
-    }
-    throw new Error(`waitForIdle timed out after ${timeoutMs}ms`);
   }
 
   /** Одна завершённая реплика мозга — один JSON-объект протокола. */
@@ -444,9 +422,9 @@ ${catalog}
       });
       return { ok: false, error: { code, message: this.mask(message) } };
     };
-    const sendCorrection = (threadId: string, error: string, message: string) =>
+    const sendCorrection = (error: string, message: string) =>
       this.bounded(
-        () => this.sendToBrain(threadId, JSON.stringify({ requestId, kind: "error", error, message })),
+        () => this.sendToBrain(JSON.stringify({ requestId, kind: "error", error, message })),
         remaining(),
       );
     try {
@@ -454,20 +432,17 @@ ${catalog}
       await this.bounded(() => this.start(), remaining());
       if (this.closed) return fail("cancelled", "звонок завершён");
       if (!this.threadId) return fail("unavailable", this.unavailableReason ?? "мозговой центр недоступен");
-      const threadId = this.threadId;
-      await this.bounded(() => this.waitForIdle(threadId, remaining()), remaining());
+      await this.bounded(() => this.runtime.ready(remaining()), remaining());
 
       // Базовая точка протокола: ответы мозга потребляем только по новым
       // завершённым сообщениям — старый output и прежняя сводка ответом не станут.
-      const base = await this.bounded(() => fetchThreadMessages(this.opts.sdk, threadId), remaining()).catch(() => []);
-      this.consumedAgentCount = Math.max(this.consumedAgentCount, base.filter((m) => m.role === "agent").length);
+      const base = await this.bounded(() => this.runtime.agentMessages(), remaining()).catch(() => []);
+      this.consumedAgentCount = Math.max(this.consumedAgentCount, base.length);
       this.truncatedReads = 0;
 
       await this.bounded(
         () =>
-          this.sendToBrain(
-            threadId,
-            `ВОПРОС, ТОЛЬКО ЧТЕНИЕ (requestId: ${requestId}). Владелец спросил в звонке: «${question}».\n` +
+          this.sendToBrain(`ВОПРОС, ТОЛЬКО ЧТЕНИЕ (requestId: ${requestId}). Владелец спросил в звонке: «${question}».\n` +
               `Сохрани исходную формулировку, период и источник без подмены. Данные запрашивай read-запросами протокола ` +
               `с этим requestId (не больше ${MAX_READS} чтений); итог — kind:"answer" с тем же requestId. ` +
               `Общее время на вопрос — около ${Math.round(QUESTION_BUDGET_MS / 1000)} секунд.\n` +
@@ -482,15 +457,15 @@ ${catalog}
       while (Date.now() < deadline) {
         if (this.closed) return fail("cancelled", "звонок завершён");
         try {
-          await this.bounded(() => this.waitForIdle(threadId, remaining()), remaining());
-        } catch {
-          return fail("timeout", "мозговой центр не ответил в бюджет вопроса");
+          await this.bounded(() => this.runtime.waitIdle(remaining()), remaining());
+        } catch (e) {
+          const reason = String((e as Error)?.message ?? e);
+          return e instanceof BrainTimeoutError || reason === "deadline"
+            ? fail("timeout", "мозговой центр не ответил в бюджет вопроса")
+            : fail("unavailable", reason.slice(0, 300));
         }
         if (this.closed) return fail("cancelled", "звонок завершён");
-        const msgs = await this.bounded(() => fetchThreadMessages(this.opts.sdk, threadId), remaining()).catch(
-          () => [] as Awaited<ReturnType<typeof fetchThreadMessages>>,
-        );
-        const agentMsgs = msgs.filter((m) => m.role === "agent");
+        const agentMsgs = await this.bounded(() => this.runtime.agentMessages(), remaining()).catch(() => [] as string[]);
         if (agentMsgs.length <= this.consumedAgentCount) {
           // Ход ещё не завершён (get статус колеблется): опрашиваем дальше в пределах бюджета.
           await this.sleep(Math.min(400, remaining()));
@@ -498,16 +473,16 @@ ${catalog}
         }
         // Каждое новое завершённое сообщение обрабатывается по очереди и ровно
         // один раз: пакет из нескольких сообщений ничего не пропускает (ревью P3).
-        const msg = agentMsgs[this.consumedAgentCount];
+        const text = agentMsgs[this.consumedAgentCount];
         this.consumedAgentCount += 1;
         steps += 1;
         if (steps > MAX_STEPS) return fail("protocol_error", "мозговой центр превысил число шагов на вопрос");
 
-        const parsed = ProjectBrain.parseProtocolObject(msg.text);
+        const parsed = ProjectBrain.parseProtocolObject(text);
         if (!parsed) {
           protocolErrors += 1;
           if (protocolErrors > MAX_PROTOCOL_ERRORS) return fail("protocol_error", "мозговой центр отвечает не по протоколу");
-          await sendCorrection(threadId, "invalid_json", "ответь ровно одним JSON-объектом протокола с этим requestId");
+          await sendCorrection("invalid_json", "ответь ровно одним JSON-объектом протокола с этим requestId");
           continue;
         }
 
@@ -515,7 +490,7 @@ ${catalog}
           // requestId от другого или завершённого вопроса — отклонить до исполнения.
           protocolErrors += 1;
           if (protocolErrors > MAX_PROTOCOL_ERRORS) return fail("protocol_error", "мозговой центр отвечает не по протоколу");
-          await sendCorrection(threadId, "wrong_requestId", `используй requestId ${requestId} текущего вопроса`);
+          await sendCorrection("wrong_requestId", `используй requestId ${requestId} текущего вопроса`);
           continue;
         }
 
@@ -524,7 +499,7 @@ ${catalog}
           if (!answer) {
             protocolErrors += 1;
             if (protocolErrors > MAX_PROTOCOL_ERRORS) return fail("protocol_error", "мозговой центр отвечает не по протоколу");
-            await sendCorrection(threadId, "empty_answer", "поле answer пустое — дай итоговый ответ текстом");
+            await sendCorrection("empty_answer", "поле answer пустое — дай итоговый ответ текстом");
             continue;
           }
           const evidence = Array.isArray(parsed.evidence)
@@ -581,9 +556,7 @@ ${catalog}
             });
             await this.bounded(
               () =>
-                this.sendToBrain(
-                  threadId,
-                  JSON.stringify({ requestId, kind: "read_error", tool, error: rejection!.error, message: rejection!.message }),
+                this.sendToBrain(JSON.stringify({ requestId, kind: "read_error", tool, error: rejection!.error, message: rejection!.message }),
                 ),
               remaining(),
             );
@@ -611,9 +584,7 @@ ${catalog}
           if (this.closed) return fail("cancelled", "звонок завершён");
           await this.bounded(
             () =>
-              this.sendToBrain(
-                threadId,
-                JSON.stringify({
+              this.sendToBrain(JSON.stringify({
                   requestId,
                   kind: "read_result",
                   step: reads,
@@ -632,7 +603,7 @@ ${catalog}
 
         protocolErrors += 1;
         if (protocolErrors > MAX_PROTOCOL_ERRORS) return fail("protocol_error", "мозговой центр отвечает не по протоколу");
-        await sendCorrection(threadId, "unknown_kind", "kind должен быть read или answer");
+        await sendCorrection("unknown_kind", "kind должен быть read или answer");
       }
       return fail("timeout", "мозговой центр не ответил в бюджет вопроса");
     } catch (e) {
@@ -650,14 +621,8 @@ ${catalog}
     this.state = "closed";
     const id = this.threadId;
     this.threadId = null;
-    if (!id) return;
-    try {
-      await this.opts.sdk.threads.stop({ threadId: id }).catch(() => {});
-      await this.opts.sdk.threads.archive({ threadId: id }).catch(() => {});
-      this.opts.log?.info?.(`Archived project brain thread ${id}`);
-    } catch (e) {
-      this.opts.log?.warn?.(`Failed to archive project brain thread ${id}: ${String(e)}`);
-    }
+    await this.runtime.close();
+    if (id) this.opts.log?.info?.(`Archived project brain ${id}`);
   }
 }
 

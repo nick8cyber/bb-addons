@@ -1,17 +1,17 @@
 /**
  * Мозговой центр звонка по треду (контракт §12.11).
- * Скрытый тред acp-devin (SWE-2.1, reasoning max — PLUG-438) в отдельном worktree.
- * Готовит глубокую сводку переписки и отвечает на вопросы / выполняет задания.
+ * Движок — brain-engine.ts (§12.11.2): скрытый тред BB в отдельном worktree или Gemini
+ * по ключу (только вопросы). Готовит глубокую сводку переписки и отвечает на вопросы / выполняет задания.
  */
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { CallStore } from "./call-store.js";
-import { fetchThreadMessages, formatAllThreadMessagesText, type ThreadMessage } from "./thread-messages.js";
+import { formatAllThreadMessagesText, type ThreadMessage } from "./thread-messages.js";
 import { truncate } from "./tools.js";
 import { QuestionFlight } from "./single-flight.js";
 import type { ToolResult } from "./contract.js";
-import { BRAIN_MODEL, BRAIN_PROVIDER_ID, BRAIN_REASONING_LEVEL } from "./brain-model.js";
+import { BrainRuntime, BrainTimeoutError, describeBrain, type BrainEngineConfig } from "./brain-engine.js";
 
 export interface BrainCenterOptions {
   sdk: BbPluginApi["sdk"];
@@ -29,6 +29,10 @@ export interface BrainCenterOptions {
   isGitRepo?: boolean;
   allMessages: ThreadMessage[];
   storageDir: string;
+  /** Движок и ключи Gemini; без них — агент по умолчанию без запасного движка. */
+  brain?: { config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch };
+  /** Точные значения секретов: маскировка текста, уходящего в Gemini. */
+  secretValues?: string[];
   log?: { info(s: string): void; warn(s: string): void; error(s: string): void };
 }
 
@@ -59,10 +63,26 @@ export class BrainCenter {
   onSummaryReady?: (summaryText: string, ms: number) => void;
   onSummaryTimeout?: () => void;
 
-  constructor(private opts: BrainCenterOptions) {}
+  private readonly runtime: BrainRuntime;
+
+  constructor(private opts: BrainCenterOptions) {
+    this.runtime = new BrainRuntime({
+      sdk: opts.sdk,
+      config: opts.brain?.config,
+      keys: opts.brain?.keys,
+      fetchImpl: opts.brain?.fetchImpl,
+      secretValues: opts.secretValues,
+      log: opts.log,
+      onFailover: (info) => {
+        this.canModify = false;
+        opts.store.event(opts.callId, "brain_failover", info);
+      },
+    });
+  }
 
   async start(): Promise<string | null> {
-    if (!this.opts.isGitRepo && !this.opts.fallbackProjectId) {
+    const agentPlace = this.opts.isGitRepo || this.opts.fallbackProjectId;
+    if (!agentPlace && !this.runtime.canRunDetached) {
       this.opts.store.event(this.opts.callId, "brain_failed", { error: "не-git тред, проект «Звонки» не задан" });
       return null;
     }
@@ -109,37 +129,34 @@ ${historyFile}
           }
         : { type: "project-default" as const };
 
-      let spawned: { id: string };
+      let startedId: string;
       try {
-        spawned = (await this.opts.sdk.threads.spawn({
+        startedId = await this.runtime.start({
           // не-git: служебный проект «Звонки» (его папка не связана с проектом треда)
-          projectId: this.opts.isGitRepo ? this.opts.targetProjectId : this.opts.fallbackProjectId,
-          providerId: BRAIN_PROVIDER_ID,
-          model: BRAIN_MODEL,
-          reasoningLevel: BRAIN_REASONING_LEVEL,
-          // full: тред скрытый — approve-промпты отвечать некому, без этого brain_task встал бы на первом гранте
-          permissionMode: "full",
-          visibility: "hidden",
+          agent: agentPlace
+            ? { projectId: this.opts.isGitRepo ? this.opts.targetProjectId : this.opts.fallbackProjectId, environment }
+            : null,
           title: `🧠 Мозговой центр: ${this.opts.targetThreadTitle}`,
-          environment,
           prompt,
-        } as never)) as unknown as { id: string };
+          contextText: allText,
+        });
       } catch (e) {
-        // Без отдельного worktree мозговой центр НЕ запускается в общей папке проекта (§12.11 п.1).
-        this.opts.log?.warn?.(`brain spawn failed, no fallback to project folder: ${String(e)}`);
+        // Без отдельного worktree агент НЕ запускается в общей папке проекта (§12.11 п.1).
+        this.opts.log?.warn?.(`brain start failed, no fallback to project folder: ${String(e)}`);
         this.opts.store.event(this.opts.callId, "brain_failed", { error: String(e).slice(0, 300) });
         return null;
       }
-      this.canModify = Boolean(this.opts.isGitRepo) && this.opts.allowModify !== false;
+      this.canModify = this.runtime.canRunTasks && Boolean(this.opts.isGitRepo) && this.opts.allowModify !== false;
 
-      this.threadId = String(spawned.id);
-      this.opts.store.event(this.opts.callId, "brain_started", { threadId: this.threadId });
+      this.threadId = startedId;
+      this.opts.store.event(this.opts.callId, "brain_started", {
+        threadId: this.threadId,
+        engine: describeBrain(this.runtime.config, this.runtime.engine ?? undefined),
+      });
       // Звонок завершился, пока тред создавался: archive() уже прошёл без threadId — убираем сами.
       if (this.closed) {
-        const id = this.threadId;
         this.threadId = null;
-        await this.opts.sdk.threads.stop({ threadId: id }).catch(() => {});
-        await this.opts.sdk.threads.archive({ threadId: id }).catch(() => {});
+        await this.runtime.close();
         return null;
       }
 
@@ -166,15 +183,14 @@ ${historyFile}
     }, 60_000);
 
     try {
-      await this.waitForIdle(threadId, 60_000);
+      await this.runtime.waitIdle(60_000, { patient: true });
       if (this.closed) return;
       finished = true;
       clearTimeout(timer);
       await this.getWorktreePath();
       const ms = Date.now() - this.startedAt;
       this.summaryMs = ms;
-      const out = (await this.opts.sdk.threads.output({ threadId }).catch(() => null)) as unknown as { output?: string | null } | null;
-      this.summary = String(out?.output ?? "").trim();
+      this.summary = await this.runtime.latestText();
       this.opts.store.event(this.opts.callId, "brain_summary", { ms, chars: this.summary.length });
       this.onSummaryReady?.(this.summary, ms);
     } catch (e) {
@@ -201,28 +217,27 @@ ${historyFile}
     if (!this.threadId) {
       return { ok: false, error: { code: "not_found", message: "мозговой центр не запущен" } };
     }
-    const threadId = this.threadId;
     const startTs = Date.now();
     try {
       // Дожидаемся готовности треда (завершения начальной сводки или предыдущего хода)
-      await this.waitForIdle(threadId, 60_000);
+      await this.runtime.ready(60_000);
 
       const textToSend = `ВОПРОС, ТОЛЬКО ЧТЕНИЕ: ничего не меняй, не создавай и не удаляй файлы, не выполняй команды с записью. Владелец ждёт ответ в живом звонке — держись в пределах ~60 секунд работы, не читай лишнего и не делай глубокий разбор. Если вопрос требует глубокого анализа или изменений — дай краткий предварительный ответ и предложи вынести это в задание.\n\n${question}`;
-      await this.opts.sdk.threads.send({
-        threadId,
-        mode: "start",
-        input: [{ type: "text", text: textToSend, mentions: [] }],
-      } as never);
+      await this.runtime.send(textToSend);
 
-      await this.waitForIdle(threadId, 120_000);
+      await this.runtime.waitIdle(120_000);
       const ms = Date.now() - startTs;
-      const text = await this.latestAnswerText(threadId);
+      const text = await this.runtime.latestText();
       this.opts.store.event(this.opts.callId, "brain_answer", { tool: "brain_ask", ms, callIds });
       return truncate({ answer: text, ms });
     } catch (e) {
       const ms = Date.now() - startTs;
       this.opts.log?.warn?.(`BrainCenter ask error: ${String(e)}`);
-      const partial = await this.latestAnswerText(threadId);
+      if (!(e instanceof BrainTimeoutError)) {
+        // Отказ движка: прежний ответ за новый не выдаём.
+        return { ok: false, error: { code: "unavailable", message: `мозговой центр не смог ответить: ${String((e as Error)?.message ?? e).slice(0, 300)}` } };
+      }
+      const partial = await this.runtime.latestText();
       if (partial) {
         this.opts.store.event(this.opts.callId, "brain_answer", { tool: "brain_ask", ms, partial: true, callIds });
         return truncate({ answer: partial, partial: true, ms });
@@ -233,7 +248,7 @@ ${historyFile}
 
   async task(taskDescription: string, checkTargetActive: () => Promise<boolean>): Promise<ToolResult> {
     if (!this.canModify) {
-      return { ok: false, error: { code: "changes_unavailable", message: "изменения недоступны: у мозгового центра нет отдельной копии репозитория (проект не git или копия не создалась). Вопросы задавать можно." } };
+      return { ok: false, error: { code: "changes_unavailable", message: "изменения недоступны: у мозгового центра нет отдельной копии репозитория (проект не git, копия не создалась или центр работает на Gemini по ключу). Вопросы задавать можно." } };
     }
     if (!this.threadId) {
       return { ok: false, error: { code: "not_found", message: "мозговой центр не запущен" } };
@@ -248,22 +263,17 @@ ${historyFile}
         },
       };
     }
-    const threadId = this.threadId;
     const startTs = Date.now();
     try {
       // Дожидаемся готовности треда (завершения начальной сводки или предыдущего хода)
-      await this.waitForIdle(threadId, 60_000);
+      await this.runtime.ready(60_000, { patient: true });
 
       const textToSend = `ЗАДАНИЕ С ИЗМЕНЕНИЯМИ, подтверждено владельцем.\n\n${taskDescription}\n\nВ ответе обязательно укажи кратко: что изменено (изменённые файлы, созданный коммит, если был).`;
-      await this.opts.sdk.threads.send({
-        threadId,
-        mode: "start",
-        input: [{ type: "text", text: textToSend, mentions: [] }],
-      } as never);
+      await this.runtime.send(textToSend, { task: true });
 
-      await this.waitForIdle(threadId, 120_000);
+      await this.runtime.waitIdle(120_000);
       const ms = Date.now() - startTs;
-      const text = await this.latestAnswerText(threadId);
+      const text = await this.runtime.latestText();
       const changes = extractBrainChanges(text);
       this.opts.store.event(this.opts.callId, "brain_answer", { tool: "brain_task", ms });
       return truncate({
@@ -275,7 +285,7 @@ ${historyFile}
     } catch (e) {
       const ms = Date.now() - startTs;
       this.opts.log?.warn?.(`BrainCenter task error: ${String(e)}`);
-      const partial = await this.latestAnswerText(threadId);
+      const partial = e instanceof BrainTimeoutError ? await this.runtime.latestText() : "";
       if (partial) {
         const changes = extractBrainChanges(partial);
         this.opts.store.event(this.opts.callId, "brain_answer", { tool: "brain_task", ms, partial: true });
@@ -287,73 +297,21 @@ ${historyFile}
           ms,
         });
       }
-      return { ok: false, error: { code: "timeout", message: `мозговой центр не выполнил задачу (${ms} мс): ${String((e as Error)?.message ?? e)}` } };
+      return { ok: false, error: { code: e instanceof BrainTimeoutError ? "timeout" : "unavailable", message: `мозговой центр не выполнил задачу (${ms} мс): ${String((e as Error)?.message ?? e)}` } };
     }
-  }
-
-  private async latestAnswerText(threadId: string): Promise<string> {
-    const out = (await this.opts.sdk.threads.output({ threadId }).catch(() => null)) as unknown as { output?: string | null } | null;
-    let text = String(out?.output ?? "").trim();
-    if (!text) {
-      const msgs = await fetchThreadMessages(this.opts.sdk, threadId).catch(() => []);
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].role === "agent" && msgs[i].text.trim()) {
-          text = msgs[i].text.trim();
-          break;
-        }
-      }
-    }
-    return text;
   }
 
   async getWorktreePath(): Promise<string | null> {
-    if (!this.threadId) return this.lastWorktreePath;
-    const res = (await this.opts.sdk.threads.get({ threadId: this.threadId }).catch(() => null)) as unknown as {
-      environment?: { path?: string };
-    } | null;
-    const p = res?.environment?.path ?? null;
+    const p = await this.runtime.worktreePath();
     if (p) this.lastWorktreePath = p;
-    return p;
-  }
-
-  private async waitForIdle(threadId: string, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    const waitArea = this.opts.sdk.threads as unknown as { wait?(a: { threadId: string; status: string; timeoutMs?: number }): Promise<unknown> };
-    if (typeof waitArea?.wait === "function") {
-      try {
-        await waitArea.wait({ threadId, status: "idle", timeoutMs });
-        return;
-      } catch {
-        // Fallback на poll
-      }
-    }
-
-    while (Date.now() < deadline) {
-      if (this.closed) return;
-      await new Promise((r) => setTimeout(r, 1000));
-      const res = (await this.opts.sdk.threads.get({ threadId }).catch(() => null)) as unknown as {
-        thread?: { status?: string };
-        status?: string;
-      } | null;
-      const st = res?.thread?.status ?? res?.status;
-      if (st === "idle" || st === "error") {
-        return;
-      }
-    }
-    throw new Error(`waitForIdle timed out after ${timeoutMs}ms`);
+    return p ?? this.lastWorktreePath;
   }
 
   async archive(): Promise<void> {
     this.closed = true;
-    if (!this.threadId) return;
     const id = this.threadId;
     this.threadId = null;
-    try {
-      await this.opts.sdk.threads.stop({ threadId: id }).catch(() => {});
-      await this.opts.sdk.threads.archive({ threadId: id }).catch(() => {});
-      this.opts.log?.info?.(`Archived brain center thread ${id}`);
-    } catch (e) {
-      this.opts.log?.warn?.(`Failed to archive brain center thread ${id}: ${String(e)}`);
-    }
+    await this.runtime.close();
+    if (id) this.opts.log?.info?.(`Archived brain center ${id}`);
   }
 }

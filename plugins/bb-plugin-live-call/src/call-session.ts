@@ -24,6 +24,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { ToolContext } from "./tools.js";
 import { fetchThreadMessages, formatMessageTime, formatThreadMessagesBlock, type ThreadMessage } from "./thread-messages.js";
 import { formatMessageSubjectBlock, messageNeighbors } from "./message-call.js";
+import type { BrainEngineConfig } from "./brain-engine.js";
 import { BrainCenter } from "./brain-center.js";
 import { ProjectBrain, resolveProjectBrainEnv, type BrainReadResult } from "./project-brain.js";
 import { McpClient, extractConfirmToken, inspectConnectorTool, isValidConnectorToolName, makeConnectorToolName, mcpSchemaToGeminiParameters, toGeminiSchema } from "./mcp-client.js";
@@ -75,6 +76,8 @@ export interface CallSessionDeps {
   storageDir?: string;
   /** Проект «Звонки» — сюда идёт мозговой центр для не-git треда (служебная папка плагина). */
   callsProjectId?: string;
+  /** Движок мозгового центра и ключи запасного Gemini (§12.11.2). */
+  brain?: { config: BrainEngineConfig; keys: string[] };
   /** Аккаунты GitHub владельца: репозиторий с origin другого аккаунта — мозговой центр только читает. */
   ownGitAccounts?: string[];
   watchThread?: (threadId: string) => void;
@@ -498,6 +501,8 @@ export class CallSession extends EventEmitter {
         allowModify: !envObj.foreignRemote,
         allMessages: this.threadMessages,
         storageDir: this.deps.storageDir ?? join(tmpdir(), "bb-live-call-brain"),
+        brain: this.deps.brain,
+        secretValues: Object.values(this.deps.projectSecrets ?? {}).filter(isValidSecretValue),
         log: this.deps.log,
       });
 
@@ -566,6 +571,7 @@ export class CallSession extends EventEmitter {
         callsProjectId: this.deps.callsProjectId,
         storageDir: this.deps.storageDir ?? join(tmpdir(), "bb-live-call-brain"),
         secretValues: Object.values(this.deps.projectSecrets ?? {}).filter(isValidSecretValue),
+        brain: this.deps.brain,
         log: this.deps.log,
       });
       void this.projectBrain.start().then((id) => {

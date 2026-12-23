@@ -206,9 +206,9 @@ describe("2. Запуск мозга: один скрытый тред с зад
     expect(sdk.threads.spawn).toHaveBeenCalledTimes(1);
     const a = sdk.threads.spawn.mock.calls[0][0] as Record<string, unknown>;
     expect(a.projectId).toBe("proj_p1");
-    expect(a.providerId).toBe("acp-devin");
-    expect(a.model).toBe("swe-2-1-medium");
-    expect(a.reasoningLevel).toBe("max");
+    expect(a.providerId).toBe("agy");
+    expect(a.model).toBe("gemini-helium");
+    expect(a.reasoningLevel).toBe("high");
     expect(a.permissionMode).toBe("full");
     expect(a.visibility).toBe("hidden");
     expect(a.environment).toEqual({ type: "host", hostId: "h1", workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "dev" } } });
@@ -233,10 +233,10 @@ describe("2. Запуск мозга: один скрытый тред с зад
     expect(await brain.start()).toBe("thr_pb1");
     const a = sdk.threads.spawn.mock.calls[0][0] as Record<string, unknown>;
     expect(a.projectId).toBe("proj_calls");
-    // PLUG-438 §12.11.1: тот же путь создания — та же константная пара.
-    expect(a.providerId).toBe("acp-devin");
-    expect(a.model).toBe("swe-2-1-medium");
-    expect(a.reasoningLevel).toBe("max");
+    // §12.11.2: тот же путь создания — та же конфигурация по умолчанию.
+    expect(a.providerId).toBe("agy");
+    expect(a.model).toBe("gemini-helium");
+    expect(a.reasoningLevel).toBe("high");
     expect(a.environment).toEqual({ type: "project-default" });
     expect(String(a.prompt)).toContain("служебной папке звонков");
     rmSync(dir, { recursive: true, force: true });

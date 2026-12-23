@@ -23,6 +23,7 @@ import {
   clientFrame,
   type ServerFrame,
 } from "./src/contract.js";
+import { DEFAULT_BRAIN_CONFIG, describeBrain, resolveBrainConfig } from "./src/brain-engine.js";
 import { CallSession } from "./src/call-session.js";
 import { CallStore } from "./src/call-store.js";
 import { EventBridge } from "./src/event-bridge.js";
@@ -123,6 +124,16 @@ export default async function plugin(bb: BbPluginApi) {
       description: "text — реплика из транскрипта VOICE (вариант А), audio — то же аудио в обе сессии (вариант Б). Замер — Ф0(д).",
     },
     ownGitAccounts: { type: "string", label: "Мои аккаунты GitHub", description: "Через запятую. Репозиторий с origin другого аккаунта — мозговой центр только читает, без изменений. Пусто — без ограничения." },
+    brainEngine: {
+      type: "string",
+      label: "Второй мозг: движок",
+      description: "agent — скрытый агент BB (по умолчанию); gemini — Gemini по ключу плагина: быстрее, отвечает на вопросы, но не видит код и не выполняет задания. При отказе агента вопросы сами переходят на Gemini.",
+    },
+    brainProvider: { type: "string", label: "Второй мозг: провайдер агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.providerId}.` },
+    brainModel: { type: "string", label: "Второй мозг: модель агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.model}.` },
+    brainReasoning: { type: "string", label: "Второй мозг: reasoning агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.reasoningLevel}.` },
+    brainGeminiModel: { type: "string", label: "Второй мозг: модель Gemini по ключу", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.geminiModel}.` },
+    brainGeminiThinking: { type: "string", label: "Второй мозг: мышление Gemini по ключу", description: `minimal, low, medium или high. По умолчанию ${DEFAULT_BRAIN_CONFIG.geminiThinking}.` },
     callsProjectId: { type: "string", label: "Проект «Звонки»", description: "Оставь пустым: плагин создаст проект сам при первом звонке." },
     callsWorkspacePath: { type: "string", label: "Папка проекта «Звонки»", description: "Пустая папка на основном хосте, код в ней не живёт." },
     projectCalls: {
@@ -368,6 +379,7 @@ export default async function plugin(bb: BbPluginApi) {
       routerInput: str(cfg.routerInput, "text") === "audio" ? "audio" : "text",
       maxCallMinutes: Math.min(120, Math.max(5, num(cfg.maxCallMinutes, 60))),
       callsProjectId: str(cfg.callsProjectId, "") || undefined,
+      brain: { config: resolveBrainConfig(cfg), keys },
       ownGitAccounts: str(cfg.ownGitAccounts, "").split(/[\s,]+/).filter(Boolean),
       store,
       sdk: bb.sdk,
@@ -905,7 +917,7 @@ export default async function plugin(bb: BbPluginApi) {
         const keys = await keysList();
         return {
           exitCode: 0,
-          stdout: `ключи: ${keys.length}; звонок: ${active ? `активен (${active.session.mode})` : "нет"}; проект: ${str((await settings_get()).callsProjectId, "не создан")}\n`,
+          stdout: `ключи: ${keys.length}; мозг: ${describeBrain(resolveBrainConfig(await settings_get()))}; звонок: ${active ? `активен (${active.session.mode})` : "нет"}; проект: ${str((await settings_get()).callsProjectId, "не создан")}\n`,
         };
       }
       if (cmd === "token") {

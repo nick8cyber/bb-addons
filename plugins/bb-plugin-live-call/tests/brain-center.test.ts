@@ -18,7 +18,7 @@ function mockStore() {
 describe("BrainCenter (§12.11)", () => {
   const testDir = join(tmpdir(), `test-brain-${Date.now()}`);
 
-  it("сохраняет все сообщения в файл и запускает скрытый тред acp-devin в отдельном worktree", async () => {
+  it("сохраняет все сообщения в файл и запускает скрытый тред агента в отдельном worktree", async () => {
     const store = mockStore();
     let spawnArgs: Record<string, unknown> | null = null;
     const sdk = {
@@ -61,9 +61,9 @@ describe("BrainCenter (§12.11)", () => {
     expect(threadId).toBe("thr_brain_1");
     expect(spawnArgs).not.toBeNull();
     const args = spawnArgs as unknown as Record<string, unknown>;
-    expect(args.providerId).toBe("acp-devin");
-    expect(args.model).toBe("swe-2-1-medium");
-    expect(args.reasoningLevel).toBe("max");
+    expect(args.providerId).toBe("agy");
+    expect(args.model).toBe("gemini-helium");
+    expect(args.reasoningLevel).toBe("high");
     expect(args.permissionMode).toBe("full");
     expect(args.visibility).toBe("hidden");
     expect(args.environment).toEqual({
@@ -102,6 +102,8 @@ describe("BrainCenter (§12.11)", () => {
     const store = mockStore();
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_2" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async () => ({})),
         wait: vi.fn(async () => ({ matched: true })),
         output: vi.fn(async () => ({ output: "Ответ мозгового центра: всё в порядке." })),
@@ -115,10 +117,11 @@ describe("BrainCenter (§12.11)", () => {
       targetThreadId: "thr_target_2",
       targetThreadTitle: "Тред",
       targetProjectId: "proj_1",
+      isGitRepo: true,
       allMessages: [],
       storageDir: testDir,
     });
-    brain.threadId = "thr_brain_2";
+    expect(await brain.start()).toBe("thr_brain_2");
 
     const res = await brain.ask("Каков статус теста?");
     expect(res.ok).toBe(true);
@@ -142,14 +145,14 @@ describe("BrainCenter (§12.11)", () => {
       const store = mockStore();
       const sdk = {
         threads: {
+          spawn: vi.fn(async () => ({ id: "thr_brain_partial" })),
           send: vi.fn(async () => ({})),
-          wait: vi.fn(async () => {
-            throw new Error("wait unsupported");
-          }),
-          get: vi
+          wait: vi
             .fn()
-            .mockResolvedValueOnce({ status: "idle" }) // ожидание перед отправкой — тред свободен
-            .mockResolvedValue({ status: "busy" }), // ответ — тред работает дольше таймаута
+            .mockResolvedValueOnce({ matched: true }) // сводка готова
+            .mockResolvedValueOnce({ matched: true }) // ожидание перед отправкой — тред свободен
+            .mockRejectedValue(new Error("wait unsupported")),
+          get: vi.fn().mockResolvedValue({ status: "busy" }), // ответ — тред работает дольше таймаута
           output: vi.fn(async () => ({ output: "Промежуточный итог: коннектор видит только подписки." })),
         },
       };
@@ -161,10 +164,12 @@ describe("BrainCenter (§12.11)", () => {
         targetThreadId: "thr_target_p",
         targetThreadTitle: "Тред",
         targetProjectId: "proj_1",
+        isGitRepo: true,
         allMessages: [],
         storageDir: testDir,
       });
-      brain.threadId = "thr_brain_partial";
+      expect(await brain.start()).toBe("thr_brain_partial");
+      await vi.advanceTimersByTimeAsync(10);
 
       const p = brain.ask("глубокий вопрос");
       await vi.advanceTimersByTimeAsync(130_000);
@@ -190,6 +195,8 @@ describe("BrainCenter (§12.11)", () => {
     const store = mockStore();
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_3" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async () => ({})),
         wait: vi.fn(async () => ({ matched: true })),
         output: vi.fn(async () => ({ output: "Файл создан успешно" })),
@@ -203,11 +210,12 @@ describe("BrainCenter (§12.11)", () => {
       targetThreadId: "thr_target_3",
       targetThreadTitle: "Тред",
       targetProjectId: "proj_1",
+      isGitRepo: true,
       allMessages: [],
       storageDir: testDir,
     });
-    brain.threadId = "thr_brain_3";
-    brain.canModify = true; // worktree создан (start() в этом тесте не вызывается)
+    expect(await brain.start()).toBe("thr_brain_3");
+    expect(brain.canModify).toBe(true);
 
     // 1) Целевой тред активен -> ошибка target_active
     const busyRes = await brain.task("создай файл", async () => true);
@@ -263,10 +271,10 @@ describe("BrainCenter — изоляция (§12.11 п.1, приёмка 03.11)"
     expect(await b.start()).toBe("thr_brain_calls");
     expect(calls[0].projectId).toBe("proj_calls_test");
     expect(calls[0].projectId).not.toBe("proj_iso");
-    // PLUG-438 §12.11.1: не-git путь передаёт ту же константную пару.
-    expect(calls[0].providerId).toBe("acp-devin");
-    expect(calls[0].model).toBe("swe-2-1-medium");
-    expect(calls[0].reasoningLevel).toBe("max");
+    // §12.11.2: не-git путь передаёт ту же конфигурацию.
+    expect(calls[0].providerId).toBe("agy");
+    expect(calls[0].model).toBe("gemini-helium");
+    expect(calls[0].reasoningLevel).toBe("high");
     expect(JSON.stringify(calls[0].environment)).toContain("project-default");
     expect(b.canModify).toBe(false);
     expect(prompt).toContain("файлов проекта треда здесь нет");

@@ -14,7 +14,7 @@ updated: 2026-12-05
 |---|---|
 | Архитектура и решения владельца | [docs/specs/live-call.md](../../docs/specs/live-call.md) |
 | Точный контракт (кадры, инструменты, коннекторы, реестр) | [docs/specs/live-call-contract.md](../../docs/specs/live-call-contract.md) |
-| Решения (почему так) | ADR [0005](../../docs/adr/0005-live-call-server-relay.md)–[0012](../../docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](../../docs/adr/0017-live-call-project-brain.md), [0020](../../docs/adr/0020-live-call-fast-confirmation.md), [0026](../../docs/adr/0026-live-call-message-call.md), [0054](../../docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md) |
+| Решения (почему так) | ADR [0005](../../docs/adr/0005-live-call-server-relay.md)–[0012](../../docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](../../docs/adr/0017-live-call-project-brain.md), [0020](../../docs/adr/0020-live-call-fast-confirmation.md), [0026](../../docs/adr/0026-live-call-message-call.md), [0054](../../docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md), [0089](../../docs/adr/0089-live-call-brain-engines.md) |
 | Что работает и что открыто | [STATUS.md](STATUS.md) (сверху — последний итог), [TODO.md](TODO.md) |
 | Обзор для пользователя | [README.md](README.md) |
 
@@ -36,6 +36,7 @@ plugins/bb-plugin-live-call/
     ├── live-client.ts      # WebSocket к Gemini Live
     ├── key-pool.ts         # 2 ключа, переход по квоте
     ├── call-store.ts       # SQLite плагина: calls, call_events, ротация 90 дней
+    ├── brain-engine.ts     # движок мозга: агент BB или Gemini по ключу, переход при отказе (ADR-0089)
     ├── brain-center.ts     # мозговой центр звонка по треду (ADR-0009)
     ├── project-brain.ts    # мозговой центр проекта и мост чтения коннекторов (ADR-0017)
     ├── prompt.ts           # системные инструкции

@@ -362,7 +362,7 @@ describe("звонок по сообщению в сессии (§12.13)", () =>
     await s.end("owner");
   });
 
-  it("PLUG-438 §12.11.1: мозг звонка по сообщению — acp-devin / swe-2-1-medium / max", async () => {
+  it("§12.11.2: мозг звонка по сообщению — agy / gemini-helium / high", async () => {
     const target = msg(12, "agent", "Ответ 12", 12);
     const { s, spawnCalls } = makeMessageCall(target, undefined, longThreadEvents, "proj_calls");
     await s.start();
@@ -370,12 +370,10 @@ describe("звонок по сообщению в сессии (§12.13)", () =>
     expect(spawnCalls.length).toBeGreaterThanOrEqual(1);
     const brain = spawnCalls.find((a) => String(a.title ?? "").includes("Мозговой центр"));
     expect(brain).toBeDefined();
-    expect(brain!.providerId).toBe("acp-devin");
-    expect(brain!.model).toBe("swe-2-1-medium");
-    expect(brain!.reasoningLevel).toBe("max");
-    for (const forbidden of ["swe-2", "swe-2-high", "swe-2-flash-medium"]) {
-      expect(spawnCalls.some((a) => a.model === forbidden)).toBe(false);
-    }
+    expect(brain!.providerId).toBe("agy");
+    expect(brain!.model).toBe("gemini-helium");
+    expect(brain!.reasoningLevel).toBe("high");
+    expect(spawnCalls.some((a) => a.providerId === "acp-devin")).toBe(false);
     await s.end("owner");
   });
 

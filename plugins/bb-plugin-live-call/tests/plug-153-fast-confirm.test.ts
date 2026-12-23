@@ -51,7 +51,7 @@ function mockStore() {
   };
 }
 
-function makeBrain(sdk: Record<string, unknown>, store: ReturnType<typeof mockStore>) {
+async function makeBrain(sdk: Record<string, unknown>, store: ReturnType<typeof mockStore>) {
   const b = new BrainCenter({
     sdk: sdk as never,
     store: store as never,
@@ -59,10 +59,11 @@ function makeBrain(sdk: Record<string, unknown>, store: ReturnType<typeof mockSt
     targetThreadId: "thr_t",
     targetThreadTitle: "Тред",
     targetProjectId: "proj_t",
+    isGitRepo: true,
     allMessages: [],
     storageDir: "/tmp/plug153-brain",
   });
-  b.threadId = "thr_brain_sf";
+  await b.start();
   return b;
 }
 
@@ -79,6 +80,8 @@ describe("§7.2.6 single-flight мозгового центра", () => {
     let resolveSend: (() => void) | undefined;
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_sf" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async () => {
           await new Promise<void>((r) => {
             resolveSend = r;
@@ -88,7 +91,7 @@ describe("§7.2.6 single-flight мозгового центра", () => {
         output: vi.fn(async () => ({ output: "ответ мозга" })),
       },
     };
-    const brain = makeBrain(sdk, store);
+    const brain = await makeBrain(sdk, store);
 
     const p1 = brain.ask("что в треде", "call_1");
     const p2 = brain.ask("что в треде сейчас?", "call_2");
@@ -107,6 +110,8 @@ describe("§7.2.6 single-flight мозгового центра", () => {
     const order: string[] = [];
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_sf" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async (a: { input: Array<{ text: string }> }) => {
           order.push(a.input[0].text.slice(-20));
         }),
@@ -114,7 +119,7 @@ describe("§7.2.6 single-flight мозгового центра", () => {
         output: vi.fn(async () => ({ output: "ответ" })),
       },
     };
-    const brain = makeBrain(sdk, store);
+    const brain = await makeBrain(sdk, store);
     let resolveFirst: (() => void) | undefined;
     sdk.threads.send = vi.fn(async (a: { input: Array<{ text: string }> }) => {
       order.push(a.input[0].text);

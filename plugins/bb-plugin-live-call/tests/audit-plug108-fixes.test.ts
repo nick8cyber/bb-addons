@@ -57,6 +57,8 @@ describe("§16.1 Мозговой центр: префиксы, правила �
     let sentInput: Array<{ text: string }> = [];
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_x" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async (args: { input: Array<{ text: string }> }) => {
           sentInput = args.input;
           return {};
@@ -73,10 +75,11 @@ describe("§16.1 Мозговой центр: префиксы, правила �
       targetThreadId: "thr_t",
       targetThreadTitle: "Тред",
       targetProjectId: "proj_t",
+      isGitRepo: true,
       allMessages: [],
       storageDir: testDir,
     });
-    brain.threadId = "thr_brain_ask";
+    await brain.start();
 
     const res = await brain.ask("где функция foo?");
     expect(res.ok).toBe(true);
@@ -101,6 +104,8 @@ describe("§16.1 Мозговой центр: префиксы, правила �
     let sentInput: Array<{ text: string }> = [];
     const sdk = {
       threads: {
+        spawn: vi.fn(async () => ({ id: "thr_brain_x" })),
+        get: vi.fn(async () => ({ status: "idle" })),
         send: vi.fn(async (args: { input: Array<{ text: string }> }) => {
           sentInput = args.input;
           return {};
@@ -119,11 +124,11 @@ describe("§16.1 Мозговой центр: префиксы, правила �
       targetThreadId: "thr_t",
       targetThreadTitle: "Тред",
       targetProjectId: "proj_t",
+      isGitRepo: true,
       allMessages: [],
       storageDir: testDir,
     });
-    brain.threadId = "thr_brain_task";
-    brain.canModify = true;
+    await brain.start();
 
     const res = await brain.task("исправь опечатку", async () => false);
     expect(res.ok).toBe(true);
