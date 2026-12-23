@@ -1595,3 +1595,496 @@ test("PLUG-553 (И1+И3) onRoleRemoved works with keepAlive disabled; reconcile 
     });
   }
 });
+
+// ── Review regressions (PLUG-553 Заход 9) ──
+
+test("PLUG-553 review regression (1): activeCoordinatorThreadIds and compactionReminders skip detached threads before and after await", async (t) => {
+  const { db, store } = makeDb(t);
+  const C_DET = "thr_cmp_det";
+  const C_A = "thr_cmp_a";
+  const C_B = "thr_cmp_b";
+  const C_MID = "thr_cmp_mid";
+  const C_LIVE = "thr_cmp_live";
+  const C_UNREC = "thr_cmp_unrec";
+
+  store.setThreadRole(C_DET, "none", "owner");
+  store.setThreadRole(C_A, "orchestrator", "owner");
+  store.setThreadRole(C_B, "orchestrator", "owner");
+  store.setThreadRole(C_MID, "orchestrator", "owner");
+  store.setThreadRole(C_LIVE, "orchestrator", "owner");
+
+  const seedActive = (coordId: string, idx: number) => {
+    const row = store.insert({
+      taskKey: `CMP-${idx}`,
+      coordinatorThreadId: coordId,
+      projectId: PROJECT,
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "agy",
+    });
+    store.setThreadInfo(row.id, `thr_cmp_exec_${idx}`);
+    store.addSetupError(row.id, "attach-verified", "1");
+    store.metaSet(`compact-seq:${coordId}`, "10");
+    return row;
+  };
+
+  seedActive(C_DET, 1);
+  seedActive(C_A, 2);
+  seedActive(C_B, 3);
+  seedActive(C_MID, 4);
+  seedActive(C_LIVE, 5);
+  const unrecRow = seedActive(C_UNREC, 6);
+
+  // activeCoordinatorThreadIds() must exclude role='none' while keeping orchestrator & unrecorded threads.
+  const activeIds = store.activeCoordinatorThreadIds();
+  assert.ok(!activeIds.includes(C_DET), "detached coordinator must be excluded from activeCoordinatorThreadIds");
+  assert.ok(activeIds.includes(C_A));
+  assert.ok(activeIds.includes(C_B));
+  assert.ok(activeIds.includes(C_MID));
+  assert.ok(activeIds.includes(C_LIVE));
+  assert.ok(activeIds.includes(C_UNREC));
+
+  // Finish the unrecorded row so compactionReminders tests focus on C_DET, C_A, C_B, C_MID, C_LIVE.
+  db.prepare(
+    `UPDATE delegations SET status = 'done', finished_at = ?, result_notified_at = ? WHERE id = ?`,
+  ).run(AT, AT, unrecRow.id);
+
+  const polledCompaction: string[] = [];
+  const sends: string[] = [];
+  const policy: Policy = {
+    version: 1,
+    routes: { r1: { provider: "agy", preset: "p1" } },
+    levels: { simple: { chain: ["r1"] } },
+  };
+
+  const wd = createWatchdog({
+    store,
+    now: () => AT,
+    policy: () => policy,
+    loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+    dispatch: async () => ({ threadId: "thr_unused", status: "running", setupErrors: [] }),
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    threads: {
+      get: async ({ threadId }) => {
+        if (threadId === C_MID) {
+          // Role flips to none during await before threads.send.
+          store.setThreadRole(C_MID, "none", "owner");
+        }
+        return {
+          id: threadId,
+          status: "idle",
+          projectId: PROJECT,
+          visibility: threadId.startsWith("thr_cmp_exec_") ? "hidden" : "visible",
+        };
+      },
+      events: {
+        list: async ({ threadId, types }) => {
+          if (types?.includes("thread/compacted")) {
+            polledCompaction.push(threadId);
+            if (threadId === C_A) {
+              // Detach C_B while C_A is awaiting — loop-top check must skip C_B without polling it.
+              store.setThreadRole(C_B, "none", "owner");
+              return [];
+            }
+            if (threadId === C_MID || threadId === C_LIVE) {
+              return [{ seq: 15, type: "thread/compacted", createdAt: AT }];
+            }
+          }
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+      send: async ({ threadId }) => {
+        sends.push(threadId);
+        return {};
+      },
+      stop: async () => ({}),
+      output: async () => ({ output: "" }),
+      update: async () => ({}),
+    },
+    bbCli: { run: async () => ok() },
+  });
+
+  await wd.reconcile();
+
+  assert.ok(!polledCompaction.includes(C_DET), "detached thread must not be polled by compactionReminders");
+  assert.ok(!polledCompaction.includes(C_B), "thread detached before its loop iteration must not be polled");
+  assert.ok(polledCompaction.includes(C_MID), "C_MID was polled before mid-await detach");
+  assert.ok(sends.includes(C_LIVE), "non-detached coordinator must still receive compaction reminder");
+  assert.ok(!sends.includes(C_DET), "C_DET must not receive compaction reminder");
+  assert.ok(!sends.includes(C_B), "C_B must not receive compaction reminder");
+  assert.ok(!sends.includes(C_MID), "C_MID detached during await must not receive compaction reminder");
+  assert.equal(store.metaGet(`compact-reminded:${C_MID}`), undefined, "C_MID reminder mark must stay unset");
+  assert.equal(store.metaGet(`compact-seq:${C_MID}`), "10", "C_MID cursor must stay unchanged when skipped");
+  assert.equal(store.metaGet(`compact-reminded:${C_LIVE}`), "15:compacted");
+});
+
+test("PLUG-553 review regression (2): server pushToThread skips detached threads on owner RPC actions", async (t) => {
+  const sends: Array<{ threadId: string; text: string }> = [];
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("plug553-push-to-thread-"),
+    settings: {
+      workGraph: "strict",
+      language: "ru",
+      policy: JSON.stringify({
+        version: 1,
+        routes: { r1: { provider: "agy", preset: "p1" } },
+        levels: { simple: { chain: ["r1"] } },
+      }),
+    },
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => ({
+          id: threadId,
+          projectId: PROJECT,
+          visibility: "visible",
+          parentThreadId: null,
+          sourceThreadId: null,
+          originPluginId: null,
+          status: "idle",
+        }) as never,
+        send: async ({ threadId, input }) => {
+          const text = input
+            ?.map((item) => ("text" in item ? item.text : ""))
+            .join("\n") ?? "";
+          sends.push({ threadId, text });
+          return {} as never;
+        },
+      },
+    },
+  });
+  await createPlugin(host.bb, {
+    now: () => AT,
+    bbCli: { run: async () => ok() },
+  });
+  t.after(() => host.bb.storage.database().close());
+
+  const store = new DelegationStore(host.bb.storage.database());
+  const DET = "thr_rpc_det";
+  const LIVE = "thr_rpc_live";
+  store.setThreadRole(DET, "none", "owner");
+  store.setThreadRole(LIVE, "orchestrator", "owner");
+
+  store.insertTask({
+    taskKey: "PUSH-DET",
+    projectId: PROJECT,
+    coordinatorThreadId: DET,
+    route: "feature",
+    level: "simple",
+    confirmationMode: "manual",
+  });
+  store.insertTask({
+    taskKey: "PUSH-LIVE",
+    projectId: PROJECT,
+    coordinatorThreadId: LIVE,
+    route: "feature",
+    level: "simple",
+    confirmationMode: "manual",
+  });
+
+  const prevThreadEnv = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    const modeRes = await host.harness.callRpc("setTaskConfirmationMode", {
+      taskKey: "PUSH-DET",
+      mode: "auto",
+    });
+    assert.deepEqual(modeRes, { ok: true });
+    assert.equal(store.getTask("PUSH-DET")?.confirmation_mode, "auto");
+
+    const deferRes = (await host.harness.callRpc("ownerDefer", {
+      taskKey: "PUSH-DET",
+      reason: "deferred by owner",
+    })) as { ok: boolean };
+    assert.equal(deferRes.ok, true);
+    assert.equal(store.getTask("PUSH-DET")?.status, "deferred");
+
+    const liveRes = await host.harness.callRpc("setTaskConfirmationMode", {
+      taskKey: "PUSH-LIVE",
+      mode: "auto",
+    });
+    assert.deepEqual(liveRes, { ok: true });
+  } finally {
+    if (prevThreadEnv !== undefined) process.env.BB_THREAD_ID = prevThreadEnv;
+  }
+
+  await setImmediate();
+  await setImmediate();
+
+  assert.equal(
+    sends.filter((s) => s.threadId === DET).length,
+    0,
+    "pushToThread must never send to a detached thread",
+  );
+  assert.equal(
+    sends.filter((s) => s.threadId === LIVE).length,
+    1,
+    "pushToThread must still send to a non-detached thread",
+  );
+});
+
+test("PLUG-553 review regression (3): coordinatorPass re-checks isRoleDetached before nudge send and before parent escalation", async (t) => {
+  const { db, store } = makeDb(t);
+  const C_NUDGE = "thr_cp_nudge";
+  const C_ESC_PARENT = "thr_cp_esc_parent";
+  const P_DET = "thr_cp_parent_det";
+  const C_ESC_SELF = "thr_cp_esc_self";
+  const C_CONTROL = "thr_cp_control";
+
+  store.setThreadRole(C_NUDGE, "orchestrator", "owner");
+  store.setThreadRole(C_ESC_PARENT, "orchestrator", "owner");
+  store.setThreadRole(P_DET, "none", "owner");
+  store.setThreadRole(C_ESC_SELF, "orchestrator", "owner");
+  store.setThreadRole(C_CONTROL, "orchestrator", "owner");
+
+  store.metaSet("coordinator_watchdog_installed_at", String(AT - 60_000));
+  store.metaSet("coordinator_watchdog_enabled_last", "true");
+
+  const seedPendingDone = (coordId: string, key: string) => {
+    const row = store.insert({
+      taskKey: key,
+      coordinatorThreadId: coordId,
+      projectId: PROJECT,
+      level: "simple",
+      route: "r1",
+      preset: "p1",
+      provider: "agy",
+    });
+    db.prepare(
+      `UPDATE delegations
+       SET status = 'done', finished_at = ?, updated_at = ?,
+           result_notified_at = ?, result_commits = 1,
+           result_sha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+       WHERE id = ?`,
+    ).run(AT - 10_000, AT - 10_000, AT - 10_000, row.id);
+    return row;
+  };
+
+  seedPendingDone(C_NUDGE, "CP-1");
+  seedPendingDone(C_ESC_PARENT, "CP-2");
+  seedPendingDone(C_ESC_SELF, "CP-3");
+  seedPendingDone(C_CONTROL, "CP-4");
+
+  store.coordinatorWatchdogEnsure(C_NUDGE);
+  store.coordinatorWatchdogPatch(C_NUDGE, {
+    last_activity_at: AT - 20 * 60_000,
+    idle_since: AT - 20 * 60_000,
+    nudge_count: 0,
+  });
+
+  store.coordinatorWatchdogEnsure(C_ESC_PARENT);
+  store.coordinatorWatchdogPatch(C_ESC_PARENT, {
+    last_activity_at: AT - 10 * 60_000,
+    idle_since: AT - 120 * 60_000,
+    nudge_count: 2,
+  });
+
+  store.coordinatorWatchdogEnsure(C_ESC_SELF);
+  store.coordinatorWatchdogPatch(C_ESC_SELF, {
+    last_activity_at: AT - 10 * 60_000,
+    idle_since: AT - 120 * 60_000,
+    nudge_count: 2,
+  });
+
+  store.coordinatorWatchdogEnsure(C_CONTROL);
+  store.coordinatorWatchdogPatch(C_CONTROL, {
+    last_activity_at: AT - 20 * 60_000,
+    idle_since: AT - 20 * 60_000,
+    nudge_count: 0,
+  });
+
+  const policy: Policy = {
+    version: 1,
+    routes: { r1: { provider: "agy", preset: "p1" } },
+    levels: { simple: { chain: ["r1"] } },
+    timing: {
+      coordinatorWatchdogEnabled: true,
+      coordinatorIdleMinutes: 10,
+      coordinatorMaxNudges: 2,
+      coordinatorMaxThreadAgeHours: 24,
+    },
+  };
+
+  let armMidAwaitDetach = false;
+  const sends: string[] = [];
+  const pushCalls: string[][] = [];
+
+  const wd = createWatchdog({
+    store,
+    now: () => AT,
+    policy: () => policy,
+    loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+    dispatch: async () => ({ threadId: "thr_unused", status: "running", setupErrors: [] }),
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    threads: {
+      get: async ({ threadId }) => {
+        if (armMidAwaitDetach && (threadId === C_NUDGE || threadId === C_ESC_SELF)) {
+          // Role changes to none while coordinatorPass is awaiting threads.get.
+          store.setThreadRole(threadId, "none", "owner");
+        }
+        return {
+          id: threadId,
+          status: "idle",
+          projectId: PROJECT,
+          visibility: "visible",
+          parentThreadId: threadId === C_ESC_PARENT ? P_DET : null,
+        };
+      },
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+      send: async ({ threadId }) => {
+        sends.push(threadId);
+        return {};
+      },
+      stop: async () => ({}),
+      output: async () => ({ output: "" }),
+      update: async () => ({}),
+    },
+    bbCli: {
+      run: async (args) => {
+        if (args[0] === "push-notifications") pushCalls.push(args);
+        return ok();
+      },
+    },
+  });
+
+  // Warm up tracker cache via reconcileUpstream() (does not run coordinatorPass).
+  await wd.reconcileUpstream();
+
+  armMidAwaitDetach = true;
+  await wd.checkTimers();
+
+  assert.ok(sends.includes(C_CONTROL), "control coordinator must still receive nudge");
+  assert.ok(!sends.includes(C_NUDGE), "C_NUDGE detached during await must not receive nudge");
+  assert.ok(!sends.includes(P_DET), "detached parentThreadId must not receive escalation alert");
+  assert.ok(!sends.includes(C_ESC_SELF), "C_ESC_SELF detached during await must not be nudged/escalated");
+  assert.equal(pushCalls.length, 0, "C_ESC_SELF detached during await must not trigger push escalation");
+  assert.equal(store.coordinatorWatchdogGet(C_NUDGE)?.nudge_count, 0);
+  assert.equal(store.coordinatorWatchdogGet(C_ESC_PARENT)?.escalated_at, null);
+  assert.equal(store.coordinatorWatchdogGet(C_ESC_SELF)?.escalated_at, null);
+  assert.equal(store.coordinatorWatchdogGet(C_CONTROL)?.nudge_count, 1);
+});
+
+test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves original fromThreadId for deferred reparent", async (t) => {
+  const { store } = makeDb(t);
+  const C1 = "thr_chain_c1";
+  const C2 = "thr_chain_c2";
+  const C3 = "thr_chain_c3";
+  const HELPER_THR = "thr_chain_helper";
+
+  store.setThreadRole(C1, "none", "owner");
+  store.setThreadRole(C2, "orchestrator", "owner");
+  store.noteThreadSeen(C1, AT, PROJECT, null);
+  store.noteThreadSeen(C2, AT, PROJECT, null);
+  store.noteThreadSeen(C3, AT, PROJECT, null);
+
+  const h = store.insertHelperChecked(
+    {
+      callerThreadId: C1,
+      coordinatorThreadId: C1,
+      projectId: PROJECT,
+      preset: "p1",
+    },
+    { perCaller: 5 },
+  );
+  store.setHelperThread(h.id, HELPER_THR);
+  store.setHelperStatus(h.id, "running");
+
+  let bbParent = C1;
+  let failUpdate = true;
+  const updateCalls: string[][] = [];
+
+  const threads = new Map<string, KeepAliveThreadDto & { title?: string }>([
+    [C1, { id: C1, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "C1" }],
+    [C2, { id: C2, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "C2" }],
+    [C3, { id: C3, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "C3" }],
+  ]);
+
+  const rebinder = createCoordinatorRebinder({
+    store,
+    bbCli: {
+      run: async (args) => {
+        if (args[0] === "thread" && args[1] === "show" && args[2] === HELPER_THR) {
+          return ok({
+            thread: {
+              id: HELPER_THR,
+              parentThreadId: bbParent,
+              parentNotifications: "auto",
+            },
+          });
+        }
+        if (args[0] === "thread" && args[1] === "update" && args[2] === HELPER_THR) {
+          updateCalls.push(args);
+          if (failUpdate) {
+            return { exitCode: 1, stdout: "", stderr: "transient error" };
+          }
+          const idx = args.indexOf("--parent-thread");
+          if (idx >= 0 && args[idx + 1]) bbParent = args[idx + 1]!;
+          return ok();
+        }
+        return ok();
+      },
+    },
+    threads: {
+      get: async ({ threadId }) => {
+        const dto = threads.get(threadId);
+        if (!dto) throw notFoundErr();
+        return { ...dto };
+      },
+      send: async () => ({}),
+    },
+    now: () => AT,
+  });
+
+  // Step 1: C1 -> C2 while bb thread update fails transiently.
+  const r1 = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "role-removed",
+    threadId: C1,
+  });
+  assert.equal(r1.outcome, "rebound");
+  assert.equal(r1.toThreadId, C2);
+  assert.equal(store.helper(h.id)?.caller_thread_id, C2);
+  assert.equal(bbParent, C1, "BB parent must remain C1 after failed update");
+  const mark1 = JSON.parse(store.metaGet(`rebind_helper_pending:${h.id}`)!);
+  assert.equal(mark1.fromThreadId, C1);
+  assert.equal(mark1.toThreadId, C2);
+
+  // Step 2: C2 -> C3 before reparent succeeded — pending mark must keep fromThreadId=C1.
+  store.setThreadRole(C2, "none", "owner");
+  store.setThreadRole(C3, "orchestrator", "owner");
+  const r2 = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "role-removed",
+    threadId: C2,
+  });
+  assert.equal(r2.outcome, "rebound");
+  assert.equal(r2.toThreadId, C3);
+  assert.equal(store.helper(h.id)?.caller_thread_id, C3);
+  assert.equal(bbParent, C1);
+  const mark2 = JSON.parse(store.metaGet(`rebind_helper_pending:${h.id}`)!);
+  assert.equal(mark2.fromThreadId, C1, "chained rebind must preserve original fromThreadId (C1)");
+  assert.equal(mark2.toThreadId, C3);
+
+  // Step 3: Next reconcile recovers and reparents helper directly from C1 to C3.
+  failUpdate = false;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.equal(bbParent, C3, "deferred reparent must succeed from C1 to C3");
+  assert.equal(store.metaGet(`rebind_helper_pending:${h.id}`), undefined, "pending mark must clear after reparent");
+  assert.ok(
+    updateCalls.some(
+      (a) =>
+        a[0] === "thread" &&
+        a[1] === "update" &&
+        a[2] === HELPER_THR &&
+        a.includes("--parent-thread") &&
+        a.includes(C3),
+    ),
+  );
+});

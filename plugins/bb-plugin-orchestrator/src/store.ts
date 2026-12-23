@@ -2683,7 +2683,8 @@ export class DelegationStore {
     const rows = this.db
       .prepare(
         `SELECT DISTINCT coordinator_thread_id AS t FROM delegations
-         WHERE status IN ('dispatching','running')`,
+         WHERE status IN ('dispatching','running')
+           AND ${NOT_DETACHED_ROLE("coordinator_thread_id")}`,
       )
       .all() as { t: string }[];
     return rows.map((r) => r.t);

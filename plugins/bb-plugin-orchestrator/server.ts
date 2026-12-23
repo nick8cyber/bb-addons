@@ -1111,14 +1111,28 @@ export function createCoordinatorRebinder(deps: {
           for (const k of part.taskKeys) keys.add(k);
           for (const h of part.movedHelpers) {
             if (h.thread_id && h.caller_thread_id === from) {
+              const metaKey = `rebind_helper_pending:${h.id}`;
+              let fromThreadId = from;
+              const existingRaw = store.metaGet(metaKey);
+              if (existingRaw) {
+                try {
+                  const existing = JSON.parse(existingRaw) as Partial<PendingHelperRebindMark>;
+                  if (
+                    typeof existing.fromThreadId === "string" &&
+                    existing.toThreadId === from
+                  ) {
+                    fromThreadId = existing.fromThreadId;
+                  }
+                } catch {}
+              }
               const mark: PendingHelperRebindMark = {
                 helperId: h.id,
                 threadId: h.thread_id,
-                fromThreadId: from,
+                fromThreadId,
                 toThreadId: target.id,
                 projectId,
               };
-              store.metaSet(`rebind_helper_pending:${h.id}`, JSON.stringify(mark));
+              store.metaSet(metaKey, JSON.stringify(mark));
               newMarks.push(mark);
             }
           }
@@ -7427,6 +7441,7 @@ export async function createPlugin(
   // have tools: []), ignoring programmatic interaction responses, and end-to-end immutable
   // audit in task_transitions with push notifications to the owner's chat thread.
   const pushToThread = (threadId: string, text: string) => {
+    if (store.isRoleDetached(threadId)) return;
     void bb.sdk.threads
       .send({
         threadId,

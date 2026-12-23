@@ -7119,6 +7119,7 @@ ${specNextStep}` : ""),
         const tasksText =
           taskList.slice(0, 10).join(", ") +
           (taskList.length > 10 ? ` +${taskList.length - 10}` : "");
+        if (store.isRoleDetached(threadId)) continue;
         if (nextIdx <= maxNudges) {
           await deps.threads.send({
             threadId,
@@ -7153,6 +7154,7 @@ ${specNextStep}` : ""),
           taskList: tasksText,
         });
         if (thread.parentThreadId) {
+          if (store.isRoleDetached(thread.parentThreadId)) continue;
           try {
             await deps.threads.send({
               threadId: thread.parentThreadId,
@@ -7860,6 +7862,7 @@ ${specNextStep}` : ""),
     // polled — a dormant coordinator needs no §3 reminder, and scanning
     // the whole history of coordinators every minute was pure waste.
     for (const coordId of store.activeCoordinatorThreadIds()) {
+      if (store.isRoleDetached(coordId)) continue;
       const key = `compact-seq:${coordId}`;
       const stored = store.metaGet(key);
       if (stored === undefined) {
@@ -7968,6 +7971,7 @@ ${specNextStep}` : ""),
         store.listActive().find((r) => r.coordinator_thread_id === coordId)?.project_id ??
         coord.projectId ??
         null;
+      if (store.isRoleDetached(coordId)) continue;
       try {
         await deps.threads.send({
           threadId: coordId,
