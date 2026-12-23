@@ -282,7 +282,15 @@ export default async function plugin(bb: BbPluginApi) {
   const ensureCallsProject = async (): Promise<string> => {
     const cfg = await settings_get();
     const saved = str(cfg.callsProjectId, "");
-    if (saved) return saved;
+    if (saved) {
+      // Проект могли удалить: тогда не запустился бы ни тред звонка, ни мозг-агент.
+      const gone = await bb.sdk.projects.get({ projectId: saved }).then(
+        () => false,
+        (e: unknown) => (e as { status?: number })?.status === 404 || /\b404\b/.test(String(e)),
+      );
+      if (!gone) return saved;
+      bb.log.warn(`проекта «Звонки» ${saved} больше нет — создаю новый`);
+    }
     const path = str(cfg.callsWorkspacePath, join(homedir(), "bb-calls"));
     mkdirSync(path, { recursive: true });
     let hostId = "";
@@ -410,7 +418,7 @@ export default async function plugin(bb: BbPluginApi) {
       mode,
       routerInput: str(cfg.routerInput, "text") === "audio" ? "audio" : "text",
       maxCallMinutes: Math.min(120, Math.max(5, num(cfg.maxCallMinutes, 60))),
-      callsProjectId: str(cfg.callsProjectId, "") || undefined,
+      callsProjectId: await ensureCallsProject().catch(() => undefined),
       brain: { config: resolveBrainConfig(cfg), keys },
       ownGitAccounts: str(cfg.ownGitAccounts, "").split(/[\s,]+/).filter(Boolean),
       store,
