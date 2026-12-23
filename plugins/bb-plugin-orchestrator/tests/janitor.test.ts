@@ -11,7 +11,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
 import { execFileSync, spawn } from "node:child_process";
@@ -27,6 +27,7 @@ import {
   createJanitor,
   createPathInsideChecker,
   defaultHasProcessIn,
+  resetProcessCwdCache,
   isServiceWorktreePath,
   evaluateServiceWorktreePrunable,
   UPDATE_INDEX_CLEAR_FLAGS_ARGS,
@@ -202,7 +203,11 @@ function makeWorld(opts: {
   unarchiveFailFor?: Set<string>;
   clock?: { t: number };
   config?: string;
-  hasProcessIn?: (path: string) => Promise<boolean | null>;
+  hasProcessIn?: (
+    path: string,
+    opts?: { fresh?: boolean },
+  ) => Promise<boolean | null>;
+  nestedReaddir?: JanitorDeps["nestedReaddir"];
   localHostId?: string;
   cmd?: CmdRunner;
   /** Invoked on every `thread list` call (1-based) — lets a test change
@@ -386,6 +391,7 @@ function makeWorld(opts: {
       ? { branchDeleteHooks: opts.branchDeleteHooks }
       : {}),
     ...(opts.pathFs ? { pathFs: opts.pathFs } : {}),
+    ...(opts.nestedReaddir ? { nestedReaddir: opts.nestedReaddir } : {}),
     ...(opts.t ? { t: opts.t } : {}),
   };
   return {
@@ -862,15 +868,16 @@ test("defaultHasProcessIn matches a live process through a symlinked path", asyn
   const child = spawn("sleep", ["30"], { cwd: link, stdio: "ignore" });
   try {
     let found = false;
+    resetProcessCwdCache();
     for (let i = 0; i < 40 && !found; i++) {
       found =
-        (await defaultHasProcessIn(link)) === true &&
-        (await defaultHasProcessIn(real)) === true;
+        (await defaultHasProcessIn(link, { fresh: true })) === true &&
+        (await defaultHasProcessIn(real, { fresh: true })) === true;
       if (!found) await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(found, "process with cwd inside the copy not detected");
     mkdirSync(join(dir, "empty"));
-    assert.equal(await defaultHasProcessIn(join(dir, "empty")), false);
+    assert.equal(await defaultHasProcessIn(join(dir, "empty"), { fresh: true }), false);
   } finally {
     child.kill("SIGKILL");
   }
@@ -10760,4 +10767,542 @@ test("PLUG-500 P3c: pre-archive nested check bypasses the realpath cache (cascad
     assert.equal(res.removedCopies, 0);
     assert.equal(w.archivedCalls.length, 0);
   });
+});
+
+// ── PLUG-551 (§15.3, ADR-0091): call-site freshness, node_modules walk, memo, missing-dir ──
+
+const excludeInCopy = (copyPath: string, patterns: string[]) => {
+  const raw = git(copyPath, ["rev-parse", "--git-common-dir"]);
+  const commonDir = raw.startsWith("/") ? raw : join(copyPath, raw);
+  mkdirSync(join(commonDir, "info"), { recursive: true });
+  const exclude = join(commonDir, "info", "exclude");
+  const prior = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+  writeFileSync(exclude, `${prior}\n${patterns.join("\n")}\n`);
+};
+
+test("PLUG-551 J2: normal path scan omits fresh, pre-archive passes { fresh: true }, late process or nested repo holds copy", async (t) => {
+  await t.test("process appearing after scan holds copy with process-inside", async () => {
+    const { repo, base } = makeRepo("jan-p551-norm-proc-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    commitIn(env.path, "w.txt", "feat: wt1");
+    mergeEnv(repo, env);
+    const seen: (boolean | undefined)[] = [];
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        seen.push(opts?.fresh);
+        return opts?.fresh === true;
+      },
+    });
+    plug500SeedCascadeWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["process-inside"], 1);
+    // Scan call omitted fresh; pre-archive call passed { fresh: true }
+    assert.deepEqual(seen, [undefined, true]);
+  });
+
+  await t.test("nested repo created after scan is detected by pre-archive walk (bypassing memo)", async () => {
+    const { repo, base } = makeRepo("jan-p551-norm-nested-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    commitIn(env.path, "w.txt", "feat: wt1");
+    mergeEnv(repo, env);
+    excludeInCopy(env.path, ["sub/"]);
+    let planted = false;
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        // First scan call happens inside computeFacts (after scan nestedStorageIn)
+        if (!opts?.fresh && !planted) {
+          mkdirSync(join(env.path, "sub", ".git"), { recursive: true });
+          planted = true;
+        }
+        return false;
+      },
+    });
+    plug500SeedCascadeWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(planted, true);
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+});
+
+test("PLUG-551 J2: fast paths pass { fresh: true } everywhere outside scan and catch nested repo between :4884 and archive guard", async (t) => {
+  await t.test("zero-commit fast path: scan omits fresh; :4884, recheckZeroFinal, finalGitProof pass { fresh: true }", async () => {
+    const { repo, base } = makeRepo("jan-p551-zero-calls-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    const seen: (boolean | undefined)[] = [];
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        seen.push(opts?.fresh);
+        return false;
+      },
+    });
+    plug500SeedFastWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 1);
+    // Call 0 = scan evaluateFast (:4777) -> undefined
+    // Call 1 = archive-guard evaluateFast (:4884) -> true
+    // Call 2 = recheckZeroFinal -> evaluateZeroFast (:5022) -> true
+    // Call 3 = recheckZeroFinal -> finalGitProof (:4623) -> true
+    assert.deepEqual(seen, [undefined, true, true, true]);
+  });
+
+  await t.test("zero-commit fast path: late process holds copy with process-inside", async () => {
+    const { repo, base } = makeRepo("jan-p551-zero-proc-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => opts?.fresh === true,
+    });
+    plug500SeedFastWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["process-inside"], 1);
+  });
+
+  await t.test("zero-commit fast path: nested repo created on first fresh hasProcessIn (:4884) is caught by recheckZeroFinal", async () => {
+    const { repo, base } = makeRepo("jan-p551-zero-nested-");
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    excludeInCopy(env.path, ["sub/"]);
+    let freshCount = 0;
+    let planted = false;
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        if (opts?.fresh) {
+          freshCount += 1;
+          // 1st fresh call is inside evaluateFast (:4884) after its walk
+          if (freshCount === 1 && !planted) {
+            mkdirSync(join(env.path, "sub", ".git"), { recursive: true });
+            planted = true;
+          }
+        }
+        return false;
+      },
+    });
+    plug500SeedFastWorld(w, [env], clock);
+    const res = await w.jan.run();
+    assert.equal(planted, true);
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  const makeSupersededFixture = (prefix: string) => {
+    const { repo, base } = makeRepo(prefix);
+    const clock = { t: 1_700_000_000_000 };
+    const completedAt = clock.t - 72 * 3_600_000;
+    const env = addEnv(repo, base, "sup1", {
+      createdAt: completedAt - 20 * 3_600_000,
+    });
+    commitIn(env.path, "draft.txt", "wip: round 1");
+    commitIn(repo, "final.txt", "feat: published");
+    git(repo, ["push", "origin", "main"]);
+    const pubSha = git(repo, ["rev-parse", "origin/main"]);
+    const seed = (w: ReturnType<typeof makeWorld>) => {
+      addPlainDelegation(w, {
+        taskKey: "T-DEMO-SUP",
+        env,
+        threadId: `thr_${env.id}`,
+        status: "done",
+        createdAt: completedAt - 20 * 3_600_000,
+        finishedAt: completedAt - 10 * 3_600_000,
+        turnStartedAt: completedAt - 15 * 3_600_000,
+      });
+      const rel = w.store.insertRelease({
+        taskKey: "T-DEMO-SUP",
+        projectId: "proj_demo",
+        coordinatorThreadId: "thr_demo_coord",
+        repoPath: repo,
+        branch: "main",
+        targetAction: "push",
+        targetBranch: "main",
+        repoRoot: repo,
+      });
+      w.store.updateRelease(rel.id, { status: "published", publishedSha: pubSha });
+      const db = (w.store as unknown as { db: Database.Database }).db;
+      db.prepare(`UPDATE releases SET terminal_at = ? WHERE id = ?`).run(
+        completedAt,
+        rel.id,
+      );
+    };
+    return { repo, base, clock, env, seed };
+  };
+
+  await t.test("superseded fast path: only scan omits fresh; :4884, recheckSupersededFinal (:4933, :5021) and finalGitProof pass { fresh: true }", async () => {
+    const fx = makeSupersededFixture("jan-p551-sup-calls-");
+    const seen: (boolean | undefined)[] = [];
+    const w = makeWorld({
+      envs: [fx.env],
+      threads: { [fx.env.id]: [idle({ t: fx.clock.t }, fx.env.id)] },
+      clock: fx.clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        seen.push(opts?.fresh);
+        return false;
+      },
+    });
+    fx.seed(w);
+    const res = await w.jan.run();
+    assert.equal(res.removedCopies, 1);
+    // Call 0 = scan evaluateFast (:4777) -> undefined
+    // Remaining calls = :4884, :4933 (eval + finalGitProof), :5021 (eval + finalGitProof) -> all true
+    assert.equal(seen[0], undefined);
+    assert.ok(seen.length >= 4);
+    assert.ok(seen.slice(1).every((v) => v === true));
+  });
+
+  await t.test("superseded fast path: nested repo created on first fresh hasProcessIn (:4884) is caught by recheckSupersededFinal", async () => {
+    const fx = makeSupersededFixture("jan-p551-sup-nested-");
+    excludeInCopy(fx.env.path, ["sub/"]);
+    let freshCount = 0;
+    let planted = false;
+    const w = makeWorld({
+      envs: [fx.env],
+      threads: { [fx.env.id]: [idle({ t: fx.clock.t }, fx.env.id)] },
+      clock: fx.clock,
+      config: CFG({ deleteBranches: false }),
+      hasProcessIn: async (_p, opts) => {
+        if (opts?.fresh) {
+          freshCount += 1;
+          if (freshCount === 1 && !planted) {
+            mkdirSync(join(fx.env.path, "sub", ".git"), { recursive: true });
+            planted = true;
+          }
+        }
+        return false;
+      },
+    });
+    fx.seed(w);
+    const res = await w.jan.run();
+    assert.equal(planted, true);
+    assert.equal(res.removedCopies, 0);
+    assert.equal(w.archivedCalls.length, 0);
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+});
+
+test("PLUG-551 J2: taskCleanup calls hasProcessIn with { fresh: true }", async () => {
+  const { repo, base } = makeRepo("jan-p551-tc-");
+  const env = addEnv(repo, base, "a");
+  commitIn(env.path, "w.txt", "feat: work");
+  const envTip = git(env.path, ["rev-parse", "HEAD"]);
+  commitIn(repo, "final.txt", "feat: final");
+  git(repo, ["push", "origin", "main"]);
+  const published = git(repo, ["rev-parse", "origin/main"]);
+  const seen: (boolean | undefined)[] = [];
+  const w = makeWorld({
+    envs: [env],
+    threads: { [env.id]: [idle({ t: Date.now() }, env.id)] },
+    hasProcessIn: async (_p, opts) => {
+      seen.push(opts?.fresh);
+      return true;
+    },
+  });
+  bindDelegation(w, "T-DEMO-TC", env, envTip);
+  publishTask(w, "T-DEMO-TC", repo, published);
+  const res = await w.jan.taskCleanup({
+    taskKey: "T-DEMO-TC",
+    repoPath: env.path,
+    publishedSha: published,
+    targetBranch: "main",
+  });
+  assert.deepEqual(seen, [true]);
+  assert.equal(res.envsRemoved, 0);
+  assert.deepEqual(res.kept, [{ kind: "env", id: env.id, reason: "process-inside" }]);
+});
+
+test("PLUG-551 J2: nestedStorageIn node_modules package-root rule, unreadable root, and readdir budget", async (t) => {
+  const runCase = async (
+    name: string,
+    setup: (copyPath: string) => void,
+    extraOpts: Partial<Parameters<typeof makeWorld>[0]> = {},
+  ) => {
+    const { repo, base } = makeRepo(`jan-p551-nm-${name}-`);
+    const clock = { t: 1_700_000_000_000 };
+    const env = addEnv(repo, base, "wt1", {
+      createdAt: clock.t - 2 * 3_600_000,
+    });
+    commitIn(env.path, "w.txt", "feat: work");
+    mergeEnv(repo, env);
+    excludeInCopy(env.path, ["node_modules/", "outside/"]);
+    setup(env.path);
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
+      clock,
+      config: CFG({ mode: "report", deleteBranches: false }),
+      ...extraOpts,
+    });
+    plug500SeedCascadeWorld(w, [env], clock);
+    const res = await w.jan.run({ dryRun: true });
+    return { res, env, w };
+  };
+
+  await t.test("node_modules/<pkg>/.git -> nested-repo", async () => {
+    const { res } = await runCase("pkg", (p) => {
+      mkdirSync(join(p, "node_modules", "demo-pkg", ".git"), { recursive: true });
+    });
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  await t.test("node_modules/@scope/<pkg>/.git -> nested-repo", async () => {
+    const { res } = await runCase("scope", (p) => {
+      mkdirSync(join(p, "node_modules", "@demo-scope", "pkg", ".git"), {
+        recursive: true,
+      });
+    });
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  await t.test("node_modules/<pkg>/node_modules/<dep>/.git -> nested-repo", async () => {
+    const { res } = await runCase("nested-nm", (p) => {
+      mkdirSync(
+        join(p, "node_modules", "outer", "node_modules", "inner", ".git"),
+        { recursive: true },
+      );
+    });
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  await t.test("bare repo at node_modules/<pkg> -> nested-repo", async () => {
+    const { res } = await runCase("bare", (p) => {
+      const pkg = join(p, "node_modules", "bare-pkg");
+      mkdirSync(join(pkg, "objects"), { recursive: true });
+      mkdirSync(join(pkg, "refs"), { recursive: true });
+      writeFileSync(join(pkg, "HEAD"), "ref: refs/heads/main\n");
+    });
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  await t.test(".git outside node_modules at arbitrary depth -> nested-repo", async () => {
+    const { res } = await runCase("outside", (p) => {
+      mkdirSync(join(p, "outside", "a", "b", "c", ".git"), { recursive: true });
+    });
+    assert.equal(res.kept["nested-repo"], 1);
+  });
+
+  await t.test("node_modules/<pkg>/lib/deep/.git is not descended into (accepted risk)", async () => {
+    const { res } = await runCase("deep-risk", (p) => {
+      mkdirSync(join(p, "node_modules", "pkg", "lib", "deep", ".git"), {
+        recursive: true,
+      });
+    });
+    assert.equal(res.ready, 1);
+    assert.equal(res.kept["nested-repo"], undefined);
+  });
+
+  await t.test("unreadable package root inside node_modules -> nested-unknown", async () => {
+    let blockedDir = "";
+    const { res } = await runCase(
+      "unreadable",
+      (p) => {
+        blockedDir = join(p, "node_modules", "broken-pkg");
+        mkdirSync(blockedDir, { recursive: true });
+      },
+      {
+        nestedReaddir: async (dir) => {
+          if (dir === blockedDir) {
+            throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+          }
+          return readdir(dir, { withFileTypes: true });
+        },
+      },
+    );
+    assert.equal(res.kept["nested-unknown"], 1);
+  });
+
+  await t.test("large node_modules tree only reads package roots, skipping thousands of internal subdirs", async () => {
+    const readDirs: string[] = [];
+    const { res } = await runCase(
+      "large",
+      (p) => {
+        for (let pkg = 0; pkg < 10; pkg++) {
+          const pkgRoot = join(p, "node_modules", `pkg-${pkg}`);
+          mkdirSync(pkgRoot, { recursive: true });
+          for (let d = 0; d < 200; d++) {
+            mkdirSync(join(pkgRoot, "dist", `chunk-${d}`), { recursive: true });
+          }
+        }
+      },
+      {
+        nestedReaddir: async (dir) => {
+          readDirs.push(dir);
+          return readdir(dir, { withFileTypes: true });
+        },
+      },
+    );
+    assert.equal(res.ready, 1);
+    // Copy root + node_modules + 10 package roots = 12 reads (not 2,000+ dist/chunk dirs)
+    assert.equal(readDirs.length, 12);
+    assert.ok(readDirs.every((d) => !d.includes("chunk-")));
+  });
+});
+
+test("PLUG-551 J2: per-run walk memo avoids repeat scan walks while pre-archive walks fresh", async () => {
+  const { repo, base } = makeRepo("jan-p551-memo-");
+  const clock = { t: 1_700_000_000_000 };
+  const env = addEnv(repo, base, "wt1", {
+    createdAt: clock.t - 2 * 3_600_000,
+  });
+  // Zero-commit env whose delegation is still in zero-commit-wait (< 1h):
+  // scan evaluates evaluateFast (gitBasicsForFast -> nestedStorageIn) AND then
+  // falls through to computeFacts (nestedStorageIn) because env is idle past abandonedAfter!
+  const rootWalks: string[] = [];
+  const w = makeWorld({
+    envs: [env],
+    threads: {
+      [env.id]: [
+        {
+          ...idle({ t: clock.t - 15 * 24 * 3_600_000 }, env.id),
+        },
+      ],
+    },
+    clock,
+    config: CFG({ deleteBranches: false }),
+    nestedReaddir: async (dir) => {
+      if (dir === env.path) rootWalks.push(dir);
+      return readdir(dir, { withFileTypes: true });
+    },
+  });
+  // Seed merged streak so computeFacts reaches nestedStorageIn, and a recent
+  // finished zero-commit delegation so evaluateZeroFast reaches gitBasicsForFast
+  // and returns zero-commit-wait (falling through to normal scan computeFacts).
+  plug500SeedCascadeWorld(w, [env], clock);
+  addPlainDelegation(w, {
+    taskKey: "T-DEMO-MEMO",
+    env,
+    threadId: `thr_${env.id}`,
+    status: "done",
+    createdAt: clock.t - 20 * 60_000,
+    finishedAt: clock.t - 10 * 60_000,
+  });
+
+  const report = await w.jan.run({ dryRun: true });
+  assert.equal(report.ready, 1, `unexpected report: ${JSON.stringify(report.kept)}`);
+  // Both evaluateFast scan AND computeFacts scan ran, yet env.path was walked only ONCE!
+  assert.equal(rootWalks.length, 1);
+
+  // Now in apply mode: 1 walk during scan (memoized across scan callers) + 1 fresh walk in pre-archive (:3875)
+  rootWalks.length = 0;
+  const applyRes = await w.jan.run();
+  assert.equal(applyRes.removedCopies, 1);
+  assert.equal(rootWalks.length, 2);
+});
+
+test("PLUG-551 J2: missing-dir (local/unset hostId) and not-a-repo (foreign hostId) run zero git and hasProcessIn probes", async () => {
+  const base = makeTempDir("jan-p551-missing-");
+  const missingLocal = join(base, "gone-local");
+  const missingUnset = join(base, "gone-unset");
+  const missingForeign = join(base, "gone-foreign");
+
+  const runMissingCase = async (
+    env: EnvSpec,
+    localHostId: string,
+    expectedReason: string,
+  ) => {
+    let procCalls = 0;
+    const gitCwds: string[] = [];
+    const cmd: CmdRunner = {
+      run: async (file, args, opts) => {
+        if (file === "git") {
+          const cwd = plug500CmdCwd(args, opts);
+          if (cwd) gitCwds.push(cwd);
+        }
+        return realCmd.run(file, args, opts);
+      },
+    };
+    const w = makeWorld({
+      envs: [env],
+      threads: { [env.id]: [idle({ t: Date.now() }, env.id)] },
+      localHostId,
+      cmd,
+      hasProcessIn: async () => {
+        procCalls += 1;
+        return false;
+      },
+    });
+    const res = await w.jan.run({ dryRun: true });
+    assert.equal(res.kept[expectedReason], 1);
+    assert.equal(procCalls, 0);
+    assert.equal(
+      gitCwds.filter((c) => c === env.path).length,
+      0,
+      `no git commands with cwd=${env.path}`,
+    );
+  };
+
+  await runMissingCase(
+    {
+      id: "env_miss_unset",
+      projectId: "proj_demo",
+      path: missingUnset,
+      branchName: "bb/demo-unset",
+      mergeBaseBranch: "main",
+    },
+    "host_demo",
+    "missing-dir",
+  );
+
+  await runMissingCase(
+    {
+      id: "env_miss_local",
+      projectId: "proj_demo",
+      hostId: "host_demo",
+      path: missingLocal,
+      branchName: "bb/demo-local",
+      mergeBaseBranch: "main",
+    },
+    "host_demo",
+    "missing-dir",
+  );
+
+  await runMissingCase(
+    {
+      id: "env_miss_foreign",
+      projectId: "proj_demo",
+      hostId: "host_other",
+      path: missingForeign,
+      branchName: "bb/demo-foreign",
+      mergeBaseBranch: "main",
+    },
+    "",
+    "not-a-repo",
+  );
 });

@@ -96,6 +96,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  type Dirent,
 } from "node:fs";
 import {
   lstat,
@@ -105,7 +106,7 @@ import {
   rmdir,
   stat as statP,
 } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { execFile as nodeExecFile, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { runJson, type BbCli } from "./bb-cli.js";
@@ -395,11 +396,16 @@ export interface JanitorDeps {
   /** §18.1: the language catalog (defaults to T_RU). */
   t?: T;
   /**
-   * §15 cond 5 seam — default scans `/proc/<pid>/cwd` of the current
-   * user. `null` means the check cannot prove anything (no `/proc`,
-   * e.g. macOS) — the copy is then kept with `process-unknown`.
+   * §15 cond 5 / §15.3 seam — default captures a 2 s cached snapshot of
+   * same-uid process CWDs (`/proc` on Linux, `lsof -Fn` on macOS).
+   * `{ fresh: true }` bypasses the cache at pre-archive call sites.
+   * `null` means the check cannot prove anything — the copy is then
+   * kept with `process-unknown`.
    */
-  hasProcessIn?: (path: string) => Promise<boolean | null>;
+  hasProcessIn?: (
+    path: string,
+    opts?: ProcessCwdProbeOptions,
+  ) => Promise<boolean | null>;
   /**
    * §16.9 (r34.8, PLUG-392): coordinator worktree bindings — an env
    * with a binding in state ≠ `removed`/`env-removed` is never
@@ -419,6 +425,8 @@ export interface JanitorDeps {
   /** §8.2 п.3 (PLUG-487): external worker pool health service for `remote_cleanup_queue` drainage & `taskCleanup`. */
   workerPoolHealth?: WorkerPoolHealth;
   pathFs?: PathInsideFsOps;
+  /** Optional seam for `nestedStorageIn` directory reads (tests). */
+  nestedReaddir?: (dir: string) => Promise<Dirent[]>;
   /** Optional test hooks for deterministic branch-delete race verification (§15.2). */
   branchDeleteHooks?: {
     beforePrepare?: (ctx: {
@@ -633,52 +641,328 @@ async function gitRes(
   return { code: res.exitCode, stdout: res.stdout, stderr: res.stderr };
 }
 
+export interface ProcessCwdProbeOptions {
+  fresh?: boolean;
+}
+
+export interface ProcessExecFileOptions {
+  timeout: number;
+  maxBuffer: number;
+  encoding: "utf8";
+}
+
+export type ProcessExecFileFn = (
+  file: string,
+  args: string[],
+  options: ProcessExecFileOptions,
+) => Promise<{ stdout: string; stderr: string }>;
+
+export interface ProcessCwdProbeDeps {
+  platform?: NodeJS.Platform | string;
+  uid?: number;
+  now?: () => number;
+  ttlMs?: number;
+  procRoot?: string;
+  readdir?: (path: string) => Promise<string[]>;
+  stat?: (path: string) => Promise<{ uid: number }>;
+  readlink?: (path: string) => Promise<string>;
+  realpath?: (path: string) => Promise<string>;
+  execFile?: ProcessExecFileFn;
+}
+
+export interface ProcessCwdProbe {
+  hasProcessIn(
+    root: string,
+    opts?: ProcessCwdProbeOptions,
+  ): Promise<boolean | null>;
+  reset(): void;
+}
+
+const PROCESS_CWD_TTL_MS = 2_000;
+const LSOF_TIMEOUT_MS = 10_000;
+const LSOF_MAX_BUFFER = 8 * 1024 * 1024;
+const LSOF_UNSAFE_PATH_RE = /[^\x20-\x7e]|\\/;
+const DELETED_SUFFIX = " (deleted)";
+
+const defaultExecFile: ProcessExecFileFn = (file, args, options) =>
+  new Promise((resolve, reject) => {
+    nodeExecFile(file, args, options, (err, stdout, stderr) => {
+      if (err) {
+        const e = err as NodeJS.ErrnoException & {
+          code?: number | string | null;
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+          stdout?: string;
+          stderr?: string;
+        };
+        e.stdout = typeof stdout === "string" ? stdout : String(stdout ?? "");
+        e.stderr = typeof stderr === "string" ? stderr : String(stderr ?? "");
+        reject(e);
+        return;
+      }
+      resolve({
+        stdout: typeof stdout === "string" ? stdout : String(stdout ?? ""),
+        stderr: typeof stderr === "string" ? stderr : String(stderr ?? ""),
+      });
+    });
+  });
+
 /**
- * §15 cond 5: a live process whose cwd sits inside the copy blocks
- * removal. Only same-uid processes count — the owner is read from
- * `/proc/<pid>` itself (the `cwd` link's stat reports the *directory's*
- * owner, not the process's). `env.path` may contain symlinks while
- * `/proc/<pid>/cwd` is always canonical, so paths are compared after
- * `realpath`. A platform without `/proc` (macOS) cannot prove the
- * negative — `null` keeps the copy (`process-unknown`).
+ * §15.3 п.4: parse `lsof -Fn` output — keep only `n<path>` lines with
+ * non-empty path; ignore `p<pid>`, `f<fd>` and every other field.
  */
-/** §24.1 п.7.1: скан /proc — async, без пачки sync-syscall в главном
- * потоке сервера. */
-export async function defaultHasProcessIn(root: string): Promise<boolean | null> {
-  let realRoot = root;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    // path vanished between checks — no process can sit inside it
-    return false;
+export function parseLsofCwd(stdout: string): string[] {
+  const paths: string[] = [];
+  for (const line of stdout.split("\n")) {
+    if (!line.startsWith("n")) continue;
+    const path = line.slice(1);
+    if (path.length > 0) paths.push(path);
   }
-  const roots = [realRoot, root];
-  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
-  let pids: string[];
-  try {
-    pids = (await readdir("/proc")).filter((e) => /^\d+$/.test(e));
-  } catch {
-    return null;
+  return paths;
+}
+
+/**
+ * §15 cond 5 / §15.3 (PLUG-551, ADR-0091): cached snapshot of same-uid
+ * process CWDs (`/proc/<pid>/cwd` on Linux, `lsof -Fn` without shell on
+ * macOS, fail-closed `null` on other platforms without `/proc`).
+ * Scan-stage callers share a 2 s snapshot; pre-archive call sites pass
+ * `{ fresh: true }` to take a fresh snapshot without reading cache or
+ * joining an earlier in-flight scan. Failed captures (`null`) are never
+ * cached.
+ */
+export function createProcessCwdProbe(
+  deps: ProcessCwdProbeDeps = {},
+): ProcessCwdProbe {
+  const platform = deps.platform ?? process.platform;
+  const uid =
+    deps.uid !== undefined
+      ? deps.uid
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : -1;
+  const nowFn = deps.now ?? (() => performance.now());
+  const ttlMs = deps.ttlMs ?? PROCESS_CWD_TTL_MS;
+  const procRoot = deps.procRoot ?? "/proc";
+  const readdirFn = deps.readdir ?? ((p: string) => readdir(p));
+  const statFn = deps.stat ?? ((p: string) => statP(p));
+  const readlinkFn = deps.readlink ?? ((p: string) => readlinkP(p));
+  const realpathFn = deps.realpath ?? ((p: string) => realpath(p));
+  const execFileFn = deps.execFile ?? defaultExecFile;
+
+  interface CwdSnapshot {
+    startedAt: number;
+    seq: number;
+    cwds: Set<string>;
   }
-  let scanned = 0;
-  for (const pid of pids) {
-    scanned += 1;
-    if (scanned % 50 === 0) await new Promise<void>((r) => setImmediate(r));
+
+  let cached: CwdSnapshot | null = null;
+  let inFlight: Promise<Set<string> | null> | null = null;
+  let generation = 0;
+  let nextSeq = 0;
+
+  const captureProc = async (): Promise<Set<string> | null> => {
+    let entries: string[];
     try {
-      if (uid >= 0) {
-        const st = await statP(`/proc/${pid}`);
-        if (st.uid !== uid) continue;
-      }
-      const target = await readlinkP(`/proc/${pid}/cwd`);
-      for (const r of roots) {
-        const prefix = r.endsWith("/") ? r : `${r}/`;
-        if (target === r || target.startsWith(prefix)) return true;
-      }
+      entries = await readdirFn(procRoot);
     } catch {
-      // the process exited or the cwd is unreadable — not ours
+      return null;
     }
-  }
-  return false;
+    const pids = entries.filter((e) => /^\d+$/.test(e));
+    const cwds = new Set<string>();
+    let scanned = 0;
+    for (const pid of pids) {
+      scanned += 1;
+      if (scanned % 50 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      try {
+        if (uid >= 0) {
+          const st = await statFn(join(procRoot, pid));
+          if (st.uid !== uid) continue;
+        }
+        const target = await readlinkFn(join(procRoot, pid, "cwd"));
+        cwds.add(target);
+        if (target.endsWith(DELETED_SUFFIX)) {
+          const stripped = target.slice(0, -DELETED_SUFFIX.length);
+          if (stripped) cwds.add(stripped);
+        }
+      } catch {
+        // the process exited or the cwd is unreadable — skip
+      }
+    }
+    return cwds;
+  };
+
+  const captureDarwin = async (): Promise<Set<string> | null> => {
+    if (uid < 0) return null;
+    const args = ["-a", "-d", "cwd", "-u", String(uid), "-w", "-Fn"];
+    const options: ProcessExecFileOptions = {
+      timeout: LSOF_TIMEOUT_MS,
+      maxBuffer: LSOF_MAX_BUFFER,
+      encoding: "utf8",
+    };
+
+    const runAttempt = async (
+      bin: string,
+    ): Promise<
+      { ok: true; stdout: string } | { ok: false; enoent: boolean }
+    > => {
+      try {
+        const res = await execFileFn(bin, args, options);
+        return { ok: true, stdout: res.stdout };
+      } catch (err) {
+        const e = err as {
+          code?: number | string | null;
+          killed?: boolean;
+          signal?: string | null;
+          syscall?: string | null;
+          stdout?: unknown;
+          stderr?: unknown;
+        } | null;
+        if (e?.code === "ENOENT") {
+          return { ok: false, enoent: true };
+        }
+        const stderrStr = typeof e?.stderr === "string" ? e.stderr : "";
+        const hasNonStringStderr =
+          e?.stderr !== undefined &&
+          e?.stderr !== null &&
+          typeof e.stderr !== "string";
+        if (
+          e != null &&
+          e.code === 1 &&
+          !e.killed &&
+          !e.signal &&
+          !e.syscall &&
+          !hasNonStringStderr &&
+          stderrStr.trim() === ""
+        ) {
+          return {
+            ok: true,
+            stdout: typeof e.stdout === "string" ? e.stdout : "",
+          };
+        }
+        return { ok: false, enoent: false };
+      }
+    };
+
+    let attempt = await runAttempt("/usr/sbin/lsof");
+    if (!attempt.ok && attempt.enoent) {
+      attempt = await runAttempt("lsof");
+    }
+    if (!attempt.ok) return null;
+
+    const cwds = new Set<string>();
+    for (const p of new Set(parseLsofCwd(attempt.stdout))) {
+      cwds.add(p);
+      try {
+        const canon = await realpathFn(p);
+        if (canon) cwds.add(canon);
+      } catch {
+        // realpath failed — keep raw path only
+      }
+    }
+    return cwds;
+  };
+
+  const captureSnapshot = (): Promise<Set<string> | null> =>
+    platform === "darwin" ? captureDarwin() : captureProc();
+
+  const takeSnapshot = (shared: boolean): Promise<Set<string> | null> => {
+    const myGen = generation;
+    const seq = ++nextSeq;
+    const startedAt = nowFn();
+    let p: Promise<Set<string> | null> | null = null;
+    p = (async (): Promise<Set<string> | null> => {
+      try {
+        const cwds = await captureSnapshot();
+        if (cwds !== null && myGen === generation) {
+          if (
+            cached === null ||
+            startedAt > cached.startedAt ||
+            (startedAt === cached.startedAt && seq > cached.seq)
+          ) {
+            cached = { startedAt, seq, cwds };
+          }
+        }
+        return cwds;
+      } finally {
+        if (shared && inFlight === p) {
+          inFlight = null;
+        }
+      }
+    })();
+    if (shared) {
+      inFlight = p;
+    }
+    return p;
+  };
+
+  const getSnapshot = (fresh: boolean): Promise<Set<string> | null> => {
+    if (fresh) {
+      return takeSnapshot(false);
+    }
+    if (cached !== null && nowFn() - cached.startedAt < ttlMs) {
+      return Promise.resolve(cached.cwds);
+    }
+    if (inFlight !== null) {
+      return inFlight;
+    }
+    return takeSnapshot(true);
+  };
+
+  const hasProcessIn = async (
+    root: string,
+    opts?: ProcessCwdProbeOptions,
+  ): Promise<boolean | null> => {
+    let realRoot: string;
+    try {
+      realRoot = await realpathFn(root);
+    } catch (err) {
+      if (isVanishedFsError(err)) return false;
+      return null;
+    }
+    if (platform === "darwin") {
+      if (uid < 0) return null;
+      if (
+        LSOF_UNSAFE_PATH_RE.test(root) ||
+        LSOF_UNSAFE_PATH_RE.test(realRoot)
+      ) {
+        return null;
+      }
+    }
+    const cwds = await getSnapshot(opts?.fresh === true);
+    if (cwds === null) return null;
+    const roots = realRoot === root ? [realRoot] : [realRoot, root];
+    for (const r of roots) {
+      if (cwds.has(r)) return true;
+      const prefix = r.endsWith("/") ? r : `${r}/`;
+      for (const c of cwds) {
+        if (c.startsWith(prefix)) return true;
+      }
+    }
+    return false;
+  };
+
+  const reset = (): void => {
+    generation += 1;
+    cached = null;
+    inFlight = null;
+  };
+
+  return { hasProcessIn, reset };
+}
+
+const defaultProcessCwdProbe = createProcessCwdProbe();
+
+export async function defaultHasProcessIn(
+  root: string,
+  opts?: ProcessCwdProbeOptions,
+): Promise<boolean | null> {
+  return defaultProcessCwdProbe.hasProcessIn(root, opts);
+}
+
+export function resetProcessCwdCache(): void {
+  defaultProcessCwdProbe.reset();
 }
 
 /** `git worktree list --porcelain` → branches checked out per worktree. */
@@ -2209,31 +2493,118 @@ export function createJanitor(deps: JanitorDeps) {
    * event loop; the budget, depth cap and `nested-unknown` verdict are
    * unchanged.
    */
+  /**
+   * §15 п.3 / §15.3 п.5 (PLUG-551, ADR-0091): nested git storage
+   * walk. Outside `node_modules`, walks all directories; inside a
+   * `node_modules` directory at depth ≥ 1, checks only `node_modules`
+   * itself, `@scope` dirs, package roots (`<pkg>` / `@scope/<pkg>`)
+   * and nested `node_modules` inside package roots (without descending
+   * into package internals). Symlinks are never followed. Yields to
+   * the event loop once per 32 directories read. Any read failure,
+   * depth > 20 or 20 s budget overrun returns `null` (`nested-unknown`).
+   */
   const NESTED_SCAN_MS = 20_000;
   const NESTED_MAX_DEPTH = 20;
+  const NESTED_YIELD_EVERY = 32;
+  const readNestedDir =
+    deps.nestedReaddir ??
+    ((dir: string) => readdir(dir, { withFileTypes: true }));
   const nestedStorageIn = async (
     path: string,
   ): Promise<boolean | null> => {
     const deadline = Date.now() + NESTED_SCAN_MS;
-    const walk = async (dir: string, depth: number): Promise<boolean | null> => {
-      if (depth > NESTED_MAX_DEPTH || Date.now() > deadline) return null;
-      let entries;
+    let dirsRead = 0;
+
+    const readEntries = async (dir: string): Promise<Dirent[] | null> => {
+      let entries: Dirent[];
       try {
-        entries = await readdir(dir, { withFileTypes: true });
+        entries = await readNestedDir(dir);
       } catch {
         return null;
       }
-      // Yield — the plugin runs inside the BB server process.
-      await new Promise((r) => setImmediate(r));
+      dirsRead += 1;
+      if (dirsRead % NESTED_YIELD_EVERY === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      return entries;
+    };
+
+    const hasNestedGitOrBare = (
+      entries: Dirent[],
+      allowRootGit: boolean,
+    ): boolean => {
       let bareHead = false;
       let bareObjects = false;
       let bareRefs = false;
       for (const e of entries) {
+        if (e.name === ".git" && !allowRootGit) return true;
         if (e.name === "HEAD" && !e.isDirectory()) bareHead = true;
         else if (e.name === "objects" && e.isDirectory()) bareObjects = true;
         else if (e.name === "refs" && e.isDirectory()) bareRefs = true;
       }
-      if (bareHead && bareObjects && bareRefs) return true;
+      return bareHead && bareObjects && bareRefs;
+    };
+
+    const walkPackageRoot = async (
+      pkgDir: string,
+      depth: number,
+    ): Promise<boolean | null> => {
+      if (depth > NESTED_MAX_DEPTH || Date.now() > deadline) return null;
+      const entries = await readEntries(pkgDir);
+      if (entries === null) return null;
+      if (hasNestedGitOrBare(entries, false)) return true;
+      for (const e of entries) {
+        if (e.name === "node_modules" && e.isDirectory()) {
+          const found = await walkNodeModules(
+            join(pkgDir, e.name),
+            depth + 1,
+          );
+          if (found !== false) return found;
+        }
+      }
+      return false;
+    };
+
+    const walkScopeDir = async (
+      scopeDir: string,
+      depth: number,
+    ): Promise<boolean | null> => {
+      if (depth > NESTED_MAX_DEPTH || Date.now() > deadline) return null;
+      const entries = await readEntries(scopeDir);
+      if (entries === null) return null;
+      if (hasNestedGitOrBare(entries, false)) return true;
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const found = await walkPackageRoot(join(scopeDir, e.name), depth + 1);
+        if (found !== false) return found;
+      }
+      return false;
+    };
+
+    const walkNodeModules = async (
+      nmDir: string,
+      depth: number,
+    ): Promise<boolean | null> => {
+      if (depth > NESTED_MAX_DEPTH || Date.now() > deadline) return null;
+      const entries = await readEntries(nmDir);
+      if (entries === null) return null;
+      if (hasNestedGitOrBare(entries, false)) return true;
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const child = join(nmDir, e.name);
+        const found = e.name.startsWith("@")
+          ? await walkScopeDir(child, depth + 1)
+          : await walkPackageRoot(child, depth + 1);
+        if (found !== false) return found;
+      }
+      return false;
+    };
+
+    const walk = async (dir: string, depth: number): Promise<boolean | null> => {
+      if (depth > NESTED_MAX_DEPTH || Date.now() > deadline) return null;
+      const entries = await readEntries(dir);
+      if (entries === null) return null;
+      if (hasNestedGitOrBare(entries, depth === 0)) return true;
       for (const e of entries) {
         if (e.name === ".git") {
           // The copy's own `.git` at the root is its own storage, not
@@ -2242,7 +2613,11 @@ export function createJanitor(deps: JanitorDeps) {
           return true;
         }
         if (!e.isDirectory()) continue;
-        const found = await walk(join(dir, e.name), depth + 1);
+        const child = join(dir, e.name);
+        const found =
+          e.name === "node_modules"
+            ? await walkNodeModules(child, depth + 1)
+            : await walk(child, depth + 1);
         if (found !== false) return found;
       }
       return false;
@@ -3074,6 +3449,32 @@ export function createJanitor(deps: JanitorDeps) {
        * сироты reflog вне их достижимости. */
       coveredTips?: string[];
     }
+    // §15.3 п.6: per-run walk memo for scan-stage call sites only
+    // (`computeFacts` and scan-loop `evaluateFast`). Every pre-archive
+    // call passes `{ fresh: true }` (default) and never reads or writes
+    // this memo.
+    type CheckStage = "scan" | "pre-archive";
+    const nestedWalkMemo = new Map<string, boolean | null>();
+    const nestedStorageInRun = async (
+      path: string,
+      opts: { fresh?: boolean } = { fresh: true },
+    ): Promise<boolean | null> => {
+      const fresh = opts.fresh ?? true;
+      if (fresh) return nestedStorageIn(path);
+      let key: string;
+      try {
+        key = await realpath(path);
+      } catch {
+        return nestedStorageIn(path);
+      }
+      if (nestedWalkMemo.has(key)) {
+        return nestedWalkMemo.get(key)!;
+      }
+      const res = await nestedStorageIn(path);
+      nestedWalkMemo.set(key, res);
+      return res;
+    };
+
     const factsCache = new Map<string, EnvFacts>();
     const envFacts = async (env: EnvDto): Promise<EnvFacts> => {
       const hit = factsCache.get(env.id);
@@ -3293,7 +3694,7 @@ export function createJanitor(deps: JanitorDeps) {
           abandoned,
         );
       }
-      const nested = await nestedStorageIn(path);
+      const nested = await nestedStorageInRun(path, { fresh: false });
       if (nested === null) return after("nested-unknown");
       if (nested) {
         return after(
@@ -3872,7 +4273,7 @@ export function createJanitor(deps: JanitorDeps) {
           note("nested-worktree", e.id);
           return;
         }
-        const nRepo = await nestedStorageIn(e.path!);
+        const nRepo = await nestedStorageInRun(e.path!, { fresh: true });
         if (nRepo !== false) {
           note(nRepo === null ? "nested-unknown" : "nested-repo", e.id);
           return;
@@ -3882,9 +4283,10 @@ export function createJanitor(deps: JanitorDeps) {
           note(hid === null ? "hidden-unknown" : "hidden-changes", e.id);
           return;
         }
-        // §15 «Действие» (PLUG-197): a process may have cd'ed into the
-        // copy after the run-start probe — re-check before archiving.
-        const proc = await hasProcessIn(e.path!);
+        // §15 «Действие» (PLUG-197) / §15.3 п.2: a process may have cd'ed
+        // into the copy after the run-start probe — re-check fresh before
+        // archiving.
+        const proc = await hasProcessIn(e.path!, { fresh: true });
         if (proc === null) {
           note("process-unknown", e.id);
           return;
@@ -4102,6 +4504,7 @@ export function createJanitor(deps: JanitorDeps) {
       env: EnvDto,
       repo: RepoInfo,
       checker: PathInsideChecker = primaryPathChecker,
+      stage: CheckStage = "pre-archive",
     ): Promise<
       | {
           ok: true;
@@ -4149,7 +4552,9 @@ export function createJanitor(deps: JanitorDeps) {
           reason: submodules === null ? "submodules-unknown" : "has-submodules",
         };
       }
-      const nested = await nestedStorageIn(path);
+      const nested = await nestedStorageInRun(path, {
+        fresh: stage !== "scan",
+      });
       if (nested !== false) {
         return { ok: false, reason: nested === null ? "nested-unknown" : "nested-repo" };
       }
@@ -4185,6 +4590,7 @@ export function createJanitor(deps: JanitorDeps) {
       g: ThreadGraph,
       rows: typeof allDelegationRows = allDelegationRows,
       checker: PathInsideChecker = primaryPathChecker,
+      stage: CheckStage = "pre-archive",
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
@@ -4195,7 +4601,7 @@ export function createJanitor(deps: JanitorDeps) {
       )?.trim();
       const own = await countOwnCommits(env, env.path!, curBranch);
       if (own > 0) return fastNo("not-fast-path");
-      const basics = await gitBasicsForFast(env, repo, checker);
+      const basics = await gitBasicsForFast(env, repo, checker, stage);
       if (!basics.ok) return fastNo(basics.reason);
       if (
         basics.dirty ||
@@ -4221,7 +4627,10 @@ export function createJanitor(deps: JanitorDeps) {
       if (lost !== "ok") {
         return fastNo(lost === "lost" ? "unpushed-commits" : "unpushed-unknown");
       }
-      const proc = await hasProcessIn(env.path!);
+      const proc =
+        stage === "scan"
+          ? await hasProcessIn(env.path!)
+          : await hasProcessIn(env.path!, { fresh: true });
       if (proc !== false) {
         return fastNo(proc === null ? "process-unknown" : "process-inside");
       }
@@ -4262,6 +4671,7 @@ export function createJanitor(deps: JanitorDeps) {
       readOnly = false,
       rows: typeof allDelegationRows = allDelegationRows,
       checker: PathInsideChecker = primaryPathChecker,
+      stage: CheckStage = "pre-archive",
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched) return fastNo("fetch-failed");
@@ -4297,7 +4707,7 @@ export function createJanitor(deps: JanitorDeps) {
         return fastNo("not-fast-path");
       }
       if (activeDelegationForEnv(env, g, rows)) return fastNo("delegation-active");
-      const basics = await gitBasicsForFast(env, repo, checker);
+      const basics = await gitBasicsForFast(env, repo, checker, stage);
       if (!basics.ok) return fastNo(basics.reason);
       const branchName = env.branchName?.trim();
       if (
@@ -4323,7 +4733,10 @@ export function createJanitor(deps: JanitorDeps) {
           release: rel,
         };
       }
-      const proc = await hasProcessIn(env.path!);
+      const proc =
+        stage === "scan"
+          ? await hasProcessIn(env.path!)
+          : await hasProcessIn(env.path!, { fresh: true });
       if (proc !== false) {
         return fastNo(proc === null ? "process-unknown" : "process-inside");
       }
@@ -4368,8 +4781,9 @@ export function createJanitor(deps: JanitorDeps) {
       readOnly = false,
       rows: typeof allDelegationRows = allDelegationRows,
       checker: PathInsideChecker = primaryPathChecker,
+      stage: CheckStage = "pre-archive",
     ): Promise<FastEval> => {
-      const zero = await evaluateZeroFast(env, g, rows, checker);
+      const zero = await evaluateZeroFast(env, g, rows, checker, stage);
       if (zero.ready) return zero;
       const superseded = await evaluateSupersededFast(
         env,
@@ -4377,6 +4791,7 @@ export function createJanitor(deps: JanitorDeps) {
         readOnly,
         rows,
         checker,
+        stage,
       );
       if (superseded.ready) return superseded;
       // Clean zero-commit rounds keep their more specific 1h verdict;
@@ -4620,7 +5035,7 @@ export function createJanitor(deps: JanitorDeps) {
           reason: lost === "lost" ? "unpushed-commits" : "unpushed-unknown",
         };
       }
-      const proc = await hasProcessIn(env.path!);
+      const proc = await hasProcessIn(env.path!, { fresh: true });
       if (proc !== false) {
         return {
           ok: false,
@@ -4774,7 +5189,14 @@ export function createJanitor(deps: JanitorDeps) {
       const visBlocked = checkVisibilityGate(cond);
       const initial = new Map<string, FastEval>();
       for (const e of memberEnvs.values()) {
-        const fe = await evaluateFast(e, graph, !apply || dry || !!visBlocked);
+        const fe = await evaluateFast(
+          e,
+          graph,
+          !apply || dry || !!visBlocked,
+          allDelegationRows,
+          primaryPathChecker,
+          "scan",
+        );
         if (visBlocked) {
           if (fe.ready) fastSeen.set(e.id, fastNo(visBlocked.reason));
           continue;
@@ -7388,7 +7810,7 @@ export function createJanitor(deps: JanitorDeps) {
         keepEnv(envId, "interactions-pending");
         continue;
       }
-      const proc = await hasProcessIn(path);
+      const proc = await hasProcessIn(path, { fresh: true });
       if (proc !== false) {
         keepEnv(envId, proc === null ? "process-unknown" : "process-inside");
         continue;

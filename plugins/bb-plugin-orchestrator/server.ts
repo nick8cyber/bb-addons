@@ -6631,7 +6631,7 @@ export async function createPlugin(
     // index feeds the module's own check (env id, executor thread id
     // while result_env_id is still NULL, live delegation threads).
     delegationIndex: () => store.delegationTaskIndex(),
-    hasProcessIn: async (p) => defaultHasProcessIn(p),
+    hasProcessIn: async (p, opts) => defaultHasProcessIn(p, opts),
     log: bb.log,
   });
   let janitorBusy = false;

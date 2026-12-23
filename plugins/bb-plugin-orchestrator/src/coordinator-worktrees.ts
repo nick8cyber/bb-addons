@@ -80,7 +80,10 @@ export interface CoordinatorWorktreesDeps {
   showThread?(threadId: string): Promise<CoordinatorThreadDto | null>;
   /** Live+archived threads of one env; `null` = cannot prove. */
   listEnvThreads(envId: string): Promise<CoordinatorThreadDto[] | null>;
-  hasProcessIn?: (path: string) => Promise<boolean | null>;
+  hasProcessIn?: (
+    path: string,
+    opts?: { fresh?: boolean },
+  ) => Promise<boolean | null>;
   now?: () => number;
   log?: JanitorLog;
 }
@@ -462,7 +465,7 @@ export function createCoordinatorWorktrees(deps: CoordinatorWorktreesDeps) {
       return { verdict: "held", reason: "env-removed" };
     }
     const proc = deps.hasProcessIn
-      ? await deps.hasProcessIn(path)
+      ? await deps.hasProcessIn(path, { fresh: true })
       : null;
     if (proc === true) return { verdict: "held", reason: "active-processes" };
     if (proc === null) return { verdict: "pending" };
