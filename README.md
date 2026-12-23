@@ -57,7 +57,11 @@ What it handles on its own (details in the plugin README):
 
 - **Account pool.** Several Google accounts, one agy HOME each; a thread is
   pinned to the least-used free account, and on a quota limit the turn moves
-  to a free sibling with a compact handoff.
+  to a free sibling with a compact handoff. Tiers, positions, strategies and a
+  switch threshold per account (`bb provider-agy-pool account threshold`, or
+  "Switch at … % used" in the account row of the settings section; accounts
+  without their own follow the pool default) are managed from the CLI and
+  Settings → Antigravity Account Pool.
 - **Accounts Google refuses.** Google account verification (`VALIDATION_REQUIRED`
   / "Verify your account to continue") and Terms of Service bans
   (`tos-disabled`) park the account permanently until manual unpark; location

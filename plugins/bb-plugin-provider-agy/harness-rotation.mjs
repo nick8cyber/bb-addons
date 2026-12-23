@@ -2200,6 +2200,52 @@ await sleep(100);
     acpControl.modeByLabel = {};
     writeAcpControl();
   }
+  // agy 1.5.30 words the Claude/GPT 5-hour window as "⚠ 5-hour third-party
+  // usage limit reached…": the same refusal, so the same 3P-only cooldown
+  // (to the stated 4h15m11s) and the same move to a sibling.
+  {
+    const fam3p = "claude-test-model";
+    writeAcpModels({
+      m1: freshRecord([fam3p]), m2: freshRecord([fam3p]),
+      m3: freshRecord([fam3p]), m4: freshRecord([fam3p]),
+    });
+    const savedModelsByLabel = acpControl.modelsByLabel;
+    acpControl.modelsByLabel = {
+      m1: [[fam3p]], m2: [[fam3p]], m3: [[fam3p]], m4: [[fam3p]],
+    };
+    acpControl.modeByLabel = { m1: "quota-text-3p-5h" };
+    writeAcpControl();
+    writeAcpLedger({ accounts: {
+      m1: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 10 },
+      m2: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m4: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+    } });
+    const news5h = newsSnapshot();
+    const log5hOffset = readFileSync(join(acpData, "acp-wrapper.log"), "utf8").length;
+    await startModel("t-quota-3p-5h", fam3p);
+    await turnModel("t-quota-3p-5h", "burn the claude 5-hour window", fam3p);
+    await sleep(400);
+    const e5h = readAcpLedger().accounts.m1 ?? {};
+    const cool5hH = ((e5h.quotaCooldowns?.["3p"] ?? 0) - Date.now()) / 3_600_000;
+    const saw5h = messages.some((m) => m.method === "thread/delta" &&
+      m.params?.threadId === "t-quota-3p-5h" &&
+      JSON.stringify(m.params?.deltas ?? []).includes("usage limit reached"));
+    check("models/third-party-usage-limit-text-cools-3p-and-moves",
+      cool5hH > 4.2 && cool5hH < 4.3 &&
+      !(e5h.quotaCooldowns?.gemini > Date.now()) &&
+      !saw5h &&
+      statuses("t-quota-3p-5h") === "completed" &&
+      acpNews("m2") + acpNews("m3") + acpNews("m4") ===
+        news5h.m2 + news5h.m3 + news5h.m4 + 1 &&
+      /move m1 → m[234] \(quota\)/u.test(
+        readFileSync(join(acpData, "acp-wrapper.log"), "utf8").slice(log5hOffset)),
+      `entry=${JSON.stringify(e5h)} cool5hH=${cool5hH} saw=${saw5h} ` +
+        `statuses=${statuses("t-quota-3p-5h")} news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(news5h)}`);
+    acpControl.modelsByLabel = savedModelsByLabel;
+    acpControl.modeByLabel = {};
+    writeAcpControl();
+  }
   acpControl.modeByLabel = {};
   writeAcpControl();
 
@@ -2545,6 +2591,148 @@ await sleep(100);
       `reply=${JSON.stringify(xReply?.error ?? null)} probes m2=${acpProbes("m2")}/${probesX} ` +
         `waited=${xLog.includes("waiting on agy models probes before refusing")} ` +
         `news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(newsX)}`);
+  }
+
+  // X on the v2 pool schema: the cooldown end comes from the whole-account,
+  // parking and per-group timers. The stale sibling cooled only on 3p (m2) is
+  // probed and takes the thread; the same sibling switched off (m3) and a
+  // sibling whose whole account cools (m4) are neither probed nor picked.
+  // With only the disabled carrier left, the refusal stands without a wait.
+  {
+    const longCool = Date.now() + 100 * 3_600_000;
+    const cooled3p = { cooldownUntilMs: longCool, wholeAccountCooldownUntilMs: 0,
+      quotaCooldowns: { "3p": longCool }, lastError: "⚠ Third-party quota reached." };
+    const cooledWhole = { cooldownUntilMs: longCool, wholeAccountCooldownUntilMs: longCool,
+      lastError: "whole-account cooldown" };
+    const runV2 = async (name, entries, records) => {
+      const dir = join(root, `acp-${name}`);
+      for (const label of ["m1", "m2", "m3", "m4"]) {
+        const cli = join(dir, "accounts", label, ".gemini", "antigravity-cli");
+        mkdirSync(cli, { recursive: true });
+        writeFileSync(join(cli, "antigravity-oauth-token"), '{"auth_method":"consumer"}\n');
+      }
+      writeFileSync(join(dir, "accounts-state.json"), JSON.stringify({
+        schemaVersion: 2,
+        pool: { accountSelection: "lru", switchThreshold: 0.98 },
+        routingRevision: 0,
+        accounts: Object.fromEntries(["m1", "m2", "m3", "m4"].map((label, i) => [label, {
+          enabled: true, order: i + 1, inventoryPresent: true, priority: 10,
+          cooldownUntilMs: 0, wholeAccountCooldownUntilMs: 0,
+          lastUsedMs: label === "m1" ? 0 : 1_700_000_000_000 - i, lastError: null,
+          ...entries[label],
+        }])),
+      }, null, 1));
+      const stale = { ...freshRecord(["fake-model", "pro-model"]), atMs: Date.now() - 37 * 3_600_000 };
+      writeFileSync(join(dir, "accounts-models.json"), JSON.stringify({ accounts: {
+        m1: freshRecord(["fake-model", "pro-model"]), m2: stale, m3: stale, m4: stale, ...records,
+      } }, null, 1));
+      const v2Bridge = (await import(
+        new URL(`./dist/host.js?acp-${name}`, import.meta.url).href
+      )).experimental_providerBridge;
+      v2Bridge.start?.({ pluginId: "provider-agy", dataDir: dir, tempDir: dir });
+      const prev = activeBridge;
+      activeBridge = v2Bridge;
+      const probes = () => ({ m2: acpProbes("m2"), m3: acpProbes("m3"), m4: acpProbes("m4") });
+      const before = { news: newsSnapshot(), probes: probes() };
+      const reply = await startModel(`t-${name}`, "pro-model");
+      await sleep(300);
+      activeBridge = prev;
+      const after = { news: newsSnapshot(), probes: probes() };
+      return {
+        reply,
+        news: Object.fromEntries(["m2", "m3", "m4"].map((l) => [l, after.news[l] - before.news[l]])),
+        probes: Object.fromEntries(["m2", "m3", "m4"].map((l) => [l, after.probes[l] - before.probes[l]])),
+        log: readFileSync(join(dir, "acp-wrapper.log"), "utf8"),
+        schemaVersion: JSON.parse(readFileSync(join(dir, "accounts-state.json"), "utf8")).schemaVersion,
+      };
+    };
+    const only = (counts, label) =>
+      Object.entries(counts).every(([l, n]) => (l === label ? n >= 1 : n === 0));
+    const WAIT = "waiting on agy models probes before refusing";
+    const PRO = [["fake-model", "Fake Model"], ["pro-model", "Pro Model"]];
+    acpControl.modelsByLabel = { m1: [["fake-model", "Fake Model"]], m2: PRO, m3: PRO, m4: PRO };
+    acpControl.modeByLabel = {};
+    acpControl.modelsDelayMsByLabel = { m2: 1500 };
+    writeAcpControl();
+
+    const x2 = await runV2("stale-sibling-v2", {
+      m2: cooled3p, m3: { ...cooled3p, enabled: false }, m4: cooledWhole,
+    }, {});
+    check("models/v2-stale-3p-cooled-sibling-probed-disabled-is-not",
+      !x2.reply?.error && x2.schemaVersion === 2 &&
+      only(x2.probes, "m2") && only(x2.news, "m2") && x2.news.m2 === 1 &&
+      x2.log.includes(WAIT) && x2.log.includes("move m1 → m2 (model refusal)"),
+      `reply=${JSON.stringify(x2.reply?.error ?? null)} probes=${JSON.stringify(x2.probes)} ` +
+        `news=${JSON.stringify(x2.news)} waited=${x2.log.includes(WAIT)} schema=${x2.schemaVersion}`);
+
+    const plain = freshRecord(["fake-model"]);
+    const x3 = await runV2("stale-disabled-v2", { m2: { ...cooled3p, enabled: false } }, { m3: plain, m4: plain });
+    check("models/v2-disabled-carrier-refused-without-probe",
+      String(x3.reply?.error?.message ?? "").includes("model pro-model is not offered by any pool account") &&
+      only(x3.probes, null) && only(x3.news, null) && !x3.log.includes(WAIT),
+      `reply=${JSON.stringify(x3.reply?.error ?? null)} probes=${JSON.stringify(x3.probes)} ` +
+        `news=${JSON.stringify(x3.news)} waited=${x3.log.includes(WAIT)}`);
+    delete acpControl.modelsDelayMsByLabel;
+    writeAcpControl();
+  }
+
+  // §2.3 п.9: a known Claude carrier (m1) whose 3p group stays closed far past
+  // the record TTL is no carrier for a cold start on Claude: the start waits
+  // for the probes of the recordless accounts instead of guessing m2, the LRU
+  // first that does not serve Claude. For Gemini m1 is open: no wait.
+  {
+    const CLAUDE = "claude-opus-5-5";
+    const GEMINI = "gemini-4-neon";
+    const both = [[CLAUDE, CLAUDE], [GEMINI, GEMINI]];
+    acpControl.modelsByLabel = { m1: both, m2: [[GEMINI, GEMINI]], m3: both };
+    acpControl.modeByLabel = {};
+    acpControl.modelsDelayMsByLabel = { m2: 700, m3: 700 };
+    writeAcpControl();
+    const longCool = Date.now() + 100 * 3_600_000;
+    const run = async (name, model) => {
+      const dir = join(root, `acp-${name}`);
+      for (const label of ["m1", "m2", "m3"]) {
+        const cli = join(dir, "accounts", label, ".gemini", "antigravity-cli");
+        mkdirSync(cli, { recursive: true });
+        writeFileSync(join(cli, "antigravity-oauth-token"), '{"auth_method":"consumer"}\n');
+      }
+      writeFileSync(join(dir, "accounts-state.json"), JSON.stringify({
+        schemaVersion: 2,
+        pool: { accountSelection: "lru", switchThreshold: 0.98 },
+        routingRevision: 0,
+        accounts: Object.fromEntries(["m1", "m2", "m3"].map((label, i) => [label, {
+          enabled: true, order: i + 1, inventoryPresent: true, priority: 10,
+          cooldownUntilMs: 0, wholeAccountCooldownUntilMs: 0, lastUsedMs: i * 1000, lastError: null,
+          ...(label === "m1" ? { cooldownUntilMs: longCool, quotaCooldowns: { "3p": longCool },
+            lastError: "⚠ Third-party quota reached." } : {}),
+        }])),
+      }, null, 1));
+      writeFileSync(join(dir, "accounts-models.json"), JSON.stringify({ accounts: { m1: freshRecord([CLAUDE, GEMINI]) } }, null, 1));
+      const coldBridge = (await import(
+        new URL(`./dist/host.js?acp-${name}`, import.meta.url).href
+      )).experimental_providerBridge;
+      coldBridge.start?.({ pluginId: "provider-agy", dataDir: dir, tempDir: dir });
+      const prev = activeBridge;
+      activeBridge = coldBridge;
+      const before = newsSnapshot();
+      const reply = await startModel(`t-${name}`, model);
+      await sleep(200);
+      activeBridge = prev;
+      const after = newsSnapshot();
+      return {
+        error: reply?.error?.message ?? null,
+        news: ["m1", "m2", "m3"].map((l) => after[l] - before[l]).join(","),
+        waited: readFileSync(join(dir, "acp-wrapper.log"), "utf8").includes("cold start — no account catalog names"),
+      };
+    };
+    const claude = await run("cold-3p-claude", CLAUDE);
+    check("models/cold-start-3p-closed-carrier-waits-for-probes",
+      claude.error === null && claude.waited && claude.news === "0,0,1", JSON.stringify(claude));
+    const gemini = await run("cold-3p-gemini", GEMINI);
+    check("models/cold-start-3p-closed-carrier-serves-gemini-at-once",
+      gemini.error === null && !gemini.waited && gemini.news === "1,0,0", JSON.stringify(gemini));
+    delete acpControl.modelsDelayMsByLabel;
+    writeAcpControl();
   }
 
   // NOTE: never call activeBridge.onClose() here — the embedded generic
