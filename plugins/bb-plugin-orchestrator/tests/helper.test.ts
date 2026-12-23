@@ -1172,14 +1172,13 @@ test("review: a plain idle with no turn verdict stays running — not done", asy
   assert.equal(h.store.helper(1)!.status, "running");
 });
 
-test("review: a busy helper's silence clock follows its last journal event", async () => {
+test("review: a response read before the decision cancels the stalled verdict", async () => {
   const h = makeDeps();
   executorCaller(h);
   await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
   const wd = h.helperWd();
-  // Route s carries firstResponseSeconds: 30 — the silence window.
-  // An event at T+40 s must move the clock WITH it; the COALESCE bug
-  // kept the spawn-time stamp and stalled the helper mid-work.
+  // Route s carries firstResponseSeconds: 30. A response recorded at
+  // T+40 s but not yet read cancels the stalled decision (§5.1).
   h.eventLog.set("thr_h1", [
     {
       seq: 1,
@@ -1191,11 +1190,12 @@ test("review: a busy helper's silence clock follows its last journal event", asy
   h.setNow(T0 + 45_000);
   await wd.checkTimers();
   assert.equal(h.store.helper(1)!.status, "running");
-  // Real silence past the window afterwards — stalled + stopped.
+  assert.equal(h.store.helper(1)!.first_response_at, T0 + 40_000);
+  // PLUG-552: silence AFTER the first response never stops the helper.
   h.setNow(T0 + 40_000 + 31_000);
   await wd.checkTimers();
-  assert.equal(h.store.helper(1)!.status, "stalled");
-  assert.deepEqual(h.stops, ["thr_h1"]);
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.deepEqual(h.stops, []);
 });
 
 test("review: helpers-pending — the window starts when helpers finish, not at executor idle", async () => {
@@ -1655,4 +1655,402 @@ test("§2.3 PLUG-438/PLUG-449: a read preset without providerId refuses needs-co
   assert.match(err.message, /missing providerId/);
   assert.equal(h.spawnCalls.length, 0);
   assert.equal(h.store.helper(1), undefined);
+});
+
+// ── PLUG-552: the first-response window ends with the first response ──
+
+const loadOf = (p: Record<string, unknown>): PolicyLoad => {
+  const parsed = parsePolicy(
+    JSON.stringify({ version: 1, publicProjects: ["proj_a"], ...p }),
+  );
+  assert.ok(parsed.policy, JSON.stringify(parsed.errors));
+  return { policy: parsed.policy!, errors: [], warnings: [], unavailableRoutes: [] };
+};
+
+type Ev = { seq: number; type: string; createdAt: number; data: Record<string, unknown> };
+const pushEvents = (h: ReturnType<typeof makeDeps>, threadId: string, evs: Ev[]) => {
+  h.eventLog.set(threadId, [...(h.eventLog.get(threadId) ?? []), ...evs]);
+};
+
+test("PLUG-552 (1): silence before the first response → stalled + stop + one line", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  // Journal events that are NOT a response (§5.1) do not open the turn.
+  pushEvents(h, "thr_h1", [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    {
+      seq: 2,
+      type: "item/started",
+      createdAt: T0 + 1_500,
+      data: { item: { type: "userMessage" } },
+    },
+  ]);
+  h.setNow(T0 + 20_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.equal(h.store.helper(1)!.first_response_at, null);
+  // The window opened at `turn/started` (T+1 s): 30 s later — stalled.
+  h.setNow(T0 + 1_000 + 31_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "stalled");
+  assert.deepEqual(h.stops, ["thr_h1"]);
+  assert.equal(h.callerLines.length, 1);
+  // Another beat repeats nothing.
+  await wd.checkTimers();
+  assert.equal(h.callerLines.length, 1);
+  assert.deepEqual(h.stops, ["thr_h1"]);
+});
+
+test("PLUG-552 (2): a 120 s pause after the first response keeps the helper running, then done", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  h.threadDtos.set("thr_h1", { id: "thr_h1", status: "active" });
+  pushEvents(h, "thr_h1", [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    {
+      seq: 2,
+      type: "item/started",
+      createdAt: T0 + 3_000,
+      data: { item: { type: "agentMessage" } },
+    },
+  ]);
+  h.setNow(T0 + 5_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.first_response_at, T0 + 3_000);
+  // A long `Write` argument: no journal event for 120 s (> 30 s window).
+  for (const at of [40_000, 90_000, 123_000]) {
+    h.setNow(T0 + at);
+    await wd.checkTimers();
+    assert.equal(h.store.helper(1)!.status, "running");
+  }
+  await wd.reconcile();
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.deepEqual(h.stops, []);
+  // The turn ends normally → done, no line.
+  pushEvents(h, "thr_h1", [
+    { seq: 3, type: "turn/completed", createdAt: T0 + 124_000, data: { status: "completed" } },
+  ]);
+  h.threadDtos.set("thr_h1", { id: "thr_h1", status: "idle" });
+  await wd.onThreadIdle({ id: "thr_h1", status: "idle" });
+  assert.equal(h.store.helper(1)!.status, "done");
+  assert.deepEqual(h.stops, []);
+  assert.equal(h.callerLines.length, 0);
+});
+
+/** Run one helper on `load`, then check the verdict at two clock points. */
+async function windowVerdicts(
+  load: PolicyLoad,
+  input: { level?: string; preset?: string },
+  aliveAtMs: number,
+  stalledAtMs: number,
+) {
+  const h = makeDeps({ load });
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller", ...input }, h.deps);
+  const wd = h.helperWd();
+  h.setNow(T0 + aliveAtMs);
+  await wd.checkTimers();
+  const alive = h.store.helper(1)!.status;
+  h.setNow(T0 + stalledAtMs);
+  await wd.checkTimers();
+  return [alive, h.store.helper(1)!.status];
+}
+
+test("PLUG-552 (3): the window cascade — route, same-provider route, byProvider, global, default", async () => {
+  const levels = { simple: { chain: ["a"] } };
+  const bare = { preset: "opus", provider: "claude-code" };
+  // 1. The route's own window.
+  assert.deepEqual(
+    await windowVerdicts(
+      loadOf({ levels, routes: { a: { ...bare, firstResponseSeconds: 40 } }, firstResponseSeconds: 300 }),
+      {}, 39_000, 41_000,
+    ),
+    ["running", "stalled"],
+  );
+  // 2. A route without the field borrows a same-provider route's window
+  //    (also on a `--preset` launch).
+  const sameProvider = loadOf({
+    levels,
+    routes: {
+      a: bare,
+      b: { preset: "sonnet", provider: "claude-code", firstResponseSeconds: 200 },
+      c: { preset: "gpt", provider: "codex", firstResponseSeconds: 31 },
+    },
+    firstResponseSecondsByProvider: { "claude-code": 500 },
+    firstResponseSeconds: 45,
+  });
+  assert.deepEqual(await windowVerdicts(sameProvider, {}, 199_000, 201_000), ["running", "stalled"]);
+  assert.deepEqual(
+    await windowVerdicts(sameProvider, { preset: "opus" }, 199_000, 201_000),
+    ["running", "stalled"],
+  );
+  // 3. `firstResponseSecondsByProvider` when no same-provider route sets one.
+  const byProvider = loadOf({
+    levels,
+    routes: { a: bare, c: { preset: "gpt", provider: "codex", firstResponseSeconds: 31 } },
+    firstResponseSecondsByProvider: { "claude-code": 150 },
+    firstResponseSeconds: 45,
+  });
+  assert.deepEqual(await windowVerdicts(byProvider, {}, 149_000, 151_000), ["running", "stalled"]);
+  assert.deepEqual(
+    await windowVerdicts(byProvider, { preset: "opus" }, 149_000, 151_000),
+    ["running", "stalled"],
+  );
+  // 4. The policy's global window.
+  assert.deepEqual(
+    await windowVerdicts(loadOf({ levels, routes: { a: bare }, firstResponseSeconds: 45 }), {}, 44_000, 46_000),
+    ["running", "stalled"],
+  );
+  // 5. The default — 90 s, the same as the delegation watchdog.
+  assert.deepEqual(
+    await windowVerdicts(loadOf({ levels, routes: { a: bare } }), {}, 89_000, 91_000),
+    ["running", "stalled"],
+  );
+});
+
+test("PLUG-552 (4): after interrupted + resume the window counts from the new turn", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  // Turn 1 answered, the cursor read part of it.
+  pushEvents(h, "thr_h1", [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    { seq: 2, type: "item/agentMessage/delta", createdAt: T0 + 2_000, data: {} },
+  ]);
+  h.setNow(T0 + 3_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.first_response_at, T0 + 2_000);
+  // More of turn 1 (unread) and a restart marker; the resume starts at T+60 s.
+  pushEvents(h, "thr_h1", [
+    { seq: 3, type: "item/reasoning/textDelta", createdAt: T0 + 50_000, data: {} },
+    { seq: 4, type: "system/thread/interrupted", createdAt: T0 + 55_000, data: { reason: "restart" } },
+  ]);
+  h.setNow(T0 + 60_000);
+  await wd.onTurnFailed({ threadId: "thr_h1" });
+  const resumed = h.store.helper(1)!;
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.resume_count, 1);
+  assert.equal(resumed.turn_started_at, T0 + 60_000);
+  assert.equal(resumed.first_response_at, null);
+  // Turn 1's late response does not answer the resumed turn …
+  h.setNow(T0 + 70_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.equal(h.store.helper(1)!.first_response_at, null);
+  // … and the resumed turn silent past 30 s is stalled.
+  h.setNow(T0 + 60_000 + 31_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "stalled");
+  assert.deepEqual(h.stops, ["thr_h1"]);
+  assert.equal(h.callerLines.length, 1);
+});
+
+test("PLUG-552 (4): a resumed turn that answers keeps running through a long pause", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  pushEvents(h, "thr_h1", [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    { seq: 2, type: "system/thread/interrupted", createdAt: T0 + 5_000, data: { reason: "restart" } },
+  ]);
+  h.setNow(T0 + 10_000);
+  await wd.onTurnFailed({ threadId: "thr_h1" });
+  pushEvents(h, "thr_h1", [
+    { seq: 3, type: "turn/started", createdAt: T0 + 12_000, data: {} },
+    { seq: 4, type: "item/toolCall/progress", createdAt: T0 + 20_000, data: {} },
+  ]);
+  h.setNow(T0 + 21_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.turn_started_at, T0 + 12_000);
+  assert.equal(h.store.helper(1)!.first_response_at, T0 + 20_000);
+  h.setNow(T0 + 200_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.deepEqual(h.stops, []);
+});
+
+test("PLUG-552: an unreadable journal is not silence — no stalled decision", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  const list = h.threads.events.list;
+  h.threads.events.list = async () => {
+    throw new Error("journal down");
+  };
+  h.setNow(T0 + 120_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "running");
+  h.threads.events.list = list;
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "stalled");
+});
+
+test("PLUG-552: a response past the first page of the journal still counts", async () => {
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const wd = h.helperWd();
+  const evs: Ev[] = [];
+  for (let i = 1; i <= 150; i++) {
+    evs.push({ seq: i, type: "thread/status", createdAt: T0 + i, data: {} });
+  }
+  evs.push({ seq: 151, type: "item/agentMessage/delta", createdAt: T0 + 151, data: {} });
+  pushEvents(h, "thr_h1", evs);
+  h.setNow(T0 + 120_000);
+  await wd.checkTimers();
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.equal(h.store.helper(1)!.last_seq, 151);
+});
+
+test("PLUG-552: the migration stamps running helpers that already read their journal", () => {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, -1)) db.exec(m);
+  const insert = db.prepare(
+    `INSERT INTO helpers (caller_thread_id, coordinator_thread_id, thread_id,
+       preset, status, turn_started_at, last_seq, created_at, updated_at)
+     VALUES ('thr_demo01', 'thr_demo01', ?, 'opus', ?, ?, ?, 1, 2)`,
+  );
+  insert.run("thr_demo02", "running", 500, 7); // live, read its journal
+  insert.run("thr_demo03", "running", 600, null); // nothing read yet
+  insert.run("thr_demo04", "done", null, 9); // terminal
+  db.exec(MIGRATIONS[MIGRATIONS.length - 1]!);
+  const rows = db
+    .prepare(`SELECT thread_id, first_response_at FROM helpers ORDER BY id`)
+    .all() as { thread_id: string; first_response_at: number | null }[];
+  assert.deepEqual(rows, [
+    { thread_id: "thr_demo02", first_response_at: 500 },
+    { thread_id: "thr_demo03", first_response_at: null },
+    { thread_id: "thr_demo04", first_response_at: null },
+  ]);
+});
+
+test("PLUG-552 (review a): helper route removed from policy falls back to policy global window, then 90 s", async () => {
+  const levels = { simple: { chain: ["a"] } };
+  const initialLoad = loadOf({
+    levels,
+    routes: { a: { preset: "opus", provider: "claude-code", firstResponseSeconds: 200 } },
+  });
+  // Case 1: policy reloaded without route `a` — ignores other routes and
+  // `firstResponseSecondsByProvider`, uses policy's global `firstResponseSeconds`.
+  const load1: PolicyLoad = { ...initialLoad };
+  const h1 = makeDeps({ load: load1 });
+  executorCaller(h1);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h1.deps);
+  Object.assign(
+    load1,
+    loadOf({
+      levels: { simple: { chain: ["other"] } },
+      routes: { other: { preset: "sonnet", provider: "claude-code", firstResponseSeconds: 240 } },
+      firstResponseSecondsByProvider: { "claude-code": 300 },
+      firstResponseSeconds: 45,
+    }),
+  );
+  const wd1 = h1.helperWd();
+  h1.setNow(T0 + 44_000);
+  await wd1.checkTimers();
+  assert.equal(h1.store.helper(1)!.status, "running");
+  h1.setNow(T0 + 46_000);
+  await wd1.checkTimers();
+  assert.equal(h1.store.helper(1)!.status, "stalled");
+
+  // Case 2: policy reloaded without route `a` and without global
+  // `firstResponseSeconds` — falls back to 90 s default.
+  const load2: PolicyLoad = { ...initialLoad };
+  const h2 = makeDeps({ load: load2 });
+  executorCaller(h2);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h2.deps);
+  Object.assign(
+    load2,
+    loadOf({
+      levels: { simple: { chain: ["other"] } },
+      routes: { other: { preset: "sonnet", provider: "claude-code", firstResponseSeconds: 240 } },
+      firstResponseSecondsByProvider: { "claude-code": 300 },
+    }),
+  );
+  const wd2 = h2.helperWd();
+  h2.setNow(T0 + 89_000);
+  await wd2.checkTimers();
+  assert.equal(h2.store.helper(1)!.status, "running");
+  h2.setNow(T0 + 91_000);
+  await wd2.checkTimers();
+  assert.equal(h2.store.helper(1)!.status, "stalled");
+
+  // Case 3: policy temporarily invalid (`policy: null`) — falls back to 90 s.
+  const load3: PolicyLoad = { ...initialLoad };
+  const h3 = makeDeps({ load: load3 });
+  executorCaller(h3);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h3.deps);
+  load3.policy = null;
+  const wd3 = h3.helperWd();
+  h3.setNow(T0 + 89_000);
+  await wd3.checkTimers();
+  assert.equal(h3.store.helper(1)!.status, "running");
+  h3.setNow(T0 + 91_000);
+  await wd3.checkTimers();
+  assert.equal(h3.store.helper(1)!.status, "stalled");
+});
+
+test("PLUG-552 (review b): journal page events are processed in ascending seq order", async () => {
+  // Case 1: descending / scrambled page with `turn/started` + two responses —
+  // `turn/started` is applied first, earliest response wins, `last_seq` hits max.
+  const h = makeDeps();
+  executorCaller(h);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h.deps);
+  const seenOrders: Array<string | undefined> = [];
+  const pages: Ev[][] = [
+    [
+      { seq: 3, type: "item/agentMessage/delta", createdAt: T0 + 4_000, data: {} },
+      { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+      { seq: 2, type: "item/started", createdAt: T0 + 2_000, data: { item: { type: "agentMessage" } } },
+    ],
+  ];
+  h.threads.events.list = async (a) => {
+    seenOrders.push(a.order);
+    const page = pages.shift() ?? [];
+    return a.afterSeq !== undefined ? page.filter((e) => e.seq > a.afterSeq!) : page;
+  };
+  const wd = h.helperWd();
+  h.setNow(T0 + 45_000);
+  await wd.checkTimers();
+  assert.deepEqual(seenOrders, ["asc"]);
+  assert.equal(h.store.helper(1)!.status, "running");
+  assert.equal(h.store.helper(1)!.turn_started_at, T0 + 1_000);
+  assert.equal(h.store.helper(1)!.first_response_at, T0 + 2_000);
+  assert.equal(h.store.helper(1)!.last_seq, 3);
+  assert.deepEqual(h.stops, []);
+
+  // Case 2: descending page with a newer `turn/started` (seq 5) returned BEFORE
+  // the previous turn's response (seq 4) — sorting by seq opens the new turn's
+  // window cleanly (`first_response_at` is NULL), so silence stalls the new turn.
+  const h2 = makeDeps();
+  executorCaller(h2);
+  await runHelper({ prompt: "x", threadId: "thr_caller" }, h2.deps);
+  const pages2: Ev[][] = [
+    [
+      { seq: 5, type: "turn/started", createdAt: T0 + 50_000, data: {} },
+      { seq: 4, type: "item/agentMessage/delta", createdAt: T0 + 20_000, data: {} },
+    ],
+  ];
+  h2.threads.events.list = async (a) => {
+    const page = pages2.shift() ?? [];
+    return a.afterSeq !== undefined ? page.filter((e) => e.seq > a.afterSeq!) : page;
+  };
+  const wd2 = h2.helperWd();
+  h2.setNow(T0 + 60_000);
+  await wd2.checkTimers();
+  assert.equal(h2.store.helper(1)!.status, "running");
+  assert.equal(h2.store.helper(1)!.turn_started_at, T0 + 50_000);
+  assert.equal(h2.store.helper(1)!.first_response_at, null);
+  assert.equal(h2.store.helper(1)!.last_seq, 5);
+  h2.setNow(T0 + 50_000 + 31_000);
+  await wd2.checkTimers();
+  assert.equal(h2.store.helper(1)!.status, "stalled");
+  assert.deepEqual(h2.stops, ["thr_h1"]);
 });

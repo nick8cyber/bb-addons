@@ -963,7 +963,7 @@ test("PLUG-537 (A1) migration 81 adds delegations_task_id_idx and delegations_le
 });
 
 test("PLUG-539 (CR1) migration 82 adds the role pack tables and eight columns, keeping existing rows", () => {
-  assert.equal(MIGRATIONS.length - 1, 82, "migration 82 is the last one");
+  assert.ok(MIGRATIONS.length - 1 >= 82, "migration 82 exists");
   const db = new Database(":memory:");
   for (const m of MIGRATIONS.slice(0, 82)) db.exec(m);
   db.prepare(
@@ -990,5 +990,33 @@ test("PLUG-539 (CR1) migration 82 adds the role pack tables and eight columns, k
   assert.deepEqual({ ...(role as object) }, { role: "executor", role_pack: null, role_pack_rev: null });
   const store = new DelegationStore(db);
   assert.equal(store.pendingRole("proj_a"), "executor");
+  db.close();
+});
+
+test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running helpers with read journals", () => {
+  assert.equal(MIGRATIONS.length - 1, 83, "migration 83 is the last one");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, 83)) db.exec(m);
+  const insert = db.prepare(
+    `INSERT INTO helpers (caller_thread_id, coordinator_thread_id, thread_id,
+       preset, status, turn_started_at, last_seq, created_at, updated_at)
+     VALUES ('thr_demo01', 'thr_demo01', ?, 'opus', ?, ?, ?, 10, 20)`,
+  );
+  insert.run("thr_demo02", "running", 500, 7);
+  insert.run("thr_demo03", "running", null, 3);
+  insert.run("thr_demo04", "running", 600, null);
+  insert.run("thr_demo05", "done", null, 9);
+  db.exec(MIGRATIONS[83]!);
+  const cols = (db.prepare(`PRAGMA table_info(helpers)`).all() as Array<{ name: string }>).map((c) => c.name);
+  assert.ok(cols.includes("first_response_at"), "helpers.first_response_at added");
+  const rows = db
+    .prepare(`SELECT thread_id, first_response_at FROM helpers ORDER BY id`)
+    .all() as Array<{ thread_id: string; first_response_at: number | null }>;
+  assert.deepEqual(rows, [
+    { thread_id: "thr_demo02", first_response_at: 500 },
+    { thread_id: "thr_demo03", first_response_at: 20 },
+    { thread_id: "thr_demo04", first_response_at: null },
+    { thread_id: "thr_demo05", first_response_at: null },
+  ]);
   db.close();
 });

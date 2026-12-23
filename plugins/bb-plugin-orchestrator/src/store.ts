@@ -773,6 +773,14 @@ ALTER TABLE delegations ADD COLUMN role_pack_rev INTEGER;
 ALTER TABLE delegations ADD COLUMN role_pack_base_sha TEXT;
 ALTER TABLE delegations ADD COLUMN role_pack_target_url TEXT;
 ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
+  // orchestrator §19.1/§19.4 (PLUG-552): the helper's first response of the
+  // current turn — the first-response window applies only while it is NULL
+  // (§5.1). A helper already `running` with a read journal cursor proved
+  // progress under the old silence clock: it is stamped so the upgrade
+  // never stalls a live helper mid-turn.
+  `ALTER TABLE helpers ADD COLUMN first_response_at INTEGER;
+   UPDATE helpers SET first_response_at = COALESCE(turn_started_at, updated_at)
+     WHERE status = 'running' AND last_seq IS NOT NULL`,
 ];
 
 /**
@@ -1200,6 +1208,10 @@ export interface HelperRow {
   status: HelperStatus;
   resume_count: number;
   turn_started_at: number | null;
+  /** §19.1 (PLUG-552): first response event of the current turn — while
+   * NULL the first-response window applies; once set, silence never stops
+   * the helper. Cleared with every new turn start. */
+  first_response_at: number | null;
   last_seq: number | null;
   notified_at: number | null;
   /** §19.6: set once the janitor pass archived the terminal thread. */
@@ -5165,13 +5177,25 @@ export class DelegationStore {
       .run(Date.now(), id);
   }
 
-  /** §19.1: a running helper's silence clock follows its last
-   * journal event — a direct write, not `COALESCE`: a stale spawn-time
-   * stamp would mark a busy helper stalled. */
+  /** §19.1/§5.1 (PLUG-552): a new helper turn opened the first-response
+   * window (spawn, relink, `resume`, `turn/started`) — record its start
+   * and clear the per-turn response marker. */
   setHelperTurnStarted(id: number, at: number): void {
     this.db
       .prepare(
-        `UPDATE helpers SET turn_started_at = ?, updated_at = ?
+        `UPDATE helpers SET turn_started_at = ?, first_response_at = NULL,
+         updated_at = ? WHERE id = ?`,
+      )
+      .run(at, Date.now(), id);
+  }
+
+  /** §19.1 (PLUG-552): first response event of the current turn; keeps
+   * the earliest value. */
+  setHelperFirstResponse(id: number, at: number): void {
+    this.db
+      .prepare(
+        `UPDATE helpers
+         SET first_response_at = COALESCE(first_response_at, ?), updated_at = ?
          WHERE id = ?`,
       )
       .run(at, Date.now(), id);
@@ -5237,8 +5261,8 @@ export class DelegationStore {
   clearHelperTurn(id: number): void {
     this.db
       .prepare(
-        `UPDATE helpers SET turn_started_at = NULL, updated_at = ?
-         WHERE id = ?`,
+        `UPDATE helpers SET turn_started_at = NULL, first_response_at = NULL,
+         updated_at = ? WHERE id = ?`,
       )
       .run(Date.now(), id);
   }
