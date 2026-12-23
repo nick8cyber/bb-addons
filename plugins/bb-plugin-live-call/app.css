@@ -821,6 +821,22 @@
   flex: 1;
   min-width: 0;
 }
+.lc-brain {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.lc-brain__engines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.lc-brain__engines label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .lc-settings__actions {
   display: flex;
   gap: 8px;

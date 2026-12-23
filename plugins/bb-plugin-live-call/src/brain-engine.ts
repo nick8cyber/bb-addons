@@ -64,6 +64,19 @@ export function describeBrain(config: BrainEngineConfig, engine: BrainEngineKind
     : `${config.providerId}/${config.model} (${config.reasoningLevel})`;
 }
 
+/** Почему выбранный агент не сможет ответить на этой машине; null — он есть или каталог не прочитался. */
+export async function brainAgentProblem(sdk: BbPluginApi["sdk"], config: BrainEngineConfig): Promise<string | null> {
+  try {
+    const provider = (await sdk.providers.list({})).find((p) => p.id === config.providerId);
+    if (!provider?.available) return `провайдера ${config.providerId} нет на этой машине`;
+    const catalog = await sdk.providers.models({ providerId: config.providerId });
+    if (catalog.modelLoadError !== null) return null;
+    return catalog.models.some((m) => m.model === config.model) ? null : `у провайдера ${config.providerId} нет модели ${config.model}`;
+  } catch {
+    return null;
+  }
+}
+
 export interface BrainStartArgs {
   /** null — отдельного окружения нет: агент не запускается, возможен только `gemini`. */
   agent: { projectId: string | undefined; environment: unknown } | null;
@@ -93,6 +106,7 @@ const GEMINI_REQUEST_TIMEOUT_MS = 60_000;
 /** Начало и конец длинного контекста: лимит бесплатного ключа — токены в минуту. */
 const CONTEXT_HEAD_CHARS = 30_000;
 const CONTEXT_TAIL_CHARS = 170_000;
+const GEMINI_ROUND_PAUSE_MS = [1000, 3000, 6000];
 const KICKOFF = "Выполни инструкцию.";
 const ERROR_POLL_MS = 1000;
 /** Ход агента дольше этого при вопросе — зависание: остаток бюджета отдаётся `gemini`. */
@@ -358,10 +372,13 @@ export class BrainRuntime {
       generationConfig: { thinkingConfig: { thinkingLevel: this.config.geminiThinking } },
     });
     let lastError = "Gemini не ответил";
-    // Два круга по ключам: квота и перегрузка часто проходят на соседнем ключе или через секунду.
-    for (let attempt = 0; attempt < this.keys.length * 2; attempt++) {
+    // Два круга по ключам: квота и сбой сети часто проходят на соседнем ключе или через секунду.
+    // Перегрузка модели (5xx) длится дольше — для неё ещё два круга с растущей паузой.
+    let overloaded = false;
+    for (let attempt = 0; attempt < this.keys.length * (overloaded ? 4 : 2); attempt++) {
       if (this.closed) throw new Error("звонок завершён");
-      if (attempt === this.keys.length) await new Promise((r) => setTimeout(r, 1000));
+      const round = attempt / this.keys.length;
+      if (round >= 1 && Number.isInteger(round)) await new Promise((r) => setTimeout(r, GEMINI_ROUND_PAUSE_MS[round - 1]));
       let res: Response;
       try {
         res = await (this.opts.fetchImpl ?? fetch)(`${GEMINI_URL}${this.config.geminiModel}:generateContent`, {
@@ -380,6 +397,7 @@ export class BrainRuntime {
       } | null;
       if (!res.ok) {
         lastError = `Gemini ${res.status}: ${data?.error?.message ?? "ошибка"}`;
+        overloaded = res.status >= 500;
         // 400 и 404 — неверный запрос или модель: другой ключ не поможет. Неверный ключ тоже приходит как 400.
         if ((res.status === 400 && !/api key/i.test(lastError)) || res.status === 404) break;
         continue;

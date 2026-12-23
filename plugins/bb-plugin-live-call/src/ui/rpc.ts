@@ -26,6 +26,15 @@ export interface ProjectCallsRejectResult {
   ok: boolean;
 }
 
+export interface BrainState {
+  engine: "agent" | "gemini";
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+  gemini: string;
+  problem: string | null;
+}
+
 export interface CallTokenResult {
   token: string;
 }

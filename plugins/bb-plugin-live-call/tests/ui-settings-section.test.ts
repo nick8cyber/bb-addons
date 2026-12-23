@@ -1,6 +1,7 @@
 import React from "react";
 import { renderToString } from "react-dom/server.browser";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BrainSettingsView } from "../src/ui/BrainSettings.js";
 import { ProjectCallsView, SettingsSection } from "../src/ui/SettingsSection.js";
 import {
   setCustomRpcHandler,
@@ -154,5 +155,26 @@ describe("SettingsSection — реестр звонков по проекту (�
     const res = await rpc<ProjectCallsRejectResult>("projectCallsReject", { projectId: "infra" });
     expect(res.ok).toBe(true);
     expect(rejectedPayload).toEqual({ projectId: "infra" });
+  });
+});
+
+vi.mock("@get-bb/plugin-sdk/app", () => ({
+  experimental_ProviderModelPicker: ({ value }: { value: { providerId: string; model: string } }) => `picker:${value.providerId}/${value.model}`,
+}));
+
+describe("BrainSettings — выбор второго мозга (§12.11.2)", () => {
+  const base = { engine: "agent" as const, providerId: "agy", model: "gemini-helium", reasoningLevel: "high", gemini: "gemini-3.5-flash-lite (high, по ключу)", problem: null };
+  const html = (state: Parameters<typeof BrainSettingsView>[0]["state"]) =>
+    renderToString(React.createElement(BrainSettingsView, { state, error: null, onChange: () => {} }));
+
+  it("показывает оба движка, а при недоступном агенте — причину", () => {
+    expect(html(base)).toContain("Агент BB");
+    expect(html(base)).toContain("Gemini по ключу");
+    expect(html(base)).toContain("picker:agy/gemini-helium");
+    expect(html(base)).not.toContain("Не ответит");
+    expect(html({ ...base, problem: "провайдера agy нет на этой машине" })).toContain("провайдера agy нет на этой машине");
+  });
+  it("движок gemini → модель по ключу", () => {
+    expect(html({ ...base, engine: "gemini" })).toContain("gemini-3.5-flash-lite (high, по ключу)");
   });
 });

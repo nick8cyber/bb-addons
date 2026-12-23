@@ -23,7 +23,7 @@ import {
   clientFrame,
   type ServerFrame,
 } from "./src/contract.js";
-import { DEFAULT_BRAIN_CONFIG, describeBrain, resolveBrainConfig } from "./src/brain-engine.js";
+import { brainAgentProblem, DEFAULT_BRAIN_CONFIG, describeBrain, resolveBrainConfig } from "./src/brain-engine.js";
 import { CallSession } from "./src/call-session.js";
 import { CallStore } from "./src/call-store.js";
 import { EventBridge } from "./src/event-bridge.js";
@@ -38,6 +38,16 @@ import { ProjectRegistryManager, readProjectRepoConfig, type ProjectConfig } fro
 import { McpClient, inspectConnectorTool, liveConnectorClients } from "./src/mcp-client.js";
 export { liveConnectorClients };
 import { isValidSecretValue, maskSecrets } from "./src/secret-filter.js";
+
+const brainStateSchema = z.object({
+  engine: z.enum(["agent", "gemini"]),
+  providerId: z.string(),
+  model: z.string(),
+  reasoningLevel: z.string(),
+  gemini: z.string(),
+  /** Почему агент не сможет ответить; null — он на месте. */
+  problem: z.string().nullable(),
+});
 
 const rpcContract = defineRpcContract({
   status: {
@@ -91,6 +101,20 @@ const rpcContract = defineRpcContract({
       ok: z.boolean(),
     }),
   },
+  /** Второй мозг: что выбрано и есть ли выбранный агент на этой машине. */
+  brainGet: {
+    input: z.object({}).strict(),
+    output: brainStateSchema,
+  },
+  brainSet: {
+    input: z
+      .object({
+        engine: z.enum(["agent", "gemini"]).optional(),
+        agent: z.object({ providerId: z.string().min(1), model: z.string().min(1), reasoningLevel: z.string().min(1) }).optional(),
+      })
+      .strict(),
+    output: brainStateSchema,
+  },
   callToken: {
     input: z.object({}).strict(),
     output: z.object({ token: z.string() }),
@@ -125,15 +149,23 @@ export default async function plugin(bb: BbPluginApi) {
     },
     ownGitAccounts: { type: "string", label: "Мои аккаунты GitHub", description: "Через запятую. Репозиторий с origin другого аккаунта — мозговой центр только читает, без изменений. Пусто — без ограничения." },
     brainEngine: {
-      type: "string",
+      type: "select",
+      options: ["agent", "gemini"],
+      experimental_optionLabels: { agent: "Агент BB", gemini: "Gemini по ключу плагина" },
+      default: DEFAULT_BRAIN_CONFIG.engine,
       label: "Второй мозг: движок",
-      description: "agent — скрытый агент BB (по умолчанию); gemini — Gemini по ключу плагина: быстрее, отвечает на вопросы, но не видит код и не выполняет задания. При отказе агента вопросы сами переходят на Gemini.",
+      description: "Агент BB видит код и выполняет задания. Gemini по ключу быстрее, но только отвечает на вопросы. Если агент не отвечает, вопросы сами переходят на Gemini.",
     },
-    brainProvider: { type: "string", label: "Второй мозг: провайдер агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.providerId}.` },
+    brainProvider: { type: "string", label: "Второй мозг: провайдер агента", description: `Удобнее выбрать ниже, в строке «Второй мозг». По умолчанию ${DEFAULT_BRAIN_CONFIG.providerId}.` },
     brainModel: { type: "string", label: "Второй мозг: модель агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.model}.` },
     brainReasoning: { type: "string", label: "Второй мозг: reasoning агента", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.reasoningLevel}.` },
     brainGeminiModel: { type: "string", label: "Второй мозг: модель Gemini по ключу", description: `По умолчанию ${DEFAULT_BRAIN_CONFIG.geminiModel}.` },
-    brainGeminiThinking: { type: "string", label: "Второй мозг: мышление Gemini по ключу", description: `minimal, low, medium или high. По умолчанию ${DEFAULT_BRAIN_CONFIG.geminiThinking}.` },
+    brainGeminiThinking: {
+      type: "select",
+      options: ["minimal", "low", "medium", "high"],
+      default: DEFAULT_BRAIN_CONFIG.geminiThinking,
+      label: "Второй мозг: мышление Gemini по ключу",
+    },
     callsProjectId: { type: "string", label: "Проект «Звонки»", description: "Оставь пустым: плагин создаст проект сам при первом звонке." },
     callsWorkspacePath: { type: "string", label: "Папка проекта «Звонки»", description: "Пустая папка на основном хосте, код в ней не живёт." },
     projectCalls: {
@@ -845,6 +877,18 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }) as never);
 
+  const brainState = async () => {
+    const config = resolveBrainConfig(await settings_get());
+    return {
+      engine: config.engine,
+      providerId: config.providerId,
+      model: config.model,
+      reasoningLevel: config.reasoningLevel,
+      gemini: describeBrain(config, "gemini"),
+      problem: config.engine === "agent" ? await brainAgentProblem(bb.sdk, config) : null,
+    };
+  };
+
   /** RPC: статус и проба Extended (контракт §9). */
   bb.rpc.register(rpcContract, {
     status: async () => {
@@ -867,6 +911,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true };
     },
     callToken: async () => ({ token: callToken }),
+    brainGet: brainState,
+    brainSet: async ({ engine, agent }) => {
+      await settings.experimental_set({
+        ...(engine ? { brainEngine: engine } : {}),
+        ...(agent ? { brainProvider: agent.providerId, brainModel: agent.model, brainReasoning: agent.reasoningLevel } : {}),
+      });
+      return brainState();
+    },
     probe: async () => {
       const keys = await keysList();
       if (keys.length === 0) return { extendedNativeTools: false, checkedAt: new Date().toISOString(), detail: "нет ключей" };
@@ -915,9 +967,11 @@ export default async function plugin(bb: BbPluginApi) {
       const cmd = argv[0] ?? "status";
       if (cmd === "status") {
         const keys = await keysList();
+        const brain = resolveBrainConfig(await settings_get());
+        const problem = brain.engine === "agent" ? await brainAgentProblem(bb.sdk, brain) : null;
         return {
           exitCode: 0,
-          stdout: `ключи: ${keys.length}; мозг: ${describeBrain(resolveBrainConfig(await settings_get()))}; звонок: ${active ? `активен (${active.session.mode})` : "нет"}; проект: ${str((await settings_get()).callsProjectId, "не создан")}\n`,
+          stdout: `ключи: ${keys.length}; мозг: ${describeBrain(brain)}${problem ? ` — не ответит: ${problem}` : ""}; звонок: ${active ? `активен (${active.session.mode})` : "нет"}; проект: ${str((await settings_get()).callsProjectId, "не создан")}\n`,
         };
       }
       if (cmd === "token") {

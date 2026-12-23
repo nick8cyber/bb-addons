@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrainCenter } from "../src/brain-center.js";
-import { BrainRuntime, BrainTimeoutError, clipContext, DEFAULT_BRAIN_CONFIG, describeBrain, resolveBrainConfig, type BrainEngineConfig } from "../src/brain-engine.js";
+import { brainAgentProblem, BrainRuntime, BrainTimeoutError, clipContext, DEFAULT_BRAIN_CONFIG, describeBrain, resolveBrainConfig, type BrainEngineConfig } from "../src/brain-engine.js";
 import { CallStore } from "../src/call-store.js";
 import { ProjectBrain, type ProjectBrainEnv } from "../src/project-brain.js";
 
@@ -57,6 +57,32 @@ function fakeAgent(state: { status: string; messages: string[]; onSend?: (text: 
 }
 
 const START = { agent: { projectId: "proj_test", environment: { type: "project-default" } }, title: "🧠", prompt: "ИНСТРУКЦИЯ", contextText: "КОНТЕКСТ ЗВОНКА" };
+
+describe("brainAgentProblem", () => {
+  const sdk = (over: { available?: boolean; models?: string[]; modelLoadError?: string | null; fail?: boolean }) =>
+    ({
+      providers: {
+        list: async () => {
+          if (over.fail) throw new Error("нет связи");
+          return [{ id: "agy", available: over.available ?? true }];
+        },
+        models: async () => ({ models: (over.models ?? ["gemini-helium"]).map((model) => ({ model })), modelLoadError: over.modelLoadError ?? null }),
+      },
+    }) as never;
+
+  it("агент на месте → null", async () => {
+    expect(await brainAgentProblem(sdk({}), AGENT)).toBeNull();
+  });
+  it("нет провайдера, он недоступен или нет модели → причина", async () => {
+    expect(await brainAgentProblem(sdk({}), { ...AGENT, providerId: "acp-devin" })).toContain("acp-devin нет на этой машине");
+    expect(await brainAgentProblem(sdk({ available: false }), AGENT)).toContain("нет на этой машине");
+    expect(await brainAgentProblem(sdk({ models: ["other"] }), AGENT)).toContain("нет модели gemini-helium");
+  });
+  it("каталог не прочитался → не выдумывает проблему", async () => {
+    expect(await brainAgentProblem(sdk({ models: [], modelLoadError: "x" }), AGENT)).toBeNull();
+    expect(await brainAgentProblem(sdk({ fail: true }), AGENT)).toBeNull();
+  });
+});
 
 describe("resolveBrainConfig", () => {
   it("пустые настройки — агент Helium с reasoning high и Flash Lite запасным", () => {
@@ -295,5 +321,33 @@ describe("Мозг звонка на Gemini по ключу", () => {
     await brain.start();
     expect(await brain.ask("вопрос")).toMatchObject({ ok: false, error: { code: "unavailable" } });
     await brain.archive();
+  });
+});
+
+describe("Gemini перегружен (5xx)", () => {
+  afterEach(() => void vi.useRealTimers());
+
+  const ask = async (replies: Reply[]) => {
+    vi.useFakeTimers();
+    const g = fakeGemini(replies);
+    const rt = new BrainRuntime({ sdk: fakeAgent({ status: "idle", messages: [] }) as never, config: GEMINI, keys: [KEY_MAIN], fetchImpl: g.fetchImpl });
+    await rt.start(START);
+    const done = rt.waitIdle(60_000).then(
+      () => "ok",
+      (e: Error) => e.message,
+    );
+    await vi.advanceTimersByTimeAsync(15_000);
+    return { result: await done, requests: g.requests.length };
+  };
+
+  it("три отказа 503 подряд → отвечает четвёртая попытка", async () => {
+    const down = { status: 503, message: "high demand" };
+    expect(await ask([down, down, down, "готов"])).toEqual({ result: "ok", requests: 4 });
+  });
+  it("квота 429 → не дольше двух кругов", async () => {
+    const quota = { status: 429, message: "quota" };
+    const r = await ask([quota, quota, quota, "готов"]);
+    expect(r.requests).toBe(2);
+    expect(r.result).toContain("429");
   });
 });

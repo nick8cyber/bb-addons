@@ -10,6 +10,7 @@ import {
   setCallButtonNav,
   useCallButtonPlacement,
 } from "./button-placement.js";
+import { BrainSettings } from "./BrainSettings.js";
 import { callEngine } from "./engine.js";
 import { Icon } from "./icons.js";
 import { publishProjects } from "./project-events.js";
@@ -130,6 +131,9 @@ export function SettingsSection() {
           ) : (
             <span className="lc-sub">нет</span>
           )}
+        </Row>
+        <Row label="Второй мозг">
+          <BrainSettings />
         </Row>
         <Row label="Кнопка звонка">
           <PlacementToggles
