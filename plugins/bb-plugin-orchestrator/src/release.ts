@@ -5508,6 +5508,20 @@ async function runReleaseSteps(
     // queue leaves a `dispatching` row the watchdog's 5-minute sweep
     // could claim before it was ever dispatched.
     const { auditRow, res } = await deps.enqueue(async () => {
+      // §43.3 п.4 (PLUG-553, вариант А): re-read coordinator_thread_id from
+      // releases right before insertReleaseAuditBinding. If rebound while
+      // steps 2–4 ran, audit runs under the live coordinator; if still
+      // detached, close the release cleanly without spawning a review thread
+      // or sending any notice to the detached thread.
+      const latestRelease = deps.store.getRelease(release.id) ?? release;
+      const auditCoordinatorId = latestRelease.coordinator_thread_id;
+      if (deps.store.isRoleDetached(auditCoordinatorId)) {
+        deps.store.failReleaseIfAuditing(release.id, "coordinator-detached");
+        throw new OrchestratorError(
+          "coordinator-detached",
+          `coordinator thread ${auditCoordinatorId} role was removed before release-audit dispatch`,
+        );
+      }
       // ADR-0049 п.2/п.3: the first audit row, current/root ids and the
       // durable packet input are one SQLite transaction — no crash window
       // can expose an audit row without its release binding.
@@ -5516,7 +5530,7 @@ async function runReleaseSteps(
         {
           taskKey,
           projectId: auditProjectId,
-          coordinatorThreadId: input.caller.threadId,
+          coordinatorThreadId: auditCoordinatorId,
           level: AUDIT_LEVEL,
           route: route.name,
           preset: route.route.preset,
@@ -5887,15 +5901,20 @@ export async function deliverReleaseNotice(
   deps: ReleaseNoticeDeps,
   row: ReleaseRow,
 ): Promise<boolean> {
+  // §43.3 п.3 (PLUG-553): return false before claimReleaseNotify when the
+  // coordinator is detached; notice_text and notified_at stay untouched.
+  const current = deps.store.getRelease(row.id) ?? row;
+  if (deps.store.isRoleDetached(current.coordinator_thread_id)) return false;
   if (!deps.store.claimReleaseNotify(row.id)) return false;
-  const text = deps.store.getRelease(row.id)?.notice_text;
-  if (text == null) {
+  const fresh = deps.store.getRelease(row.id);
+  const text = fresh?.notice_text;
+  if (text == null || !fresh || deps.store.isRoleDetached(fresh.coordinator_thread_id)) {
     deps.store.releaseReleaseNotify(row.id);
     return false;
   }
   try {
     await deps.threads.send({
-      threadId: row.coordinator_thread_id,
+      threadId: fresh.coordinator_thread_id,
       mode: "queue-if-active",
       input: [
         { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
@@ -7970,6 +7989,7 @@ async function deliverReleaseOutcome(
     // automation reloads orchestrator and delivers the outcome line
     // (the claim is captured BEFORE `automation create`, confirmed
     // after its success — the create IS the delivery, spec п.5).
+    if (deps.store.isRoleDetached(fresh.coordinator_thread_id)) return;
     if (!deps.store.claimReleaseNotify(fresh.id)) return;
     const createErr = await createSelfReloadAutomation(
       deps,

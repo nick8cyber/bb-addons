@@ -409,11 +409,11 @@ export interface WatchdogThreads {
     input: unknown[];
   }): Promise<unknown>;
   stop(args: { threadId: string }): Promise<unknown>;
-  archive?(args: { threadId: string }): Promise<unknown>;
   updatePluginMetadata?(args: {
     threadId: string;
     pluginId: "orchestrator";
-    set: { role: string; rolePack?: string };
+    set?: { role: string; rolePack?: string };
+    remove?: string[];
   }): Promise<unknown>;
   /** §16.5: the executor's own report text (`bb thread output`). */
   output(args: { threadId: string }): Promise<{ output?: string | null } | null>;
@@ -469,6 +469,13 @@ export interface WatchdogDeps {
   coordinatorWorktreeStore?: CoordinatorWorktreeStore;
   /** Zero-Leak §3.2 п.3: the task's repository for its diff (reissue gate). */
   resolveRepoRoot?: (row: DelegationRow) => Promise<string | undefined>;
+  /** §5.7 п.6/п.7.4 / §43.5 п.1 (PLUG-553): unified role-write tail for failover detach. */
+  afterRoleWrite?(input: {
+    threadId: string;
+    previous: string | null;
+    role: string;
+    actor: "ui" | "cli" | "failover";
+  }): void;
   /** §18.1: the language catalog (defaults to T_RU). */
   t?: T;
   bbCli: BbCli;
@@ -1210,6 +1217,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const notifyCoordinator = async (row: DelegationRow, text: string) => {
+    if (store.isRoleDetached(row.coordinator_thread_id)) return;
     try {
       await deps.threads.send({
         threadId: row.coordinator_thread_id,
@@ -1222,6 +1230,12 @@ export function createWatchdog(deps: WatchdogDeps) {
       log.warn?.(`orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`);
     }
   };
+
+  /** §43.3 п.5 (PLUG-553): detached coordinator gets `off` so BB never delivers child completion to it. */
+  const desiredParentNotify = (row: DelegationRow) =>
+    store.isRoleDetached(row.coordinator_thread_id)
+      ? "off"
+      : expectedParentNotify(row.level);
 
   const commentOnTask = async (row: DelegationRow, text: string) => {
     try {
@@ -1572,6 +1586,10 @@ export function createWatchdog(deps: WatchdogDeps) {
     // store.reissue strips the marker in the same transaction as the
     // successor insert.
     row = markReleaseAuditReissuePending(row, outcome);
+    // §43.3 п.4 (PLUG-553): do not spawn reissue children under a detached
+    // coordinator — keep the pending marker so it resumes after rebind.
+    const latestForReissue = store.get(row.id) ?? row;
+    if (store.isRoleDetached(latestForReissue.coordinator_thread_id)) return;
     const info = await routeInfo(row);
     const outcomeText =
       outcome === "stalled"
@@ -3574,7 +3592,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // pass retries the restore instead of dropping the thread's
       // delivery forever.
       if (
-        await setParentNotify(row.thread_id!, expectedParentNotify(row.level))
+        await setParentNotify(row.thread_id!, desiredParentNotify(row))
       ) {
         store.clearSetupError(row.id, NOTIFY_MUTED_STEP);
       }
@@ -3656,7 +3674,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // delivery afterwards; a failed restore keeps the mark for §7.
       // §2 r10 п.4 (release): the auditor's expected mode is `off`.
       if (
-        await setParentNotify(row.thread_id!, expectedParentNotify(row.level))
+        await setParentNotify(row.thread_id!, desiredParentNotify(row))
       ) {
         store.clearSetupError(row.id, NOTIFY_MUTED_STEP);
       }
@@ -4208,6 +4226,9 @@ export function createWatchdog(deps: WatchdogDeps) {
       store.setResultNotified(fresh.id, null);
       return;
     }
+    // §43.3 п.3 (PLUG-553): suppress delivery to a detached coordinator
+    // without claiming or closing `result_notified_at`, so it delivers after rebind.
+    if (store.isRoleDetached(fresh.coordinator_thread_id)) return;
     // §16.5: the `result-window` marker opens BB's grace window at the
     // finished row's first sight (it survives restarts; a revive clears
     // it in store.revive). A `-1` claim skips the window — that row
@@ -4308,6 +4329,10 @@ export function createWatchdog(deps: WatchdogDeps) {
       report.length > 0
         ? report.slice(0, RESULT_OUTPUT_CAP)
         : t("wd.noReport");
+    if (store.isRoleDetached(coord.id)) {
+      store.releaseResultClaim(fresh.id);
+      return;
+    }
     try {
       await deps.threads.send({
         threadId: coord.id,
@@ -5705,7 +5730,7 @@ ${specNextStep}` : ""),
       });
 
       const source = await getFailoverThread(id);
-      let archived = source === null;
+      let remainingChildren = 0;
       if (source) {
         for (const child of await liveChildren(id)) {
           const info = await runJson<{ thread?: { parentNotifications?: string } }>(
@@ -5719,17 +5744,31 @@ ${specNextStep}` : ""),
             "thread", "update", child.id, "--parent-thread", target, "--parent-notifications", mode,
           ], { timeoutMs: 10_000 });
         }
-        if ((await liveChildren(id)).length === 0) {
-          if (!deps.threads.archive) throw new Error("coordinator failover requires threads.archive");
-          try {
-            await deps.threads.archive({ threadId: id });
-          } catch (e) {
-            if (!isThreadGoneError(e)) throw e;
-          }
-          archived = true;
+        remainingChildren = (await liveChildren(id)).length;
+      }
+      if (!deps.afterRoleWrite) {
+        throw new Error("coordinator failover requires afterRoleWrite");
+      }
+      if (store.threadRole(id)?.role !== "none") {
+        store.setRoleManual(id, "none", "watchdog", "delegate");
+      }
+      if (source) {
+        try {
+          await deps.threads.updatePluginMetadata({
+            threadId: id, pluginId: "orchestrator", remove: ["role", "rolePack"],
+          });
+        } catch (e) {
+          if (!isThreadGoneError(e)) throw e;
         }
       }
-      const reason = archived ? "quota" : "live-children";
+      deps.afterRoleWrite({
+        threadId: id,
+        previous: state.role ?? null,
+        role: "none",
+        actor: "failover",
+      });
+      const reason = "quota";
+      let finished = false;
       store.inTransaction(() => {
         current = readFailover(id);
         if (current?.state.state !== "handing-off") return;
@@ -5738,10 +5777,14 @@ ${specNextStep}` : ""),
         const { projectId, role, fromProvider, toProvider, model, effort } = state;
         store.recordTaskEvent("coordinator.failover", {
           projectId, project: projectId, role, fromThreadId: id, toThreadId: target,
-          fromProvider, toProvider, model, effort, reason, rebound, archived,
+          fromProvider, toProvider, model, effort, reason, rebound,
+          detached: true, liveChildren: remainingChildren,
         }, at);
+        finished = true;
       });
-      if (!archived) await pushCoordinatorFailover(id, t("wd.coordFailoverArchiveDeferred"));
+      if (finished && remainingChildren > 0) {
+        await pushCoordinatorFailover(id, t("wd.coordFailoverChildrenLeft"));
+      }
     });
 
   const removeIntermediateSuccessor = async (id: string, target: string, state: CoordinatorFailoverState) => {
@@ -5749,13 +5792,33 @@ ${specNextStep}` : ""),
       ...state, state: "failed", fromProvider: state.toProvider, at: now(), selfStopped: true,
     }));
     await deps.threads.stop({ threadId: target });
+    const prevRole = store.threadRole(target)?.role ?? null;
     store.inTransaction(() => {
       store.metaSet(`handoff_role:${target}`, JSON.stringify({ via: "unresolved", at: now() }));
       if (!deps.coordinatorWorktreeStore) throw new Error("coordinator failover requires the worktree store");
       deps.coordinatorWorktreeStore.returnCoordinatorWorktree(target, id, now());
     });
-    if (!deps.threads.archive) throw new Error("coordinator failover requires threads.archive");
-    await deps.threads.archive({ threadId: target });
+    if (!deps.afterRoleWrite) throw new Error("coordinator failover requires afterRoleWrite");
+    const targetDto = await getFailoverThread(target);
+    store.setRoleManual(target, "none", "watchdog", "delegate");
+    if (targetDto) {
+      if (!deps.threads.updatePluginMetadata) {
+        throw new Error("coordinator failover requires threads.updatePluginMetadata");
+      }
+      try {
+        await deps.threads.updatePluginMetadata({
+          threadId: target, pluginId: "orchestrator", remove: ["role", "rolePack"],
+        });
+      } catch (e) {
+        if (!isThreadGoneError(e)) throw e;
+      }
+    }
+    deps.afterRoleWrite({
+      threadId: target,
+      previous: prevRole,
+      role: "none",
+      actor: "failover",
+    });
   };
 
   const cleanupFailedSuccessor = async (id: string, target: string, state: CoordinatorFailoverState) => {
@@ -6887,6 +6950,7 @@ ${specNextStep}` : ""),
     let backScans = 0;
 
     for (const threadId of store.orchestratorThreadIds()) {
+      if (store.isRoleDetached(threadId)) continue;
       try {
         let w = store.coordinatorWatchdogGet(threadId);
         // Cheap filter first: pending deals minus tracker-closed tasks;
@@ -7671,7 +7735,8 @@ ${specNextStep}` : ""),
     // the executor's outcome notice (§16.5). The marker records the
     // mode it confirmed: an r24 `confirmed` row re-verifies once,
     // which also migrates live `stuck` executors to `auto`.
-    const wantNotify = expectedParentNotify(fresh.level);
+    const coordDetached = store.isRoleDetached(fresh.coordinator_thread_id);
+    const wantNotify = desiredParentNotify(fresh);
     if (
       fresh.thread_id &&
       store.findSetupError(fresh, "attach-verified")?.message !== wantNotify
@@ -7696,9 +7761,11 @@ ${specNextStep}` : ""),
       } catch (e) {
         readErr = `thread show: ${message(e)}`;
       }
+      const parentOk =
+        coordDetached || facts?.parentThreadId === fresh.coordinator_thread_id;
       if (
         facts &&
-        facts.parentThreadId === fresh.coordinator_thread_id &&
+        parentOk &&
         facts.parentNotifications === wantNotify &&
         facts.visibility === "hidden"
       ) {
@@ -7725,13 +7792,15 @@ ${specNextStep}` : ""),
       } else {
         let err: string | null = null;
         if (
-          facts.parentThreadId !== fresh.coordinator_thread_id ||
+          (!coordDetached && facts.parentThreadId !== fresh.coordinator_thread_id) ||
           facts.visibility !== "hidden"
         ) {
           try {
             await deps.threads.update({
               threadId: fresh.thread_id,
-              parentThreadId: fresh.coordinator_thread_id,
+              ...(!coordDetached
+                ? { parentThreadId: fresh.coordinator_thread_id }
+                : {}),
               visibility: "hidden",
             });
           } catch (e) {
@@ -7946,7 +8015,7 @@ ${specNextStep}` : ""),
         if (
           await setParentNotify(
             row.thread_id,
-            expectedParentNotify(row.level),
+            desiredParentNotify(row),
           )
         ) {
           store.clearSetupError(row.id, NOTIFY_MUTED_STEP);
@@ -8129,6 +8198,7 @@ ${specNextStep}` : ""),
       if (!hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "watchdog-stop")) continue;
       if (decisionInFlight.has(row.id)) continue;
+      if (store.isRoleDetached(row.coordinator_thread_id)) continue;
       summary.scanned++;
       try {
         const cur = store.get(row.id) ?? row;
@@ -8174,6 +8244,7 @@ ${specNextStep}` : ""),
       if (row.level === RELEASE_AUDIT_LEVEL && hasSetupError(row, "reissue-pending")) continue;
       if (hasSetupError(row, "retry-exhausted")) continue;
       if (hasSetupError(row, "coordinator-cancel") || hasSetupError(row, "coordinator-cancel-pending")) continue;
+      if (store.isRoleDetached(row.coordinator_thread_id)) continue;
       summary.scanned++;
       try {
         if (await confirmStop(row)) {

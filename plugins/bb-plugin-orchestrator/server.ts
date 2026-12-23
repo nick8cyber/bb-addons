@@ -300,6 +300,7 @@ import {
 import {
   createT,
   resolveLang,
+  T_RU,
   type Params,
   type T,
 } from "./src/i18n/index.js";
@@ -732,6 +733,649 @@ function effectiveThreadRoleView(
  * pickable target).
  * custom-roles §7.2, §9 (PLUG-539): pack tokens, the coordinator
  * condition on write and read, and no pack on a delegated thread. */
+export type RebindTrigger =
+  | "role-removed"
+  | "role-assigned"
+  | "startup"
+  | "reconcile";
+
+export interface RebindOutcome {
+  outcome: "rebound" | "no-coordinator" | "ambiguous" | "deferred" | "nothing";
+  toThreadId: string | null;
+  fromThreadIds: string[];
+  rebound: { delegations: number; releases: number; helpers: number; tasks: number };
+  skippedNoProject: number;
+}
+
+export interface AfterRoleWriteInput {
+  threadId: string;
+  previous: string | null;
+  role: string;
+  actor: "ui" | "cli" | "failover";
+}
+
+interface PendingHelperRebindMark {
+  helperId: number;
+  threadId: string;
+  fromThreadId: string;
+  toThreadId: string;
+  projectId: string;
+}
+
+const ZERO_REBOUND = { delegations: 0, releases: 0, helpers: 0, tasks: 0 };
+
+/** §43.4 / §43.5 / §43.6 (PLUG-553): project-scoped coordinator work transfer,
+ * periodic 60 s reconcile, and unified `afterRoleWrite` tail. */
+export function createCoordinatorRebinder(deps: {
+  store: DelegationStore;
+  bbCli: BbCli;
+  threads: {
+    get(args: { threadId: string }): Promise<KeepAliveThreadDto & { title?: string | null }>;
+    send(args: {
+      threadId: string;
+      mode: "queue-if-active";
+      input: Array<{ type: "text"; text: string; mentions: never[] }>;
+    }): Promise<unknown>;
+  };
+  onRoleRemoved?: (threadId: string, at: number) => void;
+  t?: () => T;
+  now?: () => number;
+  log?: { warn?(msg: string): void };
+}) {
+  const { store, bbCli, threads } = deps;
+  const now = deps.now ?? Date.now;
+  const t = () => deps.t?.() ?? T_RU;
+  const rebindInFlight = new Map<string, Promise<RebindOutcome>>();
+  const rebindPendingAgain = new Map<
+    string,
+    { trigger: RebindTrigger; threadId: string | null }
+  >();
+  const lastReconcileNonRebound = new Map<string, string>();
+  const backgroundTasks = new Set<Promise<unknown>>();
+
+  const trackBg = (p: Promise<unknown>): void => {
+    backgroundTasks.add(p);
+    void p.finally(() => backgroundTasks.delete(p));
+  };
+
+  const listPendingHelperRebinds = (projectId?: string): PendingHelperRebindMark[] => {
+    const out: PendingHelperRebindMark[] = [];
+    for (const entry of store.metaListByPrefix("rebind_helper_pending:")) {
+      try {
+        const parsed = JSON.parse(entry.value) as Partial<PendingHelperRebindMark>;
+        if (
+          typeof parsed.helperId === "number" &&
+          typeof parsed.threadId === "string" &&
+          typeof parsed.fromThreadId === "string" &&
+          typeof parsed.toThreadId === "string" &&
+          typeof parsed.projectId === "string" &&
+          (projectId === undefined || parsed.projectId === projectId)
+        ) {
+          out.push(parsed as PendingHelperRebindMark);
+        }
+      } catch {}
+    }
+    return out;
+  };
+
+  const reparentPendingHelpers = async (marks: PendingHelperRebindMark[]): Promise<void> => {
+    for (const mark of marks) {
+      const metaKey = `rebind_helper_pending:${mark.helperId}`;
+      const helperRow = store.helper(mark.helperId);
+      if (
+        !helperRow ||
+        (helperRow.status !== "dispatching" && helperRow.status !== "running") ||
+        !helperRow.thread_id
+      ) {
+        store.metaDelete(metaKey);
+        continue;
+      }
+      try {
+        const info = await runJson<{
+          thread?: { parentThreadId?: string | null; parentNotifications?: string | null };
+        }>(bbCli, ["thread", "show", helperRow.thread_id, "--json"], {
+          timeoutMs: 10_000,
+        });
+        const thr = info?.thread;
+        if (!thr) {
+          deps.log?.warn?.(
+            `orchestrator: rebind helper#${mark.helperId}: thread show returned no payload`,
+          );
+          continue;
+        }
+        if (thr.parentThreadId === mark.toThreadId) {
+          store.metaDelete(metaKey);
+          continue;
+        }
+        if (thr.parentThreadId && thr.parentThreadId !== mark.fromThreadId) {
+          store.metaDelete(metaKey);
+          continue;
+        }
+        const mode = thr.parentNotifications;
+        if (mode !== "auto" && mode !== "off" && mode !== "stuck") {
+          deps.log?.warn?.(
+            `orchestrator: rebind helper#${mark.helperId}: unreadable parentNotifications (${String(mode)})`,
+          );
+          continue;
+        }
+        await runChecked(
+          bbCli,
+          [
+            "thread",
+            "update",
+            helperRow.thread_id,
+            "--parent-thread",
+            mark.toThreadId,
+            "--parent-notifications",
+            mode,
+          ],
+          { timeoutMs: 10_000 },
+        );
+        store.metaDelete(metaKey);
+      } catch (e) {
+        deps.log?.warn?.(
+          `orchestrator: rebind helper#${mark.helperId} reparent: ${describeError(e)}`,
+        );
+      }
+    }
+  };
+
+  const emitRebindEvent = (
+    projectId: string,
+    trigger: RebindTrigger,
+    outcome: Exclude<RebindOutcome["outcome"], "nothing">,
+    fromThreadIds: string[],
+    toThreadId: string | null,
+    rebound: RebindOutcome["rebound"],
+    skippedNoProject: number,
+    candidates: number,
+  ): void => {
+    if (outcome === "rebound") {
+      lastReconcileNonRebound.delete(projectId);
+    } else {
+      const sig = JSON.stringify([outcome, [...fromThreadIds].sort(), candidates]);
+      if (trigger === "reconcile" && lastReconcileNonRebound.get(projectId) === sig) {
+        return;
+      }
+      lastReconcileNonRebound.set(projectId, sig);
+    }
+    store.recordTaskEvent(
+      "coordinator.rebind",
+      {
+        projectId,
+        project: projectId,
+        trigger,
+        outcome,
+        fromThreadIds,
+        toThreadId,
+        rebound,
+        skippedNoProject,
+        candidates,
+      },
+      now(),
+    );
+  };
+
+  const runRebindOnce = async (input: {
+    projectId: string;
+    trigger: RebindTrigger;
+    threadId: string | null;
+  }): Promise<RebindOutcome> => {
+    const { projectId, trigger } = input;
+    const dtoCache = new Map<
+      string,
+      (KeepAliveThreadDto & { title?: string | null }) | null
+    >();
+    const getThreadCached = async (
+      tid: string,
+    ): Promise<(KeepAliveThreadDto & { title?: string | null }) | null> => {
+      if (dtoCache.has(tid)) return dtoCache.get(tid) ?? null;
+      try {
+        const dto = await threads.get({ threadId: tid });
+        dtoCache.set(tid, dto);
+        return dto;
+      } catch (e) {
+        if (isThreadGoneError(e)) {
+          dtoCache.set(tid, null);
+          return null;
+        }
+        throw e;
+      }
+    };
+
+    try {
+      // Step 1: resolve fallback projects for detached rows with project_id IS NULL.
+      const fallbackProjects = new Map<string, string | null>();
+      for (const tid of store.detachedNullProjectThreadIds()) {
+        let dtoPid: string | null = null;
+        try {
+          const dto = await getThreadCached(tid);
+          dtoPid = dto?.projectId?.trim() || null;
+        } catch {
+          dtoPid = null;
+        }
+        const resolved = dtoPid ?? (store.threadFacts(tid)?.projectId?.trim() || null);
+        fallbackProjects.set(tid, resolved);
+      }
+
+      const fromThreadIds = store.detachedCoordinatorIds(projectId, fallbackProjects);
+      const skippedNoProject = store.countDetachedSkippedNoProject(fallbackProjects);
+      const pendingMarks = listPendingHelperRebinds(projectId);
+
+      if (fromThreadIds.length === 0) {
+        if (pendingMarks.length > 0) {
+          await reparentPendingHelpers(pendingMarks);
+        }
+        return {
+          outcome: "nothing",
+          toThreadId: null,
+          fromThreadIds: [],
+          rebound: { ...ZERO_REBOUND },
+          skippedNoProject,
+        };
+      }
+
+      // Step 2: find live visible root orchestrator candidates of projectId (sequential, no parallel SDK calls).
+      const orphanSet = new Set(fromThreadIds);
+      const candidates: Array<{
+        id: string;
+        dto: KeepAliveThreadDto & { title?: string | null };
+      }> = [];
+      let deferred = false;
+      for (const id of store.orchestratorThreadIds()) {
+        if (orphanSet.has(id)) continue;
+        if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
+        const knownPid = store.threadFacts(id)?.projectId?.trim() || null;
+        if (knownPid && knownPid !== projectId) continue;
+        let dto: (KeepAliveThreadDto & { title?: string | null }) | null;
+        try {
+          dto = await getThreadCached(id);
+        } catch (e) {
+          deps.log?.warn?.(
+            `orchestrator: rebind candidate read ${id}: ${describeError(e)}`,
+          );
+          deferred = true;
+          break;
+        }
+        if (!dto) continue;
+        if (
+          !coordinatorAllowed(
+            { threadId: id, parentThreadId: dto.parentThreadId ?? null },
+            rpcRoleProbes(store),
+          )
+        ) {
+          continue;
+        }
+        if (
+          !isVisibleRootDto(dto, {
+            allowOwnRootOrchestrator: true,
+            allowHandoffSuccessor: store.handoffInherited(id),
+          })
+        ) {
+          continue;
+        }
+        if (dto.projectId !== projectId) continue;
+        candidates.push({ id, dto });
+      }
+
+      if (deferred) {
+        emitRebindEvent(
+          projectId,
+          trigger,
+          "deferred",
+          fromThreadIds,
+          null,
+          { ...ZERO_REBOUND },
+          skippedNoProject,
+          candidates.length,
+        );
+        return {
+          outcome: "deferred",
+          toThreadId: null,
+          fromThreadIds,
+          rebound: { ...ZERO_REBOUND },
+          skippedNoProject,
+        };
+      }
+      if (candidates.length === 0) {
+        emitRebindEvent(
+          projectId,
+          trigger,
+          "no-coordinator",
+          fromThreadIds,
+          null,
+          { ...ZERO_REBOUND },
+          skippedNoProject,
+          0,
+        );
+        return {
+          outcome: "no-coordinator",
+          toThreadId: null,
+          fromThreadIds,
+          rebound: { ...ZERO_REBOUND },
+          skippedNoProject,
+        };
+      }
+      if (candidates.length > 1) {
+        emitRebindEvent(
+          projectId,
+          trigger,
+          "ambiguous",
+          fromThreadIds,
+          null,
+          { ...ZERO_REBOUND },
+          skippedNoProject,
+          candidates.length,
+        );
+        return {
+          outcome: "ambiguous",
+          toThreadId: null,
+          fromThreadIds,
+          rebound: { ...ZERO_REBOUND },
+          skippedNoProject,
+        };
+      }
+
+      const target = candidates[0]!;
+
+      // Step 3: single SQLite transaction across all orphans.
+      const txResult = store.inTransaction(() => {
+        if (
+          store.threadRole(target.id)?.role !== "orchestrator" ||
+          store.byThreadId(target.id) != null ||
+          store.helperByThreadId(target.id) != null
+        ) {
+          return { deferred: true as const };
+        }
+        for (const from of fromThreadIds) {
+          if (!store.isRoleDetached(from)) {
+            return { deferred: true as const };
+          }
+        }
+        const totals = { ...ZERO_REBOUND };
+        const keys = new Set<string>();
+        const newMarks: PendingHelperRebindMark[] = [];
+        for (const from of fromThreadIds) {
+          const nullProjectOf = fallbackProjects.has(from)
+            ? fallbackProjects.get(from) ?? null
+            : (store.threadFacts(from)?.projectId ?? null);
+          const part = store.rebindCoordinatorDetailed(from, target.id, {
+            projectId,
+            nullProjectOf,
+            worktrees: false,
+          });
+          totals.delegations += part.delegations;
+          totals.releases += part.releases;
+          totals.helpers += part.helpers;
+          totals.tasks += part.tasks;
+          for (const k of part.taskKeys) keys.add(k);
+          for (const h of part.movedHelpers) {
+            if (h.thread_id && h.caller_thread_id === from) {
+              const mark: PendingHelperRebindMark = {
+                helperId: h.id,
+                threadId: h.thread_id,
+                fromThreadId: from,
+                toThreadId: target.id,
+                projectId,
+              };
+              store.metaSet(`rebind_helper_pending:${h.id}`, JSON.stringify(mark));
+              newMarks.push(mark);
+            }
+          }
+        }
+        return {
+          deferred: false as const,
+          rebound: totals,
+          taskKeys: [...keys],
+          newMarks,
+        };
+      });
+
+      if (txResult.deferred) {
+        emitRebindEvent(
+          projectId,
+          trigger,
+          "deferred",
+          fromThreadIds,
+          null,
+          { ...ZERO_REBOUND },
+          skippedNoProject,
+          1,
+        );
+        return {
+          outcome: "deferred",
+          toThreadId: null,
+          fromThreadIds,
+          rebound: { ...ZERO_REBOUND },
+          skippedNoProject,
+        };
+      }
+
+      // Step 4: reparent moved helper child threads (+ any previously pending marks).
+      await reparentPendingHelpers(listPendingHelperRebinds(projectId));
+
+      // Step 5: send one summary line to the new coordinator if any rows moved.
+      const totalMoved =
+        txResult.rebound.delegations +
+        txResult.rebound.releases +
+        txResult.rebound.helpers +
+        txResult.rebound.tasks;
+      if (totalMoved > 0 && !store.isRoleDetached(target.id)) {
+        const titles: string[] = [];
+        for (const from of fromThreadIds) {
+          try {
+            const dto = await getThreadCached(from);
+            const title = dto?.title?.trim();
+            if (title && !titles.includes(title)) titles.push(title);
+          } catch {}
+        }
+        const fromLabel = titles.length ? titles.join(", ") : t()("rebind.fromFallback");
+        const keysLabel = txResult.taskKeys.slice(0, 10).join(", ") || "—";
+        const summary = t()("rebind.summary", {
+          from: fromLabel,
+          delegations: txResult.rebound.delegations,
+          releases: txResult.rebound.releases,
+          helpers: txResult.rebound.helpers,
+          tasks: txResult.rebound.tasks,
+          keys: keysLabel,
+        }).slice(0, 400);
+        try {
+          await threads.send({
+            threadId: target.id,
+            mode: "queue-if-active",
+            input: [{ type: "text", text: `[orchestrator] ${summary}`, mentions: [] }],
+          });
+        } catch (e) {
+          deps.log?.warn?.(
+            `orchestrator: rebind summary send to ${target.id}: ${describeError(e)}`,
+          );
+        }
+      }
+
+      // Step 6: emit coordinator.rebind.
+      emitRebindEvent(
+        projectId,
+        trigger,
+        "rebound",
+        fromThreadIds,
+        target.id,
+        txResult.rebound,
+        skippedNoProject,
+        1,
+      );
+      return {
+        outcome: "rebound",
+        toThreadId: target.id,
+        fromThreadIds,
+        rebound: txResult.rebound,
+        skippedNoProject,
+      };
+    } catch (e) {
+      deps.log?.warn?.(
+        `orchestrator: rebindProjectCoordinatorWork(${projectId}): ${describeError(e)}`,
+      );
+      emitRebindEvent(
+        projectId,
+        trigger,
+        "deferred",
+        [],
+        null,
+        { ...ZERO_REBOUND },
+        0,
+        0,
+      );
+      return {
+        outcome: "deferred",
+        toThreadId: null,
+        fromThreadIds: [],
+        rebound: { ...ZERO_REBOUND },
+        skippedNoProject: 0,
+      };
+    }
+  };
+
+  const rebindProjectCoordinatorWork = (input: {
+    projectId: string;
+    trigger: RebindTrigger;
+    threadId: string | null;
+  }): Promise<RebindOutcome> => {
+    const existing = rebindInFlight.get(input.projectId);
+    if (existing) {
+      rebindPendingAgain.set(input.projectId, {
+        trigger: input.trigger,
+        threadId: input.threadId,
+      });
+      return existing;
+    }
+    const run = (async (): Promise<RebindOutcome> => {
+      try {
+        let outcome = await runRebindOnce(input);
+        while (rebindPendingAgain.has(input.projectId)) {
+          const next = rebindPendingAgain.get(input.projectId)!;
+          rebindPendingAgain.delete(input.projectId);
+          const follow = await runRebindOnce({
+            projectId: input.projectId,
+            trigger: next.trigger,
+            threadId: next.threadId,
+          });
+          if (outcome.outcome === "nothing" || follow.outcome === "rebound") {
+            outcome = follow;
+          }
+        }
+        return outcome;
+      } finally {
+        rebindInFlight.delete(input.projectId);
+      }
+    })();
+    rebindInFlight.set(input.projectId, run);
+    return run;
+  };
+
+  const reconcileCoordinatorRebinds = async (
+    trigger: "startup" | "reconcile",
+  ): Promise<void> => {
+    const orphans = store.detachedCoordinatorIds();
+    const pendingHelpers = listPendingHelperRebinds();
+    if (orphans.length === 0 && pendingHelpers.length === 0) return;
+    const projects = new Set<string>();
+    for (const pair of orphans) {
+      if (pair.projectId) projects.add(pair.projectId);
+    }
+    for (const mark of pendingHelpers) {
+      if (mark.projectId) projects.add(mark.projectId);
+    }
+    for (const projectId of projects) {
+      await rebindProjectCoordinatorWork({
+        projectId,
+        trigger,
+        threadId: null,
+      }).catch((e) =>
+        deps.log?.warn?.(
+          `orchestrator: reconcile rebind (${projectId}): ${describeError(e)}`,
+        ),
+      );
+    }
+  };
+
+  const resolveThreadProject = async (threadId: string): Promise<string | null> => {
+    try {
+      const dto = await threads.get({ threadId });
+      if (dto?.projectId?.trim()) return dto.projectId.trim();
+    } catch {}
+    return store.threadFacts(threadId)?.projectId?.trim() || null;
+  };
+
+  const afterRoleWrite = (input: AfterRoleWriteInput): void => {
+    const { threadId, previous, role, actor } = input;
+    const at = now();
+    if (role === "none") {
+      store.metaSet(`role_removed:${threadId}`, String(at));
+      deps.onRoleRemoved?.(threadId, at);
+      for (const d of store.listActive()) {
+        if (d.coordinator_thread_id === threadId) {
+          store.clearSetupError(d.id, "attach-verified");
+        }
+      }
+      if (previous === "orchestrator") {
+        trackBg(
+          (async () => {
+            const projects = new Set<string>();
+            const ownPid = await resolveThreadProject(threadId);
+            if (ownPid) projects.add(ownPid);
+            for (const pair of store.detachedCoordinatorIds()) {
+              if (pair.coordinatorThreadId === threadId && pair.projectId) {
+                projects.add(pair.projectId);
+              }
+            }
+            for (const projectId of projects) {
+              await rebindProjectCoordinatorWork({
+                projectId,
+                trigger: "role-removed",
+                threadId,
+              });
+            }
+          })().catch((e) =>
+            deps.log?.warn?.(
+              `orchestrator: afterRoleWrite role-removed(${threadId}): ${describeError(e)}`,
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    if (role === "orchestrator" && actor !== "failover") {
+      trackBg(
+        (async () => {
+          const projectId = await resolveThreadProject(threadId);
+          if (!projectId) return;
+          await rebindProjectCoordinatorWork({
+            projectId,
+            trigger: "role-assigned",
+            threadId,
+          });
+        })().catch((e) =>
+          deps.log?.warn?.(
+            `orchestrator: afterRoleWrite role-assigned(${threadId}): ${describeError(e)}`,
+          ),
+        ),
+      );
+    }
+  };
+
+  const waitForBackground = async (): Promise<void> => {
+    while (backgroundTasks.size > 0) {
+      await Promise.allSettled([...backgroundTasks]);
+    }
+  };
+
+  return {
+    rebindProjectCoordinatorWork,
+    reconcileCoordinatorRebinds,
+    afterRoleWrite,
+    waitForBackground,
+  };
+}
+
 export function threadRoleRpc(
   store: DelegationStore,
   deps?: {
@@ -744,6 +1388,7 @@ export function threadRoleRpc(
      * error refuses a coordinator pick. Absent — `thread_facts`. */
     getThread?(threadId: string): Promise<RoleThreadFacts>;
     userThreadPlugins?: ExecutorProbes["userThreadPlugins"];
+    afterRoleWrite?(input: AfterRoleWriteInput): void;
     log?: { warn?(message: string): void };
   },
 ) {
@@ -920,6 +1565,7 @@ export function threadRoleRpc(
         }
       }
       const pack = resolved ? { packId: resolved.packId, rev: resolved.revId } : null;
+      const previous = store.threadRole(threadId)?.role ?? null;
       if (dto) {
         store.noteThreadSeen(
           threadId, undefined, dto.projectId ?? known?.projectId ?? null, dto.parentThreadId,
@@ -941,6 +1587,12 @@ export function threadRoleRpc(
             ),
           );
       }
+      deps?.afterRoleWrite?.({
+        threadId,
+        previous,
+        role: base,
+        actor: "ui",
+      });
       return { ok: true as const };
     },
   };
@@ -1517,11 +2169,16 @@ export async function createPlugin(
     const checkLive = opts.isLive ?? threadIsLive;
     if (!scoped && opts.hostId == null) {
       const lastOwner = store.metaGet("last_owner_thread_id")?.trim() || "";
-      if (lastOwner && !excluded.has(lastOwner)) {
-        const ownerLive = opts.isLive
-          ? await opts.isLive(lastOwner)
-          : await ownerThreadIsLive(lastOwner);
-        if (ownerLive) return lastOwner;
+      if (lastOwner) {
+        if (store.isRoleDetached(lastOwner)) {
+          store.metaDelete("last_owner_thread_id");
+          store.metaDelete("last_owner_message_at");
+        } else if (!excluded.has(lastOwner)) {
+          const ownerLive = opts.isLive
+            ? await opts.isLive(lastOwner)
+            : await ownerThreadIsLive(lastOwner);
+          if (ownerLive) return lastOwner;
+        }
       }
     }
     const activeCandidates =
@@ -1959,12 +2616,14 @@ export async function createPlugin(
   bb.events.on("message.dispatched", ({ entry }) => {
     if (!isRealOwnerDispatchedEntry(entry)) return;
     const threadId = entry.threadId.trim();
+    if (store.isRoleDetached(threadId)) return;
     const seq = ++ownerDispatchSeq;
     const at = now();
     void bb.sdk.threads
       .get({ threadId })
       .then((dto) => {
         if (seq < appliedOwnerDispatchSeq) return;
+        if (store.isRoleDetached(threadId)) return;
         const allowOwnRootOrchestrator =
           resolveLocalRootRole(store, threadId) === "orchestrator";
         if (
@@ -2154,6 +2813,7 @@ export async function createPlugin(
         {
           store,
           send: async (threadId, text) => {
+            if (store.isRoleDetached(threadId)) return;
             await bb.sdk.threads.send({
               threadId,
               mode: "queue-if-active",
@@ -2806,6 +3466,7 @@ export async function createPlugin(
       // документа в снимке доверия.
       hooksRaw: currentSettings.eventHooks ?? "",
       send: async (threadId, text) => {
+        if (store.isRoleDetached(threadId)) return;
         await bb.sdk.threads.send({
           threadId,
           mode: "queue-if-active",
@@ -3447,6 +4108,21 @@ export async function createPlugin(
     };
   };
 
+  let keepAliveServiceRef: KeepAliveService | undefined;
+  const coordinatorRebinder = createCoordinatorRebinder({
+    store,
+    bbCli,
+    threads: {
+      get: (a) => bb.sdk.threads.get(a as never) as Promise<never>,
+      send: (a) => bb.sdk.threads.send(a as never) as Promise<unknown>,
+    },
+    onRoleRemoved: (threadId, at) => keepAliveServiceRef?.onRoleRemoved(threadId, at),
+    t: () => t,
+    now,
+    log: bb.log,
+  });
+  const afterRoleWrite = coordinatorRebinder.afterRoleWrite;
+
   const helperThreads: HelperThreads = {
     get: (a) => bb.sdk.threads.get(a),
     spawn: (a) =>
@@ -3515,6 +4191,7 @@ export async function createPlugin(
         },
         probes,
       ),
+    afterRoleWrite,
     t,
   };
   const helper = (input: Parameters<typeof runHelper>[0]) =>
@@ -3529,14 +4206,16 @@ export async function createPlugin(
     loadPolicyForProject: (pid: string | null | undefined) =>
       loadPolicyForProject(pid, false),
     policyForProject,
-    callerSend: async (threadId, text) =>
-      bb.sdk.threads.send({
+    callerSend: async (threadId, text) => {
+      if (store.isRoleDetached(threadId)) return;
+      return bb.sdk.threads.send({
         threadId,
         mode: "queue-if-active",
         input: [
           { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
         ],
-      }),
+      });
+    },
   });
   // §19.1 cascade & §6.1 п.1 (PLUG-486): a delegation leaving the active statuses
   // releases its remote delegate slot idempotently and cancels its helpers.
@@ -3778,7 +4457,7 @@ export async function createPlugin(
     // `req.requestedBy` проходил по одной проверке живости.
     let projectCoordinators: Set<string> | undefined;
     for (const threadId of new Set(extraThreads)) {
-      if (!threadId || targets.has(threadId)) continue;
+      if (!threadId || targets.has(threadId) || store.isRoleDetached(threadId)) continue;
       const fact = await threadFact(threadId);
       if (!fact) continue;
       const projectId = opts.projectId;
@@ -3812,6 +4491,7 @@ export async function createPlugin(
     }
     let delivered = false;
     for (const threadId of targets) {
+      if (store.isRoleDetached(threadId)) continue;
       try {
         await bb.sdk.threads.send({
           threadId,
@@ -5042,7 +5722,7 @@ export async function createPlugin(
       }
     }
     const targets = [...new Set([...(ownerThread ? [ownerThread] : []), ...callers])].filter(
-      (x) => x !== threadId,
+      (x) => x !== threadId && !store.isRoleDetached(x),
     );
     if (!targets.length) {
       bb.log.warn(`orchestrator: checkout-notice не доставлена без живых адресатов: ${line}`);
@@ -5206,8 +5886,7 @@ export async function createPlugin(
     },
     send: (a) => bb.sdk.threads.send(a as never),
     stop: (a) => bb.sdk.threads.stop(a),
-    archive: (a) => bb.sdk.threads.archive(a),
-    updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a),
+    updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
     output: (a) => bb.sdk.threads.output(a),
     update: (a) => bb.sdk.threads.update(a as never),
     // §4 r30 (е 4): the own-spawn label lookup for `dispatching` rows
@@ -6180,6 +6859,7 @@ export async function createPlugin(
     t,
     now,
     coordinatorWorktreeStore: worktreeStore,
+    afterRoleWrite,
     serverCapabilities,
     store,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
@@ -6269,6 +6949,7 @@ export async function createPlugin(
     now,
     log: bb.log,
   });
+  keepAliveServiceRef = keepAliveService;
 
   let watchdogSubscribed = false;
   let serviceRunning = false;
@@ -6482,6 +7163,7 @@ export async function createPlugin(
       // plugin start — outside `beat`/`enqueue`: git+network must not
       // serialize against dispatch/finalize.
       run(live(() => watchdog.reconcileHistory()));
+      run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("startup")));
       maybeCheckPresets();
       const reconcileTimer = setInterval(() => {
         void keepAliveService.keepAliveUsageRefresh().catch((e) =>
@@ -6505,6 +7187,7 @@ export async function createPlugin(
         // `enqueue`, single-flight inside the watchdog.
         run(live(() => watchdog.reconcileUpstream()));
         run(live(() => watchdog.reconcileCoordinatorFailovers()));
+        run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("reconcile")));
         maybeCheckPresets();
       }, 60_000);
       const timersTimer = setInterval(
@@ -6766,6 +7449,7 @@ export async function createPlugin(
     updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
     getThread: roleThreadFacts,
     userThreadPlugins: userPlugins,
+    afterRoleWrite,
     log: bb.log,
   });
   bb.rpc.register(rpcContract, {
@@ -9511,6 +10195,7 @@ export async function createPlugin(
             getThread: (threadId) => bb.sdk.threads.get({ threadId }),
             updatePluginMetadata: async (input) =>
               bb.sdk.threads.updatePluginMetadata(input as never),
+            afterRoleWrite,
             loadPolicy: () => policyLoad.policy,
             policyForProject: (pid) => {
               try {

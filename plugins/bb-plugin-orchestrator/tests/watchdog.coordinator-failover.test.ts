@@ -5,6 +5,8 @@ import Database from "better-sqlite3";
 import type { BbCliResult } from "../src/bb-cli.js";
 import type { CoordinatorFailoverConfig, Policy } from "../src/policy.js";
 import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
+import { KeepAliveService } from "../src/keepalive.js";
+import { T_RU } from "../src/i18n/index.js";
 import {
   createWatchdog,
   noteCoordinatorFailoverPolicy,
@@ -60,13 +62,44 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
   };
   let beforeStop: ((id: string) => Promise<void>) | undefined;
   let getError: Error | undefined;
+  let metadataError: ((threadId: string) => Error | undefined) | undefined;
   let journalError: Error | undefined;
   let beforeEvents: (() => Promise<void>) | undefined;
   let notifyMode: string | undefined = "stuck";
   let retryPending = false;
   let failCancel = false;
+  const sends: Array<{ threadId: string; text: string }> = [];
+  const keepAlive = new KeepAliveService({
+    store,
+    threads: {
+      get: async ({ threadId }) => threads.get(threadId) as never,
+      context: async () => ({}) as never,
+      defaultExecutionOptions: async () => null,
+      compact: async () => { calls.push("keepalive-compact"); return {} as never; },
+      markRead: async () => {},
+      send: async () => { calls.push("keepalive-send"); return {} as never; },
+      events: { list: async () => [] },
+    },
+    trackerTaskClosed: () => false,
+    keepAliveRaw: () => JSON.stringify({ enabled: true }),
+    cacheProfilesRaw: () => "{}",
+    t: T_RU,
+    now: () => now,
+  });
   const deps: WatchdogDeps = {
     store, coordinatorWorktreeStore: copies,
+    afterRoleWrite(input) {
+      calls.push(`afterRoleWrite:${input.threadId}:${input.role}:${input.actor}`);
+      if (input.role === "none") {
+        store.metaSet(`role_removed:${input.threadId}`, String(now));
+        keepAlive.onRoleRemoved(input.threadId, now);
+        for (const d of store.listActive()) {
+          if (d.coordinator_thread_id === input.threadId) {
+            store.clearSetupError(d.id, "attach-verified");
+          }
+        }
+      }
+    },
     now: () => now,
     experimentalDataDir: "/tmp/bb-test-data",
     policy: () => policy,
@@ -110,21 +143,26 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
         return journals;
       } },
       queuedMessages: { list: async () => [] },
-      send: async () => ({}), output: async () => null, update: async () => ({}),
-      updatePluginMetadata: async ({ threadId, pluginId, set }) => {
+      send: async ({ threadId, input }) => {
+        const text = Array.isArray(input)
+          ? String((input[0] as { text?: string } | undefined)?.text ?? "")
+          : "";
+        sends.push({ threadId, text });
+        return {};
+      },
+      output: async () => null, update: async () => ({}),
+      updatePluginMetadata: async ({ threadId, pluginId, set, remove }) => {
         assert.equal(pluginId, "orchestrator");
-        calls.push("metadata:" + threadId + ":" + set.role);
+        const err = metadataError?.(threadId);
+        if (err) throw err;
+        if (set?.role) calls.push("metadata:" + threadId + ":" + set.role);
+        if (remove?.length) calls.push("metadata-remove:" + threadId + ":" + remove.join(","));
       },
       stop: async ({ threadId }) => {
         calls.push("stop:" + threadId);
         const dto = threads.get(threadId);
         if (dto) dto.status = "idle";
         await beforeStop?.(threadId);
-      },
-      archive: async ({ threadId }) => {
-        calls.push("archive:" + threadId);
-        const dto = threads.get(threadId);
-        if (dto) dto.archivedAt = now;
       },
       list: async ({ parentThreadId, includeHidden, offset, limit }) => {
         calls.push("list:" + parentThreadId);
@@ -160,7 +198,7 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
   noteCoordinatorFailoverPolicy(store, policy, now);
   let watchdog = createWatchdog(deps);
   return {
-    db, store, copies, policy, threads, root, calls, commands, history, warnings,
+    db, store, copies, policy, threads, root, calls, commands, history, warnings, sends, keepAlive,
     get watchdog() { return watchdog; },
     restart() { watchdog = createWatchdog(deps); },
     now: () => now,
@@ -175,6 +213,7 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
     payloads: (kind = "coordinator.failover") => store.listEvents(kind).map((row) => JSON.parse(row.payload)),
     setJournal(rows: WatchdogThreadEvent[]) { journals = rows; },
     setGetError(error?: Error) { getError = error; },
+    setMetadataError(fn?: (threadId: string) => Error | undefined) { metadataError = fn; },
     setJournalError(error?: Error) { journalError = error; },
     setBeforeEvents(cb: typeof beforeEvents) { beforeEvents = cb; },
     setBeforeStop(cb: typeof beforeStop) { beforeStop = cb; },
@@ -186,7 +225,7 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
   };
 }
 
-test("PLUG-523 (C4) rebinds open work, preserves child notifications and archives after moving children", async (t) => {
+test("PLUG-523 (C4) rebinds open work, preserves child notifications and detaches after moving children", async (t) => {
   const h = harness(t, { chain: [
     { provider: "codex" }, { provider: "claude-code", model: "held-model" },
     { provider: "agy", model: "gemini-4-neon", effort: "high" },
@@ -265,11 +304,20 @@ test("PLUG-523 (C4) rebinds open work, preserves child notifications and archive
   assert.ok(h.calls.indexOf("retry-status") < h.calls.indexOf("stop:" + ROOT));
   assert.ok(h.calls.indexOf("stop:" + ROOT) < h.calls.indexOf("handoff:agy"));
   assert.ok(h.calls.indexOf("show:thr_child") < h.calls.indexOf("update:thr_child"));
-  assert.ok(h.calls.indexOf("update:thr_child") < h.calls.indexOf("archive:" + ROOT));
+  assert.ok(h.calls.indexOf("update:thr_child") < h.calls.indexOf("metadata-remove:" + ROOT + ":role,rolePack"));
   assert.ok(!h.calls.includes("show:thr_archived"));
+  assert.equal(h.store.threadRole(ROOT)?.role, "none");
+  assert.equal(h.store.threadRole(ROOT)?.source, "delegate");
+  assert.equal(h.store.isRoleDetached(ROOT), true);
+  assert.equal(h.store.roleExplicitlyRemoved(ROOT), true);
+  assert.ok(h.calls.includes("afterRoleWrite:" + ROOT + ":none:failover"));
+  assert.notEqual(h.store.metaGet("role_removed:" + ROOT), undefined);
   const [payload] = h.payloads();
   assert.deepEqual(payload.rebound, { delegations: 3, releases: 3, helpers: 1, tasks: 1, worktrees: 1 });
-  assert.equal(payload.archived, true);
+  assert.equal(payload.detached, true);
+  assert.equal(payload.liveChildren, 0);
+  assert.equal("archived" in payload, false);
+  assert.equal(payload.reason, "quota");
   assert.equal(payload.project, PROJECT);
   assert.equal(payload.toThreadId, NEXT);
   const [run] = h.db.prepare("SELECT env FROM command_runs").all() as { env: string }[];
@@ -318,20 +366,29 @@ test("PLUG-523 (C4) recognises live and journal quota signatures and buffers a s
   assert.equal(h.handoffs().length, 1);
 });
 
-test("PLUG-523 (C4) returns the interim copy before archive and tries the next trusted provider", async (t) => {
+test("PLUG-523 (C4) returns the interim copy before detach and tries the next trusted provider", async (t) => {
   const h = harness(t, { chain: [{ provider: "agy" }, { provider: "claude-code" }] });
   const interim = "thr_interim";
+  h.threads.set(interim, {
+    id: interim, status: "idle", projectId: PROJECT, providerId: "agy",
+    createdAt: AT, visibility: "visible", parentThreadId: null,
+  });
   const bind = { projectId: PROJECT, envId: "env_reuse" };
   const copy = h.copies.register({ ...bind, coordinatorThreadId: ROOT }, AT);
   h.setHandoff(async (provider) => {
     const isIntermediate = provider === "agy";
     const target = isIntermediate ? interim : NEXT;
-    h.store.setThreadRole(target, "orchestrator", "owner");
+    if (!isIntermediate) {
+      h.store.setThreadRole(target, "orchestrator", "owner");
+    }
     h.store.metaSet("handoff_role:" + target, JSON.stringify({ via: "attachment", source: ROOT, at: AT }));
     if (!isIntermediate) {
       assert.equal(h.copies.byId(copy.id)?.coordinator_thread_id, ROOT);
       assert.equal(h.copies.byId(copy.id)?.state, "active");
-      assert.ok(h.calls.includes("archive:" + interim));
+      assert.equal(h.store.threadRole(interim)?.role, "none");
+      assert.equal(h.store.threadRole(interim)?.source, "delegate");
+      assert.ok(h.calls.includes("metadata-remove:" + interim + ":role,rolePack"));
+      assert.ok(h.calls.includes("afterRoleWrite:" + interim + ":none:failover"));
     }
     h.copies.register({ ...bind, coordinatorThreadId: target }, AT);
     if (isIntermediate) h.copies.setState(copy.id, "remove_pending", null, AT);
@@ -345,12 +402,15 @@ test("PLUG-523 (C4) returns the interim copy before archive and tries the next t
   assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy", "claude-code"]);
   assert.equal(h.copies.byId(copy.id)?.coordinator_thread_id, NEXT);
   assert.equal(h.store.handoffRoleMark(interim)?.via, "unresolved");
+  assert.equal(h.store.threadRole(interim)?.role, "none");
+  assert.equal(h.store.threadRole(interim)?.source, "delegate");
+  assert.equal(h.store.roleExplicitlyRemoved(interim), true);
   assert.equal(h.lock(interim).state, "failed");
-  assert.ok(h.calls.indexOf("stop:" + interim) < h.calls.indexOf("archive:" + interim));
+  assert.ok(h.calls.indexOf("stop:" + interim) < h.calls.indexOf("metadata-remove:" + interim + ":role,rolePack"));
   assert.equal(h.payloads()[0]?.toProvider, "claude-code");
 });
 
-test("PLUG-523 (C4/C5) recovers a confirmed handing-off record without a fresh handoff or a second archive", async (t) => {
+test("PLUG-523 (C4/C5) recovers a confirmed handing-off record without a fresh handoff or duplicate role write", async (t) => {
   for (const kind of ["archived", "deleted", "missing", "temporary", "idle"] as const) {
     await t.test(kind, async (t) => {
       const h = harness(t);
@@ -368,7 +428,7 @@ test("PLUG-523 (C4/C5) recovers a confirmed handing-off record without a fresh h
       h.restart();
       await h.scan();
       assert.equal(h.handoffs().length, 0);
-      assert.equal(h.calls.includes("archive:" + ROOT), kind === "idle");
+      assert.equal(h.calls.includes("metadata-remove:" + ROOT + ":role,rolePack"), kind === "idle");
       assert.equal(h.store.threadRole(NEXT)?.role, "architect");
       if (kind === "temporary") {
         assert.equal(h.payloads().length, 0);
@@ -376,8 +436,12 @@ test("PLUG-523 (C4/C5) recovers a confirmed handing-off record without a fresh h
         h.setGetError();
         await h.scan();
       }
+      assert.equal(h.store.threadRole(ROOT)?.role, "none");
+      assert.equal(h.store.threadRole(ROOT)?.source, "delegate");
       const [payload] = h.payloads();
-      assert.equal(payload.archived, true);
+      assert.equal(payload.detached, true);
+      assert.equal(payload.liveChildren, 0);
+      assert.equal("archived" in payload, false);
       assert.equal(payload.projectId, PROJECT);
       assert.equal(payload.project, PROJECT);
       assert.equal(payload.role, "architect");
@@ -388,19 +452,21 @@ test("PLUG-523 (C4/C5) recovers a confirmed handing-off record without a fresh h
   }
 });
 
-test("PLUG-523 (C4/C5) waits to archive if a child notification mode cannot be read", async (t) => {
+test("PLUG-523 (C4/C5) waits to detach if a child notification mode cannot be read", async (t) => {
   const h = harness(t);
   h.threads.set("thr_child", { id: "thr_child", parentThreadId: ROOT });
   h.setNotifyMode(undefined);
   await h.fail();
   assert.equal(h.lock().state, "handing-off");
-  assert.equal(h.calls.includes("archive:" + ROOT), false);
+  assert.equal(h.calls.includes("metadata-remove:" + ROOT + ":role,rolePack"), false);
   assert.equal(h.payloads().length, 0);
   h.setNotifyMode("off");
   h.restart();
   await h.scan();
   assert.equal(h.handoffs().length, 1);
-  assert.equal(h.payloads()[0]?.archived, true);
+  assert.equal(h.payloads()[0]?.detached, true);
+  assert.equal(h.payloads()[0]?.liveChildren, 0);
+  assert.equal("archived" in h.payloads()[0]!, false);
 });
 
 test("PLUG-523 (C5) leaves non-quota, pre-epoch and non-root threads alone", async (t) => {
@@ -533,7 +599,8 @@ test("PLUG-523 (C5) failed retry cancellation, stop or intermediate cleanup prev
       }
       await h.fail();
       assert.equal(h.handoffs().length, at === "intermediate" ? 1 : 0);
-      assert.ok(!h.calls.includes("archive:" + ROOT));
+      assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+      assert.ok(!h.calls.includes("metadata-remove:" + ROOT + ":role,rolePack"));
       if (at === "intermediate") {
         assert.equal(h.lock().reason, "intermediate-cleanup-failed");
         assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
@@ -553,7 +620,8 @@ test("PLUG-523 (C5) exhausted candidates retain the self-stopped lock until a re
       await h.fail();
       assert.equal(h.lock().reason, exit === 0 ? "handoff-unconfirmed" : "handoff-failed");
       assert.equal(h.lock().selfStopped, true);
-      assert.equal(h.calls.includes("archive:" + ROOT), false);
+      assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+      assert.equal(h.calls.includes("metadata-remove:" + ROOT + ":role,rolePack"), false);
       await h.scan();
       assert.equal(h.handoffs().length, 1);
       assert.equal(h.lock().state, "failed");
@@ -706,4 +774,178 @@ test("PLUG-539 (CR2) a pack coordinator's failover moves role and binding in one
       assert.equal(h.store.listEvents("role.inherited").length, 1);
     });
   }
+});
+
+test("PLUG-553 (§43.7 п.5) failover detaches predecessor without archive, preserves lineage, clears last_owner and sleeps keepalive", async (t) => {
+  const h = harness(t);
+  h.store.metaSet("handoff_role:" + ROOT, JSON.stringify({
+    via: "failover", source: "thr_grandparent", role: "orchestrator", at: AT - 120_000, listChecked: true,
+  }));
+  h.store.metaSet("last_owner_thread_id", ROOT);
+  h.store.metaSet("last_owner_message_at", String(AT - 5_000));
+  h.store.keepAliveUpsert({
+    thread_id: ROOT,
+    role: "orchestrator",
+    project_id: PROJECT,
+    mode: "warm",
+    warm_since: AT - 60_000,
+    last_human_turn_at: AT - 5_000,
+    ping_in_flight: 1,
+  }, AT - 5_000);
+
+  await h.fail();
+
+  assert.equal(h.store.threadRole(ROOT)?.role, "none");
+  assert.equal(h.store.threadRole(ROOT)?.source, "delegate");
+  assert.equal(h.store.isRoleDetached(ROOT), true);
+  assert.equal(h.store.roleExplicitlyRemoved(ROOT), true);
+  assert.equal(h.store.handoffInherited(ROOT), false);
+  assert.equal(h.store.handoffRoleMark(ROOT)?.via, "failover");
+  assert.equal(h.store.handoffRoleMark(ROOT)?.source, "thr_grandparent");
+  assert.deepEqual(h.store.coordinatorLineage(NEXT), [NEXT, ROOT, "thr_grandparent"]);
+  assert.equal(h.store.metaGet("last_owner_thread_id"), undefined);
+  assert.equal(h.store.metaGet("last_owner_message_at"), undefined);
+  assert.notEqual(h.store.metaGet("role_removed:" + ROOT), undefined);
+  assert.ok(h.calls.includes("metadata-remove:" + ROOT + ":role,rolePack"));
+  assert.ok(h.calls.includes("afterRoleWrite:" + ROOT + ":none:failover"));
+  const ka = h.store.keepAliveGet(ROOT);
+  assert.equal(ka?.mode, "asleep");
+  assert.equal(ka?.last_human_turn_at, null);
+  assert.equal(ka?.warm_since, null);
+  assert.equal(ka?.ping_in_flight, 0);
+  assert.ok(!h.calls.includes("keepalive-compact"));
+  assert.ok(!h.calls.includes("keepalive-send"));
+  const [payload] = h.payloads();
+  assert.equal(payload.detached, true);
+  assert.equal(payload.liveChildren, 0);
+  assert.equal("archived" in payload, false);
+
+  // Subsequent coordinatorPass / notifyCoordinator must send 0 messages to detached ROOT.
+  const leftover = h.store.insert({
+    taskKey: "FIX-99", coordinatorThreadId: ROOT, projectId: PROJECT,
+    level: "simple", route: "simple", preset: "simple", provider: "agy",
+  });
+  h.db.prepare("UPDATE delegations SET status = 'done', finished_at = ?, updated_at = ? WHERE id = ?")
+    .run(AT, AT, leftover.id);
+  h.sends.length = 0;
+  await h.watchdog.checkTimers();
+  assert.equal(h.sends.filter((s) => s.threadId === ROOT).length, 0);
+});
+
+test("PLUG-553 (§43.7 п.5) transient updatePluginMetadata error on T_bad blocks with intermediate-cleanup-failed", async (t) => {
+  const h = harness(t, { chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+  const interim = "thr_interim_err";
+  h.threads.set(interim, {
+    id: interim, status: "idle", projectId: PROJECT, providerId: "agy",
+    createdAt: AT, visibility: "visible", parentThreadId: null,
+  });
+  h.setMetadataError((tid) => (tid === interim ? new Error("transient rpc timeout") : undefined));
+  h.setHandoff(async () => {
+    h.history.unshift({
+      sourceThreadId: ROOT, targetThreadId: interim, at: AT, targetProvider: "agy", verification: "failed",
+    });
+    return ok();
+  });
+  await h.fail();
+  assert.equal(h.handoffs().length, 1);
+  assert.equal(h.lock().state, "failed");
+  assert.equal(h.lock().reason, "intermediate-cleanup-failed");
+  assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
+});
+
+test("PLUG-553 (§43.7 п.5) recovery on step 7.4 skips duplicate role.manual when role is already none", async (t) => {
+  const h = harness(t);
+  h.seedLock("handing-off", {
+    detectedAt: AT - 60_000, toProvider: "agy", model: "model", effort: "high", selfStopped: true, role: "orchestrator",
+  });
+  h.history.push({ sourceThreadId: ROOT, targetThreadId: NEXT, at: AT });
+  h.root.status = "idle";
+  h.store.setRoleManual(ROOT, "none", "watchdog", "delegate");
+  const manualBefore = h.store.listEvents("role.manual").length;
+  h.restart();
+  await h.scan();
+  assert.equal(h.store.listEvents("role.manual").length, manualBefore);
+  assert.equal(h.payloads().length, 1);
+  assert.equal(h.payloads()[0]?.detached, true);
+  assert.equal(h.lock().state, "done");
+});
+
+test("PLUG-553 (§43.7 п.5) child appearing after step 7.3 still detaches and sends wd.coordFailoverChildrenLeft push", async (t) => {
+  let listCount = 0;
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  t.after(() => db.close());
+  const store = new DelegationStore(db);
+  const copies = new CoordinatorWorktreeStore(db);
+  const policy: Policy = {
+    version: 1, levels: {}, routes: {},
+    coordinatorFailover: {
+      enabled: true, cooldownMinutes: 30, maxFailoversPerHour: 2,
+      chain: [{ provider: "agy" }],
+    },
+  };
+  store.setThreadRole(ROOT, "orchestrator", "owner");
+  noteCoordinatorFailoverPolicy(store, policy, AT);
+  const pushes: string[] = [];
+  const wd = createWatchdog({
+    store,
+    coordinatorWorktreeStore: copies,
+    afterRoleWrite(input) {
+      if (input.role === "none") store.metaSet(`role_removed:${input.threadId}`, String(AT));
+    },
+    now: () => AT,
+    policy: () => policy,
+    loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+    dispatch: async () => { throw new Error("unexpected"); },
+    finalize: async () => { throw new Error("unexpected"); },
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    threads: {
+      get: async ({ threadId }) => ({
+        id: threadId, status: "error", projectId: PROJECT, providerId: "codex",
+        createdAt: AT - 60_000, visibility: "visible", parentThreadId: null,
+      }),
+      events: { list: async () => [event("provider/error", AT, { message: QUOTA })] },
+      queuedMessages: { list: async () => [] },
+      send: async () => ({}),
+      output: async () => null,
+      update: async () => ({}),
+      updatePluginMetadata: async () => {},
+      stop: async () => {},
+      list: async ({ parentThreadId }) => {
+        if (parentThreadId !== ROOT) return [];
+        listCount++;
+        return listCount === 1
+          ? []
+          : [{ id: "thr_late_child", parentThreadId: ROOT, visibility: "hidden" }];
+      },
+    },
+    bbCli: {
+      run: async (args) => {
+        if (args[0] === "handoff" && args[1] !== "list") return ok();
+        if (args.join(" ") === "handoff list --json") {
+          return ok({ handoffs: [{ sourceThreadId: ROOT, targetThreadId: NEXT, at: AT, targetProvider: "agy" }] });
+        }
+        if (args[0] === "push-notifications") {
+          const bodyIdx = args.indexOf("--body");
+          if (bodyIdx >= 0) pushes.push(args[bodyIdx + 1] ?? "");
+          return ok();
+        }
+        return ok();
+      },
+    },
+  });
+  await wd.onThreadFailed(
+    { id: ROOT, status: "error", projectId: PROJECT, providerId: "codex", visibility: "visible", parentThreadId: null },
+    QUOTA,
+  );
+  await setImmediate();
+  assert.equal(store.threadRole(ROOT)?.role, "none");
+  assert.equal(store.threadRole(ROOT)?.source, "delegate");
+  const [payload] = store.listEvents("coordinator.failover").map((e) => JSON.parse(e.payload));
+  assert.equal(payload.detached, true);
+  assert.equal(payload.liveChildren, 1);
+  assert.equal(payload.reason, "quota");
+  assert.equal("archived" in payload, false);
+  assert.deepEqual(pushes, [T_RU("wd.coordFailoverChildrenLeft")]);
 });

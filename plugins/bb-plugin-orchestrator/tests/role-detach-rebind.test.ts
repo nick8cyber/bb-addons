@@ -1,0 +1,1597 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
+import Database from "better-sqlite3";
+import {
+  createFakePluginHost,
+  makeQueueEntry,
+} from "@get-bb/plugin-sdk/testing";
+import { makeTempDir } from "./helpers/temp.js";
+import {
+  CoordinatorWorktreeStore,
+  DelegationStore,
+  MIGRATIONS,
+} from "../src/store.js";
+import { KeepAliveService, resolveLocalRootRole, type KeepAliveThreadDto } from "../src/keepalive.js";
+import { createWatchdog } from "../src/watchdog.js";
+import { deliverReleaseNotice, runRelease } from "../src/release.js";
+import { parseReleaseConfig } from "../src/release-config.js";
+import { parsePolicy, type Policy } from "../src/policy.js";
+import { runMerge } from "../src/merge.js";
+import { createHelperWatchdog, runRoleSet, type HelperDeps } from "../src/helper.js";
+import { runRoleCli } from "../src/role-cli.js";
+import { runOrchestratorTell } from "../src/tell.js";
+import { runRunQueue } from "../src/workgraph.js";
+import { createCoordinatorRebinder, createPlugin, threadRoleRpc } from "../server.js";
+import { T_RU } from "../src/i18n/index.js";
+import type { BbCliResult } from "../src/bb-cli.js";
+
+const AT = 1_700_000_000_000;
+const PROJECT = "proj_alpha";
+const OTHER_PROJECT = "proj_beta";
+
+const ok = (payload?: unknown): BbCliResult => ({
+  exitCode: 0,
+  stdout: payload === undefined ? "" : JSON.stringify(payload),
+  stderr: "",
+});
+
+const notFoundErr = () =>
+  Object.assign(new Error("thread not found"), { code: "not_found" });
+
+function makeDb(t: TestContext) {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  t.after(() => db.close());
+  return {
+    db,
+    store: new DelegationStore(db),
+    copies: new CoordinatorWorktreeStore(db),
+  };
+}
+
+// ── И1: KeepAlive onRoleRemoved + rule 1a (§43.7 п.1, keepalive §36.14 п.4) ──
+
+test("PLUG-553 (И1) setThreadRole(none) sleeps warm Class A/B without compact, excludes until role returned, and handles handoff successor & CLI", async (t) => {
+  const { store } = makeDb(t);
+  let now = AT;
+  const compacts: string[] = [];
+  const sends: string[] = [];
+  const threads = new Map<string, KeepAliveThreadDto & { title?: string }>();
+  const makeDto = (
+    id: string,
+    extra: Partial<KeepAliveThreadDto & { title?: string }> = {},
+  ): KeepAliveThreadDto & { title?: string } => ({
+    id,
+    projectId: PROJECT,
+    status: "idle",
+    visibility: "visible",
+    parentThreadId: null,
+    sourceThreadId: null,
+    originPluginId: null,
+    providerId: "codex",
+    queuedMessageCount: 0,
+    ...extra,
+  });
+
+  threads.set("thr_classA", makeDto("thr_classA", { title: "Main coord" }));
+  threads.set("thr_classB", makeDto("thr_classB", { title: "Exec chat" }));
+  threads.set("thr_handoff", makeDto("thr_handoff", { originPluginId: "handoff", title: "Handoff coord" }));
+  threads.set("thr_hook_none", makeDto("thr_hook_none", { title: "Plain chat" }));
+  threads.set("thr_handoff_none", makeDto("thr_handoff_none", { originPluginId: "handoff", title: "Handoff plain" }));
+  threads.set("thr_cli_none", makeDto("thr_cli_none", { title: "CLI demoted" }));
+
+  const keepAlive = new KeepAliveService({
+    store,
+    threads: {
+      get: async ({ threadId }) => {
+        const dto = threads.get(threadId);
+        if (!dto) throw notFoundErr();
+        return { ...dto };
+      },
+      context: async () => ({
+        usage: { usedTokens: 50_000, snapshot: { model: "gpt-5" } },
+      }),
+      defaultExecutionOptions: async () => ({ model: "gpt-5" }),
+      compact: async ({ threadId }) => {
+        compacts.push(threadId);
+        return {};
+      },
+      markRead: async () => {},
+      send: async ({ threadId }) => {
+        sends.push(threadId);
+        return {};
+      },
+      events: {
+        list: async () => [
+          { seq: 1, type: "turn/completed", createdAt: now - 3 * 60_000 },
+        ],
+      },
+    },
+    trackerTaskClosed: () => false,
+    keepAliveRaw: () => JSON.stringify({ enabled: true, maxWarmHours: 4 }),
+    cacheProfilesRaw: () =>
+      JSON.stringify({
+        codex: { ttlMinutes: 5, marginMinutes: 1, minContextTokens: 1_000, maxWarmHours: 4 },
+      }),
+    t: T_RU,
+    now: () => now,
+  });
+
+  const rebinder = createCoordinatorRebinder({
+    store,
+    bbCli: { run: async () => ok() },
+    threads: {
+      get: async ({ threadId }) => {
+        const dto = threads.get(threadId);
+        if (!dto) throw notFoundErr();
+        return { ...dto };
+      },
+      send: async () => ({}),
+    },
+    onRoleRemoved: (tid, at) => keepAlive.onRoleRemoved(tid, at),
+    now: () => now,
+  });
+
+  const rpc = threadRoleRpc(store, {
+    getThread: async (threadId) => {
+      const dto = threads.get(threadId)!;
+      return {
+        parentThreadId: dto.parentThreadId ?? null,
+        projectId: dto.projectId ?? null,
+        originPluginId: dto.originPluginId ?? null,
+        title: dto.title ?? null,
+      };
+    },
+    afterRoleWrite: rebinder.afterRoleWrite,
+  });
+
+  // 1. Warm Class A -> UI setThreadRole(none) -> immediate asleep without compact/send
+  store.setThreadRole("thr_classA", "orchestrator", "owner");
+  store.metaSet("keepalive_compact:thr_classA", String(now));
+  store.keepAliveUpsert({
+    thread_id: "thr_classA",
+    role: "orchestrator",
+    project_id: PROJECT,
+    mode: "warm",
+    warm_since: now - 60_000,
+    last_human_turn_at: now - 30_000,
+    ping_in_flight: 1,
+    compact_requested_at: now - 10_000,
+    compact_pre_seq: "5",
+    compact_request_id: "req_1",
+    compact_turn_id: "turn_1",
+  }, now);
+
+  await rpc.setThreadRole({ threadId: "thr_classA", role: "none" });
+  assert.notEqual(store.metaGet("role_removed:thr_classA"), undefined);
+  assert.equal(store.metaGet("keepalive_compact:thr_classA"), undefined);
+  assert.equal(store.roleExplicitlyRemoved("thr_classA"), true);
+  assert.equal(resolveLocalRootRole(store, "thr_classA"), null);
+  const kaA = store.keepAliveGet("thr_classA");
+  assert.equal(kaA?.mode, "asleep");
+  assert.equal(kaA?.sleep_reason, null);
+  assert.equal(kaA?.last_human_turn_at, null);
+  assert.equal(kaA?.warm_since, null);
+  assert.equal(kaA?.ping_in_flight, 0);
+  assert.equal(kaA?.compact_requested_at, null);
+  assert.equal(kaA?.compact_pre_seq, null);
+  assert.equal(kaA?.compact_request_id, null);
+  assert.equal(kaA?.compact_turn_id, null);
+  assert.equal(compacts.length, 0);
+  assert.equal(sends.length, 0);
+  const sleepEvents = store.listEvents("keepalive.sleep").map((e) => JSON.parse(e.payload));
+  assert.equal(sleepEvents.at(-1)?.reason, "role-removed");
+  assert.equal(sleepEvents.at(-1)?.compactRequested, false);
+
+  // Late onThreadIdle from the in-flight ping must delete row and NOT return to warm.
+  await keepAlive.onThreadIdle({ id: "thr_classA" });
+  assert.equal(store.keepAliveGet("thr_classA"), null);
+  assert.equal(sends.length, 0);
+
+  // Re-insert asleep row to verify keepAlivePass deletes it before any SDK call.
+  store.keepAliveUpsert({ thread_id: "thr_classA", role: "orchestrator", mode: "asleep" }, now);
+  await keepAlive.keepAlivePass(now);
+  assert.equal(store.keepAliveGet("thr_classA"), null);
+
+  // Subsequent owner idle creates 0 rows and sends 0 pings across [due, cold).
+  now += 4 * 60_000 + 5_000;
+  await keepAlive.onThreadIdle({ id: "thr_classA" });
+  assert.equal(store.keepAliveGet("thr_classA"), null);
+  await keepAlive.keepAlivePass(now);
+  assert.equal(sends.filter((id) => id === "thr_classA").length, 0);
+
+  // Returning role `executor` clears role_removed -> next onThreadIdle registers Class B.
+  await rpc.setThreadRole({ threadId: "thr_classA", role: "executor" });
+  assert.equal(store.metaGet("role_removed:thr_classA"), undefined);
+  assert.equal(store.roleExplicitlyRemoved("thr_classA"), false);
+  await keepAlive.onThreadIdle({ id: "thr_classA" });
+  assert.equal(store.keepAliveGet("thr_classA")?.role, "executor");
+
+  // 2. Class B (`executor` -> `none` via UI) -> asleep, then removed.
+  store.setThreadRole("thr_classB", "executor", "owner");
+  store.keepAliveUpsert({
+    thread_id: "thr_classB",
+    role: "executor",
+    project_id: PROJECT,
+    mode: "warm",
+    warm_since: now - 60_000,
+    last_human_turn_at: now - 10_000,
+  }, now);
+  await rpc.setThreadRole({ threadId: "thr_classB", role: "none" });
+  assert.equal(store.keepAliveGet("thr_classB")?.mode, "asleep");
+  assert.equal(resolveLocalRootRole(store, "thr_classB"), null);
+  await keepAlive.keepAlivePass(now);
+  assert.equal(store.keepAliveGet("thr_classB"), null);
+
+  // 3. Handoff successor inherited `orchestrator` -> owner removes role via UI ->
+  // handoffInherited stays true, lineage stays intact, role_removed excludes from keepalive;
+  // returning `orchestrator` restores warm tracking.
+  store.setThreadRole("thr_handoff", "orchestrator", "owner");
+  store.metaSet(
+    "handoff_role:thr_handoff",
+    JSON.stringify({ source: "thr_orig", role: "orchestrator", via: "failover", at: now, listChecked: true }),
+  );
+  store.keepAliveUpsert({
+    thread_id: "thr_handoff",
+    role: "orchestrator",
+    project_id: PROJECT,
+    mode: "warm",
+    warm_since: now - 60_000,
+    last_human_turn_at: now - 10_000,
+  }, now);
+  assert.equal(store.handoffInherited("thr_handoff"), true);
+
+  await rpc.setThreadRole({ threadId: "thr_handoff", role: "none" });
+  assert.notEqual(store.metaGet("role_removed:thr_handoff"), undefined);
+  assert.equal(store.handoffInherited("thr_handoff"), true);
+  assert.deepEqual(store.coordinatorLineage("thr_handoff"), ["thr_handoff", "thr_orig"]);
+  assert.equal(store.roleExplicitlyRemoved("thr_handoff"), true);
+  assert.equal(resolveLocalRootRole(store, "thr_handoff"), null);
+  assert.equal(store.keepAliveGet("thr_handoff")?.mode, "asleep");
+  assert.equal(compacts.length, 0);
+  await keepAlive.keepAlivePass(now);
+  assert.equal(store.keepAliveGet("thr_handoff"), null);
+  await keepAlive.onThreadIdle({ id: "thr_handoff" });
+  assert.equal(store.keepAliveGet("thr_handoff"), null);
+
+  await rpc.setThreadRole({ threadId: "thr_handoff", role: "orchestrator" });
+  assert.equal(store.metaGet("role_removed:thr_handoff"), undefined);
+  assert.equal(resolveLocalRootRole(store, "thr_handoff"), "orchestrator");
+  await keepAlive.keepAlivePass(now);
+  assert.equal(store.keepAliveGet("thr_handoff")?.role, "orchestrator");
+
+  // 4. CLI `role set T none` (`source = "delegate"`) -> same sleep + exclude.
+  store.setThreadRole("thr_cli_none", "orchestrator", "owner");
+  store.keepAliveUpsert({
+    thread_id: "thr_cli_none",
+    role: "orchestrator",
+    project_id: PROJECT,
+    mode: "warm",
+    warm_since: now - 60_000,
+    last_human_turn_at: now - 10_000,
+  }, now);
+  const helperDeps: HelperDeps = {
+    store,
+    threads: {
+      get: async ({ threadId }) => threads.get(threadId) as never,
+      spawn: async () => { throw new Error("unused"); },
+      send: async () => ({}),
+      stop: async () => ({}),
+      list: async () => [],
+      updatePluginMetadata: async () => ({}),
+      events: { list: async () => [] },
+    },
+    enqueue: (fn) => fn(),
+    afterRoleWrite: rebinder.afterRoleWrite,
+    loadPolicy: async () => ({ policy: null, errors: [], warnings: [], unavailableRoutes: [] }),
+    helpers: () => ({ maxActive: 3 }),
+    callerFacts: async () => { throw new Error("unused"); },
+    presetShow: async () => ({}),
+    t: T_RU,
+  };
+  await runRoleSet({ threadId: "thr_cli_none", role: "none" }, helperDeps);
+  assert.equal(store.keepAliveGet("thr_cli_none")?.mode, "asleep");
+  assert.equal(store.roleExplicitlyRemoved("thr_cli_none"), true);
+  assert.equal(resolveLocalRootRole(store, "thr_cli_none"), null);
+
+  // 5. Hook `none` and handoff successor with inherited `none` (without afterRoleWrite) stay Class B!
+  store.setThreadRole("thr_hook_none", "none", "hook");
+  store.setThreadRole("thr_handoff_none", "none", "owner");
+  store.metaSet(
+    "handoff_role:thr_handoff_none",
+    JSON.stringify({ source: "thr_plain_src", role: "none", via: "attachment", at: now, listChecked: true }),
+  );
+  assert.equal(store.roleExplicitlyRemoved("thr_hook_none"), false);
+  assert.equal(store.roleExplicitlyRemoved("thr_handoff_none"), false);
+  assert.equal(resolveLocalRootRole(store, "thr_hook_none"), "none");
+  assert.equal(resolveLocalRootRole(store, "thr_handoff_none"), "none");
+  await keepAlive.onThreadIdle({ id: "thr_hook_none" });
+  await keepAlive.onThreadIdle({ id: "thr_handoff_none" });
+  assert.equal(store.keepAliveGet("thr_hook_none")?.role, "none");
+  assert.equal(store.keepAliveGet("thr_handoff_none")?.role, "none");
+  await rebinder.waitForBackground();
+});
+
+// ── И2: Detached thread excluded from selectors, last_owner, sends, reissue, run-queue, attach-verified (§43.7 п.2) ──
+
+test("PLUG-553 (И2) store selectors, last_owner_thread_id, tell, watchdog, merge, release notice, helper callerSend, reissue, run-queue & attach-verified", async (t) => {
+  const { db, store, copies } = makeDb(t);
+  const DEMOTED = "thr_demoted";
+  const LIVE = "thr_live_coord";
+
+  store.setThreadRole(DEMOTED, "orchestrator", "owner");
+  store.setThreadRole(LIVE, "orchestrator", "owner");
+  store.metaSet("last_owner_thread_id", DEMOTED);
+  store.metaSet("last_owner_message_at", String(AT));
+
+  const del = store.insert({
+    taskKey: "DET-1",
+    coordinatorThreadId: DEMOTED,
+    projectId: PROJECT,
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "agy",
+  });
+  store.setThreadInfo(del.id, "thr_exec_1");
+  store.setStatus(del.id, "running");
+  store.addSetupError(del.id, "attach-verified", "auto");
+
+  const doneDel = store.insert({
+    taskKey: "DET-2",
+    coordinatorThreadId: DEMOTED,
+    projectId: PROJECT,
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "agy",
+  });
+  store.setThreadInfo(doneDel.id, "thr_exec_2");
+  db.prepare(
+    `UPDATE delegations SET status = 'done', finished_at = ?, updated_at = ? WHERE id = ?`,
+  ).run(AT - 120_000, AT - 120_000, doneDel.id);
+  store.addSetupError(doneDel.id, "result-window", String(AT - 120_000));
+
+  const failedDel = store.insert({
+    taskKey: "DET-3",
+    coordinatorThreadId: DEMOTED,
+    projectId: PROJECT,
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "agy",
+  });
+  store.setOutcomeStatus(failedDel.id, "quota", AT - 60_000);
+
+  const rel = store.insertRelease({
+    taskKey: "DET-10",
+    coordinatorThreadId: DEMOTED,
+    projectId: PROJECT,
+    repoPath: "/tmp/repo",
+    branch: "feat/det-10",
+    targetAction: "pr",
+    targetBranch: "main",
+  });
+  store.setReleaseNotice(rel.id, "published", "Release DET-10 published");
+
+  const helper = store.insertHelperChecked(
+    {
+      callerThreadId: DEMOTED,
+      coordinatorThreadId: DEMOTED,
+      projectId: PROJECT,
+      preset: "p1",
+    },
+    { perCaller: 3 },
+  );
+  store.setHelperThread(helper.id, "thr_hlp_1");
+  store.setHelperStatus(helper.id, "running");
+
+  store.insertTask(
+    {
+      taskKey: "DET-20",
+      projectId: PROJECT,
+      coordinatorThreadId: DEMOTED,
+      route: "simple",
+      level: "simple",
+    },
+    AT,
+  );
+  copies.register({ coordinatorThreadId: DEMOTED, projectId: PROJECT, envId: "env_dem" }, AT);
+
+  // Also seed LIVE with a row so selectors can return LIVE instead of DEMOTED.
+  store.insert({
+    taskKey: "LIVE-1",
+    coordinatorThreadId: LIVE,
+    projectId: PROJECT,
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "agy",
+  });
+
+  // Demote via setRoleManual(none) -> atomically clears last_owner_thread_id & last_owner_message_at!
+  store.setRoleManual(DEMOTED, "none", "ui", "owner");
+  assert.equal(store.metaGet("last_owner_thread_id"), undefined);
+  assert.equal(store.metaGet("last_owner_message_at"), undefined);
+
+  // All store selectors exclude DEMOTED.
+  assert.ok(!store.alertActiveCoordinatorThreadIds({ projectId: PROJECT, now: AT }).includes(DEMOTED));
+  assert.ok(!store.alertActiveCoordinatorThreadIds({ now: AT }).includes(DEMOTED));
+  assert.ok(!store.projectCoordinatorThreadIds({ projectId: PROJECT }).includes(DEMOTED));
+  assert.ok(!store.coordinatorThreadIdsByRecency().includes(DEMOTED));
+  assert.notEqual(store.latestCoordinatorThreadIdForProject(PROJECT), DEMOTED);
+  assert.ok(store.alertActiveCoordinatorThreadIds({ projectId: PROJECT, now: AT }).includes(LIVE));
+
+  // Stale pre-r34.65 last_owner_thread_id pointing to DEMOTED is deleted by tell.
+  store.metaSet("last_owner_thread_id", DEMOTED);
+  store.metaSet("last_owner_message_at", String(AT));
+  store.setThreadRole("thr_arch", "architect", "owner");
+  const tellRes = await runOrchestratorTell(
+    { callerThreadId: "thr_arch", targetRole: "orchestrator", message: "hello coordinator" },
+    {
+      store,
+      threads: {
+        get: async ({ threadId }) => ({
+          id: threadId,
+          projectId: PROJECT,
+          status: "active",
+          visibility: "visible",
+          parentThreadId: null,
+          sourceThreadId: null,
+          originPluginId: null,
+        }),
+        send: async () => ({ ok: true }),
+        spawn: async () => { throw new Error("unexpected spawn"); },
+      },
+    },
+  );
+  assert.equal(tellRes.targetThreadId, LIVE);
+  assert.equal(store.metaGet("last_owner_thread_id"), undefined);
+  assert.equal(store.metaGet("last_owner_message_at"), undefined);
+
+  // deliverReleaseNotice returns false BEFORE claimReleaseNotify; notice_text & notified_at untouched.
+  const relSends: string[] = [];
+  const deliveredRel = await deliverReleaseNotice(
+    {
+      store,
+      threads: { send: async ({ threadId }) => { relSends.push(threadId); return {}; } },
+      bbCli: { run: async () => ok() },
+    },
+    store.getRelease(rel.id)!,
+  );
+  assert.equal(deliveredRel, false);
+  assert.equal(relSends.length, 0);
+  const relAfter = store.getRelease(rel.id)!;
+  assert.equal(relAfter.notified_at, null);
+  assert.equal(relAfter.notice_text, "Release DET-10 published");
+
+  // Helper watchdog callerSend suppressed and notified_at stays NULL.
+  const helperSends: string[] = [];
+  const helperWd = createHelperWatchdog({
+    store,
+    threads: {
+      get: async ({ threadId }) => ({ id: threadId, status: "idle" }),
+      spawn: async () => { throw new Error("unused"); },
+      send: async () => ({}),
+      stop: async () => ({}),
+      list: async () => [],
+      events: { list: async () => [] },
+    },
+    enqueue: (fn) => fn(),
+    loadPolicy: async () => ({ policy: null, errors: [], warnings: [], unavailableRoutes: [] }),
+    helpers: () => ({ maxActive: 3 }),
+    callerFacts: async () => { throw new Error("unused"); },
+    presetShow: async () => ({}),
+    callerSend: async (tid) => { helperSends.push(tid); },
+    t: T_RU,
+  });
+  await helperWd.onInteractionPending({ id: "thr_hlp_1" });
+  await helperWd.onThreadFailed({ id: "thr_hlp_1" }, { message: "boom" });
+  assert.equal(helperSends.length, 0);
+  assert.equal(store.helper(helper.id)?.notified_at, null);
+
+  // Watchdog: deliverResult, notifyCoordinator, coordinatorPass, reissue §5.4, attach-verified -> off.
+  const wdSends: string[] = [];
+  const cliCalls: string[][] = [];
+  let dispatchCalls = 0;
+  const policy: Policy = {
+    version: 1,
+    routes: {
+      r1: { provider: "agy", preset: "p1" },
+      r2: { provider: "codex", preset: "p2" },
+    },
+    levels: {
+      simple: { chain: ["r1", "r2"], autoFallback: true },
+    },
+  };
+  store.clearSetupError(del.id, "attach-verified");
+  const wd = createWatchdog({
+    store,
+    now: () => AT,
+    policy: () => policy,
+    loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+    dispatch: async () => {
+      dispatchCalls++;
+      return { threadId: "thr_unexpected", status: "running", setupErrors: [] };
+    },
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    threads: {
+      get: async ({ threadId }) => ({
+        id: threadId,
+        status: "idle",
+        projectId: PROJECT,
+        visibility: threadId.startsWith("thr_exec") ? "hidden" : "visible",
+      }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+      send: async ({ threadId }) => { wdSends.push(threadId); return {}; },
+      stop: async () => ({}),
+      output: async () => ({ output: "all done" }),
+      update: async () => ({}),
+    },
+    bbCli: {
+      run: async (args) => {
+        cliCalls.push(args);
+        if (args[0] === "thread" && args[1] === "show") {
+          return ok({
+            thread: {
+              parentThreadId: DEMOTED,
+              parentNotifications: "auto",
+              visibility: "hidden",
+            },
+          });
+        }
+        return ok();
+      },
+    },
+  });
+
+  await wd.reconcile();
+  await wd.checkTimers();
+
+  assert.equal(wdSends.filter((id) => id === DEMOTED).length, 0);
+  assert.equal(store.get(doneDel.id)?.result_notified_at, null);
+  assert.equal(store.get(doneDel.id)?.retry_count, 0);
+  assert.equal(dispatchCalls, 0, "reissue must not spawn child under detached coordinator");
+  assert.equal(store.get(failedDel.id)?.status, "quota");
+  assert.ok(
+    cliCalls.some(
+      (a) =>
+        a[0] === "thread" &&
+        a[1] === "update" &&
+        a[2] === "thr_exec_1" &&
+        a.includes("--parent-notifications") &&
+        a.includes("off"),
+    ),
+    "attach-verified must switch running executor to parentNotifications=off",
+  );
+
+  // run-queue must defer queued task of detached coordinator without mutating row or dispatching.
+  let rqDispatches = 0;
+  await runRunQueue({
+    store,
+    policy,
+    workGraphMode: "strict",
+    repoRoot: "/tmp",
+    bbCli: { run: async () => ok() },
+    dispatchNode: async () => { rqDispatches++; },
+    now: () => AT,
+  });
+  assert.equal(rqDispatches, 0);
+  assert.equal(store.getTask("DET-20")?.status, "queued");
+  assert.equal(store.getTask("DET-20")?.node, "start");
+
+  // Merge notifyCoordinator suppresses send to detached coordinator on manual conflict.
+  const mergeSends: string[] = [];
+  const mergeDel = store.insert({
+    taskKey: "DET-MERGE",
+    coordinatorThreadId: DEMOTED,
+    projectId: PROJECT,
+    level: "simple",
+    route: "r1",
+    preset: "p1",
+    provider: "agy",
+  });
+  db.prepare(
+    `UPDATE delegations SET status = 'done', result_branch = 'b-det', result_sha = '1111111111111111111111111111111111111111', result_commits = 1, result_dirty = 0 WHERE id = ?`,
+  ).run(mergeDel.id);
+  await runMerge(
+    { ref: "DET-MERGE", callerThreadId: LIVE },
+    {
+      store,
+      bbCli: { run: async () => ok() },
+      callerIsCoordinator: async () => true,
+      environment: async () => ({ path: "/tmp/coord", branchName: "feat/main" }),
+      threads: {
+        send: async ({ threadId }) => { mergeSends.push(threadId); return {}; },
+      },
+      delegate: async () => { throw new Error("unused"); },
+      git: async (_repo, args) => {
+        if (args.includes("--is-inside-work-tree")) return { exitCode: 0, stdout: "true\n", stderr: "" };
+        if (args.includes("status") && args.includes("--porcelain")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (args.includes("symbolic-ref") || args.includes("--abbrev-ref")) return { exitCode: 0, stdout: "feat/main\n", stderr: "" };
+        if (args.includes("rev-parse") && args.includes("HEAD")) return { exitCode: 0, stdout: "2222222222222222222222222222222222222222\n", stderr: "" };
+        if (args.includes("rev-parse") && args.includes("--verify")) return { exitCode: 0, stdout: "1111111111111111111111111111111111111111\n", stderr: "" };
+        if (args.includes("--is-ancestor")) return { exitCode: 1, stdout: "", stderr: "" };
+        if (args.includes("merge") && args.includes("--no-ff")) return { exitCode: 1, stdout: "CONFLICT", stderr: "" };
+        if (args.includes("--diff-filter=U")) return { exitCode: 0, stdout: "a.ts\n", stderr: "" };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+  assert.equal(mergeSends.filter((id) => id === DEMOTED).length, 0);
+});
+
+test("PLUG-553 (И2) message.dispatched in detached thread does not overwrite last_owner_thread_id", async (t) => {
+  const threads = new Map<string, Record<string, unknown>>([
+    ["thr_live", { id: "thr_live", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, status: "idle" }],
+    ["thr_det", { id: "thr_det", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, status: "idle" }],
+  ]);
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("plug553-dispatched-"),
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => {
+          const dto = threads.get(threadId);
+          if (!dto) throw notFoundErr();
+          return { ...dto } as never;
+        },
+      },
+    },
+  });
+  await createPlugin(host.bb, { now: () => AT });
+  t.after(() => host.bb.storage.database().close());
+
+  const store = new DelegationStore(host.bb.storage.database());
+  store.setThreadRole("thr_live", "orchestrator", "owner");
+  store.setThreadRole("thr_det", "none", "owner");
+  store.metaSet("last_owner_thread_id", "thr_live");
+  store.metaSet("last_owner_message_at", String(AT - 1000));
+
+  await host.harness.emitThreadEvent("message.dispatched", {
+    entry: makeQueueEntry({ threadId: "thr_det", initiator: "user", originPluginId: null }),
+  } as never);
+  await setImmediate();
+  await setImmediate();
+
+  assert.equal(store.metaGet("last_owner_thread_id"), "thr_live");
+});
+
+// ── И2 (вариант А): runRelease before insertReleaseAuditBinding (§43.7 п.2 а & б) ──
+
+test("PLUG-553 (И2 variant A) runRelease re-reads coordinator_thread_id before insertReleaseAuditBinding (rebound vs still-detached)", async (t) => {
+  const makeGitRepo = () => {
+    const base = makeTempDir("plug553-rel-");
+    const bare = join(base, "remote.git");
+    const repo = join(base, "wt");
+    const g = (cwd: string, args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    execFileSync("git", ["init", "--bare", "-b", "main", bare]);
+    execFileSync("git", ["init", "-b", "main", repo]);
+    g(repo, ["config", "user.name", "Agent"]);
+    g(repo, ["config", "user.email", "agent@x.io"]);
+    g(repo, ["remote", "add", "origin", bare]);
+    writeFileSync(join(repo, "README.md"), "init\n");
+    g(repo, ["add", "README.md"]);
+    g(repo, ["commit", "-m", "init"]);
+    g(repo, ["push", "-u", "origin", "main"]);
+    g(repo, ["checkout", "-b", "feat/rel-1"]);
+    writeFileSync(join(repo, "src.ts"), "export const x = 1;\n");
+    g(repo, ["add", "src.ts"]);
+    g(repo, ["commit", "-m", "feat: rel-1"]);
+    const sha = g(repo, ["rev-parse", "HEAD"]);
+    assert.equal(g(repo, ["status", "--porcelain"]), "");
+    return { repo, sha };
+  };
+
+  for (const mode of ["rebound", "detached"] as const) {
+    await t.test(mode, async (t) => {
+      const { repo, sha } = makeGitRepo();
+      const { db, store } = makeDb(t);
+      const OLD = "thr_rel_old";
+      const NEW = "thr_rel_new";
+      store.setThreadRole(OLD, "orchestrator", "owner");
+      store.setThreadRole(NEW, "orchestrator", "owner");
+      store.noteThreadSeen(OLD, AT, PROJECT, null);
+      store.noteThreadSeen(NEW, AT, PROJECT, null);
+
+      const execDel = store.insert({
+        taskKey: "REL-1",
+        coordinatorThreadId: OLD,
+        projectId: PROJECT,
+        level: "simple",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+      });
+      store.setThreadInfo(execDel.id, "thr_exec_rel");
+      store.setStatus(execDel.id, "done");
+      store.setResultNotified(execDel.id, "plugin");
+      db.prepare(`UPDATE delegations SET merge_status = 'merged' WHERE id = ?`).run(execDel.id);
+      store.setRoundResult(execDel.id, {
+        branch: "feat/rel-1",
+        sha,
+        commits: 1,
+        dirty: false,
+      });
+      const revDel = store.insert({
+        taskKey: "REL-1",
+        coordinatorThreadId: OLD,
+        projectId: PROJECT,
+        level: "review",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+        continueFrom: sha,
+      });
+      store.setThreadInfo(revDel.id, "thr_rev_rel");
+      store.setStatus(revDel.id, "running");
+      store.setStatusIf(revDel.id, "running", "done", {
+        reviewVerdict: { verdict: "OK", blockers: 0 },
+      });
+      store.setResultNotified(revDel.id, "plugin");
+
+      const spawns: Array<{ parentThreadId?: string }> = [];
+      const sends: string[] = [];
+      const policyText = JSON.stringify({
+        version: 1,
+        publicProjects: [PROJECT],
+        levels: { "release-audit": { chain: ["ra"], autoFallback: true } },
+        routes: { ra: { preset: "ra", provider: "agy", trust: "trusted-cloud" } },
+      });
+      const releaseText = JSON.stringify({
+        commitIdentity: "Agent <agent@x.io>",
+        defaults: { target: { action: "push", branch: "main" }, checks: [] },
+        projects: { [PROJECT]: {} },
+      });
+      const bbCli = {
+        run: async (args: string[]) => {
+          const key = args.join(" ");
+          if (key.startsWith("tasks show")) {
+            return ok({
+              task: { id: "t1", key: "REL-1", title: "rel", status: "in_review" },
+              project: { name: "p", linkedBbProjectId: PROJECT },
+              subtasks: [],
+              attachments: [],
+              comments: [{ kind: "agent", threadId: "thr_rev_rel", body: '{"verdict":"OK","blockers":0}', createdAt: "2026-01-01" }],
+            });
+          }
+          if (key.startsWith("tasks preset show")) {
+            return ok({
+              preset: {
+                providerId: "agy",
+                modelId: "gemini",
+                reasoningLevel: "medium",
+                permissionMode: "auto",
+                environmentKind: "project-default",
+              },
+            });
+          }
+          if (key.startsWith("project list")) {
+            return ok([{ id: PROJECT, sources: [{ type: "local_path", path: repo, isDefault: true }] }]);
+          }
+          if (key.startsWith("thread show")) {
+            return ok({ thread: { parentThreadId: OLD, parentNotifications: "auto", visibility: "hidden" } });
+          }
+          return ok();
+        },
+      };
+      const coordEnv = {
+        id: "env_rel",
+        projectId: PROJECT,
+        hostId: "host_test",
+        path: repo,
+        isGitRepo: true,
+        status: "ready",
+        branchName: "feat/rel-1",
+      };
+      const threads = {
+        get: async ({ threadId }: { threadId: string }) =>
+          threadId === "thr_exec_rel"
+            ? { id: threadId, status: "idle", environmentPath: repo, environmentBranchName: "feat/rel-1", parentThreadId: null }
+            : { id: threadId, status: "active", parentThreadId: null, projectId: PROJECT, environment: coordEnv },
+        send: async ({ threadId }: { threadId: string }) => { sends.push(threadId); return {}; },
+        output: async () => ({ output: null }),
+        events: { list: async () => [] },
+      };
+
+      const cmdRunner = {
+        run: async (file: string, args: string[], o?: { cwd?: string; stdin?: string; env?: NodeJS.ProcessEnv }) => {
+          if (file === "gitleaks") return { exitCode: 0, stdout: "", stderr: "" };
+          try {
+            const out = execFileSync(file, args, {
+              cwd: o?.cwd,
+              encoding: "utf8",
+              input: o?.stdin,
+              env: { ...process.env, ...(o?.env ?? {}) },
+            });
+            return { exitCode: 0, stdout: out, stderr: "" };
+          } catch (e: unknown) {
+            const x = e as { status?: number; stdout?: string; stderr?: string };
+            return { exitCode: x.status ?? 1, stdout: x.stdout ?? "", stderr: x.stderr ?? "" };
+          }
+        },
+      };
+
+      const run = () =>
+        runRelease(
+          {
+            taskKey: "REL-1",
+            caller: { threadId: OLD, parentThreadId: null, title: "coord", originPluginId: null, projectId: PROJECT },
+          },
+          {
+            store,
+            bbCli,
+            threads: threads as never,
+            cmd: cmdRunner,
+            loadPolicy: async () => parsePolicy(policyText),
+            loadReleaseConfig: () => parseReleaseConfig(releaseText),
+            probes: {
+              delegationByThreadId: (id: string) => store.byThreadId(id),
+              hasFreshDispatching: () => false,
+              roleByThreadId: (id: string) => store.threadRole(id)?.role,
+            },
+            hooksDir: () => makeTempDir("plug553-hooks-"),
+            hooksDoctor: async () => ({ ok: true, code: 0, issues: [], message: "OK" }),
+            packetDir: () => makeTempDir("plug553-pkt-"),
+            localHostId: async () => "host_test",
+            serverCapabilities: async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" }),
+            enqueue: async <R>(fn: () => Promise<R>) => {
+              // Simulate role removal (and optional rebind) happening while steps 2–4 ran!
+              store.setRoleManual(OLD, "none", "ui", "owner");
+              if (mode === "rebound") {
+                store.rebindCoordinator(OLD, NEW, { projectId: PROJECT, worktrees: false });
+              }
+              return fn();
+            },
+            stepsDeps: {
+              store,
+              bbCli,
+              cmd: cmdRunner,
+              policy: () => parsePolicy(policyText).policy,
+              serverCapabilities: async () => ({ atomicThreadSpawnMetadata: true, immutablePluginMetadata: true, version: "0.50.0" }),
+              threads: {
+                get: threads.get,
+                spawn: async (args: { parentThreadId?: string }) => {
+                  spawns.push(args);
+                  return { id: "thr_audit_1" };
+                },
+                list: async () => [],
+                update: async () => ({}),
+                stop: async () => ({}),
+                queuedMessages: { list: async () => [], delete: async () => ({}) },
+                updatePluginMetadata: async () => ({}),
+              } as never,
+              primaryHostId: async () => "host_test",
+              localHostId: async () => "host_test",
+            } as never,
+            t: T_RU,
+          } as never,
+        );
+
+      if (mode === "rebound") {
+        const res = await run();
+        assert.equal(res.status, "auditing");
+        assert.equal(spawns.length, 1);
+        const relRow = store.getRelease(res.releaseId)!;
+        assert.equal(relRow.coordinator_thread_id, NEW);
+        const auditDel = store.get(relRow.audit_delegation_id!)!;
+        assert.equal(auditDel.coordinator_thread_id, NEW);
+      } else {
+        await assert.rejects(run, (err: unknown) => (err as { code?: string })?.code === "coordinator-detached");
+        assert.equal(spawns.length, 0, "must not spawn review thread when coordinator is detached");
+        assert.equal(sends.filter((id) => id === OLD).length, 0);
+        const relRow = store.latestReleaseByTask("REL-1")!;
+        assert.equal(relRow.status, "failed");
+        assert.equal(relRow.audit_delegation_id, null);
+        assert.equal(relRow.worktree_path, null);
+        assert.equal(relRow.notice_text, null);
+        // Active unique index is freed: new coordinator can insert a new release for REL-1!
+        const nextRel = store.insertRelease({
+          taskKey: "REL-1",
+          coordinatorThreadId: NEW,
+          projectId: PROJECT,
+          repoPath: repo,
+          branch: "feat/rel-1",
+          targetAction: "push",
+          targetBranch: "main",
+        });
+        assert.equal(nextRel.status, "auditing");
+        // Closed failed row without notice_text must NOT appear in detachedCoordinatorIds or be rebound!
+        assert.deepEqual(store.detachedCoordinatorIds(), []);
+        assert.deepEqual(store.detachedCoordinatorIds(PROJECT), []);
+        const counts = store.rebindCoordinator(OLD, NEW, { projectId: PROJECT, worktrees: false });
+        assert.equal(counts.releases, 0);
+        assert.equal(store.getRelease(relRow.id)?.coordinator_thread_id, OLD);
+      }
+    });
+  }
+});
+
+// ── И3: rebindProjectCoordinatorWork, reconcile 60s pass, worktree create, null project, release-audit, CLI role-active (§43.7 п.3) ──
+
+test("PLUG-553 (И3) rebindProjectCoordinatorWork transfers project work including release-audit and null-project helpers, leaves worktrees/other project untouched", async (t) => {
+  const { db, store, copies } = makeDb(t);
+  let now = AT;
+  const OLD = "thr_old_coord";
+  const NEW = "thr_new_coord";
+
+  store.setThreadRole(OLD, "orchestrator", "owner");
+  store.setThreadRole(NEW, "orchestrator", "owner");
+  store.noteThreadSeen(OLD, now, PROJECT, null);
+  store.noteThreadSeen(NEW, now, PROJECT, null);
+
+  // Project P rows: active delegation, undelivered done delegation, auditing release + terminal release-audit with reissue-pending,
+  // helper with project_id = P, helper with project_id IS NULL, queued task.
+  const delAct = store.insert({
+    taskKey: "RB-1", coordinatorThreadId: OLD, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  store.setThreadInfo(delAct.id, "thr_w1");
+  store.setStatus(delAct.id, "running");
+  store.addSetupError(delAct.id, "attach-verified", "auto");
+
+  const delDone = store.insert({
+    taskKey: "RB-2", coordinatorThreadId: OLD, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  store.setThreadInfo(delDone.id, "thr_w2");
+  db.prepare(`UPDATE delegations SET status = 'done', finished_at = ? WHERE id = ?`).run(now, delDone.id);
+
+  // Completed & notified delegation should stay with OLD.
+  const delFinished = store.insert({
+    taskKey: "RB-DONE", coordinatorThreadId: OLD, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  db.prepare(`UPDATE delegations SET status = 'done', result_notified_at = ?, merge_status = 'merged', finished_at = ? WHERE id = ?`)
+    .run(now, now, delFinished.id);
+
+  // Other project delegation should stay with OLD.
+  const delOther = store.insert({
+    taskKey: "RB-OTHER", coordinatorThreadId: OLD, projectId: OTHER_PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+
+  // Auditing release + terminal release-audit with reissue-pending (ADR-0049 §7).
+  const rel = store.insertRelease({
+    taskKey: "RB-REL", coordinatorThreadId: OLD, projectId: PROJECT, repoPath: "/tmp/repo",
+    branch: "feat/rb-rel", targetAction: "pr", targetBranch: "main",
+  });
+  const auditRow = store.insertReleaseAuditBinding(
+    rel.id,
+    {
+      taskKey: "RB-REL", projectId: PROJECT, coordinatorThreadId: OLD,
+      level: "release-audit", route: "audit-r", preset: "audit-p", provider: "agy",
+    },
+    { auditPacketPath: "/tmp/p.md", auditHeadSha: "1111111" },
+  );
+  db.prepare(`UPDATE delegations SET status = 'quota', finished_at = ? WHERE id = ?`).run(now, auditRow.id);
+  store.addSetupError(auditRow.id, "reissue-pending", "quota");
+
+  // Helper in project P + helper with project_id IS NULL (belongs to OLD's project P).
+  const h1 = store.insertHelperChecked(
+    { callerThreadId: OLD, coordinatorThreadId: OLD, projectId: PROJECT, preset: "p1" },
+    { perCaller: 5 },
+  );
+  store.setHelperThread(h1.id, "thr_h1");
+  store.setHelperStatus(h1.id, "running");
+
+  const hNull = store.insertHelperChecked(
+    { callerThreadId: OLD, coordinatorThreadId: OLD, projectId: null, preset: "p1" },
+    { perCaller: 5 },
+  );
+  store.setHelperThread(hNull.id, "thr_hnull");
+  store.setHelperStatus(hNull.id, "running");
+
+  // Queued task in P and another in OTHER_PROJECT.
+  store.insertTask({ taskKey: "RB-Q1", projectId: PROJECT, coordinatorThreadId: OLD, route: "simple", level: "simple" }, now);
+  store.insertTask({ taskKey: "RB-Q2", projectId: OTHER_PROJECT, coordinatorThreadId: OLD, route: "simple", level: "simple" }, now);
+
+  // Coordinator worktree must NOT be touched.
+  const wt = copies.register({ coordinatorThreadId: OLD, projectId: PROJECT, envId: "env_old" }, now);
+
+  const threads = new Map<string, KeepAliveThreadDto & { title?: string }>([
+    [OLD, { id: OLD, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "Old Main Coord" }],
+    [NEW, { id: NEW, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "New Main Coord" }],
+  ]);
+  const sends: Array<{ threadId: string; text: string }> = [];
+  const cliCalls: string[][] = [];
+
+  const rebinder = createCoordinatorRebinder({
+    store,
+    bbCli: {
+      run: async (args) => {
+        cliCalls.push(args);
+        if (args[0] === "thread" && args[1] === "show") {
+          return ok({ thread: { parentThreadId: OLD, parentNotifications: "stuck" } });
+        }
+        return ok();
+      },
+    },
+    threads: {
+      get: async ({ threadId }) => {
+        const dto = threads.get(threadId);
+        if (!dto) throw notFoundErr();
+        return { ...dto };
+      },
+      send: async ({ threadId, input }) => {
+        sends.push({ threadId, text: input[0]?.text ?? "" });
+        return {};
+      },
+    },
+    now: () => now,
+  });
+
+  const rpc = threadRoleRpc(store, {
+    getThread: async (threadId) => {
+      const dto = threads.get(threadId)!;
+      return {
+        parentThreadId: dto.parentThreadId ?? null,
+        projectId: dto.projectId ?? null,
+        originPluginId: dto.originPluginId ?? null,
+        title: dto.title ?? null,
+      };
+    },
+    afterRoleWrite: rebinder.afterRoleWrite,
+  });
+
+  await rpc.setThreadRole({ threadId: OLD, role: "none" });
+  await rebinder.waitForBackground();
+
+  // Verify transfers in project P.
+  assert.equal(store.get(delAct.id)?.coordinator_thread_id, NEW);
+  assert.ok(!store.get(delAct.id)?.setup_errors?.includes("attach-verified"));
+  assert.equal(store.get(delDone.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.get(auditRow.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.getRelease(rel.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.helper(h1.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.helper(h1.id)?.caller_thread_id, NEW);
+  assert.equal(store.helper(hNull.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.helper(hNull.id)?.caller_thread_id, NEW);
+  assert.equal(store.getTask("RB-Q1")?.coordinator_thread_id, NEW);
+
+  // Untouched: finished, other project, coordinator_worktrees.
+  assert.equal(store.get(delFinished.id)?.coordinator_thread_id, OLD);
+  assert.equal(store.get(delOther.id)?.coordinator_thread_id, OLD);
+  assert.equal(store.getTask("RB-Q2")?.coordinator_thread_id, OLD);
+  assert.equal(copies.byId(wt.id)?.coordinator_thread_id, OLD);
+
+  // Helper threads reparented to NEW preserving parentNotifications = "stuck".
+  assert.ok(
+    cliCalls.some(
+      (a) =>
+        a[0] === "thread" &&
+        a[1] === "update" &&
+        a[2] === "thr_h1" &&
+        a[4] === NEW &&
+        a[6] === "stuck",
+    ),
+  );
+  assert.ok(
+    cliCalls.some(
+      (a) =>
+        a[0] === "thread" &&
+        a[1] === "update" &&
+        a[2] === "thr_hnull" &&
+        a[4] === NEW &&
+        a[6] === "stuck",
+    ),
+  );
+
+  // One summary line to NEW (with title, NOT raw thread id!), 0 to OLD.
+  assert.equal(sends.filter((s) => s.threadId === OLD).length, 0);
+  const toNew = sends.filter((s) => s.threadId === NEW);
+  assert.equal(toNew.length, 1);
+  assert.ok(toNew[0]!.text.includes("Old Main Coord"));
+  assert.ok(!toNew[0]!.text.includes(OLD));
+  assert.ok(toNew[0]!.text.length <= 420);
+
+  // Event coordinator.rebind recorded.
+  const [ev] = store.listEvents("coordinator.rebind").map((e) => JSON.parse(e.payload));
+  assert.equal(ev.outcome, "rebound");
+  assert.equal(ev.projectId, PROJECT);
+  assert.equal(ev.project, PROJECT);
+  assert.equal(ev.toThreadId, NEW);
+  assert.deepEqual(ev.fromThreadIds, [OLD]);
+  assert.equal(ev.rebound.delegations, 3); // delAct + delDone + auditRow
+  assert.equal(ev.rebound.releases, 1);
+  assert.equal(ev.rebound.helpers, 2);
+  assert.equal(ev.rebound.tasks, 1);
+  assert.equal(ev.skippedNoProject, 0);
+});
+
+test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegations, worktree-create candidate, no-coordinator/ambiguous/deferred, 60s reconcile dedup & pending helpers, parallel serialization, executor switch & role-active", async (t) => {
+  const { db, store } = makeDb(t);
+  let now = AT;
+  const ORPHAN = "thr_orphan";
+  const WT_CAND = "thr_wt_create";
+  const CAND2 = "thr_cand2";
+
+  // 1. Unknown-project null helper stays behind and counts in skippedNoProject.
+  store.setThreadRole(ORPHAN, "none", "owner");
+  const delP = store.insert({
+    taskKey: "NP-1", coordinatorThreadId: ORPHAN, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  const hUnknown = store.insertHelperChecked(
+    { callerThreadId: ORPHAN, coordinatorThreadId: ORPHAN, projectId: null, preset: "p1" },
+    { perCaller: 3 },
+  );
+  // Worktree create candidate: role=orchestrator, source=delegate, originPluginId=orchestrator, NOT in delegations/helpers.
+  store.setThreadRole(WT_CAND, "orchestrator", "delegate");
+  // Also add non-eligible orchestrator rows (delegation thread, helper thread, child thread) that must be rejected!
+  const dummyDel = store.insert({
+    taskKey: "D-NO", coordinatorThreadId: WT_CAND, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  store.setThreadInfo(dummyDel.id, "thr_bad_del");
+  store.setThreadRole("thr_bad_del", "orchestrator", "owner");
+  store.setThreadRole("thr_bad_child", "orchestrator", "owner");
+
+  const threads = new Map<string, KeepAliveThreadDto & { title?: string }>([
+    [ORPHAN, { id: ORPHAN, status: "idle", projectId: null, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "Orphan" }],
+    [WT_CAND, { id: WT_CAND, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: "orchestrator", title: "Worktree Coord" }],
+    ["thr_bad_del", { id: "thr_bad_del", status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null }],
+    ["thr_bad_child", { id: "thr_bad_child", status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: WT_CAND, sourceThreadId: null, originPluginId: null }],
+  ]);
+
+  let getCalls = 0;
+  let transientErr = false;
+  let helperShowReadable = false;
+  const sends: string[] = [];
+
+  const rebinder = createCoordinatorRebinder({
+    store,
+    bbCli: {
+      run: async (args) => {
+        if (args[0] === "thread" && args[1] === "show") {
+          return helperShowReadable
+            ? ok({ thread: { parentThreadId: ORPHAN, parentNotifications: "auto" } })
+            : ok({ thread: {} });
+        }
+        return ok();
+      },
+    },
+    threads: {
+      get: async ({ threadId }) => {
+        getCalls++;
+        if (transientErr && threadId === WT_CAND) throw new Error("network blip");
+        const dto = threads.get(threadId);
+        if (!dto) throw notFoundErr();
+        return { ...dto };
+      },
+      send: async ({ threadId }) => { sends.push(threadId); return {}; },
+    },
+    now: () => now,
+  });
+
+  // Transient error -> deferred.
+  transientErr = true;
+  const defRes = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "reconcile",
+    threadId: null,
+  });
+  assert.equal(defRes.outcome, "deferred");
+  assert.equal(store.get(delP.id)?.coordinator_thread_id, ORPHAN);
+
+  // Two live candidates -> ambiguous.
+  transientErr = false;
+  store.setThreadRole(CAND2, "orchestrator", "owner");
+  threads.set(CAND2, {
+    id: CAND2, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null,
+  });
+  const ambRes = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "reconcile",
+    threadId: null,
+  });
+  assert.equal(ambRes.outcome, "ambiguous");
+  assert.equal(store.get(delP.id)?.coordinator_thread_id, ORPHAN);
+
+  // Repeated reconcile with unchanged ambiguous -> deduplicated (no duplicate event).
+  const evBefore = store.listEvents("coordinator.rebind").length;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.equal(store.listEvents("coordinator.rebind").length, evBefore);
+
+  // Remove CAND2 -> only worktree-create candidate WT_CAND remains -> parallel calls serialize & rebound once!
+  store.setRoleManual(CAND2, "none", "ui", "owner");
+  const [p1, p2] = await Promise.all([
+    rebinder.rebindProjectCoordinatorWork({ projectId: PROJECT, trigger: "reconcile", threadId: null }),
+    rebinder.rebindProjectCoordinatorWork({ projectId: PROJECT, trigger: "reconcile", threadId: null }),
+  ]);
+  assert.equal(p1.outcome, "rebound");
+  assert.equal(p2.outcome, "rebound");
+  assert.equal(p1.toThreadId, WT_CAND);
+  assert.equal(p1.skippedNoProject, 1);
+  assert.equal(store.get(delP.id)?.coordinator_thread_id, WT_CAND);
+  assert.equal(store.helper(hUnknown.id)?.coordinator_thread_id, ORPHAN);
+  assert.equal(sends.filter((id) => id === WT_CAND).length, 1);
+
+  // Empty detachedCoordinatorIds -> reconcile makes 0 threads.get calls!
+  // (Clean up hUnknown by giving it terminal status so no orphans remain.)
+  store.setHelperTerminal(hUnknown.id, "done");
+  getCalls = 0;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.equal(getCalls, 0);
+
+  // Deferred helper reparent via rebind_helper_pending:* completes on next reconcile pass.
+  const h2 = store.insertHelperChecked(
+    { callerThreadId: ORPHAN, coordinatorThreadId: ORPHAN, projectId: PROJECT, preset: "p1" },
+    { perCaller: 3 },
+  );
+  store.setHelperThread(h2.id, "thr_h_defer");
+  store.setHelperStatus(h2.id, "running");
+  helperShowReadable = false;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.notEqual(store.metaGet(`rebind_helper_pending:${h2.id}`), undefined);
+  helperShowReadable = true;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.equal(store.metaGet(`rebind_helper_pending:${h2.id}`), undefined);
+
+  // No-coordinator -> assign orchestrator via owner CLI -> role-assigned rebind!
+  store.setRoleManual(WT_CAND, "none", "ui", "owner");
+  const delWait = store.insert({
+    taskKey: "WAIT-1", coordinatorThreadId: WT_CAND, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  const noRes = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "role-removed",
+    threadId: WT_CAND,
+  });
+  assert.equal(noRes.outcome, "no-coordinator");
+  assert.equal(store.get(delWait.id)?.coordinator_thread_id, WT_CAND);
+  // Deduplication of repeated reconcile no-coordinator events.
+  const countNoCoord = store.listEvents("coordinator.rebind").length;
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  await rebinder.reconcileCoordinatorRebinds("reconcile");
+  assert.equal(store.listEvents("coordinator.rebind").length, countNoCoord);
+
+  // Owner assigns orchestrator via runRoleCli -> triggers immediate role-assigned rebind!
+  const FRESH = "thr_fresh_coord";
+  threads.set(FRESH, {
+    id: FRESH, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null,
+  });
+  await runRoleCli(["set", FRESH, "orchestrator"], {}, {
+    store,
+    runRoleSet: async () => { throw new Error("unused"); },
+    getThread: async (tid) => threads.get(tid)!,
+    afterRoleWrite: rebinder.afterRoleWrite,
+  });
+  await rebinder.waitForBackground();
+  assert.equal(store.get(delWait.id)?.coordinator_thread_id, FRESH);
+  const lastRebind = store.listEvents("coordinator.rebind").map((e) => JSON.parse(e.payload)).at(-1);
+  assert.equal(lastRebind.trigger, "role-assigned");
+  assert.equal(lastRebind.outcome, "rebound");
+
+  // orchestrator -> executor (§25 п.5): rows stay untouched, result still deliverable to same thread!
+  const delExecSwitch = store.insert({
+    taskKey: "SW-1", coordinatorThreadId: FRESH, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  db.prepare(`UPDATE delegations SET status = 'done', finished_at = ? WHERE id = ?`).run(now, delExecSwitch.id);
+  const rpc = threadRoleRpc(store, {
+    getThread: async (tid) => ({
+      parentThreadId: threads.get(tid)?.parentThreadId ?? null,
+      projectId: threads.get(tid)?.projectId ?? null,
+    }),
+    afterRoleWrite: rebinder.afterRoleWrite,
+  });
+  await rpc.setThreadRole({ threadId: FRESH, role: "executor" });
+  await rebinder.waitForBackground();
+  assert.equal(store.isRoleDetached(FRESH), false);
+  assert.equal(store.get(delExecSwitch.id)?.coordinator_thread_id, FRESH);
+
+  // CLI runRoleSet `role-active` refusal -> no onRoleRemoved, no role_removed:<T>, no rebind.
+  const BUSY = "thr_busy_cli";
+  store.setThreadRole(BUSY, "orchestrator", "owner");
+  threads.set(BUSY, {
+    id: BUSY, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null,
+  });
+  store.insert({
+    taskKey: "BUSY-1", coordinatorThreadId: BUSY, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+  let afterCalled = false;
+  await assert.rejects(
+    () =>
+      runRoleSet(
+        { threadId: BUSY, role: "none" },
+        {
+          store,
+          threads: {
+            get: async ({ threadId }) => threads.get(threadId) as never,
+            spawn: async () => { throw new Error("unused"); },
+            send: async () => ({}),
+            stop: async () => ({}),
+            list: async () => [],
+            events: { list: async () => [] },
+          },
+          enqueue: (fn) => fn(),
+          afterRoleWrite: () => { afterCalled = true; },
+          loadPolicy: async () => ({ policy: null, errors: [], warnings: [], unavailableRoutes: [] }),
+          helpers: () => ({ maxActive: 3 }),
+          callerFacts: async () => { throw new Error("unused"); },
+          presetShow: async () => ({}),
+          t: T_RU,
+        },
+      ),
+    (err: unknown) => (err as { code?: string })?.code === "role-active",
+  );
+  assert.equal(afterCalled, false);
+  assert.equal(store.metaGet(`role_removed:${BUSY}`), undefined);
+  assert.equal(store.threadRole(BUSY)?.role, "orchestrator");
+});
+
+// ── И4: No archive + skill item 15 verbatim (§43.7 п.4) ──
+
+test("PLUG-553 (И4) role removal and rebind never call threads.archive; skills contain item 15 verbatim", async (t) => {
+  const archiveCalls: string[] = [];
+  const threads = new Map<string, Record<string, unknown>>([
+    ["thr_a", { id: "thr_a", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "Coord A" }],
+    ["thr_b", { id: "thr_b", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "Coord B" }],
+  ]);
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("plug553-i4-"),
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => {
+          const dto = threads.get(threadId);
+          if (!dto) throw notFoundErr();
+          return { ...dto } as never;
+        },
+        archive: async ({ threadId }) => {
+          archiveCalls.push(threadId);
+          return {} as never;
+        },
+        send: async () => ({} as never),
+        updatePluginMetadata: async () => ({} as never),
+      },
+    },
+  });
+
+  await createPlugin(host.bb, { now: () => AT });
+  t.after(() => host.bb.storage.database().close());
+
+  const store = new DelegationStore(host.bb.storage.database());
+  store.setThreadRole("thr_a", "orchestrator", "owner");
+  store.setThreadRole("thr_b", "orchestrator", "owner");
+  store.insert({
+    taskKey: "I4-1", coordinatorThreadId: "thr_a", projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
+  });
+
+  await host.harness.callRpc("setThreadRole", { threadId: "thr_a", role: "none" });
+  await setImmediate();
+  await setImmediate();
+
+  assert.equal(archiveCalls.length, 0);
+  assert.equal(store.threadRole("thr_a")?.role, "none");
+  assert.equal(store.activeByTaskKey("I4-1")?.coordinator_thread_id, "thr_b");
+
+  // Skills contain item 15 verbatim per §43.5 п.2.
+  const enSkill = readFileSync(
+    join(import.meta.dirname, "../skills/orchestrator-coordinator/SKILL.md"),
+    "utf8",
+  );
+  const ruSkill = readFileSync(
+    join(import.meta.dirname, "../skills/orchestrator-coordinator-ru/SKILL.md"),
+    "utf8",
+  );
+  assert.ok(
+    enSkill.includes(
+      "15. **Never archive the owner's root chats** — yours or others', demoted ones included; `bb thread archive` is only for hidden child threads of your own delegations and helpers.",
+    ),
+    "EN skill must contain item 15 verbatim",
+  );
+  assert.ok(
+    ruSkill.includes(
+      "15. **Корневые чаты владельца не архивируй** — ни свои, ни чужие, в том числе разжалованные; `bb thread archive` — только для скрытых дочерних тредов своих раздач и помощников.",
+    ),
+    "RU skill must contain item 15 verbatim",
+  );
+});
+
+test("PLUG-553 (И1+И3) onRoleRemoved works with keepAlive disabled; reconcile picks up hook/handoff/auto-created/failover coordinators and delivers pending result + reissues release-audit from N", async (t) => {
+  // 1. onRoleRemoved puts row asleep even when keepAlive.enabled === false.
+  {
+    const { store } = makeDb(t);
+    store.keepAliveUpsert({
+      thread_id: "thr_off",
+      role: "orchestrator",
+      project_id: PROJECT,
+      mode: "warm",
+      warm_since: AT - 10_000,
+      last_human_turn_at: AT - 5_000,
+    }, AT);
+    const kaOff = new KeepAliveService({
+      store,
+      threads: {
+        get: async () => { throw new Error("unexpected sdk call"); },
+        context: async () => ({}) as never,
+        defaultExecutionOptions: async () => null,
+        compact: async () => { throw new Error("unexpected compact"); },
+        markRead: async () => {},
+        send: async () => { throw new Error("unexpected send"); },
+        events: { list: async () => [] },
+      },
+      trackerTaskClosed: () => false,
+      keepAliveRaw: () => JSON.stringify({ enabled: false }),
+      cacheProfilesRaw: () => "{}",
+      t: T_RU,
+      now: () => AT,
+    });
+    kaOff.onRoleRemoved("thr_off", AT);
+    assert.equal(store.keepAliveGet("thr_off")?.mode, "asleep");
+    assert.equal(store.keepAliveGet("thr_off")?.warm_since, null);
+    assert.equal(store.keepAliveGet("thr_off")?.last_human_turn_at, null);
+  }
+
+  // 2. Reconcile picks up new coordinator created via hook, bb handoff, auto-spawn (§39.2), or failover (§5.7 п.7.1).
+  for (const origin of ["hook", "handoff", "auto-spawn", "failover"] as const) {
+    await t.test(`reconcile picks up ${origin} coordinator`, async (t) => {
+      const { db, store } = makeDb(t);
+      const OLD = `thr_old_${origin}`;
+      const NEW = `thr_new_${origin}`;
+      store.setThreadRole(OLD, "none", "owner");
+      store.noteThreadSeen(OLD, AT, PROJECT, null);
+
+      const doneDel = store.insert({
+        taskKey: `REC-${origin}`,
+        coordinatorThreadId: OLD,
+        projectId: PROJECT,
+        level: "simple",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+      });
+      store.setThreadInfo(doneDel.id, `thr_exec_${origin}`);
+      db.prepare(
+        `UPDATE delegations SET status = 'done', finished_at = ?, updated_at = ? WHERE id = ?`,
+      ).run(AT - 120_000, AT - 120_000, doneDel.id);
+      store.addSetupError(doneDel.id, "result-window", String(AT - 120_000));
+
+      // Also seed an auditing release + terminal release-audit with reissue-pending + refusal marker (ADR-0049 §7).
+      const pktDir = makeTempDir("plug553-reissue-pkt-");
+      const pktPath = join(pktDir, "packet.md");
+      writeFileSync(pktPath, "# Release audit packet\n");
+      const rel = store.insertRelease({
+        taskKey: `AUD-${origin}`,
+        coordinatorThreadId: OLD,
+        projectId: PROJECT,
+        repoPath: "/tmp/repo",
+        branch: `feat/${origin}`,
+        targetAction: "pr",
+        targetBranch: "main",
+      });
+      const auditDel = store.insertReleaseAuditBinding(
+        rel.id,
+        {
+          taskKey: `AUD-${origin}`,
+          projectId: PROJECT,
+          coordinatorThreadId: OLD,
+          level: "release-audit",
+          route: "audit-r1",
+          preset: "audit-p1",
+          provider: "agy",
+        },
+        { auditPacketPath: pktPath, auditHeadSha: "1111111" },
+      );
+      db.prepare(`UPDATE delegations SET status = 'quota', finished_at = ? WHERE id = ?`).run(AT, auditDel.id);
+      store.addSetupError(auditDel.id, "reissue-pending", "quota");
+      store.addSetupError(auditDel.id, "dispatch-refused:quota", "quota exceeded");
+
+      // New coordinator appears outside afterRoleWrite:
+      if (origin === "hook") {
+        store.setThreadRole(NEW, "orchestrator", "hook");
+      } else if (origin === "handoff") {
+        store.setThreadRole(NEW, "orchestrator", "owner");
+        store.metaSet(`handoff_role:${NEW}`, JSON.stringify({ source: OLD, role: "orchestrator", via: "attachment", at: AT, listChecked: true }));
+      } else if (origin === "auto-spawn") {
+        store.setThreadRole(NEW, "orchestrator", "owner");
+      } else {
+        store.setThreadRole(NEW, "orchestrator", "owner");
+        store.metaSet(`handoff_role:${NEW}`, JSON.stringify({ source: OLD, role: "orchestrator", via: "failover", at: AT, listChecked: true }));
+      }
+
+      const threads = new Map<string, KeepAliveThreadDto & { title?: string }>([
+        [OLD, { id: OLD, status: "idle", projectId: PROJECT, visibility: "visible", parentThreadId: null, sourceThreadId: null, originPluginId: null, title: "Old" }],
+        [NEW, {
+          id: NEW,
+          status: "idle",
+          projectId: PROJECT,
+          visibility: "visible",
+          parentThreadId: null,
+          sourceThreadId: null,
+          originPluginId: origin === "handoff" || origin === "failover"
+            ? "handoff"
+            : origin === "auto-spawn"
+              ? "orchestrator"
+              : null,
+          title: "New",
+        }],
+      ]);
+
+      const rebinder = createCoordinatorRebinder({
+        store,
+        bbCli: { run: async () => ok() },
+        threads: {
+          get: async ({ threadId }) => {
+            const dto = threads.get(threadId);
+            if (!dto) throw notFoundErr();
+            return { ...dto };
+          },
+          send: async () => ({}),
+        },
+        now: () => AT,
+      });
+
+      await rebinder.reconcileCoordinatorRebinds("reconcile");
+      assert.equal(store.get(doneDel.id)?.coordinator_thread_id, NEW);
+      assert.equal(store.getRelease(rel.id)?.coordinator_thread_id, NEW);
+      assert.equal(store.get(auditDel.id)?.coordinator_thread_id, NEW);
+      const ev = store.listEvents("coordinator.rebind").map((e) => JSON.parse(e.payload)).at(-1);
+      assert.equal(ev.trigger, "reconcile");
+      assert.equal(ev.outcome, "rebound");
+
+      // After rebind: watchdog delivers pending result to NEW and reissues release-audit from NEW!
+      const deliveredTo: string[] = [];
+      const reissuedFrom: string[] = [];
+      const policy: Policy = {
+        version: 1,
+        routes: {
+          r1: { provider: "agy", preset: "p1", trust: "trusted-cloud" },
+          "audit-r1": { provider: "agy", preset: "audit-p1", trust: "trusted-cloud" },
+          "audit-r2": { provider: "codex", preset: "audit-p2", trust: "trusted-cloud" },
+        },
+        levels: {
+          simple: { chain: ["r1"] },
+          "release-audit": { chain: ["audit-r1", "audit-r2"], autoFallback: true, role: "auditor" },
+        },
+      };
+      const wd = createWatchdog({
+        store,
+        now: () => AT,
+        policy: () => policy,
+        loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+        dispatch: async (row) => {
+          reissuedFrom.push(row.coordinator_thread_id);
+          return { threadId: `thr_reissued_${origin}`, status: "running", setupErrors: [] };
+        },
+        finalize: async () => ({ status: "running", setupErrors: [] }),
+        retrySetup: async () => [],
+        enqueue: (fn) => fn(),
+        threads: {
+          get: async ({ threadId }) => ({ id: threadId, status: "idle", projectId: PROJECT }),
+          events: { list: async () => [] },
+          queuedMessages: { list: async () => [] },
+          send: async ({ threadId }) => { deliveredTo.push(threadId); return {}; },
+          stop: async () => ({}),
+          output: async () => ({ output: "worker summary" }),
+          update: async () => ({}),
+        },
+        bbCli: {
+          run: async (args) => {
+            if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+              return ok({
+                preset: {
+                  id: "audit-p2",
+                  name: "audit-p2",
+                  providerId: "codex",
+                  modelId: "gpt-5",
+                  reasoningLevel: "medium",
+                  permissionMode: "auto",
+                  environmentKind: "project-default",
+                },
+              });
+            }
+            return ok();
+          },
+        },
+      });
+      await wd.reconcile();
+      assert.ok(deliveredTo.includes(NEW), "pending result must be delivered to NEW");
+      assert.ok(!deliveredTo.includes(OLD), "OLD must never receive messages");
+      assert.deepEqual(reissuedFrom, [NEW], "release-audit must be reissued under NEW");
+    });
+  }
+});

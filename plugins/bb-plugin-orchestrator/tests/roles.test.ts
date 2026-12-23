@@ -1702,7 +1702,7 @@ test("PLUG-523 (C1) first hook and history preserve the role and coordinator gat
     await h.fire();
     assert.deepEqual(h.store.threadRole(TARGET), snapshot);
     assert.equal(h.historyRead(), 1);
-    assert.equal(h.store.metaGet("last_owner_thread_id"), TARGET);
+    assert.equal(h.store.metaGet("last_owner_thread_id"), role === "none" ? undefined : TARGET);
     function expectRole() {
       assert.equal(h.store.threadRole(TARGET)?.source, "owner");
       assert.deepEqual(h.effective(), { role, canDelegateOrRelease: role === "orchestrator" });

@@ -284,10 +284,11 @@ export function isClassARole(role: string): boolean {
   return CLASS_A_ROLES.has(role);
 }
 
-/** §36.1 п.2 (PLUG-504): stage 1 local SQLite filter for visible root threads (0 SDK calls). */
+/** §36.1 п.2 (PLUG-504, PLUG-553): stage 1 local SQLite filter for visible root threads (0 SDK calls). */
 export function resolveLocalRootRole(store: DelegationStore, threadId: string): string | null {
   const roleRow = store.threadRole(threadId);
   if (roleRow?.source === "delegate") return null;
+  if (store.roleExplicitlyRemoved(threadId)) return null;
   const role = roleRow?.role ?? "none";
   if (!VISIBLE_ROOT_ROLES.has(role)) return null;
   if (store.byThreadId(threadId) != null) return null;
@@ -1111,6 +1112,33 @@ export class KeepAliveService {
       compactRequested,
       ...(opts.eventExtra ?? {}),
     }, nowMs);
+  }
+
+  /** §43.2 / §36.14 (PLUG-553): immediately put an existing keepalive row to
+   * sleep without compact or SDK calls when a thread's role is set to `none`. */
+  onRoleRemoved(threadId: string, at: number = this.now()): void {
+    const store = this.store();
+    const existing = store.keepAliveGet(threadId);
+    if (!existing) return;
+    store.keepAliveUpsert({
+      thread_id: threadId,
+      role: existing.role,
+      mode: "asleep",
+      asleep_at: at,
+      sleep_reason: null,
+      last_human_turn_at: null,
+      warm_since: null,
+      ping_in_flight: 0,
+      compact_requested_at: null,
+      compact_pre_seq: null,
+      compact_request_id: null,
+      compact_turn_id: null,
+    }, at);
+    store.metaDelete(`keepalive_compact:${threadId}`);
+    this.event("keepalive.sleep", threadId, existing.project_id, {
+      reason: "role-removed",
+      compactRequested: false,
+    }, at);
   }
 
   /** §36.4/§36.6: one serialized keepalive pass. */

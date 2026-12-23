@@ -1450,6 +1450,7 @@ async function notifyCoordinator(
   text: string,
   deps: MergeDeps,
 ): Promise<void> {
+  if (deps.store.isRoleDetached(row.coordinator_thread_id)) return;
   try {
     await deps.threads.send({
       threadId: row.coordinator_thread_id,

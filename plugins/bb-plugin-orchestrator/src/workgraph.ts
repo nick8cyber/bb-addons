@@ -5723,6 +5723,9 @@ export async function runRunQueue(
         const taskMode = getTaskMode(task.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(task, taskMode)) continue;
+        if (task.coordinator_thread_id && deps.store.isRoleDetached(task.coordinator_thread_id)) {
+          continue;
+        }
         const resolvedDeps = await resolveTaskPolicyDeps(task.project_id);
         if (!resolvedDeps) continue;
         try {
@@ -5775,6 +5778,9 @@ export async function runRunQueue(
           const taskMode = getTaskMode(task.project_id);
           if (taskMode === "off") continue;
           if (skipForShadow(task, taskMode)) continue;
+          if (task.coordinator_thread_id && deps.store.isRoleDetached(task.coordinator_thread_id)) {
+            continue;
+          }
           const resolvedDeps = await resolveTaskPolicyDeps(task.project_id);
           if (!resolvedDeps) continue;
           if (!task.interaction_id) {
@@ -5813,6 +5819,9 @@ export async function runRunQueue(
         const taskMode = getTaskMode(qt.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(qt, taskMode)) continue;
+        if (qt.coordinator_thread_id && deps.store.isRoleDetached(qt.coordinator_thread_id)) {
+          continue;
+        }
         const resolvedDeps = await resolveTaskPolicyDeps(qt.project_id);
         if (!resolvedDeps) continue;
         const queueStallMinutes =
@@ -5862,6 +5871,9 @@ export async function runRunQueue(
         const taskMode = getTaskMode(pt.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(pt, taskMode)) continue;
+        if (pt.coordinator_thread_id && deps.store.isRoleDetached(pt.coordinator_thread_id)) {
+          continue;
+        }
         const resolvedDeps = await resolveTaskPolicyDeps(pt.project_id);
         if (!resolvedDeps) continue;
         try {
@@ -5906,6 +5918,9 @@ export async function runRunQueue(
           const taskMode = getTaskMode(t.project_id);
           if (taskMode === "off") continue;
           if (skipForShadow(t, taskMode)) continue;
+          if (t.coordinator_thread_id && deps.store.isRoleDetached(t.coordinator_thread_id)) {
+            continue;
+          }
           const resolvedDeps = await resolveTaskPolicyDeps(t.project_id);
           if (!resolvedDeps) continue;
 
@@ -6378,7 +6393,12 @@ async function recordSpecGateRefusal(opts: {
   deps.store.updateTask(task.task_key, {
     payload: JSON.stringify(payload),
   });
-  if ((prevGateErr !== error.message || prevGateHint !== gateHint) && task.coordinator_thread_id && deps.bbCli) {
+  if (
+    (prevGateErr !== error.message || prevGateHint !== gateHint) &&
+    task.coordinator_thread_id &&
+    !deps.store.isRoleDetached(task.coordinator_thread_id) &&
+    deps.bbCli
+  ) {
     deps.bbCli.run([
       "thread",
       "tell",
@@ -6548,7 +6568,11 @@ async function blockWorkgraphTaskForZeroLeak(
       const logged = deps.store.listTransitions(task.task_key).at(-1);
       if (logged) transitions.push(logged);
     }
-    if (task.coordinator_thread_id && deps.bbCli) {
+    if (
+      task.coordinator_thread_id &&
+      !deps.store.isRoleDetached(task.coordinator_thread_id) &&
+      deps.bbCli
+    ) {
       deps.bbCli.run([
         "thread",
         "tell",
@@ -6565,6 +6589,9 @@ async function dispatchTaskNode(
   node: TaskNode,
   repoRoot: string,
 ): Promise<void> {
+  if (task.coordinator_thread_id && deps.store.isRoleDetached(task.coordinator_thread_id)) {
+    return;
+  }
   const admission = await checkWorkgraphZeroLeakAdmission(task, node, deps);
   if (admission.refusal) {
     await blockWorkgraphTaskForZeroLeak(deps, task, undefined, admission.refusal);
@@ -7071,7 +7098,12 @@ async function startQueuedTask(
           deps.store.updateTask(task.task_key, {
             payload: JSON.stringify(cleanedPayload),
           });
-          if ((prevGateErr !== gateErr.message || prevGateHint !== gateHint) && task.coordinator_thread_id && deps.bbCli) {
+          if (
+            (prevGateErr !== gateErr.message || prevGateHint !== gateHint) &&
+            task.coordinator_thread_id &&
+            !deps.store.isRoleDetached(task.coordinator_thread_id) &&
+            deps.bbCli
+          ) {
             deps.bbCli.run([
               "thread",
               "tell",
