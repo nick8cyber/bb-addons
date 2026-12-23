@@ -3,7 +3,7 @@ title: Execution Defaults — единые дефолты запуска и пр
 status: approved
 date: 2026-12-23
 updated: 2026-12-23
-revision: 1.1 (2026-12-23, PLUG-550, ADR-0090 — доработка по итогам design_check и spec_review: engines bb >=0.50.0, devDependencies и vitest globalSetup для тестового харнеса, разделение штампов new-thread и thread с onSubmitted, StorageEvent для localStorage, декартово произведение проверки лимита env, SystemProviderCatalogEntry.info с fallback, trim-нормализация и инвариант experimental_scanPublicSdkOnly)
+revision: 1.2 (2026-12-23, PLUG-550, ADR-0090 — точечная правка по spec_review-2: убран несуществующий в SDK 0.6.132 vitest-global-setup в пользу обязательного await host.harness.lifecycle.dispose() в afterEach/finally в tests/server.test.ts, расширен allowlist experimental_scanPublicSdkOnly для vitest/config)
 adr: ../adr/0090-execution-defaults-plugin.md
 ---
 
@@ -69,7 +69,7 @@ adr: ../adr/0090-execution-defaults-plugin.md
 
    - **Совместимость движка.** `"engines": { "bb": ">=0.50.0", "bbPluginSdk": ">=0.6.132" }` (по образцу `plugins/bb-plugin-orchestrator/package.json`), чтобы плагин устанавливался на BB `0.51.0` и выше.
    - **Опциональные peer-зависимости SDK для тестов и `tsc`.** Пакеты `@types/better-sqlite3`, `better-sqlite3`, `cron-parser` и `hono` добавлены в `devDependencies` **исключительно** для тестового харнеса `@get-bb/plugin-sdk/testing` и проверки типов `tsc --noEmit`. Рантайм плагина (`server.ts` [new], `dist/server.js` [new], `src/**`) **не импортирует** `better-sqlite3`, `node:sqlite`, `cron-parser` и `hono`.
-   - **Конфигурация `vitest.config.ts` [new].** Обязательно задаёт `test: { globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"] }` для изоляции и автоматической очистки временных директорий фейкового хоста.
+   - **Конфигурация `vitest.config.ts` [new] и очистка фейкового хоста.** `vitest.config.ts` [new] использует только стандартную конфигурацию Vitest (без несуществующего в `exports` SDK `0.6.132` субпути `vitest-global-setup`); изоляция и очистка ресурсов фейкового хоста обеспечиваются обязательным вызовом `await host.harness.lifecycle.dispose()` в `afterEach`/`finally` в `tests/server.test.ts` [new].
 
 2. **Политика `dist/` и `package-lock.json`.** По конвенту репозитория ([ADR-0077](../adr/0077-postpublish-non-live-build-artifacts.md)) и `scripts/check-changed-plugins.sh`:
    - `plugins/bb-plugin-execution-defaults/dist/` [new] (вывод `bb plugin build .`) **коммитится** в репозиторий;
@@ -107,7 +107,7 @@ plugins/bb-plugin-execution-defaults/        [new]
 
 4. **Корневая документация (Этап 2).** На этапе реализации добавляется описание `execution-defaults` в корневые `README.md` и `README.ru.md`. На Этапе 1 корневые файлы не меняются.
 5. **Границы и Zero-Leak.**
-   - 0 импортов из других каталогов `plugins/*` и 0 частных зависимостей `@bb/*` в `package.json` или исходниках. Вендоренный `src/components/settings-section.tsx` [new] не тянет лишних npm-зависимостей (только React и хостовые CSS-токены темы), а вызов `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
+   - 0 импортов из других каталогов `plugins/*` и 0 частных зависимостей `@bb/*` в `package.json` или исходниках. Вендоренный `src/components/settings-section.tsx` [new] не тянет лишних npm-зависимостей (только React и хостовые CSS-токены темы), а вызов `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/, /^vitest\/config$/] })` (чтобы `import { defineConfig } from "vitest/config"` в `vitest.config.ts` [new] не давал ложное нарушение `outside-allowlist`) возвращает `violations: []` и `privateDependencies: []`.
    - 0 приватных данных стенда: в коде, тестах, навыке и документации используются только синтетические идентификаторы (`proj_demo`, `proj_example`, `thr_demo01`, `host_demo`, `acp-future-agent`).
 
 ## 2. Декларативная схема настроек (`bb.settings.define`)
@@ -371,7 +371,7 @@ app.slots.settingsSection({
 
 Требования к реализации `src/components/ExecutionDefaultsSettings.tsx` [new]:
 
-1. **Примитивы и тема.** Использует вендоренный набор `@bb/settings-section` в `src/components/settings-section.tsx` [new] (`SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`) и исключительно хостовые CSS-токены темы (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-background`, `border-input`, `text-destructive`). Вендоренный `src/components/settings-section.tsx` не тянет лишних npm-зависимостей (только React и токены темы); никаких захардкоженных цветов и никаких зависимостей `@bb/*`, а проверка `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
+1. **Примитивы и тема.** Использует вендоренный набор `@bb/settings-section` в `src/components/settings-section.tsx` [new] (`SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`) и исключительно хостовые CSS-токены темы (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-background`, `border-input`, `text-destructive`). Вендоренный `src/components/settings-section.tsx` не тянет лишних npm-зависимостей (только React и токены темы); никаких захардкоженных цветов и никаких зависимостей `@bb/*`, а проверка `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/, /^vitest\/config$/] })` возвращает `violations: []` и `privateDependencies: []`.
 2. **Живой каталог провайдеров.** Читает всех зарегистрированных провайдеров из `experimental_useProviders()`. Для каждого провайдера отображает:
    - `displayName` и `id`;
    - реальные `capabilities.permissionModes`, список `reasoningLevels` (с верхнего уровня `ProviderInfo`) и флаг `capabilities.supportsServiceTier`;
@@ -467,9 +467,9 @@ bb.experimental_hooks.on("message.dispatch", (ctx) => {
 ## 12. Проверки и критерии приёмки
 
 Полный перечень критериев `ED1–ED6`, тестовых сценариев и команд проверки зафиксирован в [договоре приёмки PLUG-550](acceptance/PLUG-550.md). Обязательные инварианты тестовой и сборочной конфигурации (Этап 2):
-- `vitest.config.ts` [new] подключает `globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"]`;
+- `vitest.config.ts` [new] содержит только стандартную конфигурацию Vitest без несуществующего в `exports` SDK `0.6.132` субпути `vitest-global-setup`, а `tests/server.test.ts` [new] обязательно вызывает `await host.harness.lifecycle.dispose()` в `afterEach`/`finally` для очистки фейкового хоста;
 - `devDependencies` содержат опциональные peer-зависимости SDK (`@types/better-sqlite3`, `better-sqlite3`, `cron-parser`, `hono`) только для тестового харнеса и `tsc`, при этом `server.ts` [new] и `dist/server.js` [new] их (и `node:sqlite`) не импортируют;
-- `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
+- `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/, /^vitest\/config$/] })` возвращает `violations: []` и `privateDependencies: []` (исключая ложное нарушение `outside-allowlist` для `import { defineConfig } from "vitest/config"` в `vitest.config.ts`).
 
 ## Новые сущности
 
@@ -478,7 +478,7 @@ bb.experimental_hooks.on("message.dispatch", (ctx) => {
 - Настройки: `defaultPermissionMode`, `defaultReasoningLevel`, `defaultServiceTier`, `upgradeExistingAuto`, `rules`.
 - Типы, константы и функции `src/policy.ts`: `DefaultPermissionModeSetting`, `DefaultServiceTierSetting`, `UpgradeExistingAutoMode`, `EnvPatchMap`, `ProviderRule`, `ProjectRule`, `RulesDocument`, `PolicyValidationError`, `EffectiveRuleSources`, `ResolvedExecutionRule`, `parseAndValidateRules`, `resolveExecutionRule`, `validateEnvMap`, `adaptToProviderCapabilities`, `MAX_ENV_VALUE_BYTES`, `MAX_PROVIDER_ENV_ENTRIES`, `invalid_json`, `invalid_root`, `unknown_key`, `invalid_provider_pattern`, `env_limit_exceeded`.
 - Фронтенд и примитивы UI: `ComposerDefaultsOverlay`, `ExecutionDefaultsSettings`, `SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`, `PROMPTBOX_PERMISSION_MODE_STORAGE_KEY`, `bb.promptbox.permission-mode`, `stampKey`, `appliedRevisionMap`, `newThreadActiveStampByComposer`, `settingsRevision`, `inFlightStamps`, `lastSyncedGlobalModeRef`, `providersState`, `providersById`, `sidebarThreadsById`, `targetGlobalMode`, `SlidersHorizontal`, `StorageEvent`, `oldValue`, `newValue`, `storageArea`, `atomWithStorage`, `onSubmitted`.
-- Серверные сущности, RPC, CLI и тестовая конфигурация: `registeredProviders`, `ensureProviderRegistered`, `syncKnownProvidersFromRules`, `syncProvidersFromSdk`, `resolveProviderEnvEntries`, `getEffectivePreview`, `updateRules`, `syncProviders`, `rpcContract`, `settingsHandle`, `effective`, `parsedRules`, `formattedJson`, `currentRules`, `newlyRegistered`, `providerKnown`, `globalSetup`, `packageRoot`, `privateDependencies`, `violations`.
+- Серверные сущности, RPC, CLI и тестовая конфигурация: `registeredProviders`, `ensureProviderRegistered`, `syncKnownProvidersFromRules`, `syncProvidersFromSdk`, `resolveProviderEnvEntries`, `getEffectivePreview`, `updateRules`, `syncProviders`, `rpcContract`, `settingsHandle`, `effective`, `parsedRules`, `formattedJson`, `currentRules`, `newlyRegistered`, `providerKnown`, `packageRoot`, `privateDependencies`, `violations`.
 - Символы SDK `@get-bb/plugin-sdk@0.6.132` (внешний пакет, не хранятся в исходниках базового коммита `bb-addons`): `experimental_contributeEnv`, `ExperimentalPluginProviderEnvEntry`, `ExperimentalPluginProviderEnvContext`, `SystemProviderCatalogEntry`, `PluginSettingDescriptor`, `experimental_multiline`, `experimental_optionLabels`, `experimental_useProviders`, `experimental_scanPublicSdkOnly`, `experimental_invalidateAll`, `MessageDispatchHookDecision`, `PluginComposerScope`, `ComposerSelection`, `defineCli`, `cliCommand`, `providerEnvResolvers`, `resolveProviderEnv`, `makeMessageDispatchHookContext`, `renderSlot`, `setSelection`, `serviceTiers`, `supportsServiceTier`, `permissionModes`, `reasoningLevels`, `requestedExecution`, `trim`, `byteLength`, `TextEncoder`.
 - Имена переменных окружения (denylist и синтетические примеры): `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`, `NODE_OPTIONS`, `NODE_PATH`, `ELECTRON_RUN_AS_NODE`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, `BASH_ENV`, `ZDOTDIR`, `LOGNAME`, `TMPDIR`, `OLDPWD`, `BB_SERVER_URL`, `BB_TOKEN`, `BB_DATA_DIR`, `DEMO_FLAG`, `FOO_BAR`, `VALUE`.
 - Синтетические фикстуры и критерии приёмки: `proj_demo`, `proj_example`, `thr_demo01`, `host_demo`, `demo-limited`, `providerA`, `providerB`, `ED1`, `ED2`, `ED3`, `ED4`, `ED5`, `ED6`.

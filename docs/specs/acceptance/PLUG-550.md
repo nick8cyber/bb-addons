@@ -1,7 +1,7 @@
 # Договор приёмки PLUG-550 — `bb-plugin-execution-defaults` (`ADR-0090`)
 
 - **Вид работы:** новый плагин `plugins/bb-plugin-execution-defaults` [new] (`pluginId: "execution-defaults"`), реализуемый в два этапа: Этап 1 (`spec`, docs-only) и Этап 2 (`code`, реализация и тесты).
-- **Нормативный текст:** [execution-defaults.md](../execution-defaults.md) (ревизия `1.1`, §1–§12).
+- **Нормативный текст:** [execution-defaults.md](../execution-defaults.md) (ревизия `1.2`, §1–§12).
 - **Архитектурное решение:** [ADR-0090](../../adr/0090-execution-defaults-plugin.md).
 
 ## Область этапов
@@ -57,8 +57,8 @@ gitleaks detect --no-banner --redact --source .
 
 Дополнительные инварианты приемки `ED6`:
 - `dist/` и `package-lock.json` внутри `plugins/bb-plugin-execution-defaults/` [new] актуальны и закоммичены;
-- `vitest.config.ts` [new] задаёт `globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"]`;
+- `vitest.config.ts` [new] использует только стандартную конфигурацию Vitest без несуществующего в `exports` SDK `0.6.132` субпути `vitest-global-setup`, а `tests/server.test.ts` [new] обязательно вызывает `await host.harness.lifecycle.dispose()` в `afterEach`/`finally` для очистки фейкового хоста;
 - `devDependencies` включают опциональные peer-зависимости SDK (`@types/better-sqlite3`, `better-sqlite3`, `cron-parser`, `hono`) исключительно для тестового харнеса и `tsc`; рантайм плагина (`server.ts` [new] и `dist/server.js` [new]) не импортирует `better-sqlite3`, `node:sqlite`, `cron-parser` и `hono`;
-- вендоренный `src/components/settings-section.tsx` [new] не тянет лишних npm-зависимостей (только React и токены темы), а `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`;
+- вендоренный `src/components/settings-section.tsx` [new] не тянет лишних npm-зависимостей (только React и токены темы), а `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/, /^vitest\/config$/] })` возвращает `violations: []` и `privateDependencies: []` (без ложного нарушения `outside-allowlist` для `import { defineConfig } from "vitest/config"` в `vitest.config.ts`);
 - `git log origin/main..HEAD` содержит 0 трейлеров `Co-Authored-By`, автор коммита взят из `git config` репозитория;
 - поиск по диффу подтверждает 0 приватных идентификаторов стенда (хосты, IP, порты, домашние пути ОС, реальные `thr_*`, `proj_*`, `host_*`).
