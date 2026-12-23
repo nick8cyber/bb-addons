@@ -866,8 +866,9 @@ the default, not a config error.
 
 - **Linux only.** Commands run through `sh` (postPublish `command`,
   custom wrappers) each in its own process group — on timeout the group
-  gets SIGTERM then SIGKILL; the janitor reads `/proc/<pid>/cwd`. macOS
-  and Windows are not supported.
+  gets SIGTERM then SIGKILL; the janitor checks live processes via
+  `/proc/<pid>/cwd` on Linux and via `lsof -Fn` on macOS. Windows and
+  other platforms without either mechanism are not supported.
 - **External programs.** Required: `git` ≥ 2.39 (`patch-id --verbatim`,
   `merge-tree --write-tree`; the release's attribute check uses a
   temporary index instead of `check-attr --source`, so 2.39 is enough)
@@ -883,10 +884,15 @@ the default, not a config error.
   dirty-copy rescue read the worktree via local `git -C` — the
   executor's environment must live on the same host as the bb server
   running the plugin.
-- **Without `/proc` the janitor removes nothing.** The "no live process
-  in the copy" check (§15 item 5) reads `/proc/<pid>/cwd`; on a system
-  without `/proc` (e.g. macOS) every copy stays `process-unknown` —
-  passes run but nothing is removed.
+- **Without a process-CWD mechanism the janitor removes nothing.** The
+  "no live process in the copy" check (§15 item 5) reads
+  `/proc/<pid>/cwd` on Linux — a 2-second cached snapshot during a scan,
+  a fresh snapshot before archiving/removing — and runs `lsof -Fn`
+  without a shell on macOS, so ready copies are removed normally there;
+  `process-unknown` on macOS appears only when `lsof` fails, times out,
+  or reports paths it had to escape. On any other platform without
+  `/proc` every copy stays `process-unknown` — passes run but nothing
+  is removed.
 - **Git ≥ 2.39.** Below that `patch-id --verbatim` does not exist: the
   janitor refuses the pass and `merge --dry-run` hints to upgrade git
   (`merge-tree --write-tree` exists since 2.38).
