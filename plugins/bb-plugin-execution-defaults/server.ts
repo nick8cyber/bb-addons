@@ -263,10 +263,11 @@ export default async function executionDefaultsPlugin(
     return null;
   }
 
-  // Initial startup registration from rules and live SDK providers
+  // Initial startup registration from rules; SDK discovery runs asynchronously
+  // so plugin load never blocks cold boot on HTTP/SDK provider calls.
   const initialSettings = await readSettings();
   syncKnownProvidersFromRules(parseAndValidateRules(initialSettings.rules).document);
-  await syncProvidersFromSdk();
+  void syncProvidersFromSdk();
 
   settingsHandle.onChange((next) => {
     const normalized = normalizeSettings(next);

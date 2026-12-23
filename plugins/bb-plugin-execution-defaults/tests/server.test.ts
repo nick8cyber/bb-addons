@@ -124,6 +124,9 @@ describe("ED5 & ED3 & ED6: server dynamic contributeEnv, RPC, CLI, and public SD
       },
     });
 
+    // Initial SDK sync runs asynchronously; wait for provider-sync to finish
+    await host.harness.behavior.runService("provider-sync").done;
+
     // Startup registered known catalog provider, NOT yet "acp-future-agent"
     expect(
       host.harness.inspection.registrations.providerEnvResolvers.has(
@@ -414,6 +417,9 @@ describe("ED5 & ED3 & ED6: server dynamic contributeEnv, RPC, CLI, and public SD
       },
     });
 
+    // Wait for provider-sync so SDK-discovered claude-code is registered
+    await host.harness.behavior.runService("provider-sync").done;
+
     // show --json
     const showRes = await host.harness.behavior.runCli(["show", "--json"]);
     expect(showRes.exitCode).toBe(0);
@@ -465,6 +471,79 @@ describe("ED5 & ED3 & ED6: server dynamic contributeEnv, RPC, CLI, and public SD
     expect(
       badJson.errors.some(
         (e: { code: string }) => e.code === "forbidden_env_name",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not block plugin startup on pending SDK provider discovery", async () => {
+    let resolveCatalog!: (
+      value: Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["catalog"]>>,
+    ) => void;
+    let resolveList!: (
+      value: Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["list"]>>,
+    ) => void;
+    const catalogPromise = new Promise<
+      Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["catalog"]>>
+    >((resolve) => {
+      resolveCatalog = resolve;
+    });
+    const listPromise = new Promise<
+      Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["list"]>>
+    >((resolve) => {
+      resolveList = resolve;
+    });
+
+    const host = await bootPlugin({
+      settings: {
+        enabled: true,
+        rules: JSON.stringify({
+          providers: {
+            "static-rule-provider": { env: { DEMO_FLAG: "1" } },
+          },
+        }),
+      },
+      sdk: {
+        providers: {
+          catalog: () => catalogPromise,
+          list: () => listPromise,
+        },
+      },
+    });
+
+    // Rule-declared provider is registered synchronously without waiting for SDK
+    expect(
+      host.harness.inspection.registrations.providerEnvResolvers.has(
+        "static-rule-provider",
+      ),
+    ).toBe(true);
+    expect(
+      host.harness.inspection.registrations.providerEnvResolvers.has(
+        "late-sdk-provider",
+      ),
+    ).toBe(false);
+
+    const lateInfo = makeProviderInfo("late-sdk-provider", "Late SDK", [
+      "full",
+    ]);
+    resolveCatalog([
+      {
+        id: "late-sdk-provider",
+        displayName: "Late SDK",
+        available: true,
+        enabled: true,
+        logoUrl: null,
+        pluginEnabled: true,
+        pluginId: "provider-late-sdk-provider",
+        pluginName: "Late SDK",
+        info: lateInfo,
+      },
+    ]);
+    resolveList([lateInfo]);
+
+    await host.harness.behavior.runService("provider-sync").done;
+    expect(
+      host.harness.inspection.registrations.providerEnvResolvers.has(
+        "late-sdk-provider",
       ),
     ).toBe(true);
   });

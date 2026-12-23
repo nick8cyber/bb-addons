@@ -180,8 +180,22 @@ export function isForbiddenEnvName(name: string): boolean {
   return FORBIDDEN_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function isForbiddenObjectKey(key: string): boolean {
+  return FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
 export function isValidProviderPattern(pattern: string): boolean {
-  if (pattern.length === 0 || pattern.trim() !== pattern) {
+  if (
+    pattern.length === 0 ||
+    pattern.trim() !== pattern ||
+    isForbiddenObjectKey(pattern)
+  ) {
     return false;
   }
   const starIdx = pattern.indexOf("*");
@@ -236,7 +250,7 @@ export function validateEnvMap(
   envMap: unknown,
   pathPrefix = "env",
 ): ValidateEnvMapResult {
-  const valid: EnvPatchMap = {};
+  const valid: EnvPatchMap = Object.create(null) as EnvPatchMap;
   const errors: PolicyValidationError[] = [];
 
   if (!isPlainObject(envMap)) {
@@ -396,11 +410,21 @@ function validateProvidersMap(
     return undefined;
   }
 
-  const providers: Record<string, ProviderRule> = {};
+  const providers: Record<string, ProviderRule> = Object.create(
+    null,
+  ) as Record<string, ProviderRule>;
   const keys = Object.keys(raw).sort(compareAscii);
 
   for (const pattern of keys) {
     const entryPath = `${pathPrefix}.${pattern}`;
+    if (isForbiddenObjectKey(pattern)) {
+      errors.push({
+        code: "invalid_provider_pattern",
+        path: entryPath,
+        message: `Forbidden provider key "${pattern}"`,
+      });
+      continue;
+    }
     if (!isValidProviderPattern(pattern)) {
       errors.push({
         code: "invalid_provider_pattern",
@@ -505,9 +529,19 @@ export function parseAndValidateRules(
         message: "rules.projects must be a JSON object",
       });
     } else {
-      const projects: Record<string, ProjectRule> = {};
+      const projects: Record<string, ProjectRule> = Object.create(
+        null,
+      ) as Record<string, ProjectRule>;
       for (const projectId of Object.keys(parsed.projects).sort(compareAscii)) {
         const projectPath = `rules.projects.${projectId}`;
+        if (isForbiddenObjectKey(projectId)) {
+          errors.push({
+            code: "unknown_key",
+            path: projectPath,
+            message: `Forbidden project key "${projectId}"`,
+          });
+          continue;
+        }
         if (projectId.length === 0 || projectId.trim() !== projectId) {
           errors.push({
             code: "invalid_project_key",
@@ -793,7 +827,7 @@ export function extractExplicitProviderIds(doc: RulesDocument): string[] {
   const collect = (map: Record<string, ProviderRule> | undefined) => {
     if (!map) return;
     for (const key of Object.keys(map)) {
-      if (key.length > 0 && !key.includes("*")) {
+      if (key.length > 0 && !key.includes("*") && !isForbiddenObjectKey(key)) {
         ids.add(key);
       }
     }

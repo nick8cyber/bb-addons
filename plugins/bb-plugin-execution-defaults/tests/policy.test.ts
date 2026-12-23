@@ -221,6 +221,39 @@ describe("ED1: deterministic rule cascade and wildcards for future providers", (
     });
   });
 
+  it("rejects prototype keys (__proto__, constructor, prototype) in providers and projects without polluting prototypes", () => {
+    const raw =
+      '{"providers":{"__proto__":{"permissionMode":"full"},"constructor":{"permissionMode":"auto"},"prototype":{"permissionMode":"accept-edits"},"claude-code":{"permissionMode":"full"}},"projects":{"__proto__":{"permissionMode":"full"},"constructor":{"permissionMode":"auto"},"prototype":{"permissionMode":"accept-edits"},"proj_demo":{"permissionMode":"accept-edits","providers":{"__proto__":{"permissionMode":"full"}}}}}';
+
+    const parsed = parseAndValidateRules(raw);
+    const errorByPath = new Map(parsed.errors.map((e) => [e.path, e.code]));
+
+    expect(errorByPath.get("rules.providers.__proto__")).toBe(
+      "invalid_provider_pattern",
+    );
+    expect(errorByPath.get("rules.providers.constructor")).toBe(
+      "invalid_provider_pattern",
+    );
+    expect(errorByPath.get("rules.providers.prototype")).toBe(
+      "invalid_provider_pattern",
+    );
+    expect(errorByPath.get("rules.projects.__proto__")).toBe("unknown_key");
+    expect(errorByPath.get("rules.projects.constructor")).toBe("unknown_key");
+    expect(errorByPath.get("rules.projects.prototype")).toBe("unknown_key");
+    expect(
+      errorByPath.get("rules.projects.proj_demo.providers.__proto__"),
+    ).toBe("invalid_provider_pattern");
+
+    expect(Object.getPrototypeOf(parsed.document.providers)).toBeNull();
+    expect(Object.getPrototypeOf(parsed.document.projects)).toBeNull();
+    expect(Object.keys(parsed.document.providers ?? {})).toEqual([
+      "claude-code",
+    ]);
+    expect(Object.keys(parsed.document.projects ?? {})).toEqual(["proj_demo"]);
+    expect(parsed.document.projects?.proj_demo?.providers).toBeUndefined();
+    expect(({} as Record<string, unknown>).permissionMode).toBeUndefined();
+  });
+
   it("enforces MAX_PROVIDER_ENV_ENTRIES (32) across Cartesian product including wildcard probes when enabled", () => {
     const globalEnv: Record<string, string> = {};
     for (let i = 1; i <= 20; i += 1) {
