@@ -3,7 +3,7 @@ title: Execution Defaults — единые дефолты запуска и пр
 status: approved
 date: 2026-12-23
 updated: 2026-12-23
-revision: 1.0 (2026-12-23, PLUG-550, ADR-0090 — первоначальная полная спецификация плагина bb-plugin-execution-defaults)
+revision: 1.1 (2026-12-23, PLUG-550, ADR-0090 — доработка по итогам design_check и spec_review: engines bb >=0.50.0, devDependencies и vitest globalSetup для тестового харнеса, разделение штампов new-thread и thread с onSubmitted, StorageEvent для localStorage, декартово произведение проверки лимита env, SystemProviderCatalogEntry.info с fallback, trim-нормализация и инвариант experimental_scanPublicSdkOnly)
 adr: ../adr/0090-execution-defaults-plugin.md
 ---
 
@@ -25,7 +25,7 @@ adr: ../adr/0090-execution-defaults-plugin.md
   "private": true,
   "description": "Unified server-stored execution defaults and safe provider env injection across all BB providers.",
   "engines": {
-    "bb": ">=0.52",
+    "bb": ">=0.50.0",
     "bbPluginSdk": ">=0.6.132"
   },
   "bb": {
@@ -51,9 +51,13 @@ adr: ../adr/0090-execution-defaults-plugin.md
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.132",
     "@testing-library/react": "^16.3.2",
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.11.1",
+    "cron-parser": "^5.10.6",
+    "hono": "^4.13.7",
     "jsdom": "^29.0.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
@@ -62,6 +66,10 @@ adr: ../adr/0090-execution-defaults-plugin.md
   }
 }
 ```
+
+   - **Совместимость движка.** `"engines": { "bb": ">=0.50.0", "bbPluginSdk": ">=0.6.132" }` (по образцу `plugins/bb-plugin-orchestrator/package.json`), чтобы плагин устанавливался на BB `0.51.0` и выше.
+   - **Опциональные peer-зависимости SDK для тестов и `tsc`.** Пакеты `@types/better-sqlite3`, `better-sqlite3`, `cron-parser` и `hono` добавлены в `devDependencies` **исключительно** для тестового харнеса `@get-bb/plugin-sdk/testing` и проверки типов `tsc --noEmit`. Рантайм плагина (`server.ts` [new], `dist/server.js` [new], `src/**`) **не импортирует** `better-sqlite3`, `node:sqlite`, `cron-parser` и `hono`.
+   - **Конфигурация `vitest.config.ts` [new].** Обязательно задаёт `test: { globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"] }` для изоляции и автоматической очистки временных директорий фейкового хоста.
 
 2. **Политика `dist/` и `package-lock.json`.** По конвенту репозитория ([ADR-0077](../adr/0077-postpublish-non-live-build-artifacts.md)) и `scripts/check-changed-plugins.sh`:
    - `plugins/bb-plugin-execution-defaults/dist/` [new] (вывод `bb plugin build .`) **коммитится** в репозиторий;
@@ -99,7 +107,7 @@ plugins/bb-plugin-execution-defaults/        [new]
 
 4. **Корневая документация (Этап 2).** На этапе реализации добавляется описание `execution-defaults` в корневые `README.md` и `README.ru.md`. На Этапе 1 корневые файлы не меняются.
 5. **Границы и Zero-Leak.**
-   - 0 импортов из других каталогов `plugins/*` и 0 частных зависимостей `@bb/*` в `package.json` или исходниках (проверяемо через `experimental_scanPublicSdkOnly`).
+   - 0 импортов из других каталогов `plugins/*` и 0 частных зависимостей `@bb/*` в `package.json` или исходниках. Вендоренный `src/components/settings-section.tsx` [new] не тянет лишних npm-зависимостей (только React и хостовые CSS-токены темы), а вызов `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
    - 0 приватных данных стенда: в коде, тестах, навыке и документации используются только синтетические идентификаторы (`proj_demo`, `proj_example`, `thr_demo01`, `host_demo`, `acp-future-agent`).
 
 ## 2. Декларативная схема настроек (`bb.settings.define`)
@@ -157,7 +165,7 @@ export interface RulesDocument {
 2. Невалидный JSON или корневое значение не-объект (массив, `null`, примитив) даёт ошибку с кодом `invalid_json` [new] или `invalid_root` [new]; документ заменяется на `{}`.
 3. Поля `ProviderRule` [new] и `ProjectRule` [new] проверяются строго (неизвестные ключи фиксируются ошибкой `unknown_key` [new]):
    - `permissionMode`: только `"accept-edits" | "auto" | "full"` (значение `"inherit"` в `rules` не допускается — чтобы не переопределять, поле опускается);
-   - `reasoningLevel`, `serviceTier`, `model`: непустые строки после `trim()`;
+   - `reasoningLevel`, `serviceTier`, `model`: должны быть строками, непустыми после `.trim()`; `parseAndValidateRules` [new] нормализует их через `.trim()` в результирующем `ProviderRule` [new] / `ProjectRule` [new];
    - `env`: plain-объект, каждая пара `(name, value)` проходит `validateEnvMap` [new] (§5).
 4. Ключи в `providers` (на верхнем уровне и внутри `projects[projectId].providers`):
    - непустая строка без начальных/конечных пробелов;
@@ -243,7 +251,9 @@ export interface RulesDocument {
    - длина в байтах UTF-8 (`new TextEncoder().encode(value).byteLength`) не более `MAX_ENV_VALUE_BYTES = 4096` [new].
 4. **Лимит SDK на число переменных провайдера:**
    - Константа `MAX_PROVIDER_ENV_ENTRIES = 32` [new] (контракт `bb.providers.experimental_contributeEnv`).
-   - Если эффективный `env` для любого известного или указанного в `rules` провайдера превышает 32 ключа, `validate` и `updateRules` возвращают ошибку `env_limit_exceeded` [new], а серверный резолвер при аварийном обходе дополнительно обрезает выдачу до 32 записей с предупреждением `bb.log.warn`.
+   - При `enabled === true` в `validate` и `updateRules` [new] проверка лимита (`env_limit_exceeded` [new]) выполняется **всегда** по полному декартову произведению:
+     `{все зарегистрированные и явные providerId, синтетические пробы <prefix>__probe__ для каждой маски из rules.providers и rules.projects[*].providers, "__default__"} × {null, все projectId из rules.projects}`.
+   - Если для любой пары `(providerId, projectId)` из этого произведения число итоговых ключей `env` превышает `MAX_PROVIDER_ENV_ENTRIES` (`32`), `validate` и `updateRules` возвращают ошибку `env_limit_exceeded` [new], а серверный резолвер при аварийном обходе дополнительно обрезает выдачу до 32 записей с предупреждением `bb.log.warn`.
 
 ## 6. Адаптация под capabilities провайдера (`adaptToProviderCapabilities`)
 
@@ -286,11 +296,22 @@ app.slots.experimental_appOverlay({
 Ключ BB в `localStorage`: `PROMPTBOX_PERMISSION_MODE_STORAGE_KEY = "bb.promptbox.permission-mode"` [new].
 
 - Когда `settings.isLoading === false`, `enabled === true` и `defaultPermissionMode !== "inherit"`:
-  - если `lastSyncedGlobalModeRef.current !== defaultPermissionMode`, выполняется `window.localStorage.setItem("bb.promptbox.permission-mode", defaultPermissionMode)` внутри `try/catch` и запоминается `lastSyncedGlobalModeRef.current = defaultPermissionMode`.
-  - при последующих рендерах с тем же `defaultPermissionMode` запись в `localStorage` **не повторяется** — ручное переключение пользователя в активной сессии не перетирается.
+  - если `lastSyncedGlobalModeRef.current !== defaultPermissionMode`, внутри `try/catch` сначала читается `const oldValue = window.localStorage.getItem("bb.promptbox.permission-mode")`, затем выполняется `window.localStorage.setItem("bb.promptbox.permission-mode", defaultPermissionMode)` и сразу диспатчится событие синхронизации in-memory Jotai `atomWithStorage` без мигания `Auto`:
+    ```ts
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "bb.promptbox.permission-mode",
+        oldValue,
+        newValue: defaultPermissionMode,
+        storageArea: window.localStorage,
+      }),
+    );
+    ```
+    после чего запоминается `lastSyncedGlobalModeRef.current = defaultPermissionMode`.
+  - при последующих рендерах с тем же `defaultPermissionMode` запись в `localStorage` и диспатч `StorageEvent` **не повторяются** — ручное переключение пользователя в активной сессии не перетирается.
 - При `enabled === false` или `defaultPermissionMode === "inherit"` ключ `localStorage` не изменяется, а `lastSyncedGlobalModeRef.current` сбрасывается в `null`.
 
-### 7.3. Ключ штампа `stampKey` и защита ручного выбора
+### 7.3. Ключ штампа `stampKey`, разделение политик `new-thread` и `thread` и защита ручного выбора
 
 1. Ревизия настроек `settingsRevision` [new] вычисляется детерминированно из всех 6 настроек (`enabled`, `defaultPermissionMode`, `defaultReasoningLevel`, `defaultServiceTier`, `upgradeExistingAuto`, `rules`).
 2. Для каждого композера `composer` из `useComposers()` применение пропускается, если:
@@ -308,9 +329,15 @@ app.slots.experimental_appOverlay({
 const stampKey = `${composer.key}::${projectId ?? ""}::${providerId}`;
 ```
 
-5. Хранилище применённых штампов: `appliedRevisionMap = new Map<string, string>()` [new] (в `useRef`, с ограничением размера ≤ 500 записей с вытеснением неактивных `composer.key` во избежание роста памяти).
-   - Если `appliedRevisionMap.get(stampKey) === settingsRevision` → `setSelection` **не вызывается**: ручное переключение пользователя на этом композере для текущей пары `(projectId, providerId)` полностью сохраняется.
-   - При смене `providerId` или `projectId` в `new-thread` ключ `stampKey` изменяется → правило нового провайдера/проекта вычисляется заново и применяется через `await composer.setSelection(patch)`.
+5. **Раздельные хранилища штампов для `new-thread` и `thread`:**
+   - **Для `scope.kind === "new-thread"` — `newThreadActiveStampByComposer` [new] (`Map<string, { stampKey: string; settingsRevision: string }>`):**
+     - на каждый `composer.key` хранится только *одна текущая активная* запись `{ stampKey, settingsRevision }`;
+     - если сохранённая запись совпадает по обоим полям (`entry.stampKey === stampKey && entry.settingsRevision === settingsRevision`), `setSelection` **не вызывается** — ручное переключение пользователя на текущей паре `(projectId, providerId)` полностью сохраняется;
+     - при смене `providerId` или `projectId` в `new-thread` старый `stampKey` для этого `composer.key` **перезаписывается** новым (а не накапливается в истории), поэтому возврат `providerA → providerB → providerA` снова применяет эффективное правило `providerA`;
+     - контроллер подписывается на `composer.onSubmitted(() => { newThreadActiveStampByComposer.delete(composer.key); })` (с корректной отпиской при исчезновении/размонтировании композера), чтобы разовый ручной оверрайд не переносился на следующие новые треды в том же окне.
+   - **Для `scope.kind === "thread"` — постоянная `appliedRevisionMap` [new] (`Map<stampKey, settingsRevision>`):**
+     - хранится в `useRef` с ограничением размера ≤ 500 записей и вытеснением неактивных `composer.key`;
+     - если `appliedRevisionMap.get(stampKey) === settingsRevision`, `setSelection` **не вызывается**, сохраняя ручной выбор пользователя в открытом треде.
 
 ### 7.4. Точная семантика `upgradeExistingAuto` для `scope.kind === "thread"`
 
@@ -318,15 +345,15 @@ const stampKey = `${composer.key}::${projectId ?? ""}::${providerId}`;
 | --- | --- |
 | `"off"` (по умолчанию) | Существующие треды полностью пропускаются (`setSelection` не вызывается) |
 | `"from-auto"` | Если `composer.selection.permissionMode === "auto"` и `adapted.permissionMode` задан и отличен от `"auto"` → однократно вызывается `composer.setSelection({ permissionMode: adapted.permissionMode })` (только `permissionMode`, без изменения модели/reasoning/tier). Если текущий режим треда не `"auto"` (например `"accept-edits"` или `"full"`), `setSelection` не вызывается, а `stampKey` всё равно отмечается в `appliedRevisionMap`, чтобы позднее ручной переход в `"auto"` не откатывался |
-| `"always"` | Однократно при открытии треда синхронизирует отличающиеся поля (`permissionMode`, `reasoningLevel`, `serviceTier`, `model` — **никогда** `providerId`) через `composer.setSelection(patch)` и фиксирует `stampKey` |
+| `"always"` | Однократно при открытии треда синхронизирует отличающиеся поля (`permissionMode`, `reasoningLevel`, `serviceTier`, `model` — **никогда** `providerId`) через `composer.setSelection(patch)` и фиксирует `stampKey` в `appliedRevisionMap` |
 
 ### 7.5. Минимальный patch, гонки и обработка ошибок
 
-1. Из `adapted` (для `new-thread` и `thread` + `"always"`) или `{ permissionMode }` (для `thread` + `"from-auto"`) удаляются все поля, уже равные `composer.selection[field]`. Если patch пуст → `appliedRevisionMap.set(stampKey, settingsRevision)` без вызова `setSelection`.
+1. Из `adapted` (для `new-thread` и `thread` + `"always"`) или `{ permissionMode }` (для `thread` + `"from-auto"`) удаляются все поля, уже равные `composer.selection[field]`. Если patch пуст → фиксируется штамп (`newThreadActiveStampByComposer.set(composer.key, { stampKey, settingsRevision })` для `new-thread` или `appliedRevisionMap.set(stampKey, settingsRevision)` для `thread`) без вызова `setSelection`.
 2. Поля `providerId`, `projectId`, `environment` **никогда** не включаются в patch.
 3. Перед вызовом `composer.setSelection(patch)` выполняются:
    - проверка `inFlightStamps.has(stampKey)` [new] (если вызов уже идёт — пропуск);
-   - оптимистичная запись `appliedRevisionMap.set(stampKey, settingsRevision)` и `inFlightStamps.add(stampKey)`, чтобы синхронные ре-рендеры во время `await` не дублировали вызов.
+   - оптимистичная фиксация штампа в соответствующем хранилище (`newThreadActiveStampByComposer` для `new-thread`, `appliedRevisionMap` для `thread`) и `inFlightStamps.add(stampKey)`, чтобы синхронные ре-рендеры во время `await` не дублировали вызов.
 4. Исключения `setSelection` (например `"This composer is no longer available"` при быстром переключении маршрута или отказ пикера) перехватываются в `try/catch/finally` (`inFlightStamps.delete(stampKey)`), логируются через `console.warn` без краша оверлея и без бесконечных повторов.
 
 ## 8. Секция настроек (`app.slots.settingsSection`)
@@ -344,7 +371,7 @@ app.slots.settingsSection({
 
 Требования к реализации `src/components/ExecutionDefaultsSettings.tsx` [new]:
 
-1. **Примитивы и тема.** Использует вендоренный набор `@bb/settings-section` в `src/components/settings-section.tsx` [new] (`SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`) и исключительно хостовые CSS-токены темы (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-background`, `border-input`, `text-destructive`). Никаких захардкоженных цветов и никаких зависимостей `@bb/*`.
+1. **Примитивы и тема.** Использует вендоренный набор `@bb/settings-section` в `src/components/settings-section.tsx` [new] (`SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`) и исключительно хостовые CSS-токены темы (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-background`, `border-input`, `text-destructive`). Вендоренный `src/components/settings-section.tsx` не тянет лишних npm-зависимостей (только React и токены темы); никаких захардкоженных цветов и никаких зависимостей `@bb/*`, а проверка `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
 2. **Живой каталог провайдеров.** Читает всех зарегистрированных провайдеров из `experimental_useProviders()`. Для каждого провайдера отображает:
    - `displayName` и `id`;
    - реальные `capabilities.permissionModes`, список `reasoningLevels` (с верхнего уровня `ProviderInfo`) и флаг `capabilities.supportsServiceTier`;
@@ -412,7 +439,7 @@ bb.experimental_hooks.on("message.dispatch", (ctx) => {
 
 | Метод | Вход (`input`) | Выход (`output`) | Поведение |
 | --- | --- | --- | --- |
-| `getEffectivePreview` [new] | `{ providerId: string; projectId?: string \| null }` | `{ enabled: boolean; providerId: string; projectId: string \| null; providerKnown: boolean; resolved: ResolvedExecutionRule; adapted: ComposerSelection; sources: EffectiveRuleSources; validationErrors: PolicyValidationError[]; registeredProviders: string[] }` | Резолвит правило для `(providerId, projectId)`, при наличии `ProviderInfo` в `bb.sdk.providers.list()` / `catalog()` адаптирует его через `adaptToProviderCapabilities`, возвращает сырое и адаптированное правило, источники и ошибки валидации |
+| `getEffectivePreview` [new] | `{ providerId: string; projectId?: string \| null }` | `{ enabled: boolean; providerId: string; projectId: string \| null; providerKnown: boolean; resolved: ResolvedExecutionRule; adapted: ComposerSelection; sources: EffectiveRuleSources; validationErrors: PolicyValidationError[]; registeredProviders: string[] }` | Резолвит правило для `(providerId, projectId)`. `ProviderInfo` ищется в `bb.sdk.providers.list()` (`ProviderInfo[]`) или во вложенном nullable-поле `entry.info` из `bb.sdk.providers.catalog()` (`SystemProviderCatalogEntry[]`); при найденном `ProviderInfo` возвращает `providerKnown: true` и адаптированное правило через `adaptToProviderCapabilities`, а при отсутствии провайдера или ошибке `bb.sdk` безопасно возвращает fallback `{ providerKnown: false, adapted: {} }` без падения |
 | `updateRules` [new] | `{ rules: string }` | `{ ok: boolean; rules: string; errors: PolicyValidationError[]; registeredProviders: string[] }` | Парсит и валидирует JSON `rules` (включая `validateEnvMap` и лимит ≤ 32 переменных на провайдер). При `errors.length > 0` ничего не записывает и возвращает `{ ok: false, rules: currentRules, errors, registeredProviders }`. При успехе нормализует JSON (`JSON.stringify(doc, null, 2)`), сохраняет через `settings.experimental_set({ rules: formatted })`, вызывает `syncKnownProvidersFromRules` и `bb.rpc.experimental_invalidateAll()`, возвращает `{ ok: true, rules: formatted, errors: [], registeredProviders }` |
 | `syncProviders` [new] | `{}` (пустой объект) | `{ registeredProviders: string[]; newlyRegistered: string[]; total: number }` | Запускает `syncProvidersFromSdk()` + `syncKnownProvidersFromRules()` и возвращает отсортированный список всех зарегистрированных провайдеров и список вновь добавленных |
 
@@ -425,7 +452,7 @@ bb.experimental_hooks.on("message.dispatch", (ctx) => {
 | Подкоманда | Аргументы / флаги | Коды выхода | Вывод |
 | --- | --- | --- | --- |
 | `show` | `[--json]` | `0` | Активные настройки (`enabled`, `defaultPermissionMode`, `defaultReasoningLevel`, `defaultServiceTier`, `upgradeExistingAuto`), разобранные `rules`, список `errors[]` (если есть) и отсортированный список `registeredProviders` |
-| `resolve` | `--provider <id> [--project <id>] [--json]` | `0` при успехе, `1` если `--provider` не задан или пуст | Итоговые `permissionMode`, `model`, `reasoningLevel`, `serviceTier`, `env` с источником каждого поля (`sources`), а также `adapted` (если `ProviderInfo` найден в каталоге) |
+| `resolve` | `--provider <id> [--project <id>] [--json]` | `0` при успехе, `1` если `--provider` не задан или пуст | Итоговые `permissionMode`, `model`, `reasoningLevel`, `serviceTier`, `env` с источником каждого поля (`sources`), а также `providerKnown` и `adapted` (`ProviderInfo` берётся из `bb.sdk.providers.list()` или из nullable-поля `entry.info` в `bb.sdk.providers.catalog()` (`SystemProviderCatalogEntry[]`); при отсутствии или ошибке `bb.sdk` — безопасный fallback `{ providerKnown: false, adapted: {} }`) |
 | `validate` | `[--json]` | `0` если политика валидна, `1` при ошибках JSON, схемы, масок, `env` или лимита `> 32` | `{ valid: boolean, errors: PolicyValidationError[] }` в `--json` или человекочитаемый отчёт с путём и причиной каждой ошибки |
 
 ### 11.2. Навык (`plugins/bb-plugin-execution-defaults/skills/execution-defaults/SKILL.md` [new])
@@ -439,16 +466,19 @@ bb.experimental_hooks.on("message.dispatch", (ctx) => {
 
 ## 12. Проверки и критерии приёмки
 
-Полный перечень критериев `ED1–ED6`, тестовых сценариев и команд проверки зафиксирован в [договоре приёмки PLUG-550](acceptance/PLUG-550.md).
+Полный перечень критериев `ED1–ED6`, тестовых сценариев и команд проверки зафиксирован в [договоре приёмки PLUG-550](acceptance/PLUG-550.md). Обязательные инварианты тестовой и сборочной конфигурации (Этап 2):
+- `vitest.config.ts` [new] подключает `globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"]`;
+- `devDependencies` содержат опциональные peer-зависимости SDK (`@types/better-sqlite3`, `better-sqlite3`, `cron-parser`, `hono`) только для тестового харнеса и `tsc`, при этом `server.ts` [new] и `dist/server.js` [new] их (и `node:sqlite`) не импортируют;
+- `experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react(?:\/jsx-runtime)?$/, /^@testing-library\/react$/] })` возвращает `violations: []` и `privateDependencies: []`.
 
 ## Новые сущности
 
-- Каталог и файлы плагина (Этап 2): `plugins/bb-plugin-execution-defaults/package.json`, `plugins/bb-plugin-execution-defaults/package-lock.json`, `plugins/bb-plugin-execution-defaults/tsconfig.json`, `plugins/bb-plugin-execution-defaults/vitest.config.ts`, `plugins/bb-plugin-execution-defaults/.gitignore`, `plugins/bb-plugin-execution-defaults/README.md`, `plugins/bb-plugin-execution-defaults/server.ts`, `plugins/bb-plugin-execution-defaults/app.tsx`, `plugins/bb-plugin-execution-defaults/dist/`, `plugins/bb-plugin-execution-defaults/src/policy.ts`, `plugins/bb-plugin-execution-defaults/src/composer-defaults.ts`, `plugins/bb-plugin-execution-defaults/src/rpc.ts`, `plugins/bb-plugin-execution-defaults/src/cli.ts`, `plugins/bb-plugin-execution-defaults/src/components/settings-section.tsx`, `plugins/bb-plugin-execution-defaults/src/components/ExecutionDefaultsSettings.tsx`, `plugins/bb-plugin-execution-defaults/skills/execution-defaults/SKILL.md`, `plugins/bb-plugin-execution-defaults/tests/policy.test.ts`, `plugins/bb-plugin-execution-defaults/tests/composer-defaults.test.ts`, `plugins/bb-plugin-execution-defaults/tests/server.test.ts`.
-- Короткие пути и названия, упоминаемые в спецификации: `src/policy.ts`, `src/composer-defaults.ts`, `src/rpc.ts`, `src/cli.ts`, `src/components/settings-section.tsx`, `src/components/ExecutionDefaultsSettings.tsx`, `components/ExecutionDefaultsSettings.tsx`, `skills/execution-defaults/SKILL.md`, `tests/policy.test.ts`, `tests/composer-defaults.test.ts`, `tests/server.test.ts`, `vitest.config.ts`, `docs/adr/0090-execution-defaults-plugin.md`, `docs/specs/execution-defaults.md`, `docs/specs/acceptance/PLUG-550.md`.
+- Каталог и файлы плагина (Этап 2): `plugins/bb-plugin-execution-defaults/package.json`, `plugins/bb-plugin-execution-defaults/package-lock.json`, `plugins/bb-plugin-execution-defaults/tsconfig.json`, `plugins/bb-plugin-execution-defaults/vitest.config.ts`, `plugins/bb-plugin-execution-defaults/.gitignore`, `plugins/bb-plugin-execution-defaults/README.md`, `plugins/bb-plugin-execution-defaults/server.ts`, `plugins/bb-plugin-execution-defaults/app.tsx`, `plugins/bb-plugin-execution-defaults/dist/`, `plugins/bb-plugin-execution-defaults/dist/server.js`, `plugins/bb-plugin-execution-defaults/src/policy.ts`, `plugins/bb-plugin-execution-defaults/src/composer-defaults.ts`, `plugins/bb-plugin-execution-defaults/src/rpc.ts`, `plugins/bb-plugin-execution-defaults/src/cli.ts`, `plugins/bb-plugin-execution-defaults/src/components/settings-section.tsx`, `plugins/bb-plugin-execution-defaults/src/components/ExecutionDefaultsSettings.tsx`, `plugins/bb-plugin-execution-defaults/skills/execution-defaults/SKILL.md`, `plugins/bb-plugin-execution-defaults/tests/policy.test.ts`, `plugins/bb-plugin-execution-defaults/tests/composer-defaults.test.ts`, `plugins/bb-plugin-execution-defaults/tests/server.test.ts`.
+- Короткие пути и названия, упоминаемые в спецификации: `src/policy.ts`, `src/composer-defaults.ts`, `src/rpc.ts`, `src/cli.ts`, `src/components/settings-section.tsx`, `src/components/ExecutionDefaultsSettings.tsx`, `components/ExecutionDefaultsSettings.tsx`, `skills/execution-defaults/SKILL.md`, `tests/policy.test.ts`, `tests/composer-defaults.test.ts`, `tests/server.test.ts`, `vitest.config.ts`, `dist/server.js`, `docs/adr/0090-execution-defaults-plugin.md`, `docs/specs/execution-defaults.md`, `docs/specs/acceptance/PLUG-550.md`.
 - Настройки: `defaultPermissionMode`, `defaultReasoningLevel`, `defaultServiceTier`, `upgradeExistingAuto`, `rules`.
 - Типы, константы и функции `src/policy.ts`: `DefaultPermissionModeSetting`, `DefaultServiceTierSetting`, `UpgradeExistingAutoMode`, `EnvPatchMap`, `ProviderRule`, `ProjectRule`, `RulesDocument`, `PolicyValidationError`, `EffectiveRuleSources`, `ResolvedExecutionRule`, `parseAndValidateRules`, `resolveExecutionRule`, `validateEnvMap`, `adaptToProviderCapabilities`, `MAX_ENV_VALUE_BYTES`, `MAX_PROVIDER_ENV_ENTRIES`, `invalid_json`, `invalid_root`, `unknown_key`, `invalid_provider_pattern`, `env_limit_exceeded`.
-- Фронтенд и примитивы UI: `ComposerDefaultsOverlay`, `ExecutionDefaultsSettings`, `SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`, `PROMPTBOX_PERMISSION_MODE_STORAGE_KEY`, `bb.promptbox.permission-mode`, `stampKey`, `appliedRevisionMap`, `settingsRevision`, `inFlightStamps`, `lastSyncedGlobalModeRef`, `providersState`, `providersById`, `sidebarThreadsById`, `targetGlobalMode`, `SlidersHorizontal`.
-- Серверные сущности, RPC и CLI: `registeredProviders`, `ensureProviderRegistered`, `syncKnownProvidersFromRules`, `syncProvidersFromSdk`, `resolveProviderEnvEntries`, `getEffectivePreview`, `updateRules`, `syncProviders`, `rpcContract`, `settingsHandle`, `effective`, `parsedRules`, `formattedJson`, `currentRules`, `newlyRegistered`, `providerKnown`.
-- Символы SDK `@get-bb/plugin-sdk@0.6.132` (внешний пакет, не хранятся в исходниках базового коммита `bb-addons`): `experimental_contributeEnv`, `ExperimentalPluginProviderEnvEntry`, `ExperimentalPluginProviderEnvContext`, `PluginSettingDescriptor`, `experimental_multiline`, `experimental_optionLabels`, `experimental_useProviders`, `experimental_scanPublicSdkOnly`, `experimental_invalidateAll`, `MessageDispatchHookDecision`, `PluginComposerScope`, `ComposerSelection`, `defineCli`, `cliCommand`, `providerEnvResolvers`, `resolveProviderEnv`, `makeMessageDispatchHookContext`, `renderSlot`, `setSelection`, `serviceTiers`, `supportsServiceTier`, `permissionModes`, `reasoningLevels`, `requestedExecution`, `trim`, `byteLength`, `TextEncoder`.
+- Фронтенд и примитивы UI: `ComposerDefaultsOverlay`, `ExecutionDefaultsSettings`, `SettingsList`, `SettingsListItem`, `SettingsListMessage`, `SettingsListAction`, `SETTINGS_INLINE_SELECT_CLASS`, `PROMPTBOX_PERMISSION_MODE_STORAGE_KEY`, `bb.promptbox.permission-mode`, `stampKey`, `appliedRevisionMap`, `newThreadActiveStampByComposer`, `settingsRevision`, `inFlightStamps`, `lastSyncedGlobalModeRef`, `providersState`, `providersById`, `sidebarThreadsById`, `targetGlobalMode`, `SlidersHorizontal`, `StorageEvent`, `oldValue`, `newValue`, `storageArea`, `atomWithStorage`, `onSubmitted`.
+- Серверные сущности, RPC, CLI и тестовая конфигурация: `registeredProviders`, `ensureProviderRegistered`, `syncKnownProvidersFromRules`, `syncProvidersFromSdk`, `resolveProviderEnvEntries`, `getEffectivePreview`, `updateRules`, `syncProviders`, `rpcContract`, `settingsHandle`, `effective`, `parsedRules`, `formattedJson`, `currentRules`, `newlyRegistered`, `providerKnown`, `globalSetup`, `packageRoot`, `privateDependencies`, `violations`.
+- Символы SDK `@get-bb/plugin-sdk@0.6.132` (внешний пакет, не хранятся в исходниках базового коммита `bb-addons`): `experimental_contributeEnv`, `ExperimentalPluginProviderEnvEntry`, `ExperimentalPluginProviderEnvContext`, `SystemProviderCatalogEntry`, `PluginSettingDescriptor`, `experimental_multiline`, `experimental_optionLabels`, `experimental_useProviders`, `experimental_scanPublicSdkOnly`, `experimental_invalidateAll`, `MessageDispatchHookDecision`, `PluginComposerScope`, `ComposerSelection`, `defineCli`, `cliCommand`, `providerEnvResolvers`, `resolveProviderEnv`, `makeMessageDispatchHookContext`, `renderSlot`, `setSelection`, `serviceTiers`, `supportsServiceTier`, `permissionModes`, `reasoningLevels`, `requestedExecution`, `trim`, `byteLength`, `TextEncoder`.
 - Имена переменных окружения (denylist и синтетические примеры): `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`, `NODE_OPTIONS`, `NODE_PATH`, `ELECTRON_RUN_AS_NODE`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, `BASH_ENV`, `ZDOTDIR`, `LOGNAME`, `TMPDIR`, `OLDPWD`, `BB_SERVER_URL`, `BB_TOKEN`, `BB_DATA_DIR`, `DEMO_FLAG`, `FOO_BAR`, `VALUE`.
-- Синтетические фикстуры и критерии приёмки: `proj_demo`, `proj_example`, `thr_demo01`, `host_demo`, `demo_limited`, `ED1`, `ED2`, `ED3`, `ED4`, `ED5`, `ED6`.
+- Синтетические фикстуры и критерии приёмки: `proj_demo`, `proj_example`, `thr_demo01`, `host_demo`, `demo-limited`, `providerA`, `providerB`, `ED1`, `ED2`, `ED3`, `ED4`, `ED5`, `ED6`.
