@@ -16,6 +16,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin remote-pills
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin execution-defaults
 ```
 
 Or from a local clone — handy while developing, since bb reloads a `path:`
@@ -325,6 +326,16 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 [Spec](docs/specs/housekeeping.md), [ADR 0046](docs/adr/0046-housekeeping-policy-layer-over-native-retention.md), [plugin README](plugins/bb-plugin-housekeeping/README.md).
+
+### `execution-defaults`
+
+Unified, server-stored execution defaults (`permissionMode`, `reasoningLevel`, `serviceTier`, `model`) and safe provider environment variable injection (`env`) across all current and future BB providers (including `acp-*` wildcards) via a deterministic `Global → Provider → Project` cascade. Adapts pickers to each provider's real capabilities without clobbering manual overrides, dynamically hooks new providers on their first `message.dispatch`, and enforces a strict env denylist.
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin execution-defaults
+```
+
+[Spec](docs/specs/execution-defaults.md), [ADR 0090](docs/adr/0090-execution-defaults-plugin.md), [plugin README](plugins/bb-plugin-execution-defaults/README.md).
 
 ## Themes
 

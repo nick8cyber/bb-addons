@@ -17,6 +17,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin orchestrator
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin execution-defaults
 ```
 
 Либо из локальной копии (удобно при разработке, так как bb автоматически подхватывает изменения при установке из каталога):
@@ -153,6 +154,16 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 Подробности: [Спецификация](docs/specs/housekeeping.md), [ADR 0046](docs/adr/0046-housekeeping-policy-layer-over-native-retention.md), [README плагина](plugins/bb-plugin-housekeeping/README.md).
+
+### `execution-defaults`
+
+Централизованное серверное хранение дефолтов запуска (`permissionMode`, `reasoningLevel`, `serviceTier`, `model`) и безопасный проброс переменных окружения (`env`) для всех текущих и будущих провайдеров BB (включая суффиксные маски `acp-*`) по детерминированному каскаду `Global → Provider → Project`. Адаптирует пикеры под реальные возможности каждого провайдера, сохраняет ручной выбор пользователя в композере, подключает новые провайдеры с первого `message.dispatch` и защищает окружение жёстким denylist.
+
+```bash
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin execution-defaults
+```
+
+Подробности: [Спецификация](docs/specs/execution-defaults.md), [ADR 0090](docs/adr/0090-execution-defaults-plugin.md), [README плагина](plugins/bb-plugin-execution-defaults/README.md).
 
 ## Темы оформления
 
