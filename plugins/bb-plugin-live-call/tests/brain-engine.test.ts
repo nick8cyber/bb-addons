@@ -96,6 +96,8 @@ describe("resolveBrainConfig", () => {
   it("значения из настроек применяются, недопустимые заменяются значениями по умолчанию", () => {
     const c = resolveBrainConfig({ brainEngine: "Gemini", brainProvider: "codex", brainModel: "m1", brainReasoning: "low", brainGeminiModel: "models/gemini-x", brainGeminiThinking: "LOW" });
     expect(c).toEqual({ engine: "gemini", providerId: "codex", model: "m1", reasoningLevel: "low", geminiModel: "gemini-x", geminiThinking: "low" });
+    // Уровень, который threads.spawn не примет, не должен дойти до запуска агента.
+    expect(resolveBrainConfig({ brainReasoning: "helium" }).reasoningLevel).toBe("high");
     const bad = resolveBrainConfig({ brainEngine: "devin", brainGeminiModel: "../x?key=1", brainGeminiThinking: "max" });
     expect(bad).toEqual(DEFAULT_BRAIN_CONFIG);
     expect(describeBrain(bad)).toBe("agy/gemini-helium (high)");

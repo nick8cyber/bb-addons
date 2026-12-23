@@ -34,6 +34,8 @@ export const DEFAULT_BRAIN_CONFIG: Readonly<BrainEngineConfig> = {
   geminiThinking: "high",
 };
 
+/** Что принимает `threads.spawn`. Каталог провайдера может назвать уровень иначе — агент с ним не запустится. */
+const REASONING_LEVELS = new Set(["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra"]);
 const THINKING_LEVELS = new Set(["minimal", "low", "medium", "high"]);
 
 /** Настройки плагина → конфигурация; пустое или недопустимое значение — значение по умолчанию. */
@@ -45,12 +47,13 @@ export function resolveBrainConfig(raw: Record<string, unknown>): BrainEngineCon
   };
   const d = DEFAULT_BRAIN_CONFIG;
   const thinking = str("brainGeminiThinking", d.geminiThinking).toLowerCase();
+  const reasoning = str("brainReasoning", d.reasoningLevel).toLowerCase();
   const geminiModel = str("brainGeminiModel", d.geminiModel).replace(/^models\//, "");
   return {
     engine: str("brainEngine", d.engine).toLowerCase() === "gemini" ? "gemini" : "agent",
     providerId: str("brainProvider", d.providerId),
     model: str("brainModel", d.model),
-    reasoningLevel: str("brainReasoning", d.reasoningLevel),
+    reasoningLevel: REASONING_LEVELS.has(reasoning) ? reasoning : d.reasoningLevel,
     // Имя модели попадает в путь запроса.
     geminiModel: /^[a-zA-Z0-9._-]+$/.test(geminiModel) ? geminiModel : d.geminiModel,
     geminiThinking: THINKING_LEVELS.has(thinking) ? thinking : d.geminiThinking,
