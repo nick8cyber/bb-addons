@@ -9240,21 +9240,61 @@ async function resolvePendingSelfReloads(deps: ReleaseDeps): Promise<void> {
   const now = (deps.now ?? Date.now)();
   for (const { key, value } of deps.store.metaListByPrefix(SELF_RELOAD_PENDING_PREFIX)) {
     const id = Number(key.slice(SELF_RELOAD_PENDING_PREFIX.length));
-    const marker = JSON.parse(value) as SelfReloadPending;
-    const restarted = marker.instanceId != null && deps.instanceId != null &&
-      marker.instanceId !== deps.instanceId;
-    if (!restarted && now - marker.createdAt <= 360_000) continue;
-    const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(() => "?");
-    const suffix = restarted && last === marker.expectedSha
-      ? t("rel.selfReloadOk")
-      : t("rel.selfReloadFail", { last: last || "?", expected: marker.expectedSha });
-    deps.store.inTransaction(() => {
-      const row = deps.store.getRelease(id);
-      if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
-        deps.store.setReleaseNotice(id, marker.targetKind, row.notice_text + suffix);
+    try {
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error(`invalid release id in ${key}`);
       }
-      deps.store.metaDelete(key);
-    });
+      const parsed: unknown = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("marker is not an object");
+      }
+      const marker = parsed as Partial<SelfReloadPending>;
+      if (
+        typeof marker.rootDir !== "string" ||
+        !marker.rootDir ||
+        typeof marker.expectedSha !== "string" ||
+        !marker.expectedSha ||
+        (marker.instanceId !== null && typeof marker.instanceId !== "string") ||
+        typeof marker.createdAt !== "number" ||
+        !Number.isFinite(marker.createdAt) ||
+        (marker.targetKind !== "published" && marker.targetKind !== "pr")
+      ) {
+        throw new Error("marker fields invalid");
+      }
+      const targetKind: SelfReloadPending["targetKind"] = marker.targetKind;
+      const restarted = marker.instanceId != null && deps.instanceId != null &&
+        marker.instanceId !== deps.instanceId;
+      if (!restarted && now - marker.createdAt <= 360_000) continue;
+      const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(() => "?");
+      const suffix = restarted && last === marker.expectedSha
+        ? t("rel.selfReloadOk")
+        : t("rel.selfReloadFail", { last: last || "?", expected: marker.expectedSha });
+      deps.store.inTransaction(() => {
+        const row = deps.store.getRelease(id);
+        if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
+          deps.store.setReleaseNotice(id, targetKind, row.notice_text + suffix);
+        }
+        deps.store.metaDelete(key);
+      });
+    } catch (error) {
+      deps.log?.warn?.(`orchestrator: corrupt self-reload marker ${key}: ${message(error)}`);
+      deps.store.inTransaction(() => {
+        if (Number.isInteger(id) && id > 0) {
+          const row = deps.store.getRelease(id);
+          if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
+            deps.store.setReleaseNotice(
+              id,
+              "published",
+              row.notice_text + t("rel.selfReloadFail", {
+                last: "?",
+                expected: row.published_sha ?? "?",
+              }),
+            );
+          }
+        }
+        deps.store.metaDelete(key);
+      });
+    }
   }
 }
 

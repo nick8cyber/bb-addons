@@ -4560,6 +4560,19 @@ ${specNextStep}` : ""),
 
   /** §45.1: keep the current worktree reachable while the executor finishes it. */
   const prefinishNudge = async (row: DelegationRow) => {
+    const isCancelledOrInactive = (current: DelegationRow | undefined) =>
+      !current ||
+      current.status !== "running" ||
+      hasSetupError(current, "coordinator-cancel") ||
+      hasSetupError(current, "coordinator-cancel-pending");
+    if (
+      hasSetupError(row, "coordinator-cancel") ||
+      hasSetupError(row, "coordinator-cancel-pending") ||
+      isCancelledOrInactive(store.get(row.id))
+    ) {
+      return { wait: true };
+    }
+
     const marker = store.findSetupError(row, "prefinish-nudge")?.message;
     const [count, tip] = marker?.split(":").map(Number) ?? [0, 0];
     if (marker) {
@@ -4583,13 +4596,13 @@ ${specNextStep}` : ""),
       ...(probe.commits === 0 ? [t("wd.noCommits")] : []),
       ...(probe.dirty ? [t("wd.dirtyCopy")] : []),
     ].join("; ");
-    if (store.get(row.id)?.status !== "running") return { wait: true };
+    if (isCancelledOrInactive(store.get(row.id))) return { wait: true };
     const sent = await sendToExecutor(row, t("wd.prefinishNudge", {
       problems, n: count + 1, max: MAX_PREFINISH_NUDGES,
     }));
     if (!sent) return { wait: false };
     store.setSetupError(row.id, "prefinish-nudge", `${count + 1}:${seq}`);
-    if (count === 0) {
+    if (count === 0 && !isCancelledOrInactive(store.get(row.id))) {
       await notifyCoordinator(row, t("wd.prefinishNudgedCoordinator", {
         task: row.task_key, problems, max: MAX_PREFINISH_NUDGES,
       }));

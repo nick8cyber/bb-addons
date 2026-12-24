@@ -3425,13 +3425,23 @@ export class DelegationStore {
     ).all() as SettingConfirmationRow[];
   }
 
-  resolveSettingConfirmation(id: number, state: "kept" | "reverted" | "stale", at: number): void {
+  resolveSettingConfirmation(
+    id: number,
+    state: "kept" | "reverted" | "stale",
+    at: number,
+    opts?: { allowSupersededRevert?: boolean },
+  ): boolean {
     // A projectConfigs revert can create a new pending record during the
     // settings callback. The applied revert still resolves its own record.
-    this.db.prepare(
-      `UPDATE setting_confirmations SET state = ?, resolved_at = ?
-       WHERE id = ? AND (state = 'pending' OR (state = 'superseded' AND ? = 'reverted'))`,
-    ).run(state, at, id, state);
+    const allowSuperseded = state === "reverted" && opts?.allowSupersededRevert === true;
+    const res = this.db.prepare(
+      allowSuperseded
+        ? `UPDATE setting_confirmations SET state = ?, resolved_at = ?
+           WHERE id = ? AND state IN ('pending', 'superseded')`
+        : `UPDATE setting_confirmations SET state = ?, resolved_at = ?
+           WHERE id = ? AND state = 'pending'`,
+    ).run(state, at, id);
+    return res.changes > 0;
   }
 
   markSettingCardDelivered(id: number, threadId: string, at: number): void {

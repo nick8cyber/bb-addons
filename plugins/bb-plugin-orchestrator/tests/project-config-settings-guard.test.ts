@@ -88,7 +88,7 @@ async function createGuardHost(opts: {
   empty?: boolean;
   now?: () => number;
   list?: () => unknown[];
-
+  onExperimentalSet?: (patch: Record<string, unknown>, store: DelegationStore) => void;
   preSeedStore?: (store: DelegationStore) => void;
 } = {}) {
   const dataDir = opts.dataDir ?? makeTempDir("orch-w6-");
@@ -161,6 +161,7 @@ async function createGuardHost(opts: {
     const origSet = (handle as any).experimental_set?.bind(handle);
     (handle as any).experimental_set = async (patch: Record<string, unknown>) => {
       savedWrites.push(patch);
+      opts.onExperimentalSet?.(patch, store);
       if (origSet) return await origSet(patch);
       await host.harness.setSettings(patch as any);
     };
@@ -928,4 +929,85 @@ test("PLUG-556: a later menu change makes an otherwise valid confirmation stale"
   assert.equal(store.listEvents("setting.card_stale").length, 1);
   assert.equal(store.listEvents("setting.confirmed").length, 0);
   await host.harness.dispose();
+});
+
+test("PLUG-556: superseded row at resolveSettingConfirmation responds stale without setting.confirmed", async () => {
+  // (a) Non-projectConfigs revert superseded concurrently during experimental_set
+  {
+    let supersedeOnRevert = false;
+    const { host, store, sends } = await createGuardHost({
+      settings: { approvalMode: "manual" },
+      onExperimentalSet: (_patch, dbStore) => {
+        if (!supersedeOnRevert) return;
+        supersedeOnRevert = false;
+        dbStore.recordSettingConfirmation({
+          kind: "critical",
+          setting: "approvalMode",
+          revision: 0,
+          oldDisplay: "auto",
+          newDisplay: "strict",
+          oldHash: "old-concurrent",
+          newHash: "new-concurrent",
+          at: Date.now(),
+        });
+      },
+    });
+    await host.harness.setSettings({ approvalMode: "auto" });
+    await flush();
+    const item = await settingChange(host.harness, "approvalMode");
+    sends.length = 0;
+    supersedeOnRevert = true;
+
+    const res = await decideSettingChange(host.harness, item, "revert");
+    assert.deepEqual(res, { ok: false, reason: "stale" });
+    assert.equal(store.getSettingConfirmation(item.id)?.state, "superseded");
+    assert.equal(store.listEvents("setting.confirmed").length, 0);
+    assert.equal(store.listEvents("setting.card_stale").length, 1);
+    assert.equal(sends.length, 0);
+    await host.harness.dispose();
+  }
+
+  // (b) Keep superseded right before resolveSettingConfirmation -> stale, no setting.confirmed
+  {
+    const initialPool = JSON.stringify({ enabled: false, nodes: [] });
+    const nextPool = JSON.stringify({ enabled: true, nodes: [] });
+    const { host, store, sends } = await createGuardHost({
+      settings: { workerPool: initialPool },
+    });
+    await host.harness.setSettings({ workerPool: nextPool });
+    await flush();
+    const item = await settingChange(host.harness, "workerPool");
+    sends.length = 0;
+
+    // Supersede the pending row right when keep writes accepted meta (before confirmed() runs)
+    const db = host.bb.storage.database();
+    db.exec(`
+      CREATE TRIGGER test_supersede_on_keep
+      AFTER INSERT ON plugin_meta
+      WHEN NEW.key = 'workerpool_accepted:workerPool'
+      BEGIN
+        UPDATE setting_confirmations
+        SET state = 'superseded', resolved_at = 1
+        WHERE id = ${item.id} AND state = 'pending';
+      END;
+    `);
+    db.exec(`
+      CREATE TRIGGER test_supersede_on_keep_upd
+      AFTER UPDATE ON plugin_meta
+      WHEN NEW.key = 'workerpool_accepted:workerPool'
+      BEGIN
+        UPDATE setting_confirmations
+        SET state = 'superseded', resolved_at = 1
+        WHERE id = ${item.id} AND state = 'pending';
+      END;
+    `);
+
+    const res = await decideSettingChange(host.harness, item, "keep");
+    assert.deepEqual(res, { ok: false, reason: "stale" });
+    assert.equal(store.getSettingConfirmation(item.id)?.state, "superseded");
+    assert.equal(store.listEvents("setting.confirmed").length, 0);
+    assert.equal(store.listEvents("setting.card_stale").length, 1);
+    assert.equal(sends.length, 0);
+    await host.harness.dispose();
+  }
 });

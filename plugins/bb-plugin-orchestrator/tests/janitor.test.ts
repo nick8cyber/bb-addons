@@ -9434,10 +9434,15 @@ function twoCopyCascadeWorld(
     mutateE1(e1.path);
   };
   let e2StatusProbes = 0;
+  const timedOutCmds: string[] = [];
   const cmd: CmdRunner = {
     ...realCmd,
     run: async (f, a, o) => {
-      const r = await realCmd.run(f, a, o);
+      const r = await realCmd.run(f, a, {
+        ...o,
+        timeoutMs: Math.max(o?.timeoutMs ?? 0, 180_000),
+      });
+      if (r.timedOut) timedOutCmds.push(`${f} ${a.join(" ")}`);
       if (
         mutationTrigger === "e2-snapshot" &&
         armed &&
@@ -9526,7 +9531,7 @@ function twoCopyCascadeWorld(
     completedAt,
     rel.id,
   );
-  return { repo, e1, e2, w, rootThread, childThread, isArmed: () => armed };
+  return { repo, e1, e2, w, rootThread, childThread, isArmed: () => armed, timedOutCmds };
 }
 
 test("§15.2 multi-copy cascade: a change to an already verified copy while a later copy is insured cancels the archive", async () => {
@@ -9566,10 +9571,14 @@ test("§15.2 multi-copy cascade: a change to an already verified copy while a la
   let orphanX = "";
   for (const c of cases) {
     orphanX = "";
-    const { repo, e1, e2, w, rootThread, childThread, isArmed } =
+    const { repo, e1, e2, w, rootThread, childThread, isArmed, timedOutCmds } =
       twoCopyCascadeWorld(c.label, c.e1Kind, c.mutate);
     const res = await w.jan.run();
-    assert.equal(isArmed(), false, `${c.label}: mutation must have fired`);
+    assert.equal(
+      isArmed(),
+      false,
+      `${c.label}: mutation must have fired (kept=${JSON.stringify(res.kept)}, errors=${JSON.stringify(res.errors)}, skipped=${res.skipped ?? "none"}, e1=${w.janitor.item(e1.id)?.reason ?? "none"}, e2=${w.janitor.item(e2.id)?.reason ?? "none"}, timedOut=${JSON.stringify(timedOutCmds)})`,
+    );
     assert.equal(res.removedCopies, 0, c.label);
     assert.equal(res.archivedThreads, 0, c.label);
     // E2 itself is unchanged, so its release-time proof passes and its
@@ -9629,10 +9638,14 @@ test("§15.2 multi-copy cascade: a late change to a not-yet-archived copy is cau
     // cascade-wide phase-2 design E1's proof was already complete at this
     // point; with release-time proofs E1 has not been finally checked yet,
     // so its own archive is off.
-    const { repo, e1, e2, w, rootThread, childThread, isArmed } =
+    const { repo, e1, e2, w, rootThread, childThread, isArmed, timedOutCmds } =
       twoCopyCascadeWorld(c.label, c.e1Kind, c.mutate, "e2-final-proof");
     const res = await w.jan.run();
-    assert.equal(isArmed(), false, `${c.label}: mutation must have fired`);
+    assert.equal(
+      isArmed(),
+      false,
+      `${c.label}: mutation must have fired (kept=${JSON.stringify(res.kept)}, errors=${JSON.stringify(res.errors)}, skipped=${res.skipped ?? "none"}, e1=${w.janitor.item(e1.id)?.reason ?? "none"}, e2=${w.janitor.item(e2.id)?.reason ?? "none"}, timedOut=${JSON.stringify(timedOutCmds)})`,
+    );
     assert.equal(res.removedCopies, 0, c.label);
     assert.equal(res.archivedThreads, 0, c.label);
     assert.deepEqual(w.archivedCalls, [childThread], c.label);

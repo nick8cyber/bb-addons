@@ -2060,6 +2060,7 @@ export async function createPlugin(
   const projectConfigsMenuIntents: ValueBoundMenuIntent[] = [];
   const revertIntents = new Set<CriticalSetting>();
   let lastConsumedProjectConfigsRevert = false;
+  let projectConfigsRevertCreatedFollowUp = false;
   /** §32.5.6: причина собственной смены настройки для события §32.3 п. 4. */
   const pendingSettingReasons = new Map<CriticalSetting, string>();
 
@@ -2583,30 +2584,46 @@ export async function createPlugin(
   async function applySettingDecision(
     row: SettingConfirmationRow, action: SettingDecision, activeAgentTurns: number | null,
   ) {
-    const confirmed = () => {
+    const stale = (currentRevision: number) => {
       const at = now();
       store.inTransaction(() => {
-        store.resolveSettingConfirmation(row.id, action === "revert" ? "reverted" : "kept", at);
+        store.resolveSettingConfirmation(row.id, "stale", at);
+        store.recordTaskEvent("setting.card_stale", {
+          setting: row.setting, cardRevision: row.revision, currentRevision, action,
+        }, at);
+      });
+      return { ok: false as const, reason: "stale" as const };
+    };
+    const confirmed = (currentRevision: number, allowSupersededRevert = false) => {
+      const at = now();
+      const updated = store.inTransaction(() => {
+        const changed = store.resolveSettingConfirmation(
+          row.id,
+          action === "revert" ? "reverted" : "kept",
+          at,
+          { allowSupersededRevert },
+        );
+        if (!changed) {
+          store.resolveSettingConfirmation(row.id, "stale", at);
+          store.recordTaskEvent("setting.card_stale", {
+            setting: row.setting, cardRevision: row.revision, currentRevision, action,
+          }, at);
+          return false;
+        }
         store.recordTaskEvent("setting.confirmed", {
           setting: row.setting, kind: row.kind, action, recordId: row.id,
           via: "rpc-client", activeAgentTurns,
         }, at);
+        return true;
       });
-      return { ok: true as const };
-    };
-    const stale = (currentRevision: number) => {
-      store.inTransaction(() => {
-        store.resolveSettingConfirmation(row.id, "stale", now());
-        store.recordTaskEvent("setting.card_stale", {
-          setting: row.setting, cardRevision: row.revision, currentRevision, action,
-        }, now());
-      });
-      return { ok: false as const, reason: "stale" as const };
+      return updated
+        ? { ok: true as const }
+        : { ok: false as const, reason: "stale" as const };
     };
     if (store.getSettingConfirmation(row.id)?.state !== "pending") return stale(row.revision);
     if (row.kind === "exec") {
       if (execSettingSnapshotHash(store, row.setting) !== row.new_hash) return stale(0);
-      return confirmed();
+      return confirmed(0);
     }
 
     const setting = row.setting as CriticalSetting;
@@ -2624,6 +2641,7 @@ export async function createPlugin(
           : currentRevision !== row.revision || settingValueHash(currentValue) !== row.new_hash)) {
       return stale(currentRevision);
     }
+    let allowSupersededRevert = false;
     if (action === "keep") {
       if (checks) writeAcceptedProjectChecks(checks);
       if (isWorkerPoolSetting(setting)) {
@@ -2634,8 +2652,12 @@ export async function createPlugin(
       }
     } else {
       revertIntents.add(setting);
-      if (projectConfigs) recordMenuIntent(setting, 10_000, row.old_display, { revert: true });
-      else recordMenuIntent(setting);
+      if (projectConfigs) {
+        projectConfigsRevertCreatedFollowUp = false;
+        recordMenuIntent(setting, 10_000, row.old_display, { revert: true });
+      } else {
+        recordMenuIntent(setting);
+      }
       try {
         await settings.experimental_set({
           [setting]: row.old_display || (setting === "workGraph" ? "off" : null),
@@ -2643,11 +2665,13 @@ export async function createPlugin(
         if (projectConfigs || isKeepAliveSetting(setting)) {
           (currentSettings as Record<string, unknown>)[setting] = row.old_display;
         }
+        allowSupersededRevert = projectConfigs && projectConfigsRevertCreatedFollowUp;
       } finally {
         revertIntents.delete(setting);
+        if (projectConfigs) projectConfigsRevertCreatedFollowUp = false;
       }
     }
-    return confirmed();
+    return confirmed(settingRevision(setting), allowSupersededRevert);
   }
 
   async function countActiveAgentTurns(): Promise<number | null> {
@@ -3686,6 +3710,7 @@ export async function createPlugin(
               untrusted,
               accepted,
             );
+            projectConfigsRevertCreatedFollowUp = true;
             void createCriticalSettingAlertCard(
               key,
               revertedRaw,

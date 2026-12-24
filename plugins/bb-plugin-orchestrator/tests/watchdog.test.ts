@@ -2575,6 +2575,272 @@ test("PLUG-556: no journal tip waits and a failed send falls through to the roun
   assert.match(cannotSend.store.findSetupError(result, "resume-send")!.message, /send failed/);
 });
 
+test("PLUG-556: prefinishNudge suppresses executor and coordinator sends on coordinator-cancel / coordinator-cancel-pending", async () => {
+  for (const mark of ["coordinator-cancel", "coordinator-cancel-pending"] as const) {
+    // (a) Mark already present before prefinishNudge starts
+    const repoEarly = makeExecutorRepo({ commits: 0, dirty: true });
+    let envProbed = false;
+    const hEarly = makeHarness({
+      round: {
+        ...roundDeps(repoEarly),
+        environment: async () => {
+          envProbed = true;
+          return roundDeps(repoEarly).environment();
+        },
+      },
+    });
+    const rowEarly = hEarly.insertActive({ threadId: "thr_e1", route: "simple" });
+    hEarly.store.addSetupError(rowEarly.id, mark, "cancelled by coordinator");
+    hEarly.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    hEarly.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    hEarly.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(hEarly, "thr_e1", 2);
+    assert.equal(envProbed, false, `${mark}: early check skips probeRoundResult`);
+    assert.equal(hEarly.sends.length, 0, `${mark}: no sends to executor or coordinator`);
+    assert.equal(hEarly.store.get(rowEarly.id)!.status, "running", `${mark}: stays running`);
+    assert.equal(hEarly.store.findSetupError(hEarly.store.get(rowEarly.id)!, "prefinish-nudge"), undefined);
+
+    // (b) Mark arrives mid-prefinishNudge right before sendToExecutor
+    const repoRace = makeExecutorRepo({ commits: 0, dirty: true });
+    const hRace = makeHarness({ round: roundDeps(repoRace) });
+    const rowRace = hRace.insertActive({ threadId: "thr_e1", route: "simple" });
+    const origOutput = hRace.threads.output;
+    hRace.threads.output = async (input) => {
+      hRace.store.addSetupError(rowRace.id, mark, "raced cancel");
+      return origOutput(input);
+    };
+    hRace.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    hRace.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    hRace.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(hRace, "thr_e1", 2);
+    assert.equal(hRace.sends.length, 0, `${mark}: re-read before sendToExecutor blocks executor & coordinator sends`);
+    assert.equal(hRace.store.get(rowRace.id)!.status, "running", `${mark}: stays running after race`);
+    assert.equal(hRace.store.findSetupError(hRace.store.get(rowRace.id)!, "prefinish-nudge"), undefined);
+
+    // (c) Mark arrives during sendToExecutor — coordinator notification suppressed
+    const repoMidSend = makeExecutorRepo({ commits: 0, dirty: true });
+    const hMidSend = makeHarness({ round: roundDeps(repoMidSend) });
+    const rowMidSend = hMidSend.insertActive({ threadId: "thr_e1", route: "simple" });
+    const origSend = hMidSend.threads.send;
+    hMidSend.threads.send = async (input) => {
+      if (input.threadId === "thr_e1") {
+        hMidSend.store.addSetupError(rowMidSend.id, mark, "raced during send");
+      }
+      return origSend(input);
+    };
+    hMidSend.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    hMidSend.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    hMidSend.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(hMidSend, "thr_e1", 2);
+    assert.equal(
+      hMidSend.sends.filter((s) => s.threadId === "thr_coord").length,
+      0,
+      `${mark}: coordinator send suppressed when mark arrives during sendToExecutor`,
+    );
+  }
+});
+
+test("PLUG-556 (§45.8 п.1 д): no prefinish nudge for no_code, auditor/researcher/architect roles, remote row, commits=null, or null probe", async () => {
+  const dirtyZeroRepo = makeExecutorRepo({ commits: 0, dirty: true });
+
+  // 1. no_code with dirty copy & 0 commits
+  {
+    const h = makeHarness({ round: roundDeps(dirtyZeroRepo) });
+    const row = h.insertActive({ threadId: "thr_e1", route: "simple", noCode: true });
+    h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", "no_code finishes directly");
+    assert.equal(h.sends.filter((s) => s.threadId === "thr_e1").length, 0);
+    assert.equal(h.store.findSetupError(h.store.get(row.id)!, "prefinish-nudge"), undefined);
+  }
+
+  // 2. Non-executor roles: auditor (review), researcher (research), architect (architect)
+  const rolePolicy = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb"],
+    firstResponseSeconds: 30,
+    maxRunSeconds: 300,
+    levels: {
+      simple: { chain: ["simple"], autoFallback: true },
+      review: { role: "auditor", chain: ["simple"], autoFallback: false },
+      research: { role: "researcher", chain: ["simple"], autoFallback: false },
+      architect: { role: "architect", chain: ["simple"], autoFallback: false },
+    },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode" },
+    },
+  });
+  for (const level of ["review", "research", "architect"] as const) {
+    const h = makeHarness({ policyText: rolePolicy, round: roundDeps(dirtyZeroRepo) });
+    const row = h.insertActive({ threadId: "thr_e1", level, route: "simple" });
+    h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    if (level === "review") {
+      h.outputs.set("thr_e1", 'All good.\n{"verdict":"OK","blockers":0}');
+    }
+    h.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", `${level} finishes without prefinish nudge`);
+    assert.equal(h.sends.filter((s) => s.threadId === "thr_e1").length, 0, `${level}: no executor nudge`);
+    assert.equal(h.store.findSetupError(h.store.get(row.id)!, "prefinish-nudge"), undefined);
+  }
+
+  // 3. Remote delegation row (even dirty with 0 commits)
+  {
+    const remoteRepo = makeExecutorRepo({ commits: 0 });
+    const anchor = git(remoteRepo, ["rev-parse", "HEAD"]);
+    const host = fakeRemotePullHost({ headSha: anchor, dirty: true });
+    const cacheRoot = makeTempDir("plug556-remote-cache-");
+    const h = makeHarness({
+      round: roundDeps(dirtyZeroRepo),
+      workerPoolHealth: fakeWorkerPool(host.client, cacheRoot),
+      resolveRepoRoot: async () => remoteRepo,
+    });
+    const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+    h.store.allocateRemoteEpoch({
+      taskKey: row.task_key,
+      delegationId: row.id,
+      hostId: "host_w",
+      nodeId: "node_w",
+      baseSha: anchor,
+      workspacePath: "/remote/work",
+      bootId: "boot-test",
+    });
+    h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_e1", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", "remote row bypasses local prefinishNudge");
+    assert.equal(h.sends.filter((s) => s.threadId === "thr_e1").length, 0);
+    assert.equal(h.store.findSetupError(h.store.get(row.id)!, "prefinish-nudge"), undefined);
+  }
+
+  // 4. commits = null (no start anchor in reflog / continue_from, clean tree)
+  {
+    const cleanRepo = makeExecutorRepo({ commits: 1, dirty: false });
+    git(cleanRepo, ["reflog", "expire", "--expire=now", "--all"]);
+    const h = makeHarness({ round: roundDeps(cleanRepo) });
+    const row = await runToDone(h);
+    await settleResults(h);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", "commits=null does not nudge");
+    assert.equal(fresh.result_commits, null);
+    assert.equal(h.sends.filter((s) => s.threadId === "thr_e1").length, 0);
+    assert.equal(h.store.findSetupError(fresh, "prefinish-nudge"), undefined);
+  }
+
+  // 5. probe = null (environment missing or git throws)
+  for (const mode of ["no-env", "git-throws"] as const) {
+    const h = makeHarness({
+      round: mode === "no-env"
+        ? {
+            environment: async () => null,
+            git: async (r, args) => git(r, args),
+          }
+        : {
+            environment: async () => ({
+              id: "env_1",
+              path: dirtyZeroRepo,
+              branchName: "exec-branch",
+              mergeBaseBranch: "master",
+            }),
+            git: async () => {
+              throw new Error("git boom");
+            },
+          },
+    });
+    const row = await runToDone(h);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", `${mode}: null probe finishes directly`);
+    assert.equal(h.sends.filter((s) => s.threadId === "thr_e1").length, 0);
+    assert.equal(h.store.findSetupError(fresh, "prefinish-nudge"), undefined);
+  }
+});
+
+test("PLUG-556 (§45.8 п.1 ж): reissued row starts prefinish-nudge counter from zero", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const h = makeHarness({ round: roundDeps(repo), dispatchThreadId: "thr_e2" });
+  const row1 = await runToDone(h);
+  assert.equal(h.store.findSetupError(h.store.get(row1.id)!, "prefinish-nudge")?.message, "1:2");
+  await finishExecutorTurn(h, 3);
+  assert.equal(h.store.findSetupError(h.store.get(row1.id)!, "prefinish-nudge")?.message, "2:4");
+
+  // Row 1 now hits a model-unavailable error -> reissues (§5.4) to thr_e2
+  h.eventLog.get("thr_e1")!.push(
+    ev(5, "turn/started", T0 + 100),
+    ev(6, "provider/error", T0 + 110, { error: { message: "model not found: m-1" } }),
+  );
+  await idleOnce(h, "thr_e1", 6);
+  assert.equal(h.store.get(row1.id)!.status, "reissued");
+  const row2 = h.store.listActive().find((r) => r.reissue_of === row1.id)!;
+  assert.ok(row2, "reissued row exists");
+  assert.equal(row2.thread_id, "thr_e2");
+
+  // Row 2 finishes its first turn with 0 commits -> gets reminder 1 of 2 (counter from 0)
+  h.sends.length = 0;
+  h.threadDtos.set("thr_e2", dto("thr_e2", "idle"));
+  h.eventLog.set("thr_e2", [
+    ev(1, "turn/started", T0 + 200),
+    ev(2, "turn/completed", T0 + 210, { status: "completed" }),
+  ]);
+  await idleOnce(h, "thr_e2", 2);
+  const fresh2 = h.store.get(row2.id)!;
+  assert.equal(fresh2.status, "running");
+  assert.equal(h.store.findSetupError(fresh2, "prefinish-nudge")?.message, "1:2");
+  const execMsg = h.sends.find((s) => s.threadId === "thr_e2");
+  assert.match(JSON.stringify(execMsg), /1 из 2/);
+  assert.equal(h.sends.filter((s) => s.threadId === "thr_coord").length, 1);
+});
+
+test("PLUG-556 (§45.8 п.1 и): marker 2:<seq> without a new turn does not close the row", async () => {
+  const repo = makeExecutorRepo({ commits: 0, dirty: true });
+  const h = makeHarness({ round: roundDeps(repo) });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  h.store.setSetupError(row.id, "prefinish-nudge", "2:10");
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  // turn/started at seq 10 (<= 10) -> no new turn after the 2nd reminder
+  h.eventLog.set("thr_e1", [
+    ev(10, "turn/started", T0),
+    ev(11, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+  await idleOnce(h, "thr_e1", 11);
+  assert.equal(h.store.get(row.id)!.status, "running", "2:<seq> with lastTurnStartedSeq <= seq keeps row running");
+  assert.equal(h.sends.length, 0);
+  assert.equal(h.store.listEvents("delegation.done").length, 0);
+
+  // Only once a turn starts strictly after seq 10 (seq 12 > 10) does exhaustion close the row
+  h.eventLog.get("thr_e1")!.push(
+    ev(12, "turn/started", T0 + 20),
+    ev(13, "turn/completed", T0 + 30, { status: "completed" }),
+  );
+  await idleOnce(h, "thr_e1", 13);
+  await settleResults(h);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  assert.match(h.store.findSetupError(fresh, "round-problems")!.message, /напоминаний исполнителю: 2/);
+});
+
 test("§4.1: a foreign branch reports to the coordinator", async () => {
   const repo = makeExecutorRepo({ commits: 1 });
   git(repo, ["checkout", "master"]); // executor left its branch

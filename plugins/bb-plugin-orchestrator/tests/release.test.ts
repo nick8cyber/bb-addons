@@ -13350,3 +13350,99 @@ test("PLUG-556: detached self-reload resolves only after a restart or timeout, a
     });
   }
 });
+
+test("PLUG-556: corrupt selfreload_pending marker warns, deletes marker, marks release published with selfReloadFail, and does not block valid markers", async () => {
+  const { repo, seed } = makeRepo();
+  const rootDir = join(seed, "plugins", "bb-plugin-orchestrator");
+  const headSha = gitR(seed, ["rev-parse", "HEAD"]);
+  const warns: string[] = [];
+  const { deps: fixtureDeps, store } = makeDeps(repo, {
+    auditVerdict: APPROVE,
+    pluginList: () => [{ id: "orchestrator", rootDir }],
+  });
+  const deps: ReleaseDeps = {
+    ...fixtureDeps,
+    instanceId: "instance-after",
+    log: {
+      warn: (msg) => warns.push(msg),
+    },
+  };
+
+  // Release 1: invalid JSON marker
+  const rel1 = store.insertRelease({
+    taskKey: "PLUG-10",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-10",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel1.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel1.id, "self-reload-pending", "выложено PLUG-10: abc1234 в main");
+  store.metaSet(`selfreload_pending:${rel1.id}`, "{not-valid-json");
+
+  // Release 2: malformed object shape (missing required fields)
+  const rel2 = store.insertRelease({
+    taskKey: "PLUG-11",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-11",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel2.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel2.id, "self-reload-pending", "выложено PLUG-11: def5678 в main");
+  store.metaSet(`selfreload_pending:${rel2.id}`, JSON.stringify({ rootDir: 123, targetKind: "invalid" }));
+
+  // Release 3: valid marker must still resolve in the same pump pass
+  const rel3 = store.insertRelease({
+    taskKey: "PLUG-12",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-12",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel3.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel3.id, "self-reload-pending", "выложено PLUG-12: 9999999 в main");
+  store.metaSet(
+    `selfreload_pending:${rel3.id}`,
+    JSON.stringify({
+      rootDir: seed,
+      expectedSha: headSha,
+      instanceId: "instance-before",
+      createdAt: Date.now() - 10_000,
+      targetKind: "published",
+    }),
+  );
+
+  // Detach coordinator so pump resolves notices without delivering yet
+  store.setThreadRole(COORD.threadId, "none", "owner");
+  await pumpReleases(deps);
+
+  assert.equal(store.metaGet(`selfreload_pending:${rel1.id}`), undefined, "corrupt JSON marker deleted");
+  assert.equal(store.metaGet(`selfreload_pending:${rel2.id}`), undefined, "invalid-shape marker deleted");
+  assert.equal(store.metaGet(`selfreload_pending:${rel3.id}`), undefined, "valid marker resolved and deleted");
+  assert.ok(warns.some((w) => w.includes(`selfreload_pending:${rel1.id}`)), "warn logged for corrupt JSON");
+  assert.ok(warns.some((w) => w.includes(`selfreload_pending:${rel2.id}`)), "warn logged for invalid shape");
+
+  const r1 = store.getRelease(rel1.id)!;
+  assert.equal(r1.notice_kind, "published");
+  assert.match(r1.notice_text!, /orchestrator после перезагрузки не поднялся/);
+  assert.doesNotMatch(r1.notice_text!, /\$last|\$EXPECTED/);
+
+  const r2 = store.getRelease(rel2.id)!;
+  assert.equal(r2.notice_kind, "published");
+  assert.match(r2.notice_text!, /orchestrator после перезагрузки не поднялся/);
+  assert.doesNotMatch(r2.notice_text!, /\$last|\$EXPECTED/);
+
+  const r3 = store.getRelease(rel3.id)!;
+  assert.equal(r3.notice_kind, "published");
+  assert.match(r3.notice_text!, /перезагружено: orchestrator/);
+});
