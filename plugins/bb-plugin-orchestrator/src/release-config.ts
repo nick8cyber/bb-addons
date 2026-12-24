@@ -809,27 +809,58 @@ export function parseReleaseConfig(
       : pp.on === "merged" && target.action === "push"
         ? "published"
         : pp.on;
-  const contexts: [string, ReleaseProjectLayer][] = [["defaults", defaults]];
+  const contexts: [string, ReleaseProjectLayer, ReleaseProjectLayer][] = [
+    ["defaults", defaults, defaults],
+  ];
   for (const [id, layer] of Object.entries(projects)) {
-    contexts.push([`projects.${id}`, { ...defaults, ...layer }]);
+    contexts.push([`projects.${id}`, { ...defaults, ...layer }, layer]);
   }
-  for (const [ctx, layer] of contexts) {
-    // §2 r11.18 (PLUG-443): нижняя граница prepareMinutes ≥ checksMinutes + 5
-    const rawTiming: ResolvedTiming = {
-      ...DEFAULT_TIMING,
-      ...(defaults.timing ?? {}),
-      ...(layer.timing ?? {}),
-    };
-    const minPrepare = rawTiming.checksMinutes + 5;
-    if (rawTiming.prepareMinutes < minPrepare) {
-      warn(
-        `${ctx}.timing.prepareMinutes`,
-        t("rel.prepareFloor", {
-          prepare: rawTiming.prepareMinutes,
-          checks: rawTiming.checksMinutes,
-          effective: minPrepare,
-        }),
-      );
+  for (const [ctx, layer, ownLayer] of contexts) {
+    // §2 r11.30 / orchestrator §44.3 (PLUG-555): предупреждение rel.prepareFloor
+    // пишется только для явно заданного prepareMinutes (без дублей на проектах без своих timing).
+    if (ctx === "defaults") {
+      const explicitPrepare = defaults.timing?.prepareMinutes;
+      if (explicitPrepare !== undefined) {
+        const effectiveChecks =
+          defaults.timing?.checksMinutes ?? DEFAULT_TIMING.checksMinutes;
+        const minPrepare = effectiveChecks + 5;
+        if (explicitPrepare < minPrepare) {
+          warn(
+            "defaults.timing.prepareMinutes",
+            t("rel.prepareFloor", {
+              prepare: explicitPrepare,
+              checks: effectiveChecks,
+              effective: minPrepare,
+            }),
+          );
+        }
+      }
+    } else {
+      const ownHasPrepare = ownLayer.timing?.prepareMinutes !== undefined;
+      const ownHasChecks = ownLayer.timing?.checksMinutes !== undefined;
+      if (ownHasPrepare || ownHasChecks) {
+        const explicitPrepare =
+          ownLayer.timing?.prepareMinutes ?? defaults.timing?.prepareMinutes;
+        if (explicitPrepare !== undefined) {
+          const effectiveChecks =
+            ownLayer.timing?.checksMinutes ??
+            defaults.timing?.checksMinutes ??
+            DEFAULT_TIMING.checksMinutes;
+          const minPrepare = effectiveChecks + 5;
+          if (explicitPrepare < minPrepare) {
+            warn(
+              ownHasPrepare
+                ? `${ctx}.timing.prepareMinutes`
+                : `${ctx}.timing.checksMinutes`,
+              t("rel.prepareFloor", {
+                prepare: explicitPrepare,
+                checks: effectiveChecks,
+                effective: minPrepare,
+              }),
+            );
+          }
+        }
+      }
     }
     const pp = layer.postPublish;
     if (!pp) continue;
@@ -880,15 +911,26 @@ export function resolveProject(
   // §18.5: `leaks` и `timing` сливаются по ключам — проектный ключ
   // заменяет defaults-ключ, остальные наследуются.
   const leaks = { ...(config.defaults.leaks ?? {}), ...(own.leaks ?? {}) };
+  const explicitPrepare =
+    own.timing?.prepareMinutes ?? config.defaults.timing?.prepareMinutes;
   const rawTiming: ResolvedTiming = {
     ...DEFAULT_TIMING,
     ...(config.defaults.timing ?? {}),
     ...(own.timing ?? {}),
   };
-  // §2 r11.18 (PLUG-443): настроенное prepareMinutes сохраняется для
-  // известных шагов; floor max(prepareMinutes, checksMinutes + 5) применяет
-  // сторож только к старым записям со stage IS NULL.
-  const timing: ResolvedTiming = rawTiming;
+  // §2 r11.30 / orchestrator §44.3 (PLUG-555): если prepareMinutes не задан ни в одном слое,
+  // действует max(DEFAULT_TIMING.prepareMinutes, checksMinutes + 5) для всех шагов;
+  // явно заданное значение сохраняется для известных шагов (для stage IS NULL сторож применяет floor).
+  const timing: ResolvedTiming =
+    explicitPrepare !== undefined
+      ? rawTiming
+      : {
+          ...rawTiming,
+          prepareMinutes: Math.max(
+            DEFAULT_TIMING.prepareMinutes,
+            rawTiming.checksMinutes + 5,
+          ),
+        };
   const isPublic = layer.public === true;
   const defaultStrictness: LeakStrictness = isPublic ? "block" : "warn";
   const target = layer.target ?? { action: "push" as const, branch: "main" };

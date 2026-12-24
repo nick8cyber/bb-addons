@@ -128,6 +128,7 @@ import { T_RU, type T } from "./i18n/index.js";
 import {
   isCodePath,
   isSpecBeforeCodeEnforced,
+  isSpecGateExempt,
   materializeSpecReviewContractOnVerdict,
   resolveTaskSpecContract,
 } from "./spec-gate.js";
@@ -1750,7 +1751,14 @@ export function createWatchdog(deps: WatchdogDeps) {
       if (!effectivePid) {
         effectivePid = row.project_id;
       }
-      if (role === "executor" && !row.no_code) {
+      if (
+        !isSpecGateExempt({
+          noCode: Boolean(row.no_code),
+          role,
+          level: row.level,
+          policy: info.policy,
+        })
+      ) {
         const mode = deps.workGraphMode?.(effectivePid) as
           | WorkGraphMode
           | undefined;

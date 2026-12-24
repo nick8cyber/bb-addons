@@ -3198,3 +3198,112 @@ test(
     }
   },
 );
+
+test("PLUG-555 §44.3: дефолт prepareMinutes без предупреждения и контексты rel.prepareFloor", async () => {
+  // 1) Без prepareMinutes, checksMinutes: 25 -> эффективно 30, предупреждений нет
+  {
+    const loaded = parseReleaseConfig(
+      JSON.stringify({
+        defaults: { timing: { checksMinutes: 25 } },
+      }),
+    );
+    assert.equal(loaded.errors.length, 0);
+    assert.equal(loaded.warnings.length, 0);
+    const resolved = resolveProject(loaded.config!, "proj-a");
+    assert.equal(resolved.timing.checksMinutes, 25);
+    assert.equal(resolved.timing.prepareMinutes, 30);
+  }
+
+  // 2) Без prepareMinutes и без checksMinutes -> эффективно 20, предупреждений нет
+  {
+    const loaded = parseReleaseConfig(JSON.stringify({ defaults: {} }));
+    assert.equal(loaded.warnings.length, 0);
+    const resolved = resolveProject(loaded.config!, "proj-a");
+    assert.equal(resolved.timing.prepareMinutes, 20);
+    assert.equal(resolved.timing.checksMinutes, 10);
+  }
+
+  // 3) Без prepareMinutes, checksMinutes: 1440 -> эффективно 1445, без предупреждений
+  {
+    const loaded = parseReleaseConfig(
+      JSON.stringify({ defaults: { timing: { checksMinutes: 1440 } } }),
+    );
+    assert.equal(loaded.warnings.length, 0);
+    assert.equal(resolveProject(loaded.config!, "proj-a").timing.prepareMinutes, 1445);
+  }
+
+  // 4) Явное prepareMinutes: 20 только в defaults (+ checksMinutes: 25) и два проекта без своих timing -> ровно одно предупреждение
+  {
+    const loaded = parseReleaseConfig(
+      JSON.stringify({
+        defaults: { timing: { prepareMinutes: 20, checksMinutes: 25 } },
+        projects: {
+          proj_a: { checks: ["npm test"] },
+          proj_b: { target: { action: "pr", branch: "dev" } },
+        },
+      }),
+    );
+    assert.equal(loaded.warnings.length, 1);
+    assert.equal(loaded.warnings[0]!.path, "defaults.timing.prepareMinutes");
+    assert.equal(resolveProject(loaded.config!, "proj_a").timing.prepareMinutes, 20);
+  }
+
+  // 5) Проект со своим checksMinutes: 25 при явном defaults.timing.prepareMinutes: 20 (defaults без checksMinutes) -> путь projects.<id>.timing.checksMinutes
+  {
+    const loaded = parseReleaseConfig(
+      JSON.stringify({
+        defaults: { timing: { prepareMinutes: 20 } },
+        projects: {
+          proj_c: { timing: { checksMinutes: 25 } },
+        },
+      }),
+    );
+    assert.equal(loaded.warnings.length, 1);
+    assert.equal(loaded.warnings[0]!.path, "projects.proj_c.timing.checksMinutes");
+    assert.match(loaded.warnings[0]!.message, /20.*25.*30/);
+    assert.equal(resolveProject(loaded.config!, "proj_c").timing.prepareMinutes, 20);
+  }
+
+  // 6) Проект со своим prepareMinutes: 20 -> путь projects.<id>.timing.prepareMinutes
+  {
+    const loaded = parseReleaseConfig(
+      JSON.stringify({
+        defaults: { timing: { checksMinutes: 25 } },
+        projects: {
+          proj_d: { timing: { prepareMinutes: 20 } },
+        },
+      }),
+    );
+    assert.equal(loaded.warnings.length, 1);
+    assert.equal(loaded.warnings[0]!.path, "projects.proj_d.timing.prepareMinutes");
+    assert.equal(resolveProject(loaded.config!, "proj_d").timing.prepareMinutes, 20);
+  }
+
+  // 7) Сторож выкладок считает известный шаг от вычисленного дефолта 30 мин (checksMinutes: 25 без prepareMinutes)
+  const { repo, cleanup } = makeRepo();
+  let nowMs = 5_000_000;
+  const { deps, store } = setupHarness(repo, {
+    releaseText: JSON.stringify({
+      defaults: { timing: { checksMinutes: 25 } },
+    }),
+    now: () => nowMs,
+  });
+  try {
+    const rel = insertTestRelease(store, repo, {
+      taskKey: "DEMO-1",
+      now: nowMs,
+    });
+    store.transitionReleaseStage(rel.id, "scan", null, nowMs);
+
+    nowMs += 29 * 60_000;
+    assert.equal((await pumpReleases(deps)).failed, 0);
+    assert.equal(store.getRelease(rel.id)!.status, "auditing");
+
+    nowMs += 2 * 60_000;
+    assert.equal((await pumpReleases(deps)).failed, 1);
+    assert.equal(store.getRelease(rel.id)!.status, "failed");
+    assert.match(store.getRelease(rel.id)!.error!, /без движения 31 мин/);
+  } finally {
+    cleanup();
+  }
+});

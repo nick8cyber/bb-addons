@@ -15,6 +15,7 @@ import {
   dispatchToRoute,
   finishDispatchSteps,
   retrySetupSteps,
+  runDelegate,
 } from "../src/delegate.js";
 import {
   createWatchdog,
@@ -8754,5 +8755,187 @@ test("PLUG-540 (CR6) a quota or first-response timeout reissue copies the comple
       fresh.role_pack, fresh.role_pack_rev, fresh.role_pack_base_sha,
       fresh.role_pack_target_url, fresh.role_pack_target_branch,
     ], ["syn-pack", rev, sha, target, "main"], reason);
+  }
+});
+
+test("PLUG-555 §44.5: автоперевыпуск сторожа на --level spec при quota проходит без договора, уровень кода отказывает wd.reissueRefused, паритет с ручной delegate", async () => {
+  const specPolicyText = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb", "proj_main"],
+    firstResponseSeconds: 30,
+    maxRunSeconds: 300,
+    levels: {
+      spec: { chain: ["spec-primary", "spec-backup"], autoFallback: true },
+      simple: { chain: ["simple", "simple-alt"], autoFallback: true },
+    },
+    routes: {
+      "spec-primary": { preset: "simple", provider: "acp-opencode", quotaGroup: "qg-a" },
+      "spec-backup": { preset: "simple-alt", provider: "agy", quotaGroup: "qg-b" },
+      simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+      "simple-alt": { preset: "simple-alt", provider: "agy" },
+    },
+  });
+
+  const manualCli: BbCli = {
+    run: async (args) => {
+      const key = args.join(" ");
+      if (key.startsWith("tasks preset show ")) {
+        const pn = args[3];
+        return ok(
+          JSON.stringify({
+            preset: {
+              providerId: pn === "simple-alt" ? "agy" : "acp-opencode",
+              modelId: "m1",
+              reasoningLevel: "medium",
+              permissionMode: "auto",
+              environmentKind: "project-default",
+            },
+          }),
+        );
+      }
+      if (key.startsWith("tasks show ")) {
+        const taskKey = args[2] ?? "DEMO-2";
+        return ok(
+          JSON.stringify({
+            task: { id: `id_${taskKey}`, key: taskKey, title: "spec task", status: "todo" },
+            project: { name: "p", linkedBbProjectId: "proj_bb" },
+            subtasks: [],
+            attachments: [],
+            comments: [],
+          }),
+        );
+      }
+      if (key.startsWith("tasks threads")) {
+        return ok(JSON.stringify({ taskThreads: [] }));
+      }
+      return ok("{}");
+    },
+  };
+
+  // 1) --level spec without spec contract hits quota -> watchdog reissues cleanly onto backup route
+  {
+    const h = makeHarness({
+      policyText: specPolicyText,
+      workGraphMode: () => "strict",
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      level: "spec",
+      route: "spec-primary",
+      preset: "simple",
+      provider: "acp-opencode",
+      threadId: "thr_spec_1",
+    });
+    h.threadDtos.set("thr_spec_1", dto("thr_spec_1", "error"));
+    await h.wd.onTurnFailed({
+      threadId: "thr_spec_1",
+      errorInfo: { category: "rate-limit" },
+    });
+
+    const updated = h.store.get(row.id)!;
+    assert.equal(updated.status, "reissued");
+    const setupErrs: Array<{ step: string }> = updated.setup_errors
+      ? JSON.parse(updated.setup_errors)
+      : [];
+    assert.equal(
+      setupErrs.some((e) => e.step === "spec-before-code-gate"),
+      false,
+      "spec level reissue must not record spec-before-code-gate error",
+    );
+    const active = h.store.listActive();
+    assert.equal(active.length, 1);
+    assert.equal(active[0]!.reissue_of, row.id);
+    assert.equal(active[0]!.level, "spec");
+    assert.equal(active[0]!.route, "spec-backup");
+    assert.equal(h.spawnCalls.length, 1);
+  }
+
+  // 2) Same task on code level (simple) without contract hits quota -> wd.reissueRefused + spec-before-code-gate
+  {
+    const h = makeHarness({
+      policyText: specPolicyText,
+      workGraphMode: () => "strict",
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      level: "simple",
+      route: "simple",
+      preset: "simple",
+      provider: "acp-opencode",
+      threadId: "thr_code_1",
+    });
+    h.threadDtos.set("thr_code_1", dto("thr_code_1", "error"));
+    await h.wd.onTurnFailed({
+      threadId: "thr_code_1",
+      errorInfo: { category: "rate-limit" },
+    });
+
+    const updated = h.store.get(row.id)!;
+    assert.equal(updated.status, "quota");
+    const setupErrs: Array<{ step: string; error: string }> = updated.setup_errors
+      ? JSON.parse(updated.setup_errors)
+      : [];
+    assert.ok(
+      setupErrs.some((e) => e.step === "spec-before-code-gate"),
+      "code level reissue without contract must fail spec-before-code-gate",
+    );
+    assert.equal(h.store.listActive().length, 0);
+    assert.equal(h.spawnCalls.length, 0);
+    const texts = h.sends.map((s) => JSON.stringify(s.input));
+    assert.ok(texts.some((x) => /перевыпуск потерян/.test(x)));
+  }
+
+  // 3) Manual runDelegate --level spec on the same fixture passes identically to watchdog reissue
+  {
+    const h = makeHarness({
+      policyText: specPolicyText,
+      workGraphMode: () => "strict",
+    });
+    const spawned: unknown[] = [];
+    const manualRes = await runDelegate(
+      {
+        taskKey: "DEMO-2",
+        level: "spec",
+        route: "spec-backup",
+        caller: {
+          threadId: "thr_coord",
+          parentThreadId: null,
+          title: "coordinator",
+          originPluginId: null,
+          projectId: "proj_bb",
+        },
+      },
+      {
+        store: h.store,
+        bbCli: manualCli,
+        loadPolicy: async () => parsePolicy(specPolicyText, PRESETS),
+        workGraphMode: () => "strict",
+        approvalMode: "auto",
+        probes: {
+          roleByThreadId: (id) => (id === "thr_coord" ? "orchestrator" : undefined),
+          delegationByThreadId: () => undefined,
+          hasFreshDispatching: () => false,
+        },
+        serverCapabilities: async () => ({
+          atomicThreadSpawnMetadata: true,
+          immutablePluginMetadata: true,
+          version: "0.50.0",
+        }),
+        threads: {
+          spawn: async (a) => {
+            spawned.push(a);
+            return { id: "thr_manual_spec" };
+          },
+          list: async () => [],
+          update: async () => ({}),
+          stop: async () => ({}),
+        },
+        primaryHostId: async () => "host_1",
+        now: () => T0,
+      },
+    );
+    assert.equal(manualRes.level, "spec");
+    assert.equal(manualRes.route, "spec-backup");
+    assert.equal(spawned.length, 1);
   }
 });

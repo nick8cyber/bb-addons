@@ -150,6 +150,25 @@ test("release timing warnings are logged at startup and appear in both status fo
   assert.match(releaseWarnings[0].message, /20.*25.*30/);
 });
 
+test("PLUG-555 §44.3: omitted prepareMinutes with checksMinutes=25 produces no warnings in startup or status", async () => {
+  const host = await hostWith({
+    release: JSON.stringify({
+      defaults: { timing: { checksMinutes: 25 } },
+    }),
+  });
+  const prepareWarnings = host.harness.logEntries.filter(
+    (entry) => entry.level === "warn" && entry.message.includes("prepareMinutes"),
+  );
+  assert.equal(prepareWarnings.length, 0);
+  const text = await host.harness.runCli(["status"]);
+  assert.equal(text.exitCode, 0);
+  assert.ok(!text.stdout.includes("prepareMinutes"), text.stdout);
+  const json = await host.harness.runCli(["status", "--json"]);
+  assert.equal(json.exitCode, 0);
+  const { releaseWarnings } = JSON.parse(json.stdout);
+  assert.equal(releaseWarnings.length, 0);
+});
+
 test("status shows active and recent release diagnostics for the selected coordinator", async () => {
   const host = await hostWith();
   const store = new DelegationStore(host.bb.storage.database());

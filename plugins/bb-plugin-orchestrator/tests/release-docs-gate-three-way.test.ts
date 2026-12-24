@@ -17,10 +17,12 @@ import {
   MAX_THREE_WAY_BLOB_BYTES,
   MAX_THREE_WAY_CONFLICT_HUNKS,
   parseDiff3MergeOutput,
+  tokenizeHeaderLine,
   verifyAdditiveHeaderLineMerge,
   verifyConflictResolution,
   verifyReleaseDocumentAtPublishedSha,
   verifyReleaseDocumentsGate,
+  verifySpecBeforeCodeGate,
   type SpecContract,
 } from "../src/spec-gate.js";
 import { runRelease, type ReleaseDeps } from "../src/release.js";
@@ -2357,4 +2359,950 @@ test("PLUG-494 (plan #16): src/release.ts wires remoteBaseSha from syncBranch in
   const res = await runRelease({ taskKey: "DEMO-16", caller: COORD }, deps);
   assert.equal(res.status, "auditing");
   assert.equal(spawnCalls.length, 1);
+});
+
+// ── PLUG-555 (orchestrator §44.2, §44.4; release r11.30 тест-план пп. 17–18) ──
+
+test("17. PLUG-555 §44.2: frontmatter date: как updated: и одинаковая правка ключа status: обеими ветками", async () => {
+  const cmd = createCmd();
+  const docPath = "docs/specs/sample-feature.md";
+
+  const runHeaderCase = async (opts: {
+    baseFm: string;
+    targetFm: string;
+    specFm: string;
+    resolvedFm: string;
+  }) => {
+    const repo = initGitRepo("plug555-fm-");
+    const body = "\n# Sample Feature\n\n## 1. Base\n\nRequirement A.\n";
+    writeRel(repo, docPath, `---\n${opts.baseFm}\n---\n${body}`);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "base"]);
+
+    git(repo, ["checkout", "-b", "task"]);
+    writeRel(repo, docPath, `---\n${opts.specFm}\n---\n${body}\n## 2. Spec\n\nDetail.\n`);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "spec"]);
+    const specSha = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "main"]);
+    writeRel(repo, docPath, `---\n${opts.targetFm}\n---\n${body}`);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "target"]);
+    const remoteBaseSha = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "task"]);
+    try {
+      git(repo, ["merge", "--no-ff", "main", "-m", "merge main"]);
+    } catch {
+      // expected conflict
+    }
+    writeRel(repo, docPath, `---\n${opts.resolvedFm}\n---\n${body}\n## 2. Spec\n\nDetail.\n`);
+    git(repo, ["add", docPath]);
+    git(repo, ["commit", "-m", "resolve"]);
+    const publishedSha = git(repo, ["rev-parse", "HEAD"]);
+
+    return verifyReleaseDocumentAtPublishedSha({
+      cmd,
+      cwd: repo,
+      docPath,
+      docKind: "spec",
+      contractKind: "behavior_change",
+      specSha,
+      publishedSha,
+      remoteBaseSha,
+      allPeerPaths: [docPath],
+    });
+  };
+
+  // (a) date: + revision: resolved by target date -> PASS
+  const okDateTarget = await runHeaderCase({
+    baseFm: "title: Sample\nstatus: draft\ndate: 2026-12-01\nrevision: 1.3 (r1.3 / DEMO-0)",
+    targetFm: "title: Sample\nstatus: draft\ndate: 2026-12-10\nrevision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    specFm: "title: Sample\nstatus: draft\ndate: 2026-12-05\nrevision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+    resolvedFm: "title: Sample\nstatus: draft\ndate: 2026-12-10\nrevision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+  });
+  assert.equal(okDateTarget.ok, true);
+
+  // (b) date: resolved to third-party date -> REJECT
+  const badDate = await runHeaderCase({
+    baseFm: "title: Sample\nstatus: draft\ndate: 2026-12-01\nrevision: 1.3 (r1.3 / DEMO-0)",
+    targetFm: "title: Sample\nstatus: draft\ndate: 2026-12-10\nrevision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    specFm: "title: Sample\nstatus: draft\ndate: 2026-12-05\nrevision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+    resolvedFm: "title: Sample\nstatus: draft\ndate: 2026-12-24\nrevision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+  });
+  assert.equal(badDate.ok, false);
+  if (!badDate.ok) assert.equal(badDate.reason, "unexplained-conflict-hunk");
+
+  // (c) Both branches changed status: identically adjacent to revision: -> PASS
+  const okSameStatus = await runHeaderCase({
+    baseFm: "title: Sample\nstatus: draft\nrevision: 1.3 (r1.3 / DEMO-0)",
+    targetFm: "title: Sample\nstatus: approved\nrevision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    specFm: "title: Sample\nstatus: approved\nrevision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+    resolvedFm: "title: Sample\nstatus: approved\nrevision: 1.5 (r1.5 / DEMO-2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+  });
+  assert.equal(okSameStatus.ok, true);
+
+  // (d) Branches changed status: differently -> REJECT
+  const badDiffStatus = await runHeaderCase({
+    baseFm: "title: Sample\nstatus: draft\nrevision: 1.3 (r1.3 / DEMO-0)",
+    targetFm: "title: Sample\nstatus: approved\nrevision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    specFm: "title: Sample\nstatus: review\nrevision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+    resolvedFm: "title: Sample\nstatus: approved\nrevision: 1.5 (r1.5 / DEMO-2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+  });
+  assert.equal(badDiffStatus.ok, false);
+  if (!badDiffStatus.ok) assert.equal(badDiffStatus.reason, "unexplained-conflict-hunk");
+});
+
+test("18a. PLUG-555 §44.4 п.1: tokenizeHeaderLine выделяет маркер «предыдущая — » / «previous — » только на границе токена", () => {
+  const sample = "1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)";
+  const tokens = tokenizeHeaderLine(sample);
+  assert.deepEqual(tokens, [
+    "1.4 ",
+    "(",
+    "r1.4 / DEMO-1",
+    "; ",
+    "предыдущая — ",
+    "r1.3 / DEMO-0",
+    ")",
+  ]);
+  assert.equal(tokens.join(""), sample);
+
+  // English marker at start, after '(' and after '; '
+  assert.deepEqual(tokenizeHeaderLine("previous — r1.3"), ["previous — ", "r1.3"]);
+  assert.deepEqual(tokenizeHeaderLine("(previous — r1.3)"), ["(", "previous — ", "r1.3", ")"]);
+  assert.deepEqual(tokenizeHeaderLine("r1.4; previous — r1.3"), [
+    "r1.4",
+    "; ",
+    "previous — ",
+    "r1.3",
+  ]);
+
+  // Negative cases: en-dash, hyphen, uppercase, non-boundary
+  assert.deepEqual(tokenizeHeaderLine("предыдущая – r1.3"), ["предыдущая – r1.3"]);
+  assert.deepEqual(tokenizeHeaderLine("предыдущая - r1.3"), ["предыдущая - r1.3"]);
+  assert.deepEqual(tokenizeHeaderLine("Предыдущая — r1.3"), ["Предыдущая — r1.3"]);
+  assert.deepEqual(tokenizeHeaderLine("x предыдущая — r1.3"), ["x предыдущая — r1.3"]);
+
+  // Lines without marker remain unchanged
+  const plain = "1.4 (DEMO-1 + DEMO-2). Next sentence.";
+  const plainTokens = tokenizeHeaderLine(plain);
+  assert.equal(plainTokens.join(""), plain);
+  assert.deepEqual(plainTokens, [
+    "1.4 ",
+    "(",
+    "DEMO-1",
+    " + ",
+    "DEMO-2",
+    ")",
+    ".",
+    " ",
+    "Next sentence",
+    ".",
+  ]);
+});
+
+test("18b-18d. PLUG-555 §44.4: две ревизии одной строки revision:, пометки сведения, перенумерация в чистых сегментах и аддитивных ханках, отказы", async () => {
+  const cmd = createCmd();
+  const docPath = "docs/specs/sample-feature.md";
+
+  const runThreeWayDoc = async (opts: {
+    base: string;
+    target: string;
+    spec: string;
+    resolved: string;
+  }) => {
+    const repo = initGitRepo("plug555-rev-");
+    writeRel(repo, docPath, opts.base);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "base"]);
+
+    git(repo, ["checkout", "-b", "task"]);
+    writeRel(repo, docPath, opts.spec);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "spec"]);
+    const specSha = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "main"]);
+    writeRel(repo, docPath, opts.target);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "target"]);
+    const remoteBaseSha = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", "refs/remotes/origin/main", remoteBaseSha]);
+
+    git(repo, ["checkout", "task"]);
+    try {
+      git(repo, ["merge", "--no-ff", "main", "-m", "merge main"]);
+    } catch {
+      // expected conflict
+    }
+    writeRel(repo, docPath, opts.resolved);
+    git(repo, ["add", docPath]);
+    git(repo, ["commit", "-m", "resolve"]);
+    const publishedSha = git(repo, ["rev-parse", "HEAD"]);
+
+    const docRes = await verifyReleaseDocumentAtPublishedSha({
+      cmd,
+      cwd: repo,
+      docPath,
+      docKind: "spec",
+      contractKind: "behavior_change",
+      specSha,
+      publishedSha,
+      remoteBaseSha,
+      allPeerPaths: [docPath],
+    });
+    return { repo, specSha, remoteBaseSha, publishedSha, docRes };
+  };
+
+  // (б) Two colliding 1.4 revisions merged into 1.5 with allowed merge notes -> PASS in docs-gate AND spec-before-code gate
+  {
+    const base = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "# Sample",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+    ].join("\n");
+    const target = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "# Sample",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+      "## 2. Branch A (r1.4)",
+      "",
+      "Added by DEMO-1.",
+      "",
+    ].join("\n");
+    const spec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "# Sample",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+    ].join("\n");
+    const resolved = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; проверено после сведения; сведено с опубликованным r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "# Sample",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+      "## 2. Branch A (r1.4)",
+      "",
+      "Added by DEMO-1.",
+      "",
+    ].join("\n");
+
+    const { repo, specSha, remoteBaseSha, publishedSha, docRes } = await runThreeWayDoc({
+      base,
+      target,
+      spec,
+      resolved,
+    });
+    assert.equal(docRes.ok, true);
+
+    const store = makeStore();
+    setupTaskContract(store, { taskKey: "DEMO-2", specPath: docPath, specSha });
+    await verifyReleaseDocumentsGate({
+      taskKey: "DEMO-2",
+      store,
+      cmd,
+      repoRoot: repo,
+      publishedSha,
+      remoteBaseSha,
+      workGraphMode: "strict",
+    });
+    await verifySpecBeforeCodeGate({
+      taskKey: "DEMO-2",
+      role: "executor",
+      level: "medium",
+      store,
+      cmd,
+      repoRoot: repo,
+      baseSha: publishedSha,
+      workGraphMode: "strict",
+      approvalMode: "auto",
+    });
+  }
+
+  // (б-en) English notes & previous — marker -> PASS
+  {
+    const okEn = verifyAdditiveHeaderLineMerge({
+      baseLine: "revision: 1.3 (r1.3 / DEMO-0)",
+      targetLine: "revision: 1.4 (r1.4 / DEMO-1; previous — r1.3 / DEMO-0)",
+      specLine: "revision: 1.4 (r1.4 / DEMO-2; previous — r1.3 / DEMO-0)",
+      resolvedLine:
+        "revision: 1.5 (r1.5 / DEMO-2; merged with r1.4; verified after merge; merged with published r1.4; previous — r1.4 / DEMO-1; previous — r1.3 / DEMO-0)",
+      zone: "frontmatter-revision",
+    });
+    assert.equal(okEn, true);
+  }
+
+  // (в) Renumbered preamble + clean-segment section added only by side B -> PASS
+  {
+    const base = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.3 — базовое состояние",
+      "",
+      "## 1. Base",
+      "",
+      "Base text r1.3.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail text.",
+      "",
+    ].join("\n");
+    const target = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.3 — базовое состояние",
+      "",
+      "## 1. Base",
+      "",
+      "Base text r1.3.",
+      "",
+      "## 1.5. Branch A (r1.4)",
+      "",
+      "Only in A: r1.4.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail text.",
+      "",
+    ].join("\n");
+    const spec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.4 — состояние ветки Б (r1.4)",
+      "",
+      "## 1. Base",
+      "",
+      "Base text r1.3.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail text.",
+      "",
+      "## 4. Ревизия 1.4 (r1.4)",
+      "",
+      "Добавлено в r1.4 (revision 1.4).",
+      "",
+    ].join("\n");
+    const resolved = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.5 — состояние ветки Б (r1.5); сведено с r1.4",
+      "",
+      "## 1. Base",
+      "",
+      "Base text r1.3.",
+      "",
+      "## 1.5. Branch A (r1.4)",
+      "",
+      "Only in A: r1.4.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail text.",
+      "",
+      "## 4. Ревизия 1.5 (r1.5)",
+      "",
+      "Добавлено в r1.5 (revision 1.5).",
+      "",
+    ].join("\n");
+    const { docRes } = await runThreeWayDoc({ base, target, spec, resolved });
+    assert.equal(docRes.ok, true);
+  }
+
+  // (г) Both sides appended sections to end of file (purely additive Rule 1 hunk)
+  {
+    const base = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+    ].join("\n");
+    const target = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+      "## 2. Ревизия 1.4 (r1.4 / DEMO-1)",
+      "",
+      "Branch A requirement (r1.4).",
+      "",
+    ].join("\n");
+    const spec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+      "## 2. Ревизия 1.4 (r1.4 / DEMO-2)",
+      "",
+      "Branch B requirement (r1.4).",
+      "",
+    ].join("\n");
+
+    // Valid: B renumbered to 1.5, A untouched at 1.4
+    const resolvedOk = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base text.",
+      "",
+      "## 2. Ревизия 1.4 (r1.4 / DEMO-1)",
+      "",
+      "Branch A requirement (r1.4).",
+      "",
+      "## 2. Ревизия 1.5 (r1.5 / DEMO-2)",
+      "",
+      "Branch B requirement (r1.5).",
+      "",
+    ].join("\n");
+    const okRes = await runThreeWayDoc({ base, target, spec, resolved: resolvedOk });
+    assert.equal(okRes.docRes.ok, true);
+
+    // Invalid: substitution inside A's section -> unexplained-conflict-hunk
+    const badSideA = resolvedOk.replace("Branch A requirement (r1.4).", "Branch A requirement (r1.5).");
+    const badSideARes = await runThreeWayDoc({ base, target, spec, resolved: badSideA });
+    assert.equal(badSideARes.docRes.ok, false);
+    if (!badSideARes.docRes.ok) assert.equal(badSideARes.docRes.reason, "unexplained-conflict-hunk");
+
+    // Invalid: merge note inside Rule 1 hunk -> unexplained-conflict-hunk
+    const badNoteInHunk = resolvedOk.replace(
+      "Branch B requirement (r1.5).",
+      "Branch B requirement (r1.5); сведено с r1.4.",
+    );
+    const badNoteRes = await runThreeWayDoc({ base, target, spec, resolved: badNoteInHunk });
+    assert.equal(badNoteRes.docRes.ok, false);
+    if (!badNoteRes.docRes.ok) assert.equal(badNoteRes.docRes.reason, "unexplained-conflict-hunk");
+
+    // Invalid: substitution inside common prefix P or suffix S of Rule 1 hunk
+    const parsedPrefSuf = parseDiff3MergeOutput(
+      [
+        "---",
+        "title: Sample",
+        "<<<<<<< __ORCH_SPEC__",
+        "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+        "||||||| __ORCH_BASE__",
+        "revision: 1.3 (r1.3 / DEMO-0)",
+        "=======",
+        "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        ">>>>>>> __ORCH_TARGET__",
+        "---",
+        "## 1. Base",
+        "<<<<<<< __ORCH_SPEC__",
+        "Shared prefix r1.4",
+        "Spec body r1.4",
+        "Shared suffix r1.4",
+        "||||||| __ORCH_BASE__",
+        "Shared prefix r1.4",
+        "Shared suffix r1.4",
+        "=======",
+        "Shared prefix r1.4",
+        "Target body r1.4",
+        "Shared suffix r1.4",
+        ">>>>>>> __ORCH_TARGET__",
+      ].join("\n") + "\n",
+      7,
+    );
+    assert.equal(parsedPrefSuf.ok, true);
+    if (parsedPrefSuf.ok) {
+      const pubPrefixSub = [
+        "---",
+        "title: Sample",
+        "revision: 1.5 (r1.5 / DEMO-2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        "---",
+        "## 1. Base",
+        "Shared prefix r1.5",
+        "Target body r1.4",
+        "Spec body r1.5",
+        "Shared suffix r1.4",
+      ].join("\n") + "\n";
+      const rPref = verifyConflictResolution({ parsed: parsedPrefSuf, publishedText: pubPrefixSub });
+      assert.equal(rPref.ok, false);
+      if (!rPref.ok) assert.equal(rPref.reason, "unexplained-conflict-hunk");
+
+      const pubSuffixSub = [
+        "---",
+        "title: Sample",
+        "revision: 1.5 (r1.5 / DEMO-2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        "---",
+        "## 1. Base",
+        "Shared prefix r1.4",
+        "Target body r1.4",
+        "Spec body r1.5",
+        "Shared suffix r1.5",
+      ].join("\n") + "\n";
+      const rSuf = verifyConflictResolution({ parsed: parsedPrefSuf, publishedText: pubSuffixSub });
+      assert.equal(rSuf.ok, false);
+      if (!rSuf.ok) assert.equal(rSuf.reason, "unexplained-conflict-hunk");
+    }
+  }
+
+  // (д) All negative cases
+  {
+    const baseLine = "revision: 1.3 (r1.3 / DEMO-0)";
+    const targetLine = "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)";
+    const specLine = "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)";
+
+    // Foreign rev number in note (r1.2 not in {1.3, 1.4, 1.5})
+    assert.equal(
+      verifyAdditiveHeaderLineMerge({
+        baseLine,
+        targetLine,
+        specLine,
+        resolvedLine:
+          "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        zone: "frontmatter-revision",
+      }),
+      false,
+    );
+
+    // Note not in closed list
+    assert.equal(
+      verifyAdditiveHeaderLineMerge({
+        baseLine,
+        targetLine,
+        specLine,
+        resolvedLine:
+          "revision: 1.5 (r1.5 / DEMO-2; сведено вручную; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        zone: "frontmatter-revision",
+      }),
+      false,
+    );
+
+    // Duplicate merge note
+    assert.equal(
+      verifyAdditiveHeaderLineMerge({
+        baseLine,
+        targetLine,
+        specLine,
+        resolvedLine:
+          "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        zone: "frontmatter-revision",
+      }),
+      false,
+    );
+
+    // Any extra word in header
+    assert.equal(
+      verifyAdditiveHeaderLineMerge({
+        baseLine,
+        targetLine,
+        specLine,
+        resolvedLine:
+          "revision: 1.5 (r1.5 / DEMO-2 extra; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+        zone: "frontmatter-revision",
+      }),
+      false,
+    );
+
+    // Clean-segment negative cases: merge note in body, r1.4->r1.5 in base line, r1.4->r1.5 in side A line
+    const base = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base mentions (r1.4).",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const target = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base mentions (r1.4).",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A line (r1.4).",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const spec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base mentions (r1.4).",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B",
+      "",
+      "Side B line (r1.4).",
+      "",
+    ].join("\n");
+    const validResolved = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base mentions (r1.4).",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A line (r1.4).",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B",
+      "",
+      "Side B line (r1.5).",
+      "",
+    ].join("\n");
+
+    const validCheck = await runThreeWayDoc({
+      base,
+      target,
+      spec,
+      resolved: validResolved,
+    });
+    assert.equal(validCheck.docRes.ok, true);
+
+    const baseSubRes = await runThreeWayDoc({
+      base,
+      target,
+      spec,
+      resolved: validResolved.replace("Base mentions (r1.4).", "Base mentions (r1.5)."),
+    });
+    assert.equal(baseSubRes.docRes.ok, false);
+    if (!baseSubRes.docRes.ok) assert.equal(baseSubRes.docRes.reason, "unexplained-clean-region");
+
+    const sideASubRes = await runThreeWayDoc({
+      base,
+      target,
+      spec,
+      resolved: validResolved.replace("Side A line (r1.4).", "Side A line (r1.5)."),
+    });
+    assert.equal(sideASubRes.docRes.ok, false);
+    if (!sideASubRes.docRes.ok) assert.equal(sideASubRes.docRes.reason, "unexplained-clean-region");
+
+    const noteInBodyRes = await runThreeWayDoc({
+      base,
+      target,
+      spec,
+      resolved: validResolved.replace("Side B line (r1.5).", "Side B line (r1.5); сведено с r1.4."),
+    });
+    assert.equal(noteInBodyRes.docRes.ok, false);
+    if (!noteInBodyRes.docRes.ok) assert.equal(noteInBodyRes.docRes.reason, "unexplained-clean-region");
+
+    // Ambiguous revision: hunk (accepted by both Candidate B and Candidate C) -> renumbering NOT established -> r1.5 in section rejected
+    const ambBase = [
+      "---",
+      "title: Sample",
+      "revision: 1.3",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const ambTarget = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (DEMO-1)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const ambSpec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (DEMO-2)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B (r1.4)",
+      "",
+      "Side B (r1.4).",
+      "",
+    ].join("\n");
+    const ambResolved = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (DEMO-2; DEMO-1)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B (r1.5)",
+      "",
+      "Side B (r1.5).",
+      "",
+    ].join("\n");
+    const ambRes = await runThreeWayDoc({
+      base: ambBase,
+      target: ambTarget,
+      spec: ambSpec,
+      resolved: ambResolved,
+    });
+    assert.equal(ambRes.docRes.ok, false);
+    if (!ambRes.docRes.ok) assert.equal(ambRes.docRes.reason, "unexplained-clean-region");
+
+    // Conflicting renumberings in zone (a) (spec -> 1.5) and zone (b) (target -> 1.5) -> renumbering NOT established -> r1.5 in body rejected
+    const confBase = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.3 (r1.3 / DEMO-0)",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const confTarget = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+    ].join("\n");
+    const confSpec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "> Ревизия 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B",
+      "",
+      "Side B (r1.4).",
+      "",
+    ].join("\n");
+    const confResolved = [
+      "---",
+      "title: Sample",
+      // zone (a) renumbers spec (DEMO-2 -> 1.5)
+      "revision: 1.5 (r1.5 / DEMO-2; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      // zone (b) renumbers target (DEMO-1 -> 1.5)
+      "> Ревизия 1.5 (r1.5 / DEMO-1; предыдущая — r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "",
+      "## 1. Base",
+      "",
+      "Base.",
+      "",
+      "## 2. Side A",
+      "",
+      "Side A.",
+      "",
+      "## 3. Tail",
+      "",
+      "Tail.",
+      "",
+      "## 4. Side B",
+      "",
+      "Side B (r1.5).",
+      "",
+    ].join("\n");
+    const confRes = await runThreeWayDoc({
+      base: confBase,
+      target: confTarget,
+      spec: confSpec,
+      resolved: confResolved,
+    });
+    assert.equal(confRes.docRes.ok, false);
+    if (!confRes.docRes.ok) assert.equal(confRes.docRes.reason, "unexplained-clean-region");
+
+    // Overlapping edit to requirement line in body (baseCore.length > 0) -> unexplained-conflict-hunk
+    const overlapBase = [
+      "---",
+      "title: Sample",
+      "revision: 1.3 (r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Requirement: timeout is 10s.",
+      "",
+    ].join("\n");
+    const overlapTarget = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Requirement: timeout is 20s.",
+      "",
+    ].join("\n");
+    const overlapSpec = [
+      "---",
+      "title: Sample",
+      "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Requirement: timeout is 30s.",
+      "",
+    ].join("\n");
+    const overlapResolved = [
+      "---",
+      "title: Sample",
+      "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+      "---",
+      "",
+      "## 1. Base",
+      "",
+      "Requirement: timeout is 25s.",
+      "",
+    ].join("\n");
+    const overlapRes = await runThreeWayDoc({
+      base: overlapBase,
+      target: overlapTarget,
+      spec: overlapSpec,
+      resolved: overlapResolved,
+    });
+    assert.equal(overlapRes.docRes.ok, false);
+    if (!overlapRes.docRes.ok) assert.equal(overlapRes.docRes.reason, "unexplained-conflict-hunk");
+  }
 });
