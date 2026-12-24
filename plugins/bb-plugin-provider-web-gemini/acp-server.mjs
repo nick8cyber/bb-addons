@@ -2642,6 +2642,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 packed = packTask(context, collected, packageOptions);
                 if (packed.agentDeliveryLimited) task.ping("fast_agent_delivery_limit");
               }
+              if (agent.agy) {
+                const { references, account, attempts, failures, ms } = agent.agy;
+                slog("task:fast-agent-agy", { sessionId, account, attempts, failures, references: references?.length ?? null, ms });
+              }
               if (agent.failover && agent.gateway) {
                 slog("task:fast-agent-failover", { sessionId, gateway: agent.gateway, index: agent.gatewayIndex });
                 if (task.journal) {

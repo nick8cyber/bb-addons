@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants, createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -23,7 +23,10 @@ function decodeText(bytes) {
   }
 }
 
-async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = false, binary = false, signal, attributes, isolated } = {}) {
+// Copying a repository takes longer than one read, most of all on a busy host.
+const SNAPSHOT_TIMEOUT_MS = Math.max(TOOL_TIMEOUT_MS, 60_000);
+
+async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = false, binary = false, signal, attributes, isolated, index, timeout = TOOL_TIMEOUT_MS } = {}) {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "0" };
   if (isolated) {
     for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
@@ -34,12 +37,13 @@ async function git(cwd, args, { maxBytes = 25_000_000, allow = [], strict = fals
     });
   }
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) delete env[key];
+  if (index) env.GIT_INDEX_FILE = index;
   if (attributes) env.GIT_ATTR_SOURCE = attributes;
   else delete env.GIT_ATTR_SOURCE;
   let result;
   try {
     result = await runFile("git", ["--no-pager", "-c", "core.warnAmbiguousRefs=true", ...args], {
-      cwd, env, maxBuffer: maxBytes, timeout: TOOL_TIMEOUT_MS, encoding: "buffer", ...(signal ? { signal } : {}),
+      cwd, env, maxBuffer: maxBytes, timeout, encoding: "buffer", ...(signal ? { signal } : {}),
     });
   } catch (error) {
     signal?.throwIfAborted();
@@ -511,7 +515,7 @@ export async function openAgentRepository(context, signal) {
     if (head) {
       const refs = [...new Set([head, ...(pin ? [pin.base] : [])])];
       await git(root, ["fetch", "--quiet", "--depth=50", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-        "--", sourceRoot, ...refs], isolated);
+        "--", sourceRoot, ...refs], { ...isolated, timeout: SNAPSHOT_TIMEOUT_MS });
       await git(root, ["update-ref", "--no-deref", "HEAD", head], isolated);
     }
     const shallowFile = await readTextFile(path.join(root, ".git", "shallow"), maxBytes, signal).catch((error) => {
@@ -523,6 +527,26 @@ export async function openAgentRepository(context, signal) {
     return {
       close,
       shallow,
+      // Plain files for a reader that needs a directory. A separate copy, so
+      // nothing it does can change what execute() returns.
+      async checkout(checkoutSignal) {
+        const target = path.join(scratch, "checkout");
+        if (!pin) {
+          await cp(path.join(root, scope), target, { recursive: true, filter: (file) => path.basename(file) !== ".git" });
+          return target;
+        }
+        const options = { ...isolated, signal: checkoutSignal, timeout: SNAPSHOT_TIMEOUT_MS, index: path.join(scratch, "checkout.index") };
+        const all = path.join(scratch, "checkout-all");
+        await git(root, ["read-tree", pin.sha], options);
+        // Symlinks become plain files, so no path in the copy leads outside it.
+        await git(root, ["-c", "core.symlinks=false", "checkout-index", "--all", "--quiet", "--prefix=" + all + "/"], options);
+        for (const item of await tree(root, pin.sha, checkoutSignal, scope, true, true)) {
+          if (item.type === "blob" && sensitive(item.path)) await rm(path.join(all, item.path), { force: true });
+        }
+        await rename(path.join(all, scope), target);
+        await rm(all, { recursive: true, force: true });
+        return target;
+      },
       omitted: snapshot ? [...snapshot.skipped].map(([file, reason]) => ({ source: sessionPath(file, scope), reason })) : [],
       async execute(call) {
         signal.throwIfAborted();
