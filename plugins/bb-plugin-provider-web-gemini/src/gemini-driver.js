@@ -2936,12 +2936,18 @@ async function sendPrompt({
     const upload = async () => {
       for (const f of uploadList) {
         await throwIfCancelled();
+        // Packages written by the provider (chat history, oversized materials) must arrive in chats too.
+        const required = requireFullDelivery || /^pkg-.*\.md$/.test(path.basename(String(f)));
         try {
-          await attachFn(page, f, { required: requireFullDelivery });
+          await attachFn(page, f, { required });
         } catch (error) {
-          if (!requireFullDelivery) throw error;
+          if (!required) throw error;
           const failure = new Error('mandatory attachment upload could not be confirmed');
           failure.code = 'WEB_GEMINI_DELIVERY_FAILED';
+          failure.deliveryStep = 'attachment';
+          // The reason goes to the log; file names of the package do not.
+          failure.deliveryError = String(error?.message ?? error).replaceAll(String(f), '<path>')
+            .replaceAll(path.basename(String(f)), '<path>').slice(0, 200);
           throw failure;
         }
       }
@@ -3026,11 +3032,11 @@ async function sendPrompt({
     };
     if (page.url() === 'about:blank' || (convId && !atSavedConversation())) {
       const targetUrl = convId ? `https://gemini.google.com/app/${convId}` : GEMINI_APP_URL;
-      await page.goto(targetUrl, { timeout: 15000, waitUntil: 'domcontentloaded' });
+      await page.goto(targetUrl, { timeout: PAGE_READY_MS, waitUntil: 'domcontentloaded' });
     } else if (isNewChat) {
       // The side-nav "new chat" button is frequently covered by overlays and
       // stalls the click for its full timeout — a plain goto is reliable.
-      await page.goto(GEMINI_APP_URL, { waitUntil: 'domcontentloaded' });
+      await page.goto(GEMINI_APP_URL, { timeout: PAGE_READY_MS, waitUntil: 'domcontentloaded' });
     }
 
     const overlayOpts = {
@@ -3047,7 +3053,7 @@ async function sendPrompt({
 
     const textboxSelector = 'div[contenteditable="true"][role="textbox"]';
     try {
-      await page.waitForSelector(textboxSelector, { timeout: 15000 });
+      await page.waitForSelector(textboxSelector, { timeout: PAGE_READY_MS });
     } catch (err) {
       await safeDismissOverlays(page, overlayOpts);
       await checkRobotVerification(page, { waitForVerification, port });
@@ -3177,6 +3183,8 @@ async function sendPrompt({
       if (!requireFullDelivery) throw typeErr;
       const error = new Error('complete task text could not be confirmed in the web editor');
       error.code = 'WEB_GEMINI_DELIVERY_FAILED';
+      error.deliveryStep = 'text';
+      error.deliveryError = String(typeErr?.message ?? '').slice(0, 200);
       throw error;
     }
     await throwIfCancelled();
@@ -5252,6 +5260,11 @@ async function getUploadToolsButton(page) {
   );
 }
 
+// On a loaded server a 500 KB package was confirmed after 10 s, so 15 s cut off working uploads.
+const ATTACH_CONFIRM_MS = 60_000;
+// The page itself needs up to 40 s there.
+const PAGE_READY_MS = 60_000;
+
 function attachmentPreviewState({ name, before }) {
   const composer = document.querySelector('div[contenteditable="true"][role="textbox"]');
   const scope = composer?.closest('input-container, .input-area, form') || document;
@@ -5308,7 +5321,7 @@ async function attachFile(page, filePath, { required = false } = {}) {
   // input[type="file"] works regardless of menu-item duplicates.
   const fileInput = await page.waitForSelector('input[type="file"]', {
     state: 'attached',
-    timeout: 8000,
+    timeout: 20_000,
   }).catch(() => null);
 
   if (fileInput) {
@@ -5331,7 +5344,7 @@ async function attachFile(page, filePath, { required = false } = {}) {
 
   if (required) {
     const confirmation = await page.waitForFunction(attachmentPreviewState,
-      { name: path.basename(resolvedPath), before }, { timeout: 15000 });
+      { name: path.basename(resolvedPath), before }, { timeout: ATTACH_CONFIRM_MS });
     try {
       if (!(await confirmation.jsonValue()).named) {
         console.warn('[gemini] Attachment preview appeared, but its filename could not be verified.');

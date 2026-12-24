@@ -17,6 +17,7 @@ import { checkedAnswer, isShortNonAnswerShape, nonAnswer, collectTask, collectTa
 import { gatherAgentContext } from "./src/fast-agent.mjs";
 import { collectDiff } from "./src/review-git.mjs";
 import * as journal from "./src/turn-journal.mjs";
+import * as chats from "./src/chat-store.mjs";
 import { classifyStudioFailure, filterStudioError, studioOutcomeReason } from "./src/aistudio-errors.mjs";
 import { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS, replaceWatchdogPatterns } from "./src/watchdog-patterns.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
@@ -2596,6 +2597,51 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         slog("task:resume-redeliver", { sessionId, turnNo: task.journal?.turn?.turnNo, reason });
       };
 
+      // Ordinary chat: a new web conversation also gets the earlier messages of this chat.
+      let chatRestarted = false;
+      let deliveryRetried = false;
+      const packChat = () => {
+        if (s.convId) return { message: text };
+        const history = attachments.history ?? [];
+        let note = "";
+        if (history.length) {
+          const { pkgName, pkgPath } = webTools.writeSpillPackage(UPLOADS_DIR, sessionId + "-history", chats.historyText(history));
+          uploadFiles.push(pkgPath);
+          // Files of a message that never got an answer are still needed.
+          const last = history.at(-1);
+          for (const file of last.role === "user" ? last.files ?? [] : []) {
+            if (existsSync(file) && !uploadFiles.includes(file)) uploadFiles.push(file);
+          }
+          note = `[Это продолжение разговора. Прежняя переписка — в файле «${pkgName}»: прочитай её целиком и учитывай. ` +
+            "Если последний вопрос в ней остался без ответа, ответь и на него.]\n\n";
+          slog("chat:history", { sessionId, messages: history.length, bytes: statSync(pkgPath).size });
+        }
+        const first = webTools.packFirstMessage({
+          text: note + text,
+          cwd: s.cwd,
+          embeddedResources: attachments.embeddedResources ?? [],
+          // PLUG-291: материалы сверх лимита первого сообщения уходят
+          // .md-файлом в uploads/ и прикладываются как веб-вложение.
+          spillDir: UPLOADS_DIR,
+          spillId: sessionId,
+          repo: Boolean(s.cwd),
+        });
+        // Наши .md идут сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки
+        // WEB_GEMINI_MAX_UPLOAD_BYTES: их доставка обязательна, лимиты —
+        // про пользовательские пути на валидации collectUploadFiles.
+        if (first.spilledFile) uploadFiles.push(first.spilledFile);
+        return first;
+      };
+      // The web conversation or its account is lost: carry the chat on in a new
+      // conversation, once per turn. An account the user picked is not changed.
+      const restartChat = (reason, account) => {
+        chatRestarted = true;
+        s.convId = null;
+        s.backend = null;
+        packed = packChat();
+        slog("chat:restart", { sessionId, account, reason });
+      };
+
       if (task) {
         task.ping("collect");
         try {
@@ -2678,24 +2724,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           throw new TaskTurnError(context.settings.mask(reason));
         }
       } else {
-        packed = s.convId
-          ? { message: text }
-          : webTools.packFirstMessage({
-            text,
-            cwd: s.cwd,
-            embeddedResources: attachments.embeddedResources ?? [],
-            // PLUG-291: материалы сверх лимита первого сообщения уходят
-            // .md-файлом в uploads/ и прикладываются как веб-вложение.
-            spillDir: UPLOADS_DIR,
-            spillId: sessionId,
-            repo: Boolean(s.cwd),
-          });
+        packed = packChat();
       }
-      // Spill-пакет идёт сверх WEB_GEMINI_MAX_UPLOAD_COUNT и без проверки
-      // WEB_GEMINI_MAX_UPLOAD_BYTES: это наш сгенерированный .md с материалами
-      // задачи, его доставка обязательна; лимиты выше — про пользовательские
-      // пути на валидации collectUploadFiles.
-      if (packed?.spilledFile) uploadFiles.push(packed.spilledFile);
 
       while (true) {
         activeSendNo = null;
@@ -2711,6 +2741,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           slog("bind:error", { sessionId, error: bound.error });
+          if (!task && s.convId && !chatRestarted && profile.account === "auto") {
+            restartChat("account-unavailable", s.backend?.id ?? null);
+            continue;
+          }
           // AI Studio §8: отказ сервера до драйвера — строка account
           // unavailable / provider error без driverCode, не site error.
           if (STUDIO && lastErr) {
@@ -2926,7 +2960,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   : join(STATE_DIR, "screenshots"),
                 // §7.3: проверяемое восстановление — драйвер подтверждает,
                 // что страница осталась тем же разговором.
-                verifyConversation: convVerify,
+                // Gemini opens an empty chat instead of a missing one; a chat must notice that too.
+                verifyConversation: convVerify || (!task && Boolean(s.convId)),
                 ...(fileCapture ? { fileCapture } : {}),
                 onThoughtChunk: (chunk) => {
                   if (!chunk || s.cancelled || s.activeGen !== gen) return;
@@ -3441,7 +3476,21 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (err?.stallEvidence) {
             recordStallEvidence(err.stallEvidence, activeSendNo);
           }
+          const hadConversation = Boolean(s.convId);
           if (STUDIO && err?.code === "WEB_GEMINI_CONVERSATION_LOST") clearStudioConversation(s, tj);
+          if (!task && hadConversation && err?.code === "WEB_GEMINI_CONVERSATION_LOST" && !chatRestarted && !s.cancelled) {
+            // The tab is gone, usually because the idle browser was closed: carry the chat on in a new one.
+            // The driver reports this before it submits anything, so no answer is cut in half.
+            chatRestarted = true;
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            usedStudioBackends.delete(backend.id);
+            restartChat("conversation-lost", backend.id);
+            continue;
+          }
           if (err instanceof NonAnswerError) {
             // inner-agent §6 r22 «Реакция»: без запроса исправления, без
             // кулдауна и парковки; один повтор хода в новом чате с первым
@@ -3515,6 +3564,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             error: STUDIO ? studioErrorText.slice(0, 500)
               : task ? "task request failed" : (err?.message ? String(err.message).slice(0, 300) : String(err)),
             code: err && err.code,
+            ...(err?.deliveryStep ? { deliveryStep: err.deliveryStep, deliveryError: webTools.maskForWeb(err.deliveryError ?? "") } : {}),
           });
           if (err && (err.code === "WEB_GEMINI_CANCELLED" || err.code === "ARGON_CANCELLED")) {
             await releaseLease(backend.id);
@@ -3523,6 +3573,29 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activeAttempt = null;
             activePromptSessionId = null;
             return { cancelled: true };
+          }
+          // inner-agent §7.5.3: the first message was not submitted, so the same
+          // package may go to another free account, once per turn.
+          if (err?.code === "WEB_GEMINI_DELIVERY_FAILED" && !s.convId && !write && profile.account === "auto" &&
+              !deliveryRetried && !(budgets?.deliveryRetries ?? 0) && !s.cancelled && !task?.signal.aborted &&
+              pickBackendFromState(loadState(), backend.id, `${process.pid}:${sessionId}`, Date.now(), profile.model).backend) {
+            await releaseLease(backend.id);
+            activeBackendId = null;
+            activeAbort = null;
+            activeAttempt = null;
+            activePromptSessionId = null;
+            deliveryRetried = true;
+            s.backend = null;
+            excludeBackendId = backend.id;
+            if (task) {
+              budgets.deliveryRetries = 1;
+              budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - (packageCharge ?? 0));
+              packageCharge = null;
+              persistJournal();
+              task.ping("delivery");
+            }
+            slog(task ? "task:delivery-retry" : "chat:delivery-retry", { sessionId, account: backend.id });
+            continue;
           }
           // PLUG-281 / §7.6.2: oversized prompt, delivery failure, or opt-in
           // model-not-selected check — release the lease, never probe/rotate/cool down.
@@ -3577,6 +3650,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
+
+          if (!task && s.convId && !chatRestarted && !streamedAny && cls.rotatable &&
+              cls.category !== "site-unavailable" && // an overloaded site refuses every account
+              profile.account === "auto" && attempts < maxAttempts && cooled !== "breaker") {
+            excludeBackendId = backend.id;
+            restartChat(cls.category, backend.id);
+            continue;
+          }
 
           if (STUDIO) {
             const canRotate = cls.rotatable && !studioAlternate && !s.convId && !streamedAny &&
@@ -3666,6 +3747,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: result.text } });
         }
       }
+      if (!task && !isCancelled) rememberMessage(s, { role: "assistant", text: String(result?.text ?? result ?? "") });
       out({
         jsonrpc: "2.0",
         id,
@@ -4323,10 +4405,57 @@ async function validateSessionRecord(entry, cwd) {
 // §7.2: профиль записи сессии (модель/thinking/аккаунт) персистится —
 // восстановление после рестарта продолжает с теми же параметрами.
 function persistSessionProfile(s) {
-  if (!s?.journal) return;
+  if (!s?.journal) {
+    if (s?.messages) persistChat(s);
+    return;
+  }
   try {
     journal.saveSessionRecord(STATE_DIR, s.journal, { model: s.model, thinking: s.thinking, account: s.account, ...(STUDIO ? { aistudioFiles: s.aistudioFiles } : {}) });
   } catch {}
+}
+
+// Ordinary chat (provider-argon §2.2): messages and settings survive a provider restart.
+const chatOwner = (cwd) => ({ site: SITE, threadId: BB_THREAD_ID ?? null, cwd: cwd || null });
+
+function persistChat(s) {
+  try {
+    s.messages = chats.trimHistory(s.messages);
+    chats.saveChat(STATE_DIR, s.id, {
+      ...chatOwner(s.cwd), roots: s.roots, model: s.model, thinking: s.thinking, account: s.account,
+      messages: s.messages,
+      // An AI Studio conversation lives in a tab and never outlives the process.
+      ...(STUDIO ? { aistudioFiles: s.aistudioFiles } : { convId: s.convId, backendId: s.backend?.id ?? null }),
+    });
+  } catch (error) {
+    slog("chat:save-error", { sessionId: s.id, error: String(error?.message ?? error) });
+  }
+}
+
+function rememberMessage(s, message) {
+  if (!message.text.trim()) return;
+  (s.messages ??= []).push(message);
+  persistChat(s);
+}
+
+function restoreChat(sessionId, cwd) {
+  const record = chats.loadChat(STATE_DIR, sessionId, chatOwner(cwd));
+  if (!record) return null;
+  const backend = STUDIO ? null : BACKENDS.find((b) => b.id === record.backendId) ?? null;
+  const s = {
+    id: sessionId,
+    cwd: cwd || null,
+    roots: Array.isArray(record.roots) ? record.roots : [],
+    model: resolveModelId(record.model) ?? "neon",
+    thinking: record.thinking ?? "medium",
+    convId: backend ? record.convId ?? null : null,
+    account: BACKENDS.some((b) => b.id === record.account) ? record.account : "auto",
+    backend,
+    messages: record.messages,
+    ...(STUDIO ? { aistudioFiles: record.aistudioFiles ?? DEFAULT_STUDIO_FILES } : {}),
+  };
+  sessions.set(sessionId, s);
+  slog("chat:restore", { sessionId, messages: s.messages.length, account: s.account });
+  return s;
 }
 
 // §7.2: session/new — резервный путь восстановления. Если для этого
@@ -4381,6 +4510,11 @@ async function handleSessionLoad(msg, p) {
   }
   if (sessionId) {
     const entry = journal.findSessionRecord(STATE_DIR, sessionId);
+    const chat = entry ? null : restoreChat(sessionId, p.cwd);
+    if (chat) {
+      void sendSession(msg.id, sessionId, chat);
+      return;
+    }
     if (!entry) {
       turnError(msg.id, "not_started", `unknown saved session "${sessionId}"`);
       return;
@@ -4588,6 +4722,7 @@ function dispatchPrompt(msg, sess) {
     out({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
     return;
   }
+  const userText = text;
   // PLUG-281 / PLUG-303 (r22, §2.2 п.2): гард размера промпта и перелив текста в файл.
   // При превышении лимита исходный текст атомарно переливается в uploads/pkg-<sessionId>-prompt-<ts>.md
   // и уходит веб-вложением сверх лимитов пользовательских файлов, а текст заменяется на указатель.
@@ -4625,7 +4760,10 @@ function dispatchPrompt(msg, sess) {
     out({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: upload.error } });
     return;
   }
+  const history = sess.messages?.slice() ?? [];
+  rememberMessage(sess, { role: "user", text: userText, ...(upload.files.length ? { files: upload.files } : {}) });
   void runPrompt(msg.id, p.sessionId, text, {
+    history,
     embeddedResources,
     uploadFiles: [...upload.files, ...extraUploadFiles],
   });
@@ -4653,6 +4791,7 @@ export function startServer({ webDriver } = {}) {
     slog("journal:prune-error", { error: String(error?.message || error) });
   }
   // PLUG-291: чистка каталогов веб-вложений при старте (TTL 24ч, ≤20 файлов).
+  chats.pruneChats(STATE_DIR);
   pruneDir(UPLOADS_DIR, { protectedPaths: journal.collectProtectedPaths(STATE_DIR) });
   pruneDir(DOWNLOADS_DIR);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
