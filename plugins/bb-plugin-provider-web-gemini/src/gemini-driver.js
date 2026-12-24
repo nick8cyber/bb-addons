@@ -616,8 +616,8 @@ async function getGeminiPage(browser, options = {}) {
 
 async function getPickerButton(page, timeoutMs = 8000) {
   const selector =
-    'button[aria-label*="mode picker" i]:visible, button.input-area-switch:visible, button[aria-label*="currently" i]:visible, ' +
-    'button[aria-label*="режим" i]:visible, button[aria-label*="используется" i]:visible';
+    'button[aria-label*="mode picker" i]:not(side-navigation-v2 *):visible, button.input-area-switch:visible, button[aria-label*="currently" i]:not(side-navigation-v2 *):visible, ' +
+    'button[aria-label*="режим" i]:not(side-navigation-v2 *):visible, button[aria-label*="используется" i]:not(side-navigation-v2 *):visible';
   const btn = await page.waitForSelector(selector, { timeout: timeoutMs }).catch(() => null);
   if (btn) return btn;
   // Fallback: a visible button whose text/aria-label names a known model.
@@ -924,8 +924,8 @@ function readSelectionDom({ previewSrc = null, includePreviews = false } = {}) {
   };
 
   const pickerSelector =
-    'button[aria-label*="mode picker" i], button.input-area-switch, button[aria-label*="currently" i], ' +
-    'button[aria-label*="режим" i], button[aria-label*="используется" i]';
+    'button[aria-label*="mode picker" i]:not(side-navigation-v2 *), button.input-area-switch, button[aria-label*="currently" i]:not(side-navigation-v2 *), ' +
+    'button[aria-label*="режим" i]:not(side-navigation-v2 *), button[aria-label*="используется" i]:not(side-navigation-v2 *)';
   let picker = readVisibleControl(Array.from(document.querySelectorAll(pickerSelector)));
   if (!picker) {
     const re = /argon|neon|deeper analysis|hydrogen|flash|flash-lite|\bpro\b|lite|carbon/i;
@@ -1555,9 +1555,9 @@ function findTurnTarget(doc, idx, promptPrefix) {
 }
 
 const STOP_BUTTON_SELECTOR = [
-  'button[aria-label*="Stop" i]',
-  'button[aria-label*="Остановить" i]',
-  'button[aria-label*="Прекратить" i]',
+  'button[aria-label*="Stop" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Остановить" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Прекратить" i]:not(side-navigation-v2 *)',
   'button[data-test-id="stop-button"]',
   'button[data-test-id*="stop" i]',
   '.stop-button',
@@ -1597,20 +1597,20 @@ const ACTION_BUTTONS_SELECTOR = [
   'message-actions',
   '[data-test-id="response-actions"]',
   '[data-test-id="message-actions"]',
-  'button[aria-label*="Copy" i]',
-  'button[aria-label*="Копировать" i]',
+  'button[aria-label*="Copy" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Копировать" i]:not(side-navigation-v2 *)',
   'button[data-test-id="copy-button"]',
   'button[data-test-id*="copy" i]',
-  'button[aria-label*="Good response" i]',
-  'button[aria-label*="Хороший ответ" i]',
-  'button[aria-label*="Thumbs up" i]',
-  'button[aria-label*="Нравится" i]',
+  'button[aria-label*="Good response" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Хороший ответ" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Thumbs up" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Нравится" i]:not(side-navigation-v2 *)',
   'button[data-test-id*="thumb" i]',
   'button[data-test-id*="like" i]',
-  'button[aria-label*="Bad response" i]',
-  'button[aria-label*="Плохой ответ" i]',
-  'button[aria-label*="Share" i]',
-  'button[aria-label*="Поделиться" i]',
+  'button[aria-label*="Bad response" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Плохой ответ" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Share" i]:not(side-navigation-v2 *)',
+  'button[aria-label*="Поделиться" i]:not(side-navigation-v2 *)',
 ].join(', ');
 
 function candidateId(c) {
@@ -1840,9 +1840,9 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
   const target = typeof findFn === 'function' ? findFn(doc, idx, promptPrefix) : null;
 
   const stopBtnSelector = [
-    'button[aria-label*="Stop" i]',
-    'button[aria-label*="Остановить" i]',
-    'button[aria-label*="Прекратить" i]',
+    'button[aria-label*="Stop" i]:not(side-navigation-v2 *)',
+    'button[aria-label*="Остановить" i]:not(side-navigation-v2 *)',
+    'button[aria-label*="Прекратить" i]:not(side-navigation-v2 *)',
     'button[data-test-id="stop-button"]',
     'button[data-test-id*="stop" i]',
     '.stop-button',
@@ -1996,20 +1996,20 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
       'message-actions',
       '[data-test-id="response-actions"]',
       '[data-test-id="message-actions"]',
-      'button[aria-label*="Copy" i]',
-      'button[aria-label*="Копировать" i]',
+      'button[aria-label*="Copy" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Копировать" i]:not(side-navigation-v2 *)',
       'button[data-test-id="copy-button"]',
       'button[data-test-id*="copy" i]',
-      'button[aria-label*="Good response" i]',
-      'button[aria-label*="Хороший ответ" i]',
-      'button[aria-label*="Thumbs up" i]',
-      'button[aria-label*="Нравится" i]',
+      'button[aria-label*="Good response" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Хороший ответ" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Thumbs up" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Нравится" i]:not(side-navigation-v2 *)',
       'button[data-test-id*="thumb" i]',
       'button[data-test-id*="like" i]',
-      'button[aria-label*="Bad response" i]',
-      'button[aria-label*="Плохой ответ" i]',
-      'button[aria-label*="Share" i]',
-      'button[aria-label*="Поделиться" i]',
+      'button[aria-label*="Bad response" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Плохой ответ" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Share" i]:not(side-navigation-v2 *)',
+      'button[aria-label*="Поделиться" i]:not(side-navigation-v2 *)',
     ].join(', ');
     hasActionButtons = target.querySelector(actionSelector) !== null;
   }
@@ -2487,7 +2487,7 @@ async function sendPrompt({
           } catch {}
 
           const stopBtn = typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document.querySelector(
-            'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[aria-label*="Прекратить" i], button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
+            'button[aria-label*="Stop" i]:not(side-navigation-v2 *), button[aria-label*="Остановить" i]:not(side-navigation-v2 *), button[aria-label*="Прекратить" i]:not(side-navigation-v2 *), button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
           ) : null;
           const hasStopButton = Boolean(status?.hasStopButton || stopBtn !== null);
 
@@ -3200,7 +3200,7 @@ async function sendPrompt({
     await throwIfCancelled();
 
     const sendBtnSelector =
-      'button[aria-label*="Send message" i], button[aria-label*="Отправить" i], button.send-button, button[aria-label*="сообщение" i]';
+      'button[aria-label*="Send message" i]:not(side-navigation-v2 *), button[aria-label*="Отправить" i]:not(side-navigation-v2 *), button.send-button, button[aria-label*="сообщение" i]:not(side-navigation-v2 *)';
     const sendBtn = await safeQuery(page, sendBtnSelector);
     let sent = false;
     if (sendBtn && !(await sendBtn.isDisabled().catch(() => true))) {
@@ -3231,7 +3231,7 @@ async function sendPrompt({
         () => safeEval(page,
         ({ idx, promptPrefix, fnSrc }) => {
           const stopBtn = document.querySelector(
-            'button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button[data-test-id="stop-button"]'
+            'button[aria-label*="Stop" i]:not(side-navigation-v2 *), button[aria-label*="Остановить" i]:not(side-navigation-v2 *), button[data-test-id="stop-button"]'
           );
           if (stopBtn !== null) return true;
           if (!window.__webGeminiFindTurnTarget && !window.__argonFindTurnTarget && fnSrc) {
@@ -3398,7 +3398,7 @@ async function sendPrompt({
           const childCount = target.querySelectorAll('*').length;
           return {
             targetFound: true,
-            hasStopButton: document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Остановить" i]') !== null,
+            hasStopButton: document.querySelector('button[aria-label*="Stop" i]:not(side-navigation-v2 *), button[aria-label*="Остановить" i]:not(side-navigation-v2 *)') !== null,
             isBusyOrThinking: false,
             hasFinishedContent: (mcText || '').trim().length > 0,
             hasActionButtons: false,
@@ -5254,9 +5254,11 @@ async function deleteConversation(idOrIndex, opts = {}) {
   }
 }
 
+// Sidebar buttons carry chat titles in aria-label. A chat called "… инструменты …" or "Stop …"
+// matched the page-wide selectors below, so every such selector excludes side-navigation-v2.
 async function getUploadToolsButton(page) {
   return safeQuery(page,
-    'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], button[aria-label*="tools" i], button:has([data-mat-icon-name="plus"]), [data-test-id="upload-button"], button[aria-label*="Загрузка" i], button[aria-label*="инструменты" i], button:has([data-mat-icon-name="add"])'
+    'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i]:not(side-navigation-v2 *), button[aria-label*="tools" i]:not(side-navigation-v2 *), button:has([data-mat-icon-name="plus"]):not(side-navigation-v2 *), [data-test-id="upload-button"], button[aria-label*="Загрузка" i]:not(side-navigation-v2 *), button[aria-label*="инструменты" i]:not(side-navigation-v2 *), button:has([data-mat-icon-name="add"]):not(side-navigation-v2 *)'
   );
 }
 
@@ -5276,7 +5278,7 @@ function attachmentPreviewState({ name, before }) {
     .some((child) => child.getClientRects().length)).length;
   if (before === undefined) return count;
 
-  const send = document.querySelector('button[aria-label*="Send message" i], button[aria-label*="Отправить" i], button.send-button');
+  const send = document.querySelector('button[aria-label*="Send message" i]:not(side-navigation-v2 *), button[aria-label*="Отправить" i]:not(side-navigation-v2 *), button.send-button');
   if (count <= before || !send || send.disabled || send.getAttribute('aria-disabled') === 'true') return false;
 
   const edge = Math.floor(name.length / 4);
@@ -5358,7 +5360,7 @@ async function attachFile(page, filePath, { required = false } = {}) {
   // Wait up to 15s for file preview chip to appear and send button to become enabled
   await page.waitForFunction(() => {
     const hasChip = document.querySelector('[aria-label*="close" i], [aria-label*="remove" i], file-preview') !== null;
-    const btn = document.querySelector('button[aria-label*="Send message"], button[aria-label="Send message"], button[aria-label*="Отправить"], button.send-button');
+    const btn = document.querySelector('button[aria-label*="Send message"]:not(side-navigation-v2 *), button[aria-label="Send message"], button[aria-label*="Отправить"]:not(side-navigation-v2 *), button.send-button');
     const btnReady = btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
     return hasChip && btnReady;
   }, { timeout: 15000 }).catch(() => {});

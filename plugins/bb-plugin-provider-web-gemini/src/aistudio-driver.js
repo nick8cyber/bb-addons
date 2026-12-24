@@ -14,6 +14,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+// A loaded server answers a click late: on 2026-12-24 the menu was already open when 10 s ran out.
+const PAGE_ACTION_MS = 45_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // test seam (like _setDriverHooks in gemini-driver): tests replace Chrome launch with a prepared browser
 const hooks = { ensureChrome: (o) => gemini.ensureChrome(o) };
@@ -205,7 +207,7 @@ async function ensureTemporary(page, want, log) {
   if ((await isOn()) === want) return want;
   await page.locator(SEL.moreActions).click();
   const item = page.locator('button[role=menuitem]', { hasText: 'Temporary chat' }).first();
-  await item.waitFor({ timeout: 10_000 });
+  await item.waitFor();
   await item.click();
   await sleep(1500);
   const ok = await isOn();
@@ -246,7 +248,7 @@ async function ensureThinking(page, level, log) {
   await sel.click();
   const opt = page.locator('mat-option', { hasText: new RegExp(`^\\s*${want}\\s*$`, 'i') }).first();
   try {
-    await opt.waitFor({ timeout: 8000 });
+    await opt.waitFor({ timeout: 30_000 });
   } catch {
     const all = await page.locator('mat-option:visible').allInnerTexts().catch(() => []);
     await page.keyboard.press('Escape').catch(() => {});
@@ -287,7 +289,7 @@ async function copyLastAsMarkdown(page, id) {
   await turn.hover();
   await turn.locator('button[aria-label="Open options"]').click({ force: true });
   const item = page.locator('[role=menuitem]', { hasText: /Copy as markdown/i }).first();
-  await item.waitFor({ timeout: 8000 });
+  await item.waitFor({ timeout: 30_000 });
   await page.evaluate(() => {
     window.__aistudioCopiedText = '';
     if (window.__bbStudioCopyArmed) return;
@@ -504,17 +506,17 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, beforeAlerts 
   check();
   if (await dialog.isVisible()) throw consentError();
   const plus = page.locator('button[data-test-id="add-media-button"]').first();
-  await plus.focus({ timeout: 3000 });
+  await plus.focus();
   check();
   await page.keyboard.press('Enter');
   const item = page.locator('.upload-file-menu-item, [role="menuitem"]', { hasText: /Upload files/i }).first();
-  const chooserWait = page.waitForEvent('filechooser', { timeout: 10_000 });
-  const click = item.click({ timeout: 3000 });
+  const chooserWait = page.waitForEvent('filechooser', { timeout: 30_000 });
+  const click = item.click({ timeout: 30_000 });
   let chooser;
   try {
     [chooser] = await interruptible(Promise.race([
       Promise.all([chooserWait, click]),
-      dialog.waitFor({ timeout: 10_000 }).then(() => { throw consentError(); }),
+      dialog.waitFor({ timeout: 30_000 }).then(() => { throw consentError(); }),
     ]), check);
   } catch (error) {
     await click.catch(() => {});
@@ -524,7 +526,7 @@ async function uploadFilesViaUi(page, files, accountId, log, meta, beforeAlerts 
   }
   check();
   draft.pending = true;
-  const transfer = chooser.setFiles(paths, { timeout: 10_000 });
+  const transfer = chooser.setFiles(paths, { timeout: 60_000 });
   try { await interruptible(transfer, check); }
   finally { await transfer.catch(() => {}); } // Drain in-flight CDP work before cleaning the composer.
   check();
@@ -657,7 +659,7 @@ async function sendAttempt({
     }
     check();
     await page.bringToFront().catch(() => {});
-    page.setDefaultTimeout(10_000);
+    page.setDefaultTimeout(PAGE_ACTION_MS);
     const activeConvId = convId || `aist-${accountId || port || 'default'}-${crypto.randomUUID()}`;
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
@@ -669,6 +671,8 @@ async function sendAttempt({
     }
     await markPage(page, activeConvId);
 
+    // A previous attempt may have left a menu open in this tab.
+    if (convId && !isNewChat) await page.keyboard.press('Escape').catch(() => {});
     meta.accountButtonPresent = await assertUsable(page, log);
     await sleep(2500);
     if (!convId || isNewChat) {
@@ -725,7 +729,7 @@ async function sendAttempt({
       // A busy page may answer the key press late: the timeout does not say whether the prompt was sent.
       // The loop below reads that from the page itself.
       let pressError = null;
-      try { await tb.press('Control+Enter'); }
+      try { await tb.press('Control+Enter', { timeout: 10_000 }); }
       catch (error) {
         if (error.name !== 'TimeoutError') throw error;
         pressError = error;
@@ -869,7 +873,7 @@ async function sendAttempt({
       }).catch(() => {});
     }
     if (e.name === 'TimeoutError' && !submittedAt && page && sameOrigin(page)) {
-      e = new AiStudioError('layout', e.message);
+      e = new AiStudioError('layout', e.message, { pageTimeout: true });
     }
     if (e.name === 'AiStudioError') {
       e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e, meta, maskText,
@@ -969,6 +973,7 @@ async function sendPrompt(options = {}) {
   const check = () => checkCancelled(options.signal, options.shouldCancel);
   let retryTurn = null;
   let duplicated = false;
+  let slowRetried = false;
   let waitedMs = 0;
   for (let n = 0; ; n++) {
     check();
@@ -979,6 +984,13 @@ async function sendPrompt(options = {}) {
       if (duplicated) result.meta.duplicatedUserMessage = true;
       return result;
     } catch (error) {
+      if (error.pageTimeout && !slowRetried) {
+        // The page was not ready in time and nothing was sent: prepare it once more.
+        slowRetried = true;
+        n--;
+        options.onEvent?.({ kind: 'slow-page', msg: 'page preparation timed out, trying again' });
+        continue;
+      }
       error.retries = n;
       error.waitedMs = waitedMs;
       if (!error.retryTurn || n >= retries) throw error;

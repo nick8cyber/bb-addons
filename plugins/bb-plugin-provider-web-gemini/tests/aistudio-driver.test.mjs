@@ -308,6 +308,14 @@ test("cancel presses Stop and leaves the page", async () => {
   } finally { await browser.close(); }
 });
 
+test("a page that did not answer in time is prepared once more", { timeout: 120000 }, async () => {
+  const events = [];
+  const res = await runWithCookie("slowmenu", { thinking: "low", prompt: "follow up slow", onEvent: (e) => events.push(e.kind) });
+  assert.equal(res.text, "follow up slow");
+  assert.equal(res.meta.thinkingShown, "Low");
+  assert.equal(events.filter((kind) => kind === "slow-page").length, 1);
+});
+
 test("a plan dialog after submit means the model is missing on this account", { timeout: 60000 }, async () => {
   await assert.rejects(() => runWithCookie("plan", { model: "carbon" }), (e) => {
     const failure = classifyFailure(e);

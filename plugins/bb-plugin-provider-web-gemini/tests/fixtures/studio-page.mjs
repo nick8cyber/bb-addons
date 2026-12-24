@@ -44,7 +44,13 @@ $('model-rows').querySelectorAll('button').forEach((row) => row.onclick = () => 
   $('card').textContent = row.textContent;
   $('model-rows').classList.add('hidden');
 });
-$('think').onclick = () => $('opts').classList.toggle('hidden');
+$('think').onclick = () => {
+  $('opts').classList.toggle('hidden');
+  if (MODE === 'slowmenu' && !localStorage.getItem('slowed')) {
+    localStorage.setItem('slowed', 'yes');
+    const until = Date.now() + 47000; while (Date.now() < until);
+  }
+};
 document.querySelectorAll('mat-option').forEach((o) => o.onclick = () => { $('think').textContent = o.textContent; $('opts').classList.add('hidden'); });
 $('grounding').onclick = (e) => e.target.setAttribute('aria-checked', e.target.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
 $('plus').onclick = () => $('upload-menu').classList.remove('hidden');
