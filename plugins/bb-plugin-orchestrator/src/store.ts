@@ -1589,11 +1589,42 @@ export interface HandoffRoleMark {
   rolePackRev?: number;
 }
 
-export interface RebindCoordinatorScope {
+export interface RebindCoordinatorProjectScope {
   projectId: string;
   /** Project of `fromThreadId` used for `project_id IS NULL` rows in delegations and helpers. */
   nullProjectOf?: string | null;
   worktrees?: boolean;
+  allProjects?: undefined;
+  excludeTaskKeys?: undefined;
+}
+
+/** §47.5 п.1 (PLUG-558): the whole unfinished work of the orphan in every
+ * project, rows without a project included (no `nullProjectOf` rule);
+ * `excludeTaskKeys` — closed-task tails and quiet keys whose tracker
+ * status is unknown stay with the orphan. */
+export interface RebindCoordinatorAllProjectsScope {
+  allProjects: true;
+  worktrees?: boolean;
+  excludeTaskKeys?: readonly string[];
+  projectId?: undefined;
+  nullProjectOf?: undefined;
+}
+
+export type RebindCoordinatorScope =
+  | RebindCoordinatorProjectScope
+  | RebindCoordinatorAllProjectsScope;
+
+/** §47.1 п.5 / п.7 (PLUG-558): one row of a coordinator's unfinished work
+ * (§43.1 п.4) as the orphan pass sees it. `live` — a live process or an
+ * undelivered result: a key with such a row is never a closed-task tail. */
+export interface OrphanWorkRow {
+  kind: "delegation" | "release" | "helper" | "task";
+  id: number | string;
+  taskKey: string | null;
+  projectId: string | null;
+  live: boolean;
+  /** `updated_at` (delegations, releases, helpers) or `entered_at` (queue). */
+  freshAt: number;
 }
 
 export interface RebindCoordinatorDetailedResult {
@@ -3827,13 +3858,19 @@ export class DelegationStore {
   ): RebindCoordinatorDetailedResult {
     return this.inTransaction(() => {
       const taskKeySet = new Set<string>();
+      const all = scope?.allProjects === true;
+      const projectScope = scope && !all ? (scope as RebindCoordinatorProjectScope) : undefined;
+      const excluded = new Set(all ? (scope?.excludeTaskKeys ?? []) : []);
+      const keep = (taskKey: string | null | undefined) => !taskKey || !excluded.has(taskKey);
       const nullMatch =
-        scope != null && scope.nullProjectOf != null && scope.nullProjectOf === scope.projectId
+        projectScope != null &&
+        projectScope.nullProjectOf != null &&
+        projectScope.nullProjectOf === projectScope.projectId
           ? 1
           : 0;
 
       const matchedDelegations = (
-        scope
+        projectScope
           ? this.db
               .prepare(
                 `SELECT id, task_key, status, thread_id FROM delegations
@@ -3852,7 +3889,7 @@ export class DelegationStore {
                    )
                  )`,
               )
-              .all(fromThreadId, scope.projectId, nullMatch, fromThreadId, 0, scope.projectId)
+              .all(fromThreadId, projectScope.projectId, nullMatch, fromThreadId, 0, projectScope.projectId)
           : this.db
               .prepare(
                 `SELECT id, task_key, status, thread_id FROM delegations
@@ -3868,12 +3905,13 @@ export class DelegationStore {
               )
               .all(fromThreadId, fromThreadId, 0)
       ) as Array<{ id: number; task_key: string; status: string; thread_id: string | null }>;
+      const keptDelegations = matchedDelegations.filter((d) => keep(d.task_key));
 
       let delegations = 0;
       const updateDel = this.db.prepare(
         `UPDATE delegations SET coordinator_thread_id = ? WHERE id = ?`,
       );
-      for (const d of matchedDelegations) {
+      for (const d of keptDelegations) {
         delegations += updateDel.run(toThreadId, d.id).changes;
         if (d.task_key) taskKeySet.add(d.task_key);
         if (
@@ -3886,13 +3924,13 @@ export class DelegationStore {
       }
 
       const matchedReleases = (
-        scope
+        projectScope
           ? this.db
               .prepare(
                 `SELECT id, task_key FROM releases
                  WHERE coordinator_thread_id = ? AND project_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
               )
-              .all(fromThreadId, scope.projectId)
+              .all(fromThreadId, projectScope.projectId)
           : this.db
               .prepare(
                 `SELECT id, task_key FROM releases
@@ -3905,12 +3943,13 @@ export class DelegationStore {
       );
       let releases = 0;
       for (const r of matchedReleases) {
+        if (!keep(r.task_key)) continue;
         releases += updateRel.run(toThreadId, r.id).changes;
         if (r.task_key) taskKeySet.add(r.task_key);
       }
 
       const movedHelpers = (
-        scope
+        projectScope
           ? this.db
               .prepare(
                 `SELECT id, thread_id, caller_thread_id, coordinator_thread_id FROM helpers
@@ -3918,7 +3957,7 @@ export class DelegationStore {
                    AND (project_id = ? OR ((project_id IS NULL OR project_id = '') AND ? = 1))
                    AND (coordinator_thread_id = ? OR caller_thread_id = ?)`,
               )
-              .all(scope.projectId, nullMatch, fromThreadId, fromThreadId)
+              .all(projectScope.projectId, nullMatch, fromThreadId, fromThreadId)
           : this.db
               .prepare(
                 `SELECT id, thread_id, caller_thread_id, coordinator_thread_id FROM helpers
@@ -3950,13 +3989,13 @@ export class DelegationStore {
       }
 
       const matchedTasks = (
-        scope
+        projectScope
           ? this.db
               .prepare(
                 `SELECT task_key FROM task_queue
                  WHERE coordinator_thread_id = ? AND project_id = ? AND status NOT IN ('done','cancelled')`,
               )
-              .all(fromThreadId, scope.projectId)
+              .all(fromThreadId, projectScope.projectId)
           : this.db
               .prepare(
                 `SELECT task_key FROM task_queue
@@ -3969,6 +4008,7 @@ export class DelegationStore {
       );
       let tasks = 0;
       for (const t of matchedTasks) {
+        if (!keep(t.task_key)) continue;
         tasks += updateTask.run(toThreadId, t.task_key).changes;
         if (t.task_key) taskKeySet.add(t.task_key);
       }
@@ -4006,6 +4046,202 @@ export class DelegationStore {
     const { delegations, releases, helpers, tasks, worktrees } =
       this.rebindCoordinatorDetailed(fromThreadId, toThreadId, scope);
     return { delegations, releases, helpers, tasks, worktrees };
+  }
+
+  /** §47.2 п.2 / §47.6 п.2 (PLUG-558): owners of unfinished coordinator work
+   * (§43.1 п.4, the `detachedCoordinatorIds()` predicate) — WITHOUT a project
+   * filter and without `thread_facts`: rows with an empty `project_id` count.
+   * `detached: true` — owners with `thread_roles.role = 'none'` (orphans);
+   * `false` — the rest (coordinator_thread_id only; `orphanAuditPass`). */
+  private workOwnerIds(detached: boolean): string[] {
+    const roleCond = (col: string) =>
+      detached
+        ? `EXISTS (SELECT 1 FROM thread_roles r WHERE r.thread_id = ${col} AND r.role = 'none')`
+        : NOT_DETACHED_ROLE(col);
+    const callerBranch = detached
+      ? `UNION
+         SELECT h.caller_thread_id AS tid FROM helpers h
+         WHERE h.status IN ('dispatching','running') AND ${roleCond("h.caller_thread_id")}`
+      : "";
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT tid FROM (
+           SELECT d.coordinator_thread_id AS tid FROM delegations d
+           WHERE (
+               d.status IN ('dispatching','running')
+               OR (d.status IN ('done','cancelled') AND (d.result_notified_at IS NULL OR d.result_notified_at < 0))
+               OR (${this.coordinatorPendingCondition("d")})
+               OR d.id IN (
+                 SELECT audit_delegation_id FROM releases
+                 WHERE status = 'auditing' AND audit_delegation_id IS NOT NULL
+               )
+             ) AND ${roleCond("d.coordinator_thread_id")}
+           UNION
+           SELECT r.coordinator_thread_id AS tid FROM releases r
+           WHERE ${REBIND_RELEASE_PREDICATE.replace(/\b(status|notice_text|notified_at|pr_url|pr_state)\b/g, "r.$1")}
+             AND ${roleCond("r.coordinator_thread_id")}
+           UNION
+           SELECT h.coordinator_thread_id AS tid FROM helpers h
+           WHERE h.status IN ('dispatching','running') AND ${roleCond("h.coordinator_thread_id")}
+           ${callerBranch}
+           UNION
+           SELECT q.coordinator_thread_id AS tid FROM task_queue q
+           WHERE q.status NOT IN ('done','cancelled') AND ${roleCond("q.coordinator_thread_id")}
+         )
+         WHERE tid IS NOT NULL AND tid != ''
+         ORDER BY tid`,
+      )
+      .all(0) as { tid: string }[];
+    return rows.map((r) => r.tid);
+  }
+
+  /** §47.2 п.2 (PLUG-558): detached owners of unfinished work — one SQL
+   * query, no SDK, rows without a project included. */
+  detachedOrphanIds(): string[] {
+    return this.workOwnerIds(true);
+  }
+
+  /** §47.6 п.2 (PLUG-558): NOT detached coordinators with unfinished work —
+   * the threads `orphanAuditPass` reads to find deleted coordinators. */
+  undetachedCoordinatorIdsWithWork(): string[] {
+    return this.workOwnerIds(false);
+  }
+
+  /** §47.1 п.5 / п.7 (PLUG-558): the coordinator's unfinished work row by row
+   * (same predicate as `rebindCoordinatorDetailed` without a scope). A
+   * helper's task key is its caller delegation's key. */
+  orphanWorkRows(threadId: string): OrphanWorkRow[] {
+    const out: OrphanWorkRow[] = [];
+    const dels = this.db
+      .prepare(
+        `SELECT d.id, d.task_key, d.project_id, d.status, d.result_notified_at, d.updated_at,
+                (SELECT 1 FROM releases r WHERE r.audit_delegation_id = d.id AND r.status = 'auditing') AS audit
+         FROM delegations d
+         WHERE d.coordinator_thread_id = ? AND (
+           d.status IN ('dispatching','running')
+           OR (d.status IN ('done','cancelled') AND (d.result_notified_at IS NULL OR d.result_notified_at < 0))
+           OR (${this.coordinatorPendingCondition("d")})
+           OR d.id IN (
+             SELECT audit_delegation_id FROM releases
+             WHERE status = 'auditing' AND audit_delegation_id IS NOT NULL
+           )
+         )`,
+      )
+      .all(threadId, 0) as Array<{
+        id: number;
+        task_key: string | null;
+        project_id: string | null;
+        status: string;
+        result_notified_at: number | null;
+        updated_at: number;
+        audit: number | null;
+      }>;
+    for (const d of dels) {
+      const undelivered =
+        (d.status === "done" || d.status === "cancelled") &&
+        (d.result_notified_at == null || d.result_notified_at < 0);
+      out.push({
+        kind: "delegation",
+        id: d.id,
+        taskKey: d.task_key || null,
+        projectId: d.project_id || null,
+        live: d.status === "dispatching" || d.status === "running" || undelivered || d.audit === 1,
+        freshAt: d.updated_at,
+      });
+    }
+    const rels = this.db
+      .prepare(
+        `SELECT id, task_key, project_id, status, notice_text, notified_at, pr_state, updated_at
+         FROM releases WHERE coordinator_thread_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
+      )
+      .all(threadId) as Array<{
+        id: number;
+        task_key: string | null;
+        project_id: string | null;
+        status: string;
+        notice_text: string | null;
+        notified_at: number | null;
+        pr_state: string | null;
+        updated_at: number;
+      }>;
+    for (const r of rels) {
+      const undelivered = r.notified_at == null || r.notified_at < 0;
+      out.push({
+        kind: "release",
+        id: r.id,
+        taskKey: r.task_key || null,
+        projectId: r.project_id || null,
+        live:
+          r.status === "auditing" ||
+          r.status === "publishing" ||
+          (r.notice_text != null && undelivered) ||
+          (r.status === "published" && undelivered) ||
+          r.pr_state === "open" ||
+          r.pr_state === "merging",
+        freshAt: r.updated_at,
+      });
+    }
+    const helpers = this.db
+      .prepare(
+        `SELECT h.id, h.project_id, h.updated_at,
+                (SELECT d.task_key FROM delegations d WHERE d.id = h.caller_delegation_id) AS task_key
+         FROM helpers h
+         WHERE h.status IN ('dispatching','running')
+           AND (h.coordinator_thread_id = ? OR h.caller_thread_id = ?)`,
+      )
+      .all(threadId, threadId) as Array<{
+        id: number;
+        project_id: string | null;
+        updated_at: number;
+        task_key: string | null;
+      }>;
+    for (const h of helpers) {
+      out.push({
+        kind: "helper",
+        id: h.id,
+        taskKey: h.task_key || null,
+        projectId: h.project_id || null,
+        live: true,
+        freshAt: h.updated_at,
+      });
+    }
+    const tasks = this.db
+      .prepare(
+        `SELECT task_key, project_id, entered_at FROM task_queue
+         WHERE coordinator_thread_id = ? AND status NOT IN ('done','cancelled')`,
+      )
+      .all(threadId) as Array<{ task_key: string; project_id: string | null; entered_at: number }>;
+    for (const q of tasks) {
+      out.push({
+        kind: "task",
+        id: q.task_key,
+        taskKey: q.task_key || null,
+        projectId: q.project_id || null,
+        live: false,
+        freshAt: q.entered_at,
+      });
+    }
+    return out;
+  }
+
+  /** §47.4 п.2 б (PLUG-558, решение В2): a delegation of `threadId` in one of
+   * `projectIds` created at or after `sinceMs`. */
+  hasRecentDelegationInProjects(
+    threadId: string,
+    projectIds: readonly string[],
+    sinceMs: number,
+  ): boolean {
+    if (!projectIds.length) return false;
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM delegations
+           WHERE coordinator_thread_id = ? AND created_at >= ?
+             AND project_id IN (${projectIds.map(() => "?").join(",")})
+           LIMIT 1`,
+        )
+        .get(threadId, sinceMs, ...projectIds) !== undefined
+    );
   }
 
   /** §7 retry limit: another failed retry of the same action. */
@@ -5061,7 +5297,7 @@ export class DelegationStore {
              source = excluded.source`,
         )
         .run(threadId, role, Date.now(), source);
-      if (role !== "none") this.metaDelete(`role_removed:${threadId}`);
+      if (role !== "none") this.clearRoleRemovalMarks(threadId);
       return;
     }
     this.db
@@ -5076,7 +5312,15 @@ export class DelegationStore {
            role_pack_rev = excluded.role_pack_rev`,
       )
       .run(threadId, role, Date.now(), source, pack?.packId ?? null, pack?.rev ?? null);
-    if (role !== "none") this.metaDelete(`role_removed:${threadId}`);
+    if (role !== "none") this.clearRoleRemovalMarks(threadId);
+  }
+
+  /** §43.1 п.2 / §47.6 п.1 (PLUG-558): a role other than `none` drops the
+   * removal mark and both orphan marks of the thread at once. */
+  private clearRoleRemovalMarks(threadId: string): void {
+    this.metaDelete(`role_removed:${threadId}`);
+    this.metaDelete(`orphan_since:${threadId}`);
+    this.metaDelete(`orphan_pushed:${threadId}`);
   }
 
   // ── Role packs (custom-roles §2, PLUG-539) ────────────────────────

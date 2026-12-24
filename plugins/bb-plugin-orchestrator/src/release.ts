@@ -374,6 +374,8 @@ export interface ReleaseDeps {
   bbCli: BbCli;
   cmd: CmdRunner;
   threads: ReleaseThreads;
+  /** orchestrator §47.7 п.1 (PLUG-558): detach a confirmed-gone coordinator. */
+  markCoordinatorGone?(threadId: string): boolean | void;
   /** The §4.3–4.6 dispatch steps deps (audit dispatch shares them). */
   stepsDeps: DispatchStepsDeps;
   /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
@@ -5904,6 +5906,41 @@ export interface ReleaseNoticeDeps {
   };
   bbCli: BbCli;
   log?: { warn?(m: string): void };
+  /** orchestrator §47.7 п.1 (PLUG-558): a confirmed-gone coordinator thread
+   * is detached by the rebinder (`markCoordinatorGone`). */
+  markCoordinatorGone?(threadId: string): boolean | void;
+}
+
+/** orchestrator §47.7 п.2 (r11.33, PLUG-558): the notice text as a task
+ * comment once per text — `release_notice_commented:<releaseId>` keeps the
+ * hash of the commented text ("PR открыт" and then "PR влит" — two
+ * comments; the same text again — none). The mark is written only after a
+ * successful comment, so a failed comment retries on the next tick. */
+async function commentReleaseNoticeOnce(
+  deps: ReleaseNoticeDeps,
+  row: Pick<ReleaseRow, "id" | "task_key">,
+  text: string,
+): Promise<void> {
+  const key = `release_notice_commented:${row.id}`;
+  const hash = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32);
+  if (deps.store.metaGet(key) === hash) return;
+  try {
+    await runChecked(deps.bbCli, ["tasks", "comment", row.task_key, "--body", text]);
+    deps.store.metaSet(key, hash);
+  } catch (e) {
+    deps.log?.warn?.(`orchestrator: release comment: ${message(e)}`);
+  }
+}
+
+/** §2 п.5 / orchestrator §47.7 п.2: a withdrawn coordinator — comment once
+ * unless the self-reload line is not ready yet (§45.6). */
+async function commentForWithdrawnCoordinator(
+  deps: ReleaseNoticeDeps,
+  row: ReleaseRow,
+): Promise<void> {
+  if (row.notice_text == null || row.notice_kind === "self-reload-pending") return;
+  if (row.notified_at != null && row.notified_at > 0) return;
+  await commentReleaseNoticeOnce(deps, row, row.notice_text);
 }
 
 /** §2 r10 п.5: the outcome line is SAVED first (`notice_text`) and only
@@ -5924,7 +5961,12 @@ export async function deliverReleaseNotice(
   // §43.3 п.3 (PLUG-553): return false before claimReleaseNotify when the
   // coordinator is detached; notice_text and notified_at stay untouched.
   const current = deps.store.getRelease(row.id) ?? row;
-  if (deps.store.isRoleDetached(current.coordinator_thread_id)) return false;
+  if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
+    // orchestrator §47.7 п.4: the comment once, before returning false;
+    // notice_text and notified_at stay as they are.
+    await commentForWithdrawnCoordinator(deps, current);
+    return false;
+  }
   if (!deps.store.claimReleaseNotify(row.id)) return false;
   const fresh = deps.store.getRelease(row.id);
   const text = fresh?.notice_text;
@@ -5932,6 +5974,7 @@ export async function deliverReleaseNotice(
     deps.store.releaseReleaseNotify(row.id);
     return false;
   }
+  const commentKey = `release_notice_commented:${row.id}`;
   try {
     await deps.threads.send({
       threadId: fresh.coordinator_thread_id,
@@ -5942,16 +5985,32 @@ export async function deliverReleaseNotice(
     });
   } catch (e) {
     if (isThreadGoneError(e)) {
+      // orchestrator §47.7 пп. 1–2 (r11.33): the coordinator is withdrawn —
+      // detach it, comment once and release the claim at once: only the
+      // line to the successor after the transfer is the delivery.
+      deps.markCoordinatorGone?.(fresh.coordinator_thread_id);
+      if (deps.store.isRoleDetached(fresh.coordinator_thread_id)) {
+        deps.store.releaseReleaseNotify(row.id);
+        await commentForWithdrawnCoordinator(deps, fresh);
+        return false;
+      }
       await commentOnTask(deps, row.task_key, text);
       deps.store.confirmReleaseNotify(row.id, text);
+      deps.store.metaDelete(commentKey);
       return true;
     }
     deps.store.releaseReleaseNotify(row.id);
     deps.log?.warn?.(`orchestrator: release notify: ${message(e)}`);
     return false;
   }
-  await commentOnTask(deps, row.task_key, text);
+  // The comment was already written while the coordinator was withdrawn —
+  // the successor's delivery does not repeat it.
+  const hash = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32);
+  if (deps.store.metaGet(commentKey) !== hash) {
+    await commentOnTask(deps, row.task_key, text);
+  }
   deps.store.confirmReleaseNotify(row.id, text);
+  deps.store.metaDelete(commentKey);
   return true;
 }
 

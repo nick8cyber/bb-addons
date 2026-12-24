@@ -51,7 +51,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { OrchestratorError } from "./errors.js";
+import { OrchestratorError, isThreadGoneError } from "./errors.js";
 import type { RepoProjectResolution } from "./release.js";
 import { T_RU, type T } from "./i18n/index.js";
 import { runChecked, type BbCli } from "./bb-cli.js";
@@ -146,6 +146,8 @@ export interface MergeDeps {
    * pre-r33.4 author check.
    */
   callerIsCoordinator?(threadId: string): Promise<boolean>;
+  /** orchestrator §47.7 п.1 (PLUG-558): detach a confirmed-gone coordinator. */
+  markCoordinatorGone?(threadId: string): boolean | void;
   /** The §14 conflict-fix round: same task/level, `--from result_sha`. */
   delegate(input: {
     taskKey: string;
@@ -1458,6 +1460,8 @@ async function notifyCoordinator(
       input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
     });
   } catch (e) {
+    // §47.7 п.1 (PLUG-558): a confirmed-gone coordinator is detached.
+    if (isThreadGoneError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
     deps.log?.warn?.(
       `orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`,
     );
