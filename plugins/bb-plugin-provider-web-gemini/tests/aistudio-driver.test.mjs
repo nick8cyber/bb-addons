@@ -308,6 +308,13 @@ test("cancel presses Stop and leaves the page", async () => {
   } finally { await browser.close(); }
 });
 
+test("a plan dialog after submit means the model is missing on this account", { timeout: 60000 }, async () => {
+  await assert.rejects(() => runWithCookie("plan", { model: "carbon" }), (e) => {
+    const failure = classifyFailure(e);
+    return e.code === "WEB_GEMINI_AISTUDIO_MODEL_MISSING" && failure.category === "model-missing" && failure.rotatable;
+  });
+});
+
 for (const [mode, timedOut, clicked] of [
   ["latepress", true, undefined],
   ["lostpress", true, true],

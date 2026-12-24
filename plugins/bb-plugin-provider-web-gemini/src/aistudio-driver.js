@@ -127,6 +127,9 @@ async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}
   }, { afterModelTurns, baselineAlerts });
 }
 
+const openDialogText = (page) => page.locator('[role="dialog"]:visible, mat-dialog-container:visible')
+  .evaluateAll((elements) => elements.map((element) => element.innerText).join(' ').replace(/\s+/g, ' ').trim());
+
 // Page reads (about one per second) that must show an unsent prompt before Run is clicked.
 const RUN_CLICK_AFTER = 5;
 
@@ -461,6 +464,8 @@ function prepareMessage(prompt, files, mode, limit) {
 
 function studioRefusal(text) {
   const rules = [
+    // "Unlock Gemini Carbon": the account's plan does not include the model.
+    [/needs a Google AI [\w ]+ plan/i, 'MODEL_MISSING'],
     [/unusual account activity|verify your account|suspended/i, 'ACCOUNT_BLOCKED'],
     [/permission denied/i, 'PERMISSION'],
     [/quota exceeded/i, 'SITE_LIMIT'],
@@ -732,9 +737,12 @@ async function sendAttempt({
         const s = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts });
         checkContextSize(s);
         if (s.turns > before.turns) break;
-        if (before.turns === 0 && i >= 8 && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
+        const dialog = await openDialogText(page);
+        const refusal = studioRefusal(dialog);
+        if (refusal) throw refusal;
+        if (before.turns === 0 && i >= (meta.runClicked ? 20 : 8) && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
         // By now a late key press has been handled. The whole prompt still in the box means it was lost.
-        if (i >= RUN_CLICK_AFTER && !meta.runClicked && !s.stopVisible && !s.busy && await clickRunIfUnsent(page, text)) {
+        if (i >= RUN_CLICK_AFTER && !meta.runClicked && !dialog && !s.stopVisible && !s.busy && await clickRunIfUnsent(page, text)) {
           meta.runClicked = true;
           log('prompt was still in the box, Run clicked');
         }
