@@ -152,13 +152,13 @@ test("only free, healthy accounts are eligible, by priority", (t) => {
 
 test("the sandbox shows agy its account and a read-only copy, nothing else", () => {
   const { args, bin } = sandboxed({ sandbox: "/usr/bin/bwrap" }, { home: "/data/accounts/free" },
-    { bin: "/home/u/.local/bin/agy", env: { HOME: "/home/u" }, extra: { XDG_CACHE_HOME: "/home/u/cache" } }, "/tmp/copy");
+    { bin: "/users/u/.local/bin/agy", env: { HOME: "/users/u" }, extra: { XDG_CACHE_HOME: "/users/u/cache" } }, "/tmp/copy");
   assert.equal(bin, "/usr/bin/bwrap");
   const own = args.slice(0, args.indexOf("--"));
   const mounts = (flag) => own.flatMap((item, i) => item === flag ? [own[i + 1]] : []);
   assert.deepEqual(mounts("--bind"), ["/data/accounts/free/.gemini"], "the only writable host path is the account itself");
-  assert.deepEqual(mounts("--bind-try"), ["/home/u/cache"]);
-  assert.deepEqual(mounts("--ro-bind"), ["/home/u/.local/bin/agy", "/tmp/copy"]);
+  assert.deepEqual(mounts("--bind-try"), ["/users/u/cache"]);
+  assert.deepEqual(mounts("--ro-bind"), ["/users/u/.local/bin/agy", "/tmp/copy"]);
   for (const path of mounts("--ro-bind-try")) assert.match(path, /^\/(usr|s?bin|lib(64)?|etc\/.+)$/);
   assert.ok(own.includes("--unshare-all") && own.includes("--die-with-parent"));
 });
