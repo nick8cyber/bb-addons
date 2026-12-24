@@ -2466,18 +2466,42 @@ test("§4.1: done collects the round result — branch, sha, commits, clean", as
   );
 });
 
-test("§4.1: a dirty copy reports to the coordinator", async () => {
+async function finishExecutorTurn(h: ReturnType<typeof makeHarness>, startSeq: number) {
+  h.eventLog.get("thr_e1")!.push(
+    ev(startSeq, "turn/started", T0 + startSeq * 20),
+    ev(startSeq + 1, "turn/completed", T0 + startSeq * 20 + 10, { status: "completed" }),
+  );
+  await idleOnce(h, "thr_e1", startSeq + 1);
+}
+
+test("PLUG-556: a dirty executor receives a reminder before done and can finish the same round", async () => {
   const repo = makeExecutorRepo({ commits: 1, dirty: true });
   const h = makeHarness({ round: roundDeps(repo) });
+  const send = h.threads.send;
+  h.threads.send = async (input) => {
+    if (input.threadId === "thr_e1") {
+      h.eventLog.get("thr_e1")!.push(ev(3, "turn/started", T0 + 20));
+    }
+    return send(input);
+  };
   const row = await runToDone(h);
+  const marker = () => h.store.findSetupError(h.store.get(row.id)!, "prefinish-nudge")?.message;
+  assert.equal(h.store.get(row.id)!.status, "running");
+  assert.equal(marker(), "1:2", "journal tip predates the turn started by send");
+  assert.equal(h.store.get(row.id)!.result_sha, null);
+  assert.match(JSON.stringify(h.sends.find((entry) => entry.threadId === "thr_e1")), /грязная.*1 из 2/);
+  assert.equal(h.sends.filter((entry) => entry.threadId === "thr_coord").length, 1);
+
+  git(repo, ["add", "dirty.txt"]);
+  git(repo, ["commit", "-m", "finish executor work"]);
+  h.eventLog.get("thr_e1")!.push(ev(4, "turn/completed", T0 + 40, { status: "completed" }));
+  await idleOnce(h, "thr_e1", 4);
   await settleResults(h);
   const fresh = h.store.get(row.id)!;
   assert.equal(fresh.status, "done");
-  assert.equal(fresh.result_dirty, 1);
-  const note = h.sends.find((s) =>
-    /сомнителен/.test(JSON.stringify(s.input)),
-  )!;
-  assert.match(JSON.stringify(note.input), /грязная/);
+  assert.equal(fresh.result_dirty, 0);
+  assert.equal(h.store.findSetupError(fresh, "round-problems"), undefined);
+  assert.equal(h.store.listEvents("delegation.done").length, 1);
 });
 
 test("§4.1 (PLUG-250): untracked node_modules — dir or symlink — is not «dirty»", async () => {
@@ -2501,22 +2525,54 @@ test("§4.1 (PLUG-250): untracked node_modules — dir or symlink — is not «d
   mkdirSync(join(repo, "node_modules"), { recursive: true });
   writeFileSync(join(repo, "dirty.txt"), "x");
   const h = makeHarness({ round: roundDeps(repo) });
+  h.outputs.set("thr_e1", "Без коммита: жду решения координатора");
   const row = await runToDone(h);
   await settleResults(h);
   assert.equal(h.store.get(row.id)!.result_dirty, 1);
+  assert.equal(h.sends.some((entry) => entry.threadId === "thr_e1"), false);
 });
 
-test("§4.1: zero commits reports to the coordinator", async () => {
+test("PLUG-556: two reminders at most, with a completed new turn after each", async () => {
   const repo = makeExecutorRepo({ commits: 0 });
   const h = makeHarness({ round: roundDeps(repo) });
   const row = await runToDone(h);
+  assert.equal(h.store.get(row.id)!.status, "running");
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.sends.filter((entry) => entry.threadId === "thr_e1").length, 1);
+  await finishExecutorTurn(h, 3);
+  assert.equal(h.store.findSetupError(h.store.get(row.id)!, "prefinish-nudge")?.message, "2:4");
+  assert.equal(JSON.parse(h.store.get(row.id)!.setup_errors)
+    .filter((entry: { step: string }) => entry.step === "prefinish-nudge").length, 1);
+  await idleOnce(h, "thr_e1", 4);
+  assert.equal(h.store.get(row.id)!.status, "running");
+  assert.equal(h.sends.filter((entry) => entry.threadId === "thr_e1").length, 2);
+  assert.equal(h.sends.filter((entry) => entry.threadId === "thr_coord").length, 1);
+  await finishExecutorTurn(h, 5);
   await settleResults(h);
   const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
   assert.equal(fresh.result_commits, 0);
-  const note = h.sends.find((s) =>
-    /сомнителен/.test(JSON.stringify(s.input)),
-  )!;
-  assert.match(JSON.stringify(note.input), /коммитов нет/);
+  assert.match(h.store.findSetupError(fresh, "round-problems")!.message, /коммитов нет.*напоминаний исполнителю: 2/);
+  assert.equal(h.store.listEvents("delegation.done").length, 1);
+});
+
+test("PLUG-556: no journal tip waits and a failed send falls through to the round result", async () => {
+  const round = roundDeps(makeExecutorRepo({ commits: 0 }));
+  const withoutTip = makeHarness({
+    round,
+    eventsListFail: (args) => args.order === "desc" && args.limit === "1" && !args.types,
+  });
+  const waiting = await runToDone(withoutTip);
+  assert.equal(withoutTip.store.get(waiting.id)!.status, "running");
+  assert.equal(withoutTip.sends.length, 0);
+  assert.equal(withoutTip.store.findSetupError(withoutTip.store.get(waiting.id)!, "prefinish-nudge"), undefined);
+
+  const cannotSend = makeHarness({ round, sendFails: 1 });
+  const done = await runToDone(cannotSend);
+  const result = cannotSend.store.get(done.id)!;
+  assert.equal(result.status, "done");
+  assert.equal(cannotSend.store.findSetupError(result, "prefinish-nudge"), undefined);
+  assert.match(cannotSend.store.findSetupError(result, "resume-send")!.message, /send failed/);
 });
 
 test("§4.1: a foreign branch reports to the coordinator", async () => {
@@ -3836,7 +3892,7 @@ test("§16.5: a doubtful round BB already reported gets the header ONLY (PLUG-20
   const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
   h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
-  h.outputs.set("thr_e1", "итог захода");
+  h.outputs.set("thr_e1", "Без коммита: жду решения координатора\nитог захода");
   h.eventLog.set("thr_e1", [
     ev(1, "turn/started", T0 - 1000),
     ev(2, "turn/completed", T0 - 100, { status: "completed" }),
@@ -3862,7 +3918,7 @@ test("§16.5: a doubtful round WITHOUT BB's notice gets header + report", async 
   const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
   h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
-  h.outputs.set("thr_e1", "итог захода");
+  h.outputs.set("thr_e1", "Без коммита: жду решения координатора\nитог захода");
   h.eventLog.set("thr_e1", [
     ev(1, "turn/started", T0 - 1000),
     ev(2, "turn/completed", T0 - 100, { status: "completed" }),
@@ -8141,6 +8197,23 @@ test("§35.8 spec executor with a docs-only diff completes normally", async () =
   assert.doesNotMatch(fresh.setup_errors ?? "", /spec-code-violation/);
 });
 
+
+test("PLUG-556: the spec gate sees the commit made after the reminder", async () => {
+  const repo = makeSpecRepo("docs/specs/new.md");
+  writeFileSync(join(repo, "code.ts"), "export const example = true;");
+  const { h, row } = await runSpecRound(repo);
+  assert.equal(h.store.get(row.id)?.status, "running");
+  assert.match(JSON.stringify(h.sends), /1 из 2/);
+  git(repo, ["add", "code.ts"]);
+  git(repo, ["commit", "-m", "add forbidden code"]);
+  h.eventLog.get("thr_spec")!.push(
+    ev(3, "turn/started", T0 + 20),
+    ev(4, "turn/completed", T0 + 30, { status: "completed" }),
+  );
+  await idleOnce(h, "thr_spec", 4);
+  assert.equal(h.store.get(row.id)?.status, "failed");
+  assert.match(h.store.get(row.id)!.setup_errors, /spec-code-violation/);
+});
 
 test("PLUG-539 (CR5) a pinned local spec round reads HEAD once for the spec check and the gate", async () => {
   const repo = makeSpecRepo("docs/specs/new.md");

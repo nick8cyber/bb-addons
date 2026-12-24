@@ -1441,7 +1441,8 @@ test("§24.1 п.7.6: runHooksDoctor — O(1) вызовов git при 1000+ wor
   );
 });
 
-test("§24.1 п.7.6: runHooksDoctor не блокирует event loop при 1000+ worktrees", async () => {
+test("§24.1 п.7.6: runHooksDoctor не блокирует event loop при 1000+ worktrees", async (ctx) => {
+  if (!process.threadCpuUsage) return ctx.skip("threadCpuUsage unavailable");
   const { tmp, hooksDir } = await hookEnv("orch-doc-loop-");
   const repo = join(tmp, "repo");
   initRepo(repo);
@@ -1467,22 +1468,47 @@ test("§24.1 п.7.6: runHooksDoctor не блокирует event loop при 10
   const warm = await runHooksDoctor({ hooksDir, repo, runCmd });
   assert.equal(warm.code, 0, warm.message);
 
-  // 2. Замер из 3 прогонов с прогревом монитора (сохраняем минимум из 3 против шума хоста)
-  const maxRuns: number[] = [];
+  // The probe can tick during asynchronous filesystem work even if
+  // explicit yields disappear. Count the doctor's calls independently.
+  const scheduleImmediate = globalThis.setImmediate;
+  const yieldSpy = ctx.mock.method(globalThis, "setImmediate", scheduleImmediate);
+  const minimumYields = Math.ceil(1054 / 16);
   for (let run = 0; run < 3; run++) {
     const hist = monitorEventLoopDelay({ resolution: 5 });
     hist.enable();
-    await new Promise<void>((r) => setTimeout(r, 25));
-    const res = await runHooksDoctor({ hooksDir, repo, runCmd });
-    hist.disable();
-    assert.equal(res.code, 0, res.message);
-    maxRuns.push(hist.max / 1e6);
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+    const initialYields = yieldSpy.mock.callCount();
+    let steps = 0;
+    let maxCpuMicros = 0;
+    let previous = process.threadCpuUsage();
+    const sample = () => {
+      const current = process.threadCpuUsage();
+      const elapsed = current.user - previous.user + current.system - previous.system;
+      maxCpuMicros = Math.max(maxCpuMicros, elapsed);
+      previous = current;
+    };
+    let immediate: NodeJS.Immediate;
+    const tick = () => {
+      sample();
+      steps++;
+      immediate = scheduleImmediate(tick);
+    };
+    immediate = scheduleImmediate(tick);
+    try {
+      const res = await runHooksDoctor({ hooksDir, repo, runCmd });
+      sample();
+      assert.equal(res.code, 0, res.message);
+    } finally {
+      clearImmediate(immediate);
+      hist.disable();
+    }
+    const yields = yieldSpy.mock.callCount() - initialYields;
+    const detail = `run ${run + 1}: CPU ${maxCpuMicros / 1000} ms, wall ${hist.max / 1e6} ms, ${steps} ticks, ${yields} explicit yields`;
+    assert.ok(maxCpuMicros < 50_000, detail);
+    assert.ok(steps >= minimumYields, detail);
+    assert.ok(yields >= minimumYields, detail);
   }
-  const minMax = Math.min(...maxRuns);
-  assert.ok(
-    minMax < 50,
-    `runHooksDoctor event loop delay max = [${maxRuns.map((v) => v.toFixed(2)).join(", ")}] мс, min = ${minMax.toFixed(2)} мс (лимит 50)`,
-  );
 });
 
 test("§24.1 п.7.6: doctor — extensions.worktreeConfig=true выявляет переопределение чтением config.worktree", async () => {

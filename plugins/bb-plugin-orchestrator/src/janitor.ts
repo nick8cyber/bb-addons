@@ -390,6 +390,7 @@ export interface JanitorDeps {
   bbCli: BbCli;
   cmd: CmdRunner;
   threads: JanitorThreads;
+  projectCoordinator?(projectId: string): Promise<string | null>;
   loadConfig(): JanitorConfigLoad | Promise<JanitorConfigLoad>;
   now?: () => number;
   log?: JanitorLog;
@@ -6704,17 +6705,33 @@ export function createJanitor(deps: JanitorDeps) {
       return;
     }
     const byCoordinator = new Map<string, JanitorReportedItem[]>();
+    const projectTargets = new Map<string, string | null>();
+    let skippedDetached = 0;
     for (const item of fresh) {
-      const tid = item.threadId;
-      const coordinator = tid
-        ? deps.store.byThreadId(tid)?.coordinator_thread_id
-        : undefined;
-      if (!coordinator) continue;
+      const row = item.threadId ? deps.store.byThreadId(item.threadId) : undefined;
+      if (!row?.coordinator_thread_id) continue;
+      let coordinator: string | null = row.coordinator_thread_id;
+      if (deps.store.isRoleDetached(coordinator)) {
+        const projectId = row.project_id;
+        if (projectId && !projectTargets.has(projectId)) {
+          const target = await deps.projectCoordinator?.(projectId).catch(() => null);
+          projectTargets.set(projectId, target ?? null);
+        }
+        coordinator = projectId ? projectTargets.get(projectId) ?? null : null;
+        if (!coordinator) {
+          skippedDetached++;
+          continue;
+        }
+      }
       const list = byCoordinator.get(coordinator) ?? [];
       list.push(item);
       byCoordinator.set(coordinator, list);
     }
     for (const [coordinator, items] of byCoordinator) {
+      if (deps.store.isRoleDetached(coordinator)) {
+        skippedDetached += items.length;
+        continue;
+      }
       const key = `dailyNotify:${coordinator}`;
       const last = Math.max(
         Number(deps.janitor.meta(key) ?? 0),
@@ -6784,6 +6801,9 @@ export function createJanitor(deps: JanitorDeps) {
       } catch (e) {
         log.warn?.(`orchestrator janitor: notify ${coordinator}: ${message(e)}`);
       }
+    }
+    if (skippedDetached > 0) {
+      log.info?.(`orchestrator janitor: notify skipped — coordinator detached (${skippedDetached} items)`);
     }
   };
 
@@ -7318,13 +7338,15 @@ export function createJanitor(deps: JanitorDeps) {
     // cascade (r27 makes executors its children) — a proven-absent
     // coordinator or a failed send lands in the plugin journal (warn)
     // and the rescue table, so saved work is never lost silently.
+    const coordDetached = () => coordinator !== null && deps.store.isRoleDetached(coordinator);
     const coordGone =
+      coordDetached() || (
       coordinator !== null &&
       threadsNow !== null &&
-      !threadsNow.some((t) => t.id === coordinator && liveThread(t));
+      !threadsNow.some((t) => t.id === coordinator && liveThread(t)));
     let sendError: string | null = null;
     const sendLine = async (text: string): Promise<boolean> => {
-      if (!coordinator) return false;
+      if (!coordinator || coordDetached()) return false;
       try {
         await deps.threads.send({
           threadId: coordinator,
@@ -7343,6 +7365,8 @@ export function createJanitor(deps: JanitorDeps) {
       notified: boolean;
       error?: string | null;
     }) => {
+      const detached = coordDetached();
+      if (detached) log.warn?.(`orchestrator janitor: rescue ${thread.id}: coordinator-detached`);
       try {
         deps.janitor.addRescue(
           {
@@ -7352,8 +7376,8 @@ export function createJanitor(deps: JanitorDeps) {
             // §7: the ledger `reason` is a machine contract
             // («заархивирован|удалён») — never the translated word.
             reason: cause === "deleted" ? "удалён" : "заархивирован",
-            notified: r.notified,
-            error: r.error ?? null,
+            notified: r.notified && !detached,
+            error: detached ? "coordinator-detached" : r.error ?? null,
           },
           now(),
         );
@@ -7362,7 +7386,7 @@ export function createJanitor(deps: JanitorDeps) {
           `orchestrator janitor: rescue record ${thread.id}: ${message(e)}`,
         );
       }
-      if (!r.notified) {
+      if (!r.notified && !detached) {
         log.warn?.(
           `orchestrator janitor: rescue ${thread.id}: ` +
             t("jn.rescueNotDelivered", {

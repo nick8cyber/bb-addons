@@ -7,6 +7,7 @@
  * the §7 reconcile pass behind `bb orchestrator reconcile`.
  */
 import { z } from "zod";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   join as joinPath,
   dirname as dirnamePath,
@@ -24,6 +25,7 @@ import {
 } from "node:fs/promises";
 import {
   defineRpcContract,
+  experimental_PluginRpcRefusal,
   type BbPluginApi,
   type PluginCliContext,
   type StandardSchemaV1,
@@ -85,6 +87,7 @@ import {
   type DelegationRow,
   type DelegationStatus,
   type TaskQueueRow,
+  type SettingConfirmationRow,
 } from "./src/store.js";
 import {
   parseJanitorConfig,
@@ -140,7 +143,6 @@ import {
   type DelegatePlan,
   type DelegateThreads,
 } from "./src/delegate.js";
-import { createHash } from "node:crypto";
 import {
   cancelProviderRetries,
   createWatchdog,
@@ -226,6 +228,8 @@ import {
 import {
   checkExecSettings,
   execSettingsChanges,
+  execSettingSnapshotHash,
+  migrateExecSettingConfirmations,
 } from "./src/trust.js";
 import { isEnvironmentGone, runMerge } from "./src/merge.js";
 import {
@@ -353,7 +357,36 @@ import { runFastServiceTick } from "./src/service-ticks.js";
 /** §13.2 п.1: the new-chat window's role picker writes the project's
  * current selection through `setPendingRole`; `pendingRole` reads it back
  * so a reopened window shows the remembered pick. */
+const settingConfirmationKind = z.enum(["critical", "exec"]);
+const settingDecision = z.enum(["keep", "revert", "accept"]);
+type SettingDecision = z.infer<typeof settingDecision>;
+
 export const rpcContract = defineRpcContract({
+  listSettingConfirmations: {
+    input: z.object({}),
+    output: z.object({ items: z.array(z.object({
+      id: z.number(),
+      kind: settingConfirmationKind,
+      setting: z.string(),
+      oldDisplay: z.string(),
+      newDisplay: z.string(),
+      createdAt: z.number(),
+      confirmToken: z.string(),
+    })) }),
+  },
+  confirmSettingChange: {
+    input: z.object({
+      id: z.number().int(),
+      // Check actions and missing tokens inside the handler so refusals
+      // use the same forbidden code and audit record.
+      action: z.unknown().optional(),
+      confirmToken: z.unknown().optional(),
+    }),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true) }),
+      z.object({ ok: z.literal(false), reason: z.literal("stale") }),
+    ]),
+  },
   // custom-roles §7.2 (PLUG-539): `role` is a selector token — a window
   // role id or `pack:<id>`; `base` is the archetype of a pack token.
   setPendingRole: {
@@ -916,6 +949,67 @@ export function createCoordinatorRebinder(deps: {
     );
   };
 
+  const projectCoordinatorCandidates = async (
+    projectId: string,
+    getThread: (tid: string) => Promise<(KeepAliveThreadDto & { title?: string | null }) | null>,
+    orphanSet?: Set<string>,
+  ) => {
+    const candidates: Array<{
+      id: string;
+      dto: KeepAliveThreadDto & { title?: string | null };
+    }> = [];
+    let deferred = false;
+    for (const id of store.orchestratorThreadIds()) {
+      if (orphanSet?.has(id)) continue;
+      if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
+      const knownPid = store.threadFacts(id)?.projectId?.trim() || null;
+      if (knownPid && knownPid !== projectId) continue;
+      let dto: (KeepAliveThreadDto & { title?: string | null }) | null;
+      try {
+        dto = await getThread(id);
+      } catch (e) {
+        deps.log?.warn?.(
+          `orchestrator: rebind candidate read ${id}: ${describeError(e)}`,
+        );
+        deferred = true;
+        break;
+      }
+      if (!dto) continue;
+      if (
+        !coordinatorAllowed(
+          { threadId: id, parentThreadId: dto.parentThreadId ?? null },
+          rpcRoleProbes(store),
+        )
+      ) {
+        continue;
+      }
+      if (
+        !isVisibleRootDto(dto, {
+          allowOwnRootOrchestrator: true,
+          allowHandoffSuccessor: store.handoffInherited(id),
+        })
+      ) {
+        continue;
+      }
+      if (dto.projectId !== projectId) continue;
+      candidates.push({ id, dto });
+    }
+
+    return { candidates, deferred };
+  };
+
+  const resolveProjectCoordinatorTarget = async (projectId: string): Promise<string | null> => {
+    const { candidates, deferred } = await projectCoordinatorCandidates(projectId, async (id) => {
+      try {
+        return await threads.get({ threadId: id });
+      } catch (e) {
+        if (isThreadGoneError(e)) return null;
+        throw e;
+      }
+    });
+    return !deferred && candidates.length === 1 ? candidates[0]!.id : null;
+  };
+
   const runRebindOnce = async (input: {
     projectId: string;
     trigger: RebindTrigger;
@@ -975,49 +1069,9 @@ export function createCoordinatorRebinder(deps: {
         };
       }
 
-      // Step 2: find live visible root orchestrator candidates of projectId (sequential, no parallel SDK calls).
-      const orphanSet = new Set(fromThreadIds);
-      const candidates: Array<{
-        id: string;
-        dto: KeepAliveThreadDto & { title?: string | null };
-      }> = [];
-      let deferred = false;
-      for (const id of store.orchestratorThreadIds()) {
-        if (orphanSet.has(id)) continue;
-        if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
-        const knownPid = store.threadFacts(id)?.projectId?.trim() || null;
-        if (knownPid && knownPid !== projectId) continue;
-        let dto: (KeepAliveThreadDto & { title?: string | null }) | null;
-        try {
-          dto = await getThreadCached(id);
-        } catch (e) {
-          deps.log?.warn?.(
-            `orchestrator: rebind candidate read ${id}: ${describeError(e)}`,
-          );
-          deferred = true;
-          break;
-        }
-        if (!dto) continue;
-        if (
-          !coordinatorAllowed(
-            { threadId: id, parentThreadId: dto.parentThreadId ?? null },
-            rpcRoleProbes(store),
-          )
-        ) {
-          continue;
-        }
-        if (
-          !isVisibleRootDto(dto, {
-            allowOwnRootOrchestrator: true,
-            allowHandoffSuccessor: store.handoffInherited(id),
-          })
-        ) {
-          continue;
-        }
-        if (dto.projectId !== projectId) continue;
-        candidates.push({ id, dto });
-      }
-
+      const { candidates, deferred } = await projectCoordinatorCandidates(
+        projectId, getThreadCached, new Set(fromThreadIds),
+      );
       if (deferred) {
         emitRebindEvent(
           projectId,
@@ -1384,6 +1438,7 @@ export function createCoordinatorRebinder(deps: {
 
   return {
     rebindProjectCoordinatorWork,
+    resolveProjectCoordinatorTarget,
     reconcileCoordinatorRebinds,
     afterRoleWrite,
     waitForBackground,
@@ -2373,6 +2428,132 @@ export async function createPlugin(
     return Object.keys(dict).length ? JSON.stringify(dict, null, 2) : "";
   }
 
+  const confirmationKeys = new Map<number, {
+    hash: Buffer;
+    revision: number;
+    newHash: string;
+    checksHash: string | null;
+    expiresAt: number;
+  }>();
+  const settingDecisionsInFlight = new Set<number>();
+  const settingNoticesInFlight = new Set<number>();
+  const confirmationKeyHash = (token: string) => createHash("sha256").update(token).digest();
+  const confirmationRefusal = () => new experimental_PluginRpcRefusal({
+    code: "forbidden", message: t("keepalive.settingCard.refused"),
+  });
+
+  function recordConfirmationRefusal(
+    row: SettingConfirmationRow | undefined,
+    via: "rpc" | "thread-card",
+    action: unknown,
+    reason?: "caller" | "token" | "expired" | "binding" | "state" | "action",
+  ) {
+    // Invalid RPC input is arbitrary data. Keep only the known action
+    // names so it cannot put a confirmation key or a value into events.
+    const knownAction = ["keep", "revert", "accept", "accepted", "reverted"].find((v) => v === action);
+    store.recordTaskEvent("setting.confirm_refused", {
+      setting: row?.setting ?? null, kind: row?.kind ?? null,
+      via, action: knownAction ?? null, ...(reason ? { reason } : {}),
+    }, now());
+  }
+
+  async function deliverSettingConfirmation(
+    row: SettingConfirmationRow,
+    target?: string,
+    warnIfMissing = false,
+  ): Promise<void> {
+    if (settingNoticesInFlight.has(row.id)) return;
+    settingNoticesInFlight.add(row.id);
+    try {
+      const threadId = target ?? await resolveAlertThreadId();
+      if (!threadId || store.isRoleDetached(threadId)) {
+        if (warnIfMissing) {
+          bb.log.warn(
+            `orchestrator: cannot deliver critical setting alert card for ${row.setting}: no active orchestrator or coordinator thread found`,
+          );
+        }
+        return;
+      }
+      const current = store.getSettingConfirmation(row.id);
+      if (!current) return;
+      if (current.state === "kept" || current.state === "reverted") {
+        if (current.confirmed_line_at !== null) return;
+        const action = current.kind === "exec" ? "accept" : current.state === "reverted" ? "revert" : "keep";
+        await bb.sdk.threads.send({
+          threadId,
+          mode: "queue-if-active",
+          input: [{ type: "text", mentions: [], text: `[orchestrator] ${t("keepalive.settingCard.confirmedLine", {
+            setting: current.setting,
+            action: t(`keepalive.settingCard.${action}`),
+          })}` }],
+        });
+        store.markSettingConfirmationLineDelivered(row.id, now());
+        return;
+      }
+      if (current.state !== "pending" || current.card_delivered_at !== null) return;
+
+      const setting = current.setting;
+      const criticalSetting = setting as CriticalSetting;
+      const poolSetting = isWorkerPoolSetting(criticalSetting);
+      const projectConfig = isProjectConfigsSetting(criticalSetting);
+      const versioned = poolSetting || projectConfig || isKeepAliveSetting(criticalSetting);
+      const display = (value: string, limit: number) => value.length > limit ? value.slice(0, limit) + "…" : value;
+      const title = current.kind === "exec"
+        ? t("keepalive.settingCard.execTitle", { setting })
+        : poolSetting
+          ? t("pool.settingCard.title", { setting })
+          : versioned
+            ? t("keepalive.settingCard.title", { setting })
+            : t("keepalive.settingCard.simpleTitle", {
+                setting, oldValue: display(current.old_display, 40), newValue: display(current.new_display, 40),
+              });
+      const request = bb.ui.requestInput({
+        threadId,
+        rendererId: "orchestrator-settings-alert",
+        title,
+        payload: current.kind === "exec" ? { setting, kind: "exec" } : {
+          setting, source: "outside_menu",
+          oldValue: display(current.old_display, 1200), newValue: display(current.new_display, 1200),
+          ...(versioned ? { revision: current.revision, newValueHash: current.new_hash } : {}),
+          ...(projectConfig ? {
+            checksHash: current.checks_hash,
+            untrustedProjects: JSON.parse(current.untrusted_projects ?? "[]") as string[],
+          } : {}),
+        },
+        timeoutMs: 3_600_000,
+        describeSubmission: () => ({ title: t("keepalive.settingCard.dismiss") }),
+      });
+      const deliveredAt = now();
+      store.markSettingCardDelivered(row.id, threadId, deliveredAt);
+      void request.then((result) => {
+        if (result.outcome === "cancelled") {
+          if (result.reason === "thread-deleted") store.retrySettingCard(row.id, threadId, deliveredAt);
+          return;
+        }
+        const value = result.value;
+        const action = value && typeof value === "object" && !Array.isArray(value) ? value.action : null;
+        if (action === "keep" || action === "accepted" || action === "revert" || action === "reverted") {
+          recordConfirmationRefusal(current, "thread-card", action);
+        }
+      }).catch(() => {
+        store.retrySettingCard(row.id, threadId, deliveredAt);
+        bb.log.warn(`orchestrator: settings alert interaction failed for ${setting}`);
+      });
+    } catch (err) {
+      bb.log.warn(`orchestrator: setting confirmation delivery failed for ${row.setting}: ${describeError(err)}`);
+    } finally {
+      settingNoticesInFlight.delete(row.id);
+    }
+  }
+
+  async function reconcileSettingConfirmations(): Promise<void> {
+    const rows = store.undeliveredSettingConfirmations();
+    if (!rows.length) return;
+    const target = await resolveAlertThreadId();
+    if (!target) return;
+    for (const row of rows) await deliverSettingConfirmation(row, target);
+  }
+
   async function createCriticalSettingAlertCard(
     setting: CriticalSetting,
     oldValue: unknown,
@@ -2380,221 +2561,108 @@ export async function createPlugin(
     revision?: number,
     extra?: { checksHash?: string; untrustedProjects?: string[] },
   ): Promise<void> {
-    const threadId = await resolveAlertThreadId();
-    if (!threadId) {
-      bb.log.warn(
-        `orchestrator: cannot deliver critical setting alert card for ${setting}: no active orchestrator or coordinator thread found`,
-      );
-      return;
-    }
-    const oldValStr = String(oldValue ?? "");
-    const newValStr = String(newValue ?? "");
-    const keepaliveSetting = isKeepAliveSetting(setting);
-    const workerPoolSetting = isWorkerPoolSetting(setting);
-    const projectConfigsSetting = isProjectConfigsSetting(setting);
-    const versionedSetting =
-      keepaliveSetting || workerPoolSetting || projectConfigsSetting;
-    const cardRevision = versionedSetting
-      ? (revision ?? bumpSettingRevision(setting))
-      : 0;
-    const cardChecksHash = projectConfigsSetting
-      ? (extra?.checksHash ??
-        projectChecksHash(
-          validProjectChecksMap(parseProjectConfigsForRaw(newValStr)),
-        ))
-      : "";
-    const cardUntrustedProjects = projectConfigsSetting
-      ? (extra?.untrustedProjects ??
-        listUntrustedCheckProjects(
-          parseProjectConfigsForRaw(newValStr),
-          readAcceptedProjectChecks(),
-        ))
-      : [];
-    const title =
-      keepaliveSetting || projectConfigsSetting
-        ? t("keepalive.settingCard.title", { setting })
-        : workerPoolSetting
-          ? t("pool.settingCard.title", { setting })
-          : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
+    const oldDisplay = String(oldValue ?? "");
+    const newDisplay = String(newValue ?? "");
+    const projectConfigs = isProjectConfigsSetting(setting);
+    const versioned = projectConfigs || isKeepAliveSetting(setting) || isWorkerPoolSetting(setting);
+    const parsed = projectConfigs ? parseProjectConfigsForRaw(newDisplay) : null;
+    const id = store.recordSettingConfirmation({
+      kind: "critical", setting,
+      revision: versioned ? (revision ?? bumpSettingRevision(setting)) : 0,
+      oldDisplay, newDisplay,
+      oldHash: settingValueHash(oldDisplay), newHash: settingValueHash(newDisplay),
+      ...(parsed ? {
+        checksHash: extra?.checksHash ?? projectChecksHash(validProjectChecksMap(parsed)),
+        untrustedProjects: extra?.untrustedProjects ?? listUntrustedCheckProjects(parsed, readAcceptedProjectChecks()),
+      } : {}),
+      at: now(),
+    });
+    await deliverSettingConfirmation(store.getSettingConfirmation(id)!, undefined, true);
+  }
 
-    const payload = {
-      setting,
-      oldValue: oldValStr,
-      newValue: newValStr,
-      source: "outside_menu",
-      ...(versionedSetting
-        ? { revision: cardRevision, newValueHash: settingValueHash(newValStr) }
-        : {}),
-      ...(projectConfigsSetting
-        ? {
-            checksHash: cardChecksHash,
-            untrustedProjects: cardUntrustedProjects,
-          }
-        : {}),
-    };
-
-    try {
-      const reqPromise = bb.ui.requestInput({
-        threadId,
-        rendererId: "orchestrator-settings-alert",
-        title,
-        payload,
-        timeoutMs: 3_600_000,
-        ...(versionedSetting
-          ? {
-              describeSubmission: async () => {
-                const freshSettings = await settings.get();
-                const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
-                const currentRevision = settingRevision(setting);
-                if (projectConfigsSetting) {
-                  const canKeep =
-                    projectChecksHash(
-                      validProjectChecksMap(parseProjectConfigsForRaw(currentValue)),
-                    ) === cardChecksHash;
-                  const canRevert =
-                    currentRevision === cardRevision &&
-                    settingValueHash(currentValue) === settingValueHash(newValStr);
-                  return !canKeep && !canRevert
-                    ? { title: t("keepalive.settingCard.stale") }
-                    : {};
-                }
-                const stale =
-                  currentRevision !== cardRevision ||
-                  settingValueHash(currentValue) !== settingValueHash(newValStr);
-                return stale ? { title: t("keepalive.settingCard.stale") } : {};
-              },
-            }
-          : {}),
+  async function applySettingDecision(
+    row: SettingConfirmationRow, action: SettingDecision, activeAgentTurns: number | null,
+  ) {
+    const confirmed = () => {
+      const at = now();
+      store.inTransaction(() => {
+        store.resolveSettingConfirmation(row.id, action === "revert" ? "reverted" : "kept", at);
+        store.recordTaskEvent("setting.confirmed", {
+          setting: row.setting, kind: row.kind, action, recordId: row.id,
+          via: "rpc-client", activeAgentTurns,
+        }, at);
       });
+      return { ok: true as const };
+    };
+    const stale = (currentRevision: number) => {
+      store.inTransaction(() => {
+        store.resolveSettingConfirmation(row.id, "stale", now());
+        store.recordTaskEvent("setting.card_stale", {
+          setting: row.setting, cardRevision: row.revision, currentRevision, action,
+        }, now());
+      });
+      return { ok: false as const, reason: "stale" as const };
+    };
+    if (store.getSettingConfirmation(row.id)?.state !== "pending") return stale(row.revision);
+    if (row.kind === "exec") {
+      if (execSettingSnapshotHash(store, row.setting) !== row.new_hash) return stale(0);
+      return confirmed();
+    }
 
-      reqPromise
-        .then(async (result) => {
-          if (result.outcome !== "submitted") return;
-          const resVal =
-            result.value && typeof result.value === "object" && !Array.isArray(result.value)
-              ? (result.value as Record<string, unknown>)
-              : null;
-          const action = resVal?.action;
-          const isKeep = action === "keep" || action === "accepted";
-          const isRevert = action === "revert" || action === "reverted";
-          if (!isKeep && !isRevert) return;
-
-          if (projectConfigsSetting) {
-            const freshSettings = await settings.get();
-            const currentValue = String(
-              (freshSettings as Record<string, unknown>)[setting] ?? "",
-            );
-            const currentRevision = settingRevision(setting);
-            const currentChecksMap = validProjectChecksMap(
-              parseProjectConfigsForRaw(currentValue),
-            );
-            const currentChecksHash = projectChecksHash(currentChecksMap);
-            if (isKeep) {
-              if (currentChecksHash !== cardChecksHash) {
-                store.recordTaskEvent(
-                  "setting.card_stale",
-                  {
-                    setting,
-                    cardRevision,
-                    currentRevision,
-                    action: "keep",
-                  },
-                  now(),
-                );
-                return;
-              }
-              writeAcceptedProjectChecks(currentChecksMap);
-              return;
-            }
-            const canRevert =
-              currentRevision === cardRevision &&
-              settingValueHash(currentValue) === settingValueHash(newValStr);
-            if (!canRevert) {
-              store.recordTaskEvent(
-                "setting.card_stale",
-                {
-                  setting,
-                  cardRevision,
-                  currentRevision,
-                  action: "revert",
-                },
-                now(),
-              );
-              return;
-            }
-            revertIntents.add(setting);
-            recordMenuIntent(setting, 10_000, oldValStr || "", { revert: true });
-            try {
-              await settings.experimental_set({ projectConfigs: oldValStr || null });
-              currentSettings.projectConfigs = oldValStr;
-            } finally {
-              revertIntents.delete(setting);
-            }
-            return;
-          }
-
-          if (versionedSetting) {
-            const freshSettings = await settings.get();
-            const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
-            const currentRevision = settingRevision(setting);
-            const stale =
-              currentRevision !== cardRevision ||
-              settingValueHash(currentValue) !== settingValueHash(newValStr);
-            if (stale) {
-              store.recordTaskEvent("setting.card_stale", {
-                setting,
-                cardRevision,
-                currentRevision,
-                action: isKeep ? "keep" : "revert",
-              }, now());
-              return;
-            }
-            if (isKeep) {
-              if (workerPoolSetting) {
-                store.metaSet(settingAcceptedMetaKey(setting), currentValue);
-                workerPoolHealth?.reloadConfig();
-                if (workerPoolHealth?.getConfig().enabled) {
-                  workerPoolHealth.startPolling();
-                } else {
-                  workerPoolHealth?.stopPolling();
-                }
-              }
-              return;
-            }
-            revertIntents.add(setting);
-            recordMenuIntent(setting);
-            try {
-              await settings.experimental_set({ [setting]: oldValStr || null });
-              if (keepaliveSetting) {
-                (currentSettings as Record<string, unknown>)[setting] = oldValStr;
-              }
-            } finally {
-              revertIntents.delete(setting);
-            }
-            return;
-          }
-
-          if (isRevert) {
-            revertIntents.add(setting);
-            recordMenuIntent(setting);
-            try {
-              await settings.experimental_set({
-                [setting]: oldValStr || (setting === "workGraph" ? "off" : null),
-              });
-            } finally {
-              revertIntents.delete(setting);
-            }
-          }
-        })
-        .catch((err) => {
-          bb.log.warn(
-            `orchestrator: settings alert interaction failed: ${describeError(err)}`,
-          );
+    const setting = row.setting as CriticalSetting;
+    const fresh = await settings.get();
+    const fallback = setting === "workGraph" ? "off" : "";
+    const currentValue = String((fresh as Record<string, unknown>)[setting] ?? fallback);
+    const currentRevision = settingRevision(setting);
+    const projectConfigs = isProjectConfigsSetting(setting);
+    const checks = projectConfigs && action === "keep"
+      ? validProjectChecksMap(parseProjectConfigsForRaw(currentValue))
+      : null;
+    if (store.getSettingConfirmation(row.id)?.state !== "pending" ||
+        (checks
+          ? projectChecksHash(checks) !== row.checks_hash
+          : currentRevision !== row.revision || settingValueHash(currentValue) !== row.new_hash)) {
+      return stale(currentRevision);
+    }
+    if (action === "keep") {
+      if (checks) writeAcceptedProjectChecks(checks);
+      if (isWorkerPoolSetting(setting)) {
+        store.metaSet(settingAcceptedMetaKey(setting), currentValue);
+        workerPoolHealth?.reloadConfig();
+        if (workerPoolHealth?.getConfig().enabled) workerPoolHealth.startPolling();
+        else workerPoolHealth?.stopPolling();
+      }
+    } else {
+      revertIntents.add(setting);
+      if (projectConfigs) recordMenuIntent(setting, 10_000, row.old_display, { revert: true });
+      else recordMenuIntent(setting);
+      try {
+        await settings.experimental_set({
+          [setting]: row.old_display || (setting === "workGraph" ? "off" : null),
         });
-    } catch (err) {
-      bb.log.warn(
-        `orchestrator: createCriticalSettingAlertCard failed: ${describeError(err)}`,
-      );
+        if (projectConfigs || isKeepAliveSetting(setting)) {
+          (currentSettings as Record<string, unknown>)[setting] = row.old_display;
+        }
+      } finally {
+        revertIntents.delete(setting);
+      }
+    }
+    return confirmed();
+  }
+
+  async function countActiveAgentTurns(): Promise<number | null> {
+    let count = 0;
+    try {
+      for (let offset = 0; offset < 1000; offset += 100) {
+        const threads = await bb.sdk.threads.list({ archived: false, includeHidden: true, limit: 100, offset });
+        count += threads.filter((thread) =>
+          thread.archivedAt == null && (thread.status === "active" || thread.status === "starting"),
+        ).length;
+        if (threads.length < 100) break;
+      }
+      return count;
+    } catch {
+      return null;
     }
   }
   /** §18.1 (PLUG-247a): the selected language and its translator.
@@ -2622,6 +2690,7 @@ export async function createPlugin(
   const db = bb.storage.database();
   bb.storage.migrate(db, [...MIGRATIONS]);
   const store = new DelegationStore(db);
+  migrateExecSettingConfirmations(store, now());
   // §35.7 п.2 (PLUG-509): top-level message.dispatched listener records the
   // owner's latest live visible root thread for global critical alert routing,
   // and keeps Class A keepalive_state.last_human_turn_at in sync.
@@ -3466,7 +3535,7 @@ export async function createPlugin(
   // незавершённой работой + список ключей в plugin_meta (значений нет).
   const execSettingsCheck = () => {
     const pcChecks = extractRawProjectChecks(currentSettings.projectConfigs);
-    return checkExecSettings({
+    const checked = checkExecSettings({
       store,
       cfg: releaseConfig.config,
       hooks: hooksLoad.hooks,
@@ -3487,11 +3556,17 @@ export async function createPlugin(
           input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
         });
       },
+      now,
       warn: (m) => bb.log.warn(m),
       t,
     }).catch((e) =>
       bb.log.warn(`orchestrator exec-settings: ${describeError(e)}`),
     );
+    // The fingerprint and registry update run before the first send await.
+    void reconcileSettingConfirmations().catch((e) =>
+      bb.log.warn(`orchestrator setting confirmations: ${describeError(e)}`),
+    );
+    return checked;
   };
 
   // §41.9 п.8 «Старт плагина»: инициализация принятой копии `projectconfigs_accepted_checks`
@@ -7202,6 +7277,7 @@ export async function createPlugin(
         run(live(() => watchdog.reconcileUpstream()));
         run(live(() => watchdog.reconcileCoordinatorFailovers()));
         run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("reconcile")));
+        run(live(reconcileSettingConfirmations));
         maybeCheckPresets();
       }, 60_000);
       const timersTimer = setInterval(
@@ -7263,6 +7339,7 @@ export async function createPlugin(
       list: (a) => bb.sdk.threads.list(a) as Promise<unknown>,
     },
     loadConfig: janitorConfig,
+    projectCoordinator: coordinatorRebinder.resolveProjectCoordinatorTarget,
     localHostId,
     worktrees: worktreeStore,
     workerPoolHealth,
@@ -7468,6 +7545,61 @@ export async function createPlugin(
     log: bb.log,
   });
   bb.rpc.register(rpcContract, {
+    listSettingConfirmations(_input, ctx) {
+      if (ctx?.experimental_caller?.kind !== "client") {
+        recordConfirmationRefusal(undefined, "rpc", undefined, "caller");
+        throw confirmationRefusal();
+      }
+      const at = now();
+      const pending = store.pendingSettingConfirmations();
+      const pendingIds = new Set(pending.map((row) => row.id));
+      for (const [id, key] of confirmationKeys) {
+        if (key.expiresAt <= at || !pendingIds.has(id)) confirmationKeys.delete(id);
+      }
+      return { items: pending.map((row) => {
+        const confirmToken = randomBytes(32).toString("base64url");
+        confirmationKeys.set(row.id, {
+          hash: confirmationKeyHash(confirmToken),
+          revision: row.revision, newHash: row.new_hash, checksHash: row.checks_hash,
+          expiresAt: at + 120_000,
+        });
+        return {
+          id: row.id, kind: row.kind, setting: row.setting, createdAt: row.created_at,
+          oldDisplay: row.old_display, newDisplay: row.new_display, confirmToken,
+        };
+      }) };
+    },
+    async confirmSettingChange({ id, action, confirmToken }, ctx) {
+      const row = store.getSettingConfirmation(id);
+      const refuse = (reason: "caller" | "token" | "expired" | "binding" | "state" | "action"): never => {
+        recordConfirmationRefusal(row, "rpc", action, reason);
+        throw confirmationRefusal();
+      };
+      const key = confirmationKeys.get(id);
+      confirmationKeys.delete(id);
+      if (ctx?.experimental_caller?.kind !== "client") return refuse("caller");
+      if (!key || typeof confirmToken !== "string" || confirmToken.length !== 43 ||
+          !timingSafeEqual(key.hash, confirmationKeyHash(confirmToken))) return refuse("token");
+      if (key.expiresAt <= now()) return refuse("expired");
+      if (!row || row.revision !== key.revision || row.new_hash !== key.newHash ||
+          row.checks_hash !== key.checksHash) return refuse("binding");
+      if (row.state === "superseded") return refuse("binding");
+      if (row.state !== "pending" || settingDecisionsInFlight.has(id)) return refuse("state");
+      const parsed = settingDecision.safeParse(action);
+      if (!parsed.success || (row.kind === "exec") !== (parsed.data === "accept")) return refuse("action");
+
+      settingDecisionsInFlight.add(id);
+      try {
+        const activeAgentTurns = await countActiveAgentTurns();
+        const result = await applySettingDecision(row, parsed.data, activeAgentTurns);
+        if (!result.ok) return result;
+        await deliverSettingConfirmation(row);
+        return result;
+      } finally {
+        settingDecisionsInFlight.delete(id);
+      }
+    },
+
     ...pendingRoleRpc(store, defaultRole, { log: (m) => bb.log.warn(m) }),
     ...roleRpc,
     async threadRole(input) {
@@ -8334,6 +8466,7 @@ export async function createPlugin(
       // §18.4: изменённые исполняемые настройки — имена и хеши,
       // без значений.
       execSettingsChanges: execSettingsChanges(store),
+      settingConfirmationsPending: store.pendingSettingConfirmations().map(({ kind, setting }) => ({ kind, setting })),
       // §18.6: предупреждение — ни верхний, ни defaults
       // `commitIdentity` не задан; подписи коммитов скан лишь
       // предупреждает (§4 r11), не блокирует.
@@ -10459,6 +10592,12 @@ export async function createPlugin(
                     .join(", "),
                 }) + "\n"
               : "") +
+            (res.settingConfirmationsPending.length
+              ? t("status.settingsPending", {
+                  n: res.settingConfirmationsPending.length,
+                  names: res.settingConfirmationsPending.map((row) => row.setting).join(", "),
+                }) + "\n"
+              : "") +
             (res.commitIdentityMissing
               ? t("status.noIdentity") + "\n"
               : "");
@@ -10905,6 +11044,7 @@ export async function createPlugin(
                 taskKey: key,
                 caller,
                 noDocs: flag("--no-docs"),
+                signal: ctx.signal,
                 noAdr: flag("--no-adr"),
                 kb: flag("--kb"),
                 noKb: flag("--no-kb"),

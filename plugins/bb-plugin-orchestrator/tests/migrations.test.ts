@@ -994,7 +994,7 @@ test("PLUG-539 (CR1) migration 82 adds the role pack tables and eight columns, k
 });
 
 test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running helpers with read journals", () => {
-  assert.equal(MIGRATIONS.length - 1, 83, "migration 83 is the last one");
+  assert.match(MIGRATIONS[83] ?? "", /^ALTER TABLE helpers ADD COLUMN first_response_at INTEGER;/);
   const db = new Database(":memory:");
   for (const m of MIGRATIONS.slice(0, 83)) db.exec(m);
   const insert = db.prepare(

@@ -230,6 +230,7 @@ function makeWorld(opts: {
   branchDeleteHooks?: JanitorDeps["branchDeleteHooks"];
   onArchive?: (threadId: string) => void;
   pathFs?: JanitorDeps["pathFs"];
+  projectCoordinator?: JanitorDeps["projectCoordinator"];
 }) {
   const clock = opts.clock ?? { t: Date.now() };
   const db = new Database(":memory:");
@@ -378,6 +379,7 @@ function makeWorld(opts: {
           }),
     },
     loadConfig: () => parseJanitorConfig(opts.config ?? CFG()),
+    projectCoordinator: opts.projectCoordinator,
     now: () => clock.t,
     log: {
       info: (m) => infos.push(m),
@@ -11322,4 +11324,63 @@ test("PLUG-551 J2: missing-dir (local/unset hostId) and not-a-repo (foreign host
     "",
     "not-a-repo",
   );
+});
+
+test("PLUG-556: abandoned copies wait for a single project coordinator before being announced", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "a");
+  commitIn(env.path, "w.txt", "feat: work");
+  const clock = { t: Date.now() };
+  let target: string | null = null;
+  const w = makeWorld({
+    envs: [env], clock, config: CFG({ mode: "report" }), roles: { thr_coord: "none" },
+    threads: { [env.id]: [{
+      id: "thr_a", status: "idle", archivedAt: null, parentThreadId: "thr_coord",
+      updatedAt: clock.t - 2 * 24 * 60 * 60_000,
+    }] },
+    projectCoordinator: async (projectId) => {
+      assert.equal(projectId, "proj_demo");
+      return target;
+    },
+  });
+  const row = w.store.insert({
+    taskKey: "DEMO-1", projectId: "proj_demo", coordinatorThreadId: "thr_coord",
+    level: "simple", route: "r", preset: "p", provider: "p",
+  });
+  w.store.setThreadInfo(row.id, "thr_a");
+  w.store.setStatus(row.id, "done");
+  assert.equal((await w.jan.run()).reported.length, 1);
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.janitor.meta("dailyNotify:thr_coord"), undefined);
+  assert.equal(w.janitor.meta("announcedAbandoned"), undefined);
+  assert.ok(w.infos.some((line) => /coordinator detached \(1 items\)/.test(line)));
+
+  target = "thr_successor";
+  clock.t += 60_000;
+  await w.jan.run();
+  assert.equal(w.sent.length, 1);
+  assert.equal(w.janitor.meta("dailyNotify:thr_successor"), String(clock.t));
+  assert.equal(w.janitor.meta("dailyNotify:thr_coord"), undefined);
+  assert.match(w.janitor.meta("announcedAbandoned")!, new RegExp(env.id));
+});
+
+test("PLUG-556: rescue retains the branch and records the detached recipient", async () => {
+  const { repo, base } = makeRepo();
+  const env = addEnv(repo, base, "a");
+  writeFileSync(join(env.path, "f.txt"), "dirty\n");
+  const w = makeWorld({
+    envs: [env],
+    roles: { thr_coord: "none" },
+    extraThreads: [{
+      id: "thr_coord", status: "idle", archivedAt: null, updatedAt: Date.now(),
+      environmentId: null, parentThreadId: null,
+    }],
+  });
+  await w.jan.onThreadDeleted({ id: "thr_demo", environmentId: env.id, parentThreadId: "thr_coord" });
+  const [rescue] = w.janitor.rescues();
+  assert.equal(w.sent.length, 0);
+  assert.equal(rescue!.error, "coordinator-detached");
+  assert.equal(rescue!.notified, 0);
+  assert.ok(git(repo, ["rev-parse", "--verify", rescue!.ref!]));
+  assert.ok(w.warns.some((line) => line.includes("coordinator-detached")));
 });

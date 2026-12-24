@@ -1,3 +1,6 @@
+import {
+  decideSettingChange, dismissAndConfirmSetting, settingChange,
+} from "./helpers/setting-confirmations.js";
 import assert from "node:assert/strict";
 import test, { beforeEach, afterEach, after } from "node:test";
 import Database from "better-sqlite3";
@@ -897,7 +900,7 @@ test("§32.3 п.5 (4): Тест кнопки возврата - [ Вернуть
   const card = host.harness.pendingInteractions[0]!;
 
   // Owner clicks [ Вернуть прежнее значение ] (submits interaction with { action: "revert" })
-  host.harness.submitInteraction(card.id, { action: "revert" });
+  await dismissAndConfirmSetting(host.harness, card, "revert");
   await new Promise((r) => setTimeout(r, 50));
 
   // Setting is restored to oldValue ("manual")
@@ -929,7 +932,7 @@ test("§32.3 п.5 (5): Тест кнопки подтверждения - [ Ос
   const card = host.harness.pendingInteractions[0]!;
 
   // Owner clicks [ Оставить ] (submits interaction with { action: "keep" })
-  host.harness.submitInteraction(card.id, { action: "keep" });
+  await dismissAndConfirmSetting(host.harness, card, "keep");
   await new Promise((r) => setTimeout(r, 50));
 
   // Setting is kept at newValue ("strict")
@@ -1073,7 +1076,7 @@ test("§36.11 keepalive critical cards: short title, payload values, keep writes
   assert.match(String(cardPayload.newValueHash), /^[0-9a-f]{64}$/);
 
   // PLUG-509: direct model — no keepalive_accepted:* copy in plugin_meta, «Оставить» closes without DB/settings mutation.
-  host.harness.submitInteraction(card.id, { action: "keep" });
+  await dismissAndConfirmSetting(host.harness, card, "keep");
   await new Promise((r) => setTimeout(r, 50));
   const db = host.bb.storage.database();
   const accepted = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get() as { value: string } | undefined;
@@ -1088,6 +1091,7 @@ test("§36.11 keepalive critical cards: first answer after two edits is stale an
   await host.harness.setSettings({ keepAlive: first });
   await flushSettingsAlert();
   const firstCard = host.harness.pendingInteractions[0]!;
+  const firstItem = await settingChange(host.harness, "keepAlive");
   await host.harness.setSettings({ keepAlive: second });
   await flushSettingsAlert();
   const secondCard = host.harness.pendingInteractions.find((x) => x.id !== firstCard.id)!;
@@ -1095,17 +1099,18 @@ test("§36.11 keepalive critical cards: first answer after two edits is stale an
   assert.equal((secondCard.payload as Record<string, unknown>).revision, 2);
 
   const staleDesc = await firstCard.describeSubmission?.({ action: "keep" });
-  assert.match(String(staleDesc?.title ?? ""), /устарела|stale/i);
-  host.harness.submitInteraction(firstCard.id, { action: "keep" });
+  assert.equal(staleDesc?.title, "Понятно");
+  host.harness.submitInteraction(firstCard.id, { action: "dismiss" });
+  await assert.rejects(() => decideSettingChange(host.harness, firstItem, "keep"), { code: "forbidden" });
   await new Promise((r) => setTimeout(r, 50));
   const db = host.bb.storage.database();
-  const stale = db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'").get() as { n: number };
+  const stale = db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.confirm_refused'").get() as { n: number };
   assert.equal(stale.n, 1);
   assert.equal((await host.getSettings()).keepAlive, second);
 
   const freshDesc = await secondCard.describeSubmission?.({ action: "keep" });
-  assert.equal(freshDesc?.title, undefined);
-  host.harness.submitInteraction(secondCard.id, { action: "keep" });
+  assert.equal(freshDesc?.title, "Понятно");
+  await dismissAndConfirmSetting(host.harness, secondCard, "keep");
   await new Promise((r) => setTimeout(r, 50));
   const acceptedAfter = db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:keepAlive'").get() as { value: string } | undefined;
   assert.equal(acceptedAfter, undefined, "keepalive_accepted:keepAlive must not be written");
@@ -1186,7 +1191,7 @@ test("§36.12 (23) keepAlive changed outside the menu: the alarm runs on the old
 
   // Clicking «Вернуть прежнее значение» reverts to oldValue via menu (no second card) and alarm pings again on due.
   const cardsBeforeRevert = host.harness.pendingInteractions.length;
-  host.harness.submitInteraction(card.id, { action: "revert" });
+  await dismissAndConfirmSetting(host.harness, card, "revert");
   await new Promise((r) => setTimeout(r, 50));
   assert.equal((await host.getSettings()).keepAlive, oldValue);
   assert.equal(host.harness.pendingInteractions.length, cardsBeforeRevert - 1, "revert via menu must not open another card");
@@ -1224,13 +1229,14 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
     const acceptedRow = () =>
       db.prepare(`SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:${setting}'`).get();
     const staleRows = () =>
-      db.prepare("SELECT payload FROM events WHERE kind = 'setting.card_stale' ORDER BY id").all() as { payload: string }[];
+      db.prepare("SELECT payload FROM events WHERE kind = 'setting.confirm_refused' ORDER BY id").all() as { payload: string }[];
     const currentValue = async () => String((await host.getSettings() as Record<string, unknown>)[setting]);
     assert.equal(acceptedRow(), undefined, "no shadow accepted copy on startup");
 
     await host.harness.setSettings({ [setting]: b });
     await flushSettingsAlert();
     const card1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === setting)!;
+    const firstItem = await settingChange(host.harness, setting);
     await host.harness.setSettings({ [setting]: c });
     await flushSettingsAlert();
     const card2 = host.harness.pendingInteractions.find((x) => x.id !== card1.id && (x.payload as Record<string, unknown>).setting === setting)!;
@@ -1248,11 +1254,8 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
     assert.equal(await currentValue(), c);
 
     // Both answers in the stale card 1 are described as stale.
-    for (const action of ["keep", "revert"]) {
-      const desc = await card1.describeSubmission?.({ action });
-      assert.match(String(desc?.title ?? ""), /устарела|stale/i, `${action} in card 1 is stale`);
-    }
-    host.harness.submitInteraction(card1.id, { action: staleAction });
+    host.harness.submitInteraction(card1.id, { action: "dismiss" });
+    await assert.rejects(() => decideSettingChange(host.harness, firstItem, staleAction), { code: "forbidden" });
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(staleRows().length, 1);
     assert.match(staleRows()[0]!.payload, new RegExp(`"action":"${staleAction}"`));
@@ -1260,7 +1263,7 @@ for (const setting of ["keepAlive", "cacheProfiles"] as const) {
     assert.equal(await currentValue(), c, "the setting value stays C");
 
     // «Оставить» in card 2 confirms without DB/settings mutations; C stays active.
-    host.harness.submitInteraction(card2.id, { action: "keep" });
+    await dismissAndConfirmSetting(host.harness, card2, "keep");
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(acceptedRow(), undefined);
     assert.equal(await currentValue(), c);
@@ -1558,28 +1561,30 @@ test("PLUG-509 (P2) keepAlive and cacheProfiles apply immediately without accept
 
   // Confirming («Оставить») closes card cleanly without creating keepalive_accepted:*
   const profCard1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "cacheProfiles")!;
-  host.harness.submitInteraction(profCard1.id, { action: "keep" });
+  await dismissAndConfirmSetting(host.harness, profCard1, "keep");
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_accepted:cacheProfiles'").get(), undefined);
   assert.equal((await host.getSettings()).cacheProfiles, profB);
 
   // Two edits in a row on keepAlive: B -> C (with existing card1 for A -> B)
   const kaCard1 = host.harness.pendingInteractions.find((x) => (x.payload as Record<string, unknown>).setting === "keepAlive")!;
+  const kaItem1 = await settingChange(host.harness, "keepAlive");
   await host.harness.setSettings({ keepAlive: kaC });
   await flushSettingsAlert();
   const kaCard2 = host.harness.pendingInteractions.find((x) => x.id !== kaCard1.id && (x.payload as Record<string, unknown>).setting === "keepAlive")!;
 
   // Stale card 1 revert is rejected with setting.card_stale and leaves C intact
-  host.harness.submitInteraction(kaCard1.id, { action: "revert" });
+  host.harness.submitInteraction(kaCard1.id, { action: "dismiss" });
+  await assert.rejects(() => decideSettingChange(host.harness, kaItem1, "revert"), { code: "forbidden" });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal((await host.getSettings()).keepAlive, kaC, "stale card 1 revert must not overwrite C");
-  const staleEvents = db.prepare("SELECT payload FROM events WHERE kind = 'setting.card_stale'").all() as { payload: string }[];
+  const staleEvents = db.prepare("SELECT payload FROM events WHERE kind = 'setting.confirm_refused'").all() as { payload: string }[];
   assert.equal(staleEvents.length, 1);
 
   // Fresh card 2 revert restores C -> B via source: menu, bumps revision and opens NO new card
   const revBeforeRevert = Number((db.prepare("SELECT value FROM plugin_meta WHERE key = 'keepalive_setting_rev:keepAlive'").get() as { value: string }).value);
   const cardsBeforeRevert = host.harness.pendingInteractions.length;
-  host.harness.submitInteraction(kaCard2.id, { action: "revert" });
+  await dismissAndConfirmSetting(host.harness, kaCard2, "revert");
   await new Promise((r) => setTimeout(r, 40));
   assert.equal((await host.getSettings()).keepAlive, kaB, "fresh card 2 revert restores C -> B");
   assert.equal(host.harness.pendingInteractions.length, cardsBeforeRevert - 1, "revert via menu opens no new card");
@@ -1593,7 +1598,7 @@ test("PLUG-509 (P2) keepAlive and cacheProfiles apply immediately without accept
   await flushSettingsAlert();
   const profCard2 = host.harness.pendingInteractions.find((x) => x.id !== profCard1.id && (x.payload as Record<string, unknown>).setting === "cacheProfiles")!;
   const cardsBeforeProfRevert = host.harness.pendingInteractions.length;
-  host.harness.submitInteraction(profCard2.id, { action: "revert" });
+  await dismissAndConfirmSetting(host.harness, profCard2, "revert");
   await new Promise((r) => setTimeout(r, 40));
   assert.equal((await host.getSettings()).cacheProfiles, profB, "cacheProfiles fresh revert restores C -> B");
   assert.equal(host.harness.pendingInteractions.length, cardsBeforeProfRevert - 1, "cacheProfiles revert opens no new card");

@@ -13248,3 +13248,105 @@ test("PLUG-548 CR1 (в): commit-identity при repo-unset и invalid → hint �
     }
   }
 });
+
+test("PLUG-556: detached self-reload resolves only after a restart or timeout, and delivers once after rebind", async (ctx) => {
+  for (const outcome of ["restarted", "timeout", "create failure", "merged PR"] as const) {
+    await ctx.test(outcome, async () => {
+      const { repo, seed, remote } = makeRepo();
+      const rootDir = join(seed, "plugins", "bb-plugin-orchestrator");
+      const source = join(repo, "plugins", "bb-plugin-orchestrator", "src");
+      mkdirSync(source, { recursive: true });
+      writeFileSync(join(source, "demo.ts"), "export const example = true;\n");
+      gitR(repo, ["add", "."]);
+      gitR(repo, ["commit", "-m", "feat: orchestrator example"]);
+      const cfg = JSON.parse(ppCfg(seed));
+      if (outcome === "merged PR") {
+        cfg.defaults.target.action = "pr";
+        cfg.projects.proj_main.postPublish.on = "merged";
+      }
+      const { deps: fixtureDeps, store, sent, calls, comments } = makeDeps(repo, {
+        auditVerdict: APPROVE,
+        pluginList: () => [{ id: "orchestrator", rootDir }],
+        releaseText: JSON.stringify(cfg),
+        automationCreateFail: outcome === "create failure",
+      });
+      const deps: ReleaseDeps = fixtureDeps;
+      let at = Date.now();
+      deps.now = () => at;
+      deps.instanceId = "instance-before";
+      if (outcome === "merged PR") {
+        await publishPr(deps, store);
+        sent.length = 0;
+        comments.length = 0;
+        const published = store.releasesByStatuses(["published"])[0]!;
+        const tip = gitR(remote, ["rev-parse", `refs/heads/${published.publish_branch}`]);
+        gitR(remote, ["update-ref", "refs/heads/main", tip]);
+        ghView(deps, JSON.stringify({ state: "MERGED", mergeCommit: { oid: tip } }));
+        at += 6 * 60_000;
+        store.setThreadRole(COORD.threadId, "none", "owner");
+        await pumpReleases(deps);
+        assert.equal(store.getRelease(published.id)?.pr_state, "merged");
+      } else {
+        await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+        comments.length = 0;
+        store.setThreadRole(COORD.threadId, "none", "owner");
+        await auditDone(deps, store);
+      }
+
+      const row = store.releasesByStatuses(["published"])[0]!;
+      const markerKey = `selfreload_pending:${row.id}`;
+      const autos = calls.filter((args) => args[0] === "automation" && args[1] === "create");
+      assert.equal(autos.length, 1);
+      const auto = autos[0]!;
+      const script = auto[auto.indexOf("--script") + 1]!;
+      assert.match(script, /bb plugin reload orchestrator/);
+      assert.doesNotMatch(script, /thread tell|COORD|TEXT=/);
+      assert.equal(auto[auto.indexOf("--project") + 1], row.project_id);
+      assert.equal(sent.length, 0);
+      assert.equal(comments.length, 0);
+      const targetKind = outcome === "merged PR" ? "pr" : "published";
+      const outcomeLines = () => sent.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line));
+
+      if (outcome === "create failure") {
+        assert.equal(row.notice_kind, targetKind);
+        assert.equal(store.metaGet(markerKey), undefined);
+        assert.match(row.notice_text!, /перезагрузи orchestrator вручную/);
+      } else {
+        assert.equal(row.notice_kind, "self-reload-pending");
+        const marker = JSON.parse(store.metaGet(markerKey)!);
+        assert.equal(marker.targetKind, targetKind);
+        assert.equal(marker.instanceId, "instance-before");
+        assert.equal(row.notified_at, null);
+        if (outcome === "restarted") {
+          deps.instanceId = "instance-after";
+          await pumpReleases(deps);
+          assert.equal(store.getRelease(row.id)?.notice_kind, targetKind);
+          assert.match(store.getRelease(row.id)!.notice_text!, /перезагружено: orchestrator/);
+          assert.equal(sent.length, 0);
+        } else {
+          store.rebindCoordinator(COORD.threadId, "thr_successor");
+          await pumpReleases(deps);
+          assert.equal(outcomeLines().length, 0);
+          assert.equal(store.getRelease(row.id)?.notice_kind, "self-reload-pending");
+          assert.equal(store.getRelease(row.id)?.notice_text, row.notice_text);
+          if (outcome === "timeout") {
+            at += 361_000;
+          } else {
+            deps.instanceId = "instance-after";
+          }
+        }
+      }
+
+      store.rebindCoordinator(COORD.threadId, "thr_successor");
+      await pumpReleases(deps);
+      await pumpReleases(deps);
+      assert.equal(outcomeLines().length, 1);
+      assert.equal(comments.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line)).length, 1);
+      assert.equal(store.metaGet(markerKey), undefined);
+      if (outcome === "timeout") {
+        assert.match(outcomeLines()[0]!, /копия на [a-f0-9]{40}, ожидался [a-f0-9]{40}/);
+        assert.doesNotMatch(outcomeLines()[0]!, /\$last|\$EXPECTED/);
+      }
+    });
+  }
+});

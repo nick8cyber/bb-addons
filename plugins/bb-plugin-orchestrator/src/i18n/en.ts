@@ -320,6 +320,8 @@ export const EN: Record<string, string> = {
     "project check failed: {check} (exit {code})",
   "rel.checkTimeout":
     "check \"{command}\" did not finish within {min} min — check processes stopped",
+  "rel.checksFailedNotice": "{taskKey}: release stopped at project checks: {error}. Fix the failure and rerun `bb orchestrator release {taskKey}`.",
+  "rel.checksNiceInvalid": "Expected an integer from 0 to 19. Using 10.",
   "rel.checksQueueBusy":
     "checks queue is busy with another release: check \"{command}\" did not acquire the checks lock within {sec} s — retry release",
   "rel.poolQueueWait":
@@ -547,7 +549,7 @@ export const EN: Record<string, string> = {
   "rel.selfReloadOk": "; reloaded: orchestrator",
   "rel.selfReloadFail":
     "; orchestrator did not come up after the reload / the copy is at " +
-    "$last, expected $EXPECTED",
+    "{last}, expected {expected}",
   "rel.fetchFailed": "fetch failed — {error}",
   "rel.landedOutside": "commits outside release landed on {branch}: {list}",
   "rel.notAncestor":
@@ -679,6 +681,7 @@ export const EN: Record<string, string> = {
   "status.moreErrs": " (+{n} more)",
   "status.fixSetting": "fix `{name}`",
   "status.reloadHint": " — then `bb plugin reload orchestrator`",
+  "status.settingsPending": "Unconfirmed setting changes: {n} ({names}). Review them in plugin settings.",
   "status.execChanged": "changed executable settings: {names}",
   "status.noIdentity":
     "warning: no commit author configured (release.commitIdentity) — " +
@@ -1038,6 +1041,9 @@ export const EN: Record<string, string> = {
   "wd.wrongBranch": "branch {branch} instead of {expected} (wandered into a foreign branch)",
   "wd.noCodeCommits": "a no-code task, but commits exist: {n}",
   "wd.noCommits": "no commits",
+  "wd.prefinishNudge": "The turn ended with an unfinished result: {problems}. Commit the work on your branch using the repository’s configured author (without `--no-verify`, `--author`, or `Co-Authored-By`) and end with your report. If there is nothing to commit or you are waiting for the coordinator, start a line with “No commit:” and give the reason. Reminder {n} of {max}.",
+  "wd.prefinishNudgedCoordinator": "{task}: the executor finished the turn with {problems} and was asked to finish the commit (up to {max} reminders). The round result will arrive separately. Wait for it before merging or releasing.",
+  "wd.prefinishExhausted": "executor reminders: {n}",
   "wd.dirtyCopy": "the copy is dirty (uncommitted changes)",
   "wd.revived": "{task}: executor {thread} started a new turn after the «{status}» outcome — {reason}: auto-retry cancelled, thread {action}",
   "wd.stopped": "stopped",
@@ -1399,6 +1405,18 @@ export const EN: Record<string, string> = {
   "keepalive.line.delegationStalled": "{task}: delegation stalled",
   "keepalive.line.taskBlocked": "{task}: {reason}",
   "keepalive.line.coordinatorIdle": "coordinator {coord} is idle with open work",
+  "keepalive.settingCard.confirmWhere": "Use Settings → Plugins → Orchestrator → Setting changes to keep or revert the change. Agents are forbidden to confirm changes. Each confirmation will be reported here.",
+  "keepalive.settingCard.confirmedLine": "The change to {setting} was confirmed through plugin settings: {action}. If you did not make this decision, restore the value there.",
+  "keepalive.settingCard.section": "Setting changes",
+  "keepalive.settingCard.dismiss": "Got it",
+  "keepalive.settingCard.accept": "Accept",
+  "keepalive.settingCard.execChanged": "The contents changed. Values are hidden.",
+  "keepalive.settingCard.execTitle": "Executable setting {setting} changed",
+  "keepalive.settingCard.empty": "There are no unconfirmed setting changes.",
+  "keepalive.settingCard.refresh": "Refresh list",
+  "keepalive.settingCard.refused": "The decision was refused. Check the refreshed list.",
+  "keepalive.settingCard.loadError": "Could not load setting changes.",
+  "keepalive.settingCard.simpleTitle": "⚠️ Orchestrator setting {setting} changed outside the plugin menu (was: {oldValue}, now: {newValue})",
   "keepalive.settingCard.title": "⚠️ Orchestrator setting {setting} changed outside the plugin menu — review and confirm",
   "keepalive.settingCard.stale": "stale: setting was changed after this card",
   "keepalive.settingCard.old": "Was:",
