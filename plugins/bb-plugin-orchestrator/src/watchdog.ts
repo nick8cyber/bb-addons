@@ -69,6 +69,10 @@ import {
   type PolicyLoad,
   type PolicyRoute,
 } from "./policy.js";
+import {
+  RESPONSE_EVENT_TYPES,
+  firstResponseWindowSeconds,
+} from "./first-response.js";
 import type { CmdRunner } from "./cmd.js";
 import type { CoordinatorWorktreeStore, DelegationRow, DelegationStore } from "./store.js";
 import {
@@ -156,7 +160,6 @@ const DEFAULT_QUOTA_HOLD_MINUTES = 15;
 const DEFAULT_APPROVAL_REPEAT_MINUTES = 10;
 const DEFAULT_POST_DISPATCH_GRACE_MINUTES = 5;
 const DEFAULT_BB_NOTIFY_WAIT_SECONDS = 120;
-const DEFAULT_FIRST_RESPONSE_SECONDS = 90;
 const DEFAULT_MAX_RUN_SECONDS = 7200;
 /** §5.6 (r33.11): coordinator idle watchdog defaults — `policy.timing`
  * overrides (`coordinatorIdleMinutes`, `coordinatorMaxNudges`,
@@ -211,28 +214,6 @@ const NOTIFY_MUTED_STEP = "notify-muted";
 const EVENT_PAGE_SIZE = 100;
 /** Coverage kept from the 500×20 days: 100 pages × 100 events. */
 const EVENT_MAX_PAGES = 100;
-
-/**
- * §5.1 response events: `item/started` (except `userMessage`),
- * `item/completed`, text and reasoning deltas, `item/toolCall/progress`,
- * `item/commandExecution/outputDelta` — plus the sibling output deltas that
- * prove the executor is producing output. `item/started`/`item/completed`
- * are handled separately to drop `userMessage` items.
- */
-const RESPONSE_EVENT_TYPES = new Set([
-  "item/agentMessage/delta",
-  "item/plan/delta",
-  "item/reasoning/textDelta",
-  "item/reasoning/summaryTextDelta",
-  "item/toolCall/progress",
-  "item/mcpToolCall/progress",
-  "item/commandExecution/outputDelta",
-  "item/fileChange/outputDelta",
-  "item/backgroundTask/progress",
-  "item/backgroundTask/completed",
-  "item/delegation/progress",
-  "item/delegation/completed",
-]);
 
 const ACTIVE = new Set(["dispatching", "running"]);
 const isActive = (status: string) => ACTIVE.has(status);
@@ -6223,25 +6204,12 @@ ${specNextStep}` : ""),
     // §17.2 (e2e 8): a `--preset` one-off route has no entry in
     // `policy.routes` — it borrows the window of ANY policy route on the
     // same provider, then `firstResponseSecondsByProvider`, then global.
-    const firstMsOf = (row: DelegationRow, p: Policy | null) => {
-      const own = findRoute(p, row.route)?.firstResponseSeconds;
-      if (own !== undefined) return own * 1000;
-      if (p && row.route.startsWith("preset:")) {
-        const routeWindow = Object.values(p.routes).find(
-          (r) =>
-            r.provider === row.provider &&
-            r.firstResponseSeconds !== undefined,
-        )?.firstResponseSeconds;
-        if (routeWindow !== undefined) return routeWindow * 1000;
-        const byProvider =
-          p.firstResponseSecondsByProvider?.[row.provider];
-        if (byProvider !== undefined) return byProvider * 1000;
-      }
-      return (
-        (p?.firstResponseSeconds ?? DEFAULT_FIRST_RESPONSE_SECONDS) *
-        1000
-      );
-    };
+    const firstMsOf = (row: DelegationRow, p: Policy | null) =>
+      firstResponseWindowSeconds(p, {
+        route: row.route,
+        provider: row.provider,
+        providerCascade: row.route.startsWith("preset:"),
+      }) * 1000;
     // §16.5: `routes.*.startSeconds` (no turn began) and
     // `routes.*.idleSeconds` (response silence) — one message each,
     // never a stop.

@@ -30,6 +30,10 @@ import {
   type PolicyRoute,
 } from "./policy.js";
 import {
+  firstResponseWindowSeconds,
+  isResponseEvent,
+} from "./first-response.js";
+import {
   delegationEffectiveProjectId,
   policyLoadRefusalError,
   type ProjectPolicyLoad,
@@ -75,6 +79,10 @@ const HELPER_ACTIVE = new Set(["dispatching", "running"]);
 /** §19.1: a dispatching row without a found child is declared lost
  * after two minutes — same window as §4's fresh-dispatching marker. */
 const HELPER_DISPATCH_GRACE_MS = 2 * 60 * 1000;
+/** §5.1 rev 18: the BB server rejects `events.list` pages over 100. */
+const HELPER_EVENT_PAGE_SIZE = 100;
+/** Pages read per helper per beat before the stalled decision. */
+const HELPER_EVENT_MAX_PAGES = 20;
 
 /** §19.6: a terminal helper's thread is archived after 24 h — never
  * deleted. */
@@ -1212,17 +1220,6 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
     return parts.length ? parts.join(": ") : null;
   };
 
-  const RESPONSE_TYPES = new Set([
-    "item/agentMessage/delta",
-    "item/plan/delta",
-    "item/reasoning/textDelta",
-    "item/reasoning/summaryTextDelta",
-    "item/toolCall/progress",
-    "item/mcpToolCall/progress",
-    "item/commandExecution/outputDelta",
-    "item/fileChange/outputDelta",
-  ]);
-
   const helperTurnTail = async (r: HelperRow): Promise<TailVerdict> => {
     if (!r.thread_id) return { kind: "in-flight" };
     let events: HelperThreadEvent[];
@@ -1276,14 +1273,89 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           ? { kind: "manual-stop" }
           : { kind: "interrupted" };
       }
-      if (ev.type === "item/started" || ev.type === "item/completed") {
-        const item = data.item as { type?: unknown } | undefined;
-        if (item?.type !== "userMessage") return { kind: "in-flight" };
-        continue;
-      }
-      if (RESPONSE_TYPES.has(ev.type)) return { kind: "in-flight" };
+      if (isResponseEvent(ev)) return { kind: "in-flight" };
     }
     return { kind: "in-flight" };
+  };
+
+  /** §5.1/§19.1 (PLUG-552): read the helper's journal after `last_seq`
+   * (pages of ≤ 100, the BB server limit) before any stalled decision.
+   * Each page is processed in ascending `seq` order so `turn/started` and
+   * responses on the same page are always applied chronologically and
+   * `last_seq` advances to the highest seen `seq`.
+   * `turn/started` newer than the recorded start opens a new turn's window;
+   * a response event (`isResponseEvent`) records the turn's first response.
+   * After a `resume` (`resume_count > 0`) a response older than the resumed
+   * turn's start belongs to the interrupted turn and does not count.
+   * Returns false when the journal could not be read in full — an unread
+   * journal is not silence, the decision waits for the next beat. */
+  const drainHelperEvents = async (r: HelperRow): Promise<boolean> => {
+    let after = r.last_seq ?? undefined;
+    let answered = false;
+    try {
+      for (let page = 0; page < HELPER_EVENT_MAX_PAGES; page++) {
+        const before = row(r.id);
+        if (
+          !before ||
+          before.status !== "running" ||
+          !before.thread_id ||
+          before.turn_started_at === null
+        ) {
+          return true;
+        }
+        if (
+          before.last_seq !== null &&
+          (after === undefined || before.last_seq > after)
+        ) {
+          after = before.last_seq;
+        }
+        const events = await deps.threads.events.list({
+          threadId: before.thread_id,
+          afterSeq: after,
+          order: "asc",
+          limit: HELPER_EVENT_PAGE_SIZE,
+        });
+        // Re-read after the await: a concurrent `onTurnFailed`/`onThreadIdle`
+        // may have resumed or finished the helper while `events.list` was in
+        // flight, so interrupted-turn events must not roll back the new turn.
+        const cur = row(r.id);
+        if (!cur || cur.status !== "running" || cur.turn_started_at === null) {
+          return true;
+        }
+        let turnStart = cur.turn_started_at;
+        answered = cur.first_response_at !== null;
+        const resumeCount = cur.resume_count;
+        const seenSeq = cur.last_seq;
+        const ordered = [...events].sort((a, b) => a.seq - b.seq);
+        for (const ev of ordered) {
+          if (seenSeq !== null && ev.seq <= seenSeq) continue;
+          if (ev.type === "turn/started" && ev.createdAt > turnStart) {
+            turnStart = ev.createdAt;
+            answered = false;
+            deps.store.setHelperTurnStarted(r.id, turnStart);
+          } else if (
+            !answered &&
+            isResponseEvent(ev) &&
+            (resumeCount === 0 || ev.createdAt >= turnStart)
+          ) {
+            answered = true;
+            deps.store.setHelperFirstResponse(r.id, ev.createdAt);
+          }
+        }
+        if (ordered.length) {
+          const last = ordered[ordered.length - 1]!.seq;
+          deps.store.advanceHelperLastSeq(r.id, last);
+          if (events.length < HELPER_EVENT_PAGE_SIZE) return true;
+          if (after !== undefined && last <= after) return answered;
+          after = last;
+        } else {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return answered; // pages left unread: only a seen response decides
   };
 
   /** §19.1 `interrupted`: exactly one continuation; a second
@@ -1486,9 +1558,13 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
       await cancelHelpersOfCaller(thread.id);
     },
 
-    /** Silence + dispatch-grace checks on the short beat. The silence
-     * threshold is the helper's OWN route `firstResponseSeconds` (the
-     * level's resolved route), not one shared constant. */
+    /** Dispatch-grace and §5.1 first-response checks on the short beat
+     * (§19.1, PLUG-552). The window applies ONLY until the helper's first
+     * response in the current turn (`first_response_at`, as `watchdog.ts`
+     * does for delegations): once the turn answered, silence never stops
+     * a working helper (a long `Write` argument, deep thinking, a long
+     * test run). The threshold is the helper's route cascade
+     * (`firstResponseWindowSeconds`, provider cascade on). */
     checkTimers: async () => {
       const nowMs = now();
       const globalLoad = await deps
@@ -1512,10 +1588,15 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
         }
         return projectPolicies.get(r.project_id) ?? globalLoad.policy;
       };
+      // When `r.route` is no longer present in `p`, `findRoute(p, r.route)`
+      // is undefined so `provider` is omitted and the cascade falls back to
+      // `p.firstResponseSeconds`, then 90 s.
       const firstMsOf = (r: HelperRow, p: Policy | null) =>
-        ((r.route ? findRoute(p, r.route)?.firstResponseSeconds : undefined) ??
-          p?.firstResponseSeconds ??
-          60) * 1000;
+        firstResponseWindowSeconds(p, {
+          route: r.route,
+          provider: r.route ? findRoute(p, r.route)?.provider : undefined,
+          providerCascade: true,
+        }) * 1000;
       for (const r of deps.store.listActiveHelpers()) {
         if (
           r.status === "dispatching" &&
@@ -1530,32 +1611,31 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           continue;
         }
         if (r.status !== "running" || r.turn_started_at === null) continue;
-        // Silence: no journal events since `turn_started_at` (which the
-        // last-seen event time refreshes below — a direct write, so a
-        // busy helper's clock follows its last event).
-        let latest = r.turn_started_at;
-        try {
-          const events = await deps.threads.events.list({
-            threadId: r.thread_id!,
-            afterSeq: r.last_seq ?? undefined,
-            limit: 50,
-          });
-          if (events.length) {
-            const last = events[events.length - 1]!;
-            deps.store.advanceHelperLastSeq(r.id, last.seq);
-            latest = Math.max(latest, last.createdAt);
-            deps.store.setHelperTurnStarted(r.id, latest);
-            continue;
-          }
-        } catch {
+        if (!(await drainHelperEvents(r))) continue; // unread ≠ silence
+        const fresh = row(r.id);
+        if (
+          !fresh ||
+          fresh.status !== "running" ||
+          fresh.turn_started_at === null ||
+          fresh.first_response_at !== null
+        ) {
           continue;
         }
-        const hPolicy = await policyForHelper(r);
-        if (nowMs - latest > firstMsOf(r, hPolicy)) {
+        const hPolicy = await policyForHelper(fresh);
+        const latest = row(r.id);
+        if (
+          !latest ||
+          latest.status !== "running" ||
+          latest.turn_started_at === null ||
+          latest.first_response_at !== null
+        ) {
+          continue;
+        }
+        if (nowMs - latest.turn_started_at > firstMsOf(latest, hPolicy)) {
           await finish(
-            r,
+            latest,
             "stalled",
-            t()("wd.helperStalled", { id: r.id }),
+            t()("wd.helperStalled", { id: latest.id }),
           );
         }
       }
