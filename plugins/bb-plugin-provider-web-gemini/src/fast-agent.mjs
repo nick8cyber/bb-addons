@@ -1,5 +1,6 @@
 import { request as httpRequest, validateHeaderValue } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { agySettings, collectReferences } from "./agy-collector.mjs";
 import { openAgentRepository } from "./review-git.mjs";
 import { limitResult, MAX_TOOL_RESULT_BYTES } from "./web-tools.mjs";
 
@@ -154,6 +155,7 @@ export function agentSettings(input, setting) {
     maxRounds: setting(input.maxRounds, maxCalls, 1, "innerAgent.maxRounds"),
     maxBytes: setting(input.maxBytes, 240_000, 1, "innerAgent.maxBytes"),
     timeoutMs: setting(input.timeoutMs, 60_000, 1, "innerAgent.timeoutMs"),
+    agy: agySettings(input.agy, setting),
   });
 }
 
@@ -324,6 +326,22 @@ function missingRanges(range, truncated) {
   return missing;
 }
 
+async function gatherWithAgy(config, { core, repository, signal, onStage }) {
+  const started = Date.now();
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)]);
+  let result;
+  try {
+    const dir = await repository.checkout(deadline);
+    result = await collectReferences(config, core, dir, {
+      signal: deadline, onAttempt: (attempt) => onStage("fast_agent_agy", { attempt }),
+    });
+  } catch {
+    result = { references: null, account: null, attempts: 0, failures: ["repository copy unavailable"] };
+  }
+  signal.throwIfAborted();
+  return { ...result, ms: Date.now() - started };
+}
+
 export async function gatherAgentContext(context, core, { signal, maxExtraBytes, onStage, onToolStart, onToolEnd }) {
   const config = context.settings.innerAgent;
   const { mask } = context.settings;
@@ -332,7 +350,10 @@ export async function gatherAgentContext(context, core, { signal, maxExtraBytes,
   const omit = (source, reason, extra) => omitted.push({ source, reason, revision, ...extra });
   const controller = new AbortController();
   const abort = () => controller.abort(signal.reason);
-  const timer = setTimeout(() => controller.abort("fast agent timed out"), config.timeoutMs);
+  let timer;
+  const startTimer = () => { timer = setTimeout(() => controller.abort("fast agent timed out"), config.timeoutMs); };
+  // The agy step has its own deadline; the gateway keeps its full budget after it.
+  if (!config.agy) startTimer();
   signal.addEventListener("abort", abort, { once: true });
   const local = controller.signal;
   if (signal.aborted) abort();
@@ -342,6 +363,7 @@ export async function gatherAgentContext(context, core, { signal, maxExtraBytes,
   let hasFailover = false;
   let lastGateway = null;
   let lastGatewayIndex = null;
+  let agy = null;
   try {
     local.throwIfAborted();
     if (!remaining) {
@@ -364,6 +386,73 @@ export async function gatherAgentContext(context, core, { signal, maxExtraBytes,
         { missingRanges: historyRanges(repository.shallow) });
     }
     for (const { source, reason } of repository.omitted) omit(mask(source), mask(reason));
+    const serve = async (request) => {
+      const call = validateCall(request, ids, mask);
+      const event = onToolStart(call.name);
+      let reply;
+      try {
+        if (call.args) {
+          const result = await repository.execute(call);
+          local.throwIfAborted();
+          if (result.range?.fromLine > result.range?.toLine) throw new Error("line range unavailable");
+          const excluded = result.excluded?.map(({ source, reason }) => ({ source: mask(source), reason: mask(reason) }));
+          const metadata = excluded ? JSON.stringify({ excluded }) + "\n" : "";
+          const budget = Math.min(remaining, MAX_TOOL_RESULT_BYTES);
+          const outputBudget = budget - bytes(metadata);
+          if (outputBudget < 0) throw new Error("Git diff exclusions exceed the tool byte budget");
+          const { output, truncated } = limitResult(mask(result.output), outputBudget, "\n[truncated]");
+          const missing = missingRanges(result.range, truncated);
+          if (result.shallow) missing.push(...historyRanges(result.shallow));
+          const label = mask(call.args.path ?? call.args.args ?? call.name);
+          const source = "добавил быстрый агент: " + label;
+          const extra = {
+            tool: call.name, revision: result.revision ?? revision, sourceRange: result.range ?? null,
+            ...(result.revisionRange ? { revisionRange: result.revisionRange } : {}),
+            ...(truncated ? { truncated } : {}),
+          };
+          if (output || !truncated || excluded) {
+            supplements.push({ source, reason: reasons[call.name], ...extra, ...(excluded ? { excluded } : {}),
+              partial: Boolean(result.partial || missing.length), text: output });
+          }
+          if (missing.length) {
+            const reason = truncated ? "tool result exceeded its byte budget"
+              : result.shallow ? "older history omitted at the shallow clone boundary" : "tool returned a partial range";
+            omit(source, reason, { ...extra, missingRanges: missing });
+          }
+          // A UTF-8 character or truncation marker may leave unusable bytes at the boundary.
+          const content = metadata + output;
+          remaining = truncated && remaining <= MAX_TOOL_RESULT_BYTES ? 0 : remaining - bytes(content);
+          reply = { ok: true, content };
+        } else {
+          reply = { ok: false, content: mask("error: invalid tool arguments") };
+        }
+      } catch {
+        reply = { ok: false, content: mask("error: read denied or unavailable in the isolated snapshot") };
+      } finally {
+        onToolEnd(event, Boolean(reply?.ok));
+      }
+      local.throwIfAborted();
+      if (!reply.ok) omit("Fast agent: " + call.name, reply.content);
+      return { call, reply };
+    };
+    if (config.agy) {
+      agy = await gatherWithAgy(config.agy, { core, repository, signal: local, onStage });
+      for (const [index, args] of (agy.references ?? []).entries()) {
+        if (!remaining) {
+          omit("Fast agent", "additional byte limit reached");
+          break;
+        }
+        await serve({ id: "agy-" + index, type: "function", function: { name: "read_file", arguments: JSON.stringify(args) } });
+      }
+      // An empty list is an answer; a list where nothing was readable is not.
+      if (agy.references && (supplements.length || !agy.references.length)) {
+        return { supplements, omitted, gateway: "agy", gatewayIndex: null, failover: false, agy,
+          stats: { gateway: "agy", gatewayIndex: null, failover: false } };
+      }
+      omit("Fast agent: agy", agy.failures.join(", ") || "no readable references");
+      onStage("fast_agent_agy_fallback");
+      startTimer();
+    }
     const messages = [
       { role: "system", content: system },
       { role: "user", content: "Core inventory and available material (JSON):\n" +
@@ -392,52 +481,7 @@ export async function gatherAgentContext(context, core, { signal, maxExtraBytes,
         local.throwIfAborted();
         if (!remaining || calls >= config.maxCalls) break;
         calls++;
-        const call = validateCall(request, ids, mask);
-        const event = onToolStart(call.name);
-        let reply;
-        try {
-          if (call.args) {
-            const result = await repository.execute(call);
-            local.throwIfAborted();
-            if (result.range?.fromLine > result.range?.toLine) throw new Error("line range unavailable");
-            const excluded = result.excluded?.map(({ source, reason }) => ({ source: mask(source), reason: mask(reason) }));
-            const metadata = excluded ? JSON.stringify({ excluded }) + "\n" : "";
-            const budget = Math.min(remaining, MAX_TOOL_RESULT_BYTES);
-            const outputBudget = budget - bytes(metadata);
-            if (outputBudget < 0) throw new Error("Git diff exclusions exceed the tool byte budget");
-            const { output, truncated } = limitResult(mask(result.output), outputBudget, "\n[truncated]");
-            const missing = missingRanges(result.range, truncated);
-            if (result.shallow) missing.push(...historyRanges(result.shallow));
-            const label = mask(call.args.path ?? call.args.args ?? call.name);
-            const source = "добавил быстрый агент: " + label;
-            const extra = {
-              tool: call.name, revision: result.revision ?? revision, sourceRange: result.range ?? null,
-              ...(result.revisionRange ? { revisionRange: result.revisionRange } : {}),
-              ...(truncated ? { truncated } : {}),
-            };
-            if (output || !truncated || excluded) {
-              supplements.push({ source, reason: reasons[call.name], ...extra, ...(excluded ? { excluded } : {}),
-                partial: Boolean(result.partial || missing.length), text: output });
-            }
-            if (missing.length) {
-              const reason = truncated ? "tool result exceeded its byte budget"
-                : result.shallow ? "older history omitted at the shallow clone boundary" : "tool returned a partial range";
-              omit(source, reason, { ...extra, missingRanges: missing });
-            }
-            // A UTF-8 character or truncation marker may leave unusable bytes at the boundary.
-            const content = metadata + output;
-            remaining = truncated && remaining <= MAX_TOOL_RESULT_BYTES ? 0 : remaining - bytes(content);
-            reply = { ok: true, content };
-          } else {
-            reply = { ok: false, content: mask("error: invalid tool arguments") };
-          }
-        } catch {
-          reply = { ok: false, content: mask("error: read denied or unavailable in the isolated snapshot") };
-        } finally {
-          onToolEnd(event, Boolean(reply?.ok));
-        }
-        local.throwIfAborted();
-        if (!reply.ok) omit("Fast agent: " + call.name, reply.content);
+        const { call, reply } = await serve(request);
         assistant.tool_calls.push(call.wire);
         replies.push({ role: "tool", tool_call_id: call.wire.id, content: reply.content });
       }
@@ -458,6 +502,7 @@ export async function gatherAgentContext(context, core, { signal, maxExtraBytes,
     gateway: lastGateway ?? "gateway[0]",
     gatewayIndex: lastGatewayIndex ?? 0,
     failover: hasFailover,
+    ...(agy ? { agy } : {}),
     stats: {
       gateway: lastGateway ?? "gateway[0]",
       gatewayIndex: lastGatewayIndex ?? 0,
