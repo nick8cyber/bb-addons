@@ -47,6 +47,13 @@ test("a file is attached although old chat titles match the button labels", { ti
   fs.writeFileSync(file, "context");
   const page = await browser.newPage();
   await page.setContent(PAGE);
+  // The toolbar is drawn later than the text box.
+  await page.evaluate(() => {
+    const plus = document.getElementById("plus");
+    const parent = plus.parentElement;
+    plus.remove();
+    setTimeout(() => parent.append(plus), 2000);
+  });
   await driver.attachFile(page, file, { required: true });
   assert.equal(await page.locator("uploader-file-preview").innerText(), "pkg-sidebar.md");
 });

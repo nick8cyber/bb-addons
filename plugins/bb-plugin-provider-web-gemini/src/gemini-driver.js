@@ -5264,6 +5264,7 @@ async function getUploadToolsButton(page) {
 
 // On a loaded server a 500 KB package was confirmed after 10 s, so 15 s cut off working uploads.
 const ATTACH_CONFIRM_MS = 60_000;
+const ATTACH_BUTTON_MS = 45_000;
 // The page itself needs up to 40 s there.
 const PAGE_READY_MS = 60_000;
 
@@ -5309,7 +5310,12 @@ async function attachFile(page, filePath, { required = false } = {}) {
   }
   const before = required ? await safeEval(page, attachmentPreviewState, {}) : null;
 
-  const btn = await getUploadToolsButton(page);
+  // The composer toolbar is drawn after the text box, so the button may not exist yet.
+  let btn = await getUploadToolsButton(page);
+  for (const until = Date.now() + ATTACH_BUTTON_MS; !btn && Date.now() < until;) {
+    await page.waitForTimeout(500);
+    btn = await getUploadToolsButton(page);
+  }
   if (!btn) {
     throw new Error('Upload & tools (+) button not found on Gemini page.');
   }
