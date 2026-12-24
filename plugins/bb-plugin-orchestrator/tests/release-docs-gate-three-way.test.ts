@@ -3306,3 +3306,209 @@ test("18b-18d. PLUG-555 §44.4: две ревизии одной строки re
     if (!overlapRes.docRes.ok) assert.equal(overlapRes.docRes.reason, "unexplained-conflict-hunk");
   }
 });
+
+test("PLUG-555 регрессия ревью: зона (б) не саморазрешает чужую пометку 'сведено с r99.9' (без номеров и с номерами) и допускает валидную пометку в чистом сегменте без ведущего номера", async () => {
+  // Blocker 1a: preamble-status without revision numbers must reject foreign note 'сведено с r99.9'
+  assert.equal(
+    verifyAdditiveHeaderLineMerge({
+      baseLine: "Текущее состояние: черновик (база)",
+      specLine: "Текущее состояние: черновик (база; правка A)",
+      targetLine: "Текущее состояние: черновик (база; правка B)",
+      resolvedLine: "Текущее состояние: черновик (база; правка A; правка B; сведено с r99.9)",
+      zone: "preamble-status",
+    }),
+    false,
+  );
+  // Static note without rev number is still allowed in zone (b) without numbers
+  assert.equal(
+    verifyAdditiveHeaderLineMerge({
+      baseLine: "Текущее состояние: черновик (база)",
+      specLine: "Текущее состояние: черновик (база; правка A)",
+      targetLine: "Текущее состояние: черновик (база; правка B)",
+      resolvedLine:
+        "Текущее состояние: черновик (база; правка A; правка B; проверено после сведения)",
+      zone: "preamble-status",
+    }),
+    true,
+  );
+
+  // Blocker 1b: preamble-status with revision numbers must reject foreign note 'сведено с r99.9'
+  // both when placed before the existing leading revision (where extractLeadingRevision picks r99.9 first)
+  // and when placed after it
+  assert.equal(
+    verifyAdditiveHeaderLineMerge({
+      baseLine: "Текущее состояние: действует (r1.3)",
+      specLine: "Текущее состояние: действует (r1.3; правка A)",
+      targetLine: "Текущее состояние: действует (r1.3; правка B)",
+      resolvedLine: "Текущее состояние: действует (сведено с r99.9; r1.3; правка A; правка B)",
+      zone: "preamble-status",
+    }),
+    false,
+  );
+  // Valid note referencing existing r1.3 in the same position is accepted
+  assert.equal(
+    verifyAdditiveHeaderLineMerge({
+      baseLine: "Текущее состояние: действует (r1.3)",
+      specLine: "Текущее состояние: действует (r1.3; правка A)",
+      targetLine: "Текущее состояние: действует (r1.3; правка B)",
+      resolvedLine: "Текущее состояние: действует (сведено с r1.3; r1.3; правка A; правка B)",
+      zone: "preamble-status",
+    }),
+    true,
+  );
+  assert.equal(
+    verifyAdditiveHeaderLineMerge({
+      baseLine: "> Ревизия 1.3 (база)",
+      specLine: "> Ревизия 1.4 (база; правка A)",
+      targetLine: "> Ревизия 1.4 (база; правка B)",
+      resolvedLine: "> Ревизия 1.5 (база; правка A; правка B; сведено с r99.9)",
+      zone: "preamble-status",
+    }),
+    false,
+  );
+
+  // Remark 3: clean-segment zone (b) preamble line without leading revision number accepts
+  // allowed merge note from renumbering.revSet (even though extractLeadingRevision matches r1.4 inside the note),
+  // and still rejects foreign rev number r99.9.
+  const base = [
+    "---",
+    "title: Sample",
+    "revision: 1.3 (r1.3 / DEMO-0)",
+    "---",
+    "",
+    "Текущее состояние: действует",
+    "",
+    "## 1. Base",
+    "",
+    "Base text.",
+    "",
+    "## 3. Tail",
+    "",
+    "Tail.",
+    "",
+  ].join("\n");
+  const target = [
+    "---",
+    "title: Sample",
+    "revision: 1.4 (r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    "---",
+    "",
+    "Текущее состояние: действует",
+    "",
+    "## 1. Base",
+    "",
+    "Base text.",
+    "",
+    "## 2. Side A",
+    "",
+    "Side A.",
+    "",
+    "## 3. Tail",
+    "",
+    "Tail.",
+    "",
+  ].join("\n");
+  const spec = [
+    "---",
+    "title: Sample",
+    "revision: 1.4 (r1.4 / DEMO-2; предыдущая — r1.3 / DEMO-0)",
+    "---",
+    "",
+    "Текущее состояние: действует",
+    "",
+    "## 1. Base",
+    "",
+    "Base text.",
+    "",
+    "## 3. Tail",
+    "",
+    "Tail.",
+    "",
+    "## 4. Side B",
+    "",
+    "Side B (r1.4).",
+    "",
+  ].join("\n");
+
+  const resolvedWithValidNote = [
+    "---",
+    "title: Sample",
+    "revision: 1.5 (r1.5 / DEMO-2; сведено с r1.4; предыдущая — r1.4 / DEMO-1; предыдущая — r1.3 / DEMO-0)",
+    "---",
+    "",
+    "Текущее состояние: действует; сведено с r1.4",
+    "",
+    "## 1. Base",
+    "",
+    "Base text.",
+    "",
+    "## 2. Side A",
+    "",
+    "Side A.",
+    "",
+    "## 3. Tail",
+    "",
+    "Tail.",
+    "",
+    "## 4. Side B",
+    "",
+    "Side B (r1.5).",
+    "",
+  ].join("\n");
+
+  const runDocCheck = async (resolved: string) => {
+    const cmd = createCmd();
+    const docPath = "docs/specs/sample-feature.md";
+    const repo = initGitRepo("plug555-rev-clean-b-");
+    writeRel(repo, docPath, base);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "base"]);
+
+    git(repo, ["checkout", "-b", "task"]);
+    writeRel(repo, docPath, spec);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "spec"]);
+    const specSha = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "main"]);
+    writeRel(repo, docPath, target);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "target"]);
+    const remoteBaseSha = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "task"]);
+    try {
+      git(repo, ["merge", "--no-ff", "main", "-m", "merge"]);
+    } catch {
+      // Expected conflict in revision: header
+    }
+    writeRel(repo, docPath, resolved);
+    git(repo, ["add", docPath]);
+    git(repo, ["commit", "-m", "resolved"]);
+    const publishedSha = git(repo, ["rev-parse", "HEAD"]);
+
+    return verifyReleaseDocumentAtPublishedSha({
+      cmd,
+      cwd: repo,
+      docPath,
+      docKind: "spec",
+      contractKind: "behavior_change",
+      specSha,
+      publishedSha,
+      remoteBaseSha,
+      allPeerPaths: [docPath],
+    });
+  };
+
+  const okRes = await runDocCheck(resolvedWithValidNote);
+  assert.equal(okRes.ok, true);
+
+  const badRes = await runDocCheck(
+    resolvedWithValidNote.replace(
+      "Текущее состояние: действует; сведено с r1.4",
+      "Текущее состояние: действует; сведено с r99.9",
+    ),
+  );
+  assert.equal(badRes.ok, false);
+  if (!badRes.ok) assert.equal(badRes.reason, "unexplained-clean-region");
+});

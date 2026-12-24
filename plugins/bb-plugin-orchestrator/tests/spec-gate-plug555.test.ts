@@ -578,3 +578,134 @@ test("PLUG-555 §44.5 п.1: isSpecGateExempt таблица уровней, ро
     assert.equal(isSpecGateExempt(tc.input), tc.expected, tc.name);
   }
 });
+
+test("PLUG-555 регрессия ревью: task-changes-dropped в code/running strict/auto классифицируется как spec-drift-after-acceptance (spec и ADR)", async () => {
+  const cmd = createCmd();
+  const docPath = "docs/specs/sample-feature.md";
+  const adrPath = "docs/adr/0001-sample.md";
+  const repo = initRepo("plug555-dropped-hint-");
+
+  writeRel(
+    repo,
+    docPath,
+    "# Sample\n\n## 1. Base\n\nBase text.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Tail\n\nTail.\n",
+  );
+  writeRel(
+    repo,
+    adrPath,
+    "# ADR-0001\n\n## 1. Context\n\nBase ADR.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Decision\n\nTail.\n",
+  );
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+
+  // Task branch updates tail section of both spec and ADR
+  git(repo, ["checkout", "-b", "task"]);
+  writeRel(
+    repo,
+    docPath,
+    "# Sample\n\n## 1. Base\n\nBase text.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Tail\n\nTail.\n\n## 4. Accepted\n\nAccepted spec.\n",
+  );
+  writeRel(
+    repo,
+    adrPath,
+    "# ADR-0001\n\n## 1. Context\n\nBase ADR.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Decision\n\nTail.\n\nAccepted ADR decision.\n",
+  );
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "accepted spec + adr"]);
+  const specSha = git(repo, ["rev-parse", "HEAD"]);
+
+  // origin/main advances on section 1 of both files (non-overlapping with task's tail section)
+  git(repo, ["checkout", "main"]);
+  writeRel(
+    repo,
+    docPath,
+    "# Sample\n\n## 1. Base\n\nMain updated base.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Tail\n\nTail.\n",
+  );
+  writeRel(
+    repo,
+    adrPath,
+    "# ADR-0001\n\n## 1. Context\n\nMain updated ADR.\n\n## 2. Middle\n\nKeep middle.\n\n## 3. Decision\n\nTail.\n",
+  );
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "main advance"]);
+  const mainTip = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", mainTip]);
+
+  // Case 1: task merges main and drops its own spec changes (checkout --theirs on spec) -> task-changes-dropped
+  git(repo, ["checkout", "-b", "task-drop-spec", specSha]);
+  git(repo, ["merge", "--no-ff", "--no-commit", "main"]);
+  git(repo, ["checkout", mainTip, "--", docPath]);
+  git(repo, ["commit", "-m", "merge main dropping spec changes"]);
+  const dropSpecSha = git(repo, ["rev-parse", "HEAD"]);
+
+  const storeSpec = makeStore();
+  seedContract(storeSpec, { taskKey: "DEMO-1", specPath: docPath, specSha });
+  storeSpec.updateTask("DEMO-1", { node: "code", status: "running" });
+
+  const errSpec = await captureSpecGateErr(
+    verifySpecBeforeCodeGate({
+      taskKey: "DEMO-1",
+      role: "executor",
+      level: "medium",
+      store: storeSpec,
+      cmd,
+      repoRoot: repo,
+      baseSha: dropSpecSha,
+      workGraphMode: "strict",
+      approvalMode: "auto",
+    }),
+  );
+  assert.match(errSpec.message, /причина: task-changes-dropped/);
+  assert.equal(
+    errSpec.hint,
+    "bb orchestrator reject DEMO-1 --target spec --reason spec-drift-after-acceptance",
+  );
+
+  // Case 2: task merges main cleanly on spec, but drops its own ADR changes -> task-changes-dropped on ADR ('был изменен')
+  git(repo, ["checkout", "-b", "task-drop-adr", specSha]);
+  git(repo, ["merge", "--no-ff", "--no-commit", "main"]);
+  git(repo, ["checkout", mainTip, "--", adrPath]);
+  git(repo, ["commit", "-m", "merge main dropping adr changes"]);
+  const dropAdrSha = git(repo, ["rev-parse", "HEAD"]);
+
+  const storeAdr = makeStore();
+  storeAdr.insertTask({
+    taskKey: "DEMO-2",
+    projectId: "proj-demo",
+    coordinatorThreadId: "coord-demo",
+    route: "feature",
+    level: "medium",
+    confirmationMode: "auto",
+  });
+  storeAdr.saveSpecContract({
+    taskKey: "DEMO-2",
+    projectId: "proj-demo",
+    kind: "behavior_change",
+    specPath: docPath,
+    specSha,
+    isArchitectural: true,
+    adrPath,
+    approvalId: `appr:proj-demo:DEMO-2:${specSha}:1`,
+  });
+  storeAdr.updateTask("DEMO-2", { node: "code", status: "running" });
+
+  const errAdr = await captureSpecGateErr(
+    verifySpecBeforeCodeGate({
+      taskKey: "DEMO-2",
+      role: "executor",
+      level: "medium",
+      store: storeAdr,
+      cmd,
+      repoRoot: repo,
+      baseSha: dropAdrSha,
+      workGraphMode: "strict",
+      approvalMode: "auto",
+    }),
+  );
+  assert.match(errAdr.message, /файл ADR .* был изменен/);
+  assert.match(errAdr.message, /причина: task-changes-dropped/);
+  assert.equal(
+    errAdr.hint,
+    "bb orchestrator reject DEMO-2 --target spec --reason spec-drift-after-acceptance",
+  );
+});

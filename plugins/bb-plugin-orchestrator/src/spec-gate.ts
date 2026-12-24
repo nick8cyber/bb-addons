@@ -1849,17 +1849,19 @@ function strictSpecGateCauseSlug(cause?: string | null): string {
   ) {
     return "spec-review-not-proven";
   }
-  if (text.includes("changes") || text.includes("блокер")) {
-    return "spec-review-changes";
-  }
   if (
     text.includes("была изменена") ||
+    text.includes("был изменен") ||
+    text.includes("был изменён") ||
     text.includes("изменилась после") ||
     text.includes("дрейф") ||
     text.includes("drift") ||
     text.includes("после принятия")
   ) {
     return "spec-drift-after-acceptance";
+  }
+  if (text.includes("changes") || text.includes("блокер")) {
+    return "spec-review-changes";
   }
   if (
     text.includes("approvalid") ||
@@ -2198,11 +2200,12 @@ export async function verifySpecBeforeCodeGate(
     message: string,
     fallbackHint?: string,
     headSha?: string | null,
+    cause?: string | null,
   ): Promise<OrchestratorError> =>
     new OrchestratorError(
       "spec-gate-violation",
       message,
-      isAutoMode ? await autoSpecReviewHint(headSha, message) : fallbackHint,
+      isAutoMode ? await autoSpecReviewHint(headSha, cause ?? message) : fallbackHint,
     );
 
   // §31.9: Task waiting at owner_gate cannot launch code before owner decision
@@ -2866,10 +2869,12 @@ export async function verifySpecBeforeCodeGate(
             }
           }
           if (failedPaths.length > 0 && firstReject) {
+            const baseMessage = `spec-gate-violation: спецификация изменилась после одобрения: целевая базовая ветка изменилась (${prepSha} -> ${currentBaseSha}, принятая версия ${contract.specSha}), изменены документы: ${failedPaths.join(", ")}; требуется новая сверка`;
             throw await errorWithModeHint(
-              `spec-gate-violation: спецификация изменилась после одобрения: целевая базовая ветка изменилась (${prepSha} -> ${currentBaseSha}, принятая версия ${contract.specSha}), изменены документы: ${failedPaths.join(", ")}; требуется новая сверка; ${formatThreeWayRejectDiagnostic(firstReject)}`,
+              `${baseMessage}; ${formatThreeWayRejectDiagnostic(firstReject)}`,
               "Согласуй изменения спецификации заново перед запуском реализации",
               currentBaseSha,
+              baseMessage,
             );
           }
         }
@@ -2881,10 +2886,12 @@ export async function verifySpecBeforeCodeGate(
           if (threeWay.enabled) {
             const checkRes = await verifyGateDoc(sp, "spec", specFiles);
             if (!checkRes.ok) {
+              const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
               throw await errorWithModeHint(
-                `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha}); ${formatThreeWayRejectDiagnostic(checkRes)}`,
+                `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
                 "Согласуй изменения спецификации заново перед запуском реализации",
                 currentBaseSha,
+                baseMessage,
               );
             }
             continue;
@@ -2924,10 +2931,12 @@ export async function verifySpecBeforeCodeGate(
               );
             }
             if (!checkRes.ok) {
+              const baseMessage = `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha})`;
               throw await errorWithModeHint(
-                `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha}); ${formatThreeWayRejectDiagnostic(checkRes)}`,
+                `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
                 "Согласуй изменения ADR заново перед запуском реализации",
                 currentBaseSha,
+                baseMessage,
               );
             }
             continue;
@@ -3043,10 +3052,12 @@ export async function verifySpecBeforeCodeGate(
             remoteCache: bugfixRemoteCache,
           });
           if (!checkRes.ok) {
+            const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
             throw await errorWithModeHint(
-              `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha}); ${formatThreeWayRejectDiagnostic(checkRes)}`,
+              `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
               "Согласуй изменения спецификации заново перед запуском реализации",
               currentBaseSha,
+              baseMessage,
             );
           }
         }
@@ -4772,7 +4783,6 @@ function evaluateAdditiveHeaderLineMerge(params: {
   if (lb) allowedNoteRevs.add(lb.rev);
   if (ls) allowedNoteRevs.add(ls.rev);
   if (lt) allowedNoteRevs.add(lt.rev);
-  if (lr) allowedNoteRevs.add(lr.rev);
   const allowedNoteBits = buildAllowedMergeNoteBits(allowedNoteRevs);
 
   let noRenumber = false;
@@ -4912,6 +4922,10 @@ function evaluateAdditiveHeaderLineMerge(params: {
     lt.head === lr.head &&
     VALID_REV_NUM_RE.test(lr.rev)
   ) {
+    const alignedAllowedNoteRevs = new Set(allowedNoteRevs);
+    alignedAllowedNoteRevs.add(lr.rev);
+    const alignedAllowedNoteBits = buildAllowedMergeNoteBits(alignedAllowedNoteRevs);
+
     const verifyTailsDirect = (
       bTail: string,
       sTail: string,
@@ -4930,14 +4944,14 @@ function evaluateAdditiveHeaderLineMerge(params: {
             matchTokenSegmentsWithNotes(
               [[tokenizeHeaderLine(opt1), tokenizeHeaderLine(opt2)]],
               tokenizeHeaderLine(rTail),
-              allowedNoteBits,
+              alignedAllowedNoteBits,
             )
           ) {
             return true;
           }
         }
       }
-      return verifyAdditiveTokensThreeWay(bTail, sTail, tTail, rTail, allowedNoteBits);
+      return verifyAdditiveTokensThreeWay(bTail, sTail, tTail, rTail, alignedAllowedNoteBits);
     };
 
     const tailVariants: Array<[string, string, string, string]> = [
@@ -5531,9 +5545,7 @@ function cleanSegmentLineMatches(params: {
       : (expectedTok: string, actualTok: string) => expectedTok === actualTok;
 
     const ll = extractLeadingRevision(l, zone);
-    const lr = extractLeadingRevision(r, zone);
     if (!ll) {
-      if (lr) return false;
       return matchTokenSegmentsWithNotes(
         [[tokenizeHeaderLine(l)]],
         tokenizeHeaderLine(r),
@@ -5541,6 +5553,7 @@ function cleanSegmentLineMatches(params: {
         tokMatcher,
       );
     }
+    const lr = extractLeadingRevision(r, zone);
     if (!lr || ll.head !== lr.head) return false;
     const revOk =
       lr.rev === ll.rev ||
