@@ -50,11 +50,14 @@ export function errorJson(error: unknown): { ok: false; error: ErrorBody } {
   return { ok: false, error: toErrorBody(error) };
 }
 
-/** Only a structured SDK verdict proves the thread is gone. */
+/** Structural BB SDK error codes proving a thread does not exist (§46.1). */
+export const THREAD_GONE_CODES = ["not_found", "thread_not_found"] as const;
+
+const THREAD_GONE_CODE_SET: ReadonlySet<string> = new Set(THREAD_GONE_CODES);
+
+/** Only a structured SDK verdict proves the thread is gone (§46.1). */
 export function isThreadGoneError(e: unknown): boolean {
-  return (
-    typeof e === "object" &&
-    e !== null &&
-    (e as { code?: unknown }).code === "not_found"
-  );
+  if (typeof e !== "object" || e === null) return false;
+  const code = (e as { code?: unknown }).code;
+  return typeof code === "string" && THREAD_GONE_CODE_SET.has(code);
 }

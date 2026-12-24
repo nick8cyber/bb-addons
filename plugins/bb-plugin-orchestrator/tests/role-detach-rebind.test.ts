@@ -10,6 +10,7 @@ import {
   makeQueueEntry,
 } from "@get-bb/plugin-sdk/testing";
 import { makeTempDir } from "./helpers/temp.js";
+import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 import {
   CoordinatorWorktreeStore,
   DelegationStore,
@@ -40,8 +41,7 @@ const ok = (payload?: unknown): BbCliResult => ({
   stderr: "",
 });
 
-const notFoundErr = () =>
-  Object.assign(new Error("thread not found"), { code: "not_found" });
+const notFoundErr = (code?: string) => makeBbThreadGoneError(code);
 
 function makeDb(t: TestContext) {
   const db = new Database(":memory:");
@@ -2690,6 +2690,197 @@ test("PLUG-553 review regression (8): helper notifyOnce re-reads store.helper(r.
           "notified_at must remain null when caller is detached",
         );
       }
+    });
+  }
+});
+
+// ── PLUG-557 (§46.3 п.3 & п.4): confirmed thread absence in coordinator rebind ──
+
+test("PLUG-557 (§46.3 п.3/4): deleted candidate without thread_facts.project_id -> rebound for thread_not_found and legacy not_found; network/plugin_not_found/500 -> deferred", async (t) => {
+  for (const goneCode of ["thread_not_found", "not_found"] as const) {
+    await t.test(`deleted candidate (${goneCode}) without thread_facts.project_id -> rebound`, async (t) => {
+      const { store } = makeDb(t);
+      const ORPHAN = "thr_orphan_557";
+      const DELETED_CAND = "thr_deleted_cand_557";
+      const LIVE_COORD = "thr_live_coord_557";
+
+      store.setThreadRole(ORPHAN, "none", "owner");
+      const del = store.insert({
+        taskKey: "PLUG-557-A",
+        coordinatorThreadId: ORPHAN,
+        projectId: PROJECT,
+        level: "simple",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+      });
+
+      // Candidate 1: deleted thread with role=orchestrator and NO thread_facts.project_id!
+      store.setThreadRole(DELETED_CAND, "orchestrator", "owner");
+      assert.equal(store.threadFacts(DELETED_CAND)?.projectId ?? null, null);
+      // Candidate 2: the single live visible root orchestrator of PROJECT.
+      store.setThreadRole(LIVE_COORD, "orchestrator", "owner");
+
+      const sends: string[] = [];
+      const warnings: string[] = [];
+      const rebinder = createCoordinatorRebinder({
+        store,
+        bbCli: { run: async () => ok() },
+        threads: {
+          get: async ({ threadId }) => {
+            if (threadId === DELETED_CAND) throw notFoundErr(goneCode);
+            if (threadId === LIVE_COORD) {
+              return {
+                id: LIVE_COORD,
+                status: "idle",
+                projectId: PROJECT,
+                visibility: "visible",
+                parentThreadId: null,
+                sourceThreadId: null,
+                originPluginId: null,
+                title: "Live Coord",
+              };
+            }
+            if (threadId === ORPHAN) {
+              return {
+                id: ORPHAN,
+                status: "idle",
+                projectId: PROJECT,
+                visibility: "visible",
+                parentThreadId: null,
+                sourceThreadId: null,
+                originPluginId: null,
+                title: "Detached Coord",
+              };
+            }
+            throw notFoundErr(goneCode);
+          },
+          send: async ({ threadId }) => {
+            sends.push(threadId);
+            return {};
+          },
+        },
+        log: { warn: (msg) => warnings.push(msg) },
+        now: () => AT,
+      });
+
+      const res = await rebinder.rebindProjectCoordinatorWork({
+        projectId: PROJECT,
+        trigger: "reconcile",
+        threadId: null,
+      });
+      assert.equal(res.outcome, "rebound");
+      assert.equal(res.toThreadId, LIVE_COORD);
+      assert.equal(store.get(del.id)?.coordinator_thread_id, LIVE_COORD);
+      assert.deepEqual(sends, [LIVE_COORD]);
+      assert.equal(
+        warnings.filter((w) => w.includes("rebind candidate read")).length,
+        0,
+        `expected no rebind candidate read warning, got: ${warnings.join("; ")}`,
+      );
+
+      const events = store
+        .listEvents("coordinator.rebind")
+        .map((e) => JSON.parse(e.payload) as { outcome: string; candidates: number; toThreadId: string });
+      assert.equal(events.length, 1);
+      assert.equal(events[0]!.outcome, "rebound");
+      assert.equal(events[0]!.candidates, 1);
+      assert.equal(events[0]!.toThreadId, LIVE_COORD);
+    });
+  }
+
+  const transientCases: Array<{ label: string; makeErr: () => Error }> = [
+    {
+      label: "network ECONNRESET",
+      makeErr: () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    },
+    {
+      label: "foreign 404 plugin_not_found",
+      makeErr: () => makeBbThreadGoneError("plugin_not_found"),
+    },
+    {
+      label: "HTTP 500",
+      makeErr: () => {
+        const err = new Error("HTTP 500: Internal Server Error");
+        err.name = "BbHttpError";
+        return Object.assign(err, {
+          code: "internal_error",
+          status: 500,
+          body: { code: "internal_error", message: "Internal Server Error" },
+        });
+      },
+    },
+  ];
+
+  for (const { label, makeErr } of transientCases) {
+    await t.test(`transient candidate failure (${label}) -> deferred`, async (t) => {
+      const { store } = makeDb(t);
+      const ORPHAN = "thr_orphan_557_t";
+      const BAD_CAND = "thr_bad_cand_557";
+      const LIVE_COORD = "thr_live_coord_557_t";
+
+      store.setThreadRole(ORPHAN, "none", "owner");
+      const del = store.insert({
+        taskKey: "PLUG-557-T",
+        coordinatorThreadId: ORPHAN,
+        projectId: PROJECT,
+        level: "simple",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+      });
+      store.setThreadRole(BAD_CAND, "orchestrator", "owner");
+      store.setThreadRole(LIVE_COORD, "orchestrator", "owner");
+
+      const sends: string[] = [];
+      const rebinder = createCoordinatorRebinder({
+        store,
+        bbCli: { run: async () => ok() },
+        threads: {
+          get: async ({ threadId }) => {
+            if (threadId === BAD_CAND) throw makeErr();
+            if (threadId === LIVE_COORD) {
+              return {
+                id: LIVE_COORD,
+                status: "idle",
+                projectId: PROJECT,
+                visibility: "visible",
+                parentThreadId: null,
+                sourceThreadId: null,
+                originPluginId: null,
+                title: "Live Coord",
+              };
+            }
+            if (threadId === ORPHAN) {
+              return {
+                id: ORPHAN,
+                status: "idle",
+                projectId: PROJECT,
+                visibility: "visible",
+                parentThreadId: null,
+                sourceThreadId: null,
+                originPluginId: null,
+                title: "Detached Coord",
+              };
+            }
+            throw notFoundErr();
+          },
+          send: async ({ threadId }) => {
+            sends.push(threadId);
+            return {};
+          },
+        },
+        now: () => AT,
+      });
+
+      const res = await rebinder.rebindProjectCoordinatorWork({
+        projectId: PROJECT,
+        trigger: "reconcile",
+        threadId: null,
+      });
+      assert.equal(res.outcome, "deferred");
+      assert.equal(store.get(del.id)?.coordinator_thread_id, ORPHAN, "rows must stay unchanged");
+      assert.equal(sends.length, 0, "no threads may be woken on deferred");
     });
   }
 });

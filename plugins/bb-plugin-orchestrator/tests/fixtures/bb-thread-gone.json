@@ -1,0 +1,16 @@
+{
+  "bbVersion": "0.52.0",
+  "call": "threads.get",
+  "cliCommand": "bb thread get thr_deleted --json",
+  "status": 404,
+  "error": {
+    "name": "BbHttpError",
+    "message": "HTTP 404: Thread not found",
+    "code": "thread_not_found",
+    "status": 404,
+    "body": {
+      "code": "thread_not_found",
+      "message": "Thread not found"
+    }
+  }
+}

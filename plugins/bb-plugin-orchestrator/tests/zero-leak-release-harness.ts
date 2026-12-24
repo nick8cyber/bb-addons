@@ -12,6 +12,7 @@ import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { CmdRunner } from "../src/cmd.js";
 import type { ThreadFacts } from "../src/agent-config.js";
 import { makeTempDir } from "./helpers/temp.js";
+import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 export const ZL_COORD: ThreadFacts = {
@@ -348,12 +349,9 @@ export function zlMakeDeps(repo: string, overrides: Partial<{
             },
     send: async (a: { threadId: string; input: unknown[] }) => {
       if (overrides.sendThreadGone) {
-        // ревью заход 4 (Н5): SDK отвечает PluginRpcCallError c
-        // code "not_found" — текст сообщения роли не играет.
-        throw Object.assign(
-          new Error(`thread not found: ${a.threadId}`),
-          { code: "not_found", status: 404 },
-        );
+        // §46.3 п.3: заглушка отвечает формой BbHttpError из фикстуры BB 0.52
+        // (code: "thread_not_found") — текст сообщения роли не играет.
+        throw makeBbThreadGoneError();
       }
       if (sendFailsLeft > 0) {
         sendFailsLeft--;

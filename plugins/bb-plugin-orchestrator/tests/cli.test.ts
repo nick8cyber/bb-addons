@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSy
 import { join } from "node:path";
 import test from "node:test";
 import { makeTempDir } from "./helpers/temp.js";
+import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
@@ -1095,6 +1096,101 @@ test("PLUG-495 §35.9: CLI end-to-end async spawn (environmentId: null) succeeds
       assert.equal(body.error.details?.envId, "env_async_fail");
       assert.deepEqual(stopped, ["thr_async_fail", "thr_async_fail"]);
       assert.deepEqual(archived, ["thr_async_fail", "thr_async_fail"]);
+    }
+
+    // Part C (§46.3 п.5): threads.get throws BbHttpError thread_not_found (and legacy not_found) -> env-gone;
+    // foreign 404 plugin_not_found is transient and retried on the next poll instead of aborting with env-gone.
+    for (const goneCode of ["thread_not_found", "not_found"] as const) {
+      const stopped: string[] = [];
+      const archived: string[] = [];
+      const tid = `thr_async_gone_${goneCode}`;
+      const host = await hostWith(
+        { coordinatorWorktrees: "on" },
+        fakeCli().cli,
+        {
+          projects: { list: async () => [projectEntry("proj_main", repo)] },
+          threads: {
+            spawn: async () => ({ id: tid, environmentId: null }),
+            get: async () => {
+              throw makeBbThreadGoneError(goneCode);
+            },
+            stop: async (a: { threadId: string }) => {
+              stopped.push(a.threadId);
+            },
+            archive: async (a: { threadId: string }) => {
+              archived.push(a.threadId);
+            },
+            list: async () => [],
+            update: async () => ({}),
+          },
+          system: { config: async () => ({ primaryHostId: "host_1" }) },
+        },
+        undefined,
+        cmd,
+      );
+
+      const resJson = await host.harness.runCli(["worktree", "create", "--json"], {
+        cwd: repo,
+      });
+      assert.equal(resJson.exitCode, 1);
+      const body = JSON.parse(resJson.stdout) as {
+        ok: boolean;
+        error: { code: string; details?: { threadId?: string } };
+      };
+      assert.equal(body.error.code, "env-gone");
+      assert.equal(body.error.details?.threadId, tid);
+      assert.deepEqual(stopped, [tid]);
+      assert.deepEqual(archived, [tid]);
+    }
+
+    {
+      let calls = 0;
+      const host = await hostWith(
+        { coordinatorWorktrees: "on" },
+        fakeCli((args) => {
+          if (args.join(" ") === "environment show env_async --json") {
+            return ok(
+              JSON.stringify({
+                id: "env_async",
+                projectId: "proj_main",
+                hostId: "host_1",
+                path: wtDir,
+                branchName: "bb/coordinator-thr_async",
+                mergeBaseBranch: "origin/main",
+                status: "ready",
+                managed: true,
+                environmentProviderId: "git-worktree",
+                lifecycle: { phase: "active" },
+              }),
+            );
+          }
+          return undefined;
+        }).cli,
+        {
+          projects: { list: async () => [projectEntry("proj_main", repo)] },
+          threads: {
+            spawn: async () => ({ id: "thr_async_retry", environmentId: null }),
+            get: async () => {
+              calls += 1;
+              if (calls === 1) throw makeBbThreadGoneError("plugin_not_found");
+              return { id: "thr_async_retry", environmentId: "env_async", status: "running" };
+            },
+            stop: async () => {},
+            archive: async () => {},
+            list: async () => [],
+            update: async () => ({}),
+          },
+          system: { config: async () => ({ primaryHostId: "host_1" }) },
+        },
+        undefined,
+        cmd,
+      );
+
+      const res = await host.harness.runCli(["worktree", "create", "--json"], {
+        cwd: repo,
+      });
+      assert.equal(res.exitCode, 0, res.stderr || res.stdout);
+      assert.equal(calls, 2);
     }
   });
 });

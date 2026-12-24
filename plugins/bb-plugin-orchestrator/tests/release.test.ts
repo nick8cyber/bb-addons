@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
+import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
@@ -597,8 +598,8 @@ function makeDeps(repo: string, overrides: Partial<{
   /** r10 п.5 (ревью заход 4 Н5): ошибка, которой бросают первые N
    * send'ов (по умолчанию «send failed (test)»). */
   sendError?: () => Error;
-  /** r10 п.5: тред координатора удалён — send всегда «not found». */
-  sendThreadGone?: boolean;
+  /** r10 п.5 (§46.3): тред координатора удалён — send бросает BbHttpError (по умолчанию thread_not_found из фикстуры; строка задаёт конкретный код, например "not_found"). */
+  sendThreadGone?: boolean | string;
   presetEnvironmentKind?: string;
 }> = {}) {
   const db = new Database(":memory:");
@@ -766,11 +767,12 @@ function makeDeps(repo: string, overrides: Partial<{
             },
     send: async (a: { threadId: string; input: unknown[] }) => {
       if (overrides.sendThreadGone) {
-        // ревью заход 4 (Н5): SDK отвечает PluginRpcCallError c
-        // code "not_found" — текст сообщения роли не играет.
-        throw Object.assign(
-          new Error(`thread not found: ${a.threadId}`),
-          { code: "not_found", status: 404 },
+        // §46.3 п.3: заглушка отвечает формой BbHttpError из фикстуры BB 0.52
+        // (по умолчанию code: "thread_not_found"; строка — для проверки старого "not_found").
+        throw makeBbThreadGoneError(
+          typeof overrides.sendThreadGone === "string"
+            ? overrides.sendThreadGone
+            : undefined,
         );
       }
       if (sendFailsLeft > 0) {
@@ -6550,6 +6552,45 @@ test("r10 п.5: тред координатора удалён — текст к
   comments.length = 0;
   await pumpReleases(deps);
   assert.equal(sent.length + comments.length, 0, "досмотр молчит");
+});
+
+test("PLUG-557 (§46.3 п.3/5): deliverReleaseNotice — thread_not_found и старый not_found уходят комментарием с notified_at, plugin_not_found повторяется", async () => {
+  // 1. Legacy code "not_found" (BbHttpError shape) -> same outcome as default thread_not_found.
+  {
+    const { repo } = makeRepo();
+    const { deps, store, sent, comments } = makeDeps(repo, {
+      auditVerdict: APPROVE,
+      sendThreadGone: "not_found",
+    });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    await auditDone(deps, store);
+    const rel = store.releasesByStatuses(["published"])[0]!;
+    assert.equal(sent.length, 0);
+    assert.ok(comments.some((c) => /выложено PLUG-1:/.test(c)));
+    assert.ok(rel.notified_at! > 0);
+  }
+
+  // 2. Foreign 404 code "plugin_not_found" -> transient retry, notified_at stays null, no task comment.
+  {
+    const { repo } = makeRepo();
+    const { deps, store, sent, comments } = makeDeps(repo, {
+      auditVerdict: APPROVE,
+      sendFails: 1,
+      sendError: () => makeBbThreadGoneError("plugin_not_found"),
+    });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    await auditDone(deps, store);
+    const rel = store.releasesByStatuses(["published"])[0]!;
+    assert.equal(sent.length, 0);
+    assert.ok(
+      !comments.some((c) => /выложено PLUG-1:/.test(c)),
+      "plugin_not_found must not fall back to task comment",
+    );
+    assert.equal(rel.notified_at, null, "notified_at must stay null for retry");
+    await pumpReleases(deps);
+    assert.equal(sent.filter((m) => /выложено PLUG-1:/.test(m)).length, 1);
+    assert.ok(store.getRelease(rel.id)!.notified_at! > 0);
+  }
 });
 
 test("r10 п.5: отказ аудита при сбое send — переотправлен досмотром", async () => {

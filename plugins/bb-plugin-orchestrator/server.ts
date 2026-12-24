@@ -10068,11 +10068,7 @@ export async function createPlugin(
                 })) as CoordinatorThreadSnapshot | null;
                 return thr ?? null;
               } catch (e) {
-                if (
-                  typeof e === "object" &&
-                  e !== null &&
-                  (e as { code?: unknown }).code === "not_found"
-                ) {
+                if (isThreadGoneError(e)) {
                   return null;
                 }
                 throw e;

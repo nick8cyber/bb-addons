@@ -5913,10 +5913,10 @@ export interface ReleaseNoticeDeps {
  * the claimResultDelivery protocol) is retaken by the next tick. A
  * gone coordinator thread is not an eternal retry: the text lands as
  * a task comment and the notice is confirmed (spec п.5). */
-/** §2 r10 п.5 (ревью PLUG-244 заход 4, Н5): «тред не найден» — только
- * по коду ошибки SDK (`experimental_PluginRpcCallError.code ===
- * "not_found"`), не по тексту сообщения: ENOTFOUND/DNS и чужой 404 —
- * временный сбой с обычным повтором, а не комментарий в задачу. */
+/** §2 п.5 (см. §46.1): подтверждённое отсутствие треда определяется только
+ * структурным кодом ошибки SDK (`isThreadGoneError`), не по тексту сообщения:
+ * ENOTFOUND/DNS и чужой 404 — временный сбой с обычным повтором, а не
+ * комментарий в задачу. */
 export async function deliverReleaseNotice(
   deps: ReleaseNoticeDeps,
   row: ReleaseRow,

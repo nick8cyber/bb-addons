@@ -7,6 +7,7 @@ import type { CoordinatorFailoverConfig, Policy } from "../src/policy.js";
 import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
 import { KeepAliveService } from "../src/keepalive.js";
 import { T_RU } from "../src/i18n/index.js";
+import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 import {
   createWatchdog,
   noteCoordinatorFailoverPolicy,
@@ -26,7 +27,7 @@ const ok = (payload?: unknown): BbCliResult => ({
   exitCode: 0, stdout: payload === undefined ? "" : JSON.stringify(payload), stderr: "",
 });
 const failed = (): BbCliResult => ({ exitCode: 1, stdout: "", stderr: "command failed" });
-const gone = () => Object.assign(new Error("thread unavailable"), { code: "not_found" });
+const gone = (code?: string) => makeBbThreadGoneError(code);
 const event = (type: string, createdAt = AT, data?: Record<string, unknown>, seq = 1): WatchdogThreadEvent =>
   ({ type, createdAt, data, seq });
 
@@ -663,17 +664,27 @@ test("PLUG-523 (C4/C5) only a new completed clean turn proves recovery from an o
 
 test("PLUG-523 (C5) drops dead coordinator locks using structured absence without reading journals", async (t) => {
   for (const state of ["detected", "blocked", "failed"]) {
-    for (const kind of ["not_found", "archived", "deleted", "network"]) {
+    for (const kind of ["thread_not_found", "not_found", "archived", "deleted", "network", "plugin_not_found"]) {
       await t.test(state + " " + kind, async (t) => {
         const h = harness(t);
         h.seedLock(state, { selfStopped: true });
         h.root.status = "idle";
-        if (kind === "not_found") h.setGetError(gone());
+        if (kind === "thread_not_found") h.setGetError(gone());
+        if (kind === "not_found") h.setGetError(gone("not_found"));
         if (kind === "archived") h.root.archivedAt = AT;
         if (kind === "deleted") h.root.deletedAt = AT;
         if (kind === "network") h.setGetError(new Error("not found or archived"));
+        if (kind === "plugin_not_found") h.setGetError(gone("plugin_not_found"));
         await h.scan();
-        assert.equal(h.lock() === null, kind !== "network");
+        const transient = kind === "network" || kind === "plugin_not_found";
+        assert.equal(h.lock() === null, !transient);
+        if (!transient) {
+          assert.equal(
+            h.warnings.filter((w) => w.includes("coordinator failover:")).length,
+            0,
+            `expected no coordinator failover warning for ${kind}, got: ${h.warnings.join("; ")}`,
+          );
+        }
         assert.ok(!h.calls.includes("events:" + ROOT));
         assert.ok(!h.calls.includes("stop:" + ROOT));
         assert.equal(h.handoffs().length, 0);
@@ -948,4 +959,73 @@ test("PLUG-553 (§43.7 п.5) child appearing after step 7.3 still detaches and s
   assert.equal(payload.reason, "quota");
   assert.equal("archived" in payload, false);
   assert.deepEqual(pushes, [T_RU("wd.coordFailoverChildrenLeft")]);
+});
+
+test("PLUG-557 (§46.3 п.3/5): failover updatePluginMetadata treats thread_not_found and legacy not_found as gone without warning; plugin_not_found stays transient", async (t) => {
+  for (const goneCode of ["thread_not_found", "not_found"] as const) {
+    await t.test(`step 7.4 finishCoordinatorFailover ignores ${goneCode}`, async (t) => {
+      const h = harness(t);
+      h.setMetadataError((tid) => (tid === ROOT ? gone(goneCode) : undefined));
+      await h.fail();
+      assert.equal(h.lock()?.state, "done");
+      assert.equal(h.payloads("coordinator.failover").length, 1);
+      assert.equal(
+        h.warnings.filter((w) => w.includes("coordinator failover")).length,
+        0,
+        `expected no coordinator failover warning, got: ${h.warnings.join("; ")}`,
+      );
+    });
+
+    await t.test(`step 6.5 intermediate successor cleanup ignores ${goneCode}`, async (t) => {
+      const h = harness(t, { chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+      const interim = "thr_interim_gone_" + goneCode;
+      h.threads.set(interim, {
+        id: interim, status: "idle", projectId: PROJECT, providerId: "agy",
+        createdAt: AT, visibility: "visible", parentThreadId: null,
+      });
+      h.setMetadataError((tid) => (tid === interim ? gone(goneCode) : undefined));
+      let attempt = 0;
+      h.setHandoff(async (provider) => {
+        attempt++;
+        if (attempt === 1) {
+          h.history.unshift({
+            sourceThreadId: ROOT, targetThreadId: interim, at: AT, targetProvider: provider, verification: "failed",
+          });
+        } else {
+          h.history.unshift({
+            sourceThreadId: ROOT, targetThreadId: NEXT, at: AT, targetProvider: provider,
+          });
+        }
+        return ok();
+      });
+      await h.fail();
+      assert.equal(h.lock()?.state, "done");
+      assert.equal(h.payloads("coordinator.failover_blocked").length, 0);
+      assert.equal(
+        h.warnings.filter((w) => w.includes("coordinator failover")).length,
+        0,
+        `expected no coordinator failover warning, got: ${h.warnings.join("; ")}`,
+      );
+    });
+  }
+
+  await t.test("step 6.5 intermediate successor cleanup treats plugin_not_found as transient failure", async (t) => {
+    const h = harness(t, { chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+    const interim = "thr_interim_plugin_404";
+    h.threads.set(interim, {
+      id: interim, status: "idle", projectId: PROJECT, providerId: "agy",
+      createdAt: AT, visibility: "visible", parentThreadId: null,
+    });
+    h.setMetadataError((tid) => (tid === interim ? gone("plugin_not_found") : undefined));
+    h.setHandoff(async () => {
+      h.history.unshift({
+        sourceThreadId: ROOT, targetThreadId: interim, at: AT, targetProvider: "agy", verification: "failed",
+      });
+      return ok();
+    });
+    await h.fail();
+    assert.equal(h.lock()?.state, "failed");
+    assert.equal(h.lock()?.reason, "intermediate-cleanup-failed");
+    assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
+  });
 });
