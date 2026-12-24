@@ -16,6 +16,7 @@ import {
   mkdirSync,
   readFileSync,
   symlinkSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -936,14 +937,58 @@ test("§3.2 п.2 шаг 6: an owner SIGKILLed inside the control section — the
 test("§3.2 п.2 шаг 6: the heartbeat refreshes acquiredAt of its own lock during a long section", async () => {
   const { wt } = worktreeTarget();
   const lockPath = join((await resolveTargetGitDir(wt))!, SANDBOX_APPLY_LOCK_NAME);
+  let clock = 1_000_000;
   const res = await withCrossProcessApplyLock(wt, async () => {
-    const first = JSON.parse(readFileSync(lockPath, "utf8"));
-    await new Promise((r) => setTimeout(r, 120));
-    const later = JSON.parse(readFileSync(lockPath, "utf8"));
+    const first = JSON.parse(readFileSync(lockPath, "utf8")) as {
+      nonce: string;
+      acquiredAt: number;
+    };
+    clock = first.acquiredAt + 1_000;
+    const later = await new Promise<{ nonce: string; acquiredAt: number }>((resolve, reject) => {
+      let settled = false;
+      let watcher: ReturnType<typeof watch> | null = null;
+      const done = (val?: { nonce: string; acquiredAt: number }, err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(deadline);
+        try {
+          watcher?.close();
+        } catch {
+          /* ignore */
+        }
+        if (err) reject(err);
+        else resolve(val!);
+      };
+      const check = () => {
+        try {
+          const cur = JSON.parse(readFileSync(lockPath, "utf8")) as {
+            nonce: string;
+            acquiredAt: number;
+          };
+          if (cur.acquiredAt > first.acquiredAt) done(cur);
+        } catch {
+          /* lock may be absent/mid-replace; keep waiting for atomic rename */
+        }
+      };
+      try {
+        watcher = watch(dirname(lockPath), () => check());
+        watcher.on("error", () => undefined);
+      } catch {
+        /* polling fallback below covers platforms where fs.watch is unavailable */
+      }
+      const poll = setInterval(check, 20);
+      const deadline = setTimeout(
+        () => done(undefined, new Error("heartbeat did not refresh acquiredAt in time")),
+        20_000,
+      );
+      check();
+    });
     return { first, later };
-  }, { ttlMs: 90, heartbeatMs: 20 });
+  }, { ttlMs: 300, heartbeatMs: 50, now: () => clock });
   assert.ok(res.ok);
   assert.equal(res.value.later.nonce, res.value.first.nonce);
+  assert.equal(res.value.later.acquiredAt, res.value.first.acquiredAt + 1_000);
   assert.ok(res.value.later.acquiredAt > res.value.first.acquiredAt);
   assert.equal(existsSync(lockPath), false);
 });

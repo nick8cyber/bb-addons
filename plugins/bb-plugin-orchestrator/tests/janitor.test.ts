@@ -9859,12 +9859,24 @@ function plug500SeedFastWorld(
   });
 }
 
+const plug500LoadResilientCmd: CmdRunner = {
+  run: (file, args, opts) =>
+    realCmd.run(file, args, {
+      ...opts,
+      timeoutMs: Math.max(opts?.timeoutMs ?? 0, 180_000),
+    }),
+};
+
 async function plug500AssertReportPath(
   w: ReturnType<typeof makeWorld>,
   reason: "zero-commit-ready" | "merged-ready",
 ) {
   const report = await w.jan.run({ dryRun: true });
-  assert.equal(report.readyItems.length, 3);
+  assert.equal(
+    report.readyItems.length,
+    3,
+    `dryRun expected 3 ready items, got ${report.readyItems.length} (kept=${JSON.stringify(report.kept)}, errors=${JSON.stringify(report.errors)}, skipped=${report.skipped ?? "none"})`,
+  );
   assert.ok(report.readyItems.every((item) => item.reason === reason));
 }
 
@@ -9879,6 +9891,7 @@ async function plug500RunP1a(pathKind: "fast" | "cascade") {
     threads: plug500Threads(envs, clock),
     clock,
     config: CFG({ deleteBranches: false }),
+    cmd: plug500LoadResilientCmd,
     onArchive: (threadId) => {
       const path = plug500ThreadPath(envs, threadId);
       if (path) rmSync(path, { recursive: true, force: true });
@@ -9891,7 +9904,11 @@ async function plug500RunP1a(pathKind: "fast" | "cascade") {
     pathKind === "fast" ? "zero-commit-ready" : "merged-ready",
   );
   const res = await w.jan.run();
-  assert.equal(res.removedCopies, 3);
+  assert.equal(
+    res.removedCopies,
+    3,
+    `apply expected 3 removed copies, got ${res.removedCopies} (kept=${JSON.stringify(res.kept)}, errors=${JSON.stringify(res.errors)}, skipped=${res.skipped ?? "none"})`,
+  );
   assert.equal(res.kept["nested-worktree"], undefined);
   assert.equal(w.archivedCalls.length, 3);
 }
