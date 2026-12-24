@@ -42,6 +42,7 @@ import { isThreadGoneError, OrchestratorError } from "./errors.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
 import {
   runReleaseChecksWithPool,
+  checksFailedNotice,
   verifyLocalPrePublishIntegrity,
 } from "./release-checks.js";
 import {
@@ -91,6 +92,7 @@ import {
   type ScanFinding,
 } from "./scan.js";
 import {
+  DEFAULT_CHECKS_NICE,
   DEFAULT_PR_BODY,
   DEFAULT_TIMING,
   applyEffectiveReleasePublic,
@@ -462,6 +464,7 @@ interface TaskShow {
 }
 
 export interface ReleaseInput {
+  signal?: AbortSignal;
   taskKey: string;
   caller: ThreadFacts;
   noDocs?: string;
@@ -2057,13 +2060,14 @@ async function defaultFindNice(): Promise<string | null> {
   return null;
 }
 
-/** §2 r11.22 (PLUG-483): построение argv команды checks с nice -n (19 − prio). */
+/** §2 r11.22 (PLUG-483): построение argv команды checks с nice -n (target − prio). */
 export function niceCheckArgv(
   baseArgv: readonly string[],
   niceBin: string | null,
   currentPriority: number,
+  targetPriority = DEFAULT_CHECKS_NICE,
 ): string[] {
-  const delta = 19 - currentPriority;
+  const delta = targetPriority - currentPriority;
   if (!niceBin || !Number.isFinite(delta) || delta <= 0) {
     return [...baseArgv];
   }
@@ -2264,6 +2268,7 @@ async function runProjectChecks(
   checksMinutes: number,
   releaseId: number,
   taskKey: string,
+  checksNice: number,
 ): Promise<void> {
   if (checks.length === 0) return;
 
@@ -2285,7 +2290,7 @@ async function runProjectChecks(
   let cgroupEnabled = cgroupInfo.enabled;
   let cgroupWarned = false;
 
-  let niceMode: "19" | "setPriority" | "off" = "off";
+  let niceMode: number | "setPriority" | "off" = "off";
   let niceBin: string | null = null;
   let currentPriority: number | null = null;
   let setPriorityEnabled = false;
@@ -2296,12 +2301,12 @@ async function runProjectChecks(
 
   try {
     currentPriority = getPriorityFn();
-    if (currentPriority >= 19) {
-      niceMode = "19";
+    if (currentPriority >= checksNice) {
+      niceMode = checksNice;
     } else {
       niceBin = await findNiceFn();
       if (niceBin) {
-        niceMode = "19";
+        niceMode = checksNice;
       } else {
         niceMode = "setPriority";
         setPriorityEnabled = true;
@@ -2367,7 +2372,7 @@ async function runProjectChecks(
     const recordArgv = ["/bin/sh", "-c", check];
     const spawnArgv =
       currentPriority !== null
-        ? niceCheckArgv(recordArgv, niceBin, currentPriority)
+        ? niceCheckArgv(recordArgv, niceBin, currentPriority, checksNice)
         : recordArgv;
     const runRow = deps.store.startCheckCommandRun(
       releaseId,
@@ -2535,7 +2540,7 @@ async function runProjectChecks(
       clearOutputFlushTimer();
       const tail = maskCommandOutput((e as Error).message);
       deps.store.finishCommandRun(runRow.id, "failed", 127, tail, now());
-      deps.store.failReleaseIfAuditing(releaseId, tail);
+      deps.store.failReleaseIfAuditing(releaseId, tail, checksFailedNotice(t, taskKey, tail));
       const cur = deps.store.getRelease(releaseId);
       throw new OrchestratorError("release-refused", cur?.error ?? tail);
     }
@@ -2591,7 +2596,7 @@ async function runProjectChecks(
     try {
       if (setPriorityEnabled && active.pid > 0) {
         try {
-          setPriorityFn(active.pid, 19);
+          setPriorityFn(active.pid, checksNice);
         } catch (e) {
           const code = (e as NodeJS.ErrnoException)?.code;
           if (code !== "ESRCH") {
@@ -2739,7 +2744,7 @@ async function runProjectChecks(
           ? failureError()
           : t("rel.procLeftoverWarn", { command: check, count: leftoverCount });
       if (timedOut || res.code !== 0) {
-        deps.store.failReleaseIfAuditing(releaseId, errMsg);
+        deps.store.failReleaseIfAuditing(releaseId, errMsg, checksFailedNotice(t, taskKey, errMsg));
       }
       throw new OrchestratorError("release-refused", errMsg);
     }
@@ -2780,13 +2785,13 @@ async function runProjectChecks(
 
     if (timedOut) {
       const errMsg = timeoutError();
-      deps.store.failReleaseIfAuditing(releaseId, errMsg);
+      deps.store.failReleaseIfAuditing(releaseId, errMsg, checksFailedNotice(t, taskKey, errMsg));
       throw new OrchestratorError("release-refused", errMsg);
     }
 
     if (res.code !== 0) {
       const errMsg = failureError();
-      deps.store.failReleaseIfAuditing(releaseId, errMsg);
+      deps.store.failReleaseIfAuditing(releaseId, errMsg, checksFailedNotice(t, taskKey, errMsg));
       throw new OrchestratorError("release-refused", errMsg);
     }
   }
@@ -5142,6 +5147,7 @@ async function runReleaseSteps(
             project.timing.checksMinutes,
             release.id,
             input.taskKey,
+            project.checksNice,
           ),
         formatCheckFailure,
         t,
@@ -5577,7 +5583,8 @@ async function runReleaseSteps(
     // ADR-0049 п.0.3 вторая линия: a concurrent first dispatch won the
     // partial unique index at the step-5 audit insert — map the raw
     // sqlite error to the step-1 refusal instead of leaking it.
-    if (/UNIQUE constraint/.test(message(e))) {
+    const curRel = deps.store.getRelease(release.id) ?? release;
+    if (curRel.stage !== "checks" && /UNIQUE constraint/.test(message(e))) {
       const winner = deps.store.activeByTaskKey(taskKey);
       deps.store.failReleaseIfAuditing(release.id, "task-already-delegated");
       throw new OrchestratorError(
@@ -5602,7 +5609,6 @@ async function runReleaseSteps(
     if (dispatchCode === "dispatch-unknown" || dispatchCode === "spawn-schema-rejected") {
       throw e;
     }
-    const curRel = deps.store.getRelease(release.id) ?? release;
     const auditDelId = curRel.audit_delegation_id ?? release.audit_delegation_id;
     const isAuditDispatchFail =
       auditDelId != null &&
@@ -5615,12 +5621,26 @@ async function runReleaseSteps(
       : isAuditDispatchFail
         ? t("rel.auditDispatchFailed")
         : message(e).slice(0, 400);
-    const transitioned = deps.store.failReleaseIfAuditing(release.id, failure);
+    const transitioned = deps.store.failReleaseIfAuditing(
+      release.id,
+      failure,
+      curRel.stage === "checks" ? checksFailedNotice(t, taskKey, failure) : undefined,
+    );
     if (
       executor.merge_status !== "merged" &&
       !deps.store.releaseHasRunningChecks(release.id)
     ) {
       deps.store.clearReleaseWorktreePath(release.id);
+    }
+    const failed = deps.store.getRelease(release.id);
+    if (failed?.status === "failed" && failed.notice_kind === "checks-failed" && failed.notice_text) {
+      if (input.signal && !input.signal.aborted) {
+        await commentOnTask(deps, taskKey, failed.notice_text);
+        deps.store.confirmReleaseNotify(failed.id, failed.notice_text);
+      } else {
+        deps.store.releaseReleaseNotify(failed.id);
+        await deliverReleaseNotice(deps, failed);
+      }
     }
     // Если отказ уже записан (сторож/рестарт либо условный отказ самого
     // шага проверки), вызывающий получает именно сохранённую причину.
@@ -6280,9 +6300,11 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   // no automation create — a send failure must not rerun the work every
   // 5 s, ревью PLUG-244 заход 2 Б1). A published row WITHOUT a saved
   // line crashed before it was assembled — the work reruns here.
+  await resolvePendingSelfReloads(deps);
   for (const row of deps.store.pendingReleaseNotices()) {
     try {
       const fresh = deps.store.getRelease(row.id) ?? row;
+      if (fresh.notice_kind === "self-reload-pending") continue;
       if (fresh.notice_kind === "self-reload" && fresh.notice_text != null) {
         // ревью PLUG-244 заход 4 (Н2): крах между сохранением строки и
         // `automation create` — автоматизации может не быть. create
@@ -6829,7 +6851,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         deps.store.transitionPrState(fresh.id, ["merging"], "merged");
         const current = deps.store.getRelease(fresh.id) ?? fresh;
         if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
-          deps.store.metaDelete(ppMarker);
+          await scheduleDetachedSelfReload(deps, current, line, pp.selfReload, "pr");
           continue;
         }
         if (!deps.store.claimReleaseNotify(fresh.id)) {
@@ -7988,14 +8010,17 @@ async function deliverReleaseOutcome(
     selfReload ? "self-reload" : "published",
     line,
   );
-  deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
   if (selfReload) {
     // §6 r10: the plugin cannot reload ITSELF — a one-shot bb
     // automation reloads orchestrator and delivers the outcome line
     // (the claim is captured BEFORE `automation create`, confirmed
     // after its success — the create IS the delivery, spec п.5).
     const current = deps.store.getRelease(fresh.id) ?? fresh;
-    if (deps.store.isRoleDetached(current.coordinator_thread_id)) return;
+    if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
+      await scheduleDetachedSelfReload(deps, current, line, selfReload, "published");
+      return;
+    }
+    deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
     if (!deps.store.claimReleaseNotify(fresh.id)) return;
     const createErr = await createSelfReloadAutomation(
       deps,
@@ -8023,6 +8048,7 @@ async function deliverReleaseOutcome(
     await deliverReleaseNotice(deps, fresh);
     return;
   }
+  deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
   await deliverReleaseNotice(deps, fresh);
 }
 
@@ -9168,6 +9194,110 @@ async function pluginHasApp(rootDir: string): Promise<boolean> {
   return false;
 }
 
+const SELF_RELOAD_PENDING_PREFIX = "selfreload_pending:";
+type SelfReloadPending = {
+  rootDir: string;
+  expectedSha: string;
+  instanceId: string | null;
+  createdAt: number;
+  targetKind: "published" | "pr";
+};
+
+async function scheduleDetachedSelfReload(
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+  line: string,
+  reload: Pick<SelfReloadPending, "rootDir" | "expectedSha">,
+  targetKind: SelfReloadPending["targetKind"],
+): Promise<void> {
+  const key = SELF_RELOAD_PENDING_PREFIX + row.id;
+  const marker: SelfReloadPending = {
+    ...reload,
+    instanceId: deps.instanceId ?? null,
+    createdAt: (deps.now ?? Date.now)(),
+    targetKind,
+  };
+  deps.store.inTransaction(() => {
+    deps.store.setReleaseNotice(row.id, "self-reload-pending", line);
+    deps.store.metaSet(key, JSON.stringify(marker));
+    deps.store.metaDelete(POSTPUBLISH_META(row.id));
+  });
+  const createError = await createSelfReloadAutomation(deps, row, line, reload, { tell: false })
+    .catch((error) => message(error).slice(0, 200));
+  if (createError === null) {
+    deps.commandRunner?.holdForSelfReload();
+  } else {
+    const t = deps.t ?? T_RU;
+    deps.store.inTransaction(() => {
+      deps.store.setReleaseNotice(row.id, targetKind, line + t("rel.selfReloadManual", { error: createError }));
+      deps.store.metaDelete(key);
+    });
+  }
+}
+
+async function resolvePendingSelfReloads(deps: ReleaseDeps): Promise<void> {
+  const t = deps.t ?? T_RU;
+  const now = (deps.now ?? Date.now)();
+  for (const { key, value } of deps.store.metaListByPrefix(SELF_RELOAD_PENDING_PREFIX)) {
+    const id = Number(key.slice(SELF_RELOAD_PENDING_PREFIX.length));
+    try {
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error(`invalid release id in ${key}`);
+      }
+      const parsed: unknown = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("marker is not an object");
+      }
+      const marker = parsed as Partial<SelfReloadPending>;
+      if (
+        typeof marker.rootDir !== "string" ||
+        !marker.rootDir ||
+        typeof marker.expectedSha !== "string" ||
+        !marker.expectedSha ||
+        (marker.instanceId !== null && typeof marker.instanceId !== "string") ||
+        typeof marker.createdAt !== "number" ||
+        !Number.isFinite(marker.createdAt) ||
+        (marker.targetKind !== "published" && marker.targetKind !== "pr")
+      ) {
+        throw new Error("marker fields invalid");
+      }
+      const targetKind: SelfReloadPending["targetKind"] = marker.targetKind;
+      const restarted = marker.instanceId != null && deps.instanceId != null &&
+        marker.instanceId !== deps.instanceId;
+      if (!restarted && now - marker.createdAt <= 360_000) continue;
+      const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(() => "?");
+      const suffix = restarted && last === marker.expectedSha
+        ? t("rel.selfReloadOk")
+        : t("rel.selfReloadFail", { last: last || "?", expected: marker.expectedSha });
+      deps.store.inTransaction(() => {
+        const row = deps.store.getRelease(id);
+        if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
+          deps.store.setReleaseNotice(id, targetKind, row.notice_text + suffix);
+        }
+        deps.store.metaDelete(key);
+      });
+    } catch (error) {
+      deps.log?.warn?.(`orchestrator: corrupt self-reload marker ${key}: ${message(error)}`);
+      deps.store.inTransaction(() => {
+        if (Number.isInteger(id) && id > 0) {
+          const row = deps.store.getRelease(id);
+          if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
+            deps.store.setReleaseNotice(
+              id,
+              "published",
+              row.notice_text + t("rel.selfReloadFail", {
+                last: "?",
+                expected: row.published_sha ?? "?",
+              }),
+            );
+          }
+        }
+        deps.store.metaDelete(key);
+      });
+    }
+  }
+}
+
 /**
  * §6 r10: a one-shot script automation reloads the orchestrator plugin
  * (it cannot reload itself), then waits up to 3 min for `bb orchestrator
@@ -9181,6 +9311,7 @@ async function createSelfReloadAutomation(
   row: ReleaseRow,
   line: string,
   selfReload: { rootDir: string; expectedSha: string },
+  { tell } = { tell: true },
 ): Promise<string | null> {
   const t = deps.t ?? T_RU;
   // §6 r11: значения в скрипт — base64, не интерполяцией в shell.
@@ -9188,10 +9319,10 @@ async function createSelfReloadAutomation(
   const dec = (v: string) => `$(printf %s '${b64(v)}' | base64 -d)`;
   const script = [
     "#!/bin/sh",
-    `COORD=${dec(row.coordinator_thread_id)}`,
+    ...(tell ? [`COORD=${dec(row.coordinator_thread_id)}`] : []),
     `EXPECTED=${dec(selfReload.expectedSha)}`,
     `ROOT=${dec(selfReload.rootDir)}`,
-    `TEXT=${dec(`[orchestrator] ${line}`)}`,
+    ...(tell ? [`TEXT=${dec(`[orchestrator] ${line}`)}`] : []),
     "sleep 15",
     "bb plugin reload orchestrator >/dev/null 2>&1 || true",
     "i=0",
@@ -9200,20 +9331,23 @@ async function createSelfReloadAutomation(
     "  i=$((i+1))",
     '  cur=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "?")',
     '  if bb orchestrator status >/dev/null 2>&1 && [ "$cur" = "$EXPECTED" ]; then',
-    `    bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadOk")}" >/dev/null 2>&1 || true`,
+    ...(tell ? [`    bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadOk")}" >/dev/null 2>&1 || true`] : []),
     "    exit 0",
     "  fi",
     "done",
-    'last=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "?")',
-    `bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadFail")}" >/dev/null 2>&1 || true`,
+    ...(tell ? [
+      'last=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "?")',
+      `bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadFail", { last: "$last", expected: "$EXPECTED" })}" >/dev/null 2>&1 || true`,
+    ] : []),
   ].join("\n");
   // §6 r10: автоматизация — в проекте КООРДИНАТОРА
   // (`--project <проект координатора>`), не делегирования.
-  const coordProject =
-    (await deps.threads
+  const coordProject = (tell
+    ? await deps.threads
       .get({ threadId: row.coordinator_thread_id })
       .then((t) => t.projectId)
-      .catch(() => undefined)) ?? row.project_id;
+      .catch(() => undefined)
+    : undefined) ?? row.project_id;
   const res = await deps.bbCli.run([
     "automation",
     "create",

@@ -38,6 +38,11 @@ const NATIVE_ARTIFACT_PATH_RE =
 const NATIVE_OPTIONAL_DEPS_HINT_RE =
   /"optionalDependencies"|"cpu"\s*:|"os"\s*:|better-sqlite3|@esbuild\/|-(?:linux|darwin|win32)-(?:arm64|x64)/i;
 
+/** §45.3: save the same localized failure line for local and pooled checks. */
+export function checksFailedNotice(t: T, taskKey: string, error: string): { text: string } {
+  return { text: t("rel.checksFailedNotice", { taskKey, error: error.slice(0, 600) }) };
+}
+
 function runGitAsync(
   repoPath: string,
   args: readonly string[],
@@ -852,7 +857,9 @@ export async function runReleaseChecksWithPool(
           },
           customHeader,
         );
-        input.store.failReleaseIfAuditing(input.releaseId, errMsg);
+        input.store.failReleaseIfAuditing(
+          input.releaseId, errMsg, checksFailedNotice(t, input.taskKey, errMsg),
+        );
         throw new OrchestratorError("release-refused", errMsg);
       }
 

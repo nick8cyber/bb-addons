@@ -1911,7 +1911,11 @@ test("PLUG-552: a response past the first page of the journal still counts", asy
 
 test("PLUG-552: the migration stamps running helpers that already read their journal", () => {
   const db = new Database(":memory:");
-  for (const m of MIGRATIONS.slice(0, -1)) db.exec(m);
+  const migration = MIGRATIONS.findIndex((sql) =>
+    sql.startsWith("ALTER TABLE helpers ADD COLUMN first_response_at INTEGER;"),
+  );
+  assert.ok(migration >= 0);
+  for (const m of MIGRATIONS.slice(0, migration)) db.exec(m);
   const insert = db.prepare(
     `INSERT INTO helpers (caller_thread_id, coordinator_thread_id, thread_id,
        preset, status, turn_started_at, last_seq, created_at, updated_at)
@@ -1920,7 +1924,7 @@ test("PLUG-552: the migration stamps running helpers that already read their jou
   insert.run("thr_demo02", "running", 500, 7); // live, read its journal
   insert.run("thr_demo03", "running", 600, null); // nothing read yet
   insert.run("thr_demo04", "done", null, 9); // terminal
-  db.exec(MIGRATIONS[MIGRATIONS.length - 1]!);
+  db.exec(MIGRATIONS[migration]!);
   const rows = db
     .prepare(`SELECT thread_id, first_response_at FROM helpers ORDER BY id`)
     .all() as { thread_id: string; first_response_at: number | null }[];

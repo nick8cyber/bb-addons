@@ -3,6 +3,9 @@
  * CRITICAL_SETTINGS (`workerPool`, `allowRemoteWorkers`), bb.host transport,
  * WorkerPoolHealth, anti-flap & pool CLI, streaming git bundle & quarantine ref.
  */
+import {
+  decideSettingChange, dismissAndConfirmSetting, settingChange,
+} from "./helpers/setting-confirmations.js";
 import assert from "node:assert/strict";
 import test, { after, afterEach, beforeEach } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -240,6 +243,8 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
     assert.equal(p1.revision, 1);
     assert.equal(p1.newValueHash, createHash("sha256").update(val1).digest("hex"));
 
+    const firstItem = await settingChange(host.harness, setting);
+
     // Second outside_menu change makes card1 stale
     await host.harness.setSettings({ [setting]: val2 });
     await waitUntil(
@@ -259,25 +264,13 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
 
     // Submitting stale card1 is rejected and leaves accepted copy untouched
     const staleDesc = await card1.describeSubmission?.({ action: "keep" });
-    assert.match(String(staleDesc?.title ?? ""), /устарела|stale/i);
-    host.harness.submitInteraction(card1.id, { action: "keep" });
-    await waitUntil(
-      () =>
-        (
-          host.db
-            .prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'")
-            .get() as { n: number }
-        ).n === 1,
-      `${setting} setting.card_stale event`,
-    );
+    assert.equal(staleDesc?.title, "Понятно");
+    host.harness.submitInteraction(card1.id, { action: "dismiss" });
+    await assert.rejects(() => decideSettingChange(host.harness, firstItem, "keep"), { code: "forbidden" });
     assert.equal(accepted(), expectedInit, "stale keep must not update accepted copy");
-    const staleCount = host.db
-      .prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'setting.card_stale'")
-      .get() as { n: number };
-    assert.equal(staleCount.n, 1);
 
     // Submitting revert on card2 restores oldValue (val1) with source=menu without changing accepted copy
-    host.harness.submitInteraction(card2.id, { action: "revert" });
+    await dismissAndConfirmSetting(host.harness, card2, "revert");
     await waitUntil(
       async () =>
         String(((await host.getSettings()) as Record<string, unknown>)[setting] ?? "") === val1,
@@ -324,7 +317,7 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
         (c.payload as Record<string, unknown>).setting === setting,
     );
     assert.ok(card3, `card3 created for ${setting}`);
-    host.harness.submitInteraction(card3.id, { action: "keep" });
+    await dismissAndConfirmSetting(host.harness, card3, "keep");
     await waitUntil(() => accepted() === val3, `${setting} fresh keep updates accepted to val3`);
     assert.equal(accepted(), val3, "fresh keep updates accepted copy");
   }

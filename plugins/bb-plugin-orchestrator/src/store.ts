@@ -781,6 +781,26 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
   `ALTER TABLE helpers ADD COLUMN first_response_at INTEGER;
    UPDATE helpers SET first_response_at = COALESCE(turn_started_at, updated_at)
      WHERE status = 'running' AND last_seq IS NOT NULL`,
+  `CREATE TABLE setting_confirmations (
+     id INTEGER PRIMARY KEY,
+     kind TEXT NOT NULL,
+     setting TEXT NOT NULL,
+     revision INTEGER NOT NULL DEFAULT 0,
+     old_display TEXT NOT NULL DEFAULT '',
+     new_display TEXT NOT NULL DEFAULT '',
+     old_hash TEXT NOT NULL DEFAULT '',
+     new_hash TEXT NOT NULL,
+     checks_hash TEXT,
+     untrusted_projects TEXT,
+     state TEXT NOT NULL DEFAULT 'pending',
+     created_at INTEGER NOT NULL,
+     resolved_at INTEGER,
+     card_thread_id TEXT,
+     card_delivered_at INTEGER,
+     confirmed_line_at INTEGER
+   );
+   CREATE UNIQUE INDEX setting_confirmations_pending_idx
+     ON setting_confirmations(kind, setting) WHERE state = 'pending';`,
 ];
 
 /**
@@ -1004,6 +1024,25 @@ export type ReleaseStatus =
   | "publishing"
   | "published"
   | "failed";
+
+export interface SettingConfirmationRow {
+  id: number;
+  kind: "critical" | "exec";
+  setting: string;
+  revision: number;
+  old_display: string;
+  new_display: string;
+  old_hash: string;
+  new_hash: string;
+  checks_hash: string | null;
+  untrusted_projects: string | null;
+  state: "pending" | "kept" | "reverted" | "superseded" | "stale";
+  created_at: number;
+  resolved_at: number | null;
+  card_thread_id: string | null;
+  card_delivered_at: number | null;
+  confirmed_line_at: number | null;
+}
 
 export interface ReleaseRow {
   id: number;
@@ -3328,6 +3367,100 @@ export class DelegationStore {
     this.db
       .prepare(`DELETE FROM plugin_meta WHERE key = ?`)
       .run(`release_remote_checks:${releaseId}`);
+  }
+
+  recordSettingConfirmation(input: {
+    kind: SettingConfirmationRow["kind"];
+    setting: string;
+    revision?: number;
+    oldDisplay?: string;
+    newDisplay?: string;
+    oldHash: string;
+    newHash: string;
+    checksHash?: string;
+    untrustedProjects?: string[];
+    at: number;
+  }): number {
+    return this.inTransaction(() => {
+      this.db.prepare(
+        `UPDATE setting_confirmations SET state = 'superseded', resolved_at = ?
+         WHERE kind = ? AND setting = ? AND state = 'pending'`,
+      ).run(input.at, input.kind, input.setting);
+      const inserted = this.db.prepare(
+        `INSERT INTO setting_confirmations
+          (kind, setting, revision, old_display, new_display, old_hash, new_hash,
+           checks_hash, untrusted_projects, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(input.kind, input.setting, input.revision ?? 0, input.oldDisplay ?? "",
+        input.newDisplay ?? "", input.oldHash, input.newHash, input.checksHash ?? null,
+        input.untrustedProjects ? JSON.stringify(input.untrustedProjects) : null, input.at);
+      return Number(inserted.lastInsertRowid);
+    });
+  }
+
+  getSettingConfirmation(id: number): SettingConfirmationRow | undefined {
+    return this.db.prepare(
+      "SELECT * FROM setting_confirmations WHERE id = ?",
+    ).get(id) as SettingConfirmationRow | undefined;
+  }
+
+  pendingSettingConfirmations(): SettingConfirmationRow[] {
+    return this.db.prepare(
+      "SELECT * FROM setting_confirmations WHERE state = 'pending' ORDER BY id",
+    ).all() as SettingConfirmationRow[];
+  }
+
+  hasExecSettingConfirmations(): boolean {
+    return this.db.prepare(
+      "SELECT 1 FROM setting_confirmations WHERE kind = 'exec' LIMIT 1",
+    ).get() !== undefined;
+  }
+
+  undeliveredSettingConfirmations(): SettingConfirmationRow[] {
+    return this.db.prepare(
+      `SELECT * FROM setting_confirmations
+       WHERE (state = 'pending' AND card_delivered_at IS NULL)
+          OR (state IN ('kept', 'reverted') AND confirmed_line_at IS NULL)
+       ORDER BY id LIMIT 20`,
+    ).all() as SettingConfirmationRow[];
+  }
+
+  resolveSettingConfirmation(
+    id: number,
+    state: "kept" | "reverted" | "stale",
+    at: number,
+    opts?: { allowSupersededRevert?: boolean },
+  ): boolean {
+    // A projectConfigs revert can create a new pending record during the
+    // settings callback. The applied revert still resolves its own record.
+    const allowSuperseded = state === "reverted" && opts?.allowSupersededRevert === true;
+    const res = this.db.prepare(
+      allowSuperseded
+        ? `UPDATE setting_confirmations SET state = ?, resolved_at = ?
+           WHERE id = ? AND state IN ('pending', 'superseded')`
+        : `UPDATE setting_confirmations SET state = ?, resolved_at = ?
+           WHERE id = ? AND state = 'pending'`,
+    ).run(state, at, id);
+    return res.changes > 0;
+  }
+
+  markSettingCardDelivered(id: number, threadId: string, at: number): void {
+    this.db.prepare(
+      "UPDATE setting_confirmations SET card_thread_id = ?, card_delivered_at = ? WHERE id = ?",
+    ).run(threadId, at, id);
+  }
+
+  retrySettingCard(id: number, threadId: string, at: number): void {
+    this.db.prepare(
+      `UPDATE setting_confirmations SET card_thread_id = NULL, card_delivered_at = NULL
+       WHERE id = ? AND card_thread_id = ? AND card_delivered_at = ?`,
+    ).run(id, threadId, at);
+  }
+
+  markSettingConfirmationLineDelivered(id: number, at: number): void {
+    this.db.prepare(
+      "UPDATE setting_confirmations SET confirmed_line_at = ? WHERE id = ?",
+    ).run(at, id);
   }
 
   /** `plugin_meta` — durable service cursors (post-compaction reminder). */
@@ -6768,17 +6901,20 @@ export class DelegationStore {
   }
 
   /** §2 r11.18: условный отказ конвейера (WHERE status = 'auditing'). */
-  failReleaseIfAuditing(id: number, error: string): boolean {
+  failReleaseIfAuditing(id: number, error: string, notice?: { text: string }): boolean {
     return this.db.transaction(() => {
       const at = Date.now();
+      const noticeSet = notice
+        ? ", notice_kind = 'checks-failed', notice_text = ?, notified_at = ?"
+        : "";
       const res = this.db
         .prepare(
           `UPDATE releases
            SET status = 'failed', error = ?, updated_at = ?,
-               terminal_at = COALESCE(terminal_at, ?)
+               terminal_at = COALESCE(terminal_at, ?)${noticeSet}
            WHERE id = ? AND status = 'auditing'`,
         )
-        .run(error, at, at, id);
+        .run(error, at, at, ...(notice ? [notice.text, -at] : []), id);
       if (res.changes === 0) return false;
       this.deleteRemoteCheckReceipt(id);
       if (!this.releaseHasRunningChecks(id)) {

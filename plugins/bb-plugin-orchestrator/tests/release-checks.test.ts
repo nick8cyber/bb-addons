@@ -2282,11 +2282,11 @@ test("PLUG-483: checksLockEnv, isChecksQueueBusy, niceCheckArgv — чистые
 
   // niceCheckArgv
   assert.deepEqual(
-    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", -5),
+    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", -5, 19),
     ["nice", "-n", "24", "/bin/sh", "-c", "echo ok"],
   );
   assert.deepEqual(
-    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", 19),
+    niceCheckArgv(["/bin/sh", "-c", "echo ok"], "nice", 19, 19),
     ["/bin/sh", "-c", "echo ok"],
   );
   assert.deepEqual(
@@ -2938,7 +2938,7 @@ test("PLUG-483: изоляция проверок в release — cgroup пере
           target: { action: "push", branch: "main" },
           timing: { prepareMinutes: 20, checksMinutes: 10 },
         },
-        projects: { proj_main: { checks: ["echo step1"] } },
+        projects: { proj_main: { checks: ["echo step1"], checksNice: 19 } },
       }),
       spawn: (spec: any) => {
         spawnedArgvs.push(spec.argv);
@@ -3072,7 +3072,7 @@ test("PLUG-483: изоляция проверок в release — cgroup пере
           target: { action: "push", branch: "main" },
           timing: { prepareMinutes: 20, checksMinutes: 10 },
         },
-        projects: { proj_main: { checks: ["echo c1", "echo c2"] } },
+        projects: { proj_main: { checks: ["echo c1", "echo c2"], checksNice: 19 } },
       }),
       spawn: (spec: any) => {
         spawnedArgvs.push(spec.argv);
@@ -3143,6 +3143,7 @@ test(
         },
         projects: {
           proj_main: {
+            checksNice: 19,
             checks: ["node -e 'setInterval(()=>{}, 1000)'"],
           },
         },
@@ -3305,5 +3306,85 @@ test("PLUG-555 §44.3: дефолт prepareMinutes без предупрежде
     assert.match(store.getRelease(rel.id)!.error!, /без движения 31 мин/);
   } finally {
     cleanup();
+  }
+});
+
+test("PLUG-556: checks failure claims its notice before the CLI or pump can deliver it", async (ctx) => {
+  for (const cliState of ["connected", "aborted", "detached"] as const) {
+    await ctx.test(cliState, async () => {
+      const { repo, cleanup } = makeRepo();
+      const { deps, store, sent } = setupHarness(repo);
+      const controller = new AbortController();
+      let comments = 0;
+      let observedClaim: ReturnType<typeof store.getRelease>;
+      let sendsDuringComment = -1;
+      const run = deps.bbCli.run.bind(deps.bbCli);
+      deps.bbCli.run = async (args) => {
+        if (args[0] === "tasks" && args[1] === "comment" &&
+            args.join(" ").includes("выкладка остановлена на проверках проекта")) {
+          comments++;
+          if (cliState === "connected") {
+            observedClaim = store.latestReleaseByTask("PLUG-443");
+            await pumpReleases(deps);
+            sendsDuringComment = sent.length;
+          }
+        }
+        return run(args);
+      };
+      deps.spawn = () => {
+        if (cliState !== "connected") controller.abort();
+        if (cliState === "detached") store.setThreadRole(COORD.threadId, "none", "owner");
+        throw new Error("check failed");
+      };
+      try {
+        await assert.rejects(() => runRelease({ taskKey: "PLUG-443", caller: COORD, signal: controller.signal }, deps), /check failed/);
+        const row = store.latestReleaseByTask("PLUG-443")!;
+        assert.equal(row.status, "failed");
+        if (cliState === "connected") {
+          assert.equal(observedClaim?.status, "failed");
+          assert.equal(observedClaim?.notice_kind, "checks-failed");
+          assert.ok(observedClaim?.notified_at && observedClaim.notified_at < 0);
+          assert.match(observedClaim.notice_text!, /check failed/);
+          assert.equal(sendsDuringComment, 0);
+        }
+        if (cliState === "detached") {
+          assert.equal(comments, 0);
+          assert.equal(sent.length, 0);
+          assert.equal(row.notice_kind, "checks-failed");
+          assert.equal(row.notified_at, null);
+          store.rebindCoordinator(COORD.threadId, "thr_successor");
+          await pumpReleases(deps);
+        }
+        assert.equal(comments, 1);
+        assert.equal(sent.length, cliState === "connected" ? 0 : 1);
+        assert.ok(store.getRelease(row.id)!.notified_at! > 0);
+        await pumpReleases(deps);
+        assert.equal(comments, 1);
+      } finally {
+        cleanup();
+      }
+    });
+  }
+});
+
+test("PLUG-556: checksNice validation and priority inheritance", () => {
+  const withOverride = parseReleaseConfig(JSON.stringify({
+    defaults: { checksNice: 5 },
+    projects: { proj_main: { checksNice: 19 }, proj_zero: { checksNice: 0 } },
+  }));
+  assert.deepEqual(withOverride.warnings, []);
+  assert.equal(resolveProject(withOverride.config!, "proj_main").checksNice, 19);
+  assert.equal(resolveProject(withOverride.config!, "proj_other").checksNice, 5);
+  assert.equal(resolveProject(withOverride.config!, "proj_zero").checksNice, 0);
+  assert.deepEqual(niceCheckArgv(["/bin/sh"], "nice", 0), ["nice", "-n", "10", "/bin/sh"]);
+  assert.deepEqual(niceCheckArgv(["/bin/sh"], "nice", 0, 0), ["/bin/sh"]);
+  assert.deepEqual(niceCheckArgv(["/bin/sh"], "nice", 15), ["/bin/sh"]);
+  for (const checksNice of [20, -1, 7.5, "10"]) {
+    const invalid = parseReleaseConfig(JSON.stringify({
+      defaults: { checksNice: 5 }, projects: { proj_main: { checksNice } },
+    }));
+    assert.deepEqual(invalid.errors, []);
+    assert.deepEqual(invalid.warnings.map((issue) => issue.path), ["projects.proj_main.checksNice"]);
+    assert.equal(resolveProject(invalid.config!, "proj_main").checksNice, 10);
   }
 });

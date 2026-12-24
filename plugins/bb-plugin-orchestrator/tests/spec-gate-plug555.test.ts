@@ -709,3 +709,77 @@ test("PLUG-555 регрессия ревью: task-changes-dropped в code/runni
     "bb orchestrator reject DEMO-2 --target spec --reason spec-drift-after-acceptance",
   );
 });
+
+test("PLUG-555 §44.1 / §32.5.9 п.3 регрессия: без отличий документов гейт до кода не запрашивает origin/<target> (behavior_change и bugfix)", async () => {
+  const realCmd = createCmd();
+  const docPath = "docs/specs/sample-feature.md";
+  const repo = initRepo("plug555-no-origin-lookup-");
+
+  writeRel(repo, docPath, "# Sample\n\n## 1. Scope\n\nBase body.\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+
+  git(repo, ["checkout", "-b", "task"]);
+  writeRel(repo, docPath, "# Sample\n\n## 1. Scope\n\nAccepted body.\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "accepted spec"]);
+  const specSha = git(repo, ["rev-parse", "HEAD"]);
+
+  // Code commit on top of specSha without touching spec file
+  writeRel(repo, "src/feature.ts", "export const ok = true;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "code commit"]);
+  const codeSha = git(repo, ["rev-parse", "HEAD"]);
+
+  const store = makeStore();
+  seedContract(store, { taskKey: "DEMO-1", specPath: docPath, specSha });
+  seedContract(store, {
+    taskKey: "DEMO-2",
+    specPath: docPath,
+    specSha,
+    kind: "bugfix",
+    specSection: "1. Scope",
+  });
+
+  const runWithSpy = async (
+    taskKey: string,
+    baseSha: string,
+  ): Promise<string[][]> => {
+    const calls: string[][] = [];
+    const spyCmd: CmdRunner = {
+      async run(file, args, opts) {
+        if (file === "git") calls.push([...args]);
+        return realCmd.run(file, args, opts);
+      },
+    };
+    await verifySpecBeforeCodeGate({
+      taskKey,
+      role: "executor",
+      level: "medium",
+      store,
+      cmd: spyCmd,
+      repoRoot: repo,
+      baseSha,
+      workGraphMode: "strict",
+      approvalMode: "auto",
+    });
+    return calls;
+  };
+
+  for (const [taskKey, sha, label] of [
+    ["DEMO-1", specSha, "behavior_change specSha===baseSha"],
+    ["DEMO-1", codeSha, "behavior_change unchanged spec over code commit"],
+    ["DEMO-2", specSha, "bugfix specSha===baseSha"],
+    ["DEMO-2", codeSha, "bugfix unchanged spec over code commit"],
+  ] as const) {
+    const calls = await runWithSpy(taskKey, sha);
+    const originCalls = calls.filter((args) =>
+      args.some((a) => a.includes("origin/")),
+    );
+    assert.equal(
+      originCalls.length,
+      0,
+      `${label}: unexpected origin/* git calls: ${JSON.stringify(originCalls)}`,
+    );
+  }
+});

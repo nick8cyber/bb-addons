@@ -882,108 +882,126 @@ function OwnerGateCard(props: PluginPendingInteractionProps) {
 /**
  * §32.3 (PLUG-360): Critical settings alert card for outside_menu changes.
  */
-function CriticalSettingsAlertCard(props: PluginPendingInteractionProps) {
-  const { interaction, submit } = props;
+function CriticalSettingsAlertCard({ interaction, submit }: PluginPendingInteractionProps) {
   const { values } = useSettings();
   const t = createT(resolveLang(values?.language));
-  const payload = (interaction.payload || {}) as Record<string, unknown>;
-  const setting = String(payload.setting || "");
-  const oldValue = String(payload.oldValue ?? "");
-  const newValue = String(payload.newValue ?? "");
-
-  const [actionInProgress, setActionInProgress] = useState<string | null>(null);
-
-  const onKeep = async () => {
-    setActionInProgress("keep");
-    try {
-      await submit({ action: "keep" });
-    } catch {
-      setActionInProgress(null);
-    }
-  };
-
-  const onRevert = async () => {
-    setActionInProgress("revert");
-    try {
-      await submit({ action: "revert" });
-    } catch {
-      setActionInProgress(null);
-    }
-  };
-
-  const titleText =
-    interaction.title ||
-    `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValue}, стало: ${newValue})`;
+  const payload = (interaction.payload ?? {}) as Record<string, unknown>;
+  const oldValue = String(payload.oldValue ?? "").slice(0, 1200);
+  const newValue = String(payload.newValue ?? "").slice(0, 1200);
+  const [busy, setBusy] = useState(false);
 
   return (
-    <div
-      style={{
-        border: "1px solid rgba(239, 68, 68, 0.4)",
-        borderRadius: 8,
-        padding: 12,
-        margin: "8px 0",
-        background: "rgba(239, 68, 68, 0.05)",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          marginBottom: 8,
-          fontWeight: 600,
-        }}
-      >
-        <span>{titleText}</span>
-      </div>
-      {(oldValue || newValue) && (
-        <div
-          style={{
-            fontSize: 13,
-            marginBottom: 8,
-            wordBreak: "break-all",
-            opacity: 0.9,
-            maxHeight: 160,
-            overflowY: "auto",
-          }}
-        >
-          <div><b>{t("keepalive.settingCard.old")}</b> <code>{oldValue || "—"}</code></div>
-          <div><b>{t("keepalive.settingCard.new")}</b> <code>{newValue || "—"}</code></div>
-        </div>
+    <div style={{ border: "1px solid rgba(239, 68, 68, 0.4)", borderRadius: 8, padding: 12 }}>
+      <strong>{interaction.title}</strong>
+      {payload.kind === "exec" ? <p>{t("keepalive.settingCard.execChanged")}</p> : (
+        <SettingValues oldValue={oldValue} newValue={newValue} />
       )}
-      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-        <button
-          type="button"
-          disabled={actionInProgress !== null}
-          onClick={onKeep}
-          style={{
-            background: "rgba(128,128,128,.2)",
-            color: "inherit",
-            border: "1px solid rgba(128,128,128,.4)",
-            borderRadius: 4,
-            padding: "4px 10px",
-            cursor: "pointer",
-          }}
-        >
-          {actionInProgress === "keep" ? "..." : t("keepalive.settingCard.keep")}
-        </button>
-        <button
-          type="button"
-          disabled={actionInProgress !== null}
-          onClick={onRevert}
-          style={{
-            background: "rgba(239, 68, 68, 0.2)",
-            color: "inherit",
-            border: "1px solid rgba(239, 68, 68, 0.5)",
-            borderRadius: 4,
-            padding: "4px 10px",
-            cursor: "pointer",
-          }}
-        >
-          {actionInProgress === "revert" ? "..." : t("keepalive.settingCard.revert")}
-        </button>
-      </div>
+      <p>{t("keepalive.settingCard.confirmWhere")}</p>
+      <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        void submit({ action: "dismiss" }).catch(() => setBusy(false));
+      }}>{t("keepalive.settingCard.dismiss")}</button>
     </div>
+  );
+}
+
+function SettingValues({ oldValue, newValue }: { oldValue: string; newValue: string }) {
+  const { values } = useSettings();
+  const t = createT(resolveLang(values?.language));
+  const truncate = (value: string) => value.length > 1200 ? value.slice(0, 1200) + "…" : value || "—";
+  return (
+    <div style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap", maxHeight: 160, overflowY: "auto" }}>
+      <div><b>{t("keepalive.settingCard.old")}</b> <code>{truncate(oldValue)}</code></div>
+      <div><b>{t("keepalive.settingCard.new")}</b> <code>{truncate(newValue)}</code></div>
+    </div>
+  );
+}
+
+type SettingConfirmationItem = {
+  id: number;
+  kind: "critical" | "exec";
+  setting: string;
+  oldDisplay: string;
+  newDisplay: string;
+  createdAt: number;
+  confirmToken: string;
+};
+
+function SettingConfirmationsSection() {
+  const rpc = useRpc<Contract>();
+  const { values } = useSettings();
+  const lang = resolveLang(values?.language);
+  const t = createT(lang);
+  const [items, setItems] = useState<SettingConfirmationItem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState<"loadError" | "refused" | "stale" | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void rpc.call("listSettingConfirmations", {}).then((result) => {
+      if (alive) setItems(result.items);
+    }).catch(() => {
+      if (alive) setError("loadError");
+    }).finally(() => {
+      if (alive) setBusy(false);
+    });
+    return () => { alive = false; };
+  }, [rpc, refresh]);
+
+  const decide = async (item: SettingConfirmationItem, action: "keep" | "revert" | "accept") => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await rpc.call("confirmSettingChange", {
+        id: item.id, action, confirmToken: item.confirmToken,
+      });
+      if (!result.ok) setError("stale");
+    } catch {
+      setError("refused");
+    } finally {
+      setRefresh((n) => n + 1);
+    }
+  };
+
+  return (
+    <section>
+      <h3>{t("keepalive.settingCard.section")}</h3>
+      <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        setError(null);
+        setRefresh((n) => n + 1);
+      }}>{t("keepalive.settingCard.refresh")}</button>
+      {error && <p role="alert">{t(`keepalive.settingCard.${error}`)}</p>}
+      {items?.length === 0 && <p>{t("keepalive.settingCard.empty")}</p>}
+      {items?.map((item) => (
+        <article key={item.id} style={{ borderBottom: "1px solid rgba(128, 128, 128, .35)", padding: "12px 0" }}>
+          <strong style={{ overflowWrap: "anywhere" }}>{item.setting}</strong>{" · "}
+          <time dateTime={new Date(item.createdAt).toISOString()}>
+            {new Date(item.createdAt).toLocaleString(lang)}
+          </time>
+          {item.kind === "exec" ? (
+            <p>{t("keepalive.settingCard.execChanged")}</p>
+          ) : <SettingValues oldValue={item.oldDisplay} newValue={item.newDisplay} />}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+            {item.kind === "exec" ? (
+              <button type="button" disabled={busy} onClick={() => void decide(item, "accept")}>
+                {t("keepalive.settingCard.accept")}
+              </button>
+            ) : (
+              <>
+                <button type="button" disabled={busy} onClick={() => void decide(item, "keep")}>
+                  {t("keepalive.settingCard.keep")}
+                </button>
+                <button type="button" disabled={busy} onClick={() => void decide(item, "revert")}>
+                  {t("keepalive.settingCard.revert")}
+                </button>
+              </>
+            )}
+          </div>
+        </article>
+      ))}
+    </section>
   );
 }
 
@@ -1052,6 +1070,10 @@ export default definePluginApp((app) => {
     component: OwnerGateCard,
   });
 
+  app.slots.settingsSection({
+    id: "orchestrator-setting-confirmations",
+    component: SettingConfirmationsSection,
+  });
   app.slots.pendingInteraction({
     id: "orchestrator-settings-alert",
     component: CriticalSettingsAlertCard,

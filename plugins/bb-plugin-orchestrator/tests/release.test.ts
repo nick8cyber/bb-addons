@@ -13248,3 +13248,201 @@ test("PLUG-548 CR1 (в): commit-identity при repo-unset и invalid → hint �
     }
   }
 });
+
+test("PLUG-556: detached self-reload resolves only after a restart or timeout, and delivers once after rebind", async (ctx) => {
+  for (const outcome of ["restarted", "timeout", "create failure", "merged PR"] as const) {
+    await ctx.test(outcome, async () => {
+      const { repo, seed, remote } = makeRepo();
+      const rootDir = join(seed, "plugins", "bb-plugin-orchestrator");
+      const source = join(repo, "plugins", "bb-plugin-orchestrator", "src");
+      mkdirSync(source, { recursive: true });
+      writeFileSync(join(source, "demo.ts"), "export const example = true;\n");
+      gitR(repo, ["add", "."]);
+      gitR(repo, ["commit", "-m", "feat: orchestrator example"]);
+      const cfg = JSON.parse(ppCfg(seed));
+      if (outcome === "merged PR") {
+        cfg.defaults.target.action = "pr";
+        cfg.projects.proj_main.postPublish.on = "merged";
+      }
+      const { deps: fixtureDeps, store, sent, calls, comments } = makeDeps(repo, {
+        auditVerdict: APPROVE,
+        pluginList: () => [{ id: "orchestrator", rootDir }],
+        releaseText: JSON.stringify(cfg),
+        automationCreateFail: outcome === "create failure",
+      });
+      const deps: ReleaseDeps = fixtureDeps;
+      let at = Date.now();
+      deps.now = () => at;
+      deps.instanceId = "instance-before";
+      if (outcome === "merged PR") {
+        await publishPr(deps, store);
+        sent.length = 0;
+        comments.length = 0;
+        const published = store.releasesByStatuses(["published"])[0]!;
+        const tip = gitR(remote, ["rev-parse", `refs/heads/${published.publish_branch}`]);
+        gitR(remote, ["update-ref", "refs/heads/main", tip]);
+        ghView(deps, JSON.stringify({ state: "MERGED", mergeCommit: { oid: tip } }));
+        at += 6 * 60_000;
+        store.setThreadRole(COORD.threadId, "none", "owner");
+        await pumpReleases(deps);
+        assert.equal(store.getRelease(published.id)?.pr_state, "merged");
+      } else {
+        await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+        comments.length = 0;
+        store.setThreadRole(COORD.threadId, "none", "owner");
+        await auditDone(deps, store);
+      }
+
+      const row = store.releasesByStatuses(["published"])[0]!;
+      const markerKey = `selfreload_pending:${row.id}`;
+      const autos = calls.filter((args) => args[0] === "automation" && args[1] === "create");
+      assert.equal(autos.length, 1);
+      const auto = autos[0]!;
+      const script = auto[auto.indexOf("--script") + 1]!;
+      assert.match(script, /bb plugin reload orchestrator/);
+      assert.doesNotMatch(script, /thread tell|COORD|TEXT=/);
+      assert.equal(auto[auto.indexOf("--project") + 1], row.project_id);
+      assert.equal(sent.length, 0);
+      assert.equal(comments.length, 0);
+      const targetKind = outcome === "merged PR" ? "pr" : "published";
+      const outcomeLines = () => sent.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line));
+
+      if (outcome === "create failure") {
+        assert.equal(row.notice_kind, targetKind);
+        assert.equal(store.metaGet(markerKey), undefined);
+        assert.match(row.notice_text!, /перезагрузи orchestrator вручную/);
+      } else {
+        assert.equal(row.notice_kind, "self-reload-pending");
+        const marker = JSON.parse(store.metaGet(markerKey)!);
+        assert.equal(marker.targetKind, targetKind);
+        assert.equal(marker.instanceId, "instance-before");
+        assert.equal(row.notified_at, null);
+        if (outcome === "restarted") {
+          deps.instanceId = "instance-after";
+          await pumpReleases(deps);
+          assert.equal(store.getRelease(row.id)?.notice_kind, targetKind);
+          assert.match(store.getRelease(row.id)!.notice_text!, /перезагружено: orchestrator/);
+          assert.equal(sent.length, 0);
+        } else {
+          store.rebindCoordinator(COORD.threadId, "thr_successor");
+          await pumpReleases(deps);
+          assert.equal(outcomeLines().length, 0);
+          assert.equal(store.getRelease(row.id)?.notice_kind, "self-reload-pending");
+          assert.equal(store.getRelease(row.id)?.notice_text, row.notice_text);
+          if (outcome === "timeout") {
+            at += 361_000;
+          } else {
+            deps.instanceId = "instance-after";
+          }
+        }
+      }
+
+      store.rebindCoordinator(COORD.threadId, "thr_successor");
+      await pumpReleases(deps);
+      await pumpReleases(deps);
+      assert.equal(outcomeLines().length, 1);
+      assert.equal(comments.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line)).length, 1);
+      assert.equal(store.metaGet(markerKey), undefined);
+      if (outcome === "timeout") {
+        assert.match(outcomeLines()[0]!, /копия на [a-f0-9]{40}, ожидался [a-f0-9]{40}/);
+        assert.doesNotMatch(outcomeLines()[0]!, /\$last|\$EXPECTED/);
+      }
+    });
+  }
+});
+
+test("PLUG-556: corrupt selfreload_pending marker warns, deletes marker, marks release published with selfReloadFail, and does not block valid markers", async () => {
+  const { repo, seed } = makeRepo();
+  const rootDir = join(seed, "plugins", "bb-plugin-orchestrator");
+  const headSha = gitR(seed, ["rev-parse", "HEAD"]);
+  const warns: string[] = [];
+  const { deps: fixtureDeps, store } = makeDeps(repo, {
+    auditVerdict: APPROVE,
+    pluginList: () => [{ id: "orchestrator", rootDir }],
+  });
+  const deps: ReleaseDeps = {
+    ...fixtureDeps,
+    instanceId: "instance-after",
+    log: {
+      warn: (msg) => warns.push(msg),
+    },
+  };
+
+  // Release 1: invalid JSON marker
+  const rel1 = store.insertRelease({
+    taskKey: "PLUG-10",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-10",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel1.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel1.id, "self-reload-pending", "выложено PLUG-10: abc1234 в main");
+  store.metaSet(`selfreload_pending:${rel1.id}`, "{not-valid-json");
+
+  // Release 2: malformed object shape (missing required fields)
+  const rel2 = store.insertRelease({
+    taskKey: "PLUG-11",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-11",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel2.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel2.id, "self-reload-pending", "выложено PLUG-11: def5678 в main");
+  store.metaSet(`selfreload_pending:${rel2.id}`, JSON.stringify({ rootDir: 123, targetKind: "invalid" }));
+
+  // Release 3: valid marker must still resolve in the same pump pass
+  const rel3 = store.insertRelease({
+    taskKey: "PLUG-12",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "bb/plug-12",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel3.id, { status: "published", publishedSha: headSha });
+  store.setReleaseNotice(rel3.id, "self-reload-pending", "выложено PLUG-12: 9999999 в main");
+  store.metaSet(
+    `selfreload_pending:${rel3.id}`,
+    JSON.stringify({
+      rootDir: seed,
+      expectedSha: headSha,
+      instanceId: "instance-before",
+      createdAt: Date.now() - 10_000,
+      targetKind: "published",
+    }),
+  );
+
+  // Detach coordinator so pump resolves notices without delivering yet
+  store.setThreadRole(COORD.threadId, "none", "owner");
+  await pumpReleases(deps);
+
+  assert.equal(store.metaGet(`selfreload_pending:${rel1.id}`), undefined, "corrupt JSON marker deleted");
+  assert.equal(store.metaGet(`selfreload_pending:${rel2.id}`), undefined, "invalid-shape marker deleted");
+  assert.equal(store.metaGet(`selfreload_pending:${rel3.id}`), undefined, "valid marker resolved and deleted");
+  assert.ok(warns.some((w) => w.includes(`selfreload_pending:${rel1.id}`)), "warn logged for corrupt JSON");
+  assert.ok(warns.some((w) => w.includes(`selfreload_pending:${rel2.id}`)), "warn logged for invalid shape");
+
+  const r1 = store.getRelease(rel1.id)!;
+  assert.equal(r1.notice_kind, "published");
+  assert.match(r1.notice_text!, /orchestrator после перезагрузки не поднялся/);
+  assert.doesNotMatch(r1.notice_text!, /\$last|\$EXPECTED/);
+
+  const r2 = store.getRelease(rel2.id)!;
+  assert.equal(r2.notice_kind, "published");
+  assert.match(r2.notice_text!, /orchestrator после перезагрузки не поднялся/);
+  assert.doesNotMatch(r2.notice_text!, /\$last|\$EXPECTED/);
+
+  const r3 = store.getRelease(rel3.id)!;
+  assert.equal(r3.notice_kind, "published");
+  assert.match(r3.notice_text!, /перезагружено: orchestrator/);
+});

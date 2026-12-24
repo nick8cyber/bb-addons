@@ -85,11 +85,14 @@ export interface ReleaseLeaks {
   allow?: string[];
 }
 
+export const DEFAULT_CHECKS_NICE = 10;
+
 /** One layer of the §6 document — `defaults` and each `projects.*` entry. */
 export interface ReleaseProjectLayer {
   target?: ReleaseTarget;
   sync?: SyncMode;
   checks?: string[];
+  checksNice?: number;
   public?: boolean;
   docsMap?: Record<string, string[]>;
   leaks?: ReleaseLeaks;
@@ -226,6 +229,7 @@ export interface ResolvedProject {
   target: ReleaseTarget;
   sync: SyncMode;
   checks: string[];
+  checksNice: number;
   public: boolean;
   /** r11.21 (PLUG-466): `public` set in THIS project's own layer
    * (`release.projects.<id>.public`), never from `defaults` — only it
@@ -349,6 +353,15 @@ function parseLayer(
       layer.sync = value.sync;
     } else {
       err(`${path}.sync`, t("rc.syncEnum"));
+    }
+  }
+  if (value.checksNice !== undefined) {
+    const nice = value.checksNice;
+    if (typeof nice === "number" && Number.isInteger(nice) && nice >= 0 && nice <= 19) {
+      layer.checksNice = nice;
+    } else {
+      warn(`${path}.checksNice`, t("rel.checksNiceInvalid"));
+      layer.checksNice = DEFAULT_CHECKS_NICE;
     }
   }
   if (value.checks !== undefined) {
@@ -948,6 +961,7 @@ export function resolveProject(
     target,
     sync: layer.sync ?? "merge",
     checks: layer.checks ?? [],
+    checksNice: layer.checksNice ?? DEFAULT_CHECKS_NICE,
     public: isPublic,
     ...(typeof own.public === "boolean" ? { ownPublic: own.public } : {}),
     ...(own.leaks?.machine !== undefined || own.leaks?.bbIds !== undefined

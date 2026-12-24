@@ -69,9 +69,7 @@ export function execSettingsFingerprint(
 
 /** §18.4: записи «имя + хеши» из последнего снимка (для status;
  * значения настроек не печатаются). */
-export function execSettingsChanges(
-  store: DelegationStore,
-): ExecSettingsChange[] {
+function legacyExecSettingsChanges(store: DelegationStore): ExecSettingsChange[] {
   const raw = store.metaGet(CHANGES_KEY);
   if (!raw) return [];
   try {
@@ -93,6 +91,40 @@ export function execSettingsChanges(
       .filter((e): e is ExecSettingsChange => e !== null);
   } catch {
     return [];
+  }
+}
+
+export function execSettingsChanges(store: DelegationStore): ExecSettingsChange[] {
+  return store.pendingSettingConfirmations()
+    .filter((row) => row.kind === "exec")
+    .map((row) => ({ key: row.setting, prev: row.old_hash, next: row.new_hash }));
+}
+
+function recordExecConfirmations(
+  store: DelegationStore, changes: readonly ExecSettingsChange[], at: number,
+): void {
+  for (const change of changes) {
+    store.recordSettingConfirmation({
+      kind: "exec", setting: change.key, oldHash: change.prev, newHash: change.next, at,
+    });
+  }
+}
+
+export function migrateExecSettingConfirmations(store: DelegationStore, at: number): void {
+  store.inTransaction(() => {
+    if (!store.metaSetIfAbsent("setting_confirmations_migrated", "1")) return;
+    if (!store.hasExecSettingConfirmations()) {
+      recordExecConfirmations(store, legacyExecSettingsChanges(store), at);
+    }
+  });
+}
+
+export function execSettingSnapshotHash(store: DelegationStore, key: string): string | null {
+  try {
+    const snapshot = JSON.parse(store.metaGet(SNAPSHOT_KEY) ?? "null") as Record<string, string> | null;
+    return snapshot === null ? null : snapshot[key] ?? "";
+  } catch {
+    return null;
   }
 }
 
@@ -148,6 +180,7 @@ export async function checkExecSettings(deps: {
   hooksRaw?: string;
   send: (threadId: string, text: string) => Promise<void>;
   warn?: (m: string) => void;
+  now?: () => number;
   t?: T;
 }): Promise<ExecSettingsChange[]> {
   const t = deps.t ?? T_RU;
@@ -225,8 +258,11 @@ export async function checkExecSettings(deps: {
     }
     return [];
   }
-  deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
-  deps.store.metaSet(CHANGES_KEY, JSON.stringify(changes));
+  deps.store.inTransaction(() => {
+    deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
+    deps.store.metaSet(CHANGES_KEY, JSON.stringify(changes));
+    recordExecConfirmations(deps.store, changes, (deps.now ?? Date.now)());
+  });
   const names = changes.map((c) => c.key).join(", ");
   const changedLine = t("trust.changed", { names });
   deps.warn?.(`orchestrator: ${changedLine}`);

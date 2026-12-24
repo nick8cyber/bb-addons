@@ -50,6 +50,8 @@ export const EVENT_KINDS = [
   "task.blocked",
   "setting.changed",
   "setting.card_stale",
+  "setting.confirmed",
+  "setting.confirm_refused",
   "keepalive.ping",
   "keepalive.compact",
   "keepalive.sleep",

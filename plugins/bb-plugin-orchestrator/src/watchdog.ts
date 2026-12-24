@@ -167,6 +167,8 @@ const DEFAULT_MAX_RUN_SECONDS = 7200;
  * `coordinatorWatchdogEnabled`). */
 const DEFAULT_COORDINATOR_IDLE_MINUTES = 5;
 const DEFAULT_COORDINATOR_MAX_NUDGES = 3;
+export const MAX_PREFINISH_NUDGES = 2;
+const PREFINISH_OPT_OUT_RE = /^(?:Без коммита|No commit):/m;
 /** §5.6 (r34.1): a coordinator thread quiet (no owner turn, no
  * productive action) longer than this is never woken. */
 const DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS = 24;
@@ -1235,7 +1237,7 @@ export function createWatchdog(deps: WatchdogDeps) {
 
   /** §5.3 `interrupted`: nudge the executor to resume its task. */
   const sendToExecutor = async (row: DelegationRow, text: string) => {
-    if (!row.thread_id) return;
+    if (!row.thread_id) return false;
     try {
       await deps.threads.send({
         threadId: row.thread_id,
@@ -1244,10 +1246,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
         ],
       });
+      return true;
     } catch (e) {
       const msg = `resume send failed: ${message(e)}`;
       store.addSetupError(row.id, "resume-send", msg);
       log.warn?.(`orchestrator: resume to ${row.thread_id}: ${message(e)}`);
+      return false;
     }
   };
 
@@ -2323,13 +2327,16 @@ export function createWatchdog(deps: WatchdogDeps) {
   }
   /** custom-roles §10.3 п.8: HEAD of the round copy, read once next to
    * the spec-round check; the same SHA is gated and then recorded. */
-  const readLocalRoundHead = async (row: DelegationRow): Promise<LocalRoundHead | null> => {
+  const readLocalRoundHead = async (
+    row: DelegationRow,
+    probe?: { env: { path?: string | null; branchName?: string | null }; sha: string },
+  ): Promise<LocalRoundHead | null> => {
     if (!deps.round || !row.thread_id) return null;
     try {
-      const env = await deps.round.environment(row.thread_id);
+      const env = probe?.env ?? await deps.round.environment(row.thread_id);
       const envPath = env?.path ?? undefined;
       if (!envPath) return null;
-      const headSha = (await deps.round.git(envPath, ["rev-parse", "HEAD"])).trim();
+      const headSha = probe?.sha ?? (await deps.round.git(envPath, ["rev-parse", "HEAD"])).trim();
       return SHA40_RE.test(headSha) ? { envPath, headSha, branchName: env?.branchName ?? null } : null;
     } catch {
       return null;
@@ -3331,50 +3338,38 @@ export function createWatchdog(deps: WatchdogDeps) {
    * nothing, so the check does not run for them; env/git failures land
    * in `round-result`, never in the outcome.
    */
-  const collectRoundResult = async (
+  const probeRoundResult = async (
     row: DelegationRow,
-    opts?: { verifiedSha?: string },
+    opts?: {
+      verifiedSha?: string;
+      verifyHead?: (path: string, sha: string) => Promise<boolean>;
+      onError?: (error: string) => void;
+    },
   ) => {
     // §6.2 п.1, §6.4 п.3 (PLUG-486): remote delegations NEVER query local
     // `deps.round.environment(row.thread_id)` (the worker path lives on a remote host).
-    if (isRemoteDelegationRow(row)) return;
-    if (!deps.round || !row.thread_id) return;
-    if (row.level === "review") return;
+    if (isRemoteDelegationRow(row)) return null;
+    if (!deps.round || !row.thread_id) return null;
+    if (row.level === "review") return null;
     // custom-roles §8 п.4: a pinned round classifies by its revision.
     const pinned = row.role_pack_rev != null;
     const role = pinned
       ? pinnedRoundRole(row, await monitoringPolicyForRow(row))
       : store.threadRole(row.thread_id)?.role;
-    if (role === "auditor" || role === "release-auditor") return;
+    if (role === "auditor" || role === "release-auditor") return null;
     try {
       const env = await deps.round.environment(row.thread_id);
       if (!env?.path) {
-        store.addSetupError(
-          row.id,
-          "round-result",
-          t("wd.noEnv"),
-        );
-        return;
+        opts?.onError?.(t("wd.noEnv"));
+        return null;
       }
       const git = (args: string[]) => deps.round!.git(env.path!, args);
-      // custom-roles §10.3 п.8: a pinned row records exactly the gated SHA —
-      // the local final passes it; other paths read HEAD ONCE and gate it
-      // before anything is written.
-      let sha: string;
-      if (pinned && opts?.verifiedSha) {
-        sha = opts.verifiedSha;
-      } else {
-        sha = (await git(["rev-parse", "HEAD"])).trim();
-        if (pinned) {
-          const gate = await verifyRolePackPathsRange(
-            { repoPath: env.path, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha: sha },
-            rolePackGateDeps(),
-          );
-          if (!gate.ok) {
-            store.addSetupError(row.id, "role-path-violation", rolePackViolationSummary(gate.violations));
-            return;
-          }
-        }
+      const sha = pinned && opts?.verifiedSha
+        ? opts.verifiedSha
+        : (await git(["rev-parse", "HEAD"])).trim();
+      if (pinned && !opts?.verifiedSha && opts?.verifyHead &&
+          !(await opts.verifyHead(env.path, sha))) {
+        return null;
       }
       const branch = await git(["symbolic-ref", "--short", "HEAD"])
         .then((s) => s.trim())
@@ -3428,6 +3423,38 @@ export function createWatchdog(deps: WatchdogDeps) {
       // cannot be proven; `commits` stays null rather than a false alarm.
       // (The continue_from/`branch: Created from` semantics are
       // unchanged — the count is this round's own commits.)
+      return { env, git, branch, sha, commits, dirty, start };
+    } catch (e) {
+      opts?.onError?.(message(e));
+      return null;
+    }
+  };
+
+  const collectRoundResult = async (
+    row: DelegationRow,
+    opts?: { verifiedSha?: string; prefinishExhausted?: number },
+  ) => {
+    try {
+      let resultError: string | undefined;
+      let pathViolation: string | undefined;
+      const probe = await probeRoundResult(row, {
+        verifiedSha: opts?.verifiedSha,
+        onError: (error) => { resultError = error; },
+        verifyHead: async (repoPath, resultSha) => {
+          const gate = await verifyRolePackPathsRange(
+            { repoPath, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha },
+            rolePackGateDeps(),
+          );
+          if (!gate.ok) {
+            pathViolation = rolePackViolationSummary(gate.violations);
+          }
+          return gate.ok;
+        },
+      });
+      if (resultError !== undefined) store.addSetupError(row.id, "round-result", resultError);
+      if (pathViolation !== undefined) store.addSetupError(row.id, "role-path-violation", pathViolation);
+      if (!probe) return;
+      const { env, git, branch, sha, commits, dirty, start } = probe;
       store.setRoundResult(row.id, {
         envId: env.id ?? null,
         branch,
@@ -3505,6 +3532,9 @@ export function createWatchdog(deps: WatchdogDeps) {
         problems.push(t("wd.noCommits"));
       }
       if (dirty) problems.push(t("wd.dirtyCopy"));
+      if (opts?.prefinishExhausted && (dirty || commits === 0)) {
+        problems.push(t("wd.prefinishExhausted", { n: opts.prefinishExhausted }));
+      }
       if (problems.length) {
         store.addSetupError(row.id, "round-problems", problems.join("; "));
       } else {
@@ -4528,6 +4558,58 @@ ${specNextStep}` : ""),
     }
   };
 
+  /** §45.1: keep the current worktree reachable while the executor finishes it. */
+  const prefinishNudge = async (row: DelegationRow) => {
+    const isCancelledOrInactive = (current: DelegationRow | undefined) =>
+      !current ||
+      current.status !== "running" ||
+      hasSetupError(current, "coordinator-cancel") ||
+      hasSetupError(current, "coordinator-cancel-pending");
+    if (
+      hasSetupError(row, "coordinator-cancel") ||
+      hasSetupError(row, "coordinator-cancel-pending") ||
+      isCancelledOrInactive(store.get(row.id))
+    ) {
+      return { wait: true };
+    }
+
+    const marker = store.findSetupError(row, "prefinish-nudge")?.message;
+    const [count, tip] = marker?.split(":").map(Number) ?? [0, 0];
+    if (marker) {
+      const started = await lastTurnStartedSeq(row);
+      if (started === null || started <= tip) return { wait: true };
+    }
+
+    const probe = await probeRoundResult(row);
+    if (!probe || (!probe.dirty && probe.commits !== 0)) return { wait: false, probe };
+    try {
+      const output = await deps.threads.output({ threadId: row.thread_id! });
+      if (PREFINISH_OPT_OUT_RE.test(output?.output ?? "")) return { wait: false };
+    } catch {
+      return { wait: false };
+    }
+    if (count >= MAX_PREFINISH_NUDGES) return { wait: false, exhausted: count, probe };
+
+    const seq = await journalTipSeq(row);
+    if (seq === null) return { wait: true };
+    const problems = [
+      ...(probe.commits === 0 ? [t("wd.noCommits")] : []),
+      ...(probe.dirty ? [t("wd.dirtyCopy")] : []),
+    ].join("; ");
+    if (isCancelledOrInactive(store.get(row.id))) return { wait: true };
+    const sent = await sendToExecutor(row, t("wd.prefinishNudge", {
+      problems, n: count + 1, max: MAX_PREFINISH_NUDGES,
+    }));
+    if (!sent) return { wait: false };
+    store.setSetupError(row.id, "prefinish-nudge", `${count + 1}:${seq}`);
+    if (count === 0 && !isCancelledOrInactive(store.get(row.id))) {
+      await notifyCoordinator(row, t("wd.prefinishNudgedCoordinator", {
+        task: row.task_key, problems, max: MAX_PREFINISH_NUDGES,
+      }));
+    }
+    return { wait: true };
+  };
+
   /**
    * custom-roles §10.3 п.8 (PLUG-539): the ONE remote final of a pinned
    * row — verdict, second missing verdict, round without review. Order:
@@ -5288,8 +5370,13 @@ ${specNextStep}` : ""),
 
       // custom-roles §10.3 п.8: in a pinned local final HEAD is read ONCE
       // here and serves both the spec-path check and the role-pack gate.
-      const pinnedLocalHead =
-        row.role_pack_rev != null ? await readLocalRoundHead(row) : undefined;
+      const prefinish = r31Role === "executor" && !row.no_code && !isRemoteDelegationRow(row)
+        ? await prefinishNudge(row)
+        : undefined;
+      if (prefinish?.wait) return;
+      const pinnedLocalHead = row.role_pack_rev != null
+        ? await readLocalRoundHead(row, prefinish?.probe ?? undefined)
+        : undefined;
 
       // §35.8 п.6: a spec writer never gets a code diff accepted. The
       // check runs before the conditional `done` transition, so neither
@@ -5385,7 +5472,7 @@ ${specNextStep}` : ""),
           log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
         );
       }
-      await collectRoundResult(finished, { verifiedSha: pinnedVerifiedSha });
+      await collectRoundResult(finished, { verifiedSha: pinnedVerifiedSha, prefinishExhausted: prefinish?.exhausted });
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
       await deliverResult(finished);

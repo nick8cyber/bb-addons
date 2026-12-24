@@ -321,6 +321,8 @@ export const RU: Record<string, string> = {
     "проверка проекта упала: {check} (exit {code})",
   "rel.checkTimeout":
     "проверка «{command}» не уложилась в {min} мин — процессы проверки остановлены",
+  "rel.checksFailedNotice": "{taskKey}: выкладка остановлена на проверках проекта: {error}. Исправь и запусти `bb orchestrator release {taskKey}` заново.",
+  "rel.checksNiceInvalid": "Ожидается целое число от 0 до 19. Используется 10.",
   "rel.checksQueueBusy":
     "очередь проверок занята другой выкладкой: проверка «{command}» не дождалась замка проверок за {sec} с — повторите release",
   "rel.poolQueueWait":
@@ -544,8 +546,8 @@ export const RU: Record<string, string> = {
   "rel.postCheckFail": "пост-проверка не удалась: {error}",
   "rel.selfReloadOk": "; перезагружено: orchestrator",
   "rel.selfReloadFail":
-    "; orchestrator после перезагрузки не поднялся / копия на $last, " +
-    "ожидался $EXPECTED",
+    "; orchestrator после перезагрузки не поднялся / копия на {last}, " +
+    "ожидался {expected}",
   "rel.fetchFailed": "fetch не удался — {error}",
   "rel.landedOutside": "в {branch} легли коммиты вне release: {list}",
   "rel.notAncestor":
@@ -677,6 +679,7 @@ export const RU: Record<string, string> = {
   "status.moreErrs": " (+{n} ещё)",
   "status.fixSetting": "исправьте `{name}`",
   "status.reloadHint": " — затем `bb plugin reload orchestrator`",
+  "status.settingsPending": "Неподтверждённые изменения настроек: {n} ({names}) — решение в окне настроек плагина",
   "status.execChanged": "изменённые исполняемые настройки: {names}",
   "status.noIdentity":
     "предупреждение: автор коммитов не задан (release.commitIdentity) — " +
@@ -1048,6 +1051,9 @@ export const RU: Record<string, string> = {
   "wd.wrongBranch": "ветка {branch} вместо {expected} (ушёл в чужую ветку)",
   "wd.noCodeCommits": "задача без кода, но есть коммиты: {n}",
   "wd.noCommits": "коммитов нет",
+  "wd.prefinishNudge": "Ход закончен, но итог захода не готов: {problems}. Закоммить работу в своей ветке под автором из конфига репозитория (без `--no-verify`, `--author`, `Co-Authored-By`) и закончи ход отчётом. Если коммитить нечего или ты ждёшь ответа координатора — начни строку отчёта с «Без коммита:» и причину. Напоминание {n} из {max}.",
+  "wd.prefinishNudgedCoordinator": "{task}: исполнитель закончил ход, но {problems} — вернул его доделать коммит (до {max} напоминаний). Итог захода придёт отдельно, вливать и выкладывать пока нечего.",
+  "wd.prefinishExhausted": "напоминаний исполнителю: {n}",
   "wd.dirtyCopy": "копия грязная (незакоммиченные правки)",
   "wd.revived": "{task}: исполнитель {thread} поднял новый ход после исхода «{status}» — {reason}: автоповтор отменён, тред {action}",
   "wd.stopped": "остановлен",
@@ -1411,6 +1417,18 @@ export const RU: Record<string, string> = {
   "keepalive.line.delegationStalled": "{task}: раздача зависла",
   "keepalive.line.taskBlocked": "{task}: {reason}",
   "keepalive.line.coordinatorIdle": "координатор {coord} простаивает при открытой работе",
+  "keepalive.settingCard.confirmWhere": "Оставить или вернуть — только в окне настроек плагина: Настройки → Плагины → Orchestrator → «Изменения настроек». Агентам подтверждать запрещено; о каждом подтверждении придёт строка сюда.",
+  "keepalive.settingCard.confirmedLine": "Изменение настройки {setting} подтверждено через окно настроек плагина: {action}. Если это сделали не вы — верните значение там же.",
+  "keepalive.settingCard.section": "Изменения настроек",
+  "keepalive.settingCard.dismiss": "Понятно",
+  "keepalive.settingCard.accept": "Принять",
+  "keepalive.settingCard.execChanged": "Содержимое изменено, значения не показываются.",
+  "keepalive.settingCard.execTitle": "Исполняемая настройка {setting} изменилась",
+  "keepalive.settingCard.empty": "Неподтверждённых изменений нет.",
+  "keepalive.settingCard.refresh": "Обновить список",
+  "keepalive.settingCard.refused": "Решение отклонено. Проверьте обновлённый список.",
+  "keepalive.settingCard.loadError": "Не удалось загрузить изменения настроек.",
+  "keepalive.settingCard.simpleTitle": "⚠️ Настройка {setting} оркестратора изменена вне меню плагина (было: {oldValue}, стало: {newValue})",
   "keepalive.settingCard.title": "⚠️ Настройка {setting} оркестратора изменена вне меню плагина — проверьте и подтвердите",
   "keepalive.settingCard.stale": "устарела: настройку меняли после этой карточки",
   "keepalive.settingCard.old": "Было:",

@@ -2306,12 +2306,15 @@ test("PLUG-553 review regression (6): release selfReload (PR merged & push publi
           assert.equal(after.pr_state, "merged");
         }
         if (mode === "detached") {
-          assert.equal(
-            autoCalls.length,
-            0,
-            "detached coordinator must not trigger createSelfReloadAutomation",
-          );
-          assert.equal(after.notice_kind, "self-reload");
+          assert.equal(autoCalls.length, 1, "detached coordinator still triggers self-reload");
+          const args = autoCalls[0]!;
+          const script = args[args.indexOf("--script") + 1]!;
+          assert.match(script, /bb plugin reload orchestrator/);
+          assert.doesNotMatch(script, /bb thread tell|COORD=|TEXT=/);
+          assert.equal(args[args.indexOf("--project") + 1], PROJECT);
+          assert.equal(after.notice_kind, "self-reload-pending");
+          const marker = JSON.parse(store.metaGet(`selfreload_pending:${rel.id}`)!);
+          assert.equal(marker.targetKind, kind === "pr-merged" ? "pr" : "published");
           assert.ok(
             after.notice_text != null && after.notice_text.length > 0,
             "notice_text must stay untouched for later delivery",
