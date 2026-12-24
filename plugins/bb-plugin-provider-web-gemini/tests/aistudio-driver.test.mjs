@@ -80,7 +80,7 @@ test("follow-ups reuse the marked AI Studio tab; files are explicit until upload
   assert.equal(second.meta.beforeModelTurns, 2);
   assert.equal(second.meta.resumed, true);
   const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aistudio-file-")), "pkg.md");
-  fs.writeFileSync(tmp, "CODEWORD_INLINE");
+  fs.writeFileSync(tmp, "CODEWORD_INLINE\r\nsecond line");
   const inline = await run({ files: [tmp] });
   const browser = await ctx.driver.getPlaywright().chromium.connectOverCDP('http://127.0.0.1:' + ctx.chrome.port);
   try {
@@ -88,7 +88,7 @@ test("follow-ups reuse the marked AI Studio tab; files are explicit until upload
     const bodies = await Promise.all(pages.map((page) => page.evaluate(() => document.body.dataset.received)));
     assert.ok(bodies.some((body) => body?.includes('CODEWORD_INLINE')));
     const block = bodies.find((body) => body?.includes('CODEWORD_INLINE'));
-    assert.match(block, /<<<BB_FILE id=([a-f0-9]{24}) name="pkg\.md">>>\nCODEWORD_INLINE\n<<<BB_END_FILE id=\1>>>/);
+    assert.match(block, /<<<BB_FILE id=([a-f0-9]{24}) name="pkg\.md">>>\nCODEWORD_INLINE\nsecond line\n<<<BB_END_FILE id=\1>>>/);
   } finally { await browser.close(); }
   assert.equal(inline.meta.fileMode, "inline");
   assert.equal(inline.meta.files[0].name, "pkg.md");
@@ -307,6 +307,25 @@ test("cancel presses Stop and leaves the page", async () => {
     assert.equal(tab.isClosed(), false);
   } finally { await browser.close(); }
 });
+
+for (const [mode, timedOut, clicked] of [
+  ["latepress", true, undefined],
+  ["lostpress", true, true],
+  ["ignoredpress", undefined, true],
+]) {
+  test("a key press the page answers late or loses still sends the prompt once: " + mode, { timeout: 60000 }, async () => {
+    const res = await runWithCookie(mode, { prompt: "follow up " + mode });
+    assert.equal(res.text, "follow up " + mode);
+    assert.equal(res.meta.pressTimedOut, timedOut);
+    assert.equal(res.meta.runClicked, clicked);
+    const browser = await ctx.connect();
+    try {
+      const tab = await findStudioTab(browser, res.convId);
+      assert.equal(await tab.locator("ms-chat-turn .user").count(), 1);
+      assert.equal(await tab.evaluate(() => document.body.dataset.stopped), undefined);
+    } finally { await browser.close(); }
+  });
+}
 
 test("teardown", async () => {
   await ctx?.close();

@@ -17,6 +17,7 @@ import {
   maskForWeb,
   executeTool,
   runToolLoop,
+  joinToolResults,
   packFirstMessage,
   forceFinalMessage,
   formatToolResultBlock,
@@ -672,6 +673,17 @@ test("6. runToolLoop: цепочка раундов, результаты еди
   assert.match(sent[1], /=== tool: read_file path="a\.txt" ===\nA-CONTENT/);
   assert.match(sent[1], /=== tool: read_file path="b\.txt" ===\nB-CONTENT/);
   assert.deepEqual(events, [["start", "read_file"], ["end", "id-1", true], ["start", "read_file"], ["end", "id-3", true]]);
+});
+
+test("6. joinToolResults: короткие результаты целы, длинные обрезаны до общей доли", () => {
+  const parts = ["коротко", "д".repeat(40_000), "e".repeat(80_000)];
+  assert.equal(joinToolResults(parts), parts.join("\n"));
+  const message = joinToolResults(parts, 50_000);
+  assert.ok(Buffer.byteLength(message) <= 50_000);
+  assert.ok(Buffer.byteLength(message) > 49_900);
+  assert.ok(message.startsWith("коротко\n"));
+  assert.equal(message.split(TRUNC_SUFFIX).length, 3);
+  assert.ok(!message.includes("\ufffd"));
 });
 
 test("6. runToolLoop: лимит раундов — принудительный финальный ответ", async () => {

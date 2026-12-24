@@ -127,6 +127,21 @@ async function readState(page, { afterModelTurns = 0, baselineAlerts = [] } = {}
   }, { afterModelTurns, baselineAlerts });
 }
 
+// Page reads (about one per second) that must show an unsent prompt before Run is clicked.
+const RUN_CLICK_AFTER = 5;
+
+// The check and the click are one page task, so a prompt cannot be sent twice.
+async function clickRunIfUnsent(page, text) {
+  return page.evaluate(({ promptSel, runSel, text }) => {
+    const box = document.querySelector(promptSel);
+    const run = document.querySelector(runSel);
+    if (!box || box.value !== text || !run || run.disabled || run.getAttribute('aria-disabled') === 'true' ||
+      /stop/i.test(run.innerText)) return false;
+    run.click();
+    return true;
+  }, { promptSel: SEL.prompt, runSel: SEL.run, text });
+}
+
 function checkContextSize(state) {
   const message = [state.modelError, ...state.alerts].join(' ');
   if (!/input token count exceeds the maximum|too many input tokens\b/i.test(message)) return;
@@ -416,7 +431,7 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
 }
 
 function prepareMessage(prompt, files, mode, limit) {
-  let text = String(prompt).replace(/\r\n/g, '\n');
+  let text = String(prompt);
   const inlineFiles = [];
   if (mode === 'inline') {
     for (const raw of files) {
@@ -434,6 +449,8 @@ function prepareMessage(prompt, files, mode, limit) {
       inlineFiles.push({ name, mode: 'inline', bytes: Buffer.byteLength(body) });
     }
   }
+  // A textarea stores CRLF and CR as LF; the length check after insertion compares with this text.
+  text = text.replace(/\r\n?/g, '\n');
   if (text.length > limit) {
     throw new AiStudioError('unsupported', `слишком большой текст для AI Studio (${text.length} знаков); включите upload для файлов или уменьшите материалы`, {
       code: 'WEB_GEMINI_AISTUDIO_INLINE_TOO_LARGE', chars: text.length, limit,
@@ -700,14 +717,27 @@ async function sendAttempt({
       check();
 
       submitClockAt = Date.now();
-      await tb.press('Control+Enter');
-      log('run pressed (Ctrl+Enter)');
+      // A busy page may answer the key press late: the timeout does not say whether the prompt was sent.
+      // The loop below reads that from the page itself.
+      let pressError = null;
+      try { await tb.press('Control+Enter'); }
+      catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        pressError = error;
+        meta.pressTimedOut = true;
+      }
+      log(pressError ? 'run press timed out, checking the page' : 'run pressed (Ctrl+Enter)');
       for (let i = 0; ; i++) {
         check();
         const s = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts });
         checkContextSize(s);
         if (s.turns > before.turns) break;
         if (before.turns === 0 && i >= 8 && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
+        // By now a late key press has been handled. The whole prompt still in the box means it was lost.
+        if (i >= RUN_CLICK_AFTER && !meta.runClicked && !s.stopVisible && !s.busy && await clickRunIfUnsent(page, text)) {
+          meta.runClicked = true;
+          log('prompt was still in the box, Run clicked');
+        }
         if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
         await sleep(1000);
       }

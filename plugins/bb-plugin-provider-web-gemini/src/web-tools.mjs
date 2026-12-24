@@ -1241,6 +1241,24 @@ export function formatToolResultBlock(call, resultText) {
 }
 
 /**
+ * Уложить результаты одного раунда в предел сообщения: короткие остаются
+ * целыми, длинные обрезаются до общей доли с пометкой TRUNC_SUFFIX.
+ */
+export function joinToolResults(parts, maxBytes = Number.POSITIVE_INFINITY) {
+  const message = parts.join("\n");
+  if (Buffer.byteLength(message, "utf8") <= maxBytes) return message;
+  let left = maxBytes - (parts.length - 1);
+  let share = 0;
+  const sizes = parts.map((part) => Buffer.byteLength(part, "utf8")).sort((a, b) => a - b);
+  for (const [i, size] of sizes.entries()) {
+    share = Math.max(0, Math.floor(left / (sizes.length - i)));
+    if (size > share) break;
+    left -= size;
+  }
+  return parts.map((part) => limitResult(part, share).output).join("\n");
+}
+
+/**
  * §3 Tool Loop: send(message) → текст ответа; вызовы выполняются
  * последовательно, результаты уходят единым следующим сообщением.
  * send может вернуть строку или объект с полем text (res драйвера).
@@ -1254,6 +1272,7 @@ export async function runToolLoop({
   onToolRound = null,
   formatResult = (call, result) => formatToolResultBlock(call, result.output),
   maxRounds = MAX_TOOL_ROUNDS,
+  maxMessageBytes = Number.POSITIVE_INFINITY,
   isCancelled = () => false,
   toolText = (text) => text,
 }) {
@@ -1293,7 +1312,7 @@ export async function runToolLoop({
       executed.push({ name: call.name, ok: r.ok });
       parts.push(formatResult(call, r));
     }
-    message = parts.join("\n");
+    message = joinToolResults(parts, maxMessageBytes);
     round += 1;
     if (isCancelled()) {
       return { cancelled: true, forcedFinal: false, finalText: "", rounds: round, executed, lastRes };

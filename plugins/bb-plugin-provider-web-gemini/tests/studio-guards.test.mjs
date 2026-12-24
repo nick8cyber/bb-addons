@@ -223,3 +223,42 @@ test("three providers are registered and studio is read-only", (t) => {
   assert.deepEqual(permissionCli.full, ["--session-access=read-only"]);
   assert.deepEqual(permissionCli.workspaceWrite, ["--session-access=read-only"]);
 });
+
+test("a chat tool round above 100 KB reaches AI Studio whole", async (t) => {
+  const workspace = studioWorkspace(t);
+  const names = ["a", "b", "c"];
+  for (const name of names) writeFileSync(join(workspace.cwd, name + ".txt"), name.repeat(50_000) + "END_" + name);
+  const calls = names.map((name) => `<tool name="read_file" path="${name}.txt"/>`).join("\\n");
+  const app = await studioServer(t, { workspace, model: `(call) => ({ text: call.count === 1 ? '${calls}' : "done" })` });
+  const reply = await app.prompt(await app.newSession(), "read three files");
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+  const [, second] = app.requests();
+  assert.ok(Buffer.byteLength(second.prompt) > 150_000);
+  for (const name of names) assert.ok(second.prompt.includes("END_" + name));
+});
+
+test("a chat tool round above the site limit is shortened, not refused", async (t) => {
+  const workspace = studioWorkspace(t);
+  writeFileSync(join(workspace.cwd, "a.txt"), "a".repeat(50_000));
+  writeFileSync(join(workspace.cwd, "b.txt"), "b".repeat(50_000));
+  writeFileSync(join(workspace.cwd, "c.txt"), "SHORT_WHOLE");
+  const calls = ["a", "b", "c"].map((name) => `<tool name="read_file" path="${name}.txt"/>`).join("\\n");
+  const app = await studioServer(t, { workspace, env: { WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS: "40000" },
+    model: `(call) => ({ text: call.count === 1 ? '${calls}' : "done" })` });
+  const reply = await app.prompt(await app.newSession(), "read three files");
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+  const [, second] = app.requests();
+  assert.ok(Buffer.byteLength(second.prompt) <= 40_000);
+  assert.match(second.prompt, /SHORT_WHOLE/);
+  assert.equal(second.prompt.match(/обрезано провайдером/g).length, 2);
+});
+
+test("a task package above 100 KB is delivered to AI Studio", async (t) => {
+  const app = await studioServer(t, { task: true, env: { FIXTURE_ATTACHMENT_BODY: "150000" },
+    settings: { context: { maxTotalBytes: 600_000, optionalAttachmentBytes: 400_000 } } });
+  const required = taskText + attachmentsText + "\n## Additional instructions\nReview the required attachment quota-notes.md in full.";
+  const reply = await app.prompt(await app.newSession(), required);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+  const [send] = app.requests();
+  assert.ok((send.prompt + send.files.join("")).includes("a".repeat(100_000)));
+});

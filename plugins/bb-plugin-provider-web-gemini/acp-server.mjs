@@ -612,14 +612,16 @@ export function parseResetTimeMs(msg, nowMs = Date.now()) {
 }
 
 /* ---------- prompt-size guard (PLUG-281, §2.2/§4.1) ---------- */
-// Unset → 100000 (below the observed ~120KB insertText hang);
+// Unset → 100000 (below the observed ~120KB insertText hang). AI Studio fills a plain
+// textarea without insertText, so there the default is its own message limit.
 // WEB_GEMINI_MAX_PROMPT_BYTES or ARGON_MAX_PROMPT_BYTES=N overrides; non-positive → no limit.
 export function webGeminiMaxPromptBytes() {
   const raw = process.env.WEB_GEMINI_MAX_PROMPT_BYTES ?? process.env.ARGON_MAX_PROMPT_BYTES;
-  if (raw == null || raw === "") return 100_000;
+  const fallback = STUDIO ? studioMs("MAX_INLINE_CHARS", 1_200_000) : 100_000;
+  if (raw == null || raw === "") return fallback;
   const v = Number(raw);
   // NaN/garbage → default; non-positive → explicit "no limit".
-  return Number.isFinite(v) ? (v > 0 ? v : Number.POSITIVE_INFINITY) : 100_000;
+  return Number.isFinite(v) ? (v > 0 ? v : Number.POSITIVE_INFINITY) : fallback;
 }
 
 // Central outbound-text check applied to every send to Gemini (§2.2):
@@ -3237,6 +3239,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 },
                 maxRounds: Math.max(0, maxToolRounds - (budgets?.toolRounds ?? 0)),
+                // A task moves an oversized round into a file (sendOnce); a chat shortens it.
+                ...(task ? {} : { maxMessageBytes: webGeminiMaxPromptBytes() }),
                 isCancelled: () => s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted,
               });
             }

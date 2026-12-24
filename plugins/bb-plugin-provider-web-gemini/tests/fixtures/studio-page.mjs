@@ -137,7 +137,12 @@ function send(rerun = false) {
     };
   }, 2200);
 }
-$('tb').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.ctrlKey) send(); });
+$('tb').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || !e.ctrlKey) return;
+  document.body.dataset.presses = String(Number(document.body.dataset.presses || 0) + 1);
+  if (MODE === 'latepress' || MODE === 'lostpress') { const until = Date.now() + 11500; while (Date.now() < until); }
+  if (MODE !== 'lostpress' && MODE !== 'ignoredpress') send();
+});
 $('run').onclick = () => {
   if (!generating) { send(); return; }
   document.body.dataset.stopped = 'yes';
