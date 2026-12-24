@@ -58,6 +58,7 @@ export const EVENT_KINDS = [
   "orchestrator.tell",
   "coordinator.failover",
   "coordinator.failover_blocked",
+  "coordinator.rebind",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];
