@@ -742,7 +742,9 @@ export const RU: Record<string, string> = {
   "wd.coordFailoverInstructions": "Продолжай в роли {role}. У провайдера {provider} закончилась квота: {error}. Незавершённых делегирований: {delegations}. Незавершённых выкладок: {releases}. Задачи: {tasks}. Проверь файл хендоффа исходного треда{path}. Полный протокол находится в приложенном документе передачи.",
   "wd.coordFailoverBlocked": "Автоперевод координатора заблокирован",
   "wd.coordFailoverBlockedBody": "У провайдера {provider} закончилась квота. Автоперевод не завершён ({reason}).",
-  "wd.coordFailoverArchiveDeferred": "У исходного треда остались живые дочерние треды, поэтому он оставлен открытым.",
+  "wd.coordFailoverChildrenLeft": "У исходного треда остались живые дочерние треды; роль снята, исходный тред оставлен открытым.",
+  "rebind.summary": "Передана незавершённая работа от {from}: раздач {delegations}, выкладок {releases}, помощников {helpers}, задач в очереди {tasks} (задачи: {keys}).",
+  "rebind.fromFallback": "прежнего координатора",
   "pol.empty":
     "политика не задана — настройте через навык `orchestrator-setup-ru`",
   "pol.badJson": "невалидный JSON: {error}",

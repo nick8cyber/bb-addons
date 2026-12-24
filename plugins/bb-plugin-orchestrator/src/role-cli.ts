@@ -62,6 +62,13 @@ export interface RoleCliDeps {
     set?: Record<string, unknown>;
     remove?: string[];
   }): Promise<unknown>;
+  /** §43.5 п.1 (PLUG-553): unified role-write tail for the owner CLI branch. */
+  afterRoleWrite?(input: {
+    threadId: string;
+    previous: string | null;
+    role: string;
+    actor: "ui" | "cli" | "failover";
+  }): void;
   /** Effective global policy, for `remove` reference protection. */
   loadPolicy?(): Policy | null;
   /** Per-project effective policies, for `remove` reference protection. */
@@ -302,6 +309,14 @@ export async function runRoleCli(
     }
     const pack = resolved ? { packId: resolved.packId, rev: resolved.revId } : null;
     const previous = deps.store.threadRole(threadId)?.role ?? null;
+    if (dto) {
+      deps.store.noteThreadSeen(
+        threadId,
+        undefined,
+        dto.projectId ?? known?.projectId ?? null,
+        dto.parentThreadId ?? null,
+      );
+    }
     deps.store.setRoleManual(threadId, base, "cli", "owner", pack);
     await deps.updatePluginMetadata?.({
       threadId,
@@ -311,6 +326,12 @@ export async function runRoleCli(
           : { set: { role: base }, remove: ["rolePack"] }
         : { remove: ["role", "rolePack"] }),
     }).catch((e) => deps.log?.warn?.(`orchestrator: role badge: ${String((e as Error)?.message ?? e)}`));
+    deps.afterRoleWrite?.({
+      threadId,
+      previous,
+      role: base,
+      actor: "cli",
+    });
     const data = { threadId, role: base, previous };
     return {
       data,

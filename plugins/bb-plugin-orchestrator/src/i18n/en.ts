@@ -744,7 +744,9 @@ export const EN: Record<string, string> = {
   "wd.coordFailoverInstructions": "Continue as {role}. The {provider} provider ran out of quota: {error}. Unfinished delegations: {delegations}. Unfinished releases: {releases}. Tasks: {tasks}. Check the source thread’s handoff file{path}. The attached handoff document contains the full transcript.",
   "wd.coordFailoverBlocked": "Coordinator failover blocked",
   "wd.coordFailoverBlockedBody": "The {provider} provider ran out of quota. Automatic handoff could not finish ({reason}).",
-  "wd.coordFailoverArchiveDeferred": "The source thread still has live children and was kept open.",
+  "wd.coordFailoverChildrenLeft": "The source thread still has live children; its role was removed and the thread was kept open.",
+  "rebind.summary": "Transferred unfinished work from {from}: {delegations} delegations, {releases} releases, {helpers} helpers, {tasks} queued tasks (tasks: {keys}).",
+  "rebind.fromFallback": "previous coordinator",
   "pol.empty":
     "no routing policy — set it up via the `orchestrator-setup` skill",
   "pol.badJson": "invalid JSON: {error}",

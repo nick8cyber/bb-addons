@@ -271,8 +271,13 @@ export async function runOrchestratorTell(
       candidates.push(clean);
     };
 
-    const lastOwner = deps.store.metaGet("last_owner_thread_id");
-    addCandidate(lastOwner);
+    const lastOwner = deps.store.metaGet("last_owner_thread_id")?.trim() || "";
+    if (lastOwner && deps.store.isRoleDetached(lastOwner)) {
+      deps.store.metaDelete("last_owner_thread_id");
+      deps.store.metaDelete("last_owner_message_at");
+    } else {
+      addCandidate(lastOwner);
+    }
 
     if (input.targetRole === "orchestrator") {
       for (const id of deps.store.alertActiveCoordinatorThreadIds({

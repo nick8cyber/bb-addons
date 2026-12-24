@@ -247,6 +247,13 @@ export interface HelperDeps {
   store: DelegationStore;
   threads: HelperThreads;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
+  /** §43.5 п.1 (PLUG-553): unified role-write tail after successful `runRoleSet`. */
+  afterRoleWrite?(input: {
+    threadId: string;
+    previous: string | null;
+    role: string;
+    actor: "ui" | "cli" | "failover";
+  }): void;
   /** The live parsed policy (§19.1 needs-configuration input). */
   loadPolicy(): Promise<PolicyLoad>;
   /** §41.7: optional per-project policy loader; absent → `loadPolicy()`. */
@@ -1028,7 +1035,7 @@ export async function runRoleSet(
   input: { threadId: string; role: string; actor?: string },
   deps: HelperDeps,
 ): Promise<{ threadId: string; role: string; previous: string | null }> {
-  return deps.enqueue(async () => {
+  const result = await deps.enqueue(async () => {
     if (input.role !== NO_ROLE) {
       throw new OrchestratorError(
         "role-not-allowed",
@@ -1086,6 +1093,13 @@ export async function runRoleSet(
     }
     return { threadId: input.threadId, role: input.role, previous };
   });
+  deps.afterRoleWrite?.({
+    threadId: result.threadId,
+    previous: result.previous,
+    role: result.role,
+    actor: "cli",
+  });
+  return result;
 }
 
 export const describeErr = (e: unknown): string =>
@@ -1111,6 +1125,7 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
    * `notified_at` write decides who sends, so a racing notification
    * path can never double the line. */
   const notifyOnce = async (r: HelperRow, text: string) => {
+    if (deps.store.isRoleDetached(r.caller_thread_id)) return;
     if (!deps.store.setHelperNotifiedIf(r.id, now())) return;
     await deps.callerSend(r.caller_thread_id, text).catch((e) =>
       deps.log?.warn?.(
@@ -1533,6 +1548,7 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
     onInteractionPending: async (thread: { id: string }) => {
       const r = deps.store.helperByThreadId(thread.id);
       if (!r || !HELPER_ACTIVE.has(r.status)) return;
+      if (deps.store.isRoleDetached(r.caller_thread_id)) return;
       if (approvalReminded.has(r.id)) return;
       approvalReminded.add(r.id);
       await deps
