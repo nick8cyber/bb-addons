@@ -37,7 +37,31 @@ adr: ../adr/0057-orchestrator-keepalive.md
 | 4 | Не оставлять тред непрочитанным после пинга без изменений | Можно: `bb.sdk.threads.markRead({ threadId })` (CLI `bb thread read <id>`). Признак «был прочитан до пинга» — `threads.get()`: `lastReadAt != null && lastReadAt >= latestAttentionAt` | SDK `ThreadsArea.markRead(args: ThreadActionArgs): Promise<ThreadReadStateResult>`; поля `lastReadAt`, `latestAttentionAt` в схеме треда |
 | 5 | Окно лимита провайдера | `bb.sdk.system.usageLimits({ refresh: true })` → запись по `providerId`: `{ status: "ok", windows: [{ label, usedPercent, resetsAt, kind?, model? }] }` либо `status` `error`/`not_installed`/`unauthenticated`/`expired`. **`resetsAt` — строка ISO 8601 или `null`, не число** (например, `"2026-12-06T02:48:36.000Z"`); плагин переводит её в миллисекунды `Date.parse` при заполнении кэша (§36.6 п.3). Без `refresh` ядро отдаёт **закэшированный** результат неизвестной давности (в ответе нет времени снимка); `refresh: true` запрашивает свежие данные. CLI — `bb settings usage --json [--refresh]`. **Может ходить в сеть провайдера** (запрос к службе учёта лимитов, не ход модели) — в такт сторожа не вызывается (§36.6) | SDK 0.6.132: `SystemArea.usageLimits(args?: SystemUsageLimitsArgs)`, `SystemUsageLimitsArgs { refresh?: boolean; signal?: AbortSignal }`, схема окна `resetsAt: z.ZodNullable<z.ZodString>`; `bb settings usage --help`: «--refresh  Fetch fresh usage instead of a cached result»; живой вызов `bb settings usage --json`: окна `five-hour`, `weekly` и окно с полем `model`, `resetsAt` — ISO-строки |
 | 6 | Кэш Gemini / Antigravity (`providerId: "agy"`, плагин `provider-agy`, 05.12) | Gemini 4 использует только автоматический Implicit Prefix Caching (скидка 95%, промах 1.0× без штрафа на запись, trailing-окно ~2 050 токенов); реальный обрыв горячего кэша на бэкенде Antigravity наступает на **55–60 минутах** (0–45 мин: 80–100% warm; ≥ 55–60 мин: 0–1.6% warm), серверный кэш переживает перезапуск локального процесса `agy`. Плагин `provider-agy` (`providerId = "agy"`) **не репортит `promptCacheTtlMs`** (хотя репортит `cachedInputTokens`), поэтому `usage.compactionOfferAt` ядра BB для `agy` не срабатывает; отдельный устаревший `providerId = "acp-antigravity"` не является автоматическим алиасом — сопоставление ключей в `cacheProfiles` строго точное | Аудит `bb-plugin-provider-agy` + 619 чистых переходов телеметрии `agy` (контекст ≥ 40 тыс.). **Вывод:** `keepAlive` опирается на собственный таймер `cacheProfiles`; для `agy/gemini-4*` точка безубыточности пингов — 2.5–6 ч (`maxWarmHours: 12` убыточен), оптимум — короткий `maxWarmHours: 3` + горячее сжатие перед сном; для `agy/claude-*` и `gemini-2.5/3` пинги невыгодны (профиль не задаётся) |
-| 7 | Происхождение запроса хода | `data.originPluginId` в `client/turn/requested`. Записи с `automations` и `orchestrator` могут иметь `initiator: "user"` и пустой `senderThreadId`. | [Обезличенные фрагменты живого журнала BB](../../plugins/bb-plugin-orchestrator/tests/fixtures/bb-turn-request-origins.json) |
+| 7 | Происхождение запроса хода | `data.originPluginId` в `client/turn/requested`. Записи с `automations` и `orchestrator` могут иметь `initiator: "user"` и пустой `senderThreadId`. | Живой журнал BB 0.52 (`bb thread log <тред> --json`, 24.12.2026): обезличенные фрагменты — сразу под таблицей |
+
+**Фрагменты к строке 7** (живой журнал BB, 24.12.2026; идентификаторы запроса, пользователя и тредов удалены, `input` и `execution` опущены):
+
+```jsonc
+// Запуск треда раздачей orchestrator (bb orchestrator delegate)
+{ "type": "client/turn/requested",
+  "data": { "direction": "outbound", "source": "spawn", "initiator": "user",
+            "senderThreadId": null, "originPluginId": "orchestrator",
+            "target": { "kind": "thread-start" } } }
+
+// Ход, запрошенный агентской автоматизацией в существующем треде
+{ "type": "client/turn/requested",
+  "data": { "direction": "outbound", "source": "tell", "initiator": "user",
+            "senderThreadId": null, "originPluginId": "automations",
+            "target": { "kind": "new-turn" } } }
+
+// Сообщение без плагина-источника (`bb thread tell` без отправителя): поля originPluginId нет
+{ "type": "client/turn/requested",
+  "data": { "direction": "outbound", "source": "tell", "initiator": "user",
+            "senderThreadId": null,
+            "target": { "kind": "new-turn" } } }
+```
+
+У всех трёх `initiator: "user"` и `senderThreadId: null`, поэтому отличить ход плагина можно только по `originPluginId`. Третий фрагмент по полям неотличим от сообщения владельца — это известное ограничение §36.13.
 
 ## 36.1 Кого касается
 
