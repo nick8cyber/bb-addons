@@ -2666,47 +2666,30 @@ export async function verifySpecBeforeCodeGate(
     });
   }
 
-  if (contract.kind === "behavior_change") {
-    if (!currentBaseSha) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: не удалось разрешить базовый коммит в репозитории ${cwd}: git rev-parse HEAD returned empty`,
-      );
-    }
-    if (!contract.specPath || !contract.specPath.trim()) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для изменения нового поведения в задаче ${input.taskKey} не указан путь к спецификации (specPath)`,
-        "Укажи specPath принятой спецификации в договоре приёмки",
-      );
-    }
-    if (!contract.specSha || !contract.specSha.trim() || contract.specSha === "base") {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: для изменения поведения в задаче ${input.taskKey} отсутствует или недействителен коммит принятой спецификации (specSha)`,
-        "Укажи точный SHA коммита принятой спецификации (specSha)",
-      );
-    }
-    if (contract.isArchitectural && (!contract.adrPath || !contract.adrPath.trim())) {
-      throw new OrchestratorError(
-        "spec-gate-violation",
-        `spec-gate-violation: архитектурное изменение в задаче ${input.taskKey} требует наличия принятого ADR (adrPath отсутствует)`,
-        "Создай и согласуй ADR перед запуском реализации",
-      );
-    }
-
-    // §44.1 (PLUG-555): единая проверка условия включения трёхсторонней сверки
-    // в гейте до кода (цель — origin/<target> проекта выкладки, без git fetch).
-    const resolveGateThreeWayTarget = async (
-      specSha: string,
-      baseSha: string,
-    ): Promise<{
-      enabled: boolean;
-      fullRemoteBaseSha: string | null;
-      remoteCache: ThreeWayRemoteCache;
-    }> => {
+  // §44.1 (PLUG-555): ленивая (вычисляется не более одного раза на вызов гейта,
+  // только при реальном отличии или отсутствии документа на currentBaseSha) проверка
+  // условия включения трёхсторонней сверки с origin/<target> проекта выкладки.
+  // Когда все документы присутствуют и побайтово совпадают с contract.specSha
+  // (в т.ч. при contract.specSha === currentBaseSha и на теневом проходе §32.5.9),
+  // refs/remotes/origin/<target> не запрашивается.
+  type GateThreeWayState = {
+    enabled: boolean;
+    fullRemoteBaseSha: string | null;
+    remoteCache: ThreeWayRemoteCache;
+  };
+  let gateThreeWayPromise: Promise<GateThreeWayState> | null = null;
+  const getGateThreeWay = (
+    specSha: string,
+    baseSha: string,
+  ): Promise<GateThreeWayState> => {
+    if (gateThreeWayPromise) return gateThreeWayPromise;
+    gateThreeWayPromise = (async () => {
       const remoteCache: ThreeWayRemoteCache = {};
-      if (!cmd || !cwd) {
+      if (
+        !cmd ||
+        !cwd ||
+        specSha.trim().toLowerCase() === baseSha.trim().toLowerCase()
+      ) {
         return { enabled: false, fullRemoteBaseSha: null, remoteCache };
       }
       const rawTarget =
@@ -2735,7 +2718,38 @@ export async function verifySpecBeforeCodeGate(
         fullRemoteBaseSha: ctx.fullRemoteBaseSha,
         remoteCache,
       };
-    };
+    })();
+    return gateThreeWayPromise;
+  };
+
+  if (contract.kind === "behavior_change") {
+    if (!currentBaseSha) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: не удалось разрешить базовый коммит в репозитории ${cwd}: git rev-parse HEAD returned empty`,
+      );
+    }
+    if (!contract.specPath || !contract.specPath.trim()) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: для изменения нового поведения в задаче ${input.taskKey} не указан путь к спецификации (specPath)`,
+        "Укажи specPath принятой спецификации в договоре приёмки",
+      );
+    }
+    if (!contract.specSha || !contract.specSha.trim() || contract.specSha === "base") {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: для изменения поведения в задаче ${input.taskKey} отсутствует или недействителен коммит принятой спецификации (specSha)`,
+        "Укажи точный SHA коммита принятой спецификации (specSha)",
+      );
+    }
+    if (contract.isArchitectural && (!contract.adrPath || !contract.adrPath.trim())) {
+      throw new OrchestratorError(
+        "spec-gate-violation",
+        `spec-gate-violation: архитектурное изменение в задаче ${input.taskKey} требует наличия принятого ADR (adrPath отсутствует)`,
+        "Создай и согласуй ADR перед запуском реализации",
+      );
+    }
 
     // Git plumbing checks
     if (cmd && currentBaseSha) {
@@ -2777,7 +2791,6 @@ export async function verifySpecBeforeCodeGate(
         );
       }
 
-      const threeWay = await resolveGateThreeWayTarget(contract.specSha, currentBaseSha);
       const docVerifyCache = new Map<
         string,
         ThreeWayDocVerifyResult & { deleted?: boolean }
@@ -2786,6 +2799,7 @@ export async function verifySpecBeforeCodeGate(
         docPath: string,
         docKind: "spec" | "adr",
         allPeerPaths: string[],
+        threeWay: GateThreeWayState,
       ): Promise<ThreeWayDocVerifyResult & { deleted?: boolean }> => {
         const key = `${docKind}:${docPath}`;
         const cached = docVerifyCache.get(key);
@@ -2807,18 +2821,19 @@ export async function verifySpecBeforeCodeGate(
       };
 
       for (const sp of specFiles) {
-        if (threeWay.enabled) {
-          const checkRes = await verifyGateDoc(sp, "spec", specFiles);
-          if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
-            continue;
-          }
-        }
         const catSpec = await cmd.run(
           "git",
           ["cat-file", "-e", `${currentBaseSha}:${sp}`],
           { cwd },
         );
         if (catSpec.exitCode !== 0) {
+          const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+          if (threeWay.enabled) {
+            const checkRes = await verifyGateDoc(sp, "spec", specFiles, threeWay);
+            if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
+              continue;
+            }
+          }
           throw new OrchestratorError(
             "spec-gate-violation",
             `spec-gate-violation: файл спецификации ${sp} отсутствует в базовом коммите ${currentBaseSha}`,
@@ -2847,6 +2862,7 @@ export async function verifySpecBeforeCodeGate(
         );
         if (diffRes.exitCode === 0 && diffRes.stdout.trim()) {
           const changed = diffRes.stdout.trim().split("\n").map((s) => s.trim()).filter(Boolean);
+          const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
           if (!threeWay.enabled) {
             throw await errorWithModeHint(
               `spec-gate-violation: спецификация изменилась после одобрения: целевая базовая ветка изменилась (${prepSha} -> ${currentBaseSha}), изменены документы: ${changed.join(", ")}; требуется новая сверка`,
@@ -2862,6 +2878,7 @@ export async function verifySpecBeforeCodeGate(
               changedPath,
               isAdr ? "adr" : "spec",
               isAdr ? adrFiles : specFiles,
+              threeWay,
             );
             if (!checkRes.ok) {
               failedPaths.push(changedPath);
@@ -2883,9 +2900,18 @@ export async function verifySpecBeforeCodeGate(
       // 2c. Verify all spec documents have not drifted between accepted specSha and currentBaseSha
       if (contract.specSha) {
         for (const sp of specFiles) {
-          if (threeWay.enabled) {
-            const checkRes = await verifyGateDoc(sp, "spec", specFiles);
-            if (!checkRes.ok) {
+          const specDiff = await cmd.run(
+            "git",
+            ["diff", "--quiet", contract.specSha, currentBaseSha, "--", sp],
+            { cwd },
+          );
+          if (specDiff.exitCode !== 0) {
+            const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+            if (threeWay.enabled) {
+              const checkRes = await verifyGateDoc(sp, "spec", specFiles, threeWay);
+              if (checkRes.ok) {
+                continue;
+              }
               const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
               throw await errorWithModeHint(
                 `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
@@ -2894,14 +2920,6 @@ export async function verifySpecBeforeCodeGate(
                 baseMessage,
               );
             }
-            continue;
-          }
-          const specDiff = await cmd.run(
-            "git",
-            ["diff", "--quiet", contract.specSha, currentBaseSha, "--", sp],
-            { cwd },
-          );
-          if (specDiff.exitCode !== 0) {
             throw await errorWithModeHint(
               `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`,
               "Согласуй изменения спецификации заново перед запуском реализации",
@@ -2914,39 +2932,19 @@ export async function verifySpecBeforeCodeGate(
       // 3. If architectural or ADR files exist, verify adrPath exists in base commit and has not drifted
       if (contract.isArchitectural || adrFiles.length > 0) {
         for (const ap of adrFiles) {
-          if (threeWay.enabled) {
-            const checkRes = await verifyGateDoc(ap, "adr", adrFiles);
-            if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
-              continue;
-            }
-            const catAdr = await cmd.run(
-              "git",
-              ["cat-file", "-e", `${currentBaseSha}:${ap}`],
-              { cwd },
-            );
-            if (catAdr.exitCode !== 0) {
-              throw new OrchestratorError(
-                "spec-gate-violation",
-                `spec-gate-violation: файл ADR ${ap} отсутствует в базовом коммите ${currentBaseSha}`,
-              );
-            }
-            if (!checkRes.ok) {
-              const baseMessage = `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha})`;
-              throw await errorWithModeHint(
-                `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
-                "Согласуй изменения ADR заново перед запуском реализации",
-                currentBaseSha,
-                baseMessage,
-              );
-            }
-            continue;
-          }
           const catAdr = await cmd.run(
             "git",
             ["cat-file", "-e", `${currentBaseSha}:${ap}`],
             { cwd },
           );
           if (catAdr.exitCode !== 0) {
+            const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+            if (threeWay.enabled) {
+              const checkRes = await verifyGateDoc(ap, "adr", adrFiles, threeWay);
+              if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
+                continue;
+              }
+            }
             throw new OrchestratorError(
               "spec-gate-violation",
               `spec-gate-violation: файл ADR ${ap} отсутствует в базовом коммите ${currentBaseSha}`,
@@ -2959,6 +2957,20 @@ export async function verifySpecBeforeCodeGate(
               { cwd },
             );
             if (adrDiff.exitCode !== 0) {
+              const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+              if (threeWay.enabled) {
+                const checkRes = await verifyGateDoc(ap, "adr", adrFiles, threeWay);
+                if (checkRes.ok) {
+                  continue;
+                }
+                const baseMessage = `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha})`;
+                throw await errorWithModeHint(
+                  `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
+                  "Согласуй изменения ADR заново перед запуском реализации",
+                  currentBaseSha,
+                  baseMessage,
+                );
+              }
               throw await errorWithModeHint(
                 `spec-gate-violation: файл ADR ${ap} в базовом коммите ${currentBaseSha} был изменен по сравнению с принятой версией (${contract.specSha})`,
                 "Согласуй изменения ADR заново перед запуском реализации",
@@ -3003,26 +3015,6 @@ export async function verifySpecBeforeCodeGate(
 
     // Git checks
     if (cmd && currentBaseSha) {
-      const bugfixRemoteCache: ThreeWayRemoteCache = {};
-      const rawTarget =
-        input.project?.target?.branch ??
-        ((input.project as any)?.mergeBaseBranch as string | undefined) ??
-        input.mergeBaseBranch ??
-        "main";
-      const targetBranch =
-        rawTarget
-          .trim()
-          .replace(/^refs\/remotes\/origin\//, "")
-          .replace(/^origin\//, "") || "main";
-      const bugfixRemoteCtx = await resolveThreeWayRemoteContext({
-        cmd,
-        cwd,
-        specSha: contract.specSha,
-        publishedSha: currentBaseSha,
-        remoteBaseSha: `refs/remotes/origin/${targetBranch}`,
-        cache: bugfixRemoteCache,
-      });
-
       for (const sp of specFiles) {
         const catSpec = await cmd.run(
           "git",
@@ -3037,28 +3029,41 @@ export async function verifySpecBeforeCodeGate(
         }
       }
 
-      if (bugfixRemoteCtx.ok) {
+      let strictDriftedSpec: string | null = null;
+      if (contract.specSha) {
         for (const sp of specFiles) {
-          const checkRes = await verifyReleaseDocumentAtPublishedSha({
-            cmd,
-            cwd,
-            docPath: sp,
-            docKind: "spec",
-            contractKind: "bugfix",
-            specSha: contract.specSha,
-            publishedSha: currentBaseSha,
-            remoteBaseSha: bugfixRemoteCtx.fullRemoteBaseSha,
-            allPeerPaths: specFiles,
-            remoteCache: bugfixRemoteCache,
-          });
-          if (!checkRes.ok) {
-            const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
-            throw await errorWithModeHint(
-              `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
-              "Согласуй изменения спецификации заново перед запуском реализации",
-              currentBaseSha,
-              baseMessage,
-            );
+          const specDiff = await cmd.run(
+            "git",
+            ["diff", "--quiet", contract.specSha, currentBaseSha, "--", sp],
+            { cwd },
+          );
+          if (specDiff.exitCode !== 0) {
+            const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+            if (threeWay.enabled) {
+              const checkRes = await verifyReleaseDocumentAtPublishedSha({
+                cmd,
+                cwd,
+                docPath: sp,
+                docKind: "spec",
+                contractKind: "bugfix",
+                specSha: contract.specSha,
+                publishedSha: currentBaseSha,
+                remoteBaseSha: threeWay.fullRemoteBaseSha,
+                allPeerPaths: specFiles,
+                remoteCache: threeWay.remoteCache,
+              });
+              if (!checkRes.ok) {
+                const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
+                throw await errorWithModeHint(
+                  `${baseMessage}; ${formatThreeWayRejectDiagnostic(checkRes)}`,
+                  "Согласуй изменения спецификации заново перед запуском реализации",
+                  currentBaseSha,
+                  baseMessage,
+                );
+              }
+            } else {
+              strictDriftedSpec ??= sp;
+            }
           }
         }
       }
@@ -3086,21 +3091,12 @@ export async function verifySpecBeforeCodeGate(
         );
       }
 
-      if (!bugfixRemoteCtx.ok && contract.specSha) {
-        for (const sp of specFiles) {
-          const specDiff = await cmd.run(
-            "git",
-            ["diff", "--quiet", contract.specSha, currentBaseSha, "--", sp],
-            { cwd },
-          );
-          if (specDiff.exitCode !== 0) {
-            throw await errorWithModeHint(
-              `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`,
-              "Согласуй изменения спецификации заново перед запуском реализации",
-              currentBaseSha,
-            );
-          }
-        }
+      if (strictDriftedSpec) {
+        throw await errorWithModeHint(
+          `spec-gate-violation: спецификация ${strictDriftedSpec} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`,
+          "Согласуй изменения спецификации заново перед запуском реализации",
+          currentBaseSha,
+        );
       }
     }
   } else if (contract.kind === "mechanical") {
