@@ -86,6 +86,8 @@ export interface KeepAliveDeps {
   trackerTaskClosed: (taskKey: string) => boolean;
   keepAliveRaw?: () => string | undefined;
   cacheProfilesRaw?: () => string | undefined;
+  /** §36.2а п.4 (PLUG-568): current plugin settings with the `warm*` switches; absent → defaults. */
+  warmSettingsRaw?: () => Record<string, unknown> | undefined;
   t: T;
   now?: () => number;
   log?: { info?: (m: string) => void; warn?: (m: string) => void; error?: (m: string) => void };
@@ -282,6 +284,37 @@ const VISIBLE_ROOT_ROLES = new Set([
 
 export function isClassARole(role: string): boolean {
   return CLASS_A_ROLES.has(role);
+}
+
+/**
+ * §36.2а (PLUG-568): per-role keep-warm switches. Plain boolean plugin
+ * settings, read on every pass. Order is the status order.
+ */
+export const WARM_SWITCHES = [
+  { key: "warmOrchestrator", role: "orchestrator", default: true },
+  { key: "warmArchitect", role: "architect", default: true },
+  { key: "warmExecutor", role: "executor", default: false },
+  { key: "warmAuditor", role: "auditor", default: false },
+  { key: "warmResearcher", role: "researcher", default: false },
+  { key: "warmNoRole", role: "none", default: false },
+] as const;
+
+/**
+ * §36.2а п.1: should this role get warm pings and L3 messages. `role` is
+ * `thread_roles.role` (always the built-in archetype, so a role pack follows
+ * its base role); a visible root without a row is `none`. A non-boolean
+ * value falls back to the table default.
+ */
+export function warmEnabled(role: string, settings: Record<string, unknown> | undefined): boolean {
+  const sw = WARM_SWITCHES.find((s) => s.role === role);
+  if (!sw) return false;
+  const v = settings?.[sw.key];
+  return typeof v === "boolean" ? v : sw.default;
+}
+
+/** §36.2а п.7: enabled roles in table order (`none` for chats without a role). */
+export function warmRoles(settings: Record<string, unknown> | undefined): string[] {
+  return WARM_SWITCHES.filter((s) => warmEnabled(s.role, settings)).map((s) => s.role);
 }
 
 /** §36.1 п.2 (PLUG-504, PLUG-553): stage 1 local SQLite filter for visible root threads (0 SDK calls). */
@@ -500,6 +533,10 @@ export class KeepAliveService {
   }
   private currentProfiles() {
     return parseCacheProfiles(this.deps.cacheProfilesRaw?.());
+  }
+  /** §36.2а п.1, п.4: read on every call, no shadow copy. */
+  private warmEnabled(role: string): boolean {
+    return warmEnabled(role, this.deps.warmSettingsRaw?.());
   }
   private event(kind: string, threadId: string, projectId: string | null | undefined, fields: Record<string, unknown>, at = this.now()): void {
     this.store().recordTaskEvent(kind, {
@@ -890,6 +927,10 @@ export class KeepAliveService {
     const d = asObj(ev.data);
     if (typeof d?.initiator === "string" && d.initiator !== "user") return false;
     if (d?.senderThreadId) return false;
+    // §36.4 isHumanTurnRequest п.5 (PLUG-568): turns requested by the
+    // orchestrator itself or by automations are not the owner's word. Other
+    // plugins may carry the owner's own messages, so they stay human.
+    if (d?.originPluginId === "orchestrator" || d?.originPluginId === "automations") return false;
     return true;
   }
 
@@ -1332,7 +1373,8 @@ export class KeepAliveService {
           }
           if (reset && state.last_limit_reset_sleep_at !== state.asleep_at && dto.status === "idle" && (dto.queuedMessageCount ?? 0) === 0) {
             const open = keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id);
-            if (open) {
+            // §36.4 rule 6б (PLUG-568): L3 also needs the role's warm switch.
+            if (open && this.warmEnabled(role)) {
               const sent = await this.sendKeepAliveMessage({
                 threadId,
                 role,
@@ -1509,6 +1551,9 @@ export class KeepAliveService {
         continue;
       }
 
+      // §36.4 rule 15 (PLUG-568): warm ping only for roles whose switch is on;
+      // a switched-off role stays warm until the next turn or cache-expired.
+      if (!this.warmEnabled(role)) continue;
       if (state.last_ping_turn_end === turnEnd) continue;
       await this.sendKeepAliveMessage({
         threadId,
@@ -1686,10 +1731,13 @@ export function getKeepAliveStatus(
   acceptedCacheProfilesRaw: string | undefined,
   usageErrors: string[] = [],
   t: T = createT("ru"),
+  warmSettings?: Record<string, unknown>,
 ): {
   enabled: boolean;
   limitCompactPercent: number | null;
   limitSkipPercent: number;
+  /** §36.2а п.7: enabled warm switches in table order, `none` for chats without a role. */
+  warmRoles: string[];
   errors: string[];
   threads: Array<{
     threadId: string;
@@ -1735,7 +1783,22 @@ export function getKeepAliveStatus(
     enabled: config.enabled,
     limitCompactPercent: config.limitCompactPercent,
     limitSkipPercent: config.limitSkipPercent,
+    warmRoles: warmRoles(warmSettings),
     errors: [...kaErrors, ...cpErrors, ...usageErrors],
     threads,
   };
+}
+
+/**
+ * §36.2а п.7: the «warming: …» line of the status text block. Lists the
+ * enabled roles from `warmRoles`; `none` is shown with the localized
+ * no-role label. With keepAlive switched off nobody is warmed whatever the
+ * switches say, so the line says so (`warmRoles` in JSON still follows the
+ * switches).
+ */
+export function formatWarmRolesLine(status: { enabled: boolean; warmRoles: string[] }, t: T): string {
+  if (!status.enabled) return t("keepalive.status.warmDisabled");
+  if (status.warmRoles.length === 0) return t("keepalive.status.warmNone");
+  const roles = status.warmRoles.map((r) => (r === "none" ? t("keepalive.status.noRole") : r)).join(", ");
+  return t("keepalive.status.warmRoles", { roles });
 }
