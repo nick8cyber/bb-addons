@@ -6827,13 +6827,18 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           finishMeta,
         );
         deps.store.transitionPrState(fresh.id, ["merging"], "merged");
+        const current = deps.store.getRelease(fresh.id) ?? fresh;
+        if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
+          deps.store.metaDelete(ppMarker);
+          continue;
+        }
         if (!deps.store.claimReleaseNotify(fresh.id)) {
           deps.store.metaDelete(ppMarker);
           continue;
         }
         const createErr = await createSelfReloadAutomation(
           deps,
-          fresh,
+          current,
           line,
           pp.selfReload,
         );
@@ -7989,11 +7994,12 @@ async function deliverReleaseOutcome(
     // automation reloads orchestrator and delivers the outcome line
     // (the claim is captured BEFORE `automation create`, confirmed
     // after its success — the create IS the delivery, spec п.5).
-    if (deps.store.isRoleDetached(fresh.coordinator_thread_id)) return;
+    const current = deps.store.getRelease(fresh.id) ?? fresh;
+    if (deps.store.isRoleDetached(current.coordinator_thread_id)) return;
     if (!deps.store.claimReleaseNotify(fresh.id)) return;
     const createErr = await createSelfReloadAutomation(
       deps,
-      fresh,
+      current,
       line,
       selfReload,
     );

@@ -1125,11 +1125,12 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
    * `notified_at` write decides who sends, so a racing notification
    * path can never double the line. */
   const notifyOnce = async (r: HelperRow, text: string) => {
-    if (deps.store.isRoleDetached(r.caller_thread_id)) return;
-    if (!deps.store.setHelperNotifiedIf(r.id, now())) return;
-    await deps.callerSend(r.caller_thread_id, text).catch((e) =>
+    const fresh = deps.store.helper(r.id) ?? r;
+    if (deps.store.isRoleDetached(fresh.caller_thread_id)) return;
+    if (!deps.store.setHelperNotifiedIf(fresh.id, now())) return;
+    await deps.callerSend(fresh.caller_thread_id, text).catch((e) =>
       deps.log?.warn?.(
-        `orchestrator: helper#${r.id} notice: ${describeErr(e)}`,
+        `orchestrator: helper#${fresh.id} notice: ${describeErr(e)}`,
       ),
     );
   };

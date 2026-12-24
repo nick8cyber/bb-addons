@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
@@ -17,7 +17,8 @@ import {
 } from "../src/store.js";
 import { KeepAliveService, resolveLocalRootRole, type KeepAliveThreadDto } from "../src/keepalive.js";
 import { createWatchdog } from "../src/watchdog.js";
-import { deliverReleaseNotice, runRelease } from "../src/release.js";
+import { deliverReleaseNotice, pumpReleases, runRelease } from "../src/release.js";
+import { dispatchToRoute } from "../src/delegate.js";
 import { parseReleaseConfig } from "../src/release-config.js";
 import { parsePolicy, type Policy } from "../src/policy.js";
 import { runMerge } from "../src/merge.js";
@@ -2087,4 +2088,605 @@ test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves
         a.includes(C3),
     ),
   );
+});
+
+test("PLUG-553 review regression (6): release selfReload (PR merged & push published) re-reads coordinator before claimReleaseNotify and createSelfReloadAutomation", async (t) => {
+  const makeSelfReloadRepo = () => {
+    const base = makeTempDir("plug553-sr-");
+    const remote = join(base, "remote.git");
+    const seed = join(base, "seed");
+    const repo = join(base, "wt");
+    const g = (cwd: string, args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    execFileSync("git", ["init", "--bare", "-b", "main", remote]);
+    execFileSync("git", ["init", "-b", "main", seed]);
+    g(seed, ["config", "user.name", "Agent"]);
+    g(seed, ["config", "user.email", "agent@x.io"]);
+    writeFileSync(join(seed, "base.txt"), "base\n");
+    g(seed, ["add", "."]);
+    g(seed, ["commit", "-m", "chore: base"]);
+    g(seed, ["remote", "add", "origin", remote]);
+    g(seed, ["push", "-u", "origin", "main"]);
+
+    execFileSync("git", ["clone", remote, repo]);
+    g(repo, ["config", "user.name", "Agent"]);
+    g(repo, ["config", "user.email", "agent@x.io"]);
+    mkdirSync(join(repo, "plugins", "bb-plugin-orchestrator", "src"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(repo, "plugins", "bb-plugin-orchestrator", "src", "x.ts"),
+      "export const v = 1;\n",
+    );
+    g(repo, ["add", "."]);
+    g(repo, ["commit", "-m", "feat: orchestrator update"]);
+    g(repo, ["push", "origin", "main"]);
+    const sha = g(repo, ["rev-parse", "HEAD"]);
+    return { repo, seed, sha };
+  };
+
+  for (const kind of ["pr-merged", "push-published"] as const) {
+    for (const mode of ["detached", "rebound"] as const) {
+      await t.test(`${kind} / ${mode}`, async (t) => {
+        const { repo, seed, sha } = makeSelfReloadRepo();
+        const { db, store } = makeDb(t);
+        const OLD = "thr_sr_old";
+        const NEW = "thr_sr_new";
+        store.setThreadRole(OLD, "orchestrator", "owner");
+        store.setThreadRole(NEW, "orchestrator", "owner");
+        store.noteThreadSeen(OLD, AT, PROJECT, null);
+        store.noteThreadSeen(NEW, AT, PROJECT, null);
+
+        const rel = store.insertRelease({
+          taskKey: "SR-1",
+          projectId: PROJECT,
+          settingsProjectId: PROJECT,
+          coordinatorThreadId: OLD,
+          repoPath: repo,
+          branch: "feat/sr",
+          targetAction: kind === "pr-merged" ? "pr" : "push",
+          targetBranch: "main",
+        });
+        if (kind === "pr-merged") {
+          store.updateRelease(rel.id, {
+            status: "published",
+            headSha: sha,
+            publishedSha: sha,
+            prUrl: "https://github.com/org/repo/pull/77",
+          });
+          db.prepare(
+            `UPDATE releases SET pr_state = 'merging', pr_merge_sha = ?, notice_kind = NULL, notice_text = NULL, notified_at = ? WHERE id = ?`,
+          ).run(sha, AT, rel.id);
+        } else {
+          store.updateRelease(rel.id, {
+            status: "published",
+            headSha: sha,
+            publishedSha: sha,
+          });
+          db.prepare(
+            `UPDATE releases SET notice_kind = NULL, notice_text = NULL, notified_at = NULL WHERE id = ?`,
+          ).run(rel.id);
+        }
+
+        const releaseText = JSON.stringify({
+          commitIdentity: "Agent <agent@x.io>",
+          defaults: {
+            target: { action: kind === "pr-merged" ? "pr" : "push", branch: "main" },
+            checks: [],
+          },
+          projects: {
+            [PROJECT]: {
+              postPublish: {
+                checkout: seed,
+                branch: "main",
+                reloadPlugins: true,
+              },
+            },
+          },
+        });
+        const policyText = JSON.stringify({
+          version: 1,
+          publicProjects: [PROJECT],
+          levels: { simple: { chain: ["r1"] } },
+          routes: { r1: { preset: "p1", provider: "agy" } },
+        });
+
+        const autoCalls: string[][] = [];
+        let roleChanged = false;
+        const bbCli = {
+          run: async (args: string[]) => {
+            const key = args.join(" ");
+            if (key.startsWith("plugin list")) {
+              // Mutate coordinator role/binding mid-postPublish (after `fresh` was loaded).
+              if (!roleChanged) {
+                roleChanged = true;
+                store.setThreadRole(OLD, "none", "owner");
+                if (mode === "rebound") {
+                  db.prepare(
+                    `UPDATE releases SET coordinator_thread_id = ? WHERE id = ?`,
+                  ).run(NEW, rel.id);
+                }
+              }
+              return ok([
+                {
+                  id: "orchestrator",
+                  rootDir: join(seed, "plugins", "bb-plugin-orchestrator"),
+                },
+              ]);
+            }
+            if (key.startsWith("provider list")) return ok([]);
+            if (key.startsWith("automation create")) {
+              autoCalls.push(args);
+              return ok();
+            }
+            if (key.startsWith("project list")) {
+              return ok([
+                {
+                  id: PROJECT,
+                  sources: [{ type: "local_path", path: repo, isDefault: true }],
+                },
+              ]);
+            }
+            return ok();
+          },
+        };
+
+        const cmd = {
+          run: async (bin: string, args: string[]) => {
+            try {
+              const stdout = execFileSync(bin, args, {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              return { exitCode: 0, stdout, stderr: "" };
+            } catch (e) {
+              const err = e as {
+                status?: number;
+                stdout?: string;
+                stderr?: string;
+              };
+              return {
+                exitCode: err.status ?? 1,
+                stdout: String(err.stdout ?? ""),
+                stderr: String(err.stderr ?? ""),
+              };
+            }
+          },
+        };
+
+        await pumpReleases({
+          store,
+          bbCli,
+          cmd,
+          threads: {
+            get: async ({ threadId }) => ({
+              id: threadId,
+              status: "idle",
+              projectId: threadId === NEW ? PROJECT : OTHER_PROJECT,
+              parentThreadId: null,
+            }),
+            events: { list: async () => [] },
+            send: async () => ({}),
+            output: async () => ({ output: "" }),
+          },
+          probes: {
+            delegationByThreadId: (id: string) => store.byThreadId(id),
+            hasFreshDispatching: () => false,
+            roleByThreadId: (id: string) => store.threadRole(id)?.role,
+          },
+          packetDir: () => makeTempDir("plug553-pkt-"),
+          enqueue: (fn) => fn(),
+          stepsDeps: {
+            store,
+            bbCli,
+            policy: () => parsePolicy(policyText).policy,
+            primaryHostId: async () => "host_test",
+            threads: {
+              spawn: async () => ({ id: "thr_unused" }),
+              list: async () => [],
+              update: async () => ({}),
+              stop: async () => ({}),
+            },
+          },
+          loadPolicy: async () => parsePolicy(policyText),
+          loadReleaseConfig: () => parseReleaseConfig(releaseText),
+          hooksDir: () => makeTempDir("plug553-hooks-"),
+          now: () => AT + 5000,
+          t: T_RU,
+        });
+
+        assert.equal(roleChanged, true, "postPublish plugin list hook must have run");
+        const after = store.getRelease(rel.id)!;
+        assert.equal(
+          store.metaGet(`release-pp:${rel.id}`),
+          undefined,
+          "ppMarker must be deleted after selfReload handling",
+        );
+        if (kind === "pr-merged") {
+          assert.equal(after.pr_state, "merged");
+        }
+        if (mode === "detached") {
+          assert.equal(
+            autoCalls.length,
+            0,
+            "detached coordinator must not trigger createSelfReloadAutomation",
+          );
+          assert.equal(after.notice_kind, "self-reload");
+          assert.ok(
+            after.notice_text != null && after.notice_text.length > 0,
+            "notice_text must stay untouched for later delivery",
+          );
+          assert.equal(
+            after.notified_at,
+            null,
+            "notified_at must stay null when detached",
+          );
+        } else {
+          assert.equal(
+            autoCalls.length,
+            1,
+            "rebound coordinator must receive createSelfReloadAutomation",
+          );
+          const args = autoCalls[0]!;
+          const script = args[args.indexOf("--script") + 1]!;
+          const b64New = Buffer.from(NEW, "utf8").toString("base64");
+          const b64Old = Buffer.from(OLD, "utf8").toString("base64");
+          assert.ok(
+            script.includes(b64New),
+            "self-reload script must target rebound NEW coordinator",
+          );
+          assert.ok(
+            !script.includes(b64Old),
+            "self-reload script must NOT target stale detached OLD coordinator",
+          );
+          assert.equal(
+            args[args.indexOf("--project") + 1],
+            PROJECT,
+            "automation must be created in rebound NEW coordinator's project",
+          );
+          assert.ok(
+            after.notified_at != null && after.notified_at > 0,
+            "notified_at must be confirmed after automation create",
+          );
+        }
+      });
+    }
+  }
+});
+
+test("PLUG-553 review regression (7): watchdog reconcileDispatching skips deps.dispatch for detached coordinator (queued & reissue) and delegate refuseDispatch skips bb thread tell for detached coordinator", async (t) => {
+  // Part A & B: watchdog reconcileDispatching (queued pre-spawn + reissue_of)
+  for (const scenario of ["queued", "reissue"] as const) {
+    for (const mode of ["detached-before", "detached-mid-await", "rebound-before"] as const) {
+      await t.test(`reconcileDispatching ${scenario} / ${mode}`, async (t) => {
+        const { db, store } = makeDb(t);
+        const OLD = "thr_wd_disp_old";
+        const NEW = "thr_wd_disp_new";
+        store.setThreadRole(OLD, mode === "detached-before" ? "none" : "orchestrator", "owner");
+        store.setThreadRole(NEW, "orchestrator", "owner");
+
+        let reissueOf: number | undefined;
+        if (scenario === "reissue") {
+          const prev = store.insert({
+            taskKey: "WD-DISP-1",
+            coordinatorThreadId: OLD,
+            projectId: PROJECT,
+            level: "simple",
+            route: "r1",
+            preset: "p1",
+            provider: "agy",
+          });
+          store.setThreadInfo(prev.id, "thr_prev_exec");
+          store.setStatus(prev.id, "quota");
+          reissueOf = prev.id;
+        }
+
+        const row = store.insert({
+          taskKey: "WD-DISP-1",
+          coordinatorThreadId: OLD,
+          projectId: PROJECT,
+          level: "simple",
+          route: "r2",
+          preset: "p2",
+          provider: "codex",
+        });
+        if (reissueOf != null) {
+          db.prepare(`UPDATE delegations SET reissue_of = ? WHERE id = ?`).run(
+            reissueOf,
+            row.id,
+          );
+        }
+        if (scenario === "queued") {
+          store.setQueuedAt(row.id, AT - 5_000);
+        } else {
+          // Past postDispatchGraceMinutes so reconcileDispatching enters lost-dispatch branch.
+          db.prepare(`UPDATE delegations SET created_at = ? WHERE id = ?`).run(
+            AT - 10 * 60_000,
+            row.id,
+          );
+        }
+        if (mode === "rebound-before") {
+          store.setThreadRole(OLD, "none", "owner");
+          db.prepare(
+            `UPDATE delegations SET coordinator_thread_id = ? WHERE id = ?`,
+          ).run(NEW, row.id);
+        }
+
+        const dispatched: string[] = [];
+        const policy: Policy = {
+          version: 1,
+          routes: {
+            r1: { provider: "agy", preset: "p1" },
+            r2: { provider: "codex", preset: "p2" },
+          },
+          levels: { simple: { chain: ["r1", "r2"], autoFallback: true } },
+        };
+
+        const wd = createWatchdog({
+          store,
+          now: () => AT,
+          policy: () => policy,
+          loadPolicy: async () => ({
+            policy,
+            errors: [],
+            warnings: [],
+            unavailableRoutes: [],
+          }),
+          dispatch: async (d) => {
+            dispatched.push(d.coordinator_thread_id);
+            return { threadId: "thr_spawned", status: "running", setupErrors: [] };
+          },
+          finalize: async () => ({ status: "running", setupErrors: [] }),
+          retrySetup: async () => [],
+          enqueue: (fn) => fn(),
+          threads: {
+            get: async ({ threadId }) => {
+              if (mode === "detached-mid-await" && threadId === OLD) {
+                store.setThreadRole(OLD, "none", "owner");
+              }
+              return {
+                id: threadId,
+                status: "idle",
+                projectId: PROJECT,
+                visibility: "visible",
+              };
+            },
+            list: async () => [],
+            events: { list: async () => [] },
+            queuedMessages: { list: async () => [] },
+            send: async () => ({}),
+            stop: async () => ({}),
+            output: async () => ({ output: "" }),
+            update: async () => ({}),
+          },
+          bbCli: {
+            run: async (args) => {
+              if (args[0] === "thread" && args[1] === "list") return ok([]);
+              if (args[0] === "tasks" && args[1] === "threads") return ok([]);
+              return ok();
+            },
+          },
+        });
+
+        await wd.reconcile();
+
+        if (mode === "rebound-before") {
+          assert.deepEqual(
+            dispatched,
+            [NEW],
+            "rebound delegation must dispatch with NEW coordinator_thread_id",
+          );
+        } else {
+          assert.deepEqual(
+            dispatched,
+            [],
+            `detached coordinator (${mode}) must skip deps.dispatch in reconcileDispatching (${scenario})`,
+          );
+        }
+      });
+    }
+  }
+
+  // Part C: delegate.ts refuseDispatch -> bb thread tell guard
+  for (const mode of ["detached", "live"] as const) {
+    await t.test(`delegate refuseDispatch bb thread tell / ${mode}`, async (t) => {
+      const { store } = makeDb(t);
+      const COORD = `thr_del_refuse_${mode}`;
+      store.setThreadRole(COORD, mode === "detached" ? "none" : "orchestrator", "owner");
+
+      const policyText = JSON.stringify({
+        version: 1,
+        publicProjects: [PROJECT],
+        levels: {
+          research: { role: "researcher", chain: ["busy-route"] },
+        },
+        routes: {
+          "busy-route": {
+            preset: "p-busy",
+            provider: "prov-x",
+            maxActive: 1,
+            routeBusyWaitSeconds: 60,
+          },
+        },
+      });
+      const parsed = parsePolicy(policyText);
+
+      // Occupy the single slot on busy-route.
+      const blocker = store.insert({
+        taskKey: "BUSY-BLOCK",
+        coordinatorThreadId: "thr_other_coord",
+        projectId: PROJECT,
+        level: "research",
+        route: "busy-route",
+        preset: "p-busy",
+        provider: "prov-x",
+      });
+      store.setThreadInfo(blocker.id, "thr_busy_exec");
+      store.setStatus(blocker.id, "running");
+
+      // Insert queued row whose wait already expired -> triggers RouteBusyExpired -> refuseDispatch.
+      const queued = store.insert({
+        taskKey: "BUSY-EXPIRED",
+        coordinatorThreadId: COORD,
+        projectId: PROJECT,
+        level: "research",
+        route: "busy-route",
+        preset: "p-busy",
+        provider: "prov-x",
+      });
+      store.setQueuedAt(queued.id, AT - 120_000);
+
+      const tellCalls: string[][] = [];
+      await assert.rejects(
+        () =>
+          dispatchToRoute(
+            store.get(queued.id)!,
+            { onDispatchFailure: "fail" },
+            {
+              store,
+              now: () => AT,
+              policy: () => parsed.policy,
+              primaryHostId: async () => "host_test",
+              t: T_RU,
+              bbCli: {
+                run: async (args) => {
+                  if (args[0] === "thread" && args[1] === "tell") {
+                    tellCalls.push(args);
+                  }
+                  if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+                    return ok({
+                      preset: {
+                        providerId: "prov-x",
+                        modelId: "m1",
+                        reasoningLevel: "medium",
+                        serviceTier: null,
+                        permissionMode: "auto",
+                        environmentKind: "project-default",
+                        baseBranch: null,
+                        machineId: null,
+                        instructions: "",
+                      },
+                    });
+                  }
+                  if (args[0] === "tasks" && args[1] === "show") {
+                    return ok({
+                      task: {
+                        id: "task-1",
+                        key: "BUSY-EXPIRED",
+                        title: "t",
+                        description: "d",
+                        status: "todo",
+                      },
+                      project: { name: "p", linkedBbProjectId: PROJECT },
+                      subtasks: [],
+                      attachments: [],
+                      comments: [],
+                    });
+                  }
+                  return ok();
+                },
+              },
+              threads: {
+                spawn: async () => ({ id: "thr_unused" }),
+                list: async () => [],
+                update: async () => ({}),
+                stop: async () => ({}),
+              },
+            },
+          ),
+        (err: unknown) => (err as { code?: string }).code === "route-busy-timeout",
+      );
+
+      assert.equal(store.get(queued.id)?.status, "failed");
+      if (mode === "detached") {
+        assert.equal(
+          tellCalls.length,
+          0,
+          "detached coordinator must not receive bb thread tell on refuseDispatch",
+        );
+      } else {
+        assert.equal(
+          tellCalls.length,
+          1,
+          "live coordinator must receive bb thread tell on refuseDispatch",
+        );
+        assert.equal(tellCalls[0]?.[2], COORD);
+      }
+    });
+  }
+});
+
+test("PLUG-553 review regression (8): helper notifyOnce re-reads store.helper(r.id) so rebound caller receives notice and detached caller is skipped", async (t) => {
+  for (const mode of ["rebound-mid-finish", "detached-mid-finish"] as const) {
+    await t.test(mode, async (t) => {
+      const { db, store } = makeDb(t);
+      const OLD = "thr_hlp_old";
+      const NEW = "thr_hlp_new";
+      const HELPER_THR = `thr_hlp_child_${mode}`;
+      store.setThreadRole(OLD, "orchestrator", "owner");
+      store.setThreadRole(NEW, "orchestrator", "owner");
+
+      const h = store.insertHelperChecked(
+        {
+          callerThreadId: OLD,
+          coordinatorThreadId: OLD,
+          projectId: PROJECT,
+          preset: "p1",
+        },
+        { perCaller: 5 },
+      );
+      store.setHelperThread(h.id, HELPER_THR);
+      store.setHelperStatus(h.id, "running");
+
+      const sends: Array<{ threadId: string; text: string }> = [];
+      const helperWd = createHelperWatchdog({
+        store,
+        threads: {
+          get: async ({ threadId }) => ({ id: threadId, status: "failed", projectId: PROJECT }),
+          list: async () => [],
+          spawn: async () => ({ id: "thr_unused" }),
+          send: async () => ({}),
+          events: { list: async () => [] },
+          stop: async () => {
+            // Mutate role / caller_thread_id while finish() awaits threads.stop before notifyOnce().
+            store.setThreadRole(OLD, "none", "owner");
+            if (mode === "rebound-mid-finish") {
+              db.prepare(
+                `UPDATE helpers SET caller_thread_id = ?, coordinator_thread_id = ? WHERE id = ?`,
+              ).run(NEW, NEW, h.id);
+            }
+            return {};
+          },
+        },
+        enqueue: (fn) => fn(),
+        loadPolicy: async () => ({ policy: null, errors: [], warnings: [], unavailableRoutes: [] }),
+        helpers: () => ({ maxActive: 5 }),
+        callerFacts: async () => { throw new Error("unused"); },
+        presetShow: async () => ({}),
+        callerSend: async (threadId, text) => {
+          sends.push({ threadId, text });
+        },
+        now: () => AT,
+        t: T_RU,
+      });
+
+      await helperWd.onThreadFailed({ id: HELPER_THR }, { message: "boom" });
+
+      if (mode === "rebound-mid-finish") {
+        assert.equal(sends.length, 1, "rebound NEW caller must receive helper failure notice");
+        assert.equal(sends[0]?.threadId, NEW);
+        assert.ok(
+          store.helper(h.id)?.notified_at != null,
+          "notified_at must be set after delivering to rebound caller",
+        );
+      } else {
+        assert.equal(sends.length, 0, "detached caller must not receive helper notice");
+        assert.equal(
+          store.helper(h.id)?.notified_at,
+          null,
+          "notified_at must remain null when caller is detached",
+        );
+      }
+    });
+  }
 });

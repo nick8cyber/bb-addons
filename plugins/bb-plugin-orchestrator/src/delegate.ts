@@ -3523,9 +3523,14 @@ async function refuseDispatch(
   if (isZeroLeakRefusal(error) || code === "audit-input-lost" || queueRefusal) {
     const recorded = deps.store.failUnspawnedDelegation(row, error);
     // The release pump delivers queued and reissued audit refusals.
-    if (recorded && (row.level !== "release-audit" || opts.commentOnRefusal)) {
+    const current = deps.store.get(row.id) ?? row;
+    if (
+      recorded &&
+      (row.level !== "release-audit" || opts.commentOnRefusal) &&
+      !deps.store.isRoleDetached(current.coordinator_thread_id)
+    ) {
       await runChecked(deps.bbCli, [
-        "thread", "tell", row.coordinator_thread_id, `${error.code}: ${detail}`,
+        "thread", "tell", current.coordinator_thread_id, `${error.code}: ${detail}`,
       ]).catch(() => {});
     }
     throw error;

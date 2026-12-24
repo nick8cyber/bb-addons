@@ -7293,17 +7293,21 @@ ${specNextStep}` : ""),
         }
       } else {
         try {
-          const coord = await getThread(row.coordinator_thread_id).catch(() => null);
-          const res = await deps.dispatch(store.get(row.id) ?? row, {
+          const current = store.get(row.id) ?? row;
+          if (store.isRoleDetached(current.coordinator_thread_id)) return;
+          const coord = await getThread(current.coordinator_thread_id).catch(() => null);
+          const freshForDispatch = store.get(row.id) ?? current;
+          if (store.isRoleDetached(freshForDispatch.coordinator_thread_id)) return;
+          const res = await deps.dispatch(freshForDispatch, {
             onDispatchFailure: "fail",
             coordinatorProjectId: coord?.projectId ?? null,
-            from: row.continue_from ?? undefined,
-            auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
+            from: freshForDispatch.continue_from ?? undefined,
+            auditRootDelegationId: freshForDispatch.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(freshForDispatch) : undefined,
           });
           if (res.status === "running") {
             s.relinked++;
-            if (row.reissue_of != null) {
-              await reportReissueDone(store.get(row.id) ?? row);
+            if (freshForDispatch.reissue_of != null) {
+              await reportReissueDone(store.get(row.id) ?? freshForDispatch);
             }
           }
         } catch (e) {
@@ -7487,17 +7491,21 @@ ${specNextStep}` : ""),
           // silently removed. The thread search came up empty, so the
           // dispatch runs here; a refusal marks the row `failed`.
           try {
-            const coord = await getThread(row.coordinator_thread_id).catch(() => null);
-            const res = await deps.dispatch(store.get(row.id) ?? row, {
+            const current = store.get(row.id) ?? row;
+            if (store.isRoleDetached(current.coordinator_thread_id)) return;
+            const coord = await getThread(current.coordinator_thread_id).catch(() => null);
+            const freshForDispatch = store.get(row.id) ?? current;
+            if (store.isRoleDetached(freshForDispatch.coordinator_thread_id)) return;
+            const res = await deps.dispatch(freshForDispatch, {
               onDispatchFailure: "fail",
               coordinatorProjectId: coord?.projectId ?? null,
-              from: row.continue_from ?? undefined,
-              auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(row) : undefined,
+              from: freshForDispatch.continue_from ?? undefined,
+              auditRootDelegationId: freshForDispatch.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(freshForDispatch) : undefined,
             });
             store.resetRetry(row.id); // resolved — the streak is over
             if (res.status === "running") {
               s.relinked++;
-              await reportReissueDone(store.get(row.id) ?? row);
+              await reportReissueDone(store.get(row.id) ?? freshForDispatch);
             } else {
               s.cancelled++;
             }
