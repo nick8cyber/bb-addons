@@ -407,7 +407,9 @@ test("PLUG-555 §44.1 (е): bugfix с specSection — правка другог�
       approvalMode: "auto",
     }),
   );
-  assert.match(err.message, /пункт спецификации "2\. TargetSection" не найден/);
+  // PLUG-563 (§44.1 п.7.5): спека в цели (`B === specSha`), удаление `specSection` ловится режимом как `spec-section-changed`.
+  assert.match(err.message, /причина: spec-section-changed/);
+  assert.match(err.message, /раздел 2\. TargetSection не найден/);
 });
 
 test("PLUG-555 §44.1 (ж): сдвинутая локальная refs/remotes/origin/main пропускается до кода, но отклоняется release docs-gate по свежему remoteBaseSha", async () => {

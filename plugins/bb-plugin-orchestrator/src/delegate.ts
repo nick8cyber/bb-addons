@@ -2191,6 +2191,7 @@ export async function runDelegate(
       specBeforeCode: params.specBeforeCode,
       repoRoot: deps.repoRoot,
       task: taskRow ?? undefined,
+      log: deps.log,
     });
   }
 
@@ -2620,6 +2621,7 @@ export async function dispatchToRoute(
         specBeforeCode: opts.specBeforeCode,
         repoRoot: taskRepoRoot,
         task: taskRow,
+        log: deps.log,
       });
     } catch (err: any) {
       if (err?.code === "spec-gate-violation" || err?.code === "remote-empty") {

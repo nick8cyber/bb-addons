@@ -84,10 +84,49 @@ export function sectionExistsInMarkdown(content: string, section?: string): bool
   const cleanSection = section.replace(/^§\s*/, "").trim();
   if (!cleanSection) return false;
   const escapedClean = cleanSection.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const sectionSymbolRegex = new RegExp(`§\\s*${escapedClean}(?![\\d.])`, "m");
+  const sectionSymbolRegex = new RegExp(`§\\s*${escapedClean}\\.?(?![\\d.])`, "m");
   if (sectionSymbolRegex.test(content)) return true;
-  const headingRegex = new RegExp(`(^|\\n)#+\\s*(?:§\\s*)?${escapedClean}(?![\\d.])`, "m");
+  const headingRegex = new RegExp(`(^|\\n)#+\\s*(?:§\\s*)?${escapedClean}\\.?(?![\\d.])`, "m");
   return headingRegex.test(content);
+}
+
+/**
+ * §44.1 п.7.5 (r34.70, PLUG-563): извлечь тело раздела Markdown по его номеру.
+ * Первая строка-заголовок вида `^(#{1,6})\s*(?:§\s*)?<номер>\.?(?=\s|$)` вне блоков кода
+ * (строки, начинающиеся с ``` или ~~~, переключают блок), до следующего заголовка
+ * того же или более высокого уровня вне блока кода или до конца файла.
+ */
+export function markdownSectionBody(text: string, specSection?: string): string | null {
+  if (!text || !specSection) return null;
+  const clean = specSection.replace(/^§\s*/, "").trim();
+  if (!clean) return null;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headRe = new RegExp(`^(#{1,6})\\s*(?:§\\s*)?${escaped}\\.?(?=\\s|$)`);
+  const lines = splitLinesExact(text).lines;
+  let fence = false;
+  let start = -1;
+  let level = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^(```|~~~)/.test(line)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    if (start < 0) {
+      const h = line.match(headRe);
+      if (h) {
+        start = i;
+        level = h[1].length;
+      }
+      continue;
+    }
+    const m = line.match(/^(#{1,6})\s/);
+    if (m && m[1].length <= level) {
+      return lines.slice(start, i).join("\n");
+    }
+  }
+  return start < 0 ? null : lines.slice(start).join("\n");
 }
 
 export function isDocOrSpecPath(p: string): boolean {
@@ -1207,6 +1246,8 @@ export interface VerifySpecGateInput {
   readOnly?: boolean;
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
   acceptanceDir?: string;
+  /** §44.1 п.7.7 (r34.70, PLUG-563): журнал плагина для строки `spec-in-target`. */
+  log?: { info?(message: string): void };
 }
 
 export interface VerifyReleaseDocumentsInput {
@@ -1230,9 +1271,11 @@ export interface VerifyReleaseDocumentsInput {
   projectId?: string | null;
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
   acceptanceDir?: string;
+  /** §44.1 п.7.7 (r34.70, PLUG-563): журнал плагина для строки `spec-in-target`. */
+  log?: { info?(message: string): void };
 }
 
-/** orchestrator-release §2, §9 (r11.22, PLUG-494, ADR-0065): машинный код отказа трёхсторонней сверки документа. */
+/** orchestrator-release §2, §9 (r11.22, PLUG-494; r11.34, PLUG-563; ADR-0065): машинный код отказа трёхсторонней сверки документа. */
 export type ThreeWayDocRejectReason =
   | "no-remote-base"
   | "invalid-remote-base"
@@ -1250,9 +1293,13 @@ export type ThreeWayDocRejectReason =
   | "too-many-conflicts"
   | "unexplained-clean-region"
   | "unexplained-conflict-hunk"
+  | "accepted-block-missing"
+  | "accepted-deletion-restored"
+  | "spec-section-changed"
+  | "accepted-base-unknown"
   | "git-error";
 
-/** orchestrator-release §2, §9 (r11.22, PLUG-494, ADR-0065): структурированный результат сверки одного документа. */
+/** orchestrator-release §2, §9 (r11.22, PLUG-494; r11.34, PLUG-563; ADR-0065): структурированный результат сверки одного документа. */
 export type ThreeWayDocVerifyResult =
   | {
       ok: true;
@@ -1262,7 +1309,9 @@ export type ThreeWayDocVerifyResult =
         | "target-deleted-foreign"
         | "clean-merge"
         | "resolved-conflicts"
-        | "criss-cross-clean";
+        | "criss-cross-clean"
+        | "accepted-diff-intact"
+        | "section-intact";
     }
   | {
       ok: false;
@@ -2672,6 +2721,11 @@ export async function verifySpecBeforeCodeGate(
   // Когда все документы присутствуют и побайтово совпадают с contract.specSha
   // (в т.ч. при contract.specSha === currentBaseSha и на теневом проходе §32.5.9),
   // refs/remotes/origin/<target> не запрашивается.
+  const gateLog = input.readOnly ? undefined : input.log;
+  const gateSpecInTargetLog: SpecInTargetLogContext | undefined = gateLog
+    ? { kind: "gate", taskKey: input.taskKey, log: gateLog }
+    : undefined;
+
   type GateThreeWayState = {
     enabled: boolean;
     fullRemoteBaseSha: string | null;
@@ -2712,6 +2766,39 @@ export async function verifySpecBeforeCodeGate(
       });
       if (!ctx.ok) {
         return { enabled: false, fullRemoteBaseSha: null, remoteCache };
+      }
+      // §44.1 п.7.3 & п.7.5 (r34.70, PLUG-563): режим «спека уже в цели» (B === contract.specSha).
+      if (ctx.kind === "single" && ctx.baseSha === ctx.fullSpecSha) {
+        if (contract.kind === "behavior_change") {
+          const allContractPaths = Array.from(
+            new Set([
+              ...splitDocPaths(contract.specPath),
+              ...splitDocPaths(contract.adrPath),
+            ]),
+          );
+          const ab = await resolveAcceptedBase({
+            cmd,
+            cwd,
+            acceptedBaseSha: contract.preparedBaseSha,
+            specSha: ctx.fullSpecSha,
+            paths: allContractPaths,
+            cache: remoteCache,
+          });
+          if (!ab.ok) {
+            gateLog?.info?.(
+              `orchestrator: spec-in-target gate ${input.taskKey}: strict (${ab.code})`,
+            );
+            return { enabled: false, fullRemoteBaseSha: null, remoteCache };
+          }
+        } else if (contract.kind === "bugfix" && contract.specSection?.trim()) {
+          remoteCache.sectionFile = await resolveBugfixSectionFiles(
+            cmd,
+            cwd,
+            ctx.fullSpecSha,
+            splitDocPaths(contract.specPath),
+            contract.specSection,
+          );
+        }
       }
       return {
         enabled: true,
@@ -2791,6 +2878,7 @@ export async function verifySpecBeforeCodeGate(
         );
       }
 
+      const allContractPaths = Array.from(new Set([...specFiles, ...adrFiles]));
       const docVerifyCache = new Map<
         string,
         ThreeWayDocVerifyResult & { deleted?: boolean }
@@ -2814,7 +2902,10 @@ export async function verifySpecBeforeCodeGate(
           publishedSha: currentBaseSha!,
           remoteBaseSha: threeWay.fullRemoteBaseSha,
           allPeerPaths,
+          allContractPaths,
+          acceptedBaseSha: contract.preparedBaseSha,
           remoteCache: threeWay.remoteCache,
+          specInTargetLog: gateSpecInTargetLog,
         });
         docVerifyCache.set(key, res);
         return res;
@@ -2828,15 +2919,20 @@ export async function verifySpecBeforeCodeGate(
         );
         if (catSpec.exitCode !== 0) {
           const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+          let deletedReject: Extract<ThreeWayDocVerifyResult, { ok: false }> | undefined;
           if (threeWay.enabled) {
             const checkRes = await verifyGateDoc(sp, "spec", specFiles, threeWay);
             if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
               continue;
             }
+            if (!checkRes.ok) deletedReject = checkRes;
           }
+          const diag = deletedReject
+            ? ` (${formatThreeWayRejectDiagnostic(deletedReject)})`
+            : "";
           throw new OrchestratorError(
             "spec-gate-violation",
-            `spec-gate-violation: файл спецификации ${sp} отсутствует в базовом коммите ${currentBaseSha}`,
+            `spec-gate-violation: файл спецификации ${sp} отсутствует в базовом коммите ${currentBaseSha}${diag}`,
           );
         }
       }
@@ -2939,15 +3035,20 @@ export async function verifySpecBeforeCodeGate(
           );
           if (catAdr.exitCode !== 0) {
             const threeWay = await getGateThreeWay(contract.specSha, currentBaseSha);
+            let deletedReject: Extract<ThreeWayDocVerifyResult, { ok: false }> | undefined;
             if (threeWay.enabled) {
               const checkRes = await verifyGateDoc(ap, "adr", adrFiles, threeWay);
               if (checkRes.ok && checkRes.mode === "target-deleted-foreign") {
                 continue;
               }
+              if (!checkRes.ok) deletedReject = checkRes;
             }
+            const diag = deletedReject
+              ? ` (${formatThreeWayRejectDiagnostic(deletedReject)})`
+              : "";
             throw new OrchestratorError(
               "spec-gate-violation",
-              `spec-gate-violation: файл ADR ${ap} отсутствует в базовом коммите ${currentBaseSha}`,
+              `spec-gate-violation: файл ADR ${ap} отсутствует в базовом коммите ${currentBaseSha}${diag}`,
             );
           }
           if (contract.specSha) {
@@ -3050,7 +3151,9 @@ export async function verifySpecBeforeCodeGate(
                 publishedSha: currentBaseSha,
                 remoteBaseSha: threeWay.fullRemoteBaseSha,
                 allPeerPaths: specFiles,
+                specSection: contract.specSection,
                 remoteCache: threeWay.remoteCache,
+                specInTargetLog: gateSpecInTargetLog,
               });
               if (!checkRes.ok) {
                 const baseMessage = `spec-gate-violation: спецификация ${sp} в базовом коммите ${currentBaseSha} была изменена по сравнению с принятой версией (${contract.specSha})`;
@@ -6005,17 +6108,36 @@ export function verifyConflictResolution(params: {
   };
 }
 
+type AcceptedBaseFailCode =
+  | "no-base"
+  | "bad-commit"
+  | "not-ancestor"
+  | "empty-diff"
+  | "git-error";
+
+type AcceptedBaseResult =
+  | { ok: true; fullSha: string }
+  | { ok: false; code: AcceptedBaseFailCode; raw: string | null };
+
+interface SpecInTargetLogContext {
+  kind: "gate" | "docs-gate";
+  taskKey: string;
+  log?: { info?(message: string): void };
+}
+
 type ThreeWayRemoteContext =
   | {
       ok: true;
       kind: "single";
       fullRemoteBaseSha: string;
+      fullSpecSha: string;
       baseSha: string;
     }
   | {
       ok: true;
       kind: "criss-cross";
       fullRemoteBaseSha: string;
+      fullSpecSha: string;
       mergeBases: string[];
       mergedTreeResult?:
         | { ok: true; treeOid: string }
@@ -6023,8 +6145,593 @@ type ThreeWayRemoteContext =
     }
   | Extract<ThreeWayDocVerifyResult, { ok: false }>;
 
-interface ThreeWayRemoteCache {
+export interface ThreeWayRemoteCache {
   ctx?: ThreeWayRemoteContext;
+  /** §44.1 п.7.3 (r34.70, PLUG-563): кэш пригодности базы принятого диапазона `r0`. */
+  acceptedBase?: AcceptedBaseResult;
+  /** §44.1 п.7.5 (r34.70, PLUG-563): пути `specPath`, содержащие `specSection` на `contract.specSha`. */
+  sectionFile?: string[] | "git-error";
+}
+
+function logSpecInTargetOutcome(
+  logCtx: SpecInTargetLogContext | undefined,
+  docPath: string,
+  res: ThreeWayDocVerifyResult,
+): void {
+  if (!logCtx?.log?.info) return;
+  const outcome = res.ok ? res.mode : `refused ${res.reason}`;
+  logCtx.log.info(
+    `orchestrator: spec-in-target ${logCtx.kind} ${logCtx.taskKey} ${docPath}: ${outcome}`,
+  );
+}
+
+async function resolveAcceptedBase(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  acceptedBaseSha?: string | null;
+  specSha: string;
+  paths: string[];
+  cache?: ThreeWayRemoteCache;
+}): Promise<AcceptedBaseResult> {
+  if (params.cache?.acceptedBase) return params.cache.acceptedBase;
+  const store = (res: AcceptedBaseResult): AcceptedBaseResult => {
+    if (params.cache) params.cache.acceptedBase = res;
+    return res;
+  };
+
+  const raw = params.acceptedBaseSha?.trim() ?? "";
+  if (!raw) {
+    return store({ ok: false, code: "no-base", raw: null });
+  }
+  if (raw.startsWith("-")) {
+    return store({ ok: false, code: "bad-commit", raw });
+  }
+
+  const revRes = await safeGitRun(
+    params.cmd,
+    ["rev-parse", "--verify", "--quiet", `${raw}^{commit}`],
+    params.cwd,
+  );
+  if (!revRes || gitCheckFailed(revRes)) {
+    return store({ ok: false, code: "git-error", raw });
+  }
+  const fullSha = revRes.stdout.trim().toLowerCase();
+  if (revRes.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(fullSha)) {
+    return store({ ok: false, code: "bad-commit", raw });
+  }
+
+  const ancRes = await safeGitRun(
+    params.cmd,
+    ["merge-base", "--is-ancestor", fullSha, params.specSha],
+    params.cwd,
+  );
+  if (!ancRes || gitCheckFailed(ancRes)) {
+    return store({ ok: false, code: "git-error", raw });
+  }
+  if (ancRes.exitCode === 1) {
+    return store({ ok: false, code: "not-ancestor", raw });
+  }
+
+  const uniquePaths = Array.from(new Set(params.paths.filter(Boolean)));
+  if (uniquePaths.length === 0) {
+    return store({ ok: false, code: "empty-diff", raw });
+  }
+
+  const diffRes = await safeGitRun(
+    params.cmd,
+    [
+      "diff",
+      "--quiet",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      fullSha,
+      params.specSha,
+      "--",
+      ...uniquePaths.map((p) => `:(literal)${p}`),
+    ],
+    params.cwd,
+  );
+  if (!diffRes || gitCheckFailed(diffRes)) {
+    return store({ ok: false, code: "git-error", raw });
+  }
+  if (diffRes.exitCode === 0) {
+    return store({ ok: false, code: "empty-diff", raw });
+  }
+
+  return store({ ok: true, fullSha });
+}
+
+async function readCheckedBlob(
+  cmd: CmdRunner,
+  cwd: string,
+  oid: string,
+  label: string,
+  docPath: string,
+): Promise<
+  | { ok: true; text: string }
+  | Extract<ThreeWayDocVerifyResult, { ok: false }>
+> {
+  const sizeRes = await safeGitRun(cmd, ["cat-file", "-s", oid], cwd);
+  if (!sizeRes || sizeRes.timedOut || sizeRes.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git cat-file -s для блоба ${label} (${oid})`,
+    };
+  }
+  const size = Number.parseInt(sizeRes.stdout.trim(), 10);
+  if (!Number.isFinite(size) || size < 0) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `некорректный размер блоба ${label} (${oid})`,
+    };
+  }
+  if (size > MAX_THREE_WAY_BLOB_BYTES) {
+    return {
+      ok: false,
+      reason: "binary-or-too-large",
+      detail: `размер блоба ${label} (${size} Б) превышает предел ${MAX_THREE_WAY_BLOB_BYTES} Б`,
+    };
+  }
+  const blobRes = await safeGitRun(cmd, ["cat-file", "blob", oid], cwd);
+  if (!blobRes || blobRes.timedOut || blobRes.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой чтения блоба ${label} (${oid})`,
+    };
+  }
+  if (blobRes.stdout.includes("\0")) {
+    return {
+      ok: false,
+      reason: "binary-or-too-large",
+      detail: `обнаружен бинарный блоб (\\0) в ${label} для ${docPath}`,
+    };
+  }
+  return { ok: true, text: blobRes.stdout };
+}
+
+async function resolveBugfixSectionFiles(
+  cmd: CmdRunner,
+  cwd: string,
+  specSha: string,
+  specFiles: string[],
+  specSection: string,
+): Promise<string[] | "git-error"> {
+  const found: string[] = [];
+  for (const sp of specFiles) {
+    const entryRes = await readGitTreeEntry(cmd, cwd, specSha, sp);
+    if (!entryRes.ok) {
+      if (entryRes.reason === "git-error") return "git-error";
+      continue;
+    }
+    if (!entryRes.entry || !isRegularFileEntry(entryRes.entry)) {
+      continue;
+    }
+    const blobRes = await readCheckedBlob(cmd, cwd, entryRes.entry.oid, "spec", sp);
+    if (!blobRes.ok) {
+      if (blobRes.reason === "git-error") return "git-error";
+      continue;
+    }
+    if (markdownSectionBody(blobRes.text, specSection) !== null) {
+      found.push(sp);
+    }
+  }
+  return found;
+}
+
+function isBlankSpecLine(line: string): boolean {
+  return /^[ \t]*$/.test(stripTrailingCR(line));
+}
+
+function nonEmptySampleLines(lines: string[]): string[] {
+  return lines
+    .filter((l) => !isBlankSpecLine(l))
+    .slice(0, 3)
+    .map(sanitizeDiagnosticLine);
+}
+
+function frontmatterSkipFlags(lines: string[]): boolean[] {
+  const flags = new Array<boolean>(lines.length).fill(false);
+  const fmEnd = detectFrontmatterEnd(lines);
+  if (fmEnd < 0) return flags;
+  for (let i = 1; i < fmEnd; i++) {
+    if (/^(revision|updated|date):/.test(lines[i])) {
+      flags[i] = true;
+    }
+  }
+  return flags;
+}
+
+function extractDiffPieces(
+  lines: string[],
+  skipFlags: boolean[],
+  from: number,
+  to: number,
+): Array<{ start: number; lines: string[] }> {
+  const out: Array<{ start: number; lines: string[] }> = [];
+  let cur: string[] = [];
+  let pieceStart = from;
+  const flush = () => {
+    if (cur.some((l) => !isBlankSpecLine(l))) {
+      out.push({ start: pieceStart, lines: cur });
+    }
+    cur = [];
+  };
+  for (let i = from; i < to; i++) {
+    if (skipFlags[i]) {
+      flush();
+      pieceStart = i + 1;
+      continue;
+    }
+    if (cur.length === 0) pieceStart = i;
+    cur.push(lines[i]);
+  }
+  flush();
+  return out;
+}
+
+function findLineSubarrayFrom(
+  hay: string[],
+  needle: string[],
+  from: number,
+): number {
+  if (needle.length === 0) return from;
+  outer: for (let i = from; i + needle.length <= hay.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (hay[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function countOverlappingLineSubarrays(hay: string[], needle: string[]): number {
+  if (needle.length === 0 || needle.length > hay.length) return 0;
+  let count = 0;
+  for (let i = 0; (i = findLineSubarrayFrom(hay, needle, i)) >= 0; i++) {
+    count++;
+  }
+  return count;
+}
+
+function markdownSectionLineRange(
+  text: string,
+  specSection: string,
+): { start: number; end: number } | undefined {
+  const clean = specSection.replace(/^§\s*/, "").trim();
+  if (!clean) return undefined;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headRe = new RegExp(`^(#{1,6})\\s*(?:§\\s*)?${escaped}\\.?(?=\\s|$)`);
+  const lines = splitLinesExact(text).lines;
+  let fence = false;
+  let start = -1;
+  let level = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^(```|~~~)/.test(line)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    if (start < 0) {
+      const h = line.match(headRe);
+      if (h) {
+        start = i;
+        level = h[1].length;
+      }
+      continue;
+    }
+    const m = line.match(/^(#{1,6})\s/);
+    if (m && m[1].length <= level) {
+      return { start: start + 1, end: i };
+    }
+  }
+  return start < 0 ? undefined : { start: start + 1, end: lines.length };
+}
+
+/**
+ * §44.1 п.7.4 (r34.70, PLUG-563): проверка целости принятого диффа `r0 → contract.specSha`
+ * в целевой ветке для режима «спека уже в цели».
+ */
+async function verifyAcceptedDiffIntegrity(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  r0FullSha: string;
+  specSha: string;
+  r0Text: string | null;
+  specText: string;
+  targetText: string;
+}): Promise<ThreeWayDocVerifyResult> {
+  const { cmd, cwd, docPath, r0FullSha, specSha, r0Text, specText, targetText } = params;
+  const specLines = splitLinesExact(specText).lines;
+  const specFlags = frontmatterSkipFlags(specLines);
+  const targetLines = splitLinesExact(targetText).lines;
+
+  const added: Array<{ start: number; lines: string[] }> = [];
+  const deleted: Array<{ at: number; lines: string[] }> = [];
+
+  if (r0Text === null) {
+    added.push(...extractDiffPieces(specLines, specFlags, 0, specLines.length));
+  } else if (r0Text !== specText) {
+    const r0Lines = splitLinesExact(r0Text).lines;
+    const r0Flags = frontmatterSkipFlags(r0Lines);
+    const diffRes = await safeGitRun(
+      cmd,
+      [
+        "diff",
+        "-U0",
+        "--text",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--diff-algorithm=myers",
+        "--indent-heuristic",
+        r0FullSha,
+        specSha,
+        "--",
+        `:(literal)${docPath}`,
+      ],
+      cwd,
+    );
+    if (!diffRes || diffRes.timedOut || diffRes.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `сбой git diff -U0 между ${r0FullSha} и ${specSha} для ${docPath}`,
+      };
+    }
+    let hunkCount = 0;
+    const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm;
+    for (const m of diffRes.stdout.matchAll(hunkRe)) {
+      hunkCount++;
+      const oS = Number.parseInt(m[1], 10);
+      const oN = m[2] === undefined ? 1 : Number.parseInt(m[2], 10);
+      const nS = Number.parseInt(m[3], 10);
+      const nN = m[4] === undefined ? 1 : Number.parseInt(m[4], 10);
+      if (
+        (nN > 0 && (nS < 1 || nS - 1 + nN > specLines.length)) ||
+        (oN > 0 && (oS < 1 || oS - 1 + oN > r0Lines.length))
+      ) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `некорректные границы ханка git diff -U0 для ${docPath}`,
+        };
+      }
+      if (nN > 0) {
+        added.push(...extractDiffPieces(specLines, specFlags, nS - 1, nS - 1 + nN));
+      }
+      if (oN > 0) {
+        const atLine = Math.max(1, nS);
+        for (const pc of extractDiffPieces(r0Lines, r0Flags, oS - 1, oS - 1 + oN)) {
+          deleted.push({ at: atLine, lines: pc.lines });
+        }
+      }
+    }
+    if (hunkCount === 0) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `блобы ${r0FullSha} и ${specSha} для ${docPath} различаются, но git diff -U0 не вернул ханков`,
+      };
+    }
+  }
+
+  let pos = 0;
+  for (const b of added) {
+    const at = findLineSubarrayFrom(targetLines, b.lines, pos);
+    if (at < 0) {
+      const startLine = b.start + 1;
+      const endLine = b.start + b.lines.length;
+      return {
+        ok: false,
+        reason: "accepted-block-missing",
+        detail: `принятый блок строк ${startLine}–${endLine} ${docPath} (редакция ${specSha}) не найден в целевой ветке непрерывным куском в прежнем порядке`,
+        lineRange: { start: startLine, end: endLine },
+        sampleLines: nonEmptySampleLines(b.lines),
+      };
+    }
+    pos = at + b.lines.length;
+  }
+
+  for (const dl of deleted) {
+    if (
+      countOverlappingLineSubarrays(targetLines, dl.lines) >
+      countOverlappingLineSubarrays(specLines, dl.lines)
+    ) {
+      return {
+        ok: false,
+        reason: "accepted-deletion-restored",
+        detail: `удалённый принятой редакцией кусок ${docPath} (около строки ${dl.at} редакции ${specSha}) встречается в целевой ветке чаще, чем в принятой редакции`,
+        lineRange: { start: dl.at, end: dl.at },
+        sampleLines: nonEmptySampleLines(dl.lines),
+      };
+    }
+  }
+
+  return { ok: true, mode: "accepted-diff-intact" };
+}
+
+/**
+ * §44.1 п.7.2–7.5 (r34.70, PLUG-563): шаги режима «спека уже в цели».
+ */
+async function verifyDocSpecInTarget(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  docKind: "spec" | "adr";
+  contractKind: "behavior_change" | "bugfix";
+  specSha: string;
+  fullSpecSha: string;
+  publishedSha: string;
+  publishedOid: string;
+  specOid: string;
+  targetOid: string | null;
+  acceptedBaseSha?: string | null;
+  specSection?: string;
+  allContractPaths: string[];
+  remoteCache?: ThreeWayRemoteCache;
+}): Promise<ThreeWayDocVerifyResult> {
+  const {
+    cmd,
+    cwd,
+    docPath,
+    docKind,
+    contractKind,
+    specSha,
+    fullSpecSha,
+    publishedSha,
+    publishedOid,
+    specOid,
+    targetOid,
+    acceptedBaseSha,
+    specSection,
+    allContractPaths,
+    remoteCache,
+  } = params;
+
+  let acceptedBaseFullSha: string | null = null;
+  if (contractKind === "behavior_change") {
+    const ab = await resolveAcceptedBase({
+      cmd,
+      cwd,
+      acceptedBaseSha,
+      specSha: fullSpecSha,
+      paths: allContractPaths,
+      cache: remoteCache,
+    });
+    if (!ab.ok) {
+      if (ab.code === "git-error") {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой проверки пригодности базы принятого диапазона (${ab.raw ?? "нет"})`,
+        };
+      }
+      return {
+        ok: false,
+        reason: "accepted-base-unknown",
+        detail: `спека уже в целевой ветке, база принятого диапазона ${ab.raw ?? "нет"} непригодна (${ab.code}); действует строгое сравнение`,
+      };
+    }
+    acceptedBaseFullSha = ab.fullSha;
+  }
+
+  if (!targetOid) {
+    return {
+      ok: false,
+      reason: "modify-delete-conflict",
+      detail: `целевая ветка удалила ${docPath}, но на публикуемом коммите файл изменён сверх принятой редакции`,
+    };
+  }
+
+  if (publishedOid !== targetOid) {
+    return {
+      ok: false,
+      reason: "target-mismatch",
+      detail: `версия ${docPath} на ${publishedSha} не совпадает с целевой веткой`,
+    };
+  }
+
+  if (contractKind === "bugfix") {
+    const trimmedSection = specSection?.trim();
+    if (!trimmedSection) {
+      return { ok: true, mode: "target-only" };
+    }
+    const sectionFiles = remoteCache?.sectionFile;
+    if (sectionFiles === "git-error") {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `сбой чтения файлов спецификации при поиске раздела ${trimmedSection} на ${specSha}`,
+      };
+    }
+    if (!sectionFiles || sectionFiles.length === 0) {
+      return {
+        ok: false,
+        reason: "spec-section-changed",
+        detail: `раздел ${trimmedSection} не найден в принятой редакции`,
+      };
+    }
+    if (docKind !== "spec" || !sectionFiles.includes(docPath)) {
+      return { ok: true, mode: "target-only" };
+    }
+    const specBlob = await readCheckedBlob(cmd, cwd, specOid, "spec", docPath);
+    if (!specBlob.ok) return specBlob;
+    const pubBlob = await readCheckedBlob(cmd, cwd, publishedOid, "published", docPath);
+    if (!pubBlob.ok) return pubBlob;
+
+    const specBody = markdownSectionBody(specBlob.text, trimmedSection);
+    if (specBody === null) {
+      return {
+        ok: false,
+        reason: "spec-section-changed",
+        detail: `раздел ${trimmedSection} не найден в принятой редакции`,
+      };
+    }
+    const pubBody = markdownSectionBody(pubBlob.text, trimmedSection);
+    if (pubBody === null) {
+      return {
+        ok: false,
+        reason: "spec-section-changed",
+        detail: `раздел ${trimmedSection} не найден`,
+      };
+    }
+    if (specBody !== pubBody) {
+      const range = markdownSectionLineRange(specBlob.text, trimmedSection);
+      const mismatch = findFirstLineMismatch(specBody, pubBody);
+      return {
+        ok: false,
+        reason: "spec-section-changed",
+        detail: `раздел ${trimmedSection} в ${docPath} изменён по сравнению с принятой редакцией (${specSha})`,
+        lineRange: range,
+        sampleLines:
+          mismatch.sampleLines.length > 0
+            ? nonEmptySampleLines(mismatch.sampleLines)
+            : nonEmptySampleLines(splitLinesExact(pubBody).lines),
+      };
+    }
+    return { ok: true, mode: "section-intact" };
+  }
+
+  // behavior_change: check accepted diff integrity r0 -> contract.specSha in target
+  const r0EntryRes = await readGitTreeEntry(cmd, cwd, acceptedBaseFullSha!, docPath);
+  if (!r0EntryRes.ok) return r0EntryRes;
+  if (r0EntryRes.entry && !isRegularFileEntry(r0EntryRes.entry)) {
+    return {
+      ok: false,
+      reason: "invalid-file-mode",
+      detail: `недопустимый режим файла ${r0EntryRes.entry.mode} на базе принятого диапазона ${acceptedBaseFullSha} для ${docPath}`,
+    };
+  }
+
+  const specBlob = await readCheckedBlob(cmd, cwd, specOid, "spec", docPath);
+  if (!specBlob.ok) return specBlob;
+  const targetBlob = await readCheckedBlob(cmd, cwd, targetOid, "target", docPath);
+  if (!targetBlob.ok) return targetBlob;
+
+  let r0Text: string | null = null;
+  if (r0EntryRes.entry) {
+    const r0Blob = await readCheckedBlob(cmd, cwd, r0EntryRes.entry.oid, "r0", docPath);
+    if (!r0Blob.ok) return r0Blob;
+    r0Text = r0Blob.text;
+  }
+
+  return verifyAcceptedDiffIntegrity({
+    cmd,
+    cwd,
+    docPath,
+    r0FullSha: acceptedBaseFullSha!,
+    specSha,
+    r0Text,
+    specText: specBlob.text,
+    targetText: targetBlob.text,
+  });
 }
 
 async function resolveThreeWayRemoteContext(params: {
@@ -6132,11 +6839,30 @@ async function resolveThreeWayRemoteContext(params: {
     });
   }
 
+  const trimmedSpecSha = params.specSha.trim().toLowerCase();
+  let fullSpecSha = trimmedSpecSha;
+  if (!/^[0-9a-f]{40,64}$/.test(fullSpecSha)) {
+    const specRevRes = await safeGitRun(
+      params.cmd,
+      ["rev-parse", "--verify", "--quiet", `${params.specSha}^{commit}`],
+      params.cwd,
+    );
+    if (
+      specRevRes &&
+      !specRevRes.timedOut &&
+      specRevRes.exitCode === 0 &&
+      /^[0-9a-f]{40,64}$/i.test(specRevRes.stdout.trim())
+    ) {
+      fullSpecSha = specRevRes.stdout.trim().toLowerCase();
+    }
+  }
+
   if (mergeBases.length > 1) {
     return storeResult({
       ok: true,
       kind: "criss-cross",
       fullRemoteBaseSha,
+      fullSpecSha,
       mergeBases,
     });
   }
@@ -6145,6 +6871,7 @@ async function resolveThreeWayRemoteContext(params: {
     ok: true,
     kind: "single",
     fullRemoteBaseSha,
+    fullSpecSha,
     baseSha: mergeBases[0],
   });
 }
@@ -6185,6 +6912,12 @@ export async function reconcileReleaseDocThreeWay(params: {
   publishedOid: string;
   remoteBaseSha?: string | null;
   remoteCache?: ThreeWayRemoteCache;
+  docKind?: "spec" | "adr";
+  contractKind?: "behavior_change" | "bugfix";
+  acceptedBaseSha?: string | null;
+  specSection?: string;
+  allContractPaths?: string[];
+  specInTargetLog?: SpecInTargetLogContext;
 }): Promise<ThreeWayDocVerifyResult> {
   const { cmd, cwd, docPath, specSha, publishedSha, publishedOid, remoteBaseSha, remoteCache } =
     params;
@@ -6266,7 +6999,7 @@ export async function reconcileReleaseDocThreeWay(params: {
   }
 
   // Step 4: single merge-base B.
-  const { baseSha, fullRemoteBaseSha } = ctx;
+  const { baseSha, fullRemoteBaseSha, fullSpecSha } = ctx;
   const targetDiff = await safeGitRun(
     cmd,
     ["diff", "--quiet", baseSha, fullRemoteBaseSha, "--", `:(literal)${docPath}`],
@@ -6287,17 +7020,19 @@ export async function reconcileReleaseDocThreeWay(params: {
     };
   }
 
+  const specInTarget = baseSha === fullSpecSha;
+
   const [baseEntryRes, specEntryRes, targetEntryRes] = await Promise.all([
-    readGitTreeEntry(cmd, cwd, baseSha, docPath),
+    specInTarget ? Promise.resolve(null) : readGitTreeEntry(cmd, cwd, baseSha, docPath),
     readGitTreeEntry(cmd, cwd, specSha, docPath),
     readGitTreeEntry(cmd, cwd, fullRemoteBaseSha, docPath),
   ]);
-  if (!baseEntryRes.ok) return baseEntryRes;
+  if (baseEntryRes && !baseEntryRes.ok) return baseEntryRes;
   if (!specEntryRes.ok) return specEntryRes;
   if (!targetEntryRes.ok) return targetEntryRes;
 
-  const baseEntry = baseEntryRes.entry;
   const specEntry = specEntryRes.entry;
+  const baseEntry = specInTarget ? specEntry : baseEntryRes!.entry;
   const targetEntry = targetEntryRes.entry;
 
   if (baseEntry && !isRegularFileEntry(baseEntry)) {
@@ -6327,6 +7062,31 @@ export async function reconcileReleaseDocThreeWay(params: {
   const baseOid = baseEntry?.oid ?? null;
   const specOid = specEntry.oid;
   const targetOid = targetEntry?.oid ?? null;
+
+  // §44.1 п.7 / release §2 п.3a (r34.70 / r11.34, PLUG-563): режим «спека уже в цели».
+  // При B === contract.specSha ветки target-only (для behavior_change), task-changes-dropped
+  // и шаги 5–6 (git merge-file, правила ханков) не выполняются.
+  if (specInTarget) {
+    const modeRes = await verifyDocSpecInTarget({
+      cmd,
+      cwd,
+      docPath,
+      docKind: params.docKind ?? "spec",
+      contractKind: params.contractKind ?? "behavior_change",
+      specSha,
+      fullSpecSha,
+      publishedSha,
+      publishedOid,
+      specOid,
+      targetOid,
+      acceptedBaseSha: params.acceptedBaseSha,
+      specSection: params.specSection,
+      allContractPaths: params.allContractPaths ?? [docPath],
+      remoteCache,
+    });
+    logSpecInTargetOutcome(params.specInTargetLog, docPath, modeRes);
+    return modeRes;
+  }
 
   if (!baseOid && targetOid) {
     return {
@@ -6559,6 +7319,10 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
   remoteBaseSha?: string | null;
   allPeerPaths: string[];
   remoteCache?: ThreeWayRemoteCache;
+  acceptedBaseSha?: string | null;
+  specSection?: string;
+  allContractPaths?: string[];
+  specInTargetLog?: SpecInTargetLogContext;
 }): Promise<ThreeWayDocVerifyResult & { deleted?: boolean }> {
   const {
     cmd,
@@ -6571,6 +7335,10 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
     remoteBaseSha,
     allPeerPaths,
     remoteCache,
+    acceptedBaseSha,
+    specSection,
+    allContractPaths,
+    specInTargetLog,
   } = params;
 
   // Step 1: check existence & file mode on publishedSha via git ls-tree -z.
@@ -6599,17 +7367,18 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
         };
       }
       if (ctx.kind === "single") {
+        const specInTarget = ctx.baseSha === ctx.fullSpecSha;
         const [baseEntryRes, specEntryRes, targetEntryRes] = await Promise.all([
-          readGitTreeEntry(cmd, cwd, ctx.baseSha, docPath),
+          specInTarget ? Promise.resolve(null) : readGitTreeEntry(cmd, cwd, ctx.baseSha, docPath),
           readGitTreeEntry(cmd, cwd, specSha, docPath),
           readGitTreeEntry(cmd, cwd, ctx.fullRemoteBaseSha, docPath),
         ]);
-        if (!baseEntryRes.ok) return baseEntryRes;
+        if (baseEntryRes && !baseEntryRes.ok) return baseEntryRes;
         if (!specEntryRes.ok) return specEntryRes;
         if (!targetEntryRes.ok) return targetEntryRes;
 
-        const baseEntry = baseEntryRes.entry;
         const specEntry = specEntryRes.entry;
+        const baseEntry = specInTarget ? specEntry : baseEntryRes!.entry;
         const targetEntry = targetEntryRes.entry;
 
         if (
@@ -6622,6 +7391,77 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
             reason: "invalid-file-mode",
             detail: `недопустимый режим объекта при проверке удаления ${docPath}`,
           };
+        }
+
+        if (specInTarget) {
+          // §44.1 п.7.6 (r34.70, PLUG-563): в режиме условие (в) читается по r0, а не по B.
+          let res: ThreeWayDocVerifyResult & { deleted?: boolean } = {
+            ok: false,
+            reason: "modify-delete-conflict",
+            detail: `документ ${docPath} отсутствует на публикуемом коммите ${publishedSha}`,
+            deleted: true,
+          };
+          if (baseEntry !== null && specEntry !== null && targetEntry === null) {
+            const ab = await resolveAcceptedBase({
+              cmd,
+              cwd,
+              acceptedBaseSha,
+              specSha: ctx.fullSpecSha,
+              paths: allContractPaths ?? allPeerPaths,
+              cache: remoteCache,
+            });
+            if (!ab.ok) {
+              if (ab.code === "git-error") {
+                res = {
+                  ok: false,
+                  reason: "git-error",
+                  detail: `сбой проверки пригодности базы принятого диапазона (${ab.raw ?? "нет"})`,
+                };
+              }
+            } else {
+              const pathDiff = await safeGitRun(
+                cmd,
+                [
+                  "diff",
+                  "--quiet",
+                  "--no-renames",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  ab.fullSha,
+                  specSha,
+                  "--",
+                  `:(literal)${docPath}`,
+                ],
+                cwd,
+              );
+              if (!pathDiff || gitCheckFailed(pathDiff)) {
+                res = {
+                  ok: false,
+                  reason: "git-error",
+                  detail: `сбой git diff между ${ab.fullSha} и ${specSha} для ${docPath}`,
+                };
+              } else if (pathDiff.exitCode === 0) {
+                if (docKind === "adr") {
+                  res = { ok: true, mode: "target-deleted-foreign" };
+                } else {
+                  for (const peer of allPeerPaths) {
+                    if (peer === docPath) continue;
+                    const peerRes = await readGitTreeEntry(cmd, cwd, publishedSha, peer);
+                    if (!peerRes.ok) {
+                      res = peerRes;
+                      break;
+                    }
+                    if (peerRes.entry && isRegularFileEntry(peerRes.entry)) {
+                      res = { ok: true, mode: "target-deleted-foreign" };
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          logSpecInTargetOutcome(specInTargetLog, docPath, res);
+          return res;
         }
 
         if (
@@ -6688,6 +7528,12 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
     publishedOid: pubEntry.oid,
     remoteBaseSha,
     remoteCache,
+    docKind,
+    contractKind,
+    acceptedBaseSha,
+    specSection,
+    allContractPaths: allContractPaths ?? allPeerPaths,
+    specInTargetLog,
   });
 }
 
@@ -6820,7 +7666,21 @@ export async function verifyReleaseDocumentsGate(
       );
     }
 
+    const adrFiles = splitDocPaths(contract.adrPath);
+    const allContractPaths = Array.from(new Set([...specFiles, ...adrFiles]));
     const remoteCache: ThreeWayRemoteCache = {};
+    if (isBugfix && contract.specSection?.trim() && input.remoteBaseSha?.trim()) {
+      remoteCache.sectionFile = await resolveBugfixSectionFiles(
+        cmd,
+        cwd,
+        contract.specSha,
+        specFiles,
+        contract.specSection,
+      );
+    }
+    const docsGateLog: SpecInTargetLogContext | undefined = input.log
+      ? { kind: "docs-gate", taskKey: input.taskKey, log: input.log }
+      : undefined;
 
     for (const sp of specFiles) {
       const checkRes = await verifyReleaseDocumentAtPublishedSha({
@@ -6833,7 +7693,11 @@ export async function verifyReleaseDocumentsGate(
         publishedSha: input.publishedSha,
         remoteBaseSha: input.remoteBaseSha,
         allPeerPaths: specFiles,
+        allContractPaths,
+        acceptedBaseSha: contract.preparedBaseSha,
+        specSection: contract.specSection,
         remoteCache,
+        specInTargetLog: docsGateLog,
       });
       if (!checkRes.ok) {
         if (checkRes.deleted) {
@@ -6851,7 +7715,6 @@ export async function verifyReleaseDocumentsGate(
       }
     }
 
-    const adrFiles = splitDocPaths(contract.adrPath);
     for (const ap of adrFiles) {
       const checkRes = await verifyReleaseDocumentAtPublishedSha({
         cmd,
@@ -6863,7 +7726,11 @@ export async function verifyReleaseDocumentsGate(
         publishedSha: input.publishedSha,
         remoteBaseSha: input.remoteBaseSha,
         allPeerPaths: adrFiles,
+        allContractPaths,
+        acceptedBaseSha: contract.preparedBaseSha,
+        specSection: contract.specSection,
         remoteCache,
+        specInTargetLog: docsGateLog,
       });
       if (!checkRes.ok) {
         if (checkRes.deleted) {

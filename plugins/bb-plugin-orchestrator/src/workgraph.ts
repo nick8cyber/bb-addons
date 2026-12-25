@@ -6345,6 +6345,7 @@ async function verifySpecGateForCodeDispatch(
     project: proj,
     approvalMode: deps.approvalMode,
     task,
+    log: deps.log,
     ...(payload ? { payload } : {}),
     ...(contract ? { contract } : {}),
   });
@@ -7061,6 +7062,7 @@ async function startQueuedTask(
         approvalMode: deps.approvalMode,
         task: { ...task, payload: JSON.stringify(cleanedPayload), acceptance_sha: acceptanceSha },
         payload: cleanedPayload,
+        log: deps.log,
       });
     } catch (gateErr: any) {
       if (gateErr?.code === "spec-gate-violation") {
