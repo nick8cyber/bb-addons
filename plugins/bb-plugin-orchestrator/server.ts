@@ -165,6 +165,7 @@ import {
 import {
   KeepAliveService,
   getKeepAliveStatus,
+  formatWarmRolesLine,
   isClassARole,
   isVisibleRootDto,
   resolveLocalRootRole,
@@ -1972,6 +1973,49 @@ export async function createPlugin(
         "§36.2: cache profiles JSON {<provider[/model]>: {ttlMinutes, marginMinutes, minContextTokens, maxWarmHours, compactAtTokens?, compactOnSleep?}}.",
       experimental_multiline: true,
       default: "",
+    },
+    // §36.2а (PLUG-568): per-role keep-warm switches, plain booleans outside CRITICAL_SETTINGS.
+    warmOrchestrator: {
+      type: "boolean",
+      label: "Keep cache warm: orchestrator",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire.",
+      default: true,
+    },
+    warmArchitect: {
+      type: "boolean",
+      label: "Keep cache warm: architect",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire.",
+      default: true,
+    },
+    warmExecutor: {
+      type: "boolean",
+      label: "Keep cache warm: executor",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire.",
+      default: false,
+    },
+    warmAuditor: {
+      type: "boolean",
+      label: "Keep cache warm: auditor",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire.",
+      default: false,
+    },
+    warmResearcher: {
+      type: "boolean",
+      label: "Keep cache warm: researcher",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire.",
+      default: false,
+    },
+    warmNoRole: {
+      type: "boolean",
+      label: "Keep cache warm: chats without a role",
+      description:
+        "Applies only to visible root chats. The plugin posts a service message into the chat so the provider cache does not expire. BB cannot tell messages from external scripts apart from the owner's, so they also extend warming.",
+      default: false,
     },
     // §38 (PLUG-485, ADR-0062): external worker pool and per-project remote gate (fail-closed off by default).
     workerPool: {
@@ -7059,6 +7103,7 @@ export async function createPlugin(
     trackerTaskClosed: (key) => watchdog.trackerTaskClosed(key),
     keepAliveRaw: () => currentSettings.keepAlive,
     cacheProfilesRaw: () => currentSettings.cacheProfiles,
+    warmSettingsRaw: () => currentSettings as Record<string, unknown>,
     t,
     now,
     log: bb.log,
@@ -8504,6 +8549,7 @@ export async function createPlugin(
         currentSettings.cacheProfiles,
         keepAliveService.getUsageErrors(),
         t,
+        currentSettings as Record<string, unknown>,
       ),
     };
   };
@@ -10638,8 +10684,11 @@ export async function createPlugin(
           if (!res.delegations.length)
             out += t("status.noDelegations") + "\n";
           // §19.6: the helpers block — id, caller, preset, status, age.
-          if (res.keepAlive?.threads?.length) {
+          // §36.2а п.7: the block (with its «warming: …» line) shows when
+          // keepAlive is on or still has thread rows.
+          if (res.keepAlive && (res.keepAlive.enabled || res.keepAlive.threads.length)) {
             out += t("keepalive.status.header") + "\n";
+            out += formatWarmRolesLine(res.keepAlive, t) + "\n";
             for (const kt of res.keepAlive.threads) {
               out += t("keepalive.status.threadLine", { thread: kt.threadId, role: kt.role, status: kt.statusText }) + "\n";
             }

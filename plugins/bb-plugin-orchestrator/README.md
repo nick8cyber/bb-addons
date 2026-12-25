@@ -537,6 +537,45 @@ map presets onto levels and fallback chains, write the policy, validate.
 - `needs-configuration` clears only on plugin reload (SDK V1): after
   fixing a setting run `bb plugin reload orchestrator`.
 
+## Cache keepalive: who gets warm pings (§36.2а)
+
+The keepalive (`keepAlive`, `cacheProfiles`, §36) can post a short
+service message `[orchestrator:keepalive]` into a quiet chat shortly
+before the provider cache expires, so the next turn stays cheap. Which
+chats get these pings is chosen with six checkboxes in the plugin
+settings — plain `boolean` settings, not fields of the `keepAlive` JSON:
+
+| Setting | Default | Chats |
+|---|---|---|
+| `warmOrchestrator` | on | `orchestrator` |
+| `warmArchitect` | on | `architect` |
+| `warmExecutor` | off | `executor` |
+| `warmAuditor` | off | `auditor` |
+| `warmResearcher` | off | `researcher` |
+| `warmNoRole` | off | chats without a role (`none` or no role row) |
+
+- Only visible root chats are affected. A custom role pack follows the
+  switch of its base role (a pack with `extends: architect` listens to
+  `warmArchitect`).
+- A switched-off role gets neither the warm ping nor the limit-reset
+  message; its chat simply goes cold. Compaction (by size, before sleep,
+  near the provider limit) does not depend on the switches.
+- Switches are read on every pass: turning one off stops the next ping
+  without a plugin reload. They are not owner-confirmed settings — no
+  alert card, no confirmation.
+- A chat of a role without open work (`none`, `executor`, `auditor`,
+  `researcher`) is warmed only within `maxWarmHours` of the owner's last
+  message. Turns requested by the orchestrator or by automations
+  (`originPluginId` `orchestrator` or `automations`) do not count as the
+  owner's message. A message sent by a script via `bb thread tell`
+  without a sender cannot be told apart from the owner's and extends
+  warming too — keep `warmNoRole` off if that matters.
+- `keepAlive.enabled: false` still switches everything off.
+- `bb orchestrator status` shows a `warming: …` line with the enabled
+  roles (`warming: nobody` when none, `warming: nobody (keepAlive is
+  off)` when the keepalive is disabled); `--json` has
+  `keepAlive.warmRoles` (`"none"` for chats without a role).
+
 ## Migrating from manual dispatch
 
 Per §8: while manual dispatch instructions are still in place, keep

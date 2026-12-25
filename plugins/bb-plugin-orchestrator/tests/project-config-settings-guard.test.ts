@@ -1011,3 +1011,68 @@ test("PLUG-556: superseded row at resolveSettingConfirmation responds stale with
     await host.harness.dispose();
   }
 });
+
+// ── PLUG-568 (§36.2а п.6–7; §36.12 тест 51 «status», «Не критическая настройка»,
+// «Выключение между проходами»; замечания ревью спеки 3–5) ─────────────────
+
+test("PLUG-568: warm* switches are plain booleans — no card, no confirmation row, live in status (warmRoles and «warming» line)", async () => {
+  const WARM_KEYS = ["warmOrchestrator", "warmArchitect", "warmExecutor", "warmAuditor", "warmResearcher", "warmNoRole"];
+  const { host, store, getSettings } = await createGuardHost({
+    settings: { language: "en", keepAlive: JSON.stringify({ enabled: true }) },
+  });
+  await flush();
+  const status = async () => {
+    const json = JSON.parse((await host.harness.runCli(["status", "--json"])).stdout).keepAlive;
+    const text = (await host.harness.runCli(["status"])).stdout;
+    return { json, text };
+  };
+
+  // Defaults from the code: orchestrator and architect only.
+  const settings = await getSettings();
+  assert.deepEqual(WARM_KEYS.map((k) => settings[k]), [true, true, false, false, false, false]);
+  let s = await status();
+  assert.deepEqual(s.json.warmRoles, ["orchestrator", "architect"]);
+  assert.match(s.text, /^ {2}warming: orchestrator, architect$/m);
+
+  // Every switch changed outside the menu: no orchestrator-settings-alert card,
+  // no pending confirmation row, no setting.changed event.
+  await host.harness.setSettings(Object.fromEntries(WARM_KEYS.map((k) => [k, false])));
+  await flush();
+  assert.equal(criticalSettingCards(host.harness).length, 0);
+  assert.equal(
+    host.harness.pendingInteractions.filter((card) => card.rendererId === "orchestrator-settings-alert").length,
+    0,
+  );
+  assert.deepEqual(store.pendingSettingConfirmations(), []);
+  assert.equal(store.listEvents("setting.changed").length, 0);
+  s = await status();
+  assert.deepEqual(s.json.warmRoles, []);
+  assert.match(s.text, /^ {2}warming: nobody$/m);
+
+  // warmNoRole on → «no role» at the end of the line, "none" in JSON (review remark 4: English label).
+  await host.harness.setSettings({ warmOrchestrator: true, warmNoRole: true });
+  await flush();
+  s = await status();
+  assert.deepEqual(s.json.warmRoles, ["orchestrator", "none"]);
+  assert.match(s.text, /^ {2}warming: orchestrator, no role$/m);
+
+  // (Non-boolean values are refused by the BB settings host; the fallback to the
+  // table default is covered by the keepalive unit test.)
+  await host.harness.setSettings({ warmArchitect: true, warmNoRole: false });
+  await flush();
+  assert.deepEqual((await status()).json.warmRoles, ["orchestrator", "architect"]);
+
+  // Review remark 3: keepAlive off → nobody is warmed whatever the switches say;
+  // JSON warmRoles still follows the switches.
+  // A leftover keepalive row keeps the block visible while keepAlive is off.
+  store.keepAliveUpsert({ thread_id: "thr_example1", role: "orchestrator", mode: "warm", profile_key: null }, Date.now());
+  await host.harness.setSettings({ keepAlive: JSON.stringify({ enabled: false }) });
+  await flush();
+  s = await status();
+  assert.equal(s.json.enabled, false);
+  assert.deepEqual(s.json.warmRoles, ["orchestrator", "architect"]);
+  assert.match(s.text, /^ {2}warming: nobody \(keepAlive is off\)$/m);
+  assert.doesNotMatch(s.text, /warming: orchestrator/);
+  assert.equal(criticalSettingCards(host.harness).filter((c) => String((c.payload as { setting?: string }).setting).startsWith("warm")).length, 0);
+  await host.harness.dispose();
+});
