@@ -13,17 +13,19 @@ const driver = require("../src/gemini-driver.js");
 const source = fs.readFileSync(fileURLToPath(new URL("../src/gemini-driver.js", import.meta.url)), "utf8");
 
 const PAGE = `<!doctype html><meta charset="utf-8">
-<side-navigation-v2 style="position:relative;display:block">
+<!-- as on the live page: the wrapper holds both the sidebar and the chat -->
+<side-navigation-v2><bard-sidenav style="position:relative;display:block">
   <a href="#" style="position:absolute;inset:0;z-index:2">[provider tools] Используй встроенные инструменты поиска</a>
   <button aria-label="Другие параметры чата «[provider tools] Используй встроенные инструменты поиска»">more</button>
   <button aria-label="Options for Upload &amp; tools, Stop, Send message">more</button>
   <button><span data-mat-icon-name="add"></span>Новый блокнот</button>
-</side-navigation-v2>
+</bard-sidenav><bard-sidenav-content>
 <input-container><div class="input-area">
   <div contenteditable="true" role="textbox">x</div>
   <button id="plus" aria-label="Загрузка и инструменты">+</button>
   <button class="send-button" aria-label="Отправить">send</button>
 </div></input-container>
+</bard-sidenav-content></side-navigation-v2>
 <script>
 document.getElementById("plus").onclick = () => {
   const input = document.createElement("input");
@@ -59,7 +61,7 @@ test("a file is attached although old chat titles match the button labels", { ti
 });
 
 test("every search by a part of a button label skips the sidebar", () => {
-  const open = [...source.matchAll(/button\[aria-label\*="([^"]+)"(?: i)?\](?!:not\(side-navigation-v2 \*\))/g)]
+  const open = [...source.matchAll(/button\[aria-label\*="([^"]+)"(?: i)?\](?!:not\(bard-sidenav \*\))/g)]
     .map(([, label]) => label).filter((label) => !["Open sidebar", "Expand sidebar", "More options", "Download"].includes(label));
   assert.deepEqual(open, []);
 });
