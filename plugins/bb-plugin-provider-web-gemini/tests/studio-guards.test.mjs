@@ -262,3 +262,16 @@ test("a task package above 100 KB is delivered to AI Studio", async (t) => {
   const [send] = app.requests();
   assert.ok((send.prompt + send.files.join("")).includes("a".repeat(100_000)));
 });
+
+test("a task that reads up to its budget still gets an answer", async (t) => {
+  const workspace = studioWorkspace(t);
+  for (const name of ["a", "b"]) writeFileSync(join(workspace.cwd, name + ".txt"), name.repeat(50_000));
+  const app = await studioServer(t, { workspace, task: true, env: { WEB_GEMINI_AISTUDIO_MAX_INLINE_CHARS: "130000" },
+    settings: { context: { maxTotalBytes: 600_000 } },
+    model: `(call) => ({ text: call.prompt.includes("Бюджет материалов") ? "done" : '<tool name="read_file" path="a.txt"/>\\n<tool name="read_file" path="b.txt"/>' })` });
+  const reply = await app.prompt(await app.newSession(), taskText);
+  assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+  const requests = app.requests();
+  assert.match(requests.at(-1).prompt, /Бюджет материалов хода исчерпан/);
+  assert.ok(requests.reduce((sum, call) => sum + Buffer.byteLength(call.prompt + call.files.join("")), 0) <= 60_000);
+});

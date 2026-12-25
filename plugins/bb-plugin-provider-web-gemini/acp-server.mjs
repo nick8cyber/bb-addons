@@ -67,6 +67,7 @@ function studioMs(key, fallback, min = 1) {
 }
 const WRITE_LAUNCH = !STUDIO && SESSION_ACCESS === "write" && Boolean(BB_THREAD_ID);
 const FILE_CAPTURE_MARKER_BYTES = 64;
+const FINAL_RESERVE_BYTES = 16_384;
 const DELIVERY_PREFIX_BYTES = Buffer.byteLength("BBG_DELIVERY_" + "0".repeat(32) + "\n\n");
 const WRITE_REFUSED = STUDIO ? "AI Studio provider is read-only" : "full grants read-only access; use accept-edits and a dedicated managed BB worktree for file output";
 const HEADLESS = process.env.WEB_GEMINI_HEADLESS || process.env.ARGON_HEADLESS || process.env.GEMINI_HEADLESS || null;
@@ -2263,7 +2264,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   }
   const budgets = tj?.turn.budgets;
   const savedContextBytes = budgets?.maxTotalBytes ?? context?.settings.maxTotalBytes;
-  const maxContextBytes = STUDIO && task ? Math.min(savedContextBytes, studioTaskBudget()) : savedContextBytes;
+  // The AI Studio limit is per message; all messages of a turn together may take twice as much
+  // (about 2.2 MB, well inside the model's 1M-token window).
+  const maxPackageBytes = STUDIO && task ? Math.min(savedContextBytes, studioTaskBudget()) : savedContextBytes;
+  const maxContextBytes = STUDIO && task ? 2 * maxPackageBytes : savedContextBytes;
   const studioStats = { accounts: 0, retries: 0, waitedMs: 0 };
   const usedStudioBackends = new Set();
   let studioAlternate = false;
@@ -2528,7 +2532,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       // треды, задачи). У существующего разговора (s.convId) текст идёт как есть.
       let collected;
       let packed;
-      let messageLimit = STUDIO && task ? maxContextBytes : webTools.effectiveMessageBytes() - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
+      let messageLimit = STUDIO && task ? maxPackageBytes : webTools.effectiveMessageBytes() - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
       let packageOptions;
 
       // §7.3: состояние продолжения хода. resumedConv — ход продолжается в
@@ -3275,7 +3279,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 },
                 maxRounds: Math.max(0, maxToolRounds - (budgets?.toolRounds ?? 0)),
                 // A task moves an oversized round into a file (sendOnce); a chat shortens it.
-                ...(task ? {} : { maxMessageBytes: webGeminiMaxPromptBytes() }),
+                ...(task ? {
+                  // Keep room for the final request and the corrections after it.
+                  remainingBytes: () => maxContextBytes - budgets.contextBytes -
+                    Math.min(FINAL_RESERVE_BYTES, Math.floor(maxContextBytes / 16)),
+                } : { maxMessageBytes: webGeminiMaxPromptBytes() }),
                 isCancelled: () => s.cancelled || abortCtrl.signal.aborted || task?.signal.aborted,
               });
             }

@@ -18,6 +18,7 @@ import {
   executeTool,
   runToolLoop,
   joinToolResults,
+  BUDGET_FINAL_MESSAGE,
   packFirstMessage,
   forceFinalMessage,
   formatToolResultBlock,
@@ -684,6 +685,26 @@ test("6. joinToolResults: короткие результаты целы, дли
   assert.ok(message.startsWith("коротко\n"));
   assert.equal(message.split(TRUNC_SUFFIX).length, 3);
   assert.ok(!message.includes("\ufffd"));
+});
+
+test("6. runToolLoop: исчерпанный бюджет хода просит финальный ответ, а не роняет ход", async () => {
+  const replies = ['<tool name="read_file" path="a"/>', '<tool name="read_file" path="b"/>', "FINAL"];
+  for (const [remaining, shortened] of [[20_000, true], [-5, false]]) {
+    const sent = [];
+    const loop = await runToolLoop({
+      firstMessage: "TASK",
+      send: async (message) => { sent.push(message); return { text: replies[sent.length - 1] }; },
+      execute: async () => ({ ok: true, output: "x".repeat(50_000) }),
+      remainingBytes: () => remaining,
+    });
+    assert.equal(loop.finalText, "FINAL");
+    assert.equal(loop.forcedFinal, true);
+    assert.equal(sent.length, 3);
+    assert.ok(sent[1].endsWith(BUDGET_FINAL_MESSAGE));
+    assert.equal(sent[1].includes(TRUNC_SUFFIX), shortened);
+    if (shortened) assert.ok(Buffer.byteLength(sent[1]) <= remaining);
+    assert.equal(sent[2], BUDGET_FINAL_MESSAGE);
+  }
 });
 
 test("6. runToolLoop: лимит раундов — принудительный финальный ответ", async () => {

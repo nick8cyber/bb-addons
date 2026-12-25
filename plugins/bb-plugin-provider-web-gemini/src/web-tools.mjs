@@ -1235,6 +1235,11 @@ export function forceFinalMessage(maxRounds = MAX_TOOL_ROUNDS) {
   );
 }
 
+export const BUDGET_FINAL_MESSAGE =
+  "Бюджет материалов хода исчерпан: результаты инструментов сокращены или пропущены. " +
+  "Дай финальный ответ на базе уже прочитанного — без новых вызовов инструментов. " +
+  "Если непрочитанное важно для вывода, скажи об этом в ответе.";
+
 export function formatToolResultBlock(call, resultText) {
   const a = callArgsString(call);
   return `=== tool: ${call.name}${a ? " " + a : ""} ===\n${resultText}`;
@@ -1273,12 +1278,14 @@ export async function runToolLoop({
   formatResult = (call, result) => formatToolResultBlock(call, result.output),
   maxRounds = MAX_TOOL_ROUNDS,
   maxMessageBytes = Number.POSITIVE_INFINITY,
+  remainingBytes = () => Number.POSITIVE_INFINITY,
   isCancelled = () => false,
   toolText = (text) => text,
 }) {
   let message = firstMessage;
   let round = 0;
   let lastRes = null;
+  let budgetSpent = false;
   const executed = [];
   for (;;) {
     if (isCancelled()) return { cancelled: true, rounds: round, executed, lastRes };
@@ -1290,9 +1297,9 @@ export async function runToolLoop({
     if (!calls.length) {
       return { cancelled: false, forcedFinal: false, finalText: text, rounds: round, executed, lastRes };
     }
-    if (round >= maxRounds) {
+    if (round >= maxRounds || budgetSpent) {
       onToolRound?.(round + 1, true);
-      const res2 = await send(forceFinalMessage(maxRounds));
+      const res2 = await send(budgetSpent ? BUDGET_FINAL_MESSAGE : forceFinalMessage(maxRounds));
       return {
         cancelled: false,
         forcedFinal: true,
@@ -1313,6 +1320,13 @@ export async function runToolLoop({
       parts.push(formatResult(call, r));
     }
     message = joinToolResults(parts, maxMessageBytes);
+    const remaining = remainingBytes();
+    if (Buffer.byteLength(message, "utf8") > remaining) {
+      // The turn's budget ends here: hand over what still fits and ask for the answer.
+      budgetSpent = true;
+      const room = remaining - Buffer.byteLength(BUDGET_FINAL_MESSAGE, "utf8") - 2;
+      message = (room > 1000 ? joinToolResults(parts, room) + "\n\n" : "") + BUDGET_FINAL_MESSAGE;
+    }
     round += 1;
     if (isCancelled()) {
       return { cancelled: true, forcedFinal: false, finalText: "", rounds: round, executed, lastRes };
