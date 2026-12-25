@@ -2725,6 +2725,18 @@ export async function verifySpecBeforeCodeGate(
   const gateSpecInTargetLog: SpecInTargetLogContext | undefined = gateLog
     ? { kind: "gate", taskKey: input.taskKey, log: gateLog }
     : undefined;
+  const gateAcceptedRangeRecords =
+    contract.kind === "behavior_change"
+      ? readTaskAcceptedRangeRecords(input.store, input.taskKey)
+      : undefined;
+  const gateLastAcceptedBaseSha =
+    contract.kind === "behavior_change"
+      ? resolveLastAcceptedBaseSha(
+          gateAcceptedRangeRecords,
+          contract.specSha,
+          contract.preparedBaseSha,
+        )
+      : contract.preparedBaseSha;
 
   type GateThreeWayState = {
     enabled: boolean;
@@ -2767,8 +2779,8 @@ export async function verifySpecBeforeCodeGate(
       if (!ctx.ok) {
         return { enabled: false, fullRemoteBaseSha: null, remoteCache };
       }
-      // §44.1 п.7.3 & п.7.5 (r34.70, PLUG-563): режим «спека уже в цели» (B === contract.specSha).
-      if (ctx.kind === "single" && ctx.baseSha === ctx.fullSpecSha) {
+      // §44.1 пп. 7.3, 7.5, 8.2 (r34.70–r34.71, PLUG-563 / PLUG-576).
+      if (ctx.kind === "single") {
         if (contract.kind === "behavior_change") {
           const allContractPaths = Array.from(
             new Set([
@@ -2776,21 +2788,48 @@ export async function verifySpecBeforeCodeGate(
               ...splitDocPaths(contract.adrPath),
             ]),
           );
-          const ab = await resolveAcceptedBase({
+          const effectiveLastBaseSha = resolveLastAcceptedBaseSha(
+            gateAcceptedRangeRecords,
+            ctx.fullSpecSha,
+            gateLastAcceptedBaseSha,
+          );
+          if (ctx.baseSha === ctx.fullSpecSha) {
+            const ab = await resolveAcceptedBase({
+              cmd,
+              cwd,
+              acceptedBaseSha: effectiveLastBaseSha,
+              specSha: ctx.fullSpecSha,
+              paths: allContractPaths,
+              cache: remoteCache,
+            });
+            if (!ab.ok) {
+              gateLog?.info?.(
+                `orchestrator: spec-in-target gate ${input.taskKey}: strict (${ab.code})`,
+              );
+              return { enabled: false, fullRemoteBaseSha: null, remoteCache };
+            }
+          }
+          const sel = await selectAcceptedRanges({
             cmd,
             cwd,
-            acceptedBaseSha: contract.preparedBaseSha,
-            specSha: ctx.fullSpecSha,
-            paths: allContractPaths,
+            baseShaB: ctx.baseSha,
+            fullSpecSha: ctx.fullSpecSha,
+            allContractPaths,
+            records: gateAcceptedRangeRecords,
+            fallbackBaseSha: effectiveLastBaseSha,
             cache: remoteCache,
           });
-          if (!ab.ok) {
+          if (!sel.ok) {
             gateLog?.info?.(
-              `orchestrator: spec-in-target gate ${input.taskKey}: strict (${ab.code})`,
+              `orchestrator: spec-in-target gate ${input.taskKey}: strict (git-error)`,
             );
             return { enabled: false, fullRemoteBaseSha: null, remoteCache };
           }
-        } else if (contract.kind === "bugfix" && contract.specSection?.trim()) {
+        } else if (
+          ctx.baseSha === ctx.fullSpecSha &&
+          contract.kind === "bugfix" &&
+          contract.specSection?.trim()
+        ) {
           remoteCache.sectionFile = await resolveBugfixSectionFiles(
             cmd,
             cwd,
@@ -2903,7 +2942,8 @@ export async function verifySpecBeforeCodeGate(
           remoteBaseSha: threeWay.fullRemoteBaseSha,
           allPeerPaths,
           allContractPaths,
-          acceptedBaseSha: contract.preparedBaseSha,
+          acceptedBaseSha: gateLastAcceptedBaseSha,
+          acceptedRangeRecords: gateAcceptedRangeRecords,
           remoteCache: threeWay.remoteCache,
           specInTargetLog: gateSpecInTargetLog,
         });
@@ -3508,6 +3548,21 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
       };
 
       store.saveSpecContract({ ...contract, taskKey: normKey }, now);
+      if (contract.kind === "behavior_change") {
+        const windowOutcome =
+          typeof att.acceptedWindow?.outcome === "string"
+            ? att.acceptedWindow.outcome
+            : null;
+        store.addSpecAcceptedRange(
+          {
+            taskKey: normKey,
+            baseSha: att.baseSha,
+            specSha: att.headSha,
+            windowOutcome,
+          },
+          now,
+        );
+      }
 
       const freshTaskRow = store.getTask(normKey);
       if (freshTaskRow) {
@@ -6145,12 +6200,136 @@ type ThreeWayRemoteContext =
     }
   | Extract<ThreeWayDocVerifyResult, { ok: false }>;
 
+/** §44.1 п.8.2 (r34.71, PLUG-576): предел длины первородительской цепочки при частичном попадании. */
+export const ACCEPTED_CHAIN_MAX = 500;
+/** §44.1 п.8.8 (r34.71, PLUG-576): предел числа пунктов в блоке окна задания ревьюеру. */
+export const ACCEPTED_WINDOW_ITEMS_MAX = 20;
+/** §44.1 п.8.8 (r34.71, PLUG-576): предел числа строк текста («было» + «сейчас») на пункт окна. */
+export const ACCEPTED_WINDOW_LINES_MAX = 40;
+
+const PINNED_DIFF_U0_FLAGS = [
+  "diff",
+  "--patch",
+  "-U0",
+  "--inter-hunk-context=0",
+  "--text",
+  "--no-color",
+  "--no-color-moved",
+  "--no-color-moved-ws",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-renames",
+  "--no-relative",
+  "--diff-algorithm=myers",
+  "--indent-heuristic",
+] as const;
+
+const PINNED_DIFF_QUIET_FLAGS = [
+  "diff",
+  "--quiet",
+  "--no-renames",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-relative",
+] as const;
+
+/** §44.1 п.7.3 / п.8.1 (r34.71, PLUG-576): запись принятого диапазона задачи. */
+export interface AcceptedRangeRecord {
+  seq: number;
+  baseSha: string;
+  specSha: string;
+}
+
+/** §44.1 п.8.2 (r34.71, PLUG-576): участвующий принятый диапазон с границей попадания `e_i`. */
+export interface ParticipatingAcceptedRange {
+  baseSha: string;
+  specSha: string;
+  endSha: string;
+  isLast: boolean;
+}
+
+export type AcceptedRangesSelectionResult =
+  | { ok: true; ranges: ParticipatingAcceptedRange[] }
+  | { ok: false; reason: "git-error"; detail: string };
+
+export interface AcceptedWindowChangedItem {
+  kind: "changed";
+  path: string;
+  lineStart: number;
+  lineEnd: number;
+  beforeLines: string[];
+  afterLines: string[];
+  fileDeleted?: boolean;
+  linesTruncated?: boolean;
+}
+
+export interface AcceptedWindowDeletedRestoredItem {
+  kind: "deletion-restored";
+  path: string;
+  lines: string[];
+  countAtSpec: number;
+  countAtBase: number;
+  linesTruncated?: boolean;
+}
+
+export type AcceptedWindowItem =
+  | AcceptedWindowChangedItem
+  | AcceptedWindowDeletedRestoredItem;
+
+/** §44.1 п.8.8 (r34.71, PLUG-576): поле `acceptedWindow` вложения раздачи `spec_review`. */
+export interface AcceptedWindowAttachment {
+  contractSpecSha: string;
+  baseSha: string;
+  outcome: "clean" | `shown ${number}`;
+  items?: AcceptedWindowItem[];
+  hiddenCount?: number;
+  truncated?: boolean;
+  diffPaths?: string[];
+}
+
 export interface ThreeWayRemoteCache {
   ctx?: ThreeWayRemoteContext;
   /** §44.1 п.7.3 (r34.70, PLUG-563): кэш пригодности базы принятого диапазона `r0`. */
   acceptedBase?: AcceptedBaseResult;
   /** §44.1 п.7.5 (r34.70, PLUG-563): пути `specPath`, содержащие `specSection` на `contract.specSha`. */
   sectionFile?: string[] | "git-error";
+  /** §44.1 п.8.2 (r34.71, PLUG-576): кэш отбора участвующих принятых диапазонов на вызов гейта. */
+  acceptedRanges?: AcceptedRangesSelectionResult;
+}
+
+export function readTaskAcceptedRangeRecords(
+  store: DelegationStore,
+  taskKey: string,
+): AcceptedRangeRecord[] {
+  if (typeof store.listSpecAcceptedRanges !== "function") return [];
+  return store.listSpecAcceptedRanges(taskKey).map((r) => ({
+    seq: r.seq,
+    baseSha: r.base_sha,
+    specSha: r.spec_sha,
+  }));
+}
+
+/** §44.1 п.8.1 (А2): база последнего диапазона — самая новая запись с `spec_sha = specSha`, иначе `fallbackBaseSha`. */
+export function resolveLastAcceptedBaseSha(
+  records: ReadonlyArray<AcceptedRangeRecord> | undefined,
+  specSha: string | null | undefined,
+  fallbackBaseSha?: string | null,
+): string | null {
+  const normSpec = specSha?.trim().toLowerCase() ?? "";
+  if (normSpec && records && records.length > 0) {
+    let latest: AcceptedRangeRecord | null = null;
+    for (const r of records) {
+      if (r.specSha.trim().toLowerCase() === normSpec) {
+        if (!latest || r.seq > latest.seq) {
+          latest = r;
+        }
+      }
+    }
+    if (latest) {
+      return latest.baseSha.trim() || null;
+    }
+  }
+  return fallbackBaseSha?.trim() || null;
 }
 
 function logSpecInTargetOutcome(
@@ -6160,6 +6339,17 @@ function logSpecInTargetOutcome(
 ): void {
   if (!logCtx?.log?.info) return;
   const outcome = res.ok ? res.mode : `refused ${res.reason}`;
+  logCtx.log.info(
+    `orchestrator: spec-in-target ${logCtx.kind} ${logCtx.taskKey} ${docPath}: ${outcome}`,
+  );
+}
+
+function logSpecInTargetRangesOutcome(
+  logCtx: SpecInTargetLogContext | undefined,
+  docPath: string,
+  outcome: "accepted-ranges-intact" | `refused ${string}`,
+): void {
+  if (!logCtx?.log?.info) return;
   logCtx.log.info(
     `orchestrator: spec-in-target ${logCtx.kind} ${logCtx.taskKey} ${docPath}: ${outcome}`,
   );
@@ -6327,6 +6517,26 @@ function isBlankSpecLine(line: string): boolean {
   return /^[ \t]*$/.test(stripTrailingCR(line));
 }
 
+/**
+ * §44.1 п.7.4 (r34.71, PLUG-576): «часть без текста» — одно определение для
+ * добавленных блоков и удалённых кусков (в том числе в п.8):
+ * (1) нет ни одной буквы или цифры (\p{L}, \p{N});
+ * (2) строка чистой разметки из HTML-тегов без атрибутов;
+ * (3) открывающая строка блока кода со словом языка (```lang / ~~~lang).
+ */
+export function isTextlessSpecLine(line: string): boolean {
+  const s = stripTrailingCR(line);
+  if (!/[\p{L}\p{N}]/u.test(s)) return true;
+  const trimmed = s.trim();
+  if (/^(?:(?:<[A-Za-z0-9-]+>|<\/[A-Za-z0-9-]+>|<[A-Za-z0-9-]+\s*\/>)[ \t]*)+$/.test(trimmed)) {
+    return true;
+  }
+  if (/^(?:`{3,}|~{3,})[A-Za-z0-9_+.-]*$/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 function nonEmptySampleLines(lines: string[]): string[] {
   return lines
     .filter((l) => !isBlankSpecLine(l))
@@ -6356,7 +6566,7 @@ function extractDiffPieces(
   let cur: string[] = [];
   let pieceStart = from;
   const flush = () => {
-    if (cur.some((l) => !isBlankSpecLine(l))) {
+    if (cur.some((l) => !isTextlessSpecLine(l))) {
       out.push({ start: pieceStart, lines: cur });
     }
     cur = [];
@@ -6372,6 +6582,1133 @@ function extractDiffPieces(
   }
   flush();
   return out;
+}
+
+interface DiffU0Hunk {
+  oS: number;
+  oN: number;
+  nS: number;
+  nN: number;
+}
+
+function parseUnifiedDiffU0Hunks(
+  stdout: string,
+  oldLineCount: number,
+  newLineCount: number,
+  docPath: string,
+):
+  | { ok: true; hunks: DiffU0Hunk[] }
+  | { ok: false; reason: "git-error"; detail: string } {
+  const hunks: DiffU0Hunk[] = [];
+  const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm;
+  for (const m of stdout.matchAll(hunkRe)) {
+    const oS = Number.parseInt(m[1], 10);
+    const oN = m[2] === undefined ? 1 : Number.parseInt(m[2], 10);
+    const nS = Number.parseInt(m[3], 10);
+    const nN = m[4] === undefined ? 1 : Number.parseInt(m[4], 10);
+    if (
+      (nN > 0 && (nS < 1 || nS - 1 + nN > newLineCount)) ||
+      (oN > 0 && (oS < 1 || oS - 1 + oN > oldLineCount))
+    ) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `некорректные границы ханка git diff -U0 для ${docPath}`,
+      };
+    }
+    hunks.push({ oS, oN, nS, nN });
+  }
+  return { ok: true, hunks };
+}
+
+/**
+ * §44.1 п.8.3 (r34.71, PLUG-576): перенос 1-based номеров строк `X → Y` по ханкам `git diff -U0`.
+ * Строка, попавшая в старую часть ханка (`oN > 0 && oS <= L < oS + oN`), выпадает;
+ * остальные сдвигаются на сумму `(nN - oN)` всех ханков выше неё.
+ */
+function applyLineTransfer(
+  lineNumbers: Iterable<number>,
+  hunks: ReadonlyArray<DiffU0Hunk>,
+): { transferred: Set<number>; lostByHunk: Map<number, number[]> } {
+  const sorted = Array.from(new Set(lineNumbers)).sort((a, b) => a - b);
+  const transferred = new Set<number>();
+  const lostByHunk = new Map<number, number[]>();
+  let hIdx = 0;
+  let cumShift = 0;
+
+  for (const line of sorted) {
+    while (hIdx < hunks.length) {
+      const h = hunks[hIdx]!;
+      const above = h.oN === 0 ? line > h.oS : line >= h.oS + h.oN;
+      if (!above) break;
+      cumShift += h.nN - h.oN;
+      hIdx++;
+    }
+    if (hIdx < hunks.length) {
+      const h = hunks[hIdx]!;
+      if (h.oN > 0 && line >= h.oS && line < h.oS + h.oN) {
+        let arr = lostByHunk.get(hIdx);
+        if (!arr) {
+          arr = [];
+          lostByHunk.set(hIdx, arr);
+        }
+        arr.push(line);
+        continue;
+      }
+    }
+    transferred.add(line + cumShift);
+  }
+  return { transferred, lostByHunk };
+}
+
+/**
+ * §44.1 п.8.2 (r34.71, PLUG-576): отбор участвующих принятых диапазонов `(b_i, s_i)`
+ * и вычисление границы попадания `e_i` (целиком или частью по `--first-parent`).
+ * Выполняется один раз на вызов гейта/docs-gate (кэш `remoteCache.acceptedRanges`).
+ */
+async function selectAcceptedRanges(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  baseShaB: string;
+  fullSpecSha: string;
+  allContractPaths: string[];
+  records?: ReadonlyArray<AcceptedRangeRecord>;
+  fallbackBaseSha?: string | null;
+  cache?: ThreeWayRemoteCache;
+}): Promise<AcceptedRangesSelectionResult> {
+  if (params.cache?.acceptedRanges) return params.cache.acceptedRanges;
+  const store = (res: AcceptedRangesSelectionResult): AcceptedRangesSelectionResult => {
+    if (params.cache) params.cache.acceptedRanges = res;
+    return res;
+  };
+
+  const { cmd, cwd, baseShaB, fullSpecSha, allContractPaths, records, fallbackBaseSha, cache } =
+    params;
+  const normSpec = fullSpecSha.trim().toLowerCase();
+  const normB = baseShaB.trim().toLowerCase();
+  const uniquePaths = Array.from(new Set(allContractPaths.filter(Boolean)));
+  const literalPaths = uniquePaths.map((p) => `:(literal)${p}`);
+
+  // Build ordered candidate list: records by seq ASC + last range (A2) if not already in records.
+  const sortedRecords = records ? [...records].sort((a, b) => a.seq - b.seq) : [];
+  let latestMatchingSeq: number | null = null;
+  for (const r of sortedRecords) {
+    if (r.specSha.trim().toLowerCase() === normSpec) {
+      if (latestMatchingSeq === null || r.seq > latestMatchingSeq) {
+        latestMatchingSeq = r.seq;
+      }
+    }
+  }
+
+  const rawCandidates: Array<{ baseSha: string; specSha: string; isLast: boolean }> = [];
+  for (const r of sortedRecords) {
+    rawCandidates.push({
+      baseSha: r.baseSha.trim(),
+      specSha: r.specSha.trim(),
+      isLast: latestMatchingSeq !== null && r.seq === latestMatchingSeq,
+    });
+  }
+  if (latestMatchingSeq === null && fallbackBaseSha && fallbackBaseSha.trim()) {
+    rawCandidates.push({
+      baseSha: fallbackBaseSha.trim(),
+      specSha: normSpec,
+      isLast: true,
+    });
+  }
+
+  // Deduplicate exact (baseSha, specSha) pairs preserving order and `isLast`.
+  const candidates: Array<{ baseSha: string; specSha: string; isLast: boolean }> = [];
+  const seenKeyToIdx = new Map<string, number>();
+  for (const cand of rawCandidates) {
+    if (!cand.baseSha || !cand.specSha) continue;
+    const k = `${cand.baseSha.toLowerCase()}:${cand.specSha.toLowerCase()}`;
+    const existingIdx = seenKeyToIdx.get(k);
+    if (existingIdx !== undefined) {
+      if (cand.isLast) candidates[existingIdx]!.isLast = true;
+      continue;
+    }
+    seenKeyToIdx.set(k, candidates.length);
+    candidates.push(cand);
+  }
+
+  const participating: ParticipatingAcceptedRange[] = [];
+  const seenFullPairs = new Set<string>();
+
+  for (const cand of candidates) {
+    if (cand.baseSha.startsWith("-") || cand.specSha.startsWith("-")) continue;
+
+    // Reuse cached resolveAcceptedBase for the last range when B === fullSpecSha to avoid duplicate git calls.
+    if (cand.isLast && cache?.acceptedBase) {
+      if (!cache.acceptedBase.ok) {
+        if (cache.acceptedBase.code === "git-error") {
+          return store({
+            ok: false,
+            reason: "git-error",
+            detail: `сбой проверки пригодности базы принятого диапазона (${cache.acceptedBase.raw ?? "нет"})`,
+          });
+        }
+        continue;
+      }
+      if (normB === normSpec) {
+        const bFull = cache.acceptedBase.fullSha;
+        const pairKey = `${bFull}:${normSpec}:${normSpec}`;
+        if (!seenFullPairs.has(pairKey)) {
+          seenFullPairs.add(pairKey);
+          participating.push({
+            baseSha: bFull,
+            specSha: normSpec,
+            endSha: normSpec,
+            isLast: true,
+          });
+        }
+        continue;
+      }
+    }
+
+    // 1. Resolve b_i commit
+    const bRev = await safeGitRun(
+      cmd,
+      ["rev-parse", "--verify", "--quiet", `${cand.baseSha}^{commit}`],
+      cwd,
+    );
+    if (!bRev || gitCheckFailed(bRev)) {
+      return store({
+        ok: false,
+        reason: "git-error",
+        detail: `сбой git rev-parse для базы принятого диапазона ${cand.baseSha}`,
+      });
+    }
+    const bFull = bRev.stdout.trim().toLowerCase();
+    if (bRev.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(bFull)) {
+      continue;
+    }
+
+    // 2. Resolve s_i commit
+    let sFull = cand.specSha.toLowerCase();
+    if (sFull !== normSpec) {
+      const sRev = await safeGitRun(
+        cmd,
+        ["rev-parse", "--verify", "--quiet", `${cand.specSha}^{commit}`],
+        cwd,
+      );
+      if (!sRev || gitCheckFailed(sRev)) {
+        return store({
+          ok: false,
+          reason: "git-error",
+          detail: `сбой git rev-parse для принятой редакции диапазона ${cand.specSha}`,
+        });
+      }
+      sFull = sRev.stdout.trim().toLowerCase();
+      if (sRev.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(sFull)) {
+        continue;
+      }
+    }
+
+    if (bFull === sFull) continue;
+
+    // 3. b_i must be an ancestor of s_i
+    const bAncS = await safeGitRun(
+      cmd,
+      ["merge-base", "--is-ancestor", bFull, sFull],
+      cwd,
+    );
+    if (!bAncS || gitCheckFailed(bAncS)) {
+      return store({
+        ok: false,
+        reason: "git-error",
+        detail: `сбой проверки предка ${bFull} для ${sFull}`,
+      });
+    }
+    if (bAncS.exitCode === 1) continue;
+
+    // 4. s_i must be an ancestor of contract.specSha (or equal)
+    if (sFull !== normSpec) {
+      const sAncSpec = await safeGitRun(
+        cmd,
+        ["merge-base", "--is-ancestor", sFull, normSpec],
+        cwd,
+      );
+      if (!sAncSpec || gitCheckFailed(sAncSpec)) {
+        return store({
+          ok: false,
+          reason: "git-error",
+          detail: `сбой проверки предка ${sFull} для ${normSpec}`,
+        });
+      }
+      if (sAncSpec.exitCode === 1) continue;
+    }
+
+    // 5. Compute boundary e_i in B
+    let eFull: string | null = null;
+    if (sFull === normB) {
+      eFull = sFull;
+    } else {
+      const sAncB = await safeGitRun(
+        cmd,
+        ["merge-base", "--is-ancestor", sFull, normB],
+        cwd,
+      );
+      if (!sAncB || gitCheckFailed(sAncB)) {
+        return store({
+          ok: false,
+          reason: "git-error",
+          detail: `сбой проверки предка ${sFull} для общей базы ${normB}`,
+        });
+      }
+      if (sAncB.exitCode === 0) {
+        eFull = sFull;
+      } else {
+        // Partial landing: walk first-parent chain b_i..s_i (newest first)
+        const revListRes = await safeGitRun(
+          cmd,
+          [
+            "rev-list",
+            "--first-parent",
+            `--max-count=${ACCEPTED_CHAIN_MAX + 1}`,
+            `${bFull}..${sFull}`,
+          ],
+          cwd,
+        );
+        if (!revListRes || revListRes.timedOut || revListRes.exitCode !== 0) {
+          return store({
+            ok: false,
+            reason: "git-error",
+            detail: `сбой git rev-list --first-parent ${bFull}..${sFull}`,
+          });
+        }
+        const commits = revListRes.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        if (!commits.every((c) => /^[0-9a-f]{40,64}$/.test(c))) {
+          return store({
+            ok: false,
+            reason: "git-error",
+            detail: `некорректный вывод git rev-list --first-parent ${bFull}..${sFull}`,
+          });
+        }
+        if (commits.length > ACCEPTED_CHAIN_MAX) {
+          const hintSuffix = cand.isLast
+            ? "; выход — новое принятие спеки задачи"
+            : "";
+          return store({
+            ok: false,
+            reason: "git-error",
+            detail: `первородительская цепочка ${bFull}..${sFull} длиннее ${ACCEPTED_CHAIN_MAX} коммитов${hintSuffix}`,
+          });
+        }
+        for (const c of commits) {
+          if (c === sFull) continue;
+          if (c === normB) {
+            eFull = c;
+            break;
+          }
+          const cAncB = await safeGitRun(
+            cmd,
+            ["merge-base", "--is-ancestor", c, normB],
+            cwd,
+          );
+          if (!cAncB || gitCheckFailed(cAncB)) {
+            return store({
+              ok: false,
+              reason: "git-error",
+              detail: `сбой проверки предка ${c} для общей базы ${normB}`,
+            });
+          }
+          if (cAncB.exitCode === 0) {
+            eFull = c;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!eFull || uniquePaths.length === 0) continue;
+
+    // 6. Diff b_i -> e_i across contract paths must be non-empty
+    const diffRes = await safeGitRun(
+      cmd,
+      [...PINNED_DIFF_QUIET_FLAGS, bFull, eFull, "--", ...literalPaths],
+      cwd,
+    );
+    if (!diffRes || gitCheckFailed(diffRes)) {
+      return store({
+        ok: false,
+        reason: "git-error",
+        detail: `сбой git diff --quiet между ${bFull} и ${eFull}`,
+      });
+    }
+    if (diffRes.exitCode === 0) continue;
+
+    const pairKey = `${bFull}:${sFull}:${eFull}`;
+    if (!seenFullPairs.has(pairKey)) {
+      seenFullPairs.add(pairKey);
+      participating.push({
+        baseSha: bFull,
+        specSha: sFull,
+        endSha: eFull,
+        isLast: cand.isLast,
+      });
+    }
+  }
+
+  return store({ ok: true, ranges: participating });
+}
+
+/**
+ * §44.1 п.8.3–8.4 (r34.71, PLUG-576): сбор принятых блоков (в координатах `coordSha`)
+ * и удалённых кусков по всем участвующим диапазонам для одного пути `docPath`.
+ */
+async function collectAcceptedBlocksAndDeletions(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  coordSha: string;
+  ranges: ReadonlyArray<ParticipatingAcceptedRange>;
+  prefetchedCoordEntry?: GitTreeEntry | null;
+  prefetchedCoordText?: string | null;
+}): Promise<
+  | {
+      ok: true;
+      blocks: Array<{ start: number; lines: string[] }>;
+      acceptedLineNumbers: Set<number>;
+      deleted: Array<{ at: number; lines: string[]; endSha: string }>;
+      coordLines: string[];
+    }
+  | Extract<ThreeWayDocVerifyResult, { ok: false }>
+> {
+  const { cmd, cwd, docPath, coordSha, ranges } = params;
+  const normCoord = coordSha.trim().toLowerCase();
+
+  const entryCache = new Map<string, GitTreeEntry | null>();
+  const blobCache = new Map<string, string>();
+  if (params.prefetchedCoordEntry !== undefined) {
+    entryCache.set(normCoord, params.prefetchedCoordEntry);
+    if (params.prefetchedCoordEntry && params.prefetchedCoordText !== undefined && params.prefetchedCoordText !== null) {
+      blobCache.set(params.prefetchedCoordEntry.oid, params.prefetchedCoordText);
+    }
+  }
+
+  const getEntry = async (
+    rev: string,
+    label: string,
+  ): Promise<
+    | { ok: true; entry: GitTreeEntry | null }
+    | Extract<ThreeWayDocVerifyResult, { ok: false }>
+  > => {
+    const key = rev.trim().toLowerCase();
+    if (entryCache.has(key)) {
+      return { ok: true, entry: entryCache.get(key) ?? null };
+    }
+    const res = await readGitTreeEntry(cmd, cwd, key, docPath);
+    if (!res.ok) return res;
+    if (res.entry && !isRegularFileEntry(res.entry)) {
+      return {
+        ok: false,
+        reason: "invalid-file-mode",
+        detail: `недопустимый режим файла ${res.entry.mode} на ${label} ${key} для ${docPath}`,
+      };
+    }
+    entryCache.set(key, res.entry);
+    return { ok: true, entry: res.entry };
+  };
+
+  const getText = async (
+    entry: GitTreeEntry | null,
+    label: string,
+  ): Promise<
+    | { ok: true; text: string | null }
+    | Extract<ThreeWayDocVerifyResult, { ok: false }>
+  > => {
+    if (!entry) return { ok: true, text: null };
+    if (blobCache.has(entry.oid)) {
+      return { ok: true, text: blobCache.get(entry.oid)! };
+    }
+    const res = await readCheckedBlob(cmd, cwd, entry.oid, label, docPath);
+    if (!res.ok) return res;
+    blobCache.set(entry.oid, res.text);
+    return { ok: true, text: res.text };
+  };
+
+  const coordEntryRes = await getEntry(normCoord, "базе");
+  if (!coordEntryRes.ok) return coordEntryRes;
+  const coordTextRes = await getText(coordEntryRes.entry, "base");
+  if (!coordTextRes.ok) return coordTextRes;
+  const coordLines = coordTextRes.text !== null ? splitLinesExact(coordTextRes.text).lines : [];
+
+  const unionLinesAtCoord = new Set<number>();
+  const allDeleted: Array<{ at: number; lines: string[]; endSha: string }> = [];
+
+  for (const r of ranges) {
+    const bEntryRes = await getEntry(r.baseSha, "базе принятого диапазона");
+    if (!bEntryRes.ok) return bEntryRes;
+    const eEntryRes = await getEntry(r.endSha, "границе принятого диапазона");
+    if (!eEntryRes.ok) return eEntryRes;
+
+    const bEntry = bEntryRes.entry;
+    const eEntry = eEntryRes.entry;
+    if (!bEntry && !eEntry) continue;
+    if (bEntry && eEntry && bEntry.oid === eEntry.oid) continue;
+
+    const bTextRes = await getText(bEntry, "r0");
+    if (!bTextRes.ok) return bTextRes;
+    const eTextRes = await getText(eEntry, "end");
+    if (!eTextRes.ok) return eTextRes;
+
+    const bText = bTextRes.text;
+    const eText = eTextRes.text;
+    const bLines = bText !== null ? splitLinesExact(bText).lines : [];
+    const eLines = eText !== null ? splitLinesExact(eText).lines : [];
+    const bFlags = frontmatterSkipFlags(bLines);
+    const eFlags = frontmatterSkipFlags(eLines);
+
+    let addedAtEnd = new Set<number>();
+    let deletedInRange: Array<{ at: number; lines: string[]; endSha: string }> = [];
+
+    if (bText === null && eText !== null) {
+      for (let i = 0; i < eLines.length; i++) {
+        if (!eFlags[i]) addedAtEnd.add(i + 1);
+      }
+    } else if (bText !== null && eText === null) {
+      for (const pc of extractDiffPieces(bLines, bFlags, 0, bLines.length)) {
+        deletedInRange.push({ at: 1, lines: pc.lines, endSha: r.endSha });
+      }
+    } else if (bText !== null && eText !== null && bText !== eText) {
+      const diffRes = await safeGitRun(
+        cmd,
+        [...PINNED_DIFF_U0_FLAGS, r.baseSha, r.endSha, "--", `:(literal)${docPath}`],
+        cwd,
+      );
+      if (!diffRes || diffRes.timedOut || diffRes.exitCode !== 0) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой git diff -U0 между ${r.baseSha} и ${r.endSha} для ${docPath}`,
+        };
+      }
+      const parsedHunks = parseUnifiedDiffU0Hunks(
+        diffRes.stdout,
+        bLines.length,
+        eLines.length,
+        docPath,
+      );
+      if (!parsedHunks.ok) return parsedHunks;
+      if (parsedHunks.hunks.length === 0) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `блобы ${r.baseSha} и ${r.endSha} для ${docPath} различаются, но git diff -U0 не вернул ханков`,
+        };
+      }
+      for (const h of parsedHunks.hunks) {
+        if (h.nN > 0) {
+          for (let i = h.nS - 1; i < h.nS - 1 + h.nN; i++) {
+            if (!eFlags[i]) addedAtEnd.add(i + 1);
+          }
+        }
+        if (h.oN > 0) {
+          const atLine = Math.max(1, h.nS);
+          for (const pc of extractDiffPieces(bLines, bFlags, h.oS - 1, h.oS - 1 + h.oN)) {
+            deletedInRange.push({ at: atLine, lines: pc.lines, endSha: r.endSha });
+          }
+        }
+      }
+    }
+
+    // Partial landing: keep only lines/deletions that survived e_i -> s_i
+    if (r.endSha !== r.specSha && (addedAtEnd.size > 0 || deletedInRange.length > 0)) {
+      const sEntryRes = await getEntry(r.specSha, "принятой редакции диапазона");
+      if (!sEntryRes.ok) return sEntryRes;
+      const sEntry = sEntryRes.entry;
+      const sTextRes = await getText(sEntry, "spec");
+      if (!sTextRes.ok) return sTextRes;
+      const sText = sTextRes.text;
+      const sLines = sText !== null ? splitLinesExact(sText).lines : [];
+
+      if (addedAtEnd.size > 0) {
+        if (!sEntry) {
+          addedAtEnd = new Set<number>();
+        } else if (eEntry && sEntry.oid !== eEntry.oid && eText !== null && sText !== null && eText !== sText) {
+          const esDiff = await safeGitRun(
+            cmd,
+            [...PINNED_DIFF_U0_FLAGS, r.endSha, r.specSha, "--", `:(literal)${docPath}`],
+            cwd,
+          );
+          if (!esDiff || esDiff.timedOut || esDiff.exitCode !== 0) {
+            return {
+              ok: false,
+              reason: "git-error",
+              detail: `сбой git diff -U0 между ${r.endSha} и ${r.specSha} для ${docPath}`,
+            };
+          }
+          const esHunks = parseUnifiedDiffU0Hunks(
+            esDiff.stdout,
+            eLines.length,
+            sLines.length,
+            docPath,
+          );
+          if (!esHunks.ok) return esHunks;
+          if (esHunks.hunks.length === 0) {
+            return {
+              ok: false,
+              reason: "git-error",
+              detail: `блобы ${r.endSha} и ${r.specSha} для ${docPath} различаются, но git diff -U0 не вернул ханков`,
+            };
+          }
+          const { lostByHunk } = applyLineTransfer(addedAtEnd, esHunks.hunks);
+          const lostSet = new Set<number>();
+          for (const arr of lostByHunk.values()) {
+            for (const l of arr) lostSet.add(l);
+          }
+          if (lostSet.size > 0) {
+            const survived = new Set<number>();
+            for (const l of addedAtEnd) {
+              if (!lostSet.has(l)) survived.add(l);
+            }
+            addedAtEnd = survived;
+          }
+        }
+      }
+
+      if (deletedInRange.length > 0) {
+        deletedInRange = deletedInRange.filter(
+          (dl) =>
+            countOverlappingLineSubarrays(sLines, dl.lines) <=
+            countOverlappingLineSubarrays(eLines, dl.lines),
+        );
+      }
+    }
+
+    // Transfer addedAtEnd from e_i -> coordSha
+    if (addedAtEnd.size > 0) {
+      if (r.endSha === normCoord) {
+        for (const l of addedAtEnd) unionLinesAtCoord.add(l);
+      } else if (coordEntryRes.entry && eEntry) {
+        if (coordEntryRes.entry.oid === eEntry.oid) {
+          for (const l of addedAtEnd) unionLinesAtCoord.add(l);
+        } else if (eText !== null && coordTextRes.text !== null && eText !== coordTextRes.text) {
+          const ebDiff = await safeGitRun(
+            cmd,
+            [...PINNED_DIFF_U0_FLAGS, r.endSha, normCoord, "--", `:(literal)${docPath}`],
+            cwd,
+          );
+          if (!ebDiff || ebDiff.timedOut || ebDiff.exitCode !== 0) {
+            return {
+              ok: false,
+              reason: "git-error",
+              detail: `сбой git diff -U0 между ${r.endSha} и ${normCoord} для ${docPath}`,
+            };
+          }
+          const ebHunks = parseUnifiedDiffU0Hunks(
+            ebDiff.stdout,
+            eLines.length,
+            coordLines.length,
+            docPath,
+          );
+          if (!ebHunks.ok) return ebHunks;
+          if (ebHunks.hunks.length === 0) {
+            return {
+              ok: false,
+              reason: "git-error",
+              detail: `блобы ${r.endSha} и ${normCoord} для ${docPath} различаются, но git diff -U0 не вернул ханков`,
+            };
+          }
+          const { transferred } = applyLineTransfer(addedAtEnd, ebHunks.hunks);
+          for (const l of transferred) {
+            if (l >= 1 && l <= coordLines.length) unionLinesAtCoord.add(l);
+          }
+        }
+      }
+    }
+
+    allDeleted.push(...deletedInRange);
+  }
+
+  // Group unionLinesAtCoord into maximal contiguous blocks; drop blocks without text.
+  const sortedCoord = Array.from(unionLinesAtCoord).sort((a, b) => a - b);
+  const blocks: Array<{ start: number; lines: string[] }> = [];
+  const acceptedLineNumbers = new Set<number>();
+
+  let runStart = -1;
+  let runLines: string[] = [];
+  let prevLine = -2;
+  const flushRun = () => {
+    if (runLines.length > 0 && runLines.some((l) => !isTextlessSpecLine(l))) {
+      blocks.push({ start: runStart - 1, lines: runLines });
+      for (let i = 0; i < runLines.length; i++) {
+        acceptedLineNumbers.add(runStart + i);
+      }
+    }
+    runStart = -1;
+    runLines = [];
+  };
+
+  for (const lineNum of sortedCoord) {
+    if (lineNum < 1 || lineNum > coordLines.length) continue;
+    if (runLines.length === 0) {
+      runStart = lineNum;
+      runLines = [coordLines[lineNum - 1]!];
+    } else if (lineNum === prevLine + 1) {
+      runLines.push(coordLines[lineNum - 1]!);
+    } else {
+      flushRun();
+      runStart = lineNum;
+      runLines = [coordLines[lineNum - 1]!];
+    }
+    prevLine = lineNum;
+  }
+  flushRun();
+
+  return {
+    ok: true,
+    blocks,
+    acceptedLineNumbers,
+    deleted: allDeleted,
+    coordLines,
+  };
+}
+
+/**
+ * §44.1 п.8.3–8.4 (r34.71, PLUG-576): проверка целости всех участвующих принятых
+ * диапазонов (блоки в координатах `B` + удалённые куски) в файле целевой ветки.
+ */
+async function verifyAcceptedRangesIntegrity(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  docPath: string;
+  baseShaB: string;
+  fullSpecSha: string;
+  specSha: string;
+  baseEntry: GitTreeEntry | null;
+  targetOid: string;
+  ranges: ReadonlyArray<ParticipatingAcceptedRange>;
+}): Promise<ThreeWayDocVerifyResult> {
+  const { cmd, cwd, docPath, baseShaB, fullSpecSha, specSha, baseEntry, targetOid, ranges } =
+    params;
+  const normB = baseShaB.trim().toLowerCase();
+  const normSpec = fullSpecSha.trim().toLowerCase();
+  const isLegacySingle =
+    normB === normSpec &&
+    ranges.length === 1 &&
+    ranges[0]!.endSha === normSpec;
+
+  const targetBlob = await readCheckedBlob(cmd, cwd, targetOid, "target", docPath);
+  if (!targetBlob.ok) return targetBlob;
+  const targetLines = splitLinesExact(targetBlob.text).lines;
+
+  const collected = await collectAcceptedBlocksAndDeletions({
+    cmd,
+    cwd,
+    docPath,
+    coordSha: normB,
+    ranges,
+    prefetchedCoordEntry: baseEntry,
+  });
+  if (!collected.ok) return collected;
+
+  let pos = 0;
+  for (const b of collected.blocks) {
+    const at = findLineSubarrayFrom(targetLines, b.lines, pos);
+    if (at < 0) {
+      const startLine = b.start + 1;
+      const endLine = b.start + b.lines.length;
+      const coordLabel = isLegacySingle
+        ? `редакция ${specSha}`
+        : `общая база ${normB}`;
+      return {
+        ok: false,
+        reason: "accepted-block-missing",
+        detail: `принятый блок строк ${startLine}–${endLine} ${docPath} (${coordLabel}) не найден в целевой ветке непрерывным куском в прежнем порядке`,
+        lineRange: { start: startLine, end: endLine },
+        sampleLines: nonEmptySampleLines(b.lines),
+      };
+    }
+    pos = at + b.lines.length;
+  }
+
+  for (const dl of collected.deleted) {
+    if (
+      countOverlappingLineSubarrays(targetLines, dl.lines) >
+      countOverlappingLineSubarrays(collected.coordLines, dl.lines)
+    ) {
+      const delRefLabel = isLegacySingle ? specSha : dl.endSha;
+      return {
+        ok: false,
+        reason: "accepted-deletion-restored",
+        detail: `удалённый принятой редакцией кусок ${docPath} (около строки ${dl.at} редакции ${delRefLabel}) встречается в целевой ветке чаще, чем в принятой редакции`,
+        lineRange: { start: dl.at, end: dl.at },
+        sampleLines: nonEmptySampleLines(dl.lines),
+      };
+    }
+  }
+
+  return { ok: true, mode: "accepted-diff-intact" };
+}
+
+function truncateWindowItemLines(item: AcceptedWindowItem): {
+  item: AcceptedWindowItem;
+  truncated: boolean;
+} {
+  if (item.kind === "deletion-restored") {
+    if (item.lines.length <= ACCEPTED_WINDOW_LINES_MAX) {
+      return { item, truncated: false };
+    }
+    return {
+      item: {
+        ...item,
+        lines: item.lines.slice(0, ACCEPTED_WINDOW_LINES_MAX),
+        linesTruncated: true,
+      },
+      truncated: true,
+    };
+  }
+  const total = item.beforeLines.length + item.afterLines.length;
+  if (total <= ACCEPTED_WINDOW_LINES_MAX) {
+    return { item, truncated: false };
+  }
+  const half = Math.floor(ACCEPTED_WINDOW_LINES_MAX / 2);
+  let beforeBudget = Math.min(item.beforeLines.length, half);
+  let afterBudget = Math.min(item.afterLines.length, half);
+  const rem = ACCEPTED_WINDOW_LINES_MAX - beforeBudget - afterBudget;
+  if (rem > 0) {
+    if (item.beforeLines.length > beforeBudget) {
+      const add = Math.min(rem, item.beforeLines.length - beforeBudget);
+      beforeBudget += add;
+    } else if (item.afterLines.length > afterBudget) {
+      const add = Math.min(rem, item.afterLines.length - afterBudget);
+      afterBudget += add;
+    }
+  }
+  return {
+    item: {
+      ...item,
+      beforeLines: item.beforeLines.slice(0, beforeBudget),
+      afterLines: item.afterLines.slice(0, afterBudget),
+      linesTruncated: true,
+    },
+    truncated: true,
+  };
+}
+
+/**
+ * §44.1 п.8.8 (r34.71, PLUG-576): расчёт окна принятых строк между принятой редакцией
+ * `contractSpecSha` и базой ревью `baseSha` для блока «Изменённые принятые строки».
+ */
+export async function computeAcceptedWindow(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  contractSpecSha: string;
+  baseSha: string;
+  contractPaths: string[];
+  acceptedBaseSha?: string | null;
+  acceptedRangeRecords?: ReadonlyArray<AcceptedRangeRecord>;
+}): Promise<
+  | { ok: true; window: AcceptedWindowAttachment }
+  | { ok: false; reason: "git-error"; detail: string }
+> {
+  const { cmd, cwd, contractPaths, acceptedRangeRecords } = params;
+  const resolveCommit = async (
+    raw: string,
+    label: string,
+  ): Promise<{ ok: true; sha: string } | { ok: false; reason: "git-error"; detail: string }> => {
+    const trimmed = raw.trim().toLowerCase();
+    if (/^[0-9a-f]{40,64}$/.test(trimmed)) return { ok: true, sha: trimmed };
+    const res = await safeGitRun(
+      cmd,
+      ["rev-parse", "--verify", "--quiet", `${raw.trim()}^{commit}`],
+      cwd,
+    );
+    if (
+      !res ||
+      res.timedOut ||
+      res.exitCode !== 0 ||
+      !/^[0-9a-f]{40,64}$/i.test(res.stdout.trim())
+    ) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `не удалось разрешить коммит ${label} (${raw})`,
+      };
+    }
+    return { ok: true, sha: res.stdout.trim().toLowerCase() };
+  };
+
+  const specRes = await resolveCommit(params.contractSpecSha, "contractSpecSha");
+  if (!specRes.ok) return specRes;
+  const baseRes = await resolveCommit(params.baseSha, "baseSha");
+  if (!baseRes.ok) return baseRes;
+
+  const fullSpecSha = specRes.sha;
+  const fullBaseSha = baseRes.sha;
+
+  // Base R is ancestor of contractSpecSha (or equal) -> clean without transfer git calls.
+  if (fullBaseSha === fullSpecSha) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+  const ancRes = await safeGitRun(
+    cmd,
+    ["merge-base", "--is-ancestor", fullBaseSha, fullSpecSha],
+    cwd,
+  );
+  if (!ancRes || gitCheckFailed(ancRes)) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git merge-base --is-ancestor ${fullBaseSha} ${fullSpecSha}`,
+    };
+  }
+  if (ancRes.exitCode === 0) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+
+  const uniquePaths = Array.from(new Set(contractPaths.filter(Boolean)));
+  if (uniquePaths.length === 0) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+
+  const effectiveLastBase = resolveLastAcceptedBaseSha(
+    acceptedRangeRecords,
+    fullSpecSha,
+    params.acceptedBaseSha,
+  );
+  const sel = await selectAcceptedRanges({
+    cmd,
+    cwd,
+    baseShaB: fullSpecSha,
+    fullSpecSha,
+    allContractPaths: uniquePaths,
+    records: acceptedRangeRecords,
+    fallbackBaseSha: effectiveLastBase,
+  });
+  if (!sel.ok) return sel;
+  if (sel.ranges.length === 0) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+
+  const allItems: AcceptedWindowItem[] = [];
+
+  for (const docPath of uniquePaths) {
+    const specEntryRes = await readGitTreeEntry(cmd, cwd, fullSpecSha, docPath);
+    if (!specEntryRes.ok) {
+      return { ok: false, reason: "git-error", detail: specEntryRes.detail };
+    }
+    const baseEntryRes = await readGitTreeEntry(cmd, cwd, fullBaseSha, docPath);
+    if (!baseEntryRes.ok) {
+      return { ok: false, reason: "git-error", detail: baseEntryRes.detail };
+    }
+    if (
+      (specEntryRes.entry && !isRegularFileEntry(specEntryRes.entry)) ||
+      (baseEntryRes.entry && !isRegularFileEntry(baseEntryRes.entry))
+    ) {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `недопустимый режим файла ${docPath} при расчёте окна`,
+      };
+    }
+
+    const collected = await collectAcceptedBlocksAndDeletions({
+      cmd,
+      cwd,
+      docPath,
+      coordSha: fullSpecSha,
+      ranges: sel.ranges,
+      prefetchedCoordEntry: specEntryRes.entry,
+    });
+    if (!collected.ok) {
+      return { ok: false, reason: "git-error", detail: collected.detail };
+    }
+
+    let baseText: string | null = null;
+    if (baseEntryRes.entry) {
+      const bBlob = await readCheckedBlob(cmd, cwd, baseEntryRes.entry.oid, "base", docPath);
+      if (!bBlob.ok) {
+        return { ok: false, reason: "git-error", detail: bBlob.detail };
+      }
+      baseText = bBlob.text;
+    }
+    const baseLines = baseText !== null ? splitLinesExact(baseText).lines : [];
+
+    // 1. Lost accepted lines in contractSpecSha -> R
+    if (collected.acceptedLineNumbers.size > 0) {
+      if (!baseEntryRes.entry) {
+        const sorted = Array.from(collected.acceptedLineNumbers).sort((a, b) => a - b);
+        allItems.push({
+          kind: "changed",
+          path: docPath,
+          lineStart: sorted[0]!,
+          lineEnd: sorted[sorted.length - 1]!,
+          beforeLines: sorted.map((l) => collected.coordLines[l - 1]!),
+          afterLines: [],
+          fileDeleted: true,
+        });
+      } else if (specEntryRes.entry && baseEntryRes.entry.oid !== specEntryRes.entry.oid) {
+        const diffRes = await safeGitRun(
+          cmd,
+          [...PINNED_DIFF_U0_FLAGS, fullSpecSha, fullBaseSha, "--", `:(literal)${docPath}`],
+          cwd,
+        );
+        if (!diffRes || diffRes.timedOut || diffRes.exitCode !== 0) {
+          return {
+            ok: false,
+            reason: "git-error",
+            detail: `сбой git diff -U0 между ${fullSpecSha} и ${fullBaseSha} для ${docPath}`,
+          };
+        }
+        const parsedHunks = parseUnifiedDiffU0Hunks(
+          diffRes.stdout,
+          collected.coordLines.length,
+          baseLines.length,
+          docPath,
+        );
+        if (!parsedHunks.ok) return parsedHunks;
+        const { lostByHunk } = applyLineTransfer(
+          collected.acceptedLineNumbers,
+          parsedHunks.hunks,
+        );
+        const hunkIndices = Array.from(lostByHunk.keys()).sort((a, b) => a - b);
+        for (const hIdx of hunkIndices) {
+          const lostLines = lostByHunk.get(hIdx)!;
+          const h = parsedHunks.hunks[hIdx]!;
+          const beforeLines = lostLines.map((l) => collected.coordLines[l - 1]!);
+          if (beforeLines.every(isTextlessSpecLine)) continue;
+          const afterLines =
+            h.nN > 0 ? baseLines.slice(h.nS - 1, h.nS - 1 + h.nN) : [];
+          allItems.push({
+            kind: "changed",
+            path: docPath,
+            lineStart: lostLines[0]!,
+            lineEnd: lostLines[lostLines.length - 1]!,
+            beforeLines,
+            afterLines,
+          });
+        }
+      }
+    }
+
+    // 2. Deleted pieces of participating ranges that appear more often in R than in contractSpecSha
+    for (const dl of collected.deleted) {
+      const countAtSpec = countOverlappingLineSubarrays(collected.coordLines, dl.lines);
+      const countAtBase = countOverlappingLineSubarrays(baseLines, dl.lines);
+      if (countAtBase > countAtSpec) {
+        allItems.push({
+          kind: "deletion-restored",
+          path: docPath,
+          lines: dl.lines,
+          countAtSpec,
+          countAtBase,
+        });
+      }
+    }
+  }
+
+  if (allItems.length === 0) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+
+  const totalCount = allItems.length;
+  const hiddenCount = Math.max(0, totalCount - ACCEPTED_WINDOW_ITEMS_MAX);
+  let anyLinesTruncated = false;
+  const shownItems = allItems.slice(0, ACCEPTED_WINDOW_ITEMS_MAX).map((it) => {
+    const t = truncateWindowItemLines(it);
+    if (t.truncated) anyLinesTruncated = true;
+    return t.item;
+  });
+  const truncated = hiddenCount > 0 || anyLinesTruncated;
+  const diffPaths = truncated
+    ? Array.from(new Set(allItems.map((it) => it.path)))
+    : undefined;
+
+  return {
+    ok: true,
+    window: {
+      contractSpecSha: fullSpecSha,
+      baseSha: fullBaseSha,
+      outcome: `shown ${totalCount}`,
+      items: shownItems,
+      ...(truncated ? { truncated: true, hiddenCount, diffPaths } : {}),
+    },
+  };
+}
+
+/**
+ * §44.1 п.8.8 (4) (r34.71, PLUG-576): форматирование обязательного блока
+ * «Изменённые принятые строки задачи» в `specReviewPrompt`.
+ */
+export function formatAcceptedWindowPrompt(
+  window: AcceptedWindowAttachment | null | undefined,
+): string | undefined {
+  if (!window || window.outcome === "clean") return undefined;
+  const match = /^shown (\d+)$/.exec(window.outcome);
+  const totalCount = match ? Number.parseInt(match[1]!, 10) : (window.items?.length ?? 0);
+  if (totalCount <= 0) return undefined;
+
+  const items = window.items ?? [];
+  const lines: string[] = [
+    `Изменённые принятые строки задачи (после принятой редакции ${window.contractSpecSha}, до базы ревью ${window.baseSha}):`,
+  ];
+
+  items.forEach((item, idx) => {
+    const num = idx + 1;
+    if (item.kind === "changed") {
+      lines.push(`${num}. ${item.path}, строки ${item.lineStart}–${item.lineEnd}:`);
+      lines.push("было:");
+      for (const l of item.beforeLines) lines.push(`  | ${stripTrailingCR(l)}`);
+      if (item.fileDeleted) {
+        lines.push("сейчас: файл удалён");
+      } else if (item.afterLines.length === 0) {
+        lines.push("сейчас: строки удалены");
+      } else {
+        lines.push("сейчас:");
+        for (const l of item.afterLines) lines.push(`  | ${stripTrailingCR(l)}`);
+      }
+    } else {
+      lines.push(
+        `${num}. ${item.path} (удалённый кусок возвращён; в принятой редакции: ${item.countAtSpec}, в базе ревью: ${item.countAtBase}):`,
+      );
+      for (const l of item.lines) lines.push(`  | ${stripTrailingCR(l)}`);
+    }
+  });
+
+  const hiddenCount = window.hiddenCount ?? Math.max(0, totalCount - items.length);
+  const isTruncated = Boolean(window.truncated || hiddenCount > 0);
+  const diffPaths =
+    window.diffPaths && window.diffPaths.length > 0
+      ? window.diffPaths
+      : Array.from(new Set(items.map((it) => it.path)));
+  const diffCmd = `git diff ${window.contractSpecSha} ${window.baseSha} -- ${diffPaths.join(" ")}`;
+
+  if (isTruncated) {
+    const prefix =
+      hiddenCount > 0
+        ? `ещё ${hiddenCount} пунктов / строки обрезаны`
+        : "строки обрезаны";
+    lines.push(`${prefix}; полностью: \`${diffCmd}\``);
+    lines.push(
+      `Обязательно: по каждому пункту напиши в отчёте, согласна ли с ним спека задачи; скрытые пункты ты обязан посмотреть командой \`${diffCmd}\` и ответить по ним так же; несогласие — блокер и вердикт CHANGES; вердикт OK означает «согласованы все ${totalCount} пунктов, в том числе скрытые».`,
+    );
+  } else {
+    lines.push(
+      "Обязательно: по каждому пункту напиши в отчёте, согласна ли с ним спека задачи; несогласие — блокер и вердикт CHANGES; вердикт OK означает «все пункты согласованы».",
+    );
+  }
+
+  return lines.join("\n");
 }
 
 function findLineSubarrayFrom(
@@ -6434,136 +7771,6 @@ function markdownSectionLineRange(
 }
 
 /**
- * §44.1 п.7.4 (r34.70, PLUG-563): проверка целости принятого диффа `r0 → contract.specSha`
- * в целевой ветке для режима «спека уже в цели».
- */
-async function verifyAcceptedDiffIntegrity(params: {
-  cmd: CmdRunner;
-  cwd: string;
-  docPath: string;
-  r0FullSha: string;
-  specSha: string;
-  r0Text: string | null;
-  specText: string;
-  targetText: string;
-}): Promise<ThreeWayDocVerifyResult> {
-  const { cmd, cwd, docPath, r0FullSha, specSha, r0Text, specText, targetText } = params;
-  const specLines = splitLinesExact(specText).lines;
-  const specFlags = frontmatterSkipFlags(specLines);
-  const targetLines = splitLinesExact(targetText).lines;
-
-  const added: Array<{ start: number; lines: string[] }> = [];
-  const deleted: Array<{ at: number; lines: string[] }> = [];
-
-  if (r0Text === null) {
-    added.push(...extractDiffPieces(specLines, specFlags, 0, specLines.length));
-  } else if (r0Text !== specText) {
-    const r0Lines = splitLinesExact(r0Text).lines;
-    const r0Flags = frontmatterSkipFlags(r0Lines);
-    const diffRes = await safeGitRun(
-      cmd,
-      [
-        "diff",
-        "--patch",
-        "-U0",
-        "--inter-hunk-context=0",
-        "--text",
-        "--no-color",
-        "--no-color-moved",
-        "--no-color-moved-ws",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--no-relative",
-        "--diff-algorithm=myers",
-        "--indent-heuristic",
-        r0FullSha,
-        specSha,
-        "--",
-        `:(literal)${docPath}`,
-      ],
-      cwd,
-    );
-    if (!diffRes || diffRes.timedOut || diffRes.exitCode !== 0) {
-      return {
-        ok: false,
-        reason: "git-error",
-        detail: `сбой git diff -U0 между ${r0FullSha} и ${specSha} для ${docPath}`,
-      };
-    }
-    let hunkCount = 0;
-    const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm;
-    for (const m of diffRes.stdout.matchAll(hunkRe)) {
-      hunkCount++;
-      const oS = Number.parseInt(m[1], 10);
-      const oN = m[2] === undefined ? 1 : Number.parseInt(m[2], 10);
-      const nS = Number.parseInt(m[3], 10);
-      const nN = m[4] === undefined ? 1 : Number.parseInt(m[4], 10);
-      if (
-        (nN > 0 && (nS < 1 || nS - 1 + nN > specLines.length)) ||
-        (oN > 0 && (oS < 1 || oS - 1 + oN > r0Lines.length))
-      ) {
-        return {
-          ok: false,
-          reason: "git-error",
-          detail: `некорректные границы ханка git diff -U0 для ${docPath}`,
-        };
-      }
-      if (nN > 0) {
-        added.push(...extractDiffPieces(specLines, specFlags, nS - 1, nS - 1 + nN));
-      }
-      if (oN > 0) {
-        const atLine = Math.max(1, nS);
-        for (const pc of extractDiffPieces(r0Lines, r0Flags, oS - 1, oS - 1 + oN)) {
-          deleted.push({ at: atLine, lines: pc.lines });
-        }
-      }
-    }
-    if (hunkCount === 0) {
-      return {
-        ok: false,
-        reason: "git-error",
-        detail: `блобы ${r0FullSha} и ${specSha} для ${docPath} различаются, но git diff -U0 не вернул ханков`,
-      };
-    }
-  }
-
-  let pos = 0;
-  for (const b of added) {
-    const at = findLineSubarrayFrom(targetLines, b.lines, pos);
-    if (at < 0) {
-      const startLine = b.start + 1;
-      const endLine = b.start + b.lines.length;
-      return {
-        ok: false,
-        reason: "accepted-block-missing",
-        detail: `принятый блок строк ${startLine}–${endLine} ${docPath} (редакция ${specSha}) не найден в целевой ветке непрерывным куском в прежнем порядке`,
-        lineRange: { start: startLine, end: endLine },
-        sampleLines: nonEmptySampleLines(b.lines),
-      };
-    }
-    pos = at + b.lines.length;
-  }
-
-  for (const dl of deleted) {
-    if (
-      countOverlappingLineSubarrays(targetLines, dl.lines) >
-      countOverlappingLineSubarrays(specLines, dl.lines)
-    ) {
-      return {
-        ok: false,
-        reason: "accepted-deletion-restored",
-        detail: `удалённый принятой редакцией кусок ${docPath} (около строки ${dl.at} редакции ${specSha}) встречается в целевой ветке чаще, чем в принятой редакции`,
-        lineRange: { start: dl.at, end: dl.at },
-        sampleLines: nonEmptySampleLines(dl.lines),
-      };
-    }
-  }
-
-  return { ok: true, mode: "accepted-diff-intact" };
-}
-
-/**
  * §44.1 п.7.2–7.5 (r34.70, PLUG-563): шаги режима «спека уже в цели».
  */
 async function verifyDocSpecInTarget(params: {
@@ -6576,9 +7783,11 @@ async function verifyDocSpecInTarget(params: {
   fullSpecSha: string;
   publishedSha: string;
   publishedOid: string;
+  specEntry: GitTreeEntry;
   specOid: string;
   targetOid: string | null;
   acceptedBaseSha?: string | null;
+  acceptedRangeRecords?: ReadonlyArray<AcceptedRangeRecord>;
   specSection?: string;
   allContractPaths: string[];
   remoteCache?: ThreeWayRemoteCache;
@@ -6593,9 +7802,11 @@ async function verifyDocSpecInTarget(params: {
     fullSpecSha,
     publishedSha,
     publishedOid,
+    specEntry,
     specOid,
     targetOid,
     acceptedBaseSha,
+    acceptedRangeRecords,
     specSection,
     allContractPaths,
     remoteCache,
@@ -6678,11 +7889,17 @@ async function verifyDocSpecInTarget(params: {
     return { ok: true, mode: "section-intact" };
   }
 
-  // behavior_change: resolve r0 and check accepted diff integrity r0 -> contract.specSha in target
+  // behavior_change: resolve last range base r0 (A2), select all participating accepted ranges,
+  // and verify accepted blocks + deletions across the whole chain in target (§44.1 пп. 7.3, 8.2–8.5).
+  const effectiveLastBaseSha = resolveLastAcceptedBaseSha(
+    acceptedRangeRecords,
+    fullSpecSha,
+    acceptedBaseSha,
+  );
   const ab = await resolveAcceptedBase({
     cmd,
     cwd,
-    acceptedBaseSha,
+    acceptedBaseSha: effectiveLastBaseSha,
     specSha: fullSpecSha,
     paths: allContractPaths,
     cache: remoteCache,
@@ -6701,39 +7918,29 @@ async function verifyDocSpecInTarget(params: {
       detail: `спека уже в целевой ветке, база принятого диапазона ${ab.raw ?? "нет"} непригодна (${ab.code}); действует строгое сравнение`,
     };
   }
-  const acceptedBaseFullSha = ab.fullSha;
 
-  const r0EntryRes = await readGitTreeEntry(cmd, cwd, acceptedBaseFullSha, docPath);
-  if (!r0EntryRes.ok) return r0EntryRes;
-  if (r0EntryRes.entry && !isRegularFileEntry(r0EntryRes.entry)) {
-    return {
-      ok: false,
-      reason: "invalid-file-mode",
-      detail: `недопустимый режим файла ${r0EntryRes.entry.mode} на базе принятого диапазона ${acceptedBaseFullSha} для ${docPath}`,
-    };
-  }
+  const sel = await selectAcceptedRanges({
+    cmd,
+    cwd,
+    baseShaB: fullSpecSha,
+    fullSpecSha,
+    allContractPaths,
+    records: acceptedRangeRecords,
+    fallbackBaseSha: effectiveLastBaseSha,
+    cache: remoteCache,
+  });
+  if (!sel.ok) return sel;
 
-  const specBlob = await readCheckedBlob(cmd, cwd, specOid, "spec", docPath);
-  if (!specBlob.ok) return specBlob;
-  const targetBlob = await readCheckedBlob(cmd, cwd, targetOid, "target", docPath);
-  if (!targetBlob.ok) return targetBlob;
-
-  let r0Text: string | null = null;
-  if (r0EntryRes.entry) {
-    const r0Blob = await readCheckedBlob(cmd, cwd, r0EntryRes.entry.oid, "r0", docPath);
-    if (!r0Blob.ok) return r0Blob;
-    r0Text = r0Blob.text;
-  }
-
-  return verifyAcceptedDiffIntegrity({
+  return verifyAcceptedRangesIntegrity({
     cmd,
     cwd,
     docPath,
-    r0FullSha: acceptedBaseFullSha,
+    baseShaB: fullSpecSha,
+    fullSpecSha,
     specSha,
-    r0Text,
-    specText: specBlob.text,
-    targetText: targetBlob.text,
+    baseEntry: specEntry,
+    targetOid,
+    ranges: sel.ranges,
   });
 }
 
@@ -6851,13 +8058,18 @@ async function resolveThreeWayRemoteContext(params: {
       params.cwd,
     );
     if (
-      specRevRes &&
-      !specRevRes.timedOut &&
-      specRevRes.exitCode === 0 &&
-      /^[0-9a-f]{40,64}$/i.test(specRevRes.stdout.trim())
+      !specRevRes ||
+      specRevRes.timedOut ||
+      specRevRes.exitCode !== 0 ||
+      !/^[0-9a-f]{40,64}$/i.test(specRevRes.stdout.trim())
     ) {
-      fullSpecSha = specRevRes.stdout.trim().toLowerCase();
+      return storeResult({
+        ok: false,
+        reason: "git-error",
+        detail: `сбой git rev-parse для сокращённого specSha ${params.specSha}`,
+      });
     }
+    fullSpecSha = specRevRes.stdout.trim().toLowerCase();
   }
 
   if (mergeBases.length > 1) {
@@ -6918,6 +8130,7 @@ export async function reconcileReleaseDocThreeWay(params: {
   docKind?: "spec" | "adr";
   contractKind?: "behavior_change" | "bugfix";
   acceptedBaseSha?: string | null;
+  acceptedRangeRecords?: ReadonlyArray<AcceptedRangeRecord>;
   specSection?: string;
   allContractPaths?: string[];
   specInTargetLog?: SpecInTargetLogContext;
@@ -7080,15 +8293,96 @@ export async function reconcileReleaseDocThreeWay(params: {
       fullSpecSha,
       publishedSha,
       publishedOid,
+      specEntry,
       specOid,
       targetOid,
       acceptedBaseSha: params.acceptedBaseSha,
+      acceptedRangeRecords: params.acceptedRangeRecords,
       specSection: params.specSection,
       allContractPaths: params.allContractPaths ?? [docPath],
       remoteCache,
     });
     logSpecInTargetOutcome(params.specInTargetLog, docPath, modeRes);
     return modeRes;
+  }
+
+  // §44.1 п.8.5 / release §2 п.3b (r34.71 / r11.35, PLUG-576): при B !== contract.specSha
+  // проверяем участвующие принятые диапазоны до ветки target-only, task-changes-dropped и пп. 5–6.
+  if ((params.contractKind ?? "behavior_change") === "behavior_change") {
+    const effectiveLastBaseSha = resolveLastAcceptedBaseSha(
+      params.acceptedRangeRecords,
+      fullSpecSha,
+      params.acceptedBaseSha,
+    );
+    const sel = await selectAcceptedRanges({
+      cmd,
+      cwd,
+      baseShaB: baseSha,
+      fullSpecSha,
+      allContractPaths: params.allContractPaths ?? [docPath],
+      records: params.acceptedRangeRecords,
+      fallbackBaseSha: effectiveLastBaseSha,
+      cache: remoteCache,
+    });
+    if (!sel.ok) return sel;
+    if (sel.ranges.length > 0) {
+      if (!targetOid) {
+        for (const r of sel.ranges) {
+          const pathDiff = await safeGitRun(
+            cmd,
+            [...PINNED_DIFF_QUIET_FLAGS, r.baseSha, r.endSha, "--", `:(literal)${docPath}`],
+            cwd,
+          );
+          if (!pathDiff || gitCheckFailed(pathDiff)) {
+            const errRes: ThreeWayDocVerifyResult = {
+              ok: false,
+              reason: "git-error",
+              detail: `сбой git diff между ${r.baseSha} и ${r.endSha} для ${docPath}`,
+            };
+            logSpecInTargetRangesOutcome(params.specInTargetLog, docPath, "refused git-error");
+            return errRes;
+          }
+          if (pathDiff.exitCode === 1) {
+            const delRes: ThreeWayDocVerifyResult = {
+              ok: false,
+              reason: "modify-delete-conflict",
+              detail: `целевая ветка удалила ${docPath}, который изменял принятый диапазон задачи`,
+            };
+            logSpecInTargetRangesOutcome(
+              params.specInTargetLog,
+              docPath,
+              "refused modify-delete-conflict",
+            );
+            return delRes;
+          }
+        }
+      } else {
+        const rangeRes = await verifyAcceptedRangesIntegrity({
+          cmd,
+          cwd,
+          docPath,
+          baseShaB: baseSha,
+          fullSpecSha,
+          specSha,
+          baseEntry,
+          targetOid,
+          ranges: sel.ranges,
+        });
+        if (!rangeRes.ok) {
+          logSpecInTargetRangesOutcome(
+            params.specInTargetLog,
+            docPath,
+            `refused ${rangeRes.reason}`,
+          );
+          return rangeRes;
+        }
+        logSpecInTargetRangesOutcome(
+          params.specInTargetLog,
+          docPath,
+          "accepted-ranges-intact",
+        );
+      }
+    }
   }
 
   if (!baseOid && targetOid) {
@@ -7323,6 +8617,7 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
   allPeerPaths: string[];
   remoteCache?: ThreeWayRemoteCache;
   acceptedBaseSha?: string | null;
+  acceptedRangeRecords?: ReadonlyArray<AcceptedRangeRecord>;
   specSection?: string;
   allContractPaths?: string[];
   specInTargetLog?: SpecInTargetLogContext;
@@ -7339,6 +8634,7 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
     allPeerPaths,
     remoteCache,
     acceptedBaseSha,
+    acceptedRangeRecords,
     specSection,
     allContractPaths,
     specInTargetLog,
@@ -7396,8 +8692,16 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
           };
         }
 
+        const effectiveLastBaseSha = resolveLastAcceptedBaseSha(
+          acceptedRangeRecords,
+          ctx.fullSpecSha,
+          acceptedBaseSha,
+        );
+        const contractPathsForRanges = allContractPaths ?? allPeerPaths;
+
         if (specInTarget) {
-          // §44.1 п.7.6 (r34.70, PLUG-563): в режиме условие (в) читается по r0, а не по B.
+          // §44.1 пп. 7.6, 8.5 / release §2 п.1 (r34.71, PLUG-576): последний диапазон пригоден
+          // и дифф b_i -> e_i по пути пуст у всех участвующих диапазонов.
           let res: ThreeWayDocVerifyResult & { deleted?: boolean } = {
             ok: false,
             reason: "modify-delete-conflict",
@@ -7408,9 +8712,9 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
             const ab = await resolveAcceptedBase({
               cmd,
               cwd,
-              acceptedBaseSha,
+              acceptedBaseSha: effectiveLastBaseSha,
               specSha: ctx.fullSpecSha,
-              paths: allContractPaths ?? allPeerPaths,
+              paths: contractPathsForRanges,
               cache: remoteCache,
             });
             if (!ab.ok) {
@@ -7422,42 +8726,55 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
                 };
               }
             } else {
-              const pathDiff = await safeGitRun(
+              const sel = await selectAcceptedRanges({
                 cmd,
-                [
-                  "diff",
-                  "--quiet",
-                  "--no-renames",
-                  "--no-ext-diff",
-                  "--no-textconv",
-                  "--no-relative",
-                  ab.fullSha,
-                  specSha,
-                  "--",
-                  `:(literal)${docPath}`,
-                ],
                 cwd,
-              );
-              if (!pathDiff || gitCheckFailed(pathDiff)) {
-                res = {
-                  ok: false,
-                  reason: "git-error",
-                  detail: `сбой git diff между ${ab.fullSha} и ${specSha} для ${docPath}`,
-                };
-              } else if (pathDiff.exitCode === 0) {
-                if (docKind === "adr") {
-                  res = { ok: true, mode: "target-deleted-foreign" };
-                } else {
-                  for (const peer of allPeerPaths) {
-                    if (peer === docPath) continue;
-                    const peerRes = await readGitTreeEntry(cmd, cwd, publishedSha, peer);
-                    if (!peerRes.ok) {
-                      res = peerRes;
-                      break;
-                    }
-                    if (peerRes.entry && isRegularFileEntry(peerRes.entry)) {
-                      res = { ok: true, mode: "target-deleted-foreign" };
-                      break;
+                baseShaB: ctx.baseSha,
+                fullSpecSha: ctx.fullSpecSha,
+                allContractPaths: contractPathsForRanges,
+                records: acceptedRangeRecords,
+                fallbackBaseSha: effectiveLastBaseSha,
+                cache: remoteCache,
+              });
+              if (!sel.ok) {
+                res = sel;
+              } else {
+                let pathUntouched = true;
+                for (const r of sel.ranges) {
+                  const pathDiff = await safeGitRun(
+                    cmd,
+                    [...PINNED_DIFF_QUIET_FLAGS, r.baseSha, r.endSha, "--", `:(literal)${docPath}`],
+                    cwd,
+                  );
+                  if (!pathDiff || gitCheckFailed(pathDiff)) {
+                    res = {
+                      ok: false,
+                      reason: "git-error",
+                      detail: `сбой git diff между ${r.baseSha} и ${r.endSha} для ${docPath}`,
+                    };
+                    pathUntouched = false;
+                    break;
+                  }
+                  if (pathDiff.exitCode !== 0) {
+                    pathUntouched = false;
+                    break;
+                  }
+                }
+                if (pathUntouched) {
+                  if (docKind === "adr") {
+                    res = { ok: true, mode: "target-deleted-foreign" };
+                  } else {
+                    for (const peer of allPeerPaths) {
+                      if (peer === docPath) continue;
+                      const peerRes = await readGitTreeEntry(cmd, cwd, publishedSha, peer);
+                      if (!peerRes.ok) {
+                        res = peerRes;
+                        break;
+                      }
+                      if (peerRes.entry && isRegularFileEntry(peerRes.entry)) {
+                        res = { ok: true, mode: "target-deleted-foreign" };
+                        break;
+                      }
                     }
                   }
                 }
@@ -7468,12 +8785,57 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
           return res;
         }
 
+        // B !== contract.specSha: select accepted ranges in step 1 (release §2 п.1, §44.1 п.8.5).
+        const sel = await selectAcceptedRanges({
+          cmd,
+          cwd,
+          baseShaB: ctx.baseSha,
+          fullSpecSha: ctx.fullSpecSha,
+          allContractPaths: contractPathsForRanges,
+          records: acceptedRangeRecords,
+          fallbackBaseSha: effectiveLastBaseSha,
+          cache: remoteCache,
+        });
+        if (!sel.ok) return sel;
+
         if (
           baseEntry !== null &&
           specEntry !== null &&
           baseEntry.oid === specEntry.oid &&
           targetEntry === null
         ) {
+          let pathUntouched = true;
+          for (const r of sel.ranges) {
+            const pathDiff = await safeGitRun(
+              cmd,
+              [...PINNED_DIFF_QUIET_FLAGS, r.baseSha, r.endSha, "--", `:(literal)${docPath}`],
+              cwd,
+            );
+            if (!pathDiff || gitCheckFailed(pathDiff)) {
+              return {
+                ok: false,
+                reason: "git-error",
+                detail: `сбой git diff между ${r.baseSha} и ${r.endSha} для ${docPath}`,
+              };
+            }
+            if (pathDiff.exitCode !== 0) {
+              pathUntouched = false;
+              break;
+            }
+          }
+          if (!pathUntouched) {
+            logSpecInTargetRangesOutcome(
+              specInTargetLog,
+              docPath,
+              "refused modify-delete-conflict",
+            );
+            return {
+              ok: false,
+              reason: "modify-delete-conflict",
+              detail: `документ ${docPath} отсутствует на публикуемом коммите ${publishedSha}`,
+              deleted: true,
+            };
+          }
           if (docKind === "adr") {
             return { ok: true, mode: "target-deleted-foreign" };
           }
@@ -7535,6 +8897,7 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
     docKind,
     contractKind,
     acceptedBaseSha,
+    acceptedRangeRecords,
     specSection,
     allContractPaths: allContractPaths ?? allPeerPaths,
     specInTargetLog,
@@ -7685,6 +9048,16 @@ export async function verifyReleaseDocumentsGate(
     const docsGateLog: SpecInTargetLogContext | undefined = input.log
       ? { kind: "docs-gate", taskKey: input.taskKey, log: input.log }
       : undefined;
+    const docsAcceptedRangeRecords = !isBugfix
+      ? readTaskAcceptedRangeRecords(input.store, input.taskKey)
+      : undefined;
+    const docsLastAcceptedBaseSha = !isBugfix
+      ? resolveLastAcceptedBaseSha(
+          docsAcceptedRangeRecords,
+          contract.specSha,
+          contract.preparedBaseSha,
+        )
+      : contract.preparedBaseSha;
 
     for (const sp of specFiles) {
       const checkRes = await verifyReleaseDocumentAtPublishedSha({
@@ -7698,7 +9071,8 @@ export async function verifyReleaseDocumentsGate(
         remoteBaseSha: input.remoteBaseSha,
         allPeerPaths: specFiles,
         allContractPaths,
-        acceptedBaseSha: contract.preparedBaseSha,
+        acceptedBaseSha: docsLastAcceptedBaseSha,
+        acceptedRangeRecords: docsAcceptedRangeRecords,
         specSection: contract.specSection,
         remoteCache,
         specInTargetLog: docsGateLog,
@@ -7731,7 +9105,8 @@ export async function verifyReleaseDocumentsGate(
         remoteBaseSha: input.remoteBaseSha,
         allPeerPaths: adrFiles,
         allContractPaths,
-        acceptedBaseSha: contract.preparedBaseSha,
+        acceptedBaseSha: docsLastAcceptedBaseSha,
+        acceptedRangeRecords: docsAcceptedRangeRecords,
         specSection: contract.specSection,
         remoteCache,
         specInTargetLog: docsGateLog,

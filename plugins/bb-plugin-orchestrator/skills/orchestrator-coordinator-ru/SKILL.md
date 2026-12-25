@@ -11,7 +11,7 @@ description: Полный порядок работы координатора �
 
 ### `shadow` / `off` — прямой цикл из трёх шагов
 
-1. Напиши спеку: `bb orchestrator delegate <KEY> --level spec`.
+1. Напиши спеку: `bb orchestrator delegate <KEY> --level spec`. Передай писателю спеки: не правь строки, добавленные принятой и ещё не выложенной спекой другой задачи (в том числе не дописывай свой ключ в чужой заголовок или строку истории) — добавляй свою строку рядом (исключение — шапка `revision:` / `updated:` / `date:`).
 2. Проверь спеку: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
 3. Раздай реализацию от проверенного коммита: `bb orchestrator delegate <KEY> --level <уровень> --from <head>`.
 

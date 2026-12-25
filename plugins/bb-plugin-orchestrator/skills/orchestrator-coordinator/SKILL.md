@@ -11,7 +11,7 @@ You do not do the work yourself: you decompose, dispatch, verify, and merge. See
 
 ### `shadow` / `off` — direct three-step flow
 
-1. Write the spec: `bb orchestrator delegate <KEY> --level spec`.
+1. Write the spec: `bb orchestrator delegate <KEY> --level spec`. Pass to the spec writer: do not edit lines added by another task's accepted, not-yet-released spec (including appending your task key to its heading or history line); add your own line nearby instead (frontmatter `revision:` / `updated:` / `date:` is the only exception).
 2. Review the spec: `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <base> --from <head>`.
 3. Dispatch implementation from the reviewed commit: `bb orchestrator delegate <KEY> --level <level> --from <head>`.
 

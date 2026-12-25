@@ -8441,6 +8441,8 @@ export async function createPlugin(
         policy: policyForProject(taskPid),
         cmd: cmdRunner,
         repoRoot: wtCtx?.repoRoot,
+        resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+        log: bb.log,
         resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
       if (res.task?.coordinator_thread_id) {
@@ -12506,6 +12508,8 @@ abandoned: ${res.reported
             policy: policyForProject(taskProjId),
             cmd: cmdRunner,
             repoRoot: wtCtx?.repoRoot ?? ctx.cwd,
+            resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+            log: bb.log,
             resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
           });
           return json

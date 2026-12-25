@@ -813,6 +813,32 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
    ALTER TABLE keepalive_state ADD COLUMN overflow_state TEXT DEFAULT NULL CHECK (overflow_state IS NULL OR overflow_state IN ('compacting', 'resent', 'gave-up'));
    ALTER TABLE keepalive_state ADD COLUMN overflow_request_ids TEXT DEFAULT NULL;
    ALTER TABLE keepalive_state ADD COLUMN overflow_resent_at INTEGER DEFAULT NULL;`,
+  // §44.1 п.8.1 (r34.71, PLUG-576): accepted spec ranges per task with one-shot
+  // idempotent backfill from existing behavior_change contracts that have both SHAs.
+  `CREATE TABLE IF NOT EXISTS task_spec_accepted_ranges (
+     task_key TEXT NOT NULL,
+     seq INTEGER NOT NULL,
+     base_sha TEXT NOT NULL,
+     spec_sha TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     window_outcome TEXT DEFAULT NULL,
+     PRIMARY KEY (task_key, seq),
+     UNIQUE (task_key, base_sha, spec_sha)
+   );
+   INSERT OR IGNORE INTO task_spec_accepted_ranges (
+     task_key, seq, base_sha, spec_sha, created_at, window_outcome
+   )
+   SELECT
+     task_key,
+     1,
+     prepared_base_sha,
+     spec_sha,
+     CAST(strftime('%s','now') AS INTEGER) * 1000,
+     NULL
+   FROM task_spec_contracts
+   WHERE kind = 'behavior_change'
+     AND TRIM(COALESCE(prepared_base_sha, '')) <> ''
+     AND TRIM(COALESCE(spec_sha, '')) <> '';`,
 ];
 
 /**
@@ -1447,6 +1473,16 @@ export interface TaskSpecContractRow {
   prepared_base_sha: string | null;
   created_at: number;
   updated_at: number;
+}
+
+/** §44.1 п.8.1 (r34.71, PLUG-576): принятый диапазон ревью спеки задачи. */
+export interface TaskSpecAcceptedRangeRow {
+  task_key: string;
+  seq: number;
+  base_sha: string;
+  spec_sha: string;
+  created_at: number;
+  window_outcome: string | null;
 }
 
 export interface TransitionTaskInput {
@@ -9447,6 +9483,52 @@ export class DelegationStore {
       .prepare(`SELECT * FROM task_spec_contracts WHERE task_key = ?`)
       .get(key) as TaskSpecContractRow | undefined;
     return row ?? null;
+  }
+
+  /**
+   * §44.1 п.8.1 (r34.71, PLUG-576): добавить принятый диапазон (base_sha -> spec_sha)
+   * для задачи. Повтор пары (task_key, base_sha, spec_sha) не добавляется.
+   */
+  addSpecAcceptedRange(
+    range: {
+      taskKey: string;
+      baseSha: string;
+      specSha: string;
+      windowOutcome?: string | null;
+    },
+    now: number = Date.now(),
+  ): boolean {
+    const key = normalizeTaskKey(range.taskKey);
+    const baseSha = range.baseSha.trim();
+    const specSha = range.specSha.trim();
+    if (!key || !baseSha || !specSha) return false;
+    const info = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO task_spec_accepted_ranges (
+           task_key, seq, base_sha, spec_sha, created_at, window_outcome
+         )
+         SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?
+         FROM task_spec_accepted_ranges
+         WHERE task_key = ?`,
+      )
+      .run(key, baseSha, specSha, now, range.windowOutcome ?? null, key);
+    return info.changes > 0;
+  }
+
+  /**
+   * §44.1 п.8.1 (r34.71, PLUG-576): прочитать все принятые диапазоны задачи
+   * по возрастанию `seq`.
+   */
+  listSpecAcceptedRanges(taskKey: string): TaskSpecAcceptedRangeRow[] {
+    const key = normalizeTaskKey(taskKey);
+    return this.db
+      .prepare(
+        `SELECT task_key, seq, base_sha, spec_sha, created_at, window_outcome
+         FROM task_spec_accepted_ranges
+         WHERE task_key = ?
+         ORDER BY seq ASC`,
+      )
+      .all(key) as TaskSpecAcceptedRangeRow[];
   }
 
   /**

@@ -51,6 +51,7 @@ import {
   reviewedContractPaths,
   isDocOrSpecPath,
   splitDocPaths,
+  isShaMatch,
   type SpecContract,
 } from "./spec-gate.js";
 import {
@@ -2704,6 +2705,270 @@ export async function runResume(
   );
 }
 
+/**
+ * §44.1 п.8.1 (r34.71, PLUG-576): поиск вложения последней завершённой раздачи `spec_review`
+ * задачи с нужным `headSha` (и опциональным `baseSha`).
+ */
+function findLatestFinishedSpecReviewAttach(
+  store: DelegationStore,
+  taskKey: string,
+  filter: { headSha: string; baseSha?: string },
+): { baseSha: string; headSha: string; windowOutcome: string | null } | null {
+  const delegations = store.delegationsByTask(taskKey);
+  const wantHead = filter.headSha.trim();
+  const wantBase = filter.baseSha?.trim();
+  for (const d of delegations) {
+    if (d.status !== "done" || !d.attach) continue;
+    let att: any = null;
+    try {
+      att = JSON.parse(d.attach);
+    } catch {
+      continue;
+    }
+    if (
+      !att ||
+      att.kind !== "spec_review" ||
+      typeof att.baseSha !== "string" ||
+      typeof att.headSha !== "string"
+    ) {
+      continue;
+    }
+    if (!isShaMatch(att.headSha, wantHead)) continue;
+    if (wantBase && !isShaMatch(att.baseSha, wantBase)) continue;
+    const windowOutcome =
+      typeof att.acceptedWindow?.outcome === "string"
+        ? att.acceptedWindow.outcome
+        : null;
+    return {
+      baseSha: att.baseSha.trim(),
+      headSha: att.headSha.trim(),
+      windowOutcome,
+    };
+  }
+  return null;
+}
+
+/**
+ * §44.1 п.8.1 А3 (1)–(2), (4)–(5) (r34.71, PLUG-576): вывод базы принятия спеки
+ * из git (`merge-base` с вершиной `origin/<target>`) при одобрении владельцем
+ * без завершённого ревью этой редакции.
+ */
+async function deriveAcceptedBaseForApprove(params: {
+  cmd: CmdRunner;
+  repoRoot: string;
+  taskKey: string;
+  specSha: string;
+  contractPaths: string[];
+  targetBranch: string;
+}): Promise<
+  | { kind: "derived"; baseSha: string }
+  | { kind: "unknown" }
+  | { kind: "git-error"; command: string; reason: string }
+> {
+  const { cmd, repoRoot, specSha, contractPaths, targetBranch } = params;
+  const runGit = async (args: string[]) => {
+    try {
+      return await cmd.run("git", args, { cwd: repoRoot });
+    } catch (err) {
+      return {
+        exitCode: 128,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        timedOut: false,
+      };
+    }
+  };
+
+  // (1) Target branch tip without fetch
+  const targetRef = `refs/remotes/origin/${targetBranch}^{commit}`;
+  const targetRes = await runGit(["rev-parse", "--verify", "--quiet", targetRef]);
+  if (targetRes.timedOut) {
+    return { kind: "git-error", command: "git rev-parse", reason: "таймаут" };
+  }
+  const targetOut = targetRes.stdout.trim().toLowerCase();
+  if (targetRes.exitCode === 1 && targetOut === "") {
+    return { kind: "unknown" };
+  }
+  if (targetRes.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(targetOut)) {
+    return {
+      kind: "git-error",
+      command: "git rev-parse",
+      reason:
+        targetRes.stderr.trim() ||
+        `exitCode=${targetRes.exitCode}, некорректный вывод для ${targetRef}`,
+    };
+  }
+
+  // Resolve full specSha if shortened
+  let fullSpecSha = specSha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40,64}$/.test(fullSpecSha)) {
+    const specRes = await runGit(["rev-parse", "--verify", "--quiet", `${specSha.trim()}^{commit}`]);
+    if (specRes.timedOut) {
+      return { kind: "git-error", command: "git rev-parse", reason: "таймаут" };
+    }
+    const specOut = specRes.stdout.trim().toLowerCase();
+    if (specRes.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(specOut)) {
+      return {
+        kind: "git-error",
+        command: "git rev-parse",
+        reason: specRes.stderr.trim() || `не удалось разрешить ${specSha}`,
+      };
+    }
+    fullSpecSha = specOut;
+  }
+
+  // (2) merge-base --all <specSha> <targetTip>
+  const mbRes = await runGit(["merge-base", "--all", fullSpecSha, targetOut]);
+  if (mbRes.timedOut) {
+    return { kind: "git-error", command: "git merge-base", reason: "таймаут" };
+  }
+  const mbRaw = mbRes.stdout.trim();
+  if (mbRes.exitCode === 1 && mbRaw === "") {
+    return { kind: "unknown" };
+  }
+  if (mbRes.exitCode !== 0) {
+    return {
+      kind: "git-error",
+      command: "git merge-base",
+      reason: mbRes.stderr.trim() || `exitCode=${mbRes.exitCode}`,
+    };
+  }
+  const bases = Array.from(
+    new Set(
+      mbRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+  if (!bases.every((b) => /^[0-9a-f]{40,64}$/.test(b))) {
+    return {
+      kind: "git-error",
+      command: "git merge-base",
+      reason: "вывод не является полным SHA",
+    };
+  }
+  if (bases.length !== 1) {
+    return { kind: "unknown" };
+  }
+  const baseSha = bases[0]!;
+  if (baseSha === fullSpecSha) {
+    // Spec is already in target at approval time
+    return { kind: "unknown" };
+  }
+
+  const uniquePaths = Array.from(new Set(contractPaths.filter(Boolean)));
+  if (uniquePaths.length === 0) {
+    return { kind: "unknown" };
+  }
+
+  const diffRes = await runGit([
+    "diff",
+    "--quiet",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    baseSha,
+    fullSpecSha,
+    "--",
+    ...uniquePaths.map((p) => `:(literal)${p}`),
+  ]);
+  if (diffRes.timedOut) {
+    return { kind: "git-error", command: "git diff", reason: "таймаут" };
+  }
+  if (diffRes.exitCode === 0) {
+    return { kind: "unknown" };
+  }
+  if (diffRes.exitCode !== 1) {
+    return {
+      kind: "git-error",
+      command: "git diff",
+      reason: diffRes.stderr.trim() || `exitCode=${diffRes.exitCode}`,
+    };
+  }
+  return { kind: "derived", baseSha };
+}
+
+async function resolveApproveContractForTask(params: {
+  key: string;
+  store: DelegationStore;
+  payloadObj: Record<string, unknown>;
+  task: TaskQueueRow;
+  targetShaOverride?: string | null;
+  deps: {
+    ctx: PluginCliContext;
+    cmd?: CmdRunner;
+    project?: any;
+    resolveProject?: (projectId: string) => Promise<any> | any;
+  };
+}): Promise<SpecContract | null> {
+  const { key, store, payloadObj, task, deps } = params;
+  let approvedContract = resolveTaskSpecContract(key, store, payloadObj, { task });
+  if (
+    !approvedContract ||
+    !approvedContract.specPath ||
+    approvedContract.specPath.includes("/acceptance/")
+  ) {
+    const targetSha = params.targetShaOverride ?? task.spec_sha;
+    const proj = task.project_id && deps.resolveProject
+      ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
+      : deps.project ?? null;
+    const repoRoot = deps.ctx?.cwd ?? proj?.repoPath ?? proj?.repoRoot ?? process.cwd();
+    if (targetSha && !targetSha.startsWith("sha-") && repoRoot) {
+      try {
+        const cmdRunner = deps.cmd ?? {
+          run: async (file: string, args: string[], opts?: any) => {
+            // §24.1 п.7.1: только async execFile — sync-подпроцессы в
+            // серверном рантайме запрещены.
+            const { execFile } = await import("node:child_process");
+            return await new Promise((resolvePromise) => {
+              execFile(
+                file,
+                args,
+                { cwd: opts?.cwd, encoding: "utf8", timeout: 30_000 },
+                (error: any, stdout: any, stderr: any) => {
+                  resolvePromise({
+                    exitCode: error ? (error.code ?? 1) : 0,
+                    stdout: String(stdout ?? ""),
+                    stderr: String(stderr ?? "") + (error ? String(error.message ?? "") : ""),
+                  });
+                },
+              );
+            });
+          },
+        };
+        const diffRes = await cmdRunner.run(
+          "git",
+          ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", targetSha],
+          { cwd: repoRoot },
+        );
+        if (diffRes.exitCode === 0) {
+          const files = diffRes.stdout.split("\n").map((s: string) => s.trim()).filter(Boolean);
+          const specFiles = files.filter(
+            (f: string) => f.startsWith("docs/specs/") && f.endsWith(".md") && !f.includes("/acceptance/"),
+          );
+          if (specFiles.length === 0) {
+            specFiles.push(...files.filter((f: string) => f.startsWith("docs/") && f.endsWith(".md") && !f.startsWith("docs/adr/")));
+          }
+          const adrFiles = files.filter((f: string) => f.startsWith("docs/adr/") && f.endsWith(".md"));
+          const isArch = Boolean(adrFiles.length > 0 || approvedContract?.isArchitectural);
+          if (specFiles.length > 0 || adrFiles.length > 0) {
+            approvedContract = {
+              ...(approvedContract ?? { kind: "behavior_change" }),
+              specPath: specFiles.join(", ") || approvedContract?.specPath,
+              specSha: targetSha,
+              adrPath: adrFiles.join(", ") || approvedContract?.adrPath,
+              isArchitectural: isArch,
+            };
+          }
+        }
+      } catch {}
+    }
+  }
+  return approvedContract;
+}
+
 export async function runApprove(
   taskKey: string,
   comment: string | undefined,
@@ -2716,6 +2981,10 @@ export async function runApprove(
     policy?: Policy | null;
     cmd?: CmdRunner;
     repoRoot?: string;
+    project?: any;
+    resolveProject?: (projectId: string) => Promise<any> | any;
+    mergeBaseBranch?: string;
+    log?: { info?(message: string): void; warn?(message: string): void };
     resolveTaskRepoContext?: (
       task: TaskQueueRow,
     ) => Promise<{ repoRoot: string } | null> | { repoRoot: string } | null;
@@ -2904,6 +3173,14 @@ export async function runApprove(
   }
 
   let approvedTask: TaskQueueRow;
+  let approvedRuleId: string | undefined;
+  let preTransitionApproveData: {
+    contract: SpecContract;
+    specSha: string;
+    a1Review: { baseSha: string; headSha: string; windowOutcome: string | null } | null;
+    a3Result: { kind: "derived"; baseSha: string } | { kind: "unknown" } | null;
+  } | null = null;
+
   if (
     deps.workGraphMode === "shadow" &&
     (task.status === "done" || task.status === "cancelled")
@@ -2957,6 +3234,107 @@ export async function runApprove(
         `task is not waiting for approval (current: node=${task.node}, status=${task.status})`,
       );
     }
+    approvedRuleId = resolution.ruleId;
+
+    // §44.1 п.8.1 А3 п.(6) (r34.71, PLUG-576): в строгом режиме по пути «не правка»
+    // перед переходом rule-24-owner-gate-approve-pre-code выводим базу принятия из git,
+    // чтобы сбой git отклонял approve до перехода узла.
+    if (
+      !amendmentContract &&
+      deps.workGraphMode === "strict" &&
+      resolution.ruleId === "rule-24-owner-gate-approve-pre-code"
+    ) {
+      const preContract = await resolveApproveContractForTask({
+        key,
+        store: deps.store,
+        payloadObj,
+        task,
+        deps,
+      });
+      if (preContract && preContract.kind === "behavior_change") {
+        const tRepo = typeof deps.resolveTaskRepoContext === "function"
+          ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+          : null;
+        const proj = task.project_id && typeof deps.resolveProject === "function"
+          ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
+          : deps.project ?? null;
+        const repoRoot =
+          tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+        const cmdRunner: CmdRunner | undefined = deps.cmd ?? (deps.ctx as any)?.cmd;
+
+        let preSpecSha: string | undefined = (task.spec_sha ||
+          preContract.specSha ||
+          (payloadObj?.spec_sha ?? payloadObj?.specSha) ||
+          task.acceptance_sha) as string | undefined;
+        if ((!preSpecSha || preSpecSha === "base") && cmdRunner && repoRoot) {
+          try {
+            const r = await cmdRunner.run("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
+            if (r.exitCode === 0 && r.stdout.trim().length === 40) {
+              preSpecSha = r.stdout.trim();
+            }
+          } catch {}
+        }
+        if (!preSpecSha || preSpecSha === "base") {
+          if (!cmdRunner) {
+            preSpecSha = `sha-${key.toLowerCase()}-${now}`;
+          } else {
+            throw new OrchestratorError(
+              "spec-gate-violation",
+              `spec-gate-violation: не удалось определить коммит спецификации (spec_sha) для задачи ${key}`,
+            );
+          }
+        }
+
+        const a1Review = findLatestFinishedSpecReviewAttach(deps.store, key, {
+          headSha: preSpecSha,
+        });
+        let a3Result: { kind: "derived"; baseSha: string } | { kind: "unknown" } | null = null;
+        if (!a1Review) {
+          // п.(7): без git (нет cmd или repoRoot) или подставленный sha-... -> не считается, unknown.
+          if (!cmdRunner || !repoRoot || preSpecSha.startsWith("sha-")) {
+            a3Result = { kind: "unknown" };
+          } else {
+            const rawTarget =
+              proj?.target?.branch ??
+              proj?.mergeBaseBranch ??
+              deps.mergeBaseBranch ??
+              "main";
+            const targetBranch =
+              String(rawTarget)
+                .trim()
+                .replace(/^refs\/remotes\/origin\//, "")
+                .replace(/^origin\//, "") || "main";
+            const contractPaths = Array.from(
+              new Set([
+                ...splitDocPaths(preContract.specPath),
+                ...splitDocPaths(preContract.adrPath),
+              ]),
+            );
+            const derived = await deriveAcceptedBaseForApprove({
+              cmd: cmdRunner,
+              repoRoot,
+              taskKey: key,
+              specSha: preSpecSha,
+              contractPaths,
+              targetBranch,
+            });
+            if (derived.kind === "git-error") {
+              throw new OrchestratorError(
+                "spec-gate-violation",
+                `spec-gate-violation: не удалось вывести базу принятия спеки задачи ${key} (${derived.command}: ${derived.reason}); повтори approve`,
+              );
+            }
+            a3Result = derived;
+          }
+        }
+        preTransitionApproveData = {
+          contract: preContract,
+          specSha: preSpecSha,
+          a1Review,
+          a3Result,
+        };
+      }
+    }
 
     // PLUG-432 manual amendment: the replacement contract is written before
     // the rule-24 owner-gate transition.  finishSpecAmend below may then clear
@@ -2996,68 +3374,16 @@ export async function runApprove(
     approvedTask = res.task!;
   }
 
-  let approvedContract = resolveTaskSpecContract(key, deps.store, payloadObj, { task: approvedTask });
-  if (
-    !approvedContract ||
-    !approvedContract.specPath ||
-    approvedContract.specPath.includes("/acceptance/")
-  ) {
-    const targetSha = approvedTask.spec_sha ?? task.spec_sha;
-    const proj = task.project_id && (deps as any).resolveProject
-      ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
-      : (deps as any).project ?? null;
-    const repoRoot = deps.ctx?.cwd ?? proj?.repoPath ?? proj?.repoRoot ?? process.cwd();
-    if (targetSha && !targetSha.startsWith("sha-") && repoRoot) {
-      try {
-        const cmdRunner = (deps as any).cmd ?? {
-          run: async (file: string, args: string[], opts?: any) => {
-            // §24.1 п.7.1: только async execFile — sync-подпроцессы в
-            // серверном рантайме запрещены.
-            const { execFile } = await import("node:child_process");
-            return await new Promise((resolvePromise) => {
-              execFile(
-                file,
-                args,
-                { cwd: opts?.cwd, encoding: "utf8", timeout: 30_000 },
-                (error: any, stdout: any, stderr: any) => {
-                  resolvePromise({
-                    exitCode: error ? (error.code ?? 1) : 0,
-                    stdout: String(stdout ?? ""),
-                    stderr: String(stderr ?? "") + (error ? String(error.message ?? "") : ""),
-                  });
-                },
-              );
-            });
-          },
-        };
-        const diffRes = await cmdRunner.run(
-          "git",
-          ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", targetSha],
-          { cwd: repoRoot },
-        );
-        if (diffRes.exitCode === 0) {
-          const files = diffRes.stdout.split("\n").map((s: string) => s.trim()).filter(Boolean);
-          const specFiles = files.filter(
-            (f: string) => f.startsWith("docs/specs/") && f.endsWith(".md") && !f.includes("/acceptance/"),
-          );
-          if (specFiles.length === 0) {
-            specFiles.push(...files.filter((f: string) => f.startsWith("docs/") && f.endsWith(".md") && !f.startsWith("docs/adr/")));
-          }
-          const adrFiles = files.filter((f: string) => f.startsWith("docs/adr/") && f.endsWith(".md"));
-          const isArch = Boolean(adrFiles.length > 0 || approvedContract?.isArchitectural);
-          if (specFiles.length > 0 || adrFiles.length > 0) {
-            approvedContract = {
-              ...(approvedContract ?? { kind: "behavior_change" }),
-              specPath: specFiles.join(", ") || approvedContract?.specPath,
-              specSha: targetSha,
-              adrPath: adrFiles.join(", ") || approvedContract?.adrPath,
-              isArchitectural: isArch,
-            };
-          }
-        }
-      } catch {}
-    }
-  }
+  let approvedContract: SpecContract | null = preTransitionApproveData
+    ? preTransitionApproveData.contract
+    : await resolveApproveContractForTask({
+        key,
+        store: deps.store,
+        payloadObj,
+        task: approvedTask,
+        targetShaOverride: approvedTask.spec_sha ?? task.spec_sha,
+        deps,
+      });
 
   if (amendmentContract) {
     approvedContract = amendmentContract;
@@ -3078,39 +3404,42 @@ export async function runApprove(
       payloadObj.approval_id = approvalId;
       deps.store.updateTask(key, { payload: JSON.stringify(payloadObj) });
     } else {
-      let specSha: string | undefined =
-        (approvedTask.spec_sha ||
-        task.spec_sha ||
-        approvedContract.specSha ||
-        (payloadObj?.spec_sha ?? payloadObj?.specSha) ||
-        task.acceptance_sha) as string | undefined;
-      if (!specSha || specSha === "base") {
-        const tRepo = (deps as any).resolveTaskRepoContext
-          ? await Promise.resolve((deps as any).resolveTaskRepoContext(task)).catch(() => null)
-          : null;
-        const proj = task.project_id && (deps as any).resolveProject
-          ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
-          : (deps as any).project ?? null;
-        const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
-        const cmdRunner = (deps as any).cmd ?? (deps.ctx as any)?.cmd;
-        if (cmdRunner && repoRoot) {
-          try {
-            const r = await cmdRunner.run("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
-            if (r.exitCode === 0 && r.stdout.trim().length === 40) {
-              specSha = r.stdout.trim();
-            }
-          } catch {}
+      let specSha: string | undefined = preTransitionApproveData?.specSha;
+      if (!specSha) {
+        specSha =
+          (approvedTask.spec_sha ||
+          task.spec_sha ||
+          approvedContract.specSha ||
+          (payloadObj?.spec_sha ?? payloadObj?.specSha) ||
+          task.acceptance_sha) as string | undefined;
+        if (!specSha || specSha === "base") {
+          const tRepo = deps.resolveTaskRepoContext
+            ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+            : null;
+          const proj = task.project_id && deps.resolveProject
+            ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
+            : deps.project ?? null;
+          const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+          const cmdRunner = deps.cmd ?? (deps.ctx as any)?.cmd;
+          if (cmdRunner && repoRoot) {
+            try {
+              const r = await cmdRunner.run("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
+              if (r.exitCode === 0 && r.stdout.trim().length === 40) {
+                specSha = r.stdout.trim();
+              }
+            } catch {}
+          }
         }
-      }
-      if (!specSha || specSha === "base") {
-        const cmdRunner = (deps as any).cmd ?? (deps.ctx as any)?.cmd;
-        if (!cmdRunner || deps.workGraphMode === "shadow") {
-          specSha = `sha-${key.toLowerCase()}-${now}`;
-        } else {
-          throw new OrchestratorError(
-            "spec-gate-violation",
-            `spec-gate-violation: не удалось определить коммит спецификации (spec_sha) для задачи ${key}`,
-          );
+        if (!specSha || specSha === "base") {
+          const cmdRunner = deps.cmd ?? (deps.ctx as any)?.cmd;
+          if (!cmdRunner || deps.workGraphMode === "shadow") {
+            specSha = `sha-${key.toLowerCase()}-${now}`;
+          } else {
+            throw new OrchestratorError(
+              "spec-gate-violation",
+              `spec-gate-violation: не удалось определить коммит спецификации (spec_sha) для задачи ${key}`,
+            );
+          }
         }
       }
       const approvalId = amendmentContract && amendmentApprovalId
@@ -3129,6 +3458,61 @@ export async function runApprove(
           now,
         );
       }
+
+      // §44.1 п.8.1 (r34.71, PLUG-576): запись принятого диапазона спеки (правка после кода, А1 или А3).
+      if (approvedContract.kind === "behavior_change") {
+        if (amendPreSha && amendmentContract) {
+          const reviewMatch = findLatestFinishedSpecReviewAttach(deps.store, key, {
+            headSha: specSha,
+            baseSha: amendPreSha,
+          });
+          deps.store.addSpecAcceptedRange(
+            {
+              taskKey: key,
+              baseSha: amendPreSha,
+              specSha,
+              windowOutcome: reviewMatch?.windowOutcome ?? null,
+            },
+            now,
+          );
+        } else if (
+          approvedRuleId === "rule-24-owner-gate-approve-pre-code" ||
+          deps.workGraphMode === "shadow"
+        ) {
+          const a1Review = preTransitionApproveData
+            ? preTransitionApproveData.a1Review
+            : findLatestFinishedSpecReviewAttach(deps.store, key, { headSha: specSha });
+          if (a1Review) {
+            deps.store.addSpecAcceptedRange(
+              {
+                taskKey: key,
+                baseSha: a1Review.baseSha,
+                specSha,
+                windowOutcome: a1Review.windowOutcome,
+              },
+              now,
+            );
+          } else if (preTransitionApproveData?.a3Result?.kind === "derived") {
+            deps.store.addSpecAcceptedRange(
+              {
+                taskKey: key,
+                baseSha: preTransitionApproveData.a3Result.baseSha,
+                specSha,
+                windowOutcome: null,
+              },
+              now,
+            );
+            deps.log?.info?.(
+              `orchestrator: spec-accepted-range ${key}: derived ${preTransitionApproveData.a3Result.baseSha}`,
+            );
+          } else {
+            deps.log?.info?.(
+              `orchestrator: spec-accepted-range ${key}: unknown (no review)`,
+            );
+          }
+        }
+      }
+
       payloadObj.approval_id = approvalId;
       payloadObj.spec_sha = specSha;
       if (amendPreSha && amendmentContract) {

@@ -96,6 +96,12 @@ import {
   isAdmissibleAmendBase,
   collectSpecPostCodeEvidence,
   synthesizeSpecEvidenceTask,
+  splitDocPaths,
+  readTaskAcceptedRangeRecords,
+  resolveLastAcceptedBaseSha,
+  computeAcceptedWindow,
+  formatAcceptedWindowPrompt,
+  type AcceptedWindowAttachment,
 } from "./spec-gate.js";
 import { recoverSpecAmendState, specAmendNextStep } from "./spec-amend-recovery.js";
 import type { WorkGraphMode } from "./workgraph.js";
@@ -1850,6 +1856,7 @@ export async function runDelegate(
   let repoIdentity: string | undefined;
   let specContractBaseSha: string | undefined;
   let specDriftPaths: string[] = [];
+  let specAcceptedWindow: AcceptedWindowAttachment | undefined;
 
   if (isReview || isExplicitSpecReview) {
     const resolveReviewSha = async (ref?: string | null): Promise<string | undefined> => {
@@ -2005,6 +2012,48 @@ export async function runDelegate(
       });
     };
 
+    const computeWindowForSpecReview = async (
+      rangeResult: SpecReviewRangeResult,
+    ): Promise<AcceptedWindowAttachment | undefined> => {
+      const baseline = resolveSpecContractBaseline(store, taskKey);
+      if (!baseline || !deps.cmd || !deps.repoRoot || !specBaseSha) return undefined;
+      const contractRow = store.getSpecContract(taskKey);
+      const effectiveKind = contractRow?.kind ?? "behavior_change";
+      if (effectiveKind !== "behavior_change") return undefined;
+      const contractPaths = Array.from(
+        new Set([
+          ...splitDocPaths(baseline.specPath),
+          ...splitDocPaths(baseline.adrPath),
+        ]),
+      );
+      const records = readTaskAcceptedRangeRecords(store, taskKey);
+      const lastBase = resolveLastAcceptedBaseSha(
+        records,
+        baseline.specSha,
+        contractRow?.prepared_base_sha,
+      );
+      const winRes = await computeAcceptedWindow({
+        cmd: deps.cmd,
+        cwd: deps.repoRoot,
+        contractSpecSha: baseline.specSha,
+        baseSha: specBaseSha,
+        contractPaths,
+        acceptedBaseSha: lastBase,
+        acceptedRangeRecords: records,
+      });
+      if (!winRes.ok) {
+        throw specReviewInvalidRangeError({
+          taskKey,
+          reason: "git-error",
+          detail: `не удалось вычислить окно принятых строк ${baseline.specSha}..${specBaseSha}: ${winRes.detail}`,
+          baseSha: specBaseSha,
+          headSha: specHeadSha,
+          rangeResult,
+        });
+      }
+      return winRes.window;
+    };
+
     let inferredSpecReview = false;
     if (isExplicitSpecReview) {
       await runSpecAmendAutoRecovery();
@@ -2063,6 +2112,7 @@ export async function runDelegate(
           specDriftPaths = drift.paths;
         }
       }
+      specAcceptedWindow = await computeWindowForSpecReview(rangeCheck);
     } else if (
       params.kind !== "review" &&
       isReview &&
@@ -2138,6 +2188,7 @@ export async function runDelegate(
                 specDriftPaths = drift.paths;
               }
             }
+            specAcceptedWindow = await computeWindowForSpecReview(resolved.range);
           }
         }
       }
@@ -2211,6 +2262,7 @@ export async function runDelegate(
         specPaths: specPaths,
         ...(specContractBaseSha ? { contractBaseSha: specContractBaseSha } : {}),
         ...(specDriftPaths.length > 0 ? { driftPaths: specDriftPaths } : {}),
+        ...(specAcceptedWindow ? { acceptedWindow: specAcceptedWindow } : {}),
         paths: params.attach ?? [],
         from: specHeadSha,
       }
@@ -2287,6 +2339,11 @@ export async function runDelegate(
       );
     }
     throw e;
+  }
+  if (specAcceptedWindow) {
+    deps.log?.info?.(
+      `orchestrator: spec-accepted-window ${taskKey}: ${specAcceptedWindow.outcome}`,
+    );
   }
 
   let instructions = reviewerWarning
@@ -2865,6 +2922,10 @@ export async function dispatchToRoute(
           specReviewPrompt = `Диапазон проверки спецификации: ${att.baseSha}..${att.headSha}, документы: ${docsList}.\nУбедись, что проверяются исключительно изменения спецификации/документации в указанном диапазоне и нет изменений кода.`;
           if (att.contractBaseSha && Array.isArray(att.driftPaths) && att.driftPaths.length > 0) {
             specReviewPrompt += `\nПринятая редакция: ${att.contractBaseSha}. Дополнительно проверь полный дифф документов, изменённых кодовыми коммитами после принятия: git diff ${att.contractBaseSha} ${att.headSha} -- ${att.driftPaths.join(" ")}`;
+          }
+          const windowBlock = formatAcceptedWindowPrompt(att.acceptedWindow);
+          if (windowBlock) {
+            specReviewPrompt += `\n\n${windowBlock}`;
           }
         }
       } catch {}
