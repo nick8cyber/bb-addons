@@ -1141,3 +1141,26 @@ test("PLUG-523 (C1) handoff successor passes orchestrator_tell", async () => {
   assert.equal(outcome.created, false);
   assert.equal(h.sends[0]?.threadId, "successor");
 });
+
+test("PLUG-564 (§36.4а HANDOFF п.3) orchestrator_tell carries the HANDOFF reminder from the keepalive and confirms it only after delivery", async () => {
+  const h = makeHarness();
+  h.addThread("architect");
+  h.addThread("coord");
+  h.store.setThreadRole("architect", "architect", "owner");
+  h.store.setThreadRole("coord", "orchestrator", "owner");
+  const calls: Array<{ threadId: string; text: string }> = [];
+  let accepted = 0;
+  const deps: TellDeps = {
+    ...h.deps,
+    handoffReminder: (threadId, text) => {
+      calls.push({ threadId, text });
+      return { text: `${text}\nUpdate HANDOFF.md before the turn ends`, accepted: () => { accepted++; } };
+    },
+  };
+  await runOrchestratorTell({ callerThreadId: "architect", targetRole: "orchestrator", message: "Review is ready" }, deps);
+  assert.deepEqual(calls.map((c) => c.threadId), ["coord"]);
+  assert.equal(h.sends.length, 1, "no separate turn for the reminder");
+  assert.ok(h.sends[0]!.text.endsWith("\nUpdate HANDOFF.md before the turn ends"));
+  assert.ok(h.sends[0]!.text.startsWith("[orchestrator:tell from=@thread:architect role=architect]"));
+  assert.equal(accepted, 1);
+});

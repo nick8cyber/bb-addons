@@ -68,6 +68,8 @@ export interface TellDeps {
   isShadowProject?: (projectId: string | null) => boolean;
   onCoordinatorAction?: (threadId: string) => void;
   coordinatorCreateLocks?: Map<string, Promise<unknown>>;
+  /** §36.4а HANDOFF п.3 (PLUG-564): HANDOFF reminder for orchestrator/architect. */
+  handoffReminder?: (threadId: string, text: string) => { text: string; accepted: (at?: number) => void };
 }
 
 export interface TellResult {
@@ -405,12 +407,17 @@ export async function runOrchestratorTell(
   // 6. Delivery to existing thread (§39.3 п.2; spawn already delivered prompt)
   let sendRefused = false;
   if (!created) {
+    // §36.4а HANDOFF п.3 (PLUG-564): reminder line for orchestrator/architect.
+    const decorated = deps.handoffReminder
+      ? deps.handoffReminder(targetThreadId, formattedMessage)
+      : { text: formattedMessage, accepted: () => {} };
     const sendRes = await deps.threads.send({
       threadId: targetThreadId,
       mode: "queue-if-active",
-      input: [{ type: "text", text: formattedMessage, mentions: [] }],
+      input: [{ type: "text", text: decorated.text, mentions: [] }],
     });
     sendRefused = sendResultIndicatesRefusal(sendRes);
+    if (!sendRefused) decorated.accepted();
   }
 
   // 7. Wake / queue verification (§39.3 п.3)

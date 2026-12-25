@@ -557,6 +557,8 @@ export interface WatchdogDeps {
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
   /** §18.6 + §41.9 п.4: handoff path (per-project with global fallback). */
   handoffPath?(projectId?: string | null): string;
+  /** §36.4а HANDOFF п.3 (PLUG-564): decorate a delegation result for an orchestrator/architect. */
+  handoffReminder?(threadId: string, text: string): { text: string; accepted: (at?: number) => void };
   trackerStatusClient?: TrackerStatusClient;
   /** §5.7: data directory for coordinator handoff files. */
   experimentalDataDir?: string;
@@ -1200,16 +1202,22 @@ export function createWatchdog(deps: WatchdogDeps) {
     };
   };
 
-  const notifyCoordinator = async (row: DelegationRow, text: string) => {
+  const notifyCoordinator = async (row: DelegationRow, text: string, opts: { handoffReminder?: boolean } = {}) => {
     if (store.isRoleDetached(row.coordinator_thread_id)) return;
     try {
+      // §36.4а HANDOFF п.3 (PLUG-564): a delegation result gets the HANDOFF
+      // reminder line when the keepalive decides it is due.
+      const decorated = opts.handoffReminder && deps.handoffReminder
+        ? deps.handoffReminder(row.coordinator_thread_id, `[orchestrator] ${text}`)
+        : { text: `[orchestrator] ${text}`, accepted: () => {} };
       await deps.threads.send({
         threadId: row.coordinator_thread_id,
         mode: "queue-if-active",
         input: [
-          { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
+          { type: "text", text: decorated.text, mentions: [] },
         ],
       });
+      decorated.accepted();
     } catch (e) {
       log.warn?.(`orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`);
     }
@@ -1256,7 +1264,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const report = async (row: DelegationRow, text: string) => {
-    await notifyCoordinator(row, text);
+    await notifyCoordinator(row, text, { handoffReminder: true });
     await commentOnTask(row, text);
   };
 
@@ -4352,6 +4360,26 @@ export function createWatchdog(deps: WatchdogDeps) {
       store.releaseResultClaim(fresh.id);
       return;
     }
+    const resultText =
+      t("wd.resultLine", {
+        task: fresh.task_key,
+        level: fresh.level,
+        thread: fresh.thread_id ?? "—",
+        status: fresh.status,
+        branch,
+        sha: sha7,
+        copy,
+      }) +
+      (doubt ? t("wd.doubtSuffix", { doubt }) : "") +
+      (bbCarried ? "" : `
+${body}`) +
+      (specNextStep ? `
+${specNextStep}` : "");
+    // §36.4а HANDOFF п.3 (PLUG-564): the delegation result line gets the
+    // HANDOFF reminder when the keepalive decides it is due.
+    const decoratedResult = deps.handoffReminder
+      ? deps.handoffReminder(coord.id, resultText)
+      : { text: resultText, accepted: () => {} };
     try {
       await deps.threads.send({
         threadId: coord.id,
@@ -4359,25 +4387,12 @@ export function createWatchdog(deps: WatchdogDeps) {
         input: [
           {
             type: "text",
-            text:
-              t("wd.resultLine", {
-                task: fresh.task_key,
-                level: fresh.level,
-                thread: fresh.thread_id ?? "—",
-                status: fresh.status,
-                branch,
-                sha: sha7,
-                copy,
-              }) +
-              (doubt ? t("wd.doubtSuffix", { doubt }) : "") +
-              (bbCarried ? "" : `
-${body}`) +
-              (specNextStep ? `
-${specNextStep}` : ""),
+            text: decoratedResult.text,
             mentions: [],
           },
         ],
       });
+      decoratedResult.accepted();
     } catch (e) {
       store.releaseResultClaim(fresh.id);
       await trackRetry(fresh, t("wd.deliverResult"), message(e));

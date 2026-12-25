@@ -102,6 +102,8 @@ function makeHarness(
     /** Remote-worker final tests. */
     workerPoolHealth?: WatchdogDeps["workerPoolHealth"];
     resolveRepoRoot?: WatchdogDeps["resolveRepoRoot"];
+    /** PLUG-564 §36.4а HANDOFF п.3: keepalive decoration of coordinator messages. */
+    handoffReminder?: WatchdogDeps["handoffReminder"];
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
@@ -446,6 +448,7 @@ function makeHarness(
     ...(opts.rolePackGate ? { rolePackGate: opts.rolePackGate } : {}),
     ...(opts.workerPoolHealth ? { workerPoolHealth: opts.workerPoolHealth } : {}),
     ...(opts.resolveRepoRoot ? { resolveRepoRoot: opts.resolveRepoRoot } : {}),
+    ...(opts.handoffReminder ? { handoffReminder: opts.handoffReminder } : {}),
     enqueue,
     now: () => nowVal,
     log: { warn: (m) => warns.push(m), info: () => {}, error: () => {} },
@@ -9277,4 +9280,30 @@ test("PLUG-555 §44.5: автоперевыпуск сторожа на --level 
     assert.equal(manualRes.route, "spec-backup");
     assert.equal(spawned.length, 1);
   }
+});
+
+test("PLUG-564 (§36.4а HANDOFF п.3): the delegation result line carries the keepalive HANDOFF reminder, confirmed after delivery", async () => {
+  const calls: string[] = [];
+  let accepted = 0;
+  const h = makeHarness({
+    round: ROUND_FAKE,
+    handoffReminder: (threadId, text) => {
+      calls.push(threadId);
+      return { text: `${text}\nUpdate HANDOFF.md before the turn ends`, accepted: () => { accepted++; } };
+    },
+  });
+  h.insertActive({ threadId: "thr_e1" });
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  h.eventLog.set("thr_e1", [
+    ev(1, "turn/started", T0 - 1000),
+    ev(2, "turn/completed", T0 - 100, { status: "completed" }),
+  ]);
+  await h.wd.onThreadIdle(dto("thr_e1", "idle"));
+  await settleResults(h);
+  const msgs = h.sends.filter((x) => x.threadId === "thr_coord" && /\[orchestrator\] PLUG-1.*: done/.test(JSON.stringify(x.input)));
+  assert.equal(msgs.length, 1, "one result line, no separate turn");
+  assert.ok(JSON.stringify(msgs[0]!.input).includes("Update HANDOFF.md before the turn ends"));
+  assert.ok(calls.includes("thr_coord"));
+  assert.ok(accepted >= 1);
 });

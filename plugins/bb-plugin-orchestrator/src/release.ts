@@ -5904,6 +5904,8 @@ export interface ReleaseNoticeDeps {
   };
   bbCli: BbCli;
   log?: { warn?(m: string): void };
+  /** §36.4а HANDOFF п.3 (PLUG-564): HANDOFF reminder line for the release line. */
+  handoffReminder?(threadId: string, text: string): { text: string; accepted: (at?: number) => void };
 }
 
 /** §2 r10 п.5: the outcome line is SAVED first (`notice_text`) and only
@@ -5932,14 +5934,18 @@ export async function deliverReleaseNotice(
     deps.store.releaseReleaseNotify(row.id);
     return false;
   }
+  const decorated = deps.handoffReminder
+    ? deps.handoffReminder(fresh.coordinator_thread_id, `[orchestrator] ${text}`)
+    : { text: `[orchestrator] ${text}`, accepted: () => {} };
   try {
     await deps.threads.send({
       threadId: fresh.coordinator_thread_id,
       mode: "queue-if-active",
       input: [
-        { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
+        { type: "text", text: decorated.text, mentions: [] },
       ],
     });
+    decorated.accepted();
   } catch (e) {
     if (isThreadGoneError(e)) {
       await commentOnTask(deps, row.task_key, text);

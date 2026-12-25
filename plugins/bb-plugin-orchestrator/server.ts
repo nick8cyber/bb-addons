@@ -164,6 +164,7 @@ import {
 } from "./src/helper.js";
 import {
   KeepAliveService,
+  formatSizeReadyLine,
   getKeepAliveStatus,
   formatWarmRolesLine,
   isClassARole,
@@ -3688,8 +3689,14 @@ export async function createPlugin(
     projectConfigs: currentSettings.projectConfigs ?? "",
   };
 
+  // §36.10 п.3 (PLUG-564): size compaction readiness at start and on change.
+  bb.log.info?.(formatSizeReadyLine(currentSettings.cacheProfiles));
   settings.onChange((next: any, prev?: any) => {
+    const keepAliveChanged =
+      String(next?.keepAlive ?? "") !== String(lastKnownSettings.keepAlive ?? "") ||
+      String(next?.cacheProfiles ?? "") !== String(lastKnownSettings.cacheProfiles ?? "");
     currentSettings = next;
+    if (keepAliveChanged) bb.log.info?.(formatSizeReadyLine(next?.cacheProfiles));
     // §32.3 (PLUG-360) + §41.9 п.8 (PLUG-533): Отслеживание критических настроек
     for (const key of CRITICAL_SETTINGS) {
       const prevVal =
@@ -6088,6 +6095,9 @@ export async function createPlugin(
   let janitor: ReturnType<typeof createJanitor> | undefined;
   const releaseDeps = {
     store,
+    // §36.4а HANDOFF п.3 (PLUG-564): reminder line on the release line.
+    handoffReminder: (threadId: string, text: string) =>
+      keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
     workerPoolHealth,
     serverCapabilities,
     bbCli,
@@ -7082,6 +7092,9 @@ export async function createPlugin(
     experimentalDataDir: bb.server?.experimental_dataDir,
     enqueue,
     handoffPath,
+    // §36.4а HANDOFF п.3 (PLUG-564): reminder line on delegation results.
+    handoffReminder: (threadId: string, text: string) =>
+      keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
     log: bb.log,
   });
 
@@ -7095,6 +7108,10 @@ export async function createPlugin(
       compact: (a) => bb.sdk.threads.compact(a as never) as Promise<never>,
       markRead: (a) => bb.sdk.threads.markRead(a as never) as Promise<never>,
       send: (a) => bb.sdk.threads.send(a as never) as Promise<never>,
+      // §36.4а «Простой» (PLUG-564): a pending owner question blocks Р1/Р3.
+      interactions: {
+        list: (a) => bb.sdk.threads.interactions.list(a as never) as Promise<never>,
+      },
       events: {
         list: (a) => bb.sdk.threads.events.list(a as never) as Promise<never>,
       },
@@ -7104,6 +7121,12 @@ export async function createPlugin(
     keepAliveRaw: () => currentSettings.keepAlive,
     cacheProfilesRaw: () => currentSettings.cacheProfiles,
     warmSettingsRaw: () => currentSettings as Record<string, unknown>,
+    // §36.4а HANDOFF п.1 (PLUG-564): file name from the project's handoffPath.
+    handoffPath,
+    // §36.4а С8 пп.5, 8 (PLUG-564): the watchdog escalation path.
+    notifyOwner: async (threadId, title, body) => {
+      await runChecked(bbCli, ["push-notifications", "send", "--title", title, "--body", body, "--thread", threadId]);
+    },
     t,
     now,
     log: bb.log,
@@ -7190,7 +7213,15 @@ export async function createPlugin(
             }),
           ),
         );
-        bb.events.on("turn.failed", (e) => run(live(() => watchdog.onTurnFailed(e))));
+        bb.events.on("turn.failed", (e) =>
+          run(
+            live(async () => {
+              await watchdog.onTurnFailed(e);
+              // §36.4а С8 (PLUG-564): after the watchdog, inside enqueue.
+              await enqueue(() => keepAliveService.onTurnFailed(e));
+            }),
+          ),
+        );
         bb.events.on("interaction.pending", ({ thread, interaction }) =>
           run(live(() => watchdog.onInteractionPending(thread, interaction))),
         );
@@ -8428,6 +8459,8 @@ export async function createPlugin(
       now,
       isShadowProject: isShadowProjectId,
       onCoordinatorAction: (tid) => watchdog.markCoordinatorAction(tid),
+      handoffReminder: (threadId: string, text: string) =>
+      keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
     });
 
   // §39 (r34.43, PLUG-510): first-class architect ↔ orchestrator peer channel
@@ -8550,6 +8583,7 @@ export async function createPlugin(
         keepAliveService.getUsageErrors(),
         t,
         currentSettings as Record<string, unknown>,
+        now(),
       ),
     };
   };
