@@ -2425,8 +2425,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       const turnStarted = task?.started ?? Date.now();
       const turnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
       const sessionCapAt = task?.sessionCapAt ?? (turnStarted + SESSION_CAP_MS);
-      const waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+      let waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
       let attempts = 0;
+      // AI Studio accounts that turned out not to offer the model. Finding that out costs one
+      // page visit and closes the model there, so it does not use up the turn's attempts.
+      let modelMisses = 0;
       let stallRetries = 0;
       let refusalRestarted = false;
       let excludeBackendId = null;
@@ -3658,6 +3661,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activeAttempt = null;
           activePromptSessionId = null;
           attempts += 1;
+          if (STUDIO && cls.category === "model-missing") {
+            modelMisses += 1;
+            // The wait for a busy account starts after the accounts without the model, not before them.
+            waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+          }
 
           if (!task && s.convId && !chatRestarted && !streamedAny && cls.rotatable &&
               cls.category !== "site-unavailable" && // an overloaded site refuses every account
@@ -3670,7 +3678,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (STUDIO) {
             const canRotate = cls.rotatable && !studioAlternate && !s.convId && !streamedAny &&
               err?.code !== "WEB_GEMINI_CONVERSATION_LOST" && profile.account === "auto" &&
-              attempts < maxAttempts && cooled !== "breaker";
+              attempts - modelMisses < maxAttempts && cooled !== "breaker";
             if (!canRotate) throw err;
             studioAlternate = cls.category === "site-unavailable";
             s.backend = null;

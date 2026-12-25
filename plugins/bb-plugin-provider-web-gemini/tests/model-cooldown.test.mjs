@@ -131,6 +131,33 @@ test("a missing model on a turn rotates without parking the account on both site
   }
 });
 
+test("AI Studio passes every account without the model and answers on the one that has it", async (t) => {
+  const missing = `({ accountId }) => {
+    if (accountId !== "e") throw new AiStudioError("blocked", "Unlock Gemini Neon close", { code: "WEB_GEMINI_AISTUDIO_MODEL_MISSING" });
+    return { text: "ok from " + accountId };
+  }`;
+  const mock = await studioServer(t, { accounts: ["a", "b", "c", "d", "e"], env: { WEB_GEMINI_SITE: "aistudio" }, model: missing });
+  writeFileSync(join(mock.state, "accounts-state.json"), JSON.stringify({ accounts: { e: { lastUsedMs: Date.now() } }, leases: {} }));
+  const response = await mock.prompt(await mock.newSession(), "hello");
+  assert.ok(response.result, JSON.stringify(response.error));
+  assert.deepEqual(mock.requests().map(({ accountId }) => accountId), ["a", "b", "c", "d", "e"]);
+  for (const id of ["a", "b", "c", "d"]) {
+    const health = mock.ledger().accounts[id].sites.aistudio;
+    assert.ok(Object.values(health.modelCooldowns)[0] > Date.now() + 5 * HOUR, id + ": the model is cooled");
+    assert.ok(!health.parkedReason && !(health.cooldownUntilMs > Date.now()), id + ": the account stays in the pool");
+  }
+});
+
+test("AI Studio stops with the model error when no account has the model", async (t) => {
+  const mock = await studioServer(t, {
+    accounts: ["a", "b", "c", "d"], env: { WEB_GEMINI_SITE: "aistudio" },
+    model: `() => { throw new AiStudioError("blocked", "Unlock Gemini Neon close", { code: "WEB_GEMINI_AISTUDIO_MODEL_MISSING" }); }`,
+  });
+  const response = await mock.prompt(await mock.newSession(), "hello");
+  assert.match(response.error?.message ?? "", /model not offered/);
+  assert.deepEqual(mock.requests().map(({ accountId }) => accountId).sort(), ["a", "b", "c", "d"]);
+});
+
 test("a pinned account in cooldown is not a site error", async (t) => {
   const until = Date.now() + HOUR;
   for (const task of [false, true]) {
