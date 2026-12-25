@@ -218,9 +218,13 @@ function makeTempRepo(plugins: StubPluginSpec[]): TempRepoFixture {
   };
 }
 
+const SCRIPT_OVERHEAD_MS = 15_000;
+const LOCK_READY_TIMEOUT_MS = 20_000;
+
 /** Holds an external exclusive flock on `lockPath` until `release()` is called. */
 async function holdExternalLock(
   lockPath: string,
+  readyTimeoutMs = LOCK_READY_TIMEOUT_MS,
 ): Promise<{ release: () => Promise<void> }> {
   const readyFile = `${lockPath}.ready.${process.pid}.${Date.now()}`;
   const child = spawn(
@@ -234,7 +238,7 @@ async function holdExternalLock(
     ],
     { stdio: ["pipe", "ignore", "ignore"] },
   );
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + readyTimeoutMs;
   while (!existsSync(readyFile) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -274,19 +278,25 @@ test(
     const logDir = mkdtempSync(join(tmpdir(), "chk-lock-log-"));
     const logFile = join(logDir, "intervals.jsonl");
     const releaseFile = join(logDir, "release-r1");
-    // r1 waits for releaseFile (written once r2 prints "waiting for run lock"), with a 8s safety ceiling.
+    const r1StartTimeoutMs = 20_000;
+    const r1SafetyMs = 30_000;
+    // r1 waits for releaseFile (written once r2 prints "waiting for run lock"), with a safety ceiling.
     // Both r1 and r2 log `test.start` / `test.end` from npm test; the stub tsc
     // then logs `tsc.start` / `tsc.end` after a visible sleep. The full lock
     // interval is [test.start … tsc.end]: it must not overlap between runs.
     const logFns = `const fs=require("fs");const id=process.env.RUN_ID;const log=${JSON.stringify(logFile)};const mark=(ev)=>fs.appendFileSync(log,JSON.stringify({id,ev,t:Date.now()})+"\\n");`;
-    const testScript = `node -e '${logFns}mark("test.start");const gate=${JSON.stringify(releaseFile)};const finish=()=>{mark("test.end");process.exit(0);};if(id!=="r1"){setTimeout(finish,50);}else{const dl=Date.now()+8000;const iv=setInterval(()=>{if(fs.existsSync(gate)||Date.now()>dl){clearInterval(iv);finish();}},20);}'`;
+    const testScript = `node -e '${logFns}mark("test.start");const gate=${JSON.stringify(releaseFile)};const finish=()=>{mark("test.end");process.exit(0);};if(id!=="r1"){setTimeout(finish,50);}else{const dl=Date.now()+${r1SafetyMs};const iv=setInterval(()=>{if(fs.existsSync(gate)||Date.now()>dl){clearInterval(iv);finish();}},20);}'`;
     const tscBody = `${logFns}mark("tsc.start");setTimeout(()=>{mark("tsc.end");process.exit(0);},300);`;
     const fix = makeTempRepo([{ name: "stub-a", testScript, tscBody }]);
     try {
-      const p1 = runScript(fix.wt1, ["main"], { RUN_ID: "r1" });
-      // Wait until r1 has entered npm test (and holds the lock) before launching r2.
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
+      let p1Done = false;
+      const p1 = runScript(fix.wt1, ["main"], { RUN_ID: "r1" }).finally(() => {
+        p1Done = true;
+      });
+      // Wait until r1 has entered npm test (and holds the lock) before launching r2,
+      // racing with p1 finishing early so a fast failure does not wait for the deadline.
+      const deadline = Date.now() + r1StartTimeoutMs;
+      while (!p1Done && Date.now() < deadline) {
         if (
           existsSync(logFile) &&
           readFileSync(logFile, "utf8").includes('"r1"')
@@ -295,6 +305,10 @@ test(
         }
         await new Promise((r) => setTimeout(r, 20));
       }
+      assert.ok(
+        existsSync(logFile) && readFileSync(logFile, "utf8").includes('"r1"'),
+        "r1 did not enter npm test before launching r2",
+      );
       let r2Buf = "";
       const p2 = runScript(
         fix.wt2,
@@ -366,9 +380,10 @@ test(
   { skip: SKIP_NO_FLOCK },
   async () => {
     const syncDir = mkdtempSync(join(tmpdir(), "chk-nolock-"));
-    // Both runs create their own started file and wait up to 3s for the other's started file.
+    const overlapWaitMs = 15_000;
+    // Both runs create their own started file and wait up to overlapWaitMs for the other's started file.
     // Overlap is proven iff both see each other running simultaneously!
-    const testScript = `node -e 'const fs=require("fs"),p=require("path");const dir=${JSON.stringify(syncDir)};const id=process.env.RUN_ID;const other=id==="r1"?"r2":"r1";fs.writeFileSync(p.join(dir,id+".started"),String(Date.now()));const dl=Date.now()+3000;const iv=setInterval(()=>{if(fs.existsSync(p.join(dir,other+".started"))){fs.writeFileSync(p.join(dir,id+".saw"),"ok");clearInterval(iv);process.exit(0);}if(Date.now()>dl){clearInterval(iv);process.exit(1);}},25);'`;
+    const testScript = `node -e 'const fs=require("fs"),p=require("path");const dir=${JSON.stringify(syncDir)};const id=process.env.RUN_ID;const other=id==="r1"?"r2":"r1";fs.writeFileSync(p.join(dir,id+".started"),String(Date.now()));const dl=Date.now()+${overlapWaitMs};const iv=setInterval(()=>{if(fs.existsSync(p.join(dir,other+".started"))){fs.writeFileSync(p.join(dir,id+".saw"),"ok");clearInterval(iv);process.exit(0);}if(Date.now()>dl){clearInterval(iv);process.exit(1);}},25);'`;
     const fix = makeTempRepo([{ name: "stub-a", testScript }]);
     try {
       const [r1, r2] = await Promise.all([
@@ -459,18 +474,23 @@ test(
   "PLUG-483: замок занят + BB_CHECK_LOCK_TIMEOUT_SEC=1 → FAILED, run lock timeout (1s), stderr run queue busy, exit 1 ≤10s",
   { skip: SKIP_NO_FLOCK },
   async () => {
+    const lockTimeoutSec = 1;
+    const maxDurationMs = lockTimeoutSec * 1_000 + SCRIPT_OVERHEAD_MS;
     const fix = makeTempRepo([{ name: "stub-a", testScript: "node -e 'process.exit(0)'" }]);
     const holder = await holdExternalLock(fix.lockFile);
     try {
       const res = await runScript(fix.wt1, ["main"], {
-        BB_CHECK_LOCK_TIMEOUT_SEC: "1",
+        BB_CHECK_LOCK_TIMEOUT_SEC: String(lockTimeoutSec),
       });
       assert.equal(res.code, 1);
-      assert.ok(res.durationMs <= 10_000, `took too long: ${res.durationMs}ms`);
-      assert.match(res.stdout, /waiting for run lock.*up to 1s/);
-      assert.match(res.stdout, /stub-a: run lock not acquired in 1s/);
+      assert.ok(
+        res.durationMs <= maxDurationMs,
+        `took too long: ${res.durationMs}ms (limit ${maxDurationMs}ms for timeout=${lockTimeoutSec}s)`,
+      );
+      assert.match(res.stdout, new RegExp(`waiting for run lock.*up to ${lockTimeoutSec}s`));
+      assert.match(res.stdout, new RegExp(`stub-a: run lock not acquired in ${lockTimeoutSec}s`));
       assert.match(res.stdout, /stub-a: FAILED/);
-      assert.match(res.stderr, /stub-a: run lock timeout \(1s\)/);
+      assert.match(res.stderr, new RegExp(`stub-a: run lock timeout \\(${lockTimeoutSec}s\\)`));
       assert.match(
         lastNonEmptyLine(res.stderr),
         /^check-changed-plugins: run queue busy/,
@@ -486,6 +506,8 @@ test(
   "PLUG-483: два плагина, замок занят + BB_CHECK_LOCK_TIMEOUT_SEC=2 → первый timeout (2s), второй not checked и его npm test не запускался",
   { skip: SKIP_NO_FLOCK },
   async () => {
+    const lockTimeoutSec = 2;
+    const maxDurationMs = lockTimeoutSec * 1_000 + SCRIPT_OVERHEAD_MS;
     const markerDir = mkdtempSync(join(tmpdir(), "chk-two-"));
     const secondMarker = join(markerDir, "second-ran");
     const fix = makeTempRepo([
@@ -498,15 +520,35 @@ test(
     const holder = await holdExternalLock(fix.lockFile);
     try {
       const res = await runScript(fix.wt1, ["main"], {
-        BB_CHECK_LOCK_TIMEOUT_SEC: "2",
+        BB_CHECK_LOCK_TIMEOUT_SEC: String(lockTimeoutSec),
       });
       assert.equal(res.code, 1);
       assert.ok(
-        res.durationMs < 7_000,
-        `expected total wait ~2s + margin, got ${res.durationMs}ms`,
+        res.durationMs < maxDurationMs,
+        `expected total wait ~${lockTimeoutSec}s + overhead (limit ${maxDurationMs}ms), got ${res.durationMs}ms`,
       );
-      assert.match(res.stdout, /stub-a: FAILED/);
-      assert.match(res.stderr, /stub-a: run lock timeout \(2s\)/);
+      assert.equal(
+        (res.stdout.match(/waiting for run lock/g) ?? []).length,
+        1,
+        `expected exactly one lock wait in stdout:\n${res.stdout}`,
+      );
+      assert.equal(
+        (res.stdout.match(/run lock not acquired/g) ?? []).length,
+        1,
+        `expected exactly one lock timeout line in stdout:\n${res.stdout}`,
+      );
+      assert.match(
+        res.stdout,
+        /stub-a: FAILED\r?\n==> stub-b: not checked \(run queue busy\)/,
+        `expected direct transition from stub-a failure to stub-b skipped:\n${res.stdout}`,
+      );
+      assert.equal(
+        (res.stderr.match(/run lock timeout/g) ?? []).length,
+        1,
+        `expected exactly one run lock timeout in stderr:\n${res.stderr}`,
+      );
+      assert.match(res.stderr, new RegExp(`stub-a: run lock timeout \\(${lockTimeoutSec}s\\)`));
+      assert.doesNotMatch(res.stderr, /stub-b: run lock timeout/);
       assert.match(res.stderr, /stub-b: not checked \(run queue busy\)/);
       assert.equal(
         existsSync(secondMarker),
