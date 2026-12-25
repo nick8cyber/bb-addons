@@ -77,10 +77,29 @@ function initRepo(prefix = "plug563-"): string {
   return dir;
 }
 
+// PLUG-576 §44.6 п.8 (о): режим «запись из миграции». Договор пишется до миграции
+// task_spec_accepted_ranges, запись диапазона создаёт сама миграция; случаи п.7 (а)–(м)
+// должны дать прежние исходы. Включается из tests/spec-gate-plug576.test.ts.
+const RANGES_VIA_MIGRATION = process.env.PLUG576_RANGES_VIA_MIGRATION === "1";
+const RANGES_MIG_IDX = MIGRATIONS.findIndex((m) =>
+  m.includes("CREATE TABLE IF NOT EXISTS task_spec_accepted_ranges"),
+);
+const pendingRangesMigration = new WeakMap<DelegationStore, () => void>();
+let migratedRangeRecords = 0;
+
 function makeStore(): DelegationStore {
   const db = new Database(":memory:");
-  for (const m of MIGRATIONS) db.exec(m);
-  return new DelegationStore(db);
+  if (!RANGES_VIA_MIGRATION) {
+    for (const m of MIGRATIONS) db.exec(m);
+    return new DelegationStore(db);
+  }
+  assert.ok(RANGES_MIG_IDX > 0, "migration for task_spec_accepted_ranges must exist");
+  for (const m of MIGRATIONS.slice(0, RANGES_MIG_IDX)) db.exec(m);
+  const store = new DelegationStore(db);
+  pendingRangesMigration.set(store, () => {
+    for (const m of MIGRATIONS.slice(RANGES_MIG_IDX)) db.exec(m);
+  });
+  return store;
 }
 
 function seedContract(
@@ -115,6 +134,23 @@ function seedContract(
     approvalId: `appr:proj-demo:${taskKey}:${opts.specSha}:1`,
     preparedBaseSha: opts.preparedBaseSha ?? null,
   });
+  const runMigration = pendingRangesMigration.get(store);
+  if (runMigration) {
+    pendingRangesMigration.delete(store);
+    runMigration();
+    const ranges = store.listSpecAcceptedRanges(taskKey);
+    const prepared = (opts.preparedBaseSha ?? "").trim();
+    if ((opts.kind ?? "behavior_change") === "behavior_change" && prepared && opts.specSha.trim()) {
+      assert.equal(ranges.length, 1, "migration must create exactly one accepted range");
+      assert.equal(ranges[0]!.seq, 1);
+      assert.equal(ranges[0]!.base_sha, opts.preparedBaseSha);
+      assert.equal(ranges[0]!.spec_sha, opts.specSha);
+      assert.equal(ranges[0]!.window_outcome, null);
+      migratedRangeRecords += 1;
+    } else {
+      assert.equal(ranges.length, 0, "migration must not create a range");
+    }
+  }
 }
 
 async function captureSpecGateErr(p: Promise<unknown>): Promise<OrchestratorError> {
@@ -1307,3 +1343,9 @@ test("PLUG-563 §44.1 п.7.4: настройки git (diff.interHunkContext=3 и
   }
 });
 
+if (RANGES_VIA_MIGRATION) {
+  // Идёт последним: проверяет, что прогон шёл с записями, созданными миграцией.
+  test("PLUG-576 §44.6 п.8 (о): прогон п.7 шёл с записями диапазона из миграции", () => {
+    assert.ok(migratedRangeRecords >= 10, `записей из миграции: ${migratedRangeRecords}`);
+  });
+}

@@ -8,9 +8,10 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
 import { createCmd, type CmdRunner } from "../src/cmd.js";
@@ -898,6 +899,27 @@ test("PLUG-576 §44.6 п.8 (е): materialize и runApprove (правка) доб
   assert.equal(ranges[1]!.seq, 2);
   assert.equal(ranges[1]!.base_sha, b2);
   assert.equal(ranges[1]!.spec_sha, s2);
+
+  // seq 1 через materialize, seq 2 — принятие правки спеки после кода через runApprove
+  const storeApprove = makeStore();
+  seedTask(storeApprove, { taskKey: "DEMO-E2", route: "feature", confirmationMode: "auto" });
+  assert.equal(
+    await materializeSpecAcceptance(storeApprove, cmd, { taskKey: "DEMO-E2", repo, baseSha: b1, headSha: s1, specPaths: [DOC_PATH], round: 1 }),
+    true,
+  );
+  insertDoneSpecReview(storeApprove, "DEMO-E2", b2, s2, "shown 1");
+  await approveManualAmend(storeApprove, cmd, repo, "DEMO-E2", b2, s1, s2);
+  assert.deepEqual(
+    storeApprove.listSpecAcceptedRanges("DEMO-E2").map((r) => [r.seq, r.base_sha, r.spec_sha, r.window_outcome]),
+    [
+      [1, b1, s1, null],
+      [2, b2, s2, "shown 1"],
+    ],
+  );
+  assert.equal(storeApprove.getSpecContract("DEMO-E2")!.spec_sha, s2);
+  // Повторное принятие той же пары через runApprove запись не добавляет
+  await approveManualAmend(storeApprove, cmd, repo, "DEMO-E2", b2, s1, s2);
+  assert.equal(storeApprove.listSpecAcceptedRanges("DEMO-E2").length, 2);
 
   // Gate contract synthesis (pendingContractToSave) adds NO range
   const storeSyn = makeStore();
@@ -2035,6 +2057,43 @@ test("PLUG-576 §44.6 п.8 (о): миграция task_spec_accepted_ranges за
   db.close();
 });
 
+test("PLUG-576 §44.6 п.8 (о): случаи п.7 (а)–(м) с записью из миграции (договор до миграции, git) дают прежние исходы", () => {
+  // Тесты п.7 (tests/spec-gate-plug563.test.ts) в режиме PLUG576_RANGES_VIA_MIGRATION=1:
+  // договор пишется в базу до миграции task_spec_accepted_ranges, запись диапазона создаёт
+  // сама миграция (проверяется в seedContract), исходы гейта до кода и docs-gate — прежние.
+  const pluginRoot = fileURLToPath(new URL("..", import.meta.url));
+  // NODE_TEST_CONTEXT запрещает вложенный запуск раннера — дочернему процессу он не передаётся.
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, PLUG576_RANGES_VIA_MIGRATION: "1" };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const res = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--import",
+      "./tests/register-hooks.ts",
+      "--test",
+      "--test-reporter=tap",
+      "tests/spec-gate-plug563.test.ts",
+    ],
+    {
+      cwd: pluginRoot,
+      encoding: "utf8",
+      env: childEnv,
+      timeout: 300_000,
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  );
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  const count = (name: string) => Number(new RegExp(`^# ${name} (\\d+)$`, "m").exec(out)?.[1] ?? NaN);
+  assert.equal(res.status, 0, out.slice(-4000));
+  assert.equal(count("fail"), 0, out.slice(-4000));
+  assert.ok(count("pass") >= 14, `ожидалось не меньше 14 тестов, ${out.slice(-2000)}`);
+  assert.match(out, /^ok \d+ - PLUG-576 §44\.6 п\.8 \(о\): прогон п\.7 шёл с записями диапазона из миграции$/m);
+  for (const c of ["(а, м)", "(б)", "(в)", "(г)", "(д)", "(е)", "(ж)", "(з)", "(и)", "(л)"]) {
+    assert.ok(out.includes(`ok `) && out.includes(`§44.6 п.7 ${c}`), `нет случая п.7 ${c} в прогоне`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // (п): ручной режим (А1–А3)
 // ---------------------------------------------------------------------------
@@ -2491,4 +2550,513 @@ test("PLUG-576 §44.6 п.8 (р): узкое исключение release §2 п.
   );
   assert.ok(gateSelLogs.includes("orchestrator: spec-in-target gate DEMO-1: strict (git-error)"));
   assert.doesNotMatch(gateSelErr.message, /git-error/, "gate falls back to strict path");
+
+  // 3) Журнал узкого исключения при B ≠ specSha (п.8.5): участвующий диапазон путь не менял →
+  //    строка accepted-ranges-intact; сбой git diff по диапазону → строка refused git-error.
+  git(repo, ["checkout", "-b", "r1-doc-only", b1]);
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "r1 edits DOC_PATH only"]);
+  const s1Doc = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["checkout", "-b", "r2-doc-only", s1Doc]);
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1 + S4_R2_ADD);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "r2 edits DOC_PATH only"]);
+  const s2Doc = git(repo, ["rev-parse", "HEAD"]);
+
+  const storeLog = makeStore();
+  seedTask(storeLog);
+  storeLog.saveSpecContract({
+    taskKey: "DEMO-1",
+    projectId: "proj-demo",
+    kind: "behavior_change",
+    specPath: `${DOC_PATH}, ${OTHER_DOC_PATH}`,
+    specSha: s2Doc,
+    approvalId: `appr:proj-demo:DEMO-1:${s2Doc}:2`,
+    preparedBaseSha: s1Doc,
+  });
+  storeLog.addSpecAcceptedRange({ taskKey: "DEMO-1", baseSha: b1, specSha: s1Doc });
+  storeLog.addSpecAcceptedRange({ taskKey: "DEMO-1", baseSha: s1Doc, specSha: s2Doc });
+
+  git(repo, ["checkout", "-b", "main-log", s1Doc]);
+  removeRel(repo, OTHER_DOC_PATH);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "target deletes OTHER_DOC_PATH untouched by task"]);
+  const mainLog = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", mainLog]);
+  git(repo, ["checkout", "-b", "merge-log", s2Doc]);
+  git(repo, ["merge", "--no-ff", "main-log", "-m", "merge main-log"]);
+  const mergedLog = git(repo, ["rev-parse", "HEAD"]);
+  writeRel(repo, "src/app.ts", "export const r = 4;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "code"]);
+  const pubLog = git(repo, ["rev-parse", "HEAD"]);
+
+  const intactLogs: string[] = [];
+  await runBothGates({
+    store: storeLog,
+    cmd,
+    repo,
+    currentBaseSha: mergedLog,
+    publishedSha: pubLog,
+    remoteBaseSha: mainLog,
+    logLines: intactLogs,
+    expectOk: true,
+  });
+  for (const kind of ["gate", "docs-gate"]) {
+    assert.equal(
+      intactLogs.filter((l) => l === `orchestrator: spec-in-target ${kind} DEMO-1 ${OTHER_DOC_PATH}: accepted-ranges-intact`).length,
+      1,
+      intactLogs.join("\n"),
+    );
+  }
+
+  const failDiffCmd: CmdRunner = {
+    run: async (file, args, opts) => {
+      if (
+        file === "git" &&
+        args[0] === "diff" &&
+        args[1] === "--quiet" &&
+        args.includes(b1) &&
+        args[args.length - 2] === "--" &&
+        args[args.length - 1] === `:(literal)${OTHER_DOC_PATH}`
+      ) {
+        return { exitCode: 128, stdout: "", stderr: "simulated git diff failure", timedOut: false };
+      }
+      return cmd.run(file, args, opts);
+    },
+  };
+  const diffErrLogs: string[] = [];
+  const docsDiffErr = await captureErr(
+    verifyReleaseDocumentsGate({
+      taskKey: "DEMO-1",
+      store: storeLog,
+      cmd: failDiffCmd,
+      repoRoot: repo,
+      publishedSha: pubLog,
+      remoteBaseSha: mainLog,
+      workGraphMode: "strict",
+      project: { target: { branch: "main" } } as any,
+      log: { info: (m) => diffErrLogs.push(m) },
+    }),
+  );
+  assert.match(docsDiffErr.message, /git-error/);
+  const gateDiffErr = await captureErr(
+    verifySpecBeforeCodeGate({
+      taskKey: "DEMO-1",
+      role: "executor",
+      noCode: false,
+      level: "medium",
+      store: storeLog,
+      cmd: failDiffCmd,
+      repoRoot: repo,
+      baseSha: mergedLog,
+      workGraphMode: "strict",
+      project: { target: { branch: "main" } } as any,
+      log: { info: (m) => diffErrLogs.push(m) },
+    }),
+  );
+  assert.match(gateDiffErr.message, new RegExp(OTHER_DOC_PATH));
+  for (const kind of ["gate", "docs-gate"]) {
+    assert.ok(
+      diffErrLogs.includes(`orchestrator: spec-in-target ${kind} DEMO-1 ${OTHER_DOC_PATH}: refused git-error`),
+      diffErrLogs.join("\n"),
+    );
+    assert.ok(
+      !diffErrLogs.includes(`orchestrator: spec-in-target ${kind} DEMO-1 ${OTHER_DOC_PATH}: accepted-ranges-intact`),
+      diffErrLogs.join("\n"),
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (п) дополнение: Д1 и Д2 в ручном режиме, А3 derived как первая редакция,
+// спека в цели с пригодным preparedBaseSha договора приёмки, auto + ручной approve одной пары
+// ---------------------------------------------------------------------------
+function insertDoneSpecReview(
+  store: DelegationStore,
+  taskKey: string,
+  baseSha: string,
+  headSha: string,
+  outcome = "clean",
+): void {
+  const row = store.insert({
+    taskKey,
+    projectId: "proj-demo",
+    coordinatorThreadId: "coord-demo",
+    level: "review",
+    route: "rev",
+    preset: "rev-preset",
+    provider: "demo",
+    round: 1,
+    continueFrom: headSha,
+    attach: JSON.stringify({
+      kind: "spec_review",
+      taskKey,
+      projectId: "proj-demo",
+      baseSha,
+      headSha,
+      specPaths: [DOC_PATH],
+      acceptedWindow: { contractSpecSha: baseSha, baseSha, outcome },
+      paths: [],
+      from: headSha,
+    }),
+  });
+  store.setStatus(row.id, "done");
+}
+
+async function approveManualPreCode(
+  store: DelegationStore,
+  cmd: CmdRunner,
+  repo: string,
+  taskKey: string,
+  specSha: string,
+  logLines?: string[],
+): Promise<void> {
+  store.updateTask(taskKey, {
+    node: "owner_gate",
+    status: "waiting_approval",
+    spec_sha: specSha,
+    payload: JSON.stringify({ gate_stage: "pre_code", kind: "behavior_change", spec_path: DOC_PATH }),
+  });
+  await asOwner(() =>
+    runApprove(taskKey, "ok", {
+      store,
+      ctx: { cwd: repo },
+      workGraphMode: "strict",
+      cmd,
+      repoRoot: repo,
+      log: logLines ? { info: (m: string) => logLines.push(m) } : undefined,
+    }),
+  );
+}
+
+async function approveManualAmend(
+  store: DelegationStore,
+  cmd: CmdRunner,
+  repo: string,
+  taskKey: string,
+  preSha: string,
+  previousSpecSha: string,
+  newSpecSha: string,
+): Promise<void> {
+  store.revokeSpecContractApproval(taskKey);
+  store.updateTask(taskKey, {
+    node: "owner_gate",
+    status: "waiting_approval",
+    spec_sha: newSpecSha,
+    payload: JSON.stringify({
+      gate_stage: "pre_code",
+      pre_spec_amend_sha: preSha,
+      previous_spec_sha: previousSpecSha,
+      spec_path: DOC_PATH,
+    }),
+  });
+  await asOwner(() =>
+    runApprove(taskKey, "ok", {
+      store,
+      ctx: { cwd: repo },
+      workGraphMode: "strict",
+      cmd,
+      repoRoot: repo,
+    }),
+  );
+}
+
+/**
+ * Две принятые редакции в ручном режиме: первая — А1 (approve после ревью) или
+ * А3 (approve без ревью, база выведена из git), вторая — правка спеки после кода
+ * через runApprove. Первая лежит на локальной main (s1), вторая — только в ветке задачи.
+ */
+async function buildManualTwoAcceptances(first: "review" | "derived") {
+  const repo = initRepo(`plug576-pm-${first}-`);
+  const cmd = createCmd();
+  const store = makeStore();
+  const taskKey = "DEMO-1";
+  seedTask(store, { taskKey, route: first === "review" ? "feature" : "simple", confirmationMode: "manual" });
+
+  writeRel(repo, DOC_PATH, BASE_TEXT);
+  writeRel(repo, "src/app.ts", "export const v = 0;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+  const b1 = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", b1]);
+
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "spec r1 (DEMO-1)"]);
+  const s1 = git(repo, ["rev-parse", "HEAD"]);
+
+  const firstLogs: string[] = [];
+  if (first === "review") {
+    store.saveSpecContract({
+      taskKey,
+      projectId: "proj-demo",
+      kind: "behavior_change",
+      specPath: DOC_PATH,
+      specSha: s1,
+      preparedBaseSha: null,
+    });
+    insertDoneSpecReview(store, taskKey, b1, s1);
+  }
+  await approveManualPreCode(store, cmd, repo, taskKey, s1, firstLogs);
+  assert.equal(store.getTask(taskKey)!.node, "code");
+  if (first === "derived") {
+    assert.ok(firstLogs.includes(`orchestrator: spec-accepted-range ${taskKey}: derived ${b1}`), firstLogs.join("\n"));
+  }
+  const afterFirst = store.listSpecAcceptedRanges(taskKey);
+  assert.equal(afterFirst.length, 1);
+  assert.equal(afterFirst[0]!.base_sha, b1);
+  assert.equal(afterFirst[0]!.spec_sha, s1);
+  assert.equal(afterFirst[0]!.window_outcome, first === "review" ? "clean" : null);
+
+  git(repo, ["checkout", "-b", "task/demo-1", s1]);
+  writeRel(repo, "src/app.ts", "export const v = 1;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "code 1"]);
+  const b2 = git(repo, ["rev-parse", "HEAD"]);
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1 + S4_R2_ADD);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "spec r2 amend (DEMO-1)"]);
+  const s2 = git(repo, ["rev-parse", "HEAD"]);
+
+  insertDoneSpecReview(store, taskKey, b2, s2, "shown 1");
+  await approveManualAmend(store, cmd, repo, taskKey, b2, s1, s2);
+  const ranges = store.listSpecAcceptedRanges(taskKey);
+  assert.deepEqual(
+    ranges.map((r) => [r.seq, r.base_sha, r.spec_sha, r.window_outcome]),
+    [
+      [1, b1, s1, first === "review" ? "clean" : null],
+      [2, b2, s2, "shown 1"],
+    ],
+  );
+  assert.equal(store.getSpecContract(taskKey)!.spec_sha, s2);
+  return { repo, cmd, store, taskKey, b1, s1, b2, s2 };
+}
+
+async function checkManualD2D1(fx: Awaited<ReturnType<typeof buildManualTwoAcceptances>>): Promise<void> {
+  const { repo, cmd, store, s1, s2 } = fx;
+
+  // Д2 (п.8 (а)): первая в цели, вторая только в ветке задачи; чужой переписал строку первой.
+  git(repo, ["checkout", "-b", "d2-main", s1]);
+  writeRel(repo, DOC_PATH, H_OTHER + S1 + S2 + S4_R1.replace("First rule 4b.", "FOREIGN REWRITE 4b."));
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "foreign rewrite of DEMO-1 r1 line (DEMO-2)"]);
+  const d2Main = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", d2Main]);
+  git(repo, ["checkout", "-b", "d2-task", s2]);
+  git(repo, ["merge", "--no-ff", "d2-main", "-m", "merge d2-main"]);
+  const d2Merged = git(repo, ["rev-parse", "HEAD"]);
+  writeRel(repo, "src/app.ts", "export const v = 2;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "code 2"]);
+  const d2Pub = git(repo, ["rev-parse", "HEAD"]);
+  const d2Logs: string[] = [];
+  const d2 = await runBothGates({
+    store,
+    cmd,
+    repo,
+    currentBaseSha: d2Merged,
+    publishedSha: d2Pub,
+    remoteBaseSha: d2Main,
+    logLines: d2Logs,
+    expectOk: false,
+    expectedReason: "accepted-block-missing",
+  });
+  assert.match(d2.gateErr!.message, /FOREIGN REWRITE 4b|First rule 4b/);
+  assert.ok(d2Logs.includes(`orchestrator: spec-in-target gate DEMO-1 ${DOC_PATH}: refused accepted-block-missing`), d2Logs.join("\n"));
+  assert.ok(d2Logs.includes(`orchestrator: spec-in-target docs-gate DEMO-1 ${DOC_PATH}: refused accepted-block-missing`), d2Logs.join("\n"));
+
+  // Д1 (п.8 (б)): обе в цели; чужой переписал строку первой, затем строку второй.
+  const d1Variant = async (branch: string, text: string) => {
+    git(repo, ["checkout", "-b", branch, s2]);
+    writeRel(repo, DOC_PATH, text);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", branch]);
+    const tip = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", "refs/remotes/origin/main", tip]);
+    writeRel(repo, "src/app.ts", `export const v = "${branch}";\n`);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", `code ${branch}`]);
+    const pub = git(repo, ["rev-parse", "HEAD"]);
+    const r = await runBothGates({
+      store,
+      cmd,
+      repo,
+      currentBaseSha: tip,
+      publishedSha: pub,
+      remoteBaseSha: tip,
+      expectOk: false,
+      expectedReason: "accepted-block-missing",
+    });
+    assert.match(r.docsErr!.message, new RegExp(`общая база ${s2}`));
+  };
+  await d1Variant("d1-r1-rewrite", H_OTHER + S1 + S2 + S4_R1.replace("First rule 4a.", "FOREIGN 4a.") + S4_R2_ADD);
+  await d1Variant("d1-r2-rewrite", H_OTHER + S1 + S2 + S4_R1 + S4_R2_ADD.replace("Second rule 4y.", "FOREIGN 4y."));
+
+  // Д1, чужой правит только свой раздел → проходит (запись не даёт ложного отказа).
+  git(repo, ["checkout", "-b", "d1-ok", s2]);
+  writeRel(repo, DOC_PATH, H_OTHER + S1 + S5_OTHER + "\n" + S2 + S4_R1 + S4_R2_ADD);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "foreign adds own section"]);
+  const okTip = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", okTip]);
+  writeRel(repo, "src/app.ts", "export const v = 9;\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "code ok"]);
+  const okPub = git(repo, ["rev-parse", "HEAD"]);
+  await runBothGates({ store, cmd, repo, currentBaseSha: okTip, publishedSha: okPub, remoteBaseSha: okTip, expectOk: true });
+}
+
+test("PLUG-576 §44.6 п.8 (п): Д1 и Д2 в ручном режиме (первая — А1 с ревью) → accepted-block-missing на обеих точках входа", async () => {
+  const fx = await buildManualTwoAcceptances("review");
+  await checkManualD2D1(fx);
+});
+
+test("PLUG-576 §44.6 п.8 (п): принятие без ревью (А3) даёт запись (merge-base, specSha); затем Д2 и Д1 → accepted-block-missing", async () => {
+  const fx = await buildManualTwoAcceptances("derived");
+  await checkManualD2D1(fx);
+});
+
+test("PLUG-576 §44.6 п.8 (п): спека уже в цели на момент принятия, в договоре приёмки пригодный preparedBaseSha → режим п.7 по этой базе", async () => {
+  const repo = initRepo("plug576-p-pb-");
+  const cmd = createCmd();
+
+  writeRel(repo, DOC_PATH, BASE_TEXT);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+  const b1 = git(repo, ["rev-parse", "HEAD"]);
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "spec r1 (DEMO-1)"]);
+  const s1 = git(repo, ["rev-parse", "HEAD"]);
+  // Спека уже в цели на момент принятия.
+  git(repo, ["update-ref", "refs/remotes/origin/main", s1]);
+
+  const runCase = async (preparedBaseSha: string | null) => {
+    const store = makeStore();
+    seedTask(store, { taskKey: "DEMO-1", route: "simple", confirmationMode: "manual" });
+    // Договор приёмки (без одобрения) с preparedBaseSha или без него.
+    store.saveSpecContract({
+      taskKey: "DEMO-1",
+      projectId: "proj-demo",
+      kind: "behavior_change",
+      specPath: DOC_PATH,
+      specSha: s1,
+      preparedBaseSha,
+    });
+    const logs: string[] = [];
+    await approveManualPreCode(store, cmd, repo, "DEMO-1", s1, logs);
+    assert.equal(store.getTask("DEMO-1")!.node, "code");
+    assert.equal(store.listSpecAcceptedRanges("DEMO-1").length, 0, "spec in target at approval → no record");
+    assert.ok(logs.includes("orchestrator: spec-accepted-range DEMO-1: unknown (no review)"), logs.join("\n"));
+    assert.equal(store.getSpecContract("DEMO-1")!.prepared_base_sha, preparedBaseSha);
+    return store;
+  };
+
+  const storePb = await runCase(b1);
+
+  // Чужой переписал строку нашего блока → accepted-block-missing (режим п.7 по базе b1).
+  const branchCase = (name: string, text: string) => {
+    git(repo, ["checkout", "-b", name, s1]);
+    writeRel(repo, DOC_PATH, text);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", name]);
+    const tip = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", "refs/remotes/origin/main", tip]);
+    writeRel(repo, "src/app.ts", `export const v = "${name}";\n`);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", `code ${name}`]);
+    return { tip, pub: git(repo, ["rev-parse", "HEAD"]) };
+  };
+  const bad = branchCase("pb-bad", H_OTHER + S1 + S2 + S4_R1.replace("First rule 4b.", "FOREIGN 4b."));
+  const badLogs: string[] = [];
+  await runBothGates({
+    store: storePb,
+    cmd,
+    repo,
+    currentBaseSha: bad.tip,
+    publishedSha: bad.pub,
+    remoteBaseSha: bad.tip,
+    logLines: badLogs,
+    expectOk: false,
+    expectedReason: "accepted-block-missing",
+  });
+  assert.ok(badLogs.includes(`orchestrator: spec-in-target gate DEMO-1 ${DOC_PATH}: refused accepted-block-missing`), badLogs.join("\n"));
+
+  // Чужой дописал свой раздел и сдвинул revision: → проходит.
+  const good = branchCase("pb-good", H_OTHER + S1 + S2 + S4_R1 + S5_OTHER);
+  await runBothGates({
+    store: storePb,
+    cmd,
+    repo,
+    currentBaseSha: good.tip,
+    publishedSha: good.pub,
+    remoteBaseSha: good.tip,
+    expectOk: true,
+  });
+
+  // Контроль: тот же случай без preparedBaseSha → docs-gate accepted-base-unknown, гейт до кода — строгий путь.
+  git(repo, ["update-ref", "refs/remotes/origin/main", s1]);
+  const storeNoPb = await runCase(null);
+  git(repo, ["update-ref", "refs/remotes/origin/main", good.tip]);
+  const noPbLogs: string[] = [];
+  const noPb = await runBothGates({
+    store: storeNoPb,
+    cmd,
+    repo,
+    currentBaseSha: good.tip,
+    publishedSha: good.pub,
+    remoteBaseSha: good.tip,
+    logLines: noPbLogs,
+    expectOk: false,
+  });
+  assert.match(noPb.docsErr!.message, /accepted-base-unknown/);
+  assert.doesNotMatch(noPb.gateErr!.message, /accepted-/);
+  assert.ok(noPbLogs.some((l) => l.startsWith("orchestrator: spec-in-target gate DEMO-1: strict (")), noPbLogs.join("\n"));
+});
+
+test("PLUG-576 §44.6 п.8 (п): auto (materialize) и ручной approve одной пары → ровно одна запись (оба порядка)", async () => {
+  const repo = initRepo("plug576-p-am-");
+  const cmd = createCmd();
+  writeRel(repo, DOC_PATH, BASE_TEXT);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+  const b1 = git(repo, ["rev-parse", "HEAD"]);
+  writeRel(repo, DOC_PATH, H_R1 + S1 + S2 + S4_R1);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "spec r1"]);
+  const s1 = git(repo, ["rev-parse", "HEAD"]);
+
+  // 1) Сначала auto (вердикт ревью), потом ручной approve той же пары.
+  const storeAutoFirst = makeStore();
+  seedTask(storeAutoFirst, { taskKey: "DEMO-1", route: "feature", confirmationMode: "auto" });
+  assert.equal(
+    await materializeSpecAcceptance(storeAutoFirst, cmd, { repo, baseSha: b1, headSha: s1, specPaths: [DOC_PATH] }),
+    true,
+  );
+  assert.equal(storeAutoFirst.listSpecAcceptedRanges("DEMO-1").length, 1);
+  await approveManualPreCode(storeAutoFirst, cmd, repo, "DEMO-1", s1);
+  assert.equal(storeAutoFirst.getTask("DEMO-1")!.node, "code");
+  const r1 = storeAutoFirst.listSpecAcceptedRanges("DEMO-1");
+  assert.deepEqual(r1.map((r) => [r.seq, r.base_sha, r.spec_sha]), [[1, b1, s1]]);
+
+  // 2) Сначала ручной approve (А1), потом auto той же пары.
+  const storeManualFirst = makeStore();
+  seedTask(storeManualFirst, { taskKey: "DEMO-1", route: "feature", confirmationMode: "auto" });
+  storeManualFirst.saveSpecContract({
+    taskKey: "DEMO-1",
+    projectId: "proj-demo",
+    kind: "behavior_change",
+    specPath: DOC_PATH,
+    specSha: s1,
+    preparedBaseSha: null,
+  });
+  insertDoneSpecReview(storeManualFirst, "DEMO-1", b1, s1);
+  await approveManualPreCode(storeManualFirst, cmd, repo, "DEMO-1", s1);
+  assert.equal(storeManualFirst.listSpecAcceptedRanges("DEMO-1").length, 1);
+  // Повторное принятие той же пары: materialize не добавляет запись (исход true/false не важен).
+  await materializeSpecAcceptance(storeManualFirst, cmd, { repo, baseSha: b1, headSha: s1, specPaths: [DOC_PATH] });
+  const r2 = storeManualFirst.listSpecAcceptedRanges("DEMO-1");
+  assert.deepEqual(r2.map((r) => [r.seq, r.base_sha, r.spec_sha]), [[1, b1, s1]]);
 });

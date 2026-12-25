@@ -8812,6 +8812,7 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
               cwd,
             );
             if (!pathDiff || gitCheckFailed(pathDiff)) {
+              logSpecInTargetRangesOutcome(specInTargetLog, docPath, "refused git-error");
               return {
                 ok: false,
                 reason: "git-error",
@@ -8822,6 +8823,11 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
               pathUntouched = false;
               break;
             }
+          }
+          if (pathUntouched && sel.ranges.length > 0) {
+            // §44.1 п.8.5 (PLUG-576): строка журнала при B ≠ contract.specSha, если участвовал
+            // хотя бы один диапазон; дальнейший исход этой строкой не пишется.
+            logSpecInTargetRangesOutcome(specInTargetLog, docPath, "accepted-ranges-intact");
           }
           if (!pathUntouched) {
             logSpecInTargetRangesOutcome(
