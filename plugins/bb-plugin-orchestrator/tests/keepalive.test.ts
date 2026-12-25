@@ -5087,6 +5087,40 @@ test("PLUG-564 (§36.4а HANDOFF п.4) ≥ 90% of W: one skipped per turn end", 
   assert.equal(keepAliveEvents(c, "keepalive.handoff").filter((e) => e.outcome === "skipped").length, 1);
 });
 
+test("PLUG-564 (§36.4а HANDOFF п.5) lost request: no turn for 30 minutes allows a second request only when idle with an empty queue", async () => {
+  for (const [label, queued, expectedAsks] of [
+    ["idle, empty queue", 0, 2],
+    ["idle, non-empty queue", 1, 1],
+  ] as const) {
+    const c = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(c, "a", "architect", T0, 450_000);
+    openWork564(c, "a");
+    c.advance(MIN);
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    await c.service.keepAlivePass();
+    assert.equal(asks564(c, "a"), 1, `${label}: first request`);
+    const firstAskAt = c.store.keepAliveGet("a")!.handoff_asked_at;
+    assert.equal(firstAskAt, c.now(), `${label}: first request timestamp`);
+
+    // 29 min later, no turn ended and no real request: still open (`stalled`).
+    c.advance(29 * MIN);
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    await c.service.keepAlivePass();
+    assert.equal(asks564(c, "a"), 1, `${label}: still open at 29 min`);
+    assert.equal(c.compacts.length, 0, `${label}: no compaction at 29 min`);
+
+    // 30 min after the first request, still warm (< 60 min cold), no turn ended and no real request.
+    c.advance(MIN);
+    c.threads.get("a")!.queuedMessageCount = queued;
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    await c.service.keepAlivePass();
+    assert.equal(asks564(c, "a"), expectedAsks, `${label}: at 30 min`);
+    assert.equal(c.compacts.length, 0, `${label}: no compaction at 30 min`);
+    assert.equal(c.store.keepAliveGet("a")!.handoff_asked_at, queued === 0 ? c.now() : firstAskAt, `${label}: handoff_asked_at`);
+    assert.equal(c.store.metaGet("keepalive_handoff_real:a"), undefined, `${label}: no real request recorded`);
+  }
+});
+
 test("PLUG-564 (§36.4а С8 п.4) no text to resend → owner notified, no «0 messages» resend", async () => {
   const ctx = createCtx({ profiles: prof564() });
   seed564(ctx, "orch", "orchestrator", T0, 1_500);
