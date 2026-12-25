@@ -560,6 +560,9 @@ export interface WatchdogDeps {
   /** §36.4а HANDOFF п.3 (PLUG-564): decorate a delegation result for an orchestrator/architect. */
   handoffReminder?(threadId: string, text: string): { text: string; accepted: (at?: number) => void };
   trackerStatusClient?: TrackerStatusClient;
+  /** §47.7 п.1 (PLUG-558): a coordinator thread confirmed gone (§46.1 or
+   * `deletedAt`) — the rebinder detaches it (never executors/helpers). */
+  markCoordinatorGone?(threadId: string): boolean | void;
   /** §5.7: data directory for coordinator handoff files. */
   experimentalDataDir?: string;
   /** §6.2–§6.4 (PLUG-486): external worker pool health service for remote quarantine pulls and checkpoints. */
@@ -1219,6 +1222,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       });
       decorated.accepted();
     } catch (e) {
+      // §47.7 п.1 (PLUG-558): a confirmed-gone coordinator is detached.
+      if (isThreadGoneError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
       log.warn?.(`orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`);
     }
   };
@@ -4309,6 +4314,18 @@ export function createWatchdog(deps: WatchdogDeps) {
       store.releaseResultClaim(fresh.id);
       return;
     }
+    // §47.7 п.1 (PLUG-558): a deleted coordinator (no thread or
+    // `deletedAt`) is detached and the claim released — the result stays
+    // undelivered and reaches the successor after the transfer. An
+    // archived coordinator keeps the pre-r34.69 behaviour (archive does
+    // not remove a coordinator, §47.1 п.1).
+    if ((!coord || coord.deletedAt) && deps.markCoordinatorGone) {
+      deps.markCoordinatorGone(fresh.coordinator_thread_id);
+      if (store.isRoleDetached(fresh.coordinator_thread_id)) {
+        store.releaseResultClaim(fresh.id);
+        return;
+      }
+    }
     if (!coord || coord.deletedAt || coord.archivedAt) {
       log.info?.(
         `orchestrator: delegation #${fresh.id} — coordinator gone, result dropped`,
@@ -4401,6 +4418,12 @@ ${specNextStep}` : "");
       decoratedResult.accepted();
     } catch (e) {
       store.releaseResultClaim(fresh.id);
+      // §47.7 п.1 (PLUG-558): confirmed absence on send — detach the
+      // coordinator; the result waits for the successor (no retry count).
+      if (isThreadGoneError(e) && deps.markCoordinatorGone) {
+        deps.markCoordinatorGone(coord.id);
+        if (store.isRoleDetached(coord.id)) return;
+      }
       await trackRetry(fresh, t("wd.deliverResult"), message(e));
       return;
     }
@@ -6720,6 +6743,70 @@ ${specNextStep}` : "");
     createTrackerStatusClient({ plugins: () => null, cli: deps.bbCli, log });
 
   /**
+   * §47.3 п.2 (PLUG-558): tracker statuses of quiet orphan keys in one batch
+   * over `lookupMany` (its limits: 64 keys per pass, 4 parallel reads).
+   * A fresh cache entry (10 min) is answered without a read; read results
+   * land in the same cache (stale-on-error as `reconcileUpstreamPass`).
+   * `done`/`canceled` → closed; another status, `missing`, `invalid-key` →
+   * open; `error`, `deferred`, an unread key → unknown.
+   */
+  const trackerTaskStatuses = async (
+    keys: readonly string[],
+  ): Promise<Map<string, "closed" | "open" | "unknown">> => {
+    const out = new Map<string, "closed" | "open" | "unknown">();
+    const isTerminal = (status: string | null | undefined) =>
+      status === "done" || status === "canceled";
+    const fromCache = (key: string): "closed" | "open" | "unknown" | null => {
+      const hit = trackerTaskStatusCache.get(key);
+      if (!hit || now() - hit.at >= TRACKER_CACHE_TTL_MS) return null;
+      if (isTerminal(hit.status)) return "closed";
+      return hit.error ? "unknown" : "open";
+    };
+    const toRead: string[] = [];
+    for (const key of new Set(keys)) {
+      const cached = fromCache(key);
+      if (cached) out.set(key, cached);
+      else toRead.push(key);
+    }
+    if (!toRead.length) return out;
+    let outcomes: Map<string, TrackerLookup>;
+    try {
+      outcomes = await trackerStatusClient.lookupMany(toRead, "watchdog");
+    } catch (e) {
+      log.warn?.(`orchestrator: tracker check: ${message(e)}`);
+      outcomes = new Map(toRead.map((key) => [key, { kind: "error", reason: "rpc" }]));
+    }
+    for (const key of toRead) {
+      const outcome = outcomes.get(key);
+      if (!outcome) {
+        out.set(key, "unknown");
+        continue;
+      }
+      if (outcome.kind === "found") {
+        trackerTaskStatusCache.set(key, { status: outcome.status, error: false, at: now() });
+        out.set(key, isTerminal(outcome.status) ? "closed" : "open");
+        continue;
+      }
+      if (outcome.kind === "missing" || outcome.kind === "invalid-key") {
+        trackerTaskStatusCache.set(key, { status: null, error: false, at: now() });
+        out.set(key, "open");
+        continue;
+      }
+      const cached = trackerTaskStatusCache.get(key);
+      const terminal = isTerminal(cached?.status);
+      if (outcome.kind === "error" || terminal) {
+        trackerTaskStatusCache.set(key, {
+          status: terminal ? cached!.status : null,
+          error: true,
+          at: now(),
+        });
+      }
+      out.set(key, terminal ? "closed" : "unknown");
+    }
+    return out;
+  };
+
+  /**
    * §5.6 (r34.1): one repository's upstream check — fetch the target
    * once, then for every pending `done` row decide `merged-upstream`
    * by ancestor or merge-tree equivalence (squash). Everything runs
@@ -8467,6 +8554,7 @@ ${specNextStep}` : "");
      * (delegate/merge) must not re-enter it. */
     markCoordinatorAction,
     trackerTaskClosed,
+    trackerTaskStatuses,
     /** §6.2 п.1 (PLUG-486): start periodic checkpoints for a running remote delegation. */
     startRemoteCheckpoints,
     /** Stop one remote delegation's checkpoint loop and await any in-flight pull. */

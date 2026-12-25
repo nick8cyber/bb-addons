@@ -1054,10 +1054,11 @@ test("PLUG-553 (И3) rebindProjectCoordinatorWork transfers project work includi
   assert.equal(store.helper(hNull.id)?.caller_thread_id, NEW);
   assert.equal(store.getTask("RB-Q1")?.coordinator_thread_id, NEW);
 
-  // Untouched: finished, other project, coordinator_worktrees.
+  // §47.5 / §47.9 п.11: the other project's delegation and queue task move
+  // to N with everything else; finished rows and coordinator_worktrees stay.
   assert.equal(store.get(delFinished.id)?.coordinator_thread_id, OLD);
-  assert.equal(store.get(delOther.id)?.coordinator_thread_id, OLD);
-  assert.equal(store.getTask("RB-Q2")?.coordinator_thread_id, OLD);
+  assert.equal(store.get(delOther.id)?.coordinator_thread_id, NEW);
+  assert.equal(store.getTask("RB-Q2")?.coordinator_thread_id, NEW);
   assert.equal(copies.byId(wt.id)?.coordinator_thread_id, OLD);
 
   // Helper threads reparented to NEW preserving parentNotifications = "stuck".
@@ -1097,11 +1098,12 @@ test("PLUG-553 (И3) rebindProjectCoordinatorWork transfers project work includi
   assert.equal(ev.project, PROJECT);
   assert.equal(ev.toThreadId, NEW);
   assert.deepEqual(ev.fromThreadIds, [OLD]);
-  assert.equal(ev.rebound.delegations, 3); // delAct + delDone + auditRow
+  assert.equal(ev.rebound.delegations, 4); // delAct + delDone + auditRow + delOther
   assert.equal(ev.rebound.releases, 1);
   assert.equal(ev.rebound.helpers, 2);
-  assert.equal(ev.rebound.tasks, 1);
+  assert.equal(ev.rebound.tasks, 2);
   assert.equal(ev.skippedNoProject, 0);
+  assert.equal(ev.via, "home-single");
 });
 
 test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegations, worktree-create candidate, no-coordinator/ambiguous/deferred, 60s reconcile dedup & pending helpers, parallel serialization, executor switch & role-active", async (t) => {
@@ -1167,6 +1169,22 @@ test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegatio
     now: () => now,
   });
 
+  // §47.9 п.11: an orphan without a home project (DTO projectId null,
+  // thread_facts empty) — no-coordinator with reason home-unknown, rows stay.
+  const homeless = await rebinder.rebindProjectCoordinatorWork({
+    projectId: PROJECT,
+    trigger: "reconcile",
+    threadId: null,
+  });
+  assert.equal(homeless.outcome, "no-coordinator");
+  assert.equal(homeless.reason, "home-unknown");
+  assert.equal(store.get(delP.id)?.coordinator_thread_id, ORPHAN);
+  assert.equal(store.helper(hUnknown.id)?.coordinator_thread_id, ORPHAN);
+  // The rest of the test: the orphan gets a home project, its removal is
+  // recorded (`role_removed:`), and WT_CAND holds unfinished work in it.
+  threads.set(ORPHAN, { ...threads.get(ORPHAN)!, projectId: PROJECT });
+  store.metaSet(`role_removed:${ORPHAN}`, String(now));
+
   // Transient error -> deferred.
   transientErr = true;
   const defRes = await rebinder.rebindProjectCoordinatorWork({
@@ -1198,6 +1216,7 @@ test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegatio
 
   // Remove CAND2 -> only worktree-create candidate WT_CAND remains -> parallel calls serialize & rebound once!
   store.setRoleManual(CAND2, "none", "ui", "owner");
+  store.metaSet(`role_removed:${CAND2}`, String(now));
   const [p1, p2] = await Promise.all([
     rebinder.rebindProjectCoordinatorWork({ projectId: PROJECT, trigger: "reconcile", threadId: null }),
     rebinder.rebindProjectCoordinatorWork({ projectId: PROJECT, trigger: "reconcile", threadId: null }),
@@ -1205,9 +1224,10 @@ test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegatio
   assert.equal(p1.outcome, "rebound");
   assert.equal(p2.outcome, "rebound");
   assert.equal(p1.toThreadId, WT_CAND);
-  assert.equal(p1.skippedNoProject, 1);
+  // §47.5 п.1: everything moves, the null-project helper included.
+  assert.equal(p1.skippedNoProject, 0);
   assert.equal(store.get(delP.id)?.coordinator_thread_id, WT_CAND);
-  assert.equal(store.helper(hUnknown.id)?.coordinator_thread_id, ORPHAN);
+  assert.equal(store.helper(hUnknown.id)?.coordinator_thread_id, WT_CAND);
   assert.equal(sends.filter((id) => id === WT_CAND).length, 1);
 
   // Empty detachedCoordinatorIds -> reconcile makes 0 threads.get calls!
@@ -1233,6 +1253,7 @@ test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegatio
 
   // No-coordinator -> assign orchestrator via owner CLI -> role-assigned rebind!
   store.setRoleManual(WT_CAND, "none", "ui", "owner");
+  store.metaSet(`role_removed:${WT_CAND}`, String(now));
   const delWait = store.insert({
     taskKey: "WAIT-1", coordinatorThreadId: WT_CAND, projectId: PROJECT, level: "simple", route: "r1", preset: "p1", provider: "agy",
   });
@@ -1434,6 +1455,9 @@ test("PLUG-553 (И1+И3) onRoleRemoved works with keepAlive disabled; reconcile 
       const OLD = `thr_old_${origin}`;
       const NEW = `thr_new_${origin}`;
       store.setThreadRole(OLD, "none", "owner");
+      // §47.9 п.11: direct role write without `role_removed:` — the fixture
+      // writes the mark with the current time; the new coordinator comes later.
+      store.metaSet(`role_removed:${OLD}`, String(AT));
       store.noteThreadSeen(OLD, AT, PROJECT, null);
 
       const doneDel = store.insert({
@@ -1533,6 +1557,11 @@ test("PLUG-553 (И1+И3) onRoleRemoved works with keepAlive disabled; reconcile 
       const ev = store.listEvents("coordinator.rebind").map((e) => JSON.parse(e.payload)).at(-1);
       assert.equal(ev.trigger, "reconcile");
       assert.equal(ev.outcome, "rebound");
+      // §47.8: the first rule that fired — the bb handoff pair for handoff/failover.
+      assert.equal(
+        ev.via,
+        origin === "handoff" || origin === "failover" ? "handoff-pair" : "home-single",
+      );
 
       // After rebind: watchdog delivers pending result to NEW and reissues release-audit from NEW!
       const deliveredTo: string[] = [];
@@ -1980,6 +2009,9 @@ test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves
   const HELPER_THR = "thr_chain_helper";
 
   store.setThreadRole(C1, "none", "owner");
+  // §47.9 п.11: a direct role write without `role_removed:` — the fixture
+  // writes the mark itself so the В2 day window applies.
+  store.metaSet(`role_removed:${C1}`, String(AT));
   store.setThreadRole(C2, "orchestrator", "owner");
   store.noteThreadSeen(C1, AT, PROJECT, null);
   store.noteThreadSeen(C2, AT, PROJECT, null);
@@ -2059,6 +2091,7 @@ test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves
 
   // Step 2: C2 -> C3 before reparent succeeded — pending mark must keep fromThreadId=C1.
   store.setThreadRole(C2, "none", "owner");
+  store.metaSet(`role_removed:${C2}`, String(AT));
   store.setThreadRole(C3, "orchestrator", "owner");
   const r2 = await rebinder.rebindProjectCoordinatorWork({
     projectId: PROJECT,
@@ -2720,6 +2753,17 @@ test("PLUG-557 (§46.3 п.3/4): deleted candidate without thread_facts.project_i
       assert.equal(store.threadFacts(DELETED_CAND)?.projectId ?? null, null);
       // Candidate 2: the single live visible root orchestrator of PROJECT.
       store.setThreadRole(LIVE_COORD, "orchestrator", "owner");
+      // §47.9 п.11: the live candidate meets the В2 condition — a delegation
+      // in the orphan's work project within the last 7 days.
+      store.insert({
+        taskKey: "PLUG-557-OWN",
+        coordinatorThreadId: LIVE_COORD,
+        projectId: PROJECT,
+        level: "simple",
+        route: "r1",
+        preset: "p1",
+        provider: "agy",
+      });
 
       const sends: string[] = [];
       const warnings: string[] = [];
@@ -2786,8 +2830,52 @@ test("PLUG-557 (§46.3 п.3/4): deleted candidate without thread_facts.project_i
       assert.equal(events[0]!.outcome, "rebound");
       assert.equal(events[0]!.candidates, 1);
       assert.equal(events[0]!.toThreadId, LIVE_COORD);
+      assert.equal((events[0] as { via?: string }).via, "home-single");
     });
   }
+
+  await t.test("§47.9 п.11: the same deleted candidate skipped, live candidate without the В2 condition -> needs-owner", async (t) => {
+    const { store } = makeDb(t);
+    const ORPHAN = "thr_orphan_557_n";
+    const DELETED_CAND = "thr_deleted_cand_557_n";
+    const LIVE_COORD = "thr_live_coord_557_n";
+    store.setThreadRole(ORPHAN, "none", "owner");
+    const del = store.insert({
+      taskKey: "PLUG-557-N", coordinatorThreadId: ORPHAN, projectId: PROJECT,
+      level: "simple", route: "r1", preset: "p1", provider: "agy",
+    });
+    store.setThreadRole(DELETED_CAND, "orchestrator", "owner");
+    store.setThreadRole(LIVE_COORD, "orchestrator", "owner");
+    const sends: string[] = [];
+    const rebinder = createCoordinatorRebinder({
+      store,
+      bbCli: { run: async () => ok() },
+      threads: {
+        get: async ({ threadId }) => {
+          if (threadId === DELETED_CAND) throw notFoundErr("thread_not_found");
+          if (threadId === LIVE_COORD || threadId === ORPHAN) {
+            return {
+              id: threadId, status: "idle", projectId: PROJECT, visibility: "visible",
+              parentThreadId: null, sourceThreadId: null, originPluginId: null, title: threadId === ORPHAN ? "Detached" : "Live",
+            };
+          }
+          throw notFoundErr();
+        },
+        send: async ({ threadId }) => { sends.push(threadId); return {}; },
+      },
+      now: () => AT,
+    });
+    const res = await rebinder.rebindProjectCoordinatorWork({ projectId: PROJECT, trigger: "reconcile", threadId: null });
+    assert.equal(res.outcome, "needs-owner");
+    assert.equal(res.reason, "candidate-unproven");
+    assert.equal(res.candidates, 1);
+    assert.equal(store.get(del.id)?.coordinator_thread_id, ORPHAN);
+    assert.deepEqual(sends, []);
+    assert.ok(store.metaGet(`orphan_since:${ORPHAN}`));
+    await rebinder.reconcileCoordinatorRebinds("reconcile");
+    const events = store.listEvents("coordinator.rebind").map((e) => JSON.parse(e.payload) as { outcome: string });
+    assert.equal(events.length, 1, "dedup per orphan");
+  });
 
   const transientCases: Array<{ label: string; makeErr: () => Error }> = [
     {

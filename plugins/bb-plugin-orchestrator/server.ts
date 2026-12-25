@@ -82,6 +82,7 @@ import {
   normalizeTaskKey,
   type CoordinatorWorktreeBind,
   type HandoffRoleMark,
+  type OrphanWorkRow,
   type RepoHostScope,
   type CoordinatorWorktreeRow,
   type DelegationRow,
@@ -775,19 +776,40 @@ export type RebindTrigger =
   | "startup"
   | "reconcile";
 
+/** §47.8 (PLUG-558): `needs-owner` — the single home candidate fails the
+ * owner's В2 condition; `nothing` — no work or only closed-task tails. */
+export type RebindOutcomeKind =
+  | "rebound"
+  | "no-coordinator"
+  | "ambiguous"
+  | "needs-owner"
+  | "deferred"
+  | "nothing";
+
+export type RebindReason = "home-unknown" | "candidate-unproven" | "tracker-unknown";
+
 export interface RebindOutcome {
-  outcome: "rebound" | "no-coordinator" | "ambiguous" | "deferred" | "nothing";
+  outcome: RebindOutcomeKind;
   toThreadId: string | null;
   fromThreadIds: string[];
   rebound: { delegations: number; releases: number; helpers: number; tasks: number };
   skippedNoProject: number;
+  /** §47.8: the rule that picked the target (`rebound` only). */
+  via?: "handoff-pair" | "home-single";
+  reason?: RebindReason;
+  candidates?: number;
+  skippedClosed?: number;
+  trackerUnknown?: number;
+  /** §47.1 п.4: the orphan's home project, `null` when unknown. */
+  projectId?: string | null;
 }
 
 export interface AfterRoleWriteInput {
   threadId: string;
   previous: string | null;
   role: string;
-  actor: "ui" | "cli" | "failover";
+  /** §47.7 п.1 (PLUG-558): `gone` — `markCoordinatorGone`. */
+  actor: "ui" | "cli" | "failover" | "gone";
 }
 
 interface PendingHelperRebindMark {
@@ -795,13 +817,158 @@ interface PendingHelperRebindMark {
   threadId: string;
   fromThreadId: string;
   toThreadId: string;
-  projectId: string;
+  /** §47.5 п.4: `null` — a helper without a project of an orphan whose
+   * home project is unknown. */
+  projectId: string | null;
 }
+
+/** §47.6 п.1 (PLUG-558): the `orphan_since:<C>` mark — everything the
+ * `status` block and the push need, so neither reads the SDK. */
+export interface OrphanMark {
+  since: number;
+  outcome: "ambiguous" | "no-coordinator" | "needs-owner" | "deferred";
+  reason?: RebindReason;
+  candidates: number;
+  taskKeys: string[];
+  counts: { delegations: number; releases: number; helpers: number; tasks: number };
+  freshAt: number;
+  title: string | null;
+  deleted: boolean;
+  archived: boolean | null;
+}
+
+/** §47.6 пп. 3, 5: the wait before `status` and push show an orphan. */
+export const ORPHAN_WAIT_MS = 10 * 60_000;
+/** §47.1 п.7: work newer than this is fresh. */
+export const ORPHAN_FRESH_MS = 7 * 24 * 60 * 60_000;
+/** §47.4 п.2 б: the role window before the old coordinator's removal. */
+const ORPHAN_ROLE_WINDOW_MS = 24 * 60 * 60_000;
 
 const ZERO_REBOUND = { delegations: 0, releases: 0, helpers: 0, tasks: 0 };
 
-/** §43.4 / §43.5 / §43.6 (PLUG-553): project-scoped coordinator work transfer,
- * periodic 60 s reconcile, and unified `afterRoleWrite` tail. */
+export function parseOrphanMark(raw: string | undefined): OrphanMark | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<OrphanMark>;
+    if (typeof v.since !== "number" || typeof v.outcome !== "string") return null;
+    return {
+      since: v.since,
+      outcome: v.outcome,
+      ...(v.reason ? { reason: v.reason } : {}),
+      candidates: typeof v.candidates === "number" ? v.candidates : 0,
+      taskKeys: Array.isArray(v.taskKeys) ? v.taskKeys.filter((k) => typeof k === "string") : [],
+      counts: { ...ZERO_REBOUND, ...(v.counts ?? {}) },
+      freshAt: typeof v.freshAt === "number" ? v.freshAt : 0,
+      title: typeof v.title === "string" ? v.title : null,
+      deleted: v.deleted === true,
+      archived: v.archived === true ? true : v.archived === false ? false : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** §47.6 п.3 / п.5: the one line for the owner — what waits, whose and how
+ * much. No command, no thread id, no advice. */
+export function orphanLine(mark: OrphanMark, t: T): string {
+  const title = mark.title?.trim();
+  const who = mark.deleted
+    ? t("orphan.deletedThread")
+    : title
+      ? title
+      : t("orphan.untitledThread");
+  const extra = mark.taskKeys.length - 10;
+  const keys =
+    mark.taskKeys.slice(0, 10).join(", ") +
+    (extra > 0 ? t("orphan.moreKeys", { n: extra }) : "");
+  return t("status.orphanLine", {
+    who,
+    archived: mark.archived === true ? t("orphan.archived") : "",
+    keys: keys || "—",
+    delegations: mark.counts.delegations,
+    releases: mark.counts.releases,
+    helpers: mark.counts.helpers,
+    tasks: mark.counts.tasks,
+  });
+}
+
+/** §47.1 п.7: the newest row of the orphan's waiting set (closed-task tails
+ * excluded — only keys of the mark and rows without a key), by the base. */
+export function orphanFreshAt(
+  store: DelegationStore,
+  threadId: string,
+  mark: Pick<OrphanMark, "taskKeys" | "freshAt">,
+): number {
+  const keys = new Set(mark.taskKeys);
+  let at = 0;
+  for (const r of store.orphanWorkRows(threadId)) {
+    if (r.taskKey && !keys.has(r.taskKey)) continue;
+    if (r.freshAt > at) at = r.freshAt;
+  }
+  return at || mark.freshAt;
+}
+
+export interface OrphanStatusEntry {
+  title: string | null;
+  deleted: boolean;
+  archived: boolean | null;
+  taskKeys: string[];
+  counts: OrphanMark["counts"];
+  since: number;
+  outcome: OrphanMark["outcome"];
+  reason: RebindReason | null;
+  fresh: boolean;
+  line: string;
+}
+
+/** §47.6 п.3 (PLUG-558): the «Работа ждёт нового координатора» block —
+ * marks older than 10 minutes, one entry per orphan, built from the mark
+ * and SQLite only. No thread id and no command field. */
+export function orphanStatusEntries(
+  store: DelegationStore,
+  nowMs: number,
+  t: T,
+): OrphanStatusEntry[] {
+  const out: Array<OrphanStatusEntry> = [];
+  for (const entry of store.metaListByPrefix("orphan_since:")) {
+    const mark = parseOrphanMark(entry.value);
+    if (!mark || nowMs - mark.since < ORPHAN_WAIT_MS) continue;
+    const threadId = entry.key.slice("orphan_since:".length);
+    out.push({
+      title: mark.title,
+      deleted: mark.deleted,
+      archived: mark.archived,
+      taskKeys: mark.taskKeys,
+      counts: mark.counts,
+      since: mark.since,
+      outcome: mark.outcome,
+      reason: mark.reason ?? null,
+      fresh: nowMs - orphanFreshAt(store, threadId, mark) <= ORPHAN_FRESH_MS,
+      line: orphanLine(mark, t),
+    });
+  }
+  return out.sort((a, b) => a.since - b.since);
+}
+
+type ThreadDto = KeepAliveThreadDto & { title?: string | null };
+type ThreadRead =
+  | { state: "ok"; dto: ThreadDto }
+  | { state: "gone"; dto?: ThreadDto }
+  | { state: "transient"; error: unknown };
+type ThreadReadCache = Map<string, ThreadRead>;
+
+type TargetChoice =
+  | { kind: "target"; id: string; via: "handoff-pair" | "home-single"; candidates: number }
+  | {
+      kind: "none";
+      outcome: OrphanMark["outcome"];
+      reason?: RebindReason;
+      candidates: number;
+    };
+
+/** §43.4–§43.6 (PLUG-553) and §47 (PLUG-558): orphan work transfer by
+ * thread, the 60 s pass over all orphans, the owner-facing orphan marks,
+ * push and the unified `afterRoleWrite` tail. */
 export function createCoordinatorRebinder(deps: {
   store: DelegationStore;
   bbCli: BbCli;
@@ -814,19 +981,29 @@ export function createCoordinatorRebinder(deps: {
     }): Promise<unknown>;
   };
   onRoleRemoved?: (threadId: string, at: number) => void;
+  /** §47.3 п.2: the watchdog's batch tracker read. Absent — every key `open`. */
+  trackerTaskStatuses?: (
+    keys: readonly string[],
+  ) => Promise<Map<string, "closed" | "open" | "unknown">>;
+  /** §47.6 п.5: the owner's thread the push opens (nothing is printed there). */
+  resolveAlertThreadId?: () => Promise<string | undefined>;
   t?: () => T;
   now?: () => number;
-  log?: { warn?(msg: string): void };
+  log?: { warn?(msg: string): void; info?(msg: string): void };
 }) {
   const { store, bbCli, threads } = deps;
   const now = deps.now ?? Date.now;
   const t = () => deps.t?.() ?? T_RU;
-  const rebindInFlight = new Map<string, Promise<RebindOutcome>>();
-  const rebindPendingAgain = new Map<
+  const orphanInFlight = new Map<string, Promise<RebindOutcome>>();
+  const orphanPendingAgain = new Map<
     string,
     { trigger: RebindTrigger; threadId: string | null }
   >();
-  const lastReconcileNonRebound = new Map<string, string>();
+  /** §47.8: dedup key — the orphan id, signature `[outcome, reason, candidates]`. */
+  const lastOrphanSignature = new Map<string, string>();
+  /** §47.6 п.5: the last FAILED push per orphan — a retry waits 10 minutes. */
+  const orphanPushAttemptAt = new Map<string, number>();
+  let lastOrphanAuditAt = Number.NEGATIVE_INFINITY;
   const backgroundTasks = new Set<Promise<unknown>>();
 
   const trackBg = (p: Promise<unknown>): void => {
@@ -834,7 +1011,9 @@ export function createCoordinatorRebinder(deps: {
     void p.finally(() => backgroundTasks.delete(p));
   };
 
-  const listPendingHelperRebinds = (projectId?: string): PendingHelperRebindMark[] => {
+  const listPendingHelperRebinds = (
+    filter?: { projectId?: string; toThreadId?: string },
+  ): PendingHelperRebindMark[] => {
     const out: PendingHelperRebindMark[] = [];
     for (const entry of store.metaListByPrefix("rebind_helper_pending:")) {
       try {
@@ -844,8 +1023,9 @@ export function createCoordinatorRebinder(deps: {
           typeof parsed.threadId === "string" &&
           typeof parsed.fromThreadId === "string" &&
           typeof parsed.toThreadId === "string" &&
-          typeof parsed.projectId === "string" &&
-          (projectId === undefined || parsed.projectId === projectId)
+          (typeof parsed.projectId === "string" || parsed.projectId === null) &&
+          (filter?.projectId === undefined || parsed.projectId === filter.projectId) &&
+          (filter?.toThreadId === undefined || parsed.toThreadId === filter.toThreadId)
         ) {
           out.push(parsed as PendingHelperRebindMark);
         }
@@ -916,58 +1096,88 @@ export function createCoordinatorRebinder(deps: {
     }
   };
 
-  const emitRebindEvent = (
-    projectId: string,
+  const clearOrphanMarks = (threadId: string): void => {
+    store.metaDelete(`orphan_since:${threadId}`);
+    store.metaDelete(`orphan_pushed:${threadId}`);
+    orphanPushAttemptAt.delete(threadId);
+  };
+
+  /** §47.8: one event per orphan, dedup by orphan. */
+  const emitOrphanEvent = (
+    orphanThreadId: string,
+    homeProjectId: string | null,
     trigger: RebindTrigger,
-    outcome: Exclude<RebindOutcome["outcome"], "nothing">,
-    fromThreadIds: string[],
-    toThreadId: string | null,
-    rebound: RebindOutcome["rebound"],
-    skippedNoProject: number,
-    candidates: number,
+    outcome: Exclude<RebindOutcomeKind, "nothing">,
+    fields: {
+      toThreadId?: string | null;
+      rebound?: RebindOutcome["rebound"];
+      candidates: number;
+      via?: "handoff-pair" | "home-single";
+      reason?: RebindReason;
+      skippedClosed: number;
+      trackerUnknown: number;
+    },
   ): void => {
     if (outcome === "rebound") {
-      lastReconcileNonRebound.delete(projectId);
+      lastOrphanSignature.delete(orphanThreadId);
     } else {
-      const sig = JSON.stringify([outcome, [...fromThreadIds].sort(), candidates]);
-      if (trigger === "reconcile" && lastReconcileNonRebound.get(projectId) === sig) {
+      const sig = JSON.stringify([outcome, fields.reason ?? null, fields.candidates]);
+      if (trigger === "reconcile" && lastOrphanSignature.get(orphanThreadId) === sig) {
         return;
       }
-      lastReconcileNonRebound.set(projectId, sig);
+      lastOrphanSignature.set(orphanThreadId, sig);
     }
     store.recordTaskEvent(
       "coordinator.rebind",
       {
-        projectId,
-        project: projectId,
+        projectId: homeProjectId,
+        project: homeProjectId,
         trigger,
         outcome,
-        fromThreadIds,
-        toThreadId,
-        rebound,
-        skippedNoProject,
-        candidates,
+        fromThreadIds: [orphanThreadId],
+        toThreadId: fields.toThreadId ?? null,
+        rebound: fields.rebound ?? { ...ZERO_REBOUND },
+        skippedNoProject: 0,
+        candidates: fields.candidates,
+        ...(fields.via ? { via: fields.via } : {}),
+        ...(fields.reason ? { reason: fields.reason } : {}),
+        skippedClosed: fields.skippedClosed,
+        trackerUnknown: fields.trackerUnknown,
       },
       now(),
     );
   };
 
+  const readThread = async (
+    threadId: string,
+    cache: ThreadReadCache,
+  ): Promise<ThreadRead> => {
+    const hit = cache.get(threadId);
+    if (hit) return hit;
+    let read: ThreadRead;
+    try {
+      const dto = await threads.get({ threadId });
+      read = dto?.deletedAt != null ? { state: "gone", dto } : { state: "ok", dto };
+    } catch (e) {
+      read = isThreadGoneError(e) ? { state: "gone" } : { state: "transient", error: e };
+    }
+    cache.set(threadId, read);
+    return read;
+  };
+
   const projectCoordinatorCandidates = async (
     projectId: string,
-    getThread: (tid: string) => Promise<(KeepAliveThreadDto & { title?: string | null }) | null>,
+    getThread: (tid: string) => Promise<ThreadDto | null>,
     orphanSet?: Set<string>,
   ) => {
-    const candidates: Array<{
-      id: string;
-      dto: KeepAliveThreadDto & { title?: string | null };
-    }> = [];
+    const candidates: Array<{ id: string; dto: ThreadDto }> = [];
     let deferred = false;
     for (const id of store.orchestratorThreadIds()) {
       if (orphanSet?.has(id)) continue;
       if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
       const knownPid = store.threadFacts(id)?.projectId?.trim() || null;
       if (knownPid && knownPid !== projectId) continue;
-      let dto: (KeepAliveThreadDto & { title?: string | null }) | null;
+      let dto: ThreadDto | null;
       try {
         dto = await getThread(id);
       } catch (e) {
@@ -1001,379 +1211,580 @@ export function createCoordinatorRebinder(deps: {
     return { candidates, deferred };
   };
 
+  const cachedGetter = (cache: ThreadReadCache) => async (id: string) => {
+    const read = await readThread(id, cache);
+    if (read.state === "transient") throw read.error;
+    return read.state === "ok" ? read.dto : null;
+  };
+
   const resolveProjectCoordinatorTarget = async (projectId: string): Promise<string | null> => {
-    const { candidates, deferred } = await projectCoordinatorCandidates(projectId, async (id) => {
-      try {
-        return await threads.get({ threadId: id });
-      } catch (e) {
-        if (isThreadGoneError(e)) return null;
-        throw e;
-      }
-    });
+    const { candidates, deferred } = await projectCoordinatorCandidates(
+      projectId,
+      cachedGetter(new Map()),
+    );
     return !deferred && candidates.length === 1 ? candidates[0]!.id : null;
   };
 
-  const runRebindOnce = async (input: {
-    projectId: string;
-    trigger: RebindTrigger;
-    threadId: string | null;
-  }): Promise<RebindOutcome> => {
-    const { projectId, trigger } = input;
-    const dtoCache = new Map<
-      string,
-      (KeepAliveThreadDto & { title?: string | null }) | null
-    >();
-    const getThreadCached = async (
-      tid: string,
-    ): Promise<(KeepAliveThreadDto & { title?: string | null }) | null> => {
-      if (dtoCache.has(tid)) return dtoCache.get(tid) ?? null;
-      try {
-        const dto = await threads.get({ threadId: tid });
-        dtoCache.set(tid, dto);
-        return dto;
-      } catch (e) {
-        if (isThreadGoneError(e)) {
-          dtoCache.set(tid, null);
-          return null;
-        }
-        throw e;
-      }
-    };
-
-    try {
-      // Step 1: resolve fallback projects for detached rows with project_id IS NULL.
-      const fallbackProjects = new Map<string, string | null>();
-      for (const tid of store.detachedNullProjectThreadIds()) {
-        let dtoPid: string | null = null;
-        try {
-          const dto = await getThreadCached(tid);
-          dtoPid = dto?.projectId?.trim() || null;
-        } catch {
-          dtoPid = null;
-        }
-        const resolved = dtoPid ?? (store.threadFacts(tid)?.projectId?.trim() || null);
-        fallbackProjects.set(tid, resolved);
-      }
-
-      const fromThreadIds = store.detachedCoordinatorIds(projectId, fallbackProjects);
-      const skippedNoProject = store.countDetachedSkippedNoProject(fallbackProjects);
-      const pendingMarks = listPendingHelperRebinds(projectId);
-
-      if (fromThreadIds.length === 0) {
-        if (pendingMarks.length > 0) {
-          await reparentPendingHelpers(pendingMarks);
-        }
-        return {
-          outcome: "nothing",
-          toThreadId: null,
-          fromThreadIds: [],
-          rebound: { ...ZERO_REBOUND },
-          skippedNoProject,
-        };
-      }
-
-      const { candidates, deferred } = await projectCoordinatorCandidates(
-        projectId, getThreadCached, new Set(fromThreadIds),
+  /** §47.1 п.3: a live orchestrator without the project condition. */
+  const liveOrchestrator = async (
+    threadId: string,
+    cache: ThreadReadCache,
+  ): Promise<boolean | "transient"> => {
+    if (store.threadRole(threadId)?.role !== "orchestrator") return false;
+    if (store.byThreadId(threadId) != null || store.helperByThreadId(threadId) != null) {
+      return false;
+    }
+    const read = await readThread(threadId, cache);
+    if (read.state === "transient") {
+      deps.log?.warn?.(
+        `orchestrator: rebind candidate read ${threadId}: ${describeError(read.error)}`,
       );
-      if (deferred) {
-        emitRebindEvent(
-          projectId,
-          trigger,
-          "deferred",
-          fromThreadIds,
-          null,
-          { ...ZERO_REBOUND },
-          skippedNoProject,
-          candidates.length,
-        );
-        return {
+      return "transient";
+    }
+    if (read.state !== "ok") return false;
+    if (
+      !coordinatorAllowed(
+        { threadId, parentThreadId: read.dto.parentThreadId ?? null },
+        rpcRoleProbes(store),
+      )
+    ) {
+      return false;
+    }
+    return isVisibleRootDto(read.dto, {
+      allowOwnRootOrchestrator: true,
+      allowHandoffSuccessor: store.handoffInherited(threadId),
+    });
+  };
+
+  /** §47.4 п.2 б (решение В2): the single home candidate qualifies only when
+   * it got the role no earlier than a day before the old one lost it, or it
+   * already works in one of the orphan's work projects. SQLite only. */
+  const candidateProven = (
+    orphanThreadId: string,
+    candidateId: string,
+    waiting: OrphanWorkRow[],
+  ): boolean => {
+    const decidedAt = store.threadRole(candidateId)?.decided_at ?? 0;
+    const removedRaw = store.metaGet(`role_removed:${orphanThreadId}`);
+    const removedAt = removedRaw === undefined ? Number.NaN : Number(removedRaw);
+    if (Number.isFinite(removedAt) && decidedAt >= removedAt - ORPHAN_ROLE_WINDOW_MS) {
+      return true;
+    }
+    const work = new Set<string>();
+    for (const r of waiting) if (r.projectId) work.add(r.projectId);
+    if (!work.size) return false;
+    if (store.orphanWorkRows(candidateId).some((r) => r.projectId && work.has(r.projectId))) {
+      return true;
+    }
+    return store.hasRecentDelegationInProjects(
+      candidateId,
+      [...work],
+      now() - ORPHAN_FRESH_MS,
+    );
+  };
+
+  /** §47.4: the target — the `bb handoff` pair first, then «home project
+   * unknown», then the home-project rule with the owner's condition. */
+  const chooseTarget = async (
+    orphanThreadId: string,
+    home: string | null,
+    readState: ThreadRead["state"],
+    waiting: OrphanWorkRow[],
+    cache: ThreadReadCache,
+  ): Promise<TargetChoice> => {
+    const successors: string[] = [];
+    let pairTransient = false;
+    for (const entry of store.metaListByPrefix("handoff_role:")) {
+      const successor = entry.key.slice("handoff_role:".length);
+      if (!successor || successor === orphanThreadId) continue;
+      let mark: { source?: unknown; via?: unknown };
+      try {
+        mark = JSON.parse(entry.value) as typeof mark;
+      } catch {
+        continue;
+      }
+      if (mark?.source !== orphanThreadId || mark.via === "unresolved") continue;
+      const live = await liveOrchestrator(successor, cache);
+      if (live === "transient") pairTransient = true;
+      else if (live) successors.push(successor);
+    }
+    if (successors.length === 1) {
+      return { kind: "target", id: successors[0]!, via: "handoff-pair", candidates: 1 };
+    }
+    if (successors.length > 1) {
+      return { kind: "none", outcome: "ambiguous", candidates: successors.length };
+    }
+    if (pairTransient) return { kind: "none", outcome: "deferred", candidates: 0 };
+    if (!home) {
+      return {
+        kind: "none",
+        outcome: readState === "transient" ? "deferred" : "no-coordinator",
+        reason: "home-unknown",
+        candidates: 0,
+      };
+    }
+    const { candidates, deferred } = await projectCoordinatorCandidates(
+      home,
+      cachedGetter(cache),
+      new Set([orphanThreadId]),
+    );
+    if (deferred) return { kind: "none", outcome: "deferred", candidates: candidates.length };
+    if (candidates.length === 0) return { kind: "none", outcome: "no-coordinator", candidates: 0 };
+    if (candidates.length > 1) {
+      return { kind: "none", outcome: "ambiguous", candidates: candidates.length };
+    }
+    const only = candidates[0]!.id;
+    if (candidateProven(orphanThreadId, only, waiting)) {
+      return { kind: "target", id: only, via: "home-single", candidates: 1 };
+    }
+    return {
+      kind: "none",
+      outcome: "needs-owner",
+      reason: "candidate-unproven",
+      candidates: 1,
+    };
+  };
+
+  /** §47.6 п.1: write (or refresh) the orphan mark; `since` never moves. */
+  const writeOrphanMark = (
+    orphanThreadId: string,
+    fields: {
+      outcome: OrphanMark["outcome"];
+      reason?: RebindReason;
+      candidates: number;
+      waiting: OrphanWorkRow[];
+      title?: string | null;
+      deleted?: boolean;
+      archived: boolean | null;
+    },
+  ): void => {
+    const key = `orphan_since:${orphanThreadId}`;
+    const prev = parseOrphanMark(store.metaGet(key));
+    const counts = { ...ZERO_REBOUND };
+    const keys = new Set<string>();
+    let freshAt = 0;
+    for (const r of fields.waiting) {
+      if (r.kind === "delegation") counts.delegations++;
+      else if (r.kind === "release") counts.releases++;
+      else if (r.kind === "helper") counts.helpers++;
+      else counts.tasks++;
+      if (r.taskKey) keys.add(r.taskKey);
+      if (r.freshAt > freshAt) freshAt = r.freshAt;
+    }
+    const mark: OrphanMark = {
+      since: prev?.since ?? now(),
+      outcome: fields.outcome,
+      ...(fields.reason ? { reason: fields.reason } : {}),
+      candidates: fields.candidates,
+      taskKeys: [...keys].sort(),
+      counts,
+      freshAt,
+      title: fields.title === undefined ? (prev?.title ?? null) : fields.title,
+      deleted: fields.deleted === undefined ? (prev?.deleted ?? false) : fields.deleted,
+      archived: fields.archived,
+    };
+    store.metaSet(key, JSON.stringify(mark));
+  };
+
+  const readTrackerStatuses = async (
+    keys: string[],
+  ): Promise<Map<string, "closed" | "open" | "unknown">> => {
+    if (!keys.length) return new Map();
+    if (!deps.trackerTaskStatuses) return new Map(keys.map((k) => [k, "open" as const]));
+    try {
+      return await deps.trackerTaskStatuses(keys);
+    } catch (e) {
+      deps.log?.warn?.(`orchestrator: rebind tracker read: ${describeError(e)}`);
+      return new Map(keys.map((k) => [k, "unknown" as const]));
+    }
+  };
+
+  /** §47.2 п.3: one orphan — tails, the thread, the target, the transfer
+   * (or the orphan mark) and the event. */
+  const runOrphanOnce = async (
+    input: { orphanThreadId: string; trigger: RebindTrigger; threadId: string | null },
+    cache: ThreadReadCache,
+  ): Promise<RebindOutcome> => {
+    const orphan = input.orphanThreadId;
+    const { trigger } = input;
+    const base = {
+      toThreadId: null,
+      fromThreadIds: [orphan],
+      rebound: { ...ZERO_REBOUND },
+      skippedNoProject: 0,
+    };
+    let home: string | null = null;
+    try {
+      if (!store.isRoleDetached(orphan)) {
+        return { ...base, fromThreadIds: [], outcome: "nothing" };
+      }
+      const rows = store.orphanWorkRows(orphan);
+      // Step 1 (§47.3): closed-task tails — a key only when no row of it is
+      // live or holds an undelivered result; such keys are never read.
+      const liveKeys = new Set<string>();
+      const quietCandidates = new Set<string>();
+      for (const r of rows) {
+        if (!r.taskKey) continue;
+        if (r.live) liveKeys.add(r.taskKey);
+        else quietCandidates.add(r.taskKey);
+      }
+      const quiet = [...quietCandidates].filter((k) => !liveKeys.has(k)).sort();
+      const statuses = await readTrackerStatuses(quiet);
+      const tails = new Set(quiet.filter((k) => statuses.get(k) === "closed"));
+      const unknown = new Set(
+        quiet.filter((k) => (statuses.get(k) ?? "unknown") === "unknown"),
+      );
+      const waiting = rows.filter((r) => !r.taskKey || !tails.has(r.taskKey));
+      const movable = waiting.filter((r) => !r.taskKey || !unknown.has(r.taskKey));
+      const counters = { skippedClosed: tails.size, trackerUnknown: unknown.size };
+      if (!waiting.length) {
+        // §47.3 п.4: only tails (or nothing at all) — no event, no line.
+        clearOrphanMarks(orphan);
+        lastOrphanSignature.delete(orphan);
+        return { ...base, outcome: "nothing", ...counters };
+      }
+      // Step 2: the orphan's thread — home project, archive flag, title.
+      const read = await readThread(orphan, cache);
+      const dtoPid = read.state === "ok" ? read.dto.projectId?.trim() || null : null;
+      home = dtoPid ?? (store.threadFacts(orphan)?.projectId?.trim() || null);
+      const view =
+        read.state === "ok"
+          ? {
+              title: read.dto.title?.trim() || null,
+              deleted: false,
+              archived: read.dto.archivedAt != null,
+            }
+          : read.state === "gone"
+            ? { title: read.dto?.title?.trim() || null, deleted: true, archived: false }
+            : { archived: null };
+      if (!movable.length) {
+        // §47.3 п.3: only quiet keys with an unknown tracker status — they
+        // wait for the next pass; the mark is written, no event, no push.
+        writeOrphanMark(orphan, {
           outcome: "deferred",
-          toThreadId: null,
-          fromThreadIds,
-          rebound: { ...ZERO_REBOUND },
-          skippedNoProject,
-        };
-      }
-      if (candidates.length === 0) {
-        emitRebindEvent(
-          projectId,
-          trigger,
-          "no-coordinator",
-          fromThreadIds,
-          null,
-          { ...ZERO_REBOUND },
-          skippedNoProject,
-          0,
-        );
+          reason: "tracker-unknown",
+          candidates: 0,
+          waiting,
+          ...view,
+        });
         return {
-          outcome: "no-coordinator",
-          toThreadId: null,
-          fromThreadIds,
-          rebound: { ...ZERO_REBOUND },
-          skippedNoProject,
+          ...base,
+          outcome: "deferred",
+          reason: "tracker-unknown",
+          projectId: home,
+          candidates: 0,
+          ...counters,
         };
       }
-      if (candidates.length > 1) {
-        emitRebindEvent(
-          projectId,
-          trigger,
-          "ambiguous",
-          fromThreadIds,
-          null,
-          { ...ZERO_REBOUND },
-          skippedNoProject,
-          candidates.length,
-        );
+      // Step 3 (§47.4): the target.
+      const choice = await chooseTarget(orphan, home, read.state, waiting, cache);
+      if (choice.kind === "none") {
+        writeOrphanMark(orphan, {
+          outcome: choice.outcome,
+          reason: choice.reason,
+          candidates: choice.candidates,
+          waiting,
+          ...view,
+        });
+        emitOrphanEvent(orphan, home, trigger, choice.outcome, {
+          candidates: choice.candidates,
+          reason: choice.reason,
+          ...counters,
+        });
         return {
-          outcome: "ambiguous",
-          toThreadId: null,
-          fromThreadIds,
-          rebound: { ...ZERO_REBOUND },
-          skippedNoProject,
+          ...base,
+          outcome: choice.outcome,
+          ...(choice.reason ? { reason: choice.reason } : {}),
+          candidates: choice.candidates,
+          projectId: home,
+          ...counters,
         };
       }
-
-      const target = candidates[0]!;
-
-      // Step 3: single SQLite transaction across all orphans.
-      const txResult = store.inTransaction(() => {
+      const target = choice.id;
+      const excluded = [...tails, ...unknown];
+      // §47.5: one transaction — re-check, count, move everything but the
+      // excluded keys in every project.
+      const tx = store.inTransaction(() => {
         if (
-          store.threadRole(target.id)?.role !== "orchestrator" ||
-          store.byThreadId(target.id) != null ||
-          store.helperByThreadId(target.id) != null
+          !store.isRoleDetached(orphan) ||
+          store.threadRole(target)?.role !== "orchestrator" ||
+          store.byThreadId(target) != null ||
+          store.helperByThreadId(target) != null
         ) {
           return { deferred: true as const };
         }
-        for (const from of fromThreadIds) {
-          if (!store.isRoleDetached(from)) {
-            return { deferred: true as const };
-          }
-        }
-        const totals = { ...ZERO_REBOUND };
-        const keys = new Set<string>();
-        const newMarks: PendingHelperRebindMark[] = [];
-        for (const from of fromThreadIds) {
-          const nullProjectOf = fallbackProjects.has(from)
-            ? fallbackProjects.get(from) ?? null
-            : (store.threadFacts(from)?.projectId ?? null);
-          const part = store.rebindCoordinatorDetailed(from, target.id, {
-            projectId,
-            nullProjectOf,
-            worktrees: false,
-          });
-          totals.delegations += part.delegations;
-          totals.releases += part.releases;
-          totals.helpers += part.helpers;
-          totals.tasks += part.tasks;
-          for (const k of part.taskKeys) keys.add(k);
-          for (const h of part.movedHelpers) {
-            if (h.thread_id && h.caller_thread_id === from) {
-              const metaKey = `rebind_helper_pending:${h.id}`;
-              let fromThreadId = from;
-              const existingRaw = store.metaGet(metaKey);
-              if (existingRaw) {
-                try {
-                  const existing = JSON.parse(existingRaw) as Partial<PendingHelperRebindMark>;
-                  if (
-                    typeof existing.fromThreadId === "string" &&
-                    existing.toThreadId === from
-                  ) {
-                    fromThreadId = existing.fromThreadId;
-                  }
-                } catch {}
+        const excludedSet = new Set(excluded);
+        const noProject = store
+          .orphanWorkRows(orphan)
+          .filter((r) => (!r.taskKey || !excludedSet.has(r.taskKey)) && !r.projectId).length;
+        const part = store.rebindCoordinatorDetailed(orphan, target, {
+          allProjects: true,
+          worktrees: false,
+          excludeTaskKeys: excluded,
+        });
+        for (const h of part.movedHelpers) {
+          if (!h.thread_id || h.caller_thread_id !== orphan) continue;
+          const metaKey = `rebind_helper_pending:${h.id}`;
+          let fromThreadId = orphan;
+          const existingRaw = store.metaGet(metaKey);
+          if (existingRaw) {
+            try {
+              const existing = JSON.parse(existingRaw) as Partial<PendingHelperRebindMark>;
+              if (typeof existing.fromThreadId === "string" && existing.toThreadId === orphan) {
+                fromThreadId = existing.fromThreadId;
               }
-              const mark: PendingHelperRebindMark = {
-                helperId: h.id,
-                threadId: h.thread_id,
-                fromThreadId,
-                toThreadId: target.id,
-                projectId,
-              };
-              store.metaSet(metaKey, JSON.stringify(mark));
-              newMarks.push(mark);
-            }
+            } catch {}
           }
+          const helperProject = store.helper(h.id)?.project_id || home;
+          const mark: PendingHelperRebindMark = {
+            helperId: h.id,
+            threadId: h.thread_id,
+            fromThreadId,
+            toThreadId: target,
+            projectId: helperProject ?? null,
+          };
+          store.metaSet(metaKey, JSON.stringify(mark));
         }
         return {
           deferred: false as const,
-          rebound: totals,
-          taskKeys: [...keys],
-          newMarks,
+          rebound: {
+            delegations: part.delegations,
+            releases: part.releases,
+            helpers: part.helpers,
+            tasks: part.tasks,
+          },
+          taskKeys: part.taskKeys,
+          noProject,
         };
       });
-
-      if (txResult.deferred) {
-        emitRebindEvent(
-          projectId,
-          trigger,
-          "deferred",
-          fromThreadIds,
-          null,
-          { ...ZERO_REBOUND },
-          skippedNoProject,
-          1,
-        );
-        return {
-          outcome: "deferred",
-          toThreadId: null,
-          fromThreadIds,
-          rebound: { ...ZERO_REBOUND },
-          skippedNoProject,
-        };
+      if (tx.deferred) {
+        emitOrphanEvent(orphan, home, trigger, "deferred", {
+          candidates: 1,
+          ...counters,
+        });
+        return { ...base, outcome: "deferred", candidates: 1, projectId: home, ...counters };
       }
-
-      // Step 4: reparent moved helper child threads (+ any previously pending marks).
-      await reparentPendingHelpers(listPendingHelperRebinds(projectId));
-
-      // Step 5: send one summary line to the new coordinator if any rows moved.
+      // §47.5 п.4: helper child threads, one summary line, event, marks.
+      await reparentPendingHelpers(listPendingHelperRebinds({ toThreadId: target }));
       const totalMoved =
-        txResult.rebound.delegations +
-        txResult.rebound.releases +
-        txResult.rebound.helpers +
-        txResult.rebound.tasks;
-      if (totalMoved > 0 && !store.isRoleDetached(target.id)) {
-        const titles: string[] = [];
-        for (const from of fromThreadIds) {
-          try {
-            const dto = await getThreadCached(from);
-            const title = dto?.title?.trim();
-            if (title && !titles.includes(title)) titles.push(title);
-          } catch {}
-        }
-        const fromLabel = titles.length ? titles.join(", ") : t()("rebind.fromFallback");
-        const keysLabel = txResult.taskKeys.slice(0, 10).join(", ") || "—";
-        const summary = t()("rebind.summary", {
+        tx.rebound.delegations + tx.rebound.releases + tx.rebound.helpers + tx.rebound.tasks;
+      if (totalMoved > 0 && !store.isRoleDetached(target)) {
+        const fromLabel =
+          (read.state === "ok" || read.state === "gone" ? read.dto?.title?.trim() : "") ||
+          t()("rebind.fromFallback");
+        const keysLabel = [...tx.taskKeys].sort().slice(0, 10).join(", ") || "—";
+        let summary = t()("rebind.summary", {
           from: fromLabel,
-          delegations: txResult.rebound.delegations,
-          releases: txResult.rebound.releases,
-          helpers: txResult.rebound.helpers,
-          tasks: txResult.rebound.tasks,
+          delegations: tx.rebound.delegations,
+          releases: tx.rebound.releases,
+          helpers: tx.rebound.helpers,
+          tasks: tx.rebound.tasks,
           keys: keysLabel,
         }).slice(0, 400);
+        if (tx.noProject > 0) {
+          summary += `\n${t()("rebind.summaryNoProject", { n: tx.noProject })}`;
+        }
         try {
           await threads.send({
-            threadId: target.id,
+            threadId: target,
             mode: "queue-if-active",
             input: [{ type: "text", text: `[orchestrator] ${summary}`, mentions: [] }],
           });
         } catch (e) {
           deps.log?.warn?.(
-            `orchestrator: rebind summary send to ${target.id}: ${describeError(e)}`,
+            `orchestrator: rebind summary send to ${target}: ${describeError(e)}`,
           );
         }
       }
-
-      // Step 6: emit coordinator.rebind.
-      emitRebindEvent(
-        projectId,
-        trigger,
-        "rebound",
-        fromThreadIds,
-        target.id,
-        txResult.rebound,
-        skippedNoProject,
-        1,
-      );
+      emitOrphanEvent(orphan, home, trigger, "rebound", {
+        toThreadId: target,
+        rebound: tx.rebound,
+        candidates: choice.candidates,
+        via: choice.via,
+        ...counters,
+      });
+      clearOrphanMarks(orphan);
       return {
+        ...base,
         outcome: "rebound",
-        toThreadId: target.id,
-        fromThreadIds,
-        rebound: txResult.rebound,
-        skippedNoProject,
+        toThreadId: target,
+        rebound: tx.rebound,
+        via: choice.via,
+        candidates: choice.candidates,
+        projectId: home,
+        ...counters,
       };
     } catch (e) {
-      deps.log?.warn?.(
-        `orchestrator: rebindProjectCoordinatorWork(${projectId}): ${describeError(e)}`,
-      );
-      emitRebindEvent(
-        projectId,
-        trigger,
-        "deferred",
-        [],
-        null,
-        { ...ZERO_REBOUND },
-        0,
-        0,
-      );
-      return {
-        outcome: "deferred",
-        toThreadId: null,
-        fromThreadIds: [],
-        rebound: { ...ZERO_REBOUND },
-        skippedNoProject: 0,
-      };
+      deps.log?.warn?.(`orchestrator: rebindOrphan: ${describeError(e)}`);
+      emitOrphanEvent(orphan, home, trigger, "deferred", {
+        candidates: 0,
+        skippedClosed: 0,
+        trackerUnknown: 0,
+      });
+      return { ...base, outcome: "deferred", projectId: home };
     }
   };
 
-  const rebindProjectCoordinatorWork = (input: {
-    projectId: string;
-    trigger: RebindTrigger;
-    threadId: string | null;
-  }): Promise<RebindOutcome> => {
-    const existing = rebindInFlight.get(input.projectId);
+  /** §47.2 п.4: one lock per orphan — a call during the orphan's running
+   * pass queues exactly one repeat after it. */
+  const rebindOrphan = (
+    input: { orphanThreadId: string; trigger: RebindTrigger; threadId: string | null },
+    cache?: ThreadReadCache,
+  ): Promise<RebindOutcome> => {
+    const key = input.orphanThreadId;
+    const existing = orphanInFlight.get(key);
     if (existing) {
-      rebindPendingAgain.set(input.projectId, {
-        trigger: input.trigger,
-        threadId: input.threadId,
-      });
+      orphanPendingAgain.set(key, { trigger: input.trigger, threadId: input.threadId });
       return existing;
     }
     const run = (async (): Promise<RebindOutcome> => {
       try {
-        let outcome = await runRebindOnce(input);
-        while (rebindPendingAgain.has(input.projectId)) {
-          const next = rebindPendingAgain.get(input.projectId)!;
-          rebindPendingAgain.delete(input.projectId);
-          const follow = await runRebindOnce({
-            projectId: input.projectId,
-            trigger: next.trigger,
-            threadId: next.threadId,
-          });
-          if (outcome.outcome === "nothing" || follow.outcome === "rebound") {
+        let outcome = await runOrphanOnce(input, cache ?? new Map());
+        while (orphanPendingAgain.has(key)) {
+          const next = orphanPendingAgain.get(key)!;
+          orphanPendingAgain.delete(key);
+          const follow = await runOrphanOnce(
+            { orphanThreadId: key, trigger: next.trigger, threadId: next.threadId },
+            new Map(),
+          );
+          if (outcome.outcome !== "rebound" || follow.outcome === "rebound") {
             outcome = follow;
           }
         }
         return outcome;
       } finally {
-        rebindInFlight.delete(input.projectId);
+        orphanInFlight.delete(key);
       }
     })();
-    rebindInFlight.set(input.projectId, run);
+    orphanInFlight.set(key, run);
     return run;
   };
 
-  const reconcileCoordinatorRebinds = async (
-    trigger: "startup" | "reconcile",
-  ): Promise<void> => {
-    const orphans = store.detachedCoordinatorIds();
-    const pendingHelpers = listPendingHelperRebinds();
-    if (orphans.length === 0 && pendingHelpers.length === 0) return;
-    const projects = new Set<string>();
-    for (const pair of orphans) {
-      if (pair.projectId) projects.add(pair.projectId);
-    }
-    for (const mark of pendingHelpers) {
-      if (mark.projectId) projects.add(mark.projectId);
-    }
-    for (const projectId of projects) {
-      await rebindProjectCoordinatorWork({
-        projectId,
-        trigger,
-        threadId: null,
-      }).catch((e) =>
-        deps.log?.warn?.(
-          `orchestrator: reconcile rebind (${projectId}): ${describeError(e)}`,
-        ),
-      );
+  /** §47.6 п.5 (решение В1): one push per set (orphan + sorted task keys)
+   * after 10 minutes, only for fresh work of a non-archived thread. */
+  const pushOrphanWork = async (): Promise<void> => {
+    const marks = store.metaListByPrefix("orphan_since:");
+    if (!marks.length) return;
+    let target: string | undefined | null = null;
+    for (const entry of marks) {
+      const orphan = entry.key.slice("orphan_since:".length);
+      const mark = parseOrphanMark(entry.value);
+      if (!mark) continue;
+      const at = now();
+      if (at - mark.since < ORPHAN_WAIT_MS) continue;
+      if (mark.reason === "tracker-unknown") continue;
+      if (mark.archived !== false) continue;
+      if (at - orphanFreshAt(store, orphan, mark) > ORPHAN_FRESH_MS) continue;
+      const setKey = `${orphan}:${mark.taskKeys.join(",")}`;
+      const pushedRaw = store.metaGet(`orphan_pushed:${orphan}`);
+      if (pushedRaw) {
+        try {
+          if ((JSON.parse(pushedRaw) as { setKey?: string }).setKey === setKey) continue;
+        } catch {}
+      }
+      const lastFailure = orphanPushAttemptAt.get(orphan);
+      if (lastFailure !== undefined && at - lastFailure < ORPHAN_WAIT_MS) continue;
+      if (target === null) {
+        target = await deps.resolveAlertThreadId?.().catch(() => undefined);
+      }
+      const args = [
+        "push-notifications",
+        "send",
+        "--title",
+        t()("orphan.push"),
+        "--body",
+        orphanLine(mark, t()),
+        ...(target ? ["--thread", target] : []),
+      ];
+      try {
+        await runChecked(bbCli, args, { timeoutMs: 10_000 });
+        store.metaSet(`orphan_pushed:${orphan}`, JSON.stringify({ setKey, at }));
+        orphanPushAttemptAt.delete(orphan);
+        deps.log?.info?.("orchestrator: orphan work push sent");
+      } catch (e) {
+        // A failed push retries on a later pass, no more than once per 10
+        // minutes per orphan (the failure time lives in memory).
+        orphanPushAttemptAt.set(orphan, at);
+        deps.log?.warn?.(`orchestrator: orphan work push: ${describeError(e)}`);
+      }
     }
   };
 
-  const resolveThreadProject = async (threadId: string): Promise<string | null> => {
-    try {
-      const dto = await threads.get({ threadId });
-      if (dto?.projectId?.trim()) return dto.projectId.trim();
-    } catch {}
-    return store.threadFacts(threadId)?.projectId?.trim() || null;
+  /** §47.2 п.6: the pass over all orphans — a cheap SQLite prefilter first
+   * (0 SDK calls when empty), stale marks dropped, every orphan once,
+   * pending helper reparents, then (60 s pass only) the owner push. */
+  const passOrphans = async (
+    trigger: RebindTrigger,
+    threadId: string | null,
+    push: boolean,
+  ): Promise<void> => {
+    const orphans = store.detachedOrphanIds();
+    const pending = listPendingHelperRebinds();
+    const marks = store.metaListByPrefix("orphan_since:");
+    if (trigger === "startup") {
+      deps.log?.info?.(`orchestrator: rebind pass (trigger: "startup"): orphans ${orphans.length}`);
+    }
+    if (!orphans.length && !pending.length && !marks.length) return;
+    const orphanSet = new Set(orphans);
+    for (const entry of [...marks, ...store.metaListByPrefix("orphan_pushed:")]) {
+      const id = entry.key.slice(entry.key.indexOf(":") + 1);
+      if (!orphanSet.has(id)) clearOrphanMarks(id);
+    }
+    const cache: ThreadReadCache = new Map();
+    for (const orphan of orphans) {
+      await rebindOrphan({ orphanThreadId: orphan, trigger, threadId }, cache).catch((e) =>
+        deps.log?.warn?.(`orchestrator: reconcile rebind: ${describeError(e)}`),
+      );
+    }
+    const left = listPendingHelperRebinds();
+    if (left.length) await reparentPendingHelpers(left);
+    if (push) await pushOrphanWork();
+  };
+
+  const reconcileCoordinatorRebinds = (trigger: "startup" | "reconcile"): Promise<void> =>
+    passOrphans(trigger, null, true);
+
+  /** §47.2 п.7: the thin per-project wrapper — orphans with work in the
+   * project or whose home it is; the last `rebound` outcome, else the last. */
+  const rebindProjectCoordinatorWork = async (input: {
+    projectId: string;
+    trigger: RebindTrigger;
+    threadId: string | null;
+  }): Promise<RebindOutcome> => {
+    const { projectId, trigger, threadId } = input;
+    const cache: ThreadReadCache = new Map();
+    const selected: string[] = [];
+    for (const orphan of store.detachedOrphanIds()) {
+      if (
+        store.orphanWorkRows(orphan).some((r) => r.projectId === projectId) ||
+        store.threadFacts(orphan)?.projectId === projectId
+      ) {
+        selected.push(orphan);
+        continue;
+      }
+      const read = await readThread(orphan, cache);
+      if (read.state === "ok" && read.dto.projectId === projectId) selected.push(orphan);
+    }
+    if (!selected.length) {
+      const marks = listPendingHelperRebinds({ projectId });
+      if (marks.length) await reparentPendingHelpers(marks);
+      return {
+        outcome: "nothing",
+        toThreadId: null,
+        fromThreadIds: [],
+        rebound: { ...ZERO_REBOUND },
+        skippedNoProject: 0,
+        projectId,
+      };
+    }
+    let last: RebindOutcome | null = null;
+    let lastRebound: RebindOutcome | null = null;
+    for (const orphan of selected) {
+      const res = await rebindOrphan({ orphanThreadId: orphan, trigger, threadId }, cache);
+      last = res;
+      if (res.outcome === "rebound") lastRebound = res;
+    }
+    return lastRebound ?? last!;
   };
 
   const afterRoleWrite = (input: AfterRoleWriteInput): void => {
@@ -1387,28 +1798,13 @@ export function createCoordinatorRebinder(deps: {
           store.clearSetupError(d.id, "attach-verified");
         }
       }
-      if (previous === "orchestrator") {
+      if (previous === "orchestrator" || actor === "gone") {
         trackBg(
-          (async () => {
-            const projects = new Set<string>();
-            const ownPid = await resolveThreadProject(threadId);
-            if (ownPid) projects.add(ownPid);
-            for (const pair of store.detachedCoordinatorIds()) {
-              if (pair.coordinatorThreadId === threadId && pair.projectId) {
-                projects.add(pair.projectId);
-              }
-            }
-            for (const projectId of projects) {
-              await rebindProjectCoordinatorWork({
-                projectId,
-                trigger: "role-removed",
-                threadId,
-              });
-            }
-          })().catch((e) =>
-            deps.log?.warn?.(
-              `orchestrator: afterRoleWrite role-removed(${threadId}): ${describeError(e)}`,
-            ),
+          rebindOrphan({ orphanThreadId: threadId, trigger: "role-removed", threadId }).catch(
+            (e) =>
+              deps.log?.warn?.(
+                `orchestrator: afterRoleWrite role-removed(${threadId}): ${describeError(e)}`,
+              ),
           ),
         );
       }
@@ -1416,20 +1812,46 @@ export function createCoordinatorRebinder(deps: {
     }
     if (role === "orchestrator" && actor !== "failover") {
       trackBg(
-        (async () => {
-          const projectId = await resolveThreadProject(threadId);
-          if (!projectId) return;
-          await rebindProjectCoordinatorWork({
-            projectId,
-            trigger: "role-assigned",
-            threadId,
-          });
-        })().catch((e) =>
+        passOrphans("role-assigned", threadId, false).catch((e) =>
           deps.log?.warn?.(
             `orchestrator: afterRoleWrite role-assigned(${threadId}): ${describeError(e)}`,
           ),
         ),
       );
+    }
+  };
+
+  /** §47.7 п.1 (PLUG-558): a coordinator thread confirmed gone (§46.1 or
+   * `deletedAt`) becomes detached by the §43 rules. Never for executors and
+   * helpers. Returns true when the role was written. */
+  const markCoordinatorGone = (threadId: string): boolean => {
+    if (!threadId) return false;
+    if (store.byThreadId(threadId) != null || store.helperByThreadId(threadId) != null) {
+      return false;
+    }
+    if (store.isRoleDetached(threadId)) return false;
+    const previous = store.threadRole(threadId)?.role ?? null;
+    store.setRoleManual(threadId, "none", "plugin", "delegate");
+    deps.log?.info?.("orchestrator: markCoordinatorGone: coordinator thread is gone, role removed");
+    afterRoleWrite({ threadId, previous, role: "none", actor: "gone" });
+    return true;
+  };
+
+  /** §47.6 п.2 (PLUG-558): every 10 minutes read the NOT detached
+   * coordinators with work; a deleted one becomes an orphan. Archived or
+   * live — nothing; a transient error — nothing until the next pass. */
+  const orphanAuditPass = async (): Promise<void> => {
+    const at = now();
+    if (at - lastOrphanAuditAt < ORPHAN_WAIT_MS) return;
+    lastOrphanAuditAt = at;
+    for (const id of store.undetachedCoordinatorIdsWithWork()) {
+      if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
+      try {
+        const dto = await threads.get({ threadId: id });
+        if (dto?.deletedAt != null) markCoordinatorGone(id);
+      } catch (e) {
+        if (isThreadGoneError(e)) markCoordinatorGone(id);
+      }
     }
   };
 
@@ -1441,8 +1863,12 @@ export function createCoordinatorRebinder(deps: {
 
   return {
     rebindProjectCoordinatorWork,
+    rebindOrphan,
     resolveProjectCoordinatorTarget,
     reconcileCoordinatorRebinds,
+    pushOrphanWork,
+    orphanAuditPass,
+    markCoordinatorGone,
     afterRoleWrite,
     waitForBackground,
   };
@@ -4282,6 +4708,10 @@ export async function createPlugin(
       get: (a) => bb.sdk.threads.get(a as never) as Promise<never>,
       send: (a) => bb.sdk.threads.send(a as never) as Promise<unknown>,
     },
+    // §47.3 п.2: the watchdog owns the tracker cache; created later, read lazily.
+    trackerTaskStatuses: (keys) => watchdog.trackerTaskStatuses(keys),
+    // §47.6 п.5: the push only opens the owner's window.
+    resolveAlertThreadId: () => resolveAlertThreadId(),
     onRoleRemoved: (threadId, at) => keepAliveServiceRef?.onRoleRemoved(threadId, at),
     t: () => t,
     now,
@@ -4374,13 +4804,21 @@ export async function createPlugin(
     policyForProject,
     callerSend: async (threadId, text) => {
       if (store.isRoleDetached(threadId)) return;
-      return bb.sdk.threads.send({
-        threadId,
-        mode: "queue-if-active",
-        input: [
-          { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
-        ],
-      });
+      try {
+        return await bb.sdk.threads.send({
+          threadId,
+          mode: "queue-if-active",
+          input: [
+            { type: "text", text: `[orchestrator] ${text}`, mentions: [] },
+          ],
+        });
+      } catch (e) {
+        // §47.7 п.1 (PLUG-558): a confirmed-gone caller coordinator is
+        // detached (never an executor or helper caller — the rebinder
+        // refuses those); this helper's own line is not re-sent.
+        if (isThreadGoneError(e)) coordinatorRebinder.markCoordinatorGone(threadId);
+        throw e;
+      }
     },
   });
   // §19.1 cascade & §6.1 п.1 (PLUG-486): a delegation leaving the active statuses
@@ -6099,6 +6537,7 @@ export async function createPlugin(
     // §36.4а HANDOFF п.3 (PLUG-564): reminder line on the release line.
     handoffReminder: (threadId: string, text: string) =>
       keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
+    markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
     workerPoolHealth,
     serverCapabilities,
     bbCli,
@@ -6922,6 +7361,7 @@ export async function createPlugin(
     runMerge(input, {
       store,
       bbCli,
+      markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
       git: async (repo, args, opts) => {
         const res = await cmd.run("git", ["-C", repo, ...args], {
           timeoutMs: opts?.timeoutMs,
@@ -7029,6 +7469,7 @@ export async function createPlugin(
     now,
     coordinatorWorktreeStore: worktreeStore,
     afterRoleWrite,
+    markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
     serverCapabilities,
     store,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
@@ -7362,6 +7803,7 @@ export async function createPlugin(
       // serialize against dispatch/finalize.
       run(live(() => watchdog.reconcileHistory()));
       run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("startup")));
+      run(live(() => coordinatorRebinder.orphanAuditPass()));
       maybeCheckPresets();
       const reconcileTimer = setInterval(() => {
         void keepAliveService.keepAliveUsageRefresh().catch((e) =>
@@ -7386,6 +7828,7 @@ export async function createPlugin(
         run(live(() => watchdog.reconcileUpstream()));
         run(live(() => watchdog.reconcileCoordinatorFailovers()));
         run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("reconcile")));
+        run(live(() => coordinatorRebinder.orphanAuditPass()));
         run(live(reconcileSettingConfirmations));
         maybeCheckPresets();
       }, 60_000);
@@ -8593,6 +9036,9 @@ export async function createPlugin(
         currentSettings as Record<string, unknown>,
         now(),
       ),
+      // §47.6 п.3 (PLUG-558): «Работа ждёт нового координатора» — the same
+      // block for the owner and an agent, from the marks only (no SDK).
+      orphanWork: orphanStatusEntries(store, now(), t),
     };
   };
 
@@ -10712,6 +11158,12 @@ export async function createPlugin(
               : "");
           for (const warning of res.releaseWarnings) {
             out += `${warning.path}: ${warning.message}\n`;
+          }
+          // §47.6 п.3 (PLUG-558): what waits, whose and how much — no
+          // thread id, no command, no advice.
+          if (res.orphanWork.length) {
+            out += t("status.orphanHeader") + "\n";
+            for (const entry of res.orphanWork) out += `  ${entry.line}\n`;
           }
           for (const release of res.releases) {
             out +=
