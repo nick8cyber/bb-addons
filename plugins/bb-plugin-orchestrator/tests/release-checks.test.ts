@@ -3382,7 +3382,10 @@ test("PLUG-556: checks failure claims its notice before the CLI or pump can deli
           assert.equal(sendsDuringComment, 0);
         }
         if (cliState === "detached") {
-          assert.equal(comments, 0);
+          // orchestrator §47.7 п.2: a withdrawn coordinator gets the notice
+          // as a task comment immediately and once; notified_at waits for
+          // the successor's delivery after the rebind.
+          assert.equal(comments, 1);
           assert.equal(sent.length, 0);
           assert.equal(row.notice_kind, "checks-failed");
           assert.equal(row.notified_at, null);
